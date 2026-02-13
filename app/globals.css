@@ -1,0 +1,110 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* MoonWatcher: near-black bg, gold/yellow accent */
+    --background: 225 30% 5%;
+    --foreground: 210 20% 92%;
+    --card: 225 25% 7%;
+    --card-foreground: 210 20% 92%;
+    --popover: 225 25% 7%;
+    --popover-foreground: 210 20% 92%;
+    --primary: 45 96% 50%;
+    --primary-foreground: 0 0% 2%;
+    --secondary: 225 20% 12%;
+    --secondary-foreground: 210 20% 92%;
+    --muted: 225 18% 10%;
+    --muted-foreground: 215 14% 50%;
+    --accent: 225 20% 12%;
+    --accent-foreground: 210 20% 92%;
+    --destructive: 0 84% 55%;
+    --success: 142 71% 45%;
+    --border: 225 16% 14%;
+    --input: 225 18% 12%;
+    --ring: 45 96% 50%;
+    --radius: 0.25rem;
+    --sidebar: 225 28% 6%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "tnum";
+  }
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: hsl(var(--background));
+}
+::-webkit-scrollbar-thumb {
+  background: hsl(var(--border));
+  border-radius: 3px;
+}
+
+/* Screener table */
+.screener-table {
+  border-collapse: collapse;
+}
+.screener-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: hsl(var(--card));
+}
+.screener-table tbody tr {
+  transition: background-color 0.1s;
+  border-bottom: 1px solid hsl(var(--border));
+}
+.screener-table tbody tr:hover {
+  background-color: hsl(var(--primary) / 0.08);
+}
+
+/* Positive / negative colors */
+.text-positive { color: hsl(142 71% 45%); }
+.text-negative { color: hsl(0 84% 55%); }
+.text-gold { color: hsl(45 96% 50%); }
+
+/* Trending banner shimmer */
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* Marquee scroll animation */
+@keyframes marquee {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-33.333%); }
+}
+.animate-marquee {
+  animation: marquee 25s linear infinite;
+  width: max-content;
+}
+.animate-marquee:hover {
+  animation-play-state: paused;
+}
+
+/* Yellow flash for new trades */
+@keyframes trade-flash {
+  0%   { background-color: hsl(45 96% 50% / 0.25); }
+  100% { background-color: transparent; }
+}
+.animate-trade-flash {
+  animation: trade-flash 1.2s ease-out;
+}
+
+/* Fade edges so tokens scroll in/out smoothly */
+.mask-marquee {
+  mask-image: linear-gradient(to right, transparent 0%, black 4%, black 96%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, black 4%, black 96%, transparent 100%);
+}

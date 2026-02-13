@@ -1,0 +1,224 @@
+%% GalaScope ER and read-model map
+%% diagrams.net: Insert -> Advanced -> Mermaid
+
+erDiagram
+  DIM_WALLET {
+    bigint wallet_key PK
+    text wallet
+    text wallet_ucase
+    timestamptz created_at
+  }
+
+  DIM_TX_TYPE {
+    bigint tx_type_key PK
+    text tx_type
+  }
+
+  DIM_TX_CREATOR_TYPE {
+    bigint creator_key PK
+    text tx_creator_type
+  }
+
+  DIM_ASSET_TYPE {
+    bigint asset_type_key PK
+    text asset_type
+  }
+
+  DIM_ASSET_CATEGORY {
+    bigint asset_category_key PK
+    text asset_category
+  }
+
+  DIM_ASSET_COLLECTION {
+    bigint asset_collection_key PK
+    text asset_collection
+  }
+
+  DIM_ASSET_RARITY {
+    bigint asset_rarity_key PK
+    text asset_rarity
+  }
+
+  DIM_ASSET {
+    bigint asset_key PK
+    bigint collection_key FK
+    bigint category_key FK
+    bigint type_key FK
+    bigint rarity_key FK
+    text asset_id
+    text asset_address
+    text token_name
+  }
+
+  DIM_GC_POOLS {
+    text pool_name PK
+    text pool_hash
+    text pool_wallet
+    text token0
+    text token1
+    int fee
+    numeric sqrt_price
+    numeric liquidity
+    numeric token0_amount
+    numeric token1_amount
+    bigint token0_asset_key
+    bigint token1_asset_key
+  }
+
+  FACT_GC_TRANSACTIONS {
+    bigint tran_key PK
+    bigint block_number
+    text tx_number
+    int tx_in_block
+    int op_index
+    timestamptz created_at
+    bigint tx_creator_key FK
+    bigint tx_sender_key FK
+    bigint tx_recipient_key FK
+    bigint tx_type_key FK
+    bigint tx_creator_type_key FK
+    bigint asset_key FK
+    bigint swap_token_0_key FK
+    bigint swap_token_1_key FK
+    numeric swap_token_0_amt
+    numeric swap_token_1_amt
+    numeric usd_volume
+    text tx_subtype
+    text tx_validation_enum
+  }
+
+  FACT_DEX_TOKEN_PRICE {
+    bigint dex_token_price_key PK
+    bigint asset_key FK
+    timestamptz observed_at
+    numeric price_usd
+    int date_key
+    smallint time_key
+  }
+
+  FACT_GC_POOLS_STATE_HIST {
+    bigint block_number
+    text tx_number
+    text pool_name FK
+    numeric sqrt_price
+    int current_tick
+    numeric liquidity
+    timestamptz created_at
+  }
+
+  FACT_GC_LP_HIST {
+    bigint block_number
+    text tx_number
+    text pool_name
+    text pool_hash
+    text position_id
+    int tick_lower
+    int tick_upper
+    numeric amount0
+    numeric amount1
+    numeric liquidity
+    text method
+  }
+
+  FACT_GC_LP_CURRENT {
+    text position_id PK
+    text pool_name
+    text pool_hash
+    int tick_lower
+    int tick_upper
+    numeric amount0
+    numeric amount1
+    numeric liquidity
+    text owner_wallet
+  }
+
+  MV_DEX_POOL_OVERVIEW {
+    text pool_hash PK
+    text pool_name
+    numeric price_token1_per_token0
+    numeric tvl_usd
+    numeric volume_24h_usd
+    numeric volume_7d_usd
+    numeric apr_24h
+  }
+
+  MV_DEX_POOL_CANDLES {
+    text pool_hash PK
+    text bucket PK
+    timestamptz ts_bucket PK
+    numeric open
+    numeric high
+    numeric low
+    numeric close
+    numeric volume_usd
+  }
+
+  MV_TOKEN_STATS_ROLLING {
+    bigint asset_key PK
+    text asset_id
+    bigint swap_count_24h
+    numeric usd_volume_24h
+    bigint transfer_count_24h
+    bigint pool_count
+    bigint lp_unique_count
+  }
+
+  MV_TOKEN_PRICE_DAILY_90D {
+    bigint asset_key PK
+    date date_utc PK
+    text asset_id
+    numeric open
+    numeric high
+    numeric low
+    numeric close
+  }
+
+  VFACT_GC_TRANSACTIONS {
+    bigint block_number
+    text tx_number
+    text creator
+    text sender
+    text recipient
+    text tx_type
+    text tx_subtype
+    text asset_id
+    text asset_address
+    numeric usd_volume
+  }
+
+  VFACT_GC_TRANSACTIONS_WEB {
+    bigint block_number
+    text tx_number
+    text tx_type
+    text tx_subtype
+    text sender
+    text recipient
+    numeric usd_volume
+  }
+
+  DIM_WALLET ||--o{ FACT_GC_TRANSACTIONS : tx_creator_key
+  DIM_WALLET ||--o{ FACT_GC_TRANSACTIONS : tx_sender_key
+  DIM_WALLET ||--o{ FACT_GC_TRANSACTIONS : tx_recipient_key
+
+  DIM_TX_TYPE ||--o{ FACT_GC_TRANSACTIONS : tx_type_key
+  DIM_TX_CREATOR_TYPE ||--o{ FACT_GC_TRANSACTIONS : tx_creator_type_key
+
+  DIM_ASSET_TYPE ||--o{ DIM_ASSET : type_key
+  DIM_ASSET_CATEGORY ||--o{ DIM_ASSET : category_key
+  DIM_ASSET_COLLECTION ||--o{ DIM_ASSET : collection_key
+  DIM_ASSET_RARITY ||--o{ DIM_ASSET : rarity_key
+
+  DIM_ASSET ||--o{ FACT_GC_TRANSACTIONS : asset_key
+  DIM_ASSET ||--o{ FACT_GC_TRANSACTIONS : swap_token_0_key
+  DIM_ASSET ||--o{ FACT_GC_TRANSACTIONS : swap_token_1_key
+  DIM_ASSET ||--o{ FACT_DEX_TOKEN_PRICE : asset_key
+
+  DIM_GC_POOLS ||--o{ FACT_GC_POOLS_STATE_HIST : pool_name
+
+  FACT_GC_TRANSACTIONS ||..|| VFACT_GC_TRANSACTIONS : projects_to
+  VFACT_GC_TRANSACTIONS ||..|| VFACT_GC_TRANSACTIONS_WEB : projects_to
+
+  FACT_GC_TRANSACTIONS ||..|| MV_DEX_POOL_OVERVIEW : aggregates_to
+  FACT_GC_TRANSACTIONS ||..|| MV_DEX_POOL_CANDLES : aggregates_to
+  FACT_GC_TRANSACTIONS ||..|| MV_TOKEN_STATS_ROLLING : aggregates_to
+  FACT_DEX_TOKEN_PRICE ||..|| MV_TOKEN_PRICE_DAILY_90D : aggregates_to
