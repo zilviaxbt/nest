@@ -1,7 +1,6 @@
 import {
   createPublicClient,
   http,
-  type Abi,
   type Address,
   type Hex,
   type Log,

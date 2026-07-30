@@ -74,7 +74,6 @@ function BaseMapNode({ data }: NodeProps) {
     showLabel,
     isSelected,
     isHovered,
-    isCenter,
     isRelated,
     isDimmed,
     isBundled,

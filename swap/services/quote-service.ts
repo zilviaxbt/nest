@@ -5,7 +5,7 @@ import type {
 } from "@/lib/swap/types";
 import { formatTokenAmount } from "@/lib/swap/format";
 import { getSwapConfig } from "../config/swap-config";
-import { isSupportedChainId, chainName } from "../domain/chains";
+import { isSupportedChainId } from "../domain/chains";
 import { SwapError } from "../domain/errors";
 import { resolveFeePolicy, bpsToPercentString } from "../domain/fee-policy";
 import { normalizeTokenAddress } from "../domain/native-token";

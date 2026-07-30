@@ -1,4 +1,5 @@
 import { Metadata } from "next";
+import Link from "next/link";
 import { SetupClient } from "./SetupClient";
 
 export const metadata: Metadata = {
@@ -48,7 +49,7 @@ export default function SetupPage() {
         <li>
           <strong>Open the home page.</strong>
           <p className="text-muted-foreground mt-1 ml-6">
-            Go to <a href="/" className="text-primary underline">Home</a>. If the
+            Go to <Link href="/" className="text-primary underline">Home</Link>. If the
             connection is OK, you’ll see pairs and launches (or “No pairs” if the
             database is empty).
           </p>
