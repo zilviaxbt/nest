@@ -2,15 +2,16 @@
 
 import { useMemo } from "react";
 import { BadgeCheck, Gift, Coins, Percent } from "lucide-react";
+import { formatUsdLoose, formatUsdWhole } from "@/lib/format";
 import { useWallet } from "@/lib/wallet/context";
 import { useNestFeeTier } from "@/lib/swap/hooks/useNestFeeTier";
 import { useSwapConfig } from "@/lib/swap/hooks/useSwapConfig";
 import type { NestFeeTierPerk } from "@/lib/swap/types";
 import { cn } from "@/lib/utils";
 
+/** Tier ladder amounts: whole dollars from $1,000 up, cents below it. */
 function formatUsd(value: number): string {
-  if (value >= 1000) return `$${value.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
-  return `$${value.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+  return value >= 1000 ? formatUsdWhole(value) : formatUsdLoose(value);
 }
 
 function formatMultiplier(m: number | null): string {

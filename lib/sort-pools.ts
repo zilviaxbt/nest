@@ -1,3 +1,4 @@
+import { toFiniteNumber } from "@/lib/format";
 import type { Pool } from "@/lib/types";
 
 export type PoolSortBy =
@@ -9,9 +10,7 @@ export type PoolSortBy =
   | "recent";
 
 function toNum(v: string | number | null | undefined): number {
-  if (v == null) return 0;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? 0 : n;
+  return toFiniteNumber(v) ?? 0;
 }
 
 function poolMcap(p: Pool): number {

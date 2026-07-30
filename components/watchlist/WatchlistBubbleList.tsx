@@ -3,6 +3,14 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
+import {
+  formatPercentCompact,
+  formatUsdCompact,
+  formatUsdPriceShort,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import type { PoolSortBy } from "@/lib/sort-pools";
@@ -19,42 +27,10 @@ const SORT_OPTIONS: { key: PoolSortBy; label: string }[] = [
   { key: "recent", label: "Recent" },
 ];
 
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
 function poolNameToAssetIds(poolName: string): [string, string] | null {
   const parts = poolName.split("/");
   if (parts.length < 3) return null;
   return [parts[0].replace(/\$/g, "/"), parts[1].replace(/\$/g, "/")];
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
-}
-
-function formatPrice(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1000) return "$" + n.toFixed(0);
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(8);
-  return "—";
-}
-
-function formatPct(n: number | null): string {
-  if (n == null) return "—";
-  if (Math.abs(n) >= 1000) return (n > 0 ? "+" : "") + n.toFixed(0) + "%";
-  return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
 }
 
 function TokenIcon({
@@ -67,8 +43,8 @@ function TokenIcon({
   size?: number;
 }) {
   const [imgError, setImgError] = useState(false);
-  const letter = (symbol.slice(0, 1) || "?").toUpperCase();
-  const hue = (symbol.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(symbol);
+  const hue = tokenAvatarHue(symbol);
 
   if (imageUrl && !imgError) {
     return (
@@ -227,11 +203,11 @@ export function WatchlistBubbleList({
           (id1 ? tokenInfo[id1]?.image : null) ??
           null;
 
-        const volume24h = toNum(pool.volume_24h_usd);
-        const tvl = toNum(pool.tvl_usd);
-        const mcap = toNum(poolExt.market_cap_usd);
+        const volume24h = toFiniteNumber(pool.volume_24h_usd);
+        const tvl = toFiniteNumber(pool.tvl_usd);
+        const mcap = toFiniteNumber(poolExt.market_cap_usd);
         const token0PriceUsd = id0 ? tokenInfo[id0]?.price_usd ?? null : null;
-        const price = toNum(poolExt.price_usd) ?? token0PriceUsd;
+        const price = toFiniteNumber(poolExt.price_usd) ?? token0PriceUsd;
         const change24h =
           poolExt.price_change_24h != null && Number.isFinite(Number(poolExt.price_change_24h))
             ? Number(poolExt.price_change_24h)
@@ -268,9 +244,9 @@ export function WatchlistBubbleList({
                 </div>
                 <div className="truncate text-[11px] text-muted-foreground">
                   {compact
-                    ? `TVL ${formatUsd(tvl)}`
-                    : `Vol ${formatUsd(volume24h)} · TVL ${formatUsd(tvl)}${
-                        mcap != null ? ` · MCap ${formatUsd(mcap)}` : ""
+                    ? `TVL ${formatUsdCompact(tvl)}`
+                    : `Vol ${formatUsdCompact(volume24h)} · TVL ${formatUsdCompact(tvl)}${
+                        mcap != null ? ` · MCap ${formatUsdCompact(mcap)}` : ""
                       }`}
                 </div>
               </div>
@@ -278,14 +254,14 @@ export function WatchlistBubbleList({
 
             <div className="shrink-0 text-right">
               <div className={`font-semibold tabular-nums ${compact ? "text-[12px]" : "text-[13px]"}`}>
-                {formatPrice(price)}
+                {formatUsdPriceShort(price)}
               </div>
               <div
                 className={`text-[11px] tabular-nums ${
                   up == null ? "text-muted-foreground" : up ? "text-green-500" : "text-red-500"
                 }`}
               >
-                {formatPct(change24h)}
+                {formatPercentCompact(change24h)}
               </div>
             </div>
 

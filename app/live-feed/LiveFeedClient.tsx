@@ -9,6 +9,13 @@ import { useTokenImages } from "@/lib/token-image-cache";
 import { isPoolTrending, isTokenNameTrending } from "@/lib/trending";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { tradeRowKey } from "@/lib/trade-display";
+import {
+  formatTimeAgo,
+  formatUsdCompactCents,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { PremiumGate } from "@/components/PremiumGate";
 import {
   SwapFlowBar,
@@ -21,33 +28,6 @@ const explorerBase =
 
 const TABLE_LIMIT = 100;
 const FLOW_FETCH_LIMIT = 5000;
-
-function timeAgo(dateStr: string): string {
-  const diff = Date.now() - new Date(dateStr).getTime();
-  if (diff < 0) return "just now";
-  const s = Math.floor(diff / 1000);
-  if (s < 60) return `${s}s ago`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  return `${d}d ago`;
-}
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 0.01) return "$" + n.toFixed(2);
-  return "<$0.01";
-}
 
 /** Trade size sea creature icon */
 function TradeSizeIcon({ usd }: { usd: number | null }) {
@@ -63,8 +43,8 @@ function TradeSizeIcon({ usd }: { usd: number | null }) {
 
 function TokenImg({ image, name }: { image?: string | null; name: string }) {
   const [err, setErr] = useState(false);
-  const letter = (name.replace("$", "").slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   if (image && !err) {
     return (
       <Image
@@ -235,9 +215,9 @@ export function LiveFeedClient() {
               <tbody className="divide-y divide-border/40">
                 {tableTrades.map((t, i) => {
                   const ext = t as Trade & Record<string, unknown>;
-                  const rawAmt0 = toNum(t.swap_token_0_amt);
-                  const rawAmt1 = toNum(t.swap_token_1_amt);
-                  const usd = toNum(t.usd_volume);
+                  const rawAmt0 = toFiniteNumber(t.swap_token_0_amt);
+                  const rawAmt1 = toFiniteNumber(t.swap_token_1_amt);
+                  const usd = toFiniteNumber(t.usd_volume);
                   const rawSym0 = (typeof ext._pool_token0_display === "string" ? ext._pool_token0_display : null)
                     || tokenDisplayName(t.swap_token_0_name ?? null);
                   const rawSym1 = (typeof ext._pool_token1_display === "string" ? ext._pool_token1_display : null)
@@ -276,7 +256,7 @@ export function LiveFeedClient() {
                   return (
                     <tr key={`${txHash}-${i}`} className={isNew ? "animate-trade-flash" : ""}>
                       <td className="px-4 py-2.5 text-muted-foreground whitespace-nowrap">
-                        {t.created_at ? timeAgo(t.created_at) : "—"}
+                        {t.created_at ? formatTimeAgo(t.created_at) : "—"}
                       </td>
                       <td className="px-4 py-2.5">
                         <span className={`inline-flex items-center gap-1 font-medium ${isBuy ? "text-green-400" : "text-red-400"}`}>
@@ -335,7 +315,7 @@ export function LiveFeedClient() {
                         {formatAmt(amt1)} <span className="text-muted-foreground text-[10px]">{sym1}</span>
                       </td>
                       <td className="px-4 py-2.5 text-right tabular-nums font-medium text-foreground whitespace-nowrap">
-                        {usd != null ? formatUsd(usd) : "—"}
+                        {usd != null ? formatUsdCompactCents(usd) : "—"}
                         <TradeSizeIcon usd={usd} />
                       </td>
                       <td className="px-4 py-2.5 text-right">

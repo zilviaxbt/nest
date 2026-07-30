@@ -5,6 +5,12 @@ import Image from "next/image";
 import Link from "next/link";
 import type { Address } from "viem";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
+import {
+  formatAprPercent,
+  formatUsdCompactCents,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { encodePoolNameForUrl } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { formatFeePercent } from "@/lib/liquidity/constants";
@@ -16,21 +22,6 @@ import { LiquidityModal } from "@/components/defi/LiquidityModal";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 
 type Tab = "positions" | "pools";
-
-function formatUsd(n: number | null | undefined): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 0.01) return "$" + n.toFixed(2);
-  return "<$0.01";
-}
-
-function formatApr(n: number): string {
-  if (!(n > 0) || !Number.isFinite(n)) return "—";
-  if (n >= 1000) return n.toFixed(0) + "%";
-  if (n >= 10) return n.toFixed(1) + "%";
-  return n.toFixed(2) + "%";
-}
 
 function pairLabel(pool: DefiPoolDto): string {
   const reversed = shouldReversePair(pool.token0, pool.token1);
@@ -52,8 +43,8 @@ function TokenAvatar({
 }) {
   const [err, setErr] = useState(false);
   const logo = image || knownTokenLogo(address, symbol);
-  const letter = (symbol.slice(0, 1) || "?").toUpperCase();
-  const hue = (symbol.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(symbol);
+  const hue = tokenAvatarHue(symbol);
   if (logo && !err) {
     return (
       <Image
@@ -188,8 +179,8 @@ export function LiquidityWidget() {
         {/* Stats */}
         <div className="grid grid-cols-3 gap-1.5">
           {[
-            { label: "TVL", value: formatUsd(stats.tvl) },
-            { label: "1D vol", value: formatUsd(stats.volume24h) },
+            { label: "TVL", value: formatUsdCompactCents(stats.tvl) },
+            { label: "1D vol", value: formatUsdCompactCents(stats.volume24h) },
             { label: "Pools", value: String(stats.poolCount || "—") },
           ].map((item) => (
             <div
@@ -352,13 +343,13 @@ export function LiquidityWidget() {
                       </div>
                       <div className="text-[10px] text-muted-foreground">
                         {pool.version} · {formatFeePercent(pool.fee)} ·{" "}
-                        {formatUsd(pool.tvl)}
+                        {formatUsdCompactCents(pool.tvl)}
                       </div>
                     </div>
                   </Link>
                   <div className="hidden shrink-0 text-right sm:block">
                     <div className="text-[11px] font-semibold tabular-nums">
-                      {formatApr(pool.apr)}
+                      {formatAprPercent(pool.apr)}
                     </div>
                     <div className="text-[9px] text-muted-foreground">APR</div>
                   </div>

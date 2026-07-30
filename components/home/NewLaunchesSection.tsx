@@ -4,15 +4,15 @@ import { useEffect, useState, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import type { Launch } from "@/lib/types";
+import {
+  formatUsdCompact,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { useTokenImages } from "@/lib/token-image-cache";
 
 /* ─── Helpers (shared with LaunchesClient) ─── */
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
 
 function launchDisplayName(launch: Launch): string {
   const typ = launch.selling_token_type;
@@ -43,25 +43,27 @@ function launchHref(launch: Launch): string {
 }
 
 function graduationTarget(launch: Launch): number {
-  const t = toNum((launch as { graduation_target?: number }).graduation_target);
+  const t = toFiniteNumber((launch as { graduation_target?: number }).graduation_target);
   return t != null && t > 0 ? t : 4.2;
 }
 
 function graduationProgress(launch: Launch): number | null {
-  const cached = toNum((launch as { graduation_progress?: number }).graduation_progress);
+  const cached = toFiniteNumber(
+    (launch as { graduation_progress?: number }).graduation_progress
+  );
   if (cached != null) return cached;
   if (launch.sale_status?.toLowerCase() === "finished") return 100;
-  const currentPool = toNum(launch.native_token_quantity);
+  const currentPool = toFiniteNumber(launch.native_token_quantity);
   if (currentPool == null) return null;
   return Math.max(0, Math.min(100, (currentPool / graduationTarget(launch)) * 100));
 }
 
 function launchPriceUsd(launch: Launch): number | null {
-  return toNum((launch as { price_usd?: number }).price_usd);
+  return toFiniteNumber((launch as { price_usd?: number }).price_usd);
 }
 
 function launchMcapUsd(launch: Launch): number | null {
-  return toNum((launch as { market_cap_usd?: number }).market_cap_usd);
+  return toFiniteNumber((launch as { market_cap_usd?: number }).market_cap_usd);
 }
 
 function launchImageUrl(launch: Launch): string | null {
@@ -77,21 +79,10 @@ function statusLabel(s: string | null | undefined): string {
   return s;
 }
 
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0 || !Number.isFinite(n)) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
-}
-
 /* ─── Token image fallback ─── */
 function TokenImg({ name, size = 64 }: { name: string; size?: number }) {
-  const letter = (name.slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   return (
     <span
       className="inline-flex items-center justify-center rounded-full font-bold shrink-0"
@@ -245,7 +236,7 @@ function LaunchCard({
               Price
             </div>
             <div className="text-[9px] font-medium tabular-nums text-foreground/90">
-              {formatUsd(priceUsd)}
+              {formatUsdCompact(priceUsd)}
             </div>
           </div>
           <div className="text-right">
@@ -253,7 +244,7 @@ function LaunchCard({
               Mkt Cap
             </div>
             <div className="text-[9px] font-medium tabular-nums text-foreground/90">
-              {formatUsd(Number.isFinite(mcap ?? NaN) ? mcap : null)}
+              {formatUsdCompact(Number.isFinite(mcap ?? NaN) ? mcap : null)}
             </div>
           </div>
         </div>

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import { formatUsdPrice } from "@/lib/format";
 import { useWallet } from "@/lib/wallet/context";
 import { useWalletBalances } from "@/lib/swap/hooks/useWalletBalances";
 import { formatBalanceDisplay, formatUsd } from "@/lib/swap/widget-logic";
@@ -17,15 +18,6 @@ const ALLOC_COLORS = [
   "hsl(330 65% 55%)",
   "hsl(90 50% 42%)",
 ];
-
-function formatTokenPrice(n: number | undefined): string {
-  if (n === undefined || !Number.isFinite(n) || n <= 0) return "—";
-  if (n >= 1000) return `$${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
-  if (n >= 1) return `$${n.toFixed(2)}`;
-  if (n >= 0.01) return `$${n.toFixed(4)}`;
-  if (n >= 0.0001) return `$${n.toFixed(6)}`;
-  return `$${n.toFixed(8)}`;
-}
 
 /**
  * Compact Nestfolio holdings widget for My Nest. Mirrors Nestfolio data
@@ -228,7 +220,7 @@ export function NestfolioHoldingsWidget() {
                               {h.symbol}
                             </span>
                             <span className="block truncate text-[10px] tabular-nums text-muted-foreground/70">
-                              {formatTokenPrice(h.priceUsd)}
+                              {formatUsdPrice(h.priceUsd)}
                             </span>
                           </span>
                         </span>

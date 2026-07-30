@@ -4,13 +4,19 @@ import { useMemo, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useTokenChanges, type TokenChangeEntry } from "@/lib/hooks/useTokenChanges";
+import {
+  formatPercentCompact,
+  formatUsdPriceShort,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 
 /* ─── Helpers ─── */
 
 function TokenImg({ name, url, size = 40 }: { name: string; url?: string | null; size?: number }) {
   const [err, setErr] = useState(false);
-  const letter = (name.slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   if (url && !err) {
     return (
       <Image
@@ -29,21 +35,6 @@ function TokenImg({ name, url, size = 40 }: { name: string; url?: string | null;
       {letter}
     </span>
   );
-}
-
-function formatPct(n: number): string {
-  if (Math.abs(n) >= 1000) return (n > 0 ? "+" : "") + n.toFixed(0) + "%";
-  return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
-}
-
-function formatPrice(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1000) return "$" + n.toLocaleString(undefined, { maximumFractionDigits: 0 });
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
 }
 
 /* ─── Card (image-fill style) ─── */
@@ -98,7 +89,7 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
                 : "bg-red-500/20 text-red-300"
             }`}
           >
-            {formatPct(entry.change24h)}
+            {formatPercentCompact(entry.change24h)}
           </span>
         </div>
 
@@ -116,13 +107,13 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
           <div>
             <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">Price</div>
             <div className="text-[9px] font-medium tabular-nums text-foreground/90">
-              {formatPrice(entry.priceUsd)}
+              {formatUsdPriceShort(entry.priceUsd)}
             </div>
           </div>
           <div className="text-right">
             <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">24H</div>
             <div className={`text-[9px] font-bold tabular-nums ${isGainer ? "text-green-400" : "text-red-400"}`}>
-              {formatPct(entry.change24h)}
+              {formatPercentCompact(entry.change24h)}
             </div>
           </div>
         </div>
@@ -254,12 +245,12 @@ export default function GainersLosersClient() {
                     </td>
                     <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                       <span className={entry.priceUsd != null ? "text-foreground" : "text-muted-foreground/50"}>
-                        {formatPrice(entry.priceUsd)}
+                        {formatUsdPriceShort(entry.priceUsd)}
                       </span>
                     </td>
                     <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                       <span className={isGainer ? "text-green-400" : entry.change24h < 0 ? "text-red-400" : "text-muted-foreground"}>
-                        {formatPct(entry.change24h)}
+                        {formatPercentCompact(entry.change24h)}
                       </span>
                     </td>
                   </tr>

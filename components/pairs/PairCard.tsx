@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { toFiniteNumber } from "@/lib/format";
 import { formatNumber, tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
 import type { Pool } from "@/lib/types";
 
@@ -7,17 +8,11 @@ type PairCardProps = {
   pool: Pool;
 };
 
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
 export function PairCard({ pool }: PairCardProps) {
   const poolAddress = encodePoolNameForUrl(pool.pool_name);
-  const liquidity = toNum(pool.liquidity);
-  const token0Amount = toNum(pool.token0_amount);
-  const token1Amount = toNum(pool.token1_amount);
+  const liquidity = toFiniteNumber(pool.liquidity);
+  const token0Amount = toFiniteNumber(pool.token0_amount);
+  const token1Amount = toFiniteNumber(pool.token1_amount);
   const feePct = (pool.fee / 10000).toFixed(2);
   const symbol0 = tokenDisplayName(pool.token0);
   const symbol1 = tokenDisplayName(pool.token1);

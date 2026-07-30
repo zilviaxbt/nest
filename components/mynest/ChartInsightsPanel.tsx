@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { formatTimeAgo, toFiniteNumber } from "@/lib/format";
 import { formatNumber } from "@/lib/utils";
 import { formatUsd, shortenAddress } from "@/lib/maps/format";
 import type { Trade } from "@/lib/types";
@@ -21,24 +22,6 @@ interface HolderRow {
   balance: number;
   percentage: number | null;
   is_contract: boolean;
-}
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isFinite(n) ? n : null;
-}
-
-function timeAgo(dateStr: string): string {
-  const then = new Date(dateStr).getTime();
-  if (!Number.isFinite(then)) return "—";
-  const s = Math.max(0, Math.floor((Date.now() - then) / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h`;
-  return `${Math.floor(h / 24)}d`;
 }
 
 function explorerAddr(address: string): string | null {
@@ -142,14 +125,14 @@ export function ChartInsightsPanel({
   const whales = useMemo(() => {
     const rows = trades
       .map((t) => {
-        const rawAmt0 = toNum(t.swap_token_0_amt);
-        const rawAmt1 = toNum(t.swap_token_1_amt);
+        const rawAmt0 = toFiniteNumber(t.swap_token_0_amt);
+        const rawAmt1 = toFiniteNumber(t.swap_token_1_amt);
         const baseAmt = reversed ? rawAmt1 : rawAmt0;
         const isBuy =
           t.tx_subtype === "buy" || t.tx_subtype === "sell"
             ? t.tx_subtype === "buy"
             : baseAmt != null && baseAmt > 0;
-        const usd = toNum(t.usd_volume) ?? 0;
+        const usd = toFiniteNumber(t.usd_volume) ?? 0;
         const wallet = t.recipient ?? t.sender ?? t.creator ?? null;
         return { usd, isBuy, wallet, at: t.created_at, key: `${t.tx_number}-${t.op_index ?? 0}` };
       })
@@ -371,7 +354,7 @@ function WhalesTab({
                   )}
                 </td>
                 <td className="whitespace-nowrap px-3 py-1.5 text-right text-muted-foreground">
-                  {w.at ? timeAgo(w.at) : "—"}
+                  {w.at ? formatTimeAgo(w.at, { suffix: false }) : "—"}
                 </td>
               </tr>
             );

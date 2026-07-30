@@ -5,6 +5,12 @@ import Image from "next/image";
 import Link from "next/link";
 import type { BridgeTx } from "@/lib/types";
 import { knownTokenLogo } from "@/lib/known-token-logos";
+import {
+  formatTimeAgo,
+  formatUsdCompactCents,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { PremiumGate } from "@/components/PremiumGate";
 import {
   ETHEREUM_CHAIN_ID,
@@ -29,29 +35,6 @@ const SINCE_OPTIONS = [
 type SinceOpt = (typeof SINCE_OPTIONS)[number];
 
 // ── Helpers ────────────────────────────────────────────────────────────
-
-function timeAgo(dateStr: string): string {
-  const diff = Date.now() - new Date(dateStr).getTime();
-  if (diff < 0) return "just now";
-  const s = Math.floor(diff / 1000);
-  if (s < 60) return `${s}s ago`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  return `${d}d ago`;
-}
-
-function formatUsd(n: number | null | undefined): string {
-  if (n == null || !Number.isFinite(n) || n === 0) return "—";
-  const abs = Math.abs(n);
-  if (abs >= 1e9) return "$" + (abs / 1e9).toFixed(2) + "B";
-  if (abs >= 1e6) return "$" + (abs / 1e6).toFixed(2) + "M";
-  if (abs >= 1e3) return "$" + (abs / 1e3).toFixed(1) + "K";
-  if (abs >= 0.01) return "$" + abs.toFixed(2);
-  return "<$0.01";
-}
 
 function formatQty(n: number): string {
   if (!Number.isFinite(n)) return "—";
@@ -102,8 +85,8 @@ function TokenImg({
 }) {
   const [err, setErr] = useState(false);
   const logo = knownTokenLogo(l2 || address, symbol);
-  const letter = (symbol.slice(0, 1) || "?").toUpperCase();
-  const hue = (symbol.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(symbol);
+  const hue = tokenAvatarHue(symbol);
   if (logo && !err) {
     return (
       <Image
@@ -210,7 +193,7 @@ function BridgeFlowBar({
           }`}
         >
           Net {net >= 0 ? "+" : "−"}
-          {formatUsd(Math.abs(net))}
+          {formatUsdCompactCents(Math.abs(net))}
         </span>
       </div>
 
@@ -218,7 +201,7 @@ function BridgeFlowBar({
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="h-1.5 w-1.5 rounded-full bg-green-400 shrink-0" />
           <span className="text-xs font-semibold text-green-400 tabular-nums">
-            {formatUsd(inUsd)}
+            {formatUsdCompactCents(inUsd)}
           </span>
           <span className="text-[9px] text-muted-foreground/40 tabular-nums">
             IN ({inCount})
@@ -229,7 +212,7 @@ function BridgeFlowBar({
             OUT ({outCount})
           </span>
           <span className="text-xs font-semibold text-red-400 tabular-nums">
-            {formatUsd(outUsd)}
+            {formatUsdCompactCents(outUsd)}
           </span>
           <span className="h-1.5 w-1.5 rounded-full bg-red-400 shrink-0" />
         </div>
@@ -519,11 +502,11 @@ export function BridgeMonitorClient() {
       {/* Stats strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mb-4">
         {[
-          { label: "In", value: formatUsd(stats.inUsd), sub: `${stats.inCount} txs`, tone: "text-green-400" },
-          { label: "Out", value: formatUsd(stats.outUsd), sub: `${stats.outCount} txs`, tone: "text-red-400" },
+          { label: "In", value: formatUsdCompactCents(stats.inUsd), sub: `${stats.inCount} txs`, tone: "text-green-400" },
+          { label: "Out", value: formatUsdCompactCents(stats.outUsd), sub: `${stats.outCount} txs`, tone: "text-red-400" },
           {
             label: "Net",
-            value: `${stats.net >= 0 ? "+" : "−"}${formatUsd(Math.abs(stats.net))}`,
+            value: `${stats.net >= 0 ? "+" : "−"}${formatUsdCompactCents(Math.abs(stats.net))}`,
             sub: since.label,
             tone: stats.net >= 0 ? "text-green-400" : "text-red-400",
           },
@@ -531,7 +514,7 @@ export function BridgeMonitorClient() {
           { label: "Tokens", value: String(stats.uniqueTokens), sub: "unique", tone: "text-foreground" },
           {
             label: "Largest",
-            value: formatUsd(stats.largest?.usdVolume),
+            value: formatUsdCompactCents(stats.largest?.usdVolume),
             sub: stats.largest ? stats.largest.assetSymbol : "—",
             tone: "text-violet-300",
           },
@@ -597,10 +580,10 @@ export function BridgeMonitorClient() {
                   </div>
                   <div className="flex justify-between text-[9px] tabular-nums">
                     <span className="text-green-400/70">
-                      {formatUsd(t.inUsd)}
+                      {formatUsdCompactCents(t.inUsd)}
                     </span>
                     <span className="text-red-400/70">
-                      {formatUsd(t.outUsd)}
+                      {formatUsdCompactCents(t.outUsd)}
                     </span>
                   </div>
                 </div>
@@ -704,7 +687,7 @@ export function BridgeMonitorClient() {
                   }`}
                 >
                   <td className="px-3 py-1.5 text-muted-foreground/70 tabular-nums whitespace-nowrap">
-                    {timeAgo(tx.createdAt)}
+                    {formatTimeAgo(tx.createdAt)}
                   </td>
                   <td className="px-3 py-1.5">
                     <span
@@ -731,7 +714,7 @@ export function BridgeMonitorClient() {
                     {formatQty(tx.amount)}
                   </td>
                   <td className="px-3 py-1.5 text-right tabular-nums whitespace-nowrap">
-                    {formatUsd(tx.usdVolume)}
+                    {formatUsdCompactCents(tx.usdVolume)}
                     <SizeIcon usd={tx.usdVolume} />
                   </td>
                   <td className="px-3 py-1.5 font-mono text-[10px] text-muted-foreground/80">

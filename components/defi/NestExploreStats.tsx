@@ -1,12 +1,6 @@
 "use client";
 
-function formatUsd(n: number): string {
-  if (!(n > 0) || !Number.isFinite(n)) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  return "$" + n.toFixed(0);
-}
+import { formatUsdCompact } from "@/lib/format";
 
 export function NestExploreStats({
   volume24h,
@@ -22,10 +16,10 @@ export function NestExploreStats({
   poolCount: number;
 }) {
   const items = [
-    { label: "1D volume", value: formatUsd(volume24h), hint: "Robinhood Chain" },
-    { label: "Total Nest TVL", value: formatUsd(tvl), hint: `${poolCount} pools` },
-    { label: "v2 TVL", value: formatUsd(v2Tvl), hint: "Uniswap V2" },
-    { label: "v3 TVL", value: formatUsd(v3Tvl), hint: "Uniswap V3" },
+    { label: "1D volume", value: formatUsdCompact(volume24h), hint: "Robinhood Chain" },
+    { label: "Total Nest TVL", value: formatUsdCompact(tvl), hint: `${poolCount} pools` },
+    { label: "v2 TVL", value: formatUsdCompact(v2Tvl), hint: "Uniswap V2" },
+    { label: "v3 TVL", value: formatUsdCompact(v3Tvl), hint: "Uniswap V3" },
   ];
 
   return (

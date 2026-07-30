@@ -3,6 +3,14 @@
 import { useEffect, useState, useMemo, useRef } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import {
+  formatPercentCompact,
+  formatUsdCompact,
+  formatUsdPriceShort,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { usePriceChanges } from "@/lib/price-change-cache";
@@ -16,12 +24,6 @@ import { useLiveTrades, liveTradeKey } from "@/lib/hooks/useLiveTrades";
 const explorerBase =
   process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
 
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
 /** Extract asset_ids from pool_name */
 function poolNameToAssetIds(poolName: string): [string, string] | null {
   const parts = poolName.split("/");
@@ -31,8 +33,8 @@ function poolNameToAssetIds(poolName: string): [string, string] | null {
 
 function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | null }) {
   const [imgError, setImgError] = useState(false);
-  const letter = (symbol.slice(0, 1) || "?").toUpperCase();
-  const hue = (symbol.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(symbol);
+  const hue = tokenAvatarHue(symbol);
 
   if (imageUrl && !imgError) {
     return (
@@ -56,32 +58,6 @@ function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | n
       {letter}
     </span>
   );
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
-}
-
-function formatPrice(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1000) return "$" + n.toFixed(0);
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(8);
-  return "—";
-}
-
-function formatPct(n: number | null): string {
-  if (n == null) return "—";
-  if (n >= 1000) return (n > 0 ? "+" : "") + n.toFixed(0) + "%";
-  return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
 }
 
 function shortPoolAddr(addr: string): string {
@@ -317,11 +293,11 @@ export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = f
             const isRollup = rollupMode || poolExt.rollup === true;
             const rawSymbol0 = tokenDisplayName(pool.token0);
             const rawSymbol1 = tokenDisplayName(pool.token1);
-            const volume24h = toNum(pool.volume_24h_usd);
-            const tvl = toNum(pool.tvl_usd);
+            const volume24h = toFiniteNumber(pool.volume_24h_usd);
+            const tvl = toFiniteNumber(pool.tvl_usd);
             const mcap =
-              toNum(poolExt.market_cap_usd) ??
-              toNum(poolExt.fdv_usd);
+              toFiniteNumber(poolExt.market_cap_usd) ??
+              toFiniteNumber(poolExt.fdv_usd);
             const meta = poolMeta(pool);
 
             // Resolve asset IDs
@@ -351,9 +327,9 @@ export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = f
             // Price: prefer DexScreener USD price, then token image cache / derived
             const token0PriceUsd = id0 ? tokenInfo[id0]?.price_usd ?? null : null;
             const token1PriceUsd = id1 ? tokenInfo[id1]?.price_usd ?? null : null;
-            const priceFromOverview = toNum(pool.price_token1_per_token0);
+            const priceFromOverview = toFiniteNumber(pool.price_token1_per_token0);
             const price =
-              toNum(poolExt.price_usd) ??
+              toFiniteNumber(poolExt.price_usd) ??
               token0PriceUsd ??
               (reversed && priceFromOverview != null && priceFromOverview > 0 && token1PriceUsd != null
                 ? (1 / priceFromOverview) * token1PriceUsd
@@ -456,14 +432,14 @@ export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = f
                 {/* Price */}
                 <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                   <span className={price != null ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatPrice(price)}
+                    {formatUsdPriceShort(price)}
                   </span>
                 </td>
                 {/* 24H% Change */}
                 <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                   {change24h !== null ? (
                     <span className={change24h > 0 ? "text-green-400" : change24h < 0 ? "text-red-400" : "text-muted-foreground"}>
-                      {formatPct(change24h)}
+                      {formatPercentCompact(change24h)}
                     </span>
                   ) : (
                     <span className="text-muted-foreground/30">—</span>
@@ -472,19 +448,19 @@ export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = f
                 {/* Volume 24h */}
                 <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                   <span className={volume24h != null && volume24h > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsd(volume24h)}
+                    {formatUsdCompact(volume24h)}
                   </span>
                 </td>
                 {/* Market Cap */}
                 <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                   <span className={mcap != null && mcap > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsd(mcap)}
+                    {formatUsdCompact(mcap)}
                   </span>
                 </td>
                 {/* TVL */}
                 <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                   <span className={tvl != null && tvl > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsd(tvl)}
+                    {formatUsdCompact(tvl)}
                   </span>
                 </td>
               </tr>
@@ -494,19 +470,4 @@ export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = f
       </table>
     </div>
   );
-}
-
-function formatAge(ts: string | Date): string {
-  const d = typeof ts === "string" ? new Date(ts) : ts;
-  if (Number.isNaN(d.getTime())) return "—";
-  const diffMs = Date.now() - d.getTime();
-  const mins = Math.floor(diffMs / 60000);
-  if (mins < 1) return "now";
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d`;
-  const months = Math.floor(days / 30);
-  return `${months}mo`;
 }

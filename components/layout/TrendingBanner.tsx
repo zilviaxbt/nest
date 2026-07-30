@@ -4,6 +4,7 @@ import { useState, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
+import { toFiniteNumber, tokenAvatarHue, tokenAvatarLetter } from "@/lib/format";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { usePriceChanges } from "@/lib/price-change-cache";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
@@ -22,8 +23,8 @@ interface ResolvedToken {
 
 function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | null }) {
   const [err, setErr] = useState(false);
-  const letter = (symbol.replace("$", "").slice(0, 1) || "?").toUpperCase();
-  const hue = (symbol.charCodeAt(1) * 17) % 360;
+  const letter = tokenAvatarLetter(symbol);
+  const hue = tokenAvatarHue(symbol);
 
   if (imageUrl && !err) {
     return (
@@ -47,12 +48,6 @@ function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | n
       {letter}
     </span>
   );
-}
-
-function toNum(v: string | number | null | undefined): number {
-  if (v == null) return 0;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isFinite(n) ? n : 0;
 }
 
 /** Build banner tokens from curated list when set, else top pools by volume. */
@@ -81,7 +76,10 @@ function buildFromPools(pools: Pool[]): ResolvedToken[] {
 
   // Dynamic: top volume pools on the active chain
   return [...pools]
-    .sort((a, b) => toNum(b.volume_24h_usd) - toNum(a.volume_24h_usd))
+    .sort(
+      (a, b) =>
+        (toFiniteNumber(b.volume_24h_usd) ?? 0) - (toFiniteNumber(a.volume_24h_usd) ?? 0)
+    )
     .slice(0, 10)
     .map((p, idx) => ({
       symbol: `$${p.token0}`,

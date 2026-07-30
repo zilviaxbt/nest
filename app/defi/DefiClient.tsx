@@ -5,6 +5,13 @@ import Image from "next/image";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
+import {
+  formatAprPercent,
+  formatPercentPrecise,
+  formatUsdCompactCents,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 import { formatFeePercent, WETH_ADDRESS } from "@/lib/liquidity/constants";
 import { LiquidityModal } from "@/components/defi/LiquidityModal";
@@ -50,8 +57,8 @@ function TokenAvatar({
 }) {
   const [err, setErr] = useState(false);
   const logo = image || knownTokenLogo(address, symbol);
-  const letter = (symbol.slice(0, 1) || "?").toUpperCase();
-  const hue = (symbol.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(symbol);
+  const hue = tokenAvatarHue(symbol);
   if (logo && !err) {
     return (
       <Image
@@ -106,27 +113,6 @@ function PairIcons({
       <TokenAvatar {...b} size={size} />
     </div>
   );
-}
-
-function formatUsd(n: number | null | undefined): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 0.01) return "$" + n.toFixed(2);
-  return "<$0.01";
-}
-
-function formatApr(n: number): string {
-  if (!(n > 0) || !Number.isFinite(n)) return "—";
-  if (n >= 1000) return n.toFixed(0) + "%";
-  if (n >= 10) return n.toFixed(1) + "%";
-  return n.toFixed(2) + "%";
-}
-
-function formatPct(n: number | null | undefined): string {
-  if (n == null || !Number.isFinite(n)) return "—";
-  const sign = n > 0 ? "+" : "";
-  return `${sign}${n.toFixed(2)}%`;
 }
 
 function pairLabel(pool: DefiPoolDto): string {
@@ -681,13 +667,13 @@ export function DefiClient() {
                           </div>
                           <div className="text-[11px] text-muted-foreground">
                             {pool.version} · {formatFeePercent(pool.fee)} · TVL{" "}
-                            {formatUsd(pool.tvl)}
+                            {formatUsdCompactCents(pool.tvl)}
                           </div>
                         </div>
                       </Link>
                       <div className="text-right shrink-0 hidden sm:block mr-1">
                         <div className="text-[13px] font-semibold tabular-nums">
-                          {formatApr(pool.apr)} APR
+                          {formatAprPercent(pool.apr)} APR
                         </div>
                         <div
                           className={`text-[11px] tabular-nums ${
@@ -698,7 +684,7 @@ export function DefiClient() {
                                 : "text-red-500"
                           }`}
                         >
-                          {formatPct(ch)} 1D
+                          {formatPercentPrecise(ch)} 1D
                         </div>
                       </div>
                       <Link
@@ -787,13 +773,13 @@ export function DefiClient() {
                           </Link>
                         </td>
                         <td className="px-2 py-3 text-right tabular-nums font-medium">
-                          {formatUsd(pool.tvl)}
+                          {formatUsdCompactCents(pool.tvl)}
                         </td>
                         <td className="px-2 py-3 text-right tabular-nums">
-                          {formatUsd(pool.volume24h)}
+                          {formatUsdCompactCents(pool.volume24h)}
                         </td>
                         <td className="px-2 py-3 text-right tabular-nums font-semibold">
-                          {formatApr(pool.apr)}
+                          {formatAprPercent(pool.apr)}
                         </td>
                         <td
                           className={`px-2 py-3 text-right tabular-nums font-medium ${
@@ -804,7 +790,7 @@ export function DefiClient() {
                                 : "text-red-500"
                           }`}
                         >
-                          {formatPct(ch)}
+                          {formatPercentPrecise(ch)}
                         </td>
                         <td className="px-2 py-3">
                           <div className="flex justify-end">
@@ -914,10 +900,10 @@ export function DefiClient() {
                           </Link>
                         </td>
                         <td className="px-2 py-3 text-right tabular-nums font-medium">
-                          {formatUsd(token.tvl)}
+                          {formatUsdCompactCents(token.tvl)}
                         </td>
                         <td className="px-2 py-3 text-right tabular-nums">
-                          {formatUsd(token.volume24h)}
+                          {formatUsdCompactCents(token.volume24h)}
                         </td>
                         <td
                           className={`px-2 py-3 text-right tabular-nums font-medium ${
@@ -928,7 +914,7 @@ export function DefiClient() {
                                 : "text-red-500"
                           }`}
                         >
-                          {formatPct(ch)}
+                          {formatPercentPrecise(ch)}
                         </td>
                         <td className="px-2 py-3">
                           <div className="flex justify-end">

@@ -1,11 +1,6 @@
 "use client";
 
-function formatUsd(n: number): string {
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  return "$" + n.toFixed(2);
-}
+import { formatUsdCompactPlain } from "@/lib/format";
 
 type DexStatsWidgetProps = {
   tvl?: number;
@@ -26,7 +21,7 @@ export function DexStatsWidget({ tvl, vol24h, ready = true }: DexStatsWidgetProp
           </svg>
         </div>
         <span className="text-[10px] text-muted-foreground/60 uppercase tracking-wider font-medium">TVL</span>
-        <span className="text-xs font-bold text-foreground tabular-nums">{tvl != null ? formatUsd(tvl) : "—"}</span>
+        <span className="text-xs font-bold text-foreground tabular-nums">{tvl != null ? formatUsdCompactPlain(tvl) : "—"}</span>
       </div>
 
       <div className="flex items-center gap-2 rounded-md border border-border/40 bg-card/40 px-3 py-1.5">
@@ -37,7 +32,7 @@ export function DexStatsWidget({ tvl, vol24h, ready = true }: DexStatsWidgetProp
           </svg>
         </div>
         <span className="text-[10px] text-muted-foreground/60 uppercase tracking-wider font-medium">Vol 24h</span>
-        <span className="text-xs font-bold text-primary tabular-nums">{vol24h != null ? formatUsd(vol24h) : "—"}</span>
+        <span className="text-xs font-bold text-primary tabular-nums">{vol24h != null ? formatUsdCompactPlain(vol24h) : "—"}</span>
       </div>
     </div>
   );

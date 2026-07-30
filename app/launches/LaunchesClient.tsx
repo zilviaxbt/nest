@@ -5,18 +5,19 @@ import Image from "next/image";
 import type { Launch } from "@/lib/types";
 import { useTokenImages, type TokenImgInfo } from "@/lib/token-image-cache";
 import { isTokenNameTrending } from "@/lib/trending";
+import {
+  formatTimeAgo,
+  formatUsdCompact,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 
 /* ─── Types ─── */
 type LaunchMeta = { source: string; tableAvailable: boolean; tableEmpty: boolean; error?: string };
 type TokenInfo = TokenImgInfo;
 
 /* ─── Helpers ─── */
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
 function launchDisplayName(launch: Launch): string {
   const typ = launch.selling_token_type;
   if (typ && typ !== "none" && typ !== "null") return typ;
@@ -45,25 +46,25 @@ function launchHref(launch: Launch): string {
 }
 
 function graduationTarget(launch: Launch): number {
-  const t = toNum((launch as { graduation_target?: number }).graduation_target);
+  const t = toFiniteNumber((launch as { graduation_target?: number }).graduation_target);
   return t != null && t > 0 ? t : 4.2;
 }
 
 function graduationProgress(launch: Launch): number | null {
-  const cached = toNum((launch as { graduation_progress?: number }).graduation_progress);
+  const cached = toFiniteNumber((launch as { graduation_progress?: number }).graduation_progress);
   if (cached != null) return cached;
   if (launch.sale_status?.toLowerCase() === "finished") return 100;
-  const currentPool = toNum(launch.native_token_quantity);
+  const currentPool = toFiniteNumber(launch.native_token_quantity);
   if (currentPool == null) return null;
   return Math.max(0, Math.min(100, (currentPool / graduationTarget(launch)) * 100));
 }
 
 function launchPriceUsd(launch: Launch): number | null {
-  return toNum((launch as { price_usd?: number }).price_usd);
+  return toFiniteNumber((launch as { price_usd?: number }).price_usd);
 }
 
 function launchMcapUsd(launch: Launch): number | null {
-  return toNum((launch as { market_cap_usd?: number }).market_cap_usd);
+  return toFiniteNumber((launch as { market_cap_usd?: number }).market_cap_usd);
 }
 
 function launchImageUrl(launch: Launch): string | null {
@@ -81,43 +82,17 @@ function statusLabel(s: string | null | undefined): string {
 
 function formatEth(n: number | null): string {
   if (n == null || !Number.isFinite(n)) return "—";
-  if (n >= 1e3) return n.toFixed(1) + "K";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
   if (n >= 1) return n.toFixed(3);
   if (n >= 0.0001) return n.toFixed(4);
   return n.toFixed(6);
 }
 
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0 || !Number.isFinite(n)) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
-}
-
-function formatAge(ts: string | null | undefined): string {
-  if (!ts) return "";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  const diffMs = Date.now() - d.getTime();
-  const mins = Math.floor(diffMs / 60000);
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d ago`;
-  return `${Math.floor(days / 30)}mo ago`;
-}
-
 /* ─── Token Image Component ─── */
 function TokenImg({ name, url, size = 40 }: { name: string; url?: string | null; size?: number }) {
   const [err, setErr] = useState(false);
-  const letter = (name.slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   if (url && !err) {
     return (
       <Image
@@ -182,10 +157,10 @@ function LaunchCard({
   const assetId = launchAssetId(launch);
   const img = launchImageUrl(launch) ?? (assetId ? images[assetId]?.image ?? null : null);
   const progress = graduationProgress(launch);
-  const nativePool = toNum(launch.native_token_quantity);
+  const nativePool = toFiniteNumber(launch.native_token_quantity);
   const href = launchHref(launch);
   const external = href.startsWith("http");
-  const age = formatAge(launch.created_at ?? launch.updated_at);
+  const age = formatTimeAgo(launch.created_at ?? launch.updated_at, { minUnit: "m", maxUnit: "mo", invalid: "" });
   const owner = launch.sale_owner;
   const shortOwner = owner ? (owner.length > 20 ? owner.slice(0, 8) + ".." + owner.slice(-4) : owner) : null;
 
@@ -259,11 +234,11 @@ function LaunchCard({
         <div className="grid grid-cols-2 gap-x-1.5">
           <div>
             <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">Price</div>
-            <div className="text-[9px] font-medium tabular-nums text-foreground/90">{formatUsd(priceUsd)}</div>
+            <div className="text-[9px] font-medium tabular-nums text-foreground/90">{formatUsdCompact(priceUsd)}</div>
           </div>
           <div className="text-right">
             <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">Mkt Cap</div>
-            <div className="text-[9px] font-medium tabular-nums text-foreground/90">{formatUsd(mcap)}</div>
+            <div className="text-[9px] font-medium tabular-nums text-foreground/90">{formatUsdCompact(mcap)}</div>
           </div>
         </div>
         {(nativePool != null || age) && (
@@ -377,7 +352,7 @@ export function LaunchesClient() {
     const creators = new Set<string>();
 
     for (const l of launches) {
-      const pool = toNum(l.native_token_quantity);
+      const pool = toFiniteNumber(l.native_token_quantity);
       if (pool != null && pool > 0) totalEthLocked += pool;
 
       const p = graduationProgress(l);
@@ -456,7 +431,7 @@ export function LaunchesClient() {
             value={formatEth(stats.totalEthLocked)}
             sub="vs 4.2 ETH target"
           />
-          <StatCard label="Total Mkt Cap" value={formatUsd(stats.totalMcap > 0 ? stats.totalMcap : null)} />
+          <StatCard label="Total Mkt Cap" value={formatUsdCompact(stats.totalMcap > 0 ? stats.totalMcap : null)} />
           <StatCard label="Avg Progress" value={`${stats.avgProgress.toFixed(1)}%`} sub={`${stats.creators} creators`} />
         </div>
       </section>
@@ -541,7 +516,7 @@ export function LaunchesClient() {
                 const assetId = launchAssetId(launch);
                 const img = launchImageUrl(launch) ?? (assetId ? images[assetId]?.image ?? null : null);
                 const progress = graduationProgress(launch);
-                const nativePool = toNum(launch.native_token_quantity);
+                const nativePool = toFiniteNumber(launch.native_token_quantity);
                 const href = launchHref(launch);
                 const external = href.startsWith("http");
                 const sLabel = statusLabel(launch.sale_status);
@@ -557,7 +532,7 @@ export function LaunchesClient() {
                 }
                 if (priceUsd != null && !Number.isFinite(priceUsd)) priceUsd = null;
                 const mcap = launchMcapUsd(launch);
-                const liq = toNum((launch as { liquidity_usd?: number }).liquidity_usd);
+                const liq = toFiniteNumber((launch as { liquidity_usd?: number }).liquidity_usd);
 
                 return (
                   <tr key={(launch as { token_address?: string }).token_address ?? globalIdx} className="group hover:bg-white/[0.02] transition-colors">
@@ -605,12 +580,12 @@ export function LaunchesClient() {
                     </td>
                     <td className="px-3 py-3 text-right tabular-nums">
                       <span className={priceUsd != null ? "text-foreground" : "text-muted-foreground/30"}>
-                        {formatUsd(priceUsd)}
+                        {formatUsdCompact(priceUsd)}
                       </span>
                     </td>
                     <td className="px-3 py-3 text-right tabular-nums">
                       <span className={mcap != null && Number.isFinite(mcap) ? "text-foreground" : "text-muted-foreground/30"}>
-                        {formatUsd(mcap)}
+                        {formatUsdCompact(mcap)}
                       </span>
                     </td>
                     <td className="px-3 py-3 text-right tabular-nums text-foreground/60">
@@ -621,7 +596,7 @@ export function LaunchesClient() {
                           : "—"}
                     </td>
                     <td className="px-3 py-3 text-right tabular-nums text-foreground/60">
-                      {formatUsd(liq)}
+                      {formatUsdCompact(liq)}
                     </td>
                   </tr>
                 );

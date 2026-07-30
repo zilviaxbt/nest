@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import Image from "next/image";
+import { formatUsdCompact, formatUsdPrice, toFiniteNumber } from "@/lib/format";
 import type { Candle, Pool } from "@/lib/types";
 import { formatNumber, rawTokenToNumber } from "@/lib/utils";
 
@@ -85,34 +86,6 @@ const PERF_WINDOWS = [
   { id: "6h", label: "6H", sec: 21600, statKey: "h6" },
   { id: "24h", label: "24H", sec: 86400, statKey: "h24" },
 ] as const;
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
-function formatUsd(n: number | null, compact = false): string {
-  if (n == null || n <= 0) return "—";
-  if (compact) {
-    if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-    if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-    if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  }
-  if (n >= 1000) return "$" + n.toLocaleString(undefined, { maximumFractionDigits: 0 });
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.01) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
-}
-
-function formatUsdPrice(n: number | null): string {
-  if (n == null || n <= 0) return "—";
-  if (n >= 1000) return "$" + n.toLocaleString(undefined, { maximumFractionDigits: 2 });
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.01) return "$" + n.toFixed(4);
-  return "$" + n.toFixed(6);
-}
 
 function formatNativeSubscript(price: number, symbol: string): string {
   if (!Number.isFinite(price) || price <= 0) return "—";
@@ -243,13 +216,13 @@ export function PairMarketPanel({
     txns_24h?: number | null;
   };
 
-  const tvl = toNum(pool.tvl_usd);
-  const vol24h = toNum(pool.volume_24h_usd);
-  const r0 = toNum(pool.token0_amount);
-  const r1 = toNum(pool.token1_amount);
+  const tvl = toFiniteNumber(pool.tvl_usd);
+  const vol24h = toFiniteNumber(pool.volume_24h_usd);
+  const r0 = toFiniteNumber(pool.token0_amount);
+  const r1 = toFiniteNumber(pool.token1_amount);
 
   const baseInfo = tokenImages[assetId0] ?? {};
-  let usdPrice = baseInfo.price_usd ?? toNum(poolExt.price_usd);
+  let usdPrice = baseInfo.price_usd ?? toFiniteNumber(poolExt.price_usd);
   if ((usdPrice == null || usdPrice <= 0) && priceNative != null && priceNative > 0) {
     const quoteUsd = tokenImages[assetId1]?.price_usd ?? null;
     if (quoteUsd != null && quoteUsd > 0) usdPrice = priceNative * quoteUsd;
@@ -258,7 +231,7 @@ export function PairMarketPanel({
   const decimals = baseTokenInfo?.decimals ?? baseInfo.decimals ?? 18;
   const supplyRaw = baseTokenInfo?.supply ?? baseInfo.supply ?? null;
   const baseSupply = rawTokenToNumber(supplyRaw, decimals);
-  const poolMcap = toNum(poolExt.market_cap_usd ?? poolExt.fdv_usd);
+  const poolMcap = toFiniteNumber(poolExt.market_cap_usd ?? poolExt.fdv_usd);
   const computedMcap =
     usdPrice != null && baseSupply != null && baseSupply > 0 ? usdPrice * baseSupply : null;
   const mcap = poolMcap ?? computedMcap;
@@ -307,7 +280,7 @@ export function PairMarketPanel({
   const pairAddr = pool.pool_hash ?? pool.pool_name;
   const token0Addr = tokenImages[assetId0]?.asset_address ?? assetId0;
   const token1Addr = tokenImages[assetId1]?.asset_address ?? assetId1;
-  const txnsDisplay = toNum(poolExt.txns_24h) ?? txTotal;
+  const txnsDisplay = toFiniteNumber(poolExt.txns_24h) ?? txTotal;
 
   return (
     <div className="rounded-xl border border-border/70 bg-card overflow-hidden">
@@ -375,9 +348,9 @@ export function PairMarketPanel({
       {/* Liquidity · FDV · Mkt Cap */}
       <div className="grid grid-cols-3 divide-x divide-border/40 border-b border-border/40">
         {[
-          { label: "Liq", value: formatUsd(liquidityUsd, true) },
-          { label: "FDV", value: formatUsd(fdv, true) },
-          { label: "MCap", value: formatUsd(mcap, true) },
+          { label: "Liq", value: formatUsdCompact(liquidityUsd) },
+          { label: "FDV", value: formatUsdCompact(fdv) },
+          { label: "MCap", value: formatUsdCompact(mcap) },
         ].map((cell) => (
           <div key={cell.label} className="px-2 py-2 text-center">
             <div className="text-[8px] uppercase tracking-wider text-muted-foreground/80">{cell.label}</div>
@@ -435,9 +408,9 @@ export function PairMarketPanel({
               Volume
             </span>
             <span className="text-[10px] tabular-nums">
-              <span className="text-green-400">{formatUsd(actBuyVol, true)}</span>
+              <span className="text-green-400">{formatUsdCompact(actBuyVol)}</span>
               <span className="mx-1 text-muted-foreground/40">/</span>
-              <span className="text-red-400">{formatUsd(actSellVol, true)}</span>
+              <span className="text-red-400">{formatUsdCompact(actSellVol)}</span>
             </span>
           </div>
           <MiniBar buyPct={actVolBuyPct} />
@@ -460,7 +433,7 @@ export function PairMarketPanel({
           </div>
           <div className="font-semibold tabular-nums text-foreground">{formatNumber(r0)}</div>
           {usdR0 != null && usdR0 > 0 ? (
-            <div className="text-[10px] tabular-nums text-muted-foreground">{formatUsd(usdR0, true)}</div>
+            <div className="text-[10px] tabular-nums text-muted-foreground">{formatUsdCompact(usdR0)}</div>
           ) : null}
         </div>
         <div className="bg-card px-3 py-2">
@@ -469,12 +442,12 @@ export function PairMarketPanel({
           </div>
           <div className="font-semibold tabular-nums text-foreground">{formatNumber(r1)}</div>
           {usdR1 != null && usdR1 > 0 ? (
-            <div className="text-[10px] tabular-nums text-muted-foreground">{formatUsd(usdR1, true)}</div>
+            <div className="text-[10px] tabular-nums text-muted-foreground">{formatUsdCompact(usdR1)}</div>
           ) : null}
         </div>
         <div className="bg-card px-3 py-2">
           <div className="text-[8px] uppercase tracking-wider text-muted-foreground">24H Vol</div>
-          <div className="font-bold tabular-nums text-primary">{formatUsd(vol24h, true)}</div>
+          <div className="font-bold tabular-nums text-primary">{formatUsdCompact(vol24h)}</div>
         </div>
         <div className="bg-card px-3 py-2">
           <div className="text-[8px] uppercase tracking-wider text-muted-foreground">24H Txns</div>

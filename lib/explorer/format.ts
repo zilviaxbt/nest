@@ -1,5 +1,7 @@
 /** Shared display formatting for Nest Explorer. Pure, no side effects. */
 
+import { formatUsdLoose } from "@/lib/format";
+
 /**
  * Chain-native currency symbol for display. Inlined at build time by Next.js, so
  * it works in both server and client components. Detail pages (block/tx/lists)
@@ -74,6 +76,5 @@ export function formatGwei(wei: string | null | undefined): string {
 }
 
 export function formatUsd(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return "—";
-  return `$${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  return formatUsdLoose(value);
 }

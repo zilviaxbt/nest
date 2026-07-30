@@ -7,16 +7,12 @@ import { ModerationPanel } from "@/components/moderation/ModerationPanel";
 import { FriendsPanel } from "@/components/social/FriendsPanel";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import { canPostToAnnouncementsClient } from "@/lib/chat/dev-wallet";
+import { formatUsdWhole } from "@/lib/format";
 import { GUILD_MIN_NEST_USD } from "@/lib/guild/constants";
 import { useGuild } from "@/lib/guild/hooks/useGuild";
 import type { GuildPublicSummary } from "@/lib/guild/types";
 import { shortenAddress } from "@/lib/explorer/format";
 import { useWallet } from "@/lib/wallet/context";
-
-function formatUsd(value: number | null): string {
-  if (value == null) return "—";
-  return `$${value.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
-}
 
 export function GuildWidget() {
   const { address, isConnected, isConnecting } = useWallet();
@@ -319,7 +315,7 @@ export function GuildWidget() {
                 <p className="text-[11px] font-semibold">Create a guild</p>
               </div>
               <p className="text-[10px] text-muted-foreground">
-                You qualify with {formatUsd(status.holdingUsd)} in $NEST
+                You qualify with {formatUsdWhole(status.holdingUsd)} in $NEST
                 {status.devBypass ? " (dev bypass)" : ""}.
               </p>
               <input
@@ -339,7 +335,7 @@ export function GuildWidget() {
           ) : (
             <p className="rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-[11px] text-muted-foreground">
               Hold at least ${GUILD_MIN_NEST_USD.toLocaleString()} in $NEST to create a guild
-              {status?.holdingUsd != null ? ` (you have ${formatUsd(status.holdingUsd)})` : ""}.
+              {status?.holdingUsd != null ? ` (you have ${formatUsdWhole(status.holdingUsd)})` : ""}.
             </p>
           )}
 

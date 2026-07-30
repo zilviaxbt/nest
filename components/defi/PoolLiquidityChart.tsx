@@ -2,15 +2,8 @@
 
 import { useId, useMemo, useState } from "react";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
+import { formatTokenBalance, formatUsdCompact } from "@/lib/format";
 import { formatFeePercent } from "@/lib/liquidity/constants";
-
-function formatUsd(n: number): string {
-  if (!(n > 0) || !Number.isFinite(n)) return "—";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 1) return "$" + n.toFixed(2);
-  return "$" + n.toPrecision(3);
-}
 
 function formatPrice(n: number): string {
   if (!(n > 0) || !Number.isFinite(n)) return "—";
@@ -18,14 +11,6 @@ function formatPrice(n: number): string {
   if (n >= 1) return n.toFixed(4);
   if (n >= 0.0001) return n.toFixed(6);
   return n.toExponential(2);
-}
-
-function formatAmt(n: number): string {
-  if (!(n > 0) || !Number.isFinite(n)) return "0";
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return (n / 1e3).toFixed(2) + "K";
-  if (n >= 1) return n.toFixed(4);
-  return n.toPrecision(4);
 }
 
 /** Stylized Uniswap-like liquidity / constant-product preview from pool reserves. */
@@ -303,10 +288,10 @@ export function PoolLiquidityChart({
         <div className="mt-2 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
           <span className="truncate">
             <span className="inline-block h-1.5 w-1.5 rounded-full bg-foreground/70 mr-1.5 align-middle" />
-            {pool.token0} {formatAmt(model.r0)}
+            {pool.token0} {formatTokenBalance(model.r0)}
           </span>
           <span className="truncate text-right">
-            {pool.token1} {formatAmt(model.r1)}
+            {pool.token1} {formatTokenBalance(model.r1)}
             <span className="inline-block h-1.5 w-1.5 rounded-full bg-foreground/30 ml-1.5 align-middle" />
           </span>
         </div>
@@ -315,8 +300,8 @@ export function PoolLiquidityChart({
       {/* Stats */}
       <div className="grid grid-cols-3 gap-px border-t border-border/40 bg-border/40">
         {[
-          { label: "TVL", value: formatUsd(pool.tvl) },
-          { label: "24h vol", value: formatUsd(pool.volume24h) },
+          { label: "TVL", value: formatUsdCompact(pool.tvl) },
+          { label: "24h vol", value: formatUsdCompact(pool.volume24h) },
           {
             label: "Est. APR",
             value:

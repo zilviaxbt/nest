@@ -1,3 +1,4 @@
+import { toFiniteNumber } from "@/lib/format";
 import type { Trade } from "@/lib/types";
 
 const KNOWN_ROUTERS = new Set(
@@ -67,7 +68,7 @@ export function buildWalletTradeMeta(trades: Trade[], topN = 3): Map<string, Wal
     const w = traderWallet(t);
     if (!w) continue;
     count.set(w, (count.get(w) ?? 0) + 1);
-    const usd = Math.abs(toNum(t.usd_volume) ?? 0);
+    const usd = Math.abs(toFiniteNumber(t.usd_volume) ?? 0);
     totalUsd.set(w, (totalUsd.get(w) ?? 0) + usd);
   }
 
@@ -165,10 +166,4 @@ export function dedupeTrades(trades: Trade[]): Trade[] {
     out.push(t);
   }
   return out;
-}
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
 }

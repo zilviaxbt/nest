@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import Image from "next/image";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
+import { formatTokenBalance, tokenAvatarHue, tokenAvatarLetter } from "@/lib/format";
 import { WETH_ADDRESS } from "@/lib/liquidity/constants";
 import { knownTokenLogo, ETH_LOGO } from "@/lib/known-token-logos";
 import type { WalletHolding } from "@/lib/swap/hooks/useWalletBalances";
@@ -15,14 +16,6 @@ export type LpToken = {
 };
 
 export type PickSide = "a" | "b" | null;
-
-export function formatBal(n: number): string {
-  if (!(n > 0)) return "0";
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return (n / 1e3).toFixed(2) + "K";
-  if (n >= 1) return n.toFixed(4);
-  return n.toPrecision(4);
-}
 
 export const ETH_TOKEN: LpToken = {
   address: WETH_ADDRESS,
@@ -52,8 +45,8 @@ export function TokenAvatar({
     (symbol.toUpperCase() === "ETH" || symbol.toUpperCase() === "WETH"
       ? ETH_LOGO
       : knownTokenLogo(address, symbol));
-  const letter = (symbol.slice(0, 1) || "?").toUpperCase();
-  const hue = (symbol.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(symbol);
+  const hue = tokenAvatarHue(symbol);
   if (logo && !err) {
     return (
       <Image
@@ -277,7 +270,7 @@ export function TokenPickerSheet({
       </div>
       {bal != null && bal > 0 ? (
         <div className="text-[13px] font-semibold tabular-nums shrink-0">
-          {formatBal(bal)}
+          {formatTokenBalance(bal)}
         </div>
       ) : null}
     </button>

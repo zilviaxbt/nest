@@ -5,33 +5,15 @@ import Image from "next/image";
 import Link from "next/link";
 import type { Trade } from "@/lib/types";
 import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
+import {
+  formatTimeAgo,
+  formatUsdCompactCents,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { useLiveTrades, liveTradeKey, type LiveTrade } from "@/lib/hooks/useLiveTrades";
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0) return "";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 0.01) return "$" + n.toFixed(2);
-  return "<$0.01";
-}
-
-function timeAgo(dateStr: string): string {
-  const diff = Date.now() - new Date(dateStr).getTime();
-  if (diff < 0) return "just now";
-  const s = Math.floor(diff / 1000);
-  if (s < 60) return `${s}s ago`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  return `${h}h ago`;
-}
 
 function tradeId(t: Trade): string {
   return (t.tx_number ?? "") + "|" + (t.created_at ?? "");
@@ -39,8 +21,8 @@ function tradeId(t: Trade): string {
 
 function TokenImg({ image, name }: { image?: string | null; name: string }) {
   const [err, setErr] = useState(false);
-  const letter = (name.replace("$", "").slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   if (image && !err) {
     return (
       <Image
@@ -117,9 +99,9 @@ export function LatestTradeWidget() {
   return (
     <div className="flex flex-1 min-w-0 items-center gap-1.5 overflow-hidden">
       {trades.map((trade, idx) => {
-        const amt0 = toNum(trade.swap_token_0_amt);
+        const amt0 = toFiniteNumber(trade.swap_token_0_amt);
         const isBuy = amt0 != null && amt0 < 0;
-        const usd = toNum(trade.usd_volume);
+        const usd = toFiniteNumber(trade.usd_volume);
         const sym0 =
           (typeof trade._pool_token0_display === "string" ? trade._pool_token0_display : null) ||
           tokenDisplayName(trade.swap_token_0_name ?? null);
@@ -135,7 +117,7 @@ export function LatestTradeWidget() {
           (trade.swap_token_1_asset_id ? tokenImages[trade.swap_token_1_asset_id]?.image : null) ||
           null;
         const poolName = typeof trade._pool_name === "string" ? trade._pool_name : null;
-        const age = trade.created_at ? timeAgo(trade.created_at) : "";
+        const age = trade.created_at ? formatTimeAgo(trade.created_at, { maxUnit: "h" }) : "";
         const id = tradeId(trade);
         const isNew = flashIds.has(id);
 
@@ -154,7 +136,9 @@ export function LatestTradeWidget() {
             <TokenImg image={img1 as string | null} name={sym1} />
             <span className="text-foreground/80 font-medium">{sym1}</span>
             {usd != null && usd > 0 && (
-              <span className="text-primary font-bold tabular-nums">{formatUsd(usd)}</span>
+              <span className="text-primary font-bold tabular-nums">
+                {formatUsdCompactCents(usd, { empty: "" })}
+              </span>
             )}
             {age && (
               <span className="text-muted-foreground/30 text-[9px] tabular-nums">{age}</span>

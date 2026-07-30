@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
+import { formatSignedAmount, formatTimeAgo, formatUsdCompactMicro } from "@/lib/format";
 import { useWallet } from "@/lib/wallet/context";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
@@ -69,40 +70,6 @@ function CopyButton({ text }: { text: string }) {
       )}
     </button>
   );
-}
-
-/* --- Format helpers --- */
-
-function formatBalance(n: number): string {
-  if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2) + "B";
-  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2) + "M";
-  if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + "K";
-  if (Math.abs(n) >= 1) return n.toFixed(2);
-  if (Math.abs(n) >= 0.0001) return n.toFixed(4);
-  return n.toFixed(6);
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || !Number.isFinite(n) || n === 0) return "—";
-  const sign = n < 0 ? "-" : "";
-  const abs = Math.abs(n);
-  if (abs >= 1e6) return sign + "$" + (abs / 1e6).toFixed(2) + "M";
-  if (abs >= 1e3) return sign + "$" + (abs / 1e3).toFixed(1) + "K";
-  if (abs >= 0.01) return sign + "$" + abs.toFixed(2);
-  return sign + "$" + abs.toFixed(4);
-}
-
-function timeAgo(dateStr: string): string {
-  const diff = Date.now() - new Date(dateStr).getTime();
-  const secs = Math.floor(diff / 1000);
-  if (secs < 60) return `${secs}s ago`;
-  const mins = Math.floor(secs / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d ago`;
-  return `${Math.floor(days / 30)}mo ago`;
 }
 
 /* --- Chart colors --- */
@@ -481,7 +448,7 @@ function PortfolioValueChart({
               isUp ? "text-emerald-400" : "text-red-400"
             }`}
           >
-            {formatUsd(lastVal)}
+            {formatUsdCompactMicro(lastVal)}
           </span>
           {changePct != null && Number.isFinite(changePct) && chartData.length >= 2 && (
             <span
@@ -717,19 +684,19 @@ function RecentActivity({ address }: { address: string }) {
                 </div>
                 {created && (
                   <span className="text-[10px] text-muted-foreground/40">
-                    {timeAgo(created)}
+                    {formatTimeAgo(created, { maxUnit: "mo" })}
                   </span>
                 )}
               </div>
               <div className="text-right shrink-0">
                 {qty > 0 && (
                   <div className="text-[11px] tabular-nums text-foreground/80">
-                    {formatBalance(qty)}
+                    {formatSignedAmount(qty)}
                   </div>
                 )}
                 {volume > 0 && (
                   <div className="text-[10px] tabular-nums text-muted-foreground/50">
-                    {formatUsd(volume)}
+                    {formatUsdCompactMicro(volume)}
                   </div>
                 )}
               </div>
@@ -774,7 +741,7 @@ function PnlBadge({ value, className = "" }: { value: number; className?: string
   return (
     <span className={`${isPositive ? "text-emerald-400" : "text-red-400"} ${className}`}>
       {isPositive ? "+" : ""}
-      {formatUsd(value)}
+      {formatUsdCompactMicro(value)}
     </span>
   );
 }
@@ -1026,7 +993,7 @@ function PortfolioSection({ address }: { address: string }) {
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <StatCard
           label="Nestfolio Value"
-          value={totalValue > 0 ? formatUsd(totalValue) : "—"}
+          value={totalValue > 0 ? formatUsdCompactMicro(totalValue) : "—"}
           accent
         />
         <StatCard label="Tokens Held" value={String(balances.length)} />
@@ -1035,16 +1002,16 @@ function PortfolioSection({ address }: { address: string }) {
           value={largestHolding ? largestHolding.symbol : "—"}
           sub={
             largestHolding?.valueUsd
-              ? `${formatUsd(largestHolding.valueUsd)} · ${largestHolding.pct.toFixed(1)}%`
+              ? `${formatUsdCompactMicro(largestHolding.valueUsd)} · ${largestHolding.pct.toFixed(1)}%`
               : undefined
           }
         />
         <StatCard
           label={`${nativeSymbol} Balance`}
-          value={nativeBalance ? formatBalance(nativeBalance.balance) : "0"}
+          value={nativeBalance ? formatSignedAmount(nativeBalance.balance) : "0"}
           sub={
             nativeBalance?.valueUsd
-              ? formatUsd(nativeBalance.valueUsd)
+              ? formatUsdCompactMicro(nativeBalance.valueUsd)
               : undefined
           }
         />
@@ -1060,7 +1027,7 @@ function PortfolioSection({ address }: { address: string }) {
             <div className="flex justify-center sm:justify-start shrink-0">
               <DonutChart
                 segments={chartSegments}
-                totalLabel={formatUsd(totalValue)}
+                totalLabel={formatUsdCompactMicro(totalValue)}
                 size={132}
               />
             </div>
@@ -1076,7 +1043,7 @@ function PortfolioSection({ address }: { address: string }) {
                       {seg.label}
                     </span>
                     <span className="text-[11px] tabular-nums text-muted-foreground/45 shrink-0">
-                      {formatUsd(seg.valueUsd)}
+                      {formatUsdCompactMicro(seg.valueUsd)}
                     </span>
                   </div>
                   <span className="text-[11px] font-semibold tabular-nums text-foreground/80 text-right w-12">
@@ -1116,7 +1083,7 @@ function PortfolioSection({ address }: { address: string }) {
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
             {totalLocked > 0 && (
               <span className="text-[10px] text-amber-400/50 tabular-nums">
-                {formatBalance(totalLocked)} tokens locked
+                {formatSignedAmount(totalLocked)} tokens locked
               </span>
             )}
             <button
@@ -1269,7 +1236,7 @@ function PortfolioSection({ address }: { address: string }) {
                           {b.pnl.tradeCount} trade
                           {b.pnl.tradeCount !== 1 ? "s" : ""}
                           {b.pnl.avgCostPerToken > 0
-                            ? ` · avg ${formatUsd(b.pnl.avgCostPerToken)}`
+                            ? ` · avg ${formatUsdCompactMicro(b.pnl.avgCostPerToken)}`
                             : ""}
                         </div>
                       )}
@@ -1277,24 +1244,24 @@ function PortfolioSection({ address }: { address: string }) {
                   </div>
                 </td>
                 <td className="px-4 py-2.5 text-right tabular-nums text-foreground/80">
-                  <div>{formatBalance(b.balance)}</div>
+                  <div>{formatSignedAmount(b.balance)}</div>
                   {b.locked > 0 && (
                     <div
                       className="text-[9px] text-amber-400/60"
                       title="Locked in active swaps or holds"
                     >
-                      {formatBalance(b.locked)} locked
+                      {formatSignedAmount(b.locked)} locked
                     </div>
                   )}
                 </td>
                 <td className="px-4 py-2.5 text-right tabular-nums text-muted-foreground hidden sm:table-cell">
                   {b.priceUsd != null && b.priceUsd > 0
-                    ? formatUsd(b.priceUsd)
+                    ? formatUsdCompactMicro(b.priceUsd)
                     : "—"}
                 </td>
                 <td className="px-4 py-2.5 text-right tabular-nums font-medium text-foreground">
                   {b.valueUsd != null && b.valueUsd > 0
-                    ? formatUsd(b.valueUsd)
+                    ? formatUsdCompactMicro(b.valueUsd)
                     : "—"}
                 </td>
                 {!hidePnl && (
@@ -1490,13 +1457,13 @@ function DexSwapsSection({ address }: { address: string }) {
                       </span>
                     </div>
                     <span className="text-[10px] text-muted-foreground/40">
-                      {timeAgo(t.created_at)}
+                      {formatTimeAgo(t.created_at, { maxUnit: "mo" })}
                     </span>
                   </div>
                   <div className="text-right shrink-0">
                     {vol > 0 && (
                       <div className="text-[11px] tabular-nums text-foreground/80">
-                        {formatUsd(vol)}
+                        {formatUsdCompactMicro(vol)}
                       </div>
                     )}
                   </div>

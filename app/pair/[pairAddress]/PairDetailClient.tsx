@@ -5,6 +5,13 @@ import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
+import {
+  formatDeltaAmount,
+  formatTimeAgo,
+  formatUsdCompactMicro,
+  formatUsdPrice,
+  toFiniteNumber,
+} from "@/lib/format";
 import { formatNumber, tokenDisplayName } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
 import type { Pool } from "@/lib/types";
@@ -127,57 +134,6 @@ type PairDetailClientProps = {
 };
 
 const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"] as const;
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 0.01) return "$" + n.toFixed(2);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
-}
-
-/** Per-token USD price on a swap row (DexScreener-style). */
-function formatTokenPrice(n: number | null): string {
-  if (n == null || n <= 0) return "—";
-  if (n >= 1000) return "$" + n.toLocaleString(undefined, { maximumFractionDigits: 2 });
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.01) return "$" + n.toFixed(4);
-  if (n >= 0.0001) return "$" + n.toFixed(6);
-  return "$" + n.toFixed(8);
-}
-
-function formatAmt(v: string | number | null | undefined): string {
-  const n = toNum(v);
-  if (n == null) return "—";
-  const abs = Math.abs(n);
-  const sign = n > 0 ? "+" : n < 0 ? "-" : "";
-  if (abs >= 1e6) return sign + (abs / 1e6).toFixed(2) + "M";
-  if (abs >= 1e3) return sign + (abs / 1e3).toFixed(1) + "K";
-  if (abs >= 1) return sign + abs.toFixed(2);
-  if (abs > 0) return sign + abs.toFixed(6);
-  return "—";
-}
-
-function timeAgo(dateStr: string): string {
-  const d = new Date(dateStr);
-  if (isNaN(d.getTime())) return "—";
-  const sec = Math.floor((Date.now() - d.getTime()) / 1000);
-  if (sec < 60) return `${sec}s ago`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ago`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ago`;
-  const days = Math.floor(hr / 24);
-  return `${days}d ago`;
-}
 
 const TAG_STYLES: Record<string, string> = {
   Top: "bg-amber-500/15 text-amber-400 border-amber-500/25",
@@ -601,7 +557,7 @@ export function PairDetailClient({
 
   const symbol0 = reversed ? rawSymbol1 : rawSymbol0;
   const symbol1 = reversed ? rawSymbol0 : rawSymbol1;
-  const rawPrice = toNum(pool.price_token1_per_token0);
+  const rawPrice = toFiniteNumber(pool.price_token1_per_token0);
   const price = reversed && rawPrice != null && rawPrice > 0 ? 1 / rawPrice : rawPrice;
   const feePct = (pool.fee / 10000).toFixed(pool.fee % 1000 === 0 ? 1 : 2);
   // Use the same reliable asset ID derivation as pairAssetIds
@@ -622,7 +578,7 @@ export function PairDetailClient({
 
   const spotUsd = useMemo(() => {
     const poolExt = pool as { price_usd?: string | number | null };
-    let usd = toNum(poolExt.price_usd);
+    let usd = toFiniteNumber(poolExt.price_usd);
     if ((usd == null || usd <= 0) && price != null && price > 0) {
       const quoteUsd = tokenImages[assetId1]?.price_usd ?? null;
       if (quoteUsd != null && quoteUsd > 0) usd = price * quoteUsd;
@@ -864,15 +820,15 @@ export function PairDetailClient({
                       </thead>
                       <tbody className="divide-y divide-border/30">
                         {trades.slice(0, 40).map((t, i) => {
-                          const rawAmt0 = toNum(t.swap_token_0_amt);
-                          const rawAmt1 = toNum(t.swap_token_1_amt);
+                          const rawAmt0 = toFiniteNumber(t.swap_token_0_amt);
+                          const rawAmt1 = toFiniteNumber(t.swap_token_1_amt);
                           const baseAmt = reversed ? rawAmt1 : rawAmt0;
                           const isBuy =
                             t.tx_subtype === "buy" || t.tx_subtype === "sell"
                               ? t.tx_subtype === "buy"
                               : baseAmt != null && baseAmt > 0;
-                          const usd = toNum(t.usd_volume);
-                          let priceUsd = toNum(t.price_usd);
+                          const usd = toFiniteNumber(t.usd_volume);
+                          let priceUsd = toFiniteNumber(t.price_usd);
                           if (priceUsd == null && usd != null && baseAmt != null) {
                             const baseAbs = Math.abs(baseAmt);
                             if (baseAbs > 0) priceUsd = usd / baseAbs;
@@ -881,7 +837,7 @@ export function PairDetailClient({
                           return (
                             <tr key={tradeRowKey(t) || `${t.tx_number}-${i}`} className="hover:bg-muted/30">
                               <td className="whitespace-nowrap px-2 py-1 text-muted-foreground">
-                                {t.created_at ? timeAgo(t.created_at) : "—"}
+                                {t.created_at ? formatTimeAgo(t.created_at) : "—"}
                               </td>
                               <td className="px-2 py-1">
                                 <span className={`font-medium ${isBuy ? "text-green-400" : "text-red-400"}`}>
@@ -889,17 +845,17 @@ export function PairDetailClient({
                                 </span>
                               </td>
                               <td className="whitespace-nowrap px-2 py-1 text-right tabular-nums text-foreground">
-                                {usd != null ? formatUsd(usd) : "—"}
+                                {usd != null ? formatUsdCompactMicro(usd) : "—"}
                               </td>
                               <td className="whitespace-nowrap px-2 py-1 text-right tabular-nums text-foreground">
-                                {formatAmt(amt0)}
+                                {formatDeltaAmount(amt0)}
                               </td>
                               <td
                                 className={`whitespace-nowrap px-2 py-1 text-right tabular-nums font-medium ${
                                   isBuy ? "text-green-400" : "text-red-400"
                                 }`}
                               >
-                                {formatTokenPrice(priceUsd)}
+                                {formatUsdPrice(priceUsd)}
                               </td>
                             </tr>
                           );
@@ -990,8 +946,8 @@ export function PairDetailClient({
                 poolAddress={poolAddress}
                 pairHash={pool.pool_hash}
                 symbol={symbol0}
-                tvlUsd={toNum(pool.tvl_usd)}
-                volume24hUsd={toNum(pool.volume_24h_usd)}
+                tvlUsd={toFiniteNumber(pool.tvl_usd)}
+                volume24hUsd={toFiniteNumber(pool.volume_24h_usd)}
                 reversed={reversed}
               />
             );
@@ -1102,8 +1058,8 @@ export function PairDetailClient({
                 </thead>
                 <tbody className="divide-y divide-border/40">
                   {trades.slice(0, 50).map((t, i) => {
-                    const rawAmt0 = toNum(t.swap_token_0_amt);
-                    const rawAmt1 = toNum(t.swap_token_1_amt);
+                    const rawAmt0 = toFiniteNumber(t.swap_token_0_amt);
+                    const rawAmt1 = toFiniteNumber(t.swap_token_1_amt);
                     const amt0 = reversed ? rawAmt1 : rawAmt0;
                     const amt1 = reversed ? rawAmt0 : rawAmt1;
                     // Amounts are trader-centric: +base = received (buy), -base = sold.
@@ -1112,8 +1068,8 @@ export function PairDetailClient({
                       t.tx_subtype === "buy" || t.tx_subtype === "sell"
                         ? t.tx_subtype === "buy"
                         : baseAmt != null && baseAmt > 0;
-                    const usd = toNum(t.usd_volume);
-                    let priceUsd = toNum(t.price_usd);
+                    const usd = toFiniteNumber(t.usd_volume);
+                    let priceUsd = toFiniteNumber(t.price_usd);
                     if (priceUsd == null && usd != null && baseAmt != null) {
                       const baseAbs = Math.abs(baseAmt);
                       if (baseAbs > 0) priceUsd = usd / baseAbs;
@@ -1149,7 +1105,7 @@ export function PairDetailClient({
                     return (
                       <tr key={rowKey || `${txHash}-${i}`} className={isNewTrade ? "animate-trade-flash" : ""}>
                         <td className="px-3 py-2.5 text-muted-foreground whitespace-nowrap">
-                          {t.created_at ? timeAgo(t.created_at) : "—"}
+                          {t.created_at ? formatTimeAgo(t.created_at) : "—"}
                         </td>
                         <td className="px-3 py-2.5">
                           <span className={`inline-flex items-center gap-1 font-medium ${isBuy ? "text-green-400" : "text-red-400"}`}>
@@ -1167,16 +1123,16 @@ export function PairDetailClient({
                           )}
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums font-medium text-foreground whitespace-nowrap">
-                          {usd != null ? formatUsd(usd) : "—"}
+                          {usd != null ? formatUsdCompactMicro(usd) : "—"}
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
-                          {formatAmt(amt0)}
+                          {formatDeltaAmount(amt0)}
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
-                          {formatAmt(amt1)}
+                          {formatDeltaAmount(amt1)}
                         </td>
                         <td className={`px-3 py-2.5 text-right tabular-nums font-medium whitespace-nowrap ${isBuy ? "text-green-400" : "text-red-400"}`}>
-                          {formatTokenPrice(priceUsd)}
+                          {formatUsdPrice(priceUsd)}
                         </td>
                         <td
                           className={`px-3 py-2.5 text-right tabular-nums whitespace-nowrap text-[11px] ${
@@ -1186,7 +1142,7 @@ export function PairDetailClient({
                                 ? "text-red-400/90"
                                 : "text-green-400/90"
                           }`}
-                          title={spotUsd != null ? `vs spot ${formatTokenPrice(spotUsd)}` : undefined}
+                          title={spotUsd != null ? `vs spot ${formatUsdPrice(spotUsd)}` : undefined}
                         >
                           {formatImpactBps(impact)}
                         </td>
@@ -1331,13 +1287,13 @@ export function PairDetailClient({
                           </a>
                         </td>
                         <td className="px-4 py-2.5 text-right tabular-nums text-emerald-500">
-                          {formatUsd(t.buyVolumeUsd)}
+                          {formatUsdCompactMicro(t.buyVolumeUsd)}
                         </td>
                         <td className="px-4 py-2.5 text-right tabular-nums text-red-500">
-                          {formatUsd(t.sellVolumeUsd)}
+                          {formatUsdCompactMicro(t.sellVolumeUsd)}
                         </td>
                         <td className="px-4 py-2.5 text-right tabular-nums font-medium">
-                          {formatUsd(t.totalVolumeUsd)}
+                          {formatUsdCompactMicro(t.totalVolumeUsd)}
                         </td>
                         <td className="px-4 py-2.5 text-right tabular-nums text-muted-foreground">
                           {t.buyCount + t.sellCount}

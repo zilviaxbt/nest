@@ -1,12 +1,9 @@
 "use client";
 
 import { BadgeCheck, Info } from "lucide-react";
+import { formatUsdCents } from "@/lib/format";
 import type { NestFeeTier } from "@/lib/swap/types";
 import { cn } from "@/lib/utils";
-
-function formatUsd(value: number): string {
-  return `$${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
 
 /**
  * Compact fee-tier indicator for the swap widget. Shows the wallet's current
@@ -41,14 +38,14 @@ export function FeeTierNotice({ feeTier }: { feeTier: NestFeeTier | null }) {
           {feeTier.name} · {feeTier.percent}% fee
         </span>
         {holdingKnown ? (
-          <span className="text-muted-foreground"> ({formatUsd(feeTier.holdingUsd as number)} in $NEST)</span>
+          <span className="text-muted-foreground"> ({formatUsdCents(feeTier.holdingUsd as number)} in $NEST)</span>
         ) : null}
         {next ? (
           <span>
             {" "}— hold{" "}
             {gapUsd != null && gapUsd > 0
-              ? `${formatUsd(gapUsd)} more`
-              : `${formatUsd(next.minUsd)}+`}{" "}
+              ? `${formatUsdCents(gapUsd)} more`
+              : `${formatUsdCents(next.minUsd)}+`}{" "}
             of $NEST to reach {next.name} ({next.percent}%).
           </span>
         ) : (

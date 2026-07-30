@@ -5,6 +5,12 @@ import Image from "next/image";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
+import {
+  formatUsdCompact,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import type { Pool, Launch } from "@/lib/types";
@@ -34,27 +40,10 @@ function segmentToAssetId(segment: string): string {
   return segment.replace(/\$/g, "/");
 }
 
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) || !Number.isFinite(n) ? null : n;
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0 || !Number.isFinite(n)) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(6);
-  return "—";
-}
-
 /* ─── Token image fallback ─── */
 function TokenImg({ name, size = 80 }: { name: string; size?: number }) {
-  const letter = (name.replace("$", "").slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   return (
     <span
       className="inline-flex items-center justify-center rounded-full font-bold shrink-0"
@@ -124,12 +113,12 @@ function poolPairLabel(pool: Pool): string {
 /* ─── Launch / graduation helpers ─── */
 
 function graduationProgress(launch: Launch): number | null {
-  const cached = toNum((launch as { graduation_progress?: number }).graduation_progress);
+  const cached = toFiniteNumber((launch as { graduation_progress?: number }).graduation_progress);
   if (cached != null) return cached;
   if (launch.sale_status?.toLowerCase() === "finished") return 100;
-  const currentPool = toNum(launch.native_token_quantity);
+  const currentPool = toFiniteNumber(launch.native_token_quantity);
   if (currentPool == null) return null;
-  const target = toNum((launch as { graduation_target?: number }).graduation_target) ?? 4.2;
+  const target = toFiniteNumber((launch as { graduation_target?: number }).graduation_target) ?? 4.2;
   return Math.max(0, Math.min(100, (currentPool / target) * 100));
 }
 
@@ -208,12 +197,12 @@ function GraduationCard({
       : owner
     : null;
 
-  let priceUsd = toNum((launch as { price_usd?: number }).price_usd);
+  let priceUsd = toFiniteNumber((launch as { price_usd?: number }).price_usd);
   if (priceUsd == null || priceUsd === 0) {
     priceUsd = assetId ? images[assetId]?.price_usd ?? null : null;
   }
   if (priceUsd != null && !Number.isFinite(priceUsd)) priceUsd = null;
-  const mcap = toNum((launch as { market_cap_usd?: number }).market_cap_usd);
+  const mcap = toFiniteNumber((launch as { market_cap_usd?: number }).market_cap_usd);
 
   return (
     <a
@@ -307,7 +296,7 @@ function GraduationCard({
               Price
             </div>
             <div className="text-[9px] font-medium tabular-nums text-foreground/90">
-              {formatUsd(priceUsd)}
+              {formatUsdCompact(priceUsd)}
             </div>
           </div>
           <div className="text-right">
@@ -315,7 +304,7 @@ function GraduationCard({
               Mkt Cap
             </div>
             <div className="text-[9px] font-medium tabular-nums text-foreground/90">
-              {formatUsd(Number.isFinite(mcap ?? NaN) ? mcap : null)}
+              {formatUsdCompact(Number.isFinite(mcap ?? NaN) ? mcap : null)}
             </div>
           </div>
         </div>
@@ -435,7 +424,7 @@ function TrendingCard({ token }: { token: ResolvedTrending }) {
         {/* Price + 24h change row */}
         <div className="flex items-center justify-between">
           <span className="text-[9px] font-semibold tabular-nums text-foreground/90">
-            {formatUsd(token.priceUsd)}
+            {formatUsdCompact(token.priceUsd)}
           </span>
           {token.change24h != null && (
             <span
@@ -460,7 +449,7 @@ function TrendingCard({ token }: { token: ResolvedTrending }) {
               Vol 24h
             </div>
             <div className="text-[9px] font-medium tabular-nums text-foreground/80">
-              {formatUsd(token.volume24h)}
+              {formatUsdCompact(token.volume24h)}
             </div>
           </div>
           <div className="text-right">
@@ -468,7 +457,7 @@ function TrendingCard({ token }: { token: ResolvedTrending }) {
               TVL
             </div>
             <div className="text-[9px] font-medium tabular-nums text-foreground/80">
-              {formatUsd(token.tvlUsd)}
+              {formatUsdCompact(token.tvlUsd)}
             </div>
           </div>
         </div>
@@ -553,7 +542,7 @@ export default function TrendingClient() {
         }
         return true;
       })
-      .sort((a, b) => (toNum(b.volume_24h_usd) ?? 0) - (toNum(a.volume_24h_usd) ?? 0))
+      .sort((a, b) => (toFiniteNumber(b.volume_24h_usd) ?? 0) - (toFiniteNumber(a.volume_24h_usd) ?? 0))
       .slice(0, 7);
   }, [pools, trendingCollections]);
 
@@ -634,8 +623,8 @@ export default function TrendingClient() {
           href: m ? m.href : `/search?q=${encodeURIComponent(t.name)}`,
           priceUsd: m ? (images[m.assetId]?.price_usd ?? null) : null,
           change24h: m ? (priceChanges[m.assetId] ?? null) : null,
-          volume24h: m ? toNum(m.pool.volume_24h_usd) : null,
-          tvlUsd: m ? toNum(m.pool.tvl_usd) : null,
+          volume24h: m ? toFiniteNumber(m.pool.volume_24h_usd) : null,
+          tvlUsd: m ? toFiniteNumber(m.pool.tvl_usd) : null,
           isPlaceholder: false,
           isCurated: true,
           pairLabel: m ? poolPairLabel(m.pool) : t.symbol,
@@ -661,8 +650,8 @@ export default function TrendingClient() {
         href,
         priceUsd: assetId ? (images[assetId]?.price_usd ?? null) : null,
         change24h: assetId ? (priceChanges[assetId] ?? null) : null,
-        volume24h: toNum(p.volume_24h_usd),
-        tvlUsd: toNum(p.tvl_usd),
+        volume24h: toFiniteNumber(p.volume_24h_usd),
+        tvlUsd: toFiniteNumber(p.tvl_usd),
         isPlaceholder: false,
         isCurated: false,
         pairLabel: poolPairLabel(p),

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, Newspaper } from "lucide-react";
+import { formatTimeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 interface NewsItem {
@@ -33,19 +34,6 @@ function categoryClass(category: string): string {
     default:
       return "bg-muted/50 text-muted-foreground border-border/60";
   }
-}
-
-function timeAgo(iso: string | null): string {
-  if (!iso) return "";
-  const diff = Date.now() - new Date(iso).getTime();
-  if (diff < 0) return "now";
-  const m = Math.floor(diff / 60_000);
-  if (m < 1) return "now";
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  return `${d}d ago`;
 }
 
 export function NewsWidget() {
@@ -149,7 +137,13 @@ export function NewsWidget() {
               {current.publishedAt && (
                 <>
                   <span className="text-muted-foreground/30">·</span>
-                  <span>{timeAgo(current.publishedAt)}</span>
+                  <span>
+                    {formatTimeAgo(current.publishedAt, {
+                      minUnit: "m",
+                      nowLabel: "now",
+                      invalid: "",
+                    })}
+                  </span>
                 </>
               )}
               <ExternalLink className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-100" />

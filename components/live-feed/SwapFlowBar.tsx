@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import type { Trade } from "@/lib/types";
 import { tokenDisplayName } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
+import { formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
 
 export const FLOW_WINDOWS = [
   { ms: 10_000, label: "10S" },
@@ -20,20 +21,6 @@ export type FlowWindowMs = (typeof FLOW_WINDOWS)[number]["ms"];
 
 /** Default window shown on first render. */
 export const DEFAULT_FLOW_WINDOW_MS: FlowWindowMs = 10_000;
-
-function toNum(v: string | number | null | undefined): number | null {
-  if (v == null) return null;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isNaN(n) ? null : n;
-}
-
-function formatUsd(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 0.01) return "$" + n.toFixed(2);
-  return "<$0.01";
-}
 
 function filterTradesByWindow(trades: Trade[], windowMs: FlowWindowMs): Trade[] {
   const cutoff = Date.now() - windowMs;
@@ -70,15 +57,15 @@ export function SwapFlowBar({
     let buys = 0, sells = 0, buyVol = 0, sellVol = 0;
 
     for (const t of windowTrades) {
-      const rawAmt0 = toNum(t.swap_token_0_amt);
-      const usd = Math.abs(toNum(t.usd_volume) || 0);
+      const rawAmt0 = toFiniteNumber(t.swap_token_0_amt);
+      const usd = Math.abs(toFiniteNumber(t.usd_volume) || 0);
       const reversed =
         reversedOverride ??
         shouldReversePair(
           tokenDisplayName(t.swap_token_0_name ?? null),
           tokenDisplayName(t.swap_token_1_name ?? null),
         );
-      const baseAmt = reversed ? toNum(t.swap_token_1_amt) : rawAmt0;
+      const baseAmt = reversed ? toFiniteNumber(t.swap_token_1_amt) : rawAmt0;
       const isBuy =
         t.tx_subtype === "buy" || t.tx_subtype === "sell"
           ? t.tx_subtype === "buy"
@@ -133,17 +120,17 @@ export function SwapFlowBar({
           </div>
           <span className="flex items-center gap-1.5">
             <span className="h-1.5 w-1.5 rounded-full bg-green-400" />
-            <span className="text-xs font-semibold text-green-400 tabular-nums">{formatUsd(stats.buyVol)}</span>
+            <span className="text-xs font-semibold text-green-400 tabular-nums">{formatUsdCompactCents(stats.buyVol)}</span>
             <span className="text-[9px] text-muted-foreground/40 tabular-nums">({stats.buys})</span>
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-1.5 w-1.5 rounded-full bg-red-400" />
-            <span className="text-xs font-semibold text-red-400 tabular-nums">{formatUsd(stats.sellVol)}</span>
+            <span className="text-xs font-semibold text-red-400 tabular-nums">{formatUsdCompactCents(stats.sellVol)}</span>
             <span className="text-[9px] text-muted-foreground/40 tabular-nums">({stats.sells})</span>
           </span>
         </div>
         <span className={`text-[10px] font-bold tabular-nums ${netFlow >= 0 ? "text-green-400" : "text-red-400"}`}>
-          Net: {netFlow >= 0 ? "+" : "-"}{formatUsd(Math.abs(netFlow))}
+          Net: {netFlow >= 0 ? "+" : "-"}{formatUsdCompactCents(Math.abs(netFlow))}
         </span>
       </div>
 

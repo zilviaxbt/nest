@@ -1,3 +1,4 @@
+import { formatUsdCompactPlain } from "@/lib/format";
 import { formatNumber } from "@/lib/utils";
 
 export function shortenAddress(address: string, head = 6, tail = 4): string {
@@ -10,11 +11,7 @@ export function isValidAddress(input: string): boolean {
 }
 
 export function formatUsd(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return "—";
-  if (value >= 1e9) return `$${(value / 1e9).toFixed(2)}B`;
-  if (value >= 1e6) return `$${(value / 1e6).toFixed(2)}M`;
-  if (value >= 1e3) return `$${(value / 1e3).toFixed(2)}K`;
-  return `$${value.toFixed(2)}`;
+  return formatUsdCompactPlain(value);
 }
 
 export function formatBalanceDisplay(

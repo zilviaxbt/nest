@@ -8,6 +8,7 @@
  */
 
 import { formatUnits } from "viem";
+import { formatUsdCentsFloor } from "@/lib/format";
 import { ETHEREUM_CHAIN_ID, ROBINHOOD_CHAIN_ID } from "./constants";
 import type { TokenRef } from "./types";
 
@@ -156,9 +157,7 @@ export function baseUnitsToNumber(base: string, decimals: number): number {
  */
 export function formatUsd(value: number | undefined): string | undefined {
   if (value === undefined || !Number.isFinite(value) || value < 0) return undefined;
-  if (value === 0) return "$0.00";
-  if (value < 0.01) return "<$0.01";
-  return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatUsdCentsFloor(value);
 }
 
 /**

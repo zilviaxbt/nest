@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { encodePoolNameForUrl, formatNumber, tokenDisplayName } from "@/lib/utils";
+import { tokenAvatarHue, tokenAvatarLetter } from "@/lib/format";
 import type { Pool, Token } from "@/lib/types";
 
 type SearchToken = Token & {
@@ -59,8 +60,8 @@ function tokenHref(token: SearchToken, pools: Pool[]): string {
 
 function TokenThumb({ name, image }: { name: string; image?: string | null }) {
   const [err, setErr] = useState(false);
-  const letter = (name.slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 47 + (name.charCodeAt(1) || 0) * 13) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
 
   if (image && !err) {
     return (

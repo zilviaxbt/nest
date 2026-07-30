@@ -1,16 +1,22 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import {
+  formatPercentCompact,
+  formatUsdPriceShort,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { useTokenChanges } from "@/lib/hooks/useTokenChanges";
 import type { TokenChangeEntry } from "@/lib/hooks/useTokenChanges";
 
 /* ─── Helpers ─── */
 
 function TokenImg({ name, size = 40 }: { name: string; size?: number }) {
-  const letter = (name.slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   return (
     <span
       className="inline-flex items-center justify-center rounded-full font-bold shrink-0"
@@ -19,20 +25,6 @@ function TokenImg({ name, size = 40 }: { name: string; size?: number }) {
       {letter}
     </span>
   );
-}
-
-function formatPct(n: number): string {
-  if (Math.abs(n) >= 1000) return (n > 0 ? "+" : "") + n.toFixed(0) + "%";
-  return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
-}
-
-function formatPrice(n: number | null): string {
-  if (n == null || n === 0) return "—";
-  if (n >= 1000) return "$" + n.toFixed(0);
-  if (n >= 1) return "$" + n.toFixed(2);
-  if (n >= 0.0001) return "$" + n.toFixed(4);
-  if (n > 0) return "$" + n.toFixed(8);
-  return "—";
 }
 
 /* ─── Card (matching gainers-losers page, smaller) ─── */
@@ -82,7 +74,7 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
           <span className={`text-[7px] font-semibold px-1 py-[1px] rounded-full backdrop-blur ${
             isGainer ? "bg-emerald-500/20 text-emerald-300" : "bg-red-500/20 text-red-300"
           }`}>
-            {formatPct(entry.change24h)}
+            {formatPercentCompact(entry.change24h)}
           </span>
         </div>
 
@@ -92,7 +84,7 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
             ${entry.symbol}
           </div>
           <div className="text-[8px] text-white/50 tabular-nums leading-tight">
-            {formatPrice(entry.priceUsd)}
+            {formatUsdPriceShort(entry.priceUsd)}
           </div>
         </div>
       </div>

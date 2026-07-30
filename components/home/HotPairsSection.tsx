@@ -4,35 +4,21 @@ import { useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
+import {
+  formatPercentCompact,
+  formatUsdCompact,
+  toFiniteNumber,
+  tokenAvatarHue,
+  tokenAvatarLetter,
+} from "@/lib/format";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import { useTokenImages } from "@/lib/token-image-cache";
 import type { Pool } from "@/lib/types";
 
-function toNum(v: string | number | null | undefined): number {
-  if (v == null) return 0;
-  const n = typeof v === "string" ? parseFloat(v) : v;
-  return Number.isFinite(n) ? n : 0;
-}
-
-function formatUsd(n: number): string {
-  if (!n || !Number.isFinite(n)) return "—";
-  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
-  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
-  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
-  if (n >= 1) return "$" + n.toFixed(2);
-  return "$" + n.toFixed(4);
-}
-
-function formatPct(n: number | null): string {
-  if (n == null || !Number.isFinite(n)) return "—";
-  if (Math.abs(n) >= 1000) return (n > 0 ? "+" : "") + n.toFixed(0) + "%";
-  return (n > 0 ? "+" : "") + n.toFixed(1) + "%";
-}
-
 function TokenImg({ name, size = 64 }: { name: string; size?: number }) {
-  const letter = (name.slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 17) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
   return (
     <span
       className="inline-flex items-center justify-center rounded-full font-bold shrink-0"
@@ -107,7 +93,7 @@ function HotPairCard({ pair, rank }: { pair: HotPair; rank: number }) {
                     : "bg-white/10 text-white/50"
               }`}
             >
-              {formatPct(change)}
+              {formatPercentCompact(change, { decimals: 1 })}
             </span>
           </div>
         )}
@@ -124,7 +110,7 @@ function HotPairCard({ pair, rank }: { pair: HotPair; rank: number }) {
             Vol 24h
           </div>
           <div className="text-[9px] font-medium tabular-nums text-foreground/90">
-            {formatUsd(pair.volume24h)}
+            {formatUsdCompact(pair.volume24h)}
           </div>
         </div>
       </div>
@@ -159,7 +145,7 @@ function poolToHotPair(
     symbol,
     quote,
     image: img,
-    volume24h: toNum(pool.volume_24h_usd),
+    volume24h: toFiniteNumber(pool.volume_24h_usd) ?? 0,
     change24h:
       ext.price_change_24h != null && Number.isFinite(Number(ext.price_change_24h))
         ? Number(ext.price_change_24h)
@@ -175,7 +161,8 @@ export function HotPairsSection({ hideHeader = false }: { hideHeader?: boolean }
   const hottestPools = useMemo(() => {
     const byBase = new Map<string, Pool>();
     const sorted = [...pools].sort(
-      (a, b) => toNum(b.volume_24h_usd) - toNum(a.volume_24h_usd)
+      (a, b) =>
+        (toFiniteNumber(b.volume_24h_usd) ?? 0) - (toFiniteNumber(a.volume_24h_usd) ?? 0)
     );
     for (const p of sorted) {
       const raw0 = tokenDisplayName(p.token0);

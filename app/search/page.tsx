@@ -4,6 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, useMemo } from "react";
 import Link from "next/link";
 import { PairTable } from "@/components/pairs/PairTable";
+import { tokenAvatarHue, tokenAvatarLetter } from "@/lib/format";
 import { sortPools, type PoolSortBy } from "@/lib/sort-pools";
 import { useTokenImages } from "@/lib/token-image-cache";
 import type { Pool, Token } from "@/lib/types";
@@ -33,8 +34,8 @@ function TokenAvatar({
   size?: number;
 }) {
   const [err, setErr] = useState(false);
-  const letter = (name.slice(0, 1) || "?").toUpperCase();
-  const hue = (name.charCodeAt(0) * 47 + (name.charCodeAt(1) || 0) * 13) % 360;
+  const letter = tokenAvatarLetter(name);
+  const hue = tokenAvatarHue(name);
 
   if (image && !err) {
     return (
