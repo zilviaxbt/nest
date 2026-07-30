@@ -75,7 +75,8 @@ export type PairMarketPanelProps = {
     decimals?: number | null;
     holders?: number | null;
   };
-  feePct: string;
+  /** Null when the indexer has no fee tier for this pool. */
+  feePct: string | null;
   onOpenHolders?: () => void;
 };
 
@@ -308,7 +309,10 @@ export function PairMarketPanel({
               {symbol0}
               <span className="text-muted-foreground/50 font-medium"> / {symbol1}</span>
             </span>
-            <span className="text-[9px] text-muted-foreground/70">V2 · {feePct}%</span>
+            <span className="text-[9px] text-muted-foreground/70">
+              V2
+              {feePct !== null && ` · ${feePct}%`}
+            </span>
           </div>
           <div className="mt-0.5 flex items-baseline gap-2 flex-wrap">
             <span className="text-xl font-black tabular-nums leading-none text-foreground">

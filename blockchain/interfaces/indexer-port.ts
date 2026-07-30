@@ -73,8 +73,12 @@ export interface DefiPoolDto {
   token1Decimals: number;
   token0Image: string | null;
   token1Image: string | null;
-  /** Uniswap V3 fee units (3000 = 0.3%). V2 pools use 3000 for the standard 0.3% fee. */
-  fee: number;
+  /**
+   * Uniswap fee units (500 = 0.05%, 3000 = 0.30%, 10000 = 1%). V2 pools are always
+   * 3000. Null when the indexer has no tier for the pool yet — do NOT substitute a
+   * default, because for v3 this is also the pool selector for a mint.
+   */
+  fee: number | null;
   version: "v2" | "v3";
   factory: string;
   tvl: number;

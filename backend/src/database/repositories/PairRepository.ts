@@ -12,6 +12,7 @@ interface PairRow {
   reserve1: string;
   version: string;
   sqrt_price_x96: string | null;
+  fee_tier: number | null;
   last_block: number;
   last_ts: number;
 }
@@ -27,6 +28,7 @@ function toPair(row: PairRow): Pair {
     reserve1: row.reserve1,
     version: (row.version as PairVersion) ?? "v2",
     sqrtPriceX96: row.sqrt_price_x96 ?? null,
+    feeTier: row.fee_tier ?? null,
     lastBlock: row.last_block,
     lastTs: row.last_ts,
   };
@@ -46,13 +48,15 @@ export class PairRepository {
 
   constructor(db: SqliteDatabase) {
     this.upsertStmt = db.prepare(`
-      INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, last_block, last_ts)
-      VALUES (@address, @token0, @token1, @factory, @createdBlock, @reserve0, @reserve1, @version, @sqrtPriceX96, @lastBlock, @lastTs)
+      INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, last_block, last_ts)
+      VALUES (@address, @token0, @token1, @factory, @createdBlock, @reserve0, @reserve1, @version, @sqrtPriceX96, @feeTier, @lastBlock, @lastTs)
       ON CONFLICT(address) DO UPDATE SET
         token0 = excluded.token0,
         token1 = excluded.token1,
         factory = excluded.factory,
-        version = excluded.version
+        version = excluded.version,
+        -- Keep a tier we already know if a later write cannot supply one.
+        fee_tier = COALESCE(excluded.fee_tier, pairs.fee_tier)
     `);
     this.getStmt = db.prepare(`SELECT * FROM pairs WHERE address = ?`);
     this.updateReservesStmt = db.prepare(`

@@ -60,6 +60,9 @@ export function fullRangeTicks(fee: number): { tickLower: number; tickUpper: num
 }
 
 /** Display Uniswap fee units as percent string (3000 → "0.30%"). */
-export function formatFeePercent(feeUnits: number): string {
+export function formatFeePercent(feeUnits: number | null | undefined): string {
+  // An unknown tier reads as unknown. Defaulting to 0.30% here is how every pool
+  // came to be labelled "0.30%" regardless of what it actually charges.
+  if (feeUnits == null || !Number.isFinite(feeUnits)) return "—";
   return `${(feeUnits / 10_000).toFixed(2)}%`;
 }

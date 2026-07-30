@@ -75,7 +75,9 @@ export function LiquidityModal({
   const [pickSide, setPickSide] = useState<PickSide>(null);
   const [amount0, setAmount0] = useState("");
   const [amount1, setAmount1] = useState("");
-  const [fee, setFee] = useState(initialPool.fee || 3000);
+  // Display only — the money path reads the tier off the pool itself. Null shows
+  // as an em dash rather than claiming 0.30% for a pool that may charge otherwise.
+  const [fee, setFee] = useState<number | null>(initialPool.fee);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -132,9 +134,9 @@ export function LiquidityModal({
     if (pool?.version === "v3") {
       readPoolFee(pool.poolHash as Address)
         .then(setFee)
-        .catch(() => setFee(pool.fee || 3000));
+        .catch(() => setFee(pool.fee));
     } else if (pool) {
-      setFee(pool.fee || 3000);
+      setFee(pool.fee);
     }
   }, [pool]);
 

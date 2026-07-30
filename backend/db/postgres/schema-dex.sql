@@ -33,9 +33,15 @@ CREATE TABLE IF NOT EXISTS pairs (
   reserve1        TEXT NOT NULL DEFAULT '0',
   version         TEXT NOT NULL DEFAULT 'v2',
   sqrt_price_x96  TEXT,
+  -- Hundredths of a basis point (3000 = 0.30%). Nullable: rows written before this
+  -- column existed have no tier, and backfilling would cost an RPC read per pair.
+  fee_tier        INTEGER,
   last_block      BIGINT NOT NULL DEFAULT 0,
   last_ts         BIGINT NOT NULL DEFAULT 0
 );
+-- Applied separately so an existing deployment picks the column up on boot; the
+-- CREATE TABLE above only runs on a fresh database.
+ALTER TABLE pairs ADD COLUMN IF NOT EXISTS fee_tier INTEGER;
 CREATE INDEX IF NOT EXISTS idx_pairs_token0 ON pairs(token0);
 CREATE INDEX IF NOT EXISTS idx_pairs_token1 ON pairs(token1);
 

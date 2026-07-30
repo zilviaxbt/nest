@@ -57,6 +57,7 @@ function pairDto(base: TokenDTO, quote: TokenDTO): PairDTO {
     factory: "0x0000000000000000000000000000000000000001",
     createdBlock: 1,
     version: "v2",
+    feeTier: 3000,
     base,
     quote,
     reserveBase: 1,

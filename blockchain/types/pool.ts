@@ -9,7 +9,13 @@ export const poolSchema = z
     pool_hash: z.string().nullable().optional(),
     token0: z.string(),
     token1: z.string(),
-    fee: z.coerce.number().int(),
+    /**
+     * Hundredths of a basis point (3000 = 0.30%). Null when the indexer has not
+     * recorded a tier for the pool yet — every v3 pool before the backend began
+     * reading `fee()` from the pool. Rendering a default here would claim 0.30%
+     * for pools that charge something else.
+     */
+    fee: z.coerce.number().int().nullable().catch(null),
     sqrt_price: numericish,
     current_tick: numericish,
     liquidity: numericish,

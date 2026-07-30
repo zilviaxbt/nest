@@ -48,7 +48,8 @@ export function NewPositionFlow({
   const [pickSide, setPickSide] = useState<PickSide>(null);
   const [amount0, setAmount0] = useState("");
   const [amount1, setAmount1] = useState("");
-  const [fee, setFee] = useState(3000);
+  // Display only; see LiquidityModal.
+  const [fee, setFee] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -84,9 +85,9 @@ export function NewPositionFlow({
     if (pool?.version === "v3") {
       readPoolFee(pool.poolHash as Address)
         .then(setFee)
-        .catch(() => setFee(pool.fee || 3000));
+        .catch(() => setFee(pool.fee));
     } else if (pool) {
-      setFee(pool.fee || 3000);
+      setFee(pool.fee);
     }
   }, [pool]);
 
@@ -109,7 +110,7 @@ export function NewPositionFlow({
     setSelectedPool(null);
     setAmount0("");
     setAmount1("");
-    setFee(3000);
+    setFee(null);
     setStatus(null);
     setError(null);
     setTxHash(null);

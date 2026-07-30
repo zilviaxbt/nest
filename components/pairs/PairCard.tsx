@@ -13,7 +13,7 @@ export function PairCard({ pool }: PairCardProps) {
   const liquidity = toFiniteNumber(pool.liquidity);
   const token0Amount = toFiniteNumber(pool.token0_amount);
   const token1Amount = toFiniteNumber(pool.token1_amount);
-  const feePct = (pool.fee / 10000).toFixed(2);
+  const feePct = pool.fee == null ? null : (pool.fee / 10000).toFixed(2);
   const symbol0 = tokenDisplayName(pool.token0);
   const symbol1 = tokenDisplayName(pool.token1);
   const fullTitle = [pool.token0, pool.token1].filter(Boolean).join(" / ");
@@ -28,7 +28,9 @@ export function PairCard({ pool }: PairCardProps) {
           >
             {symbol0} <span className="text-muted-foreground">/</span> {symbol1}
           </h3>
-          <p className="text-xs text-muted-foreground">{feePct}% fee</p>
+          {feePct !== null && (
+            <p className="text-xs text-muted-foreground">{feePct}% fee</p>
+          )}
         </CardHeader>
         <CardContent className="space-y-2 pt-0">
           <div className="flex justify-between text-xs">

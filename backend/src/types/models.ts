@@ -44,6 +44,15 @@ export interface Pair {
   version: PairVersion;
   /** V3 only: current sqrt price (Q64.96) as a decimal string; null for V2. */
   sqrtPriceX96: string | null;
+  /**
+   * Fee in hundredths of a basis point (500 = 0.05%, 3000 = 0.30%, 10000 = 1%).
+   *
+   * 3000 for every V2 pair. For V3 it varies per pool — two pools for the same
+   * token pair routinely differ — and it is also the pool selector for a mint, so
+   * it is read from the pool rather than assumed. Null on rows written before this
+   * column existed, and on a V3 pool that would not answer `fee()`.
+   */
+  feeTier: number | null;
   /** Block/timestamp the reserves were last updated at. */
   lastBlock: number;
   lastTs: number;

@@ -47,6 +47,8 @@ interface NestPair {
   volume24hUsd: number;
   volume24hNative: number;
   txns24h: number;
+  /** Hundredths of a basis point (3000 = 0.30%); null when not yet recorded. */
+  feeTier?: number | null;
   priceChange24h: number | null; // ratio (0.05 = +5%)
   lastTs: number;
 }
@@ -59,8 +61,14 @@ function pairVersion(p: NestPair): "v2" | "v3" {
   return p.factory?.toLowerCase() === RH_V3_FACTORY ? "v3" : "v2";
 }
 
-/** Uniswap fee units → estimated annualized fee APR from 24h volume. */
-function estimateFeeApr(volume24h: number, tvl: number, feeUnits: number): number {
+/**
+ * Uniswap fee units → estimated annualized fee APR from 24h volume.
+ *
+ * An unknown tier yields 0 rather than an assumed 0.30%: this feeds a number users
+ * compare pools by, and a guessed APR is worse than an absent one.
+ */
+function estimateFeeApr(volume24h: number, tvl: number, feeUnits: number | null): number {
+  if (feeUnits == null) return 0;
   if (!(tvl > 0) || !(volume24h > 0) || !(feeUnits > 0)) return 0;
   const feeRate = feeUnits / 1_000_000;
   return (volume24h * feeRate * 365 * 100) / tvl;
@@ -177,7 +185,7 @@ export class NestIndexer implements IndexerPort {
 
   private mapPair(p: NestPair): Pool {
     const version = pairVersion(p);
-    const fee = 3000; // V3 default tier; V2 standard 0.3% uses same display units
+    const fee = p.feeTier ?? null;
     const tvl = Number(p.liquidityUsd) || 0;
     const vol = Number(p.volume24hUsd) || 0;
     return {
@@ -270,7 +278,9 @@ export class NestIndexer implements IndexerPort {
       pool_hash: t.primaryPool,
       token0: t.symbol || "TOKEN",
       token1: t.quote.symbol || "WETH",
-      fee: 3000,
+      // /listed-tokens is a token rollup and carries no pool fee tier, so there is
+      // nothing truthful to put here. The pair endpoints do supply one.
+      fee: null,
       tvl_usd: t.liquidityUsd,
       volume_24h_usd: t.volume24hUsd,
       volume_7d_usd: null,
@@ -712,7 +722,7 @@ export class NestIndexer implements IndexerPort {
       return pools.map((p) => {
         const tvl = Number(p.tvl_usd) || 0;
         const volume24h = Number(p.volume_24h_usd) || 0;
-        const fee = Number(p.fee) || 3000;
+        const fee = p.fee ?? null;
         const version =
           (p as { _version?: "v2" | "v3" })._version ??
           (String(p.pool_version).toUpperCase() === "V3" ? "v3" : "v2");
@@ -742,7 +752,7 @@ export class NestIndexer implements IndexerPort {
 
     return data.map((p) => {
       const version = pairVersion(p);
-      const fee = 3000;
+      const fee = p.feeTier ?? null;
       const tvl = Number(p.liquidityUsd) || 0;
       const volume24h = Number(p.volume24hUsd) || 0;
       return {

@@ -124,6 +124,16 @@ export interface PairDTO {
   createdBlock: number;
   /** AMM family — v2 constant-product or v3 concentrated liquidity. */
   version: "v2" | "v3";
+  /**
+   * Swap fee in hundredths of a basis point (500 = 0.05%, 3000 = 0.30%,
+   * 10000 = 1%). 3000 for every v2 pair; read from the pool for v3, where two
+   * pools for the same token pair routinely charge different tiers.
+   *
+   * Null when the pool predates this being recorded — it fills in the next time
+   * the pool's state is refreshed. Consumers must not substitute a default: for
+   * v3 this value also selects which pool a mint targets.
+   */
+  feeTier: number | null;
   base: TokenDTO;
   quote: TokenDTO;
   reserveBase: number;
@@ -508,6 +518,7 @@ export class AnalyticsService {
       factory: pair.factory,
       createdBlock: pair.createdBlock,
       version: pair.version === "v3" ? "v3" : "v2",
+      feeTier: pair.feeTier ?? null,
       base: baseDto,
       quote: quoteDto,
       reserveBase,

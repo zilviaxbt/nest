@@ -34,6 +34,7 @@ function pair(token0: string, token1: string): Pair {
     reserve1: "0",
     version: "v2",
     sqrtPriceX96: null,
+    feeTier: 3000,
     lastBlock: 1,
     lastTs: 1_700_000_000,
   };

@@ -110,6 +110,9 @@ export class PairService {
       reserve1: "0",
       version: "v2",
       sqrtPriceX96: null,
+      // PairCreated is a V2 factory event, and every classic V2 pair charges 0.30%.
+      // A V3 pool arrives through fetchAndStore instead, which reads its real tier.
+      feeTier: 3000,
       lastBlock: 0,
       lastTs: ts,
     };
@@ -136,6 +139,7 @@ export class PairService {
         reserve1: state.reserve1.toString(),
         version: state.version,
         sqrtPriceX96: state.sqrtPriceX96 !== null ? state.sqrtPriceX96.toString() : null,
+        feeTier: state.feeTier,
         lastBlock: block,
         lastTs: ts,
       };

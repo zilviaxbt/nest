@@ -559,7 +559,8 @@ export function PairDetailClient({
   const symbol1 = reversed ? rawSymbol0 : rawSymbol1;
   const rawPrice = toFiniteNumber(pool.price_token1_per_token0);
   const price = reversed && rawPrice != null && rawPrice > 0 ? 1 / rawPrice : rawPrice;
-  const feePct = (pool.fee / 10000).toFixed(pool.fee % 1000 === 0 ? 1 : 2);
+  const feePct =
+    pool.fee == null ? null : (pool.fee / 10000).toFixed(pool.fee % 1000 === 0 ? 1 : 2);
   // Use the same reliable asset ID derivation as pairAssetIds
   const rawAssetId0 = pairAssetIds[0] ?? pool.token0.replace(/\$/g, "/");
   const rawAssetId1 = pairAssetIds[1] ?? pool.token1.replace(/\$/g, "/");
@@ -652,9 +653,11 @@ export function PairDetailClient({
         </svg>
         <span>Reverse</span>
       </button>
-      <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-        Fee {feePct}%
-      </span>
+      {feePct !== null && (
+        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+          Fee {feePct}%
+        </span>
+      )}
       {pool.pool_hash && (
         <CopyBtn text={pool.pool_hash} label={`Pool ${pool.pool_hash.slice(0, 8)}…`} />
       )}

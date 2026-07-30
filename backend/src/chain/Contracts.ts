@@ -74,7 +74,19 @@ export interface PoolState {
   reserve1: bigint;
   /** V3 only: current sqrt price (Q64.96); null for V2. */
   sqrtPriceX96: bigint | null;
+  /**
+   * Fee in hundredths of a basis point, the unit Uniswap itself uses: 500 =
+   * 0.05%, 3000 = 0.30%, 10000 = 1%.
+   *
+   * Read from the pool for V3, where the tier varies per pool and two pools for
+   * the same pair can differ. Fixed at 3000 for V2, which has one hardcoded
+   * 0.30% fee. Null only when a V3 pool would not answer `fee()`.
+   */
+  feeTier: number | null;
 }
+
+/** Every classic V2 pool charges 0.30%; the constant is in the pair contract. */
+const V2_FEE_TIER = 3000;
 
 export class Contracts {
   constructor(private readonly client: IChainClient) {}
@@ -168,18 +180,36 @@ export class Contracts {
     // Try V2 reserves first (cheapest, most common on classic forks).
     try {
       const reserves = await this.getReserves(address);
-      return { version: "v2", ...comp, reserve0: reserves.reserve0, reserve1: reserves.reserve1, sqrtPriceX96: null };
+      return {
+        version: "v2",
+        ...comp,
+        reserve0: reserves.reserve0,
+        reserve1: reserves.reserve1,
+        sqrtPriceX96: null,
+        feeTier: V2_FEE_TIER,
+      };
     } catch {
       /* not a V2 pool — fall through to V3 */
     }
 
     // V3: price from slot0, TVL from the pool's token balances.
-    const [sqrtPriceX96, reserve0, reserve1] = await Promise.all([
+    const [sqrtPriceX96, reserve0, reserve1, feeTier] = await Promise.all([
       this.getSqrtPriceX96(address),
       this.getBalanceOf(comp.token0, address).catch(() => 0n),
       this.getBalanceOf(comp.token1, address).catch(() => 0n),
+      this.getFeeTier(address).catch(() => null),
     ]);
-    return { version: "v3", ...comp, reserve0, reserve1, sqrtPriceX96 };
+    return { version: "v3", ...comp, reserve0, reserve1, sqrtPriceX96, feeTier };
+  }
+
+  /**
+   * V3 pool fee tier. Resolved here rather than from the factory's `PoolCreated`
+   * event because most pools are discovered lazily from a Swap or Sync log —
+   * anything that predates the backfill window has no creation event to read.
+   */
+  public async getFeeTier(address: string): Promise<number> {
+    const res = await this.client.call(address, V3_POOL.encodeFunctionData("fee"));
+    return Number(V3_POOL.decodeFunctionResult("fee", res)[0]);
   }
 
   private async readDecimals(address: string): Promise<number> {
