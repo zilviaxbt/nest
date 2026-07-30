@@ -10,7 +10,6 @@
 import { formatUnits } from "viem";
 import { formatUsdCentsFloor } from "@/lib/format";
 import { ETHEREUM_CHAIN_ID, ROBINHOOD_CHAIN_ID } from "./constants";
-import type { TokenRef } from "./types";
 
 export type PrimaryButtonIntent = "connect" | "review" | "disabled";
 

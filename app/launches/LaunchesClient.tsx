@@ -14,7 +14,12 @@ import {
 } from "@/lib/format";
 
 /* ─── Types ─── */
-type LaunchMeta = { source: string; tableAvailable: boolean; tableEmpty: boolean; error?: string };
+type LaunchMeta = {
+  source: string;
+  count: number;
+  launchFactoryConfigured: boolean;
+  note: string;
+};
 type TokenInfo = TokenImgInfo;
 
 /* ─── Helpers ─── */
@@ -261,17 +266,17 @@ export function LaunchesClient() {
   useEffect(() => {
     fetch("/api/launches")
       .then(async (r) => {
-        if (!r.ok) return { launches: [] as Launch[], _meta: null };
+        if (!r.ok) return { launches: [] as Launch[] };
         const data = await r.json();
-        if (Array.isArray(data)) return { launches: data, _meta: null };
-        return { launches: data.launches ?? [], _meta: data._meta ?? null };
+        if (Array.isArray(data)) return { launches: data };
+        return { launches: data.launches ?? [] };
       })
-      .then(({ launches: list, _meta: m }) => {
+      .then(({ launches: list }) => {
         setLaunches(list);
         if (list.length === 0) {
           fetch("/api/launches?diagnostic=1")
-            .then((r) => (r.ok ? r.json() : { _meta: null }))
-            .then((d: { _meta?: LaunchMeta | null }) => setMeta(d._meta ?? null))
+            .then((r) => (r.ok ? r.json() : { meta: null }))
+            .then((d: { meta?: LaunchMeta | null }) => setMeta(d.meta ?? null))
             .catch(() => setMeta(null));
         } else {
           setMeta(null);
@@ -400,8 +405,8 @@ export function LaunchesClient() {
           </a>
           {" "}or set <code className="bg-muted px-1 rounded">LAUNCH_FACTORY_ADDRESS</code>.
         </p>
-        {meta && meta.error && (
-          <p className="text-xs text-muted-foreground">Error: {meta.error.slice(0, 200)}</p>
+        {meta && (
+          <p className="text-xs text-muted-foreground">{meta.note}</p>
         )}
       </div>
     );

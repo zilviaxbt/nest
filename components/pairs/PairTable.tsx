@@ -111,6 +111,7 @@ type PairTableProps = {
   pools: Pool[];
   sortBy: PoolSortBy;
   onSortChange: (by: PoolSortBy) => void;
+  /** Accepted for the PairList contract; no compact layout is implemented yet. */
   compact?: boolean;
   /** One row per token — links go to /token, pool column shows pool count. */
   rollupMode?: boolean;
@@ -171,7 +172,7 @@ function StarButton({ active, onClick }: { active: boolean; onClick: () => void 
   );
 }
 
-export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = false }: PairTableProps) {
+export function PairTable({ pools, sortBy, onSortChange, rollupMode = false }: PairTableProps) {
   const [launchpadStatus, setLaunchpadStatus] = useState<Record<string, string>>({});
   const { favorites, toggleFavorite } = useFavorites();
 
@@ -345,12 +346,13 @@ export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = f
                   ? priceChanges[id0] ?? priceChanges[id0.toLowerCase()] ?? null
                   : null;
 
-            // Launchpad graduation status
+            // Launchpad graduation status — resolved from /api/launchpad-status but
+            // no badge renders it yet, so the flags stay underscored rather than dropped.
             const lpStatus0 = id0 ? launchpadStatus[id0] : undefined;
             const lpStatus1 = id1 ? launchpadStatus[id1] : undefined;
-            const isLaunchpad = lpStatus0 !== undefined || lpStatus1 !== undefined;
-            const graduated = lpStatus0 === "Finished" || lpStatus1 === "Finished";
-            const onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
+            const _isLaunchpad = lpStatus0 !== undefined || lpStatus1 !== undefined;
+            const _graduated = lpStatus0 === "Finished" || lpStatus1 === "Finished";
+            const _onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
 
             return (
               <tr

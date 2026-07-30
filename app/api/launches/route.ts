@@ -1,9 +1,23 @@
 import { NextRequest } from "next/server";
 import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
+import { env } from "@/lib/env";
 import { getOrSet } from "@/lib/indexer/cache";
 import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+
+/**
+ * Shape of `?diagnostic=1`. Kept in step with LaunchMeta in
+ * app/launches/LaunchesClient.tsx — the two disagreed on both the key and the
+ * fields, so the launches page's empty-state explanation never rendered.
+ */
+export type LaunchesMeta = {
+  source: string;
+  count: number;
+  /** The usual reason the list is empty: on-chain discovery needs this address. */
+  launchFactoryConfigured: boolean;
+  note: string;
+};
 
 export async function GET(request: NextRequest) {
   try {
@@ -17,17 +31,16 @@ export async function GET(request: NextRequest) {
       20_000,
     );
     if (diagnostic) {
-      return Response.json(
-        {
-          launches,
-          meta: {
-            source: "indexer",
-            count: launches.length,
-            note: "NOXA Fun TokenLaunched events + GeckoTerminal new pools (see LAUNCH_FACTORY_ADDRESS / LAUNCHPAD_URL).",
-          },
-        },
-        { headers: publicCache(20, 40) },
-      );
+      const launchFactoryConfigured = Boolean(env.LAUNCH_FACTORY_ADDRESS);
+      const meta: LaunchesMeta = {
+        source: "indexer",
+        count: launches.length,
+        launchFactoryConfigured,
+        note: launchFactoryConfigured
+          ? "Reading NOXA Fun TokenLaunched events, plus GeckoTerminal new pools."
+          : "LAUNCH_FACTORY_ADDRESS is not set, so on-chain launch discovery is off and only GeckoTerminal new pools are used.",
+      };
+      return Response.json({ launches, meta }, { headers: publicCache(20, 40) });
     }
     return Response.json(launches, { headers: publicCache(20, 40) });
   } catch (e) {

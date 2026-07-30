@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import dynamic from "next/dynamic";
-import Image from "next/image";
 import Link from "next/link";
 import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
 import {

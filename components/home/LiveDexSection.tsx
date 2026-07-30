@@ -26,7 +26,10 @@ export function LiveDexSection({
   }
 
   const { pools, loading, error } = usePoolsData(limit);
-  const displayPools = pools.length > 0 ? pools : initialPools ?? [];
+  const displayPools = useMemo(
+    () => (pools.length > 0 ? pools : initialPools ?? []),
+    [pools, initialPools]
+  );
 
   const stats = useMemo(() => {
     let tvl = 0;

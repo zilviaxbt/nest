@@ -2,6 +2,7 @@
 
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, useMemo } from "react";
+import Image from "next/image";
 import Link from "next/link";
 import { PairTable } from "@/components/pairs/PairTable";
 import { tokenAvatarHue, tokenAvatarLetter } from "@/lib/format";
@@ -39,11 +40,12 @@ function TokenAvatar({
 
   if (image && !err) {
     return (
-      <img
+      <Image
         src={image}
         alt={name}
         width={size}
         height={size}
+        unoptimized
         className="rounded-full object-cover bg-muted shrink-0"
         style={{ width: size, height: size }}
         onError={() => setErr(true)}

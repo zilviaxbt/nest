@@ -174,12 +174,10 @@ function GradientBar({ percent, height = 4 }: { percent: number; height?: number
 function GraduationCard({
   launch,
   images,
-  quotePriceUsd,
   rank,
 }: {
   launch: Launch;
   images: Record<string, { image?: string | null; price_usd?: number | null }>;
-  quotePriceUsd: number | null;
   rank: number;
 }) {
   const name = launchDisplayName(launch);
@@ -594,7 +592,6 @@ export default function TrendingClient() {
       .filter((id): id is string => id !== null);
   }, [launches]);
   const launchImages = useTokenImages(launchAssetIds);
-  const quotePriceUsd: number | null = null;
 
   /* Active launches sorted by closest to graduation */
   const hotLaunches = useMemo(
@@ -770,7 +767,6 @@ export default function TrendingClient() {
                 <GraduationCard
                   launch={launch}
                   images={launchImages}
-                  quotePriceUsd={quotePriceUsd}
                   rank={i + 1}
                 />
               </div>

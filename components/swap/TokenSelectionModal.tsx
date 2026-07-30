@@ -232,7 +232,6 @@ export function TokenSelectionModal({
       return a.i - b.i;
     });
     return scored.map((s) => s.t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [displayed, getBalance, getPriceUsd, query]);
 
   const handleSelect = (t: TokenChoice) => {
