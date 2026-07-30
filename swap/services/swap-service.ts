@@ -14,6 +14,7 @@ import { SwapError } from "../domain/errors";
 import { bpsToPercentString } from "../domain/fee-policy";
 import { isTerminal } from "../domain/swap-status";
 import { isValidTxHash } from "../domain/tx-validation";
+import type { SwapRecord } from "../domain/types";
 import type { ApprovalRequirement } from "../provider/swap-provider";
 import { swapLogger } from "../observability/logger";
 import type { QuoteStore } from "../stores/quote-store";
@@ -36,6 +37,25 @@ export interface SwapServiceDeps {
   quoteStore: QuoteStore;
   swapRepository: SwapRepository;
   feeTier: FeeTierService;
+}
+
+/**
+ * Binds a swapId-keyed request to the wallet the record belongs to, and reports
+ * whether ownership was in fact asserted.
+ *
+ * The address is asserted by the caller, not proven by a signature: it raises the
+ * bar from "holds the swap id" to "holds the swap id AND knows its owner", and
+ * stops one swap's report being aimed at another. A full wallet session
+ * (`requireWalletSession`) is the stronger answer and the swap client should move
+ * to it, but the swap flow has never had one, so it cannot be required here
+ * without locking out every existing client.
+ */
+function assertRecordWallet(record: SwapRecord, walletAddress?: string): boolean {
+  if (!walletAddress) return false;
+  if (record.walletAddress.toLowerCase() !== walletAddress.toLowerCase()) {
+    throw new SwapError("WALLET_MISMATCH", "This swap belongs to a different wallet.");
+  }
+  return true;
 }
 
 /**
@@ -90,12 +110,21 @@ export class SwapService {
     return this.deps.executionService.execute(req, correlationId);
   }
 
-  async advance(req: AdvancePlanRequest): Promise<SwapExecutionResponse> {
+  /** Reconcile every non-terminal record; a scheduler must drive this. */
+  sweep(limit?: number): Promise<number> {
+    return this.deps.reconciliation.sweep(limit);
+  }
+
+  async advance(
+    req: AdvancePlanRequest,
+    walletAddress?: `0x${string}`
+  ): Promise<SwapExecutionResponse> {
     const record = await this.deps.swapRepository.get(req.swapId);
     if (!record) throw new SwapError("QUOTE_NOT_FOUND", "Swap not found.");
     if (record.quoteId !== req.quoteId) {
       throw new SwapError("QUOTE_MISMATCH", "Quote does not match this swap.");
     }
+    assertRecordWallet(record, walletAddress);
     if (req.transactionHash && !isValidTxHash(req.transactionHash)) {
       throw new SwapError("VALIDATION_ERROR", "Malformed transaction hash.");
     }
@@ -115,9 +144,10 @@ export class SwapService {
     return { swapId: record.id, status: result.status, action: result.action, planId: result.planId };
   }
 
-  async status(swapId: string): Promise<SwapStatusResponse> {
+  async status(swapId: string, walletAddress?: `0x${string}`): Promise<SwapStatusResponse> {
     const record = await this.deps.swapRepository.get(swapId);
     if (!record) throw new SwapError("QUOTE_NOT_FOUND", "Swap not found.");
+    const owned = assertRecordWallet(record, walletAddress);
 
     // Update terminal/settlement state from provider + chain first.
     await this.deps.reconciliation.reconcileOne(record).catch(() => undefined);
@@ -135,6 +165,18 @@ export class SwapService {
       }
     }
 
+    if (!owned) {
+      // Settlement detail belongs to the owner: a caller who has not asserted the
+      // wallet gets progress only, so a leaked swapId discloses no hashes,
+      // amounts, or failure detail.
+      return {
+        swapId: refreshed.id,
+        status: refreshed.status,
+        action,
+        failureCode: refreshed.failureCode,
+      };
+    }
+
     return {
       swapId: refreshed.id,
       status: refreshed.status,
@@ -147,22 +189,44 @@ export class SwapService {
     };
   }
 
-  async submission(swapId: string, report: SubmissionReport): Promise<SwapStatusResponse> {
+  async submission(
+    swapId: string,
+    report: SubmissionReport,
+    walletAddress?: `0x${string}`
+  ): Promise<SwapStatusResponse> {
     const record = await this.deps.swapRepository.get(swapId);
     if (!record) throw new SwapError("QUOTE_NOT_FOUND", "Swap not found.");
+    const owned = assertRecordWallet(record, walletAddress);
     if (!isValidTxHash(report.transactionHash)) {
       throw new SwapError("VALIDATION_ERROR", "Malformed transaction hash.");
     }
 
-    // Best-effort RPC verification (sender + chain); the provider remains authority.
+    // RPC verification (sender + chain); the provider remains the settlement
+    // authority. A hash reported the instant it is broadcast is normally not mined
+    // yet, so absence of a receipt cannot be a rejection — but where a receipt
+    // DOES exist it decides: another sender's transaction is refused outright, and
+    // a reverted one fails the swap instead of being recorded as progress.
     const verification = await this.deps.txStatus.verify(
       report.chainId,
       report.transactionHash,
       record.walletAddress as `0x${string}`
     );
+    if (
+      verification.found &&
+      verification.from &&
+      verification.from.toLowerCase() !== record.walletAddress.toLowerCase()
+    ) {
+      throw new SwapError("WALLET_MISMATCH", "That transaction was sent by a different wallet.", {
+        detail: { swapId, from: verification.from },
+      });
+    }
 
     record.sourceTransactionHash ??= report.transactionHash;
-    if (record.status === "AWAITING_SWAP_SIGNATURE" || record.status === "QUOTE_READY") {
+    if (verification.found && !verification.success && !isTerminal(record.status)) {
+      record.status = "FAILED";
+      record.failureCode = "SOURCE_TRANSACTION_REVERTED";
+      record.failureMessage = "The swap transaction reverted on-chain.";
+    } else if (record.status === "AWAITING_SWAP_SIGNATURE" || record.status === "QUOTE_READY") {
       record.status = "SOURCE_TRANSACTION_SUBMITTED";
     }
     await this.deps.swapRepository.update(record);
@@ -175,6 +239,9 @@ export class SwapService {
 
     await this.deps.reconciliation.reconcileOne(record).catch(() => undefined);
     const refreshed = (await this.deps.swapRepository.get(swapId)) ?? record;
+    if (!owned) {
+      return { swapId: refreshed.id, status: refreshed.status, failureCode: refreshed.failureCode };
+    }
     return {
       swapId: refreshed.id,
       status: refreshed.status,

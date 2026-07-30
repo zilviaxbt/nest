@@ -53,6 +53,22 @@ export class LogoEnrichmentService {
     return url || null;
   }
 
+  /**
+   * Batch form of `logoUrl` — one read for the whole set instead of one per
+   * address. Keys are lowercased addresses; an address with no token row or no
+   * stored URL is absent from the map (same meaning as `logoUrl` returning null).
+   */
+  public async logoUrls(addresses: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (addresses.length === 0) return out;
+    const unique = [...new Set(addresses.map((a) => a.toLowerCase()))];
+    for (const [addr, token] of await this.tokens.getMany(unique)) {
+      const url = token.logoUrl?.trim();
+      if (url) out.set(addr.toLowerCase(), url);
+    }
+    return out;
+  }
+
   /** Background pass for tokens previously marked with no on-chain logo. */
   public startBackgroundBackfill(client: IChainClient, meta: IMetaRepository): void {
     if (!this.dexscreener.enabled || this.running) return;

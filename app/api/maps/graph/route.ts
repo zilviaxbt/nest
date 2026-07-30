@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { apiError } from "@/lib/api-error";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { indexerExpandGraph } from "@/lib/maps/nest-explorer-data";
 import { mockExpandGraph } from "@/lib/maps/mock-data";
 import { resolveMapsSource } from "@/lib/maps/resolve-source";
@@ -19,8 +20,10 @@ export async function POST(request: NextRequest) {
     const limited = await enforceRateLimit(request, "maps-graph", 20, 60_000, "fail-closed");
     if (limited) return limited;
 
-    const body = await request.json();
-    const parsed = bodySchema.safeParse(body);
+    const body = await readJsonBody(request);
+    if (!body.ok) return body.response;
+
+    const parsed = bodySchema.safeParse(body.data);
     if (!parsed.success) {
       return Response.json({ error: "Invalid body", details: parsed.error.flatten() }, { status: 400 });
     }

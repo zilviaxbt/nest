@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 
 const querySchema = z.object({
   since: z.string().optional().default("24h"),
@@ -17,6 +18,9 @@ function parseSinceHours(since: string): number {
 
 export async function GET(request: NextRequest) {
   try {
+    const limited = await enforceRateLimit(request, "bridge-transactions", 60);
+    if (limited) return limited;
+
     const { searchParams } = request.nextUrl;
     const parsed = querySchema.safeParse({
       since: searchParams.get("since") ?? "24h",

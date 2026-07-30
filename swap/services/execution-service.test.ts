@@ -4,6 +4,7 @@ import { SwapAnalyticsService } from "./swap-analytics-service";
 import { InMemoryQuoteStore } from "../stores/quote-store";
 import { InMemorySwapRepository } from "../stores/swap-repository";
 import { makeTokenRef } from "../domain/token-ref";
+import { SwapError } from "../domain/errors";
 import { resetSwapConfigCache } from "../config/swap-config";
 import type {
   ApprovalRequirement,
@@ -69,11 +70,15 @@ function fakeProvider(opts: {
   } as unknown as SwapProvider;
 }
 
-function makeService(provider: SwapProvider, quoteStore: InMemoryQuoteStore) {
+function makeService(
+  provider: SwapProvider,
+  quoteStore: InMemoryQuoteStore,
+  swapRepository: InMemorySwapRepository = new InMemorySwapRepository()
+) {
   return new ExecutionService({
     provider,
     quoteStore,
-    swapRepository: new InMemorySwapRepository(),
+    swapRepository,
     chainedPlan: {} as unknown as ChainedPlanService,
     analytics: new SwapAnalyticsService(),
   });
@@ -174,5 +179,60 @@ describe("ExecutionService approval gate", () => {
     expect(res.action.kind).toBe("SIGN_TYPED_DATA");
     const stored = await store.get("quote-1");
     expect(stored?.consumedAt).toBeUndefined();
+  });
+});
+
+describe("ExecutionService single-use enforcement", () => {
+  beforeEach(() => {
+    resetSwapConfigCache();
+    process.env.NEST_SWAP_ENABLED = "true";
+  });
+  afterEach(() => {
+    resetSwapConfigCache();
+    delete process.env.NEST_SWAP_ENABLED;
+  });
+
+  it("lets only one of two concurrent executions consume the same quote", async () => {
+    const store = new InMemoryQuoteStore();
+    await store.put(makeQuote());
+    const repository = new InMemorySwapRepository();
+    const service = makeService(fakeProvider({ approval: { kind: "NONE" } }), store, repository);
+
+    // Both calls load the quote and see `consumedAt` unset before either reaches
+    // the claim — exactly the interleaving a read-then-write allowed through.
+    const results = await Promise.allSettled([
+      service.execute(REQ, "corr-a"),
+      service.execute(REQ, "corr-b"),
+    ]);
+
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+    expect(rejected.reason).toMatchObject({ code: "QUOTE_ALREADY_USED" });
+    // One record only: a second terminal transaction was never minted.
+    expect(await repository.listReconcilable()).toHaveLength(1);
+  });
+
+  it("releases the claim when the terminal action fails to build", async () => {
+    const store = new InMemoryQuoteStore();
+    await store.put(makeQuote());
+    const repository = new InMemorySwapRepository();
+    const provider = fakeProvider({ approval: { kind: "NONE" } });
+    provider.buildExecution = async () => {
+      throw new SwapError("PROVIDER_UNAVAILABLE", "Upstream unavailable.");
+    };
+
+    await expect(makeService(provider, store, repository).execute(REQ, "corr")).rejects.toThrow(
+      "Upstream unavailable."
+    );
+    // Nothing signable was produced, so the quote is not spent.
+    expect((await store.get("quote-1"))?.consumedAt).toBeUndefined();
+    // ...and the abandoned record is terminal, not left for the sweep to chase.
+    expect(await repository.listReconcilable()).toHaveLength(0);
+
+    const retry = await makeService(fakeProvider({ approval: { kind: "NONE" } }), store).execute(
+      REQ,
+      "corr-retry"
+    );
+    expect(retry.status).toBe("AWAITING_SWAP_SIGNATURE");
   });
 });

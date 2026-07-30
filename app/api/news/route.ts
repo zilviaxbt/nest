@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { getOrSet } from "@/lib/indexer/cache";
 import { fetchNews } from "@/lib/news/feeds";
 
@@ -10,6 +11,9 @@ const querySchema = z.object({
 
 export async function GET(request: NextRequest) {
   try {
+    const limited = await enforceRateLimit(request, "news", 30);
+    if (limited) return limited;
+
     const { searchParams } = request.nextUrl;
     const parsed = querySchema.safeParse({
       limit: searchParams.get("limit") ?? undefined,

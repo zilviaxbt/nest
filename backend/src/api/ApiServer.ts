@@ -1,4 +1,4 @@
-import cors from "cors";
+import cors, { type CorsOptions } from "cors";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import type { Server } from "node:http";
 
@@ -53,6 +53,8 @@ export class ApiServer implements ILifecycle {
   private statsCache: { at: number; value: Record<string, unknown> } | null = null;
   private readonly statsCacheTtlMs = 3000;
   private statsRefreshing = false;
+  private readonly corsPolicy: CorsPolicy;
+  private readonly proxyTrust: ProxyTrustPolicy;
 
   constructor(
     private readonly config: AppConfig,
@@ -66,8 +68,10 @@ export class ApiServer implements ILifecycle {
     private readonly addressBackfiller?: AddressBackfiller,
   ) {
     this.logger = logger.child("api");
+    this.corsPolicy = readCorsPolicy();
+    this.proxyTrust = readProxyTrust();
     this.app = express();
-    this.app.use(cors());
+    this.app.use(cors(corsOptions(this.corsPolicy)));
     this.app.use(express.json());
     if (this.metrics) this.app.use(this.metricsMiddleware());
     this.app.use(this.rateLimiter());
@@ -79,6 +83,10 @@ export class ApiServer implements ILifecycle {
    * `apiRateLimitRpm <= 0`. Per-process state, so behind multiple workers the
    * effective cap is `rpm × workers`; enforce real distributed limits at the
    * reverse proxy. 429s are still recorded by the metrics middleware.
+   *
+   * Buckets are keyed off `clientIp`, so the cap is only as trustworthy as
+   * TRUST_PROXY_HEADERS: with a forwarded header trusted that no proxy actually
+   * rewrites, a caller can rotate it and mint a fresh bucket per request.
    */
   private rateLimiter() {
     const rpm = this.config.apiRateLimitRpm;
@@ -97,7 +105,7 @@ export class ApiServer implements ILifecycle {
         next();
         return;
       }
-      const ip = truncateIp(clientIp(req)) || "unknown";
+      const ip = truncateIp(clientIp(req, this.proxyTrust)) || "unknown";
       const now = Date.now();
       let b = buckets.get(ip);
       if (!b || now >= b.reset) {
@@ -183,7 +191,7 @@ export class ApiServer implements ILifecycle {
             path: label,
             status,
             durationMs,
-            ip: truncateIp(clientIp(req)),
+            ip: truncateIp(clientIp(req, this.proxyTrust)),
             uaClass: classifyUa(req.get("user-agent")),
             bytesIn: req.headers["content-length"]
               ? Number.parseInt(String(req.headers["content-length"]), 10) || undefined
@@ -511,19 +519,29 @@ export class ApiServer implements ILifecycle {
     return Math.min(raw, max);
   }
 
-  /** Apply stored logo URLs from DB — never blocks on external DexScreener calls. */
+  /**
+   * Apply stored logo URLs from DB — never blocks on external DexScreener calls.
+   * One batched read for the whole response: per-row lookups meant `?limit=1000`
+   * issued 1000 sequential SELECTs, which is a round-trip each on Postgres.
+   */
   private async refreshLogosFromDb<T extends { address: string; logoUrl: string | null }>(
     dtos: T[],
   ): Promise<void> {
+    if (dtos.length === 0) return;
+    const logos = await this.logoEnrichment.logoUrls(dtos.map((d) => d.address));
     for (const d of dtos) {
-      d.logoUrl = (await this.logoEnrichment.logoUrl(d.address)) ?? d.logoUrl;
+      d.logoUrl = logos.get(d.address.toLowerCase()) ?? d.logoUrl;
     }
   }
 
   private async refreshLogosOnPairs(dtos: PairDTO[]): Promise<void> {
+    if (dtos.length === 0) return;
+    const logos = await this.logoEnrichment.logoUrls(
+      dtos.flatMap((d) => [d.base.address, d.quote.address]),
+    );
     for (const d of dtos) {
-      d.base.logoUrl = (await this.logoEnrichment.logoUrl(d.base.address)) ?? d.base.logoUrl;
-      d.quote.logoUrl = (await this.logoEnrichment.logoUrl(d.quote.address)) ?? d.quote.logoUrl;
+      d.base.logoUrl = logos.get(d.base.address.toLowerCase()) ?? d.base.logoUrl;
+      d.quote.logoUrl = logos.get(d.quote.address.toLowerCase()) ?? d.quote.logoUrl;
     }
   }
 
@@ -533,7 +551,16 @@ export class ApiServer implements ILifecycle {
       this.server = server;
 
       server.once("listening", () => {
-        this.logger.info("REST API listening", { port: this.config.port, base: "/api" });
+        this.logger.info("REST API listening", {
+          port: this.config.port,
+          base: "/api",
+          corsOrigins: this.corsPolicy.any
+            ? "*"
+            : this.corsPolicy.origins.length > 0
+              ? this.corsPolicy.origins.join(",")
+              : "localhost",
+          trustProxyHeaders: this.proxyTrust.mode,
+        });
         resolve();
       });
 
@@ -558,13 +585,159 @@ export class ApiServer implements ILifecycle {
   }
 }
 
-function clientIp(req: Request): string {
-  const xf = req.headers["x-forwarded-for"];
-  if (typeof xf === "string" && xf.length) return xf.split(",")[0]!.trim();
-  if (Array.isArray(xf) && xf[0]) return xf[0].split(",")[0]!.trim();
-  const real = req.headers["x-real-ip"];
-  if (typeof real === "string" && real.length) return real;
-  return req.socket.remoteAddress ?? "unknown";
+/** Bucket keys live in a per-process map and in traffic events — keep them short. */
+const MAX_IP_LENGTH = 64;
+
+const PROXY_TRUST_MODES = ["none", "cloudflare", "x-real-ip", "x-forwarded-for", "all"] as const;
+
+type ProxyTrustMode = (typeof PROXY_TRUST_MODES)[number];
+
+interface ProxyTrustPolicy {
+  readonly mode: ProxyTrustMode;
+  readonly hops: number;
+}
+
+/**
+ * Which forwarded headers a proxy in front of THIS port overwrites, and may
+ * therefore be believed when resolving the client IP. Same contract and same
+ * variable names as the web app's `lib/http/client-ip.ts`, so one setting
+ * describes the whole deployment:
+ *   none            — believe nothing; key off the socket peer only
+ *   cloudflare      — cf-connecting-ip
+ *   x-real-ip       — x-real-ip
+ *   x-forwarded-for — x-forwarded-for
+ *   all (default)   — cf-connecting-ip, then x-real-ip, then x-forwarded-for
+ * Set `none` whenever :4000 is reachable from the internet: anything else lets a
+ * client pick its own rate-limit bucket by rotating the header.
+ */
+function readProxyTrust(): ProxyTrustPolicy {
+  const rawMode = process.env.TRUST_PROXY_HEADERS?.trim().toLowerCase();
+  let mode: ProxyTrustMode = "all";
+  if (rawMode) {
+    const match = PROXY_TRUST_MODES.find((m) => m === rawMode);
+    if (!match) {
+      throw new Error(
+        `Environment variable TRUST_PROXY_HEADERS must be one of ${PROXY_TRUST_MODES.join(", ")}, got "${rawMode}"`,
+      );
+    }
+    mode = match;
+  }
+
+  const rawHops = process.env.TRUSTED_PROXY_HOPS?.trim();
+  let hops = 1;
+  if (rawHops) {
+    hops = Number.parseInt(rawHops, 10);
+    if (Number.isNaN(hops) || hops < 1 || hops > 10) {
+      throw new Error(`Environment variable TRUSTED_PROXY_HOPS must be an integer 1-10, got "${rawHops}"`);
+    }
+  }
+
+  return { mode, hops };
+}
+
+function headerIp(req: Request, name: string): string | null {
+  const raw = req.headers[name];
+  const value = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+  return value ? value.slice(0, MAX_IP_LENGTH) : null;
+}
+
+/**
+ * A proxy appends to x-forwarded-for, so only the rightmost `hops` entries were
+ * written by our own infrastructure; anything further left came from the client.
+ */
+function forwardedForIp(req: Request, hops: number): string | null {
+  const raw = req.headers["x-forwarded-for"];
+  const value = Array.isArray(raw) ? raw.join(",") : raw;
+  if (!value) return null;
+  const chain = value
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (chain.length === 0) return null;
+  return chain[Math.max(chain.length - hops, 0)]!.slice(0, MAX_IP_LENGTH);
+}
+
+/**
+ * Best-effort client IP from the forwarded headers this deployment trusts,
+ * falling back to the socket peer — unlike the web app we always have one, and
+ * an untrusted-header request must still land in *some* bucket.
+ */
+export function clientIp(req: Request, trust: ProxyTrustPolicy): string {
+  const socketIp = req.socket.remoteAddress?.slice(0, MAX_IP_LENGTH) ?? "unknown";
+  switch (trust.mode) {
+    case "none":
+      return socketIp;
+    case "cloudflare":
+      return headerIp(req, "cf-connecting-ip") ?? socketIp;
+    case "x-real-ip":
+      return headerIp(req, "x-real-ip") ?? socketIp;
+    case "x-forwarded-for":
+      return forwardedForIp(req, trust.hops) ?? socketIp;
+    default:
+      return (
+        headerIp(req, "cf-connecting-ip") ??
+        headerIp(req, "x-real-ip") ??
+        forwardedForIp(req, trust.hops) ??
+        socketIp
+      );
+  }
+}
+
+const LOCALHOST_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
+
+interface CorsPolicy {
+  /** `API_CORS_ORIGINS=*` — allow any browser origin, as the old `cors()` did. */
+  readonly any: boolean;
+  /** Exact origins to allow. Empty = the localhost-only development default. */
+  readonly origins: readonly string[];
+}
+
+/**
+ * Browser origins allowed to READ responses from this port. Comma-separated full
+ * origins (scheme + host + port); `*` restores allow-all. Unset allows only
+ * localhost, which is what local development needs and nothing else: the web app
+ * reaches this API server-to-server via NEST_API_URL, so a browser-facing
+ * deployment of :4000 has to name its origins here.
+ */
+function readCorsPolicy(): CorsPolicy {
+  const raw = process.env.API_CORS_ORIGINS?.trim();
+  if (!raw) return { any: false, origins: [] };
+  if (raw === "*") return { any: true, origins: [] };
+  return {
+    any: false,
+    origins: [
+      ...new Set(
+        raw
+          .split(",")
+          .map((s) => s.trim().toLowerCase().replace(/\/$/, ""))
+          .filter(Boolean),
+      ),
+    ],
+  };
+}
+
+export function corsOriginAllowed(origin: string, policy: CorsPolicy): boolean {
+  if (policy.any) return true;
+  const normalized = origin.trim().toLowerCase();
+  if (policy.origins.length === 0) return LOCALHOST_ORIGIN.test(normalized);
+  return policy.origins.includes(normalized);
+}
+
+/**
+ * A disallowed origin gets no `Access-Control-Allow-Origin` (the browser then
+ * refuses the response) rather than an error — and a request with NO Origin is
+ * never a browser cross-origin read at all, so server-to-server callers (the
+ * Next BFF, curl, health probes) pass through untouched whatever this is set to.
+ */
+function corsOptions(policy: CorsPolicy): CorsOptions {
+  return {
+    origin: (origin, cb) => {
+      if (policy.any) return cb(null, "*");
+      if (!origin) return cb(null, false);
+      return cb(null, corsOriginAllowed(origin, policy) ? origin : false);
+    },
+    methods: ["GET", "HEAD", "POST", "OPTIONS"],
+  };
 }
 
 function classifyUa(ua: string | undefined): "browser" | "bot" | "script" | "unknown" {

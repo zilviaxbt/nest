@@ -1,16 +1,28 @@
 import type { SwapAction } from "@/lib/swap/actions";
 import type { NestExecuteRequest, SwapExecutionResponse } from "@/lib/swap/types";
-import { SwapError } from "../domain/errors";
+import { isSwapError, SwapError } from "../domain/errors";
 import { assertFeeIntegrity } from "../domain/fee-policy";
 import { executionKindFromRouting } from "../domain/route-kind";
 import { validateWalletTransaction } from "../domain/tx-validation";
 import type { StoredSwapQuote, SwapRecord } from "../domain/types";
 import type { SwapProvider } from "../provider/swap-provider";
 import { swapLogger } from "../observability/logger";
-import type { QuoteStore } from "../stores/quote-store";
+import type { QuoteClaimResult, QuoteStore } from "../stores/quote-store";
 import type { SwapRepository } from "../stores/swap-repository";
 import type { ChainedPlanService } from "./chained-plan-service";
 import type { SwapAnalyticsService } from "./swap-analytics-service";
+
+type ClaimRejection = Extract<QuoteClaimResult, { claimed: false }>["reason"];
+
+function claimRejectionError(reason: ClaimRejection): SwapError {
+  if (reason === "EXPIRED") {
+    return new SwapError("QUOTE_EXPIRED", "Quote has expired. Please request a new quote.");
+  }
+  if (reason === "ALREADY_CONSUMED") {
+    return new SwapError("QUOTE_ALREADY_USED", "This quote has already been used.");
+  }
+  return new SwapError("QUOTE_NOT_FOUND", "Quote not found or expired.");
+}
 
 export interface ExecutionServiceDeps {
   provider: SwapProvider;
@@ -46,7 +58,7 @@ export class ExecutionService {
     if (Date.now() > quote.expiresAt) {
       throw new SwapError("QUOTE_EXPIRED", "Quote has expired. Please request a new quote.");
     }
-    // Single-use.
+    // Single-use — cheap early answer; the authoritative check is the claim below.
     if (quote.consumedAt) {
       throw new SwapError("QUOTE_ALREADY_USED", "This quote has already been used.");
     }
@@ -127,23 +139,34 @@ export class ExecutionService {
       };
     }
 
-    // Consume the quote now that we are producing a terminal action.
+    // Consume the quote now that we are producing a terminal action. The claim is
+    // atomic and happens BEFORE the provider builds anything, so two concurrent
+    // executions cannot both mint a signable payload from one quote; the loser is
+    // told QUOTE_ALREADY_USED.
     const now = Date.now();
-    await this.deps.quoteStore.markConsumed(quote.id, now);
+    const claim = await this.deps.quoteStore.claim(quote.id, now);
+    if (!claim.claimed) {
+      throw claimRejectionError(claim.reason);
+    }
 
     const record = this.createRecord(quote, correlationId, now);
     await this.deps.swapRepository.create(record);
 
     let result: SwapExecutionResponse;
-    if (executionKind === "CHAINED") {
-      const plan = await this.deps.chainedPlan.begin(quote, record);
-      record.status = plan.status;
-      await this.deps.swapRepository.update(record);
-      result = { swapId: record.id, status: plan.status, action: plan.action, planId: plan.planId };
-    } else if (executionKind === "UNISWAPX") {
-      result = await this.buildOrderAction(quote, record);
-    } else {
-      result = await this.buildClassicAction(quote, record, req.permitSignature);
+    try {
+      if (executionKind === "CHAINED") {
+        const plan = await this.deps.chainedPlan.begin(quote, record);
+        record.status = plan.status;
+        await this.deps.swapRepository.update(record);
+        result = { swapId: record.id, status: plan.status, action: plan.action, planId: plan.planId };
+      } else if (executionKind === "UNISWAPX") {
+        result = await this.buildOrderAction(quote, record);
+      } else {
+        result = await this.buildClassicAction(quote, record, req.permitSignature);
+      }
+    } catch (e) {
+      await this.abandonClaim(quote.id, record, e);
+      throw e;
     }
 
     this.deps.analytics.increment("execution.built");
@@ -156,6 +179,30 @@ export class ExecutionService {
       provider: this.deps.provider.name,
     });
     return result;
+  }
+
+  /**
+   * The build failed, so nothing signable ever reached the wallet: the quote was
+   * claimed but not spent, and releasing it lets the user retry inside its TTL
+   * rather than being left with a dead quote and no swap. (Ownership, expiry and
+   * fee integrity are all re-checked on that retry.) The half-built record is
+   * closed out here instead of lingering as a non-terminal record the
+   * reconciliation sweep can never resolve — it has no provider handle.
+   */
+  private async abandonClaim(quoteId: string, record: SwapRecord, cause: unknown): Promise<void> {
+    await this.deps.quoteStore.release(quoteId).catch(() => undefined);
+    record.status = "FAILED";
+    record.failureCode = isSwapError(cause) ? cause.code : "EXECUTION_BUILD_FAILED";
+    record.failureMessage = isSwapError(cause)
+      ? cause.message
+      : "Could not build the swap transaction.";
+    await this.deps.swapRepository.update(record).catch(() => undefined);
+    swapLogger.warn("execution.claim_released", {
+      correlationId: record.correlationId,
+      swapId: record.id,
+      quoteId,
+      code: record.failureCode,
+    });
   }
 
   private async buildClassicAction(

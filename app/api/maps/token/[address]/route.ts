@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { indexerTokenMap } from "@/lib/maps/nest-explorer-data";
 import { mockTokenDetails, mockTokenGraph } from "@/lib/maps/mock-data";
 import { resolveMapsSource } from "@/lib/maps/resolve-source";
@@ -12,6 +13,9 @@ export async function GET(
   { params }: { params: Promise<{ address: string }> },
 ) {
   try {
+    const limited = await enforceRateLimit(request, "maps-token", 60);
+    if (limited) return limited;
+
     const { address: raw } = await params;
     const parsed = addressSchema.safeParse(decodeURIComponent(raw));
     if (!parsed.success) {

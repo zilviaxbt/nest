@@ -1,5 +1,10 @@
 import type { StoredSwapQuote } from "../domain/types";
 
+/** Outcome of a single-use claim. Only a claimed quote may build a terminal action. */
+export type QuoteClaimResult =
+  | { claimed: true; quote: StoredSwapQuote }
+  | { claimed: false; reason: "NOT_FOUND" | "EXPIRED" | "ALREADY_CONSUMED" };
+
 /**
  * Short-lived server-side quote storage.
  *
@@ -11,7 +16,14 @@ export interface QuoteStore {
   put(quote: StoredSwapQuote): Promise<void>;
   get(id: string): Promise<StoredSwapQuote | null>;
   update(quote: StoredSwapQuote): Promise<void>;
-  markConsumed(id: string, when: number): Promise<void>;
+  /**
+   * Consume a quote for single use, atomically. Never a read-then-write: two
+   * concurrent executions must not both observe an unconsumed quote, so exactly
+   * one caller may ever be told `claimed`.
+   */
+  claim(id: string, when: number): Promise<QuoteClaimResult>;
+  /** Undo a claim that produced nothing signable, leaving the quote usable. */
+  release(id: string): Promise<void>;
   delete(id: string): Promise<void>;
 }
 
@@ -55,12 +67,27 @@ export class InMemoryQuoteStore implements QuoteStore {
     this.map.set(quote.id, quote);
   }
 
-  async markConsumed(id: string, when: number): Promise<void> {
+  async claim(id: string, when: number): Promise<QuoteClaimResult> {
+    // No `await` in this body, so it runs to completion without interleaving —
+    // that is the atomicity the Redis store gets from SET NX. Expiry is
+    // re-checked here because `update` may have written a stale quote back.
     const q = this.map.get(id);
-    if (q) {
-      q.consumedAt = when;
-      this.map.set(id, q);
+    if (!q) return { claimed: false, reason: "NOT_FOUND" };
+    if (Date.now() > q.expiresAt) {
+      this.map.delete(id);
+      return { claimed: false, reason: "EXPIRED" };
     }
+    if (q.consumedAt) return { claimed: false, reason: "ALREADY_CONSUMED" };
+    q.consumedAt = when;
+    this.map.set(id, q);
+    return { claimed: true, quote: q };
+  }
+
+  async release(id: string): Promise<void> {
+    const q = this.map.get(id);
+    if (!q) return;
+    delete q.consumedAt;
+    this.map.set(id, q);
   }
 
   async delete(id: string): Promise<void> {

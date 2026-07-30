@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getServices } from "@/blockchain";
 import { NestIndexer } from "@/blockchain/adapters/nest-indexer";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 
 const querySchema = z.object({
   address: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
@@ -12,6 +13,9 @@ const querySchema = z.object({
 
 export async function GET(request: NextRequest) {
   try {
+    const limited = await enforceRateLimit(request, "wallet-dex-trades", 60);
+    if (limited) return limited;
+
     const { searchParams } = request.nextUrl;
     const parsed = querySchema.safeParse({
       address: searchParams.get("address") ?? "",

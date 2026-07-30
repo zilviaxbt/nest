@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { getOrSet } from "@/lib/indexer/cache";
 import { assertNotBanned } from "@/lib/moderation/store";
 import { isPremiumBypassEnabled } from "@/lib/premium";
@@ -12,6 +13,9 @@ const querySchema = z.object({
 
 export async function GET(request: NextRequest) {
   try {
+    const limited = await enforceRateLimit(request, "premium-check", 30);
+    if (limited) return limited;
+
     const { searchParams } = request.nextUrl;
     const parsed = querySchema.safeParse({
       address: searchParams.get("address") ?? "",

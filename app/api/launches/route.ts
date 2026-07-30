@@ -3,9 +3,13 @@ import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
 import { getOrSet } from "@/lib/indexer/cache";
 import { publicCache } from "@/lib/http/cache-headers";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 
 export async function GET(request: NextRequest) {
   try {
+    const limited = await enforceRateLimit(request, "launches", 60);
+    if (limited) return limited;
+
     const diagnostic = request.nextUrl.searchParams.get("diagnostic") === "1";
     const launches = await getOrSet(
       "launches:list",
