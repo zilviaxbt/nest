@@ -1,3 +1,16 @@
+/**
+ * Guild persistence: guilds, invites and join requests.
+ * Redis when configured; JSON file fallback for local/dev.
+ *
+ * `isGuildMember` is synchronous because it sits under the chat write path via
+ * `canPostToGuildRoom`, so the synchronous readers serve a process snapshot that
+ * is refreshed in the background: a membership change made on one replica lands
+ * on the others within CACHE_TTL_MS. Everything already asynchronous
+ * (`getGuildStatus` and the mutations) reads the authoritative copy directly.
+ *
+ * Server-only — do not import from client components.
+ */
+
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
@@ -14,8 +27,20 @@ import { GUILD_MAX_MEMBERS, GUILD_MAX_NAME_LENGTH, GUILD_MIN_NEST_USD } from "./
 import { checkGuildCreateEligibility, normalizeGuildAddress } from "./eligibility";
 import { guildChatRoomId } from "./chat";
 import { nestDataDir, nestDataFile } from "@/lib/moderation/store";
+import { ensureRedis, isRedisConfigured } from "@/lib/redis";
+
+const REDIS_KEY = "guild:store";
+/** How long a synchronous read may serve the snapshot before refreshing it. */
+const CACHE_TTL_MS = 5_000;
 
 let writeChain: Promise<void> = Promise.resolve();
+let cache: GuildStoreData | null = null;
+let cacheCheckedAt = 0;
+/** Bumped by every local write so a slower background refresh cannot undo it. */
+let writeVersion = 0;
+let refreshInFlight: Promise<void> | null = null;
+/** Redis is seeded from the legacy JSON file once per process. */
+let seeded = false;
 
 function dataFile(): string {
   return nestDataFile("guilds.json");
@@ -25,16 +50,19 @@ function emptyStore(): GuildStoreData {
   return { guilds: [], invites: [], joinRequests: [] };
 }
 
-function loadStore(): GuildStoreData {
+function normalizeStore(parsed: GuildStoreData): GuildStoreData {
+  return {
+    guilds: Array.isArray(parsed.guilds) ? parsed.guilds : [],
+    invites: Array.isArray(parsed.invites) ? parsed.invites : [],
+    joinRequests: Array.isArray(parsed.joinRequests) ? parsed.joinRequests : [],
+  };
+}
+
+function loadFile(): GuildStoreData {
   const file = dataFile();
   if (!existsSync(file)) return emptyStore();
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as GuildStoreData;
-    return {
-      guilds: Array.isArray(parsed.guilds) ? parsed.guilds : [],
-      invites: Array.isArray(parsed.invites) ? parsed.invites : [],
-      joinRequests: Array.isArray(parsed.joinRequests) ? parsed.joinRequests : [],
-    };
+    return normalizeStore(JSON.parse(readFileSync(file, "utf8")) as GuildStoreData);
   } catch {
     return emptyStore();
   }
@@ -49,13 +77,106 @@ function persist(data: GuildStoreData): void {
   renameSync(tmp, file);
 }
 
-function withWriteLock<T>(fn: () => T): Promise<T> {
+function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
   const run = writeChain.then(fn);
   writeChain = run.then(
     () => undefined,
     () => undefined,
   );
   return run;
+}
+
+function cacheSnapshot(data: GuildStoreData): void {
+  cache = data;
+  cacheCheckedAt = Date.now();
+}
+
+async function readFromRedis(): Promise<GuildStoreData | null> {
+  if (!isRedisConfigured()) return null;
+  const redis = await ensureRedis();
+  if (!redis) return null;
+
+  const raw = await redis.get(REDIS_KEY);
+  if (raw) {
+    seeded = true;
+    try {
+      return normalizeStore(JSON.parse(raw) as GuildStoreData);
+    } catch {
+      return null;
+    }
+  }
+
+  // Nothing in Redis yet: adopt whatever the legacy file holds, once per process.
+  const fromFile = loadFile();
+  if (seeded) return fromFile;
+  seeded = true;
+  if (fromFile.guilds.length > 0 || fromFile.invites.length > 0 || fromFile.joinRequests.length > 0) {
+    await redis.set(REDIS_KEY, JSON.stringify(fromFile), "NX");
+  }
+  return fromFile;
+}
+
+/** Authoritative copy: Redis when it answers, the mirror file otherwise. */
+async function loadLatest(): Promise<GuildStoreData> {
+  return (await readFromRedis()) ?? loadFile();
+}
+
+function refresh(): Promise<void> {
+  if (refreshInFlight) return refreshInFlight;
+  const version = writeVersion;
+  const run = loadLatest()
+    .then((data) => {
+      if (version === writeVersion) cacheSnapshot(data);
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      // Back off even when the read failed, so a hot sync path cannot spin on
+      // an unreachable Redis.
+      cacheCheckedAt = Date.now();
+      refreshInFlight = null;
+    });
+  refreshInFlight = run;
+  return run;
+}
+
+function snapshot(): GuildStoreData {
+  const current = cache;
+  if (current === null) {
+    // First touch in this process: the file is the only copy readable
+    // synchronously, and the refresh replaces it with the Redis copy.
+    const seed = loadFile();
+    cacheSnapshot(seed);
+    void refresh();
+    return seed;
+  }
+  if (Date.now() - cacheCheckedAt >= CACHE_TTL_MS) void refresh();
+  return current;
+}
+
+async function commit(data: GuildStoreData): Promise<void> {
+  if (isRedisConfigured()) {
+    const redis = await ensureRedis();
+    if (redis) {
+      await redis.set(REDIS_KEY, JSON.stringify(data));
+      seeded = true;
+      // Best-effort mirror to the legacy file for local inspection / fallback.
+      try {
+        persist(data);
+      } catch {
+        /* mirror only */
+      }
+      writeVersion += 1;
+      cacheSnapshot(data);
+      return;
+    }
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("Guild storage unavailable");
+    }
+  }
+
+  persist(data);
+  writeVersion += 1;
+  cacheSnapshot(data);
 }
 
 function normalizeName(name: string): string {
@@ -85,12 +206,12 @@ function toMemberView(guild: Guild, address: string): GuildMemberView {
 
 export function getGuildForMember(address: string): Guild | null {
   const normalized = normalizeGuildAddress(address);
-  return findMemberGuild(loadStore(), normalized) ?? null;
+  return findMemberGuild(snapshot(), normalized) ?? null;
 }
 
 export function isGuildMember(guildId: string, address: string): boolean {
   const normalized = normalizeGuildAddress(address);
-  const guild = findGuild(loadStore(), guildId);
+  const guild = findGuild(snapshot(), guildId);
   if (!guild) return false;
   return guild.members.some((m) => m.toLowerCase() === normalized.toLowerCase());
 }
@@ -98,7 +219,7 @@ export function isGuildMember(guildId: string, address: string): boolean {
 export function searchGuilds(query: string, limit = 20): GuildPublicSummary[] {
   const q = query.trim().toLowerCase();
   if (!q) return [];
-  return loadStore()
+  return snapshot()
     .guilds.filter((g) => g.name.toLowerCase().includes(q))
     .slice(0, limit)
     .map((g) => ({ id: g.id, name: g.name, memberCount: g.members.length }));
@@ -106,7 +227,7 @@ export function searchGuilds(query: string, limit = 20): GuildPublicSummary[] {
 
 /** Full guild directory (moderator tooling). */
 export function listGuilds(limit = 200): GuildPublicSummary[] {
-  return loadStore()
+  return snapshot()
     .guilds.slice()
     .sort((a, b) => a.name.localeCompare(b.name))
     .slice(0, Math.min(Math.max(limit, 1), 500))
@@ -116,7 +237,7 @@ export function listGuilds(limit = 200): GuildPublicSummary[] {
 export async function getGuildStatus(address: string): Promise<GuildStatusResponse> {
   const normalized = normalizeGuildAddress(address);
   const eligibility = await checkGuildCreateEligibility(normalized);
-  const data = loadStore();
+  const data = await loadLatest();
   const guild = findMemberGuild(data, normalized) ?? null;
 
   const pendingInvites = data.invites
@@ -179,8 +300,8 @@ export async function createGuild(address: string, name: string): Promise<GuildM
     throw new Error(`Hold at least $${GUILD_MIN_NEST_USD} in $NEST to create a guild`);
   }
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     if (findMemberGuild(data, normalized)) throw new Error("Leave your current guild first");
     if (data.guilds.some((g) => g.createdBy.toLowerCase() === normalized.toLowerCase())) {
       throw new Error("You already created a guild");
@@ -197,7 +318,7 @@ export async function createGuild(address: string, name: string): Promise<GuildM
       members: [normalized],
     };
     data.guilds.push(guild);
-    persist(data);
+    await commit(data);
     return toMemberView(guild, normalized);
   });
 }
@@ -211,8 +332,8 @@ export async function inviteToGuild(
   const to = normalizeGuildAddress(toAddress);
   if (from.toLowerCase() === to.toLowerCase()) throw new Error("Cannot invite yourself");
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const guild = findGuild(data, guildId);
     if (!guild) throw new Error("Guild not found");
     if (guild.createdBy.toLowerCase() !== from.toLowerCase()) {
@@ -238,7 +359,7 @@ export async function inviteToGuild(
       status: "pending",
     };
     data.invites.push(invite);
-    persist(data);
+    await commit(data);
     return invite;
   });
 }
@@ -250,8 +371,8 @@ export async function respondToInvite(
 ): Promise<GuildMemberView | null> {
   const normalized = normalizeGuildAddress(address);
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const invite = data.invites.find((i) => i.id === inviteId);
     if (!invite) throw new Error("Invite not found");
     if (invite.toAddress.toLowerCase() !== normalized.toLowerCase()) {
@@ -261,7 +382,7 @@ export async function respondToInvite(
 
     invite.status = accept ? "accepted" : "declined";
     if (!accept) {
-      persist(data);
+      await commit(data);
       return null;
     }
 
@@ -272,7 +393,7 @@ export async function respondToInvite(
     if (!guild.members.some((m) => m.toLowerCase() === normalized.toLowerCase())) {
       guild.members.push(normalized);
     }
-    persist(data);
+    await commit(data);
     return toMemberView(guild, normalized);
   });
 }
@@ -280,8 +401,8 @@ export async function respondToInvite(
 export async function requestJoinGuild(address: string, guildId: string): Promise<GuildJoinRequest> {
   const normalized = normalizeGuildAddress(address);
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const guild = findGuild(data, guildId);
     if (!guild) throw new Error("Guild not found");
     if (findMemberGuild(data, normalized)) throw new Error("Leave your current guild first");
@@ -313,7 +434,7 @@ export async function requestJoinGuild(address: string, guildId: string): Promis
       status: "pending",
     };
     data.joinRequests.push(request);
-    persist(data);
+    await commit(data);
     return request;
   });
 }
@@ -325,8 +446,8 @@ export async function respondToJoinRequest(
 ): Promise<GuildMemberView | null> {
   const founder = normalizeGuildAddress(founderAddress);
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const request = data.joinRequests.find((r) => r.id === requestId);
     if (!request) throw new Error("Join request not found");
     if (request.status !== "pending") throw new Error("Join request is no longer pending");
@@ -339,7 +460,7 @@ export async function respondToJoinRequest(
 
     request.status = accept ? "accepted" : "declined";
     if (!accept) {
-      persist(data);
+      await commit(data);
       return null;
     }
 
@@ -350,7 +471,7 @@ export async function respondToJoinRequest(
     if (!guild.members.some((m) => m.toLowerCase() === request.fromAddress.toLowerCase())) {
       guild.members.push(request.fromAddress);
     }
-    persist(data);
+    await commit(data);
     return toMemberView(guild, founder);
   });
 }
@@ -358,8 +479,8 @@ export async function respondToJoinRequest(
 export async function leaveGuild(address: string): Promise<void> {
   const normalized = normalizeGuildAddress(address);
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const guild = findMemberGuild(data, normalized);
     if (!guild) throw new Error("You are not in a guild");
 
@@ -373,6 +494,6 @@ export async function leaveGuild(address: string): Promise<void> {
       guild.createdBy = guild.members[0]!;
     }
 
-    persist(data);
+    await commit(data);
   });
 }

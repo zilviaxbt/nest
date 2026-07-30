@@ -1,3 +1,15 @@
+/**
+ * Social persistence: DM privacy settings, the friend graph and friend requests.
+ * Redis when configured; JSON file fallback for local/dev.
+ *
+ * `canReceiveDmFrom` is synchronous because it sits under the chat write path
+ * via `canPostToDmRoom`, so the synchronous readers serve a process snapshot
+ * that is refreshed in the background: a change made on one replica lands on the
+ * others within CACHE_TTL_MS. Writes always go through Redis, so nothing is lost.
+ *
+ * Server-only — do not import from client components.
+ */
+
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
@@ -11,10 +23,22 @@ import type {
 } from "./types";
 import { normalizeSocialAddress } from "./dm";
 import { nestDataDir, nestDataFile } from "@/lib/moderation/store";
+import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 
 const DEFAULT_MESSAGE_PRIVACY: MessagePrivacy = "everyone";
 
+const REDIS_KEY = "social:store";
+/** How long a synchronous read may serve the snapshot before refreshing it. */
+const CACHE_TTL_MS = 5_000;
+
 let writeChain: Promise<void> = Promise.resolve();
+let cache: SocialStoreData | null = null;
+let cacheCheckedAt = 0;
+/** Bumped by every local write so a slower background refresh cannot undo it. */
+let writeVersion = 0;
+let refreshInFlight: Promise<void> | null = null;
+/** Redis is seeded from the legacy JSON file once per process. */
+let seeded = false;
 
 function dataFile(): string {
   return nestDataFile("social.json");
@@ -24,16 +48,19 @@ function emptyStore(): SocialStoreData {
   return { settings: [], friendships: [], friendRequests: [] };
 }
 
-function loadStore(): SocialStoreData {
+function normalizeStore(parsed: SocialStoreData): SocialStoreData {
+  return {
+    settings: Array.isArray(parsed.settings) ? parsed.settings : [],
+    friendships: Array.isArray(parsed.friendships) ? parsed.friendships : [],
+    friendRequests: Array.isArray(parsed.friendRequests) ? parsed.friendRequests : [],
+  };
+}
+
+function loadFile(): SocialStoreData {
   const file = dataFile();
   if (!existsSync(file)) return emptyStore();
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as SocialStoreData;
-    return {
-      settings: Array.isArray(parsed.settings) ? parsed.settings : [],
-      friendships: Array.isArray(parsed.friendships) ? parsed.friendships : [],
-      friendRequests: Array.isArray(parsed.friendRequests) ? parsed.friendRequests : [],
-    };
+    return normalizeStore(JSON.parse(readFileSync(file, "utf8")) as SocialStoreData);
   } catch {
     return emptyStore();
   }
@@ -48,13 +75,110 @@ function persist(data: SocialStoreData): void {
   renameSync(tmp, file);
 }
 
-function withWriteLock<T>(fn: () => T): Promise<T> {
+function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
   const run = writeChain.then(fn);
   writeChain = run.then(
     () => undefined,
     () => undefined,
   );
   return run;
+}
+
+function cacheSnapshot(data: SocialStoreData): void {
+  cache = data;
+  cacheCheckedAt = Date.now();
+}
+
+async function readFromRedis(): Promise<SocialStoreData | null> {
+  if (!isRedisConfigured()) return null;
+  const redis = await ensureRedis();
+  if (!redis) return null;
+
+  const raw = await redis.get(REDIS_KEY);
+  if (raw) {
+    seeded = true;
+    try {
+      return normalizeStore(JSON.parse(raw) as SocialStoreData);
+    } catch {
+      return null;
+    }
+  }
+
+  // Nothing in Redis yet: adopt whatever the legacy file holds, once per process.
+  const fromFile = loadFile();
+  if (seeded) return fromFile;
+  seeded = true;
+  if (
+    fromFile.settings.length > 0 ||
+    fromFile.friendships.length > 0 ||
+    fromFile.friendRequests.length > 0
+  ) {
+    await redis.set(REDIS_KEY, JSON.stringify(fromFile), "NX");
+  }
+  return fromFile;
+}
+
+/** Authoritative copy: Redis when it answers, the mirror file otherwise. */
+async function loadLatest(): Promise<SocialStoreData> {
+  return (await readFromRedis()) ?? loadFile();
+}
+
+function refresh(): Promise<void> {
+  if (refreshInFlight) return refreshInFlight;
+  const version = writeVersion;
+  const run = loadLatest()
+    .then((data) => {
+      if (version === writeVersion) cacheSnapshot(data);
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      // Back off even when the read failed, so a hot sync path cannot spin on
+      // an unreachable Redis.
+      cacheCheckedAt = Date.now();
+      refreshInFlight = null;
+    });
+  refreshInFlight = run;
+  return run;
+}
+
+function snapshot(): SocialStoreData {
+  const current = cache;
+  if (current === null) {
+    // First touch in this process: the file is the only copy readable
+    // synchronously, and the refresh replaces it with the Redis copy.
+    const seed = loadFile();
+    cacheSnapshot(seed);
+    void refresh();
+    return seed;
+  }
+  if (Date.now() - cacheCheckedAt >= CACHE_TTL_MS) void refresh();
+  return current;
+}
+
+async function commit(data: SocialStoreData): Promise<void> {
+  if (isRedisConfigured()) {
+    const redis = await ensureRedis();
+    if (redis) {
+      await redis.set(REDIS_KEY, JSON.stringify(data));
+      seeded = true;
+      // Best-effort mirror to the legacy file for local inspection / fallback.
+      try {
+        persist(data);
+      } catch {
+        /* mirror only */
+      }
+      writeVersion += 1;
+      cacheSnapshot(data);
+      return;
+    }
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("Friends storage unavailable");
+    }
+  }
+
+  persist(data);
+  writeVersion += 1;
+  cacheSnapshot(data);
 }
 
 function getSettingsRecord(data: SocialStoreData, address: string): UserSocialSettings {
@@ -68,19 +192,24 @@ function getSettingsRecord(data: SocialStoreData, address: string): UserSocialSe
   };
 }
 
+/** Both addresses already lowercased. */
+function hasFriendship(data: SocialStoreData, a: string, b: string): boolean {
+  return data.friendships.some(
+    (f) =>
+      (f.userA.toLowerCase() === a && f.userB.toLowerCase() === b) ||
+      (f.userA.toLowerCase() === b && f.userB.toLowerCase() === a),
+  );
+}
+
 export function getUserSettings(address: string): UserSocialSettings {
-  return getSettingsRecord(loadStore(), address);
+  return getSettingsRecord(snapshot(), address);
 }
 
 export function areFriends(addressA: string, addressB: string): boolean {
   const a = normalizeSocialAddress(addressA).toLowerCase();
   const b = normalizeSocialAddress(addressB).toLowerCase();
   if (a === b) return false;
-  return loadStore().friendships.some(
-    (f) =>
-      (f.userA.toLowerCase() === a && f.userB.toLowerCase() === b) ||
-      (f.userA.toLowerCase() === b && f.userB.toLowerCase() === a),
-  );
+  return hasFriendship(snapshot(), a, b);
 }
 
 export function canReceiveDmFrom(recipientAddress: string, senderAddress: string): boolean {
@@ -95,9 +224,8 @@ export function canReceiveDmFrom(recipientAddress: string, senderAddress: string
   return true;
 }
 
-export function getFriendsStatus(address: string): FriendsStatusResponse {
+function buildFriendsStatus(data: SocialStoreData, address: string): FriendsStatusResponse {
   const normalized = normalizeSocialAddress(address);
-  const data = loadStore();
   const settings = getSettingsRecord(data, normalized);
 
   const friends = data.friendships
@@ -123,6 +251,10 @@ export function getFriendsStatus(address: string): FriendsStatusResponse {
   return { settings, friends, incomingRequests, outgoingRequests };
 }
 
+export function getFriendsStatus(address: string): FriendsStatusResponse {
+  return buildFriendsStatus(snapshot(), address);
+}
+
 export async function updateUserSettings(
   address: string,
   messagePrivacy: MessagePrivacy,
@@ -132,8 +264,8 @@ export async function updateUserSettings(
     throw new Error("Invalid message privacy setting");
   }
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const next: UserSocialSettings = {
       address: normalized,
       messagePrivacy,
@@ -143,7 +275,7 @@ export async function updateUserSettings(
       ...data.settings.filter((s) => s.address.toLowerCase() !== normalized.toLowerCase()),
       next,
     ];
-    persist(data);
+    await commit(data);
     return next;
   });
 }
@@ -153,9 +285,9 @@ export async function sendFriendRequest(fromAddress: string, toAddress: string):
   const to = normalizeSocialAddress(toAddress);
   if (from.toLowerCase() === to.toLowerCase()) throw new Error("Cannot add yourself");
 
-  return withWriteLock(() => {
-    const data = loadStore();
-    if (areFriends(from, to)) throw new Error("Already friends");
+  return withWriteLock(async () => {
+    const data = await loadLatest();
+    if (hasFriendship(data, from.toLowerCase(), to.toLowerCase())) throw new Error("Already friends");
 
     const reversePending = data.friendRequests.find(
       (r) =>
@@ -183,7 +315,7 @@ export async function sendFriendRequest(fromAddress: string, toAddress: string):
       status: "pending",
     };
     data.friendRequests.push(request);
-    persist(data);
+    await commit(data);
     return request;
   });
 }
@@ -208,8 +340,8 @@ export async function respondToFriendRequest(
 ): Promise<FriendsStatusResponse | null> {
   const normalized = normalizeSocialAddress(address);
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const request = data.friendRequests.find((r) => r.id === requestId);
     if (!request) throw new Error("Friend request not found");
     if (request.toAddress.toLowerCase() !== normalized.toLowerCase()) {
@@ -219,12 +351,14 @@ export async function respondToFriendRequest(
 
     request.status = accept ? "accepted" : "declined";
     if (accept) {
-      if (!areFriends(request.fromAddress, request.toAddress)) {
+      if (
+        !hasFriendship(data, request.fromAddress.toLowerCase(), request.toAddress.toLowerCase())
+      ) {
         addFriendship(data, request.fromAddress, request.toAddress);
       }
     }
-    persist(data);
-    return accept ? getFriendsStatus(normalized) : null;
+    await commit(data);
+    return accept ? buildFriendsStatus(data, normalized) : null;
   });
 }
 
@@ -232,8 +366,8 @@ export async function removeFriend(address: string, friendAddress: string): Prom
   const normalized = normalizeSocialAddress(address);
   const friend = normalizeSocialAddress(friendAddress);
 
-  return withWriteLock(() => {
-    const data = loadStore();
+  return withWriteLock(async () => {
+    const data = await loadLatest();
     const before = data.friendships.length;
     data.friendships = data.friendships.filter(
       (f) =>
@@ -245,6 +379,6 @@ export async function removeFriend(address: string, friendAddress: string): Prom
         ),
     );
     if (data.friendships.length === before) throw new Error("Not friends with that wallet");
-    persist(data);
+    await commit(data);
   });
 }
