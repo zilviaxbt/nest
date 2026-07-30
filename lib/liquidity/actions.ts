@@ -39,7 +39,33 @@ import {
 
 const MAX_UINT128 = (1n << 128n) - 1n;
 
-function publicClient(): PublicClient {
+/**
+ * The chain reads this module performs. Narrower than PublicClient on purpose: it
+ * is the whole surface a caller has to stand in for, which is what makes the
+ * fund-moving logic here testable.
+ */
+export type LiquidityReadClient = Pick<
+  PublicClient,
+  "readContract" | "simulateContract" | "getTransactionReceipt"
+>;
+
+let readClientOverride: LiquidityReadClient | null = null;
+
+/**
+ * Replaces the read client. Exists so the guards on this path — pool identity,
+ * decimals, expected burn amounts — can be tested without a chain; every one of
+ * them is a check that stands between a user and a wrong transaction, so "it was
+ * untestable" is not an acceptable reason for them to be unverified.
+ *
+ * Pass null to restore the real client.
+ */
+export function setLiquidityReadClient(client: LiquidityReadClient | null): void {
+  readClientOverride = client;
+  decimalsCache.clear();
+}
+
+function publicClient(): LiquidityReadClient {
+  if (readClientOverride) return readClientOverride;
   const existing = getRpcClient(ROBINHOOD_CHAIN_ID);
   if (existing) return existing;
   const url =
@@ -547,7 +573,7 @@ const decimalsCache = new Map<string, number>();
  * and the slippage minimums inflate together, the pool ratio still matches, and
  * the transaction succeeds.
  */
-async function tokenDecimals(token: Address): Promise<number> {
+export async function tokenDecimals(token: Address): Promise<number> {
   const key = token.toLowerCase();
   const cached = decimalsCache.get(key);
   if (cached != null) return cached;
@@ -596,7 +622,7 @@ async function tokenDecimals(token: Address): Promise<number> {
  * Checking the factory field on the pool DTO would not be enough: the dexscreener
  * adapter reports `factory: ""` for every pool. So ask the factory instead.
  */
-async function assertPoolIdentity(opts: {
+export async function assertPoolIdentity(opts: {
   version: "v2" | "v3";
   poolAddress: Address;
   tokenA: Address;
@@ -657,7 +683,7 @@ async function assertPoolIdentity(opts: {
  * skewed side, then restore. Quoting the expected amounts here is what lets the
  * router reject that.
  */
-async function expectedV2Burn(
+export async function expectedV2Burn(
   pair: Address,
   liq: bigint
 ): Promise<{ token0: Address; amount0: bigint; amount1: bigint }> {
