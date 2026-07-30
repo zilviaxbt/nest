@@ -352,3 +352,37 @@ export const V2_PAIR_ABI = [
     ],
   },
 ] as const;
+
+/**
+ * Factory reads used to prove a pool's identity before a deposit or withdrawal.
+ *
+ * The routers resolve the pool from the token pair themselves, so without these
+ * the app cannot tell whether the pool a user selected is the pool their funds
+ * will actually reach.
+ */
+export const V2_FACTORY_ABI = [
+  {
+    type: "function",
+    name: "getPair",
+    stateMutability: "view",
+    inputs: [
+      { name: "tokenA", type: "address" },
+      { name: "tokenB", type: "address" },
+    ],
+    outputs: [{ type: "address" }],
+  },
+] as const;
+
+export const V3_FACTORY_ABI = [
+  {
+    type: "function",
+    name: "getPool",
+    stateMutability: "view",
+    inputs: [
+      { name: "tokenA", type: "address" },
+      { name: "tokenB", type: "address" },
+      { name: "fee", type: "uint24" },
+    ],
+    outputs: [{ type: "address" }],
+  },
+] as const;

@@ -21,14 +21,18 @@ import { ensureTargetChain, TARGET_CHAIN } from "@/lib/wallet/chain";
 import {
   ERC20_ABI,
   NFPM_ABI,
+  V2_FACTORY_ABI,
   V2_PAIR_ABI,
   V2_ROUTER_ABI,
+  V3_FACTORY_ABI,
   V3_POOL_ABI,
 } from "./abis";
 import {
   fullRangeTicks,
   RH_CHAIN_ID,
+  V2_FACTORY,
   V2_ROUTER,
+  V3_FACTORY,
   V3_POSITION_MANAGER,
   WETH_ADDRESS,
 } from "./constants";
@@ -48,9 +52,9 @@ function publicClient(): PublicClient {
  * Slippage tolerance is a loss ceiling, so it needs its own ceiling: at 10000 bps
  * the minimum-out becomes 0 and the caller is back to accepting any price at all.
  */
-const MAX_SLIPPAGE_BPS = 5_000;
+export const MAX_SLIPPAGE_BPS = 5_000;
 
-function minBpsFor(slippageBps: number): bigint {
+export function minBpsFor(slippageBps: number): bigint {
   const clamped = Math.min(MAX_SLIPPAGE_BPS, Math.max(0, Math.floor(slippageBps)));
   return BigInt(10_000 - clamped);
 }
@@ -282,10 +286,18 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
   if (amtA <= 0n || amtB <= 0n) throw new Error("Enter amounts for both tokens");
 
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
-  const minBps = BigInt(10_000 - slippageBps);
+  const minBps = minBpsFor(slippageBps);
 
   if (version === "v3") {
     const fee = params.fee ?? (await readPoolFee(params.poolAddress));
+    await assertPoolIdentity({
+      version,
+      poolAddress: params.poolAddress,
+      tokenA,
+      tokenB,
+      fee,
+      requireLiquidity: true,
+    });
     const { token0, token1, flipped } = sortTokens(tokenA, tokenB);
     const amount0Desired = flipped ? amtB : amtA;
     const amount1Desired = flipped ? amtA : amtB;
@@ -349,6 +361,14 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
   }
 
   // V2
+  await assertPoolIdentity({
+    version,
+    poolAddress: params.poolAddress,
+    tokenA,
+    tokenB,
+    requireLiquidity: true,
+  });
+
   const aIsWeth = tokenA.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const bIsWeth = tokenB.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const amountAMin = (amtA * minBps) / 10_000n;
@@ -482,6 +502,85 @@ export type RemoveV2Params = {
   slippageBps?: number;
 };
 
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+function sameAddress(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+/**
+ * Proves that the pool the user selected is the pool their funds will reach.
+ *
+ * Both routers resolve the target pool from the token pair themselves — the v2
+ * router through its own immutable factory, and NFPM.mint from
+ * (token0, token1, fee) — so neither takes the pool address the UI displayed.
+ * Nothing previously reconciled the two, and three things make them diverge:
+ *
+ *  - The chain runs more than one v2 factory (backend/.env configures two), and
+ *    `pairVersion` labels anything that is not the known v3 factory as "v2", so a
+ *    second-DEX pool routes to this one hardcoded router.
+ *  - `UniswapV2Router02._addLiquidity` CREATES the pair when the factory has none,
+ *    and with zero reserves it accepts the desired amounts verbatim — so the
+ *    slippage minimums are trivially satisfied and the depositor silently becomes
+ *    the sole LP of a fresh pool priced at whatever they typed.
+ *  - For v3 the `fee` argument is the pool selector, and it arrives from UI state
+ *    that falls back to 3000 whenever the on-chain read fails.
+ *
+ * Checking the factory field on the pool DTO would not be enough: the dexscreener
+ * adapter reports `factory: ""` for every pool. So ask the factory instead.
+ */
+async function assertPoolIdentity(opts: {
+  version: "v2" | "v3";
+  poolAddress: Address;
+  tokenA: Address;
+  tokenB: Address;
+  fee?: number;
+  /** Adds require an existing, funded pool; withdrawals only require identity. */
+  requireLiquidity: boolean;
+}): Promise<void> {
+  const client = publicClient();
+  const { token0, token1 } = sortTokens(opts.tokenA, opts.tokenB);
+
+  const resolved = (
+    opts.version === "v3"
+      ? await client.readContract({
+          address: V3_FACTORY,
+          abi: V3_FACTORY_ABI,
+          functionName: "getPool",
+          args: [token0, token1, opts.fee ?? 0],
+        })
+      : await client.readContract({
+          address: V2_FACTORY,
+          abi: V2_FACTORY_ABI,
+          functionName: "getPair",
+          args: [token0, token1],
+        })
+  ) as Address;
+
+  if (sameAddress(resolved, ZERO_ADDRESS)) {
+    throw new Error(
+      "No pool exists for this pair on the supported DEX. Adding liquidity here " +
+        "would create a new pool and set its starting price, which this app does not do.",
+    );
+  }
+  if (!sameAddress(resolved, opts.poolAddress)) {
+    throw new Error(
+      "This pool belongs to a different DEX than the one this app can route to, so " +
+        "your funds would go to another pool. Not submitting.",
+    );
+  }
+  if (opts.requireLiquidity && opts.version === "v2") {
+    const [reserve0, reserve1] = (await client.readContract({
+      address: opts.poolAddress,
+      abi: V2_PAIR_ABI,
+      functionName: "getReserves",
+    })) as readonly [bigint, bigint, number];
+    if (reserve0 <= 0n || reserve1 <= 0n) {
+      throw new Error("This pool has no liquidity, so there is no price to deposit at.");
+    }
+  }
+}
+
 /**
  * What burning `liq` LP would return at the pair's current reserves, keyed to the
  * pair's own token0/token1 ordering.
@@ -527,6 +626,17 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
       ? params.liquidity
       : (params.liquidity * BigInt(pct)) / 100n;
   if (liq <= 0n) throw new Error("Nothing to remove");
+
+  // Withdrawals route through the same router, so the same mismatch applies: the
+  // router would resolve a different pair and the transfer would revert after the
+  // LP approval had already been mined.
+  await assertPoolIdentity({
+    version: "v2",
+    poolAddress: pair,
+    tokenA,
+    tokenB,
+    requireLiquidity: false,
+  });
 
   await ensureApproval(provider, owner, pair, V2_ROUTER, liq);
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
