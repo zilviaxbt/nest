@@ -1,5 +1,6 @@
 import cors, { type CorsOptions } from "cors";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import { timingSafeEqual } from "node:crypto";
 import type { Server } from "node:http";
 
 import type { IChainClient, ILifecycle, ILogger, IMetrics } from "../interfaces";
@@ -16,7 +17,8 @@ import { createExplorerRouter } from "./explorerRoutes";
  * REST API the frontend consumes. All data is served from our own database, so
  * the frontend never hits DexScreener/CoinGecko and never gets rate-limited.
  *
- * Endpoints (all under /api):
+ * Endpoints (all under /api; everything but /health sits behind the optional
+ * API_AUTH_TOKEN gate — see {@link readAuthPolicy}):
  *   GET /health
  *   GET /stats
  *   GET /tokens?limit
@@ -55,6 +57,7 @@ export class ApiServer implements ILifecycle {
   private statsRefreshing = false;
   private readonly corsPolicy: CorsPolicy;
   private readonly proxyTrust: ProxyTrustPolicy;
+  private readonly authPolicy: AuthPolicy;
 
   constructor(
     private readonly config: AppConfig,
@@ -70,11 +73,13 @@ export class ApiServer implements ILifecycle {
     this.logger = logger.child("api");
     this.corsPolicy = readCorsPolicy();
     this.proxyTrust = readProxyTrust();
+    this.authPolicy = readAuthPolicy();
     this.app = express();
     this.app.use(cors(corsOptions(this.corsPolicy)));
     this.app.use(express.json());
     if (this.metrics) this.app.use(this.metricsMiddleware());
     this.app.use(this.rateLimiter());
+    this.app.use(this.authGate());
     this.registerRoutes();
   }
 
@@ -119,6 +124,26 @@ export class ApiServer implements ILifecycle {
         return;
       }
       next();
+    };
+  }
+
+  /**
+   * Shared-secret gate, off unless API_AUTH_TOKEN is set — see
+   * {@link readAuthPolicy} for why unset means open here.
+   *
+   * Registered after the limiter so a flood of unauthenticated requests is
+   * capped before it is rejected, and after the metrics middleware so 401s show
+   * up as errors on the ops dashboard rather than vanishing. CORS preflights
+   * never reach it: `cors()` answers OPTIONS itself, which matters because a
+   * browser cannot attach a custom header to a preflight.
+   */
+  private authGate() {
+    return (req: Request, res: Response, next: NextFunction): void => {
+      if (HEALTH_PATH.test(req.path) || apiAuthAllowed(req, this.authPolicy)) {
+        next();
+        return;
+      }
+      res.status(401).json({ error: "unauthorized" });
     };
   }
 
@@ -560,6 +585,11 @@ export class ApiServer implements ILifecycle {
               ? this.corsPolicy.origins.join(",")
               : "localhost",
           trustProxyHeaders: this.proxyTrust.mode,
+          auth: !this.authPolicy.token
+            ? "open"
+            : this.authPolicy.allowLoopback
+              ? "token (loopback exempt)"
+              : "token",
         });
         resolve();
       });
@@ -681,6 +711,71 @@ export function clientIp(req: Request, trust: ProxyTrustPolicy): string {
         socketIp
       );
   }
+}
+
+/** Liveness probes must never hold the secret. Express matches the route either way. */
+const HEALTH_PATH = /^\/api\/health\/?$/;
+
+/** Same convention as the monitoring server's `x-nest-ops-token` ingest header. */
+const API_AUTH_HEADER = "x-nest-api-token";
+
+/** A guessable secret is worse than none — it only looks shut. */
+const MIN_AUTH_TOKEN_LENGTH = 16;
+
+const LOOPBACK_ADDRESS = /^(::1|(::ffff:)?127\.\d+\.\d+\.\d+)$/;
+
+interface AuthPolicy {
+  /** Unset = gate disabled, every caller allowed through. */
+  readonly token: string | undefined;
+  readonly allowLoopback: boolean;
+}
+
+/**
+ * Optional shared secret every `/api` caller must present in `x-nest-api-token`,
+ * mirroring the `x-nest-ops-token` convention of the monitoring ingest routes.
+ *
+ * Unset means OPEN, deliberately — not copied from that server, where an unset
+ * token leaving *writes* unauthenticated is a real hole. This surface is
+ * read-only public market data; the risk it carries is that reaching :4000
+ * directly routes around the Next.js layer's rate limits and caches, not
+ * disclosure. And the Next server fetches `NEST_API_URL` with no secret today,
+ * so a closed default would take every current deployment offline the moment it
+ * upgraded. Turn the gate on once :4000 is reachable beyond its own host.
+ *
+ * API_AUTH_ALLOW_LOOPBACK exempts same-host callers, which is what lets the gate
+ * be turned on before the web app is taught to send the header. It is judged
+ * from the socket peer and never from a forwarded header, since a header-derived
+ * exemption would be forgeable by exactly the callers the gate exists to stop.
+ * Leave it off if anything on this host proxies public traffic into this port —
+ * that traffic arrives from 127.0.0.1 too, and would inherit the exemption.
+ */
+function readAuthPolicy(): AuthPolicy {
+  const token = process.env.API_AUTH_TOKEN?.trim();
+  if (token && token.length < MIN_AUTH_TOKEN_LENGTH) {
+    throw new Error(
+      `Environment variable API_AUTH_TOKEN must be at least ${MIN_AUTH_TOKEN_LENGTH} characters, got ${token.length}`,
+    );
+  }
+  const rawLoopback = process.env.API_AUTH_ALLOW_LOOPBACK?.trim().toLowerCase();
+  return {
+    token: token || undefined,
+    allowLoopback: rawLoopback ? ["1", "true", "yes", "on"].includes(rawLoopback) : false,
+  };
+}
+
+/** Constant-time, so response timing can't be used to guess the secret byte by byte. */
+function secretsMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function apiAuthAllowed(req: Request, policy: AuthPolicy): boolean {
+  if (!policy.token) return true;
+  if (policy.allowLoopback && LOOPBACK_ADDRESS.test(req.socket.remoteAddress ?? "")) return true;
+  const raw = req.headers[API_AUTH_HEADER];
+  const provided = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+  return provided ? secretsMatch(provided, policy.token) : false;
 }
 
 const LOCALHOST_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;

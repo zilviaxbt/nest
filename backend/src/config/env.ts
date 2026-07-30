@@ -304,5 +304,26 @@ export function loadConfig(): LoadConfigResult {
     );
   }
 
+  // API_CORS_ORIGINS naming browser origins is the one signal we have that :PORT
+  // is reached from beyond this host — the API has no bind-host setting to check.
+  // Both settings are parsed in ApiServer; only their presence matters here.
+  const servesApi = role === "all" || role === "api";
+  const apiCorsOrigins = optionalString("API_CORS_ORIGINS");
+  if (servesApi && apiCorsOrigins) {
+    if (optionalString("API_AUTH_TOKEN")) {
+      warnings.push(
+        "API_AUTH_TOKEN and API_CORS_ORIGINS are both set — a browser cannot attach a server-side " +
+          `secret, so browser reads from "${apiCorsOrigins}" will get 401s. The token gates ` +
+          "server-to-server callers.",
+      );
+    } else {
+      warnings.push(
+        `API_CORS_ORIGINS is "${apiCorsOrigins}", so port ${config.port} is reached from beyond this ` +
+          "host, but API_AUTH_TOKEN is unset — anything that can reach it reads the API directly, " +
+          "bypassing the rate limits and caches the web app puts in front of it.",
+      );
+    }
+  }
+
   return { config, warnings };
 }
