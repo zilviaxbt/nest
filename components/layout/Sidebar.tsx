@@ -233,7 +233,9 @@ export function Sidebar() {
     >
       {/* Nav items */}
       {NAV_ITEMS.map((item) => {
-        const active = pathname === item.href || (item.href !== "/" && pathname.startsWith(item.href));
+        // Match on a segment boundary so sibling routes that share a textual
+        // prefix (e.g. /nest/0x… vs /nestmaps) don't both light up.
+        const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
         return (
           <Link
             key={item.href}

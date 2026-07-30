@@ -22,16 +22,38 @@ const ALLOWED_ROOTS = new Set([
 
 const SAFE_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 
+/**
+ * Resolves the upstream URL for an explorer path. Segments are joined onto the
+ * `/explorer/` base with the WHATWG parser and the result must still sit under
+ * that base, so a path that normalises its way out of the prefix is rejected by
+ * construction rather than by blacklisting traversal spellings.
+ */
+function resolveExplorerUrl(path: string[], search: string): URL | null {
+  try {
+    const base = new URL(`${env.NEST_API_URL}/explorer/`);
+    const target = new URL(path.map(encodeURIComponent).join("/"), base);
+    if (target.origin !== base.origin || !target.pathname.startsWith(base.pathname)) {
+      return null;
+    }
+    target.search = search;
+    return target;
+  } catch {
+    return null;
+  }
+}
+
 async function proxyExplorer(request: NextRequest, path: string[], method: "GET" | "POST") {
   if (!path?.length || !ALLOWED_ROOTS.has(path[0])) {
     return Response.json({ error: "Not found" }, { status: 404 });
   }
-  if (!path.every((seg) => SAFE_SEGMENT.test(seg))) {
+  if (!path.every((seg) => SAFE_SEGMENT.test(seg) && seg !== "." && seg !== "..")) {
     return Response.json({ error: "Invalid path" }, { status: 400 });
   }
 
-  const search = request.nextUrl.search;
-  const target = `${env.NEST_API_URL}/explorer/${path.map(encodeURIComponent).join("/")}${search}`;
+  const target = resolveExplorerUrl(path, request.nextUrl.search);
+  if (!target) {
+    return Response.json({ error: "Invalid path" }, { status: 400 });
+  }
 
   try {
     const res = await fetch(target, {

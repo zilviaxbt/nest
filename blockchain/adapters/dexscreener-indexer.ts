@@ -26,7 +26,8 @@ import {
 const BASE = "https://api.dexscreener.com";
 const GECKO_BASE = "https://api.geckoterminal.com/api/v2";
 
-function mapIntervalToGecko(interval: "1m" | "5m" | "1h" | "1d"): {
+/** GeckoTerminal OHLCV only accepts minute 1/5/15, hour 1/4/12 and day 1 aggregates. */
+function mapIntervalToGecko(interval: FetchCandlesOptions["interval"]): {
   timeframe: "minute" | "hour" | "day";
   aggregate: number;
 } {
@@ -35,10 +36,18 @@ function mapIntervalToGecko(interval: "1m" | "5m" | "1h" | "1d"): {
       return { timeframe: "minute", aggregate: 1 };
     case "5m":
       return { timeframe: "minute", aggregate: 5 };
+    case "15m":
+      return { timeframe: "minute", aggregate: 15 };
     case "1h":
       return { timeframe: "hour", aggregate: 1 };
+    case "4h":
+      return { timeframe: "hour", aggregate: 4 };
     case "1d":
       return { timeframe: "day", aggregate: 1 };
+    default: {
+      const _exhaustive: never = interval;
+      throw new Error(`Unsupported candle interval: ${_exhaustive}`);
+    }
   }
 }
 

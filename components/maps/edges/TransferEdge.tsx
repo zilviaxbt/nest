@@ -16,7 +16,8 @@ import type { NestEdge } from "@/lib/maps/types";
 import { cn } from "@/lib/utils";
 
 export interface TransferEdgeData {
-  edge: NestEdge;
+  /** Absent until `data` has been populated by the graph builder. */
+  edge?: NestEdge;
   highlighted?: boolean;
   dimmed?: boolean;
   animate?: boolean;
@@ -181,12 +182,8 @@ function TransferEdgeComponent({
       setEdges((eds) =>
         eds.map((ed) => {
           if (ed.id !== id) return ed;
-          const prev = (ed.data ?? {}) as TransferEdgeData;
-          if (point == null) {
-            const { bendPoint: _drop, ...rest } = prev;
-            return { ...ed, data: rest };
-          }
-          return { ...ed, data: { ...prev, bendPoint: point } };
+          const { bendPoint: _drop, ...rest } = ed.data ?? {};
+          return { ...ed, data: point == null ? rest : { ...rest, bendPoint: point } };
         }),
       );
     },
