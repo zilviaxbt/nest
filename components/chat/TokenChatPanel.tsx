@@ -135,6 +135,14 @@ export function TokenChatPanel({
       );
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
+        // A stored token can outlive the server's record of it — memory-backed
+        // sessions with no REDIS_URL, a restart, or a second replica. localStorage
+        // still shows a future expiry, so the token is sent, refused, and would be
+        // resent forever. Drop it so the next attempt re-authorizes.
+        if ((res.status === 401 || res.status === 403) && address) {
+          clearChatSession(address);
+          setChatReady(false);
+        }
         throw new Error(data.error ?? "Failed to load chat");
       }
       const data = (await res.json()) as { messages?: ChatMessage[] };

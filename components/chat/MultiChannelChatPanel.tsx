@@ -7,6 +7,7 @@ import { MessageCircle, Users } from "lucide-react";
 import { TokenChatPanel } from "@/components/chat/TokenChatPanel";
 import { ANNOUNCEMENTS_CHAT_ROOM_ID, GENERAL_CHAT_ROOM_ID } from "@/lib/chat/constants";
 import { useChat } from "@/lib/chat/context";
+import { readChatSession } from "@/lib/chat/session-client";
 import { useGuild } from "@/lib/guild/hooks/useGuild";
 import { dmRoomId } from "@/lib/social/dm";
 import { useSocial } from "@/lib/social/context";
@@ -131,6 +132,10 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   } = useFriends(address);
   const [authorizing, setAuthorizing] = useState(false);
   const [authorizeError, setAuthorizeError] = useState<string | null>(null);
+  // Guild reads need a proven session too, and unlike DMs there is no
+  // needsAuthorization flag to lean on — GET /api/guild is still address-keyed, so
+  // membership resolves fine while the message read does not.
+  const [hasChatSession, setHasChatSession] = useState(true);
   const { selectedDmPeer, setSelectedDmPeer, requestedChatChannel, clearChatChannelRequest } =
     useSocial();
   const [channel, setChannel] = useState<ChatChannel>("general");
@@ -158,6 +163,15 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
 
   const guildTabLabel = guildRoom ? guildRoom.guild.name : "Guild";
   const showGuildPlaceholder = channel === "guild" && !guildRoom;
+
+  useEffect(() => {
+    setHasChatSession(address ? Boolean(readChatSession(address)) : true);
+  }, [address, channel]);
+
+  /** Channels whose reads the server authorizes from a session rather than a param. */
+  const needsAuthorization =
+    (channel === "dm" && friendsNeedAuthorization) ||
+    (channel === "guild" && Boolean(guildRoom) && !hasChatSession);
   const dmRoom =
     channel === "dm" && address && selectedDmPeer
       ? dmRoomId(address, selectedDmPeer)
@@ -234,19 +248,23 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
         </div>
       ) : showGuildPlaceholder ? (
         <GuildJoinPrompt embedded={embedded} />
-      ) : channel === "dm" && friendsNeedAuthorization ? (
-        // The friend list is private to the wallet, so it needs a session before
-        // it can be read. Without this the picker would just look empty.
+      ) : needsAuthorization ? (
+        // Both the friend list and guild message history are now read against a
+        // proven session, so without this the panel would just render empty with a
+        // small "Not authorized" line and no way to recover except sending a message.
         <div
           className={`flex flex-col items-center justify-center gap-3 px-5 text-center ${
             embedded ? "min-h-[220px] flex-1" : "h-96"
           }`}
         >
           <MessageCircle className="h-8 w-8 text-primary/30" />
-          <p className="text-xs font-semibold text-foreground">Authorize private messages</p>
+          <p className="text-xs font-semibold text-foreground">
+            {channel === "guild" ? "Authorize guild chat" : "Authorize private messages"}
+          </p>
           <p className="max-w-xs text-[11px] text-muted-foreground">
-            Your friends list is private to your wallet. Authorize once with an off-chain
-            signature — not a transaction — to unlock DMs for 24h.
+            {channel === "guild"
+              ? "Guild messages are only readable by members. Authorize once with an off-chain signature — not a transaction — to unlock them for 24h."
+              : "Your friends list is private to your wallet. Authorize once with an off-chain signature — not a transaction — to unlock DMs for 24h."}
           </p>
           {authorizeError && (
             <p className="max-w-xs text-[11px] text-red-300">{authorizeError}</p>
@@ -258,6 +276,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
               setAuthorizing(true);
               setAuthorizeError(null);
               void authorizeFriends()
+                .then(() => setHasChatSession(true))
                 .catch((e: unknown) =>
                   setAuthorizeError(e instanceof Error ? e.message : "Failed to authorize"),
                 )

@@ -16,7 +16,11 @@ import {
   type V3Position,
   formatRaw,
 } from "@/lib/liquidity/actions";
-import { formatFeePercent } from "@/lib/liquidity/constants";
+import {
+  formatFeePercent,
+  poolRoutingSupport,
+  UNSUPPORTED_DEX_MESSAGE,
+} from "@/lib/liquidity/constants";
 import {
   useWalletBalances,
   type WalletHolding,
@@ -120,6 +124,9 @@ export function LiquidityModal({
   }, [selectedPool, tokenA, tokenB]);
 
   const pool = selectedPool;
+  // A pool from the second indexed v2 factory has no router here, so say so
+  // instead of enabling a button whose only outcome is a confusing throw.
+  const unroutable = poolRoutingSupport(pool?.factory) === "unsupported";
 
   useEffect(() => {
     if (pool?.version === "v3") {
@@ -464,11 +471,17 @@ export function LiquidityModal({
                       ? "Amounts quoted from reserves. Mints a full-range V3 NFT."
                       : "Amounts quoted from reserves. Uses the Uniswap V2 router."}
                 </p>
+                {unroutable && (
+                  <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                    {UNSUPPORTED_DEX_MESSAGE}
+                  </p>
+                )}
                 <button
                   type="button"
                   disabled={
                     busy ||
                     !pool ||
+                    unroutable ||
                     (!!isConnected && (!amount0 || !amount1))
                   }
                   onClick={handleAdd}
@@ -478,9 +491,11 @@ export function LiquidityModal({
                     ? "Connect wallet"
                     : !pool
                       ? "Pool not found"
-                      : busy
-                        ? "Pending…"
-                        : "Add liquidity"}
+                      : unroutable
+                        ? "Unsupported DEX"
+                        : busy
+                          ? "Pending…"
+                          : "Add liquidity"}
                 </button>
               </>
             ) : !pool ? (
@@ -573,10 +588,16 @@ export function LiquidityModal({
                   </div>
                 </div>
 
+                {unroutable && (
+                  <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                    {UNSUPPORTED_DEX_MESSAGE}
+                  </p>
+                )}
                 <button
                   type="button"
                   disabled={
                     busy ||
+                    unroutable ||
                     (pool.version === "v3"
                       ? matchingPositions.length === 0
                       : v2Lp <= 0n)
@@ -586,9 +607,11 @@ export function LiquidityModal({
                 >
                   {!isConnected
                     ? "Connect wallet"
-                    : busy
-                      ? "Pending…"
-                      : `Remove ${removePct}%`}
+                    : unroutable
+                      ? "Unsupported DEX"
+                      : busy
+                        ? "Pending…"
+                        : `Remove ${removePct}%`}
                 </button>
               </>
             )}

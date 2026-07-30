@@ -103,8 +103,13 @@ const envSchema = z.object({
    * A proxy appends, so only the rightmost entries are not client-supplied:
    * 1 = one proxy (nginx, or Cloudflare straight to the app), 2 = Cloudflare in
    * front of nginx, and so on.
+   *
+   * Deliberately has NO default. Guessing one hop on a two-hop path resolves every
+   * request to the edge's address and collapses every user behind it into a single
+   * rate-limit bucket; unset therefore falls back to the historical leftmost-entry
+   * behaviour instead. See lib/http/client-ip.ts.
    */
-  TRUSTED_PROXY_HOPS: z.coerce.number().int().min(1).max(10).default(1),
+  TRUSTED_PROXY_HOPS: z.coerce.number().int().min(1).max(10).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -28,6 +28,18 @@ function headerIp(req: NextRequest, name: string): string | null {
 /**
  * A proxy appends to x-forwarded-for, so only the rightmost entries were written
  * by our own infrastructure; anything further left came from the client.
+ *
+ * Counting from the right is the correct algorithm but it needs to know how many
+ * hops are ours, and guessing is worse than not counting. With TRUSTED_PROXY_HOPS
+ * unset we keep the historical behaviour — the leftmost entry — because the failure
+ * modes are not symmetric: reading the leftmost entry trusts a value the client can
+ * choose (so a determined caller can dodge its own limit), while guessing one hop
+ * on a two-hop path returns the EDGE's address for every request and collapses
+ * every user behind that edge into one bucket, throttling people who did nothing.
+ *
+ * So: set TRUSTED_PROXY_HOPS to the number of proxies you actually run. Until it is
+ * set, per-IP limits are accident-prevention rather than abuse-prevention — which
+ * is all they were before this existed.
  */
 function forwardedForIp(req: NextRequest): string | null {
   const raw = req.headers.get("x-forwarded-for");
@@ -37,7 +49,8 @@ function forwardedForIp(req: NextRequest): string | null {
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
   if (hops.length === 0) return null;
-  const index = Math.max(hops.length - env.TRUSTED_PROXY_HOPS, 0);
+  const hopsFromRight = env.TRUSTED_PROXY_HOPS;
+  const index = hopsFromRight == null ? 0 : Math.max(hops.length - hopsFromRight, 0);
   return hops[index]!.slice(0, MAX_IP_LENGTH);
 }
 

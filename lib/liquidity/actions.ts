@@ -30,6 +30,7 @@ import {
 import {
   fullRangeTicks,
   RH_CHAIN_ID,
+  UNSUPPORTED_DEX_MESSAGE,
   V2_FACTORY,
   V2_ROUTER,
   V3_FACTORY,
@@ -634,21 +635,31 @@ export async function assertPoolIdentity(opts: {
   const client = publicClient();
   const { token0, token1 } = sortTokens(opts.tokenA, opts.tokenB);
 
-  const resolved = (
-    opts.version === "v3"
-      ? await client.readContract({
-          address: V3_FACTORY,
-          abi: V3_FACTORY_ABI,
-          functionName: "getPool",
-          args: [token0, token1, opts.fee ?? 0],
-        })
-      : await client.readContract({
-          address: V2_FACTORY,
-          abi: V2_FACTORY_ABI,
-          functionName: "getPair",
-          args: [token0, token1],
-        })
-  ) as Address;
+  // A read failure here must not surface as a raw viem dump in the modal. Failing
+  // closed is right; failing closed unreadably and with no retry hint is not,
+  // because before this check existed the same RPC hiccup did not block the flow.
+  let resolved: Address;
+  try {
+    resolved = (
+      opts.version === "v3"
+        ? await client.readContract({
+            address: V3_FACTORY,
+            abi: V3_FACTORY_ABI,
+            functionName: "getPool",
+            args: [token0, token1, opts.fee ?? 0],
+          })
+        : await client.readContract({
+            address: V2_FACTORY,
+            abi: V2_FACTORY_ABI,
+            functionName: "getPair",
+            args: [token0, token1],
+          })
+    ) as Address;
+  } catch {
+    throw new Error(
+      "Could not confirm which pool this is, so nothing was submitted. Try again in a moment.",
+    );
+  }
 
   if (sameAddress(resolved, ZERO_ADDRESS)) {
     throw new Error(
@@ -657,18 +668,22 @@ export async function assertPoolIdentity(opts: {
     );
   }
   if (!sameAddress(resolved, opts.poolAddress)) {
-    throw new Error(
-      "This pool belongs to a different DEX than the one this app can route to, so " +
-        "your funds would go to another pool. Not submitting.",
-    );
+    throw new Error(UNSUPPORTED_DEX_MESSAGE);
   }
   if (opts.requireLiquidity && opts.version === "v2") {
-    const [reserve0, reserve1] = (await client.readContract({
-      address: opts.poolAddress,
-      abi: V2_PAIR_ABI,
-      functionName: "getReserves",
-    })) as readonly [bigint, bigint, number];
-    if (reserve0 <= 0n || reserve1 <= 0n) {
+    let reserves: readonly [bigint, bigint, number];
+    try {
+      reserves = (await client.readContract({
+        address: opts.poolAddress,
+        abi: V2_PAIR_ABI,
+        functionName: "getReserves",
+      })) as readonly [bigint, bigint, number];
+    } catch {
+      throw new Error(
+        "Could not read this pool's reserves, so nothing was submitted. Try again in a moment.",
+      );
+    }
+    if (reserves[0] <= 0n || reserves[1] <= 0n) {
       throw new Error("This pool has no liquidity, so there is no price to deposit at.");
     }
   }

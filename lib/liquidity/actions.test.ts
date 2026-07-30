@@ -11,7 +11,7 @@ import {
   tokenDecimals,
   type LiquidityReadClient,
 } from "./actions";
-import { V2_FACTORY, V3_FACTORY } from "./constants";
+import { UNSUPPORTED_DEX_MESSAGE, V2_FACTORY, V3_FACTORY } from "./constants";
 
 /**
  * Tests for the guards on the client-side liquidity path.
@@ -168,7 +168,15 @@ describe("assertPoolIdentity", () => {
     // The chain runs more than one v2 factory; only one router is hardcoded.
     const { client } = fakeClient({ getPair: OTHER_POOL });
     setLiquidityReadClient(client);
-    await expect(assertPoolIdentity(v2)).rejects.toThrow(/different dex/i);
+    // Asserted against the shared constant so the UI's disabled-button copy and
+    // this last-resort throw cannot drift apart.
+    await expect(assertPoolIdentity(v2)).rejects.toThrow(UNSUPPORTED_DEX_MESSAGE);
+  });
+
+  it("reports a read failure as retryable rather than leaking a viem error", async () => {
+    const { client } = fakeClient({ getPair: new Error("HttpRequestError: 429") });
+    setLiquidityReadClient(client);
+    await expect(assertPoolIdentity(v2)).rejects.toThrow(/try again in a moment/i);
   });
 
   it("refuses an empty pool for a deposit", async () => {

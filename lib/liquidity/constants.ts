@@ -15,6 +15,32 @@ export const V3_FACTORY =
 export const V3_POSITION_MANAGER =
   "0x73991a25C818Bf1f1128dEAaB1492D45638DE0D3" as const;
 
+export const UNSUPPORTED_DEX_MESSAGE =
+  "This pool is on a DEX this app cannot route to, so liquidity actions are disabled " +
+  "for it. Use that DEX's own interface.";
+
+/**
+ * Whether liquidity actions can reach a pool, judged from its factory.
+ *
+ * The chain runs more than one Uniswap-V2-compatible factory — backend/.env
+ * configures two — and only the pair above has a router here. A pool from the other
+ * one is listed and priced perfectly well, but its LP cannot be added to or removed
+ * through this app, so the UI needs to say that up front instead of offering a
+ * button that always fails.
+ *
+ * "unknown" is a real answer: the DexScreener adapter reports an empty factory for
+ * every pool, so it cannot be judged from the DTO and only the on-chain identity
+ * assertion can decide.
+ */
+export function poolRoutingSupport(
+  factory: string | null | undefined,
+): "supported" | "unsupported" | "unknown" {
+  if (!factory) return "unknown";
+  const f = factory.toLowerCase();
+  if (f === V2_FACTORY.toLowerCase() || f === V3_FACTORY.toLowerCase()) return "supported";
+  return "unsupported";
+}
+
 /** Fee tier → tick spacing (Uniswap V3). */
 export function tickSpacingForFee(fee: number): number {
   if (fee <= 100) return 1;
