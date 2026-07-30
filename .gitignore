@@ -4,3 +4,28 @@ node_modules/
 .env.local
 .env.*.local
 *.log
+*.tsbuildinfo
+.DS_Store
+._*
+coverage/
+.eslintcache
+
+# Any environment file holding real credentials. `.env.example` is not matched
+# by this and stays tracked on purpose.
+# infra/robinhood-nitro/nest-cutover.env carried the same live archive-RPC key
+# as backend/.env while being unignored; this pattern is the net for the next one.
+*.env
+
+# Self-hosted Nitro secrets + chain data (never commit)
+infra/robinhood-nitro/.env
+infra/robinhood-nitro/data/
+
+# Runtime user-generated content written by lib/chat, lib/guild, lib/social and
+# lib/moderation stores: live chat logs, nicknames, guild membership, the friend
+# graph, and the mute/ban list. Anchored to the repo root so it cannot shadow a
+# future source directory named `data` deeper in the tree.
+/data/
+
+# Debug/scratch API captures (root and backend/)
+tmp_*.json
+tmp_*.html

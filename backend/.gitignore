@@ -1,0 +1,16 @@
+node_modules/
+dist/
+data/
+*.log
+.env
+.env.local
+.DS_Store
+
+# Scratch debug captures left by manual endpoint testing.
+t.json
+t[0-9].json
+tnow.json
+
+# Stale typecheck snapshot from the sync->async repository refactor. The backend
+# typechecks clean; this file lists errors that no longer exist.
+tsc_errors.txt
