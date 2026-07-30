@@ -13,6 +13,7 @@ type PairListProps = {
   token1?: string;
   showSort?: boolean;
   displayLimit?: number;
+  /** Denser table for embedded previews — see PairTable's `compact`. */
   compact?: boolean;
   /** Default screener view — rollup shows one row per token. */
   defaultView?: ViewMode;
@@ -94,7 +95,7 @@ export function PairList({
     return (
       <div className="space-y-1">
         {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className="h-7 animate-pulse rounded bg-muted/30" />
+          <div key={i} className={`${compact ? "h-5" : "h-7"} animate-pulse rounded bg-muted/30`} />
         ))}
       </div>
     );

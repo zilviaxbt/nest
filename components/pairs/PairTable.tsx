@@ -31,19 +31,29 @@ function poolNameToAssetIds(poolName: string): [string, string] | null {
   return [parts[0].replace(/\$/g, "/"), parts[1].replace(/\$/g, "/")];
 }
 
-function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | null }) {
+function TokenIcon({
+  symbol,
+  imageUrl,
+  compact = false,
+}: {
+  symbol: string;
+  imageUrl?: string | null;
+  compact?: boolean;
+}) {
   const [imgError, setImgError] = useState(false);
   const letter = tokenAvatarLetter(symbol);
   const hue = tokenAvatarHue(symbol);
+  const box = compact ? "h-4 w-4" : "h-5 w-5";
+  const px = compact ? 16 : 20;
 
   if (imageUrl && !imgError) {
     return (
       <Image
         src={imageUrl}
         alt={symbol}
-        width={20}
-        height={20}
-        className="h-5 w-5 flex-shrink-0 rounded-full object-cover"
+        width={px}
+        height={px}
+        className={`${box} flex-shrink-0 rounded-full object-cover`}
         onError={() => setImgError(true)}
         unoptimized
       />
@@ -52,7 +62,9 @@ function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | n
 
   return (
     <span
-      className="inline-flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full text-[9px] font-bold"
+      className={`inline-flex ${box} flex-shrink-0 items-center justify-center rounded-full ${
+        compact ? "text-[8px]" : "text-[9px]"
+      } font-bold`}
       style={{ backgroundColor: `hsl(${hue} 35% 22%)`, color: `hsl(${hue} 50% 75%)` }}
     >
       {letter}
@@ -111,7 +123,10 @@ type PairTableProps = {
   pools: Pool[];
   sortBy: PoolSortBy;
   onSortChange: (by: PoolSortBy) => void;
-  /** Accepted for the PairList contract; no compact layout is implemented yet. */
+  /**
+   * Denser layout for embedded previews (home widgets): tighter rows, smaller
+   * type and icons, and the Pool + TVL columns dropped.
+   */
   compact?: boolean;
   /** One row per token — links go to /token, pool column shows pool count. */
   rollupMode?: boolean;
@@ -122,19 +137,21 @@ function ColHeader({
   sortKey,
   current,
   onSort,
+  compact = false,
 }: {
   label: string;
   sortKey: PoolSortBy;
   current: PoolSortBy;
   onSort: (by: PoolSortBy) => void;
+  compact?: boolean;
 }) {
   const active = current === sortKey;
   return (
-    <th className="px-2 py-1.5 text-right font-medium whitespace-nowrap">
+    <th className={`px-2 ${compact ? "py-1" : "py-1.5"} text-right font-medium whitespace-nowrap`}>
       <button
         type="button"
         onClick={() => onSort(sortKey)}
-        className={`text-[10px] uppercase tracking-wider transition-colors ${
+        className={`${compact ? "text-[9px]" : "text-[10px]"} uppercase tracking-wider transition-colors ${
           active ? "text-primary" : "text-muted-foreground hover:text-foreground"
         }`}
       >
@@ -142,6 +159,24 @@ function ColHeader({
         {active && <span className="ml-0.5">▾</span>}
       </button>
     </th>
+  );
+}
+
+/* ─── Launchpad status pill — same vocabulary as the launches pages ─── */
+function LaunchpadBadge({ graduated }: { graduated: boolean }) {
+  return (
+    <span
+      className={`shrink-0 rounded-full px-1 py-px text-[9px] font-semibold ${
+        graduated ? "bg-green-500/10 text-green-400" : "bg-emerald-500/10 text-emerald-400"
+      }`}
+      title={
+        graduated
+          ? "Graduated from the launchpad"
+          : "Still bonding on the launchpad"
+      }
+    >
+      {graduated ? "Graduated" : "Live"}
+    </span>
   );
 }
 
@@ -172,9 +207,20 @@ function StarButton({ active, onClick }: { active: boolean; onClick: () => void 
   );
 }
 
-export function PairTable({ pools, sortBy, onSortChange, rollupMode = false }: PairTableProps) {
+export function PairTable({
+  pools,
+  sortBy,
+  onSortChange,
+  compact = false,
+  rollupMode = false,
+}: PairTableProps) {
   const [launchpadStatus, setLaunchpadStatus] = useState<Record<string, string>>({});
   const { favorites, toggleFavorite } = useFavorites();
+
+  // ── Compact density: tighter rows, smaller type, fewer columns ──
+  const thPadY = compact ? "py-1" : "py-1.5";
+  const tdPadY = compact ? "py-0.5" : "py-1";
+  const headText = compact ? "text-[9px]" : "text-[10px]";
 
   // Only enrich IDs that are missing image/price on the pool payload.
   const missingImageOrPriceIds = useMemo(() => {
@@ -256,27 +302,31 @@ export function PairTable({ pools, sortBy, onSortChange, rollupMode = false }: P
 
   return (
     <div className="overflow-x-auto rounded border border-border bg-card">
-      <table className="screener-table w-full text-[11px]">
+      <table className={`screener-table w-full ${compact ? "text-[10px]" : "text-[11px]"}`}>
         <thead>
           <tr className="border-b border-border">
-            <th className="w-8 px-2 py-1.5 text-left text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">#</th>
-            <th className="w-8 px-1 py-1.5 text-center whitespace-nowrap" title="Favorites — connect wallet to sync across devices (coming soon)">
+            <th className={`w-8 px-2 ${thPadY} text-left ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>#</th>
+            <th className={`w-8 px-1 ${thPadY} text-center whitespace-nowrap`} title="Favorites — connect wallet to sync across devices (coming soon)">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="hsl(45 96% 50%)" stroke="hsl(45 96% 50%)" className="inline" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                 <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
               </svg>
             </th>
-            <th className="px-2 py-1.5 text-left text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">Pair</th>
-            <th
-              className="px-2 py-1.5 text-left text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap"
-              title={rollupMode ? "Number of WETH pools for this token" : "Liquidity pool contract — distinguishes multiple pools for the same tokens"}
-            >
-              {rollupMode ? "Pools" : "Pool"}
-            </th>
-            <th className="px-2 py-1.5 text-right text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">Price</th>
-            <th className="px-2 py-1.5 text-right text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">%24H</th>
-            <ColHeader label="Vol 24h" sortKey="volume" current={sortBy} onSort={onSortChange} />
-            <ColHeader label="Mkt Cap" sortKey="mcap" current={sortBy} onSort={onSortChange} />
-            <ColHeader label="TVL" sortKey="tvl" current={sortBy} onSort={onSortChange} />
+            <th className={`px-2 ${thPadY} text-left ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>Pair</th>
+            {!compact && (
+              <th
+                className={`px-2 ${thPadY} text-left ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}
+                title={rollupMode ? "Number of WETH pools for this token" : "Liquidity pool contract — distinguishes multiple pools for the same tokens"}
+              >
+                {rollupMode ? "Pools" : "Pool"}
+              </th>
+            )}
+            <th className={`px-2 ${thPadY} text-right ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>Price</th>
+            <th className={`px-2 ${thPadY} text-right ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>%24H</th>
+            <ColHeader label="Vol 24h" sortKey="volume" current={sortBy} onSort={onSortChange} compact={compact} />
+            <ColHeader label="Mkt Cap" sortKey="mcap" current={sortBy} onSort={onSortChange} compact={compact} />
+            {!compact && (
+              <ColHeader label="TVL" sortKey="tvl" current={sortBy} onSort={onSortChange} compact={compact} />
+            )}
           </tr>
         </thead>
         <tbody className="divide-y divide-border">
@@ -346,31 +396,31 @@ export function PairTable({ pools, sortBy, onSortChange, rollupMode = false }: P
                   ? priceChanges[id0] ?? priceChanges[id0.toLowerCase()] ?? null
                   : null;
 
-            // Launchpad graduation status — resolved from /api/launchpad-status but
-            // no badge renders it yet, so the flags stay underscored rather than dropped.
+            // Launchpad graduation status from /api/launchpad-status. Only the two
+            // states the launchpad actually reports get a badge — anything else
+            // (including a token that never launched there) renders nothing.
             const lpStatus0 = id0 ? launchpadStatus[id0] : undefined;
             const lpStatus1 = id1 ? launchpadStatus[id1] : undefined;
-            const _isLaunchpad = lpStatus0 !== undefined || lpStatus1 !== undefined;
-            const _graduated = lpStatus0 === "Finished" || lpStatus1 === "Finished";
-            const _onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
+            const graduated = lpStatus0 === "Finished" || lpStatus1 === "Finished";
+            const onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
 
             return (
               <tr
                 key={`${rowKey}-${flashCounters[pool.pool_name] || 0}`}
                 className={`group ${flashCounters[pool.pool_name] ? "animate-trade-flash" : ""}`}
               >
-                <td className="px-2 py-1 text-muted-foreground/50 tabular-nums whitespace-nowrap">{idx + 1}</td>
-                <td className="px-1 py-1 text-center whitespace-nowrap">
+                <td className={`px-2 ${tdPadY} text-muted-foreground/50 tabular-nums whitespace-nowrap`}>{idx + 1}</td>
+                <td className={`px-1 ${tdPadY} text-center whitespace-nowrap`}>
                   <StarButton active={favorites.has(favKey)} onClick={() => toggleFavorite(favKey)} />
                 </td>
-                <td className="px-2 py-1 whitespace-nowrap">
+                <td className={`px-2 ${tdPadY} whitespace-nowrap`}>
                   <Link
                     href={pairHref}
                     className="group/pair flex items-center gap-1.5 text-foreground transition-colors"
                   >
                     <span className="flex -space-x-1">
-                      <TokenIcon symbol={symbol0} imageUrl={img0} />
-                      <TokenIcon symbol={symbol1} imageUrl={img1} />
+                      <TokenIcon symbol={symbol0} imageUrl={img0} compact={compact} />
+                      <TokenIcon symbol={symbol1} imageUrl={img1} compact={compact} />
                     </span>
                     <span className="pair-label transition-colors">{symbol0}</span>
                     <span className="text-muted-foreground/60">/</span>
@@ -378,67 +428,70 @@ export function PairTable({ pools, sortBy, onSortChange, rollupMode = false }: P
                     {isPoolTrending(pool.pool_name) && (
                       <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
                     )}
+                    {(graduated || onLaunchpad) && <LaunchpadBadge graduated={graduated} />}
                   </Link>
                 </td>
                 {/* Pool identity — per-pool address, or pool count in rollup mode */}
-                <td className="px-2 py-1 whitespace-nowrap">
-                  {isRollup ? (
-                    <span
-                      className="text-[10px] tabular-nums text-muted-foreground"
-                      title={`${poolExt.pool_count ?? 1} WETH pool${(poolExt.pool_count ?? 1) !== 1 ? "s" : ""}`}
-                    >
-                      {(poolExt.pool_count ?? 1) === 1 ? "1 pool" : `${poolExt.pool_count} pools`}
-                    </span>
-                  ) : meta.address ? (
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {meta.version && (
-                        <span
-                          className="shrink-0 rounded border border-border/80 bg-muted/40 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-muted-foreground"
-                          title={meta.dex ? `${meta.dex} ${meta.version}` : meta.version}
-                        >
-                          {meta.version}
-                        </span>
-                      )}
-                      {meta.feeLabel && meta.version !== "V2" && (
-                        <span
-                          className="shrink-0 text-[9px] tabular-nums text-muted-foreground/80"
-                          title="Pool fee tier"
-                        >
-                          {meta.feeLabel}
-                        </span>
-                      )}
-                      {explorerBase ? (
-                        <a
-                          href={`${explorerBase}/address/${encodeURIComponent(meta.address)}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="font-mono text-[10px] text-muted-foreground hover:text-primary transition-colors"
-                          title={meta.address}
-                        >
-                          {shortPoolAddr(meta.address)}
-                        </a>
-                      ) : (
-                        <span
-                          className="font-mono text-[10px] text-muted-foreground"
-                          title={meta.address}
-                        >
-                          {shortPoolAddr(meta.address)}
-                        </span>
-                      )}
-                    </div>
-                  ) : (
-                    <span className="text-muted-foreground/30">—</span>
-                  )}
-                </td>
+                {!compact && (
+                  <td className={`px-2 ${tdPadY} whitespace-nowrap`}>
+                    {isRollup ? (
+                      <span
+                        className="text-[10px] tabular-nums text-muted-foreground"
+                        title={`${poolExt.pool_count ?? 1} WETH pool${(poolExt.pool_count ?? 1) !== 1 ? "s" : ""}`}
+                      >
+                        {(poolExt.pool_count ?? 1) === 1 ? "1 pool" : `${poolExt.pool_count} pools`}
+                      </span>
+                    ) : meta.address ? (
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {meta.version && (
+                          <span
+                            className="shrink-0 rounded border border-border/80 bg-muted/40 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-muted-foreground"
+                            title={meta.dex ? `${meta.dex} ${meta.version}` : meta.version}
+                          >
+                            {meta.version}
+                          </span>
+                        )}
+                        {meta.feeLabel && meta.version !== "V2" && (
+                          <span
+                            className="shrink-0 text-[9px] tabular-nums text-muted-foreground/80"
+                            title="Pool fee tier"
+                          >
+                            {meta.feeLabel}
+                          </span>
+                        )}
+                        {explorerBase ? (
+                          <a
+                            href={`${explorerBase}/address/${encodeURIComponent(meta.address)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="font-mono text-[10px] text-muted-foreground hover:text-primary transition-colors"
+                            title={meta.address}
+                          >
+                            {shortPoolAddr(meta.address)}
+                          </a>
+                        ) : (
+                          <span
+                            className="font-mono text-[10px] text-muted-foreground"
+                            title={meta.address}
+                          >
+                            {shortPoolAddr(meta.address)}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground/30">—</span>
+                    )}
+                  </td>
+                )}
                 {/* Price */}
-                <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
+                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
                   <span className={price != null ? "text-foreground" : "text-muted-foreground/50"}>
                     {formatUsdPriceShort(price)}
                   </span>
                 </td>
                 {/* 24H% Change */}
-                <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
+                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
                   {change24h !== null ? (
                     <span className={change24h > 0 ? "text-green-400" : change24h < 0 ? "text-red-400" : "text-muted-foreground"}>
                       {formatPercentCompact(change24h)}
@@ -448,23 +501,25 @@ export function PairTable({ pools, sortBy, onSortChange, rollupMode = false }: P
                   )}
                 </td>
                 {/* Volume 24h */}
-                <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
+                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
                   <span className={volume24h != null && volume24h > 0 ? "text-foreground" : "text-muted-foreground/50"}>
                     {formatUsdCompact(volume24h)}
                   </span>
                 </td>
                 {/* Market Cap */}
-                <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
+                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
                   <span className={mcap != null && mcap > 0 ? "text-foreground" : "text-muted-foreground/50"}>
                     {formatUsdCompact(mcap)}
                   </span>
                 </td>
                 {/* TVL */}
-                <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
-                  <span className={tvl != null && tvl > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsdCompact(tvl)}
-                  </span>
-                </td>
+                {!compact && (
+                  <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
+                    <span className={tvl != null && tvl > 0 ? "text-foreground" : "text-muted-foreground/50"}>
+                      {formatUsdCompact(tvl)}
+                    </span>
+                  </td>
+                )}
               </tr>
             );
           })}
