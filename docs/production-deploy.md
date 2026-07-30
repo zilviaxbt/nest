@@ -76,6 +76,51 @@ When the Next.js app and the ops dashboard are on different hosts:
 
 If both stay on loopback (`MONITOR_HOST=127.0.0.1`), the token may be left empty.
 
+## API access control
+
+`API_AUTH_TOKEN` (backend) is a shared secret every `/api` caller must send as
+`x-nest-api-token`; `NEST_API_TOKEN` (web app) is the same value, attached to
+every server-side fetch. Minimum 16 characters — the process refuses to start
+with a shorter one. `GET /api/health` stays reachable without it so liveness
+probes keep working; everything else, `/api/explorer/*` included, is gated.
+
+**Unset means open**, deliberately: this surface is read-only public market data,
+and a closed default would 401 every existing deployment the moment it upgraded.
+Set it once :4000 is reachable beyond its own host — reaching the backend
+directly otherwise routes around the rate limits and caches the web app puts in
+front of it.
+
+The gate narrows *who* reaches the API. It does not make `API_RATE_LIMIT_RPM`
+correct: that counter is still per process, and real distributed limits still
+belong at the reverse proxy (see [Rate limiting](#rate-limiting) below).
+
+### Deploy order
+
+1. Ship the web app with `NEST_API_TOKEN` set. It starts sending the header; the
+   still-ungated backend ignores it.
+2. Then set the same value as `API_AUTH_TOKEN` on the `api` role and restart it.
+
+Backwards, the backend 401s every request from the app until the app catches up.
+Reverse the order to turn the gate off: clear `API_AUTH_TOKEN` first.
+
+`API_AUTH_ALLOW_LOOPBACK=true` exempts same-host callers, which is how to switch
+the gate on without touching the web app at all: the Next.js server reaches
+127.0.0.1 and is exempt, while anything arriving over the network must present
+the secret. The exemption is judged from the socket peer (`127.0.0.0/8`, `::1`,
+or the `::ffff:` mapped form) and never from a forwarded header such as
+`x-forwarded-for`, so it cannot be spoofed remotely — but
+**any reverse proxy on this host that forwards public traffic into :4000 hands
+its callers the exemption**, since that traffic arrives from 127.0.0.1 too.
+Leave it `false` in that setup and give the proxy the token instead.
+
+Browsers cannot attach a server-side secret, so origins named in
+`API_CORS_ORIGINS` get 401s once the token is set; the backend warns about that
+combination at boot.
+
+This repository has **no** GitHub-style secret scanning, so a token committed by
+mistake will not be caught automatically. Keep both values in the deployment
+environment (`/etc/nest/backend.env`, the web app's env) and out of tracked files.
+
 ## Rate limiting
 
 Set `API_RATE_LIMIT_RPM` (e.g. `120`) on the api role, **or** enforce limits at

@@ -15,6 +15,7 @@ import {
 } from "@/lib/prices/geckoterminal";
 import { fetchNestLocalCandleCloses } from "@/lib/prices/nest-local-candles";
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 
 const MAX_POSITION_USD = 5_000_000;
 const STABLE_SYMBOLS = new Set(["usdc", "usdt", "usdg", "dai", "usd", "usdbc"]);
@@ -205,7 +206,7 @@ export class WalletService {
           try {
             const res = await fetch(
               `${nestBase}/tokens/${encodeURIComponent(tokenAddr.toLowerCase())}?lite=1`,
-              { signal: AbortSignal.timeout(5_000) }
+              { headers: nestApiHeaders(), signal: AbortSignal.timeout(5_000) }
             );
             if (!res.ok) return;
             const stats = (await res.json()) as {
@@ -961,7 +962,7 @@ export class WalletService {
     try {
       const res = await fetch(
         `${nestBase}/wallets/${encodeURIComponent(address.toLowerCase())}/trades?limit=${limit}`,
-        { signal: AbortSignal.timeout(2_500) }
+        { headers: nestApiHeaders(), signal: AbortSignal.timeout(2_500) }
       );
       if (!res.ok) return [];
       const data = (await res.json()) as NestTradeDto[] | { value?: NestTradeDto[] };

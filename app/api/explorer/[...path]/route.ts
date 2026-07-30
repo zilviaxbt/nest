@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 
 /**
  * BFF proxy for the Nest backend explorer API. Client components call
@@ -62,6 +63,7 @@ async function proxyExplorer(request: NextRequest, path: string[], method: "GET"
       headers: {
         accept: "application/json",
         ...(method === "POST" ? { "content-type": "application/json" } : {}),
+        ...nestApiHeaders(),
       },
       body: method === "POST" ? "{}" : undefined,
       cache: "no-store",

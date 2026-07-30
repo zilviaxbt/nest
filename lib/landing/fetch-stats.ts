@@ -1,4 +1,5 @@
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 
 export type LandingStats = {
   pairs: number;
@@ -30,7 +31,7 @@ export async function fetchLandingStats(): Promise<LandingStats | null> {
   if (!base) return null;
   try {
     const res = await fetch(`${base}/stats`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", ...nestApiHeaders() },
       next: { revalidate: 60 },
       signal: AbortSignal.timeout(8_000),
     });

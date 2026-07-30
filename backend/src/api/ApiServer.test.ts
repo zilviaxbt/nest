@@ -7,7 +7,8 @@ import type { AppConfig, Token } from "../types";
 import { DexscreenerLogoService } from "../services/DexscreenerLogoService";
 import { LogoEnrichmentService } from "../services/LogoEnrichmentService";
 import { makeEnv, NoopLogger } from "../test/kit";
-import { ApiServer, clientIp, corsOriginAllowed } from "./ApiServer";
+import type { ExplorerService } from "../services/ExplorerService";
+import { apiAuthAllowed, ApiServer, clientIp, corsOriginAllowed } from "./ApiServer";
 import type { AnalyticsService, PairDTO, TokenDTO } from "./AnalyticsService";
 
 const A = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -107,10 +108,15 @@ function fakeRequest(headers: Record<string, string | string[]>, remoteAddress?:
   return { headers, socket: { remoteAddress } } as unknown as Request;
 }
 
-async function makeServer(logoEnrichment: LogoEnrichmentService, logger: ILogger) {
+async function makeServer(
+  logoEnrichment: LogoEnrichmentService,
+  logger: ILogger,
+  analytics: AnalyticsService = {} as AnalyticsService,
+  explorer?: ExplorerService,
+) {
   const config = { port: 0, apiRateLimitRpm: 0, chainId: 4663 } as unknown as AppConfig;
   const client = { getBlockNumber: async () => 1 } as unknown as IChainClient;
-  return new ApiServer(config, {} as AnalyticsService, logoEnrichment, client, logger);
+  return new ApiServer(config, analytics, logoEnrichment, client, logger, undefined, undefined, explorer);
 }
 
 describe("ApiServer logo batching", () => {
@@ -348,5 +354,250 @@ describe("ApiServer CORS responses", () => {
     await boot();
     const res = await fetch(base, { headers: { origin: "https://anything.example" } });
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
+  });
+});
+
+/** The header the gate reads — same convention as the ops server's x-nest-ops-token. */
+const AUTH_HEADER = "x-nest-api-token";
+/** 32 chars, comfortably over the 16-character floor the loader enforces. */
+const TOKEN = "s3cret-nest-api-token-0123456789";
+/**
+ * Same byte length as TOKEN, different bytes. The comparison is constant-time —
+ * `timingSafeEqual` behind a length check — so this is the input that separates
+ * it from a length-only compare, which every shorter wrong token would still
+ * catch.
+ */
+const WRONG_SAME_LENGTH = "s3cret-nest-api-token-9876543210";
+
+describe("apiAuthAllowed", () => {
+  /** The gate switched on, no exemptions. */
+  const gated = { token: TOKEN, allowLoopback: false };
+  /** A caller from off-host, so nothing is exempt by accident. */
+  const REMOTE = "203.0.113.7";
+
+  it("lets every caller through when no token is configured", () => {
+    const open = { token: undefined, allowLoopback: false };
+    expect(apiAuthAllowed(fakeRequest({}, REMOTE), open)).toBe(true);
+    expect(apiAuthAllowed(fakeRequest({}, undefined), open)).toBe(true);
+    // A caller that volunteers some token is not thereby held to it.
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: "whatever" }, REMOTE), open)).toBe(true);
+  });
+
+  it("rejects a caller that presents no usable token", () => {
+    expect(apiAuthAllowed(fakeRequest({}, REMOTE), gated)).toBe(false);
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: "" }, REMOTE), gated)).toBe(false);
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: "   " }, REMOTE), gated)).toBe(false);
+    // The secret rides in its own header; a bearer token is not read.
+    expect(apiAuthAllowed(fakeRequest({ authorization: `Bearer ${TOKEN}` }, REMOTE), gated)).toBe(false);
+  });
+
+  it("rejects a wrong token, including one of exactly the right length", () => {
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: "wrong" }, REMOTE), gated)).toBe(false);
+    // The case a length-only comparison would wave through.
+    expect(WRONG_SAME_LENGTH).toHaveLength(TOKEN.length);
+    expect(WRONG_SAME_LENGTH).not.toBe(TOKEN);
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: WRONG_SAME_LENGTH }, REMOTE), gated)).toBe(false);
+    // Same length again, one byte apart, and that byte the very last one.
+    const lastByteOff = `${TOKEN.slice(0, -1)}0`;
+    expect(lastByteOff).not.toBe(TOKEN);
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: lastByteOff }, REMOTE), gated)).toBe(false);
+    // A correct prefix is still not the token.
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: TOKEN.slice(0, 16) }, REMOTE), gated)).toBe(false);
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: `${TOKEN}x` }, REMOTE), gated)).toBe(false);
+  });
+
+  it("accepts the configured token", () => {
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: TOKEN }, REMOTE), gated)).toBe(true);
+    // Trimmed, so a stray newline out of an env file does not lock the caller out.
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: ` ${TOKEN}\n` }, REMOTE), gated)).toBe(true);
+    // Node hands a repeated header over as an array; the first value is read.
+    expect(apiAuthAllowed(fakeRequest({ [AUTH_HEADER]: [TOKEN, "junk"] }, REMOTE), gated)).toBe(true);
+  });
+
+  it("exempts a loopback socket peer only when the exemption is switched on", () => {
+    const exempt = { token: TOKEN, allowLoopback: true };
+    for (const peer of ["127.0.0.1", "127.0.0.5", "::1", "::ffff:127.0.0.1"]) {
+      expect(apiAuthAllowed(fakeRequest({}, peer), exempt)).toBe(true);
+      // Same peer, exemption off: the token is still required.
+      expect(apiAuthAllowed(fakeRequest({}, peer), gated)).toBe(false);
+    }
+    // Not loopback, however much it reads like it.
+    for (const peer of ["203.0.113.7", "::ffff:10.0.0.1", "127.0.0.1.example.com", "0127.0.0.1", undefined]) {
+      expect(apiAuthAllowed(fakeRequest({}, peer), exempt)).toBe(false);
+    }
+  });
+
+  it("never grants the loopback exemption from a forwarded header", () => {
+    const exempt = { token: TOKEN, allowLoopback: true };
+    // Everything a remote caller can set for itself, all of it claiming to be local.
+    const forged = {
+      "x-forwarded-for": "127.0.0.1",
+      "x-real-ip": "127.0.0.1",
+      "cf-connecting-ip": "::1",
+      forwarded: "for=127.0.0.1",
+      host: "localhost:4000",
+    };
+    expect(apiAuthAllowed(fakeRequest(forged, REMOTE), exempt)).toBe(false);
+    expect(apiAuthAllowed(fakeRequest(forged, "10.0.0.9"), exempt)).toBe(false);
+    // The exemption is an addition, not a replacement: the token still works off-host.
+    expect(apiAuthAllowed(fakeRequest({ ...forged, [AUTH_HEADER]: TOKEN }, REMOTE), exempt)).toBe(true);
+    // ...and a forged header does not rescue a wrong token either.
+    expect(apiAuthAllowed(fakeRequest({ ...forged, [AUTH_HEADER]: WRONG_SAME_LENGTH }, REMOTE), exempt)).toBe(false);
+  });
+
+  it("refuses to start when API_AUTH_TOKEN is too short to be a secret", async () => {
+    const logger = new NoopLogger();
+    const logos = new LogoEnrichmentService(
+      {} as ITokenRepository,
+      new DexscreenerLogoService("robinhood", false, logger),
+      logger,
+    );
+    // 15 characters — one under the floor. A guessable secret only looks shut.
+    process.env.API_AUTH_TOKEN = "123456789012345";
+    try {
+      await expect(makeServer(logos, logger)).rejects.toThrow(/API_AUTH_TOKEN/);
+      // Exactly the floor is fine, so the check is a minimum and not an off-by-one.
+      process.env.API_AUTH_TOKEN = "1234567890123456";
+      await expect(makeServer(logos, logger)).resolves.toBeInstanceOf(ApiServer);
+    } finally {
+      delete process.env.API_AUTH_TOKEN;
+    }
+  });
+});
+
+describe("ApiServer auth gate responses", () => {
+  let env: ReturnType<typeof makeEnv> | undefined;
+  let server: ApiServer | undefined;
+  let base: string;
+
+  /** Boots a real server on an ephemeral port; env must be set before this runs. */
+  async function boot(): Promise<void> {
+    env = makeEnv();
+    const logger = new NoopLogger();
+    const logos = new LogoEnrichmentService(
+      env.repos.tokens,
+      new DexscreenerLogoService("robinhood", false, logger),
+      logger,
+    );
+    // GET /api/stats stands in for "any gated route" — the cheapest one that
+    // answers 200 without a populated database.
+    const analytics = {
+      stats: async () => ({ tokens: 0, pairs: 0, swaps: 0, lastProcessedBlock: null, nativeUsd: null }),
+    } as unknown as AnalyticsService;
+    // Mounted so the /api/explorer/* checks below distinguish 401 from 200,
+    // rather than from the 404 an unmounted router would give either way.
+    const explorer = {
+      health: async () => ({ ok: true }),
+      listBlocks: async () => [],
+    } as unknown as ExplorerService;
+    server = await makeServer(logos, logger, analytics, explorer);
+    await server.start();
+    const address = (server as unknown as { server: { address(): AddressInfo } }).server.address();
+    base = `http://127.0.0.1:${address.port}`;
+  }
+
+  afterEach(async () => {
+    delete process.env.API_AUTH_TOKEN;
+    delete process.env.API_AUTH_ALLOW_LOOPBACK;
+    await server?.stop();
+    server = undefined;
+    env?.db.close();
+    env = undefined;
+  });
+
+  it("leaves everything open when no token is configured", async () => {
+    await boot();
+    expect((await fetch(`${base}/api/health`)).status).toBe(200);
+    expect((await fetch(`${base}/api/stats`)).status).toBe(200);
+    expect((await fetch(`${base}/api/explorer/blocks`)).status).toBe(200);
+  });
+
+  it("keeps /api/health open to an unauthenticated liveness probe, trailing slash or not", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    await boot();
+    for (const path of ["/api/health", "/api/health/"]) {
+      const res = await fetch(`${base}${path}`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: "ok" });
+    }
+    // Exactly that path, not a prefix of it.
+    expect((await fetch(`${base}/api/healthz`)).status).toBe(401);
+    expect((await fetch(`${base}/api/health/secrets`)).status).toBe(401);
+  });
+
+  it("401s every other route, including /api/explorer/*, without a token", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    await boot();
+
+    const res = await fetch(`${base}/api/stats`);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "unauthorized" });
+
+    expect((await fetch(`${base}/api/tokens?limit=1`)).status).toBe(401);
+    // The explorer router is mounted and answers these 200 when the gate is off.
+    expect((await fetch(`${base}/api/explorer/blocks`)).status).toBe(401);
+    // Its own /health is a different path from the exempt one, and stays gated.
+    expect((await fetch(`${base}/api/explorer/health`)).status).toBe(401);
+    // Writes too, not just reads.
+    const post = await fetch(`${base}/api/tokens/candle-closes`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tokens: [] }),
+    });
+    expect(post.status).toBe(401);
+  });
+
+  it("401s a wrong token, including one the same length as the real one", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    await boot();
+    for (const bad of ["", "wrong", TOKEN.slice(0, 16), WRONG_SAME_LENGTH, `${TOKEN}x`]) {
+      const res = await fetch(`${base}/api/stats`, { headers: { [AUTH_HEADER]: bad } });
+      expect(res.status).toBe(401);
+    }
+  });
+
+  it("serves the API to a caller holding the token", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    await boot();
+    const res = await fetch(`${base}/api/stats`, { headers: { [AUTH_HEADER]: TOKEN } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ tokens: 0, chainId: 4663 });
+    // The same requests that 401'd above now reach their handlers.
+    expect((await fetch(`${base}/api/explorer/blocks`, { headers: { [AUTH_HEADER]: TOKEN } })).status).toBe(200);
+    expect((await fetch(`${base}/api/explorer/health`, { headers: { [AUTH_HEADER]: TOKEN } })).status).toBe(200);
+  });
+
+  it("answers a CORS preflight before the gate, since a browser cannot sign one", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    await boot();
+    const res = await fetch(`${base}/api/stats`, {
+      method: "OPTIONS",
+      headers: {
+        origin: "http://localhost:3000",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": AUTH_HEADER,
+      },
+    });
+    expect(res.status).toBe(204);
+  });
+
+  it("exempts the loopback socket peer when API_AUTH_ALLOW_LOOPBACK is on", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    process.env.API_AUTH_ALLOW_LOOPBACK = "true";
+    await boot();
+    // This request really does arrive over loopback, so no token is needed.
+    expect((await fetch(`${base}/api/stats`)).status).toBe(200);
+    expect((await fetch(`${base}/api/explorer/blocks`)).status).toBe(200);
+    // A remote caller forging a loopback header is covered by the apiAuthAllowed
+    // tests above — a test client cannot dial in from a non-loopback socket.
+  });
+
+  it("treats API_AUTH_ALLOW_LOOPBACK=false as off rather than merely set", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    process.env.API_AUTH_ALLOW_LOOPBACK = "false";
+    await boot();
+    const res = await fetch(`${base}/api/stats`, { headers: { "x-forwarded-for": "127.0.0.1" } });
+    expect(res.status).toBe(401);
+    expect((await fetch(`${base}/api/stats`, { headers: { [AUTH_HEADER]: TOKEN } })).status).toBe(200);
   });
 });

@@ -4,6 +4,7 @@ import { env } from "@/lib/env";
 import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { fetchUpstream } from "@/lib/http/fetch-upstream";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 import { decodePoolNameFromUrl } from "@/lib/utils";
 
 export async function GET(
@@ -23,7 +24,7 @@ export async function GET(
     const base = env.NEST_API_URL.replace(/\/$/, "");
     const res = await fetchUpstream(
       `${base}/pairs/${encodeURIComponent(decoded)}/activity?windowSec=${windowSec}`,
-      { cache: "no-store", timeoutMs: 15_000 },
+      { headers: nestApiHeaders(), cache: "no-store", timeoutMs: 15_000 },
     );
     if (!res.ok) {
       return Response.json({ error: "Activity not available" }, { status: res.status });

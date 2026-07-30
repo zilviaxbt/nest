@@ -7,6 +7,7 @@
  */
 
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 
 import type { GeckoOhlcvPoint } from "./geckoterminal";
 
@@ -33,7 +34,7 @@ export async function fetchNestLocalCandleCloses(
   try {
     const res = await fetch(`${base}/tokens/candle-closes`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...nestApiHeaders() },
       body: JSON.stringify({
         tokens: keys.map((address) => ({
           address,

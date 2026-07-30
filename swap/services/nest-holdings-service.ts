@@ -1,4 +1,5 @@
 import { erc20Abi, formatUnits, getAddress } from "viem";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 import { getSwapConfig } from "../config/swap-config";
 import { ROBINHOOD_CHAIN_ID } from "../domain/chains";
 import { getRpcClient } from "../rpc/rpc-clients";
@@ -131,7 +132,15 @@ export class NestHoldingsService {
     const timeout = setTimeout(() => controller.abort(), PRICE_FETCH_TIMEOUT_MS);
     try {
       const url = `${cfg.analyticsApiUrl}/tokens/${cfg.fee.nestToken.toLowerCase()}?lite=1`;
-      const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
+      // Same backend as the rest of the app, so it needs the same gate token.
+      // Sourced from lib/env rather than swap-config so one deployment secret has
+      // one home; without it this call alone 401s once API_AUTH_TOKEN is set and
+      // the fee discount silently reverts to the standard tier.
+      const res = await fetch(url, {
+        signal: controller.signal,
+        cache: "no-store",
+        headers: nestApiHeaders(),
+      });
       if (res.ok) {
         const json = (await res.json()) as { priceUsd?: unknown };
         if (typeof json.priceUsd === "number" && Number.isFinite(json.priceUsd) && json.priceUsd > 0) {

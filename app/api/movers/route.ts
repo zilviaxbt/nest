@@ -5,6 +5,7 @@ import { apiError } from "@/lib/api-error";
 import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { fetchUpstream } from "@/lib/http/fetch-upstream";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 import { getOrSet } from "@/lib/indexer/cache";
 
 const querySchema = z.object({
@@ -56,12 +57,12 @@ function mapPairs(rows: NestPairDTO[]): MoverEntry[] {
 async function fetchMoversSplit(limit: number): Promise<MoversPayload> {
   const [gRes, lRes] = await Promise.all([
     fetchUpstream(`${env.NEST_API_URL}/gainers?limit=${limit}`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", ...nestApiHeaders() },
       timeoutMs: 15_000,
       next: { revalidate: 30 },
     }),
     fetchUpstream(`${env.NEST_API_URL}/losers?limit=${limit}`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", ...nestApiHeaders() },
       timeoutMs: 15_000,
       next: { revalidate: 30 },
     }),
@@ -78,7 +79,7 @@ async function fetchMoversUpstream(): Promise<MoversPayload> {
   const res = await fetchUpstream(
     `${env.NEST_API_URL}/movers?limit=${UPSTREAM_LIMIT}`,
     {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", ...nestApiHeaders() },
       timeoutMs: 15_000,
       next: { revalidate: 30 },
     },

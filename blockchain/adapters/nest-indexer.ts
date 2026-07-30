@@ -13,6 +13,7 @@ import type { Candle } from "../types/candle";
 import type { Launch } from "../types/launch";
 import type { TokenInfo } from "../types/token";
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 import { knownTokenLogo } from "@/lib/known-token-logos";
 import { fetchDexscreenerLogos } from "@/lib/dexscreener-logo";
 
@@ -165,7 +166,7 @@ export class NestIndexer implements IndexerPort {
     try {
       const noStore = opts?.noStore === true;
       const res = await fetch(`${this.baseUrl}${path}`, {
-        headers: { Accept: "application/json" },
+        headers: { Accept: "application/json", ...nestApiHeaders() },
         signal: AbortSignal.timeout(15_000),
         // Idempotent list/detail GETs may use a short Next fetch cache; live
         // trades/candles and mutating paths keep no-store.

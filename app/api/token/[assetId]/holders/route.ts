@@ -5,6 +5,7 @@ import { apiError } from "@/lib/api-error";
 import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { fetchUpstream } from "@/lib/http/fetch-upstream";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 
 const querySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional().default(50),
@@ -65,7 +66,7 @@ export async function GET(
     )}/holders?limit=${limit}`;
 
     const res = await fetchUpstream(url, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", ...nestApiHeaders() },
       timeoutMs: 15_000,
       next: { revalidate: 30 },
     });

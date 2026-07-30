@@ -8,6 +8,7 @@
  * client component.
  */
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 import type {
   AddressDetail,
   AddressTokensResponse,
@@ -33,6 +34,7 @@ const BASE = `${env.NEST_API_URL}/explorer`;
 async function get<T>(path: string, revalidate = 5): Promise<T | null> {
   try {
     const res = await fetch(`${BASE}${path}`, {
+      headers: nestApiHeaders(),
       signal: AbortSignal.timeout(15_000),
       next: { revalidate },
     });

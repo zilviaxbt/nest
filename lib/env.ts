@@ -42,6 +42,13 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((v) => (v && v.length > 0 ? v.replace(/\/$/, "") : "http://localhost:4000/api")),
+  /**
+   * Shared secret for the Nest backend's optional API gate, sent as
+   * `x-nest-api-token` and matching `API_AUTH_TOKEN` there. Unset means the gate
+   * is off, which is the supported default. Server-only and deliberately not
+   * NEXT_PUBLIC_: a public name would inline the secret into the browser bundle.
+   */
+  NEST_API_TOKEN: z.string().optional(),
   /** nest | dexscreener | http | placeholder — default nest (our own backend) */
   INDEXER_PROVIDER: z
     .enum(["nest", "dexscreener", "http", "placeholder"])
@@ -145,6 +152,7 @@ function loadEnv(): Env {
       EXPLORER_API_KEY: process.env.EXPLORER_API_KEY,
       INDEXER_URL: process.env.INDEXER_URL,
       NEST_API_URL: process.env.NEST_API_URL,
+      NEST_API_TOKEN: process.env.NEST_API_TOKEN,
       INDEXER_PROVIDER: process.env.INDEXER_PROVIDER,
       DEXSCREENER_CHAIN_ID: process.env.DEXSCREENER_CHAIN_ID,
       PRICE_API_URL: process.env.PRICE_API_URL,

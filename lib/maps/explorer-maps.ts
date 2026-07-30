@@ -7,6 +7,7 @@
  * keep working without further churn.
  */
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 
 export interface ExplorerHolder {
   address: string;
@@ -50,7 +51,7 @@ async function nestJson<T>(path: string): Promise<T | null> {
   if (!base) return null;
   try {
     const res = await fetch(`${base}${path}`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", ...nestApiHeaders() },
       signal: AbortSignal.timeout(20_000),
       cache: "no-store",
     });
