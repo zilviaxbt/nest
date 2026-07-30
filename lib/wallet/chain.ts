@@ -33,15 +33,38 @@ export const TARGET_CHAIN = {
   },
 } as const;
 
-export async function ensureTargetChain(provider: EIP1193Provider): Promise<void> {
+async function readChainIdHex(provider: EIP1193Provider): Promise<string> {
   const current = (await provider.request({ method: "eth_chainId" } as never)) as string;
-  if (current?.toLowerCase() === TARGET_CHAIN.chainIdHex.toLowerCase()) return;
+  return (current ?? "").toLowerCase();
+}
+
+function isTargetChain(chainIdHex: string): boolean {
+  return chainIdHex === TARGET_CHAIN.chainIdHex.toLowerCase();
+}
+
+async function requestSwitch(provider: EIP1193Provider): Promise<void> {
+  await provider.request({
+    method: "wallet_switchEthereumChain",
+    params: [{ chainId: TARGET_CHAIN.chainIdHex }],
+  } as never);
+}
+
+/**
+ * Leaves the wallet on the target chain, or throws.
+ *
+ * The final re-read is the load-bearing part, not a sanity check. A wallet may
+ * resolve wallet_switchEthereumChain without actually switching, and EIP-3085 says
+ * a wallet SHOULD NOT switch as a side effect of wallet_addEthereumChain — so
+ * neither call succeeding proves anything about the active chain. Callers that go
+ * on to sign value-bearing calldata built for one specific chain depend on that
+ * guarantee: without it, the transaction is broadcast on whatever chain the wallet
+ * happens to be on, to an address that means something different there.
+ */
+export async function ensureTargetChain(provider: EIP1193Provider): Promise<void> {
+  if (isTargetChain(await readChainIdHex(provider))) return;
 
   try {
-    await provider.request({
-      method: "wallet_switchEthereumChain",
-      params: [{ chainId: TARGET_CHAIN.chainIdHex }],
-    } as never);
+    await requestSwitch(provider);
   } catch (err: unknown) {
     const code =
       err && typeof err === "object" && "code" in err
@@ -62,5 +85,19 @@ export async function ensureTargetChain(provider: EIP1193Provider): Promise<void
         },
       ],
     } as never);
+
+    // Adding is not selecting. Ask explicitly, and tolerate a wallet that already
+    // switched on add and rejects a redundant request.
+    if (!isTargetChain(await readChainIdHex(provider))) {
+      await requestSwitch(provider).catch(() => undefined);
+    }
+  }
+
+  const settled = await readChainIdHex(provider);
+  if (!isTargetChain(settled)) {
+    throw new Error(
+      `Wallet is on chain ${settled || "unknown"}; switch to ${TARGET_CHAIN.chainName} ` +
+        `(${TARGET_CHAIN.chainIdHex}) to continue.`,
+    );
   }
 }

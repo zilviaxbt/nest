@@ -239,7 +239,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         })) as string[];
         if (!accounts?.[0]) throw new Error("No accounts returned");
 
-        await ensureTargetChain(detail.provider);
+        // Best-effort at connect time: a user who declines the switch stays
+        // connected and can browse. Anything that signs value-bearing calldata
+        // calls ensureTargetChain again and fails closed there instead.
+        await ensureTargetChain(detail.provider).catch(() => undefined);
 
         const ethAddr = getAddress(accounts[0] as Address);
 

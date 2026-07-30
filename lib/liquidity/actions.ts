@@ -17,7 +17,7 @@ import {
 } from "viem";
 import { getRpcClient } from "@/swap/rpc/rpc-clients";
 import { ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
-import { ensureTargetChain } from "@/lib/wallet/chain";
+import { ensureTargetChain, TARGET_CHAIN } from "@/lib/wallet/chain";
 import {
   ERC20_ABI,
   NFPM_ABI,
@@ -27,6 +27,7 @@ import {
 } from "./abis";
 import {
   fullRangeTicks,
+  RH_CHAIN_ID,
   V2_ROUTER,
   V3_POSITION_MANAGER,
   WETH_ADDRESS,
@@ -43,6 +44,17 @@ function publicClient(): PublicClient {
   return createPublicClient({ transport: http(url) }) as PublicClient;
 }
 
+/**
+ * Slippage tolerance is a loss ceiling, so it needs its own ceiling: at 10000 bps
+ * the minimum-out becomes 0 and the caller is back to accepting any price at all.
+ */
+const MAX_SLIPPAGE_BPS = 5_000;
+
+function minBpsFor(slippageBps: number): bigint {
+  const clamped = Math.min(MAX_SLIPPAGE_BPS, Math.max(0, Math.floor(slippageBps)));
+  return BigInt(10_000 - clamped);
+}
+
 function sortTokens(
   a: Address,
   b: Address
@@ -55,6 +67,21 @@ function sortTokens(
   return { token0: B, token1: A, flipped: true };
 }
 
+/**
+ * Every address in ./constants is a Robinhood Chain deployment, but the chain the
+ * wallet is switched to comes from NEXT_PUBLIC_CHAIN_ID. Those are configured
+ * independently, so tie them together here: on another chain these addresses are
+ * either unowned (value sent to them is gone) or somebody else's contract.
+ */
+function assertAddressesMatchTargetChain(): void {
+  if (TARGET_CHAIN.chainId !== RH_CHAIN_ID) {
+    throw new Error(
+      `Liquidity actions are deployed on chain ${RH_CHAIN_ID}, but the app targets ` +
+        `chain ${TARGET_CHAIN.chainId}. Refusing to send.`,
+    );
+  }
+}
+
 async function sendTx(
   provider: EIP1193Provider,
   from: Address,
@@ -62,8 +89,17 @@ async function sendTx(
   data: `0x${string}`,
   value?: bigint
 ): Promise<`0x${string}`> {
+  assertAddressesMatchTargetChain();
   await ensureTargetChain(provider);
-  const params: Record<string, string> = { from, to, data };
+  // Every `to` below is a chain-specific constant, so the chain has to be pinned
+  // in the request as well: a compliant wallet rejects a mismatch rather than
+  // broadcasting this calldata wherever it happens to be pointed.
+  const params: Record<string, string> = {
+    from,
+    to,
+    data,
+    chainId: TARGET_CHAIN.chainIdHex,
+  };
   if (value != null && value > 0n) params.value = `0x${value.toString(16)}`;
   return (await provider.request({
     method: "eth_sendTransaction",
@@ -294,7 +330,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     });
 
     let data = mintData;
-    let value = ethValue;
+    const value = ethValue;
     if (payEth) {
       const refundData = encodeFunctionData({
         abi: NFPM_ABI,
@@ -354,26 +390,60 @@ export type RemoveV3Params = {
   liquidity: bigint;
   /** Percent of liquidity to remove 1–100. */
   percent?: number;
+  /** Slippage in bps (default 100 = 1%). */
+  slippageBps?: number;
 };
 
 export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${string}`> {
-  const { provider, owner, tokenId, liquidity } = params;
+  const { provider, owner, tokenId, liquidity, slippageBps = 100 } = params;
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
     pct >= 100 ? liquidity : (liquidity * BigInt(pct)) / 100n;
   if (liq <= 0n) throw new Error("Nothing to remove");
 
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const decreaseArgs = {
+    tokenId,
+    liquidity: liq,
+    amount0Min: 0n,
+    amount1Min: 0n,
+    deadline,
+  } as const;
+
+  // What the burn returns depends on where the price sits inside the position's
+  // range, which is not derivable without tick math — so ask the chain, then
+  // require the real call to come within `slippageBps` of it. Simulating is also
+  // what makes the minimums honest rather than a guess.
+  //
+  // This deliberately fails closed: a removal that cannot be quoted is refused
+  // rather than sent with no price protection, since retrying is recoverable and
+  // being sandwiched is not.
+  let expected0: bigint;
+  let expected1: bigint;
+  try {
+    const sim = await publicClient().simulateContract({
+      address: V3_POSITION_MANAGER,
+      abi: NFPM_ABI,
+      functionName: "decreaseLiquidity",
+      args: [decreaseArgs],
+      account: owner,
+    });
+    [expected0, expected1] = sim.result as readonly [bigint, bigint];
+  } catch {
+    throw new Error(
+      "Could not quote this withdrawal, so it was not submitted. Try again in a moment.",
+    );
+  }
+
+  const minBps = minBpsFor(slippageBps);
   const decreaseData = encodeFunctionData({
     abi: NFPM_ABI,
     functionName: "decreaseLiquidity",
     args: [
       {
-        tokenId,
-        liquidity: liq,
-        amount0Min: 0n,
-        amount1Min: 0n,
-        deadline,
+        ...decreaseArgs,
+        amount0Min: (expected0 * minBps) / 10_000n,
+        amount1Min: (expected1 * minBps) / 10_000n,
       },
     ],
   });
@@ -408,10 +478,49 @@ export type RemoveV2Params = {
   liquidity: bigint;
   percent?: number;
   useNativeEth?: boolean;
+  /** Slippage in bps (default 100 = 1%). */
+  slippageBps?: number;
 };
 
+/**
+ * What burning `liq` LP would return at the pair's current reserves, keyed to the
+ * pair's own token0/token1 ordering.
+ *
+ * A burn pays out a share of reserves as they are at execution time, so a burn with
+ * no minimum can be sandwiched: skew the reserves, let the burn pay out mostly the
+ * skewed side, then restore. Quoting the expected amounts here is what lets the
+ * router reject that.
+ */
+async function expectedV2Burn(
+  pair: Address,
+  liq: bigint
+): Promise<{ token0: Address; amount0: bigint; amount1: bigint }> {
+  const client = publicClient();
+  const [reserves, supply, token0] = await Promise.all([
+    client.readContract({ address: pair, abi: V2_PAIR_ABI, functionName: "getReserves" }),
+    client.readContract({ address: pair, abi: V2_PAIR_ABI, functionName: "totalSupply" }),
+    client.readContract({ address: pair, abi: V2_PAIR_ABI, functionName: "token0" }),
+  ]);
+  const [reserve0, reserve1] = reserves as readonly [bigint, bigint, number];
+  const totalSupply = supply as bigint;
+  if (totalSupply <= 0n) throw new Error("Pool has no liquidity");
+  return {
+    token0: getAddress(token0 as Address),
+    amount0: (reserve0 * liq) / totalSupply,
+    amount1: (reserve1 * liq) / totalSupply,
+  };
+}
+
 export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${string}`> {
-  const { provider, owner, pair, tokenA, tokenB, useNativeEth = true } = params;
+  const {
+    provider,
+    owner,
+    pair,
+    tokenA,
+    tokenB,
+    useNativeEth = true,
+    slippageBps = 100,
+  } = params;
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
     pct >= 100
@@ -424,22 +533,43 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
   const aIsWeth = tokenA.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const bIsWeth = tokenB.toLowerCase() === WETH_ADDRESS.toLowerCase();
 
+  const minBps = minBpsFor(slippageBps);
+  const burn = await expectedV2Burn(pair, liq);
+  const min0 = (burn.amount0 * minBps) / 10_000n;
+  const min1 = (burn.amount1 * minBps) / 10_000n;
+
   if (useNativeEth && (aIsWeth || bIsWeth)) {
     const token = aIsWeth ? tokenB : tokenA;
+    // removeLiquidityETH takes (amountTokenMin, amountETHMin); the ETH side is
+    // whichever of the pair's slots holds WETH.
+    const wethIsToken0 = burn.token0.toLowerCase() === WETH_ADDRESS.toLowerCase();
+    const amountTokenMin = wethIsToken0 ? min1 : min0;
+    const amountEthMin = wethIsToken0 ? min0 : min1;
     const data = encodeFunctionData({
       abi: V2_ROUTER_ABI,
       functionName: "removeLiquidityETH",
-      args: [token, liq, 0n, 0n, owner, deadline],
+      args: [token, liq, amountTokenMin, amountEthMin, owner, deadline],
     });
     const hash = await sendTx(provider, owner, V2_ROUTER, data);
     await waitReceipt(hash);
     return hash;
   }
 
+  // removeLiquidity's minimums follow the (tokenA, tokenB) argument order, which
+  // is not necessarily the pair's own ordering.
+  const aIsToken0 = getAddress(tokenA).toLowerCase() === burn.token0.toLowerCase();
   const data = encodeFunctionData({
     abi: V2_ROUTER_ABI,
     functionName: "removeLiquidity",
-    args: [tokenA, tokenB, liq, 0n, 0n, owner, deadline],
+    args: [
+      tokenA,
+      tokenB,
+      liq,
+      aIsToken0 ? min0 : min1,
+      aIsToken0 ? min1 : min0,
+      owner,
+      deadline,
+    ],
   });
   const hash = await sendTx(provider, owner, V2_ROUTER, data);
   await waitReceipt(hash);
