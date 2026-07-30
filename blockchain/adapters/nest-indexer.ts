@@ -841,10 +841,33 @@ export class NestIndexer implements IndexerPort {
     return this.fallback.fetchTokenHoldings(address);
   }
 
+  /**
+   * Refuses rather than answering, because it cannot: the Nest backend has no
+   * premium concept and the fallback adapter's implementation is a stub that
+   * returns `{ isPremium: false }` for everyone.
+   *
+   * PremiumService only reaches this when PREMIUM_TOKEN_ADDRESS, PREMIUM_RECIPIENT
+   * and a positive PREMIUM_AMOUNT are all configured — i.e. only when an operator
+   * believes gating is live. Delegating to the stub there would deny every paying
+   * wallet while looking like a real answer, and nothing would ever surface it. A
+   * thrown error reaches the operator's logs; the client already fails closed, so
+   * no one is wrongly let in either way.
+   *
+   * Wiring this for real means answering "did `address` send `requiredAmount` of
+   * `tokenAddress` to `recipient` within `windowDays`". The backend indexes the
+   * transfers that would answer it (GET /explorer/tokens/:address/transfers), but
+   * there is no endpoint for the question itself yet.
+   */
   checkPremiumTransfers(
-    params: PremiumTransferCheck,
+    _params: PremiumTransferCheck,
   ): Promise<{ isPremium: boolean; totalSent: number }> {
-    return this.fallback.checkPremiumTransfers(params);
+    return Promise.reject(
+      new Error(
+        "Premium gating is configured but this indexer cannot evaluate it. " +
+          "Implement a premium-transfer check on the Nest backend, or run with " +
+          "INDEXER_PROVIDER=http against a backend that serves /premium-check.",
+      ),
+    );
   }
 }
 
