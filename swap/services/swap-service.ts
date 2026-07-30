@@ -110,7 +110,7 @@ export class SwapService {
     return this.deps.executionService.execute(req, correlationId);
   }
 
-  /** Reconcile every non-terminal record; a scheduler must drive this. */
+  /** Reconcile every non-terminal record; driven by POST /api/swap/sweep. */
   sweep(limit?: number): Promise<number> {
     return this.deps.reconciliation.sweep(limit);
   }

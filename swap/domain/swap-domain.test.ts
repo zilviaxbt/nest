@@ -88,6 +88,10 @@ describe("status state machine", () => {
     expect(canTransition("QUOTE_READY", "AWAITING_SWAP_SIGNATURE")).toBe(true);
     expect(canTransition("QUOTE_READY", "COMPLETED")).toBe(false);
     expect(canTransition("SOURCE_TRANSACTION_CONFIRMED", "BRIDGE_PENDING")).toBe(true);
+    // Same-chain classic swaps settle from submitted/pending without an
+    // intermediate confirmed hop — reconciliation jumps straight to COMPLETED.
+    expect(canTransition("SOURCE_TRANSACTION_SUBMITTED", "COMPLETED")).toBe(true);
+    expect(canTransition("SOURCE_TRANSACTION_PENDING", "COMPLETED")).toBe(true);
     expect(canTransition("COMPLETED", "FAILED")).toBe(false);
   });
 

@@ -1,14 +1,17 @@
 import { canTransition, isTerminal, type NestSwapStatus } from "../domain/swap-status";
 import type { SwapRecord } from "../domain/types";
-import type { SwapProvider } from "../provider/swap-provider";
+import type { ProviderSwapStatus, SwapProvider } from "../provider/swap-provider";
 import { swapLogger } from "../observability/logger";
 import type { SwapRepository } from "../stores/swap-repository";
 import type { SwapAnalyticsService } from "./swap-analytics-service";
+import type { TransactionStatusService } from "./transaction-status-service";
 
 export interface ReconciliationDeps {
   provider: SwapProvider;
   swapRepository: SwapRepository;
   analytics: SwapAnalyticsService;
+  /** Used as a Nest-side trust anchor when the provider status API lags. */
+  txStatus?: TransactionStatusService;
 }
 
 /** How long a record with nothing to reconcile against is kept open. */
@@ -37,7 +40,14 @@ export class ReconciliationService {
           : null;
     if (!statusInput) return record;
 
-    const status = await this.deps.provider.getStatus(statusInput);
+    let status = await this.deps.provider.getStatus(statusInput);
+
+    // Same-chain classic/wrap/unwrap: provider indexing can lag well past the
+    // on-chain receipt. When Nest has an RPC for the source chain, treat a
+    // successful receipt as settlement so the UI does not stick on pending.
+    if (!status.settled && !status.failed && statusInput.kind === "SWAP") {
+      status = (await this.sameChainRpcFallback(record, status)) ?? status;
+    }
 
     if (status.sourceTransactionHash) {
       record.sourceTransactionHash ??= status.sourceTransactionHash;
@@ -73,6 +83,15 @@ export class ReconciliationService {
         }
         if (next === "COMPLETED") {
           record.completedAt = Date.now();
+          // Same-chain: destination hash is the source tx when the provider
+          // never surfaces a separate one.
+          if (
+            record.tokenInChainId === record.tokenOutChainId &&
+            record.sourceTransactionHash &&
+            !record.destinationTransactionHash
+          ) {
+            record.destinationTransactionHash = record.sourceTransactionHash;
+          }
           this.deps.analytics.increment(
             record.tokenInChainId === record.tokenOutChainId
               ? "same_chain.completed"
@@ -88,9 +107,11 @@ export class ReconciliationService {
   }
 
   /**
-   * Reconcile all non-terminal records (safe polling sweep). Nothing invokes this
-   * on a timer yet, so records currently only advance while a client polls
-   * `status` — a scheduler must call it (see `SwapService.sweep`).
+   * Reconcile all non-terminal records (safe polling sweep). Without it, records
+   * only advance while a client polls `status`, so a user who closes the tab
+   * mid-swap leaves one open forever. Driven by an external scheduler through
+   * `SwapService.sweep` → POST /api/swap/sweep; Next.js has no in-process timer
+   * this could hang off, and a request handler is the wrong place for one.
    */
   async sweep(limit = 100): Promise<number> {
     const records = await this.deps.swapRepository.listReconcilable(limit);
@@ -124,5 +145,55 @@ export class ReconciliationService {
     await this.deps.swapRepository.update(record);
     swapLogger.info("reconcile.abandoned", { swapId: record.id, status: record.status });
     return record;
+  }
+
+  /**
+   * For same-chain AMM swaps, a successful source receipt is settlement.
+   * Cross-chain / plan / order flows must keep waiting on the provider.
+   */
+  private async sameChainRpcFallback(
+    record: SwapRecord,
+    status: ProviderSwapStatus
+  ): Promise<ProviderSwapStatus | null> {
+    if (!this.deps.txStatus) return null;
+    if (record.tokenInChainId !== record.tokenOutChainId) return null;
+    if (record.providerPlanId || record.providerOrderId) return null;
+    const hash = record.sourceTransactionHash;
+    if (!hash?.startsWith("0x")) return null;
+
+    const verification = await this.deps.txStatus.verify(
+      record.tokenInChainId,
+      hash as `0x${string}`,
+      record.walletAddress as `0x${string}`
+    );
+    if (!verification.found) return null;
+
+    if (!verification.success) {
+      return {
+        ...status,
+        rawStatus: "rpc_reverted",
+        settled: false,
+        failed: true,
+        sourceTransactionHash: hash,
+        destinationTransactionHash: hash,
+      };
+    }
+
+    swapLogger.info("reconcile.rpc_settled", {
+      swapId: record.id,
+      status: record.status,
+      code: "rpc_receipt",
+    });
+    return {
+      ...status,
+      rawStatus: status.rawStatus === "unknown" ? "rpc_success" : status.rawStatus,
+      settled: true,
+      failed: false,
+      sourceTransactionHash: hash,
+      destinationTransactionHash: hash,
+      // Prefer provider-reported amount when present; quoted is the fallback
+      // the UI already uses when actualAmountOut is absent.
+      actualAmountOut: status.actualAmountOut ?? record.quotedAmountOut,
+    };
   }
 }

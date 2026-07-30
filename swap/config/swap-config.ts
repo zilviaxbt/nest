@@ -107,8 +107,9 @@ const swapEnvSchema = z.object({
   SWAP_DEFAULT_SLIPPAGE_BPS: z.coerce.number().int().min(1).max(5000).default(50),
 
   SWAP_CROSS_CHAIN_ENABLED: boolFromEnv(true),
-  // Stage 6: UniswapX order submission is architecturally supported but the
-  // order-submission endpoint is not yet wired end-to-end, so it defaults off.
+  // Stage 6: UniswapX order submission is architecturally supported but not
+  // wired end-to-end, so enabling it is refused outright in `build()` rather
+  // than merely defaulted off.
   SWAP_UNISWAPX_ENABLED: boolFromEnv(false),
   SWAP_ETH_TO_RH_ETH_ENABLED: boolFromEnv(true),
   SWAP_ETH_TO_RH_TOKEN_ENABLED: boolFromEnv(false),
@@ -178,6 +179,17 @@ function build(): SwapConfig {
   const isProd = process.env.NODE_ENV === "production";
   if (isProd && e.SWAP_PROVIDER === "mock") {
     throw new Error("SWAP_PROVIDER=mock is not allowed when NODE_ENV=production");
+  }
+
+  if (e.SWAP_UNISWAPX_ENABLED) {
+    // Refusing to boot is the point: the flag is one env var away from shipping
+    // a flow that cannot complete. `buildOrderAction` consumes the quote and
+    // returns AWAITING_ORDER_SIGNATURE, but nothing calls `provider.submitOrder`,
+    // so the client's re-call to /execute with the order signature is rejected
+    // as QUOTE_ALREADY_USED and the order never reaches the filler network.
+    throw new Error(
+      "SWAP_UNISWAPX_ENABLED cannot be turned on: the UniswapX order-submission path is unimplemented. Leave it unset until orders are actually submitted to the provider."
+    );
   }
 
   // Validate the code-defined tier ladder: sorted by minUsd, fees within cap and

@@ -3,6 +3,7 @@ import { getSwapProvider } from "./provider/provider-factory";
 import type { SwapProvider } from "./provider/swap-provider";
 import { InMemoryQuoteStore, type QuoteStore } from "./stores/quote-store";
 import { RedisQuoteStore } from "./stores/redis-quote-store";
+import { RedisSwapRepository } from "./stores/redis-swap-repository";
 import { InMemorySwapRepository, type SwapRepository } from "./stores/swap-repository";
 import { ApprovalService } from "./services/approval-service";
 import { ChainedPlanService } from "./services/chained-plan-service";
@@ -27,9 +28,8 @@ export interface SwapServices {
 }
 
 /**
- * Composition root for the swap domain. Storage is in-memory here; swap the
- * QuoteStore/SwapRepository constructors for Redis/Postgres implementations in
- * production without touching services or routes.
+ * Composition root for the swap domain. Storage is Redis when REDIS_URL is set
+ * and in-memory otherwise, chosen here so services and routes never know which.
  */
 export interface SwapContainerOverrides {
   provider?: SwapProvider;
@@ -45,8 +45,8 @@ export interface SwapContainerOverrides {
  * written by /api/swap/quote to be invisible to /approval and /execute ("Quote
  * not found"). Anchoring only the STORES on globalThis keeps one instance per
  * process while still rebuilding the (stateless) services + provider on each
- * call, so provider/service logic changes take effect under HMR. Production
- * storage (Redis/Postgres) is process-external and unaffected.
+ * call, so provider/service logic changes take effect under HMR. Redis-backed
+ * storage is process-external and unaffected.
  */
 const SWAP_STORES_KEY = Symbol.for("nest.swap.stores");
 
@@ -65,12 +65,20 @@ function createQuoteStore(): QuoteStore {
   return new InMemoryQuoteStore();
 }
 
+function createSwapRepository(): SwapRepository {
+  // Swap history is the one piece of swap state that must survive the process:
+  // in memory, a restart or redeploy destroys the record of every in-flight
+  // swap, and a second replica never sees it at all.
+  if (isRedisConfigured()) return new RedisSwapRepository();
+  return new InMemorySwapRepository();
+}
+
 function getSharedStores(): SharedStores {
   const g = globalThis as SwapGlobal;
   if (!g[SWAP_STORES_KEY]) {
     g[SWAP_STORES_KEY] = {
       quoteStore: createQuoteStore(),
-      swapRepository: new InMemorySwapRepository(),
+      swapRepository: createSwapRepository(),
       holdings: new NestHoldingsService(),
     };
   }
@@ -90,7 +98,12 @@ export function buildSwapServices(overrides: SwapContainerOverrides = {}): SwapS
   const quoteService = new QuoteService({ provider, quoteStore, tokenResolver, analytics, feeTier });
   const approvalService = new ApprovalService({ provider, quoteStore });
   const chainedPlan = new ChainedPlanService({ provider, swapRepository, analytics });
-  const reconciliation = new ReconciliationService({ provider, swapRepository, analytics });
+  const reconciliation = new ReconciliationService({
+    provider,
+    swapRepository,
+    analytics,
+    txStatus,
+  });
   const executionService = new ExecutionService({
     provider,
     quoteStore,
