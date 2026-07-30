@@ -7,15 +7,14 @@ import { reportSwapEvent } from "@/swap/observability/ops-reporter";
 
 /** Re-export shared limiter for any callers that still import from this module. */
 export { rateLimit } from "@/lib/rate-limit";
+/**
+ * Re-export the shared resolver so swap buckets key off the same IP as the rest
+ * of the app and honour the same trusted-proxy configuration.
+ */
+export { getClientIp } from "@/lib/http/client-ip";
 
 export function newCorrelationId(): string {
   return crypto.randomUUID();
-}
-
-export function getClientIp(req: NextRequest): string {
-  const fwd = req.headers.get("x-forwarded-for");
-  if (fwd) return fwd.split(",")[0]!.trim();
-  return req.headers.get("x-real-ip") ?? "unknown";
 }
 
 /** Context passed by route handlers so Nest Ops can attribute swap events. */
@@ -136,9 +135,11 @@ const MAX_BODY_BYTES = 8 * 1024;
 
 /** Parse a JSON body with a size guard. */
 export async function parseJsonBody<T = unknown>(req: NextRequest): Promise<T> {
-  const text = await req.text();
-  if (text.length > MAX_BODY_BYTES) {
+  // Measured on the raw bytes: a string's length counts UTF-16 code units, so a
+  // multi-byte payload three times over the limit would pass a `.length` check.
+  const raw = await req.arrayBuffer();
+  if (raw.byteLength > MAX_BODY_BYTES) {
     throw new Error("Request body too large");
   }
-  return JSON.parse(text) as T;
+  return JSON.parse(new TextDecoder().decode(raw)) as T;
 }
