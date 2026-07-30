@@ -153,10 +153,20 @@ export function loadConfig(): LoadConfigResult {
   const chainIdRaw = optionalString("CHAIN_ID");
   const chainId = chainIdRaw ? Number.parseInt(chainIdRaw, 10) : undefined;
 
+  // Required, not warned about: the wrapped native address is what tells every
+  // consumer which side of a pool is the base token. Left unset, PriceService,
+  // TokenListingService, AnalyticsService, TraderRollupService and SwapIndexer
+  // all silently fall back to base=token0 — which INVERTS buy/sell on every pool
+  // that holds WETH as token0, i.e. ~89% of trades on this chain. That failure
+  // writes plausible-looking wrong rows rather than erroring, so it can run for
+  // hours unnoticed; it already cost us ~1M mis-sided swap_archive rows. A
+  // process that cannot orient a pool must not start.
   const wrappedNative = (optionalString("WRAPPED_NATIVE_ADDRESS") ?? "").toLowerCase();
   if (!wrappedNative) {
-    warnings.push(
-      "WRAPPED_NATIVE_ADDRESS is not set — token pricing will be limited until it is.",
+    throw new Error(
+      "WRAPPED_NATIVE_ADDRESS is not set. It determines which token in a pool is " +
+        "the base, so without it every WETH-as-token0 pool records buys as sells " +
+        "and prices are wrong. Set it to the wrapped native token for this chain.",
     );
   }
 

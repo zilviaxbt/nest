@@ -82,6 +82,24 @@ async function archive(opts: {
   return written;
 }
 
+/** Starts an indexer built over the same fakes, to exercise the start-up guard. */
+function startable(wrappedNative: string): Promise<void> {
+  const noop = async () => {};
+  return new SwapIndexer(
+    { ensure: async () => pair(BASE, WNATIVE) } as never,
+    {} as never,
+    { insertMany: noop } as never,
+    { updateSqrtPrice: noop } as never,
+    { applyMany: noop } as never,
+    { applyMany: noop } as never,
+    { applyMany: noop } as never,
+    { insertMany: noop } as never,
+    undefined,
+    { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+    wrappedNative,
+  ).start();
+}
+
 /** A V2 Swap log. V2 reports gross in/out legs per token. */
 function v2(amounts: {
   amount0In: bigint;
@@ -211,5 +229,21 @@ describe("SwapIndexer archived side", () => {
       wrappedNative: "",
     });
     expect(rows[0]!.side).toBe("sell");
+  });
+
+  /**
+   * The fallback above is only correct when the base really is token0. On a pool
+   * holding the wrapped native AS token0 it inverts every side, and it does so
+   * silently — the rows are well-formed and merely wrong. That is not theoretical:
+   * a ~6 minute window with the address unset wrote 1,007 inverted rows before
+   * anyone noticed. So `start()` refuses rather than warns, and the address is
+   * now required in config/env.ts too.
+   */
+  it("refuses to start without a wrapped native rather than writing inverted sides", async () => {
+    await expect(startable("")).rejects.toThrow(/WRAPPED_NATIVE_ADDRESS/);
+  });
+
+  it("starts once a wrapped native is configured", async () => {
+    await expect(startable(WNATIVE)).resolves.toBeUndefined();
   });
 });

@@ -66,8 +66,17 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   }
 
   public async start(): Promise<void> {
+    // Refuse to run rather than warn. Without a wrapped native every pool falls
+    // back to base=token0, which inverts buy/sell on every WETH-as-token0 pool —
+    // about 89% of trades here. Nothing downstream can detect that, because the
+    // rows it writes are well-formed and merely wrong, so a warning in a log is
+    // not a sufficient guard: it already let ~1M mis-sided rows accumulate.
     if (!this.wnative) {
-      this.logger.warn("No wrapped native configured — archive side assumes base=token0");
+      throw new Error(
+        "SwapIndexer cannot start without a wrapped native address: buy/sell " +
+          "would be inverted on every pool holding it as token0. " +
+          "Set WRAPPED_NATIVE_ADDRESS.",
+      );
     }
     this.logger.info("started", { events: this.events });
   }
