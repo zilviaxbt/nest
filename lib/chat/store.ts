@@ -1,5 +1,4 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import { getAddress, isAddress } from "viem";
@@ -13,18 +12,22 @@ import { canPostToAnnouncements } from "./dev-wallet";
 import { canPostToDmRoom } from "./dm-auth";
 import { canPostToGuildRoom } from "./guild-auth";
 import { parseGuildIdFromRoom } from "@/lib/guild/chat";
-import { assertCanSpeakInChat } from "@/lib/moderation/store";
+import { assertCanSpeakInChat, nestDataDir, nestDataFile } from "@/lib/moderation/store";
 import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 import { isDmRoom, normalizeDmRoomId } from "@/lib/social/dm";
 
-const DATA_DIR = join(process.cwd(), "data");
-const DATA_FILE = join(DATA_DIR, "chat-messages.json");
 const MAX_MESSAGES_PER_ROOM = 200;
 const MAX_BODY_LENGTH = 500;
 
 let writeChain: Promise<void> = Promise.resolve();
 /** Rooms already seeded from the legacy JSON file into Redis this process. */
 const seededRooms = new Set<string>();
+/** In-flight seeds, so concurrent readers of one room seed it only once. */
+const seedingRooms = new Map<string, Promise<void>>();
+
+function dataFile(): string {
+  return nestDataFile("chat-messages.json");
+}
 
 function normalizeRoomId(roomId: string): string {
   const trimmed = roomId.trim();
@@ -58,9 +61,10 @@ function redisRoomKey(roomId: string): string {
 }
 
 function loadRaw(): ChatMessage[] {
-  if (!existsSync(DATA_FILE)) return [];
+  const file = dataFile();
+  if (!existsSync(file)) return [];
   try {
-    const parsed = JSON.parse(readFileSync(DATA_FILE, "utf8")) as { messages?: ChatMessage[] };
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { messages?: ChatMessage[] };
     return Array.isArray(parsed.messages) ? parsed.messages : [];
   } catch {
     return [];
@@ -68,12 +72,14 @@ function loadRaw(): ChatMessage[] {
 }
 
 function persist(messages: ChatMessage[]): void {
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
+  const dir = nestDataDir();
+  const file = dataFile();
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true });
   }
-  const tmp = `${DATA_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify({ messages }, null, 2), "utf8");
-  renameSync(tmp, DATA_FILE);
+  renameSync(tmp, file);
 }
 
 function withWriteLock<T>(fn: () => T): Promise<T> {
@@ -92,25 +98,39 @@ function listFromFile(normalizedRoom: string, capped: number): ChatMessage[] {
     .slice(-capped);
 }
 
-async function seedRoomFromFile(normalizedRoom: string): Promise<void> {
-  if (seededRooms.has(normalizedRoom)) return;
-  seededRooms.add(normalizedRoom);
-
+async function runRoomSeed(normalizedRoom: string): Promise<void> {
   const redis = await ensureRedis();
+  // Redis unreachable: leave the room unseeded so a later touch retries it.
   if (!redis) return;
 
   const existing = await redis.llen(redisRoomKey(normalizedRoom));
-  if (existing > 0) return;
-
-  const fromFile = listFromFile(normalizedRoom, MAX_MESSAGES_PER_ROOM);
-  if (fromFile.length === 0) return;
-
-  const pipeline = redis.pipeline();
-  for (const msg of fromFile) {
-    pipeline.rpush(redisRoomKey(normalizedRoom), JSON.stringify(msg));
+  if (existing === 0) {
+    const fromFile = listFromFile(normalizedRoom, MAX_MESSAGES_PER_ROOM);
+    if (fromFile.length > 0) {
+      const pipeline = redis.pipeline();
+      for (const msg of fromFile) {
+        pipeline.rpush(redisRoomKey(normalizedRoom), JSON.stringify(msg));
+      }
+      pipeline.ltrim(redisRoomKey(normalizedRoom), -MAX_MESSAGES_PER_ROOM, -1);
+      await pipeline.exec();
+    }
   }
-  pipeline.ltrim(redisRoomKey(normalizedRoom), -MAX_MESSAGES_PER_ROOM, -1);
-  await pipeline.exec();
+
+  seededRooms.add(normalizedRoom);
+}
+
+async function seedRoomFromFile(normalizedRoom: string): Promise<void> {
+  if (seededRooms.has(normalizedRoom)) return;
+  const inFlight = seedingRooms.get(normalizedRoom);
+  if (inFlight) return inFlight;
+
+  const run = runRoomSeed(normalizedRoom);
+  seedingRooms.set(normalizedRoom, run);
+  try {
+    await run;
+  } finally {
+    seedingRooms.delete(normalizedRoom);
+  }
 }
 
 async function listFromRedis(normalizedRoom: string, capped: number): Promise<ChatMessage[] | null> {

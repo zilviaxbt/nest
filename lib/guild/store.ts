@@ -1,5 +1,4 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import type {
@@ -14,20 +13,23 @@ import type {
 import { GUILD_MAX_MEMBERS, GUILD_MAX_NAME_LENGTH, GUILD_MIN_NEST_USD } from "./constants";
 import { checkGuildCreateEligibility, normalizeGuildAddress } from "./eligibility";
 import { guildChatRoomId } from "./chat";
-
-const DATA_DIR = join(process.cwd(), "data");
-const DATA_FILE = join(DATA_DIR, "guilds.json");
+import { nestDataDir, nestDataFile } from "@/lib/moderation/store";
 
 let writeChain: Promise<void> = Promise.resolve();
+
+function dataFile(): string {
+  return nestDataFile("guilds.json");
+}
 
 function emptyStore(): GuildStoreData {
   return { guilds: [], invites: [], joinRequests: [] };
 }
 
 function loadStore(): GuildStoreData {
-  if (!existsSync(DATA_FILE)) return emptyStore();
+  const file = dataFile();
+  if (!existsSync(file)) return emptyStore();
   try {
-    const parsed = JSON.parse(readFileSync(DATA_FILE, "utf8")) as GuildStoreData;
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as GuildStoreData;
     return {
       guilds: Array.isArray(parsed.guilds) ? parsed.guilds : [],
       invites: Array.isArray(parsed.invites) ? parsed.invites : [],
@@ -39,10 +41,12 @@ function loadStore(): GuildStoreData {
 }
 
 function persist(data: GuildStoreData): void {
-  if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${DATA_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const dir = nestDataDir();
+  const file = dataFile();
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-  renameSync(tmp, DATA_FILE);
+  renameSync(tmp, file);
 }
 
 function withWriteLock<T>(fn: () => T): Promise<T> {

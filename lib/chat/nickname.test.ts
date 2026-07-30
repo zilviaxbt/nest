@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 import { issueChatNonce, resetMemoryChatAuth } from "@/lib/chat/auth";
@@ -9,10 +12,19 @@ import {
   resetMemoryNicknameStore,
 } from "@/lib/chat/nickname-store";
 
+// The store resolves its path on first read/write, so redirecting it here — before
+// any test body runs — keeps resetMemoryNicknameStore() off the live nickname file.
+const TEST_DATA_DIR = mkdtempSync(join(tmpdir(), "nest-nickname-"));
+process.env.NEST_DATA_DIR = TEST_DATA_DIR;
+
 afterEach(() => {
   resetMemoryChatAuth();
   resetMemoryNicknameStore();
   delete process.env.REDIS_URL;
+});
+
+afterAll(() => {
+  rmSync(TEST_DATA_DIR, { recursive: true, force: true });
 });
 
 describe("chat nickname claims", () => {

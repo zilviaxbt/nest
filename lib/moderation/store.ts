@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { getAddress, isAddress } from "viem";
 
@@ -10,19 +10,42 @@ import type {
   WalletModerationStatus,
 } from "./types";
 
-const DATA_DIR = join(process.cwd(), "data");
-const DATA_FILE = join(DATA_DIR, "moderation.json");
+let resolvedDataDir: string | null = null;
+
+/**
+ * Shared root for every JSON-backed store. `NEST_DATA_DIR` redirects them all
+ * (tests point it at a temp dir so a test run can never touch live data).
+ * Resolved on first use, not at import time, so a caller can set the env var
+ * before the first read/write regardless of module evaluation order.
+ */
+export function nestDataDir(): string {
+  if (resolvedDataDir === null) {
+    const override = process.env.NEST_DATA_DIR?.trim();
+    resolvedDataDir = override ? resolve(override) : join(process.cwd(), "data");
+  }
+  return resolvedDataDir;
+}
+
+/** Absolute path to a store file inside {@link nestDataDir}. */
+export function nestDataFile(fileName: string): string {
+  return join(nestDataDir(), fileName);
+}
 
 let writeChain: Promise<void> = Promise.resolve();
+
+function dataFile(): string {
+  return nestDataFile("moderation.json");
+}
 
 function emptyStore(): ModerationStoreData {
   return { modWallets: [], restrictions: [] };
 }
 
 function loadStore(): ModerationStoreData {
-  if (!existsSync(DATA_FILE)) return emptyStore();
+  const file = dataFile();
+  if (!existsSync(file)) return emptyStore();
   try {
-    const parsed = JSON.parse(readFileSync(DATA_FILE, "utf8")) as ModerationStoreData;
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as ModerationStoreData;
     const restrictions = Array.isArray(parsed.restrictions)
       ? parsed.restrictions.map((r) => ({
           address: r.address,
@@ -43,10 +66,12 @@ function loadStore(): ModerationStoreData {
 }
 
 function persist(data: ModerationStoreData): void {
-  if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${DATA_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const dir = nestDataDir();
+  const file = dataFile();
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-  renameSync(tmp, DATA_FILE);
+  renameSync(tmp, file);
 }
 
 function withWriteLock<T>(fn: () => T): Promise<T> {

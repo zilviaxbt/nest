@@ -6,7 +6,6 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 
 import { getAddress, isAddress } from "viem";
 
@@ -15,10 +14,12 @@ import {
   nicknameValidationMessage,
   validateChatNickname,
 } from "@/lib/chat/nickname-reserved";
+import { nestDataDir, nestDataFile } from "@/lib/moderation/store";
 import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 
-const DATA_DIR = join(process.cwd(), "data");
-const DATA_FILE = join(DATA_DIR, "chat-nicknames.json");
+function dataFile(): string {
+  return nestDataFile("chat-nicknames.json");
+}
 
 export interface ChatNicknameRecord {
   address: `0x${string}`;
@@ -42,9 +43,10 @@ function emptyFile(): NicknameStoreFile {
 }
 
 function loadFile(): NicknameStoreFile {
-  if (!existsSync(DATA_FILE)) return emptyFile();
+  const file = dataFile();
+  if (!existsSync(file)) return emptyFile();
   try {
-    const parsed = JSON.parse(readFileSync(DATA_FILE, "utf8")) as NicknameStoreFile;
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as NicknameStoreFile;
     return {
       byAddress:
         parsed?.byAddress && typeof parsed.byAddress === "object" ? parsed.byAddress : {},
@@ -55,10 +57,12 @@ function loadFile(): NicknameStoreFile {
 }
 
 function persistFile(data: NicknameStoreFile): void {
-  if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${DATA_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const dir = nestDataDir();
+  const file = dataFile();
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-  renameSync(tmp, DATA_FILE);
+  renameSync(tmp, file);
 }
 
 function withWriteLock<T>(fn: () => T): Promise<T> {
@@ -258,7 +262,7 @@ export async function claimChatNickname(
 
 /** Test helper — clears the JSON file store only (not Redis). */
 export function resetMemoryNicknameStore(): void {
-  if (existsSync(DATA_FILE)) {
+  if (existsSync(dataFile())) {
     persistFile(emptyFile());
   }
 }
