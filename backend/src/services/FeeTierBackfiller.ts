@@ -13,6 +13,17 @@ import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
 const V2_FEE_TIER = 3000;
 
 /**
+ * Pools read per lag check. `fee()` is a tiny immutable call, so the cost here is
+ * round-trip latency, not compute — issuing them one at a time left the indexer's
+ * RPC concurrency (~61 at the configured budget) almost entirely idle.
+ *
+ * Kept well under that budget on purpose: the chain client's own limiter queues
+ * anything above it, and the live tail needs headroom it will not get if this
+ * saturates the pool.
+ */
+const BATCH_SIZE = 30;
+
+/**
  * One-time backfill of `pairs.fee_tier` for pools indexed before the tier was
  * recorded.
  *
@@ -27,7 +38,13 @@ const V2_FEE_TIER = 3000;
  */
 export class FeeTierBackfiller implements ILifecycle {
   private readonly logger: ILogger;
-  private running = false;
+  /**
+   * Cancellation flag, not a started flag — `stop()` clears it to abandon a pass
+   * mid-flight. It starts true so `run()` is a self-contained pass rather than
+   * something that silently no-ops unless `start()` scheduled it.
+   */
+  private running = true;
+  private scheduled?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly pairs: IPairRepository,
@@ -43,15 +60,22 @@ export class FeeTierBackfiller implements ILifecycle {
   public async start(): Promise<void> {
     this.running = true;
     // Staggered behind the other startup backfills so they do not contend for the
-    // same RPC budget in the first seconds after boot.
-    setTimeout(() => void this.run(), 35_000);
+    // same RPC budget in the first seconds after boot. unref'd and cleared on stop
+    // so a shutdown inside that window is not held open by a pending backfill.
+    this.scheduled = setTimeout(() => void this.run(), 35_000);
+    this.scheduled.unref?.();
   }
 
   public async stop(): Promise<void> {
     this.running = false;
+    if (this.scheduled) {
+      clearTimeout(this.scheduled);
+      this.scheduled = undefined;
+    }
   }
 
-  private async run(): Promise<void> {
+  /** One full backfill pass. Public so it can be driven directly under test. */
+  public async run(): Promise<void> {
     const missing = (await this.pairs.list(200_000)).filter((p) => p.feeTier == null);
     if (missing.length === 0) {
       this.tracker?.markComplete("feeTier", "All pairs have a fee tier");
@@ -82,11 +106,13 @@ export class FeeTierBackfiller implements ILifecycle {
     }
 
     this.tracker?.start("feeTier", v3.length, "Reading fee() on-chain");
-    this.logger.info("Backfilling V3 fee tiers", { count: v3.length });
+    this.logger.info("Backfilling V3 fee tiers", { count: v3.length, batchSize: BATCH_SIZE });
     let filled = 0;
-    for (let i = 0; i < v3.length; i++) {
-      const pair = v3[i]!;
+    for (let i = 0; i < v3.length; i += BATCH_SIZE) {
       if (!this.running) break;
+      // Once per BATCH, not once per pool. dexLiveLagBlocks() calls getBlockNumber(),
+      // so a per-pool check spent an RPC round-trip on the gate for every round-trip
+      // of actual work — half the budget went to asking permission.
       const ok = await waitWhileDexLiveLagHigh(
         () => this.running,
         this.client,
@@ -96,23 +122,34 @@ export class FeeTierBackfiller implements ILifecycle {
         "Fee tier backfill",
       );
       if (!ok) break;
-      try {
-        const feeTier = await this.contracts.getFeeTier(pair.address);
-        if (feeTier > 0) {
-          await this.pairs.upsert({ ...pair, feeTier });
-          filled++;
-        }
-      } catch (err) {
-        // A pool that will not answer fee() keeps a null tier and renders as
-        // unknown, which is the honest outcome — better than assuming a tier.
-        this.logger.debug("Fee-tier backfill failed for pair", {
-          address: pair.address,
-          error: err instanceof Error ? err.message : String(err),
-        });
+
+      const batch = v3.slice(i, i + BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map(async (pair) => {
+          try {
+            const feeTier = await this.contracts.getFeeTier(pair.address);
+            return feeTier > 0 ? { pair, feeTier } : null;
+          } catch (err) {
+            // A pool that will not answer fee() keeps a null tier and renders as
+            // unknown, which is the honest outcome — better than assuming a tier.
+            this.logger.debug("Fee-tier backfill failed for pair", {
+              address: pair.address,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return null;
+          }
+        }),
+      );
+      for (const hit of results) {
+        if (!hit) continue;
+        await this.pairs.upsert({ ...hit.pair, feeTier: hit.feeTier });
+        filled++;
       }
+
+      const done = Math.min(i + BATCH_SIZE, v3.length);
       this.tracker?.update("feeTier", {
-        current: i + 1,
-        progressPercent: ((i + 1) / v3.length) * 100,
+        current: done,
+        progressPercent: (done / v3.length) * 100,
         detail: `${filled}/${v3.length} filled`,
       });
     }
