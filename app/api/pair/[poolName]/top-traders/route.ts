@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getServices } from "@/blockchain";
 import { NestIndexer } from "@/blockchain/adapters/nest-indexer";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { decodePoolNameFromUrl } from "@/lib/utils";
 
 const querySchema = z.object({
@@ -15,6 +16,9 @@ export async function GET(
   context: { params: Promise<{ poolName: string }> },
 ) {
   try {
+    const limited = await enforceRateLimit(request, "pair-top-traders", 60);
+    if (limited) return limited;
+
     const { poolName } = await context.params;
     const decoded = decodePoolNameFromUrl(poolName);
     const parsed = querySchema.safeParse({

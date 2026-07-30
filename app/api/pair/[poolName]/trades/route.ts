@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { decodePoolNameFromUrl } from "@/lib/utils";
 
 const querySchema = z.object({
@@ -13,6 +14,10 @@ export async function GET(
   context: { params: Promise<{ poolName: string }> }
 ) {
   try {
+    // Uncached feed: a 16-pane multichart polls it every 5s per pane (~192/min).
+    const limited = await enforceRateLimit(request, "pair-trades", 300);
+    if (limited) return limited;
+
     const { poolName } = await context.params;
     const decoded = decodePoolNameFromUrl(poolName);
     const { searchParams } = request.nextUrl;

@@ -14,6 +14,7 @@ import { hydratePriceChangesFromPools } from "@/lib/price-change-cache";
 let cachedPools: Pool[] | null = null;
 let cacheTimestamp = 0;
 let inflight: Promise<Pool[]> | null = null;
+let lastError: string | null = null;
 
 const CACHE_TTL_MS = 30_000; // 30s — matches server-side cache TTL
 
@@ -46,6 +47,7 @@ export function seedPoolsData(pools: Pool[], opts?: { notifyListeners?: boolean 
   }
   cachedPools = pools;
   cacheTimestamp = Date.now();
+  lastError = null;
   if (shouldNotify) notify();
 }
 
@@ -63,13 +65,25 @@ async function fetchPoolsOnce(limit: number): Promise<Pool[]> {
 
   inflight = fetch(`/api/pools?${params}`)
     .then(async (r) => {
+      // Never cache a failure as an empty list — callers must be able to tell a
+      // 429/5xx apart from a genuinely empty screener.
+      if (!r.ok) throw new Error(`/api/pools failed (${r.status})`);
       const data = await r.json();
-      const pools = Array.isArray(data) ? (data as Pool[]) : [];
+      if (!Array.isArray(data)) throw new Error("/api/pools returned an unexpected payload");
+      const pools = data as Pool[];
       cachedPools = pools;
       cacheTimestamp = Date.now();
+      lastError = null;
       hydrateFromPools(pools);
       notify();
       return pools;
+    })
+    .catch((e: unknown) => {
+      // cachedPools / cacheTimestamp stay untouched so the next caller retries
+      // instead of reading a failure back out of the 30s cache.
+      lastError = e instanceof Error ? e.message : "Failed to load";
+      notify();
+      throw e;
     })
     .finally(() => {
       inflight = null;
@@ -91,7 +105,6 @@ export function usePoolsData(limit = 100): {
   error: string | null;
 } {
   const [, setTick] = useState(0);
-  const [error, setError] = useState<string | null>(null);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -109,15 +122,9 @@ export function usePoolsData(limit = 100): {
   const doFetch = useCallback(() => {
     // If SSR already seeded, still schedule a background refresh when TTL expires
     // via the normal fetchPoolsOnce TTL check — but don't block UI.
-    fetchPoolsOnce(limit)
-      .then(() => {
-        if (mounted.current) setError(null);
-      })
-      .catch((e) => {
-        if (mounted.current) {
-          setError(e instanceof Error ? e.message : "Failed to load");
-        }
-      });
+    fetchPoolsOnce(limit).catch(() => {
+      // Failure state lives in the shared store; the notify() re-renders us.
+    });
   }, [limit]);
 
   useEffect(() => {
@@ -126,7 +133,8 @@ export function usePoolsData(limit = 100): {
 
   return {
     pools: cachedPools ?? [],
-    loading: cachedPools === null,
-    error,
+    // A failed fetch must not read as "still loading" forever.
+    loading: cachedPools === null && lastError === null,
+    error: lastError,
   };
 }

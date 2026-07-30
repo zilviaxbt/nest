@@ -1,7 +1,10 @@
 import { NextRequest } from "next/server";
+import { z } from "zod";
 import { getServices } from "@/blockchain";
 import type { TokenInfo } from "@/blockchain/types/token";
 import { apiError } from "@/lib/api-error";
+import { publicCache } from "@/lib/http/cache-headers";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { get, set, getOrSet } from "@/lib/indexer/cache";
 
 type ImageRow = {
@@ -14,6 +17,31 @@ type ImageRow = {
 
 const META_TTL_WITH_IMAGE_MS = 300_000;
 const META_TTL_PARTIAL_MS = 30_000;
+
+/**
+ * Every id the indexer misses costs one `provider.getToken` RPC read, so the
+ * batch has to stay bounded. Must not drop below CHUNK_SIZE in
+ * lib/token-image-cache.ts, which is what the UI actually sends.
+ */
+const MAX_IDS = 30;
+const MAX_ID_LENGTH = 128;
+
+const querySchema = z.object({
+  ids: z
+    .string()
+    .max(MAX_IDS * (MAX_ID_LENGTH + 1))
+    .transform((v) =>
+      v
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    )
+    .refine((ids) => ids.length <= MAX_IDS, `at most ${MAX_IDS} ids per request`)
+    .refine(
+      (ids) => ids.every((id) => id.length <= MAX_ID_LENGTH),
+      `each id must be at most ${MAX_ID_LENGTH} characters`,
+    ),
+});
 
 function toRow(info: TokenInfo): ImageRow {
   return {
@@ -31,11 +59,19 @@ function cacheKey(id: string): string {
 
 export async function GET(request: NextRequest) {
   try {
-    const idsParam = request.nextUrl.searchParams.get("ids") ?? "";
-    const ids = idsParam
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const limited = await enforceRateLimit(request, "token-images", 60);
+    if (limited) return limited;
+
+    const parsed = querySchema.safeParse({
+      ids: request.nextUrl.searchParams.get("ids") ?? "",
+    });
+    if (!parsed.success) {
+      return Response.json(
+        { error: "Invalid parameters", details: parsed.error.flatten() },
+        { status: 400 },
+      );
+    }
+    const ids = parsed.data.ids;
     if (ids.length === 0) return Response.json({});
 
     const out: Record<string, ImageRow> = {};
@@ -73,9 +109,7 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    return Response.json(out, {
-      headers: { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120" },
-    });
+    return Response.json(out, { headers: publicCache(60, 120) });
   } catch (e) {
     console.error("GET /api/token-images", e);
     return apiError(e);

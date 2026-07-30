@@ -3,12 +3,16 @@ import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
 import { getOrSet } from "@/lib/indexer/cache";
 import { publicCache } from "@/lib/http/cache-headers";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ assetId: string }> }
 ) {
   try {
+    const limited = await enforceRateLimit(request, "token-detail", 60);
+    if (limited) return limited;
+
     const { assetId } = await context.params;
     const decoded = decodeURIComponent(assetId);
     const addrKey = decoded.toLowerCase();

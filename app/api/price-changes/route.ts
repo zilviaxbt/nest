@@ -1,13 +1,41 @@
 import { NextRequest } from "next/server";
+import { z } from "zod";
 import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
+import { publicCache } from "@/lib/http/cache-headers";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { get, set, getOrSet } from "@/lib/indexer/cache";
 
 const CHANGE_TTL_MS = 30_000;
 const CHANGE_TTL_NULL_MS = 10_000;
 
+/**
+ * Misses fan out to batched Nest `/tokens/lite` reads, so the id list has to be
+ * bounded. Sized for the largest single-shot caller (app/defi/DefiClient.tsx
+ * sends up to 160 ids); the chunked callers stay well under it.
+ */
+const MAX_IDS = 200;
+const MAX_ID_LENGTH = 128;
+
 /** Sentinel for "looked up, Nest had no %24h" so we don't stampede. */
 type CachedChange = number | null;
+
+const querySchema = z.object({
+  ids: z
+    .string()
+    .max(MAX_IDS * (MAX_ID_LENGTH + 1))
+    .transform((v) =>
+      v
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    )
+    .refine((ids) => ids.length <= MAX_IDS, `at most ${MAX_IDS} ids per request`)
+    .refine(
+      (ids) => ids.every((id) => id.length <= MAX_ID_LENGTH),
+      `each id must be at most ${MAX_ID_LENGTH} characters`,
+    ),
+});
 
 function cacheKey(id: string): string {
   return `price-change:${id.toLowerCase()}`;
@@ -15,11 +43,19 @@ function cacheKey(id: string): string {
 
 export async function GET(request: NextRequest) {
   try {
-    const idsParam = request.nextUrl.searchParams.get("ids") ?? "";
-    const ids = idsParam
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const limited = await enforceRateLimit(request, "price-changes", 120);
+    if (limited) return limited;
+
+    const parsed = querySchema.safeParse({
+      ids: request.nextUrl.searchParams.get("ids") ?? "",
+    });
+    if (!parsed.success) {
+      return Response.json(
+        { error: "Invalid parameters", details: parsed.error.flatten() },
+        { status: 400 },
+      );
+    }
+    const ids = parsed.data.ids;
     if (ids.length === 0) return Response.json({});
 
     const out: Record<string, number> = {};
@@ -61,9 +97,7 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    return Response.json(out, {
-      headers: { "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300" },
-    });
+    return Response.json(out, { headers: publicCache(120, 300) });
   } catch (e) {
     console.error("GET /api/price-changes", e);
     return apiError(e);
