@@ -65,6 +65,7 @@ import {
   LogoEnrichmentService,
   PairHourlyBackfiller,
   PairHourlyPruner,
+  FeeTierBackfiller,
   SupplyBackfiller,
   SwapArchiveBackfiller,
   SwapPruner,
@@ -557,6 +558,17 @@ export class Application {
       this.logger,
       backfillTracker,
     );
+    // Fills fee_tier for pools indexed before the tier was recorded. Without it the
+    // column only ever fills for NEW pools, because PairService.ensure returns early
+    // for a pair that already exists.
+    const feeTierBackfiller = new FeeTierBackfiller(
+      this.repositories.pairs,
+      contracts,
+      this.client,
+      this.repositories.meta,
+      this.logger,
+      backfillTracker,
+    );
     const logoBackfiller = new LogoBackfiller(
       this.repositories.tokens,
       contracts,
@@ -666,6 +678,7 @@ export class Application {
           this.metricsHistory,
           this.poller,
           supplyBackfiller,
+          feeTierBackfiller,
           logoBackfiller,
           v3Refresher,
           swapPruner,
