@@ -2,7 +2,7 @@ import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfa
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import type { PriceService } from "../pricing";
 import type { Candle, DexConfig, LaunchConfig, Pair, Swap, Token } from "../types";
-import { rawToNumber } from "../utils";
+import { mapWithConcurrency, rawToNumber } from "../utils";
 
 const DAY = 86400;
 
@@ -371,15 +371,40 @@ export class AnalyticsService {
   }
 
   private async tokenDTO(address: string): Promise<TokenDTO> {
-    const t = await this.repos.tokens.get(address);
-    const logoUrl = t?.logoUrl?.trim();
+    return this.toTokenDTO(address, await this.repos.tokens.get(address));
+  }
+
+  /** Shape an already-loaded (or missing) token row, for batched callers. */
+  private toTokenDTO(address: string, token: Token | undefined): TokenDTO {
+    const logoUrl = token?.logoUrl?.trim();
     return {
       address,
-      symbol: t?.symbol ?? address.slice(0, 8),
-      name: t?.name ?? address,
-      decimals: t?.decimals ?? 18,
+      symbol: token?.symbol ?? address.slice(0, 8),
+      name: token?.name ?? address,
+      decimals: token?.decimals ?? 18,
       logoUrl: logoUrl || null,
     };
+  }
+
+  /** Distinct pools for a set of addresses — one read per pool, not per row. */
+  private async pairsByAddress(addresses: string[]): Promise<Map<string, Pair>> {
+    const unique = [...new Set(addresses.map((a) => a.toLowerCase()))];
+    const fetched = await mapWithConcurrency(unique, 12, (addr) => this.repos.pairs.get(addr));
+    const out = new Map<string, Pair>();
+    for (const pair of fetched) {
+      if (pair) out.set(pair.address, pair);
+    }
+    return out;
+  }
+
+  /** Both sides of every pair in one token read (base/quote are token0/token1). */
+  private async tokensForPairs(pairs: Iterable<Pair>): Promise<Map<string, Token>> {
+    const addrs = new Set<string>();
+    for (const p of pairs) {
+      addrs.add(p.token0);
+      addrs.add(p.token1);
+    }
+    return await this.repos.tokens.getMany([...addrs]);
   }
 
   /** The non-native side of a pair is the "base" token being priced. */
@@ -975,20 +1000,15 @@ export class AnalyticsService {
   }
 
   /** Resolve a raw swap into a base/quote-oriented, human-readable trade. */
-  private async buildTrade(swap: Swap): Promise<TradeDTO | null> {
-    const pair = await this.repos.pairs.get(swap.pair);
-    if (!pair) return null;
-
-    const base = this.baseToken(pair);
-    const quote = this.quoteToken(pair);
-    const baseDto = await this.tokenDTO(base);
-    const quoteDto = await this.tokenDTO(quote);
-    const t0 = await this.tokenDTO(pair.token0);
-    const t1 = await this.tokenDTO(pair.token1);
+  private buildTrade(swap: Swap, pair: Pair, tokens: Map<string, Token>): TradeDTO {
+    const t0 = this.toTokenDTO(pair.token0, tokens.get(pair.token0));
+    const t1 = this.toTokenDTO(pair.token1, tokens.get(pair.token1));
+    const baseIsToken0 = this.baseToken(pair) === pair.token0;
+    const baseDto = baseIsToken0 ? t0 : t1;
+    const quoteDto = baseIsToken0 ? t1 : t0;
 
     const net0 = rawToNumber(sub(swap.amount0In, swap.amount0Out), t0.decimals);
     const net1 = rawToNumber(sub(swap.amount1In, swap.amount1Out), t1.decimals);
-    const baseIsToken0 = base === pair.token0;
     const poolBase = baseIsToken0 ? net0 : net1;
     const poolQuote = baseIsToken0 ? net1 : net0;
     // Pool-centric: negative base = base left pool (trader bought). Negate for display
@@ -1016,10 +1036,14 @@ export class AnalyticsService {
   }
 
   private async toTrades(swaps: Swap[]): Promise<TradeDTO[]> {
+    if (swaps.length === 0) return [];
+    const pairs = await this.pairsByAddress(swaps.map((s) => s.pair));
+    const tokens = await this.tokensForPairs(pairs.values());
     const out: TradeDTO[] = [];
     for (const s of swaps) {
-      const t = await this.buildTrade(s);
-      if (t) out.push(t);
+      const pair = pairs.get(s.pair.toLowerCase());
+      if (!pair) continue;
+      out.push(this.buildTrade(s, pair, tokens));
     }
     return out;
   }
@@ -1267,9 +1291,11 @@ export class AnalyticsService {
       // Cold start before archive is seeded — fall back to the hot swaps window.
       return await this.toTrades(await this.repos.swaps.recentByWallet(wallet, limit));
     }
+    const pairs = await this.pairsByAddress(rows.map((r) => r.pair));
+    const tokens = await this.tokensForPairs(pairs.values());
     const out: TradeDTO[] = [];
     for (const r of rows) {
-      const pair = await this.repos.pairs.get(r.pair);
+      const pair = pairs.get(r.pair.toLowerCase());
       if (!pair) continue;
       const base = this.baseToken(pair);
       const quote = this.quoteToken(pair);
@@ -1282,8 +1308,8 @@ export class AnalyticsService {
         recipient: r.trader,
         side: r.side === "sell" ? "sell" : "buy",
         pair: r.pair,
-        base: await this.tokenDTO(base),
-        quote: await this.tokenDTO(quote),
+        base: this.toTokenDTO(base, tokens.get(base)),
+        quote: this.toTokenDTO(quote, tokens.get(quote)),
         baseAmount: 0,
         quoteAmount: 0,
         priceUsd: r.priceUsd,

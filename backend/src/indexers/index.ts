@@ -40,6 +40,11 @@ export interface IndexerDeps {
   readonly candleRollup: CandleRollupService;
   readonly volumeRollup: VolumeRollupService;
   readonly traderRollup: TraderRollupService;
+  /**
+   * Wrapped native address. SwapIndexer needs it to decide which side of a pair
+   * is the base token, which is what makes an archived swap a buy or a sell.
+   */
+  readonly wrappedNative: string;
   readonly metrics?: IMetrics;
   readonly logger: ILogger;
 }
@@ -59,6 +64,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
     candleRollup,
     volumeRollup,
     traderRollup,
+    wrappedNative,
     metrics,
     logger,
   } = deps;
@@ -76,6 +82,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
       repositories.swapArchive,
       metrics,
       logger,
+      wrappedNative,
     ),
   ];
 }

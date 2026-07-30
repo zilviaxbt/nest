@@ -27,6 +27,15 @@ interface Directional {
 }
 
 /**
+ * A buffered swap plus the pair orientation it was decoded against. Carried
+ * through the flush so the archive side does not need a second pair read.
+ */
+interface PendingSwap {
+  swap: Swap;
+  baseIsToken0: boolean;
+}
+
+/**
  * SwapIndexer — records every trade and its computed value, for both Uniswap V2
  * and V3 pools. Buffers swaps per log batch and flushes in one transaction.
  */
@@ -34,7 +43,8 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   public readonly name = "SwapIndexer";
   public readonly events = ["Swap"] as const;
   private readonly logger: ILogger;
-  private pending: Swap[] = [];
+  private readonly wnative: string;
+  private pending: PendingSwap[] = [];
 
   constructor(
     private readonly pairService: PairService,
@@ -47,11 +57,18 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     private readonly swapArchive: ISwapArchiveRepository,
     private readonly metrics: IMetrics | undefined,
     logger: ILogger,
+    // Trails `logger` so existing wiring keeps compiling; without it every pool
+    // is treated as base=token0, which inverts the side of WETH-as-token0 pools.
+    wrappedNative = "",
   ) {
     this.logger = logger.child("swap-indexer");
+    this.wnative = wrappedNative.toLowerCase();
   }
 
   public async start(): Promise<void> {
+    if (!this.wnative) {
+      this.logger.warn("No wrapped native configured — archive side assumes base=token0");
+    }
     this.logger.info("started", { events: this.events });
   }
 
@@ -84,45 +101,50 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     );
 
     this.pending.push({
-      id: `${event.block}-${event.logIndex}`,
-      pair: pair.address,
-      block: event.block,
-      ts: event.ts,
-      txHash: event.txHash,
-      logIndex: event.logIndex,
-      sender: String(event.args.sender ?? ""),
-      recipient: String(event.args.recipient ?? event.args.to ?? ""),
-      amount0In: amounts.amount0In,
-      amount1In: amounts.amount1In,
-      amount0Out: amounts.amount0Out,
-      amount1Out: amounts.amount1Out,
-      price: valuation.price,
-      priceUsd: valuation.priceUsd,
-      amountNative: valuation.amountNative,
-      amountUsd: valuation.amountUsd,
+      swap: {
+        id: `${event.block}-${event.logIndex}`,
+        pair: pair.address,
+        block: event.block,
+        ts: event.ts,
+        txHash: event.txHash,
+        logIndex: event.logIndex,
+        sender: String(event.args.sender ?? ""),
+        recipient: String(event.args.recipient ?? event.args.to ?? ""),
+        amount0In: amounts.amount0In,
+        amount1In: amounts.amount1In,
+        amount0Out: amounts.amount0Out,
+        amount1Out: amounts.amount1Out,
+        price: valuation.price,
+        priceUsd: valuation.priceUsd,
+        amountNative: valuation.amountNative,
+        amountUsd: valuation.amountUsd,
+      },
+      baseIsToken0: this.baseIsToken0(pair.token0, pair.token1),
     });
   }
 
   public async flush(): Promise<void> {
     if (this.pending.length === 0) return;
-    const batch = this.pending;
+    const pending = this.pending;
     this.pending = [];
+    const batch = pending.map((p) => p.swap);
     await this.swaps.insertMany(batch);
     await this.candleRollup.applyMany(batch);
     await this.volumeRollup.applyMany(batch);
     await this.traderRollup.applyMany(batch);
-    await this.swapArchive.insertMany(this.toArchive(batch));
+    await this.swapArchive.insertMany(this.toArchive(pending));
     this.metrics?.recordSwapsIngested?.(batch.length);
   }
 
-  private toArchive(swaps: Swap[]): ArchivedSwap[] {
+  private toArchive(pending: PendingSwap[]): ArchivedSwap[] {
     const out: ArchivedSwap[] = [];
-    for (const swap of swaps) {
+    for (const { swap, baseIsToken0 } of pending) {
       const trader = (swap.recipient || swap.sender || "").toLowerCase();
       if (!trader) continue;
-      // Coarse side; refined orientation lives in the trader rollup.
-      const side =
-        Number(swap.amount0Out) > 0 || Number(swap.amount1Out) > 0 ? "buy" : "sell";
+      // Same orientation as the trader rollup: base leaving the pool is a buy.
+      // V3's signed amounts are already normalized into In/Out by `v3Amounts`.
+      const baseOut = Number(baseIsToken0 ? swap.amount0Out : swap.amount1Out);
+      const side = baseOut > 0 ? "buy" : "sell";
       out.push({
         txHash: swap.txHash,
         logIndex: swap.logIndex,
@@ -137,6 +159,13 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       });
     }
     return out;
+  }
+
+  /** The non-WETH side is the "base", matching TraderRollupService/AnalyticsService. */
+  private baseIsToken0(token0: string, token1: string): boolean {
+    if (token1 === this.wnative) return true;
+    if (token0 === this.wnative) return false;
+    return true;
   }
 
   private v2Amounts(event: DecodedEvent): Directional {

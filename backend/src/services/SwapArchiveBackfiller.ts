@@ -15,7 +15,7 @@ import {
   isDexHistoryBackfillComplete,
   waitWhileDexLiveLagHigh,
 } from "../indexer/dexLivePriority";
-import type { Swap } from "../types";
+import type { Pair, Swap } from "../types";
 import { TraderRollupService } from "./TraderRollupService";
 
 export const META_SWAP_ARCHIVE_BACKFILLED = "swapArchiveBackfilled";
@@ -37,6 +37,7 @@ const V3_SWAP_TOPIC =
 export class SwapArchiveBackfiller implements ILifecycle {
   private readonly logger: ILogger;
   private readonly traderRollup: TraderRollupService;
+  private readonly wnative: string;
   private running = false;
 
   constructor(
@@ -53,6 +54,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
     private readonly tracker?: IBackfillTracker,
   ) {
     this.logger = logger.child("swap-archive-backfill");
+    this.wnative = wrappedNative.toLowerCase();
     this.traderRollup = new TraderRollupService(traderStats, pairs, wrappedNative);
   }
 
@@ -92,8 +94,11 @@ export class SwapArchiveBackfiller implements ILifecycle {
       for (let i = 0; i < pairAddrs.length; i++) {
         if (!this.running) return;
         const pair = pairAddrs[i]!;
+        const pairRow = await this.pairs.get(pair);
         const rows = await this.swaps.recentByPair(pair, 5000);
-        const mapped = rows.map((s) => this.toArchived(s)).filter((r): r is ArchivedSwap => r != null);
+        const mapped = rows
+          .map((s) => this.toArchived(s, pairRow))
+          .filter((r): r is ArchivedSwap => r != null);
         await this.archive.insertMany(mapped);
         await this.traderRollup.applyMany(rows);
         archived += mapped.length;
@@ -125,6 +130,8 @@ export class SwapArchiveBackfiller implements ILifecycle {
       const head = await this.client.getBlockNumber();
       const allPairs = await this.pairs.list(50_000);
       const addresses = allPairs.map((p) => p.address);
+      // Kept in memory so each log's side can be oriented without a pair read.
+      const pairByAddress = new Map(allPairs.map((p) => [p.address, p]));
       let floor = this.meta.getNumber(META_SWAP_ARCHIVE_FLOOR) ?? 0;
       const chunk = 2_000;
       const startFloor = floor;
@@ -159,11 +166,11 @@ export class SwapArchiveBackfiller implements ILifecycle {
 
         const batch: ArchivedSwap[] = [];
         const swaps: Swap[] = [];
-        const knownPairs = new Set(addresses.map((a) => a.toLowerCase()));
 
         for (const log of logs) {
           const addr = log.address.toLowerCase();
-          if (!knownPairs.has(addr)) continue;
+          const pairRow = pairByAddress.get(addr);
+          if (!pairRow) continue;
           const decoded = this.decoder.decode(log);
           if (!decoded || decoded.event !== "Swap") continue;
 
@@ -210,7 +217,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
             amountNative: null,
             amountUsd: null,
           };
-          const arch = this.toArchived(swap);
+          const arch = this.toArchived(swap, pairRow);
           if (arch) {
             batch.push(arch);
             swaps.push(swap);
@@ -245,11 +252,15 @@ export class SwapArchiveBackfiller implements ILifecycle {
     }
   }
 
-  private toArchived(swap: Swap): ArchivedSwap | null {
+  /** Archive row for a swap, or null when its pool/trader is unknown. */
+  private toArchived(swap: Swap, pair: Pair | undefined): ArchivedSwap | null {
     const trader = (swap.recipient || swap.sender || "").toLowerCase();
-    if (!trader) return null;
-    const side =
-      Number(swap.amount0Out) > 0 || Number(swap.amount1Out) > 0 ? "buy" : "sell";
+    if (!trader || !pair) return null;
+    // Same orientation as the trader rollup: base leaving the pool is a buy.
+    // V3's signed amounts are normalized into In/Out before this point.
+    const baseIsToken0 = this.baseIsToken0(pair.token0, pair.token1);
+    const baseOut = Number(baseIsToken0 ? swap.amount0Out : swap.amount1Out);
+    const side = baseOut > 0 ? "buy" : "sell";
     return {
       txHash: swap.txHash,
       logIndex: swap.logIndex,
@@ -262,5 +273,12 @@ export class SwapArchiveBackfiller implements ILifecycle {
       ts: swap.ts,
       block: swap.block,
     };
+  }
+
+  /** The non-WETH side is the "base", matching {@link TraderRollupService}. */
+  private baseIsToken0(token0: string, token1: string): boolean {
+    if (token1 === this.wnative) return true;
+    if (token0 === this.wnative) return false;
+    return true;
   }
 }

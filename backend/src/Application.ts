@@ -272,6 +272,7 @@ export class Application {
       candleRollup,
       volumeRollup,
       traderRollup,
+      wrappedNative: config.dex.wrappedNative,
       metrics,
       logger: this.logger,
     });
