@@ -1,25 +1,38 @@
-# Shared infra for local / self-hosted Nest:
-#   - Postgres: Nest Explorer tables (blocks/txs/logs/transfers/relationships).
-#   - Redis: rate limiting, shared cache, chat nonces (multi-instance Next.js).
+# Shared infra for local / self-hosted Nest. This is THE compose file — the one
+# backend/scripts/ensure-infra.mjs starts and the one backend/.env points at.
+# (backend/db/postgres/docker-compose.yml is an earlier standalone variant on
+# port 5433 that nothing reads. Don't use it.)
+#
+#   - Postgres (nest-pg, :5432): BOTH datasets. The explorer tables
+#     (blocks/txs/logs/transfers/relationships) and the DEX analytics tables
+#     (tokens/pairs/swaps/candles/launches) now both live here.
+#   - Redis (nest-redis, :6379): rate limiting, shared cache, chat sessions and
+#     nonces, swap quote store (needed for multi-instance Next.js).
 #
 # Robinhood Chain Nitro archive RPC (separate compose — heavy NVMe host):
 #   cd infra/robinhood-nitro && cp .env.example .env && docker compose up -d
 #   See infra/robinhood-nitro/README.md
 #
-# The DEX analytics tables stay on SQLite; only the write-heavy explorer dataset
-# moves here to escape SQLite's single-writer lock. Start with:
+# Start with:
 #
 #   docker compose up -d
 #
 # then set in backend/.env:
 #   EXPLORER_DB_BACKEND=postgres
 #   EXPLORER_DATABASE_URL=postgres://nest:nest@localhost:5432/nest
+#   DEX_DB_BACKEND=postgres
+#   DEX_DATABASE_URL=postgres://nest:nest@localhost:5432/nest
 #
 # and in the web app .env.local:
 #   REDIS_URL=redis://127.0.0.1:6379
 #
-# The explorer schema auto-applies on backend boot and cold-starts from chain head
-# (no history copy needed). Data persists in the named volume across restarts.
+# Schemas auto-apply on backend boot (schema-dex.sql / schema-explorer.sql) and
+# the explorer cold-starts from chain head (no history copy needed). Data
+# persists in the named volumes across restarts. See
+# docs/nest-postgres-migration.md §6 for the meta-watermark caveat before
+# flipping either DB_BACKEND var.
+#
+# NOT PRODUCTION-READY AS WRITTEN — see the synchronous_commit note below.
 services:
   postgres:
     image: postgres:16
@@ -33,7 +46,20 @@ services:
       - "5432:5432"
     volumes:
       - nest-pg-data:/var/lib/postgresql/data
-    # Tuned a little for a write-heavy ingest workload on a dev box. Adjust to taste.
+    # Tuned for a write-heavy ingest workload on a dev box.
+    #
+    # synchronous_commit=off trades durability for ingest throughput: on a crash
+    # or power loss, transactions acknowledged in the last ~200ms can be lost.
+    # That was an acceptable dev-box trade when this file only held the explorer
+    # dataset, which is re-derivable from chain. It is NOT acceptable as written
+    # for a production deploy — and scripts/load/PRODUCTION_CHECKLIST.md tells
+    # you to bring this same file up. Both datasets now live here, and while the
+    # indexed rows are re-derivable, a lost commit can leave a meta watermark
+    # describing data that was never written, so ingestion resumes past a gap it
+    # does not know about.
+    #
+    # Before using this compose in production: set synchronous_commit=on (or
+    # `local`), and revisit shared_buffers/max_connections for the real host.
     command:
       - "postgres"
       - "-c"

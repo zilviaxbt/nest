@@ -48,8 +48,11 @@ Perform with a burner wallet holding a **tiny** amount. Never automate.
 
 1. Connect wallet; ensure it is on Robinhood Chain (4663).
 2. Select ETH → target ERC-20; enter a tiny amount.
-3. Verify the quote shows: minimum received, price impact, network cost, and
-   **Nest interface fee: 0.15%**.
+3. Verify the quote shows: minimum received, price impact, network cost, and the
+   **Nest interface fee for the connected wallet's tier** — 0.30% with no `$NEST`
+   held, down to 0.10% at $5,000 (ladder in `NEST_FEE_TIERS`). A test wallet with
+   no `$NEST`, or any wallet when `NEST_TOKEN_ADDRESS` is unset, should show
+   0.30%.
 4. Review + Swap. Approve/Permit2 if prompted (verify token + spender disclosed).
 5. Sign the swap; confirm the transaction hash appears and receipt is confirmed.
 6. Verify the received amount and that the balance updated.

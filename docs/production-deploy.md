@@ -5,11 +5,19 @@
 Run **three** processes sharing the same Postgres + SQLite files. Never use
 `NEST_ROLE=all` under production load.
 
-| Role | Responsibility | Typical RPC share |
-|------|----------------|-------------------|
-| `indexer` | DEX poller, candles, pairs, launches | `RPC_BUDGET_SHARE_INDEXER=0.20` |
-| `explorer` | CoreIndexer live + history backfill, relationships, address backfill | `RPC_BUDGET_SHARE_EXPLORER=0.70` |
-| `api` | REST + explorer read API | `RPC_BUDGET_SHARE_API=0.10` |
+| Role | Responsibility | RPC share (live) |
+|------|----------------|------------------|
+| `indexer` | DEX poller, candles, pairs, launches | `RPC_BUDGET_SHARE_INDEXER=0.34` |
+| `explorer` | CoreIndexer live + history backfill, relationships, address backfill | `RPC_BUDGET_SHARE_EXPLORER=0.62` |
+| `api` | REST + explorer read API | `RPC_BUDGET_SHARE_API=0.04` |
+
+These are the values actually in use (`backend/.env` and
+`infra/robinhood-nitro/nest-cutover.env`), not a recipe — they were tuned by
+watching the monitor dashboard, and an earlier revision of this table listed
+0.20/0.70/0.10. They are pure tuning knobs, but they must sum to roughly 1.0:
+the three roles do **not** coordinate at runtime, so over-allocating means they
+collectively exceed the provider's rate limit and trip 429s. There is no runtime
+guard on the sum.
 
 ### PM2
 

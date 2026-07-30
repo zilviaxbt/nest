@@ -33,8 +33,25 @@ Public, non-secret configuration + feature flags. Consumed by `useSwapConfig`.
     { "chainId": 1, "name": "Ethereum" },
     { "chainId": 4663, "name": "Robinhood Chain" }
   ],
-  "defaultFeeBps": 15,
-  "defaultFeePercent": "0.15",
+  // Base (Tier 1) fee — what a wallet pays with no $NEST holdings.
+  "defaultFeeBps": 30,
+  "defaultFeePercent": "0.30",
+  // The full loyalty ladder, defined in code (NEST_FEE_TIERS).
+  "feeTiers": [
+    { "tier": 1, "name": "Tier 1", "minUsd": 0,    "bps": 30, "percent": "0.30",
+      "airdropMultiplier": null, "stakingMultiplier": null },
+    { "tier": 2, "name": "Tier 2", "minUsd": 100,  "bps": 25, "percent": "0.25",
+      "airdropMultiplier": null, "stakingMultiplier": null },
+    { "tier": 3, "name": "Tier 3", "minUsd": 500,  "bps": 20, "percent": "0.20",
+      "airdropMultiplier": null, "stakingMultiplier": null },
+    { "tier": 4, "name": "Tier 4", "minUsd": 1000, "bps": 15, "percent": "0.15",
+      "airdropMultiplier": null, "stakingMultiplier": null },
+    { "tier": 5, "name": "Tier 5", "minUsd": 5000, "bps": 10, "percent": "0.10",
+      "airdropMultiplier": null, "stakingMultiplier": null }
+  ],
+  // false when NEST_TOKEN_ADDRESS is unset — holdings can't be valued, so every
+  // wallet pays Tier 1.
+  "feeTiersEnabled": true,
   "supportedTradeTypes": ["EXACT_INPUT"],
   "crossChainEnabled": true,
   "uniswapXEnabled": false,

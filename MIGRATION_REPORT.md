@@ -1,5 +1,26 @@
 # Nest Migration Report
 
+> **Historical record — completed 2026-02, superseded since.** This documents the
+> GalaChain → EVM migration as it stood when written. Two things have changed and
+> the "Remaining TODOs" section at the end is largely obsolete:
+>
+> - The placeholder-indexer architecture described here (wire a real indexer to
+>   `INDEXER_URL`, implement `DexPort` factory discovery, `PRICE_API_URL` flows)
+>   was **superseded by building our own indexer** in `backend/`, reached via
+>   `NEST_API_URL` with `INDEXER_PROVIDER=nest`. The placeholder adapters still
+>   exist but are now an explicit opt-out, not the intended destination.
+> - The platform has since grown a block explorer, Nest Maps, a non-custodial swap
+>   service, and a chat/guild/social layer, none of which existed at migration
+>   time.
+>
+> A few GalaChain remnants outlived this report and are worth knowing about when
+> you read confusing code: `lib/utils.ts` still parses `$`-separated GalaChain
+> token ids, `app/trending/TrendingClient.tsx` special-cases a `GALA` symbol and
+> `GUSDT`/`GUSDC` stablecoins for pair ordering, and `app/search/page.tsx` still
+> suggests trying "$GALA".
+>
+> For current state read [`docs/HANDOFF.md`](docs/HANDOFF.md).
+
 ## Summary
 
 Migrated **MoonWatcher** (GalaChain / GalaScope DEX screener) to **Nest**, a chain-agnostic EVM analytics platform with Robinhood Chain as the default network. All Gala/ChainMeter integrations were removed. Blockchain access is abstracted behind `BlockchainProvider` → `EvmProvider` → thin chain providers, with services and placeholder indexers so the app builds without live Robinhood infra.

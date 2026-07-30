@@ -8,6 +8,27 @@ Covalent or Moralis, and never gets rate-limited by them.
 
 Everything you see below is derived **only** from on-chain data.
 
+> **This file describes the original single-process v1 design and is out of date.**
+> It is still accurate on *why* things work the way they do (polling, on-chain
+> pricing, the repository seam) but not on *how it now runs*. The gaps:
+>
+> | This README says | Reality |
+> |---|---|
+> | One process | Three, selected by `NEST_ROLE` = `indexer` \| `explorer` \| `api` |
+> | SQLite, "zero setup" | Postgres for both datasets (`docker compose up -d`); SQLite retained for DEX meta watermarks + metrics history |
+> | `BACKFILL_BLOCKS` default 50k | Currently 900k for DEX; explorer history backfill is separate (`EXPLORER_HISTORY_BACKFILL_BLOCKS`) |
+> | Uniswap V2 events only | V2 **and** V3 (V3 has no `Sync`, so `V3StateRefresher` re-reads state from chain) |
+> | — | A full **block explorer** pipeline (`CoreIndexer`, `ReceiptEnricher`, `RelationshipAggregator`) feeding blocks/txs/logs/transfers/holders |
+> | — | A **monitoring server** on `127.0.0.1:9090`: metrics, kill-switches, and a read-only SQL console |
+> | — | Per-role RPC budget slicing (`RPC_BUDGET_SHARE_*`), since all three roles share one provider quota |
+> | API table below | Omits the `/api/explorer/*` routes and newer endpoints (`/pairs/:address/stats`, `/activity`, bubble-map) |
+> | — | PM2 (`ecosystem.config.cjs`) and systemd units in `deploy/` |
+>
+> Authoritative current docs: [`../docs/HANDOFF.md`](../docs/HANDOFF.md) and
+> [`../docs/nest-postgres-migration.md`](../docs/nest-postgres-migration.md).
+> Also note `tsc_errors.txt`, if you find a copy, is a stale July snapshot — the
+> backend typechecks clean.
+
 ---
 
 ## What it does

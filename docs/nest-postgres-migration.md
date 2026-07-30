@@ -1,18 +1,34 @@
 # Nest backend: SQLite → Postgres migration playbook
 
-Status: **explorer tables on Postgres are live and validated**
-(`EXPLORER_DB_BACKEND=postgres`, schema applied by `PgDatabase`, verified via
-`backend/scripts/validate-explorer-pg.mjs`). Full DEX analytics migration off
-SQLite remains **groundwork only** — see §0–§4. Do NOT start the DEX code
-conversion piecemeal on `main`.
+Status: **DONE for both datasets.** This document is now a record of how the
+migration was done and how to roll it back, not a plan to execute.
 
-## 0. When to actually do this
+- Explorer tables: live on Postgres (`EXPLORER_DB_BACKEND=postgres`), schema from
+  `backend/db/postgres/schema-explorer.sql` applied by `PgDatabase`, verified via
+  `backend/scripts/validate-explorer-pg.mjs`.
+- DEX analytics tables: **also live on Postgres** (`DEX_DB_BACKEND=postgres`,
+  schema `schema-dex.sql`, wired to `createPgDexRepositories` in
+  `Application.ts`). The sync→async repository conversion described in §1 has
+  been completed.
+- Still on SQLite by design: DEX **meta watermarks** (`PgDexRepositories` is
+  deliberately handed the SQLite `Database` for `meta`) and the monitoring
+  history tables. Explorer meta moved to a Postgres `meta` table.
+- Rollback path: set either env var back to `sqlite`. The SQLite adapters
+  (`SqliteDexAdapter`, `explorer/SqliteExplorerAdapter`) are maintained for this.
+  See the watermark caveat in §6 before flipping either direction.
 
-Only when SQLite contention genuinely bites — sustained writer/reader lock
-stalls, or the DB file/IO becomes the bottleneck under real concurrent load. As of
-the latest scale-hardening pass (role-split processes, SQL-aggregated + cached
-analytics, chunked pruner, materialized `token_balances`) SQLite is comfortably
-ahead of load. Migrate for a *reason*, not preemptively. "Build lightly."
+> An earlier revision of this file said DEX migration was "groundwork only" and
+> instructed readers not to start it. That is obsolete — it is finished and
+> switched on. If you are reading this to decide whether to migrate, you don't
+> need to; check `backend/.env` for what is actually selected.
+
+## 0. Why this was done
+
+SQLite contention genuinely bit. The trigger was not theoretical: a 1.3 GB WAL
+collapse and a `nest.db` that reached ~45 GB, plus writer/reader lock stalls
+under concurrent role processes (see `docs/HANDOFF.md` §7b for the forensics).
+The prior guidance here — migrate for a *reason*, not preemptively — held; the
+reason arrived.
 
 ## 1. The one hard problem: sync → async
 
@@ -108,11 +124,23 @@ Then, in dependency order:
 ## 5. Data copy (one-time)
 
 Independent of the code conversion; can be built/run separately.
-> Note: `schema.sql` has not yet been executed against a live Postgres (no Docker
-> on the authoring machine). The first `docker compose up` is its validation step —
-> the compose file auto-applies it on init, so a bad statement will surface there.
-1. Bring up Postgres: `docker compose -f backend/db/postgres/docker-compose.yml up -d`
-   (schema auto-applies on first init).
+
+> **Which compose file — this matters.** Two exist and they are not
+> interchangeable:
+> - **`docker-compose.yml` at the repo root** is the live one: container
+>   `nest-pg` on **port 5432** plus Redis, and it is what
+>   `backend/scripts/ensure-infra.mjs` starts and what the URLs in `backend/.env`
+>   point at. Schemas are applied idempotently by `PgDatabase` at boot from
+>   `schema-dex.sql` / `schema-explorer.sql`.
+> - `backend/db/postgres/docker-compose.yml` is the earlier standalone one:
+>   container `nest-postgres` on **port 5433**, auto-applying the legacy
+>   `schema.sql`. Bringing this one up gives you a second Postgres on a different
+>   port that nothing reads, and `schema.sql` is an unwired full-schema snapshot
+>   superseded by the two split files.
+>
+> Use the root compose: `docker compose up -d`.
+
+1. Bring up Postgres: `docker compose up -d` from the repo root.
 2. Table-by-table ETL: for each table, stream rows from the SQLite file
    (`better-sqlite3` readonly) and bulk-insert into Postgres (`pg` `COPY` via
    `pg-copy-streams` is fastest; parameterized batched `INSERT` is simpler).
@@ -129,8 +157,17 @@ Independent of the code conversion; can be built/run separately.
   indexer role first (owns schema + resumes from copied `meta` watermarks), then the
   API role. Watch the monitor dashboard for lag/errors.
 - Rollback: the SQLite `.db` file is untouched by the copy (readonly source), so
-  reverting is: redeploy the SQLite branch pointing at the file. Keep the file until
-  Postgres has run clean for a while.
+  reverting is: set `DEX_DB_BACKEND` / `EXPLORER_DB_BACKEND` back to `sqlite`.
+  Keep the file until Postgres has run clean for a while.
+- **Watermark caveat, both directions.** DEX meta watermarks live in SQLite even
+  while DEX data lives in Postgres, and explorer meta lives in Postgres. So
+  flipping a backend does *not* move the watermark that decides where ingestion
+  resumes. Flipping DEX `sqlite` → `postgres` against an empty Postgres store
+  while the SQLite watermark still says "caught up to block N" leaves the new
+  store permanently empty for everything below N — you must clear the DEX meta
+  watermark keys in SQLite to force a re-seed. There is no automated guard;
+  `.env.example` mentions it only in a comment. Check this before flipping either
+  env var in either direction.
 
 ## 7. Config to add
 

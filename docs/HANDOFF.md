@@ -2,7 +2,31 @@
 
 > Purpose: let another engineer (or agent) resume this project on a fresh machine
 > with full context. Read this top-to-bottom once, then keep it open as a map.
-> Last updated: 2026-07-16.
+> Last updated: 2026-07-29.
+
+> **Read this first — it overrides older statements below.** Sections §1–§7 were
+> written across several weeks and the earlier ones no longer match the code.
+> Where they disagree, this box wins.
+>
+> - **Storage: both datasets are on Postgres.** `backend/.env` sets
+>   `DEX_DB_BACKEND=postgres` *and* `EXPLORER_DB_BACKEND=postgres`, and
+>   `Application.ts` wires `PgDexRepositories` / `PgExplorerRepositories`
+>   accordingly. Passages below describing SQLite as the current store are
+>   historical. SQLite is still live for exactly two things: DEX meta watermarks
+>   (deliberate — `PgDexRepositories` is handed the SQLite `Database` for `meta`)
+>   and the monitoring history tables. The SQLite adapters remain as a rollback
+>   path selected by those two env vars.
+> - **Three processes, not two.** `NEST_ROLE` selects `indexer`, `explorer` or
+>   `api`; `scripts/dev.mjs` spawns all three. §3 below still describes the
+>   earlier two-process split.
+> - **`backend/.env` is NOT committed and must not be.** §3 claims it is. It is
+>   gitignored, it contains a live paid archive-RPC key, and a fresh machine
+>   needs it recreated from `backend/.env.example`.
+> - **The repo now has real history.** Until 2026-07-29 the only commit was a
+>   pre-migration snapshot and the entire platform was untracked working-tree
+>   state. It is committed now, but there is still **no remote** — pushing
+>   somewhere is the outstanding backup task, and §7b's "no backup story today"
+>   applies to the code as much as the database.
 
 ---
 
@@ -21,8 +45,10 @@ It has three product surfaces, all backed by one local indexing pipeline:
 
 There is **no third-party indexer** (no The Graph, no Alchemy-hosted index). We
 run our own indexer that talks to the chain over **plain JSON-RPC** and stores
-everything in a **local SQLite database**. See §7 for the "should we run a node /
-move to Postgres" decisions already made.
+everything in **local Postgres** (`docker-compose.yml`, container `nest-pg`),
+with SQLite retained for DEX meta watermarks and metrics history. See §7 for the
+"should we run a node / move to Postgres" decisions already made — both have now
+been made and the Postgres half is done.
 
 ---
 
@@ -47,10 +73,13 @@ MoonScreener/
 │  │  ├─ api/              # REST API (ApiServer.ts, AnalyticsService.ts, routes)
 │  │  ├─ indexers/         # Live poller + core explorer indexer + aggregators
 │  │  ├─ services/         # ExplorerService, rollups, pruners, refreshers
-│  │  ├─ database/         # Database.ts + repositories/ (the ONLY DB access layer)
-│  │  └─ interfaces/       # IRepositories.ts etc. (the seam for Postgres later)
-│  ├─ data/nest.db         # SQLite database (large; not committed)
-│  └─ .env                 # Backend config (see §4)
+│  │  ├─ database/         # Database.ts (SQLite) + PgDatabase.ts + repositories/
+│  │  │                    #   — the ONLY DB access layer, dual-backend by env
+│  │  └─ interfaces/       # IRepositories.ts etc. (the seam Postgres plugged into)
+│  ├─ db/postgres/         # Live schemas: schema-dex.sql, schema-explorer.sql
+│  ├─ data/nest.db         # Legacy SQLite store + live meta watermarks and
+│  │                       #   metrics history (large; gitignored)
+│  └─ .env                 # Backend config — gitignored, holds a live RPC key
 └─ docs/                   # This file + implementation/testing/security/API docs
 ```
 
@@ -63,25 +92,33 @@ Other docs worth reading:
 
 ## 3. How to run it (fresh machine)
 
-Two processes. Backend first (frontend proxies to it).
+Backend first (frontend proxies to it).
 
-### Backend (role-split: indexer process + API process)
+### Backend (role-split: indexer + explorer + API processes)
 ```bash
 cd backend
 npm install                 # native build of better-sqlite3 — needs build tools
-npm run dev                 # launcher: starts BOTH indexer + api (two processes)
+npm run dev                 # launcher: starts all THREE roles
 ```
-The backend is **split into two processes** that share the same WAL SQLite file
-(see §7a). `npm run dev` runs a dependency-free launcher (`scripts/dev.mjs`) that
-spawns both roles with prefixed, colorized logs (`[indexer]` / `[api]`).
+The backend is **split into three processes** selected by `NEST_ROLE` (see §7a
+and §7d). `npm run dev` runs `scripts/ensure-infra.mjs` (brings up the Postgres +
+Redis containers and waits for `pg_isready`) then a dependency-free launcher
+(`scripts/dev.mjs`) that spawns the roles with prefixed, colorized logs,
+staggered so the schema-owning indexer migrates first.
 
-- `npm run dev` — both roles (indexer starts first, api staggered ~2.5s).
-- `npm run dev:indexer` — indexer only (ingestion, rollups, pruners, explorer
-  core, monitor on 9090). Owns all heavy writes + schema migration.
+- `npm run dev` — all roles.
+- `npm run dev:indexer` — DEX ingestion, rollups, pruners, monitor on 9090.
+  Owns heavy DEX writes + schema migration.
+- `npm run dev:explorer` — full-block core indexer, receipt enricher,
+  relationship aggregator. Owns explorer writes.
 - `npm run dev:api` — API only (REST on 4000 + read services). Opens the DB
   read-mostly (no migration). Requires the DB to already exist.
 - `npm run dev:mono` — legacy single process (`NEST_ROLE=all`), everything in one
   event loop. Fallback only.
+
+The three roles share one RPC quota by *statically slicing* it via
+`RPC_BUDGET_SHARE_INDEXER` / `_EXPLORER` / `_API` — they do not coordinate at
+runtime, so those shares must sum to ~1.0 or you will trip provider 429s.
 
 Endpoints:
 - REST API (api role): `http://localhost:4000/api` (+ `/api/explorer`).
@@ -119,11 +156,24 @@ npm test
 ```
 
 ### Moving to a new machine
-- Copy the repo. **Do not** rely on copying `backend/data/nest.db` unless you
+- Clone the repo. **Do not** rely on copying `backend/data/nest.db` unless you
   want the existing index — it's large. A fresh DB will re-backfill from chain.
 - Re-run `npm install` in **both** `backend/` and root (native `better-sqlite3`
   must be rebuilt for the new OS/arch).
-- Recreate `.env.local` (root) with `NEST_API_URL`. `backend/.env` is committed.
+- Bring up Postgres + Redis: `docker compose up -d` from the repo root (or just
+  run `npm run dev` in `backend/`, which does it for you).
+- Recreate **both** env files from their `.env.example` templates — neither is
+  committed and both hold real credentials:
+  - `.env.local` (root) — `NEST_API_URL`, `UNISWAP_API_KEY`, `REDIS_URL`, …
+  - `backend/.env` — `RPC_URL` (paid archive endpoint, carries an API key),
+    `DEX_DATABASE_URL` / `EXPLORER_DATABASE_URL`, RPC budget shares.
+
+  Getting `RPC_URL` means getting a new archive-RPC key from the provider; it is
+  not recoverable from the repo, by design.
+- Flipping `DEX_DB_BACKEND` from `sqlite` to `postgres` on an existing SQLite
+  install also requires clearing the DEX meta watermark keys in SQLite, or the
+  empty Postgres store is never re-seeded and ingestion resumes from a watermark
+  describing data that isn't there. There is no automated guard for this.
 
 ---
 
