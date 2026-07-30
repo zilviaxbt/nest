@@ -154,18 +154,31 @@ async function ensureApproval(
   await waitReceipt(hash);
 }
 
+/**
+ * Reads a v3 pool's fee tier from the pool itself. Throws rather than guessing.
+ *
+ * For v3 the fee is not decoration — NFPM.mint resolves the target pool from
+ * (token0, token1, fee), so this number selects where a deposit lands. It used to
+ * fall back to 3000 on any read failure, which meant a failed RPC call could point
+ * a deposit at the 0.30% pool instead of the one the user chose. Nothing indexed
+ * can stand in for it either: the backend does not store a fee tier, so
+ * DefiPoolDto.fee is a hardcoded 3000 for every pool.
+ *
+ * Callers that only want to LABEL a pool may catch this and fall back; callers
+ * that are about to move funds must not.
+ */
 export async function readPoolFee(poolAddress: Address): Promise<number> {
-  const client = publicClient();
-  try {
-    const fee = (await client.readContract({
+  const fee = Number(
+    await publicClient().readContract({
       address: poolAddress,
       abi: V3_POOL_ABI,
       functionName: "fee",
-    })) as number;
-    return Number(fee);
-  } catch {
-    return 3000;
+    }),
+  );
+  if (!Number.isInteger(fee) || fee <= 0) {
+    throw new Error(`Pool ${poolAddress} reported an unusable fee tier (${fee}).`);
   }
+  return fee;
 }
 
 export type V3Position = {
@@ -255,15 +268,21 @@ export type AddLiquidityParams = {
   poolAddress: Address;
   tokenA: Address;
   tokenB: Address;
-  decimalsA: number;
-  decimalsB: number;
+  /**
+   * Decimals are deliberately NOT parameters. They are read from each token
+   * on-chain, because an indexed value that is wrong for both sides scales the
+   * deposit without tripping the slippage check. See tokenDecimals.
+   */
   amountA: string;
   amountB: string;
   /** Slippage in bps (default 100 = 1%). */
   slippageBps?: number;
   /** Use native ETH for the WETH side when true. */
   useNativeEth?: boolean;
-  fee?: number;
+  /**
+   * No `fee` either. For v3 it selects the target pool, so it is read back off
+   * poolAddress rather than accepted from UI state. See readPoolFee.
+   */
 };
 
 export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${string}`> {
@@ -273,14 +292,16 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     version,
     tokenA,
     tokenB,
-    decimalsA,
-    decimalsB,
     amountA,
     amountB,
     slippageBps = 100,
     useNativeEth = true,
   } = params;
 
+  const [decimalsA, decimalsB] = await Promise.all([
+    tokenDecimals(tokenA),
+    tokenDecimals(tokenB),
+  ]);
   const amtA = parseUnits(amountA || "0", decimalsA);
   const amtB = parseUnits(amountB || "0", decimalsB);
   if (amtA <= 0n || amtB <= 0n) throw new Error("Enter amounts for both tokens");
@@ -289,7 +310,10 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
   const minBps = minBpsFor(slippageBps);
 
   if (version === "v3") {
-    const fee = params.fee ?? (await readPoolFee(params.poolAddress));
+    // Derived from the selected pool, never from the caller: the fee IS the pool
+    // selector for NFPM.mint, so reading it back off poolAddress is what makes the
+    // mint land in the pool the user picked.
+    const fee = await readPoolFee(params.poolAddress);
     await assertPoolIdentity({
       version,
       poolAddress: params.poolAddress,
@@ -506,6 +530,49 @@ const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 function sameAddress(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
+}
+
+/** ERC-20 decimals are immutable, so a hit is good for the life of the page. */
+const decimalsCache = new Map<string, number>();
+
+/**
+ * Reads a token's decimals from the token itself.
+ *
+ * The scale factor between what a user typed and the raw amount a router pulls
+ * must never come from indexed metadata. DefiPoolDto carries token0Decimals /
+ * token1Decimals, but blockchain/adapters/dexscreener-indexer.ts reports 18 for
+ * every pool it returns and the nest adapter falls back to 18 when the field is
+ * missing — so a 6-decimal pair read as 18 would scale a deposit by 10^12. Both
+ * sides being wrong by the same factor is the dangerous case: the desired amounts
+ * and the slippage minimums inflate together, the pool ratio still matches, and
+ * the transaction succeeds.
+ */
+async function tokenDecimals(token: Address): Promise<number> {
+  const key = token.toLowerCase();
+  const cached = decimalsCache.get(key);
+  if (cached != null) return cached;
+
+  let decimals: number;
+  try {
+    decimals = Number(
+      await publicClient().readContract({
+        address: token,
+        abi: ERC20_ABI,
+        functionName: "decimals",
+      }),
+    );
+  } catch {
+    throw new Error(
+      `Could not read decimals for ${token}, so the amount could not be scaled safely. ` +
+        "Try again in a moment.",
+    );
+  }
+
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+    throw new Error(`Token ${token} reported an unusable decimals value (${decimals}).`);
+  }
+  decimalsCache.set(key, decimals);
+  return decimals;
 }
 
 /**

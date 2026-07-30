@@ -213,11 +213,8 @@ export function LiquidityModal({
         poolAddress: pool.poolHash as Address,
         tokenA: pool.token0Address as Address,
         tokenB: pool.token1Address as Address,
-        decimalsA: pool.token0Decimals,
-        decimalsB: pool.token1Decimals,
         amountA: amount0,
         amountB: amount1,
-        fee,
         useNativeEth: true,
       });
       setTxHash(hash);
