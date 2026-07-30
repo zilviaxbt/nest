@@ -1,0 +1,537 @@
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+import BetterSqlite3 from "better-sqlite3";
+import type { Database as SqliteDatabase } from "better-sqlite3";
+
+import type { ILogger } from "../interfaces";
+
+/**
+ * Owns the SQLite connection and schema.
+ *
+ * SQLite is used deliberately: it is a single file, needs zero external services
+ * to run, and is fast enough to back a read-heavy analytics API for a single
+ * chain. When Nest outgrows it, the repository interfaces let us swap in
+ * PostgreSQL without touching the indexers or API.
+ *
+ * SEAM RULE: the raw `db` handle must never escape the repository layer. All
+ * reads/writes — from indexers, services, the API, and any other process (e.g.
+ * the web app) — go through the repository interfaces (`IRepositories` /
+ * `ExplorerRepositories`) or the REST API. Nothing outside the backend opens
+ * this file directly. Keeping this boundary clean is what makes the future
+ * Postgres flip a bounded, mechanical change (swap the repository
+ * implementations + the sync->async conversion) rather than a rewrite.
+ */
+export interface DatabaseOptions {
+  /**
+   * Whether to create/upgrade the schema on open. The indexer process owns the
+   * schema; the API process opens the same WAL file read-mostly and skips DDL
+   * (avoids two processes racing on CREATE/ALTER). Defaults to true.
+   */
+  readonly migrate?: boolean;
+}
+
+export class Database {
+  public readonly db: SqliteDatabase;
+  private readonly logger: ILogger;
+  private checkpointTimer: NodeJS.Timeout | undefined;
+
+  constructor(path: string, logger: ILogger, options: DatabaseOptions = {}) {
+    this.logger = logger.child("db");
+
+    // Ensure the parent directory exists (e.g. ./data).
+    const dir = dirname(path);
+    if (dir && dir !== "." && !existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+
+    this.db = new BetterSqlite3(path);
+    // WAL improves concurrent read performance (API reads while indexer writes).
+    this.db.pragma("journal_mode = WAL");
+    this.db.pragma("synchronous = NORMAL");
+    this.db.pragma("foreign_keys = ON");
+    // Don't fail/spin forever when the poller holds a write lock — wait then retry.
+    this.db.pragma("busy_timeout = 8000");
+
+    if (options.migrate ?? true) this.migrate();
+    this.logger.info("Database ready", { path, migrated: options.migrate ?? true });
+  }
+
+  /** Create tables and indexes if they do not already exist (idempotent). */
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tokens (
+        address           TEXT PRIMARY KEY,
+        symbol            TEXT NOT NULL,
+        name              TEXT NOT NULL,
+        decimals          INTEGER NOT NULL,
+        total_supply      TEXT NOT NULL DEFAULT '0',
+        first_seen_block  INTEGER NOT NULL,
+        logo_url          TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS pairs (
+        address        TEXT PRIMARY KEY,
+        token0         TEXT NOT NULL,
+        token1         TEXT NOT NULL,
+        factory        TEXT NOT NULL,
+        created_block  INTEGER NOT NULL,
+        reserve0       TEXT NOT NULL DEFAULT '0',
+        reserve1       TEXT NOT NULL DEFAULT '0',
+        version        TEXT NOT NULL DEFAULT 'v2',
+        sqrt_price_x96 TEXT,
+        last_block     INTEGER NOT NULL DEFAULT 0,
+        last_ts        INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_pairs_token0 ON pairs(token0);
+      CREATE INDEX IF NOT EXISTS idx_pairs_token1 ON pairs(token1);
+
+      CREATE TABLE IF NOT EXISTS swaps (
+        id             TEXT PRIMARY KEY,
+        pair           TEXT NOT NULL,
+        block          INTEGER NOT NULL,
+        ts             INTEGER NOT NULL,
+        tx_hash        TEXT NOT NULL,
+        log_index      INTEGER NOT NULL,
+        sender         TEXT NOT NULL,
+        recipient      TEXT NOT NULL,
+        amount0_in     TEXT NOT NULL,
+        amount1_in     TEXT NOT NULL,
+        amount0_out    TEXT NOT NULL,
+        amount1_out    TEXT NOT NULL,
+        price          REAL,
+        price_usd      REAL,
+        amount_native  REAL,
+        amount_usd     REAL
+      );
+      CREATE INDEX IF NOT EXISTS idx_swaps_pair_ts ON swaps(pair, ts);
+      CREATE INDEX IF NOT EXISTS idx_swaps_ts ON swaps(ts);
+      CREATE INDEX IF NOT EXISTS idx_swaps_recipient_ts ON swaps(recipient, ts);
+      CREATE INDEX IF NOT EXISTS idx_swaps_sender_ts ON swaps(sender, ts);
+
+      CREATE TABLE IF NOT EXISTS launches (
+        token               TEXT PRIMARY KEY,
+        deployer            TEXT NOT NULL,
+        pool                TEXT NOT NULL,
+        pair_token          TEXT NOT NULL,
+        factory             TEXT NOT NULL,
+        block               INTEGER NOT NULL,
+        ts                  INTEGER NOT NULL,
+        tx_hash             TEXT NOT NULL,
+        initial_buy_amount  TEXT NOT NULL DEFAULT '0'
+      );
+      CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts);
+
+      CREATE TABLE IF NOT EXISTS meta (
+        key    TEXT PRIMARY KEY,
+        value  TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS candles (
+        pair          TEXT NOT NULL,
+        interval_sec  INTEGER NOT NULL,
+        time          INTEGER NOT NULL,
+        open          REAL NOT NULL,
+        high          REAL NOT NULL,
+        low           REAL NOT NULL,
+        close         REAL NOT NULL,
+        volume        REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (pair, interval_sec, time)
+      );
+      CREATE INDEX IF NOT EXISTS idx_candles_pair_interval_time
+        ON candles(pair, interval_sec, time DESC);
+
+      CREATE TABLE IF NOT EXISTS pair_hourly (
+        pair           TEXT NOT NULL,
+        hour           INTEGER NOT NULL,
+        volume_usd     REAL NOT NULL DEFAULT 0,
+        volume_native  REAL NOT NULL DEFAULT 0,
+        tx_count       INTEGER NOT NULL DEFAULT 0,
+        price_open     REAL,
+        price_close    REAL,
+        PRIMARY KEY (pair, hour)
+      );
+      CREATE INDEX IF NOT EXISTS idx_pair_hourly_hour ON pair_hourly(hour DESC);
+      CREATE INDEX IF NOT EXISTS idx_pair_hourly_hour_pair ON pair_hourly(hour DESC, pair);
+
+      CREATE TABLE IF NOT EXISTS pair_stats_24h (
+        pair           TEXT PRIMARY KEY,
+        volume_usd     REAL NOT NULL DEFAULT 0,
+        volume_native  REAL NOT NULL DEFAULT 0,
+        tx_count       INTEGER NOT NULL DEFAULT 0,
+        price_open     REAL,
+        price_close    REAL,
+        updated_at     INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS token_listings (
+        address            TEXT PRIMARY KEY,
+        primary_pool       TEXT NOT NULL,
+        volume_24h_usd     REAL NOT NULL DEFAULT 0,
+        volume_24h_native  REAL NOT NULL DEFAULT 0,
+        txns_24h           INTEGER NOT NULL DEFAULT 0,
+        price_change_24h   REAL,
+        liquidity_usd      REAL,
+        pair_count         INTEGER NOT NULL DEFAULT 0,
+        last_ts            INTEGER NOT NULL DEFAULT 0,
+        updated_at         INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC);
+      CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC);
+
+      -- Persistent per-pair / per-trader rollup (top-trader leaderboards).
+      -- Updated incrementally at ingest so it survives raw-swap pruning.
+      CREATE TABLE IF NOT EXISTS pair_trader_stats (
+        pair             TEXT NOT NULL,
+        trader           TEXT NOT NULL,
+        buy_volume_usd   REAL NOT NULL DEFAULT 0,
+        sell_volume_usd  REAL NOT NULL DEFAULT 0,
+        buy_count        INTEGER NOT NULL DEFAULT 0,
+        sell_count       INTEGER NOT NULL DEFAULT 0,
+        net_native       REAL NOT NULL DEFAULT 0,
+        first_ts         INTEGER NOT NULL DEFAULT 0,
+        last_ts          INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (pair, trader)
+      );
+      CREATE INDEX IF NOT EXISTS idx_pair_trader_vol
+        ON pair_trader_stats(pair, (buy_volume_usd + sell_volume_usd) DESC);
+
+      -- Permanent compact swap archive (never pruned) for full per-address /
+      -- per-pair swap history beyond the raw hot window.
+      CREATE TABLE IF NOT EXISTS swap_archive (
+        tx_hash        TEXT NOT NULL,
+        log_index      INTEGER NOT NULL,
+        pair           TEXT NOT NULL,
+        trader         TEXT NOT NULL,
+        side           TEXT NOT NULL,
+        amount_usd     REAL,
+        amount_native  REAL,
+        price_usd      REAL,
+        ts             INTEGER NOT NULL,
+        block          INTEGER NOT NULL,
+        PRIMARY KEY (tx_hash, log_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_swap_archive_trader_ts ON swap_archive(trader, ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);
+
+      CREATE TABLE IF NOT EXISTS metrics_history (
+        ts                        INTEGER PRIMARY KEY,
+        health_score              REAL NOT NULL,
+        cpu_percent               REAL NOT NULL,
+        rss_bytes                 INTEGER NOT NULL,
+        loop_p99_ms               REAL NOT NULL,
+        rpc_per_min               REAL NOT NULL,
+        api_per_min               REAL NOT NULL,
+        swaps_per_min             REAL NOT NULL,
+        blocks_per_min            REAL NOT NULL,
+        db_bytes                  INTEGER NOT NULL,
+        blocks_behind             INTEGER,
+        swap_attempts_per_min     REAL NOT NULL DEFAULT 0,
+        swap_failures_per_min     REAL NOT NULL DEFAULT 0,
+        swap_rate_limited_per_min REAL NOT NULL DEFAULT 0,
+        traffic_req_per_min       REAL NOT NULL DEFAULT 0,
+        traffic_err_per_min       REAL NOT NULL DEFAULT 0,
+        traffic_unique_ips_per_min REAL NOT NULL DEFAULT 0,
+        traffic_top_ip_share      REAL NOT NULL DEFAULT 0,
+        treasury_total_usd        REAL,
+        treasury_native_usd       REAL,
+        treasury_nest_usd         REAL
+      );
+      CREATE INDEX IF NOT EXISTS idx_metrics_history_ts ON metrics_history(ts);
+
+      CREATE TABLE IF NOT EXISTS metrics_peaks (
+        metric  TEXT PRIMARY KEY,
+        value   REAL NOT NULL,
+        ts      INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS metrics_spikes (
+        ts                INTEGER PRIMARY KEY,
+        ended_ts          INTEGER NOT NULL,
+        duration_ms       INTEGER NOT NULL,
+        cpu_percent       REAL NOT NULL,
+        rss_bytes         REAL NOT NULL,
+        host_ram_percent  REAL NOT NULL,
+        loop_p99_ms       REAL NOT NULL,
+        suggested_vcpu    INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_metrics_spikes_ts ON metrics_spikes(ts DESC);
+    `);
+
+    // --- Nest Explorer: normalized blockchain entities (shared with Nest Maps) ---
+    // Additive and idempotent. Populated only when EXPLORER_CORE_INDEXER_ENABLED.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS blocks (
+        number                INTEGER PRIMARY KEY,
+        hash                  TEXT NOT NULL,
+        parent_hash           TEXT,
+        ts                    INTEGER NOT NULL,
+        miner                 TEXT,
+        gas_used              TEXT NOT NULL DEFAULT '0',
+        gas_limit             TEXT NOT NULL DEFAULT '0',
+        base_fee              TEXT,
+        tx_count              INTEGER NOT NULL DEFAULT 0,
+        native_value          TEXT NOT NULL DEFAULT '0',
+        token_transfer_count  INTEGER NOT NULL DEFAULT 0,
+        contract_deployments  INTEGER NOT NULL DEFAULT 0,
+        failed_tx_count       INTEGER NOT NULL DEFAULT 0,
+        indexed_at            INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_blocks_hash ON blocks(hash);
+      CREATE INDEX IF NOT EXISTS idx_blocks_ts ON blocks(ts DESC);
+
+      CREATE TABLE IF NOT EXISTS transactions (
+        hash                  TEXT PRIMARY KEY,
+        block_number          INTEGER NOT NULL,
+        block_hash            TEXT,
+        ts                    INTEGER NOT NULL,
+        tx_index              INTEGER NOT NULL DEFAULT 0,
+        from_addr             TEXT NOT NULL,
+        to_addr               TEXT,
+        created_contract      TEXT,
+        nonce                 INTEGER,
+        value                 TEXT NOT NULL DEFAULT '0',
+        gas                   TEXT,
+        gas_price             TEXT,
+        max_fee               TEXT,
+        max_priority_fee      TEXT,
+        tx_type               INTEGER,
+        input                 TEXT NOT NULL DEFAULT '0x',
+        method_selector       TEXT,
+        method_name           TEXT,
+        status                INTEGER,
+        gas_used              TEXT,
+        effective_gas_price   TEXT,
+        fee                   TEXT,
+        log_count             INTEGER NOT NULL DEFAULT 0,
+        token_transfer_count  INTEGER NOT NULL DEFAULT 0,
+        category              TEXT,
+        error                 TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_number DESC, tx_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_tx_from_block ON transactions(from_addr, block_number DESC);
+      CREATE INDEX IF NOT EXISTS idx_tx_to_block ON transactions(to_addr, block_number DESC);
+      -- Partial index so the receipt enricher can find transactions still missing
+      -- gas/fee/status (written NULL by the fast log-based path) without a full scan.
+      CREATE INDEX IF NOT EXISTS idx_tx_unenriched ON transactions(block_number DESC)
+        WHERE gas_used IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_tx_ts ON transactions(ts DESC);
+
+      CREATE TABLE IF NOT EXISTS logs (
+        tx_hash       TEXT NOT NULL,
+        log_index     INTEGER NOT NULL,
+        block_number  INTEGER NOT NULL,
+        ts            INTEGER NOT NULL,
+        address       TEXT NOT NULL,
+        topic0        TEXT,
+        topic1        TEXT,
+        topic2        TEXT,
+        topic3        TEXT,
+        data          TEXT NOT NULL DEFAULT '0x',
+        event_name    TEXT,
+        decoded       TEXT,
+        decoder       TEXT,
+        PRIMARY KEY (tx_hash, log_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_logs_address_block ON logs(address, block_number DESC);
+      CREATE INDEX IF NOT EXISTS idx_logs_topic0_block ON logs(topic0, block_number DESC);
+
+      CREATE TABLE IF NOT EXISTS token_transfers (
+        chain_id      INTEGER NOT NULL DEFAULT 0,
+        tx_hash       TEXT NOT NULL,
+        log_index     INTEGER NOT NULL,
+        block_number  INTEGER NOT NULL,
+        ts            INTEGER NOT NULL,
+        token         TEXT NOT NULL,
+        from_addr     TEXT NOT NULL,
+        to_addr       TEXT NOT NULL,
+        amount        TEXT NOT NULL DEFAULT '0',
+        decimals      INTEGER,
+        symbol        TEXT,
+        name          TEXT,
+        is_mint       INTEGER NOT NULL DEFAULT 0,
+        is_burn       INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (tx_hash, log_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_tt_token_block ON token_transfers(token, block_number DESC);
+      CREATE INDEX IF NOT EXISTS idx_tt_from_block ON token_transfers(from_addr, block_number DESC);
+      CREATE INDEX IF NOT EXISTS idx_tt_to_block ON token_transfers(to_addr, block_number DESC);
+      CREATE INDEX IF NOT EXISTS idx_tt_ts ON token_transfers(ts DESC);
+
+      -- Materialized per-holder balances (sum(in) - sum(out), REAL/approximate to
+      -- match the legacy derivation). Maintained incrementally as token_transfers
+      -- are inserted and seeded once by a backfill, so topHolders/holderCount are
+      -- indexed lookups instead of a full 2x scan of a token's transfers.
+      CREATE TABLE IF NOT EXISTS token_balances (
+        token    TEXT NOT NULL,
+        address  TEXT NOT NULL,
+        balance  REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (token, address)
+      );
+      CREATE INDEX IF NOT EXISTS idx_token_balances_rank ON token_balances(token, balance DESC);
+      CREATE INDEX IF NOT EXISTS idx_token_balances_wallet ON token_balances(address, balance DESC);
+
+      CREATE TABLE IF NOT EXISTS native_transfers (
+        tx_hash       TEXT PRIMARY KEY,
+        block_number  INTEGER NOT NULL,
+        ts            INTEGER NOT NULL,
+        from_addr     TEXT NOT NULL,
+        to_addr       TEXT NOT NULL,
+        value         TEXT NOT NULL DEFAULT '0',
+        is_internal   INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_nt_from_block ON native_transfers(from_addr, block_number DESC);
+      CREATE INDEX IF NOT EXISTS idx_nt_to_block ON native_transfers(to_addr, block_number DESC);
+
+      CREATE TABLE IF NOT EXISTS contract_creations (
+        address        TEXT PRIMARY KEY,
+        creator        TEXT NOT NULL,
+        tx_hash        TEXT NOT NULL,
+        block_number   INTEGER NOT NULL,
+        ts             INTEGER NOT NULL,
+        bytecode_hash  TEXT,
+        is_proxy       INTEGER NOT NULL DEFAULT 0,
+        implementation TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_cc_creator ON contract_creations(creator);
+      -- Partial index so the background bytecode enricher can find unresolved
+      -- rows without scanning the whole table.
+      CREATE INDEX IF NOT EXISTS idx_cc_unresolved ON contract_creations(block_number)
+        WHERE bytecode_hash IS NULL;
+
+      CREATE TABLE IF NOT EXISTS address_relationships (
+        src                   TEXT NOT NULL,
+        dst                   TEXT NOT NULL,
+        first_ts              INTEGER NOT NULL DEFAULT 0,
+        last_ts               INTEGER NOT NULL DEFAULT 0,
+        tx_count              INTEGER NOT NULL DEFAULT 0,
+        success_count         INTEGER NOT NULL DEFAULT 0,
+        fail_count            INTEGER NOT NULL DEFAULT 0,
+        native_value          TEXT NOT NULL DEFAULT '0',
+        token_transfer_count  INTEGER NOT NULL DEFAULT 0,
+        contract_calls        INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (src, dst)
+      );
+      CREATE INDEX IF NOT EXISTS idx_rel_src ON address_relationships(src, tx_count DESC);
+      CREATE INDEX IF NOT EXISTS idx_rel_dst ON address_relationships(dst, tx_count DESC);
+
+      CREATE TABLE IF NOT EXISTS address_stats (
+        address           TEXT PRIMARY KEY,
+        first_seen_ts     INTEGER NOT NULL DEFAULT 0,
+        last_seen_ts      INTEGER NOT NULL DEFAULT 0,
+        first_seen_block  INTEGER NOT NULL DEFAULT 0,
+        last_seen_block   INTEGER NOT NULL DEFAULT 0,
+        sent_count        INTEGER NOT NULL DEFAULT 0,
+        recv_count        INTEGER NOT NULL DEFAULT 0,
+        is_contract       INTEGER NOT NULL DEFAULT 0,
+        created_contracts INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS entity_labels (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        chain_id    INTEGER NOT NULL DEFAULT 0,
+        address     TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        category    TEXT NOT NULL DEFAULT 'unknown',
+        source      TEXT NOT NULL DEFAULT 'nest',
+        confidence  REAL NOT NULL DEFAULT 0.5,
+        is_public   INTEGER NOT NULL DEFAULT 1,
+        origin      TEXT NOT NULL DEFAULT 'automatic',
+        evidence    TEXT,
+        created_at  INTEGER NOT NULL DEFAULT 0,
+        updated_at  INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_labels_address ON entity_labels(address);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_labels_addr_name_src
+        ON entity_labels(address, name, source);
+
+      CREATE TABLE IF NOT EXISTS address_entities (
+        address        TEXT PRIMARY KEY,
+        chain_id       INTEGER NOT NULL DEFAULT 0,
+        entity_type    TEXT NOT NULL DEFAULT 'UNKNOWN',
+        entity_subtype TEXT,
+        display_name   TEXT,
+        confidence     REAL NOT NULL DEFAULT 0.5,
+        source         TEXT NOT NULL DEFAULT 'nest',
+        created_at     INTEGER NOT NULL DEFAULT 0,
+        updated_at     INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+
+    // Additive migrations for databases created before a column existed.
+    this.addColumnIfMissing("tokens", "total_supply", "TEXT NOT NULL DEFAULT '0'");
+    this.addColumnIfMissing("tokens", "logo_url", "TEXT");
+    this.addColumnIfMissing("pairs", "version", "TEXT NOT NULL DEFAULT 'v2'");
+    this.addColumnIfMissing("pairs", "sqrt_price_x96", "TEXT");
+    this.addColumnIfMissing("metrics_history", "swap_attempts_per_min", "REAL NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("metrics_history", "swap_failures_per_min", "REAL NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("metrics_history", "swap_rate_limited_per_min", "REAL NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("metrics_history", "traffic_req_per_min", "REAL NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("metrics_history", "traffic_err_per_min", "REAL NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("metrics_history", "traffic_unique_ips_per_min", "REAL NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("metrics_history", "traffic_top_ip_share", "REAL NOT NULL DEFAULT 0");
+    // Treasury valuation history (nullable — null means "not tracked / unknown").
+    this.addColumnIfMissing("metrics_history", "treasury_total_usd", "REAL");
+    this.addColumnIfMissing("metrics_history", "treasury_native_usd", "REAL");
+    this.addColumnIfMissing("metrics_history", "treasury_nest_usd", "REAL");
+  }
+
+  /**
+   * Periodically checkpoint the WAL with TRUNCATE so the -wal file stays bounded.
+   *
+   * In WAL mode a passive auto-checkpoint can't advance past the oldest active
+   * reader, so with several processes (indexer + explorer + api) constantly
+   * reading and writing the shared file, un-checkpointed frames — and the -wal
+   * file — grow without bound (observed >1GB). A large WAL slows every write's
+   * page lookups, which showed up as the explorer's per-tick persist time
+   * climbing from ~3s to ~15s and its throughput collapsing below the block rate.
+   * Frequent PASSIVE checkpoints keep the count of un-checkpointed frames low
+   * (that count — not the file size — is what slows writes). PASSIVE is
+   * non-blocking: it flushes what it can and returns immediately without waiting
+   * on the writer/reader lock, so it doesn't stall live ingestion. That matters
+   * because a blocking TRUNCATE checkpoint here caused ~9s persist spikes every
+   * interval (it wrote the whole WAL back under lock), repeatedly setting the
+   * explorer's catch-up back. PASSIVE lets the WAL space be reused instead of
+   * growing, and the file itself is reset by the TRUNCATE in `close()` on clean
+   * shutdown. Only writer processes (indexer/explorer/all) should call this.
+   */
+  public startCheckpointing(intervalMs: number): void {
+    if (this.checkpointTimer) return;
+    this.checkpointTimer = setInterval(() => {
+      try {
+        this.db.pragma("wal_checkpoint(PASSIVE)");
+      } catch (err) {
+        // Non-fatal: a busy checkpoint just retries next interval.
+        this.logger.debug("WAL checkpoint failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }, intervalMs);
+    this.checkpointTimer.unref?.();
+    this.logger.info("WAL checkpointing started", { intervalMs });
+  }
+
+  /** Add a column to an existing table if it isn't already present (idempotent). */
+  private addColumnIfMissing(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (cols.some((c) => c.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    this.logger.info("Applied schema migration", { table, column });
+  }
+
+  public close(): void {
+    if (this.checkpointTimer) {
+      clearInterval(this.checkpointTimer);
+      this.checkpointTimer = undefined;
+    }
+    // Final TRUNCATE checkpoint on clean shutdown so the -wal file doesn't linger
+    // large (a force-kill skips this, which is how it had bloated to >1GB).
+    try {
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
+    } catch {
+      /* best-effort */
+    }
+    this.db.close();
+    this.logger.info("Database closed");
+  }
+}

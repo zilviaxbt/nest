@@ -1,0 +1,116 @@
+import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
+
+import type { ArchivedSwap } from "../../interfaces";
+
+interface ArchiveRow {
+  tx_hash: string;
+  log_index: number;
+  pair: string;
+  trader: string;
+  side: string;
+  amount_usd: number | null;
+  amount_native: number | null;
+  price_usd: number | null;
+  ts: number;
+  block: number;
+}
+
+function toArchived(r: ArchiveRow): ArchivedSwap {
+  return {
+    txHash: r.tx_hash,
+    logIndex: r.log_index,
+    pair: r.pair,
+    trader: r.trader,
+    side: r.side,
+    amountUsd: r.amount_usd,
+    amountNative: r.amount_native,
+    priceUsd: r.price_usd,
+    ts: r.ts,
+    block: r.block,
+  };
+}
+
+/** SQLite-backed permanent compact swap archive (never pruned). */
+export class SwapArchiveRepository {
+  private readonly insertStmt: Statement;
+  private readonly byTraderStmt: Statement;
+  private readonly byTraderBeforeStmt: Statement;
+  private readonly byPairStmt: Statement;
+  private readonly byPairBeforeStmt: Statement;
+  private readonly countStmt: Statement;
+  private readonly minBlockStmt: Statement;
+  private readonly insertManyTx: (rows: ArchivedSwap[]) => void;
+
+  constructor(db: SqliteDatabase) {
+    this.insertStmt = db.prepare(`
+      INSERT OR IGNORE INTO swap_archive
+        (tx_hash, log_index, pair, trader, side, amount_usd, amount_native, price_usd, ts, block)
+      VALUES
+        (@txHash, @logIndex, @pair, @trader, @side, @amountUsd, @amountNative, @priceUsd, @ts, @block)
+    `);
+    this.byTraderStmt = db.prepare(
+      `SELECT * FROM swap_archive WHERE trader = ? ORDER BY ts DESC, log_index DESC LIMIT ?`,
+    );
+    this.byTraderBeforeStmt = db.prepare(
+      `SELECT * FROM swap_archive WHERE trader = ? AND ts < ? ORDER BY ts DESC, log_index DESC LIMIT ?`,
+    );
+    this.byPairStmt = db.prepare(
+      `SELECT * FROM swap_archive WHERE pair = ? ORDER BY ts DESC, log_index DESC LIMIT ?`,
+    );
+    this.byPairBeforeStmt = db.prepare(
+      `SELECT * FROM swap_archive WHERE pair = ? AND ts < ? ORDER BY ts DESC, log_index DESC LIMIT ?`,
+    );
+    this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM swap_archive`);
+    this.minBlockStmt = db.prepare(`SELECT MIN(block) AS b FROM swap_archive`);
+
+    this.insertManyTx = db.transaction((rows: ArchivedSwap[]) => {
+      for (const r of rows) {
+        this.insertStmt.run({
+          txHash: r.txHash,
+          logIndex: r.logIndex,
+          pair: r.pair.toLowerCase(),
+          trader: r.trader.toLowerCase(),
+          side: r.side,
+          amountUsd: r.amountUsd,
+          amountNative: r.amountNative,
+          priceUsd: r.priceUsd,
+          ts: r.ts,
+          block: r.block,
+        });
+      }
+    });
+  }
+
+  public insertMany(rows: ArchivedSwap[]): void {
+    if (rows.length > 0) this.insertManyTx(rows);
+  }
+
+  public byTrader(trader: string, limit: number, beforeTs?: number): ArchivedSwap[] {
+    const lim = Math.max(1, Math.min(limit, 1000));
+    const t = trader.toLowerCase();
+    const rows = (
+      beforeTs != null
+        ? this.byTraderBeforeStmt.all(t, beforeTs, lim)
+        : this.byTraderStmt.all(t, lim)
+    ) as ArchiveRow[];
+    return rows.map(toArchived);
+  }
+
+  public byPair(pair: string, limit: number, beforeTs?: number): ArchivedSwap[] {
+    const lim = Math.max(1, Math.min(limit, 1000));
+    const p = pair.toLowerCase();
+    const rows = (
+      beforeTs != null ? this.byPairBeforeStmt.all(p, beforeTs, lim) : this.byPairStmt.all(p, lim)
+    ) as ArchiveRow[];
+    return rows.map(toArchived);
+  }
+
+  public count(): number {
+    return (this.countStmt.get() as { c: number }).c;
+  }
+
+  public minBlock(): number | null {
+    const row = this.minBlockStmt.get() as { b: number | null };
+    return row.b ?? null;
+  }
+}

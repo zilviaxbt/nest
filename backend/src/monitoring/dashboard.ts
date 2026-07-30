@@ -1,0 +1,2377 @@
+/**
+ * Pro-level operations dashboard for the Nest analytics backend.
+ *
+ * Self-contained HTML/CSS/JS — no build step, no npm deps. Polls
+ * `metrics.json` every 3s and renders time-series charts, health scoring,
+ * pipeline status, capacity guidance, and traffic breakdowns.
+ */
+export const DASHBOARD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Nest Ops — Analytics Backend</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #06080c;
+    --bg2: #0a0e14;
+    --surface: #0f141c;
+    --surface2: #151b26;
+    --surface3: #1a2230;
+    --border: #232d3f;
+    --border2: #2d3a52;
+    --text: #eef2f7;
+    --muted: #7b8ba3;
+    --dim: #4a5870;
+    --accent: #6366f1;
+    --accent2: #818cf8;
+    --good: #10b981;
+    --good2: #34d399;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+    --cyan: #22d3ee;
+    --pink: #f472b6;
+    --sidebar: 220px;
+    --radius: 14px;
+    --shadow: 0 8px 32px rgba(0,0,0,.35);
+    --mono: "JetBrains Mono", ui-monospace, monospace;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.55 var(--sans);
+  }
+  .layout { display: flex; min-height: 100vh; }
+  .sidebar {
+    width: var(--sidebar); flex-shrink: 0; background: var(--bg2);
+    border-right: 1px solid var(--border); padding: 20px 0;
+    position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column;
+  }
+  .brand { padding: 0 20px 20px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+  .brand .logo {
+    display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px;
+  }
+  .brand .mark {
+    width: 32px; height: 32px; border-radius: 10px;
+    background: linear-gradient(135deg, var(--accent), #a855f7);
+    display: grid; place-items: center; font-size: 14px; font-weight: 800;
+  }
+  .brand .tag { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .nav a {
+    display: flex; align-items: center; gap: 10px; padding: 10px 20px;
+    color: var(--muted); text-decoration: none; font-size: 13px; font-weight: 500;
+    border-left: 2px solid transparent; transition: .15s;
+  }
+  .nav a:hover { color: var(--text); background: rgba(255,255,255,.03); }
+  .nav a.active { color: var(--text); border-left-color: var(--accent); background: rgba(99,102,241,.08); }
+  .nav .icon { width: 16px; text-align: center; opacity: .7; }
+  .sidebar-foot {
+    margin-top: auto; padding: 16px 20px; border-top: 1px solid var(--border);
+    color: var(--dim); font-size: 11px; line-height: 1.5;
+  }
+  .main { flex: 1; min-width: 0; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 16px 28px; border-bottom: 1px solid var(--border); background: rgba(15,20,28,.85);
+    backdrop-filter: blur(12px); position: sticky; top: 0; z-index: 10;
+  }
+  .topbar h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -.02em; }
+  .topbar .meta { color: var(--muted); font-size: 12px; margin-top: 2px; font-family: var(--mono); }
+  .live {
+    display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px;
+  }
+  .live .pulse {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--muted);
+  }
+  .live.ok .pulse { background: var(--good); box-shadow: 0 0 0 3px rgba(16,185,129,.2); animation: pulse 2s infinite; }
+  .live.bad .pulse { background: var(--bad); box-shadow: 0 0 0 3px rgba(239,68,68,.2); }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
+  .content { padding: 24px 28px 48px; max-width: 1440px; }
+  section { margin-bottom: 36px; scroll-margin-top: 80px; }
+  .section-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    margin-bottom: 16px;
+  }
+  .section-head h2 {
+    margin: 0; font-size: 11px; font-weight: 700; letter-spacing: .1em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .section-head .hint { color: var(--dim); font-size: 12px; }
+  .hero {
+    display: grid; grid-template-columns: auto 1fr; gap: 24px; align-items: center;
+    background: linear-gradient(135deg, var(--surface) 0%, var(--surface2) 100%);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 24px 28px;
+    box-shadow: var(--shadow); margin-bottom: 20px;
+  }
+  .score-ring { position: relative; width: 96px; height: 96px; }
+  .score-ring svg { transform: rotate(-90deg); }
+  .score-ring .num {
+    position: absolute; inset: 0; display: grid; place-items: center;
+    font: 700 22px/1 var(--mono);
+  }
+  .score-ring .lbl {
+    position: absolute; bottom: -4px; left: 50%; transform: translateX(-50%);
+    font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em;
+  }
+  .hero-main h2 { margin: 0 0 8px; font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
+  .hero-main .sub { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
+    border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border);
+    background: var(--surface3);
+  }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; }
+  .pill.good { border-color: rgba(16,185,129,.3); color: var(--good2); }
+  .pill.good .dot { background: var(--good); }
+  .pill.warn { border-color: rgba(245,158,11,.3); color: var(--warn); }
+  .pill.warn .dot { background: var(--warn); }
+  .pill.bad { border-color: rgba(239,68,68,.3); color: #fca5a5; }
+  .pill.bad .dot { background: var(--bad); }
+  .pill.info { border-color: rgba(99,102,241,.3); color: var(--accent2); }
+  .pill.info .dot { background: var(--accent); }
+  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 20px; }
+  .alert {
+    display: flex; align-items: flex-start; gap: 12px; padding: 12px 16px;
+    border-radius: 10px; border: 1px solid var(--border); background: var(--surface);
+    font-size: 13px;
+  }
+  .alert .badge {
+    font: 600 10px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em;
+    padding: 4px 8px; border-radius: 6px; flex-shrink: 0;
+  }
+  .alert.info .badge { background: rgba(99,102,241,.15); color: var(--accent2); }
+  .alert.warn .badge { background: rgba(245,158,11,.15); color: var(--warn); }
+  .alert.critical .badge { background: rgba(239,68,68,.15); color: #fca5a5; }
+  .alert .msg { flex: 1; }
+  .alert .comp { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .grid { display: grid; gap: 16px; }
+  .g2 { grid-template-columns: repeat(2, 1fr); }
+  .g3 { grid-template-columns: repeat(3, 1fr); }
+  .g4 { grid-template-columns: repeat(4, 1fr); }
+  .g-auto { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+  @media (max-width: 1100px) { .g4,.g3 { grid-template-columns: repeat(2,1fr); } .g2 { grid-template-columns: 1fr; } }
+  @media (max-width: 700px) {
+    .sidebar { display: none; } .content { padding: 16px; }
+    .hero { grid-template-columns: 1fr; text-align: center; }
+    .pills { justify-content: center; }
+    .g4,.g3,.g-auto { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px; position: relative; overflow: hidden;
+  }
+  .card.wide { grid-column: 1 / -1; }
+  .card .lbl { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 8px; }
+  .card .val { font: 600 28px/1.1 var(--mono); letter-spacing: -.02em; }
+  .card .val.sm { font-size: 20px; }
+  .card .unit { font: 500 14px var(--sans); color: var(--muted); margin-left: 4px; }
+  .card .foot { color: var(--dim); font-size: 12px; margin-top: 8px; }
+  .card .delta { font: 500 11px var(--mono); margin-top: 6px; }
+  .card .delta.up { color: var(--good2); }
+  .card .delta.down { color: var(--bad); }
+  .chart-wrap { margin-top: 14px; }
+  .chart-wrap canvas { display: block; width: 100%; height: 100px; }
+  .chart-wrap.short canvas { height: 72px; }
+  .chart-wrap.tall canvas { height: 140px; }
+  .chart-sub-lbl {
+    font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); margin-top: 12px;
+  }
+  .chart-note {
+    font-size: 11px; color: var(--dim); line-height: 1.55; margin: 6px 0 8px;
+  }
+  .resource-now {
+    display: flex; flex-wrap: wrap; gap: 14px 20px; margin: 8px 0 2px;
+    font-family: var(--mono); font-size: 12px;
+  }
+  .resource-now .item { color: var(--muted); }
+  .resource-now .item strong { color: var(--text); font-weight: 600; }
+  .resource-now .item.ram strong { color: #22d3ee; }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 11px; color: var(--muted); }
+  .chart-legend span::before {
+    content: ""; display: inline-block; width: 10px; height: 3px; border-radius: 2px;
+    margin-right: 6px; vertical-align: middle;
+  }
+  .progress { margin-top: 12px; }
+  .progress .track {
+    height: 10px; border-radius: 999px; background: var(--surface3); overflow: hidden;
+    border: 1px solid var(--border); position: relative;
+  }
+  .progress .fill {
+    height: 100%; border-radius: 999px; transition: width .5s ease;
+    background: linear-gradient(90deg, var(--accent), var(--cyan));
+  }
+  .progress .fill.good { background: linear-gradient(90deg, var(--good), var(--good2)); }
+  .progress .fill.warn { background: linear-gradient(90deg, var(--warn), #fbbf24); }
+  .progress .labels,
+  .progress-block .labels {
+    display: flex; justify-content: space-between; margin-top: 6px;
+    font: 500 11px var(--mono); color: var(--dim);
+  }
+  .pipeline-viz {
+    display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; gap: 8px; align-items: center;
+    margin-top: 16px; font: 500 12px var(--mono);
+  }
+  .pipeline-viz .node {
+    background: var(--surface3); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; text-align: center;
+  }
+  .pipeline-viz .node strong { display: block; font-size: 15px; color: var(--text); margin-top: 4px; }
+  .pipeline-viz .arrow { color: var(--dim); font-size: 18px; }
+  table.data {
+    width: 100%; border-collapse: collapse; font-size: 12px;
+  }
+  table.data th {
+    text-align: left; padding: 10px 14px; color: var(--muted); font-size: 10px;
+    font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
+    border-bottom: 1px solid var(--border); background: var(--surface2);
+  }
+  table.data th.num, table.data td.num { text-align: right; }
+  table.data td {
+    padding: 11px 14px; border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px;
+  }
+  table.data tr:last-child td { border-bottom: none; }
+  table.data tr:hover td { background: rgba(255,255,255,.02); }
+  .err-bar { display: inline-block; height: 4px; border-radius: 2px; background: var(--bad); vertical-align: middle; margin-left: 8px; }
+  .swap-feed { margin-top: 12px; max-height: 420px; overflow-y: auto; }
+  .swap-feed .empty { color: var(--dim); font-size: 12px; padding: 8px 0; }
+  .feed-row {
+    display: grid; grid-template-columns: 62px 92px 1fr auto; gap: 12px; align-items: baseline;
+    padding: 8px 10px; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 12px;
+  }
+  .feed-row:last-child { border-bottom: none; }
+  .feed-row:hover { background: rgba(255,255,255,.02); }
+  .feed-row .time { color: var(--dim); font-size: 11px; }
+  .feed-row .tag {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+    padding: 2px 7px; border-radius: 5px; text-align: center; white-space: nowrap;
+  }
+  .feed-row .tag.success { background: rgba(16,185,129,.15); color: var(--good2); }
+  .feed-row .tag.failure { background: rgba(239,68,68,.15); color: #fca5a5; }
+  .feed-row .tag.rate_limited { background: rgba(245,158,11,.15); color: var(--warn); }
+  .feed-row .tag.attempt { background: rgba(99,102,241,.15); color: var(--accent2); }
+  .feed-row .tag.upstream_call { background: rgba(34,211,238,.14); color: #67e8f9; }
+  .feed-row .tag.hit { background: rgba(34,211,238,.12); color: var(--cyan); }
+  .feed-row .tag.error { background: rgba(239,68,68,.15); color: #fca5a5; }
+  .feed-row .tag.blocked { background: rgba(239,68,68,.22); color: #f87171; }
+  .pressure-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font: 700 11px var(--mono); text-transform: uppercase; letter-spacing: .06em;
+  }
+  .pressure-pill.normal { background: rgba(16,185,129,.15); color: var(--good2); }
+  .pressure-pill.elevated { background: rgba(245,158,11,.15); color: var(--warn); }
+  .pressure-pill.high { background: rgba(249,115,22,.18); color: #fb923c; }
+  .pressure-pill.critical { background: rgba(239,68,68,.2); color: #fca5a5; }
+  .feed-row .desc { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .feed-row .desc .muted { color: var(--muted); }
+  .feed-row .meta { color: var(--dim); font-size: 11px; text-align: right; white-space: nowrap; }
+  .swap-empty {
+    padding: 20px; text-align: center; color: var(--muted); font-size: 13px;
+    border: 1px dashed var(--border); border-radius: 12px; background: var(--surface2);
+  }
+  .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 20px; font-size: 12px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-family: var(--mono); text-align: right; }
+  .capacity {
+    background: linear-gradient(135deg, rgba(99,102,241,.08), rgba(34,211,238,.05));
+    border-color: rgba(99,102,241,.25);
+  }
+  .capacity .rec { display: flex; gap: 20px; flex-wrap: wrap; margin-top: 12px; }
+  .capacity .rec-item { flex: 1; min-width: 120px; }
+  .capacity .rec-item .n { font: 700 24px/1 var(--mono); color: var(--accent2); }
+  .capacity .rec-item .t { color: var(--muted); font-size: 11px; margin-top: 4px; text-transform: uppercase; letter-spacing: .06em; }
+  .capacity ul { margin: 14px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+  .capacity li { margin-bottom: 6px; }
+  .data-tile {
+    display: flex; flex-direction: column; gap: 4px; padding: 16px;
+    background: var(--surface2); border: 1px solid var(--border); border-radius: 12px;
+  }
+  .data-tile .n { font: 600 22px/1 var(--mono); }
+  .data-tile .t { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+  .bf-group { margin-bottom: 20px; }
+  .bf-group-title {
+    font-size: 10px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--dim); margin-bottom: 10px;
+  }
+  .bf-task {
+    padding: 14px 16px; border: 1px solid var(--border); border-radius: 12px;
+    background: var(--surface2); margin-bottom: 10px;
+  }
+  .bf-task:last-child { margin-bottom: 0; }
+  .bf-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+  .bf-head .name { font-weight: 600; font-size: 13px; }
+  .bf-head .desc { color: var(--dim); font-size: 11px; margin-top: 2px; }
+  .bf-foot { color: var(--dim); font-size: 11px; font-family: var(--mono); margin-top: 8px; }
+  .progress-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .progress-row .progress { flex: 1; margin-top: 0; }
+  .bf-pct {
+    font: 600 12px var(--mono); color: var(--muted);
+    min-width: 44px; text-align: right; flex-shrink: 0;
+  }
+  .bf-pct-col {
+    display: flex; flex-direction: column; align-items: flex-end;
+    min-width: 72px; flex-shrink: 0;
+  }
+  .bf-pct-col .bf-pct { min-width: 0; }
+  .bf-eta {
+    font: 500 10px var(--mono); color: var(--dim); margin-top: 3px;
+    white-space: nowrap;
+  }
+  .bf-pct.good { color: var(--good2); }
+  .bf-pct.warn { color: var(--warn); }
+  .bf-pct.dim { color: var(--dim); }
+  .progress.indeterminate .fill {
+    width: 35% !important;
+    animation: indeterminate 1.4s ease-in-out infinite;
+  }
+  @keyframes indeterminate {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(320%); }
+  }
+  .receipt-control {
+    display: flex; align-items: center; justify-content: space-between; gap: 20px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 20px; margin-bottom: 16px;
+  }
+  .receipt-control.off { border-color: rgba(245,158,11,.35); background: linear-gradient(135deg, rgba(245,158,11,.06), var(--surface)); }
+  .receipt-control .rc-title { font-weight: 600; font-size: 13px; }
+  .receipt-control .rc-sub { color: var(--muted); font-size: 12px; margin-top: 4px; max-width: 640px; }
+  .switch { position: relative; display: inline-block; width: 48px; height: 28px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch .slider {
+    position: absolute; cursor: pointer; inset: 0; background: var(--surface3);
+    border: 1px solid var(--border2); border-radius: 999px; transition: .2s;
+  }
+  .switch .slider:before {
+    content: ""; position: absolute; height: 18px; width: 18px; left: 4px; top: 4px;
+    background: var(--muted); border-radius: 50%; transition: .2s;
+  }
+  .switch input:checked + .slider { background: rgba(16,185,129,.25); border-color: rgba(16,185,129,.55); }
+  .switch input:checked + .slider:before { transform: translateX(20px); background: var(--good2); }
+  .switch input:disabled + .slider { opacity: .5; cursor: progress; }
+  .nav .nav-group {
+    padding: 16px 20px 6px; font: 700 10px/1 var(--mono); letter-spacing: .12em;
+    text-transform: uppercase; color: var(--dim);
+  }
+  .role-strip { display: flex; flex-wrap: wrap; gap: 10px; }
+  .role-card {
+    flex: 1; min-width: 160px; display: flex; align-items: center; gap: 12px;
+    background: var(--surface2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+  }
+  .role-card .rc-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; background: var(--dim); }
+  .role-card.live .rc-dot { background: var(--good); box-shadow: 0 0 0 3px rgba(16,185,129,.18); }
+  .role-card.stale .rc-dot { background: var(--bad); box-shadow: 0 0 0 3px rgba(239,68,68,.15); }
+  .role-card .rc-name { font-weight: 600; font-size: 13px; text-transform: capitalize; }
+  .role-card .rc-meta { color: var(--muted); font: 500 11px var(--mono); margin-top: 2px; }
+  .role-card .rc-state { margin-left: auto; font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .05em; }
+  .role-card.live .rc-state { color: var(--good2); }
+  .role-card.stale .rc-state { color: #fca5a5; }
+  .waterline { margin: 16px 0 4px; }
+  .waterline .wl-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 7px; }
+  .waterline .wl-title { font-weight: 600; font-size: 13px; }
+  .waterline .wl-title .tagm {
+    font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .06em;
+    color: var(--dim); margin-left: 8px;
+  }
+  .waterline .wl-status { font: 500 11px var(--mono); color: var(--muted); white-space: nowrap; }
+  .waterline .track {
+    height: 10px; border-radius: 999px; background: var(--surface3);
+    border: 1px solid var(--border); overflow: hidden;
+  }
+  .waterline .fill { height: 100%; border-radius: 999px; transition: width .5s ease; background: linear-gradient(90deg, var(--accent), var(--cyan)); }
+  .waterline .fill.good { background: linear-gradient(90deg, var(--good), var(--good2)); }
+  .waterline .fill.warn { background: linear-gradient(90deg, var(--warn), #fbbf24); }
+  .waterline .fill.idle { background: var(--border2); }
+  .waterline .wl-ends {
+    display: flex; justify-content: space-between; margin-top: 6px;
+    font: 500 11px var(--mono); color: var(--dim);
+  }
+  .waterline .wl-ends b { color: var(--muted); font-weight: 600; }
+  .badge-tag {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 6px;
+    font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .05em;
+    background: var(--surface3); border: 1px solid var(--border); color: var(--muted);
+  }
+  .badge-tag.pg { color: var(--cyan); border-color: rgba(34,211,238,.35); }
+  .badge-tag.sqlite { color: var(--accent2); border-color: rgba(99,102,241,.35); }
+  .addr-queue { margin-top: 10px; }
+  .addr-row {
+    display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: center;
+    padding: 8px 4px; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 12px;
+  }
+  .addr-row:last-child { border-bottom: none; }
+  .addr-row .addr { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .addr-row .prog { color: var(--dim); font-size: 11px; }
+  .addr-row .st { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 7px; border-radius: 5px; text-align: center; }
+  .addr-row .st.complete { background: rgba(16,185,129,.15); color: var(--good2); }
+  .addr-row .st.running { background: rgba(245,158,11,.15); color: var(--warn); }
+  .addr-row .st.pending { background: rgba(99,102,241,.15); color: var(--accent2); }
+  .addr-row .st.failed { background: rgba(239,68,68,.15); color: #fca5a5; }
+  .addr-row .st.idle { background: var(--surface3); color: var(--dim); }
+  .section-group-head {
+    font: 700 10px var(--mono); letter-spacing: .14em; text-transform: uppercase;
+    color: var(--dim); margin: 4px 0 -8px; padding-top: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo"><div class="mark">N</div><div>Nest Ops</div></div>
+      <div class="tag">Analytics backend monitor</div>
+    </div>
+    <nav class="nav">
+      <a href="#fleet" class="active"><span class="icon">◉</span> Fleet</a>
+      <a href="#rpcUsage"><span class="icon">◈</span> RPC budget</a>
+      <div class="nav-group">Explorer</div>
+      <a href="#explorer"><span class="icon">⛓</span> Explorer pipeline</a>
+      <a href="#workers"><span class="icon">⚒</span> Explorer workers</a>
+      <div class="nav-group">DEX &amp; product</div>
+      <a href="#pipeline"><span class="icon">▤</span> DEX pipeline</a>
+      <a href="#swaps"><span class="icon">⇄</span> Swap widget</a>
+      <a href="#traffic"><span class="icon">↔</span> Traffic</a>
+      <a href="#treasury"><span class="icon">🏦</span> Treasury</a>
+      <div class="nav-group">Tools</div>
+      <a href="/db"><span class="icon">⌕</span> DB lookup</a>
+      <div class="nav-group">Storage &amp; host</div>
+      <a href="#data"><span class="icon">▦</span> Data &amp; storage</a>
+      <a href="#infra"><span class="icon">⚙</span> Host &amp; runtime</a>
+      <a href="#peaks"><span class="icon">▲</span> Peaks &amp; spikes</a>
+      <a href="#capacity"><span class="icon">▣</span> Capacity</a>
+    </nav>
+    <div class="sidebar-foot">
+      Private ops dashboard<br />
+      localhost only · 3s refresh · role-split fleet
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div>
+        <h1>Operations Center</h1>
+        <div class="meta" id="hostMeta">—</div>
+      </div>
+      <div class="live" id="live"><span class="pulse"></span><span id="liveText">connecting…</span></div>
+    </header>
+
+    <div class="content">
+      <div id="alerts" class="alerts"></div>
+
+      <section id="fleet">
+        <div class="hero" id="hero"></div>
+        <div class="section-head" style="margin-top:20px">
+          <h2>Fleet — role processes</h2>
+          <span class="hint" id="fleetHint">indexer · explorer · api reporting to shared meta</span>
+        </div>
+        <div class="role-strip" id="roleStrip"></div>
+        <div class="grid g2" style="margin-top:20px">
+          <div class="card wide">
+            <div class="lbl">Throughput <span id="chartRangeHint" style="color:var(--dim);font-weight:400"></span></div>
+            <div class="chart-wrap tall"><canvas id="chartThroughput"></canvas></div>
+            <div class="chart-legend" id="legendThroughput"></div>
+          </div>
+          <div class="card">
+            <div class="lbl">Process resources <span style="color:var(--dim);font-weight:400">(this process — indexer + monitor)</span></div>
+            <div class="resource-now" id="resourceNow"></div>
+            <div class="chart-sub-lbl">CPU &amp; RAM</div>
+            <div class="chart-wrap"><canvas id="chartCpuRam"></canvas></div>
+            <div class="chart-legend" id="legendCpuRam"></div>
+            <div class="chart-sub-lbl">Event loop latency</div>
+            <div class="chart-note" id="loopNote"></div>
+            <div class="chart-wrap short"><canvas id="chartLoop"></canvas></div>
+            <div class="chart-legend" id="legendLoop"></div>
+          </div>
+        </div>
+        <div class="grid g4" style="margin-top:16px" id="kpiRow"></div>
+      </section>
+
+      <section id="rpcUsage">
+        <div class="section-head">
+          <h2>RPC budget</h2>
+          <span class="hint">Self-tracked upstream usage vs monthly provider cap</span>
+        </div>
+        <div class="card wide" id="rpcBudgetCard">
+          <div class="lbl">Upstream RPC usage <span style="color:var(--dim);font-weight:400">(self-tracked · indexing calls across all processes)</span></div>
+          <div class="grid g4" id="rpcUsageStats" style="margin-top:10px"></div>
+          <div id="rpcUsageActualBar"></div>
+          <div id="rpcUsageProjBar"></div>
+          <div class="pills" id="rpcUsageRoles" style="margin-top:14px"></div>
+          <div id="rpcUsageCtl" style="margin-top:16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;border-top:1px solid rgba(255,255,255,.06);padding-top:14px">
+            <span class="lbl" style="margin:0">Align to provider count:</span>
+            <input id="rpcUsageInput" type="number" min="0" placeholder="e.g. 210000"
+              style="background:var(--bg2);border:1px solid rgba(255,255,255,.12);border-radius:6px;color:var(--text);padding:6px 10px;font:13px var(--mono);width:140px" />
+            <button id="rpcUsageSet" style="background:var(--accent);border:0;border-radius:6px;color:#fff;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer">Set current total</button>
+            <button id="rpcUsageReset" style="background:transparent;border:1px solid rgba(255,255,255,.15);border-radius:6px;color:var(--dim);padding:7px 12px;font-size:13px;cursor:pointer">Reset period</button>
+            <span id="rpcUsageMsg" class="foot" style="margin:0"></span>
+          </div>
+        </div>
+      </section>
+
+      <div class="section-group-head">Explorer &amp; Nest Maps</div>
+
+      <section id="explorer">
+        <div class="section-head">
+          <h2>Explorer pipeline</h2>
+          <span class="hint" id="explorerHint">Normalized block/tx/transfer ingestion (CoreIndexer)</span>
+        </div>
+        <div id="explorerBody"></div>
+      </section>
+
+      <section id="workers">
+        <div class="section-head">
+          <h2>Explorer workers</h2>
+          <span class="hint" id="workersHint">Receipt enrichment · relationships · address backfill</span>
+        </div>
+        <div id="receiptControl" class="receipt-control" style="display:none"></div>
+        <div id="workersBody"></div>
+      </section>
+
+      <div class="section-group-head">DEX &amp; product</div>
+
+      <section id="pipeline">
+        <div class="section-head"><h2>DEX pipeline</h2><span class="hint" id="pipelineHint"></span></div>
+        <div class="card" id="syncCard"></div>
+        <div class="card" style="margin-top:16px" id="backfillJobsCard">
+          <div class="lbl">Backfill &amp; catch-up jobs <span style="color:var(--dim);font-weight:400">(DEX log ingestion + aggregates)</span></div>
+          <div class="foot" style="margin-top:0;margin-bottom:14px" id="backfillSummary"></div>
+          <div id="backfillGroups"></div>
+        </div>
+        <div class="grid g3" style="margin-top:16px" id="ingestionRow"></div>
+      </section>
+
+      <section id="swaps">
+        <div class="section-head">
+          <h2>Swap widget</h2>
+          <span class="hint" id="swapHint">Live user swaps via Uniswap</span>
+        </div>
+        <div class="grid g4" id="swapKpiRow"></div>
+        <div class="card wide" style="margin-top:16px" id="uniswapBudgetCard">
+          <div class="lbl">Uniswap API budget <span id="uniswapBudgetHint" style="color:var(--dim);font-weight:400"></span></div>
+          <div class="grid g4" id="uniswapBudgetKpiRow" style="margin-top:10px"></div>
+          <div id="uniswapBudgetBars"></div>
+          <div class="chart-wrap" style="margin-top:14px"><canvas id="chartUniswapRps"></canvas></div>
+          <div class="chart-legend" id="legendUniswapRps"></div>
+        </div>
+        <div class="grid g2" style="margin-top:16px">
+          <div class="card wide">
+            <div class="lbl">Swap throughput <span id="swapChartHint" style="color:var(--dim);font-weight:400"></span></div>
+            <div class="chart-wrap tall"><canvas id="chartSwapOps"></canvas></div>
+            <div class="chart-legend" id="legendSwapOps"></div>
+          </div>
+          <div class="card">
+            <div class="lbl">Errors by code</div>
+            <table class="data" id="swapCodeTable"><thead><tr>
+              <th>Error code</th><th class="num">Count</th>
+            </tr></thead><tbody></tbody></table>
+          </div>
+          <div class="card">
+            <div class="lbl">By Nest route</div>
+            <table class="data" id="swapRouteTable"><thead><tr>
+              <th>Route</th><th class="num">Reqs</th><th class="num">Err</th><th class="num">Avg</th>
+            </tr></thead><tbody></tbody></table>
+          </div>
+          <div class="card">
+            <div class="lbl">Uniswap paths</div>
+            <table class="data" id="uniswapPathTable"><thead><tr>
+              <th>Path</th><th class="num">Calls</th><th class="num">Err</th><th class="num">Avg</th>
+            </tr></thead><tbody></tbody></table>
+          </div>
+        </div>
+        <div class="grid g2" style="margin-top:16px">
+          <div class="card wide">
+            <div class="lbl">Live swap feed <span id="swapFeedHint" style="color:var(--dim);font-weight:400"></span></div>
+            <div id="swapFeed" class="swap-feed"></div>
+          </div>
+          <div class="card wide">
+            <div class="lbl">Uniswap API live log <span id="uniswapFeedHint" style="color:var(--dim);font-weight:400"></span></div>
+            <div id="uniswapFeed" class="swap-feed"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="traffic">
+        <div class="section-head">
+          <h2>Traffic</h2>
+          <span class="hint" id="trafficHint">Realtime site &amp; API load</span>
+        </div>
+        <div class="grid g4" id="trafficKpiRow"></div>
+        <div class="grid g2" style="margin-top:16px">
+          <div class="card wide">
+            <div class="lbl">Request pressure <span id="trafficChartHint" style="color:var(--dim);font-weight:400"></span></div>
+            <div class="chart-wrap tall"><canvas id="chartTraffic"></canvas></div>
+            <div class="chart-legend" id="legendTraffic"></div>
+          </div>
+          <div class="card">
+            <div class="lbl">Top client origins <span style="color:var(--dim);font-weight:400">(truncated IP)</span></div>
+            <table class="data" id="trafficIpTable"><thead><tr>
+              <th>Origin</th><th class="num">Reqs</th><th class="num">Share</th>
+            </tr></thead><tbody></tbody></table>
+          </div>
+          <div class="card">
+            <div class="lbl">Hot paths</div>
+            <table class="data" id="trafficPathTable"><thead><tr>
+              <th>Path</th><th class="num">Reqs</th><th class="num">Err</th><th class="num">Avg</th>
+            </tr></thead><tbody></tbody></table>
+          </div>
+        </div>
+        <div class="grid g2" style="margin-top:16px">
+          <div class="card">
+            <div class="lbl">Nest API routes <span style="color:var(--dim);font-weight:400">(dependency)</span></div>
+            <table class="data" id="apiTable"><thead><tr>
+              <th>Route</th><th class="num">Req</th><th class="num">Err</th><th class="num">Avg</th>
+            </tr></thead><tbody></tbody></table>
+          </div>
+          <div class="card">
+            <div class="lbl">RPC operations <span style="color:var(--dim);font-weight:400">(upstream)</span></div>
+            <table class="data" id="rpcTable"><thead><tr>
+              <th>Operation</th><th class="num">Calls</th><th class="num">Err</th><th class="num">Avg</th>
+            </tr></thead><tbody></tbody></table>
+          </div>
+        </div>
+        <div class="card wide" style="margin-top:16px">
+          <div class="lbl">Live traffic feed <span id="trafficFeedHint" style="color:var(--dim);font-weight:400"></span></div>
+          <div id="trafficFeed" class="swap-feed"></div>
+        </div>
+      </section>
+
+      <section id="treasury">
+        <div class="section-head">
+          <h2>Treasury</h2>
+          <span class="hint" id="treasuryHint">Treasury wallet holdings</span>
+        </div>
+        <div class="grid g4" id="treasuryKpiRow"></div>
+        <div class="card wide" id="treasuryChartCard" style="margin-top:16px;display:none">
+          <div class="lbl">Treasury value history <span id="treasuryChartHint" style="color:var(--dim);font-weight:400"></span></div>
+          <div class="chart-wrap tall"><canvas id="chartTreasury"></canvas></div>
+          <div class="chart-legend" id="legendTreasury"></div>
+        </div>
+        <div class="card wide" style="margin-top:16px">
+          <table class="data" id="treasuryTable"><thead><tr>
+            <th>Asset</th><th class="num">Balance</th><th class="num">Price (USD)</th><th class="num">Value (USD)</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
+      </section>
+
+      <div class="section-group-head">Storage &amp; host</div>
+
+      <section id="data">
+        <div class="section-head">
+          <h2>Data &amp; storage</h2>
+          <span class="hint" id="dataHint"></span>
+        </div>
+        <div class="section-group-head" style="margin:0 0 12px">DEX analytics store</div>
+        <div class="grid g-auto" id="dataGrid"></div>
+        <div class="section-group-head" style="margin:20px 0 12px" id="explorerDataHead">Explorer normalized store</div>
+        <div class="grid g-auto" id="explorerDataGrid"></div>
+      </section>
+
+      <section id="infra">
+        <div class="section-head"><h2>Host &amp; runtime</h2><span class="hint" id="infraHint"></span></div>
+        <div class="grid g3" id="infraRow"></div>
+        <div class="card" style="margin-top:16px">
+          <div class="lbl">Runtime configuration</div>
+          <dl class="kv" id="configKv"></dl>
+        </div>
+      </section>
+
+      <section id="peaks">
+        <div class="section-head">
+          <h2>Peaks &amp; spikes</h2>
+          <span class="hint" id="peaksHint">Highest usage reached &amp; recent CPU bursts</span>
+        </div>
+        <div class="grid g3" id="peaksRow"></div>
+        <div class="card wide" style="margin-top:16px">
+          <div class="lbl">Recent CPU spikes <span style="color:var(--dim);font-weight:400">(episodes above the elevated threshold — what spins the fans)</span></div>
+          <table class="data" id="spikeTable"><thead><tr>
+            <th>When</th><th class="num">Duration</th><th class="num">Peak CPU</th>
+            <th class="num">Peak RSS</th><th class="num">Host RAM</th>
+            <th class="num">Loop p99</th><th class="num">vCPU</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
+      </section>
+
+      <section id="capacity">
+        <div class="section-head"><h2>Capacity planning</h2><span class="hint">Sizing guidance from live usage</span></div>
+        <div class="card capacity" id="capacityCard"></div>
+      </section>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var MAX = 720;
+  var hist = {
+    cpu: [], rss: [], rpc: [], api: [], swaps: [], blocks: [],
+    loop: [], db: [],
+    swapAttempts: [], swapFailures: [], swapRateLimited: [],
+    uniswapRps: [], uniswapPeakRps: [],
+    trafficReq: [], trafficErr: [], trafficUniqueIps: [],
+    treasuryTotal: [], treasuryNative: [], treasuryNest: []
+  };
+  var prev = null;
+  var historyMeta = null;
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, html) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (html != null) e.innerHTML = html;
+    return e;
+  }
+  function push(key, v) {
+    var a = hist[key]; a.push(v); if (a.length > MAX) a.shift();
+  }
+  function fmtBytes(n) {
+    if (n == null || !isFinite(n)) return "—";
+    var u = ["B","KB","MB","GB","TB"], i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)) + " " + u[i];
+  }
+  function fmtNum(n) {
+    if (n == null || !isFinite(n)) return "—";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e4) return (n / 1e3).toFixed(1) + "k";
+    return Math.round(n).toLocaleString();
+  }
+  function fmtUsd(n) {
+    if (n == null) return "—";
+    return "$" + n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function fmtDur(s) {
+    if (s == null || !isFinite(s)) return "—";
+    s = Math.floor(s);
+    if (s < 60) return s + "s";
+    var m = Math.floor(s / 60); s %= 60;
+    if (m < 60) return m + "m " + s + "s";
+    var h = Math.floor(m / 60); m %= 60;
+    if (h < 48) return h + "h " + m + "m";
+    return Math.floor(h / 24) + "d " + (h % 24) + "h";
+  }
+  function fmtDurLong(s) {
+    s = Math.floor(s || 0);
+    var d = Math.floor(s / 86400); s %= 86400;
+    var h = Math.floor(s / 3600); s %= 3600;
+    var m = Math.floor(s / 60);
+    if (d) return d + "d " + h + "h";
+    if (h) return h + "h " + m + "m";
+    return m + "m";
+  }
+  function fmtEta(sec) {
+    if (sec == null || !isFinite(sec) || sec <= 0) return "";
+    return "ETA " + fmtDur(sec);
+  }
+  function etaHtml(sec) {
+    if (!sec) return '<span class="bf-eta"></span>';
+    return '<span class="bf-eta">' + fmtEta(sec) + '</span>';
+  }
+  function pill(state, label) {
+    return '<span class="pill ' + state + '"><span class="dot"></span>' + label + '</span>';
+  }
+  function esc(s) {
+    if (s == null) return "";
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function fmtClock(ts) {
+    if (!ts) return "—";
+    var d = new Date(ts);
+    return d.toLocaleTimeString([], { hour12: false });
+  }
+  function fmtAgo(ts) {
+    if (!ts) return "never";
+    var s = Math.max(0, (Date.now() - ts) / 1000);
+    if (s < 5) return "just now";
+    if (s < 60) return Math.floor(s) + "s ago";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    return Math.floor(s / 3600) + "h ago";
+  }
+  function delta(cur, prev, suffix, lowerIsBetter) {
+    if (prev == null || !isFinite(prev) || prev === 0) return "";
+    var pct = ((cur - prev) / Math.abs(prev)) * 100;
+    if (Math.abs(pct) < 1) return "";
+    var cls = pct > 0 ? "up" : "down";
+    if (lowerIsBetter) cls = pct > 0 ? "down" : "up";
+    return '<div class="delta ' + cls + '">' + (pct > 0 ? "+" : "") + pct.toFixed(0) + "%" + (suffix || "") + '</div>';
+  }
+
+  /** Draw two series on independent left/right Y axes (e.g. CPU % vs RAM MB). */
+  function drawSplitAxisChart(canvas, left, right, formatLeft, formatRight) {
+    if (!canvas) return;
+    var dpr = window.devicePixelRatio || 1;
+    var w = canvas.clientWidth || 300;
+    var h = canvas.clientHeight || 100;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    var ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    var pad = { t: 8, r: 40, b: 18, l: 40 };
+    var plotW = w - pad.l - pad.r;
+    var plotH = h - pad.t - pad.b;
+
+    if (left.data.length < 2 && right.data.length < 2) {
+      ctx.fillStyle = "#4a5870";
+      ctx.font = "12px Inter,sans-serif";
+      ctx.fillText("Collecting data…", pad.l, h / 2);
+      return;
+    }
+
+    function bounds(data, floor) {
+      var vals = data.filter(function (v) { return isFinite(v); });
+      if (!vals.length) return { min: 0, max: 1 };
+      var mn = Math.min.apply(null, vals);
+      var mx = Math.max.apply(null, vals);
+      if (floor != null) mn = Math.min(mn, floor);
+      if (mx === mn) mx = mn + 1;
+      return { min: mn, max: mx };
+    }
+
+    var lb = bounds(left.data, 0);
+    var rb = bounds(right.data, 0);
+
+    ctx.strokeStyle = "#232d3f";
+    ctx.lineWidth = 1;
+    for (var g = 0; g <= 4; g++) {
+      var gy = pad.t + (plotH * g / 4);
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(w - pad.r, gy); ctx.stroke();
+      var lval = lb.max - (lb.max - lb.min) * g / 4;
+      var rval = rb.max - (rb.max - rb.min) * g / 4;
+      ctx.fillStyle = left.color;
+      ctx.font = "10px JetBrains Mono,monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(formatLeft(lval), pad.l - 6, gy + 3);
+      ctx.fillStyle = right.color;
+      ctx.textAlign = "left";
+      ctx.fillText(formatRight(rval), w - pad.r + 6, gy + 3);
+    }
+
+    function plotSeries(data, color, b, side) {
+      if (data.length < 2) return;
+      var grad = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
+      grad.addColorStop(0, color + "33");
+      grad.addColorStop(1, color + "00");
+      ctx.beginPath();
+      for (var i = 0; i < data.length; i++) {
+        var x = pad.l + (i / (data.length - 1)) * plotW;
+        var y = pad.t + plotH - ((data[i] - b.min) / (b.max - b.min)) * plotH;
+        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      }
+      ctx.lineTo(pad.l + plotW, pad.t + plotH);
+      ctx.lineTo(pad.l, pad.t + plotH);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.beginPath();
+      for (var j = 0; j < data.length; j++) {
+        var x2 = pad.l + (j / (data.length - 1)) * plotW;
+        var y2 = pad.t + plotH - ((data[j] - b.min) / (b.max - b.min)) * plotH;
+        j === 0 ? ctx.moveTo(x2, y2) : ctx.lineTo(x2, y2);
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    }
+
+    plotSeries(left.data, left.color, lb, "left");
+    plotSeries(right.data, right.color, rb, "right");
+  }
+
+  function drawChart(canvas, series, opts) {
+    if (!canvas) return;
+    var dpr = window.devicePixelRatio || 1;
+    var w = canvas.clientWidth || 300;
+    var h = canvas.clientHeight || 100;
+    canvas.width = w * dpr; canvas.height = h * dpr;
+    var ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    var pad = { t: 8, r: 8, b: 18, l: 36 };
+    var plotW = w - pad.l - pad.r;
+    var plotH = h - pad.t - pad.b;
+
+    var all = [];
+    series.forEach(function (s) { all = all.concat(s.data); });
+    if (all.length < 2) {
+      ctx.fillStyle = "#4a5870";
+      ctx.font = "12px Inter,sans-serif";
+      ctx.fillText("Collecting data…", pad.l, h / 2);
+      return;
+    }
+    var max = Math.max.apply(null, all);
+    var min = Math.min.apply(null, all);
+    if (max === min) { max = min + 1; }
+
+    ctx.strokeStyle = "#232d3f";
+    ctx.lineWidth = 1;
+    for (var g = 0; g <= 4; g++) {
+      var gy = pad.t + (plotH * g / 4);
+      ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(w - pad.r, gy); ctx.stroke();
+      var val = max - (max - min) * g / 4;
+      ctx.fillStyle = "#4a5870";
+      ctx.font = "10px JetBrains Mono,monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(fmtNum(val), pad.l - 6, gy + 3);
+    }
+
+    series.forEach(function (s) {
+      if (s.data.length < 2) return;
+      var grad = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
+      grad.addColorStop(0, s.color + "44");
+      grad.addColorStop(1, s.color + "00");
+      ctx.beginPath();
+      for (var i = 0; i < s.data.length; i++) {
+        var x = pad.l + (i / (s.data.length - 1)) * plotW;
+        var y = pad.t + plotH - ((s.data[i] - min) / (max - min)) * plotH;
+        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      }
+      ctx.lineTo(pad.l + plotW, pad.t + plotH);
+      ctx.lineTo(pad.l, pad.t + plotH);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.beginPath();
+      for (var j = 0; j < s.data.length; j++) {
+        var x2 = pad.l + (j / (s.data.length - 1)) * plotW;
+        var y2 = pad.t + plotH - ((s.data[j] - min) / (max - min)) * plotH;
+        j === 0 ? ctx.moveTo(x2, y2) : ctx.lineTo(x2, y2);
+      }
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    });
+  }
+
+  function scoreRing(score, status) {
+    var color = status === "healthy" ? "#10b981" : status === "degraded" ? "#f59e0b" : "#ef4444";
+    var r = 42, c = 2 * Math.PI * r;
+    var offset = c - (score / 100) * c;
+    return '<div class="score-ring">' +
+      '<svg width="96" height="96" viewBox="0 0 96 96">' +
+      '<circle cx="48" cy="48" r="' + r + '" fill="none" stroke="#232d3f" stroke-width="8"/>' +
+      '<circle cx="48" cy="48" r="' + r + '" fill="none" stroke="' + color + '" stroke-width="8" ' +
+      'stroke-dasharray="' + c + '" stroke-dashoffset="' + offset + '" stroke-linecap="round"/>' +
+      '</svg><div class="num">' + score + '</div><div class="lbl">health</div></div>';
+  }
+
+  function renderAlerts(m) {
+    var box = $("alerts"); box.innerHTML = "";
+    if (!m.health.alerts.length) return;
+    m.health.alerts.forEach(function (a) {
+      var d = el("div", "alert " + a.level);
+      d.innerHTML = '<span class="badge">' + a.level + '</span>' +
+        '<div class="msg">' + a.message + '<div class="comp">' + a.component + '</div></div>';
+      box.appendChild(d);
+    });
+  }
+
+  function renderHero(m) {
+    var h = m.health;
+    var ix = m.indexer;
+    var statusLabel = h.status === "healthy" ? "All systems operational" :
+      h.status === "degraded" ? "Degraded performance" : "Attention required";
+    var pills = [];
+    pills.push(pill(ix.synced ? "good" : "warn", ix.synced ? "Indexer synced" : "Indexer catching up"));
+    pills.push(pill(m.rpc.rateLimitHits > 0 ? "warn" : "good", "RPC " + (m.rpc.rateLimitHits ? "rate-limited" : "healthy")));
+    pills.push(pill(m.api.totalErrors > 0 ? "warn" : "good", "API " + (m.api.totalErrors ? "errors" : "healthy")));
+    if (m.trafficOps && m.trafficOps.connected) {
+      var tp = m.trafficOps.pressure || "normal";
+      pills.push(pill(
+        tp === "critical" ? "bad" : tp === "high" || tp === "elevated" ? "warn" : "good",
+        "Traffic " + tp + (m.trafficOps.rates ? " · " + Math.round(m.trafficOps.rates.requestsPerMin) + "/min" : "")
+      ));
+    }
+    if (ix.backfillComplete === false) pills.push(pill("info", "Backfill active"));
+    if (m.backfill && !m.backfill.allComplete) pills.push(pill("warn", m.backfill.activeCount + " jobs running"));
+    $("hero").innerHTML = scoreRing(h.score, h.status) +
+      '<div class="hero-main"><h2>' + statusLabel + '</h2>' +
+      '<div class="sub">Robinhood Chain analytics indexer · chain ' + (ix.chainId || "?") +
+      (m.market.nativeUsd ? " · ETH " + fmtUsd(m.market.nativeUsd) : "") + '</div>' +
+      '<div class="pills">' + pills.join("") + '</div></div>';
+  }
+
+  function renderFleet(m) {
+    var strip = $("roleStrip");
+    var hint = $("fleetHint");
+    if (!strip) return;
+    var roles = (m.rpcUsage && m.rpcUsage.roles) || [];
+    var byRole = {};
+    roles.forEach(function (r) { byRole[r.role] = r; });
+    var names = ["indexer", "explorer", "api"];
+    roles.forEach(function (r) { if (names.indexOf(r.role) < 0) names.push(r.role); });
+
+    strip.innerHTML = names.map(function (name) {
+      var r = byRole[name];
+      var live = !!(r && !r.stale);
+      var cls = r ? (live ? "live" : "stale") : "stale";
+      var state = r ? (live ? "live" : "idle") : "no data";
+      var meta = r
+        ? (live
+            ? Math.round(r.callsPerMin) + " rpc/min · " + fmtNum(r.totalCalls) + " total"
+            : "last seen " + fmtAgo(r.updatedAt))
+        : "not reporting to shared meta";
+      return '<div class="role-card ' + cls + '">' +
+        '<span class="rc-dot"></span>' +
+        '<div><div class="rc-name">' + esc(name) + '</div>' +
+        '<div class="rc-meta">' + meta + '</div></div>' +
+        '<span class="rc-state">' + state + '</span></div>';
+    }).join("");
+
+    if (hint) {
+      var liveCount = names.filter(function (n) { return byRole[n] && !byRole[n].stale; }).length;
+      hint.textContent = liveCount + " of " + names.length + " role" + (names.length === 1 ? "" : "s") + " reporting";
+    }
+  }
+
+  /** A labeled from→to sync bar (block waterline). */
+  function waterlineHtml(o) {
+    var pct = o.pct == null ? null : Math.max(0, Math.min(100, o.pct));
+    var w = pct == null ? 0 : pct;
+    var fill = o.fillCls || "";
+    return '<div class="waterline">' +
+      '<div class="wl-head"><div class="wl-title">' + o.title +
+        (o.tag ? '<span class="tagm">' + o.tag + '</span>' : '') + '</div>' +
+        '<div class="wl-status">' + (o.status || '') + '</div></div>' +
+      '<div class="track"><div class="fill ' + fill + '" style="width:' + w + '%"></div></div>' +
+      '<div class="wl-ends"><span>' + o.fromLabel + ' <b>' + o.fromVal + '</b></span>' +
+        '<span>' + o.toLabel + ' <b>' + o.toVal + '</b></span></div>' +
+      '</div>';
+  }
+
+  function renderKpis(m) {
+    var row = $("kpiRow"); row.innerHTML = "";
+    var items = [
+      { lbl: "RPC / min", val: fmtNum(m.rpc.callsPerMin), foot: m.rpc.avgMs.toFixed(0) + "ms avg · " + fmtNum(m.rpc.totalCalls) + " total" },
+      { lbl: "API / min", val: fmtNum(m.api.requestsPerMin), foot: m.api.avgLatencyMs.toFixed(0) + "ms avg · " + fmtNum(m.api.totalRequests) + " total" },
+      { lbl: "Swaps / min", val: fmtNum(m.ingestion.swapsPerMin), foot: fmtNum(m.database.swaps) + " indexed" },
+      { lbl: "Blocks / min", val: fmtNum(m.ingestion.blocksPerMin), foot: (m.indexer.blocksBehind != null ? fmtNum(m.indexer.blocksBehind) + " behind" : "live") }
+    ];
+    items.forEach(function (it) {
+      var c = el("div", "card");
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div><div class="val">' + it.val + '</div><div class="foot">' + it.foot + '</div>';
+      row.appendChild(c);
+    });
+  }
+
+  function usageBar(label, pct, extraNote) {
+    var color = pct == null ? "var(--accent)" : pct >= 100 ? "var(--bad)" : pct >= 80 ? "var(--warn)" : "var(--good)";
+    var w = pct == null ? 0 : Math.max(0, Math.min(100, pct));
+    return '<div style="margin-top:16px">' +
+      '<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin-bottom:6px">' +
+        '<span>' + label + '</span>' +
+        '<span style="color:' + color + ';font-weight:600">' + (pct != null ? pct.toFixed(pct >= 10 ? 1 : 2) + "%" : "—") + '</span>' +
+      '</div>' +
+      '<div style="height:10px;border-radius:6px;background:rgba(255,255,255,.06);overflow:hidden">' +
+        '<div style="height:100%;width:' + w + '%;background:' + color + ';transition:width .4s"></div>' +
+      '</div>' +
+      (extraNote || "");
+  }
+
+  function renderRpcBudget(m) {
+    var u = m.rpcUsage;
+    if (!u) return;
+
+    var perSec = u.callsPerMin / 60;
+    var capped = u.monthlyCap > 0;
+
+    function usageStat(lbl, val, foot) {
+      return '<div class="card"><div class="lbl">' + lbl + '</div>' +
+        '<div class="val sm">' + val + '</div><div class="foot">' + foot + '</div></div>';
+    }
+
+    var totalFoot = u.aligned
+      ? "aligned to provider"
+      : (u.trackingSince ? "since " + fmtDur((Date.now() - u.trackingSince) / 1000) + " ago" : "—");
+    var stats = $("rpcUsageStats");
+    if (stats) {
+      stats.innerHTML =
+        usageStat("Current total", fmtNum(u.totalCalls), totalFoot) +
+        usageStat("Calls / min", fmtNum(u.callsPerMin), Math.round(perSec) + "/s now") +
+        usageStat("Proj. 30-day", fmtNum(u.projected30dCalls), "at current rate") +
+        usageStat("Monthly cap", capped ? fmtNum(u.monthlyCap) : "uncapped", capped ? "provider plan" : "self-hosted node");
+    }
+
+    var actualBox = $("rpcUsageActualBar");
+    if (actualBox) {
+      actualBox.innerHTML = capped
+        ? usageBar("Actual used this period — " + fmtNum(u.totalCalls) + " of " + fmtNum(u.monthlyCap),
+            u.budgetUsedActualPercent,
+            (!u.aligned ? '<div class="foot" style="margin-top:8px">Only counts calls since tracking began — click "Set current total" and enter your Dwellir dashboard number to see true usage.</div>' : ""))
+        : "";
+    }
+
+    var projBox = $("rpcUsageProjBar");
+    if (projBox) {
+      var pp = u.budgetUsedPercent;
+      projBox.innerHTML = capped
+        ? usageBar("Projected monthly budget (if you ran a full month at the current rate)", pp,
+            (pp != null && pp >= 100
+              ? '<div class="foot" style="color:#fca5a5;margin-top:8px">Run-rate would exceed the monthly cap — turn off receipt backfill or lower poll frequency.</div>'
+              : ""))
+        : "";
+    }
+
+    var rolesBox = $("rpcUsageRoles");
+    if (rolesBox) {
+      rolesBox.innerHTML = (u.roles || []).map(function (r) {
+        return pill(r.stale ? "info" : "good",
+          r.role + " · " + fmtNum(r.totalCalls) + (r.stale ? " (idle)" : " · " + Math.round(r.callsPerMin) + "/min"));
+      }).join("");
+    }
+  }
+
+  function postRpcUsage(body, okMsg) {
+    var msg = $("rpcUsageMsg");
+    fetch("controls/rpc-usage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      .then(function (res) {
+        if (msg) {
+          if (res.ok) { msg.style.color = "var(--good2)"; msg.textContent = okMsg + " (" + fmtNum(res.j.rpcUsage.total) + ")"; }
+          else { msg.style.color = "#fca5a5"; msg.textContent = res.j.error || "failed"; }
+        }
+      })
+      .catch(function (e) { if (msg) { msg.style.color = "#fca5a5"; msg.textContent = String(e); } });
+  }
+
+  function wireRpcUsageControls() {
+    var setBtn = $("rpcUsageSet"), resetBtn = $("rpcUsageReset"), input = $("rpcUsageInput");
+    if (setBtn) setBtn.onclick = function () {
+      var v = input ? parseInt(input.value, 10) : NaN;
+      if (isNaN(v) || v < 0) { var msg = $("rpcUsageMsg"); if (msg) { msg.style.color = "#fca5a5"; msg.textContent = "Enter a number"; } return; }
+      postRpcUsage({ total: v }, "Aligned");
+    };
+    if (resetBtn) resetBtn.onclick = function () {
+      postRpcUsage({ reset: true }, "Reset");
+      if (input) input.value = "";
+    };
+  }
+
+  function renderCharts(m) {
+    push("cpu", m.process.cpuPercent);
+    push("rss", m.process.memory.rssBytes / 1048576);
+    push("rpc", m.rpc.callsPerMin);
+    push("api", m.api.requestsPerMin);
+    push("swaps", m.ingestion.swapsPerMin);
+    push("blocks", m.ingestion.blocksPerMin);
+    push("loop", m.process.eventLoopDelayMs.p99);
+    push("db", m.storage.databaseBytes / 1048576);
+    if (m.swapOps) {
+      push("swapAttempts", m.swapOps.rates.attemptsPerMin);
+      push("swapFailures", m.swapOps.rates.failuresPerMin);
+      push("swapRateLimited", m.swapOps.rates.rateLimitedPerMin);
+      if (m.swapOps.upstream) {
+        push("uniswapRps", m.swapOps.upstream.callsPerSec);
+        push("uniswapPeakRps", m.swapOps.upstream.peakCallsPerSec);
+      }
+    }
+    if (m.trafficOps) {
+      push("trafficReq", m.trafficOps.rates.requestsPerMin);
+      push("trafficErr", m.trafficOps.rates.errorsPerMin);
+      push("trafficUniqueIps", m.trafficOps.rates.uniqueIpsPerMin);
+    }
+    if (m.treasury && m.treasury.enabled) {
+      push("treasuryTotal", m.treasury.totalUsd != null ? m.treasury.totalUsd : 0);
+      push("treasuryNative", (m.treasury.native && m.treasury.native.valueUsd != null) ? m.treasury.native.valueUsd : 0);
+      push("treasuryNest", (m.treasury.nest && m.treasury.nest.valueUsd != null) ? m.treasury.nest.valueUsd : 0);
+    }
+
+    var hint = $("chartRangeHint");
+    if (hint) {
+      var pts = hist.cpu.length;
+      if (historyMeta && historyMeta.points && historyMeta.points.length > 0) {
+        hint.textContent = "· " + historyMeta.hours + "h persisted (" + pts + " pts)";
+      } else if (pts > 1) {
+        hint.textContent = "· live (" + pts + " pts)";
+      } else {
+        hint.textContent = "· collecting…";
+      }
+    }
+
+    drawChart($("chartThroughput"), [
+      { data: hist.swaps, color: "#10b981", label: "Swaps/min" },
+      { data: hist.blocks, color: "#f59e0b", label: "Blocks/min" },
+      { data: hist.rpc, color: "#6366f1", label: "RPC/min" }
+    ]);
+    $("legendThroughput").innerHTML =
+      '<span style="color:#10b981">Swaps/min</span>' +
+      '<span style="color:#f59e0b">Blocks/min</span>' +
+      '<span style="color:#6366f1">RPC/min</span>';
+
+    var rssMb = m.process.memory.rssBytes / 1048576;
+    var rssPct = m.system.totalMemBytes > 0
+      ? ((m.process.memory.rssBytes / m.system.totalMemBytes) * 100).toFixed(1)
+      : null;
+    $("resourceNow").innerHTML =
+      '<span class="item ram"><strong>' + Math.round(rssMb) + ' MB</strong> RAM' +
+      (rssPct ? ' <span style="color:var(--dim)">(' + rssPct + '% of machine)</span>' : '') + '</span>' +
+      '<span class="item"><strong>' + m.process.cpuPercent.toFixed(0) + '%</strong> CPU</span>' +
+      '<span class="item"><strong>' + m.process.eventLoopDelayMs.p99.toFixed(0) + ' ms</strong> loop p99</span>';
+
+    drawSplitAxisChart(
+      $("chartCpuRam"),
+      { data: hist.cpu, color: "#6366f1" },
+      { data: hist.rss, color: "#22d3ee" },
+      function (v) { return Math.round(v) + "%"; },
+      function (v) { return Math.round(v) + " MB"; }
+    );
+    $("legendCpuRam").innerHTML =
+      '<span style="color:#6366f1">CPU % (left axis)</span>' +
+      '<span style="color:#22d3ee">RAM / RSS MB (right axis)</span>';
+
+    var loopP99 = m.process.eventLoopDelayMs.p99;
+    var loopWarn = loopP99 > 500 ? " Spikes this high can slow indexing — watch if they stay elevated." :
+      loopP99 > 150 ? " Occasional spikes during backfill are normal." :
+      " Looking healthy.";
+    $("loopNote").textContent =
+      "Loop p99 is how long tasks wait before Node.js can run them (99th percentile). " +
+      "Brief spikes happen when the indexer processes big block batches." + loopWarn;
+
+    drawChart($("chartLoop"), [
+      { data: hist.loop, color: "#f472b6", label: "Loop p99 ms" }
+    ]);
+    $("legendLoop").innerHTML = '<span style="color:#f472b6">Event-loop p99 (ms) — lower is better</span>';
+  }
+
+  function renderSwaps(m) {
+    var so = m.swapOps;
+    var hintEl = $("swapHint");
+    var kpiRow = $("swapKpiRow");
+    var feed = $("swapFeed");
+    var up = so && so.upstream;
+
+    if (!so || !so.connected) {
+      hintEl.textContent = "Waiting for traffic";
+      kpiRow.innerHTML = '<div class="card wide"><div class="swap-empty">' +
+        'No swap events received yet. The web app pushes events here as users request ' +
+        'quotes and execute swaps. Ensure NEST_OPS_INGEST_URL points at this monitor.' +
+        '</div></div>';
+      $("swapChartHint").textContent = "";
+      $("legendSwapOps").innerHTML = "";
+      $("uniswapBudgetHint").textContent = "";
+      $("uniswapBudgetKpiRow").innerHTML = "";
+      $("uniswapBudgetBars").innerHTML = "";
+      $("legendUniswapRps").innerHTML = "";
+      fillSwapCodeTable([]);
+      fillSwapRouteTable([]);
+      fillUniswapPathTable([]);
+      feed.innerHTML = '<div class="empty">No events yet.</div>';
+      $("swapFeedHint").textContent = "";
+      $("uniswapFeed").innerHTML = '<div class="empty">No Uniswap API calls yet.</div>';
+      $("uniswapFeedHint").textContent = "";
+      return;
+    }
+
+    hintEl.textContent = "Live · last event " + fmtAgo(so.lastEventAt);
+
+    var successPct = so.successRatePercent;
+    var successStr = successPct == null ? "—" : successPct.toFixed(1) + "%";
+    var rl = so.totals.rateLimited;
+    var kpis = [
+      {
+        lbl: "Attempts / min", val: fmtNum(so.rates.attemptsPerMin),
+        foot: fmtNum(so.totals.attempts) + " total"
+      },
+      {
+        lbl: "Success rate", val: successStr,
+        foot: fmtNum(so.totals.successes) + " ok · " + fmtNum(so.totals.failures) + " failed",
+        cls: successPct != null && successPct < 80 ? "bad" : successPct != null && successPct < 95 ? "warn" : "good"
+      },
+      {
+        lbl: "Failures / min", val: fmtNum(so.rates.failuresPerMin),
+        foot: fmtNum(so.totals.failures) + " total",
+        cls: so.rates.failuresPerMin >= 5 ? "bad" : so.totals.failures > 0 ? "warn" : ""
+      },
+      {
+        lbl: "Rate-limited / min", val: fmtNum(so.rates.rateLimitedPerMin),
+        foot: fmtNum(so.totals.rateLimitedUniswap) + " uniswap · " + fmtNum(so.totals.rateLimitedNestApi) + " api",
+        cls: so.rates.rateLimitedPerMin >= 1 ? "warn" : rl > 0 ? "warn" : ""
+      }
+    ];
+    kpiRow.innerHTML = "";
+    kpis.forEach(function (it) {
+      var c = el("div", "card");
+      var valColor = it.cls === "bad" ? "color:var(--bad)" : it.cls === "warn" ? "color:var(--warn)" :
+        it.cls === "good" ? "color:var(--good2)" : "";
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div>' +
+        '<div class="val"' + (valColor ? ' style="' + valColor + '"' : "") + '>' + it.val + '</div>' +
+        '<div class="foot">' + it.foot + '</div>';
+      kpiRow.appendChild(c);
+    });
+
+    renderUniswapBudget(up);
+
+    var pts = hist.swapAttempts.length;
+    $("swapChartHint").textContent = pts > 1 ? "· " + pts + " pts" : "· collecting…";
+    drawChart($("chartSwapOps"), [
+      { data: hist.swapAttempts, color: "#6366f1", label: "Attempts/min" },
+      { data: hist.swapFailures, color: "#ef4444", label: "Failures/min" },
+      { data: hist.swapRateLimited, color: "#f59e0b", label: "Rate-limited/min" }
+    ]);
+    $("legendSwapOps").innerHTML =
+      '<span style="color:#6366f1">Attempts/min</span>' +
+      '<span style="color:#ef4444">Failures/min</span>' +
+      '<span style="color:#f59e0b">Rate-limited/min</span>';
+
+    fillSwapCodeTable(so.byCode);
+    fillSwapRouteTable(so.byRoute);
+    fillUniswapPathTable(up && up.byPath ? up.byPath : []);
+    renderSwapFeed(so.recent);
+    renderUniswapFeed(up && up.recent ? up.recent : []);
+  }
+
+  function renderUniswapBudget(up) {
+    var kpiRow = $("uniswapBudgetKpiRow");
+    var bars = $("uniswapBudgetBars");
+    var hint = $("uniswapBudgetHint");
+    if (!up) {
+      hint.textContent = "";
+      kpiRow.innerHTML = "";
+      bars.innerHTML = "";
+      $("legendUniswapRps").innerHTML = "";
+      return;
+    }
+
+    var target = up.targetRps || 0;
+    var avgPct = up.budgetUsedPercent;
+    var peakPct = up.peakBudgetUsedPercent;
+    hint.textContent = target > 0
+      ? "· budget " + target + " RPS (UNISWAP_API_RPS_LIMIT)"
+      : "· uncapped (set UNISWAP_API_RPS_LIMIT to track budget)";
+
+    var avgCls = avgPct != null && avgPct >= 100 ? "bad" : avgPct != null && avgPct >= 70 ? "warn" : "good";
+    var peakCls = peakPct != null && peakPct >= 100 ? "bad" : peakPct != null && peakPct >= 70 ? "warn" : "";
+    var items = [
+      {
+        lbl: "Avg RPS (60s)",
+        val: up.callsPerSec.toFixed(2),
+        foot: target > 0 ? "of " + target + " budget" : fmtNum(up.callsTotal) + " total calls",
+        cls: avgCls
+      },
+      {
+        lbl: "Peak RPS (1s)",
+        val: String(up.peakCallsPerSec),
+        foot: target > 0 && peakPct != null ? peakPct.toFixed(0) + "% of budget" : "highest 1s bucket",
+        cls: peakCls
+      },
+      {
+        lbl: "Upstream 429/419",
+        val: fmtNum(up.callsRateLimited),
+        foot: fmtNum(up.callsOk) + " ok · " + fmtNum(up.callsError) + " err",
+        cls: up.callsRateLimited > 0 ? "warn" : ""
+      },
+      {
+        lbl: "Avg latency",
+        val: Math.round(up.avgLatencyMs) + "ms",
+        foot: fmtNum(up.callsTotal) + " Uniswap HTTP calls"
+      }
+    ];
+    kpiRow.innerHTML = "";
+    items.forEach(function (it) {
+      var c = el("div", "card");
+      var valColor = it.cls === "bad" ? "color:var(--bad)" : it.cls === "warn" ? "color:var(--warn)" :
+        it.cls === "good" ? "color:var(--good2)" : "";
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div>' +
+        '<div class="val"' + (valColor ? ' style="' + valColor + '"' : "") + '>' + it.val + '</div>' +
+        '<div class="foot">' + it.foot + '</div>';
+      kpiRow.appendChild(c);
+    });
+
+    bars.innerHTML = "";
+    if (target > 0) {
+      bars.innerHTML =
+        usageBar("Average Uniswap API usage vs " + target + " RPS budget", avgPct,
+          '<div style="margin-top:6px;font-size:11px;color:var(--dim)">Smoothed over the last 60 seconds</div>') +
+        usageBar("Peak 1-second burst vs " + target + " RPS budget", peakPct,
+          '<div style="margin-top:6px;font-size:11px;color:var(--dim)">Warns before sustained average catches up</div>');
+    }
+
+    drawChart($("chartUniswapRps"), [
+      { data: hist.uniswapRps, color: "#22d3ee", label: "Avg RPS" },
+      { data: hist.uniswapPeakRps, color: "#f59e0b", label: "Peak RPS" }
+    ]);
+    $("legendUniswapRps").innerHTML =
+      '<span style="color:#22d3ee">Avg RPS (60s)</span>' +
+      '<span style="color:#f59e0b">Peak RPS (1s)</span>' +
+      (target > 0 ? '<span style="color:var(--dim)">Budget ' + target + ' RPS</span>' : "");
+  }
+
+  function fillSwapCodeTable(rows) {
+    var tb = document.querySelector("#swapCodeTable tbody"); tb.innerHTML = "";
+    if (!rows || !rows.length) {
+      var tr = el("tr"); var td = el("td", null, "No errors");
+      td.colSpan = 2; td.style.color = "var(--dim)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    rows.slice(0, 15).forEach(function (r) {
+      var tr = el("tr");
+      tr.innerHTML = '<td><span style="color:var(--bad)">' + esc(r.code) + '</span></td>' +
+        '<td class="num">' + fmtNum(r.count) + '</td>';
+      tb.appendChild(tr);
+    });
+  }
+
+  function fillSwapRouteTable(rows) {
+    var tb = document.querySelector("#swapRouteTable tbody"); tb.innerHTML = "";
+    if (!rows || !rows.length) {
+      var tr = el("tr"); var td = el("td", null, "No activity yet");
+      td.colSpan = 4; td.style.color = "var(--dim)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    rows.slice(0, 15).forEach(function (r) {
+      var errPct = r.count > 0 ? (r.errors / r.count) * 100 : 0;
+      var tr = el("tr");
+      tr.innerHTML = '<td>' + esc(r.label) + '</td>' +
+        '<td class="num">' + fmtNum(r.count) + '</td>' +
+        '<td class="num">' + (r.errors ? '<span style="color:var(--bad)">' + r.errors + '</span>' : "0") +
+        (errPct > 0 ? '<span class="err-bar" style="width:' + Math.min(40, errPct) + 'px"></span>' : "") + '</td>' +
+        '<td class="num">' + r.avgMs.toFixed(0) + "ms</td>";
+      tb.appendChild(tr);
+    });
+  }
+
+  function fillUniswapPathTable(rows) {
+    var tb = document.querySelector("#uniswapPathTable tbody");
+    if (!tb) return;
+    tb.innerHTML = "";
+    if (!rows || !rows.length) {
+      var tr = el("tr"); var td = el("td", null, "No Uniswap calls yet");
+      td.colSpan = 4; td.style.color = "var(--dim)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    rows.slice(0, 15).forEach(function (r) {
+      var errPct = r.count > 0 ? (r.errors / r.count) * 100 : 0;
+      var tr = el("tr");
+      tr.innerHTML = '<td>' + esc(r.label) + '</td>' +
+        '<td class="num">' + fmtNum(r.count) + '</td>' +
+        '<td class="num">' + (r.errors ? '<span style="color:var(--bad)">' + r.errors + '</span>' : "0") +
+        (errPct > 0 ? '<span class="err-bar" style="width:' + Math.min(40, errPct) + 'px"></span>' : "") + '</td>' +
+        '<td class="num">' + r.avgMs.toFixed(0) + "ms</td>";
+      tb.appendChild(tr);
+    });
+  }
+
+  function renderSwapFeed(events) {
+    var feed = $("swapFeed");
+    $("swapFeedHint").textContent = events && events.length ? "· newest first" : "";
+    if (!events || !events.length) {
+      feed.innerHTML = '<div class="empty">No events yet.</div>';
+      return;
+    }
+    var html = "";
+    events.forEach(function (e) {
+      var label = e.kind === "rate_limited" ? "429" : e.kind;
+      var right = [];
+      if (e.code) right.push(esc(e.code));
+      if (e.httpStatus) right.push(e.httpStatus);
+      if (e.limiter) right.push(esc(e.limiter));
+      if (e.durationMs != null) right.push(Math.round(e.durationMs) + "ms");
+      var desc = e.message ? esc(e.message) : (esc(e.stage) + (e.route ? ' <span class="muted">' + esc(e.route) + '</span>' : ""));
+      if (e.walletAddress) desc += ' <span class="muted">· ' + esc(e.walletAddress) + '</span>';
+      html += '<div class="feed-row">' +
+        '<span class="time">' + fmtClock(e.ts) + '</span>' +
+        '<span class="tag ' + esc(e.kind) + '">' + esc(label) + '</span>' +
+        '<span class="desc">' + desc + '</span>' +
+        '<span class="meta">' + right.join(" · ") + '</span>' +
+        '</div>';
+    });
+    feed.innerHTML = html;
+  }
+
+  function renderUniswapFeed(events) {
+    var feed = $("uniswapFeed");
+    if (!feed) return;
+    $("uniswapFeedHint").textContent = events && events.length ? "· newest first" : "";
+    if (!events || !events.length) {
+      feed.innerHTML = '<div class="empty">No Uniswap API calls yet.</div>';
+      return;
+    }
+    var html = "";
+    events.forEach(function (e) {
+      var status = e.upstreamStatus;
+      var label = status === 429 || status === 419 ? String(status) : (status != null ? String(status) : "err");
+      var tagClass = (status === 429 || status === 419) ? "rate_limited"
+        : (status >= 200 && status < 300) ? "upstream_call" : "failure";
+      var right = [];
+      if (e.upstreamMethod) right.push(esc(e.upstreamMethod));
+      if (e.durationMs != null) right.push(Math.round(e.durationMs) + "ms");
+      var desc = e.message
+        ? esc(e.message)
+        : esc((e.upstreamMethod || "CALL") + " " + (e.upstreamPath || "unknown"));
+      html += '<div class="feed-row">' +
+        '<span class="time">' + fmtClock(e.ts) + '</span>' +
+        '<span class="tag ' + tagClass + '">' + esc(label) + '</span>' +
+        '<span class="desc">' + desc + '</span>' +
+        '<span class="meta">' + right.join(" · ") + '</span>' +
+        '</div>';
+    });
+    feed.innerHTML = html;
+  }
+
+  function fmtAssetBalance(n) {
+    if (n == null || !isFinite(n)) return "—";
+    if (n !== 0 && Math.abs(n) < 0.0001) return n.toExponential(2);
+    var max = n >= 1 ? 4 : 6;
+    return n.toLocaleString(undefined, { maximumFractionDigits: max });
+  }
+
+  function renderTreasury(m) {
+    var t = m.treasury;
+    var hintEl = $("treasuryHint");
+    var kpiRow = $("treasuryKpiRow");
+    var tb = document.querySelector("#treasuryTable tbody");
+
+    var chartCard = $("treasuryChartCard");
+
+    if (!t || !t.enabled) {
+      hintEl.textContent = "Not configured";
+      kpiRow.innerHTML = '<div class="card wide"><div class="swap-empty">' +
+        'Treasury tracking is disabled. Set NEST_TREASURY_ADDRESS (and NEST_TOKEN_ADDRESS ' +
+        'to value $NEST) in the backend environment to monitor the treasury wallet here.' +
+        '</div></div>';
+      if (tb) tb.innerHTML = "";
+      if (chartCard) chartCard.style.display = "none";
+      return;
+    }
+
+    hintEl.textContent = (t.lastError ? "Error · " : "Updated ") +
+      (t.lastError ? esc(t.lastError) : fmtAgo(t.lastRefreshAt)) +
+      ' · ' + esc(t.address);
+
+    var kpis = [
+      { lbl: "Total value", val: fmtUsd(t.totalUsd), foot: "native + $NEST" },
+      {
+        lbl: (t.native.symbol || "ETH") + " balance",
+        val: fmtAssetBalance(t.native.balance),
+        foot: fmtUsd(t.native.valueUsd)
+      },
+      {
+        lbl: (t.nest.symbol || "NEST") + " balance",
+        val: fmtAssetBalance(t.nest.balance),
+        foot: t.nest.priceUsd == null ? "price unavailable" : fmtUsd(t.nest.valueUsd)
+      },
+      { lbl: "Last refresh", val: fmtAgo(t.lastRefreshAt), foot: t.lastError ? "last poll failed" : "auto every ~45s" }
+    ];
+    kpiRow.innerHTML = "";
+    kpis.forEach(function (it) {
+      var c = el("div", "card");
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div>' +
+        '<div class="val">' + it.val + '</div>' +
+        '<div class="foot">' + it.foot + '</div>';
+      kpiRow.appendChild(c);
+    });
+
+    if (tb) {
+      tb.innerHTML = "";
+      [t.native, t.nest].forEach(function (a) {
+        var tr = el("tr");
+        tr.innerHTML = '<td>' + esc(a.symbol) + '</td>' +
+          '<td class="num">' + fmtAssetBalance(a.balance) + '</td>' +
+          '<td class="num">' + (a.priceUsd == null ? "—" : fmtUsd(a.priceUsd)) + '</td>' +
+          '<td class="num">' + fmtUsd(a.valueUsd) + '</td>';
+        tb.appendChild(tr);
+      });
+    }
+
+    if (chartCard) {
+      chartCard.style.display = "";
+      var hintC = $("treasuryChartHint");
+      if (hintC) {
+        var pts = hist.treasuryTotal.length;
+        hintC.textContent = historyMeta && historyMeta.points && historyMeta.points.length
+          ? "· " + historyMeta.hours + "h persisted (" + pts + " pts)"
+          : (pts > 1 ? "· live (" + pts + " pts)" : "· collecting…");
+      }
+      drawChart($("chartTreasury"), [
+        { data: hist.treasuryTotal, color: "#10b981", label: "Total USD" },
+        { data: hist.treasuryNative, color: "#6366f1", label: (t.native.symbol || "ETH") + " USD" },
+        { data: hist.treasuryNest, color: "#f59e0b", label: (t.nest.symbol || "NEST") + " USD" }
+      ]);
+      $("legendTreasury").innerHTML =
+        '<span style="color:#10b981">Total (USD)</span>' +
+        '<span style="color:#6366f1">' + esc(t.native.symbol || "ETH") + ' (USD)</span>' +
+        '<span style="color:#f59e0b">' + esc(t.nest.symbol || "NEST") + ' (USD)</span>';
+    }
+  }
+
+  var CAT_LABELS = {
+    ingestion: "Blockchain ingestion",
+    aggregates: "Charts, volume & listings",
+    metadata: "Token metadata",
+    launches: "Launchpad"
+  };
+
+  function statusPill(status) {
+    var map = { running: "warn", complete: "good", skipped: "info", failed: "bad", pending: "info" };
+    return pill(map[status] || "info", status);
+  }
+
+  function pctLabel(t, indeterminate, barPct) {
+    if (t.status === "complete" || t.status === "skipped") return "100%";
+    if (t.status === "failed") return "—";
+    if (indeterminate) return "…";
+    if (t.status === "pending") return "0%";
+    return Math.round(barPct) + "%";
+  }
+
+  function pctClass(t, indeterminate) {
+    if (t.status === "complete" || t.status === "skipped") return "good";
+    if (indeterminate || t.status === "pending") return "dim";
+    if (t.status === "running") return "warn";
+    return "";
+  }
+
+  function progressBarHtml(t, indeterminate, barPct, fillCls) {
+    var width = t.status === "complete" || t.status === "skipped" ? 100 : barPct;
+    var pct = pctLabel(t, indeterminate, barPct);
+    var pctCls = pctClass(t, indeterminate);
+    var eta = (t.status === "running" || t.status === "pending") ? t.etaSec : null;
+    return '<div class="progress-row">' +
+      '<div class="progress' + (indeterminate ? " indeterminate" : "") + '">' +
+      '<div class="track"><div class="fill ' + fillCls + '" style="width:' + width + '%"></div></div></div>' +
+      '<div class="bf-pct-col"><span class="bf-pct ' + pctCls + '">' + pct + '</span>' +
+      etaHtml(eta) + '</div></div>';
+  }
+
+  function renderBackfillJobs(m) {
+    var bf = m.backfill;
+    $("backfillSummary").textContent = bf.allComplete
+      ? "All backfill jobs complete"
+      : bf.activeCount + " job" + (bf.activeCount === 1 ? "" : "s") + " still running";
+
+    var groups = $("backfillGroups");
+    groups.innerHTML = "";
+    var byCat = {};
+    bf.tasks.forEach(function (t) {
+      if (!byCat[t.category]) byCat[t.category] = [];
+      byCat[t.category].push(t);
+    });
+
+    Object.keys(CAT_LABELS).forEach(function (cat) {
+      var tasks = byCat[cat];
+      if (!tasks || !tasks.length) return;
+      var g = el("div", "bf-group");
+      g.appendChild(el("div", "bf-group-title", CAT_LABELS[cat]));
+      tasks.forEach(function (t) {
+        var row = el("div", "bf-task");
+        var pct = t.progressPercent;
+        var indeterminate = t.status === "running" && (pct == null || !isFinite(pct));
+        var barPct = pct != null && isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+        var barCls = t.status === "complete" ? "good" : t.status === "failed" ? "bad" : indeterminate ? "indeterminate" : "warn";
+        var counts = "";
+        if (t.current != null && t.total != null) counts = fmtNum(t.current) + " / " + fmtNum(t.total);
+        else if (t.current != null) counts = fmtNum(t.current) + " done";
+        row.innerHTML =
+          '<div class="bf-head"><div><div class="name">' + t.label + '</div>' +
+          '<div class="desc">' + t.description + '</div></div>' +
+          statusPill(t.status) + '</div>' +
+          (t.status === "complete" || t.status === "skipped" || t.status === "running" || t.status === "failed"
+            ? progressBarHtml(t, indeterminate, barPct, t.status === "complete" || t.status === "skipped" ? "good" : barCls)
+            : t.status === "pending"
+              ? progressBarHtml(t, false, 0, "warn")
+              : "") +
+          '<div class="bf-foot">' + (t.detail || counts || "") + '</div>';
+        g.appendChild(row);
+      });
+      groups.appendChild(g);
+    });
+  }
+
+  function renderPipeline(m) {
+    var ix = m.indexer;
+    var ing = m.ingestion;
+    $("pipelineHint").textContent = "DEX LogPoller (swaps/pairs) · " + (ix.synced ? "live tail active" : "catching up to chain head");
+
+    var syncPct = 100;
+    if (ix.chainHead && ix.lastProcessedBlock && ix.chainHead > ix.lastProcessedBlock) {
+      var span = ix.chainHead - (ix.backfillTargetFloor || 0);
+      syncPct = span > 0 ? Math.min(100, ((ix.lastProcessedBlock - (ix.backfillTargetFloor || 0)) / span) * 100) : 100;
+    }
+    var syncCls = ix.synced ? "good" : "warn";
+    var syncEta = ix.backfillComplete === false ? ix.backfillEtaSec : ix.syncEtaSec;
+    var eta = syncEta ? fmtEta(syncEta) : (ix.synced ? "Caught up" : "Estimating…");
+    $("syncCard").innerHTML =
+      '<div class="lbl">DEX chain sync <span style="color:var(--dim);font-weight:400">(swap/pair log ingestion — separate from the Explorer)</span></div>' +
+      '<div class="val sm">' + (ix.synced ? pill("good", "Synced") : pill("warn", fmtNum(ix.blocksBehind) + " behind")) + '</div>' +
+      '<div class="foot">' + eta + ' · head ' + fmtNum(ix.chainHead) + ' · processed ' + fmtNum(ix.lastProcessedBlock) + '</div>' +
+      '<div class="pipeline-viz">' +
+      '<div class="node">Floor<div><strong>' + fmtNum(ix.backfillTargetFloor) + '</strong></div></div>' +
+      '<div class="arrow">→</div>' +
+      '<div class="node">Processed<div><strong>' + fmtNum(ix.lastProcessedBlock) + '</strong></div></div>' +
+      '<div class="arrow">→</div>' +
+      '<div class="node">Head<div><strong>' + fmtNum(ix.chainHead) + '</strong></div></div></div>' +
+      '<div class="progress-block">' +
+      '<div class="progress-row">' +
+      '<div class="progress"><div class="track"><div class="fill ' + syncCls + '" style="width:' + syncPct + '%"></div></div></div>' +
+      '<div class="bf-pct-col"><span class="bf-pct ' + (ix.synced ? "good" : "warn") + '">' + Math.round(syncPct) + '%</span>' +
+      etaHtml(ix.synced ? null : syncEta) + '</div></div>' +
+      '<div class="labels"><span>Backfill floor</span><span>Chain head</span></div></div>';
+
+    renderBackfillJobs(m);
+
+    var row = $("ingestionRow"); row.innerHTML = "";
+    [
+      { lbl: "Swaps / min", val: fmtNum(ing.swapsPerMin), foot: "ingestion throughput" },
+      { lbl: "Blocks / min", val: fmtNum(ing.blocksPerMin), foot: "poller throughput" },
+      { lbl: "24h coverage", val: ing.swapCoverage24hPercent != null ? Math.round(ing.swapCoverage24hPercent) + "%" : "—",
+        foot: "swap history window" }
+    ].forEach(function (it) {
+      var c = el("div", "card");
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div><div class="val">' + it.val + '</div><div class="foot">' + it.foot + '</div>';
+      row.appendChild(c);
+    });
+  }
+
+  function renderExplorer(m) {
+    var ex = m.explorer;
+    var body = $("explorerBody");
+    var hint = $("explorerHint");
+    if (!body) return;
+
+    if (!ex || !ex.enabled) {
+      if (hint) hint.textContent = "Disabled";
+      body.innerHTML = '<div class="card"><div class="swap-empty">' +
+        'Nest Explorer is disabled. Set EXPLORER_ENABLED=true (and ' +
+        'EXPLORER_CORE_INDEXER_ENABLED=true to ingest normalized block data) in the backend environment.' +
+        '</div></div>';
+      return;
+    }
+
+    if (hint) {
+      if (!ex.coreIndexerEnabled) hint.innerHTML = 'Read API on · ' + pill("warn", "Ingestion engine off");
+      else if (ex.synced) hint.innerHTML = pill("good", "Live tail synced");
+      else if (ex.indexedBlock == null) hint.innerHTML = pill("info", "Waiting for first block");
+      else hint.innerHTML = pill("warn", fmtNum(ex.blocksBehind) + " behind head");
+    }
+
+    var kpis = [
+      {
+        lbl: "Live watermark", val: ex.indexedBlock != null ? fmtNum(ex.indexedBlock) : "—",
+        foot: "chain head " + (ex.chainHead != null ? fmtNum(ex.chainHead) : "—")
+      },
+      {
+        lbl: "Blocks behind", val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : "—",
+        foot: !ex.coreIndexerEnabled ? "engine off" : ex.synced ? "synced" : "catching up",
+        cls: !ex.coreIndexerEnabled ? "" : ex.synced ? "good" : ex.blocksBehind > 5000 ? "bad" : ex.blocksBehind > 0 ? "warn" : ""
+      },
+      {
+        lbl: "Explorer blocks / min", val: ex.blocksPerMin != null ? fmtNum(ex.blocksPerMin) : "—",
+        foot: "ingestion throughput"
+      },
+      {
+        lbl: "Last indexed", val: ex.lastIndexedTs ? fmtAgo(ex.lastIndexedTs * 1000) : "—",
+        foot: "decoder v" + ex.decoderVersion
+      }
+    ];
+    var cards = kpis.map(function (it) {
+      var valColor = it.cls === "bad" ? "color:var(--bad)" : it.cls === "warn" ? "color:var(--warn)" :
+        it.cls === "good" ? "color:var(--good2)" : "";
+      return '<div class="card"><div class="lbl">' + it.lbl + '</div>' +
+        '<div class="val sm"' + (valColor ? ' style="' + valColor + '"' : "") + '>' + it.val + '</div>' +
+        '<div class="foot">' + it.foot + '</div></div>';
+    }).join("");
+
+    // --- Live tail waterline (indexed watermark → chain head) ---
+    var liveLines = "";
+    if (!ex.coreIndexerEnabled) {
+      liveLines += waterlineHtml({
+        title: "Live tail", tag: "forward", status: "Ingestion engine off",
+        fromLabel: "indexed", fromVal: ex.indexedBlock != null ? fmtNum(ex.indexedBlock) : "—",
+        toLabel: "head", toVal: ex.chainHead != null ? fmtNum(ex.chainHead) : "—",
+        pct: 0, fillCls: "idle"
+      });
+    } else {
+      var livePct = ex.synced ? 100 : (ex.backfillProgressPercent != null ? ex.backfillProgressPercent : 0);
+      liveLines += waterlineHtml({
+        title: "Live tail", tag: "forward → head",
+        status: ex.synced ? "Synced to head"
+          : (ex.blocksBehind != null ? fmtNum(ex.blocksBehind) + " behind" : "catching up") +
+            (ex.blocksPerMin != null ? " · " + fmtNum(ex.blocksPerMin) + " blk/min" : "") +
+            (ex.backfillEtaSec ? " · " + fmtEta(ex.backfillEtaSec) : ""),
+        fromLabel: "indexed", fromVal: ex.indexedBlock != null ? fmtNum(ex.indexedBlock) : "—",
+        toLabel: "head", toVal: ex.chainHead != null ? fmtNum(ex.chainHead) : "—",
+        pct: livePct, fillCls: ex.synced ? "good" : "warn"
+      });
+    }
+
+    // --- History backfill waterline (walks backward to target floor) ---
+    var h = ex.history || {};
+    var histLine;
+    if (!h.windowBlocks) {
+      histLine = waterlineHtml({
+        title: "History backfill", tag: "disabled",
+        status: "EXPLORER_HISTORY_BACKFILL_BLOCKS = 0",
+        fromLabel: "floor", fromVal: h.floor != null ? fmtNum(h.floor) : "—",
+        toLabel: "target", toVal: "—", pct: 0, fillCls: "idle"
+      });
+    } else {
+      histLine = waterlineHtml({
+        title: "History backfill", tag: "backward " + fmtNum(h.windowBlocks) + " blk window",
+        status: h.complete ? "Window complete"
+          : (h.remaining != null ? fmtNum(h.remaining) + " blocks remaining" : "walking back"),
+        fromLabel: "floor", fromVal: h.floor != null ? fmtNum(h.floor) : "—",
+        toLabel: "target", toVal: h.targetFloor != null ? fmtNum(h.targetFloor) : "—",
+        pct: h.progressPercent, fillCls: h.complete ? "good" : "warn"
+      });
+    }
+
+    // --- Relationship aggregation waterline (rel watermark vs live) ---
+    var rel = ex.relationships || {};
+    var relPct = null;
+    if (rel.block != null && ex.indexedBlock) {
+      relPct = Math.max(0, Math.min(100, (rel.block / ex.indexedBlock) * 100));
+    }
+    var relLine = waterlineHtml({
+      title: "Relationship graph", tag: "counterparty aggregates",
+      status: rel.block == null ? "Idle — no passes yet"
+        : rel.blocksBehind === 0 ? "Caught up to live watermark"
+        : (rel.blocksBehind != null ? fmtNum(rel.blocksBehind) + " blocks behind live" : ""),
+      fromLabel: "rel", fromVal: rel.block != null ? fmtNum(rel.block) : "—",
+      toLabel: "live", toVal: ex.indexedBlock != null ? fmtNum(ex.indexedBlock) : "—",
+      pct: relPct,
+      fillCls: rel.blocksBehind === 0 ? "good" : rel.block == null ? "idle" : "warn"
+    });
+
+    body.innerHTML =
+      '<div class="grid g4">' + cards + '</div>' +
+      '<div class="card" style="margin-top:16px"><div class="lbl">Ingestion waterlines ' +
+        '<span style="color:var(--dim);font-weight:400">(live tail vs bounded history vs relationship graph)</span></div>' +
+        liveLines + histLine + relLine + '</div>';
+  }
+
+  function renderWorkers(m) {
+    var ex = m.explorer;
+    var body = $("workersBody");
+    var hint = $("workersHint");
+    if (!body) return;
+
+    if (!ex || !ex.enabled || !ex.coreIndexerEnabled) {
+      if (hint) hint.textContent = ex && ex.enabled ? "Ingestion engine off" : "Disabled";
+      body.innerHTML = '<div class="card"><div class="swap-empty">' +
+        'Explorer workers run only when the ingestion engine is enabled ' +
+        '(EXPLORER_CORE_INDEXER_ENABLED=true).</div></div>';
+      return;
+    }
+    if (hint) hint.textContent = "Enrichment · relationships · on-demand address backfill";
+
+    function workerCard(lbl, val, foot, cls) {
+      var valColor = cls === "bad" ? "color:var(--bad)" : cls === "warn" ? "color:var(--warn)" :
+        cls === "good" ? "color:var(--good2)" : "";
+      return '<div class="card"><div class="lbl">' + lbl + '</div>' +
+        '<div class="val sm"' + (valColor ? ' style="' + valColor + '"' : "") + '>' + val + '</div>' +
+        '<div class="foot">' + foot + '</div></div>';
+    }
+
+    var enrichedPct = ex.receiptsEnrichedPercent;
+    var receiptCard = workerCard(
+      "Receipt enrichment",
+      enrichedPct != null ? enrichedPct.toFixed(1) + "%" : "—",
+      (ex.receiptBackfillEnabled ? "ON · " : "OFF · ") + fmtNum(ex.receiptsMissing) + " txns pending gas/fee",
+      ex.receiptBackfillEnabled ? (ex.receiptsMissing > 0 ? "warn" : "good") : ""
+    );
+
+    var rel = ex.relationships || {};
+    var relCard = workerCard(
+      "Relationship graph",
+      rel.block != null ? fmtNum(rel.block) : "—",
+      rel.block == null ? "no aggregation passes yet"
+        : rel.blocksBehind === 0 ? "caught up to live watermark"
+        : (rel.blocksBehind != null ? fmtNum(rel.blocksBehind) + " blocks behind live" : "aggregating"),
+      rel.blocksBehind != null && rel.blocksBehind > 2000 ? "warn" : ""
+    );
+
+    var ab = ex.addressBackfill || { enabled: false, queueLength: 0, recent: [] };
+    var recent = ab.recent || [];
+    var abCard = workerCard(
+      "Address backfill queue",
+      fmtNum(ab.queueLength || 0),
+      (ab.enabled ? "enabled" : "disabled") + " · " + fmtNum(recent.length) + " recent job" + (recent.length === 1 ? "" : "s"),
+      ab.queueLength > 0 ? "warn" : ""
+    );
+
+    var queueRows;
+    if (!recent.length) {
+      queueRows = '<div class="empty" style="color:var(--dim);padding:10px 0">' +
+        'No address backfills yet — on-demand jobs appear here when users open addresses with no indexed activity.</div>';
+    } else {
+      queueRows = recent.map(function (r) {
+        var prog = r.blocksTotal > 0
+          ? fmtNum(r.blocksDone) + " / " + fmtNum(r.blocksTotal) + " blk"
+          : (r.txsFound ? fmtNum(r.txsFound) + " tx" : (r.at ? fmtAgo(r.at) : ""));
+        var st = String(r.status || "idle");
+        return '<div class="addr-row">' +
+          '<span class="addr">' + esc(r.address) + '</span>' +
+          '<span class="prog">' + prog + '</span>' +
+          '<span class="st ' + esc(st) + '">' + esc(st) + '</span></div>';
+      }).join("");
+    }
+
+    body.innerHTML =
+      '<div class="grid g3">' + receiptCard + relCard + abCard + '</div>' +
+      '<div class="card" style="margin-top:16px"><div class="lbl">Recent address backfills ' +
+        '<span style="color:var(--dim);font-weight:400">(newest first)</span></div>' +
+        '<div class="addr-queue">' + queueRows + '</div></div>';
+  }
+
+  function renderData(m) {
+    var d = m.database;
+    var grid = $("dataGrid"); grid.innerHTML = "";
+    var tiles = [
+      ["Tokens", d.tokens], ["Pairs", d.pairs], ["Swaps", d.swaps],
+      ["Candles", d.candles], ["Hourly stats", d.pairHourly],
+      ["Token listings", d.tokenListings], ["Launches", d.launches],
+      ["Trader stats", d.traderStats], ["Swap archive", d.swapArchive]
+    ];
+    tiles.forEach(function (t) {
+      var tile = el("div", "data-tile");
+      tile.innerHTML = '<div class="n">' + fmtNum(t[1]) + '</div><div class="t">' + t[0] + '</div>';
+      grid.appendChild(tile);
+    });
+
+    var ex = m.explorer;
+    var dataHint = $("dataHint");
+    var exGrid = $("explorerDataGrid");
+    var exHead = $("explorerDataHead");
+    var dexBackend = (m.config && m.config.dexDbBackend === "postgres") ? "postgres" : "sqlite";
+    var dexBadge = '<span class="badge-tag ' + (dexBackend === "postgres" ? "pg" : "sqlite") + '">' + esc(dexBackend) + '</span>';
+    if (ex && ex.enabled) {
+      var backend = ex.dbBackend === "postgres" ? "postgres" : "sqlite";
+      if (dataHint) {
+        dataHint.innerHTML = 'DEX: ' + dexBadge + ' · Explorer: ' +
+          '<span class="badge-tag ' + (backend === "postgres" ? "pg" : "sqlite") + '">' + esc(backend) + '</span>';
+      }
+      var c = ex.counts || {};
+      var exTiles = [
+        ["Blocks", c.blocks], ["Transactions", c.transactions], ["Token transfers", c.tokenTransfers],
+        ["Native transfers", c.nativeTransfers], ["Contracts", c.contractCreations], ["Relationships", c.relationships]
+      ].map(function (t) {
+        return '<div class="data-tile"><div class="n">' + fmtNum(t[1]) + '</div><div class="t">' + t[0] + '</div></div>';
+      }).join("");
+      if (exGrid) exGrid.innerHTML = exTiles;
+      if (exHead) exHead.style.display = "";
+    } else {
+      if (dataHint) dataHint.innerHTML = 'DEX: ' + dexBadge + ' · Indexed on-chain analytics store';
+      if (exGrid) exGrid.innerHTML = "";
+      if (exHead) exHead.style.display = "none";
+    }
+  }
+
+  function renderInfra(m) {
+    var p = m.process; var s = m.system; var st = m.storage;
+    $("infraHint").textContent = s.platform + "/" + s.arch + " · " + s.cpuCount + " cores";
+    var row = $("infraRow"); row.innerHTML = "";
+    var rssPct = s.totalMemBytes > 0 ? (p.memory.rssBytes / s.totalMemBytes) * 100 : 0;
+    [
+      { lbl: "Process CPU", val: p.cpuPercent.toFixed(1) + "%", foot: "of one core · " + delta(p.cpuPercent, prev && prev.process.cpuPercent, "", true) },
+      { lbl: "Process RSS", val: fmtBytes(p.memory.rssBytes), foot: rssPct.toFixed(1) + "% of host RAM" },
+      { lbl: "Event-loop p99", val: p.eventLoopDelayMs.p99.toFixed(1) + "ms", foot: "task wait time — spikes during backfill are normal" },
+      { lbl: "Host RAM", val: s.usedMemPercent.toFixed(0) + "%", foot: fmtBytes(s.totalMemBytes - s.freeMemBytes) + " used" },
+      { lbl: "Database", val: fmtBytes(st.databaseBytes), foot: "WAL " + fmtBytes(st.components.walBytes) },
+      { lbl: "Uptime", val: fmtDurLong(p.uptimeSec), foot: "pid " + p.pid + " · " + p.nodeVersion }
+    ].forEach(function (it) {
+      var c = el("div", "card");
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div><div class="val sm">' + it.val + '</div><div class="foot">' + it.foot + '</div>';
+      row.appendChild(c);
+    });
+
+    var cfg = m.config;
+    $("configKv").innerHTML =
+      kv("RPC host", cfg.rpcHost) + kv("API port", cfg.apiPort) +
+      kv("Poll interval", cfg.pollIntervalMs + "ms") + kv("Log chunk", cfg.logChunkSize + " blocks") +
+      kv("Backfill window", fmtNum(cfg.backfillBlocks) + " blocks") + kv("Confirmations", cfg.confirmations) +
+      kv("RPC concurrency", cfg.rpcMaxConcurrency) + kv("RPC rate cap", cfg.rpcMaxRps + "/s") +
+      kv("Swap retention", cfg.swapRetentionHours + "h") +
+      kv("Candle retention", cfg.candleRetentionDays + "d") +
+      kv("Fine candle retention", (cfg.candleFineRetentionDays != null ? cfg.candleFineRetentionDays : "—") + "d") +
+      kv("DEX DB", cfg.dexDbBackend || "sqlite") +
+      kv("Launch indexing", cfg.launchIndexing ? "enabled" : "disabled") +
+      kv("DEX factories", cfg.dexFactories);
+  }
+
+  function kv(k, v) { return "<dt>" + k + "</dt><dd>" + v + "</dd>"; }
+
+  function renderPeaks(m) {
+    var pk = m.peaks;
+    if (!pk) return;
+    $("peaksHint").textContent = "Highest reached since " + fmtAgo(pk.since);
+    var s = m.system;
+    var rssPct = s && s.totalMemBytes > 0 ? (pk.rssBytes.value / s.totalMemBytes) * 100 : 0;
+    var row = $("peaksRow"); row.innerHTML = "";
+    [
+      { lbl: "Peak process CPU", val: pk.cpuPercent.value.toFixed(0) + "%", foot: "of one core · " + fmtAgo(pk.cpuPercent.at),
+        cls: pk.cpuPercent.value >= 70 ? "bad" : pk.cpuPercent.value >= 35 ? "warn" : "" },
+      { lbl: "Peak vCPU recommended", val: pk.suggestedVcpu.value + " vCPU", foot: "capacity planner high-water · " + fmtAgo(pk.suggestedVcpu.at),
+        cls: pk.suggestedVcpu.value >= 4 ? "bad" : pk.suggestedVcpu.value >= 2 ? "warn" : "" },
+      { lbl: "Peak process RSS", val: fmtBytes(pk.rssBytes.value), foot: rssPct.toFixed(1) + "% of host RAM · " + fmtAgo(pk.rssBytes.at) },
+      { lbl: "Peak host RAM", val: pk.hostRamPercent.value.toFixed(0) + "%", foot: "whole machine · " + fmtAgo(pk.hostRamPercent.at),
+        cls: pk.hostRamPercent.value >= 90 ? "bad" : pk.hostRamPercent.value >= 75 ? "warn" : "" },
+      { lbl: "Peak event-loop p99", val: pk.loopP99Ms.value.toFixed(0) + "ms", foot: "worst task wait · " + fmtAgo(pk.loopP99Ms.at),
+        cls: pk.loopP99Ms.value >= 500 ? "bad" : pk.loopP99Ms.value >= 150 ? "warn" : "" },
+      { lbl: "CPU spikes logged", val: fmtNum(pk.recentSpikes ? pk.recentSpikes.length : 0), foot: "bursts above the elevated threshold" }
+    ].forEach(function (it) {
+      var c = el("div", "card");
+      var valColor = it.cls === "bad" ? "color:var(--bad)" : it.cls === "warn" ? "color:var(--warn)" : "";
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div><div class="val sm"' + (valColor ? ' style="' + valColor + '"' : '') + '>' + it.val + '</div><div class="foot">' + it.foot + '</div>';
+      row.appendChild(c);
+    });
+
+    var tb = document.querySelector("#spikeTable tbody"); tb.innerHTML = "";
+    var spikes = pk.recentSpikes || [];
+    if (!spikes.length) {
+      var tr = el("tr");
+      var td = el("td", null, "No CPU spikes recorded yet — nothing has crossed the elevated threshold.");
+      td.colSpan = 7; td.style.color = "var(--dim)"; tr.appendChild(td); tb.appendChild(tr);
+      return;
+    }
+    spikes.forEach(function (e) {
+      var cpuCls = e.cpuPercent >= 90 ? "bad" : e.cpuPercent >= 70 ? "warn" : "";
+      var tr = el("tr");
+      tr.innerHTML =
+        '<td>' + fmtClock(e.ts) + ' <span style="color:var(--dim)">' + fmtAgo(e.ts) + '</span></td>' +
+        '<td class="num">' + fmtDur(e.durationMs / 1000) + '</td>' +
+        '<td class="num"' + (cpuCls ? ' style="color:var(--' + cpuCls + ')"' : '') + '>' + e.cpuPercent.toFixed(0) + '%</td>' +
+        '<td class="num">' + fmtBytes(e.rssBytes) + '</td>' +
+        '<td class="num">' + e.hostRamPercent.toFixed(0) + '%</td>' +
+        '<td class="num">' + e.loopP99Ms.toFixed(0) + 'ms</td>' +
+        '<td class="num">' + e.suggestedVcpu + '</td>';
+      tb.appendChild(tr);
+    });
+  }
+
+  function fillTable(id, rows, key) {
+    var tb = document.querySelector("#" + id + " tbody"); tb.innerHTML = "";
+    if (!rows || !rows.length) {
+      var tr = el("tr"); var td = el("td", null, "No activity yet");
+      td.colSpan = 4; td.style.color = "var(--dim)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    rows.slice(0, 15).forEach(function (r) {
+      var errPct = r.count > 0 ? (r.errors / r.count) * 100 : 0;
+      var tr = el("tr");
+      tr.innerHTML = '<td>' + r[key] + '</td>' +
+        '<td class="num">' + fmtNum(r.count) + '</td>' +
+        '<td class="num">' + (r.errors ? '<span style="color:var(--bad)">' + r.errors + '</span>' : "0") +
+        (errPct > 0 ? '<span class="err-bar" style="width:' + Math.min(40, errPct) + 'px"></span>' : "") + '</td>' +
+        '<td class="num">' + r.avgMs.toFixed(0) + "ms</td>";
+      tb.appendChild(tr);
+    });
+  }
+
+  function renderTraffic(m) {
+    var to = m.trafficOps;
+    var hintEl = $("trafficHint");
+    var kpiRow = $("trafficKpiRow");
+    var feed = $("trafficFeed");
+
+    fillTable("apiTable", m.api.byRoute, "label");
+    fillTable("rpcTable", m.rpc.byOp, "label");
+
+    if (!to || !to.connected) {
+      hintEl.textContent = "Waiting for traffic";
+      kpiRow.innerHTML = '<div class="card wide"><div class="swap-empty">' +
+        'No traffic events yet. Next.js middleware pushes page/API hits here; Nest API ' +
+        'records in-process. Ensure NEST_OPS_MONITORING is on and the web app can reach this monitor.' +
+        '</div></div>';
+      $("trafficChartHint").textContent = "";
+      $("legendTraffic").innerHTML = "";
+      fillTrafficIpTable([]);
+      fillTrafficPathTable([]);
+      feed.innerHTML = '<div class="empty">No events yet.</div>';
+      $("trafficFeedHint").textContent = "";
+      return;
+    }
+
+    var pressure = to.pressure || "normal";
+    hintEl.innerHTML = 'Live · last event ' + fmtAgo(to.lastEventAt) +
+      ' · <span class="pressure-pill ' + esc(pressure) + '">' + esc(pressure) + '</span>';
+
+    var errPct = to.errorRatePercent;
+    var kpis = [
+      {
+        lbl: "Requests / min", val: fmtNum(to.rates.requestsPerMin),
+        foot: fmtNum(to.totals.requests) + " total · " +
+          fmtNum(to.totals.fromWeb) + " web · " + fmtNum(to.totals.fromNestApi) + " nest-api",
+        cls: pressure === "critical" ? "bad" : pressure === "high" || pressure === "elevated" ? "warn" : ""
+      },
+      {
+        lbl: "Unique origins / min", val: fmtNum(to.rates.uniqueIpsPerMin),
+        foot: "truncated client IPs in the rolling window"
+      },
+      {
+        lbl: "Top origin share", val: (to.topIpSharePercent != null ? to.topIpSharePercent.toFixed(0) : "0") + "%",
+        foot: to.topIps && to.topIps[0] ? esc(to.topIps[0].ip) : "no dominant client",
+        cls: to.topIpSharePercent >= 70 ? "bad" : to.topIpSharePercent >= 40 ? "warn" : "good"
+      },
+      {
+        lbl: "Errors / min", val: fmtNum(to.rates.errorsPerMin),
+        foot: fmtNum(to.totals.errors4xx) + " 4xx · " + fmtNum(to.totals.errors5xx) + " 5xx" +
+          (errPct != null ? " · " + errPct.toFixed(1) + "% err rate" : ""),
+        cls: to.rates.errors5xxPerMin >= 20 ? "bad" : to.rates.errorsPerMin >= 50 ? "warn" : ""
+      }
+    ];
+    kpiRow.innerHTML = "";
+    kpis.forEach(function (it) {
+      var c = el("div", "card");
+      var valColor = it.cls === "bad" ? "color:var(--bad)" : it.cls === "warn" ? "color:var(--warn)" :
+        it.cls === "good" ? "color:var(--good2)" : "";
+      c.innerHTML = '<div class="lbl">' + it.lbl + '</div>' +
+        '<div class="val"' + (valColor ? ' style="' + valColor + '"' : "") + '>' + it.val + '</div>' +
+        '<div class="foot">' + it.foot + '</div>';
+      kpiRow.appendChild(c);
+    });
+
+    var pts = hist.trafficReq.length;
+    $("trafficChartHint").textContent = pts > 1 ? "· " + pts + " pts" : "· collecting…";
+    drawChart($("chartTraffic"), [
+      { data: hist.trafficReq, color: "#22d3ee", label: "Req/min" },
+      { data: hist.trafficErr, color: "#ef4444", label: "Err/min" },
+      { data: hist.trafficUniqueIps, color: "#a78bfa", label: "Unique IPs/min" }
+    ]);
+    $("legendTraffic").innerHTML =
+      '<span style="color:#22d3ee">Req/min</span>' +
+      '<span style="color:#ef4444">Errors/min</span>' +
+      '<span style="color:#a78bfa">Unique origins/min</span>';
+
+    fillTrafficIpTable(to.topIps || []);
+    fillTrafficPathTable(to.byPath || []);
+    renderTrafficFeed(to.recent || []);
+  }
+
+  function fillTrafficIpTable(rows) {
+    var tb = document.querySelector("#trafficIpTable tbody"); tb.innerHTML = "";
+    if (!rows || !rows.length) {
+      var tr = el("tr"); var td = el("td", null, "No client origins yet");
+      td.colSpan = 3; td.style.color = "var(--dim)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    rows.slice(0, 10).forEach(function (r) {
+      var share = r.sharePercent != null ? r.sharePercent : 0;
+      var color = share >= 70 ? "var(--bad)" : share >= 40 ? "var(--warn)" : "var(--text)";
+      var tr = el("tr");
+      tr.innerHTML = '<td>' + esc(r.ip) + '</td>' +
+        '<td class="num">' + fmtNum(r.count) + '</td>' +
+        '<td class="num" style="color:' + color + '">' + share.toFixed(0) + '%</td>';
+      tb.appendChild(tr);
+    });
+  }
+
+  function fillTrafficPathTable(rows) {
+    var tb = document.querySelector("#trafficPathTable tbody"); tb.innerHTML = "";
+    if (!rows || !rows.length) {
+      var tr = el("tr"); var td = el("td", null, "No paths yet");
+      td.colSpan = 4; td.style.color = "var(--dim)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    rows.slice(0, 15).forEach(function (r) {
+      var errPct = r.count > 0 ? (r.errors / r.count) * 100 : 0;
+      var tr = el("tr");
+      tr.innerHTML = '<td>' + esc(r.label) + '</td>' +
+        '<td class="num">' + fmtNum(r.count) + '</td>' +
+        '<td class="num">' + (r.errors ? '<span style="color:var(--bad)">' + r.errors + '</span>' : "0") +
+        (errPct > 0 ? '<span class="err-bar" style="width:' + Math.min(40, errPct) + 'px"></span>' : "") + '</td>' +
+        '<td class="num">' + (r.avgMs ? r.avgMs.toFixed(0) + "ms" : "—") + "</td>";
+      tb.appendChild(tr);
+    });
+  }
+
+  function renderTrafficFeed(events) {
+    var feed = $("trafficFeed");
+    $("trafficFeedHint").textContent = events && events.length ? "· newest first · errors prioritized" : "";
+    if (!events || !events.length) {
+      feed.innerHTML = '<div class="empty">No events yet.</div>';
+      return;
+    }
+    var html = "";
+    events.forEach(function (e) {
+      var label = e.kind === "rate_limited" ? "429" : e.kind;
+      var right = [];
+      if (e.source) right.push(esc(e.source));
+      if (e.status) right.push(e.status);
+      if (e.uaClass) right.push(esc(e.uaClass));
+      if (e.ip) right.push(esc(e.ip));
+      if (e.durationMs != null) right.push(Math.round(e.durationMs) + "ms");
+      var desc = (e.method ? esc(e.method) + " " : "") + esc(e.path);
+      if (e.message) desc += ' <span class="muted">· ' + esc(e.message) + '</span>';
+      html += '<div class="feed-row">' +
+        '<span class="time">' + fmtClock(e.ts) + '</span>' +
+        '<span class="tag ' + esc(e.kind) + '">' + esc(label) + '</span>' +
+        '<span class="desc">' + desc + '</span>' +
+        '<span class="meta">' + right.join(" · ") + '</span>' +
+        '</div>';
+    });
+    feed.innerHTML = html;
+  }
+
+  function renderCapacity(m) {
+    var c = m.capacity;
+    $("capacityCard").innerHTML =
+      '<div class="lbl">Recommended server (based on current load)</div>' +
+      '<div class="rec">' +
+      '<div class="rec-item"><div class="n">' + c.suggestedVcpu + '</div><div class="t">vCPU</div></div>' +
+      '<div class="rec-item"><div class="n">' + c.suggestedRamGb + ' GB</div><div class="t">RAM</div></div>' +
+      '<div class="rec-item"><div class="n">' + c.suggestedDiskGb + ' GB</div><div class="t">Disk (30d headroom)</div></div>' +
+      (c.bytesPerSwap ? '<div class="rec-item"><div class="n">' + fmtBytes(c.bytesPerSwap) + '</div><div class="t">Per swap (disk)</div></div>' : "") +
+      '</div><ul>' + c.notes.map(function (n) { return "<li>" + n + "</li>"; }).join("") + '</ul>';
+  }
+
+  function render(m) {
+    $("hostMeta").textContent =
+      m.system.cpuModel + " · " + m.system.cpuCount + " CPU · Node " + m.process.nodeVersion;
+    renderAlerts(m);
+    renderHero(m);
+    renderFleet(m);
+    renderKpis(m);
+    renderRpcBudget(m);
+    renderCharts(m);
+    renderExplorer(m);
+    renderWorkers(m);
+    renderPipeline(m);
+    renderSwaps(m);
+    renderTraffic(m);
+    renderTreasury(m);
+    renderData(m);
+    renderInfra(m);
+    renderPeaks(m);
+    renderCapacity(m);
+    prev = m;
+  }
+
+  function setLive(ok, text) {
+    var el = $("live");
+    el.className = "live " + (ok ? "ok" : "bad");
+    $("liveText").textContent = text;
+  }
+
+  // --- Receipt backfill kill-switch -----------------------------------------
+  // Opens OFF and is corrected from /controls.json (reflects meta/env) on first poll.
+  var rcState = { available: false, enabled: false, busy: false };
+
+  function renderReceiptControl() {
+    var box = $("receiptControl");
+    if (!box) return;
+    if (!rcState.available) { box.style.display = "none"; return; }
+    box.style.display = "flex";
+    box.className = "receipt-control" + (rcState.enabled ? "" : " off");
+    var sub = rcState.enabled
+      ? "Backfilling gas / fee / status for indexed transactions. Turn off to immediately stop all eth_getBlockReceipts calls (halves RPC usage). Existing data is kept."
+      : "Off — saves RPC budget by making no eth_getBlockReceipts calls. Block/tx/log/transfer indexing is unaffected. Turn on before production once the RPC budget allows; stays off across restarts until then.";
+    box.innerHTML =
+      '<div class="rc-info"><div class="rc-title">Receipt backfill ' +
+        (rcState.enabled
+          ? '<span style="color:var(--good2)">ON</span>'
+          : '<span style="color:var(--warn)">OFF</span>') +
+        (rcState.busy ? ' <span style="color:var(--dim)">· saving…</span>' : '') +
+        '</div><div class="rc-sub">' + sub + '</div></div>' +
+      '<label class="switch"><input type="checkbox" id="rcToggle"' +
+        (rcState.enabled ? ' checked' : '') + (rcState.busy ? ' disabled' : '') +
+        ' /><span class="slider"></span></label>';
+    var toggle = $("rcToggle");
+    if (toggle) toggle.addEventListener("change", function () { setReceiptEnabled(toggle.checked); });
+  }
+
+  function fetchReceiptControl() {
+    fetch("controls.json", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        if (!j || !j.receiptBackfill) return;
+        rcState.available = !!j.receiptBackfill.available;
+        if (!rcState.busy) rcState.enabled = !!j.receiptBackfill.enabled;
+        renderReceiptControl();
+      })
+      .catch(function () { /* leave last known state */ });
+  }
+
+  function setReceiptEnabled(enabled) {
+    rcState.busy = true; rcState.enabled = enabled; renderReceiptControl();
+    fetch("controls/receipt-backfill", {
+      method: "POST", cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: enabled })
+    })
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)); })
+      .then(function (j) { rcState.enabled = !!(j.receiptBackfill ? j.receiptBackfill.enabled : j.enabled); })
+      .catch(function () { rcState.enabled = !enabled; }) // revert optimistic flip on failure
+      .then(function () { rcState.busy = false; renderReceiptControl(); });
+  }
+
+  // Sidebar active state on scroll
+  var navLinks = document.querySelectorAll(".nav a");
+  window.addEventListener("scroll", function () {
+    var sections = ["fleet","rpcUsage","explorer","workers","pipeline","swaps","traffic","treasury","data","infra","peaks","capacity"];
+    var current = sections[0];
+    sections.forEach(function (id) {
+      var sec = document.getElementById(id);
+      if (sec && sec.getBoundingClientRect().top <= 120) current = id;
+    });
+    navLinks.forEach(function (a) {
+      a.classList.toggle("active", a.getAttribute("href") === "#" + current);
+    });
+  });
+
+  function seedHistory(points) {
+    points.forEach(function (p) {
+      push("cpu", p.cpuPercent);
+      push("rss", p.rssMb);
+      push("rpc", p.rpcPerMin);
+      push("api", p.apiPerMin);
+      push("swaps", p.swapsPerMin);
+      push("blocks", p.blocksPerMin);
+      push("loop", p.loopP99Ms);
+      push("db", p.dbMb);
+      push("swapAttempts", p.swapAttemptsPerMin != null ? p.swapAttemptsPerMin : 0);
+      push("swapFailures", p.swapFailuresPerMin != null ? p.swapFailuresPerMin : 0);
+      push("swapRateLimited", p.swapRateLimitedPerMin != null ? p.swapRateLimitedPerMin : 0);
+      push("trafficReq", p.trafficReqPerMin != null ? p.trafficReqPerMin : 0);
+      push("trafficErr", p.trafficErrPerMin != null ? p.trafficErrPerMin : 0);
+      push("trafficUniqueIps", p.trafficUniqueIpsPerMin != null ? p.trafficUniqueIpsPerMin : 0);
+      push("treasuryTotal", p.treasuryTotalUsd != null ? p.treasuryTotalUsd : 0);
+      push("treasuryNative", p.treasuryNativeUsd != null ? p.treasuryNativeUsd : 0);
+      push("treasuryNest", p.treasuryNestUsd != null ? p.treasuryNestUsd : 0);
+    });
+  }
+
+  function boot() {
+    fetch("metrics/history.json?hours=6", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : { points: [] }; })
+      .then(function (h) {
+        historyMeta = h;
+        if (h.points && h.points.length) seedHistory(h.points);
+        tick();
+        setInterval(tick, 3000);
+      })
+      .catch(function () {
+        tick();
+        setInterval(tick, 3000);
+      });
+  }
+
+  var metricsTickBusy = false;
+  function tick() {
+    if (metricsTickBusy) return; // don't pile up polls while a slow snapshot is in flight
+    metricsTickBusy = true;
+    fetch("metrics.json", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (m) {
+        render(m);
+        setLive(true, "Live · " + new Date().toLocaleTimeString());
+      })
+      .catch(function (e) { setLive(false, "Unreachable · " + e.message); })
+      .then(function () { metricsTickBusy = false; });
+    fetchReceiptControl();
+    wireRpcUsageControls();
+  }
+  boot();
+  window.addEventListener("resize", function () { if (prev) renderCharts(prev); });
+})();
+</script>
+</body>
+</html>`;

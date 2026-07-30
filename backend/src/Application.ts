@@ -1,0 +1,828 @@
+import { AnalyticsService, ApiServer } from "./api";
+import { Contracts } from "./chain";
+import { loadConfig } from "./config";
+import { Database, createPgDexRepositories, createSqliteDexAdapter } from "./database";
+import { PgDatabase } from "./database/PgDatabase";
+import {
+  createPgExplorerRepositories,
+  createSqliteExplorerAdapter,
+  type IExplorerRepositories,
+} from "./database/repositories/explorer";
+import {
+  CoreIndexer,
+  META_RECEIPT_BACKFILL_ENABLED,
+  ReceiptEnricher,
+  RelationshipAggregator,
+  AddressBackfiller,
+  resolveReceiptBackfillEnabled,
+} from "./indexers/core";
+import { ExplorerService, LabelService } from "./services";
+import {
+  AbiRegistry,
+  EventDispatcher,
+  LogDecoderService,
+  LogPoller,
+  registerDefaultAbis,
+} from "./indexer";
+import {
+  LaunchBackfiller,
+  LaunchIndexer,
+  createFeatureIndexers,
+  type FeatureIndexer,
+} from "./indexers";
+import type { ILifecycle, ILogger, IRepositories } from "./interfaces";
+import {
+  BackfillTracker,
+  Metrics,
+  MetricsHistory,
+  DbLookup,
+  MetricsService,
+  MonitoringServer,
+  PeakTracker,
+  SqlConsole,
+  type ReceiptBackfillControl,
+  RPC_USAGE_KEY_PREFIX,
+  RPC_USAGE_OFFSET,
+  RPC_USAGE_ROLES,
+  RPC_USAGE_STARTED_AT,
+  type RpcUsageControl,
+  type RpcUsageRecord,
+  RpcUsageReporter,
+  SwapOpsCollector,
+  SystemProbe,
+  TrafficOpsCollector,
+  TreasuryTracker,
+} from "./monitoring";
+import { PriceService } from "./pricing";
+import { HttpChainClient } from "./rpc";
+import {
+  PairService,
+  CandleBackfiller,
+  CandlePruner,
+  CandleRollupService,
+  DexscreenerLogoService,
+  LogoBackfiller,
+  LogoEnrichmentService,
+  PairHourlyBackfiller,
+  PairHourlyPruner,
+  SupplyBackfiller,
+  SwapArchiveBackfiller,
+  SwapPruner,
+  TokenListingRefresher,
+  TokenListingService,
+  TokenMetadataService,
+  TraderBackfiller,
+  TraderRollupService,
+  V3StateRefresher,
+  VolumeRollupService,
+} from "./services";
+import type { AppConfig } from "./types";
+import { ConsoleLogger } from "./utils";
+
+/** Event names the poller tracks (their ABIs are registered by default). */
+const BASE_TRACKED_EVENTS = ["PairCreated", "Swap", "Sync", "Mint", "Burn"] as const;
+
+/**
+ * Composition root — the ONLY place concrete implementations are constructed and
+ * wired together (manual dependency injection). Everything else depends on
+ * interfaces, so swapping an implementation changes only this file. No globals.
+ */
+export class Application {
+  private readonly config: AppConfig;
+  private readonly logger: ILogger;
+  private readonly database: Database;
+  /** Postgres connection backing the explorer tables (only when EXPLORER_DB_BACKEND=postgres). */
+  private readonly pgDatabase: PgDatabase | undefined;
+  /** Postgres connection backing the DEX product tables (only when DEX_DB_BACKEND=postgres). */
+  private readonly pgDexDatabase: PgDatabase | undefined;
+  /** The explorer repository set, backed by SQLite or Postgres per config. */
+  private readonly explorerRepos: IExplorerRepositories;
+  private readonly repositories: IRepositories;
+  private readonly client: HttpChainClient;
+  private readonly featureIndexers: FeatureIndexer[];
+  private readonly poller: LogPoller;
+  private readonly coreIndexer: CoreIndexer | undefined;
+  private readonly relationshipAggregator: RelationshipAggregator | undefined;
+  private readonly receiptEnricher: ReceiptEnricher | undefined;
+  private readonly addressBackfiller: AddressBackfiller | undefined;
+  private readonly apiServer: ApiServer;
+  private readonly systemProbe: SystemProbe;
+  private readonly peakTracker: PeakTracker;
+  private readonly metricsHistory: MetricsHistory;
+  private readonly monitoringServer: MonitoringServer;
+
+  private readonly startables: ILifecycle[];
+  private shuttingDown = false;
+
+  constructor() {
+    // 1. Config (the only reader of process.env) + logger.
+    const { config, warnings } = loadConfig();
+    this.config = config;
+    this.logger = new ConsoleLogger({ level: config.logLevel, pretty: config.logPretty });
+    for (const warning of warnings) this.logger.warn(warning);
+
+    // Role split: heavy/continuous writes are spread across separate OS processes
+    // that share the same WAL file, so no subsystem blocks another's event loop.
+    //   - indexer:  DEX ingestion + rollups + pruners + monitor.
+    //   - explorer: full-block explorer core + receipt enricher + relationship agg.
+    //   - api:      read-only REST API.
+    //   - all:      legacy single process (everything).
+    // The explorer core is split off the DEX indexer because it can't keep pace
+    // with the sub-second block head while sharing an event loop with the poller
+    // and rollups; its own process lets it track the tip.
+    const runIndexer = config.role === "all" || config.role === "indexer";
+    const runApi = config.role === "all" || config.role === "api";
+    const runExplorer = config.role === "all" || config.role === "explorer";
+
+    // 2. Storage. Only the DEX indexer/all migrates on open (schema owner). The
+    // explorer + api processes open the same WAL file read-mostly and skip DDL to
+    // avoid two processes racing on CREATE/ALTER; the launcher staggers them after
+    // the indexer so the schema exists before their repositories prepare.
+    this.database = new Database(config.databasePath, this.logger, { migrate: runIndexer });
+    // Writer processes keep the WAL bounded with frequent non-blocking PASSIVE
+    // checkpoints (see Database.startCheckpointing). Readers (api) don't
+    // checkpoint. Jittered so two writers don't collide every interval.
+    if (runIndexer || runExplorer) {
+      this.database.startCheckpointing(10_000 + Math.floor(Math.random() * 3_000));
+    }
+    // DEX product tables (tokens/pairs/swaps/candles/…) live on SQLite (via a
+    // thin async adapter) or Postgres (its own write-optimized store), selected
+    // by DEX_DB_BACKEND. The `meta` watermarks always stay on SQLite. The pool is
+    // constructed here (sync); its async schema apply happens in start() via
+    // initDexStore(). Only writer roles migrate.
+    if (config.dexDbBackend === "postgres") {
+      if (!config.dexDatabaseUrl) {
+        throw new Error(
+          "DEX_DB_BACKEND=postgres requires DEX_DATABASE_URL (e.g. postgres://nest:nest@localhost:5432/nest)",
+        );
+      }
+      // Role-tuned pools: API stays small + statement_timeout; indexer gets more
+      // writers for ingest; explorer is write-heavy but separate.
+      const dexMax =
+        config.role === "api" ? 12 : config.role === "indexer" ? 24 : config.role === "explorer" ? 8 : 16;
+      this.pgDexDatabase = new PgDatabase(config.dexDatabaseUrl, this.logger, {
+        migrate: runIndexer,
+        schemaFile: "schema-dex.sql",
+        maxConnections: dexMax,
+        statementTimeoutMs: runApi && !runIndexer ? 8_000 : undefined,
+      });
+      this.repositories = createPgDexRepositories(this.pgDexDatabase, this.database);
+      this.logger.info("DEX tables backed by Postgres", { maxConnections: dexMax, role: config.role });
+    } else {
+      this.repositories = createSqliteDexAdapter(this.database);
+    }
+    // Normalized blockchain entities shared by Nest Explorer + Nest Maps. These
+    // can live on SQLite (shared nest.db, via a thin async adapter) or Postgres
+    // (its own write-optimized store), selected by EXPLORER_DB_BACKEND. Postgres
+    // lets the write-heavy explorer dataset escape SQLite's single-writer lock.
+    // The pool is constructed here (sync); its async schema apply + connectivity
+    // check happen in start() via initExplorerStore(). Only writer roles migrate.
+    if (config.explorer.dbBackend === "postgres") {
+      if (!config.explorer.databaseUrl) {
+        throw new Error(
+          "EXPLORER_DB_BACKEND=postgres requires EXPLORER_DATABASE_URL (e.g. postgres://nest:nest@localhost:5432/nest)",
+        );
+      }
+      const explorerMax =
+        config.role === "explorer" ? 20 : config.role === "api" ? 8 : 12;
+      this.pgDatabase = new PgDatabase(config.explorer.databaseUrl, this.logger, {
+        migrate: runExplorer,
+        maxConnections: explorerMax,
+        statementTimeoutMs: runApi && !runExplorer ? 8_000 : undefined,
+      });
+      this.explorerRepos = createPgExplorerRepositories(this.pgDatabase);
+      this.logger.info("Explorer tables backed by Postgres");
+    } else {
+      this.explorerRepos = createSqliteExplorerAdapter(this.database, this.repositories.meta);
+    }
+    const explorerRepos = this.explorerRepos;
+    const explorerChainId = config.chainId ?? 4663;
+
+    // 2b. Observability — a metrics collector (fed by the RPC client + API) and
+    // a host/process probe. Created before the components they observe.
+    const metrics = new Metrics();
+    const backfillTracker = new BackfillTracker();
+    // Aggregates swap-widget events pushed from the public web app (a separate
+    // process) so the ops dashboard can monitor live swap health under load.
+    const swapOps = new SwapOpsCollector({
+      uniswapApiRpsLimit: config.monitor.uniswapApiRpsLimit,
+    });
+    // Website + Nest API traffic (volume, top talkers, flood pressure).
+    const trafficOps = new TrafficOpsCollector();
+    this.systemProbe = new SystemProbe(this.logger);
+
+    // 3. Chain access (HTTP polling client + typed contract readers).
+    this.client = new HttpChainClient(
+      {
+        url: config.rpcUrl,
+        chainId: config.chainId,
+        maxConcurrency: config.indexer.rpcMaxConcurrency,
+        maxRps: config.indexer.rpcMaxRps,
+      },
+      this.logger,
+      metrics,
+    );
+    const contracts = new Contracts(this.client);
+    const dexscreenerLogos = new DexscreenerLogoService(
+      config.dexscreenerChainId,
+      config.dexscreenerLogoFallback,
+      this.logger,
+    );
+    if (config.dexscreenerLogoFallback) {
+      this.logger.info("DexScreener logo fallback enabled", { chainId: config.dexscreenerChainId });
+    }
+
+    // 4. Decoding stack.
+    const registry = new AbiRegistry(this.logger);
+    registerDefaultAbis(registry, this.logger);
+    const decoder = new LogDecoderService(registry, this.logger);
+
+    // 5. Domain services.
+    const tokenMetadata = new TokenMetadataService(
+      this.repositories.tokens,
+      contracts,
+      dexscreenerLogos,
+      this.logger,
+    );
+    const pairService = new PairService(
+      this.repositories.pairs,
+      tokenMetadata,
+      contracts,
+      this.logger,
+    );
+    const priceService = new PriceService(
+      this.repositories.pairs,
+      this.repositories.tokens,
+      config.dex,
+    );
+    const candleRollup = new CandleRollupService(this.repositories.candles);
+    const volumeRollup = new VolumeRollupService(this.repositories.pairHourly);
+    const traderRollup = new TraderRollupService(
+      this.repositories.traderStats,
+      this.repositories.pairs,
+      config.dex.wrappedNative,
+    );
+
+    // 6. Event routing + feature indexers (handlers that persist data).
+    const dispatcher = new EventDispatcher(this.logger);
+    this.featureIndexers = createFeatureIndexers({
+      repositories: this.repositories,
+      pairService,
+      priceService,
+      candleRollup,
+      volumeRollup,
+      traderRollup,
+      metrics,
+      logger: this.logger,
+    });
+
+    // Launch indexing (NOXA Fun) is enabled only when a factory is configured.
+    const trackedEvents: string[] = [...BASE_TRACKED_EVENTS];
+    let launchBackfiller: LaunchBackfiller | undefined;
+    if (config.launch.factories.length > 0) {
+      const launchIndexer = new LaunchIndexer(
+        this.repositories.launches,
+        pairService,
+        config.launch.factories,
+        this.logger,
+      );
+      this.featureIndexers.push(launchIndexer);
+      trackedEvents.push("TokenLaunched");
+      launchBackfiller = new LaunchBackfiller(
+        this.client,
+        decoder,
+        launchIndexer,
+        this.repositories.meta,
+        registry,
+        config.launch,
+        this.logger,
+        backfillTracker,
+      );
+    } else {
+      this.logger.warn("LAUNCH_FACTORY_ADDRESS not set — launches feed disabled");
+    }
+
+    for (const indexer of this.featureIndexers) dispatcher.register(indexer);
+
+    // 7. Ingestion (backfill + live tail via getLogs).
+    this.poller = new LogPoller(
+      this.client,
+      decoder,
+      dispatcher,
+      pairService,
+      this.repositories.meta,
+      registry,
+      config,
+      trackedEvents,
+      metrics,
+      this.logger,
+    );
+
+    // 8. Read API for the frontend.
+    const analytics = new AnalyticsService(this.repositories, priceService, config.dex, config.launch);
+    const logoEnrichment = new LogoEnrichmentService(
+      this.repositories.tokens,
+      dexscreenerLogos,
+      this.logger,
+      backfillTracker,
+    );
+
+    // 8a. Nest Explorer + Nest Maps shared read models (behind EXPLORER_ENABLED).
+    let explorerService: ExplorerService | undefined;
+    if (config.explorer.enabled) {
+      const labelService = new LabelService(
+        explorerRepos,
+        this.repositories.tokens,
+        this.repositories.pairs,
+        this.repositories.launches,
+        explorerChainId,
+        {
+          factories: config.dex.factories,
+          v3Factories: config.dex.v3Factories,
+          launchFactories: config.launch.factories,
+        },
+      );
+      void labelService.ensureSeeded().catch(() => {
+        /* best-effort public entity seed */
+      });
+      explorerService = new ExplorerService(
+        explorerRepos,
+        this.repositories.tokens,
+        this.repositories.pairs,
+        this.repositories.launches,
+        labelService,
+        this.client,
+        {
+          chainId: explorerChainId,
+          nativeSymbol: config.explorer.nativeSymbol,
+          maxGraphNodes: config.explorer.maxGraphNodes,
+          flags: {
+            explorer: config.explorer.enabled,
+            coreIndexer: config.explorer.coreIndexerEnabled,
+            internalTraces: config.explorer.internalTracesEnabled,
+            nft: config.explorer.nftEnabled,
+            readContract: config.explorer.readContractEnabled,
+            writeContract: config.explorer.writeContractEnabled,
+          },
+        },
+        this.logger,
+        priceService,
+      );
+    }
+
+    // 8b. Explorer normalized-data ingestion (behind EXPLORER_CORE_INDEXER_ENABLED).
+    if (config.explorer.coreIndexerEnabled) {
+      this.relationshipAggregator = new RelationshipAggregator(
+        explorerRepos,
+        { intervalMs: config.explorer.relIntervalMs, chunkBlocks: config.explorer.relChunkBlocks },
+        this.logger,
+      );
+      this.coreIndexer = new CoreIndexer(
+        this.client,
+        explorerRepos,
+        this.repositories.tokens,
+        {
+          chainId: explorerChainId,
+          confirmations: config.indexer.confirmations,
+          pollIntervalMs: config.indexer.pollIntervalMs,
+          maxBlocksPerTick: config.explorer.maxBlocksPerTick,
+          backfillBlocks: config.explorer.backfillBlocks,
+          historyBackfillBlocks: config.explorer.historyBackfillBlocks,
+          receiptConcurrency: config.explorer.receiptConcurrency,
+          blockConcurrency: config.explorer.blockConcurrency,
+          maxLagBlocks: config.explorer.maxLagBlocks,
+          resolveBytecode: config.explorer.resolveBytecode,
+          onHistoryRangePersisted: (from, to) =>
+            this.relationshipAggregator!.aggregateRange(from, to),
+        },
+        this.logger,
+      );
+      // Backfills gas used / fee / status that the fast log-based path leaves null,
+      // using whatever RPC budget the live indexer leaves free. Always wired when
+      // the Explorer indexer runs so the dashboard kill-switch stays available; the
+      // env flag only sets the DEFAULT state (paused when false) until an operator
+      // flips the toggle, which persists in the shared meta flag.
+      const activateLag = config.explorer.receiptBackfillMaxLagBlocks;
+      this.receiptEnricher = new ReceiptEnricher(
+        this.client,
+        explorerRepos,
+        {
+          intervalMs: config.explorer.receiptBackfillIntervalMs,
+          idleIntervalMs: Math.max(5000, config.explorer.receiptBackfillIntervalMs * 10),
+          batchBlocks: config.explorer.receiptBackfillBatchBlocks,
+          concurrency: config.explorer.receiptBackfillConcurrency,
+          activateLagBlocks: activateLag,
+          // Resume at `activateLag`, pause once ~3x beyond it (hysteresis).
+          deactivateLagBlocks: activateLag > 0 ? activateLag * 3 : 0,
+          defaultEnabled: config.explorer.receiptBackfillEnabled,
+        },
+        this.logger,
+      );
+    }
+
+    this.addressBackfiller =
+      config.explorer.enabled && config.explorer.addressBackfillEnabled
+        ? new AddressBackfiller(
+            this.coreIndexer,
+            this.relationshipAggregator,
+            explorerRepos.meta,
+            this.client,
+            {
+              enabled: true,
+              explorerApiUrl: config.explorer.explorerApiUrl,
+              explorerApiKey: config.explorer.explorerApiKey,
+              maxTxs: config.explorer.addressBackfillMaxTxs,
+              maxBlocks: config.explorer.addressBackfillMaxBlocks,
+              concurrency: config.explorer.addressBackfillConcurrency,
+              pollIntervalMs: 3000,
+            },
+            this.logger,
+          )
+        : undefined;
+
+    this.apiServer = new ApiServer(
+      config,
+      analytics,
+      logoEnrichment,
+      this.client,
+      this.logger,
+      metrics,
+      trafficOps,
+      explorerService,
+      this.addressBackfiller,
+    );
+
+    // 8b. Monitoring dashboard on a separate, loopback-only port.
+    // Tracks the treasury wallet's native + $NEST balances for the dashboard.
+    const treasuryTracker = new TreasuryTracker(
+      contracts,
+      this.client,
+      priceService,
+      config.treasury,
+      this.logger,
+    );
+    // Remembers the worst CPU/RAM/vCPU peaks and logs CPU spike episodes. Fed by
+    // the probe's ~2s sampling loop so short bursts are captured even when the
+    // dashboard isn't open, and persisted so peaks survive restarts.
+    this.peakTracker = new PeakTracker(this.database, this.logger);
+    this.systemProbe.onSample((process, system) => this.peakTracker.observe(process, system));
+    const metricsService = new MetricsService(
+      this.repositories,
+      this.client,
+      metrics,
+      this.systemProbe,
+      priceService,
+      backfillTracker,
+      swapOps,
+      trafficOps,
+      treasuryTracker,
+      this.peakTracker,
+      config,
+      this.logger,
+      config.explorer.enabled ? explorerRepos : null,
+    );
+    this.metricsHistory = new MetricsHistory(this.database, metricsService, config.monitor, this.logger);
+    // Dashboard kill-switch for receipt backfill, backed by the shared explorer-meta
+    // flag so the toggle (indexer process) reaches the enricher (explorer process).
+    const receiptBackfillControl: ReceiptBackfillControl = {
+      // Available whenever the Explorer ingestion engine runs; the toggle stays
+      // visible even when EXPLORER_RECEIPT_BACKFILL_ENABLED=false (it just shows OFF).
+      available: config.explorer.enabled && config.explorer.coreIndexerEnabled,
+      isEnabled: async () =>
+        resolveReceiptBackfillEnabled(
+          await explorerRepos.meta.get(META_RECEIPT_BACKFILL_ENABLED),
+          config.explorer.receiptBackfillEnabled,
+        ),
+      setEnabled: async (enabled) => {
+        await explorerRepos.meta.set(META_RECEIPT_BACKFILL_ENABLED, enabled ? "1" : "0");
+      },
+    };
+    // Runtime control to align the self-tracked RPC counter with the provider's
+    // own number (calls made before tracking began) or reset the period. Backed
+    // by a shared meta offset the aggregator adds to the summed per-role totals.
+    const readRpcRawTotal = async (): Promise<number> => {
+      let sum = 0;
+      for (const role of RPC_USAGE_ROLES) {
+        const raw = await explorerRepos.meta.get(`${RPC_USAGE_KEY_PREFIX}${role}`);
+        if (!raw) continue;
+        try {
+          const rec = JSON.parse(raw) as RpcUsageRecord;
+          if (Number.isFinite(rec.total)) sum += rec.total;
+        } catch {
+          // ignore malformed record
+        }
+      }
+      return sum;
+    };
+    const readRpcOffset = async (): Promise<number> => {
+      const raw = await explorerRepos.meta.get(RPC_USAGE_OFFSET);
+      const n = raw ? Number(raw) : 0;
+      return Number.isFinite(n) ? n : 0;
+    };
+    const rpcUsageControl: RpcUsageControl = {
+      available: true,
+      currentTotal: async () => Math.max(0, (await readRpcRawTotal()) + (await readRpcOffset())),
+      align: async (total) => {
+        const raw = await readRpcRawTotal();
+        await explorerRepos.meta.set(RPC_USAGE_OFFSET, String(Math.round(total - raw)));
+      },
+      reset: async () => {
+        const raw = await readRpcRawTotal();
+        await explorerRepos.meta.set(RPC_USAGE_OFFSET, String(-raw));
+        await explorerRepos.meta.set(RPC_USAGE_STARTED_AT, String(Date.now()));
+      },
+    };
+
+    this.monitoringServer = new MonitoringServer(
+      config.monitor,
+      metricsService,
+      this.metricsHistory,
+      swapOps,
+      trafficOps,
+      this.logger,
+      receiptBackfillControl,
+      rpcUsageControl,
+      new DbLookup(analytics, explorerService),
+      new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase),
+    );
+
+    // Fills in total supply for tokens indexed before supply tracking existed
+    // (needed for market cap / FDV). Runs in the background on startup.
+    const supplyBackfiller = new SupplyBackfiller(
+      this.repositories.tokens,
+      contracts,
+      this.client,
+      this.repositories.meta,
+      this.logger,
+      backfillTracker,
+    );
+    const logoBackfiller = new LogoBackfiller(
+      this.repositories.tokens,
+      contracts,
+      dexscreenerLogos,
+      this.client,
+      this.repositories.meta,
+      this.logger,
+      backfillTracker,
+    );
+    // Background write loop — indexer-side only (the API just reads logos).
+    if (runIndexer) {
+      logoEnrichment.startBackgroundBackfill(this.client, this.repositories.meta);
+    }
+
+    // Keeps Uniswap V3 pools' TVL + spot price fresh (V3 has no Sync event, so
+    // reserves cannot be derived from logs alone).
+    const v3Refresher = new V3StateRefresher(
+      this.repositories.pairs,
+      contracts,
+      config.dex.v3RefreshIntervalMs,
+      config.dex.v3RefreshMaxPools,
+      this.client,
+      this.repositories.meta,
+      this.logger,
+    );
+
+    // Bounds swap-table growth on this sub-second-block chain while retaining
+    // enough history for rolling stats (24h volume, etc.).
+    const swapPruner = new SwapPruner(
+      this.repositories.swaps,
+      config.indexer.swapRetentionHours,
+      this.repositories.meta,
+      this.logger,
+    );
+    const candlePruner = new CandlePruner(
+      this.repositories.candles,
+      config.indexer.candleFineRetentionDays,
+      this.logger,
+    );
+    const candleBackfiller = new CandleBackfiller(
+      this.repositories.swaps,
+      this.repositories.candles,
+      this.repositories.meta,
+      this.logger,
+      backfillTracker,
+    );
+    const pairHourlyBackfiller = new PairHourlyBackfiller(
+      this.repositories.swaps,
+      this.repositories.pairHourly,
+      this.repositories.meta,
+      this.logger,
+      backfillTracker,
+    );
+    const traderBackfiller = new TraderBackfiller(
+      this.repositories.swaps,
+      this.repositories.traderStats,
+      this.repositories.pairs,
+      this.repositories.meta,
+      config.dex.wrappedNative,
+      this.logger,
+      backfillTracker,
+    );
+    const swapArchiveBackfiller = new SwapArchiveBackfiller(
+      this.client,
+      decoder,
+      this.repositories.swaps,
+      this.repositories.swapArchive,
+      this.repositories.traderStats,
+      this.repositories.pairs,
+      this.repositories.meta,
+      config.dex.wrappedNative,
+      config.indexer.backfillBlocks,
+      this.logger,
+      backfillTracker,
+    );
+    const pairHourlyPruner = new PairHourlyPruner(
+      this.repositories.pairHourly,
+      config.indexer.hourlyStatsRetentionDays,
+      this.logger,
+    );
+    const tokenListingService = new TokenListingService(this.repositories, priceService, config.dex);
+    const tokenListingRefresher = new TokenListingRefresher(
+      tokenListingService,
+      config.indexer.tokenListingRefreshMs,
+      this.logger,
+      backfillTracker,
+    );
+
+    // What this process actually starts depends on its role. In "all" the API +
+    // monitor start *before* the live poller because catch-up indexing is
+    // sync-SQLite heavy and would otherwise starve Express; when split, the API
+    // runs in its own process so that ordering no longer matters.
+    // The system probe starts first so CPU/event-loop sampling is warm.
+    // Self-tracked RPC usage: every process flushes its own chain-client call
+    // count to the shared meta store under its role key, so the dashboard can
+    // sum usage across processes and project it against the monthly provider
+    // cap. One reporter per process (keyed by role) → no double counting.
+    const rpcUsageReporter = new RpcUsageReporter(config.role, metrics, explorerRepos.meta, this.logger);
+
+    const apiStartables: ILifecycle[] = runApi ? [this.apiServer] : [];
+    const indexerStartables: ILifecycle[] = runIndexer
+      ? [
+          this.systemProbe,
+          this.peakTracker,
+          ...this.featureIndexers,
+          this.monitoringServer,
+          this.metricsHistory,
+          this.poller,
+          supplyBackfiller,
+          logoBackfiller,
+          v3Refresher,
+          swapPruner,
+          candlePruner,
+          candleBackfiller,
+          pairHourlyPruner,
+          pairHourlyBackfiller,
+          traderBackfiller,
+          swapArchiveBackfiller,
+          tokenListingRefresher,
+          treasuryTracker,
+          ...(launchBackfiller ? [launchBackfiller] : []),
+        ]
+      : [];
+    // Full-block explorer ingestion — its own process (or part of "all") so it
+    // can track the sub-second block head without competing with the DEX poller.
+    const explorerStartables: ILifecycle[] = runExplorer
+      ? [
+          ...(this.coreIndexer ? [this.coreIndexer] : []),
+          ...(this.relationshipAggregator ? [this.relationshipAggregator] : []),
+          ...(this.receiptEnricher ? [this.receiptEnricher] : []),
+          ...(this.addressBackfiller && this.coreIndexer ? [this.addressBackfiller] : []),
+        ]
+      : [];
+
+    // Start the API before indexers in single-process mode (see note above).
+    // The RPC usage reporter runs in every role so all processes' calls count.
+    this.startables = [...apiStartables, ...indexerStartables, ...explorerStartables, rpcUsageReporter];
+  }
+
+  public async start(): Promise<void> {
+    this.logger.info("Starting Nest backend", { role: this.config.role, port: this.config.port });
+
+    // Sanity-check the chain connection (non-fatal).
+    try {
+      const net = await this.client.getNetwork();
+      this.logger.info("Connected to chain", { chainId: net.chainId, name: net.name });
+      if (this.config.chainId !== undefined && net.chainId !== this.config.chainId) {
+        this.logger.warn("Chain id mismatch", {
+          expected: this.config.chainId,
+          actual: net.chainId,
+        });
+      }
+    } catch (err) {
+      this.logger.error("Could not reach RPC on startup (will keep retrying)", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    // Bring the DEX Postgres store online (connectivity + schema apply) before any
+    // repository read/write. No-op on the SQLite default.
+    if (this.pgDexDatabase) {
+      await this.pgDexDatabase.init();
+    }
+
+    // Bring the explorer datastore online (Postgres connectivity + schema apply,
+    // plus the one-time token_balances seed) before any explorer component starts.
+    await this.initExplorerStore();
+
+    for (const startable of this.startables) {
+      await startable.start();
+    }
+
+    this.registerSignalHandlers();
+    const runApi = this.config.role === "all" || this.config.role === "api";
+    const runIndexer = this.config.role === "all" || this.config.role === "indexer";
+    this.logger.info("Nest backend running", {
+      role: this.config.role,
+      api: runApi ? `http://localhost:${this.config.port}/api` : `disabled (${this.config.role} role)`,
+      dashboard:
+        runIndexer && this.config.monitor.enabled
+          ? `http://${this.config.monitor.host}:${this.config.monitor.port}`
+          : "disabled",
+    });
+  }
+
+  public async stop(): Promise<void> {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+    this.logger.info("Shutting down");
+
+    for (const startable of [...this.startables].reverse()) {
+      try {
+        await startable.stop();
+      } catch (err) {
+        this.logger.error("Error while stopping component", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    for (const pool of [this.pgDatabase, this.pgDexDatabase]) {
+      if (!pool) continue;
+      try {
+        await pool.close();
+      } catch (err) {
+        this.logger.error("Error while closing Postgres pool", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    this.database.close();
+    this.logger.info("Shutdown complete");
+  }
+
+  /**
+   * Prepare the explorer datastore. On Postgres this checks connectivity and (for
+   * writer roles) applies the explorer schema. On both backends it performs the
+   * one-time token_balances seed so top-holder reads are indexed lookups. The
+   * backfill is a no-op on a fresh Postgres cutover (nothing to seed yet) — the
+   * indexer cold-starts from head and incremental maintenance keeps it current.
+   */
+  private async initExplorerStore(): Promise<void> {
+    if (this.pgDatabase) {
+      await this.pgDatabase.init();
+    }
+
+    const runExplorer = this.config.role === "all" || this.config.role === "explorer";
+    const TOKEN_BALANCES_BACKFILLED = "explorer:token_balances_backfilled";
+    if (
+      runExplorer &&
+      this.config.explorer.coreIndexerEnabled &&
+      !(await this.explorerRepos.meta.get(TOKEN_BALANCES_BACKFILLED))
+    ) {
+      // Non-fatal: a transient lock (e.g. a dev tsx-watch restart that briefly
+      // overlaps two processes) must not crash startup. Leave the flag unset so it
+      // retries on the next clean start; incremental maintenance keeps new
+      // transfers correct in the meantime.
+      try {
+        const t0 = Date.now();
+        const rows = await this.explorerRepos.tokenTransfers.backfillBalances();
+        await this.explorerRepos.meta.set(TOKEN_BALANCES_BACKFILLED, "1");
+        this.logger.info("Backfilled token_balances", { rows, ms: Date.now() - t0 });
+      } catch (err) {
+        this.logger.warn("token_balances backfill deferred", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  private registerSignalHandlers(): void {
+    const shutdown = (signal: string) => {
+      this.logger.info("Received signal", { signal });
+      this.stop()
+        .then(() => process.exit(0))
+        .catch(() => process.exit(1));
+    };
+
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    process.on("unhandledRejection", (reason) => {
+      this.logger.error("Unhandled promise rejection", {
+        reason: reason instanceof Error ? reason.message : String(reason),
+      });
+    });
+    process.on("uncaughtException", (err) => {
+      this.logger.error("Uncaught exception", { error: err.message });
+    });
+  }
+}

@@ -5,21 +5,23 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Screener", icon: "moon" },
+  { href: "/my-nest", label: "My Nest", icon: "nest" },
+  { href: "/screener", label: "Nest Screener", icon: "moon" },
+  { href: "/launches", label: "New Pairs", icon: "rocket" },
   { href: "/trending", label: "Trending", icon: "flame" },
   { href: "/gainers-losers", label: "Gainers & Losers", icon: "arrowupdown" },
+  { href: "/defi", label: "Liquidity Pools", icon: "defi" },
   { href: "/multichart", label: "Multi Charts", icon: "chart" },
-  { href: "/launches", label: "New Pairs", icon: "rocket" },
   { href: "/live-feed", label: "Live Feed", icon: "globe" },
-  { href: "/watchlist", label: "Watchlist", icon: "star" },
-  { href: "/wallet", label: "Moonfolio", icon: "wallet" },
+  { href: "/bridge-monitor", label: "Bridge Monitor", icon: "bridge" },
+  { href: "/explorer", label: "Nest Explorer", icon: "explorer" },
+  { href: "/nestmaps", label: "Nest Maps", icon: "crosshair" },
+  { href: "/watchlist", label: "Favorites", icon: "star" },
+  { href: "/wallet", label: "Nestfolio", icon: "wallet" },
   { href: "/notifications", label: "Notifications", icon: "bell" },
   { href: "/airdrop", label: "Air Drop", icon: "parachute" },
-  { href: "/defi", label: "DeFi Staking", icon: "defi" },
-  { href: "/bridge-monitor", label: "Bridge Monitor", icon: "bridge" },
-  { href: "/bubblemaps", label: "Bubble Maps", icon: "bubbles" },
+  { href: "/staking", label: "Staking", icon: "staking" },
   { href: "/dex-boost", label: "DEX Boost", icon: "flame-boost" },
-  { href: "/setup", label: "Setup", icon: "settings" },
 ] as const;
 
 function NavIcon({ icon }: { icon: string }) {
@@ -84,6 +86,14 @@ function NavIcon({ icon }: { icon: string }) {
           <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
         </svg>
       );
+    case "explorer":
+      return (
+        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="11" cy="11" r="8" />
+          <path d="m21 21-4.3-4.3" />
+          <path d="M11 7.5 9.3 11 7.5 11m3.5 5.5 1.7-3.5 1.8 0" opacity="0.6" />
+        </svg>
+      );
     case "crosshair":
       return (
         <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -145,20 +155,47 @@ function NavIcon({ icon }: { icon: string }) {
     case "defi":
       return (
         <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+          <path d="M7 20h10" />
+          <path d="M10 20c5.5-2.5.8-6.4 3-10" />
+          <path d="M9.5 9.4c1.1.8 1.8 2.2 2.3 3.7-2 .4-3.5.4-4.8-.3-1.2-.6-2.3-1.9-3-4.2 2.8-.5 4.4 0 5.5.8z" />
+          <path d="M14.1 6a7 7 0 0 0-1.1 4c1.9-.1 3.3-.6 4.3-1.4 1-1 1.6-2.3 1.7-4.6-2.7.1-4 1-4.9 2z" />
+        </svg>
+      );
+    case "staking":
+      return (
+        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <path d="M16 8h-6a2 2 0 0 0 0 4h4a2 2 0 0 1 0 4H8" />
+          <path d="M12 6v2" />
+          <path d="M12 16v2" />
         </svg>
       );
     case "bridge":
       return (
         <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M4 20V10" />
-          <path d="M20 20V10" />
-          <path d="M2 20h20" />
-          <path d="M4 10c0-4 3.5-7 8-7s8 3 8 7" />
-          <path d="M9 20v-5" />
-          <path d="M15 20v-5" />
-          <path d="M4 15h16" />
+          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+        </svg>
+      );
+    case "nest":
+      return (
+        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 14c2.2-2.5 5.4-4 9-4s6.8 1.5 9 4" />
+          <path d="M4.5 16.5c1.8 2.8 4.5 4.5 7.5 4.5s5.7-1.7 7.5-4.5" />
+          <path d="M6 12.5c1.6-1.1 3.7-1.7 6-1.7s4.4.6 6 1.7" />
+          <path d="M5 10.5l-1.5-2.5" />
+          <path d="M19 10.5l1.5-2.5" />
+          <path d="M9.5 9.2 8.5 7" />
+          <path d="M14.5 9.2 15.5 7" />
+          <ellipse cx="10.2" cy="13.2" rx="1.5" ry="1.9" />
+          <ellipse cx="13.8" cy="13.2" rx="1.5" ry="1.9" />
+        </svg>
+      );
+    case "swap":
+      return (
+        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M7 4v13" /><path d="M3.5 7.5 7 4l3.5 3.5" />
+          <path d="M17 20V7" /><path d="M20.5 16.5 17 20l-3.5-3.5" />
         </svg>
       );
     case "settings":
@@ -182,7 +219,7 @@ export function Sidebar() {
   // Avoid hydration mismatch — render a static shell on the server
   if (!mounted) {
     return (
-      <aside className="fixed left-0 top-0 z-40 hidden md:flex h-screen w-14 flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 overflow-hidden" />
+      <aside className="fixed left-0 top-0 z-40 hidden md:flex h-screen w-14 flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 overflow-x-hidden overflow-y-auto scrollbar-none" />
     );
   }
 
@@ -190,7 +227,7 @@ export function Sidebar() {
     <aside
       onMouseEnter={() => setExpanded(true)}
       onMouseLeave={() => setExpanded(false)}
-      className={`fixed left-0 top-0 z-40 hidden md:flex h-screen flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 transition-[width] duration-200 ease-in-out overflow-hidden ${
+      className={`fixed left-0 top-0 z-40 hidden md:flex h-screen flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 transition-[width] duration-200 ease-in-out overflow-x-hidden overflow-y-auto scrollbar-none ${
         expanded ? "w-44" : "w-14"
       }`}
     >
@@ -221,6 +258,38 @@ export function Sidebar() {
           </Link>
         );
       })}
+
+      {/* Bottom-pinned links */}
+      <div className="mt-auto flex flex-col gap-1 border-t border-border/50 pt-2 mx-2">
+        {(() => {
+          const socialsActive = pathname === "/socials";
+          return (
+            <Link
+              href="/socials"
+              title="Socials & Contact"
+              className={`flex h-10 items-center gap-3 rounded-lg transition-colors px-2 shrink-0 ${
+                socialsActive
+                  ? "bg-primary/15 text-primary"
+                  : "text-muted-foreground hover:bg-primary/10 hover:text-primary"
+              }`}
+            >
+              <span className="flex h-6 w-6 items-center justify-center shrink-0">
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="2" y="4" width="20" height="16" rx="2" />
+                  <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+                </svg>
+              </span>
+              <span
+                className={`text-xs font-medium whitespace-nowrap transition-opacity duration-200 ${
+                  expanded ? "opacity-100" : "opacity-0"
+                }`}
+              >
+                Socials
+              </span>
+            </Link>
+          );
+        })()}
+      </div>
     </aside>
   );
 }

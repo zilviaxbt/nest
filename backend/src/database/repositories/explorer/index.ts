@@ -1,0 +1,83 @@
+import type { Database } from "../../Database";
+import { AddressRepository } from "./AddressRepository";
+import { BlockRepository } from "./BlockRepository";
+import { ContractCreationRepository } from "./ContractCreationRepository";
+import { LabelRepository } from "./LabelRepository";
+import { LogRepository } from "./LogRepository";
+import { NativeTransferRepository } from "./NativeTransferRepository";
+import { RelationshipRepository } from "./RelationshipRepository";
+import { TokenTransferRepository } from "./TokenTransferRepository";
+import { TransactionRepository } from "./TransactionRepository";
+
+export {
+  AddressRepository,
+  BlockRepository,
+  ContractCreationRepository,
+  LabelRepository,
+  LogRepository,
+  NativeTransferRepository,
+  RelationshipRepository,
+  TokenTransferRepository,
+  TransactionRepository,
+};
+export type { TxDirection, TxReceiptData } from "./TransactionRepository";
+export type {
+  IExplorerRepositories,
+  IExplorerMeta,
+  IBlockRepository,
+  ITransactionRepository,
+  ILogRepository,
+  ITokenTransferRepository,
+  INativeTransferRepository,
+  IContractCreationRepository,
+  IRelationshipRepository,
+  IAddressRepository,
+  ILabelRepository,
+  RelTxAgg,
+  RelTransferAgg,
+} from "./IExplorerRepositories";
+export { createSqliteExplorerAdapter } from "./SqliteExplorerAdapter";
+export { createPgExplorerRepositories } from "./PgExplorerRepositories";
+
+/** The set of repositories that back Nest Explorer + Nest Maps. */
+export interface ExplorerRepositories {
+  readonly blocks: BlockRepository;
+  readonly transactions: TransactionRepository;
+  readonly logs: LogRepository;
+  readonly tokenTransfers: TokenTransferRepository;
+  readonly nativeTransfers: NativeTransferRepository;
+  readonly contractCreations: ContractCreationRepository;
+  readonly relationships: RelationshipRepository;
+  readonly addresses: AddressRepository;
+  readonly labels: LabelRepository;
+  /**
+   * Run `fn` inside a single SQLite transaction. Lets a caller batch many
+   * per-repository writes (each of which is itself a small transaction) into one
+   * commit — better-sqlite3 nests these via savepoints. This collapses a block
+   * window's ~7-writes-per-block into a single write-lock acquisition, which is
+   * what lets the explorer core indexer keep pace with the head now that it runs
+   * as its own process contending with the DEX indexer for the WAL writer lock.
+   */
+  readonly transaction: <T>(fn: () => T) => T;
+}
+
+/** Construct the explorer repository set from a Database. */
+export function createExplorerRepositories(database: Database): ExplorerRepositories {
+  const db = database.db;
+  // Pre-built generic transaction wrapper. Calling it runs `fn` in a transaction;
+  // if already inside one (e.g. a repo's own upsertMany transaction), better-sqlite3
+  // transparently uses a SAVEPOINT, so nesting is safe.
+  const runInTx = db.transaction((fn: () => unknown): unknown => fn());
+  return {
+    blocks: new BlockRepository(db),
+    transactions: new TransactionRepository(db),
+    logs: new LogRepository(db),
+    tokenTransfers: new TokenTransferRepository(db),
+    nativeTransfers: new NativeTransferRepository(db),
+    contractCreations: new ContractCreationRepository(db),
+    relationships: new RelationshipRepository(db),
+    addresses: new AddressRepository(db),
+    labels: new LabelRepository(db),
+    transaction: <T>(fn: () => T): T => runInTx(fn) as T,
+  };
+}

@@ -1,0 +1,21 @@
+[Unit]
+Description=Nest explorer core indexer (NEST_ROLE=explorer)
+After=network-online.target postgresql.service nest-indexer.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nest
+WorkingDirectory=/opt/nest/backend
+EnvironmentFile=/etc/nest/backend.env
+Environment=NODE_ENV=production
+Environment=NEST_ROLE=explorer
+ExecStart=/usr/bin/node dist/index.js
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+# Explorer process is memory-heavier during history backfill / live ingest.
+MemoryMax=3G
+
+[Install]
+WantedBy=multi-user.target

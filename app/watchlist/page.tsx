@@ -1,7 +1,7 @@
 import { WatchlistClient } from "./WatchlistClient";
 
 export const metadata = {
-  title: "Watchlist | MoonWatcher",
+  title: "Watchlist | Nest",
 };
 
 export default function WatchlistPage() {

@@ -1,0 +1,216 @@
+import express, { type Request, type Response, type NextFunction, type Router } from "express";
+
+import type { ILogger } from "../interfaces";
+import type { ExplorerService } from "../services/ExplorerService";
+import type { AddressBackfiller } from "../indexers/core/AddressBackfiller";
+
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+
+function limitOf(req: Request, fallback: number, max: number): number {
+  const raw = Number.parseInt(String(req.query.limit ?? ""), 10);
+  if (Number.isNaN(raw) || raw <= 0) return fallback;
+  return Math.min(raw, max);
+}
+
+function cursorOf(req: Request): number | undefined {
+  const raw = Number.parseInt(String(req.query.cursor ?? ""), 10);
+  return Number.isNaN(raw) || raw < 0 ? undefined : raw;
+}
+
+function wrap(fn: (req: Request, res: Response) => Promise<unknown> | unknown) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(fn(req, res)).catch(next);
+  };
+}
+
+/**
+ * Builds the `/api/explorer` router. Input is strictly validated (regex for
+ * hashes/addresses, bounded limits, numeric cursors, allowlisted directions) and
+ * internal errors are never leaked to clients.
+ */
+export function createExplorerRouter(
+  service: ExplorerService,
+  logger: ILogger,
+  addressBackfiller?: AddressBackfiller,
+): Router {
+  const r = express.Router();
+  const log = logger.child("explorer-api");
+
+  r.get("/health", wrap(async (_req, res) => res.json(await service.health())));
+  r.get("/overview", wrap(async (_req, res) => res.json(await service.overview())));
+
+  r.get("/blocks", wrap(async (req, res) => {
+    res.json(await service.listBlocks(limitOf(req, 25, 100), cursorOf(req)));
+  }));
+
+  r.get("/blocks/:id", wrap(async (req, res) => {
+    const id = String(req.params.id);
+    if (!HASH_RE.test(id) && !/^\d+$/.test(id)) return res.status(400).json({ error: "invalid block id" });
+    const block = await service.getBlock(id);
+    if (!block) return res.status(404).json({ error: "block not found" });
+    return res.json(block);
+  }));
+
+  r.get("/transactions", wrap(async (req, res) => {
+    res.json(await service.listTransactions(limitOf(req, 25, 100), cursorOf(req)));
+  }));
+
+  r.get("/transactions/:hash", wrap(async (req, res) => {
+    const hash = String(req.params.hash);
+    if (!HASH_RE.test(hash)) return res.status(400).json({ error: "invalid tx hash" });
+    const tx = await service.getTransaction(hash);
+    if (!tx) return res.status(404).json({ error: "transaction not found" });
+    return res.json(tx);
+  }));
+
+  const requireAddress = (req: Request, res: Response): string | null => {
+    const a = String(req.params.address);
+    if (!ADDRESS_RE.test(a)) {
+      res.status(400).json({ error: "invalid address" });
+      return null;
+    }
+    return a.toLowerCase();
+  };
+
+  r.get("/addresses/:address", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const detail = await service.getAddress(a);
+    const backfill = addressBackfiller ? await addressBackfiller.getStatus(a) : undefined;
+    res.json(backfill ? { ...detail, backfill } : detail);
+  }));
+
+  r.post("/addresses/:address/backfill", express.json({ limit: "1kb" }), wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    if (!addressBackfiller) {
+      res.status(409).json({ error: "address backfill is not enabled in this deployment" });
+      return;
+    }
+    const detail = await service.getAddress(a);
+    if (detail.transactionCount > 0 || detail.firstSeenTs) {
+      res.json({ backfill: await addressBackfiller.getStatus(a), skipped: true });
+      return;
+    }
+    const backfill = await addressBackfiller.enqueue(a);
+    res.json({ backfill });
+  }));
+
+  r.get("/addresses/:address/backfill", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    if (!addressBackfiller) {
+      res.status(409).json({ error: "address backfill is not enabled in this deployment" });
+      return;
+    }
+    res.json({ backfill: await addressBackfiller.getStatus(a) });
+  }));
+
+  r.get("/addresses/:address/transactions", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const dir = String(req.query.direction ?? "all");
+    const direction = dir === "from" || dir === "to" ? dir : "all";
+    res.json(await service.addressTransactions(a, direction, limitOf(req, 25, 100), cursorOf(req)));
+  }));
+
+  r.get("/addresses/:address/transfers", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.addressTransfers(a, limitOf(req, 25, 100), cursorOf(req)));
+  }));
+
+  r.get("/addresses/:address/counterparties", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.addressCounterparties(a, limitOf(req, 25, 100)));
+  }));
+
+  r.get("/addresses/:address/tokens", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.addressTokens(a, limitOf(req, 50, 200)));
+  }));
+
+  r.get("/addresses/:address/graph", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const dir = String(req.query.direction ?? "all");
+    const direction = dir === "in" || dir === "out" ? dir : "all";
+    res.json(
+      await service.addressGraph(a, {
+        direction,
+        maxNodes: limitOf(req, 40, 150),
+        minInteractions: Math.max(0, Number.parseInt(String(req.query.minInteractions ?? "0"), 10) || 0),
+      }),
+    );
+  }));
+
+  r.get("/tokens/:address", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const token = await service.getToken(a);
+    if (!token) return res.status(404).json({ error: "token not found" });
+    return res.json(token);
+  }));
+
+  r.get("/tokens/:address/transfers", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.tokenTransfers(a, limitOf(req, 25, 100), cursorOf(req)));
+  }));
+
+  r.get("/tokens/:address/holders", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.tokenHolders(a, limitOf(req, 50, 200)));
+  }));
+
+  r.get("/tokens/:address/holder-graph", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.tokenHolderGraph(a, { maxNodes: limitOf(req, 40, 150) }));
+  }));
+
+  // Bubble map: top holders + inter-holder funding/transfer edges. Populated only
+  // when full-block ingestion (EXPLORER_CORE_INDEXER_ENABLED) is running.
+  r.get("/tokens/:address/bubble-map", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.tokenBubbleMap(a, { maxNodes: limitOf(req, 60, 150) }));
+  }));
+
+  r.get("/contracts/:address", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const c = await service.getContract(a);
+    if (!c) return res.status(404).json({ error: "contract not found" });
+    return res.json(c);
+  }));
+
+  r.get("/pools/:address", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const p = await service.getPool(a);
+    if (!p) return res.status(404).json({ error: "pool not found" });
+    return res.json(p);
+  }));
+
+  r.get("/node/:address", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.node(a));
+  }));
+
+  r.get("/search", wrap(async (req, res) => {
+    res.json(await service.search(String(req.query.q ?? ""), limitOf(req, 10, 25)));
+  }));
+
+  r.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    log.error("Explorer request failed", { error: err instanceof Error ? err.message : String(err) });
+    res.status(500).json({ error: "internal error" });
+  });
+
+  return r;
+}

@@ -1,0 +1,201 @@
+import type { Database } from "../../Database";
+import type { IMetaRepository } from "../../../interfaces";
+import { createExplorerRepositories } from "./index";
+import type { IExplorerMeta, IExplorerRepositories } from "./IExplorerRepositories";
+
+/**
+ * Adapts the synchronous better-sqlite3 explorer repositories to the async
+ * {@link IExplorerRepositories} contract. Every method just forwards to the sync
+ * repo and resolves — the actual DB work is still synchronous, so this adds no
+ * real latency; it only lets the same consumers run against either SQLite or
+ * Postgres. This is the rollback-safe default (`EXPLORER_DB_BACKEND=sqlite`).
+ *
+ * Explorer watermarks stay in the shared SQLite `meta` table (via the DEX
+ * {@link IMetaRepository}), so switching to this adapter preserves existing
+ * indexer progress.
+ */
+class SqliteExplorerMeta implements IExplorerMeta {
+  constructor(private readonly meta: IMetaRepository) {}
+  public async get(key: string): Promise<string | undefined> {
+    return this.meta.get(key);
+  }
+  public async set(key: string, value: string): Promise<void> {
+    this.meta.set(key, value);
+  }
+  public async getNumber(key: string): Promise<number | undefined> {
+    return this.meta.getNumber(key);
+  }
+  public async setNumber(key: string, value: number): Promise<void> {
+    this.meta.setNumber(key, value);
+  }
+}
+
+export function createSqliteExplorerAdapter(
+  database: Database,
+  meta: IMetaRepository,
+): IExplorerRepositories {
+  const sync = createExplorerRepositories(database);
+  const db = database.db;
+
+  // Relationship-aggregation reads that previously lived inline in the
+  // RelationshipAggregator (which held its own prepared statements on `db`).
+  // Prepared once here so the aggregator can stay backend-agnostic.
+  const nextDataStmt = db.prepare(
+    `SELECT MIN(block_number) AS lo FROM transactions WHERE block_number >= @from`,
+  );
+  const txAggStmt = db.prepare(`
+    SELECT from_addr AS src, to_addr AS dst,
+           COUNT(*) AS tx,
+           SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS success,
+           SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) AS fail,
+           SUM(CAST(value AS REAL)) AS nativeVal,
+           SUM(CASE WHEN input != '0x' THEN 1 ELSE 0 END) AS calls,
+           MIN(ts) AS firstTs, MAX(ts) AS lastTs
+    FROM transactions
+    WHERE block_number BETWEEN @from AND @to AND to_addr IS NOT NULL
+    GROUP BY from_addr, to_addr
+  `);
+  const ttAggStmt = db.prepare(`
+    SELECT from_addr AS src, to_addr AS dst,
+           COUNT(*) AS tt, MIN(ts) AS firstTs, MAX(ts) AS lastTs
+    FROM token_transfers
+    WHERE block_number BETWEEN @from AND @to AND from_addr != to_addr
+    GROUP BY from_addr, to_addr
+  `);
+
+  const adapter: IExplorerRepositories = {
+    blocks: {
+      upsert: async (b) => {
+        sync.blocks.upsert(b);
+      },
+      upsertMany: async (bs) => {
+        sync.blocks.upsertMany(bs);
+      },
+      getByNumber: async (n) => sync.blocks.getByNumber(n),
+      getByHash: async (h) => sync.blocks.getByHash(h),
+      latest: async (limit, before) => sync.blocks.latest(limit, before),
+      count: async () => sync.blocks.count(),
+      maxNumber: async () => sync.blocks.maxNumber(),
+      minNumber: async () => sync.blocks.minNumber(),
+      countInRange: async (from, to) => sync.blocks.countInRange(from, to),
+    },
+    transactions: {
+      upsert: async (tx) => {
+        sync.transactions.upsert(tx);
+      },
+      upsertMany: async (txs) => {
+        sync.transactions.upsertMany(txs);
+      },
+      get: async (h) => sync.transactions.get(h),
+      latest: async (limit, before) => sync.transactions.latest(limit, before),
+      byBlock: async (n, limit) => sync.transactions.byBlock(n, limit),
+      byAddress: async (a, dir, limit, before) => sync.transactions.byAddress(a, dir, limit, before),
+      count: async () => sync.transactions.count(),
+      countForAddress: async (a) => sync.transactions.countForAddress(a),
+      countMissingReceipts: async () => sync.transactions.countMissingReceipts(),
+      blocksMissingReceipts: async (limit) => sync.transactions.blocksMissingReceipts(limit),
+      setReceiptData: async (rows) => {
+        sync.transactions.setReceiptData(rows);
+      },
+    },
+    logs: {
+      upsertMany: async (rows) => {
+        sync.logs.upsertMany(rows);
+      },
+      byTx: async (h) => sync.logs.byTx(h),
+      byAddress: async (a, limit, before) => sync.logs.byAddress(a, limit, before),
+    },
+    tokenTransfers: {
+      upsertMany: async (rows) => {
+        sync.tokenTransfers.upsertMany(rows);
+      },
+      backfillBalances: async () => sync.tokenTransfers.backfillBalances(),
+      byTx: async (h) => sync.tokenTransfers.byTx(h),
+      byToken: async (t, limit, before) => sync.tokenTransfers.byToken(t, limit, before),
+      byAddress: async (a, limit, before) => sync.tokenTransfers.byAddress(a, limit, before),
+      countByToken: async (t) => sync.tokenTransfers.countByToken(t),
+      count: async () => sync.tokenTransfers.count(),
+      topHolders: async (t, limit) => sync.tokenTransfers.topHolders(t, limit),
+      holderCount: async (t) => sync.tokenTransfers.holderCount(t),
+      walletTokens: async (a, limit) => sync.tokenTransfers.walletTokens(a, limit),
+      firstInboundByToken: async (t, limit) => sync.tokenTransfers.firstInboundByToken(t, limit),
+    },
+    nativeTransfers: {
+      upsertMany: async (rows) => {
+        sync.nativeTransfers.upsertMany(rows);
+      },
+      count: async () => sync.nativeTransfers.count(),
+      byTx: async (h) => sync.nativeTransfers.byTx(h),
+      byAddress: async (a, limit, before) => sync.nativeTransfers.byAddress(a, limit, before),
+    },
+    contractCreations: {
+      count: async () => sync.contractCreations.count(),
+      unresolved: async (limit) => sync.contractCreations.unresolved(limit),
+      setResolved: async (addr, hash, isProxy, impl) => {
+        sync.contractCreations.setResolved(addr, hash, isProxy, impl);
+      },
+      upsert: async (cc) => {
+        sync.contractCreations.upsert(cc);
+      },
+      upsertMany: async (rows) => {
+        sync.contractCreations.upsertMany(rows);
+      },
+      get: async (addr) => sync.contractCreations.get(addr),
+      byCreator: async (creator, limit) => sync.contractCreations.byCreator(creator, limit),
+    },
+    relationships: {
+      applyDeltas: async (deltas) => {
+        sync.relationships.applyDeltas(deltas);
+      },
+      outbound: async (a, limit) => sync.relationships.outbound(a, limit),
+      inbound: async (a, limit) => sync.relationships.inbound(a, limit),
+      countCounterparties: async (a) => sync.relationships.countCounterparties(a),
+      count: async () => sync.relationships.count(),
+      nextDataBlock: async (from) => {
+        const row = nextDataStmt.get({ from }) as { lo: number | null };
+        return row.lo ?? null;
+      },
+      aggregateTxRange: async (from, to) =>
+        txAggStmt.all({ from, to }) as import("./IExplorerRepositories").RelTxAgg[],
+      aggregateTransferRange: async (from, to) =>
+        ttAggStmt.all({ from, to }) as import("./IExplorerRepositories").RelTransferAgg[],
+    },
+    addresses: {
+      touchMany: async (touches) => {
+        sync.addresses.touchMany(touches);
+      },
+      get: async (a) => sync.addresses.get(a),
+      upsertEntity: async (e) => {
+        sync.addresses.upsertEntity(e);
+      },
+      getEntity: async (a) => sync.addresses.getEntity(a),
+    },
+    labels: {
+      upsert: async (label) => {
+        sync.labels.upsert(label);
+      },
+      forAddress: async (a) => sync.labels.forAddress(a),
+      forAddresses: async (addrs) => sync.labels.forAddresses(addrs),
+    },
+    meta: new SqliteExplorerMeta(meta),
+    transaction: async <T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> => {
+      // Manual BEGIN/COMMIT (not db.transaction, which requires a sync fn). The
+      // adapter's writes run synchronously during fn's microtask chain, so no
+      // other macrotask (e.g. the poller) interleaves before COMMIT. Nested
+      // per-repo db.transaction() calls detect the open transaction and use a
+      // SAVEPOINT, so batching still collapses a window into one write lock.
+      const alreadyOpen = db.inTransaction;
+      if (!alreadyOpen) db.exec("BEGIN");
+      try {
+        const out = await fn(adapter);
+        if (!alreadyOpen) db.exec("COMMIT");
+        return out;
+      } catch (err) {
+        if (!alreadyOpen && db.inTransaction) db.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  };
+
+  return adapter;
+}

@@ -1,61 +1,71 @@
 import { NextRequest } from "next/server";
-import { galascope } from "@/lib/data/galascope";
+import { getServices } from "@/blockchain";
+import { apiError } from "@/lib/api-error";
+import { get, set, getOrSet } from "@/lib/indexer/cache";
 
-/** Batch fetch 24h price changes using website_token_price_current_dispatcher.
- *  Query: ?ids=GALA/Unit/none/none,GUSDT/Unit/none/none
- *  Returns: { "GALA/Unit/none/none": -2.5, "GUSDT/Unit/none/none": 0.0, ... }
- */
+const CHANGE_TTL_MS = 30_000;
+const CHANGE_TTL_NULL_MS = 10_000;
+
+/** Sentinel for "looked up, Nest had no %24h" so we don't stampede. */
+type CachedChange = number | null;
+
+function cacheKey(id: string): string {
+  return `price-change:${id.toLowerCase()}`;
+}
+
 export async function GET(request: NextRequest) {
   try {
-    const idsParam = request.nextUrl.searchParams.get("ids");
-    if (!idsParam) return Response.json({});
-
+    const idsParam = request.nextUrl.searchParams.get("ids") ?? "";
     const ids = idsParam
       .split(",")
       .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 80);
+      .filter(Boolean);
     if (ids.length === 0) return Response.json({});
 
     const out: Record<string, number> = {};
+    const misses: string[] = [];
 
-    try {
-      const payload = `{${ids.join(",")}}`;
-      const data = await galascope.rpc<unknown[]>(
-        "website_token_price_current_dispatcher",
-        { payload },
-        `0-${ids.length - 1}`
+    for (const id of ids) {
+      const hit = get<CachedChange>(cacheKey(id));
+      if (hit !== undefined) {
+        if (hit != null) {
+          out[id] = hit;
+          out[id.toLowerCase()] = hit;
+        }
+        continue;
+      }
+      misses.push(id);
+    }
+
+    if (misses.length > 0) {
+      const flightKey = `price-change-flight:${misses
+        .map((id) => id.toLowerCase())
+        .sort()
+        .join(",")}`;
+      const changes = await getOrSet(
+        flightKey,
+        () => getServices().tokens.getPriceChanges(misses),
+        5_000,
       );
-      if (Array.isArray(data)) {
-        for (const row of data) {
-          const r = row as Record<string, unknown>;
-          const assetId =
-            typeof r.asset_id === "string"
-              ? r.asset_id
-              : typeof r.token === "string"
-                ? r.token
-                : null;
-          const change =
-            typeof r.change_24h_pct === "number"
-              ? r.change_24h_pct
-              : typeof r.change_24h_pct === "string"
-                ? parseFloat(r.change_24h_pct)
-                : null;
-          if (assetId && change !== null && !Number.isNaN(change)) {
-            out[assetId] = Math.round(change * 100) / 100;
-          }
+
+      for (const id of misses) {
+        const value =
+          changes[id] ?? changes[id.toLowerCase()] ?? null;
+        const pct =
+          typeof value === "number" && Number.isFinite(value) ? value : null;
+        set(cacheKey(id), pct, pct != null ? CHANGE_TTL_MS : CHANGE_TTL_NULL_MS);
+        if (pct != null) {
+          out[id] = pct;
+          out[id.toLowerCase()] = pct;
         }
       }
-    } catch (e) {
-      console.error("website_token_price_current_dispatcher failed:", e);
-      // Return whatever we have (possibly empty)
     }
 
     return Response.json(out, {
-      headers: { "Cache-Control": "public, max-age=120, s-maxage=120" },
+      headers: { "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300" },
     });
   } catch (e) {
     console.error("GET /api/price-changes", e);
-    return Response.json({}, { status: 500 });
+    return apiError(e);
   }
 }

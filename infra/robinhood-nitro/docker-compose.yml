@@ -1,0 +1,48 @@
+# Robinhood Chain Nitro archive node (private RPC for Nest).
+#
+# Usage (on the Linux archive host):
+#   cp .env.example .env   # fill ETH_L1_RPC + ETH_BEACON_URL + NITRO_DATA_DIR
+#   mkdir -p "$NITRO_DATA_DIR" && chmod 777 "$NITRO_DATA_DIR"  # nitro UID write
+#   docker compose up -d
+#   node scripts/verify-sync.mjs
+#
+# RPC is bound to loopback by default (127.0.0.1:8547). Do not publish publicly.
+#
+# Official guide: https://docs.robinhood.com/chain/run-a-full-node/
+
+name: robinhood-nitro
+
+services:
+  nitro:
+    image: ${NITRO_IMAGE:-offchainlabs/nitro-node:v3.11.2-3599aca}
+    container_name: rh-nitro
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${NITRO_HTTP_BIND:-127.0.0.1}:8547:8547"
+      - "${NITRO_WS_BIND:-127.0.0.1}:8548:8548"
+    volumes:
+      - ${NITRO_DATA_DIR:?Set NITRO_DATA_DIR to a local NVMe path}:/home/nitro/.arbitrum
+      - ${NITRO_CONFIG_DIR:-./config}:/home/nitro/config:ro
+    command:
+      - --chain.info-files=/home/nitro/config/robinhood-chain-info.json
+      - --parent-chain.connection.url=${ETH_L1_RPC:?Set ETH_L1_RPC}
+      - --parent-chain.blob-client.beacon-url=${ETH_BEACON_URL:?Set ETH_BEACON_URL}
+      - --init.genesis-json-file=/home/nitro/config/robinhood-genesis.json
+      - --node.feed.input.url=${RH_FEED_URL:-wss://feed.mainnet.chain.robinhood.com}
+      - --http.addr=0.0.0.0
+      - --http.port=8547
+      - --http.api=net,web3,eth,debug
+      - --ws.addr=0.0.0.0
+      - --ws.port=8548
+      - --ws.api=net,web3,eth,debug
+      - --execution.caching.archive
+      - --execution.caching.state-scheme=path
+      - --execution.caching.state-history=0
+    # Optional first-start snapshot: see docker-compose.init-snapshot.yml
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"

@@ -7,6 +7,20 @@ import type { Trade } from "@/lib/types";
 import { tokenDisplayName, formatNumber, encodePoolNameForUrl } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { isPoolTrending, isTokenNameTrending } from "@/lib/trending";
+import { shouldReversePair } from "@/lib/pair-reverse";
+import { tradeRowKey } from "@/lib/trade-display";
+import { PremiumGate } from "@/components/PremiumGate";
+import {
+  SwapFlowBar,
+  DEFAULT_FLOW_WINDOW_MS,
+  type FlowWindowMs,
+} from "@/components/live-feed/SwapFlowBar";
+
+const explorerBase =
+  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+
+const TABLE_LIMIT = 100;
+const FLOW_FETCH_LIMIT = 5000;
 
 function timeAgo(dateStr: string): string {
   const diff = Date.now() - new Date(dateStr).getTime();
@@ -76,27 +90,30 @@ function TokenImg({ image, name }: { image?: string | null; name: string }) {
 
 /** Build a unique key for a trade row based on its identity, not position */
 function tradeKey(t: Trade): string {
-  return (t.tx_number ?? "") + "|" + (t.created_at ?? "");
+  return tradeRowKey(t);
 }
 
 export function LiveFeedClient() {
   const [trades, setTrades] = useState<Trade[]>([]);
   const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [flowWindowMs, setFlowWindowMs] = useState<FlowWindowMs>(DEFAULT_FLOW_WINDOW_MS);
   const [flashKeys, setFlashKeys] = useState<Set<string>>(new Set());
   const knownKeysRef = useRef<Set<string>>(new Set());
   const isFirstLoad = useRef(true);
 
+  const tableTrades = useMemo(() => trades.slice(0, TABLE_LIMIT), [trades]);
+
   const fetchTrades = useCallback(async () => {
     try {
-      const res = await fetch("/api/live-trades?limit=100");
+      const res = await fetch(`/api/live-trades?limit=${FLOW_FETCH_LIMIT}&sinceHours=24`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
-          // Determine which trades are new (not in previous set)
+          // Flash only for new rows that will appear in the table
           if (!isFirstLoad.current) {
             const newFlash = new Set<string>();
-            data.forEach((t: Trade) => {
+            data.slice(0, TABLE_LIMIT).forEach((t: Trade) => {
               const k = tradeKey(t);
               if (!knownKeysRef.current.has(k)) {
                 newFlash.add(k);
@@ -107,9 +124,8 @@ export function LiveFeedClient() {
               setTimeout(() => setFlashKeys(new Set()), 1200);
             }
           }
-          // Update known keys
           const nextKeys = new Set<string>();
-          data.forEach((t: Trade) => nextKeys.add(tradeKey(t)));
+          data.slice(0, TABLE_LIMIT).forEach((t: Trade) => nextKeys.add(tradeKey(t)));
           knownKeysRef.current = nextKeys;
           isFirstLoad.current = false;
 
@@ -131,21 +147,25 @@ export function LiveFeedClient() {
     return () => clearInterval(id);
   }, [autoRefresh, fetchTrades]);
 
-  // Collect unique asset IDs from trades
+  // Collect unique asset IDs from table rows (visible set)
   const assetIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const t of trades) {
+    for (const t of tableTrades) {
       if (t.swap_token_0_asset_id) ids.add(t.swap_token_0_asset_id);
       if (t.swap_token_1_asset_id) ids.add(t.swap_token_1_asset_id);
     }
     return Array.from(ids);
-  }, [trades]);
+  }, [tableTrades]);
 
   // Shared global token image cache
   const tokenImages = useTokenImages(assetIds);
 
   return (
     <div>
+      <PremiumGate
+        featureName="Live Feed"
+        description="Live Feed is a premium tool for real-time trade monitoring across all Robinhood Chain DEX pools."
+      />
       {/* Header */}
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center gap-3">
@@ -186,15 +206,18 @@ export function LiveFeedClient() {
       </div>
 
       <p className="text-xs text-muted-foreground mb-4">
-        All recent swaps across every GalaChain DEX pool in one place. Auto-refreshes every 10 seconds.
+        Most recent {TABLE_LIMIT} swaps across every Robinhood Chain DEX pool. Flow covers up to 24 hours. Auto-refreshes every 10 seconds.
       </p>
+
+      {/* Swap Flow Visualizer */}
+      <SwapFlowBar trades={trades} windowMs={flowWindowMs} onWindowChange={setFlowWindowMs} className="mb-4" />
 
       {/* Table */}
       <div className="rounded-lg border border-border bg-card">
         <div className="overflow-x-auto">
           {loading ? (
             <div className="h-64 animate-pulse bg-muted/30 rounded" />
-          ) : trades.length === 0 ? (
+          ) : tableTrades.length === 0 ? (
             <p className="text-muted-foreground text-sm p-8 text-center">No trades found.</p>
           ) : (
             <table className="screener-table w-full text-xs">
@@ -210,21 +233,35 @@ export function LiveFeedClient() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/40">
-                {trades.map((t, i) => {
+                {tableTrades.map((t, i) => {
                   const ext = t as Trade & Record<string, unknown>;
-                  const amt0 = toNum(t.swap_token_0_amt);
-                  const amt1 = toNum(t.swap_token_1_amt);
-                  const isBuy = amt0 != null && amt0 < 0;
+                  const rawAmt0 = toNum(t.swap_token_0_amt);
+                  const rawAmt1 = toNum(t.swap_token_1_amt);
                   const usd = toNum(t.usd_volume);
-                  const sym0 = (typeof ext._pool_token0_display === "string" ? ext._pool_token0_display : null)
+                  const rawSym0 = (typeof ext._pool_token0_display === "string" ? ext._pool_token0_display : null)
                     || tokenDisplayName(t.swap_token_0_name ?? null);
-                  const sym1 = (typeof ext._pool_token1_display === "string" ? ext._pool_token1_display : null)
+                  const rawSym1 = (typeof ext._pool_token1_display === "string" ? ext._pool_token1_display : null)
                     || tokenDisplayName(t.swap_token_1_name ?? null);
                   const txHash = t.tx_number ?? "";
                   const txShort = txHash.length > 12
                     ? `${txHash.slice(0, 6)}…${txHash.slice(-4)}`
                     : txHash;
-                  const txUrl = `https://chainmeter.net/tx/index.html?tx=${encodeURIComponent(txHash)}`;
+                  const txUrl = explorerBase && txHash
+                    ? `${explorerBase}/tx/${encodeURIComponent(txHash)}`
+                    : null;
+
+                  // ── Pair reversal for display ──
+                  const reversed = shouldReversePair(rawSym0, rawSym1);
+                  const sym0 = reversed ? rawSym1 : rawSym0;
+                  const sym1 = reversed ? rawSym0 : rawSym1;
+                  const amt0 = reversed ? rawAmt1 : rawAmt0;
+                  const amt1 = reversed ? rawAmt0 : rawAmt1;
+                  // Buy = trader acquires displayed base (sym0) → that token leaves the pool
+                  const baseAmt = reversed ? rawAmt1 : rawAmt0;
+                  const isBuy =
+                    t.tx_subtype === "buy" || t.tx_subtype === "sell"
+                      ? t.tx_subtype === "buy"
+                      : baseAmt != null && baseAmt > 0;
 
                   const formatAmt = (v: number | null) => {
                     if (v == null) return "—";
@@ -249,31 +286,39 @@ export function LiveFeedClient() {
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
                         {(() => {
-                          const img0 = t.swap_token_0_image
+                          const rawImg0 = t.swap_token_0_image
                             || (t.swap_token_0_asset_id ? tokenImages[t.swap_token_0_asset_id]?.image : null)
                             || null;
-                          const img1 = t.swap_token_1_image
+                          const rawImg1 = t.swap_token_1_image
                             || (t.swap_token_1_asset_id ? tokenImages[t.swap_token_1_asset_id]?.image : null)
                             || null;
+                          const dImg0 = reversed ? rawImg1 : rawImg0;
+                          const dImg1 = reversed ? rawImg0 : rawImg1;
                           const poolName = typeof ext._pool_name === "string" ? ext._pool_name as string : "";
+                          const poolAddr = typeof ext._pool_address === "string" ? ext._pool_address as string : "";
+                          const pairHref = poolName
+                            ? `/pair/${encodePoolNameForUrl(poolName)}`
+                            : poolAddr
+                              ? `/pair/${encodeURIComponent(poolAddr)}`
+                              : null;
                           const trending = poolName
                             ? isPoolTrending(poolName)
                             : isTokenNameTrending(sym0) || isTokenNameTrending(sym1);
                           const inner = (
                             <>
-                              <TokenImg image={img0} name={sym0} />
-                              <span className="text-foreground font-medium">{sym0}</span>
+                              <TokenImg image={dImg0} name={sym0} />
+                              <span className="pair-label text-foreground font-medium transition-colors">{sym0}</span>
                               <span className="text-muted-foreground/60">/</span>
-                              <TokenImg image={img1} name={sym1} />
-                              <span className="text-foreground font-medium">{sym1}</span>
+                              <TokenImg image={dImg1} name={sym1} />
+                              <span className="pair-label text-foreground font-medium transition-colors">{sym1}</span>
                               {trending && (
                                 <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
                               )}
                             </>
                           );
-                          return typeof ext._pool_name === "string" ? (
+                          return pairHref ? (
                             <Link
-                              href={`/pair/${encodePoolNameForUrl(ext._pool_name as string)}`}
+                              href={pairHref}
                               className="flex items-center gap-1.5 hover:opacity-80 transition-opacity"
                             >
                               {inner}
@@ -295,15 +340,21 @@ export function LiveFeedClient() {
                       </td>
                       <td className="px-4 py-2.5 text-right">
                         <div className="inline-flex items-center gap-1.5 justify-end">
-                          <a
-                            href={txUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="font-mono text-primary/80 hover:text-primary hover:underline transition-colors"
-                            title={txHash}
-                          >
-                            {txShort}
-                          </a>
+                          {txUrl ? (
+                            <a
+                              href={txUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono text-primary/80 hover:text-primary hover:underline transition-colors"
+                              title={txHash}
+                            >
+                              {txShort}
+                            </a>
+                          ) : (
+                            <span className="font-mono text-muted-foreground" title={txHash}>
+                              {txShort}
+                            </span>
+                          )}
                           <button
                             onClick={() => navigator.clipboard.writeText(txHash)}
                             className="text-muted-foreground/40 hover:text-primary transition-colors shrink-0"

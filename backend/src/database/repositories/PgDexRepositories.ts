@@ -1,0 +1,1361 @@
+import type { Database } from "../Database";
+import type { PgDatabase, PgExecutor } from "../PgDatabase";
+import { MetaRepository } from "./MetaRepository";
+import type {
+  ArchivedSwap,
+  IRepositories,
+  PairWindowStats,
+  TokenListingRow,
+  TraderStatsRow,
+} from "../../interfaces";
+import type { Candle, Launch, Pair, PairVersion, Swap, Token } from "../../types";
+
+const PG_PARAM_LIMIT = 60000;
+
+/** Bulk INSERT ordered value tuples, chunked under Postgres's parameter limit. */
+async function bulkInsert(
+  exec: PgExecutor,
+  table: string,
+  columns: string[],
+  rows: unknown[][],
+  conflict: string,
+): Promise<void> {
+  if (rows.length === 0) return;
+  const perRow = columns.length;
+  const chunkSize = Math.max(1, Math.floor(PG_PARAM_LIMIT / perRow));
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const params: unknown[] = [];
+    const tuples = chunk.map((r) => {
+      const placeholders = r.map((v) => {
+        params.push(v);
+        return `$${params.length}`;
+      });
+      return `(${placeholders.join(",")})`;
+    });
+    await exec.query(
+      `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${tuples.join(", ")} ${conflict}`,
+      params,
+    );
+  }
+}
+
+// --------------------------------- mappers ----------------------------------
+
+interface TokenRow {
+  address: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  total_supply: string;
+  first_seen_block: number;
+  logo_url: string | null;
+}
+function toToken(r: TokenRow): Token {
+  return {
+    address: r.address,
+    symbol: r.symbol,
+    name: r.name,
+    decimals: r.decimals,
+    totalSupply: r.total_supply ?? "0",
+    firstSeenBlock: r.first_seen_block,
+    logoUrl: r.logo_url,
+  };
+}
+
+interface PairRow {
+  address: string;
+  token0: string;
+  token1: string;
+  factory: string;
+  created_block: number;
+  reserve0: string;
+  reserve1: string;
+  version: string;
+  sqrt_price_x96: string | null;
+  last_block: number;
+  last_ts: number;
+}
+function toPair(r: PairRow): Pair {
+  return {
+    address: r.address,
+    token0: r.token0,
+    token1: r.token1,
+    factory: r.factory,
+    createdBlock: r.created_block,
+    reserve0: r.reserve0,
+    reserve1: r.reserve1,
+    version: (r.version as PairVersion) ?? "v2",
+    sqrtPriceX96: r.sqrt_price_x96 ?? null,
+    lastBlock: r.last_block,
+    lastTs: r.last_ts,
+  };
+}
+
+interface SwapRow {
+  id: string;
+  pair: string;
+  block: number;
+  ts: number;
+  tx_hash: string;
+  log_index: number;
+  sender: string;
+  recipient: string;
+  amount0_in: string;
+  amount1_in: string;
+  amount0_out: string;
+  amount1_out: string;
+  price: number | null;
+  price_usd: number | null;
+  amount_native: number | null;
+  amount_usd: number | null;
+}
+function toSwap(r: SwapRow): Swap {
+  return {
+    id: r.id,
+    pair: r.pair,
+    block: r.block,
+    ts: r.ts,
+    txHash: r.tx_hash,
+    logIndex: r.log_index,
+    sender: r.sender,
+    recipient: r.recipient,
+    amount0In: r.amount0_in,
+    amount1In: r.amount1_in,
+    amount0Out: r.amount0_out,
+    amount1Out: r.amount1_out,
+    price: r.price,
+    priceUsd: r.price_usd,
+    amountNative: r.amount_native,
+    amountUsd: r.amount_usd,
+  };
+}
+
+interface LaunchRow {
+  token: string;
+  deployer: string;
+  pool: string;
+  pair_token: string;
+  factory: string;
+  block: number;
+  ts: number;
+  tx_hash: string;
+  initial_buy_amount: string;
+}
+function toLaunch(r: LaunchRow): Launch {
+  return {
+    token: r.token,
+    deployer: r.deployer,
+    pool: r.pool,
+    pairToken: r.pair_token,
+    factory: r.factory,
+    block: r.block,
+    ts: r.ts,
+    txHash: r.tx_hash,
+    initialBuyAmount: r.initial_buy_amount,
+  };
+}
+
+// ------------------------------- repositories -------------------------------
+
+class PgTokenRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  async upsert(t: Token): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO tokens (address, symbol, name, decimals, total_supply, first_seen_block, logo_url)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (address) DO UPDATE SET
+         symbol = EXCLUDED.symbol, name = EXCLUDED.name, decimals = EXCLUDED.decimals,
+         total_supply = EXCLUDED.total_supply,
+         logo_url = COALESCE(tokens.logo_url, EXCLUDED.logo_url)`,
+      [t.address.toLowerCase(), t.symbol, t.name, t.decimals, t.totalSupply, t.firstSeenBlock, t.logoUrl ?? null],
+    );
+  }
+  async get(address: string): Promise<Token | undefined> {
+    const { rows } = await this.exec.query<TokenRow>(`SELECT * FROM tokens WHERE address=$1`, [
+      address.toLowerCase(),
+    ]);
+    return rows[0] ? toToken(rows[0]) : undefined;
+  }
+  async getMany(addresses: string[]): Promise<Map<string, Token>> {
+    const out = new Map<string, Token>();
+    if (addresses.length === 0) return out;
+    const { rows } = await this.exec.query<TokenRow>(`SELECT * FROM tokens WHERE address = ANY($1)`, [
+      addresses.map((a) => a.toLowerCase()),
+    ]);
+    for (const r of rows) {
+      const t = toToken(r);
+      out.set(t.address, t);
+    }
+    return out;
+  }
+  async list(limit = 1000): Promise<Token[]> {
+    const { rows } = await this.exec.query<TokenRow>(
+      `SELECT * FROM tokens ORDER BY first_seen_block DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toToken);
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM tokens`);
+    return rows[0]?.c ?? 0;
+  }
+  async search(query: string, limit: number): Promise<Token[]> {
+    const q = query.trim().toLowerCase();
+    const { rows } = await this.exec.query<TokenRow>(
+      `SELECT * FROM tokens
+       WHERE address = $1 OR address ILIKE $2 OR symbol ILIKE $2 OR name ILIKE $2
+       ORDER BY (symbol = $3) DESC, (address = $1) DESC, first_seen_block DESC
+       LIMIT $4`,
+      [q, `%${q}%`, q, limit],
+    );
+    return rows.map(toToken);
+  }
+  async listUncheckedLogos(limit: number): Promise<Token[]> {
+    const { rows } = await this.exec.query<TokenRow>(
+      `SELECT * FROM tokens WHERE logo_url IS NULL ORDER BY first_seen_block DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toToken);
+  }
+  async listEmptyLogos(limit: number): Promise<Token[]> {
+    const { rows } = await this.exec.query<TokenRow>(
+      `SELECT * FROM tokens WHERE logo_url = '' ORDER BY first_seen_block DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toToken);
+  }
+  async listWithoutLogo(limit: number): Promise<Token[]> {
+    const { rows } = await this.exec.query<TokenRow>(
+      `SELECT * FROM tokens WHERE logo_url IS NULL OR logo_url = '' ORDER BY first_seen_block DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toToken);
+  }
+  async updateLogo(address: string, logoUrl: string): Promise<void> {
+    await this.exec.query(`UPDATE tokens SET logo_url = $1 WHERE address = $2`, [
+      logoUrl,
+      address.toLowerCase(),
+    ]);
+  }
+}
+
+class PgPairRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  async upsert(p: Pair): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, last_block, last_ts)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       ON CONFLICT (address) DO UPDATE SET
+         token0 = EXCLUDED.token0, token1 = EXCLUDED.token1,
+         factory = EXCLUDED.factory, version = EXCLUDED.version`,
+      [
+        p.address.toLowerCase(),
+        p.token0,
+        p.token1,
+        p.factory,
+        p.createdBlock,
+        p.reserve0,
+        p.reserve1,
+        p.version,
+        p.sqrtPriceX96 ?? null,
+        p.lastBlock,
+        p.lastTs,
+      ],
+    );
+  }
+  async get(address: string): Promise<Pair | undefined> {
+    const { rows } = await this.exec.query<PairRow>(`SELECT * FROM pairs WHERE address=$1`, [
+      address.toLowerCase(),
+    ]);
+    return rows[0] ? toPair(rows[0]) : undefined;
+  }
+  async updateReserves(
+    address: string,
+    reserve0: string,
+    reserve1: string,
+    block: number,
+    ts: number,
+  ): Promise<void> {
+    await this.exec.query(
+      `UPDATE pairs SET reserve0=$2, reserve1=$3, last_block=$4, last_ts=$5
+       WHERE address=$1 AND $4 >= last_block`,
+      [address.toLowerCase(), reserve0, reserve1, block, ts],
+    );
+  }
+  async updateV3State(
+    address: string,
+    sqrtPriceX96: string,
+    reserve0: string,
+    reserve1: string,
+    block: number,
+    ts: number,
+  ): Promise<void> {
+    await this.exec.query(
+      `UPDATE pairs SET sqrt_price_x96=$2, reserve0=$3, reserve1=$4, last_block=$5, last_ts=$6
+       WHERE address=$1 AND $5 >= last_block`,
+      [address.toLowerCase(), sqrtPriceX96, reserve0, reserve1, block, ts],
+    );
+  }
+  async updateSqrtPrice(address: string, sqrtPriceX96: string, block: number, ts: number): Promise<void> {
+    await this.exec.query(
+      `UPDATE pairs SET sqrt_price_x96=$2, last_block=$3, last_ts=$4
+       WHERE address=$1 AND $3 >= last_block`,
+      [address.toLowerCase(), sqrtPriceX96, block, ts],
+    );
+  }
+  async list(limit = 1000): Promise<Pair[]> {
+    const { rows } = await this.exec.query<PairRow>(
+      `SELECT * FROM pairs ORDER BY created_block DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toPair);
+  }
+  async listByToken(token: string): Promise<Pair[]> {
+    const t = token.toLowerCase();
+    const { rows } = await this.exec.query<PairRow>(
+      `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT 128`,
+      [t],
+    );
+    return rows.map(toPair);
+  }
+  async listByQuote(token: string, limit = 200_000): Promise<Pair[]> {
+    const { rows } = await this.exec.query<PairRow>(
+      `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT $2`,
+      [token.toLowerCase(), limit],
+    );
+    return rows.map(toPair);
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM pairs`);
+    return rows[0]?.c ?? 0;
+  }
+}
+
+class PgSwapRepository {
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly pg: PgDatabase,
+  ) {}
+
+  private static readonly COLS = [
+    "id",
+    "pair",
+    "block",
+    "ts",
+    "tx_hash",
+    "log_index",
+    "sender",
+    "recipient",
+    "amount0_in",
+    "amount1_in",
+    "amount0_out",
+    "amount1_out",
+    "price",
+    "price_usd",
+    "amount_native",
+    "amount_usd",
+  ];
+
+  private static row(s: Swap): unknown[] {
+    return [
+      s.id,
+      s.pair.toLowerCase(),
+      s.block,
+      s.ts,
+      s.txHash,
+      s.logIndex,
+      s.sender,
+      s.recipient,
+      s.amount0In,
+      s.amount1In,
+      s.amount0Out,
+      s.amount1Out,
+      s.price,
+      s.priceUsd,
+      s.amountNative,
+      s.amountUsd,
+    ];
+  }
+
+  async insert(s: Swap): Promise<void> {
+    await this.insertMany([s]);
+  }
+  async insertMany(swaps: Swap[]): Promise<void> {
+    if (swaps.length === 0) return;
+    await this.pg.withTransaction((exec) =>
+      bulkInsert(
+        exec,
+        "swaps",
+        PgSwapRepository.COLS,
+        swaps.map((s) => PgSwapRepository.row(s)),
+        "ON CONFLICT (id) DO NOTHING",
+      ),
+    );
+  }
+  async recentByPair(pair: string, limit: number): Promise<Swap[]> {
+    const { rows } = await this.exec.query<SwapRow>(
+      `SELECT * FROM swaps WHERE pair=$1 ORDER BY ts DESC, log_index DESC LIMIT $2`,
+      [pair.toLowerCase(), limit],
+    );
+    return rows.map(toSwap);
+  }
+  async recent(limit: number, sinceTs?: number): Promise<Swap[]> {
+    if (sinceTs != null) {
+      const { rows } = await this.exec.query<SwapRow>(
+        `SELECT * FROM swaps WHERE ts >= $1 ORDER BY ts DESC, log_index DESC LIMIT $2`,
+        [sinceTs, limit],
+      );
+      return rows.map(toSwap);
+    }
+    const { rows } = await this.exec.query<SwapRow>(
+      `SELECT * FROM swaps ORDER BY ts DESC, log_index DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toSwap);
+  }
+  async recentByWallet(wallet: string, limit: number): Promise<Swap[]> {
+    const w = wallet.toLowerCase();
+    const lim = Math.max(1, Math.min(limit, 1000));
+    const { rows } = await this.exec.query<SwapRow>(
+      `SELECT * FROM (
+         (SELECT * FROM swaps WHERE recipient=$1 ORDER BY ts DESC, log_index DESC LIMIT $2)
+         UNION
+         (SELECT * FROM swaps WHERE sender=$1 ORDER BY ts DESC, log_index DESC LIMIT $2)
+       ) u ORDER BY ts DESC, log_index DESC LIMIT $2`,
+      [w, lim],
+    );
+    return rows.map(toSwap);
+  }
+  async candles(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]> {
+    const interval = Math.max(1, Math.floor(intervalSec));
+    const { rows } = await this.exec.query<{
+      time: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }>(
+      `WITH pts AS (
+         SELECT (ts - ts % $2) AS bucket,
+                COALESCE(price_usd, price) AS p,
+                COALESCE(amount_usd, amount_native, 0) AS vol,
+                ROW_NUMBER() OVER (PARTITION BY (ts - ts % $2) ORDER BY ts ASC, log_index ASC) AS rn_first,
+                ROW_NUMBER() OVER (PARTITION BY (ts - ts % $2) ORDER BY ts DESC, log_index DESC) AS rn_last
+         FROM swaps
+         WHERE pair=$1 AND ts BETWEEN $3 AND $4 AND COALESCE(price_usd, price) IS NOT NULL
+       )
+       SELECT bucket AS "time",
+              MAX(CASE WHEN rn_first = 1 THEN p END) AS "open",
+              MAX(p) AS high, MIN(p) AS low,
+              MAX(CASE WHEN rn_last = 1 THEN p END) AS close,
+              SUM(vol) AS volume
+       FROM pts GROUP BY bucket ORDER BY bucket ASC`,
+      [pair.toLowerCase(), interval, from, to],
+    );
+    return rows.map((r) => ({
+      time: r.time,
+      open: r.open,
+      high: r.high,
+      low: r.low,
+      close: r.close,
+      volume: r.volume,
+    }));
+  }
+  async windowStats(sinceTs: number): Promise<Map<string, PairWindowStats>> {
+    const { rows } = await this.exec.query<{
+      pair: string;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>(
+      `WITH pts AS (
+         SELECT pair, COALESCE(amount_usd,0) AS vusd, COALESCE(amount_native,0) AS vnat, price,
+                ROW_NUMBER() OVER (PARTITION BY pair ORDER BY ts ASC, log_index ASC) AS rn_first,
+                ROW_NUMBER() OVER (PARTITION BY pair ORDER BY ts DESC, log_index DESC) AS rn_last
+         FROM swaps WHERE ts >= $1
+       )
+       SELECT pair, SUM(vusd) AS "volumeUsd", SUM(vnat) AS "volumeNative", COUNT(*) AS "txCount",
+              MAX(CASE WHEN rn_first = 1 THEN price END) AS "priceOpen",
+              MAX(CASE WHEN rn_last = 1 THEN price END) AS "priceClose"
+       FROM pts GROUP BY pair`,
+      [sinceTs],
+    );
+    const out = new Map<string, PairWindowStats>();
+    for (const r of rows) out.set(r.pair, r);
+    return out;
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM swaps`);
+    return rows[0]?.c ?? 0;
+  }
+  async pruneOlderThan(ts: number): Promise<number> {
+    const res = await this.exec.query(`DELETE FROM swaps WHERE ts < $1`, [ts]);
+    return res.rowCount ?? 0;
+  }
+  async pruneOlderThanChunk(ts: number, limit: number): Promise<number> {
+    const res = await this.exec.query(
+      `DELETE FROM swaps WHERE ctid IN (SELECT ctid FROM swaps WHERE ts < $1 LIMIT $2)`,
+      [ts, limit],
+    );
+    return res.rowCount ?? 0;
+  }
+  async distinctPairs(): Promise<string[]> {
+    const { rows } = await this.exec.query<{ pair: string }>(`SELECT DISTINCT pair FROM swaps`);
+    return rows.map((r) => r.pair);
+  }
+  async activityRows(
+    pair: string,
+    sinceTs: number,
+  ): Promise<
+    Array<{
+      ts: number;
+      amount0In: string;
+      amount1In: string;
+      amount0Out: string;
+      amount1Out: string;
+      amountUsd: number | null;
+      amountNative: number | null;
+      price: number | null;
+      priceUsd: number | null;
+      sender: string;
+      recipient: string;
+    }>
+  > {
+    const { rows } = await this.exec.query<{
+      ts: number;
+      amount0_in: string;
+      amount1_in: string;
+      amount0_out: string;
+      amount1_out: string;
+      amount_usd: number | null;
+      amount_native: number | null;
+      price: number | null;
+      price_usd: number | null;
+      sender: string;
+      recipient: string;
+    }>(
+      `SELECT ts, amount0_in, amount1_in, amount0_out, amount1_out,
+              amount_usd, amount_native, price, price_usd, sender, recipient
+       FROM swaps WHERE pair=$1 AND ts >= $2`,
+      [pair.toLowerCase(), sinceTs],
+    );
+    return rows.map((r) => ({
+      ts: r.ts,
+      amount0In: r.amount0_in,
+      amount1In: r.amount1_in,
+      amount0Out: r.amount0_out,
+      amount1Out: r.amount1_out,
+      amountUsd: r.amount_usd,
+      amountNative: r.amount_native,
+      price: r.price,
+      priceUsd: r.price_usd,
+      sender: r.sender,
+      recipient: r.recipient,
+    }));
+  }
+  async pairWindowStats(
+    pair: string,
+    cutoffs: readonly [number, number, number, number],
+    baseIsToken0: boolean,
+  ): Promise<{
+    lastTs: number;
+    windows: Array<{
+      volumeUsd: number;
+      volumeNative: number;
+      txns: number;
+      buys: number;
+      sells: number;
+      buyVolumeUsd: number;
+      sellVolumeUsd: number;
+      makers: number;
+      openPrice: number | null;
+      closePrice: number | null;
+    }>;
+  }> {
+    const baseCol = baseIsToken0 ? "0" : "1";
+    const buy = `(CAST(amount${baseCol}_in AS DOUBLE PRECISION) - CAST(amount${baseCol}_out AS DOUBLE PRECISION)) < 0`;
+    const walletExpr = `NULLIF(LOWER(COALESCE(NULLIF(recipient, ''), sender)), '')`;
+    // params: $1 pair, $2..$5 window cutoffs (w0..w3)
+    const cols: string[] = [`MAX(ts) AS "lastTs"`];
+    for (let i = 0; i < 4; i++) {
+      const inWin = `ts >= $${i + 2}`;
+      cols.push(
+        `SUM(CASE WHEN ${inWin} THEN 1 ELSE 0 END) AS "txns${i}"`,
+        `SUM(CASE WHEN ${inWin} THEN COALESCE(amount_usd,0) ELSE 0 END) AS "vusd${i}"`,
+        `SUM(CASE WHEN ${inWin} THEN COALESCE(amount_native,0) ELSE 0 END) AS "vnat${i}"`,
+        `SUM(CASE WHEN ${inWin} AND ${buy} THEN 1 ELSE 0 END) AS "buys${i}"`,
+        `SUM(CASE WHEN ${inWin} AND NOT (${buy}) THEN 1 ELSE 0 END) AS "sells${i}"`,
+        `SUM(CASE WHEN ${inWin} AND ${buy} THEN COALESCE(amount_usd,0) ELSE 0 END) AS "bvusd${i}"`,
+        `SUM(CASE WHEN ${inWin} AND NOT (${buy}) THEN COALESCE(amount_usd,0) ELSE 0 END) AS "svusd${i}"`,
+        `COUNT(DISTINCT CASE WHEN ${inWin} THEN ${walletExpr} END) AS "makers${i}"`,
+      );
+    }
+    const p = pair.toLowerCase();
+    const { rows } = await this.exec.query<Record<string, number | null>>(
+      `SELECT ${cols.join(", ")} FROM swaps WHERE pair=$1 AND ts >= $5`,
+      [p, cutoffs[0], cutoffs[1], cutoffs[2], cutoffs[3]],
+    );
+    const agg = rows[0] ?? {};
+    const windows = cutoffs.map(async (cut, i) => {
+      const [open, close] = await Promise.all([this.firstPrice(p, cut), this.lastPrice(p, cut)]);
+      return {
+        volumeUsd: agg[`vusd${i}`] ?? 0,
+        volumeNative: agg[`vnat${i}`] ?? 0,
+        txns: agg[`txns${i}`] ?? 0,
+        buys: agg[`buys${i}`] ?? 0,
+        sells: agg[`sells${i}`] ?? 0,
+        buyVolumeUsd: agg[`bvusd${i}`] ?? 0,
+        sellVolumeUsd: agg[`svusd${i}`] ?? 0,
+        makers: agg[`makers${i}`] ?? 0,
+        openPrice: open,
+        closePrice: close,
+      };
+    });
+    return { lastTs: agg.lastTs ?? 0, windows: await Promise.all(windows) };
+  }
+  private async firstPrice(pair: string, cut: number): Promise<number | null> {
+    const { rows } = await this.exec.query<{ px: number }>(
+      `SELECT COALESCE(price_usd, price) AS px FROM swaps
+       WHERE pair=$1 AND ts >= $2 AND COALESCE(price_usd, price) > 0
+       ORDER BY ts ASC, log_index ASC LIMIT 1`,
+      [pair, cut],
+    );
+    return rows[0]?.px ?? null;
+  }
+  private async lastPrice(pair: string, cut: number): Promise<number | null> {
+    const { rows } = await this.exec.query<{ px: number }>(
+      `SELECT COALESCE(price_usd, price) AS px FROM swaps
+       WHERE pair=$1 AND ts >= $2 AND COALESCE(price_usd, price) > 0
+       ORDER BY ts DESC, log_index DESC LIMIT 1`,
+      [pair, cut],
+    );
+    return rows[0]?.px ?? null;
+  }
+  async pairActivityStats(
+    pair: string,
+    sinceTs: number,
+    baseIsToken0: boolean,
+  ): Promise<{
+    buys: number;
+    sells: number;
+    buyVolumeUsd: number;
+    sellVolumeUsd: number;
+    buyers: number;
+    sellers: number;
+  }> {
+    const baseCol = baseIsToken0 ? "0" : "1";
+    const buy = `(CAST(amount${baseCol}_in AS DOUBLE PRECISION) - CAST(amount${baseCol}_out AS DOUBLE PRECISION)) < 0`;
+    const walletExpr = `NULLIF(LOWER(COALESCE(NULLIF(recipient, ''), sender)), '')`;
+    const { rows } = await this.exec.query<{
+      buys: number | null;
+      sells: number | null;
+      buyVolumeUsd: number | null;
+      sellVolumeUsd: number | null;
+      buyers: number | null;
+      sellers: number | null;
+    }>(
+      `SELECT
+         SUM(CASE WHEN ${buy} THEN 1 ELSE 0 END) AS buys,
+         SUM(CASE WHEN NOT (${buy}) THEN 1 ELSE 0 END) AS sells,
+         SUM(CASE WHEN ${buy} THEN COALESCE(amount_usd,0) ELSE 0 END) AS "buyVolumeUsd",
+         SUM(CASE WHEN NOT (${buy}) THEN COALESCE(amount_usd,0) ELSE 0 END) AS "sellVolumeUsd",
+         COUNT(DISTINCT CASE WHEN ${buy} THEN ${walletExpr} END) AS buyers,
+         COUNT(DISTINCT CASE WHEN NOT (${buy}) THEN ${walletExpr} END) AS sellers
+       FROM swaps WHERE pair=$1 AND ts >= $2`,
+      [pair.toLowerCase(), sinceTs],
+    );
+    const r = rows[0] ?? {};
+    return {
+      buys: r.buys ?? 0,
+      sells: r.sells ?? 0,
+      buyVolumeUsd: r.buyVolumeUsd ?? 0,
+      sellVolumeUsd: r.sellVolumeUsd ?? 0,
+      buyers: r.buyers ?? 0,
+      sellers: r.sellers ?? 0,
+    };
+  }
+  async swapTimeBounds(): Promise<{ minTs: number; maxTs: number } | null> {
+    const { rows } = await this.exec.query<{ minTs: number | null; maxTs: number | null }>(
+      `SELECT MIN(ts) AS "minTs", MAX(ts) AS "maxTs" FROM swaps`,
+    );
+    const r = rows[0];
+    if (!r || r.minTs == null || r.maxTs == null) return null;
+    return { minTs: r.minTs, maxTs: r.maxTs };
+  }
+  async hourlyBuckets(
+    from: number,
+    to: number,
+  ): Promise<
+    Array<{
+      pair: string;
+      hour: number;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>
+  > {
+    const { rows } = await this.exec.query<{
+      pair: string;
+      hour: number;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>(
+      `WITH pts AS (
+         SELECT pair, (ts - ts % 3600) AS hour,
+                COALESCE(amount_usd,0) AS vusd, COALESCE(amount_native,0) AS vnat, price,
+                ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts ASC, log_index ASC) AS rn_first,
+                ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts DESC, log_index DESC) AS rn_last
+         FROM swaps WHERE ts BETWEEN $1 AND $2
+       )
+       SELECT pair, hour, SUM(vusd) AS "volumeUsd", SUM(vnat) AS "volumeNative", COUNT(*) AS "txCount",
+              MAX(CASE WHEN rn_first = 1 THEN price END) AS "priceOpen",
+              MAX(CASE WHEN rn_last = 1 THEN price END) AS "priceClose"
+       FROM pts GROUP BY pair, hour ORDER BY pair ASC, hour ASC`,
+      [from, to],
+    );
+    return rows;
+  }
+}
+
+class PgCandleRepository {
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly pg: PgDatabase,
+  ) {}
+
+  async touch(pair: string, intervalSec: number, time: number, price: number, volume: number): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume)
+       VALUES ($1,$2,$3,$4,$4,$4,$4,$5)
+       ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
+         high = GREATEST(candles.high, EXCLUDED.high),
+         low = LEAST(candles.low, EXCLUDED.low),
+         close = EXCLUDED.close,
+         volume = candles.volume + EXCLUDED.volume`,
+      [pair.toLowerCase(), intervalSec, time, price, volume],
+    );
+  }
+  async list(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]> {
+    const { rows } = await this.exec.query<Candle>(
+      `SELECT time, open, high, low, close, volume FROM candles
+       WHERE pair=$1 AND interval_sec=$2 AND time BETWEEN $3 AND $4 ORDER BY time ASC`,
+      [pair.toLowerCase(), intervalSec, from, to],
+    );
+    return rows;
+  }
+  async upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void> {
+    if (rows.length === 0) return;
+    await this.pg.withTransaction(async (exec) => {
+      // Row-by-row upsert (a single INSERT with duplicate PKs can't ON CONFLICT twice).
+      for (const r of rows) {
+        await exec.query(
+          `INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
+             open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+             close = EXCLUDED.close, volume = EXCLUDED.volume`,
+          [r.pair.toLowerCase(), r.intervalSec, r.time, r.open, r.high, r.low, r.close, r.volume ?? 0],
+        );
+      }
+    });
+  }
+  async pruneOlderThan(cutoffTs: number, intervals?: readonly number[]): Promise<number> {
+    if (intervals && intervals.length > 0) {
+      const res = await this.exec.query(
+        `DELETE FROM candles WHERE time < $1 AND interval_sec = ANY($2)`,
+        [cutoffTs, intervals as readonly number[]],
+      );
+      return res.rowCount ?? 0;
+    }
+    const res = await this.exec.query(`DELETE FROM candles WHERE time < $1`, [cutoffTs]);
+    return res.rowCount ?? 0;
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM candles`);
+    return rows[0]?.c ?? 0;
+  }
+}
+
+class PgPairHourlyRepository {
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly pg: PgDatabase,
+  ) {}
+
+  async touch(
+    pair: string,
+    hour: number,
+    volumeUsd: number,
+    volumeNative: number,
+    price: number | null,
+  ): Promise<void> {
+    const p = price ?? 0;
+    await this.exec.query(
+      `INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close)
+       VALUES ($1,$2,$3,$4,1,$5,$5)
+       ON CONFLICT (pair, hour) DO UPDATE SET
+         volume_usd = pair_hourly.volume_usd + EXCLUDED.volume_usd,
+         volume_native = pair_hourly.volume_native + EXCLUDED.volume_native,
+         tx_count = LEAST(pair_hourly.tx_count + 1, 1000000000),
+         price_close = EXCLUDED.price_close`,
+      [pair.toLowerCase(), hour, volumeUsd, volumeNative, p],
+    );
+  }
+  async rolling24h(sinceTs: number): Promise<Map<string, PairWindowStats>> {
+    return this.rolling24hFiltered(sinceTs, null);
+  }
+
+  async rolling24hForPairs(
+    sinceTs: number,
+    pairs: readonly string[],
+  ): Promise<Map<string, PairWindowStats>> {
+    if (pairs.length === 0) return new Map();
+    return this.rolling24hFiltered(
+      sinceTs,
+      pairs.map((p) => p.toLowerCase()),
+    );
+  }
+
+  private async rolling24hFiltered(
+    sinceTs: number,
+    pairs: string[] | null,
+  ): Promise<Map<string, PairWindowStats>> {
+    const sinceHour = sinceTs - (sinceTs % 3600);
+    const pairFilter = pairs ? ` AND pair = ANY($2)` : "";
+    const params: unknown[] = pairs ? [sinceHour, pairs] : [sinceHour];
+    const { rows } = await this.exec.query<{
+      pair: string;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+    }>(
+      `SELECT pair, SUM(volume_usd) AS "volumeUsd", SUM(volume_native) AS "volumeNative",
+              SUM(tx_count) AS "txCount"
+       FROM pair_hourly WHERE hour >= $1${pairFilter} GROUP BY pair`,
+      params,
+    );
+    const extents = await this.exec.query<{
+      pair: string;
+      hour: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>(
+      `SELECT pair, hour, price_open AS "priceOpen", price_close AS "priceClose"
+       FROM pair_hourly WHERE hour >= $1${pairFilter} ORDER BY pair ASC, hour ASC`,
+      params,
+    );
+    const openByPair = new Map<string, number | null>();
+    const closeByPair = new Map<string, number | null>();
+    for (const row of extents.rows) {
+      if (!openByPair.has(row.pair)) openByPair.set(row.pair, row.priceOpen);
+      closeByPair.set(row.pair, row.priceClose);
+    }
+    const out = new Map<string, PairWindowStats>();
+    for (const row of rows) {
+      const tx = Number(row.txCount);
+      out.set(row.pair, {
+        pair: row.pair,
+        volumeUsd: Number(row.volumeUsd) || 0,
+        volumeNative: Number(row.volumeNative) || 0,
+        // Guard against corrupted/overflowed aggregates (seen as 1e17+ "txns").
+        txCount: Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0,
+        priceOpen: openByPair.get(row.pair) ?? null,
+        priceClose: closeByPair.get(row.pair) ?? null,
+      });
+    }
+    return out;
+  }
+  async upsertMany(
+    rows: Array<{
+      pair: string;
+      hour: number;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>,
+  ): Promise<void> {
+    if (rows.length === 0) return;
+    await this.pg.withTransaction(async (exec) => {
+      for (const r of rows) {
+        const tx = Number(r.txCount);
+        const txCount = Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0;
+        await exec.query(
+          `INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT (pair, hour) DO UPDATE SET
+             volume_usd = EXCLUDED.volume_usd, volume_native = EXCLUDED.volume_native,
+             tx_count = EXCLUDED.tx_count, price_open = EXCLUDED.price_open,
+             price_close = EXCLUDED.price_close`,
+          [r.pair.toLowerCase(), r.hour, r.volumeUsd, r.volumeNative, txCount, r.priceOpen, r.priceClose],
+        );
+      }
+    });
+  }
+
+  private async ensurePairStats24h(exec: PgExecutor = this.exec): Promise<void> {
+    await exec.query(`
+      CREATE TABLE IF NOT EXISTS pair_stats_24h (
+        pair           TEXT PRIMARY KEY,
+        volume_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+        volume_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
+        tx_count       BIGINT NOT NULL DEFAULT 0,
+        price_open     DOUBLE PRECISION,
+        price_close    DOUBLE PRECISION,
+        updated_at     BIGINT NOT NULL DEFAULT 0
+      )
+    `);
+  }
+
+  async replaceMaterialized24h(stats: Iterable<PairWindowStats>): Promise<void> {
+    const rows = [...stats];
+    const now = Math.floor(Date.now() / 1000);
+    await this.pg.withTransaction(async (exec) => {
+      await this.ensurePairStats24h(exec);
+      // DELETE (not TRUNCATE) so concurrent screener SELECTs aren't blocked.
+      await exec.query(`DELETE FROM pair_stats_24h`);
+      if (rows.length === 0) return;
+      await bulkInsert(
+        exec,
+        "pair_stats_24h",
+        [
+          "pair",
+          "volume_usd",
+          "volume_native",
+          "tx_count",
+          "price_open",
+          "price_close",
+          "updated_at",
+        ],
+        rows.map((s) => {
+          const tx = Number(s.txCount);
+          return [
+            s.pair.toLowerCase(),
+            s.volumeUsd,
+            s.volumeNative,
+            Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0,
+            s.priceOpen,
+            s.priceClose,
+            now,
+          ];
+        }),
+        "",
+      );
+    });
+  }
+
+  async materialized24h(): Promise<Map<string, PairWindowStats>> {
+    await this.ensurePairStats24h();
+    const { rows } = await this.exec.query<{
+      pair: string;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>(
+      `SELECT pair, volume_usd AS "volumeUsd", volume_native AS "volumeNative",
+              tx_count AS "txCount", price_open AS "priceOpen", price_close AS "priceClose"
+       FROM pair_stats_24h`,
+    );
+    const out = new Map<string, PairWindowStats>();
+    for (const row of rows) {
+      const tx = Number(row.txCount);
+      out.set(row.pair, {
+        pair: row.pair,
+        volumeUsd: Number(row.volumeUsd) || 0,
+        volumeNative: Number(row.volumeNative) || 0,
+        txCount: Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0,
+        priceOpen: row.priceOpen,
+        priceClose: row.priceClose,
+      });
+    }
+    return out;
+  }
+
+  async pruneOlderThan(cutoffHour: number): Promise<number> {
+    const res = await this.exec.query(`DELETE FROM pair_hourly WHERE hour < $1`, [cutoffHour]);
+    return res.rowCount ?? 0;
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM pair_hourly`);
+    return rows[0]?.c ?? 0;
+  }
+}
+
+class PgTokenListingRepository {
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly pg: PgDatabase,
+  ) {}
+
+  async replaceAll(rows: TokenListingRow[]): Promise<void> {
+    // Shadow table + rename: readers keep hitting the old table until commit,
+    // and we avoid TRUNCATE's AccessExclusiveLock that stalled /listed-tokens.
+    await this.pg.withTransaction(async (exec) => {
+      await exec.query(`DROP TABLE IF EXISTS token_listings_shadow`);
+      await exec.query(`
+        CREATE TABLE token_listings_shadow (
+          address            TEXT PRIMARY KEY,
+          primary_pool       TEXT NOT NULL,
+          volume_24h_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+          volume_24h_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
+          txns_24h           BIGINT NOT NULL DEFAULT 0,
+          price_change_24h   DOUBLE PRECISION,
+          liquidity_usd      DOUBLE PRECISION,
+          pair_count         BIGINT NOT NULL DEFAULT 0,
+          last_ts            BIGINT NOT NULL DEFAULT 0,
+          updated_at         BIGINT NOT NULL DEFAULT 0
+        )
+      `);
+      if (rows.length > 0) {
+        await bulkInsert(
+          exec,
+          "token_listings_shadow",
+          [
+            "address",
+            "primary_pool",
+            "volume_24h_usd",
+            "volume_24h_native",
+            "txns_24h",
+            "price_change_24h",
+            "liquidity_usd",
+            "pair_count",
+            "last_ts",
+            "updated_at",
+          ],
+          rows.map((r) => [
+            r.address.toLowerCase(),
+            r.primaryPool.toLowerCase(),
+            r.volume24hUsd,
+            r.volume24hNative,
+            r.txns24h,
+            r.priceChange24h,
+            r.liquidityUsd,
+            r.pairCount,
+            r.lastTs,
+            r.updatedAt,
+          ]),
+          "",
+        );
+      }
+      await exec.query(`DROP TABLE token_listings`);
+      await exec.query(`ALTER TABLE token_listings_shadow RENAME TO token_listings`);
+      await exec.query(
+        `CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC)`,
+      );
+      await exec.query(
+        `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC)`,
+      );
+    });
+  }
+  async list(limit: number, sort: "volume" | "liquidity" | "recent" = "volume"): Promise<TokenListingRow[]> {
+    const order =
+      sort === "liquidity"
+        ? "liquidity_usd DESC"
+        : sort === "recent"
+          ? "last_ts DESC"
+          : "volume_24h_native DESC";
+    const { rows } = await this.exec.query<TokenListingRow>(
+      `SELECT address, primary_pool AS "primaryPool", volume_24h_usd AS "volume24hUsd",
+              volume_24h_native AS "volume24hNative", txns_24h AS "txns24h",
+              price_change_24h AS "priceChange24h", liquidity_usd AS "liquidityUsd",
+              pair_count AS "pairCount", last_ts AS "lastTs", updated_at AS "updatedAt"
+       FROM token_listings ORDER BY ${order} LIMIT $1`,
+      [limit],
+    );
+    return rows;
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_listings`);
+    return rows[0]?.c ?? 0;
+  }
+}
+
+class PgTraderStatsRepository {
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly pg: PgDatabase,
+  ) {}
+
+  async applyMany(
+    deltas: Array<{
+      pair: string;
+      trader: string;
+      buyVolumeUsd: number;
+      sellVolumeUsd: number;
+      buyCount: number;
+      sellCount: number;
+      netNative: number;
+      ts: number;
+    }>,
+  ): Promise<void> {
+    if (deltas.length === 0) return;
+    // Pre-aggregate by (pair, trader) so one INSERT never touches a conflict row
+    // twice (Postgres rejects that under ON CONFLICT DO UPDATE).
+    const merged = new Map<
+      string,
+      {
+        pair: string;
+        trader: string;
+        buyVolumeUsd: number;
+        sellVolumeUsd: number;
+        buyCount: number;
+        sellCount: number;
+        netNative: number;
+        firstTs: number;
+        lastTs: number;
+      }
+    >();
+    for (const d of deltas) {
+      const pair = d.pair.toLowerCase();
+      const trader = d.trader.toLowerCase();
+      const key = `${pair}|${trader}`;
+      const cur = merged.get(key);
+      if (cur) {
+        cur.buyVolumeUsd += d.buyVolumeUsd;
+        cur.sellVolumeUsd += d.sellVolumeUsd;
+        cur.buyCount += d.buyCount;
+        cur.sellCount += d.sellCount;
+        cur.netNative += d.netNative;
+        cur.firstTs = Math.min(cur.firstTs, d.ts);
+        cur.lastTs = Math.max(cur.lastTs, d.ts);
+      } else {
+        merged.set(key, {
+          pair,
+          trader,
+          buyVolumeUsd: d.buyVolumeUsd,
+          sellVolumeUsd: d.sellVolumeUsd,
+          buyCount: d.buyCount,
+          sellCount: d.sellCount,
+          netNative: d.netNative,
+          firstTs: d.ts,
+          lastTs: d.ts,
+        });
+      }
+    }
+    await this.pg.withTransaction(async (exec) => {
+      for (const m of merged.values()) {
+        await exec.query(
+          `INSERT INTO pair_trader_stats
+             (pair, trader, buy_volume_usd, sell_volume_usd, buy_count, sell_count, net_native, first_ts, last_ts)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           ON CONFLICT (pair, trader) DO UPDATE SET
+             buy_volume_usd = pair_trader_stats.buy_volume_usd + EXCLUDED.buy_volume_usd,
+             sell_volume_usd = pair_trader_stats.sell_volume_usd + EXCLUDED.sell_volume_usd,
+             buy_count = pair_trader_stats.buy_count + EXCLUDED.buy_count,
+             sell_count = pair_trader_stats.sell_count + EXCLUDED.sell_count,
+             net_native = pair_trader_stats.net_native + EXCLUDED.net_native,
+             first_ts = LEAST(pair_trader_stats.first_ts, EXCLUDED.first_ts),
+             last_ts = GREATEST(pair_trader_stats.last_ts, EXCLUDED.last_ts)`,
+          [
+            m.pair,
+            m.trader,
+            m.buyVolumeUsd,
+            m.sellVolumeUsd,
+            m.buyCount,
+            m.sellCount,
+            m.netNative,
+            m.firstTs,
+            m.lastTs,
+          ],
+        );
+      }
+    });
+  }
+  async topByPair(pair: string, limit: number, sort: "volume" | "net" = "volume"): Promise<TraderStatsRow[]> {
+    const lim = Math.max(1, Math.min(limit, 500));
+    const order = sort === "net" ? "net_native DESC" : "(buy_volume_usd + sell_volume_usd) DESC";
+    const { rows } = await this.exec.query<{
+      trader: string;
+      buyVolumeUsd: number;
+      sellVolumeUsd: number;
+      buyCount: number;
+      sellCount: number;
+      netNative: number;
+      firstTs: number;
+      lastTs: number;
+    }>(
+      `SELECT trader, buy_volume_usd AS "buyVolumeUsd", sell_volume_usd AS "sellVolumeUsd",
+              buy_count AS "buyCount", sell_count AS "sellCount", net_native AS "netNative",
+              first_ts AS "firstTs", last_ts AS "lastTs"
+       FROM pair_trader_stats WHERE pair=$1 ORDER BY ${order} LIMIT $2`,
+      [pair.toLowerCase(), lim],
+    );
+    return rows;
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM pair_trader_stats`);
+    return rows[0]?.c ?? 0;
+  }
+}
+
+class PgSwapArchiveRepository {
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly pg: PgDatabase,
+  ) {}
+
+  async insertMany(rows: ArchivedSwap[]): Promise<void> {
+    if (rows.length === 0) return;
+    await this.pg.withTransaction((exec) =>
+      bulkInsert(
+        exec,
+        "swap_archive",
+        [
+          "tx_hash",
+          "log_index",
+          "pair",
+          "trader",
+          "side",
+          "amount_usd",
+          "amount_native",
+          "price_usd",
+          "ts",
+          "block",
+        ],
+        rows.map((r) => [
+          r.txHash,
+          r.logIndex,
+          r.pair.toLowerCase(),
+          r.trader.toLowerCase(),
+          r.side,
+          r.amountUsd,
+          r.amountNative,
+          r.priceUsd,
+          r.ts,
+          r.block,
+        ]),
+        "ON CONFLICT (tx_hash, log_index) DO NOTHING",
+      ),
+    );
+  }
+  /** `params` must end with the LIMIT value; `where` uses the earlier placeholders. */
+  private async query(where: string, params: unknown[]): Promise<ArchivedSwap[]> {
+    const { rows } = await this.exec.query<{
+      tx_hash: string;
+      log_index: number;
+      pair: string;
+      trader: string;
+      side: string;
+      amount_usd: number | null;
+      amount_native: number | null;
+      price_usd: number | null;
+      ts: number;
+      block: number;
+    }>(
+      `SELECT tx_hash, log_index, pair, trader, side, amount_usd, amount_native, price_usd, ts, block
+       FROM swap_archive WHERE ${where} ORDER BY ts DESC, log_index DESC LIMIT $${params.length}`,
+      [...params],
+    );
+    return rows.map((r) => ({
+      txHash: r.tx_hash,
+      logIndex: r.log_index,
+      pair: r.pair,
+      trader: r.trader,
+      side: r.side,
+      amountUsd: r.amount_usd,
+      amountNative: r.amount_native,
+      priceUsd: r.price_usd,
+      ts: r.ts,
+      block: r.block,
+    }));
+  }
+  async byTrader(trader: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]> {
+    const lim = Math.max(1, Math.min(limit, 1000));
+    const t = trader.toLowerCase();
+    return beforeTs != null
+      ? this.query(`trader=$1 AND ts < $2`, [t, beforeTs, lim])
+      : this.query(`trader=$1`, [t, lim]);
+  }
+  async byPair(pair: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]> {
+    const lim = Math.max(1, Math.min(limit, 1000));
+    const p = pair.toLowerCase();
+    return beforeTs != null
+      ? this.query(`pair=$1 AND ts < $2`, [p, beforeTs, lim])
+      : this.query(`pair=$1`, [p, lim]);
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM swap_archive`);
+    return rows[0]?.c ?? 0;
+  }
+  async minBlock(): Promise<number | null> {
+    const { rows } = await this.exec.query<{ b: number | null }>(`SELECT MIN(block) AS b FROM swap_archive`);
+    return rows[0]?.b ?? null;
+  }
+}
+
+class PgLaunchRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  async upsert(l: Launch): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (token) DO UPDATE SET
+         pool = EXCLUDED.pool, pair_token = EXCLUDED.pair_token,
+         deployer = EXCLUDED.deployer, factory = EXCLUDED.factory`,
+      [
+        l.token.toLowerCase(),
+        l.deployer,
+        l.pool,
+        l.pairToken,
+        l.factory,
+        l.block,
+        l.ts,
+        l.txHash,
+        l.initialBuyAmount,
+      ],
+    );
+  }
+  async get(token: string): Promise<Launch | undefined> {
+    const { rows } = await this.exec.query<LaunchRow>(`SELECT * FROM launches WHERE token=$1`, [
+      token.toLowerCase(),
+    ]);
+    return rows[0] ? toLaunch(rows[0]) : undefined;
+  }
+  async list(limit = 100): Promise<Launch[]> {
+    const { rows } = await this.exec.query<LaunchRow>(
+      `SELECT * FROM launches ORDER BY ts DESC, block DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toLaunch);
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM launches`);
+    return rows[0]?.c ?? 0;
+  }
+}
+
+/**
+ * Postgres-backed DEX product repositories. `meta` stays synchronous and
+ * SQLite-backed (indexer watermarks / backfill flags), so a SQLite {@link Database}
+ * is required alongside the Postgres pool — mirroring the Explorer precedent.
+ */
+export function createPgDexRepositories(pg: PgDatabase, sqliteDb: Database): IRepositories {
+  const exec = pg.exec;
+  return {
+    tokens: new PgTokenRepository(exec),
+    pairs: new PgPairRepository(exec),
+    swaps: new PgSwapRepository(exec, pg),
+    candles: new PgCandleRepository(exec, pg),
+    pairHourly: new PgPairHourlyRepository(exec, pg),
+    tokenListings: new PgTokenListingRepository(exec, pg),
+    traderStats: new PgTraderStatsRepository(exec, pg),
+    swapArchive: new PgSwapArchiveRepository(exec, pg),
+    launches: new PgLaunchRepository(exec),
+    meta: new MetaRepository(sqliteDb.db),
+  };
+}

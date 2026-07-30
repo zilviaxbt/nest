@@ -1,0 +1,119 @@
+"use client";
+
+import { useState, useEffect, useRef } from "react";
+import type { Trade } from "@/lib/types";
+
+export type LiveTrade = Trade & Record<string, unknown>;
+
+const POLL_MS = 15_000;
+const LIMIT = 50;
+
+let cached: LiveTrade[] = [];
+let inflight: Promise<LiveTrade[]> | null = null;
+let timer: ReturnType<typeof setInterval> | null = null;
+let subscriberCount = 0;
+
+type Listener = () => void;
+const listeners = new Set<Listener>();
+
+function notify() {
+  for (const fn of listeners) fn();
+}
+
+async function fetchLiveTradesOnce(): Promise<LiveTrade[]> {
+  if (inflight) return inflight;
+
+  inflight = fetch(`/api/live-trades?limit=${LIMIT}`)
+    .then(async (r) => {
+      if (!r.ok) return cached;
+      const data = await r.json();
+      if (!Array.isArray(data)) return cached;
+      cached = data as LiveTrade[];
+      notify();
+      return cached;
+    })
+    .catch(() => cached)
+    .finally(() => {
+      inflight = null;
+    });
+
+  return inflight;
+}
+
+function tick() {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    return;
+  }
+  void fetchLiveTradesOnce();
+}
+
+function startPolling() {
+  if (timer) return;
+  timer = setInterval(tick, POLL_MS);
+}
+
+function stopPolling() {
+  if (!timer) return;
+  clearInterval(timer);
+  timer = null;
+}
+
+function onVisibility() {
+  if (document.visibilityState === "visible" && subscriberCount > 0) {
+    tick();
+    startPolling();
+  } else if (timer) {
+    stopPolling();
+  }
+}
+
+/**
+ * Shared live-trades feed (`limit=50`, 15s poll). LatestTradeWidget and PairTable
+ * subscribe to one fetch instead of each hitting `/api/live-trades`.
+ */
+export function useLiveTrades(): LiveTrade[] {
+  const [, setTick] = useState(0);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    const listener = () => {
+      if (mounted.current) setTick((n) => n + 1);
+    };
+    listeners.add(listener);
+    subscriberCount += 1;
+
+    if (subscriberCount === 1) {
+      document.addEventListener("visibilitychange", onVisibility);
+      void fetchLiveTradesOnce();
+      startPolling();
+    } else if (cached.length === 0) {
+      void fetchLiveTradesOnce();
+    }
+
+    return () => {
+      mounted.current = false;
+      listeners.delete(listener);
+      subscriberCount = Math.max(0, subscriberCount - 1);
+      if (subscriberCount === 0) {
+        stopPolling();
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+  }, []);
+
+  return cached;
+}
+
+/** Stable key for dedupe / flash detection across widgets. */
+export function liveTradeKey(t: LiveTrade): string {
+  return (
+    (t.tx_number ?? "") +
+    "|" +
+    (t.created_at ?? "") +
+    "|" +
+    (t.op_index ?? "") +
+    "|" +
+    (typeof t._pool_name === "string" ? t._pool_name : "")
+  );
+}

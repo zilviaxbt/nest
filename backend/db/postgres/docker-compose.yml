@@ -1,0 +1,31 @@
+# Local Postgres for the Nest backend migration target.
+# Not used by the running SQLite app yet — see docs/nest-postgres-migration.md.
+#
+#   docker compose -f backend/db/postgres/docker-compose.yml up -d
+#   # schema is auto-applied from ./schema.sql on first init
+#   psql postgresql://nest:nest@localhost:5433/nest -f backend/db/postgres/schema.sql  # to re-apply
+#
+# Port 5433 (not 5432) avoids clashing with any host Postgres.
+services:
+  nest-postgres:
+    image: postgres:16-alpine
+    container_name: nest-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nest
+      POSTGRES_PASSWORD: nest
+      POSTGRES_DB: nest
+    ports:
+      - "5433:5432"
+    volumes:
+      - nest_pg_data:/var/lib/postgresql/data
+      # Auto-runs on first container init (empty data dir) only.
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nest -d nest"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  nest_pg_data:

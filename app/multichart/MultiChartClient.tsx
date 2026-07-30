@@ -1,426 +1,325 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
-import Image from "next/image";
-import { PriceChart } from "@/components/chart/PriceChart";
-import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
-import type { Pool } from "@/lib/types";
-import type { Candle } from "@/lib/types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import dynamic from "next/dynamic";
+import { usePoolsData } from "@/lib/hooks/usePoolsData";
+import {
+  MultiChartCell,
+  DEFAULT_MULTICHART_TOKENS,
+  MIN_MULTICHART,
+  MAX_MULTICHART,
+  buildMultiChartSlots,
+  type MultiChartSlot,
+} from "@/components/mynest/MultiChartGrid";
+import { tokensFromPools } from "@/components/mynest/WidgetTokenPicker";
+import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
+import { PremiumGate } from "@/components/PremiumGate";
 
-const INTERVALS = ["1m", "5m", "1h", "1d"] as const;
-type Interval = (typeof INTERVALS)[number];
-
-type ChartSlot = {
-  pool: Pool;
-  candles: Candle[];
-  interval: Interval;
-  loading: boolean;
-};
-
-function PoolSelector({
-  pools,
-  onSelect,
-  selectedPoolNames,
-}: {
-  pools: Pool[];
-  onSelect: (pool: Pool) => void;
-  selectedPoolNames: Set<string>;
-}) {
-  const [search, setSearch] = useState("");
-  const [open, setOpen] = useState(false);
-
-  const filtered = pools.filter((p) => {
-    if (selectedPoolNames.has(p.pool_name)) return false;
-    const s = search.toLowerCase();
-    if (!s) return true;
-    return (
-      p.token0.toLowerCase().includes(s) ||
-      p.token1.toLowerCase().includes(s) ||
-      tokenDisplayName(p.token0).toLowerCase().includes(s) ||
-      tokenDisplayName(p.token1).toLowerCase().includes(s)
-    );
-  });
-
-  return (
-    <div className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
-      >
-        <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <circle cx="11" cy="11" r="8" />
-          <path d="M21 21l-4.35-4.35" />
-        </svg>
-        Add Pair (max 4)
-      </button>
-      {open && (
-        <div className="absolute top-full left-0 z-50 mt-1 w-72 rounded-md border border-border bg-card shadow-lg">
-          <div className="p-2">
-            <input
-              type="text"
-              placeholder="Search pair..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full rounded border border-border bg-background/60 px-2 py-1.5 text-xs placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
-              autoFocus
-            />
-          </div>
-          <div className="max-h-64 overflow-y-auto">
-            {filtered.length === 0 ? (
-              <p className="px-3 py-2 text-xs text-muted-foreground">No pairs found</p>
-            ) : (
-              filtered.slice(0, 30).map((pool) => (
-                <button
-                  key={pool.pool_name}
-                  type="button"
-                  onClick={() => {
-                    onSelect(pool);
-                    setOpen(false);
-                    setSearch("");
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-primary/10"
-                >
-                  <span className="text-foreground font-medium">
-                    {tokenDisplayName(pool.token0)}
-                  </span>
-                  <span className="text-muted-foreground/60">/</span>
-                  <span className="text-foreground">
-                    {tokenDisplayName(pool.token1)}
-                  </span>
-                  {pool.fee && (
-                    <span className="ml-auto text-[10px] text-muted-foreground">
-                      {(pool.fee / 10000).toFixed(pool.fee >= 10000 ? 0 : 2)}%
-                    </span>
-                  )}
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function ChartPanel({
-  slot,
-  onRemove,
-  onIntervalChange,
-}: {
-  slot: ChartSlot;
-  onRemove: () => void;
-  onIntervalChange: (interval: Interval) => void;
-}) {
-  const sym0 = tokenDisplayName(slot.pool.token0);
-  const sym1 = tokenDisplayName(slot.pool.token1);
-
-  return (
-    <div className="flex flex-col rounded-lg border border-border bg-card overflow-hidden">
-      {/* Chart header */}
-      <div className="flex items-center gap-2 border-b border-border px-3 py-1.5">
-        <span className="text-xs font-bold text-foreground">{sym0}</span>
-        <span className="text-xs text-muted-foreground/60">/</span>
-        <span className="text-xs text-foreground">{sym1}</span>
-        <span className="text-[10px] text-muted-foreground ml-1">
-          {(slot.pool.fee / 10000).toFixed(slot.pool.fee >= 10000 ? 0 : 2)}%
-        </span>
-
-        {/* Interval selector */}
-        <div className="ml-auto flex items-center gap-0.5">
-          {INTERVALS.map((iv) => (
-            <button
-              key={iv}
-              type="button"
-              onClick={() => onIntervalChange(iv)}
-              className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
-                slot.interval === iv
-                  ? "bg-primary/15 text-primary"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {iv}
-            </button>
+const MyNestGrid = dynamic(
+  () => import("@/components/mynest/MyNestGrid").then((m) => m.MyNestGrid),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="space-y-3">
+        <div className="h-8 w-64 animate-pulse rounded bg-muted/30" />
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-2">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div key={i} className="h-[280px] animate-pulse rounded-md bg-muted/20" />
           ))}
         </div>
-
-        {/* Remove button */}
-        <button
-          type="button"
-          onClick={onRemove}
-          className="ml-1 rounded p-0.5 text-muted-foreground/50 transition-colors hover:bg-destructive/10 hover:text-destructive"
-          title="Remove chart"
-        >
-          <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M18 6L6 18M6 6l12 12" />
-          </svg>
-        </button>
       </div>
+    ),
+  },
+);
 
-      {/* Chart area */}
-      <div className="flex-1 min-h-0">
-        {slot.loading ? (
-          <div className="flex items-center justify-center h-full min-h-[440px] text-muted-foreground text-xs">
-            Loading chart...
-          </div>
-        ) : (
-          <PriceChart data={slot.candles} height={440} />
-        )}
-      </div>
-    </div>
-  );
+const COUNT_STORAGE_KEY = "nest-multichart-count";
+const SLOTS_STORAGE_KEY = "nest-multichart-slots";
+const LAYOUT_STORAGE_KEY = "multichart-layout-v1";
+const PRESETS = [4, 6, 9, 12, 16] as const;
+
+function clampCount(n: number) {
+  return Math.min(MAX_MULTICHART, Math.max(MIN_MULTICHART, Math.round(n)));
 }
 
-// Default pairs defined by pool_name substring match for precision.
-// Each entry has a unique snippet that appears in the desired pool_name.
-const DEFAULT_PAIRS = [
-  "GALA$Unit$none$none/Token$Unit$MOON$",                           // GALA / MoonLauncher
-  "GALA$Unit$none$none/Token$Unit$BENE$",                           // GALA / Benefactor
-  "GALA$Unit$none$none/Token$Unit$GDOG$",                           // GALA / GalaDog (GDOG)
-  "GALA$Unit$none$none/GUSDT$Unit$none$none/10000",                 // GALA / GUSDT
-];
+/** Equal-tile default layout on the 12-col My Nest grid for N charts. */
+function layoutForCount(count: number): WidgetLayout[] {
+  const n = clampCount(count);
+  const cols = n <= 4 ? 2 : n <= 9 ? 3 : 4;
+  const colW = 12 / cols;
+  const rowH = cols === 2 ? 14 : cols === 3 ? 10 : 8;
 
-function matchDefaultPool(pools: Pool[], snippet: string): Pool | undefined {
-  const lower = snippet.toLowerCase();
-  return pools.find((p) => p.pool_name.toLowerCase().includes(lower));
+  return Array.from({ length: n }, (_, i) => ({
+    i: `chart-${i}`,
+    x: (i % cols) * colW,
+    y: Math.floor(i / cols) * rowH,
+    w: colW,
+    h: rowH,
+    minW: 3,
+    minH: 8,
+  }));
 }
 
+/**
+ * Standalone multi-chart desk: each chart is a My Nest–style draggable tile.
+ * Count (4–16), slot picks, and tile layout persist locally.
+ */
 export function MultiChartClient() {
-  const [pools, setPools] = useState<Pool[]>([]);
-  const [slots, setSlots] = useState<ChartSlot[]>([]);
-  const [loadingPools, setLoadingPools] = useState(true);
-  const [defaultsLoaded, setDefaultsLoaded] = useState(false);
+  const { pools } = usePoolsData(100);
+  const [count, setCount] = useState(MIN_MULTICHART);
+  const [slots, setSlots] = useState<MultiChartSlot[]>(() =>
+    buildMultiChartSlots(DEFAULT_MULTICHART_TOKENS)
+  );
+  const [hydrated, setHydrated] = useState(false);
+  const [slotsReady, setSlotsReady] = useState(false);
 
-  // Fetch all pools for the selector
   useEffect(() => {
-    fetch("/api/pools?limit=100")
-      .then((r) => (r.ok ? r.json() : []))
-      .then((data: Pool[]) => setPools(Array.isArray(data) ? data : []))
-      .catch(() => {})
-      .finally(() => setLoadingPools(false));
-  }, []);
+    try {
+      const rawCount = window.localStorage.getItem(COUNT_STORAGE_KEY);
+      if (rawCount) setCount(clampCount(Number(rawCount)));
 
-  // Auto-populate default pairs on first load
-  useEffect(() => {
-    if (defaultsLoaded || pools.length === 0 || slots.length > 0) return;
-    setDefaultsLoaded(true);
-
-    const matched: Pool[] = [];
-    for (const snippet of DEFAULT_PAIRS) {
-      const pool = matchDefaultPool(pools, snippet);
-      if (pool && matched.length < 4) matched.push(pool);
-    }
-    if (matched.length === 0) return;
-
-    // Create loading slots
-    const initial: ChartSlot[] = matched.map((pool) => ({
-      pool,
-      candles: [],
-      interval: "1h" as Interval,
-      loading: true,
-    }));
-    setSlots(initial);
-
-    // Fetch candles for each default slot
-    Promise.allSettled(
-      matched.map(async (pool) => {
-        try {
-          const res = await fetch(
-            `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=1h&limit=200`
-          );
-          if (!res.ok) return { poolName: pool.pool_name, candles: [] as Candle[] };
-          const data = await res.json();
-          return { poolName: pool.pool_name, candles: Array.isArray(data) ? data : [] };
-        } catch {
-          return { poolName: pool.pool_name, candles: [] as Candle[] };
-        }
-      })
-    ).then((results) => {
-      const candleMap = new Map<string, Candle[]>();
-      for (const r of results) {
-        if (r.status === "fulfilled") {
-          candleMap.set(r.value.poolName, r.value.candles);
+      const rawSlots = window.localStorage.getItem(SLOTS_STORAGE_KEY);
+      if (rawSlots) {
+        const parsed = JSON.parse(rawSlots) as MultiChartSlot[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setSlots((prev) => {
+            const next = [...prev];
+            for (let i = 0; i < Math.min(parsed.length, MAX_MULTICHART); i++) {
+              const p = parsed[i];
+              if (p && typeof p.assetId === "string" && p.assetId) {
+                next[i] = {
+                  symbol: typeof p.symbol === "string" ? p.symbol : "",
+                  assetId: p.assetId,
+                };
+              }
+            }
+            return next;
+          });
         }
       }
-      setSlots((prev) =>
-        prev.map((s) => ({
-          ...s,
-          candles: candleMap.get(s.pool.pool_name) ?? [],
-          loading: false,
-        }))
-      );
-    });
-  }, [pools, defaultsLoaded, slots.length]);
-
-  // Fetch candles for a slot
-  const fetchCandles = useCallback(async (pool: Pool, interval: Interval): Promise<Candle[]> => {
-    try {
-      const res = await fetch(
-        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${interval}&limit=200`
-      );
-      if (!res.ok) return [];
-      const data = await res.json();
-      return Array.isArray(data) ? data : [];
     } catch {
-      return [];
+      /* ignore */
+    }
+    setSlotsReady(true);
+    setHydrated(true);
+  }, []);
+
+  // Resolve symbol-only defaults once the pools feed is available.
+  useEffect(() => {
+    const bySymbol = new Map<string, string>();
+    for (const t of tokensFromPools(pools)) {
+      const k = t.symbol.toUpperCase();
+      if (!bySymbol.has(k)) bySymbol.set(k, t.assetId);
+    }
+    if (bySymbol.size === 0) return;
+
+    setSlots((prev) => {
+      let changed = false;
+      const next = prev.map((s) => {
+        if (s.assetId || !s.symbol) return s;
+        const id = bySymbol.get(s.symbol.toUpperCase());
+        if (!id) return s;
+        changed = true;
+        return { ...s, assetId: id };
+      });
+      return changed ? next : prev;
+    });
+  }, [pools]);
+
+  useEffect(() => {
+    if (!slotsReady) return;
+    try {
+      window.localStorage.setItem(SLOTS_STORAGE_KEY, JSON.stringify(slots));
+    } catch {
+      /* ignore */
+    }
+  }, [slots, slotsReady]);
+
+  const updateCount = useCallback((next: number) => {
+    const n = clampCount(next);
+    setCount(n);
+    try {
+      window.localStorage.setItem(COUNT_STORAGE_KEY, String(n));
+    } catch {
+      /* ignore */
     }
   }, []);
 
-  const addSlot = useCallback(
-    async (pool: Pool) => {
-      if (slots.length >= 4) return;
-      const newSlot: ChartSlot = { pool, candles: [], interval: "1h", loading: true };
-      setSlots((prev) => [...prev, newSlot]);
-
-      const candles = await fetchCandles(pool, "1h");
-      setSlots((prev) =>
-        prev.map((s) =>
-          s.pool.pool_name === pool.pool_name ? { ...s, candles, loading: false } : s
-        )
-      );
-    },
-    [slots.length, fetchCandles]
-  );
-
-  const removeSlot = useCallback((idx: number) => {
-    setSlots((prev) => prev.filter((_, i) => i !== idx));
+  const updateSlot = useCallback((index: number, next: MultiChartSlot) => {
+    setSlots((prev) => {
+      const copy = [...prev];
+      copy[index] = next;
+      return copy;
+    });
   }, []);
 
-  const changeInterval = useCallback(
-    async (idx: number, interval: Interval) => {
-      setSlots((prev) =>
-        prev.map((s, i) => (i === idx ? { ...s, interval, loading: true } : s))
-      );
-      const slot = slots[idx];
-      if (!slot) return;
-      const candles = await fetchCandles(slot.pool, interval);
-      setSlots((prev) =>
-        prev.map((s, i) => (i === idx ? { ...s, candles, loading: false } : s))
-      );
-    },
-    [slots, fetchCandles]
+  const defaultLayout = useMemo(() => layoutForCount(count), [count]);
+
+  const widgets: GridWidget[] = useMemo(
+    () =>
+      Array.from({ length: count }, (_, i) => {
+        const slot = slots[i] ?? { symbol: "", assetId: "" };
+        return {
+          id: `chart-${i}`,
+          node: (
+            <MultiChartCell
+              pools={pools}
+              assetId={slot.assetId}
+              fallbackSymbol={slot.symbol}
+              index={i}
+              variant="desk"
+              onChange={(next) => updateSlot(i, next)}
+            />
+          ),
+        };
+      }),
+    [count, slots, pools, updateSlot]
   );
 
-  const selectedPoolNames = new Set(slots.map((s) => s.pool.pool_name));
-
-  // Grid class based on number of slots
-  const gridClass =
-    slots.length <= 1
-      ? "grid-cols-1"
-      : slots.length === 2
-        ? "grid-cols-1 lg:grid-cols-2"
-        : "grid-cols-1 lg:grid-cols-2";
-
-  return (
-    <div className="space-y-3">
-      {/* ─── Toolbar ─── */}
-      <div className="rounded-lg border border-border bg-card px-4 py-3">
-        <div className="flex items-center gap-4 flex-wrap">
-          <h1 className="text-sm font-bold text-foreground">Multi Chart View</h1>
-
-          {/* Slot indicators */}
-          <div className="flex items-center gap-1.5">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <div
-                key={i}
-                className={`h-2 w-2 rounded-full transition-colors ${
-                  i < slots.length ? "bg-primary" : "bg-white/10"
-                }`}
-                title={i < slots.length ? `Chart ${i + 1}` : `Slot ${i + 1} — empty`}
-              />
-            ))}
-            <span className="text-[10px] text-muted-foreground ml-1">
-              {slots.length}/4
-            </span>
-          </div>
-
-          {/* Add pair button */}
-          {!loadingPools && slots.length < 4 && (
-            <PoolSelector
-              pools={pools}
-              onSelect={addSlot}
-              selectedPoolNames={selectedPoolNames}
-            />
-          )}
-
-          {slots.length >= 4 && (
-            <span className="text-[10px] text-primary/70 font-medium">All slots filled — remove a chart to swap</span>
-          )}
-
-          {/* Premium note */}
-          <span className="text-[10px] text-primary/60 border border-primary/20 rounded-full px-2.5 py-0.5">
-            Up to 16 charts with trading indicators & tools for Premium users (coming soon)
-          </span>
-        </div>
-
-        {/* Active chart tags */}
-        {slots.length > 0 && (
-          <div className="flex items-center gap-2 mt-2 pt-2 border-t border-border/50">
-            <span className="text-[10px] text-muted-foreground/50 uppercase tracking-wider">Active:</span>
-            {slots.map((slot, idx) => {
-              const sym0 = tokenDisplayName(slot.pool.token0);
-              const sym1 = tokenDisplayName(slot.pool.token1);
-              return (
-                <span
-                  key={slot.pool.pool_name}
-                  className="inline-flex items-center gap-1 text-[10px] bg-white/[0.04] border border-white/[0.06] rounded px-2 py-0.5"
-                >
-                  <span className="text-foreground font-medium">{sym0}/{sym1}</span>
-                  <button
-                    type="button"
-                    onClick={() => removeSlot(idx)}
-                    className="text-muted-foreground/40 hover:text-red-400 transition-colors ml-0.5"
-                    title="Remove"
-                  >
-                    <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <path d="M18 6L6 18M6 6l12 12" />
-                    </svg>
-                  </button>
-                </span>
-              );
-            })}
-          </div>
-        )}
+  const countToolbar = (
+    <div className="flex flex-wrap items-center gap-2">
+      <div
+        className="flex items-center gap-0.5 rounded-md border border-border/60 bg-muted/30 p-0.5"
+        role="group"
+        aria-label="Chart layout presets"
+      >
+        {PRESETS.map((n) => (
+          <button
+            key={n}
+            type="button"
+            onClick={() => updateCount(n)}
+            className={`rgl-no-drag min-w-[2rem] rounded px-2 py-1 font-mono text-[11px] font-semibold tabular-nums transition-colors ${
+              count === n
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+            }`}
+            title={`${n} charts`}
+          >
+            {n}
+          </button>
+        ))}
       </div>
 
-      {/* Empty state (only if no defaults matched) */}
-      {slots.length === 0 && !loadingPools && defaultsLoaded && (
-        <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border bg-card/50 py-20 gap-3">
-          <svg className="h-10 w-10 text-muted-foreground/30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-            <rect x="2" y="2" width="9" height="9" rx="1" />
-            <rect x="13" y="2" width="9" height="9" rx="1" />
-            <rect x="2" y="13" width="9" height="9" rx="1" />
-            <rect x="13" y="13" width="9" height="9" rx="1" />
-          </svg>
-          <p className="text-sm text-muted-foreground">
-            Select up to 4 pairs to compare charts side by side
-          </p>
-          <PoolSelector
-            pools={pools}
-            onSelect={addSlot}
-            selectedPoolNames={selectedPoolNames}
-          />
-        </div>
-      )}
+      <div className="flex items-center gap-1 rounded-md border border-border/60 bg-muted/30 p-0.5">
+        <button
+          type="button"
+          onClick={() => updateCount(count - 1)}
+          disabled={count <= MIN_MULTICHART}
+          className="rgl-no-drag flex h-7 w-7 items-center justify-center rounded font-mono text-sm text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground disabled:opacity-30"
+          aria-label="Fewer charts"
+        >
+          −
+        </button>
+        <label className="sr-only" htmlFor="multichart-count">
+          Chart count
+        </label>
+        <input
+          id="multichart-count"
+          type="range"
+          min={MIN_MULTICHART}
+          max={MAX_MULTICHART}
+          value={count}
+          onChange={(e) => updateCount(Number(e.target.value))}
+          className="rgl-no-drag mx-1 h-1 w-20 cursor-pointer accent-[hsl(var(--primary))] sm:w-28"
+        />
+        <button
+          type="button"
+          onClick={() => updateCount(count + 1)}
+          disabled={count >= MAX_MULTICHART}
+          className="rgl-no-drag flex h-7 w-7 items-center justify-center rounded font-mono text-sm text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground disabled:opacity-30"
+          aria-label="More charts"
+        >
+          +
+        </button>
+        <span className="min-w-[2.25rem] pr-1.5 text-center font-mono text-[11px] tabular-nums text-foreground">
+          {count}
+        </span>
+      </div>
+    </div>
+  );
 
-      {/* Loading state */}
-      {loadingPools && slots.length === 0 && (
-        <div className="flex items-center justify-center py-20 text-xs text-muted-foreground">
-          Loading pools...
-        </div>
-      )}
+  return (
+    <div className="relative flex min-h-[600px] flex-col gap-3">
+      {/* Atmosphere — subtle chain grid, theme-safe */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-0 -z-10 opacity-[0.35]"
+        style={{
+          backgroundImage: `
+            radial-gradient(ellipse 80% 50% at 50% -10%, hsl(var(--primary) / 0.12), transparent 55%),
+            linear-gradient(hsl(var(--border) / 0.35) 1px, transparent 1px),
+            linear-gradient(90deg, hsl(var(--border) / 0.35) 1px, transparent 1px)
+          `,
+          backgroundSize: "100% 100%, 28px 28px, 28px 28px",
+          maskImage: "linear-gradient(to bottom, black 0%, black 40%, transparent 85%)",
+        }}
+      />
 
-      {/* Chart grid */}
-      {slots.length > 0 && (
-        <div className={`grid ${gridClass} gap-3`}>
-          {slots.map((slot, idx) => (
-            <ChartPanel
-              key={slot.pool.pool_name}
-              slot={slot}
-              onRemove={() => removeSlot(idx)}
-              onIntervalChange={(iv) => changeInterval(idx, iv)}
-            />
-          ))}
+      <PremiumGate
+        featureName="Multi Chart"
+        description="Multi Chart is a premium tool for viewing multiple Robinhood Chain DEX charts side by side in real time."
+      />
+
+      {/* Slim desk branding strip */}
+      <div className="relative flex shrink-0 flex-wrap items-center gap-3 rounded-md border border-border/70 bg-card/50 px-3 py-2 shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.1)] backdrop-blur-sm">
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary/55 to-transparent"
+        />
+        <div className="flex items-center gap-2.5">
+          <div className="relative flex h-8 w-8 items-center justify-center rounded-md border border-primary/25 bg-primary/10 text-primary">
+            <svg
+              className="h-3.5 w-3.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="2" y="2" width="9" height="9" rx="1" />
+              <rect x="13" y="2" width="9" height="9" rx="1" />
+              <rect x="2" y="13" width="9" height="9" rx="1" />
+              <rect x="13" y="13" width="9" height="9" rx="1" />
+            </svg>
+            <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-sm bg-primary shadow-[0_0_6px_hsl(var(--primary)/0.8)]" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold tracking-tight text-foreground">Multi Chart</span>
+              <span className="hidden font-mono text-[9px] tracking-[0.18em] text-muted-foreground/50 sm:inline">
+                DESK
+              </span>
+            </div>
+            <p className="font-mono text-[10px] text-muted-foreground/55">
+              {hydrated ? `${count} lanes` : "—"} · RH chain · modular tiles
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5 rounded-md border border-border/60 bg-background/40 px-2 py-1">
+          <span className="relative flex h-1.5 w-1.5">
+            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success/70 opacity-60" />
+            <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-success" />
+          </span>
+          <span className="font-mono text-[10px] tracking-wider text-muted-foreground/70">LIVE</span>
+        </div>
+      </div>
+
+      {hydrated ? (
+        <MyNestGrid
+          widgets={widgets}
+          defaultLayout={defaultLayout}
+          storageKey={LAYOUT_STORAGE_KEY}
+          toolbar={countToolbar}
+          subtitle="Unlock layout to drag and resize chart tiles — like My Nest"
+        />
+      ) : (
+        <div className="space-y-3">
+          <div className="h-8 w-64 animate-pulse rounded bg-muted/30" />
+          <div className="grid grid-cols-2 gap-3">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className="h-[280px] animate-pulse rounded-md bg-muted/20" />
+            ))}
+          </div>
         </div>
       )}
     </div>

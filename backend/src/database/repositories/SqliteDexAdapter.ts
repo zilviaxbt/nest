@@ -1,0 +1,135 @@
+import type { Database } from "../Database";
+import type { IRepositories } from "../../interfaces";
+import { createSyncDexRepositories, type SyncDexRepositories } from "./index";
+
+/**
+ * Adapts the synchronous better-sqlite3 DEX repositories to the async
+ * {@link IRepositories} contract. Every product method forwards to the sync repo
+ * and resolves — the DB work is still synchronous, so this adds no real latency;
+ * it only lets the same consumers run against either SQLite or Postgres.
+ *
+ * This is the rollback-safe default (`DEX_DB_BACKEND=sqlite`). `meta` stays
+ * synchronous (indexer watermarks / backfill flags on the hot path).
+ */
+export function createSqliteDexAdapter(database: Database): IRepositories {
+  const sync: SyncDexRepositories = createSyncDexRepositories(database);
+  return {
+    tokens: {
+      upsert: async (t) => {
+        sync.tokens.upsert(t);
+      },
+      get: async (a) => sync.tokens.get(a),
+      getMany: async (addrs) => sync.tokens.getMany(addrs),
+      list: async (limit) => sync.tokens.list(limit),
+      count: async () => sync.tokens.count(),
+      search: async (q, limit) => sync.tokens.search(q, limit),
+      listUncheckedLogos: async (limit) => sync.tokens.listUncheckedLogos(limit),
+      listEmptyLogos: async (limit) => sync.tokens.listEmptyLogos(limit),
+      listWithoutLogo: async (limit) => sync.tokens.listWithoutLogo(limit),
+      updateLogo: async (a, url) => {
+        sync.tokens.updateLogo(a, url);
+      },
+    },
+    pairs: {
+      upsert: async (p) => {
+        sync.pairs.upsert(p);
+      },
+      get: async (a) => sync.pairs.get(a),
+      updateReserves: async (a, r0, r1, b, ts) => {
+        sync.pairs.updateReserves(a, r0, r1, b, ts);
+      },
+      updateV3State: async (a, sp, r0, r1, b, ts) => {
+        sync.pairs.updateV3State(a, sp, r0, r1, b, ts);
+      },
+      updateSqrtPrice: async (a, sp, b, ts) => {
+        sync.pairs.updateSqrtPrice(a, sp, b, ts);
+      },
+      list: async (limit) => sync.pairs.list(limit),
+      listByToken: async (t) => sync.pairs.listByToken(t),
+      listByQuote: async (t, limit) => sync.pairs.listByQuote(t, limit),
+      count: async () => sync.pairs.count(),
+    },
+    swaps: {
+      insert: async (s) => {
+        sync.swaps.insert(s);
+      },
+      insertMany: async (ss) => {
+        sync.swaps.insertMany(ss);
+      },
+      recentByPair: async (p, limit) => sync.swaps.recentByPair(p, limit),
+      recent: async (limit, sinceTs) => sync.swaps.recent(limit, sinceTs),
+      recentByWallet: async (w, limit) => sync.swaps.recentByWallet(w, limit),
+      candles: async (p, i, from, to) => sync.swaps.candles(p, i, from, to),
+      windowStats: async (since) => sync.swaps.windowStats(since),
+      count: async () => sync.swaps.count(),
+      pruneOlderThan: async (ts) => sync.swaps.pruneOlderThan(ts),
+      pruneOlderThanChunk: async (ts, limit) => sync.swaps.pruneOlderThanChunk(ts, limit),
+      distinctPairs: async () => sync.swaps.distinctPairs(),
+      activityRows: async (p, since) => sync.swaps.activityRows(p, since),
+      pairWindowStats: async (p, cutoffs, base0) => sync.swaps.pairWindowStats(p, cutoffs, base0),
+      pairActivityStats: async (p, since, base0) => sync.swaps.pairActivityStats(p, since, base0),
+      swapTimeBounds: async () => sync.swaps.swapTimeBounds(),
+      hourlyBuckets: async (from, to) => sync.swaps.hourlyBuckets(from, to),
+    },
+    candles: {
+      touch: async (p, i, time, price, vol) => {
+        sync.candles.touch(p, i, time, price, vol);
+      },
+      list: async (p, i, from, to) => sync.candles.list(p, i, from, to),
+      upsertMany: async (rows) => {
+        sync.candles.upsertMany(rows);
+      },
+      pruneOlderThan: async (cutoff, intervals) => sync.candles.pruneOlderThan(cutoff, intervals),
+      count: async () => sync.candles.count(),
+    },
+    pairHourly: {
+      touch: async (p, hour, vusd, vnat, price) => {
+        sync.pairHourly.touch(p, hour, vusd, vnat, price);
+      },
+      rolling24h: async (since) => sync.pairHourly.rolling24h(since),
+      rolling24hForPairs: async (since, pairs) => sync.pairHourly.rolling24hForPairs(since, pairs),
+      replaceMaterialized24h: async (stats) => {
+        sync.pairHourly.replaceMaterialized24h(stats);
+      },
+      materialized24h: async () => sync.pairHourly.materialized24h(),
+      upsertMany: async (rows) => {
+        sync.pairHourly.upsertMany(rows);
+      },
+      pruneOlderThan: async (cutoffHour) => sync.pairHourly.pruneOlderThan(cutoffHour),
+      count: async () => sync.pairHourly.count(),
+    },
+    tokenListings: {
+      replaceAll: async (rows) => {
+        sync.tokenListings.replaceAll(rows);
+      },
+      list: async (limit, sort) => sync.tokenListings.list(limit, sort),
+      count: async () => sync.tokenListings.count(),
+    },
+    traderStats: {
+      applyMany: async (deltas) => {
+        sync.traderStats.applyMany(deltas);
+      },
+      topByPair: async (p, limit, sort) => sync.traderStats.topByPair(p, limit, sort),
+      count: async () => sync.traderStats.count(),
+    },
+    swapArchive: {
+      insertMany: async (rows) => {
+        sync.swapArchive.insertMany(rows);
+      },
+      byTrader: async (t, limit, before) => sync.swapArchive.byTrader(t, limit, before),
+      byPair: async (p, limit, before) => sync.swapArchive.byPair(p, limit, before),
+      count: async () => sync.swapArchive.count(),
+      minBlock: async () => sync.swapArchive.minBlock(),
+    },
+    launches: {
+      upsert: async (l) => {
+        sync.launches.upsert(l);
+      },
+      get: async (t) => sync.launches.get(t),
+      list: async (limit) => sync.launches.list(limit),
+      count: async () => sync.launches.count(),
+    },
+    // Synchronous, shared with the explorer SQLite adapter.
+    meta: sync.meta,
+  };
+}

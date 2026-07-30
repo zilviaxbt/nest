@@ -1,0 +1,390 @@
+import type { IPairRepository, ITokenRepository } from "../interfaces";
+import type { DexConfig, Pair } from "../types";
+import { rawToNumber } from "../utils";
+
+/** Symbols we treat as ~$1 stablecoins when auto-detecting a USD reference. */
+const STABLE_SYMBOLS = new Set([
+  "USDC",
+  "USDT",
+  "DAI",
+  "USDBC",
+  "USDE",
+  "FDUSD",
+  "TUSD",
+  "USDD",
+  "USDS",
+  "PYUSD",
+  "USDG",
+  "GUSD",
+  "USDX",
+]);
+
+/** How many intermediary hops to allow when routing a price to WETH. */
+const MAX_HOPS = 2;
+/** Short cache so an API listing does not re-walk the graph per token. */
+const PRICE_TTL_MS = 4000;
+/**
+ * A reserve below this (human-readable) is treated as empty. Some pools are
+ * seeded with literal dust (e.g. 1 wei = 1e-18) which yields an absurd reserve
+ * ratio — and thus astronomically wrong prices/market caps. No real market
+ * prices a token above ~$1e9/unit, so this can never exclude a genuine pool.
+ */
+const DUST_RESERVE = 1e-9;
+
+export interface SwapValuation {
+  price: number | null;
+  priceUsd: number | null;
+  amountNative: number | null;
+  amountUsd: number | null;
+}
+
+export interface Liquidity {
+  native: number | null;
+  usd: number | null;
+}
+
+/**
+ * Derives all pricing purely from on-chain reserves — no external price feeds.
+ *
+ *  - Token prices are quoted in the wrapped-native token (WETH), routing through
+ *    intermediary tokens (e.g. VIRTUAL) when there is no direct WETH pair. The
+ *    route with the deepest liquidity wins.
+ *  - The native/USD rate is derived from the deepest stablecoin's own WETH-routed
+ *    price, so even USD figures are sourced entirely from the chain.
+ */
+export class PriceService {
+  private readonly wnative: string;
+  private readonly stablecoins: Set<string>;
+  private readonly minLiquidityNative: number;
+
+  private cachedNativeUsd: number | null = null;
+  private cachedNativeUsdAt = 0;
+  private readonly nativeUsdTtlMs = 15000;
+
+  private readonly priceMemo = new Map<string, { value: number | null; at: number }>();
+
+  constructor(
+    private readonly pairs: IPairRepository,
+    private readonly tokens: ITokenRepository,
+    dex: DexConfig,
+  ) {
+    this.wnative = dex.wrappedNative.toLowerCase();
+    this.stablecoins = new Set(dex.stablecoins.map((s) => s.toLowerCase()));
+    this.minLiquidityNative = dex.minLiquidityNative;
+  }
+
+  private async decimals(address: string): Promise<number> {
+    return (await this.tokens.get(address))?.decimals ?? 18;
+  }
+
+  private async isStable(address: string): Promise<boolean> {
+    if (this.stablecoins.has(address)) return true;
+    const sym = (await this.tokens.get(address))?.symbol?.toUpperCase();
+    return sym ? STABLE_SYMBOLS.has(sym) : false;
+  }
+
+  /** Public: is this token a stablecoin (by configured address or known symbol)? */
+  public async isStablecoin(address: string): Promise<boolean> {
+    return this.isStable(address.toLowerCase());
+  }
+
+  private async reserveOf(pair: Pair, token: string): Promise<number> {
+    if (pair.token0 === token) return rawToNumber(pair.reserve0, await this.decimals(token));
+    if (pair.token1 === token) return rawToNumber(pair.reserve1, await this.decimals(token));
+    return 0;
+  }
+
+  private otherSide(pair: Pair, token: string): string {
+    return pair.token0 === token ? pair.token1 : pair.token0;
+  }
+
+  /**
+   * Human spot price of `token` denominated in the pair's other token, for a V3
+   * pool. Uniswap V3 encodes price in `sqrtPriceX96`:
+   *   price(token1 per token0, raw) = (sqrtPriceX96 / 2^96)^2
+   * which we adjust for token decimals to get a human-readable ratio.
+   */
+  private async v3TokenInOther(pair: Pair, token: string): Promise<number | null> {
+    if (!pair.sqrtPriceX96) return null;
+    const sqrt = Number(BigInt(pair.sqrtPriceX96)) / 2 ** 96;
+    if (!Number.isFinite(sqrt) || sqrt <= 0) return null;
+    const dec0 = await this.decimals(pair.token0);
+    const dec1 = await this.decimals(pair.token1);
+    // token1 (human) per 1 token0 (human).
+    const token1PerToken0 = sqrt * sqrt * 10 ** (dec0 - dec1);
+    if (!Number.isFinite(token1PerToken0) || token1PerToken0 <= 0) return null;
+    return token === pair.token0 ? token1PerToken0 : 1 / token1PerToken0;
+  }
+
+  /**
+   * Spot price of a token in native (WETH), via the deepest route (max MAX_HOPS
+   * intermediaries). Memoized briefly to keep API listings fast.
+   */
+  public async tokenPriceNative(token: string): Promise<number | null> {
+    const t = token.toLowerCase();
+    if (t === this.wnative) return 1;
+
+    const cached = this.priceMemo.get(t);
+    const now = Date.now();
+    if (cached && now - cached.at < PRICE_TTL_MS) return cached.value;
+
+    const value = await this.priceNativeRec(t, MAX_HOPS, new Set([t]));
+    this.priceMemo.set(t, { value, at: now });
+    return value;
+  }
+
+  /**
+   * Recursive router: price `token` in native by trying each of its pairs. If the
+   * other side is not WETH, recurse to price that side (fewer hops), multiplying
+   * through. The route backed by the deepest native-equivalent liquidity wins.
+   */
+  private async priceNativeRec(token: string, hopsLeft: number, visited: Set<string>): Promise<number | null> {
+    let best: number | null = null;
+    let bestDepth = -1;
+
+    for (const pair of await this.pairs.listByToken(token)) {
+      const other = this.otherSide(pair, token);
+      if (visited.has(other)) continue;
+
+      const tokenReserve = await this.reserveOf(pair, token);
+      const otherReserve = await this.reserveOf(pair, other);
+      // Skip dust/empty pools: a near-zero reserve on either side makes the
+      // reserve ratio (and therefore the price) meaningless.
+      if (tokenReserve < DUST_RESERVE || otherReserve < DUST_RESERVE) continue;
+
+      let otherPriceNative: number | null;
+      if (other === this.wnative) {
+        otherPriceNative = 1;
+      } else if (hopsLeft > 0) {
+        otherPriceNative = await this.priceNativeRec(other, hopsLeft - 1, new Set(visited).add(other));
+      } else {
+        otherPriceNative = null;
+      }
+      if (otherPriceNative === null) continue;
+
+      const depthNative = otherReserve * otherPriceNative; // liquidity depth, in WETH
+      // Ignore dust/empty pools: a pool holding a negligible reserve (e.g. 1 wei)
+      // produces a garbage price and thus an absurd market cap.
+      if (depthNative < this.minLiquidityNative) continue;
+
+      // Price of `token` denominated in `other`:
+      //  - V3: derived from sqrtPriceX96 (concentrated liquidity — the reserve
+      //    ratio is NOT the spot price).
+      //  - V2: the constant-product reserve ratio.
+      const tokenInOther =
+        pair.version === "v3" ? await this.v3TokenInOther(pair, token) : otherReserve / tokenReserve;
+      if (tokenInOther === null || !Number.isFinite(tokenInOther) || tokenInOther <= 0) continue;
+
+      const price = tokenInOther * otherPriceNative;
+      if (depthNative > bestDepth) {
+        bestDepth = depthNative;
+        best = price;
+      }
+    }
+
+    return best;
+  }
+
+  /** Native (WETH) price in USD, from the deepest WETH/stable pool reserves. */
+  public async getNativeUsd(): Promise<number | null> {
+    const now = Date.now();
+    if (this.cachedNativeUsd !== null && now - this.cachedNativeUsdAt < this.nativeUsdTtlMs) {
+      return this.cachedNativeUsd;
+    }
+
+    // Reject scam "USDC" pools that invent absurd ETH/USD (we've seen ~$635M/ETH).
+    const MIN_ETH_USD = 50;
+    const MAX_ETH_USD = 50_000;
+    const MIN_DEPTH_NATIVE = Math.max(this.minLiquidityNative, 0.05);
+
+    // Direct WETH↔stable reserve ratios only. Never walk the full token graph —
+    // auto-detecting every "USDC"/"USDG" symbol and pricing each was freezing Nest.
+    let best: { ethUsd: number; depth: number } | null = null;
+    for (const pair of await this.pairs.listByToken(this.wnative)) {
+      const stable = this.otherSide(pair, this.wnative);
+      if (!await this.isStable(stable)) continue;
+
+      const wethReserve = await this.reserveOf(pair, this.wnative);
+      const stableReserve = await this.reserveOf(pair, stable);
+      if (wethReserve < MIN_DEPTH_NATIVE || stableReserve < DUST_RESERVE) continue;
+
+      let ethUsd: number | null = null;
+      if (pair.version === "v3") {
+        const stablePerWeth = await this.v3TokenInOther(pair, this.wnative);
+        if (stablePerWeth !== null) ethUsd = stablePerWeth;
+      } else {
+        ethUsd = stableReserve / wethReserve;
+      }
+      if (ethUsd === null || !Number.isFinite(ethUsd) || ethUsd < MIN_ETH_USD || ethUsd > MAX_ETH_USD) {
+        continue;
+      }
+      if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve };
+    }
+
+    this.cachedNativeUsd = best?.ethUsd ?? null;
+    this.cachedNativeUsdAt = now;
+    return this.cachedNativeUsd;
+  }
+
+  public async tokenPriceUsd(token: string): Promise<number | null> {
+    const native = await this.tokenPriceNative(token);
+    const ethUsd = await this.getNativeUsd();
+    if (native === null || ethUsd === null) return null;
+    return native * ethUsd;
+  }
+
+  /**
+   * Spot price of `token` in native using ONLY this pool (no graph walk).
+   * Used by the screener so `/listed-tokens` stays a few DB reads, not O(tokens×pairs).
+   */
+  public async spotPriceNativeFromPair(pair: Pair, token: string): Promise<number | null> {
+    const t = token.toLowerCase();
+    if (t !== pair.token0 && t !== pair.token1) return null;
+    if (t === this.wnative) return 1;
+
+    const other = this.otherSide(pair, t);
+    const tokenReserve = await this.reserveOf(pair, t);
+    const otherReserve = await this.reserveOf(pair, other);
+    if (tokenReserve < DUST_RESERVE || otherReserve < DUST_RESERVE) return null;
+
+    const tokenInOther =
+      pair.version === "v3" ? await this.v3TokenInOther(pair, t) : otherReserve / tokenReserve;
+    if (tokenInOther === null || !Number.isFinite(tokenInOther) || tokenInOther <= 0) return null;
+
+    if (other === this.wnative) {
+      if (otherReserve < this.minLiquidityNative) return null;
+      return tokenInOther;
+    }
+
+    const otherNative = await this.tokenPriceNative(other);
+    if (otherNative === null) return null;
+    if (otherReserve * otherNative < this.minLiquidityNative) return null;
+    return tokenInOther * otherNative;
+  }
+
+  public async spotPriceUsdFromPair(pair: Pair, token: string): Promise<number | null> {
+    const native = await this.spotPriceNativeFromPair(pair, token);
+    const ethUsd = await this.getNativeUsd();
+    if (native === null || ethUsd === null) return null;
+    return native * ethUsd;
+  }
+
+  /** Total liquidity of a pair, valuing each side in native then USD. */
+  public async pairLiquidity(pair: Pair): Promise<Liquidity> {
+    const ethUsd = await this.getNativeUsd();
+    const r0 = rawToNumber(pair.reserve0, await this.decimals(pair.token0));
+    const r1 = rawToNumber(pair.reserve1, await this.decimals(pair.token1));
+
+    // Fast path for WETH pairs: 2 × WETH reserve (avoids graph walk on the base).
+    if (pair.token0 === this.wnative || pair.token1 === this.wnative) {
+      const wethReserve = pair.token0 === this.wnative ? r0 : r1;
+      const native = wethReserve * 2;
+      return {
+        native,
+        usd: ethUsd !== null ? native * ethUsd : null,
+      };
+    }
+
+    // One-hop via this pool only (no recursive graph walk). Token pages and
+    // pair DTOs call this per pool; full routing here used to time them out.
+    const price0 = await this.spotPriceNativeFromPair(pair, pair.token0);
+    const price1 = await this.spotPriceNativeFromPair(pair, pair.token1);
+
+    let native: number | null = null;
+    if (price0 !== null && price1 !== null) native = r0 * price0 + r1 * price1;
+    else if (price0 !== null) native = r0 * price0 * 2;
+    else if (price1 !== null) native = r1 * price1 * 2;
+
+    return {
+      native,
+      usd: native !== null && ethUsd !== null ? native * ethUsd : null,
+    };
+  }
+
+  /**
+   * Sanity-check a swap's execution price of `token` (in the other side's units)
+   * against the pool's current reserve ratio. Real trades stay within a generous
+   * band; dust/rounding artifacts (off by 100x–10000x) are rejected. Returns true
+   * when the ratio can't be established (nothing to check against).
+   */
+  private async priceNearReserveRatio(pair: Pair, quoteToken: string, price: number): Promise<boolean> {
+    const FACTOR = 50;
+    const tokenAddr = this.otherSide(pair, quoteToken);
+    const quoteReserve = await this.reserveOf(pair, quoteToken);
+    const tokenReserve = await this.reserveOf(pair, tokenAddr);
+    if (quoteReserve < DUST_RESERVE || tokenReserve < DUST_RESERVE) return true;
+    const refPrice = quoteReserve / tokenReserve; // quote per token, from reserves
+    if (!Number.isFinite(refPrice) || refPrice <= 0 || !Number.isFinite(price) || price <= 0) {
+      return true;
+    }
+    const ratio = price / refPrice;
+    return ratio <= FACTOR && ratio >= 1 / FACTOR;
+  }
+
+  /** Value a swap: execution price of the non-native token and traded volume. */
+  public async valueSwap(
+    pair: Pair,
+    amount0In: string,
+    amount1In: string,
+    amount0Out: string,
+    amount1Out: string,
+  ): Promise<SwapValuation> {
+    const ethUsd = await this.getNativeUsd();
+    const wethIsToken0 = pair.token0 === this.wnative;
+    const wethIsToken1 = pair.token1 === this.wnative;
+
+    if (wethIsToken0 || wethIsToken1) {
+      const wethDec = await this.decimals(this.wnative);
+      const tokenAddr = wethIsToken0 ? pair.token1 : pair.token0;
+      const tokenDec = await this.decimals(tokenAddr);
+
+      const wethRaw = wethIsToken0 ? sum(amount0In, amount0Out) : sum(amount1In, amount1Out);
+      const tokenRaw = wethIsToken0 ? sum(amount1In, amount1Out) : sum(amount0In, amount0Out);
+
+      const wethAdj = rawToNumber(wethRaw, wethDec);
+      const tokenAdj = rawToNumber(tokenRaw, tokenDec);
+
+      let price = tokenAdj > 0 ? wethAdj / tokenAdj : null;
+      // Reject dust/rounding trades whose execution price is wildly off the
+      // pool's reserve ratio (e.g. 1e-6 WETH swaps). They otherwise poison the
+      // OHLC candles and the 24h open/close used for % change.
+      if (price !== null && !await this.priceNearReserveRatio(pair, this.wnative, price)) {
+        price = null;
+      }
+      return {
+        price,
+        priceUsd: price !== null && ethUsd !== null ? price * ethUsd : null,
+        amountNative: wethAdj,
+        amountUsd: ethUsd !== null ? wethAdj * ethUsd : null,
+      };
+    }
+
+    // Non-native pair: value via the other side's native price when available.
+    const t0Adj = rawToNumber(sum(amount0In, amount0Out), await this.decimals(pair.token0));
+    const t1Adj = rawToNumber(sum(amount1In, amount1Out), await this.decimals(pair.token1));
+
+    const price1Native = await this.tokenPriceNative(pair.token1);
+    const price0Native = await this.tokenPriceNative(pair.token0);
+    let amountNative: number | null = null;
+    if (price1Native !== null) amountNative = t1Adj * price1Native;
+    else if (price0Native !== null) amountNative = t0Adj * price0Native;
+
+    // "price" here is token0 priced in token1 (execution ratio).
+    const price = t1Adj > 0 ? t0Adj / t1Adj : null;
+    return {
+      price,
+      priceUsd: null,
+      amountNative,
+      amountUsd: amountNative !== null && ethUsd !== null ? amountNative * ethUsd : null,
+    };
+  }
+}
+
+/** Sum two non-negative integer decimal strings, returning a decimal string. */
+function sum(a: string, b: string): string {
+  try {
+    return (BigInt(a) + BigInt(b)).toString();
+  } catch {
+    return "0";
+  }
+}

@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState, useRef, useCallback, useMemo } from "react";
+import { useEffect, useState, useRef, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import type { Trade } from "@/lib/types";
 import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
-import { useTokenImages, type TokenImgInfo } from "@/lib/token-image-cache";
-type ExtTrade = Trade & Record<string, unknown>;
+import { useTokenImages } from "@/lib/token-image-cache";
+import { useLiveTrades, liveTradeKey, type LiveTrade } from "@/lib/hooks/useLiveTrades";
 
 function toNum(v: string | number | null | undefined): number | null {
   if (v == null) return null;
@@ -65,79 +65,57 @@ function TokenImg({ image, name }: { image?: string | null; name: string }) {
 }
 
 export function LatestTradeWidget() {
-  const [trades, setTrades] = useState<ExtTrade[]>([]);
+  const allTrades = useLiveTrades();
+  const trades = useMemo(() => allTrades.slice(0, 5) as LiveTrade[], [allTrades]);
   const [flashIds, setFlashIds] = useState<Set<string>>(new Set());
   const knownIdsRef = useRef<Set<string>>(new Set());
   const isFirstLoad = useRef(true);
 
-  const fetchLatest = useCallback(async () => {
-    try {
-      const res = await fetch("/api/live-trades?limit=5");
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        const items = data.slice(0, 5) as ExtTrade[];
-
-        // Flash only genuinely new trades
-        if (!isFirstLoad.current) {
-          const newFlash = new Set<string>();
-          for (const t of items) {
-            const id = tradeId(t);
-            if (!knownIdsRef.current.has(id)) newFlash.add(id);
-          }
-          if (newFlash.size > 0) {
-            setFlashIds(newFlash);
-            setTimeout(() => setFlashIds(new Set()), 1200);
-          }
-        }
-
-        // Update known set
-        const next = new Set<string>();
-        for (const t of items) next.add(tradeId(t));
-        knownIdsRef.current = next;
-        isFirstLoad.current = false;
-
-        setTrades(items);
-      }
-    } catch { /* ignore */ }
-  }, []);
-
   useEffect(() => {
-    fetchLatest();
-    const id = setInterval(fetchLatest, 10_000);
-    return () => clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (trades.length === 0) return;
 
-  // Collect asset IDs for image fetching
+    if (!isFirstLoad.current) {
+      const newFlash = new Set<string>();
+      for (const t of trades) {
+        const id = tradeId(t);
+        if (!knownIdsRef.current.has(id)) newFlash.add(id);
+      }
+      if (newFlash.size > 0) {
+        setFlashIds(newFlash);
+        const timeout = setTimeout(() => setFlashIds(new Set()), 1200);
+        const next = new Set<string>();
+        for (const t of trades) next.add(tradeId(t));
+        knownIdsRef.current = next;
+        return () => clearTimeout(timeout);
+      }
+    }
+
+    const next = new Set<string>();
+    for (const t of trades) next.add(tradeId(t));
+    knownIdsRef.current = next;
+    isFirstLoad.current = false;
+  }, [trades]);
+
+  // Prefer trade-embedded images; only gap-fill missing logos.
   const assetIds = useMemo(() => {
     const ids = new Set<string>();
     for (const t of trades) {
-      if (t.swap_token_0_asset_id) ids.add(t.swap_token_0_asset_id);
-      if (t.swap_token_1_asset_id) ids.add(t.swap_token_1_asset_id);
+      if (t.swap_token_0_asset_id && !t.swap_token_0_image) {
+        ids.add(t.swap_token_0_asset_id as string);
+      }
+      if (t.swap_token_1_asset_id && !t.swap_token_1_image) {
+        ids.add(t.swap_token_1_asset_id as string);
+      }
     }
     return Array.from(ids);
   }, [trades]);
 
-  // Shared global token image cache
   const tokenImages = useTokenImages(assetIds);
 
   if (trades.length === 0) return null;
 
   return (
-    <div className="flex flex-1 min-w-0 items-center gap-0 rounded-lg border border-border/60 bg-card/40 overflow-hidden">
-      {/* Label */}
-      <div className="flex items-center gap-1.5 px-2.5 shrink-0">
-        <span className="relative flex h-2 w-2 shrink-0">
-          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
-          <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
-        </span>
-        <span className="text-[10px] text-muted-foreground font-semibold uppercase tracking-wider whitespace-nowrap">Latest Swaps</span>
-      </div>
-
-      <span className="h-6 w-px bg-border/50 shrink-0" />
-
-      {/* 3 trades side-by-side */}
+    <div className="flex flex-1 min-w-0 items-center gap-1.5 overflow-hidden">
       {trades.map((trade, idx) => {
         const amt0 = toNum(trade.swap_token_0_amt);
         const isBuy = amt0 != null && amt0 < 0;
@@ -161,53 +139,47 @@ export function LatestTradeWidget() {
         const id = tradeId(trade);
         const isNew = flashIds.has(id);
 
-        const cell = (
+        const chipContent = (
           <div
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs transition-all whitespace-nowrap ${
+            className={`flex items-center gap-1 text-[11px] whitespace-nowrap ${
               isNew ? "animate-trade-flash" : ""
             }`}
           >
-            {/* Buy / Sell */}
-            <span className={`font-semibold shrink-0 ${isBuy ? "text-green-400" : "text-red-400"}`}>
+            <span className={`text-[10px] font-bold shrink-0 ${isBuy ? "text-green-400" : "text-red-400"}`}>
               {isBuy ? "Buy" : "Sell"}
             </span>
-
-            {/* Pair */}
             <TokenImg image={img0 as string | null} name={sym0} />
-            <span className="text-foreground font-medium">{sym0}</span>
-            <span className="text-muted-foreground/40">/</span>
+            <span className="text-foreground/80 font-medium">{sym0}</span>
+            <span className="text-muted-foreground/30">/</span>
             <TokenImg image={img1 as string | null} name={sym1} />
-            <span className="text-foreground font-medium">{sym1}</span>
-
-            {/* USD */}
+            <span className="text-foreground/80 font-medium">{sym1}</span>
             {usd != null && usd > 0 && (
-              <span className="text-primary font-bold tabular-nums ml-0.5">{formatUsd(usd)}</span>
+              <span className="text-primary font-bold tabular-nums">{formatUsd(usd)}</span>
             )}
-
-            {/* Age */}
             {age && (
-              <span className="text-muted-foreground/50 text-[10px] tabular-nums">{age}</span>
+              <span className="text-muted-foreground/30 text-[9px] tabular-nums">{age}</span>
             )}
           </div>
         );
 
-        return (
-          <div key={id + idx} className="flex items-center shrink-0">
-            {poolName ? (
-              <Link
-                href={`/pair/${encodePoolNameForUrl(poolName)}`}
-                className="hover:bg-primary/[0.06] rounded transition-colors"
-              >
-                {cell}
-              </Link>
-            ) : (
-              cell
-            )}
-            {idx < trades.length - 1 && (
-              <span className="h-6 w-px bg-border/40 shrink-0" />
-            )}
+        const chip = poolName ? (
+          <Link
+            href={`/pair/${encodePoolNameForUrl(poolName)}`}
+            className="flex items-center px-2 py-1 rounded-md shrink-0 transition-all duration-200
+              bg-white/[0.025] border border-white/[0.04]
+              hover:bg-primary/[0.1] hover:border-primary/30
+              hover:shadow-[0_0_18px_hsl(45,96%,50%,0.35),0_0_40px_hsl(45,96%,50%,0.12)]
+              hover:scale-[1.04]"
+          >
+            {chipContent}
+          </Link>
+        ) : (
+          <div className="flex items-center px-2 py-1 rounded-md shrink-0 bg-white/[0.025] border border-white/[0.04]">
+            {chipContent}
           </div>
         );
+
+        return <div key={liveTradeKey(trade) + idx}>{chip}</div>;
       })}
     </div>
   );

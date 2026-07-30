@@ -1,63 +1,83 @@
 import { NextRequest } from "next/server";
-import { galascope } from "@/lib/data/galascope";
+import { getServices } from "@/blockchain";
+import type { TokenInfo } from "@/blockchain/types/token";
+import { apiError } from "@/lib/api-error";
+import { get, set, getOrSet } from "@/lib/indexer/cache";
 
-type TokenInfo = { image: string | null; price_usd: number | null };
+type ImageRow = {
+  image: string | null;
+  price_usd: number | null;
+  asset_address?: string | null;
+  supply?: string | null;
+  decimals?: number | null;
+};
 
-/** Batch fetch token info (image + price) by asset_id list.
- *  Query: ?ids=GALA/Unit/none/none,GUSDT/Unit/none/none
- *  Returns: { "GALA/Unit/none/none": { image: "https://...", price_usd: 0.0039 }, ... }
- */
+const META_TTL_WITH_IMAGE_MS = 300_000;
+const META_TTL_PARTIAL_MS = 30_000;
+
+function toRow(info: TokenInfo): ImageRow {
+  return {
+    image: info.image ?? null,
+    price_usd: info.priceUsd ?? null,
+    asset_address: info.address ?? null,
+    supply: info.totalSupply ?? null,
+    decimals: info.decimals ?? 18,
+  };
+}
+
+function cacheKey(id: string): string {
+  return `token-meta:${id.toLowerCase()}`;
+}
+
 export async function GET(request: NextRequest) {
   try {
-    const idsParam = request.nextUrl.searchParams.get("ids");
-    if (!idsParam) {
-      return Response.json({});
-    }
-    const ids = idsParam.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 60);
+    const idsParam = request.nextUrl.searchParams.get("ids") ?? "";
+    const ids = idsParam
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     if (ids.length === 0) return Response.json({});
 
-    // galascope.rpc() auto-prefixes keys with "arg_", so pass "payload" not "arg_payload"
-    const result: Record<string, TokenInfo> = {};
-    try {
-      const payload = `{${ids.join(",")}}`;
-      const data = await galascope.rpc<unknown[]>("website_asset_dispatcher", {
-        payload,
-      }, `0-${ids.length - 1}`);
-      if (Array.isArray(data)) {
-        for (const row of data) {
-          const r = row as Record<string, unknown>;
-          const assetId = typeof r.asset_id === "string" ? r.asset_id : null;
-          const image = typeof r.image_url === "string" ? r.image_url
-            : typeof r.asset_image === "string" ? r.asset_image
-            : null;
-          const price = typeof r.price_usd === "number" ? r.price_usd : null;
-          if (assetId) result[assetId] = { image, price_usd: price };
-        }
+    const out: Record<string, ImageRow> = {};
+    const misses: string[] = [];
+
+    for (const id of ids) {
+      const hit = get<ImageRow | null>(cacheKey(id));
+      if (hit !== undefined) {
+        if (hit) out[id] = hit;
+        continue;
       }
-    } catch {
-      // fallback: query dim_asset directly
-      try {
-        for (const id of ids.slice(0, 20)) {
-          const rows = await galascope.getTable<unknown>("dim_asset", {
-            asset_id: `eq.${id}`,
-            select: "asset_id,asset_image",
-          }, "0-0");
-          if (Array.isArray(rows) && rows[0]) {
-            const r = rows[0] as Record<string, unknown>;
-            const image = typeof r.asset_image === "string" ? r.asset_image : null;
-            result[id] = { image, price_usd: null };
-          }
-        }
-      } catch {
-        // ignore
+      misses.push(id);
+    }
+
+    if (misses.length > 0) {
+      const flightKey = `token-meta-flight:${misses
+        .map((id) => id.toLowerCase())
+        .sort()
+        .join(",")}`;
+      const meta = await getOrSet(
+        flightKey,
+        () => getServices().tokens.getTokenMetadataBatch(misses),
+        5_000,
+      );
+
+      for (const id of misses) {
+        const info = meta[id] ?? meta[id.toLowerCase()] ?? null;
+        const row = info ? toRow(info) : null;
+        const ttl =
+          row?.image || row?.price_usd != null
+            ? META_TTL_WITH_IMAGE_MS
+            : META_TTL_PARTIAL_MS;
+        set(cacheKey(id), row, ttl);
+        if (row) out[id] = row;
       }
     }
 
-    return Response.json(result, {
-      headers: { "Cache-Control": "public, max-age=60, s-maxage=60" },
+    return Response.json(out, {
+      headers: { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120" },
     });
   } catch (e) {
     console.error("GET /api/token-images", e);
-    return Response.json({}, { status: 500 });
+    return apiError(e);
   }
 }

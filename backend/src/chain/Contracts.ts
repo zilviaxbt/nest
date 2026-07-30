@@ -1,0 +1,212 @@
+import { Interface, decodeBytes32String } from "ethers";
+
+import type { IChainClient } from "../interfaces";
+import { resolveTokenLogoUri } from "../utils/logoUri";
+
+/**
+ * Typed, minimal on-chain readers for ERC-20 tokens and Uniswap-V2 pairs.
+ *
+ * These wrap `eth_call` so the indexer can resolve token metadata and pair
+ * composition/reserves directly from the chain — no third-party metadata APIs.
+ */
+
+const ERC20 = new Interface([
+  "function symbol() view returns (string)",
+  "function name() view returns (string)",
+  "function decimals() view returns (uint8)",
+  "function totalSupply() view returns (uint256)",
+  "function balanceOf(address) view returns (uint256)",
+]);
+
+const V3_POOL = new Interface([
+  "function token0() view returns (address)",
+  "function token1() view returns (address)",
+  "function factory() view returns (address)",
+  "function fee() view returns (uint24)",
+  "function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)",
+]);
+
+// Some legacy tokens return bytes32 for symbol/name instead of string.
+const ERC20_BYTES32 = new Interface([
+  "function symbol() view returns (bytes32)",
+  "function name() view returns (bytes32)",
+]);
+
+/** NOXA Fun and similar launchpad tokens expose `logo()` → IPFS or https URI. */
+const TOKEN_LOGO = new Interface([
+  "function logo() view returns (string)",
+]);
+
+const PAIR = new Interface([
+  "function token0() view returns (address)",
+  "function token1() view returns (address)",
+  "function factory() view returns (address)",
+  "function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)",
+]);
+
+export interface TokenMetadata {
+  symbol: string;
+  name: string;
+  decimals: number;
+  /** Raw total supply (base units) as a decimal string; "0" if unavailable. */
+  totalSupply: string;
+}
+
+export interface PairComposition {
+  token0: string;
+  token1: string;
+  factory: string;
+}
+
+export interface Reserves {
+  reserve0: bigint;
+  reserve1: bigint;
+}
+
+/** Unified pool state for both V2 and V3 pools. */
+export interface PoolState {
+  version: "v2" | "v3";
+  token0: string;
+  token1: string;
+  factory: string;
+  /** V2: AMM reserves. V3: raw token balances held by the pool (for TVL). */
+  reserve0: bigint;
+  reserve1: bigint;
+  /** V3 only: current sqrt price (Q64.96); null for V2. */
+  sqrtPriceX96: bigint | null;
+}
+
+export class Contracts {
+  constructor(private readonly client: IChainClient) {}
+
+  /** Read ERC-20 metadata, tolerating string- or bytes32-typed symbol/name. */
+  public async getTokenMetadata(address: string): Promise<TokenMetadata> {
+    const [symbol, name, decimals, totalSupply] = await Promise.all([
+      this.readStringOrBytes32(address, "symbol"),
+      this.readStringOrBytes32(address, "name"),
+      this.readDecimals(address),
+      this.getTotalSupply(address),
+    ]);
+    return {
+      symbol: symbol || shortAddress(address),
+      name: name || shortAddress(address),
+      decimals,
+      totalSupply,
+    };
+  }
+
+  /** Read a token's on-chain logo URI (NOXA `logo()`). Returns null if unavailable. */
+  public async getTokenLogo(address: string): Promise<string | null> {
+    try {
+      const res = await this.client.call(address, TOKEN_LOGO.encodeFunctionData("logo"));
+      const raw = TOKEN_LOGO.decodeFunctionResult("logo", res)[0] as string;
+      return resolveTokenLogoUri(String(raw));
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read ERC-20 total supply (raw). Returns "0" if the call fails. */
+  public async getTotalSupply(address: string): Promise<string> {
+    try {
+      const res = await this.client.call(address, ERC20.encodeFunctionData("totalSupply"));
+      return (ERC20.decodeFunctionResult("totalSupply", res)[0] as bigint).toString();
+    } catch {
+      return "0";
+    }
+  }
+
+  public async getPairComposition(address: string): Promise<PairComposition> {
+    const [t0, t1, factory] = await Promise.all([
+      this.client.call(address, PAIR.encodeFunctionData("token0")),
+      this.client.call(address, PAIR.encodeFunctionData("token1")),
+      this.client.call(address, PAIR.encodeFunctionData("factory")).catch(() => null),
+    ]);
+    return {
+      token0: (PAIR.decodeFunctionResult("token0", t0)[0] as string).toLowerCase(),
+      token1: (PAIR.decodeFunctionResult("token1", t1)[0] as string).toLowerCase(),
+      factory: factory
+        ? (PAIR.decodeFunctionResult("factory", factory)[0] as string).toLowerCase()
+        : "",
+    };
+  }
+
+  public async getReserves(address: string): Promise<Reserves> {
+    const res = await this.client.call(address, PAIR.encodeFunctionData("getReserves"));
+    const decoded = PAIR.decodeFunctionResult("getReserves", res);
+    return { reserve0: decoded[0] as bigint, reserve1: decoded[1] as bigint };
+  }
+
+  /** V3 pool spot price (sqrtPriceX96) from slot0. */
+  public async getSqrtPriceX96(address: string): Promise<bigint> {
+    const res = await this.client.call(address, V3_POOL.encodeFunctionData("slot0"));
+    // Some V3 forks (e.g. Algebra) return a slot0 tuple with a different shape,
+    // which breaks strict ABI decoding. sqrtPriceX96 is always the first word,
+    // so read it directly to stay compatible across forks.
+    if (typeof res === "string" && res.length >= 66) {
+      return BigInt(res.slice(0, 66));
+    }
+    return V3_POOL.decodeFunctionResult("slot0", res)[0] as bigint;
+  }
+
+  /** ERC-20 balance of `holder` (used to value V3 pool TVL). */
+  public async getBalanceOf(token: string, holder: string): Promise<bigint> {
+    const res = await this.client.call(token, ERC20.encodeFunctionData("balanceOf", [holder]));
+    return ERC20.decodeFunctionResult("balanceOf", res)[0] as bigint;
+  }
+
+  /**
+   * Resolve a pool's full state, auto-detecting V2 vs V3.
+   *
+   * V2 pools answer `getReserves()`; V3 pools answer `slot0()` instead. For V3 we
+   * report the pool's raw token balances as reserves so TVL can be valued, and
+   * the sqrtPriceX96 so the spot price can be derived.
+   */
+  public async getPoolState(address: string): Promise<PoolState> {
+    const comp = await this.getPairComposition(address);
+
+    // Try V2 reserves first (cheapest, most common on classic forks).
+    try {
+      const reserves = await this.getReserves(address);
+      return { version: "v2", ...comp, reserve0: reserves.reserve0, reserve1: reserves.reserve1, sqrtPriceX96: null };
+    } catch {
+      /* not a V2 pool — fall through to V3 */
+    }
+
+    // V3: price from slot0, TVL from the pool's token balances.
+    const [sqrtPriceX96, reserve0, reserve1] = await Promise.all([
+      this.getSqrtPriceX96(address),
+      this.getBalanceOf(comp.token0, address).catch(() => 0n),
+      this.getBalanceOf(comp.token1, address).catch(() => 0n),
+    ]);
+    return { version: "v3", ...comp, reserve0, reserve1, sqrtPriceX96 };
+  }
+
+  private async readDecimals(address: string): Promise<number> {
+    try {
+      const res = await this.client.call(address, ERC20.encodeFunctionData("decimals"));
+      return Number(ERC20.decodeFunctionResult("decimals", res)[0]);
+    } catch {
+      return 18; // sensible default
+    }
+  }
+
+  private async readStringOrBytes32(address: string, fn: "symbol" | "name"): Promise<string> {
+    try {
+      const res = await this.client.call(address, ERC20.encodeFunctionData(fn));
+      return (ERC20.decodeFunctionResult(fn, res)[0] as string).trim();
+    } catch {
+      try {
+        const res = await this.client.call(address, ERC20_BYTES32.encodeFunctionData(fn));
+        const raw = ERC20_BYTES32.decodeFunctionResult(fn, res)[0] as string;
+        return decodeBytes32String(raw).replace(/\0/g, "").trim();
+      } catch {
+        return "";
+      }
+    }
+  }
+}
+
+function shortAddress(address: string): string {
+  return `${address.slice(0, 6)}…${address.slice(-4)}`;
+}

@@ -1,0 +1,354 @@
+import type { Candle, Launch, Pair, Swap, Token } from "../types";
+
+/**
+ * DEX product persistence contract.
+ *
+ * The seven product repositories (tokens, pairs, swaps, candles, pairHourly,
+ * tokenListings, launches) are **async** so the same consumers run against
+ * either SQLite (via {@link createSqliteDexAdapter}) or Postgres (via
+ * {@link createPgDexRepositories}), selected by `DEX_DB_BACKEND`.
+ *
+ * `meta` stays **synchronous** and SQLite-backed on purpose: indexer watermarks
+ * and backfill flags are read/written on the hot path, and keeping them local
+ * mirrors the Explorer precedent (its watermarks also stay in the shared SQLite
+ * `meta` table even when its data tables move to Postgres).
+ */
+
+/** Persistence for tokens. */
+export interface ITokenRepository {
+  upsert(token: Token): Promise<void>;
+  get(address: string): Promise<Token | undefined>;
+  getMany(addresses: string[]): Promise<Map<string, Token>>;
+  /** All tokens (optionally limited). */
+  list(limit?: number): Promise<Token[]>;
+  count(): Promise<number>;
+  search(query: string, limit: number): Promise<Token[]>;
+  /** Tokens whose on-chain logo has not been checked yet. */
+  listUncheckedLogos(limit: number): Promise<Token[]>;
+  /** Tokens with no logo after on-chain check (logo_url = ''). */
+  listEmptyLogos(limit: number): Promise<Token[]>;
+  /** Tokens without a resolved logo URL (NULL or ''). */
+  listWithoutLogo(limit: number): Promise<Token[]>;
+  /** Store a resolved logo URL, or "" when none exists on-chain. */
+  updateLogo(address: string, logoUrl: string): Promise<void>;
+}
+
+/** Persistence for pairs. */
+export interface IPairRepository {
+  upsert(pair: Pair): Promise<void>;
+  get(address: string): Promise<Pair | undefined>;
+  updateReserves(
+    address: string,
+    reserve0: string,
+    reserve1: string,
+    block: number,
+    ts: number,
+  ): Promise<void>;
+  /** Refresh full V3 state (spot price + token balances) atomically. */
+  updateV3State(
+    address: string,
+    sqrtPriceX96: string,
+    reserve0: string,
+    reserve1: string,
+    block: number,
+    ts: number,
+  ): Promise<void>;
+  /** Update only a V3 pool's spot price (cheap, applied per swap). */
+  updateSqrtPrice(address: string, sqrtPriceX96: string, block: number, ts: number): Promise<void>;
+  list(limit?: number): Promise<Pair[]>;
+  /** All pairs that include the given token address (capped; for pricing). */
+  listByToken(token: string): Promise<Pair[]>;
+  /** All pairs quoted in the given asset (uncapped; for screener listings). */
+  listByQuote(token: string, limit?: number): Promise<Pair[]>;
+  count(): Promise<number>;
+}
+
+/** Aggregated per-pair stats over a rolling time window. */
+export interface PairWindowStats {
+  pair: string;
+  volumeUsd: number;
+  volumeNative: number;
+  txCount: number;
+  priceOpen: number | null;
+  priceClose: number | null;
+}
+
+/** One ranked trader for a pair (from the persistent per-pair rollup). */
+export interface TraderStatsRow {
+  trader: string;
+  buyVolumeUsd: number;
+  sellVolumeUsd: number;
+  buyCount: number;
+  sellCount: number;
+  netNative: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+/** A compact swap row from the permanent archive (survives raw-swap pruning). */
+export interface ArchivedSwap {
+  txHash: string;
+  logIndex: number;
+  pair: string;
+  trader: string;
+  /** "buy" | "sell" from the base token's perspective. */
+  side: string;
+  amountUsd: number | null;
+  amountNative: number | null;
+  priceUsd: number | null;
+  ts: number;
+  block: number;
+}
+
+/** Persistence for swaps + derived queries (candles, recent trades, stats). */
+export interface ISwapRepository {
+  insert(swap: Swap): Promise<void>;
+  insertMany(swaps: Swap[]): Promise<void>;
+  /** Most recent swaps for a pair. */
+  recentByPair(pair: string, limit: number): Promise<Swap[]>;
+  /** Most recent swaps across all pairs. */
+  recent(limit: number, sinceTs?: number): Promise<Swap[]>;
+  /** Most recent swaps involving a wallet as sender or recipient. */
+  recentByWallet(wallet: string, limit: number): Promise<Swap[]>;
+  /** OHLC candles for a pair at an interval (seconds), within [from,to]. */
+  candles(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]>;
+  /** Rolling-window stats per pair since a given timestamp. */
+  windowStats(sinceTs: number): Promise<Map<string, PairWindowStats>>;
+  count(): Promise<number>;
+  /** Delete swaps older than `ts` (unix seconds). Returns rows removed. */
+  pruneOlderThan(ts: number): Promise<number>;
+  /** Delete up to `limit` swaps older than `ts` in one bounded transaction. */
+  pruneOlderThanChunk(ts: number, limit: number): Promise<number>;
+  /** Distinct pair addresses that have at least one swap. */
+  distinctPairs(): Promise<string[]>;
+  /**
+   * Raw swap legs (plus ts + price) for buy/sell + multi-window rollups in a time
+   * window. `ts`/`price`/`priceUsd` let callers bucket into sub-windows (5m/1h/6h/24h)
+   * and derive per-window price change without a second query.
+   */
+  activityRows(
+    pair: string,
+    sinceTs: number,
+  ): Promise<
+    Array<{
+      ts: number;
+      amount0In: string;
+      amount1In: string;
+      amount0Out: string;
+      amount1Out: string;
+      amountUsd: number | null;
+      amountNative: number | null;
+      price: number | null;
+      priceUsd: number | null;
+      sender: string;
+      recipient: string;
+    }>
+  >;
+  /**
+   * DexScreener-shaped multi-window stats for one pair, aggregated in SQL. `cutoffs`
+   * are window start timestamps (longest last); `baseIsToken0` sets buy orientation.
+   */
+  pairWindowStats(
+    pair: string,
+    cutoffs: readonly [number, number, number, number],
+    baseIsToken0: boolean,
+  ): Promise<{
+    lastTs: number;
+    windows: Array<{
+      volumeUsd: number;
+      volumeNative: number;
+      txns: number;
+      buys: number;
+      sells: number;
+      buyVolumeUsd: number;
+      sellVolumeUsd: number;
+      makers: number;
+      openPrice: number | null;
+      closePrice: number | null;
+    }>;
+  }>;
+  /** Single-window buy/sell activity for a pair (DISTINCT buyers/sellers), in SQL. */
+  pairActivityStats(
+    pair: string,
+    sinceTs: number,
+    baseIsToken0: boolean,
+  ): Promise<{
+    buys: number;
+    sells: number;
+    buyVolumeUsd: number;
+    sellVolumeUsd: number;
+    buyers: number;
+    sellers: number;
+  }>;
+  /** Min/max swap timestamps in the table. */
+  swapTimeBounds(): Promise<{ minTs: number; maxTs: number } | null>;
+  /** Aggregate swaps into hourly buckets (for one-time backfill). */
+  hourlyBuckets(
+    from: number,
+    to: number,
+  ): Promise<
+    Array<{
+      pair: string;
+      hour: number;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>
+  >;
+}
+
+/** Persistence for launchpad launches. */
+export interface ILaunchRepository {
+  /** Insert or update a launch (idempotent by token address). */
+  upsert(launch: Launch): Promise<void>;
+  get(token: string): Promise<Launch | undefined>;
+  /** Most recent launches, newest first. */
+  list(limit: number): Promise<Launch[]>;
+  count(): Promise<number>;
+}
+
+/**
+ * Simple key/value store for indexer bookkeeping (e.g. last processed block).
+ *
+ * Intentionally **synchronous** and SQLite-backed — see the module doc above.
+ */
+export interface IMetaRepository {
+  get(key: string): string | undefined;
+  set(key: string, value: string): void;
+  getNumber(key: string): number | undefined;
+  setNumber(key: string, value: number): void;
+}
+
+/** Persistence for pre-aggregated OHLC candles (survives swap pruning). */
+export interface ICandleRepository {
+  /** Incrementally update one bucket from a swap. */
+  touch(
+    pair: string,
+    intervalSec: number,
+    time: number,
+    price: number,
+    volume: number,
+  ): Promise<void>;
+  list(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]>;
+  upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void>;
+  /**
+   * Delete candles older than `cutoffTs`, optionally restricted to a set of
+   * interval seconds (tiered retention: prune fine intervals, keep coarse ones).
+   */
+  pruneOlderThan(cutoffTs: number, intervals?: readonly number[]): Promise<number>;
+  count(): Promise<number>;
+}
+
+/** Hourly per-pair buckets for rolling 24h volume/price stats. */
+export interface IPairHourlyRepository {
+  touch(
+    pair: string,
+    hour: number,
+    volumeUsd: number,
+    volumeNative: number,
+    price: number | null,
+  ): Promise<void>;
+  rolling24h(sinceTs: number): Promise<Map<string, PairWindowStats>>;
+  /** Rolling 24h stats for a small set of pairs (token page — avoids full-table scan). */
+  rolling24hForPairs(sinceTs: number, pairs: readonly string[]): Promise<Map<string, PairWindowStats>>;
+  /**
+   * Persist a full 24h stats snapshot (refreshed with token listings) so list
+   * endpoints avoid dual full `pair_hourly` scans on every cold request.
+   */
+  replaceMaterialized24h(stats: Iterable<PairWindowStats>): Promise<void>;
+  /** Read the materialized 24h snapshot (empty map if none yet). */
+  materialized24h(): Promise<Map<string, PairWindowStats>>;
+  upsertMany(
+    rows: Array<{
+      pair: string;
+      hour: number;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>,
+  ): Promise<void>;
+  pruneOlderThan(cutoffHour: number): Promise<number>;
+  count(): Promise<number>;
+}
+
+/** Pre-aggregated screener row for one base token. */
+export interface TokenListingRow {
+  address: string;
+  primaryPool: string;
+  volume24hUsd: number;
+  volume24hNative: number;
+  txns24h: number;
+  priceChange24h: number | null;
+  liquidityUsd: number | null;
+  pairCount: number;
+  lastTs: number;
+  updatedAt: number;
+}
+
+/** Persistence for pre-aggregated token screener rows. */
+export interface ITokenListingRepository {
+  replaceAll(rows: TokenListingRow[]): Promise<void>;
+  list(limit: number, sort?: "volume" | "liquidity" | "recent"): Promise<TokenListingRow[]>;
+  count(): Promise<number>;
+}
+
+/**
+ * Persistent per-pair / per-trader rollup — powers top-trader leaderboards and
+ * survives raw-swap pruning (updated incrementally at ingest).
+ */
+export interface ITraderStatsRepository {
+  /** Apply a batch of per-swap deltas (upsert by (pair, trader)). */
+  applyMany(
+    deltas: Array<{
+      pair: string;
+      trader: string;
+      buyVolumeUsd: number;
+      sellVolumeUsd: number;
+      buyCount: number;
+      sellCount: number;
+      netNative: number;
+      ts: number;
+    }>,
+  ): Promise<void>;
+  /** Top traders for a pair, ranked by total USD volume or net native flow. */
+  topByPair(
+    pair: string,
+    limit: number,
+    sort?: "volume" | "net",
+  ): Promise<TraderStatsRow[]>;
+  count(): Promise<number>;
+}
+
+/**
+ * Permanent compact swap archive (never pruned) for full per-address history.
+ * One row per swap; `trader` is the effective swapper (recipient, else sender).
+ */
+export interface ISwapArchiveRepository {
+  insertMany(rows: ArchivedSwap[]): Promise<void>;
+  /** Full swap history for a wallet, newest first, paginated by `beforeTs`. */
+  byTrader(trader: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]>;
+  /** Full swap history for a pair, newest first, paginated by `beforeTs`. */
+  byPair(pair: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]>;
+  count(): Promise<number>;
+  /** Lowest archived block (for backfill watermark reporting), or null. */
+  minBlock(): Promise<number | null>;
+}
+
+/** Aggregate of all repositories, injected as one unit. */
+export interface IRepositories {
+  readonly tokens: ITokenRepository;
+  readonly pairs: IPairRepository;
+  readonly swaps: ISwapRepository;
+  readonly candles: ICandleRepository;
+  readonly pairHourly: IPairHourlyRepository;
+  readonly tokenListings: ITokenListingRepository;
+  readonly traderStats: ITraderStatsRepository;
+  readonly swapArchive: ISwapArchiveRepository;
+  readonly launches: ILaunchRepository;
+  /** Synchronous, SQLite-backed indexer bookkeeping (see module doc). */
+  readonly meta: IMetaRepository;
+}

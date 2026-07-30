@@ -1,0 +1,151 @@
+import type { IMetrics } from "../interfaces";
+import type { ApiMetrics, OpStats, RpcMetrics } from "./types";
+
+/**
+ * A fixed-memory, per-second rolling counter over a time window.
+ *
+ * Instead of storing a timestamp for every event (which would grow without
+ * bound under load), we keep one bucket per second and clear buckets as time
+ * moves on. Summing the window and scaling gives a smooth "per minute" rate
+ * that is correct no matter how often — or from how many clients — it is read.
+ */
+class RollingRate {
+  private readonly buckets: number[];
+  private lastSec: number;
+
+  constructor(private readonly windowSec = 60) {
+    this.buckets = new Array<number>(windowSec).fill(0);
+    this.lastSec = Math.floor(Date.now() / 1000);
+  }
+
+  /** Zero out buckets for every second that has elapsed since the last touch. */
+  private advance(nowSec: number): void {
+    const elapsed = nowSec - this.lastSec;
+    if (elapsed <= 0) return;
+    if (elapsed >= this.windowSec) {
+      this.buckets.fill(0);
+    } else {
+      for (let i = 1; i <= elapsed; i++) {
+        this.buckets[(this.lastSec + i) % this.windowSec] = 0;
+      }
+    }
+    this.lastSec = nowSec;
+  }
+
+  public increment(n = 1): void {
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.advance(nowSec);
+    this.buckets[nowSec % this.windowSec] += n;
+  }
+
+  /** Events seen in the window, scaled to a per-minute rate. */
+  public perMinute(): number {
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.advance(nowSec);
+    const sum = this.buckets.reduce((a, b) => a + b, 0);
+    return (sum / this.windowSec) * 60;
+  }
+}
+
+/** Running totals for a single labelled operation. */
+interface OpAccum {
+  count: number;
+  errors: number;
+  totalMs: number;
+}
+
+/**
+ * In-memory metrics collector. This is the single concrete implementation of
+ * {@link IMetrics}; the components being observed only ever see the interface.
+ *
+ * Everything here is O(1) and allocation-light so recording a metric adds no
+ * meaningful overhead to the hot paths (every RPC call, every API request).
+ */
+export class Metrics implements IMetrics {
+  private readonly rpcOps = new Map<string, OpAccum>();
+  private readonly apiRoutes = new Map<string, OpAccum>();
+  private readonly rpcRate = new RollingRate();
+  private readonly apiRate = new RollingRate();
+  private readonly swapRate = new RollingRate();
+  private readonly blockRate = new RollingRate();
+  private rpcRateLimitHits = 0;
+
+  public recordRpc(op: string, ok: boolean, durationMs: number): void {
+    this.bump(this.rpcOps, op, ok, durationMs);
+    this.rpcRate.increment();
+  }
+
+  public recordRpcRateLimit(_op: string): void {
+    this.rpcRateLimitHits += 1;
+  }
+
+  public recordApiRequest(route: string, statusCode: number, durationMs: number): void {
+    // Treat only server errors (5xx) as failures; 4xx are client mistakes.
+    this.bump(this.apiRoutes, route, statusCode < 500, durationMs);
+    this.apiRate.increment();
+  }
+
+  public recordSwapsIngested(count: number): void {
+    if (count > 0) this.swapRate.increment(count);
+  }
+
+  public recordBlocksProcessed(count: number): void {
+    if (count > 0) this.blockRate.increment(count);
+  }
+
+  public ingestionSnapshot(): { swapsPerMin: number; blocksPerMin: number } {
+    return {
+      swapsPerMin: this.swapRate.perMinute(),
+      blocksPerMin: this.blockRate.perMinute(),
+    };
+  }
+
+  private bump(map: Map<string, OpAccum>, label: string, ok: boolean, durationMs: number): void {
+    const acc = map.get(label) ?? { count: 0, errors: 0, totalMs: 0 };
+    acc.count += 1;
+    if (!ok) acc.errors += 1;
+    acc.totalMs += Number.isFinite(durationMs) ? durationMs : 0;
+    map.set(label, acc);
+  }
+
+  public rpcSnapshot(): RpcMetrics {
+    const byOp = this.rollup(this.rpcOps);
+    const totalCalls = byOp.reduce((a, o) => a + o.count, 0);
+    const totalErrors = byOp.reduce((a, o) => a + o.errors, 0);
+    const totalMs = [...this.rpcOps.values()].reduce((a, o) => a + o.totalMs, 0);
+    return {
+      totalCalls,
+      totalErrors,
+      rateLimitHits: this.rpcRateLimitHits,
+      callsPerMin: this.rpcRate.perMinute(),
+      avgMs: totalCalls > 0 ? totalMs / totalCalls : 0,
+      byOp,
+    };
+  }
+
+  public apiSnapshot(): ApiMetrics {
+    const byRoute = this.rollup(this.apiRoutes);
+    const totalRequests = byRoute.reduce((a, o) => a + o.count, 0);
+    const totalErrors = byRoute.reduce((a, o) => a + o.errors, 0);
+    const totalMs = [...this.apiRoutes.values()].reduce((a, o) => a + o.totalMs, 0);
+    return {
+      totalRequests,
+      totalErrors,
+      requestsPerMin: this.apiRate.perMinute(),
+      avgLatencyMs: totalRequests > 0 ? totalMs / totalRequests : 0,
+      byRoute,
+    };
+  }
+
+  /** Convert an accumulator map into sorted, display-ready per-op stats. */
+  private rollup(map: Map<string, OpAccum>): OpStats[] {
+    return [...map.entries()]
+      .map(([label, a]) => ({
+        label,
+        count: a.count,
+        errors: a.errors,
+        avgMs: a.count > 0 ? a.totalMs / a.count : 0,
+      }))
+      .sort((a, b) => b.count - a.count);
+  }
+}

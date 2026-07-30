@@ -1,0 +1,201 @@
+import type {
+  AddressEntity,
+  AddressRelationship,
+  AddressStat,
+  EntityLabel,
+  StoredBlock,
+  StoredContractCreation,
+  StoredLog,
+  StoredNativeTransfer,
+  StoredTokenTransfer,
+  StoredTransaction,
+} from "../../../types";
+import type { AddressTouch } from "./AddressRepository";
+import type { TxDirection, TxReceiptData } from "./TransactionRepository";
+import type { HolderBalance } from "./TokenTransferRepository";
+
+export type { AddressTouch } from "./AddressRepository";
+export type { HolderBalance } from "./TokenTransferRepository";
+export type { TxDirection, TxReceiptData } from "./TransactionRepository";
+
+/**
+ * Async explorer repository contracts.
+ *
+ * These mirror the synchronous better-sqlite3 repositories exactly, but every
+ * method returns a `Promise`. This is the seam that lets the explorer's
+ * normalized-chain dataset run on EITHER SQLite (via a thin async adapter over
+ * the existing sync repos) or Postgres (native async `pg`), selected by
+ * `EXPLORER_DB_BACKEND`. All explorer consumers (CoreIndexer, ReceiptEnricher,
+ * RelationshipAggregator, ExplorerService, LabelService, metrics) depend on
+ * these interfaces, never on a concrete driver.
+ */
+export interface IBlockRepository {
+  upsert(block: StoredBlock): Promise<void>;
+  upsertMany(blocks: StoredBlock[]): Promise<void>;
+  getByNumber(number: number): Promise<StoredBlock | undefined>;
+  getByHash(hash: string): Promise<StoredBlock | undefined>;
+  latest(limit: number, beforeNumber?: number): Promise<StoredBlock[]>;
+  count(): Promise<number>;
+  maxNumber(): Promise<number | null>;
+  /** Lowest indexed block number, or null when the table is empty. */
+  minNumber(): Promise<number | null>;
+  /** Count of blocks with number in the inclusive range [from, to]. */
+  countInRange(from: number, to: number): Promise<number>;
+}
+
+export interface ITransactionRepository {
+  upsert(tx: StoredTransaction): Promise<void>;
+  upsertMany(txs: StoredTransaction[]): Promise<void>;
+  get(hash: string): Promise<StoredTransaction | undefined>;
+  latest(limit: number, beforeBlock?: number): Promise<StoredTransaction[]>;
+  byBlock(blockNumber: number, limit?: number): Promise<StoredTransaction[]>;
+  byAddress(
+    address: string,
+    direction: TxDirection,
+    limit: number,
+    beforeBlock?: number,
+  ): Promise<StoredTransaction[]>;
+  count(): Promise<number>;
+  countForAddress(address: string): Promise<number>;
+  countMissingReceipts(): Promise<number>;
+  blocksMissingReceipts(limit: number): Promise<number[]>;
+  setReceiptData(rows: TxReceiptData[]): Promise<void>;
+}
+
+export interface ILogRepository {
+  upsertMany(logs: StoredLog[]): Promise<void>;
+  byTx(hash: string): Promise<StoredLog[]>;
+  byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredLog[]>;
+}
+
+export interface FirstInboundTransfer {
+  address: string;
+  ts: number;
+  blockNumber: number;
+}
+
+export interface ITokenTransferRepository {
+  upsertMany(transfers: StoredTokenTransfer[]): Promise<void>;
+  backfillBalances(): Promise<number>;
+  byTx(hash: string): Promise<StoredTokenTransfer[]>;
+  byToken(token: string, limit: number, beforeBlock?: number): Promise<StoredTokenTransfer[]>;
+  byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredTokenTransfer[]>;
+  countByToken(token: string): Promise<number>;
+  count(): Promise<number>;
+  topHolders(token: string, limit: number): Promise<HolderBalance[]>;
+  holderCount(token: string): Promise<number>;
+  /** Positive ERC-20 balances held by a wallet (materialized token_balances lookup). */
+  walletTokens(address: string, limit: number): Promise<HolderBalance[]>;
+  /** Earliest inbound transfer of `token` per recipient (for bundling analysis). */
+  firstInboundByToken(token: string, limit: number): Promise<FirstInboundTransfer[]>;
+}
+
+export interface INativeTransferRepository {
+  upsertMany(rows: StoredNativeTransfer[]): Promise<void>;
+  count(): Promise<number>;
+  byTx(hash: string): Promise<StoredNativeTransfer | undefined>;
+  byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredNativeTransfer[]>;
+}
+
+export interface IContractCreationRepository {
+  count(): Promise<number>;
+  unresolved(limit: number): Promise<StoredContractCreation[]>;
+  setResolved(
+    address: string,
+    bytecodeHash: string,
+    isProxy: number,
+    implementation: string | null,
+  ): Promise<void>;
+  upsert(cc: StoredContractCreation): Promise<void>;
+  upsertMany(rows: StoredContractCreation[]): Promise<void>;
+  get(address: string): Promise<StoredContractCreation | undefined>;
+  byCreator(creator: string, limit: number): Promise<StoredContractCreation[]>;
+}
+
+/** Raw per-(src,dst) transaction aggregate over a block range (relationship build). */
+export interface RelTxAgg {
+  src: string;
+  dst: string;
+  tx: number;
+  success: number;
+  fail: number;
+  nativeVal: number | null;
+  calls: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+/** Raw per-(src,dst) token-transfer aggregate over a block range. */
+export interface RelTransferAgg {
+  src: string;
+  dst: string;
+  tt: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+export interface IRelationshipRepository {
+  applyDeltas(deltas: AddressRelationship[]): Promise<void>;
+  outbound(address: string, limit: number): Promise<AddressRelationship[]>;
+  inbound(address: string, limit: number): Promise<AddressRelationship[]>;
+  countCounterparties(address: string): Promise<number>;
+  count(): Promise<number>;
+  /** First block >= `from` that has any transaction, or null (gap-skipping). */
+  nextDataBlock(from: number): Promise<number | null>;
+  /** Per-(from,to) tx aggregates over [from,to] (to_addr NOT NULL). */
+  aggregateTxRange(from: number, to: number): Promise<RelTxAgg[]>;
+  /** Per-(from,to) token-transfer aggregates over [from,to] (from != to). */
+  aggregateTransferRange(from: number, to: number): Promise<RelTransferAgg[]>;
+}
+
+export interface IAddressRepository {
+  touchMany(touches: AddressTouch[]): Promise<void>;
+  get(address: string): Promise<AddressStat | undefined>;
+  upsertEntity(entity: AddressEntity): Promise<void>;
+  getEntity(address: string): Promise<AddressEntity | undefined>;
+}
+
+export interface ILabelRepository {
+  upsert(label: EntityLabel): Promise<void>;
+  forAddress(address: string): Promise<EntityLabel[]>;
+  forAddresses(addresses: string[]): Promise<Map<string, EntityLabel[]>>;
+}
+
+/**
+ * Explorer-local key/value watermarks (explorer:last_block, explorer:rel_block,
+ * receipt-enricher cursor, backfill-done flags). On the SQLite backend this maps
+ * onto the shared `meta` table (preserving existing watermarks); on Postgres it
+ * is the explorer DB's own `meta` table (empty on first cutover, so the indexer
+ * cold-starts from the head — the intended behavior).
+ */
+export interface IExplorerMeta {
+  get(key: string): Promise<string | undefined>;
+  set(key: string, value: string): Promise<void>;
+  getNumber(key: string): Promise<number | undefined>;
+  setNumber(key: string, value: number): Promise<void>;
+}
+
+/** The full async explorer repository set + a batched-write transaction seam. */
+export interface IExplorerRepositories {
+  readonly blocks: IBlockRepository;
+  readonly transactions: ITransactionRepository;
+  readonly logs: ILogRepository;
+  readonly tokenTransfers: ITokenTransferRepository;
+  readonly nativeTransfers: INativeTransferRepository;
+  readonly contractCreations: IContractCreationRepository;
+  readonly relationships: IRelationshipRepository;
+  readonly addresses: IAddressRepository;
+  readonly labels: ILabelRepository;
+  readonly meta: IExplorerMeta;
+  /**
+   * Run `fn` inside a single transaction, batching many per-repo writes into one
+   * commit. `fn` receives a transaction-bound repository set (`tx`) whose writes
+   * all land on the same connection/transaction — use `tx.blocks`, `tx.transactions`,
+   * etc. inside, not the outer repos.
+   *
+   * IMPORTANT (SQLite backend): `fn` must only perform DB operations — do not
+   * `await` slow work (RPC/IO) inside it, because SQLite shares one connection and
+   * a long await would leave the write lock open across other work.
+   */
+  transaction<T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T>;
+}

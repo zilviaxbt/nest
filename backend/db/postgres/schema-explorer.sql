@@ -1,0 +1,210 @@
+-- =============================================================================
+-- Nest EXPLORER — PostgreSQL schema (explorer-only migration target)
+--
+-- This is the subset of backend/db/postgres/schema.sql that the explorer's
+-- normalized-chain pipeline owns (blocks, transactions, logs, transfers,
+-- balances, native transfers, contract creations, relationships, address stats,
+-- labels, entities) PLUS an explorer-local `meta` table for its own watermarks
+-- (explorer:last_block, explorer:rel_block, receipt-enricher cursor, backfill
+-- flags). The DEX analytics tables stay on SQLite.
+--
+-- Applied automatically by PgDatabase on startup (idempotent CREATE ... IF NOT
+-- EXISTS). Keep in sync with backend/src/database/Database.ts explorer tables.
+--
+-- Type mapping (SQLite -> Postgres): TEXT->TEXT, block/ts/count INTEGER->BIGINT,
+-- 0/1 flags->SMALLINT, REAL->DOUBLE PRECISION, wei strings->TEXT (parsed in app).
+-- =============================================================================
+
+-- Explorer-local key/value watermarks (separate from the DEX SQLite `meta`).
+CREATE TABLE IF NOT EXISTS meta (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS blocks (
+  number                BIGINT PRIMARY KEY,
+  hash                  TEXT NOT NULL,
+  parent_hash           TEXT,
+  ts                    BIGINT NOT NULL,
+  miner                 TEXT,
+  gas_used              TEXT NOT NULL DEFAULT '0',
+  gas_limit             TEXT NOT NULL DEFAULT '0',
+  base_fee              TEXT,
+  tx_count              BIGINT NOT NULL DEFAULT 0,
+  native_value          TEXT NOT NULL DEFAULT '0',
+  token_transfer_count  BIGINT NOT NULL DEFAULT 0,
+  contract_deployments  BIGINT NOT NULL DEFAULT 0,
+  failed_tx_count       BIGINT NOT NULL DEFAULT 0,
+  indexed_at            BIGINT NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_blocks_hash ON blocks(hash);
+CREATE INDEX IF NOT EXISTS idx_blocks_ts ON blocks(ts DESC);
+
+CREATE TABLE IF NOT EXISTS transactions (
+  hash                  TEXT PRIMARY KEY,
+  block_number          BIGINT NOT NULL,
+  block_hash            TEXT,
+  ts                    BIGINT NOT NULL,
+  tx_index              INTEGER NOT NULL DEFAULT 0,
+  from_addr             TEXT NOT NULL,
+  to_addr               TEXT,
+  created_contract      TEXT,
+  nonce                 BIGINT,
+  value                 TEXT NOT NULL DEFAULT '0',
+  gas                   TEXT,
+  gas_price             TEXT,
+  max_fee               TEXT,
+  max_priority_fee      TEXT,
+  tx_type               INTEGER,
+  input                 TEXT NOT NULL DEFAULT '0x',
+  method_selector       TEXT,
+  method_name           TEXT,
+  status                INTEGER,
+  gas_used              TEXT,
+  effective_gas_price   TEXT,
+  fee                   TEXT,
+  log_count             BIGINT NOT NULL DEFAULT 0,
+  token_transfer_count  BIGINT NOT NULL DEFAULT 0,
+  category              TEXT,
+  error                 TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_number DESC, tx_index DESC);
+CREATE INDEX IF NOT EXISTS idx_tx_from_block ON transactions(from_addr, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_tx_to_block ON transactions(to_addr, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_tx_unenriched ON transactions(block_number DESC)
+  WHERE gas_used IS NULL;
+CREATE INDEX IF NOT EXISTS idx_tx_ts ON transactions(ts DESC);
+
+CREATE TABLE IF NOT EXISTS logs (
+  tx_hash       TEXT NOT NULL,
+  log_index     INTEGER NOT NULL,
+  block_number  BIGINT NOT NULL,
+  ts            BIGINT NOT NULL,
+  address       TEXT NOT NULL,
+  topic0        TEXT,
+  topic1        TEXT,
+  topic2        TEXT,
+  topic3        TEXT,
+  data          TEXT NOT NULL DEFAULT '0x',
+  event_name    TEXT,
+  decoded       TEXT,
+  decoder       TEXT,
+  PRIMARY KEY (tx_hash, log_index)
+);
+CREATE INDEX IF NOT EXISTS idx_logs_address_block ON logs(address, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_topic0_block ON logs(topic0, block_number DESC);
+
+CREATE TABLE IF NOT EXISTS token_transfers (
+  chain_id      INTEGER NOT NULL DEFAULT 0,
+  tx_hash       TEXT NOT NULL,
+  log_index     INTEGER NOT NULL,
+  block_number  BIGINT NOT NULL,
+  ts            BIGINT NOT NULL,
+  token         TEXT NOT NULL,
+  from_addr     TEXT NOT NULL,
+  to_addr       TEXT NOT NULL,
+  amount        TEXT NOT NULL DEFAULT '0',
+  decimals      INTEGER,
+  symbol        TEXT,
+  name          TEXT,
+  is_mint       SMALLINT NOT NULL DEFAULT 0,
+  is_burn       SMALLINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (tx_hash, log_index)
+);
+CREATE INDEX IF NOT EXISTS idx_tt_token_block ON token_transfers(token, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_tt_from_block ON token_transfers(from_addr, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_tt_to_block ON token_transfers(to_addr, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_tt_ts ON token_transfers(ts DESC);
+
+CREATE TABLE IF NOT EXISTS token_balances (
+  token    TEXT NOT NULL,
+  address  TEXT NOT NULL,
+  balance  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  PRIMARY KEY (token, address)
+);
+CREATE INDEX IF NOT EXISTS idx_token_balances_rank ON token_balances(token, balance DESC);
+CREATE INDEX IF NOT EXISTS idx_token_balances_wallet ON token_balances(address, balance DESC);
+
+CREATE TABLE IF NOT EXISTS native_transfers (
+  tx_hash       TEXT PRIMARY KEY,
+  block_number  BIGINT NOT NULL,
+  ts            BIGINT NOT NULL,
+  from_addr     TEXT NOT NULL,
+  to_addr       TEXT NOT NULL,
+  value         TEXT NOT NULL DEFAULT '0',
+  is_internal   SMALLINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_nt_from_block ON native_transfers(from_addr, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_nt_to_block ON native_transfers(to_addr, block_number DESC);
+
+CREATE TABLE IF NOT EXISTS contract_creations (
+  address        TEXT PRIMARY KEY,
+  creator        TEXT NOT NULL,
+  tx_hash        TEXT NOT NULL,
+  block_number   BIGINT NOT NULL,
+  ts             BIGINT NOT NULL,
+  bytecode_hash  TEXT,
+  is_proxy       SMALLINT NOT NULL DEFAULT 0,
+  implementation TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cc_creator ON contract_creations(creator);
+CREATE INDEX IF NOT EXISTS idx_cc_unresolved ON contract_creations(block_number)
+  WHERE bytecode_hash IS NULL;
+
+CREATE TABLE IF NOT EXISTS address_relationships (
+  src                   TEXT NOT NULL,
+  dst                   TEXT NOT NULL,
+  first_ts              BIGINT NOT NULL DEFAULT 0,
+  last_ts               BIGINT NOT NULL DEFAULT 0,
+  tx_count              BIGINT NOT NULL DEFAULT 0,
+  success_count         BIGINT NOT NULL DEFAULT 0,
+  fail_count            BIGINT NOT NULL DEFAULT 0,
+  native_value          TEXT NOT NULL DEFAULT '0',
+  token_transfer_count  BIGINT NOT NULL DEFAULT 0,
+  contract_calls        BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (src, dst)
+);
+CREATE INDEX IF NOT EXISTS idx_rel_src ON address_relationships(src, tx_count DESC);
+CREATE INDEX IF NOT EXISTS idx_rel_dst ON address_relationships(dst, tx_count DESC);
+
+CREATE TABLE IF NOT EXISTS address_stats (
+  address            TEXT PRIMARY KEY,
+  first_seen_ts      BIGINT NOT NULL DEFAULT 0,
+  last_seen_ts       BIGINT NOT NULL DEFAULT 0,
+  first_seen_block   BIGINT NOT NULL DEFAULT 0,
+  last_seen_block    BIGINT NOT NULL DEFAULT 0,
+  sent_count         BIGINT NOT NULL DEFAULT 0,
+  recv_count         BIGINT NOT NULL DEFAULT 0,
+  is_contract        SMALLINT NOT NULL DEFAULT 0,
+  created_contracts  BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS entity_labels (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  chain_id    INTEGER NOT NULL DEFAULT 0,
+  address     TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  category    TEXT NOT NULL DEFAULT 'unknown',
+  source      TEXT NOT NULL DEFAULT 'nest',
+  confidence  DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+  is_public   SMALLINT NOT NULL DEFAULT 1,
+  origin      TEXT NOT NULL DEFAULT 'automatic',
+  evidence    TEXT,
+  created_at  BIGINT NOT NULL DEFAULT 0,
+  updated_at  BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_labels_address ON entity_labels(address);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_labels_addr_name_src
+  ON entity_labels(address, name, source);
+
+CREATE TABLE IF NOT EXISTS address_entities (
+  address        TEXT PRIMARY KEY,
+  chain_id       INTEGER NOT NULL DEFAULT 0,
+  entity_type    TEXT NOT NULL DEFAULT 'UNKNOWN',
+  entity_subtype TEXT,
+  display_name   TEXT,
+  confidence     DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+  source         TEXT NOT NULL DEFAULT 'nest',
+  created_at     BIGINT NOT NULL DEFAULT 0,
+  updated_at     BIGINT NOT NULL DEFAULT 0
+);

@@ -8,9 +8,9 @@ export default function FirstTimePage() {
           <path d="M12 17h.01" />
         </svg>
       </div>
-      <h1 className="text-lg font-bold text-foreground">Welcome to MoonWatcher</h1>
+      <h1 className="text-lg font-bold text-foreground">Welcome to Nest</h1>
       <p className="text-sm text-muted-foreground text-center max-w-md">
-        New to GalaChain DeFi? This guide will walk you through everything you need to know to get started.
+        New to Robinhood Chain DeFi? This guide will walk you through everything you need to know to get started.
       </p>
       <span className="text-xs text-primary border border-primary/30 rounded-full px-3 py-1 font-medium">
         Coming Soon

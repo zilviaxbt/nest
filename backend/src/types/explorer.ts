@@ -1,0 +1,309 @@
+/**
+ * Nest Explorer — normalized blockchain domain models.
+ *
+ * These are the shared, chain-agnostic entities the explorer read services and
+ * Nest Maps both consume. Big integers are stored as decimal strings; addresses
+ * are lowercased. Nothing here depends on ethers so the pipeline stays swappable.
+ */
+
+/** Canonical entity classification for an address. */
+export type EntityType =
+  | "WALLET"
+  | "CONTRACT"
+  | "TOKEN"
+  | "LIQUIDITY_POOL"
+  | "ROUTER"
+  | "BRIDGE"
+  | "EXCHANGE"
+  | "TREASURY"
+  | "DEPLOYER"
+  | "BURN"
+  | "MULTISIG"
+  | "PROXY"
+  | "IMPLEMENTATION"
+  | "FACTORY"
+  | "PROTOCOL"
+  | "UNKNOWN";
+
+export interface StoredBlock {
+  number: number;
+  hash: string;
+  parentHash: string | null;
+  ts: number;
+  miner: string | null;
+  gasUsed: string;
+  gasLimit: string;
+  baseFee: string | null;
+  txCount: number;
+  nativeValue: string;
+  tokenTransferCount: number;
+  contractDeployments: number;
+  failedTxCount: number;
+  indexedAt: number;
+}
+
+export interface StoredTransaction {
+  hash: string;
+  blockNumber: number;
+  blockHash: string | null;
+  ts: number;
+  txIndex: number;
+  from: string;
+  to: string | null;
+  createdContract: string | null;
+  nonce: number | null;
+  value: string;
+  gas: string | null;
+  gasPrice: string | null;
+  maxFee: string | null;
+  maxPriorityFee: string | null;
+  txType: number | null;
+  input: string;
+  methodSelector: string | null;
+  methodName: string | null;
+  status: number | null;
+  gasUsed: string | null;
+  effectiveGasPrice: string | null;
+  fee: string | null;
+  logCount: number;
+  tokenTransferCount: number;
+  category: string | null;
+  error: string | null;
+}
+
+export interface StoredLog {
+  txHash: string;
+  logIndex: number;
+  blockNumber: number;
+  ts: number;
+  address: string;
+  topic0: string | null;
+  topic1: string | null;
+  topic2: string | null;
+  topic3: string | null;
+  data: string;
+  eventName: string | null;
+  decoded: string | null;
+  decoder: string | null;
+}
+
+export interface StoredTokenTransfer {
+  chainId: number;
+  txHash: string;
+  logIndex: number;
+  blockNumber: number;
+  ts: number;
+  token: string;
+  from: string;
+  to: string;
+  amount: string;
+  decimals: number | null;
+  symbol: string | null;
+  name: string | null;
+  isMint: number;
+  isBurn: number;
+}
+
+export interface StoredNativeTransfer {
+  txHash: string;
+  blockNumber: number;
+  ts: number;
+  from: string;
+  to: string;
+  value: string;
+  isInternal: number;
+}
+
+export interface StoredContractCreation {
+  address: string;
+  creator: string;
+  txHash: string;
+  blockNumber: number;
+  ts: number;
+  bytecodeHash: string | null;
+  isProxy: number;
+  implementation: string | null;
+}
+
+export interface AddressRelationship {
+  src: string;
+  dst: string;
+  firstTs: number;
+  lastTs: number;
+  txCount: number;
+  successCount: number;
+  failCount: number;
+  nativeValue: string;
+  tokenTransferCount: number;
+  contractCalls: number;
+}
+
+export interface AddressStat {
+  address: string;
+  firstSeenTs: number;
+  lastSeenTs: number;
+  firstSeenBlock: number;
+  lastSeenBlock: number;
+  sentCount: number;
+  recvCount: number;
+  isContract: number;
+  createdContracts: number;
+}
+
+export interface EntityLabel {
+  id?: number;
+  chainId: number;
+  address: string;
+  name: string;
+  category: string;
+  source: string;
+  confidence: number;
+  isPublic: number;
+  origin: "manual" | "automatic";
+  evidence: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AddressEntity {
+  address: string;
+  chainId: number;
+  entityType: EntityType;
+  entitySubtype: string | null;
+  displayName: string | null;
+  confidence: number;
+  source: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/* ------------------------------------------------------------------ *
+ * Transport-agnostic chain shapes (subset of what an RPC returns).    *
+ * Keeps IChainClient free of ethers-specific types.                   *
+ * ------------------------------------------------------------------ */
+
+export interface RpcTransaction {
+  hash: string;
+  from: string;
+  to: string | null;
+  value: bigint;
+  nonce: number;
+  gasLimit: bigint;
+  gasPrice: bigint | null;
+  maxFeePerGas: bigint | null;
+  maxPriorityFeePerGas: bigint | null;
+  type: number | null;
+  data: string;
+  index: number;
+}
+
+export interface RpcBlock {
+  number: number;
+  hash: string;
+  parentHash: string | null;
+  timestamp: number;
+  miner: string | null;
+  gasUsed: bigint;
+  gasLimit: bigint;
+  baseFeePerGas: bigint | null;
+  transactions: RpcTransaction[];
+}
+
+export interface RpcReceiptLog {
+  address: string;
+  topics: string[];
+  data: string;
+  index: number;
+}
+
+export interface RpcReceipt {
+  hash: string;
+  blockNumber?: number;
+  status: number | null;
+  /** null when the receipt was synthesized from range logs (gas unknown). */
+  gasUsed: bigint | null;
+  effectiveGasPrice: bigint | null;
+  contractAddress: string | null;
+  logs: RpcReceiptLog[];
+}
+
+/* ------------------------------------------------------------------ *
+ * Shared graph contract (Explorer + Nest Maps).                       *
+ * ------------------------------------------------------------------ */
+
+export type RiskLevel = "LOW" | "MEDIUM" | "HIGH" | "UNKNOWN";
+
+export type GraphEdgeType =
+  | "NATIVE_TRANSFER"
+  | "TOKEN_TRANSFER"
+  | "CONTRACT_CALL"
+  | "SWAP"
+  | "LIQUIDITY"
+  | "DEPLOYMENT"
+  | "FUNDING"
+  | "UNKNOWN";
+
+export interface GraphNode {
+  id: string;
+  chainId: number;
+  address: string;
+  type: EntityType;
+  label?: string;
+  symbol?: string;
+  name?: string;
+  iconUrl?: string;
+  riskLevel?: RiskLevel;
+  metrics?: {
+    balanceUsd?: string;
+    transactionCount?: number;
+    interactionCount?: number;
+    holderPercentage?: number;
+  };
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  direction: "OUTBOUND" | "INBOUND" | "BIDIRECTIONAL";
+  type: GraphEdgeType;
+  transactionCount: number;
+  firstSeen?: string;
+  lastSeen?: string;
+  valueUsd?: string;
+  tokenAddresses?: string[];
+  /** Interaction strength (0..1). NOT a claim of common ownership. */
+  strength?: number;
+}
+
+export interface GraphFilters {
+  direction?: "in" | "out" | "all";
+  maxNodes?: number;
+  minInteractions?: number;
+}
+
+export type BundleReason = "early_buy" | "shared_funding" | "both";
+
+export interface BundleCluster {
+  id: string;
+  reason: BundleReason;
+  members: string[];
+  sharedFunder?: string;
+  /** Unix seconds */
+  windowStart?: number;
+  windowEnd?: number;
+  label?: string;
+}
+
+export interface ExplorerGraphResponse {
+  rootNode: GraphNode;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  cursor?: string;
+  truncated: boolean;
+  appliedFilters: GraphFilters;
+  /** Present on token bubble maps when bundling analysis runs. */
+  bundles?: BundleCluster[];
+  /** address → peer addresses sharing a bundle cluster. */
+  bundledWith?: Record<string, string[]>;
+}

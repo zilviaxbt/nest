@@ -1,0 +1,266 @@
+"use client";
+
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { usePathname } from "next/navigation";
+import { MessageCircle, Users } from "lucide-react";
+
+import { TokenChatPanel } from "@/components/chat/TokenChatPanel";
+import { ANNOUNCEMENTS_CHAT_ROOM_ID, GENERAL_CHAT_ROOM_ID } from "@/lib/chat/constants";
+import { useChat } from "@/lib/chat/context";
+import { useGuild } from "@/lib/guild/hooks/useGuild";
+import { dmRoomId } from "@/lib/social/dm";
+import { useSocial } from "@/lib/social/context";
+import { useFriends } from "@/lib/social/hooks/useFriends";
+import { shortenAddress } from "@/lib/explorer/format";
+import { useWallet } from "@/lib/wallet/context";
+import { tryNormalizeAddress } from "@/lib/wallet/address";
+
+export type ChatChannel = "general" | "announcements" | "guild" | "pair" | "dm";
+
+function pairIdFromPath(pathname: string | null): string | null {
+  if (!pathname) return null;
+  const match = pathname.match(/^\/pair\/([^/?#]+)/i);
+  if (!match?.[1]) return null;
+  return tryNormalizeAddress(decodeURIComponent(match[1]));
+}
+
+function ChannelButton({
+  active,
+  onClick,
+  children,
+  title,
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: ReactNode;
+  title?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className={`max-w-[9rem] truncate rounded-2xl px-3 py-1.5 text-[11px] font-semibold transition-colors ${
+        active
+          ? "bg-primary text-primary-foreground"
+          : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function GuildJoinPrompt({ embedded }: { embedded?: boolean }) {
+  return (
+    <div
+      className={`flex flex-col items-center justify-center gap-3 px-4 text-center ${
+        embedded ? "min-h-[220px] py-8" : "h-96 py-12"
+      }`}
+    >
+      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-primary/10 text-primary">
+        <Users className="h-5 w-5" />
+      </div>
+      <div className="space-y-1">
+        <p className="text-sm font-semibold text-foreground">Join a guild</p>
+        <p className="max-w-xs text-[11px] text-muted-foreground">
+          Guild chat unlocks once you create or join a guild. Use the Guild tab in the Guild & Friends widget.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function DmPeerPicker({
+  embedded,
+  friends,
+  selectedPeer,
+  onSelect,
+}: {
+  embedded?: boolean;
+  friends: Array<{ address: string }>;
+  selectedPeer: string | null;
+  onSelect: (address: string) => void;
+}) {
+  return (
+    <div className={`flex flex-col ${embedded ? "min-h-[220px] flex-1" : "h-96"}`}>
+      <div className="border-b border-border px-3 py-2">
+        <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+          Private messages
+        </p>
+      </div>
+      <div className="flex-1 overflow-y-auto p-3 space-y-1">
+        {!friends.length ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+            <MessageCircle className="h-8 w-8 text-primary/30" />
+            <p className="text-xs font-semibold text-foreground">No friends yet</p>
+            <p className="max-w-xs text-[11px] text-muted-foreground">
+              Add friends in the Guild & Friends widget to start private messages.
+            </p>
+          </div>
+        ) : (
+          friends.map((friend) => (
+            <button
+              key={friend.address}
+              type="button"
+              onClick={() => onSelect(friend.address)}
+              className={`w-full rounded-2xl border px-2.5 py-2 text-left font-mono text-[10px] transition-colors ${
+                selectedPeer?.toLowerCase() === friend.address.toLowerCase()
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              {friend.address}
+            </button>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean }) {
+  const pathname = usePathname();
+  const { address, isConnected } = useWallet();
+  const { pairRoom } = useChat();
+  const { status: guildStatus } = useGuild(address);
+  const { status: friendsStatus } = useFriends(address);
+  const { selectedDmPeer, setSelectedDmPeer, requestedChatChannel, clearChatChannelRequest } =
+    useSocial();
+  const [channel, setChannel] = useState<ChatChannel>("general");
+
+  const urlPairId = useMemo(() => pairIdFromPath(pathname), [pathname]);
+  const guildRoom = guildStatus?.guild ?? null;
+  const friends = friendsStatus?.friends ?? [];
+
+  const activePairRoom = useMemo(() => {
+    if (pairRoom) return pairRoom;
+    if (!urlPairId) return null;
+    return { id: urlPairId, label: shortenAddress(urlPairId, 4) };
+  }, [pairRoom, urlPairId]);
+
+  useEffect(() => {
+    if (requestedChatChannel) {
+      setChannel(requestedChatChannel);
+      clearChatChannelRequest();
+    }
+  }, [requestedChatChannel, clearChatChannelRequest]);
+
+  useEffect(() => {
+    if (!activePairRoom && channel === "pair") setChannel("general");
+  }, [activePairRoom, channel]);
+
+  const guildTabLabel = guildRoom ? guildRoom.guild.name : "Guild";
+  const showGuildPlaceholder = channel === "guild" && !guildRoom;
+  const dmRoom =
+    channel === "dm" && address && selectedDmPeer
+      ? dmRoomId(address, selectedDmPeer)
+      : null;
+  const showDmPicker = channel === "dm" && !selectedDmPeer;
+
+  const roomId =
+    channel === "pair" && activePairRoom
+      ? activePairRoom.id
+      : channel === "announcements"
+        ? ANNOUNCEMENTS_CHAT_ROOM_ID
+        : channel === "guild" && guildRoom
+          ? guildRoom.chatRoomId
+          : channel === "dm" && dmRoom
+            ? dmRoom
+            : GENERAL_CHAT_ROOM_ID;
+
+  const emptyHint =
+    channel === "pair"
+      ? "Be the first to discuss this pair."
+      : channel === "announcements"
+        ? "Official updates from the Nest team will appear here."
+        : channel === "guild" && guildRoom
+          ? `Chat with ${guildRoom.guild.name} members.`
+          : channel === "dm" && selectedDmPeer
+            ? `Private chat with ${shortenAddress(selectedDmPeer, 6)}.`
+            : "Say hi to the Nest community.";
+
+  const canPost = channel !== "announcements";
+  const readOnlyHint =
+    channel === "announcements"
+      ? "Only the Nest team can post announcements."
+      : channel === "guild"
+        ? "Only guild members can post here."
+        : channel === "dm"
+          ? "This wallet only accepts messages from friends."
+          : "You cannot post in this channel.";
+
+  const dmTabLabel = selectedDmPeer ? shortenAddress(selectedDmPeer, 4) : "DMs";
+
+  return (
+    <div className={`flex flex-col overflow-hidden ${embedded ? "h-full min-h-0" : ""}`}>
+      <div className="flex flex-wrap gap-1 border-b border-border bg-[hsl(var(--sidebar))]/60 px-2.5 py-2.5">
+        <ChannelButton active={channel === "general"} onClick={() => setChannel("general")}>
+          General
+        </ChannelButton>
+        <ChannelButton active={channel === "announcements"} onClick={() => setChannel("announcements")}>
+          Announcements
+        </ChannelButton>
+        <ChannelButton
+          active={channel === "guild"}
+          onClick={() => setChannel("guild")}
+          title={guildRoom ? guildRoom.guild.name : "Join a guild to chat"}
+        >
+          {guildTabLabel}
+        </ChannelButton>
+        <ChannelButton
+          active={channel === "dm"}
+          onClick={() => setChannel("dm")}
+          title={selectedDmPeer ? selectedDmPeer : "Private messages"}
+        >
+          {dmTabLabel}
+        </ChannelButton>
+        {activePairRoom ? (
+          <ChannelButton active={channel === "pair"} onClick={() => setChannel("pair")} title={activePairRoom.label}>
+            {activePairRoom.label}
+          </ChannelButton>
+        ) : null}
+      </div>
+
+      {channel === "dm" && !isConnected ? (
+        <div className={`flex items-center justify-center px-4 text-center text-[11px] text-muted-foreground ${embedded ? "min-h-[220px]" : "h-96"}`}>
+          Connect your wallet to send private messages.
+        </div>
+      ) : showGuildPlaceholder ? (
+        <GuildJoinPrompt embedded={embedded} />
+      ) : showDmPicker ? (
+        <DmPeerPicker
+          embedded={embedded}
+          friends={friends}
+          selectedPeer={selectedDmPeer}
+          onSelect={setSelectedDmPeer}
+        />
+      ) : (
+        <>
+          {channel === "dm" && selectedDmPeer ? (
+            <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
+              <p className="truncate font-mono text-[10px] text-primary" title={selectedDmPeer}>
+                {selectedDmPeer}
+              </p>
+              <button
+                type="button"
+                onClick={() => setSelectedDmPeer(null)}
+                className="text-[10px] text-muted-foreground hover:text-foreground"
+              >
+                Change
+              </button>
+            </div>
+          ) : null}
+          <TokenChatPanel
+            key={roomId}
+            roomId={roomId}
+            emptyHint={emptyHint}
+            canPost={canPost}
+            readOnlyHint={readOnlyHint}
+            embedded={embedded}
+          />
+        </>
+      )}
+    </div>
+  );
+}

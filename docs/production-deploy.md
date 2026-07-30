@@ -1,0 +1,83 @@
+# Nest backend — production deployment
+
+## Process model (required)
+
+Run **three** processes sharing the same Postgres + SQLite files. Never use
+`NEST_ROLE=all` under production load.
+
+| Role | Responsibility | Typical RPC share |
+|------|----------------|-------------------|
+| `indexer` | DEX poller, candles, pairs, launches | `RPC_BUDGET_SHARE_INDEXER=0.20` |
+| `explorer` | CoreIndexer live + history backfill, relationships, address backfill | `RPC_BUDGET_SHARE_EXPLORER=0.70` |
+| `api` | REST + explorer read API | `RPC_BUDGET_SHARE_API=0.10` |
+
+### PM2
+
+```bash
+cd backend && npm ci && npm run build
+pm2 start ecosystem.config.cjs
+pm2 save && pm2 startup
+```
+
+### systemd
+
+Copy `deploy/systemd/nest-*.service` to `/etc/systemd/system/`, put secrets in
+`/etc/nest/backend.env`, then:
+
+```bash
+systemctl enable --now nest-indexer nest-explorer nest-api
+```
+
+## Dedicated RPC
+
+Point `RPC_URL` at a **dedicated** endpoint — public RPCs will 429 under
+explorer load.
+
+### Preferred: self-hosted Nitro archive
+
+Run a private Robinhood Chain archive node on a high-spec host (local NVMe,
+64–128 GB RAM). See [`infra/robinhood-nitro/README.md`](../infra/robinhood-nitro/README.md).
+
+1. Sync until `node infra/robinhood-nitro/scripts/verify-sync.mjs` exits 0.
+2. Merge [`infra/robinhood-nitro/nest-cutover.env`](../infra/robinhood-nitro/nest-cutover.env)
+   into `backend/.env` (`RPC_URL=http://127.0.0.1:8547`, `RPC_MONTHLY_CAP=0`,
+   raised `RPC_MAX_RPS` / `RPC_MAX_CONCURRENCY`).
+3. Keep a paid archive URL commented for 1–2 weeks as emergency fallback.
+4. You still need cheap Ethereum L1 execution + beacon RPCs for Nitro itself.
+
+### Paid archive (until self-hosted is ready)
+
+Size the plan for:
+
+- Live explorer ingest ≈ **~26M requests/month** at Robinhood's ~10 blk/s
+  (one `eth_getBlock` per block), before DEX indexer or API reads.
+- One-shot history backfill of N blocks ≈ N additional `getBlock` calls
+  (`EXPLORER_HISTORY_BACKFILL_BLOCKS`).
+
+Keep `EXPLORER_RECEIPT_BACKFILL_ENABLED=false` until you have headroom; receipts
+roughly double explorer RPC.
+
+## Cross-host monitoring token
+
+When the Next.js app and the ops dashboard are on different hosts:
+
+1. Set `MONITOR_HOST` to a reachable bind (or put the dashboard behind a reverse
+   proxy / SSH tunnel).
+2. Set a long random `MONITOR_INGEST_TOKEN` in the backend env.
+3. Set the **same** value as `NEST_OPS_INGEST_TOKEN` in the web app env.
+
+If both stay on loopback (`MONITOR_HOST=127.0.0.1`), the token may be left empty.
+
+## Rate limiting
+
+Set `API_RATE_LIMIT_RPM` (e.g. `120`) on the api role, **or** enforce limits at
+the reverse proxy. With multiple API workers the effective app-level cap is
+`API_RATE_LIMIT_RPM × apiWorkers`.
+
+## History backfill knob
+
+- `EXPLORER_HISTORY_BACKFILL_BLOCKS=3000000` — one-shot ~3M-block pass (recent-first).
+- Raise later (e.g. to ~16800000) to continue toward genesis; the floor watermark
+  (`explorerBackfillFloor`) resumes automatically.
+- Set back to `0` after the pass if you want the worker to stay idle (completed
+  floors also short-circuit on restart).

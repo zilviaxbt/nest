@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["**/*.test.ts", "**/*.spec.ts"],
+    exclude: ["**/node_modules/**", "**/._*", "**/.*/**"],
   },
   resolve: {
     alias: {

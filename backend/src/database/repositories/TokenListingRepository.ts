@@ -1,0 +1,83 @@
+import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
+
+import type { TokenListingRow } from "../../interfaces";
+
+type SortField = "volume" | "liquidity" | "recent";
+
+/** Pre-aggregated screener rows — one row per listable base token. */
+export class TokenListingRepository {
+  private readonly replaceAllTx: (rows: TokenListingRow[]) => void;
+  private readonly countStmt: Statement;
+  private readonly listByVolumeStmt: Statement;
+  private readonly listByLiquidityStmt: Statement;
+  private readonly listByRecentStmt: Statement;
+
+  constructor(db: SqliteDatabase) {
+    const deleteAll = db.prepare(`DELETE FROM token_listings`);
+    const insert = db.prepare(`
+      INSERT INTO token_listings (
+        address, primary_pool, volume_24h_usd, volume_24h_native, txns_24h,
+        price_change_24h, liquidity_usd, pair_count, last_ts, updated_at
+      ) VALUES (
+        @address, @primaryPool, @volume24hUsd, @volume24hNative, @txns24h,
+        @priceChange24h, @liquidityUsd, @pairCount, @lastTs, @updatedAt
+      )
+    `);
+
+    this.replaceAllTx = db.transaction((rows: TokenListingRow[]) => {
+      deleteAll.run();
+      for (const row of rows) {
+        insert.run({
+          address: row.address.toLowerCase(),
+          primaryPool: row.primaryPool.toLowerCase(),
+          volume24hUsd: row.volume24hUsd,
+          volume24hNative: row.volume24hNative,
+          txns24h: row.txns24h,
+          priceChange24h: row.priceChange24h,
+          liquidityUsd: row.liquidityUsd,
+          pairCount: row.pairCount,
+          lastTs: row.lastTs,
+          updatedAt: row.updatedAt,
+        });
+      }
+    });
+
+    this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_listings`);
+
+    const listCols = `
+      SELECT
+        address,
+        primary_pool AS primaryPool,
+        volume_24h_usd AS volume24hUsd,
+        volume_24h_native AS volume24hNative,
+        txns_24h AS txns24h,
+        price_change_24h AS priceChange24h,
+        liquidity_usd AS liquidityUsd,
+        pair_count AS pairCount,
+        last_ts AS lastTs,
+        updated_at AS updatedAt
+      FROM token_listings`;
+
+    this.listByVolumeStmt = db.prepare(`${listCols} ORDER BY volume_24h_native DESC LIMIT @limit`);
+    this.listByLiquidityStmt = db.prepare(`${listCols} ORDER BY liquidity_usd DESC LIMIT @limit`);
+    this.listByRecentStmt = db.prepare(`${listCols} ORDER BY last_ts DESC LIMIT @limit`);
+  }
+
+  public replaceAll(rows: TokenListingRow[]): void {
+    this.replaceAllTx(rows);
+  }
+
+  public list(limit: number, sort: SortField = "volume"): TokenListingRow[] {
+    const stmt =
+      sort === "liquidity"
+        ? this.listByLiquidityStmt
+        : sort === "recent"
+          ? this.listByRecentStmt
+          : this.listByVolumeStmt;
+    return stmt.all({ limit }) as TokenListingRow[];
+  }
+
+  public count(): number {
+    return (this.countStmt.get() as { c: number }).c;
+  }
+}

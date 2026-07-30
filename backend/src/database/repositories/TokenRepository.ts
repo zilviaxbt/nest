@@ -1,0 +1,137 @@
+import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
+
+import type { Token } from "../../types";
+
+interface TokenRow {
+  address: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  total_supply: string;
+  first_seen_block: number;
+  logo_url: string | null;
+}
+
+function toToken(row: TokenRow): Token {
+  return {
+    address: row.address,
+    symbol: row.symbol,
+    name: row.name,
+    decimals: row.decimals,
+    totalSupply: row.total_supply ?? "0",
+    firstSeenBlock: row.first_seen_block,
+    logoUrl: row.logo_url,
+  };
+}
+
+/** SQLite-backed token store. */
+export class TokenRepository {
+  private readonly upsertStmt: Statement;
+  private readonly getStmt: Statement;
+  private readonly listStmt: Statement;
+  private readonly countStmt: Statement;
+  private readonly searchStmt: Statement;
+  private readonly listUncheckedLogosStmt: Statement;
+  private readonly listEmptyLogosStmt: Statement;
+  private readonly listWithoutLogoStmt: Statement;
+  private readonly updateLogoStmt: Statement;
+
+  constructor(db: SqliteDatabase) {
+    this.upsertStmt = db.prepare(`
+      INSERT INTO tokens (address, symbol, name, decimals, total_supply, first_seen_block, logo_url)
+      VALUES (@address, @symbol, @name, @decimals, @totalSupply, @firstSeenBlock, @logoUrl)
+      ON CONFLICT(address) DO UPDATE SET
+        symbol = excluded.symbol,
+        name = excluded.name,
+        decimals = excluded.decimals,
+        total_supply = excluded.total_supply,
+        logo_url = COALESCE(tokens.logo_url, excluded.logo_url)
+    `);
+    this.getStmt = db.prepare(`SELECT * FROM tokens WHERE address = ?`);
+    this.listStmt = db.prepare(`SELECT * FROM tokens ORDER BY first_seen_block DESC LIMIT ?`);
+    this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM tokens`);
+    this.searchStmt = db.prepare(`
+      SELECT * FROM tokens
+      WHERE address = @exact
+         OR address LIKE @like
+         OR symbol LIKE @like
+         OR name LIKE @like
+      ORDER BY
+        (symbol = @sym) DESC,
+        (address = @exact) DESC,
+        first_seen_block DESC
+      LIMIT @limit
+    `);
+    this.listUncheckedLogosStmt = db.prepare(`
+      SELECT * FROM tokens WHERE logo_url IS NULL ORDER BY first_seen_block DESC LIMIT ?
+    `);
+    this.listEmptyLogosStmt = db.prepare(`
+      SELECT * FROM tokens WHERE logo_url = '' ORDER BY first_seen_block DESC LIMIT ?
+    `);
+    this.listWithoutLogoStmt = db.prepare(`
+      SELECT * FROM tokens WHERE logo_url IS NULL OR logo_url = ''
+      ORDER BY first_seen_block DESC LIMIT ?
+    `);
+    this.updateLogoStmt = db.prepare(`UPDATE tokens SET logo_url = ? WHERE address = ?`);
+  }
+
+  public upsert(token: Token): void {
+    this.upsertStmt.run({
+      ...token,
+      logoUrl: token.logoUrl ?? null,
+    });
+  }
+
+  public get(address: string): Token | undefined {
+    const row = this.getStmt.get(address.toLowerCase()) as TokenRow | undefined;
+    return row ? toToken(row) : undefined;
+  }
+
+  public getMany(addresses: string[]): Map<string, Token> {
+    const out = new Map<string, Token>();
+    for (const addr of addresses) {
+      const token = this.get(addr);
+      if (token) out.set(token.address, token);
+    }
+    return out;
+  }
+
+  public list(limit = 1000): Token[] {
+    return (this.listStmt.all(limit) as TokenRow[]).map(toToken);
+  }
+
+  public count(): number {
+    return (this.countStmt.get() as { c: number }).c;
+  }
+
+  public search(query: string, limit: number): Token[] {
+    const q = query.trim().toLowerCase();
+    const rows = this.searchStmt.all({
+      exact: q,
+      like: `%${q}%`,
+      sym: q,
+      limit,
+    }) as TokenRow[];
+    return rows.map(toToken);
+  }
+
+  /** Tokens whose on-chain logo has not been resolved yet. */
+  public listUncheckedLogos(limit: number): Token[] {
+    return (this.listUncheckedLogosStmt.all(limit) as TokenRow[]).map(toToken);
+  }
+
+  /** Tokens checked on-chain but with no logo URL stored. */
+  public listEmptyLogos(limit: number): Token[] {
+    return (this.listEmptyLogosStmt.all(limit) as TokenRow[]).map(toToken);
+  }
+
+  /** Tokens without any resolved logo (unchecked or empty). */
+  public listWithoutLogo(limit: number): Token[] {
+    return (this.listWithoutLogoStmt.all(limit) as TokenRow[]).map(toToken);
+  }
+
+  /** Persist a resolved logo URL, or "" when the token has no on-chain logo(). */
+  public updateLogo(address: string, logoUrl: string): void {
+    this.updateLogoStmt.run(logoUrl, address.toLowerCase());
+  }
+}

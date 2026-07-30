@@ -1,15 +1,38 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import localFont from "next/font/local";
+import { Geist_Mono } from "next/font/google";
 import "./globals.css";
-import { Sidebar } from "@/components/layout/Sidebar";
-import { Header } from "@/components/layout/Header";
-import { TrendingBanner } from "@/components/layout/TrendingBanner";
+import { AppShell } from "@/components/layout/AppShell";
+import { Providers } from "./providers";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
+/** Satoshi (Fontshare) — geometric grotesque used across Nest UI. */
+const satoshi = localFont({
+  src: [
+    {
+      path: "./fonts/Satoshi-Regular.woff2",
+      weight: "400",
+      style: "normal",
+    },
+    {
+      path: "./fonts/Satoshi-Medium.woff2",
+      weight: "500",
+      style: "normal",
+    },
+    {
+      path: "./fonts/Satoshi-Bold.woff2",
+      weight: "600",
+      style: "normal",
+    },
+    {
+      path: "./fonts/Satoshi-Bold.woff2",
+      weight: "700",
+      style: "normal",
+    },
+  ],
+  variable: "--font-satoshi",
   display: "swap",
 });
+
 const geistMono = Geist_Mono({
   variable: "--font-geist-mono",
   subsets: ["latin"],
@@ -17,19 +40,19 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "MoonWatcher — GalaChain DEX Screener",
+  title: "Nest — Blockchain Analytics",
   description:
-    "Track tokens and pairs on swap.gala.com. New launches from pump.gala.com.",
-  icons: {
-    icon: "/logo.png",
-    shortcut: "/logo.png",
-    apple: "/logo.png",
-  },
+    "Track tokens, pairs, and wallets on Robinhood Chain and other EVM networks.",
   openGraph: {
-    title: "MoonWatcher — GalaChain DEX Screener",
-    description: "Track tokens and pairs on GalaChain DEX.",
+    title: "Nest — Blockchain Analytics",
+    description: "Chain-agnostic analytics for Robinhood Chain and EVM networks.",
   },
 };
+
+// Applies the persisted theme to <html> before paint so there's no flash of
+// the default theme. An unknown/absent value falls back to the default, which
+// also matches the `:root` block in globals.css.
+const themeInitScript = `(function(){try{var t=localStorage.getItem("nest-theme");document.documentElement.setAttribute("data-theme",t||"midnight-amber");}catch(e){document.documentElement.setAttribute("data-theme","midnight-amber");}})();`;
 
 export default function RootLayout({
   children,
@@ -37,16 +60,21 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark">
+    <html
+      lang="en"
+      className="dark"
+      data-theme="midnight-amber"
+      suppressHydrationWarning
+    >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+      </head>
       <body
-        className={`${geistSans.variable} ${geistMono.variable} font-sans min-h-screen`}
+        className={`${satoshi.variable} ${geistMono.variable} font-sans antialiased min-h-screen`}
       >
-        <Sidebar />
-        <div className="ml-0 md:ml-14 flex min-h-screen flex-col">
-          <Header />
-          <TrendingBanner />
-          <main className="flex-1 px-4 py-3">{children}</main>
-        </div>
+        <Providers>
+          <AppShell>{children}</AppShell>
+        </Providers>
       </body>
     </html>
   );

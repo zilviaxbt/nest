@@ -1,42 +1,54 @@
 import { NextRequest } from "next/server";
-import { fetchPools } from "@/lib/data/pools";
-import { poolListSchema } from "@/lib/types";
-import { getOrSet } from "@/lib/indexer/cache";
 import { z } from "zod";
+import { getServices } from "@/blockchain";
+import { apiError } from "@/lib/api-error";
+import { publicCache } from "@/lib/http/cache-headers";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { getOrSet } from "@/lib/indexer/cache";
 
 const querySchema = z.object({
-  limit: z.coerce.number().min(1).max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(100),
   order: z.string().optional(),
   token0: z.string().optional(),
   token1: z.string().optional(),
+  view: z.enum(["pools", "rollup"]).optional().default("rollup"),
 });
-
-const CACHE_TTL_MS = 60 * 1000;
 
 export async function GET(request: NextRequest) {
   try {
+    const limited = await enforceRateLimit(request, "pools", 120);
+    if (limited) return limited;
+
     const { searchParams } = request.nextUrl;
-    const q = querySchema.safeParse({
-      limit: searchParams.get("limit"),
-      order: searchParams.get("order"),
-      token0: searchParams.get("token0"),
-      token1: searchParams.get("token1"),
+    const parsed = querySchema.safeParse({
+      limit: searchParams.get("limit") ?? undefined,
+      order: searchParams.get("order") ?? undefined,
+      token0: searchParams.get("token0") ?? undefined,
+      token1: searchParams.get("token1") ?? undefined,
+      view: searchParams.get("view") ?? undefined,
     });
-    const params = q.success ? q.data : {};
-    const order = params.order ?? "liquidity.desc";
-    const cacheKey = `pools:${params.limit ?? 99}:${order}:${params.token0 ?? ""}:${params.token1 ?? ""}`;
-    const pools = await getOrSet(
-      cacheKey,
-      () => fetchPools({ ...params, order }),
-      CACHE_TTL_MS
+    // Token-scoped lookups must never use rollup (one-row-per-token screener).
+    const hasTokenFilter = Boolean(
+      parsed.success && (parsed.data.token0 || parsed.data.token1),
     );
-    const out = poolListSchema.safeParse(pools);
-    return Response.json(out.success ? out.data : []);
+    const view = hasTokenFilter
+      ? ("pools" as const)
+      : parsed.success
+        ? parsed.data.view
+        : ("rollup" as const);
+    const opts = parsed.success
+      ? { ...parsed.data, view, rollup: view === "rollup" }
+      : { limit: 100, order: undefined, token0: undefined, token1: undefined, view, rollup: view === "rollup" };
+
+    const key = `pools:${opts.view}:${opts.limit}:${opts.order ?? ""}:${opts.token0 ?? ""}:${opts.token1 ?? ""}`;
+    const pools = await getOrSet(
+      key,
+      () => getServices().pools.fetchPools(opts),
+      20_000
+    );
+    return Response.json(pools, { headers: publicCache(20, 40) });
   } catch (e) {
     console.error("GET /api/pools", e);
-    return Response.json(
-      { error: e instanceof Error ? e.message : "Server error" },
-      { status: 500 }
-    );
+    return apiError(e);
   }
 }

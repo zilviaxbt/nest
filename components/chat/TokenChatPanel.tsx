@@ -1,0 +1,341 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
+
+import { ChatNicknameControls } from "@/components/chat/ChatNicknameControls";
+import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
+import { canPostToAnnouncementsClient } from "@/lib/chat/dev-wallet";
+import {
+  clearChatSession,
+  readChatSession,
+  writeChatSession,
+} from "@/lib/chat/session-client";
+import { buildChatSessionSignMessage } from "@/lib/chat/sign-message";
+import { shortenAddress, timeAgo } from "@/lib/explorer/format";
+import type { ChatMessage } from "@/lib/chat/types";
+import { isDmRoom } from "@/lib/social/dm";
+import { usePoll } from "@/lib/hooks/usePoll";
+import { useWallet } from "@/lib/wallet/context";
+
+const POLL_MS = 5_000;
+const MAX_BODY_LENGTH = 500;
+
+async function ensureChatSession(
+  address: string,
+  signMessage: (message: string) => Promise<string | null>,
+): Promise<string> {
+  const existing = readChatSession(address);
+  if (existing) return existing.token;
+
+  const nonceRes = await fetch("/api/chat/nonce", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ address }),
+  });
+  const nonceData = (await nonceRes.json()) as { nonce?: string; error?: string };
+  if (!nonceRes.ok || !nonceData.nonce) {
+    throw new Error(nonceData.error ?? "Failed to start chat authorization");
+  }
+
+  const signature = await signMessage(
+    buildChatSessionSignMessage({ address, nonce: nonceData.nonce }),
+  );
+  if (!signature) throw new Error("Wallet signature required to post in chat");
+
+  const sessionRes = await fetch("/api/chat/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ address, nonce: nonceData.nonce, signature }),
+  });
+  const sessionData = (await sessionRes.json()) as {
+    sessionToken?: string;
+    expiresAt?: number;
+    error?: string;
+  };
+  if (!sessionRes.ok || !sessionData.sessionToken || !sessionData.expiresAt) {
+    throw new Error(sessionData.error ?? "Failed to authorize chat");
+  }
+
+  writeChatSession({
+    token: sessionData.sessionToken,
+    address,
+    expiresAt: sessionData.expiresAt,
+  });
+  return sessionData.sessionToken;
+}
+
+export function TokenChatPanel({
+  roomId,
+  emptyHint = "Be the first to start the conversation.",
+  canPost = true,
+  readOnlyHint = "You cannot post in this channel.",
+  embedded = false,
+}: {
+  roomId: string;
+  emptyHint?: string;
+  /** When false, only the configured dev wallet may post. */
+  canPost?: boolean;
+  readOnlyHint?: string;
+  /** Fill parent height for dashboard widgets instead of fixed popup height. */
+  embedded?: boolean;
+}) {
+  const { address, isConnected, isConnecting, signMessage } = useWallet();
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
+  const [chatReady, setChatReady] = useState(false);
+  /** Message ids whose wallet address is expanded under the nickname. */
+  const [revealedAddresses, setRevealedAddresses] = useState<Set<string>>(() => new Set());
+  const listRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+
+  const toggleAddressReveal = (messageId: string) => {
+    setRevealedAddresses((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) next.delete(messageId);
+      else next.add(messageId);
+      return next;
+    });
+  };
+
+  const postingAllowed = canPost || canPostToAnnouncementsClient(address);
+
+  useEffect(() => {
+    if (!address) {
+      setChatReady(false);
+      return;
+    }
+    setChatReady(Boolean(readChatSession(address)));
+  }, [address]);
+
+  const fetchMessages = useCallback(async () => {
+    try {
+      const params = new URLSearchParams();
+      // Guild/DM reads are authorized by viewer address (+ optional mod session).
+      if (address) {
+        params.set("address", address);
+        const session = readChatSession(address);
+        if (session?.token) params.set("sessionToken", session.token);
+      } else if (isDmRoom(roomId)) {
+        throw new Error("Connect wallet to view this chat");
+      }
+      const qs = params.toString();
+      const res = await fetch(`/api/chat/${encodeURIComponent(roomId)}/messages${qs ? `?${qs}` : ""}`);
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error ?? "Failed to load chat");
+      }
+      const data = (await res.json()) as { messages?: ChatMessage[] };
+      setMessages(Array.isArray(data.messages) ? data.messages : []);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load chat");
+    } finally {
+      setLoading(false);
+    }
+  }, [roomId, address]);
+
+  useEffect(() => {
+    setLoading(true);
+    setMessages([]);
+    setDraft("");
+    stickToBottomRef.current = true;
+    void fetchMessages();
+  }, [fetchMessages]);
+
+  usePoll(fetchMessages, { intervalMs: POLL_MS, immediate: false });
+
+  useEffect(() => {
+    if (!stickToBottomRef.current || !listRef.current) return;
+    listRef.current.scrollTop = listRef.current.scrollHeight;
+  }, [messages]);
+
+  const handleScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  };
+
+  const handleSend = async () => {
+    if (!address || !draft.trim() || sending) return;
+    setSending(true);
+    setError(null);
+    try {
+      const body = draft.trim();
+      let sessionToken: string;
+      try {
+        sessionToken = await ensureChatSession(address, signMessage);
+        setChatReady(true);
+      } catch (err) {
+        throw err;
+      }
+
+      const res = await fetch(`/api/chat/${encodeURIComponent(roomId)}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address, body, sessionToken }),
+      });
+      const data = (await res.json()) as { error?: string; message?: ChatMessage };
+      if (res.status === 401) {
+        clearChatSession(address);
+        setChatReady(false);
+        throw new Error(data.error ?? "Chat session expired. Send again to re-authorize.");
+      }
+      if (!res.ok) throw new Error(data.error ?? "Failed to send message");
+      setDraft("");
+      stickToBottomRef.current = true;
+      await fetchMessages();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send message");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <>
+      <div className={`flex flex-col ${embedded ? "min-h-[220px] flex-1" : "h-96"}`}>
+        <div
+          ref={listRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto px-3 py-3 space-y-3"
+        >
+          {loading ? (
+            <div className="flex h-full items-center justify-center text-muted-foreground">
+              <Loader2 className="h-5 w-5 animate-spin" />
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2 px-2 text-center">
+              <p className="text-xs text-muted-foreground">No messages yet.</p>
+              <p className="text-[11px] text-muted-foreground/80">{emptyHint}</p>
+            </div>
+          ) : (
+            messages.map((message) => {
+              const isSelf = address?.toLowerCase() === message.address.toLowerCase();
+              const hasNickname = Boolean(message.nickname?.trim());
+              const displayName = hasNickname
+                ? message.nickname!
+                : shortenAddress(message.address, 6);
+              const addressRevealed = revealedAddresses.has(message.id);
+              return (
+                <div key={message.id} className={isSelf ? "text-right" : "text-left"}>
+                  <div
+                    className={`inline-block max-w-[92%] rounded-2xl px-3 py-2 ${
+                      isSelf
+                        ? "rounded-br-md bg-primary/15 text-left"
+                        : "rounded-bl-md bg-muted/50"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleAddressReveal(message.id)}
+                      className={`max-w-full text-left text-[10px] text-primary transition-opacity hover:opacity-80 ${
+                        hasNickname ? "font-semibold" : "break-all font-mono"
+                      }`}
+                      title={
+                        addressRevealed
+                          ? "Hide wallet address"
+                          : "Show wallet address"
+                      }
+                      aria-expanded={addressRevealed}
+                    >
+                      {displayName}
+                    </button>
+                    {addressRevealed ? (
+                      <p
+                        className="mt-0.5 break-all font-mono text-[10px] text-muted-foreground"
+                        title={message.address}
+                      >
+                        {message.address}
+                      </p>
+                    ) : null}
+                    <p className="mt-1 whitespace-pre-wrap break-words text-xs text-foreground">
+                      {message.body}
+                    </p>
+                    <p className="mt-1 text-[10px] text-muted-foreground">
+                      {timeAgo(message.createdAt)}
+                    </p>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {error ? (
+          <p className="border-t border-border px-3 py-1.5 text-[11px] text-red-400">{error}</p>
+        ) : null}
+
+        <div className="border-t border-border p-3">
+          {postingAllowed && isConnected && address ? (
+            <form
+              className="flex flex-col gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSend();
+              }}
+            >
+              <ChatNicknameControls onNicknameChange={() => void fetchMessages()} />
+              {!chatReady ? (
+                <p className="text-[11px] text-muted-foreground">
+                  First send asks your wallet to authorize chat once (off-chain signature, not a transaction). Later messages won&apos;t prompt again for 24h.
+                </p>
+              ) : null}
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value.slice(0, MAX_BODY_LENGTH))}
+                  placeholder="Write a message…"
+                  disabled={sending}
+                  className="min-w-0 flex-1 rounded-2xl border border-border bg-background px-4 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !draft.trim()}
+                  className="rounded-2xl bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : "Send"}
+                </button>
+              </div>
+            </form>
+          ) : !canPost && isConnected ? (
+            <p className="text-center text-[11px] text-muted-foreground">{readOnlyHint}</p>
+          ) : canPost ? (
+            <div className="space-y-2">
+              <p className="text-[11px] text-muted-foreground">
+                Connect your wallet to join the conversation.
+              </p>
+              <button
+                type="button"
+                onClick={() => setWalletModalOpen(true)}
+                disabled={isConnecting}
+                className="w-full rounded-2xl bg-primary px-4 py-2.5 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {isConnecting ? "Connecting…" : "Connect wallet"}
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <p className="text-center text-[11px] text-muted-foreground">{readOnlyHint}</p>
+              <button
+                type="button"
+                onClick={() => setWalletModalOpen(true)}
+                disabled={isConnecting}
+                className="w-full rounded-2xl border border-border px-4 py-2.5 text-xs font-semibold text-foreground transition-colors hover:bg-muted/50 disabled:opacity-50"
+              >
+                {isConnecting ? "Connecting…" : "Connect wallet (team only)"}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <WalletConnectModal open={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
+    </>
+  );
+}

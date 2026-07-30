@@ -23,7 +23,7 @@ export function SetupClient() {
     <div className="rounded-lg border border-border bg-card p-6 space-y-4">
       <h2 className="font-semibold">Test data connection</h2>
       <p className="text-sm text-muted-foreground">
-        This calls the app’s health endpoint, which tries to reach the GalaScope API.
+        This calls the app’s health endpoint, which tries to reach the indexer API.
       </p>
       <button
         type="button"

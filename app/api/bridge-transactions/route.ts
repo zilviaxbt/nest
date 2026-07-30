@@ -1,57 +1,43 @@
 import { NextRequest } from "next/server";
-import { galascope } from "@/lib/data/galascope";
+import { z } from "zod";
+import { getServices } from "@/blockchain";
+import { apiError } from "@/lib/api-error";
 
-const BRIDGE_TYPES = [
-  "GalaChainToken:BridgeTokenOut",
-  "GalaChainToken:BatchBridgeTokenIn",
-];
+const querySchema = z.object({
+  since: z.string().optional().default("24h"),
+  limit: z.coerce.number().int().min(1).max(500).optional().default(200),
+  direction: z.enum(["in", "out"]).optional(),
+});
 
-const SELECT_COLS = [
-  "block_number",
-  "tx_number",
-  "tx_in_block",
-  "op_index",
-  "created_at",
-  "creator",
-  "sender",
-  "recipient",
-  "tx_type",
-  "tx_subtype",
-  "quantity",
-  "asset_collection",
-  "asset_category",
-  "asset_type",
-  "asset_rarity",
-  "asset_id",
-  "asset_address",
-  "usd_volume",
-  "tx_validation_enum",
-].join(",");
+function parseSinceHours(since: string): number {
+  const m = since.match(/^(\d+)h$/i);
+  if (m) return Math.min(Math.max(Number(m[1]), 1), 24);
+  return 24;
+}
 
-export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  const limit = Math.min(Number(searchParams.get("limit")) || 50, 200);
-
+export async function GET(request: NextRequest) {
   try {
-    // Query vfact_gc_transactions filtering for bridge tx types
-    const typeFilter = `in.(${BRIDGE_TYPES.join(",")})`;
-
-    const data = await galascope.getTable(
-      "vfact_gc_transactions",
-      {
-        select: SELECT_COLS,
-        tx_type: typeFilter,
-        tx_validation_enum: "eq.VALID",
-        order: "created_at.desc",
-      },
-      `0-${limit - 1}`
+    const { searchParams } = request.nextUrl;
+    const parsed = querySchema.safeParse({
+      since: searchParams.get("since") ?? "24h",
+      limit: searchParams.get("limit") ?? undefined,
+      direction: searchParams.get("direction") ?? undefined,
+    });
+    const opts = parsed.success
+      ? parsed.data
+      : { since: "24h", limit: 200, direction: undefined as undefined };
+    const txs = await getServices().bridge.fetchBridgeTransactions(
+      parseSinceHours(opts.since),
+      opts.limit,
+      opts.direction
     );
-
-    return Response.json(data, {
-      headers: { "Cache-Control": "public, max-age=15, s-maxage=15" },
+    return Response.json(txs, {
+      headers: {
+        "Cache-Control": "public, s-maxage=15, stale-while-revalidate=30",
+      },
     });
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "Unknown error";
-    return Response.json({ error: msg }, { status: 500 });
+    console.error("GET /api/bridge-transactions", e);
+    return apiError(e);
   }
 }

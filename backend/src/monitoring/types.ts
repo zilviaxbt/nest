@@ -1,0 +1,744 @@
+/**
+ * Shapes for the health/usage snapshot the monitoring dashboard renders.
+ *
+ * These are intentionally plain, JSON-friendly numbers (bytes, seconds,
+ * milliseconds) so the browser dashboard can format them however it likes and
+ * so the same payload can later be scraped by an external tool if desired.
+ */
+
+/** Per-operation rollup (used for both RPC ops and API routes). */
+export interface OpStats {
+  /** Human label (e.g. "getLogs" or "GET /api/tokens"). */
+  label: string;
+  /** Total number of calls since startup. */
+  count: number;
+  /** How many of those failed (RPC error or HTTP >= 500). */
+  errors: number;
+  /** Mean duration in milliseconds. */
+  avgMs: number;
+}
+
+export interface RpcMetrics {
+  totalCalls: number;
+  totalErrors: number;
+  rateLimitHits: number;
+  /** Smoothed calls-per-minute over a rolling 60s window. */
+  callsPerMin: number;
+  /** Mean duration across all RPC calls, ms. */
+  avgMs: number;
+  byOp: OpStats[];
+}
+
+/** One process/role's contribution to the aggregate RPC usage counter. */
+export interface RpcUsageRoleStat {
+  /** Process role that produced these calls ("indexer" | "explorer" | "api" | "all"). */
+  role: string;
+  /** Persistent cumulative RPC calls attributed to this role (survives restarts). */
+  totalCalls: number;
+  /** This role's current calls/min (0 when its last report is stale). */
+  callsPerMin: number;
+  /** When this role last flushed its counter (unix ms). */
+  updatedAt: number;
+  /** True when the role hasn't reported recently (process likely down). */
+  stale: boolean;
+}
+
+/**
+ * Self-tracked upstream RPC usage, aggregated across every backend process via
+ * the shared meta store. Lets the dashboard project consumption against a
+ * monthly provider cap (e.g. Dwellir's 25M responses/mo) without depending on
+ * the provider's own dashboard. Counts only calls made through the indexing
+ * chain client (block/log/receipt ingestion + head polling), not the separate
+ * swap-path RPC clients.
+ */
+export interface RpcUsageMetrics {
+  /** When usage tracking first began (unix ms), or null if never recorded. */
+  trackingSince: number | null;
+  /** Aggregate persistent cumulative calls across all roles since tracking began. */
+  totalCalls: number;
+  /** Aggregate current calls/min across all non-stale roles. */
+  callsPerMin: number;
+  /** Projected calls in 24h at the current rate. */
+  callsPerDayProjected: number;
+  /** Projected calls over 30 days at the current rate. */
+  projected30dCalls: number;
+  /** Configured monthly provider cap (responses/mo); 0 when uncapped. */
+  monthlyCap: number;
+  /** projected30dCalls / monthlyCap * 100, or null when uncapped. */
+  budgetUsedPercent: number | null;
+  /** totalCalls / monthlyCap * 100 — ACTUAL usage so far, or null when uncapped. */
+  budgetUsedActualPercent: number | null;
+  /** True when an operator offset is aligning the total to the provider's counter. */
+  aligned: boolean;
+  /** Per-role breakdown, highest total first. */
+  roles: RpcUsageRoleStat[];
+}
+
+export interface ApiMetrics {
+  totalRequests: number;
+  totalErrors: number;
+  /** Smoothed requests-per-minute over a rolling 60s window. */
+  requestsPerMin: number;
+  avgLatencyMs: number;
+  byRoute: OpStats[];
+}
+
+export interface ProcessMetrics {
+  pid: number;
+  nodeVersion: string;
+  uptimeSec: number;
+  /** Percentage of a single CPU core used by this process (can exceed 100). */
+  cpuPercent: number;
+  memory: {
+    /** Resident set size — the real RAM the process holds. */
+    rssBytes: number;
+    heapUsedBytes: number;
+    heapTotalBytes: number;
+    externalBytes: number;
+  };
+  /** Event-loop delay in ms — how long work waits before Node can run it. */
+  eventLoopDelayMs: {
+    mean: number;
+    max: number;
+    p99: number;
+  };
+}
+
+export interface SystemMetrics {
+  platform: string;
+  arch: string;
+  cpuCount: number;
+  cpuModel: string;
+  /** 1-minute load average, or null on platforms that don't report it (Windows). */
+  loadAvg1: number | null;
+  totalMemBytes: number;
+  freeMemBytes: number;
+  usedMemPercent: number;
+}
+
+export interface StorageMetrics {
+  databasePath: string;
+  /** Total bytes on disk for the DB (main file + WAL + SHM). */
+  databaseBytes: number;
+  components: {
+    mainBytes: number;
+    walBytes: number;
+    shmBytes: number;
+  };
+}
+
+export interface DatabaseMetrics {
+  tokens: number;
+  pairs: number;
+  swaps: number;
+  launches: number;
+  candles: number;
+  pairHourly: number;
+  tokenListings: number;
+  traderStats: number;
+  swapArchive: number;
+}
+
+export interface IngestionMetrics {
+  /** Smoothed swaps/min over a rolling 60s window. */
+  swapsPerMin: number;
+  /** Smoothed blocks/min over a rolling 60s window. */
+  blocksPerMin: number;
+  /** How much of the last 24h is covered by retained swap data (0–100). */
+  swapCoverage24hPercent: number | null;
+}
+
+export interface IndexerMetrics {
+  chainId: number | null;
+  chainHead: number | null;
+  lastProcessedBlock: number | null;
+  /** chainHead - lastProcessedBlock, or null if either is unknown. */
+  blocksBehind: number | null;
+  /** Estimated seconds until caught up (live tail lag). */
+  syncEtaSec: number | null;
+  /** Estimated seconds until history backfill reaches target floor. */
+  backfillEtaSec: number | null;
+  /** True when the indexer has effectively caught up to the chain head. */
+  synced: boolean | null;
+  /** Target floor block for history backfill (head - BACKFILL_BLOCKS). */
+  backfillTargetFloor: number | null;
+  /** Lowest block reached by the backfill loop (from meta). */
+  backfillFloorReached: number | null;
+  /** True when history backfill has reached the target floor. */
+  backfillComplete: boolean | null;
+  /** 0–100 progress through the configured backfill window. */
+  backfillProgressPercent: number | null;
+  /** Blocks remaining until backfill reaches target floor. */
+  backfillBlocksRemaining: number | null;
+}
+
+/**
+ * Bounded history backfill: a one-shot loop that walks BACKWARD from the live
+ * window floor down to `head - windowBlocks`, then stops. Distinct from the live
+ * tail (which walks forward toward the head).
+ */
+export interface ExplorerHistoryBackfill {
+  /** EXPLORER_HISTORY_BACKFILL_BLOCKS — 0 means the history loop is disabled. */
+  windowBlocks: number;
+  /** Lowest block the history loop has reached (explorerBackfillFloor meta), or null. */
+  floor: number | null;
+  /** Target floor to reach = head - windowBlocks, or null when unknown. */
+  targetFloor: number | null;
+  /** True when floor <= targetFloor (the configured window is fully indexed). */
+  complete: boolean | null;
+  /** Blocks still to walk down to the target floor. */
+  remaining: number | null;
+  /** 0–100 progress across the configured history window. */
+  progressPercent: number | null;
+}
+
+/** Relationship (counterparty graph) aggregation progress vs the live watermark. */
+export interface ExplorerRelationshipStatus {
+  /** Highest block the aggregator has processed (explorerRelBlock meta), or null. */
+  block: number | null;
+  /** liveWatermark - block: how far the aggregator trails ingestion. */
+  blocksBehind: number | null;
+}
+
+/** One recent on-demand address-backfill job for the ops dashboard. */
+export interface AddressBackfillRecentJob {
+  address: string;
+  status: string;
+  txsFound: number;
+  blocksDone: number;
+  blocksTotal: number;
+  /** When this entry was last updated (unix ms). */
+  at: number;
+}
+
+/** On-demand address-history backfill queue health. */
+export interface ExplorerAddressBackfill {
+  /** EXPLORER_ADDRESS_BACKFILL_ENABLED. */
+  enabled: boolean;
+  /** Addresses currently waiting in the queue. */
+  queueLength: number;
+  /** Most recent jobs, newest first (bounded). */
+  recent: AddressBackfillRecentJob[];
+}
+
+/**
+ * Nest Explorer indexing health for the ops dashboard. The Explorer + Nest Maps
+ * share one normalized-data pipeline (the CoreIndexer); this surfaces how far it
+ * has ingested and how much data it holds. `coreIndexerEnabled` is false when the
+ * ingestion engine is switched off (read API can still be enabled).
+ */
+export interface ExplorerMetrics {
+  /** EXPLORER_ENABLED — the read API + services are mounted. */
+  enabled: boolean;
+  /** EXPLORER_CORE_INDEXER_ENABLED — the ingestion engine is running. */
+  coreIndexerEnabled: boolean;
+  chainId: number | null;
+  chainHead: number | null;
+  /** Highest block the explorer indexer has processed (meta watermark). */
+  indexedBlock: number | null;
+  /** chainHead - indexedBlock, or null when unknown. */
+  blocksBehind: number | null;
+  /** True when the explorer indexer has effectively caught up to the head. */
+  synced: boolean | null;
+  /** Timestamp (unix sec) of the newest indexed block, or null. */
+  lastIndexedTs: number | null;
+  /** Decoder version stamped onto stored logs. */
+  decoderVersion: number;
+  /** Derived explorer ingestion rate (blocks/min) between snapshots. */
+  blocksPerMin: number | null;
+  /** 0–100 progress through the configured explorer backfill window. */
+  backfillProgressPercent: number | null;
+  /** Blocks remaining until the explorer catches up to the head. */
+  backfillBlocksRemaining: number | null;
+  /** True when the explorer has caught up (no active backfill). */
+  backfillComplete: boolean | null;
+  /** Estimated seconds until the explorer catches up. */
+  backfillEtaSec: number | null;
+  /** EXPLORER_RECEIPT_BACKFILL_ENABLED — the gas/fee/status enricher is running. */
+  receiptBackfillEnabled: boolean;
+  /** Transactions still missing receipt data (gas used / fee / status). */
+  receiptsMissing: number;
+  /** 0–100 share of transactions that have receipt data, or null when unknown. */
+  receiptsEnrichedPercent: number | null;
+  /** Storage backend for the normalized explorer tables. */
+  dbBackend: "sqlite" | "postgres";
+  /** Bounded backward history backfill progress (separate from the live tail). */
+  history: ExplorerHistoryBackfill;
+  /** Counterparty-graph aggregation progress vs the live watermark. */
+  relationships: ExplorerRelationshipStatus;
+  /** On-demand address-history backfill queue. */
+  addressBackfill: ExplorerAddressBackfill;
+  /** Row counts across the normalized explorer tables. */
+  counts: {
+    blocks: number;
+    transactions: number;
+    tokenTransfers: number;
+    nativeTransfers: number;
+    contractCreations: number;
+    relationships: number;
+  };
+}
+
+export type BackfillCategory = "ingestion" | "aggregates" | "metadata" | "launches";
+
+export type BackfillStatus = "pending" | "running" | "complete" | "skipped" | "failed";
+
+/** One background backfill / catch-up job surfaced on the dashboard. */
+export interface BackfillTask {
+  id: string;
+  category: BackfillCategory;
+  label: string;
+  description: string;
+  status: BackfillStatus;
+  /** 0–100 when known; null means indeterminate (spinner-style bar). */
+  progressPercent: number | null;
+  current: number | null;
+  total: number | null;
+  detail: string | null;
+  /** Estimated seconds remaining; null when unknown or not running. */
+  etaSec: number | null;
+}
+
+export interface BackfillMetrics {
+  tasks: BackfillTask[];
+  /** True when every task is complete or skipped. */
+  allComplete: boolean;
+  /** Count of tasks still running or pending. */
+  activeCount: number;
+}
+
+/**
+ * Which layer rejected a swap request with a rate limit. `nest-api` is our own
+ * per-IP/per-wallet sliding window; `uniswap` is the upstream Trading API (429).
+ */
+export type SwapOpsLimiter = "nest-api" | "uniswap";
+
+/** The lifecycle outcome a swap-ops event records. */
+export type SwapOpsEventKind =
+  | "attempt"
+  | "success"
+  | "failure"
+  | "rate_limited"
+  /** One HTTP call to the Uniswap Trading API (includes retries). */
+  | "upstream_call";
+
+/**
+ * A single swap-widget event pushed from the Next.js swap API into Nest Ops.
+ *
+ * These originate in a DIFFERENT process (the public web app) and are shipped
+ * over the private ingest endpoint. Fields are already sanitized on the sender
+ * side (wallet addresses truncated, no secrets), but we defensively re-clamp on
+ * ingest as well.
+ */
+export interface SwapOpsEventInput {
+  /** Sender timestamp (unix ms). Defaults to receive time when absent. */
+  ts?: number;
+  kind: SwapOpsEventKind;
+  /** Pipeline stage, e.g. "quote", "execute", "approval", "plan_advance", "upstream". */
+  stage: string;
+  /** API route the event came from, e.g. "/api/swap/quote". */
+  route?: string;
+  /** Stable machine error code (SwapErrorCode) when kind is failure/rate_limited. */
+  code?: string;
+  /** HTTP status we returned to the browser. */
+  httpStatus?: number;
+  /** Upstream provider HTTP status, when known (e.g. Uniswap 429/503). */
+  upstreamStatus?: number;
+  /** Which layer rate-limited the request (only for rate_limited events). */
+  limiter?: SwapOpsLimiter;
+  /** Execution provider, e.g. "uniswap". */
+  provider?: string;
+  /** Route classification, e.g. "SAME_CHAIN" | "CROSS_CHAIN". */
+  routeKind?: string;
+  /** Request correlation id (also present in server logs). */
+  correlationId?: string;
+  /** End-to-end handler duration in ms (or upstream round-trip for upstream_call). */
+  durationMs?: number;
+  /** Already-truncated wallet address (e.g. "0x1234…abcd"). */
+  walletAddress?: string;
+  /** User-safe message for the live feed. */
+  message?: string;
+  /** Normalized Uniswap path, e.g. "/quote" or "/plan/:id" (upstream_call). */
+  upstreamPath?: string;
+  /** HTTP method for the upstream call, e.g. "POST". */
+  upstreamMethod?: string;
+}
+
+/** A stored swap-ops event (timestamp always resolved). */
+export interface SwapOpsEvent extends SwapOpsEventInput {
+  ts: number;
+}
+
+/** Count for a single error code. */
+export interface SwapCodeStat {
+  code: string;
+  count: number;
+}
+
+/** Live Uniswap Trading API call metering (true HTTP RPS toward the key budget). */
+export interface SwapUpstreamMetrics {
+  /** Configured RPS budget from UNISWAP_API_RPS_LIMIT; 0 = uncapped display. */
+  targetRps: number;
+  /** Total Uniswap HTTP calls observed since monitor start. */
+  callsTotal: number;
+  callsOk: number;
+  /** Upstream 419/429 responses. */
+  callsRateLimited: number;
+  /** Non-rate-limit upstream failures / network errors. */
+  callsError: number;
+  /** Average calls/sec over the rolling 60s window. */
+  callsPerSec: number;
+  /** Peak 1-second bucket in the rolling window. */
+  peakCallsPerSec: number;
+  /** callsPerSec / targetRps * 100, or null when uncapped. */
+  budgetUsedPercent: number | null;
+  /** peakCallsPerSec / targetRps * 100, or null when uncapped. */
+  peakBudgetUsedPercent: number | null;
+  /** Mean upstream round-trip latency (ms) across all observed calls. */
+  avgLatencyMs: number;
+  /** Per-path rollup (normalized Uniswap paths). */
+  byPath: OpStats[];
+  /** Most recent upstream_call events, newest first. */
+  recent: SwapOpsEvent[];
+}
+
+/**
+ * Aggregated swap-widget health for the ops dashboard. Populated from events
+ * pushed by the web app; when no events have ever arrived, `connected` is false
+ * and the dashboard shows a "waiting for traffic" state.
+ */
+export interface SwapOpsMetrics {
+  /** True once at least one event has been ingested. */
+  connected: boolean;
+  /** When the most recent event was received (unix ms), or null. */
+  lastEventAt: number | null;
+  totals: {
+    attempts: number;
+    successes: number;
+    failures: number;
+    rateLimited: number;
+    rateLimitedNestApi: number;
+    rateLimitedUniswap: number;
+  };
+  rates: {
+    attemptsPerMin: number;
+    successPerMin: number;
+    failuresPerMin: number;
+    rateLimitedPerMin: number;
+  };
+  /** successes / (successes + failures + rateLimited), 0–100, or null if no outcomes. */
+  successRatePercent: number | null;
+  /** Failure + rate-limit breakdown by error code, most frequent first. */
+  byCode: SwapCodeStat[];
+  /** Per-stage rollup (count / errors / avg ms). */
+  byStage: OpStats[];
+  /** Per-route rollup (count / errors / avg ms). */
+  byRoute: OpStats[];
+  /** Most recent Nest handler events (excludes upstream_call), newest first. */
+  recent: SwapOpsEvent[];
+  /** Raw Uniswap Trading API HTTP call metering. */
+  upstream: SwapUpstreamMetrics;
+}
+
+/**
+ * Where a traffic event originated. `web` is the public Next.js app (pages +
+ * `/api/*`); `nest-api` is this analytics backend's Express REST API.
+ */
+export type TrafficSource = "web" | "nest-api";
+
+/**
+ * Lifecycle of a single request observation.
+ * - `hit` — request observed (may lack final status when from edge middleware)
+ * - `error` — 4xx/5xx completed response
+ * - `rate_limited` — our limiter returned 429
+ * - `blocked` — WAF/abuse block (future edge / middleware rules)
+ */
+export type TrafficEventKind = "hit" | "error" | "rate_limited" | "blocked";
+
+/** Coarse client class derived from User-Agent (no raw UA stored). */
+export type TrafficUaClass = "browser" | "bot" | "script" | "unknown";
+
+/**
+ * A single site/API traffic observation pushed from Next.js or recorded
+ * in-process by the Nest API. IPs are truncated before storage; no cookies,
+ * bodies, or query strings are retained.
+ */
+export interface TrafficEventInput {
+  ts?: number;
+  source: TrafficSource;
+  kind: TrafficEventKind;
+  method?: string;
+  /** Normalized path, e.g. "/api/tokens/:address" or "/nestmaps". */
+  path: string;
+  status?: number;
+  durationMs?: number;
+  /** Truncated client IP (last octet / suffix masked), for top-talker tables. */
+  ip?: string;
+  uaClass?: TrafficUaClass;
+  /** Bytes of request Content-Length when known (abuse sizing). */
+  bytesIn?: number;
+  message?: string;
+}
+
+export interface TrafficEvent extends TrafficEventInput {
+  ts: number;
+}
+
+/** One client IP's share of recent traffic (truncated). */
+export interface TrafficIpStat {
+  ip: string;
+  count: number;
+  /** Share of requests in the current rolling window (0–100). */
+  sharePercent: number;
+}
+
+/**
+ * Aggregated website + Nest API traffic for overload / flood detection.
+ * Populated from Next.js ingest + in-process Nest API recording.
+ */
+export interface TrafficOpsMetrics {
+  /** True once at least one event has been ingested. */
+  connected: boolean;
+  lastEventAt: number | null;
+  totals: {
+    requests: number;
+    errors4xx: number;
+    errors5xx: number;
+    rateLimited: number;
+    blocked: number;
+    fromWeb: number;
+    fromNestApi: number;
+  };
+  rates: {
+    requestsPerMin: number;
+    errorsPerMin: number;
+    errors4xxPerMin: number;
+    errors5xxPerMin: number;
+    rateLimitedPerMin: number;
+    blockedPerMin: number;
+    /** Approximate distinct truncated IPs seen in the last minute. */
+    uniqueIpsPerMin: number;
+  };
+  /** Dominant talker's share of traffic in the current IP window (0–100). */
+  topIpSharePercent: number;
+  /** 4xx+5xx / completed responses with status, or null when none. */
+  errorRatePercent: number | null;
+  pressure: "normal" | "elevated" | "high" | "critical";
+  byPath: OpStats[];
+  bySource: OpStats[];
+  byUaClass: OpStats[];
+  topIps: TrafficIpStat[];
+  recent: TrafficEvent[];
+}
+
+export type AlertLevel = "info" | "warn" | "critical";
+
+/** A single operational alert surfaced on the dashboard. */
+export interface Alert {
+  level: AlertLevel;
+  component: string;
+  message: string;
+}
+
+export type HealthStatus = "healthy" | "degraded" | "unhealthy";
+
+/** Roll-up health used for the dashboard hero banner. */
+export interface HealthSummary {
+  status: HealthStatus;
+  /** 0–100 score; higher is better. */
+  score: number;
+  alerts: Alert[];
+}
+
+/** Safe, non-secret config the ops dashboard can display. */
+export interface ConfigSummary {
+  chainId: number | null;
+  rpcHost: string;
+  apiPort: number;
+  monitorPort: number;
+  pollIntervalMs: number;
+  logChunkSize: number;
+  backfillBlocks: number;
+  confirmations: number;
+  rpcMaxConcurrency: number;
+  rpcMaxRps: number;
+  swapRetentionHours: number;
+  candleRetentionDays: number;
+  candleFineRetentionDays: number;
+  dexDbBackend: "sqlite" | "postgres";
+  launchIndexing: boolean;
+  dexFactories: number;
+}
+
+/** On-chain pricing context for the analytics product. */
+export interface MarketMetrics {
+  nativeUsd: number | null;
+}
+
+/** Server sizing guidance derived from live usage. */
+export interface CapacityHints {
+  suggestedVcpu: number;
+  suggestedRamGb: number;
+  suggestedDiskGb: number;
+  bytesPerSwap: number | null;
+  notes: string[];
+}
+
+/** A single "highest reached" reading: the peak value and when it occurred. */
+export interface PeakSample {
+  /** The highest value observed since tracking began. */
+  value: number;
+  /** When that peak was reached (unix ms), or 0 if never observed. */
+  at: number;
+}
+
+/**
+ * One CPU "spike episode": a contiguous stretch where process CPU stayed above
+ * the elevated threshold (the kind of burst that spins up the fans and makes the
+ * capacity planner jump from 1 toward 4 vCPU). Values are the peaks reached
+ * during the episode.
+ */
+export interface SpikeEvent {
+  /** When CPU first crossed the elevated threshold (unix ms). */
+  ts: number;
+  /** When CPU dropped back below the threshold (unix ms). */
+  endedTs: number;
+  /** How long CPU stayed elevated (ms). */
+  durationMs: number;
+  /** Peak process CPU% during the episode (% of one core). */
+  cpuPercent: number;
+  /** Peak resident memory during the episode (bytes). */
+  rssBytes: number;
+  /** Peak host RAM usage during the episode (0–100). */
+  hostRamPercent: number;
+  /** Peak event-loop p99 delay during the episode (ms). */
+  loopP99Ms: number;
+  /** Highest vCPU the capacity planner recommended during the episode. */
+  suggestedVcpu: number;
+}
+
+/**
+ * All-time (since tracking began) usage peaks plus a log of recent CPU spikes.
+ * Peaks are sampled at the probe's cadence (every ~2s) so short bursts between
+ * dashboard polls are still captured, and they survive restarts (persisted).
+ */
+export interface PeakMetrics {
+  /** When peak tracking began / was first recorded (unix ms). */
+  since: number;
+  /** Highest process CPU% ever reached. */
+  cpuPercent: PeakSample;
+  /** Highest resident memory (RSS) ever reached, in bytes. */
+  rssBytes: PeakSample;
+  /** Highest host RAM usage ever reached (0–100). */
+  hostRamPercent: PeakSample;
+  /** Highest event-loop p99 delay ever reached (ms). */
+  loopP99Ms: PeakSample;
+  /** Highest vCPU the capacity planner has ever recommended. */
+  suggestedVcpu: PeakSample;
+  /** Most recent CPU spike episodes, newest first (bounded). */
+  recentSpikes: SpikeEvent[];
+}
+
+/** A single time-series point stored for dashboard chart history. */
+export interface MetricsHistoryPoint {
+  ts: number;
+  healthScore: number;
+  cpuPercent: number;
+  rssMb: number;
+  loopP99Ms: number;
+  rpcPerMin: number;
+  apiPerMin: number;
+  swapsPerMin: number;
+  blocksPerMin: number;
+  dbMb: number;
+  blocksBehind: number | null;
+  /** Swap-widget attempts/min at sample time (web app, not on-chain ingestion). */
+  swapAttemptsPerMin: number;
+  /** Swap-widget failures/min at sample time. */
+  swapFailuresPerMin: number;
+  /** Swap-widget rate-limit hits/min at sample time. */
+  swapRateLimitedPerMin: number;
+  /** Site + Nest API requests/min at sample time. */
+  trafficReqPerMin: number;
+  /** Site + Nest API 4xx+5xx/min at sample time. */
+  trafficErrPerMin: number;
+  /** Distinct truncated IPs in the last minute. */
+  trafficUniqueIpsPerMin: number;
+  /** Top talker share of traffic (0–100). */
+  trafficTopIpSharePercent: number;
+  /** Treasury total value (USD) at sample time, or null if not tracked. */
+  treasuryTotalUsd: number | null;
+  /** Treasury native (ETH) value (USD) at sample time, or null. */
+  treasuryNativeUsd: number | null;
+  /** Treasury $NEST value (USD) at sample time, or null. */
+  treasuryNestUsd: number | null;
+}
+
+export interface MetricsHistoryResponse {
+  hours: number;
+  intervalSec: number;
+  retentionDays: number;
+  points: MetricsHistoryPoint[];
+}
+
+/** One asset held by the treasury, valued in USD. */
+export interface TreasuryAssetMetrics {
+  symbol: string;
+  /** Human-readable balance. */
+  balance: number;
+  /** Base-unit integer string (wei-like). */
+  balanceRaw: string;
+  /** Unit price in USD, or null if unavailable. */
+  priceUsd: number | null;
+  /** balance * priceUsd, or null if unknown. */
+  valueUsd: number | null;
+}
+
+/** Treasury wallet holdings tracked for the ops dashboard. */
+export interface TreasuryMetrics {
+  /** Whether treasury tracking is configured (address present). */
+  enabled: boolean;
+  /** The tracked treasury address, or null when disabled. */
+  address: string | null;
+  /** When balances were last refreshed from chain (unix ms), or null. */
+  lastRefreshAt: number | null;
+  /** Last refresh error message, if the most recent poll failed. */
+  lastError: string | null;
+  /** Native (ETH) holding. */
+  native: TreasuryAssetMetrics;
+  /** $NEST holding (zeroed when no token configured). */
+  nest: TreasuryAssetMetrics;
+  /** Combined USD value of tracked assets, or null if none could be valued. */
+  totalUsd: number | null;
+}
+
+/** The complete snapshot returned by `GET /metrics.json`. */
+export interface MetricsSnapshot {
+  /** When this snapshot was taken (unix ms). */
+  timestamp: number;
+  health: HealthSummary;
+  config: ConfigSummary;
+  market: MarketMetrics;
+  capacity: CapacityHints;
+  /** All-time usage peaks + recent CPU spike log. */
+  peaks: PeakMetrics;
+  process: ProcessMetrics;
+  system: SystemMetrics;
+  storage: StorageMetrics;
+  database: DatabaseMetrics;
+  indexer: IndexerMetrics;
+  ingestion: IngestionMetrics;
+  backfill: BackfillMetrics;
+  /** Nest Explorer / Nest Maps normalized-data indexing health. */
+  explorer: ExplorerMetrics;
+  rpc: RpcMetrics;
+  /** Self-tracked upstream RPC usage vs the monthly provider cap. */
+  rpcUsage: RpcUsageMetrics;
+  api: ApiMetrics;
+  /** Swap-widget operations pushed from the public web app. */
+  swapOps: SwapOpsMetrics;
+  /** Website + Nest API traffic (volume, IPs, flood signals). */
+  trafficOps: TrafficOpsMetrics;
+  /** Treasury wallet holdings (native + $NEST), valued in USD. */
+  treasury: TreasuryMetrics;
+}

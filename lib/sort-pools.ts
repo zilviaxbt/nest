@@ -1,11 +1,24 @@
 import type { Pool } from "@/lib/types";
 
-export type PoolSortBy = "volume" | "volume7d" | "tvl" | "apr" | "reserves" | "recent";
+export type PoolSortBy =
+  | "mcap"
+  | "volume"
+  | "tvl"
+  | "apr"
+  | "reserves"
+  | "recent";
 
 function toNum(v: string | number | null | undefined): number {
   if (v == null) return 0;
   const n = typeof v === "string" ? parseFloat(v) : v;
   return Number.isNaN(n) ? 0 : n;
+}
+
+function poolMcap(p: Pool): number {
+  const ext = p as Pool & { market_cap_usd?: number | null; fdv_usd?: number | null };
+  const mcap = toNum(ext.market_cap_usd);
+  if (mcap > 0) return mcap;
+  return toNum(ext.fdv_usd);
 }
 
 function poolTvl(p: Pool): number {
@@ -16,10 +29,6 @@ function poolTvl(p: Pool): number {
 
 function poolVolume24h(p: Pool): number {
   return toNum(p.volume_24h_usd);
-}
-
-function poolVolume7d(p: Pool): number {
-  return toNum(p.volume_7d_usd);
 }
 
 function poolApr(p: Pool): number {
@@ -37,15 +46,15 @@ function poolUpdated(p: Pool): number {
   return Number.isNaN(t) ? 0 : t;
 }
 
-/** Sort pools in place by the given key (descending: highest first). */
+/** Sort pools by the given key (descending: highest first). */
 export function sortPools(pools: Pool[], by: PoolSortBy): Pool[] {
   const copy = [...pools];
   switch (by) {
+    case "mcap":
+      copy.sort((a, b) => poolMcap(b) - poolMcap(a));
+      break;
     case "volume":
       copy.sort((a, b) => poolVolume24h(b) - poolVolume24h(a));
-      break;
-    case "volume7d":
-      copy.sort((a, b) => poolVolume7d(b) - poolVolume7d(a));
       break;
     case "tvl":
       copy.sort((a, b) => poolTvl(b) - poolTvl(a));
@@ -60,7 +69,7 @@ export function sortPools(pools: Pool[], by: PoolSortBy): Pool[] {
       copy.sort((a, b) => poolUpdated(b) - poolUpdated(a));
       break;
     default:
-      copy.sort((a, b) => poolTvl(b) - poolTvl(a));
+      copy.sort((a, b) => poolMcap(b) - poolMcap(a));
   }
   return copy;
 }

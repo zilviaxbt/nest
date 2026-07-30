@@ -1,0 +1,249 @@
+import type { IBackfillTracker, ILifecycle, ILogger, IRepositories, TokenListingRow } from "../interfaces";
+import type { PriceService } from "../pricing";
+import type { DexConfig, Pair } from "../types";
+import { rawToNumber } from "../utils";
+
+const DAY = 86400;
+
+/**
+ * Rebuilds pre-aggregated screener rows from pair_hourly + live pool liquidity.
+ * Called periodically so `/listed-tokens` avoids rolling up thousands of pairs per request.
+ */
+export class TokenListingService {
+  private readonly wnative: string;
+  private readonly listedQuotes: Set<string>;
+  private readonly excludeStableBases: boolean;
+  private readonly minListingLiquidityUsd: number;
+
+  constructor(
+    private readonly repos: IRepositories,
+    private readonly price: PriceService,
+    dex: DexConfig,
+  ) {
+    this.wnative = dex.wrappedNative.toLowerCase();
+    this.listedQuotes = new Set(dex.listedQuotes.map((q) => q.toLowerCase()));
+    this.excludeStableBases = dex.excludeStableBases;
+    this.minListingLiquidityUsd = dex.minListingLiquidityUsd;
+  }
+
+  /** Full rebuild of token_listings from current DB state. */
+  public async refresh(): Promise<number> {
+    const since = Math.floor(Date.now() / 1000) - DAY;
+    // Prefer hourly rollups. Falling back to swaps.windowStats scans millions
+    // of rows synchronously and freezes the Nest API / event loop.
+    const stats = await this.repos.pairHourly.rolling24h(since);
+    // Materialize for /pairs / movers cold paths so they skip full pair_hourly scans.
+    await this.repos.pairHourly.replaceMaterialized24h(stats.values());
+
+    const ethUsd = await this.price.getNativeUsd();
+    const pairs = await this.listablePairs();
+    const tokenAddrs = new Set<string>();
+    for (const pair of pairs) {
+      tokenAddrs.add(pair.token0);
+      tokenAddrs.add(pair.token1);
+    }
+    const tokens = await this.repos.tokens.getMany([...tokenAddrs]);
+
+    const byBase = new Map<
+      string,
+      {
+        volume24hUsd: number;
+        volume24hNative: number;
+        txns24h: number;
+        liquidityUsd: number;
+        lastTs: number;
+        primaryPool: string;
+        deepestLiq: number;
+        priceChange24h: number | null;
+        pairCount: number;
+      }
+    >();
+
+    for (const pair of pairs) {
+      if (!(await this.isListable(pair))) continue;
+
+      const liquidityUsd = this.wethLiquidityUsd(pair, tokens, ethUsd);
+      if (liquidityUsd < this.minListingLiquidityUsd) continue;
+
+      const pairStats = stats.get(pair.address);
+      const base = this.baseToken(pair);
+      const volNative = pairStats?.volumeNative ?? 0;
+      const volUsd = ethUsd !== null ? volNative * ethUsd : (pairStats?.volumeUsd ?? 0);
+
+      let priceChange24h: number | null = null;
+      if (pairStats?.priceOpen && pairStats.priceClose && pairStats.priceOpen > 0) {
+        priceChange24h = (pairStats.priceClose - pairStats.priceOpen) / pairStats.priceOpen;
+      }
+
+      const existing = byBase.get(base) ?? {
+        volume24hUsd: 0,
+        volume24hNative: 0,
+        txns24h: 0,
+        liquidityUsd: 0,
+        lastTs: 0,
+        primaryPool: pair.address,
+        deepestLiq: -1,
+        priceChange24h: null as number | null,
+        pairCount: 0,
+      };
+
+      existing.volume24hUsd += volUsd;
+      existing.volume24hNative += volNative;
+      existing.txns24h += pairStats?.txCount ?? 0;
+      existing.liquidityUsd += liquidityUsd;
+      existing.pairCount += 1;
+      if (pair.lastTs > existing.lastTs) existing.lastTs = pair.lastTs;
+
+      const liqRank = liquidityUsd;
+      if (liqRank > existing.deepestLiq) {
+        existing.deepestLiq = liqRank;
+        existing.primaryPool = pair.address;
+        existing.priceChange24h = priceChange24h;
+      }
+
+      byBase.set(base, existing);
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const rows: TokenListingRow[] = [];
+    for (const [address, agg] of byBase) {
+      if (!tokens.has(address) && !(await this.repos.tokens.get(address))) continue;
+      rows.push({
+        address,
+        primaryPool: agg.primaryPool,
+        volume24hUsd: agg.volume24hUsd,
+        volume24hNative: agg.volume24hNative,
+        txns24h: agg.txns24h,
+        priceChange24h: agg.priceChange24h,
+        liquidityUsd: agg.liquidityUsd > 0 ? agg.liquidityUsd : null,
+        pairCount: agg.pairCount,
+        lastTs: agg.lastTs,
+        updatedAt: now,
+      });
+    }
+
+    await this.repos.tokenListings.replaceAll(rows);
+    return rows.length;
+  }
+
+  /** WETH TVL = 2 × WETH reserve — no graph walk. */
+  private wethLiquidityUsd(
+    pair: Pair,
+    tokens: Map<string, { decimals: number }>,
+    ethUsd: number | null,
+  ): number {
+    if (pair.token0 !== this.wnative && pair.token1 !== this.wnative) {
+      // Non-WETH listed quotes: fall back to 0 here (rare); listing filter prefers WETH.
+      return 0;
+    }
+    const weth = tokens.get(this.wnative);
+    const decimals = weth?.decimals ?? 18;
+    const wethReserve =
+      pair.token0 === this.wnative
+        ? rawToNumber(pair.reserve0, decimals)
+        : rawToNumber(pair.reserve1, decimals);
+    const native = wethReserve * 2;
+    return ethUsd !== null ? native * ethUsd : 0;
+  }
+
+  /**
+   * Every pool quoted in a listed asset (default: WETH), across the whole DB —
+   * NOT just the most-recently-created ones. Limiting to recent pairs silently
+   * dropped established tokens (and mispriced them from thin new pools).
+   */
+  private async listablePairs(): Promise<Pair[]> {
+    const quotes = this.listedQuotes.size > 0 ? [...this.listedQuotes] : [this.wnative];
+    const seen = new Set<string>();
+    const out: Pair[] = [];
+    for (const quote of quotes) {
+      for (const pair of await this.repos.pairs.listByQuote(quote)) {
+        if (seen.has(pair.address)) continue;
+        seen.add(pair.address);
+        out.push(pair);
+      }
+    }
+    return out;
+  }
+
+  private async isListable(pair: Pair): Promise<boolean> {
+    if (this.listedQuotes.size > 0 && !this.listedQuotes.has(this.quoteToken(pair))) return false;
+    if (this.excludeStableBases && (await this.price.isStablecoin(this.baseToken(pair)))) {
+      return false;
+    }
+    return true;
+  }
+
+  private baseToken(pair: Pair): string {
+    if (pair.token1 === this.wnative) return pair.token0;
+    if (pair.token0 === this.wnative) return pair.token1;
+    return pair.token0;
+  }
+
+  private quoteToken(pair: Pair): string {
+    return this.baseToken(pair) === pair.token0 ? pair.token1 : pair.token0;
+  }
+}
+
+/** Periodic refresh of token_listings so the screener stays current. */
+export class TokenListingRefresher implements ILifecycle {
+  private readonly logger: ILogger;
+  private timer: NodeJS.Timeout | undefined;
+  private running: Promise<void> | null = null;
+
+  constructor(
+    private readonly service: TokenListingService,
+    private readonly intervalMs: number,
+    logger: ILogger,
+    private readonly tracker?: IBackfillTracker,
+  ) {
+    this.logger = logger.child("token-listings");
+  }
+
+  private initialized = false;
+
+  public async start(): Promise<void> {
+    this.logger.info("started", { intervalMs: this.intervalMs });
+    this.timer = setInterval(() => void this.runOnce(), this.intervalMs);
+    // Short delay so /health and /tokens respond first; WETH liquidity fast-path
+    // keeps this rebuild cheap enough for ~5s after boot.
+    setTimeout(() => void this.runOnce(), 5_000);
+  }
+
+  public async stop(): Promise<void> {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    if (this.running) await this.running.catch(() => undefined);
+  }
+
+  private async runOnce(): Promise<void> {
+    // Mutex: overlapping rebuilds must not stack under load.
+    if (this.running) return;
+    this.running = (async () => {
+      try {
+        if (!this.initialized) {
+          this.tracker?.start("token-listings", null, "Building screener rows");
+        }
+        const count = await this.service.refresh();
+        if (!this.initialized) {
+          this.tracker?.complete("token-listings", `${count.toLocaleString()} listings`);
+          this.initialized = true;
+        }
+        this.logger.debug("Refreshed token listings", { count });
+      } catch (err) {
+        if (!this.initialized) {
+          this.tracker?.fail("token-listings", err instanceof Error ? err.message : String(err));
+        }
+        this.logger.error("Token listing refresh failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    try {
+      await this.running;
+    } finally {
+      this.running = null;
+    }
+  }
+}

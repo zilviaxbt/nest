@@ -1,0 +1,352 @@
+import { JsonRpcProvider, Network, toQuantity } from "ethers";
+
+import type { IChainClient, ILogger, IMetrics, LogFilter } from "../interfaces";
+import type { ChainNetwork, Log, RpcBlock, RpcReceipt, RpcTransaction } from "../types";
+import { RateLimiter, Semaphore } from "../utils";
+
+export interface HttpChainClientOptions {
+  readonly url: string;
+  readonly chainId?: number | undefined;
+  /** Max attempts per RPC call before giving up. */
+  readonly maxRetries?: number;
+  /** Base backoff between retries (ms). */
+  readonly retryDelayMs?: number;
+  /** Max concurrent in-flight RPC requests (protects rate-limited endpoints). */
+  readonly maxConcurrency?: number;
+  /**
+   * Sustained average RPC calls per second, evenly paced across ALL callers.
+   * This is the primary defence against the endpoint's token-bucket rate limit:
+   * even pacing at/below this rate avoids 429s entirely, whereas bursts (which a
+   * concurrency cap alone permits) trigger a punishing 429 storm.
+   */
+  readonly maxRps?: number;
+  /** Extra backoff applied when the endpoint returns HTTP 429. */
+  readonly rateLimitDelayMs?: number;
+}
+
+/**
+ * HTTP-based {@link IChainClient} built on ethers' `JsonRpcProvider`.
+ *
+ * This is the right transport for Robinhood Chain, which exposes HTTPS RPC but no
+ * WebSocket. Instead of fetching every transaction of every block, the indexer
+ * pulls only the logs it cares about via `getLogs` — dramatically cheaper.
+ *
+ * Every call is wrapped in bounded retry-with-backoff so transient RPC hiccups
+ * (timeouts, 429s, brief 5xx) don't crash the indexer.
+ */
+export class HttpChainClient implements IChainClient {
+  private readonly provider: JsonRpcProvider;
+  private readonly logger: ILogger;
+  private readonly maxRetries: number;
+  private readonly retryDelayMs: number;
+  private readonly rateLimitDelayMs: number;
+  private readonly semaphore: Semaphore;
+  /** Paces every outgoing request evenly so bursts never trip the rate limit. */
+  private readonly rateLimiter: RateLimiter;
+
+  /** In-memory cache of block number -> unix timestamp (seconds). */
+  private readonly timestampCache = new Map<number, number>();
+
+  /** Tri-state support flag for eth_getBlockReceipts (probed on first use). */
+  private blockReceiptsSupported: boolean | undefined;
+
+  /** Optional metrics sink; when absent, calls are simply not recorded. */
+  private readonly metrics: IMetrics | undefined;
+
+  constructor(options: HttpChainClientOptions, logger: ILogger, metrics?: IMetrics) {
+    this.logger = logger.child("http-client");
+    this.metrics = metrics;
+    this.maxRetries = options.maxRetries ?? 8;
+    this.retryDelayMs = options.retryDelayMs ?? 500;
+    // With even pacing (below) 429s are rare; when one slips through, a short
+    // cooldown is enough. The old 12s default stacked per-call and collapsed the
+    // whole pipeline the moment the endpoint pushed back even once.
+    this.rateLimitDelayMs = options.rateLimitDelayMs ?? 2000;
+    const maxConcurrency = Math.max(1, options.maxConcurrency ?? 3);
+    const maxRps = Math.max(1, options.maxRps ?? 25);
+    this.semaphore = new Semaphore(maxConcurrency);
+    // Dwellir allows burst 500; keep a modest idle catch-up burst so we refill
+    // the pipe after sleeps without recreating multi-process 429 storms.
+    const maxBurst = Math.min(24, Math.max(8, Math.round(maxRps * 0.2)));
+    this.rateLimiter = new RateLimiter(maxRps, maxBurst);
+    // Surface the effective per-process RPC budget. With the role split this is a
+    // SLICE of the endpoint's total budget (see resolveRpcBudget in config/env),
+    // so the aggregate across indexer+explorer+api stays under the global limit.
+    this.logger.info("RPC budget", { maxRps, maxConcurrency });
+
+    // Providing a static network avoids an extra round-trip per call and prevents
+    // ethers from auto-detecting on every request.
+    const network =
+      options.chainId !== undefined ? Network.from(options.chainId) : undefined;
+    this.provider = new JsonRpcProvider(options.url, network, {
+      staticNetwork: network ?? undefined,
+      batchMaxCount: 1,
+    });
+  }
+
+  public async getBlockNumber(): Promise<number> {
+    return this.withRetry("getBlockNumber", () => this.provider.getBlockNumber());
+  }
+
+  public async getLogs(filter: LogFilter): Promise<Log[]> {
+    return this.withRetry("getLogs", () =>
+      this.provider.getLogs({
+        fromBlock: filter.fromBlock,
+        toBlock: filter.toBlock,
+        topics: filter.topics as (string | string[] | null)[] | undefined,
+        address: filter.address,
+      }),
+    );
+  }
+
+  public async getBlockTimestamp(blockNumber: number): Promise<number> {
+    const cached = this.timestampCache.get(blockNumber);
+    if (cached !== undefined) return cached;
+
+    const block = await this.withRetry("getBlock", () => this.provider.getBlock(blockNumber));
+    const ts = block?.timestamp ?? Math.floor(Date.now() / 1000);
+    this.timestampCache.set(blockNumber, ts);
+    // Keep the cache from growing without bound during long backfills.
+    if (this.timestampCache.size > 20000) {
+      const oldest = this.timestampCache.keys().next().value;
+      if (oldest !== undefined) this.timestampCache.delete(oldest);
+    }
+    return ts;
+  }
+
+  public async call(to: string, data: string): Promise<string> {
+    return this.withRetry("call", () => this.provider.call({ to, data }));
+  }
+
+  public async getBalance(address: string): Promise<bigint> {
+    return this.withRetry("getBalance", () => this.provider.getBalance(address));
+  }
+
+  public async getNetwork(): Promise<ChainNetwork> {
+    const net = await this.withRetry("getNetwork", () => this.provider.getNetwork());
+    return { chainId: Number(net.chainId), name: net.name };
+  }
+
+  /** Full block plus its transactions (used by the explorer core indexer). */
+  public async getBlockWithTransactions(blockNumber: number): Promise<RpcBlock | null> {
+    const block = await this.withRetry("getBlockFull", () =>
+      this.provider.getBlock(blockNumber, true),
+    );
+    if (!block) return null;
+    if (block.timestamp != null) this.timestampCache.set(block.number, block.timestamp);
+
+    const txs: RpcTransaction[] = [];
+    for (const tx of block.prefetchedTransactions) {
+      txs.push({
+        hash: tx.hash,
+        from: tx.from,
+        to: tx.to ?? null,
+        value: tx.value,
+        nonce: tx.nonce,
+        gasLimit: tx.gasLimit,
+        gasPrice: tx.gasPrice ?? null,
+        maxFeePerGas: tx.maxFeePerGas ?? null,
+        maxPriorityFeePerGas: tx.maxPriorityFeePerGas ?? null,
+        type: tx.type ?? null,
+        data: tx.data,
+        index: tx.index,
+      });
+    }
+
+    return {
+      number: block.number,
+      hash: block.hash ?? "",
+      parentHash: block.parentHash ?? null,
+      timestamp: block.timestamp,
+      miner: block.miner ?? null,
+      gasUsed: block.gasUsed,
+      gasLimit: block.gasLimit,
+      baseFeePerGas: block.baseFeePerGas ?? null,
+      transactions: txs,
+    };
+  }
+
+  /** Transaction receipt normalized to the transport-agnostic shape. */
+  public async getTransactionReceipt(hash: string): Promise<RpcReceipt | null> {
+    const receipt = await this.withRetry("getReceipt", () =>
+      this.provider.getTransactionReceipt(hash),
+    );
+    if (!receipt) return null;
+    return {
+      hash: receipt.hash,
+      blockNumber: receipt.blockNumber,
+      status: receipt.status,
+      gasUsed: receipt.gasUsed,
+      effectiveGasPrice: receipt.gasPrice ?? null,
+      contractAddress: receipt.contractAddress ?? null,
+      logs: receipt.logs.map((l) => ({
+        address: l.address,
+        topics: [...l.topics],
+        data: l.data,
+        index: l.index,
+      })),
+    };
+  }
+
+  /** Deployed bytecode at an address ("0x" for EOAs). */
+  public async getCode(address: string): Promise<string> {
+    return this.withRetry("getCode", () => this.provider.getCode(address));
+  }
+
+  /**
+   * All receipts for a block via `eth_getBlockReceipts` — one round trip instead
+   * of one per transaction. Returns null (so the caller falls back to per-tx
+   * receipts) when the endpoint doesn't support it or the call fails transiently.
+   * Deliberately does NOT use the long retry loop: a single miss just falls back.
+   */
+  public async getBlockReceipts(blockNumber: number): Promise<RpcReceipt[] | null> {
+    if (this.blockReceiptsSupported === false) return null;
+    await this.rateLimiter.acquire();
+    const release = await this.semaphore.acquire();
+    const startedAt = Date.now();
+    try {
+      const raw = (await this.provider.send("eth_getBlockReceipts", [
+        toQuantity(blockNumber),
+      ])) as RawReceipt[] | null;
+      this.metrics?.recordRpc("getBlockReceipts", true, Date.now() - startedAt);
+      this.blockReceiptsSupported = true;
+      if (!Array.isArray(raw)) return null;
+      return raw.map(mapRawReceipt);
+    } catch (err) {
+      this.metrics?.recordRpc("getBlockReceipts", false, Date.now() - startedAt);
+      if (this.blockReceiptsSupported === undefined && isMethodUnsupported(err)) {
+        this.blockReceiptsSupported = false;
+        this.logger.warn(
+          "eth_getBlockReceipts not supported by RPC; using per-transaction receipts",
+        );
+      }
+      return null;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Run an async RPC op through the concurrency limiter with bounded backoff.
+   * HTTP 429 responses get a longer, dedicated cooldown so we respect the
+   * endpoint's rate limit instead of hammering it.
+   */
+  private async withRetry<T>(label: string, op: () => Promise<T>): Promise<T> {
+    const startedAt = Date.now();
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      // Pace first: every request (including retries) takes an evenly-spaced
+      // slot so concurrent callers never burst past the endpoint's rate limit.
+      await this.rateLimiter.acquire();
+      // Hold a concurrency slot only for the actual request — never during the
+      // backoff sleep, otherwise a rate-limited call would block other callers
+      // (e.g. the live poller) for the entire cooldown and stall the pipeline.
+      const release = await this.semaphore.acquire();
+      try {
+        const result = await op();
+        this.metrics?.recordRpc(label, true, Date.now() - startedAt);
+        return result;
+      } catch (err) {
+        lastErr = err;
+      } finally {
+        release();
+      }
+
+      // A contract revert is deterministic — retrying only wastes time (and, with
+      // backoff, can stall the pipeline for minutes). Fail fast so callers that
+      // probe for a feature (e.g. V2 getReserves vs V3 slot0) resolve instantly.
+      if (isDeterministicRevert(lastErr)) break;
+
+      if (attempt === this.maxRetries) break;
+      const rateLimited = isRateLimit(lastErr);
+      if (rateLimited) this.metrics?.recordRpcRateLimit(label);
+      const delay = rateLimited ? this.rateLimitDelayMs : this.retryDelayMs * 2 ** attempt;
+      this.logger.debug(rateLimited ? "RPC rate-limited; cooling down" : "RPC call failed; retrying", {
+        op: label,
+        attempt: attempt + 1,
+        delayMs: delay,
+      });
+      await sleep(delay);
+    }
+    this.metrics?.recordRpc(label, false, Date.now() - startedAt);
+    // Count only attempts that actually ran (fail-fast reverts exit on attempt 0).
+    const attemptsMade =
+      lastErr !== undefined && isDeterministicRevert(lastErr)
+        ? 1
+        : this.maxRetries + 1;
+    throw new Error(
+      `RPC "${label}" failed after ${attemptsMade} attempt(s): ${
+        lastErr instanceof Error ? lastErr.message : String(lastErr)
+      }`,
+    );
+  }
+}
+
+/** Raw JSON-RPC receipt shape returned by eth_getBlockReceipts (hex-encoded). */
+interface RawReceipt {
+  transactionHash: string;
+  status?: string | null;
+  gasUsed: string;
+  effectiveGasPrice?: string | null;
+  contractAddress?: string | null;
+  logs: Array<{ address: string; topics: string[]; data: string; logIndex: string }>;
+}
+
+/** Normalize a raw hex receipt into the transport-agnostic {@link RpcReceipt}. */
+function mapRawReceipt(r: RawReceipt): RpcReceipt {
+  return {
+    hash: r.transactionHash,
+    status: r.status != null ? Number(BigInt(r.status)) : null,
+    gasUsed: BigInt(r.gasUsed),
+    effectiveGasPrice: r.effectiveGasPrice != null ? BigInt(r.effectiveGasPrice) : null,
+    contractAddress: r.contractAddress ?? null,
+    logs: r.logs.map((l) => ({
+      address: l.address,
+      topics: [...l.topics],
+      data: l.data,
+      index: Number(BigInt(l.logIndex)),
+    })),
+  };
+}
+
+/** Detect a "method not found / unsupported" JSON-RPC error (code -32601). */
+function isMethodUnsupported(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === -32601 || code === "-32601") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /method not found|not supported|unsupported method|does not exist\/is not available/i.test(msg);
+}
+
+/** Detect an HTTP-429 / rate-limit error from ethers' wrapped error shape. */
+function isRateLimit(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /429|rate limit|too many requests/i.test(msg);
+}
+
+/**
+ * Detect a deterministic contract revert (as opposed to a transient network/RPC
+ * failure). These never succeed on retry, so we should give up immediately.
+ */
+function isDeterministicRevert(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth < 4 && current; depth++) {
+    const e = current as {
+      code?: string | number;
+      message?: string;
+      shortMessage?: string;
+      info?: { error?: unknown };
+      error?: unknown;
+    };
+    if (e.code === "CALL_EXCEPTION") return true;
+    const msg = `${e.shortMessage ?? ""} ${e.message ?? ""} ${typeof current === "string" ? current : ""}`;
+    if (/execution reverted|require\(false\)|missing revert data|no data present/i.test(msg)) {
+      return true;
+    }
+    current = e.info?.error ?? e.error;
+  }
+  return false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

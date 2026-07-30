@@ -1,33 +1,33 @@
 import { NextRequest } from "next/server";
-import { fetchLaunches, checkLaunchpadSource } from "@/lib/data/launchpad";
-import { launchListSchema } from "@/lib/types";
+import { getServices } from "@/blockchain";
+import { apiError } from "@/lib/api-error";
+import { getOrSet } from "@/lib/indexer/cache";
+import { publicCache } from "@/lib/http/cache-headers";
 
 export async function GET(request: NextRequest) {
   try {
-    const launches = await fetchLaunches({ limit: 50, order: "created_at.desc" });
-    const out = launchListSchema.safeParse(launches);
-    const data = out.success ? out.data : [];
-
-    const diagnostic = request.nextUrl.searchParams.get("diagnostic");
-    if (diagnostic !== null) {
-      const source = await checkLaunchpadSource();
-      return Response.json({
-        launches: data,
-        _meta: {
-          source: "dim_gc_launchpad",
-          tableAvailable: source.available,
-          tableEmpty: source.empty,
-          error: source.error,
+    const diagnostic = request.nextUrl.searchParams.get("diagnostic") === "1";
+    const launches = await getOrSet(
+      "launches:list",
+      () => getServices().launches.fetchLaunches(),
+      20_000,
+    );
+    if (diagnostic) {
+      return Response.json(
+        {
+          launches,
+          meta: {
+            source: "indexer",
+            count: launches.length,
+            note: "NOXA Fun TokenLaunched events + GeckoTerminal new pools (see LAUNCH_FACTORY_ADDRESS / LAUNCHPAD_URL).",
+          },
         },
-      });
+        { headers: publicCache(20, 40) },
+      );
     }
-
-    return Response.json(data);
+    return Response.json(launches, { headers: publicCache(20, 40) });
   } catch (e) {
     console.error("GET /api/launches", e);
-    return Response.json(
-      { error: e instanceof Error ? e.message : "Server error" },
-      { status: 500 }
-    );
+    return apiError(e);
   }
 }

@@ -1,0 +1,90 @@
+import type { Contracts } from "../chain";
+import type {
+  IBackfillTracker,
+  IChainClient,
+  ILifecycle,
+  ILogger,
+  IMetaRepository,
+  ITokenRepository,
+} from "../interfaces";
+import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+
+/**
+ * One-time backfill of ERC-20 `totalSupply` for tokens that were indexed before
+ * supply was tracked (or whose supply read previously failed). Total supply is
+ * required to compute market cap / FDV.
+ *
+ * Runs in the background on startup so it never delays boot. Concurrency is bound
+ * by the shared RPC client's semaphore; new tokens get supply at discovery time,
+ * so this only ever touches the historical backlog once.
+ */
+export class SupplyBackfiller implements ILifecycle {
+  private readonly logger: ILogger;
+  private running = false;
+
+  constructor(
+    private readonly tokens: ITokenRepository,
+    private readonly contracts: Contracts,
+    private readonly client: IChainClient,
+    private readonly meta: IMetaRepository,
+    logger: ILogger,
+    private readonly tracker?: IBackfillTracker,
+  ) {
+    this.logger = logger.child("supply-backfill");
+  }
+
+  public async start(): Promise<void> {
+    this.running = true;
+    setTimeout(() => void this.run(), 20_000);
+  }
+
+  public async stop(): Promise<void> {
+    this.running = false;
+  }
+
+  private async run(): Promise<void> {
+    const missing = (await this.tokens.list(100_000)).filter(
+      (t) => !t.totalSupply || t.totalSupply === "0",
+    );
+    if (missing.length === 0) {
+      this.tracker?.markComplete("supply", "All tokens have supply");
+      this.logger.debug("No tokens need supply backfill");
+      return;
+    }
+
+    this.tracker?.start("supply", missing.length, "Reading totalSupply() on-chain");
+    this.logger.info("Backfilling token total supply", { count: missing.length });
+    let filled = 0;
+    for (let i = 0; i < missing.length; i++) {
+      const token = missing[i]!;
+      if (!this.running) break;
+      const ok = await waitWhileDexLiveLagHigh(
+        () => this.running,
+        this.client,
+        this.meta,
+        this.logger,
+        5_000,
+        "Supply backfill",
+      );
+      if (!ok) break;
+      try {
+        const totalSupply = await this.contracts.getTotalSupply(token.address);
+        if (totalSupply !== "0") {
+          this.tokens.upsert({ ...token, totalSupply });
+          filled++;
+        }
+      } catch (err) {
+        this.logger.debug("Supply backfill failed for token", {
+          address: token.address,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      this.tracker?.update("supply", {
+        current: i + 1,
+        progressPercent: ((i + 1) / missing.length) * 100,
+        detail: `${filled}/${missing.length} filled`,
+      });
+    }
+    this.tracker?.complete("supply", `${filled} tokens updated`);
+  }
+}

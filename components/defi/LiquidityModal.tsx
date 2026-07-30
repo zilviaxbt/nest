@@ -1,0 +1,623 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { Address } from "viem";
+import { useWallet } from "@/lib/wallet/context";
+import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
+import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
+import {
+  addLiquidity,
+  fetchV2LpBalance,
+  fetchV3Positions,
+  quoteOtherAmount,
+  readPoolFee,
+  removeV2Liquidity,
+  removeV3Liquidity,
+  type V3Position,
+  formatRaw,
+} from "@/lib/liquidity/actions";
+import { formatFeePercent } from "@/lib/liquidity/constants";
+import {
+  useWalletBalances,
+  type WalletHolding,
+} from "@/lib/swap/hooks/useWalletBalances";
+import {
+  AmountBubble,
+  TokenAvatar,
+  TokenPickerSheet,
+  findPoolsForPair,
+  norm,
+  tokenFromPoolSide,
+  tokensFromPools,
+  type LpToken,
+  type PickSide,
+} from "./lp-shared";
+
+type Tab = "add" | "remove";
+
+export function LiquidityModal({
+  pool: initialPool,
+  pools,
+  holdings: holdingsProp,
+  holdingsLoading: holdingsLoadingProp,
+  onClose,
+}: {
+  /** Prefill a pool to manage. */
+  pool: DefiPoolDto;
+  pools: DefiPoolDto[];
+  /** Prefetched wallet holdings from the parent page (preferred). */
+  holdings?: WalletHolding[];
+  holdingsLoading?: boolean;
+  onClose: () => void;
+}) {
+  const { address, isConnected, walletProvider } = useWallet();
+  const { holdings: holdingsHook, loading: holdingsLoadingHook } =
+    useWalletBalances(holdingsProp ? null : address);
+  const holdings = holdingsProp ?? holdingsHook;
+  const holdingsLoading = holdingsLoadingProp ?? holdingsLoadingHook;
+  const catalog = useMemo(() => tokensFromPools(pools), [pools]);
+
+  const [walletOpen, setWalletOpen] = useState(false);
+  const [tab, setTab] = useState<Tab>("add");
+  const [tokenA, setTokenA] = useState<LpToken | null>(
+    tokenFromPoolSide(initialPool, 0)
+  );
+  const [tokenB, setTokenB] = useState<LpToken | null>(
+    tokenFromPoolSide(initialPool, 1)
+  );
+  const [selectedPool, setSelectedPool] = useState<DefiPoolDto | null>(
+    initialPool
+  );
+  const [pickSide, setPickSide] = useState<PickSide>(null);
+  const [amount0, setAmount0] = useState("");
+  const [amount1, setAmount1] = useState("");
+  const [fee, setFee] = useState(initialPool.fee || 3000);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [txHash, setTxHash] = useState<string | null>(null);
+  const [positions, setPositions] = useState<V3Position[]>([]);
+  const [v2Lp, setV2Lp] = useState<bigint>(0n);
+  const [removePct, setRemovePct] = useState(100);
+  const [selectedPos, setSelectedPos] = useState<bigint | null>(null);
+
+  const pairPools = useMemo(() => {
+    if (!tokenA || !tokenB) return [];
+    return findPoolsForPair(pools, tokenA.address, tokenB.address);
+  }, [pools, tokenA, tokenB]);
+
+  useEffect(() => {
+    if (!tokenA || !tokenB) {
+      setSelectedPool(null);
+      return;
+    }
+    const matches = findPoolsForPair(pools, tokenA.address, tokenB.address);
+    if (matches.length === 0) {
+      setSelectedPool(null);
+      return;
+    }
+    setSelectedPool((prev) => {
+      if (prev && matches.some((m) => m.poolHash === prev.poolHash)) return prev;
+      return matches[0];
+    });
+    setAmount0("");
+    setAmount1("");
+    setSelectedPos(null);
+  }, [tokenA, tokenB, pools]);
+
+  const depositA = useMemo(() => {
+    if (!selectedPool || !tokenA || !tokenB) return tokenA;
+    return norm(selectedPool.token0Address) === norm(tokenA.address)
+      ? tokenA
+      : tokenB;
+  }, [selectedPool, tokenA, tokenB]);
+
+  const depositB = useMemo(() => {
+    if (!selectedPool || !tokenA || !tokenB) return tokenB;
+    return norm(selectedPool.token0Address) === norm(tokenA.address)
+      ? tokenB
+      : tokenA;
+  }, [selectedPool, tokenA, tokenB]);
+
+  const pool = selectedPool;
+
+  useEffect(() => {
+    if (pool?.version === "v3") {
+      readPoolFee(pool.poolHash as Address)
+        .then(setFee)
+        .catch(() => setFee(pool.fee || 3000));
+    } else if (pool) {
+      setFee(pool.fee || 3000);
+    }
+  }, [pool]);
+
+  const refreshPositions = useCallback(async () => {
+    if (!address || !pool) return;
+    try {
+      if (pool.version === "v3") {
+        setPositions(await fetchV3Positions(address as Address));
+      } else {
+        setV2Lp(
+          await fetchV2LpBalance(pool.poolHash as Address, address as Address)
+        );
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [address, pool]);
+
+  useEffect(() => {
+    refreshPositions();
+  }, [refreshPositions]);
+
+  const matchingPositions = useMemo(() => {
+    if (!pool) return [];
+    const a = norm(pool.token0Address);
+    const b = norm(pool.token1Address);
+    return positions.filter((p) => {
+      const t0 = norm(p.token0);
+      const t1 = norm(p.token1);
+      return ((t0 === a && t1 === b) || (t0 === b && t1 === a)) && p.liquidity > 0n;
+    });
+  }, [positions, pool]);
+
+  useEffect(() => {
+    if (matchingPositions.length && selectedPos == null) {
+      setSelectedPos(matchingPositions[0].tokenId);
+    }
+  }, [matchingPositions, selectedPos]);
+
+  const onAmount0 = (v: string) => {
+    setAmount0(v);
+    if (pool) setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1));
+  };
+  const onAmount1 = (v: string) => {
+    setAmount1(v);
+    if (pool) setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0));
+  };
+
+  const selectToken = (t: LpToken) => {
+    if (pickSide === "a") {
+      if (tokenB && norm(tokenB.address) === norm(t.address)) setTokenB(null);
+      setTokenA(t);
+    } else if (pickSide === "b") {
+      if (tokenA && norm(tokenA.address) === norm(t.address)) setTokenA(null);
+      setTokenB(t);
+    }
+    setPickSide(null);
+  };
+
+  const swapTokens = () => {
+    setTokenA(tokenB);
+    setTokenB(tokenA);
+  };
+
+  const handleAdd = async () => {
+    if (!walletProvider || !address) {
+      setWalletOpen(true);
+      return;
+    }
+    if (!pool || !depositA || !depositB) {
+      setError("Select a token pair with an existing pool");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setStatus("Confirm in your wallet…");
+    setTxHash(null);
+    try {
+      const hash = await addLiquidity({
+        provider: walletProvider,
+        owner: address as Address,
+        version: pool.version,
+        poolAddress: pool.poolHash as Address,
+        tokenA: pool.token0Address as Address,
+        tokenB: pool.token1Address as Address,
+        decimalsA: pool.token0Decimals,
+        decimalsB: pool.token1Decimals,
+        amountA: amount0,
+        amountB: amount1,
+        fee,
+        useNativeEth: true,
+      });
+      setTxHash(hash);
+      setStatus("Liquidity added");
+      setAmount0("");
+      setAmount1("");
+      await refreshPositions();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Add liquidity failed");
+      setStatus(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async () => {
+    if (!walletProvider || !address) {
+      setWalletOpen(true);
+      return;
+    }
+    if (!pool) return;
+    setBusy(true);
+    setError(null);
+    setStatus("Confirm in your wallet…");
+    setTxHash(null);
+    try {
+      let hash: `0x${string}`;
+      if (pool.version === "v3") {
+        const pos = matchingPositions.find((p) => p.tokenId === selectedPos);
+        if (!pos) throw new Error("Select a position to remove");
+        hash = await removeV3Liquidity({
+          provider: walletProvider,
+          owner: address as Address,
+          tokenId: pos.tokenId,
+          liquidity: pos.liquidity,
+          percent: removePct,
+        });
+      } else {
+        if (v2Lp <= 0n) throw new Error("No LP tokens in this pool");
+        hash = await removeV2Liquidity({
+          provider: walletProvider,
+          owner: address as Address,
+          pair: pool.poolHash as Address,
+          tokenA: pool.token0Address as Address,
+          tokenB: pool.token1Address as Address,
+          liquidity: v2Lp,
+          percent: removePct,
+        });
+      }
+      setTxHash(hash);
+      setStatus("Liquidity removed");
+      await refreshPositions();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Remove liquidity failed");
+      setStatus(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const explorer = (
+    process.env.NEXT_PUBLIC_EXPLORER_URL ||
+    "https://robinhoodchain.blockscout.com"
+  ).replace(/\/$/, "");
+
+  const title =
+    tokenA && tokenB
+      ? `${tokenA.symbol} / ${tokenB.symbol}`
+      : "Manage position";
+
+  return (
+    <>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
+        onClick={onClose}
+      >
+        <div
+          className="relative w-full max-w-[420px] max-h-[92vh] rounded-[28px] border border-border/50 bg-card shadow-2xl overflow-hidden flex flex-col"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {pickSide && (
+            <TokenPickerSheet
+              tokens={catalog}
+              holdings={holdings}
+              holdingsLoading={holdingsLoading}
+              exclude={pickSide === "a" ? tokenB?.address : tokenA?.address}
+              onSelect={selectToken}
+              onClose={() => setPickSide(null)}
+            />
+          )}
+
+          <div className="flex items-center justify-between px-5 pt-5 pb-3">
+            <div className="min-w-0">
+              <div className="text-[17px] font-semibold tracking-tight truncate">
+                {title}
+              </div>
+              <div className="text-[12px] text-muted-foreground">
+                {pool
+                  ? `${pool.version} · ${formatFeePercent(fee)}${
+                      pool.version === "v3" ? " · full range" : ""
+                    }`
+                  : tokenA && tokenB
+                    ? "No pool found for this pair"
+                    : "Select a token pair"}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 w-9 rounded-full bg-muted/50 hover:bg-muted flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors shrink-0"
+              aria-label="Close"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <div className="px-5 mb-3">
+            <div className="text-[13px] font-medium text-muted-foreground mb-2">
+              Select pair
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPickSide("a")}
+                className="flex-1 flex items-center justify-center gap-2 rounded-full bg-muted/40 hover:bg-muted/60 border border-border/40 px-3 py-2.5 transition-colors min-w-0"
+              >
+                {tokenA ? (
+                  <>
+                    <TokenAvatar
+                      symbol={tokenA.symbol}
+                      address={tokenA.address}
+                      image={tokenA.image}
+                      size={22}
+                    />
+                    <span className="text-[14px] font-semibold truncate">
+                      {tokenA.symbol}
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-[14px] font-semibold">Choose token</span>
+                )}
+                <svg className="h-3.5 w-3.5 text-muted-foreground shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={swapTokens}
+                className="h-9 w-9 rounded-full bg-muted/40 hover:bg-muted flex items-center justify-center text-muted-foreground shrink-0"
+                title="Switch tokens"
+              >
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M7 16V4M7 4 3 8M7 4l4 4M17 8v12M17 20l4-4M17 20l-4-4" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPickSide("b")}
+                className="flex-1 flex items-center justify-center gap-2 rounded-full bg-muted/40 hover:bg-muted/60 border border-border/40 px-3 py-2.5 transition-colors min-w-0"
+              >
+                {tokenB ? (
+                  <>
+                    <TokenAvatar
+                      symbol={tokenB.symbol}
+                      address={tokenB.address}
+                      image={tokenB.image}
+                      size={22}
+                    />
+                    <span className="text-[14px] font-semibold truncate">
+                      {tokenB.symbol}
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-[14px] font-semibold">Choose token</span>
+                )}
+                <svg className="h-3.5 w-3.5 text-muted-foreground shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+            </div>
+
+            {pairPools.length > 1 && (
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                {pairPools.map((p) => {
+                  const active = pool?.poolHash === p.poolHash;
+                  return (
+                    <button
+                      key={p.poolHash}
+                      type="button"
+                      onClick={() => setSelectedPool(p)}
+                      className={`rounded-full px-3 py-1.5 text-[12px] font-semibold border transition-colors ${
+                        active
+                          ? "border-primary/40 bg-primary/15 text-foreground"
+                          : "border-border/40 bg-muted/30 text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {p.version} {formatFeePercent(p.fee)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="px-5 mb-3">
+            <div className="flex rounded-full bg-muted/40 p-1">
+              {(["add", "remove"] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTab(t)}
+                  className={`flex-1 rounded-full py-2 text-[13px] font-semibold transition-colors ${
+                    tab === t
+                      ? "bg-background text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {t === "add" ? "Add" : "Remove"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="px-5 pb-5 space-y-3 overflow-y-auto">
+            {tab === "add" ? (
+              <>
+                <AmountBubble
+                  label="Deposit"
+                  token={depositA}
+                  value={amount0}
+                  onChange={onAmount0}
+                  onPickToken={() => setPickSide("a")}
+                />
+                <AmountBubble
+                  label="Deposit"
+                  token={depositB}
+                  value={amount1}
+                  onChange={onAmount1}
+                  onPickToken={() => setPickSide("b")}
+                />
+                <p className="text-[12px] text-muted-foreground/70 px-1 leading-relaxed">
+                  {!pool
+                    ? "No Nest-indexed pool for this pair yet — pick another pair."
+                    : pool.version === "v3"
+                      ? "Amounts quoted from reserves. Mints a full-range V3 NFT."
+                      : "Amounts quoted from reserves. Uses the Uniswap V2 router."}
+                </p>
+                <button
+                  type="button"
+                  disabled={
+                    busy ||
+                    !pool ||
+                    (!!isConnected && (!amount0 || !amount1))
+                  }
+                  onClick={handleAdd}
+                  className="w-full rounded-full bg-primary text-primary-foreground text-[16px] font-semibold py-3.5 disabled:opacity-35 hover:brightness-110 transition-all"
+                >
+                  {!isConnected
+                    ? "Connect wallet"
+                    : !pool
+                      ? "Pool not found"
+                      : busy
+                        ? "Pending…"
+                        : "Add liquidity"}
+                </button>
+              </>
+            ) : !pool ? (
+              <div className="rounded-3xl bg-muted/30 px-5 py-10 text-center text-[13px] text-muted-foreground">
+                Select a token pair with an existing pool to manage positions.
+              </div>
+            ) : (
+              <>
+                {pool.version === "v3" ? (
+                  matchingPositions.length === 0 ? (
+                    <div className="rounded-3xl bg-muted/30 px-5 py-10 text-center">
+                      <div className="text-[15px] font-semibold mb-1">
+                        No positions
+                      </div>
+                      <p className="text-[13px] text-muted-foreground">
+                        No open V3 NFT for this pool in your wallet.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {matchingPositions.map((p) => {
+                        const active = selectedPos === p.tokenId;
+                        return (
+                          <button
+                            key={String(p.tokenId)}
+                            type="button"
+                            onClick={() => setSelectedPos(p.tokenId)}
+                            className={`w-full text-left rounded-3xl px-4 py-3.5 transition-colors border ${
+                              active
+                                ? "border-primary/40 bg-primary/10"
+                                : "border-transparent bg-muted/35 hover:bg-muted/50"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[14px] font-semibold">
+                                Position #{p.tokenId.toString()}
+                              </span>
+                              <span className="text-[12px] text-muted-foreground">
+                                {formatFeePercent(p.fee)}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : (
+                  <div className="rounded-3xl bg-muted/35 px-4 py-4">
+                    <div className="text-[13px] text-muted-foreground mb-1">
+                      LP token balance
+                    </div>
+                    <div className="text-[22px] font-semibold tabular-nums">
+                      {formatRaw(v2Lp, 18)}
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-3xl bg-muted/35 px-4 py-4">
+                  <div className="flex items-center justify-between mb-3">
+                    <span className="text-[13px] text-muted-foreground">
+                      Withdraw
+                    </span>
+                    <span className="text-[15px] font-semibold tabular-nums">
+                      {removePct}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={100}
+                    value={removePct}
+                    onChange={(e) => setRemovePct(Number(e.target.value))}
+                    className="w-full accent-primary"
+                  />
+                  <div className="mt-3 flex gap-2">
+                    {[25, 50, 75, 100].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setRemovePct(n)}
+                        className={`flex-1 rounded-full py-1.5 text-[12px] font-semibold transition-colors ${
+                          removePct === n
+                            ? "bg-background text-foreground shadow-sm"
+                            : "bg-muted/50 text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {n}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={
+                    busy ||
+                    (pool.version === "v3"
+                      ? matchingPositions.length === 0
+                      : v2Lp <= 0n)
+                  }
+                  onClick={handleRemove}
+                  className="w-full rounded-full bg-foreground text-background text-[16px] font-semibold py-3.5 disabled:opacity-35 hover:opacity-90 transition-opacity"
+                >
+                  {!isConnected
+                    ? "Connect wallet"
+                    : busy
+                      ? "Pending…"
+                      : `Remove ${removePct}%`}
+                </button>
+              </>
+            )}
+
+            {status && (
+              <p className="text-[13px] text-center text-green-400/90">{status}</p>
+            )}
+            {error && (
+              <p className="text-[13px] text-center text-red-400/90 break-words">
+                {error}
+              </p>
+            )}
+            {txHash && (
+              <a
+                href={`${explorer}/tx/${txHash}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="block text-center text-[13px] text-primary hover:underline"
+              >
+                View transaction ↗
+              </a>
+            )}
+          </div>
+        </div>
+      </div>
+      <WalletConnectModal open={walletOpen} onClose={() => setWalletOpen(false)} />
+    </>
+  );
+}

@@ -1,17 +1,14 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useState, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
+import { usePriceChanges } from "@/lib/price-change-cache";
+import { usePoolsData } from "@/lib/hooks/usePoolsData";
+import { TRENDING_TOKENS } from "@/lib/trending";
 import type { Pool } from "@/lib/types";
-import { TRENDING_TOKENS, type TrendingDef } from "@/lib/trending";
-
-const TRENDING: (TrendingDef | null)[] = [
-  ...TRENDING_TOKENS,
-  null, null, null, null, null, null, null, // 7 placeholder spots
-];
 
 interface ResolvedToken {
   symbol: string;
@@ -19,7 +16,8 @@ interface ResolvedToken {
   imageUrl: string | null;
   href: string;
   rank: number;
-  placeholder: boolean;
+  change24h: number | null;
+  assetId: string | null;
 }
 
 function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | null }) {
@@ -32,9 +30,9 @@ function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | n
       <Image
         src={imageUrl}
         alt={symbol}
-        width={20}
-        height={20}
-        className="h-5 w-5 rounded-full object-cover shrink-0"
+        width={16}
+        height={16}
+        className="h-4 w-4 rounded-full object-cover shrink-0"
         onError={() => setErr(true)}
         unoptimized
       />
@@ -43,7 +41,7 @@ function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | n
 
   return (
     <span
-      className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold shrink-0"
+      className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[7px] font-bold shrink-0"
       style={{ backgroundColor: `hsl(${hue} 35% 22%)`, color: `hsl(${hue} 50% 75%)` }}
     >
       {letter}
@@ -51,156 +49,173 @@ function TokenIcon({ symbol, imageUrl }: { symbol: string; imageUrl?: string | n
   );
 }
 
-/** Extract asset_id from pool_name segment: "Benefactor$Unit$none$none" → "Benefactor/Unit/none/none" */
-function segmentToAssetId(segment: string): string {
-  return segment.replace(/\$/g, "/");
+function toNum(v: string | number | null | undefined): number {
+  if (v == null) return 0;
+  const n = typeof v === "string" ? parseFloat(v) : v;
+  return Number.isFinite(n) ? n : 0;
 }
 
-export function TrendingBanner() {
-  const [pools, setPools] = useState<Pool[]>([]);
+/** Build banner tokens from curated list when set, else top pools by volume. */
+function buildFromPools(pools: Pool[]): ResolvedToken[] {
+  const curatedActive = TRENDING_TOKENS.filter((t) => t.symbol !== "????");
 
-  // Step 1: Fetch pools once
-  useEffect(() => {
-    fetch("/api/pools?limit=100")
-      .then((r) => (r.ok ? r.json() : []))
-      .then((data) => { if (Array.isArray(data)) setPools(data); })
-      .catch(() => {});
-  }, []);
-
-  // Step 2: Match trending tokens to pools and extract asset IDs
-  const matchMap = useMemo(() => {
-    const map = new Map<string, { assetId: string; href: string }>();
-    for (const t of TRENDING) {
-      if (!t) continue;
-      const match = pools.find((p) => p.pool_name.includes(t.collection));
-      if (match) {
-        const href = `/pair/${encodePoolNameForUrl(match.pool_name)}`;
-        const parts = match.pool_name.split("/");
-        for (const part of parts) {
-          if (part.includes(t.collection)) {
-            const assetId = segmentToAssetId(part);
-            map.set(t.collection, { assetId, href });
-            break;
-          }
-        }
-      }
-    }
-    return map;
-  }, [pools]);
-
-  // Step 3: Use shared cache for images
-  const assetIds = useMemo(() => {
-    return Array.from(matchMap.values()).map((m) => m.assetId);
-  }, [matchMap]);
-  const images = useTokenImages(assetIds);
-
-  // Step 4: Build resolved list
-  const resolved = useMemo<ResolvedToken[]>(() => {
-    return TRENDING.map((t, idx) => {
-      if (!t) {
-        return { symbol: "????", name: "", imageUrl: null, href: "", rank: idx + 1, placeholder: true };
-      }
-      const m = matchMap.get(t.collection);
+  if (curatedActive.length > 0) {
+    return curatedActive.map((t, idx) => {
+      const match = pools.find(
+        (p) =>
+          p.pool_name.includes(t.collection) ||
+          p.token0_asset_id?.toLowerCase() === t.collection.toLowerCase() ||
+          p.token0.toUpperCase() === t.symbol.replace(/^\$/, "").toUpperCase()
+      );
       return {
         symbol: t.symbol,
         name: t.name,
-        imageUrl: m ? (images[m.assetId]?.image ?? null) : null,
-        href: m ? m.href : `/search?q=${encodeURIComponent(t.name)}`,
+        imageUrl: match?.token0_image ?? null,
+        href: match
+          ? `/pair/${encodePoolNameForUrl(match.pool_name)}`
+          : `/search?q=${encodeURIComponent(t.name)}`,
         rank: idx + 1,
-        placeholder: false,
+        change24h: null,
+        assetId: match?.token0_asset_id ?? null,
       };
     });
-  }, [matchMap, images]);
+  }
 
-  // Triple for seamless marquee loop
-  const looped = resolved.length > 0
-    ? [...resolved, ...resolved, ...resolved]
-    : TRENDING.map((t, i) => ({
-        symbol: t ? t.symbol : "????",
-        name: t ? t.name : "",
-        imageUrl: null,
-        href: "#",
-        rank: i + 1,
-        placeholder: !t,
-      }));
+  // Dynamic: top volume pools on the active chain
+  return [...pools]
+    .sort((a, b) => toNum(b.volume_24h_usd) - toNum(a.volume_24h_usd))
+    .slice(0, 10)
+    .map((p, idx) => ({
+      symbol: `$${p.token0}`,
+      name: p.token0,
+      imageUrl: p.token0_image ?? null,
+      href: `/pair/${encodePoolNameForUrl(p.pool_name)}`,
+      rank: idx + 1,
+      change24h:
+        (p as Pool & { price_change_24h?: number | null }).price_change_24h ?? null,
+      assetId: p.token0_asset_id ?? null,
+    }));
+}
+
+export function TrendingBanner() {
+  const { pools } = usePoolsData(100);
+
+  const baseResolved = useMemo(() => buildFromPools(pools), [pools]);
+
+  const missingImageIds = useMemo(
+    () =>
+      baseResolved
+        .filter((t) => t.assetId && !t.imageUrl)
+        .map((t) => t.assetId as string),
+    [baseResolved]
+  );
+  const images = useTokenImages(missingImageIds);
+
+  const missingChangeIds = useMemo(
+    () =>
+      baseResolved
+        .filter((t) => t.assetId && t.change24h == null)
+        .map((t) => t.assetId as string),
+    [baseResolved]
+  );
+  const priceChanges = usePriceChanges(missingChangeIds);
+
+  const resolved = useMemo<ResolvedToken[]>(() => {
+    return baseResolved.map((t) => ({
+      ...t,
+      imageUrl: t.imageUrl || (t.assetId ? images[t.assetId]?.image ?? null : null),
+      change24h:
+        t.change24h ??
+        (t.assetId != null
+          ? priceChanges[t.assetId] ?? priceChanges[t.assetId.toLowerCase()] ?? null
+          : null),
+    }));
+  }, [baseResolved, images, priceChanges]);
+
+  const looped = resolved.length > 0 ? [...resolved, ...resolved, ...resolved] : [];
+  const slotCount = Math.max(resolved.length, 1);
 
   return (
-    <div className="relative overflow-hidden border-b border-border bg-gradient-to-r from-[hsl(45,96%,50%)]/[0.06] via-[hsl(225,28%,6%)] to-[hsl(45,96%,50%)]/[0.06]">
-      {/* Shimmer */}
-      <div className="absolute inset-0 bg-[linear-gradient(110deg,transparent_25%,hsl(45_96%_50%/0.04)_50%,transparent_75%)] bg-[length:200%_100%] animate-[shimmer_3s_ease-in-out_infinite]" />
+    <div className="relative overflow-hidden border-b border-border/60 bg-[hsl(var(--sidebar))]">
+      <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary/20 to-transparent" />
 
-      <div className="relative flex items-center gap-3 px-4 py-2">
-        {/* Trending label */}
-        <div className="flex items-center gap-1.5 shrink-0 z-10">
-          <svg
-            className="h-3.5 w-3.5 text-primary"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          >
-            <polyline points="22 7 13.5 15.5 8.5 10.5 2 17" />
-            <polyline points="16 7 22 7 22 13" />
-          </svg>
-          <span className="text-[10px] font-bold uppercase tracking-widest text-primary">
+      <div className="relative flex items-center gap-2 px-3 py-1.5">
+        <Link href="/trending" className="flex items-center gap-1 shrink-0 z-10 group">
+          <span className="text-[10px] font-extrabold uppercase tracking-widest text-primary group-hover:text-primary/80 transition-colors">
             Trending
           </span>
-        </div>
+        </Link>
 
-        <div className="h-4 w-px bg-border shrink-0" />
+        <div className="h-3.5 w-px bg-border/40 shrink-0" />
 
-        {/* Scrolling marquee */}
         <div className="overflow-hidden flex-1 mask-marquee">
-          <div className="flex items-center gap-2 animate-marquee">
-            {looped.map((token, i) => {
-              const rank = ((i % 10) + 1); // 1-10 repeating in the loop
-              if (token.placeholder) {
-                return (
-                  <div
-                    key={`placeholder-${i}`}
-                    className="flex items-center gap-2 rounded-md border border-border/40 bg-muted/20 px-3 py-1 shrink-0 opacity-40"
+          <div className="flex items-center gap-1 animate-marquee">
+            {looped.length === 0
+              ? Array.from({ length: 10 }).map((_, i) => (
+                  <span
+                    key={`empty-${i}`}
+                    className="flex items-center gap-1.5 shrink-0 px-2 py-1 rounded-lg border border-dashed border-white/[0.06] bg-white/[0.015]"
                   >
-                    <span className="text-[10px] font-bold text-muted-foreground tabular-nums">{rank}</span>
-                    <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-muted text-[9px] font-bold text-muted-foreground shrink-0">?</span>
-                    <span className="text-xs font-bold text-muted-foreground whitespace-nowrap">????</span>
-                  </div>
-                );
-              }
-              return (
-                <Link
-                  key={`${token.symbol}-${i}`}
-                  href={token.href}
-                  className="group flex items-center gap-2 rounded-md border border-primary/20 bg-primary/[0.06] px-3 py-1 transition-all hover:border-primary/40 hover:bg-primary/[0.1] hover:shadow-[0_0_12px_hsl(45_96%_50%/0.1)] shrink-0"
-                >
-                  <span className="text-[10px] font-bold text-primary/60 tabular-nums">{rank}</span>
-                  <TokenIcon symbol={token.symbol} imageUrl={token.imageUrl} />
-                  <span className="text-xs font-bold text-primary whitespace-nowrap">
-                    {token.symbol}
+                    <span className="text-[9px] font-bold tabular-nums shrink-0 text-muted-foreground/20">
+                      #{(i % 10) + 1}
+                    </span>
+                    <span className="text-[10px] text-muted-foreground/20 italic whitespace-nowrap">
+                      Loading…
+                    </span>
                   </span>
-                  <span className="text-[10px] text-muted-foreground whitespace-nowrap">
-                    {token.name}
-                  </span>
-                  <svg
-                    className="h-3 w-3 text-muted-foreground opacity-0 transition-all group-hover:opacity-100 group-hover:translate-x-0.5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M5 12h14" />
-                    <path d="m12 5 7 7-7 7" />
-                  </svg>
-                </Link>
-              );
-            })}
+                ))
+              : looped.map((token, i) => {
+                  const rank = (i % slotCount) + 1;
+                  return (
+                    <Link
+                      key={`${token.symbol}-${i}`}
+                      href={token.href}
+                      className="group flex items-center gap-1.5 shrink-0 px-2 py-1 rounded-lg transition-all duration-200
+                        bg-white/[0.03] border border-transparent
+                        hover:bg-primary/[0.1] hover:border-primary/30
+                        hover:shadow-[0_0_18px_hsl(var(--primary)/0.35),0_0_40px_hsl(var(--primary)/0.12)]
+                        hover:scale-[1.04]"
+                    >
+                      <span
+                        className={`text-[9px] font-bold tabular-nums shrink-0 ${
+                          rank === 1
+                            ? "text-primary"
+                            : rank === 2
+                              ? "text-slate-300"
+                              : rank === 3
+                                ? "text-orange-400/80"
+                                : "text-muted-foreground/30"
+                        }`}
+                      >
+                        #{rank}
+                      </span>
+
+                      <TokenIcon symbol={token.symbol} imageUrl={token.imageUrl} />
+
+                      <span className="text-[11px] font-bold text-foreground/90 group-hover:text-primary transition-colors whitespace-nowrap">
+                        {token.symbol}
+                      </span>
+
+                      {token.change24h != null && (
+                        <span
+                          className={`text-[10px] font-bold tabular-nums whitespace-nowrap ${
+                            token.change24h > 0
+                              ? "text-emerald-400"
+                              : token.change24h < 0
+                                ? "text-red-400"
+                                : "text-muted-foreground/50"
+                          }`}
+                        >
+                          {token.change24h > 0 ? "+" : ""}
+                          {token.change24h.toFixed(1)}%
+                        </span>
+                      )}
+                    </Link>
+                  );
+                })}
           </div>
         </div>
 
-        {/* DEX BOOST button */}
         <Link
           href="/dex-boost"
           className="ml-auto shrink-0 z-10 group relative flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider transition-all
@@ -209,9 +224,7 @@ export function TrendingBanner() {
             hover:shadow-[0_0_22px_rgba(239,68,68,0.6)] hover:scale-[1.04]
             active:scale-[0.98]"
         >
-          {/* Animated glow layer */}
           <span className="absolute inset-0 rounded-md bg-gradient-to-r from-red-500/40 via-orange-400/30 to-yellow-400/20 blur-sm animate-pulse pointer-events-none" />
-          {/* Fire icon */}
           <svg
             className="relative h-3.5 w-3.5 shrink-0 drop-shadow-[0_0_4px_rgba(251,146,60,0.7)]"
             viewBox="0 0 24 24"

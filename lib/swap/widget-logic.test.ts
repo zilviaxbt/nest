@@ -1,0 +1,160 @@
+import { describe, expect, it } from "vitest";
+import {
+  bpsToPercentInput,
+  computeMaxAmount,
+  computeUsdValues,
+  formatBalanceDisplay,
+  formatUsd,
+  isCrossChain,
+  networkName,
+  percentToBps,
+  resolvePrimaryButton,
+  NATIVE_GAS_RESERVE,
+} from "./widget-logic";
+
+describe("resolvePrimaryButton", () => {
+  const base = {
+    isConnected: true,
+    hasTokenOut: true,
+    hasValidAmount: true,
+    quoteReady: true,
+    loading: false,
+    hasUnacknowledgedWarnings: false,
+    crossChain: false,
+  };
+
+  it("asks to connect first", () => {
+    const r = resolvePrimaryButton({ ...base, isConnected: false });
+    expect(r.intent).toBe("connect");
+    expect(r.label).toBe("Connect Wallet");
+    expect(r.disabled).toBe(false);
+  });
+
+  it("progresses through token, amount, loading, quote", () => {
+    expect(resolvePrimaryButton({ ...base, hasTokenOut: false }).label).toBe("Select a token");
+    expect(resolvePrimaryButton({ ...base, hasValidAmount: false }).label).toBe("Enter an amount");
+    expect(resolvePrimaryButton({ ...base, loading: true }).label).toBe("Fetching best price…");
+    expect(resolvePrimaryButton({ ...base, quoteReady: false }).label).toBe("Route unavailable");
+  });
+
+  it("flags insufficient balance before quoting", () => {
+    const r = resolvePrimaryButton({ ...base, insufficientBalance: true });
+    expect(r.label).toBe("Insufficient balance");
+    expect(r.disabled).toBe(true);
+  });
+
+  it("requires warning acknowledgement", () => {
+    const r = resolvePrimaryButton({ ...base, hasUnacknowledgedWarnings: true });
+    expect(r.disabled).toBe(true);
+    expect(r.label).toBe("Acknowledge warnings");
+  });
+
+  it("labels review vs cross-chain review", () => {
+    expect(resolvePrimaryButton(base).label).toBe("Review Swap");
+    expect(resolvePrimaryButton({ ...base, crossChain: true }).label).toBe("Review Cross-Chain Swap");
+  });
+});
+
+describe("computeMaxAmount", () => {
+  it("reserves gas for native tokens", () => {
+    expect(computeMaxAmount(1.5, true)).toBe((1.5 - NATIVE_GAS_RESERVE).toFixed(8).replace(/0+$/, ""));
+  });
+
+  it("uses the full balance for ERC-20 tokens", () => {
+    expect(computeMaxAmount(1.5, false)).toBe("1.5");
+  });
+
+  it("never returns negative and handles zero/invalid", () => {
+    expect(computeMaxAmount(0, true)).toBe("0");
+    expect(computeMaxAmount(0.0001, true)).toBe("0");
+    expect(computeMaxAmount(Number.NaN, false)).toBe("0");
+  });
+});
+
+describe("slippage percent <-> bps", () => {
+  it("renders bps as percent", () => {
+    expect(bpsToPercentInput(50)).toBe("0.5");
+    expect(bpsToPercentInput(15)).toBe("0.15");
+    expect(bpsToPercentInput(500)).toBe("5");
+  });
+
+  it("parses percent to clamped bps", () => {
+    expect(percentToBps("0.5", 500)).toBe(50);
+    expect(percentToBps("5", 500)).toBe(500);
+    expect(percentToBps("10", 500)).toBe(500); // clamped to max
+    expect(percentToBps("0", 500)).toBeNull();
+    expect(percentToBps("", 500)).toBeNull();
+    expect(percentToBps("abc", 500)).toBeNull();
+  });
+});
+
+describe("chain helpers", () => {
+  it("detects cross-chain", () => {
+    expect(isCrossChain(1, 4663)).toBe(true);
+    expect(isCrossChain(4663, 4663)).toBe(false);
+  });
+
+  it("names networks", () => {
+    expect(networkName(1)).toBe("Ethereum");
+    expect(networkName(4663)).toBe("Robinhood Chain");
+    expect(networkName(10)).toBe("Chain 10");
+  });
+});
+
+describe("formatBalanceDisplay", () => {
+  it("formats a range of balances compactly", () => {
+    expect(formatBalanceDisplay(undefined)).toBe("0");
+    expect(formatBalanceDisplay(0)).toBe("0");
+    expect(formatBalanceDisplay(0.00001)).toBe("<0.0001");
+    expect(formatBalanceDisplay(0.25)).toBe("0.25");
+    expect(formatBalanceDisplay(1234.5)).toBe("1,234.5");
+  });
+});
+
+describe("formatUsd", () => {
+  it("formats known values to two decimals with a $ prefix", () => {
+    expect(formatUsd(15.132)).toBe("$15.13");
+    expect(formatUsd(1234.5)).toBe("$1,234.50");
+    expect(formatUsd(0)).toBe("$0.00");
+  });
+
+  it("collapses sub-cent positives and rejects unknown/invalid values", () => {
+    expect(formatUsd(0.004)).toBe("<$0.01");
+    expect(formatUsd(undefined)).toBeUndefined();
+    expect(formatUsd(Number.NaN)).toBeUndefined();
+    expect(formatUsd(-1)).toBeUndefined();
+  });
+});
+
+describe("computeUsdValues", () => {
+  it("computes each side from its own price", () => {
+    const { usdIn, usdOut } = computeUsdValues({
+      amountIn: 100,
+      amountOut: 0.0089,
+      priceInUsd: 0.15,
+      priceOutUsd: 1700,
+    });
+    expect(usdIn).toBe("$15.00");
+    expect(usdOut).toBe("$15.13");
+  });
+
+  it("mirrors the known side when the other price is missing", () => {
+    const { usdIn, usdOut } = computeUsdValues({
+      amountIn: 100,
+      amountOut: 0.0089,
+      priceInUsd: 0.15,
+      // no priceOutUsd
+    });
+    expect(usdIn).toBe("$15.00");
+    expect(usdOut).toBe("$15.00");
+  });
+
+  it("leaves the receive side blank until an output amount exists", () => {
+    const { usdIn, usdOut } = computeUsdValues({
+      amountIn: 100,
+      priceInUsd: 0.15,
+    });
+    expect(usdIn).toBe("$15.00");
+    expect(usdOut).toBeUndefined();
+  });
+});

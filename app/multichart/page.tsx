@@ -1,7 +1,7 @@
 import { MultiChartClient } from "./MultiChartClient";
 
 export const metadata = {
-  title: "Multi Chart | MoonWatcher",
+  title: "Multi Chart Desk | Nest",
 };
 
 export default function MultiChartPage() {

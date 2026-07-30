@@ -1,0 +1,403 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useWallet } from "@/lib/wallet/context";
+import { useSwapConfig } from "@/lib/swap/hooks/useSwapConfig";
+import { useSwapQuote } from "@/lib/swap/hooks/useSwapQuote";
+import { useSwapExecution } from "@/lib/swap/hooks/useSwapExecution";
+import { useWalletBalances } from "@/lib/swap/hooks/useWalletBalances";
+import { useLiveSwapBalances } from "@/lib/swap/hooks/useLiveSwapBalances";
+import { useNestFeeTier } from "@/lib/swap/hooks/useNestFeeTier";
+import { fetchTokenRef, SwapClientError } from "@/lib/swap/client";
+import { isValidPositiveAmount, toBaseUnits } from "@/lib/swap/format";
+import { NATIVE_TOKEN_ADDRESS, ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
+import {
+  computeMaxAmount,
+  computeUsdValues,
+  isCrossChain,
+  resolvePrimaryButton,
+} from "@/lib/swap/widget-logic";
+import type { TokenRef } from "@/lib/swap/types";
+import { SwapHeader } from "@/components/swap/SwapHeader";
+import { SwapAssetPanel } from "@/components/swap/SwapAssetPanel";
+import { SwapDirectionButton } from "@/components/swap/SwapDirectionButton";
+import { SwapPrimaryButton } from "@/components/swap/SwapPrimaryButton";
+import { QuoteSummary } from "@/components/swap/QuoteSummary";
+import { FeeTierNotice } from "@/components/swap/FeeTierNotice";
+import { CrossChainRouteSummary } from "@/components/swap/CrossChainRouteSummary";
+import { SwapWarningPanel } from "@/components/swap/SwapWarningPanel";
+import { SwapProgressTracker } from "@/components/swap/SwapProgressTracker";
+import { TokenSelectionModal } from "@/components/swap/TokenSelectionModal";
+import { tokenChoiceKey } from "@/components/swap/TokenList";
+import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
+
+const NATIVE_ETH = (chainId: number): TokenRef => ({
+  chainId,
+  address: NATIVE_TOKEN_ADDRESS,
+  symbol: "ETH",
+  name: "Ether",
+  decimals: 18,
+  isNative: true,
+});
+
+/** Resolve a TokenRef; native ETH resolves locally, ERC-20 via the server. */
+function useTokenRef(chainId: number, address: string) {
+  const [token, setToken] = useState<TokenRef | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!address) {
+      setToken(null);
+      return;
+    }
+    if (address.toLowerCase() === NATIVE_TOKEN_ADDRESS) {
+      setToken(NATIVE_ETH(chainId));
+      setError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setToken(null);
+    fetchTokenRef(chainId, address, controller.signal)
+      .then((r) => {
+        setToken(r.token);
+        setError(null);
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        setError(e instanceof SwapClientError ? e.message : "Could not load token");
+      });
+    return () => controller.abort();
+  }, [chainId, address]);
+
+  return { token, error };
+}
+
+export interface SwapClientProps {
+  /** Optional preselected input token (e.g. Bridge Monitor → ETH on Ethereum). */
+  initialTokenIn?: { chainId: number; address: string };
+  /** Optional preselected output token (e.g. from a token page Buy button). */
+  initialTokenOut?: { chainId: number; address: string };
+}
+
+type ModalSide = "in" | "out" | null;
+
+export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps) {
+  const { address, isConnected, walletProvider } = useWallet();
+  const { config } = useSwapConfig();
+
+  const [inChainId, setInChainId] = useState<number>(
+    initialTokenIn?.chainId ?? ROBINHOOD_CHAIN_ID
+  );
+  const [inAddress, setInAddress] = useState<string>(
+    initialTokenIn?.address ?? NATIVE_TOKEN_ADDRESS
+  );
+  const [outChainId, setOutChainId] = useState<number>(
+    initialTokenOut?.chainId ?? ROBINHOOD_CHAIN_ID
+  );
+  const [outAddress, setOutAddress] = useState<string>(initialTokenOut?.address ?? "");
+  const [amount, setAmount] = useState("");
+  const [slippageBps, setSlippageBps] = useState<number | undefined>(undefined);
+  const [acknowledged, setAcknowledged] = useState<Record<string, boolean>>({});
+  const [modalSide, setModalSide] = useState<ModalSide>(null);
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+
+  const { token: tokenIn } = useTokenRef(inChainId, inAddress);
+  const { token: tokenOut, error: tokenOutError } = useTokenRef(outChainId, outAddress);
+
+  const { feeTier } = useNestFeeTier(address);
+  const { getBalance: getPortfolioBalance, getPriceUsd, refresh: refreshPortfolio } =
+    useWalletBalances(address);
+  const { getBalance: getLiveBalance, refresh: refreshLiveBalances } = useLiveSwapBalances(
+    address,
+    tokenIn,
+    tokenOut
+  );
+  // Prefer live RPC balances for the selected pair (authoritative after swaps).
+  // Fall back to the portfolio/Blockscout map for tokens we haven't read yet.
+  const balanceIn = getLiveBalance(tokenIn) ?? getPortfolioBalance(tokenIn);
+  const balanceOut = getLiveBalance(tokenOut) ?? getPortfolioBalance(tokenOut);
+
+  useEffect(() => {
+    if (config && slippageBps === undefined) setSlippageBps(config.defaultSlippageBps);
+  }, [config, slippageBps]);
+
+  // Keep the input token in sync with deep-link prefills (e.g. Bridge Monitor
+  // ETH → Robinhood). Same “don’t clobber a newer requested value” rule as out.
+  const requestedInKey = initialTokenIn
+    ? `${initialTokenIn.chainId}:${initialTokenIn.address.toLowerCase()}`
+    : null;
+  const appliedInKey = useRef<string | null>(requestedInKey);
+  useEffect(() => {
+    if (!initialTokenIn || !requestedInKey) return;
+    if (requestedInKey === appliedInKey.current) return;
+    appliedInKey.current = requestedInKey;
+    setInChainId(initialTokenIn.chainId);
+    setInAddress(initialTokenIn.address);
+  }, [initialTokenIn, requestedInKey]);
+
+  // Keep the output token in sync with the page's requested token (e.g. a token
+  // pair page prefilling its own contract). `initialTokenOut` can resolve after
+  // mount (token metadata loads async) or change (Reverse toggle / navigation),
+  // so apply it whenever the address changes — but never clobber a manual pick,
+  // which we detect by only reacting to a genuinely new requested value.
+  const requestedOutKey = initialTokenOut
+    ? `${initialTokenOut.chainId}:${initialTokenOut.address.toLowerCase()}`
+    : null;
+  const appliedOutKey = useRef<string | null>(requestedOutKey);
+  useEffect(() => {
+    if (!initialTokenOut || !requestedOutKey) return;
+    if (requestedOutKey === appliedOutKey.current) return;
+    appliedOutKey.current = requestedOutKey;
+    setOutChainId(initialTokenOut.chainId);
+    setOutAddress(initialTokenOut.address);
+  }, [initialTokenOut, requestedOutKey]);
+
+  const amountBase = useMemo(() => {
+    if (!tokenIn || !amount) return undefined;
+    if (!isValidPositiveAmount(amount, tokenIn.decimals)) return undefined;
+    try {
+      return toBaseUnits(amount, tokenIn.decimals);
+    } catch {
+      return undefined;
+    }
+  }, [amount, tokenIn]);
+
+  const { quote, loading, error, refresh } = useSwapQuote({
+    swapper: address as `0x${string}` | null,
+    tokenInChainId: inChainId,
+    tokenOutChainId: outChainId,
+    tokenIn: tokenIn?.address as `0x${string}` | undefined,
+    tokenOut: tokenOut?.address as `0x${string}` | undefined,
+    amount: amountBase,
+    slippageBps,
+  });
+
+  const execution = useSwapExecution(walletProvider, address);
+  const executing = execution.state.phase !== "idle";
+
+  // After a swap settles, re-read live on-chain balances for the selected pair.
+  // (Portfolio/Blockscout can lag well past confirmation — that's why the
+  // earlier refresh-only-via-wallet-balances fix still showed stale MAX.)
+  const executionPhase = execution.state.phase;
+  useEffect(() => {
+    if (executionPhase !== "completed") return;
+    refreshLiveBalances();
+    refreshPortfolio();
+    // A couple of retries cover brief RPC propagation hiccups.
+    const t1 = setTimeout(() => refreshLiveBalances(), 1500);
+    const t2 = setTimeout(() => {
+      refreshLiveBalances();
+      refreshPortfolio();
+    }, 5000);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [executionPhase, refreshLiveBalances, refreshPortfolio]);
+
+  const handleReset = useCallback(() => {
+    setAmount("");
+    setAcknowledged({});
+    execution.reset();
+    refreshLiveBalances();
+  }, [execution, refreshLiveBalances]);
+  // Auto-refresh an expiring quote while reviewing (paused during execution).
+  useEffect(() => {
+    if (!quote || executing) return;
+    const ms = new Date(quote.expiresAt).getTime() - Date.now();
+    const timer = setTimeout(() => refresh(), Math.max(1000, ms));
+    return () => clearTimeout(timer);
+  }, [quote, executing, refresh]);
+
+  const unacknowledged = (quote?.warnings ?? []).filter(
+    (w) => w.requiresAcknowledgement && !acknowledged[w.code]
+  );
+
+  const crossChain = isCrossChain(inChainId, outChainId);
+
+  const insufficientBalance = useMemo(() => {
+    if (balanceIn === undefined || !amount) return false;
+    const entered = Number(amount);
+    return Number.isFinite(entered) && entered > balanceIn;
+  }, [balanceIn, amount]);
+
+  const { usdIn, usdOut } = useMemo(() => {
+    const enteredIn = amount ? Number(amount) : undefined;
+    const enteredOut = quote ? Number(quote.formattedAmountOut) : undefined;
+    return computeUsdValues({
+      amountIn: enteredIn !== undefined && Number.isFinite(enteredIn) ? enteredIn : undefined,
+      amountOut: enteredOut !== undefined && Number.isFinite(enteredOut) ? enteredOut : undefined,
+      priceInUsd: getPriceUsd(tokenIn),
+      priceOutUsd: getPriceUsd(tokenOut),
+    });
+  }, [amount, quote, getPriceUsd, tokenIn, tokenOut]);
+
+  const flip = useCallback(() => {
+    setInChainId(outChainId);
+    setInAddress(outAddress || NATIVE_TOKEN_ADDRESS);
+    setOutChainId(inChainId);
+    setOutAddress(inAddress);
+    setAmount("");
+  }, [inChainId, inAddress, outChainId, outAddress]);
+
+  const onMax = useCallback(() => {
+    if (balanceIn === undefined || !tokenIn) return;
+    setAmount(computeMaxAmount(balanceIn, tokenIn.isNative));
+  }, [balanceIn, tokenIn]);
+
+  const primary = resolvePrimaryButton({
+    isConnected,
+    hasTokenOut: Boolean(tokenOut),
+    hasValidAmount: Boolean(amountBase),
+    quoteReady: Boolean(quote),
+    loading,
+    hasUnacknowledgedWarnings: unacknowledged.length > 0,
+    crossChain,
+    insufficientBalance,
+  });
+
+  const onPrimary = useCallback(() => {
+    if (primary.intent === "connect") {
+      setWalletModalOpen(true);
+      return;
+    }
+    if (primary.intent === "review" && quote) {
+      void execution.start(quote.quoteId);
+    }
+  }, [primary.intent, quote, execution]);
+
+  const handleSelect = (side: Exclude<ModalSide, null>) => (chainId: number, tokenAddress: string) => {
+    if (side === "in") {
+      setInChainId(chainId);
+      setInAddress(tokenAddress);
+    } else {
+      setOutChainId(chainId);
+      setOutAddress(tokenAddress);
+    }
+  };
+
+  if (config && !config.enabled) {
+    return (
+      <div className="mx-auto w-full max-w-[480px] rounded-3xl border border-border bg-card p-8 text-center text-sm text-muted-foreground">
+        Swapping is currently disabled.
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="mx-auto w-full max-w-[480px] rounded-[26px] border border-border/70 bg-card p-4 shadow-xl sm:p-5">
+        <SwapHeader
+          slippageBps={slippageBps ?? config?.defaultSlippageBps ?? 50}
+          defaultBps={config?.defaultSlippageBps ?? 50}
+          maxBps={config?.maxSlippageBps ?? 500}
+          onSlippageChange={setSlippageBps}
+          minimized={minimized}
+          onToggleMinimize={() => setMinimized((m) => !m)}
+        />
+
+        {minimized ? null : executing ? (
+          <SwapProgressTracker state={execution.state} quote={quote} onReset={handleReset} />
+        ) : (
+          <>
+            <div className="space-y-1">
+              <SwapAssetPanel
+                label="You pay"
+                token={tokenIn}
+                chainId={inChainId}
+                amount={amount}
+                onAmountChange={setAmount}
+                usdValue={usdIn}
+                balance={balanceIn}
+                showMax={balanceIn !== undefined && balanceIn > 0}
+                onMax={onMax}
+                onSelectToken={() => setModalSide("in")}
+              />
+
+              <SwapDirectionButton onClick={flip} />
+
+              <SwapAssetPanel
+                label="You receive"
+                token={tokenOut}
+                chainId={outChainId}
+                amount={quote ? quote.formattedAmountOut : ""}
+                readOnly
+                loading={loading && Boolean(amountBase)}
+                usdValue={usdOut}
+                balance={balanceOut}
+                onSelectToken={() => setModalSide("out")}
+              />
+            </div>
+
+            {tokenOutError ? (
+              <p className="mt-2 text-[12px] text-destructive">{tokenOutError}</p>
+            ) : null}
+            {error ? <p className="mt-2 text-[12px] text-destructive">{error}</p> : null}
+
+            {(quote && crossChain) || (crossChain && amountBase) ? (
+              <div className="mt-2">
+                <CrossChainRouteSummary
+                  sourceChainId={inChainId}
+                  destinationChainId={outChainId}
+                  estimatedDurationSeconds={quote?.estimatedDurationSeconds}
+                />
+              </div>
+            ) : null}
+
+            {isConnected && feeTier?.discountEnabled ? (
+              <div className="mt-2">
+                <FeeTierNotice feeTier={feeTier} />
+              </div>
+            ) : null}
+
+            {quote ? (
+              <div className="mt-2 space-y-2">
+                <QuoteSummary quote={quote} />
+                <SwapWarningPanel
+                  warnings={quote.warnings}
+                  acknowledged={acknowledged}
+                  onAcknowledge={(code, value) =>
+                    setAcknowledged((a) => ({ ...a, [code]: value }))
+                  }
+                />
+              </div>
+            ) : null}
+
+            <div className="mt-3">
+              <SwapPrimaryButton
+                label={primary.label}
+                disabled={primary.disabled}
+                loading={loading && Boolean(amountBase) && primary.intent !== "connect"}
+                onClick={onPrimary}
+              />
+            </div>
+          </>
+        )}
+
+        {minimized ? null : (
+          <p className="mt-4 text-center text-[12px] text-muted-foreground/70">
+            Thank you for swapping with Nest
+          </p>
+        )}
+      </div>
+
+      <TokenSelectionModal
+        open={modalSide !== null}
+        onClose={() => setModalSide(null)}
+        initialChainId={modalSide === "out" ? outChainId : inChainId}
+        selectedKey={
+          modalSide === "out"
+            ? outAddress
+              ? tokenChoiceKey({ chainId: outChainId, address: outAddress, symbol: "", name: "" })
+              : undefined
+            : tokenChoiceKey({ chainId: inChainId, address: inAddress, symbol: "", name: "" })
+        }
+        address={address}
+        onSelect={modalSide ? handleSelect(modalSide) : () => {}}
+      />
+
+      <WalletConnectModal open={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
+    </>
+  );
+}

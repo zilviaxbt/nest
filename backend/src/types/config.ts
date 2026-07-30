@@ -1,0 +1,314 @@
+/**
+ * Strongly-typed application configuration.
+ *
+ * Produced once at startup by `config/env.ts` and injected into every component
+ * that needs it. Nothing in the codebase should read `process.env` directly.
+ */
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+/**
+ * Which subsystems this process runs. Lets us split the sync-SQLite-heavy work
+ * across separate OS processes that share one WAL database file, so no subsystem
+ * blocks another's event loop (e.g. a multi-million-row prune, or full-block
+ * explorer ingestion, never stalls the API).
+ *   - "indexer":  DEX ingestion + rollups + pruners + backfillers + monitor. No API, no explorer core.
+ *   - "explorer": full-block explorer core indexer + receipt enricher + relationship aggregator only.
+ *   - "api":      REST API + read services only. No indexers/pruners/monitor.
+ *   - "all":      everything in one process (legacy single-process behaviour).
+ *
+ * The explorer core indexer is split off the DEX "indexer" because on this
+ * sub-second-block chain it can't keep pace when it shares an event loop with the
+ * DEX poller, rollups, and the relationship-aggregator's chunk scans — it steadily
+ * loses ground to the head. Its own process lets it track the tip.
+ */
+export type NestRole = "all" | "indexer" | "api" | "explorer";
+
+export interface ReconnectConfig {
+  /** Initial backoff delay before the first reconnect attempt (ms). */
+  readonly baseDelayMs: number;
+  /** Maximum backoff delay between reconnect attempts (ms). */
+  readonly maxDelayMs: number;
+  /** Maximum number of attempts; 0 means retry forever. */
+  readonly maxRetries: number;
+  /** How long to wait for a fresh socket to become ready (ms). */
+  readonly readyTimeoutMs: number;
+}
+
+/** How the ingestion pipeline pulls data from the chain. */
+export interface IndexerConfig {
+  /** How often to poll for new blocks/logs in live mode (ms). */
+  readonly pollIntervalMs: number;
+  /** Max block span per `getLogs` request (nodes cap this; we chunk to it). */
+  readonly logChunkSize: number;
+  /** How many blocks back to scan on first run to seed the database. */
+  readonly backfillBlocks: number;
+  /** Blocks to stay behind the head to avoid reorgs. */
+  readonly confirmations: number;
+  /** Concurrent block-timestamp fetches. */
+  readonly timestampConcurrency: number;
+  /** Max concurrent in-flight RPC requests (protects rate-limited endpoints). */
+  readonly rpcMaxConcurrency: number;
+  /**
+   * Sustained average RPC calls/sec, evenly paced across every indexer. This is
+   * the primary throttle for token-bucket-limited endpoints: even pacing avoids
+   * 429s, while bursts (which the concurrency cap alone allows) get penalised.
+   */
+  readonly rpcMaxRps: number;
+  /**
+   * Provider's monthly RPC/response cap (e.g. Dwellir Developer = 25M/mo). Used
+   * only to project self-tracked usage against the plan on the dashboard; 0
+   * means "uncapped" (self-hosted node) and disables the budget projection.
+   */
+  readonly rpcMonthlyCap: number;
+  /**
+   * How many hours of swaps to retain. On a fast chain (sub-second blocks) raw
+   * swap volume is enormous, so older rows are pruned to keep the DB bounded
+   * while still covering rolling stat windows (24h volume, etc.). 0 disables.
+   */
+  readonly swapRetentionHours: number;
+  /**
+   * Legacy flat candle retention (unused for coarse intervals — those are kept
+   * forever). Kept for backwards-compatible env parsing.
+   */
+  readonly candleRetentionDays: number;
+  /**
+   * Days of fine OHLC candles (1m/5m/15m) to retain. Coarse intervals (1h/4h/1d)
+   * are never pruned. 0 disables fine pruning.
+   */
+  readonly candleFineRetentionDays: number;
+  /** Days of hourly pair stats to retain for rolling 24h volume. */
+  readonly hourlyStatsRetentionDays: number;
+  /** Max concurrent event handlers during history backfill batches. */
+  readonly backfillDispatchConcurrency: number;
+  /** Max concurrent event handlers during live tail batches. */
+  readonly liveDispatchConcurrency: number;
+  /** How often to refresh pre-aggregated token screener rows (ms). */
+  readonly tokenListingRefreshMs: number;
+}
+
+/** Launchpad (e.g. NOXA Fun) indexing configuration. */
+export interface LaunchConfig {
+  /** Launch factories that emit `TokenLaunched` (lowercased). Empty disables launches. */
+  readonly factories: string[];
+  /** Public launchpad base URL (used to build per-token links). */
+  readonly launchpadUrl: string;
+  /** Native (ETH) amount a launch must accumulate to "graduate". */
+  readonly graduationTargetNative: number;
+  /** How far back to scan once, on startup, for historical launches. */
+  readonly lookbackBlocks: number;
+}
+
+/** Operations dashboard (health & usage) served on a separate, private port. */
+export interface MonitorConfig {
+  /** Whether to start the monitoring dashboard at all. */
+  readonly enabled: boolean;
+  /** Port for the dashboard + metrics feed (kept off the API/frontend ports). */
+  readonly port: number;
+  /**
+   * Interface to bind to. Defaults to `127.0.0.1` so the dashboard is only
+   * reachable from the machine itself (use an SSH tunnel to view it remotely).
+   */
+  readonly host: string;
+  /**
+   * Shared secret required on the swap-events ingest endpoint. When set, the
+   * web app must send it as `x-nest-ops-token`. Leave empty only when the
+   * monitor is loopback-bound and the web app runs on the same host.
+   */
+  readonly ingestToken: string | undefined;
+  /**
+   * Uniswap Trading API rate-limit budget (requests/sec) for the ops dashboard
+   * gauge. Match whatever your Uniswap developer-key plan allows (e.g. 6).
+   * Set 0 to hide the budget %.
+   */
+  readonly uniswapApiRpsLimit: number;
+}
+
+/** Treasury wallet tracking for the ops dashboard. */
+export interface TreasuryConfig {
+  /** Public treasury wallet address (lowercased), or undefined to disable tracking. */
+  readonly address: string | undefined;
+  /** $NEST token contract (lowercased) to value the treasury's holding. */
+  readonly nestTokenAddress: string | undefined;
+  /** How often to re-read balances from chain (ms). */
+  readonly pollIntervalMs: number;
+}
+
+/** DEX / token addresses discovered for the chain. Never hardcoded in logic. */
+export interface DexConfig {
+  /** Uniswap-V2-compatible factory addresses to track (lowercased). */
+  readonly factories: string[];
+  /** Uniswap-V3-compatible factory addresses (lowercased). Informational: V3 pools
+   * are discovered from their own Swap/Mint/Burn events regardless of factory. */
+  readonly v3Factories: string[];
+  /** How often to refresh V3 pool TVL/price from chain (ms). */
+  readonly v3RefreshIntervalMs: number;
+  /** Max V3 pools (most-recently-active first) to refresh each cycle. */
+  readonly v3RefreshMaxPools: number;
+  /** Wrapped native token (WETH) address — the primary pricing base. */
+  readonly wrappedNative: string;
+  /**
+   * Stablecoin addresses used to derive the native/USD price on-chain.
+   * If empty, USD pricing is disabled and prices are reported in native only.
+   */
+  readonly stablecoins: string[];
+  /**
+   * Minimum native-denominated liquidity a pool must hold to be trusted as a
+   * price source. Guards against dust/empty pools (e.g. 1 wei reserves) whose
+   * reserve ratio yields astronomically wrong prices and market caps.
+   */
+  readonly minLiquidityNative: number;
+  /**
+   * Minimum USD liquidity in a token's deepest pool for its market cap to be
+   * reported. Thinly-traded tokens can show huge but meaningless FDV from a
+   * near-empty pool, so we suppress the cap below this floor.
+   */
+  readonly minMarketCapLiquidityUsd: number;
+  /**
+   * Quote tokens allowed to appear in screener listings (lowercased). Defaults
+   * to just the wrapped native token, so only TOKEN/WETH markets are listed.
+   * Pricing still routes through any pool regardless of this whitelist.
+   */
+  readonly listedQuotes: string[];
+  /** Whether to hide pairs whose base token is a stablecoin from listings. */
+  readonly excludeStableBases: boolean;
+  /** Minimum USD liquidity a pair must hold to appear in screener listings. */
+  readonly minListingLiquidityUsd: number;
+}
+
+/** Nest Explorer + shared graph/normalized-data pipeline configuration. */
+export interface ExplorerConfig {
+  /** Master switch — mounts the explorer read API. */
+  readonly enabled: boolean;
+  /** Runs the full-block/receipt CoreIndexer + relationship aggregator. */
+  readonly coreIndexerEnabled: boolean;
+  /** Internal/trace-based native transfers (requires trace-capable RPC). */
+  readonly internalTracesEnabled: boolean;
+  /** NFT (ERC-721/1155) transfer indexing. */
+  readonly nftEnabled: boolean;
+  /** Contract "Read" tab (requires verified ABI). */
+  readonly readContractEnabled: boolean;
+  /** Contract "Write" tab (requires wallet + verified ABI). */
+  readonly writeContractEnabled: boolean;
+  /** Human-readable native currency symbol for display. */
+  readonly nativeSymbol: string;
+  /** How far back to start indexing on a cold start. */
+  readonly backfillBlocks: number;
+  /**
+   * Bounded one-shot history backfill depth (blocks behind head). Walks backward
+   * from the lowest already-indexed block down to `head - N`, then stops.
+   * 0 disables. Raise later (e.g. to ~16.8M) for a genesis pass.
+   */
+  readonly historyBackfillBlocks: number;
+  /** Blocks processed per CoreIndexer tick (RPC-heavy → keep small). */
+  readonly maxBlocksPerTick: number;
+  /** Concurrent receipt fetches per block (per-tx fallback path). */
+  readonly receiptConcurrency: number;
+  /** Blocks fetched/decoded in parallel per CoreIndexer tick. */
+  readonly blockConcurrency: number;
+  /**
+   * Fast-forward the watermark when more than this many blocks behind the head
+   * (keeps live fresh; leaves a history gap). 0 disables it.
+   */
+  readonly maxLagBlocks: number;
+  /** Resolve bytecode hash / proxy status for new contracts. */
+  readonly resolveBytecode: boolean;
+  /** Max nodes returned by any single graph query. */
+  readonly maxGraphNodes: number;
+  /** Relationship aggregation interval (ms). */
+  readonly relIntervalMs: number;
+  /** Blocks aggregated per relationship pass. */
+  readonly relChunkBlocks: number;
+  /** Backfill receipt fields (gas used / fee / status) left null by the fast path. */
+  readonly receiptBackfillEnabled: boolean;
+  /** Blocks enriched per receipt-backfill pass (each = one getBlockReceipts call). */
+  readonly receiptBackfillBatchBlocks: number;
+  /** Concurrent receipt calls within a backfill pass (kept low behind live ingest). */
+  readonly receiptBackfillConcurrency: number;
+  /** Pause between receipt-backfill passes when work remains (ms). */
+  readonly receiptBackfillIntervalMs: number;
+  /**
+   * The enricher yields all RPC budget to live ingestion while the explorer is
+   * further than this many blocks behind head (so catch-up wins), and runs at
+   * full rate once within it. Hysteresis (3x) prevents flapping at the boundary.
+   */
+  readonly receiptBackfillMaxLagBlocks: number;
+  /** On-demand per-address history ingest when users open empty address pages. */
+  readonly addressBackfillEnabled: boolean;
+  /** Blockscout (or compatible) API base for discovering historical tx blocks. */
+  readonly explorerApiUrl: string | undefined;
+  readonly explorerApiKey: string | undefined;
+  /** Max Blockscout tx rows scanned per address backfill job. */
+  readonly addressBackfillMaxTxs: number;
+  /** Max unique blocks ingested per address backfill job. */
+  readonly addressBackfillMaxBlocks: number;
+  /** Parallel ingestBlock calls per address backfill job. */
+  readonly addressBackfillConcurrency: number;
+  /**
+   * Which datastore backs the explorer's normalized-chain tables (blocks, txs,
+   * logs, transfers, balances, relationships, …). The DEX analytics tables always
+   * stay on SQLite; only the write-heavy explorer dataset can move to Postgres to
+   * escape SQLite's single-writer contention. "sqlite" (default) = shared nest.db.
+   */
+  readonly dbBackend: "sqlite" | "postgres";
+  /**
+   * Postgres connection string for the explorer tables (used only when
+   * `dbBackend === "postgres"`). e.g. postgres://nest:nest@localhost:5432/nest.
+   */
+  readonly databaseUrl: string | undefined;
+}
+
+export interface AppConfig {
+  /** Which subsystems this process runs (indexer / api / all). See `NestRole`. */
+  readonly role: NestRole;
+  /** RPC endpoint (http(s):// for polling, ws(s):// for live subscription). */
+  readonly rpcUrl: string;
+  /** Optional expected chain id for a sanity check on connect. */
+  readonly chainId: number | undefined;
+  /** Port for the REST API / health server. */
+  readonly port: number;
+  /**
+   * Number of API worker processes to fork (role=api only). 1 = single process.
+   * `better-sqlite3` is synchronous, so one API process serializes every query on
+   * a single event loop; forking N workers (each with its own read connection to
+   * the shared WAL file) lets reads run concurrently across CPU cores.
+   */
+  readonly apiWorkers: number;
+  /**
+   * Per-IP request cap per minute on the public API (fixed window). 0 = disabled.
+   * First-line abuse protection; with multiple workers the effective cap is
+   * `apiRateLimitRpm × apiWorkers` (per-process), so put real limits at the proxy.
+   */
+  readonly apiRateLimitRpm: number;
+  /** Logging verbosity. */
+  readonly logLevel: LogLevel;
+  /** Whether to pretty-print logs instead of emitting JSON lines. */
+  readonly logPretty: boolean;
+  /** Filesystem path to the SQLite database file. */
+  readonly databasePath: string;
+  /**
+   * Storage backend for the DEX product tables (tokens/pairs/swaps/candles/…).
+   * `postgres` moves them off SQLite; the `meta` watermarks always stay SQLite.
+   */
+  readonly dexDbBackend: "sqlite" | "postgres";
+  /** Postgres connection string for the DEX store (required when postgres). */
+  readonly dexDatabaseUrl: string | undefined;
+  /** Ingestion behaviour. */
+  readonly indexer: IndexerConfig;
+  /** Operations dashboard (health & usage). */
+  readonly monitor: MonitorConfig;
+  /** Treasury wallet tracking for the ops dashboard. */
+  readonly treasury: TreasuryConfig;
+  /** DEX/token addresses. */
+  readonly dex: DexConfig;
+  /** Launchpad indexing (NOXA Fun, etc.). */
+  readonly launch: LaunchConfig;
+  /** Optional DexScreener logo fallback when on-chain logo() is unavailable. */
+  readonly dexscreenerLogoFallback: boolean;
+  /** DexScreener chain slug (e.g. robinhood). */
+  readonly dexscreenerChainId: string;
+  /** WebSocket reconnection behaviour (used only in ws mode). */
+  readonly reconnect: ReconnectConfig;
+  /** Nest Explorer + shared normalized-data pipeline. */
+  readonly explorer: ExplorerConfig;
+}

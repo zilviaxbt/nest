@@ -1,7 +1,7 @@
 import { notFound, redirect } from "next/navigation";
-import { fetchPoolByPoolName, fetchPoolByTokenPath } from "@/lib/data/pools";
+import { getServices } from "@/blockchain";
 import { decodePoolNameFromUrl, encodePoolNameForUrl } from "@/lib/utils";
-import { PairDetailClient } from "./PairDetailClient";
+import { PairDetailShell } from "./PairDetailShell";
 
 type Props = { params: Promise<{ pairAddress: string }> };
 
@@ -15,15 +15,24 @@ export default async function PairPage({ params }: Props) {
       poolName = pairAddress;
     }
   }
-  let pool = await fetchPoolByPoolName(poolName);
+
+  const { pools } = getServices();
+  let pool = await pools.fetchPoolById(poolName);
+
   if (!pool && poolName.includes("/")) {
     const parts = poolName.split("/");
     if (parts.length >= 2) {
-      pool = await fetchPoolByTokenPath(parts[0].trim(), parts[1].trim());
+      const candidates = await pools.fetchPools({
+        limit: 50,
+        token0: parts[0].trim(),
+        token1: parts[1].trim(),
+      });
+      pool = candidates[0] ?? null;
       if (pool) redirect(`/pair/${encodePoolNameForUrl(pool.pool_name)}`);
     }
   }
+
   if (!pool) notFound();
   const canonicalAddress = encodePoolNameForUrl(pool.pool_name);
-  return <PairDetailClient pool={pool} poolAddress={canonicalAddress} />;
+  return <PairDetailShell pool={pool} poolAddress={canonicalAddress} />;
 }

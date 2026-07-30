@@ -1,21 +1,132 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
-import { PriceChart } from "@/components/chart/PriceChart";
+import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
 import { formatNumber, tokenDisplayName } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
 import type { Pool } from "@/lib/types";
 import type { Candle } from "@/lib/types";
 import type { Trade } from "@/lib/types";
+import { shouldReversePair, invertCandles } from "@/lib/pair-reverse";
+import {
+  buildWalletTradeMeta,
+  formatImpactBps,
+  isRoutedSwap,
+  priceImpactVsSpot,
+  tradeSizeTier,
+  traderWallet,
+  walletTags,
+  tradeRowKey,
+  dedupeTrades,
+} from "@/lib/trade-display";
+import { nestWalletHref } from "@/lib/nest-url";
+import { usePoll } from "@/lib/hooks/usePoll";
+import { useFavorites } from "@/lib/hooks/useFavorites";
+import { ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
+import {
+  SwapFlowBar,
+  DEFAULT_FLOW_WINDOW_MS,
+  type FlowWindowMs,
+} from "@/components/live-feed/SwapFlowBar";
+import { useChat } from "@/lib/chat/context";
+
+const PriceChart = dynamic(
+  () => import("@/components/chart/PriceChart").then((m) => m.PriceChart),
+  {
+    ssr: false,
+    loading: () => <div className="h-[360px] w-full animate-pulse rounded-lg bg-muted/20" />,
+  },
+);
+
+const SwapClient = dynamic(
+  () => import("@/app/swap/SwapClient").then((m) => m.SwapClient),
+  {
+    ssr: false,
+    loading: () => <div className="h-[320px] w-full animate-pulse rounded-lg bg-muted/20" />,
+  },
+);
+
+const ChartInsightsPanel = dynamic(
+  () =>
+    import("@/components/mynest/ChartInsightsPanel").then((m) => m.ChartInsightsPanel),
+  {
+    ssr: false,
+    loading: () => <div className="h-[280px] w-full animate-pulse rounded-lg bg-muted/20" />,
+  },
+);
+
+const BubbleMapPanel = dynamic(
+  () =>
+    import("@/components/explorer/graph/BubbleMapPanel").then((m) => m.BubbleMapPanel),
+  {
+    ssr: false,
+    loading: () => <div className="h-[460px] w-full animate-pulse rounded-lg bg-muted/20" />,
+  },
+);
+
+const explorerBase =
+  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+
+/** Live refresh intervals for the pair detail page (ms). */
+const PAIR_LIVE_MS = {
+  trades: 5_000,
+  candles: 10_000,
+  activity: 15_000,
+  pool: 15_000,
+  priceChange: 30_000,
+  ageTick: 5_000,
+} as const;
 
 type PairDetailClientProps = {
   pool: Pool;
   poolAddress: string;
+  /** When true, omit the pair page header (used on token detail pages). */
+  embedded?: boolean;
+  /**
+   * When embedded, still render a compact pair-controls bar (Reverse, Fee,
+   * Pool/token address copies) so token pages get the same options as the
+   * standalone pair page. Off for the small My Nest dashboard chart widgets.
+   */
+  showPairControls?: boolean;
+  /**
+   * Compact mode for dashboard widgets (My Nest): shorter chart, and the heavy
+   * bottom swaps/holders table and floating chat button are omitted so the
+   * widget stays small alongside other widgets.
+   */
+  compact?: boolean;
+  /**
+   * In compact mode, render the tabbed insights panel (holders, whales,
+   * distribution, safety, links) under the market panel. Used by the single
+   * chart widget to fill its taller right column; off for the 4-up grid.
+   */
+  showInsights?: boolean;
+  /**
+   * In compact mode, render a toggle that collapses the right-hand token
+   * overview column so the chart expands to fill its space. Used by the
+   * multi-chart grid / page.
+   */
+  overviewCollapsible?: boolean;
+  /**
+   * In compact mode, stack the chart on top and the market panel below (both
+   * full width) instead of side-by-side, and let the container scroll. Used by
+   * the narrow 2×2 multi-chart grid cells where a side panel would be clipped.
+   */
+  stacked?: boolean;
+  /** Override which token address to load holders for (token detail pages). */
+  holdersTokenAddress?: string;
+  /** Optional base-token metadata (token detail pages). */
+  baseTokenInfo?: {
+    assetId?: string;
+    supply?: string | null;
+    decimals?: number | null;
+    holders?: number | null;
+  };
 };
 
-const INTERVALS = ["1m", "5m", "1h", "1d"] as const;
+const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"] as const;
 
 function toNum(v: string | number | null | undefined): number | null {
   if (v == null) return null;
@@ -31,6 +142,16 @@ function formatUsd(n: number | null): string {
   if (n >= 0.01) return "$" + n.toFixed(2);
   if (n > 0) return "$" + n.toFixed(6);
   return "—";
+}
+
+/** Per-token USD price on a swap row (DexScreener-style). */
+function formatTokenPrice(n: number | null): string {
+  if (n == null || n <= 0) return "—";
+  if (n >= 1000) return "$" + n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  if (n >= 1) return "$" + n.toFixed(2);
+  if (n >= 0.01) return "$" + n.toFixed(4);
+  if (n >= 0.0001) return "$" + n.toFixed(6);
+  return "$" + n.toFixed(8);
 }
 
 function formatAmt(v: string | number | null | undefined): string {
@@ -58,23 +179,12 @@ function timeAgo(dateStr: string): string {
   return `${days}d ago`;
 }
 
-/** Trade size sea creature icon */
-function TradeSizeIcon({ usd }: { usd: number | null }) {
-  if (usd == null || usd === 0) return null;
-  const abs = Math.abs(usd);
-  if (abs < 10)     return <span className="text-[10px] ml-1" title="Shrimp (<$10)">🦐</span>;
-  if (abs < 100)    return <span className="text-[10px] ml-1" title="Small fish (<$100)">🐟</span>;
-  if (abs < 1000)   return <span className="text-[10px] ml-1" title="Fish (<$1K)">🐠</span>;
-  if (abs < 10_000) return <span className="text-[10px] ml-1" title="Dolphin (<$10K)">🐬</span>;
-  if (abs < 100_000) return <span className="text-[10px] ml-1" title="Whale (<$100K)">🐋</span>;
-  return <span className="text-[10px] ml-1" title="Mega Whale (>$100K)">🐋🔥</span>;
-}
-
-/** Truncate a token path or address for display */
-function truncAddr(raw: string): string {
-  if (raw.length <= 16) return raw;
-  return raw.slice(0, 8) + "…" + raw.slice(-6);
-}
+const TAG_STYLES: Record<string, string> = {
+  Top: "bg-amber-500/15 text-amber-400 border-amber-500/25",
+  New: "bg-sky-500/15 text-sky-400 border-sky-500/25",
+  Repeat: "bg-muted/80 text-muted-foreground border-border",
+  Router: "bg-violet-500/15 text-violet-400 border-violet-500/25",
+};
 
 /** Small copy button */
 function CopyBtn({ text, label }: { text: string; label: string }) {
@@ -101,53 +211,88 @@ function CopyBtn({ text, label }: { text: string; label: string }) {
   );
 }
 
-/** Stat cell for the 2-col grid */
-function StatCell({ label, value, highlight }: { label: string; value: string; highlight?: boolean }) {
-  return (
-    <div className="bg-card px-4 py-2.5">
-      <span className="text-[10px] uppercase tracking-wider text-muted-foreground block mb-0.5">{label}</span>
-      <span className={`text-sm font-semibold tabular-nums ${highlight ? "text-primary" : "text-foreground"}`}>
-        {value}
-      </span>
-    </div>
-  );
-}
+type HolderRow = {
+  address: string;
+  balance: number;
+  percentage: number | null;
+  is_contract: boolean;
+};
 
-/** Inline address with copy */
-function InlineCopyAddr({ label, addr }: { label: string; addr: string }) {
-  const [copied, setCopied] = useState(false);
-  const short = addr.length > 16 ? addr.slice(0, 6) + "…" + addr.slice(-4) : addr;
-  return (
-    <button
-      onClick={() => { navigator.clipboard.writeText(addr); setCopied(true); setTimeout(() => setCopied(false), 1500); }}
-      className="inline-flex items-center gap-1 text-[10px] font-mono text-muted-foreground/70 hover:text-primary transition-colors"
-      title={`Copy ${label}: ${addr}`}
-    >
-      <span className="text-primary/80 font-sans font-medium">{label}</span>
-      <span>{short}</span>
-      {copied ? (
-        <svg className="h-2.5 w-2.5 text-green-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12" /></svg>
-      ) : (
-        <svg className="h-2.5 w-2.5 opacity-50" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
-      )}
-    </button>
-  );
-}
-
-export function PairDetailClient({ pool, poolAddress }: PairDetailClientProps) {
+export function PairDetailClient({
+  pool: initialPool,
+  poolAddress,
+  embedded = false,
+  showPairControls = false,
+  compact = false,
+  showInsights = false,
+  overviewCollapsible = false,
+  stacked = false,
+  holdersTokenAddress: holdersTokenOverride,
+  baseTokenInfo,
+}: PairDetailClientProps) {
+  const { setPairRoom } = useChat();
+  const [pool, setPool] = useState(initialPool);
+  const { isFavorite, toggleFavorite } = useFavorites();
+  const favorited = isFavorite(pool.pool_name);
   const [candles, setCandles] = useState<Candle[]>([]);
   const [trades, setTrades] = useState<Trade[]>([]);
-  const [interval, setInterval] = useState<"1m" | "5m" | "1h" | "1d">("1h");
+  const [interval, setInterval] = useState<(typeof INTERVALS)[number]>("1h");
   const [loadingCandles, setLoadingCandles] = useState(true);
   const [loadingTrades, setLoadingTrades] = useState(true);
-  const [chartHeight, setChartHeight] = useState(800);
+  const [chartHeight, setChartHeight] = useState(stacked ? 300 : compact ? 400 : 800);
   const [change24h, setChange24h] = useState<number | null>(null);
-  const [bottomTab, setBottomTab] = useState<"swaps" | "holders">("swaps");
-  const [chatOpen, setChatOpen] = useState(false);
+  const [bottomTab, setBottomTab] = useState<"swaps" | "traders" | "holders" | "nests">("swaps");
+  const [topTraders, setTopTraders] = useState<
+    Array<{
+      trader: string;
+      buyVolumeUsd: number;
+      sellVolumeUsd: number;
+      totalVolumeUsd: number;
+      buyCount: number;
+      sellCount: number;
+      netNative: number;
+    }>
+  >([]);
+  const [loadingTraders, setLoadingTraders] = useState(false);
+  const [flowWindowMs, setFlowWindowMs] = useState<FlowWindowMs>(DEFAULT_FLOW_WINDOW_MS);
+  // Multi-chart / stacked cells start collapsed so the market panel doesn't
+  // shove neighboring charts down the page.
+  const [overviewCollapsed, setOverviewCollapsed] = useState(
+    () => stacked || overviewCollapsible
+  );
+  const [holders, setHolders] = useState<HolderRow[]>([]);
+  const [loadingHolders, setLoadingHolders] = useState(false);
+  const [holderCount, setHolderCount] = useState<number | null>(null);
+  const [activity, setActivity] = useState<PairActivity | null>(null);
+  const [stats, setStats] = useState<PairStats | null>(null);
+  const [flashTradeKeys, setFlashTradeKeys] = useState<Set<string>>(new Set());
+  const [, setAgeTick] = useState(0);
+
+  const tradesFirstLoad = useRef(true);
+  const knownTradeKeys = useRef<Set<string>>(new Set());
+  const candlesFirstLoad = useRef(true);
+
+  useEffect(() => {
+    setPool(initialPool);
+    tradesFirstLoad.current = true;
+    knownTradeKeys.current = new Set();
+    candlesFirstLoad.current = true;
+    setTrades([]);
+    setCandles([]);
+    setLoadingTrades(true);
+    setLoadingCandles(true);
+  }, [initialPool, poolAddress]);
 
   // Horizontal drag-to-resize for the chart box
   const chartBoxRef = useRef<HTMLDivElement>(null);
   const hDragRef = useRef<HTMLDivElement>(null);
+  // Auto-fit: match the chart height to the right-hand info column's own height
+  // (capped by its max-h), so switching insight tabs keeps the chart filled.
+  // Columns are decoupled (items-start) so the info column height never depends
+  // on the chart — that avoids the stretch feedback loop.
+  const infoColRef = useRef<HTMLDivElement>(null);
+  const chartHeightRef = useRef(chartHeight);
+  chartHeightRef.current = chartHeight;
   useEffect(() => {
     const handle = hDragRef.current;
     if (!handle) return;
@@ -190,102 +335,437 @@ export function PairDetailClient({ pool, poolAddress }: PairDetailClientProps) {
     };
   }, []);
 
+  // Match the chart height to the right-hand info column (Overview / Safety /
+  // Links / Holders / Whales). The column's natural content height is measured
+  // from an inner wrapper (independent of the chart), so switching tabs resizes
+  // the chart to fit without leaving empty space. Desktop (lg+) only; the
+  // compact My Nest widget already fills via flex.
   useEffect(() => {
-    setLoadingCandles(true);
-    fetch(
-      `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${interval}&limit=500`
-    )
-      .then((r) => (r.ok ? r.json() : []))
-      .then(setCandles)
-      .finally(() => setLoadingCandles(false));
+    if (compact) return;
+    const info = infoColRef.current;
+    const chartBox = chartBoxRef.current;
+    if (!info || !chartBox || typeof ResizeObserver === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const apply = () => {
+      if (!mq.matches) return;
+      // Chart chrome outside the canvas (header + padding). The info column's
+      // clientHeight is its visible box (capped by max-h), independent of the
+      // chart, so this converges without feeding back.
+      const overhead = chartBox.offsetHeight - chartHeightRef.current;
+      const target = Math.max(360, info.clientHeight - overhead);
+      setChartHeight((h) => (Math.abs(h - target) > 2 ? target : h));
+    };
+    const ro = new ResizeObserver(apply);
+    ro.observe(info);
+    apply();
+    mq.addEventListener("change", apply);
+    return () => {
+      ro.disconnect();
+      mq.removeEventListener("change", apply);
+    };
+  }, [compact]);
+
+  // In stacked multi-chart cells, size the canvas to the cell when the token
+  // overview is collapsed so the chart fills the lane instead of a fixed 300px.
+  useEffect(() => {
+    if (!stacked || !compact) return;
+    const chartBox = chartBoxRef.current;
+    if (!chartBox || typeof ResizeObserver === "undefined") return;
+    const apply = () => {
+      if (!overviewCollapsed) {
+        setChartHeight((h) => (h === 220 ? h : 220));
+        return;
+      }
+      // Header (~36px) + padding (~8px) around the canvas.
+      const target = Math.max(140, chartBox.clientHeight - 44);
+      setChartHeight((h) => (Math.abs(h - target) > 2 ? target : h));
+    };
+    const ro = new ResizeObserver(apply);
+    ro.observe(chartBox);
+    apply();
+    return () => ro.disconnect();
+  }, [stacked, compact, overviewCollapsed]);
+
+  const fetchCandles = useCallback(async () => {
+    try {
+      if (candlesFirstLoad.current) setLoadingCandles(true);
+      // First paint uses the cached BFF path (no live=1); subsequent polls go live.
+      const live = candlesFirstLoad.current ? "" : "&live=1";
+      const r = await fetch(
+        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${interval}&limit=1000${live}`,
+        candlesFirstLoad.current ? undefined : { cache: "no-store" },
+      );
+      if (r.ok) {
+        const data = await r.json();
+        if (Array.isArray(data)) setCandles(data);
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setLoadingCandles(false);
+      candlesFirstLoad.current = false;
+    }
   }, [pool.pool_name, interval]);
 
-  useEffect(() => {
-    setLoadingTrades(true);
-    fetch(`/api/pair/${poolAddress}/trades?limit=50`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then(setTrades)
-      .finally(() => setLoadingTrades(false));
+  const loadOlderCandles = useCallback(async () => {
+    if (candles.length === 0) return;
+    const oldest = candles[0]!.time;
+    try {
+      const r = await fetch(
+        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${interval}&limit=500&to=${oldest - 1}`,
+      );
+      if (!r.ok) return;
+      const data = await r.json();
+      if (!Array.isArray(data) || data.length === 0) return;
+      setCandles((prev) => {
+        const byT = new Map<number, (typeof prev)[number]>();
+        for (const c of data) byT.set(c.time, c);
+        for (const c of prev) byT.set(c.time, c);
+        return [...byT.values()].sort((a, b) => a.time - b.time);
+      });
+    } catch {
+      /* ignore */
+    }
+  }, [candles, pool.pool_name, interval]);
+
+  const fetchTrades = useCallback(async () => {
+    try {
+      if (tradesFirstLoad.current) setLoadingTrades(true);
+      const r = await fetch(`/api/pair/${poolAddress}/trades?limit=200`, { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (!Array.isArray(data)) return;
+      const rows = dedupeTrades(data);
+
+      if (!tradesFirstLoad.current) {
+        const newFlash = new Set<string>();
+        for (const t of rows) {
+          const k = tradeRowKey(t);
+          if (!knownTradeKeys.current.has(k)) newFlash.add(k);
+        }
+        if (newFlash.size > 0) {
+          setFlashTradeKeys(newFlash);
+          setTimeout(() => setFlashTradeKeys(new Set()), 1200);
+        }
+      }
+
+      knownTradeKeys.current = new Set(rows.map(tradeRowKey));
+      tradesFirstLoad.current = false;
+      setTrades(rows);
+    } catch {
+      /* ignore */
+    } finally {
+      setLoadingTrades(false);
+    }
   }, [poolAddress]);
+
+  const fetchActivity = useCallback(async () => {
+    try {
+      const r = await fetch(`/api/pair/${poolAddress}/activity`, { cache: "no-store" });
+      if (r.ok) setActivity(await r.json());
+    } catch {
+      /* ignore */
+    }
+  }, [poolAddress]);
+
+  const fetchStats = useCallback(async () => {
+    try {
+      const r = await fetch(`/api/pair/${poolAddress}/stats`, { cache: "no-store" });
+      if (r.ok) setStats(await r.json());
+    } catch {
+      /* ignore */
+    }
+  }, [poolAddress]);
+
+  const fetchPool = useCallback(async () => {
+    try {
+      const r = await fetch(`/api/pair/${poolAddress}?live=1`, { cache: "no-store" });
+      if (r.ok) {
+        const data = await r.json();
+        if (data?.pool_name) setPool(data);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [poolAddress]);
+
+  useEffect(() => {
+    candlesFirstLoad.current = true;
+  }, [pool.pool_name, interval]);
+
+  usePoll(fetchCandles, { intervalMs: PAIR_LIVE_MS.candles });
+  usePoll(fetchTrades, { intervalMs: PAIR_LIVE_MS.trades });
+  usePoll(fetchActivity, { intervalMs: PAIR_LIVE_MS.activity });
+  usePoll(fetchStats, { intervalMs: PAIR_LIVE_MS.activity });
+  usePoll(fetchPool, { intervalMs: PAIR_LIVE_MS.pool });
+
+  // Project token for holders = non-quote side (token0 in our DexScreener mapping).
+  const holdersTokenAddress =
+    holdersTokenOverride ??
+    pool.token0_asset_id ??
+    (pool.token0.startsWith("0x") ? pool.token0 : null);
+
+  // Show the tabbed insights panel (Overview / Safety / Links / Holders / Whales)
+  // on full pages and the single chart widget; not in the multi-chart grid cells.
+  const showMarketInsights = (!compact || showInsights) && !!holdersTokenAddress;
+
+  // Collapsible right-hand overview (compact multi-chart usage). When collapsed
+  // the chart column expands to fill the freed width.
+  const canToggleOverview = compact && overviewCollapsible;
+  const overviewHidden = canToggleOverview && overviewCollapsed;
+  const toggleOverview = useCallback(() => {
+    setOverviewCollapsed((c) => !c);
+    // Let the chart re-measure once the new layout settles.
+    requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  }, []);
+
+  useEffect(() => {
+    if (bottomTab !== "traders") return;
+    let cancelled = false;
+    setLoadingTraders(true);
+    fetch(`/api/pair/${poolAddress}/top-traders?limit=50&sort=volume`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !Array.isArray(data)) return;
+        setTopTraders(data);
+      })
+      .catch(() => {
+        if (!cancelled) setTopTraders([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingTraders(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bottomTab, poolAddress]);
+
+  useEffect(() => {
+    if (bottomTab !== "holders" || !holdersTokenAddress) return;
+    let cancelled = false;
+    setLoadingHolders(true);
+    fetch(
+      `/api/token/${encodeURIComponent(holdersTokenAddress)}/holders?limit=50`
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (data: {
+          holders?: HolderRow[];
+          holder_count?: number | null;
+        } | null) => {
+          if (cancelled || !data) return;
+          setHolders(Array.isArray(data.holders) ? data.holders : []);
+          setHolderCount(
+            typeof data.holder_count === "number" ? data.holder_count : null
+          );
+        }
+      )
+      .catch(() => {
+        if (!cancelled) {
+          setHolders([]);
+          setHolderCount(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHolders(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bottomTab, holdersTokenAddress]);
 
   // Shared global token image cache
   const pairAssetIds = useMemo(() => {
     const toAssetId = (raw: string) => raw.replace(/\$/g, "/");
-    const id0 = pool.token0_asset_id || toAssetId(pool.token0);
-    const id1 = pool.token1_asset_id || toAssetId(pool.token1);
-    return [id0, id1].filter(Boolean);
-  }, [pool.token0, pool.token1, pool.token0_asset_id, pool.token1_asset_id]);
+    // Extract asset IDs from pool_name as a reliable fallback.
+    // pool_name format: "token0$path/token1$path/fee"
+    const poolParts = pool.pool_name.split("/");
+    const fromPoolName0 = poolParts[0] ? toAssetId(poolParts[0]) : null;
+    const fromPoolName1 = poolParts[1] ? toAssetId(poolParts[1]) : null;
+    // token0/token1 from overview may be display names (e.g. "MoonLauncher")
+    // so only use them if they contain '$' (indicating a full token path)
+    const fromField0 = pool.token0.includes("$") ? toAssetId(pool.token0) : null;
+    const fromField1 = pool.token1.includes("$") ? toAssetId(pool.token1) : null;
+    const id0 = pool.token0_asset_id || fromField0 || fromPoolName0;
+    const id1 = pool.token1_asset_id || fromField1 || fromPoolName1;
+    return [id0, id1].filter(Boolean) as string[];
+  }, [pool.pool_name, pool.token0, pool.token1, pool.token0_asset_id, pool.token1_asset_id]);
   const tokenImages = useTokenImages(pairAssetIds);
 
-  // Fetch 24h price change
-  useEffect(() => {
-    const id = pool.token0_asset_id || pool.token0;
-    fetch(`/api/price-changes?ids=${encodeURIComponent(id)}`)
-      .then((r) => (r.ok ? r.json() : {}))
-      .then((data: Record<string, number>) => {
-        const val = Object.values(data)[0];
-        if (typeof val === "number") setChange24h(val);
-      })
-      .catch(() => {});
-  }, [pool.token0_asset_id, pool.token0]);
+  // ── Pair reversal: auto-reverse GALA pairs, with manual toggle ──
+  const rawSymbol0 = tokenDisplayName(pool.token0);
+  const rawSymbol1 = tokenDisplayName(pool.token1);
+  const autoReverse = shouldReversePair(rawSymbol0, rawSymbol1);
+  const [manualFlip, setManualFlip] = useState(false);
+  const reversed = manualFlip ? !autoReverse : autoReverse;
 
-  const symbol0 = tokenDisplayName(pool.token0);
-  const symbol1 = tokenDisplayName(pool.token1);
-  const tvl = toNum(pool.tvl_usd);
-  const vol24h = toNum(pool.volume_24h_usd);
-  const vol7d = toNum(pool.volume_7d_usd);
-  const price = toNum(pool.price_token1_per_token0);
-  const r0 = toNum(pool.token0_amount);
-  const r1 = toNum(pool.token1_amount);
-  const liq = toNum(pool.liquidity);
+  const symbol0 = reversed ? rawSymbol1 : rawSymbol0;
+  const symbol1 = reversed ? rawSymbol0 : rawSymbol1;
+  const rawPrice = toNum(pool.price_token1_per_token0);
+  const price = reversed && rawPrice != null && rawPrice > 0 ? 1 / rawPrice : rawPrice;
   const feePct = (pool.fee / 10000).toFixed(pool.fee % 1000 === 0 ? 1 : 2);
+  // Use the same reliable asset ID derivation as pairAssetIds
+  const rawAssetId0 = pairAssetIds[0] ?? pool.token0.replace(/\$/g, "/");
+  const rawAssetId1 = pairAssetIds[1] ?? pool.token1.replace(/\$/g, "/");
+  const assetId0 = reversed ? rawAssetId1 : rawAssetId0;
+  const assetId1 = reversed ? rawAssetId0 : rawAssetId1;
+  const rawImg0 = pool.token0_image || tokenImages[rawAssetId0]?.image || null;
+  const rawImg1 = pool.token1_image || tokenImages[rawAssetId1]?.image || null;
+  const img0 = reversed ? rawImg1 : rawImg0;
+  const img1 = reversed ? rawImg0 : rawImg1;
 
-  const apr = toNum(pool.apr_24h);
-  const assetId0 = pool.token0_asset_id || pool.token0.replace(/\$/g, "/");
-  const assetId1 = pool.token1_asset_id || pool.token1.replace(/\$/g, "/");
-  const img0 = pool.token0_image || tokenImages[assetId0]?.image || null;
-  const img1 = pool.token1_image || tokenImages[assetId1]?.image || null;
+  useEffect(() => {
+    if (compact) return;
+    setPairRoom({ id: poolAddress, label: `${symbol0} / ${symbol1}` });
+    return () => setPairRoom(null);
+  }, [compact, poolAddress, setPairRoom, symbol0, symbol1]);
 
-  // Build a pump.gala.fun link for launchpad tokens (token path contains eth: or client:)
-  const pumpBaseUrl = "https://pump.gala.fun/token/";
-  const token0PumpLink = pool.token0.includes("$") && (pool.token0.includes("eth:") || pool.token0.includes("client:"))
-    ? `${pumpBaseUrl}${encodeURIComponent(pool.token0)}` : null;
-  const token1PumpLink = pool.token1.includes("$") && (pool.token1.includes("eth:") || pool.token1.includes("client:"))
-    ? `${pumpBaseUrl}${encodeURIComponent(pool.token1)}` : null;
+  const spotUsd = useMemo(() => {
+    const poolExt = pool as { price_usd?: string | number | null };
+    let usd = toNum(poolExt.price_usd);
+    if ((usd == null || usd <= 0) && price != null && price > 0) {
+      const quoteUsd = tokenImages[assetId1]?.price_usd ?? null;
+      if (quoteUsd != null && quoteUsd > 0) usd = price * quoteUsd;
+    }
+    if (usd == null || usd <= 0) {
+      usd = tokenImages[assetId0]?.price_usd ?? null;
+    }
+    return usd != null && usd > 0 ? usd : null;
+  }, [pool, price, tokenImages, assetId0, assetId1]);
+
+  const walletMeta = useMemo(() => buildWalletTradeMeta(trades), [trades]);
+
+  const fetchPriceChange = useCallback(async () => {
+    try {
+      const r = await fetch(`/api/price-changes?ids=${encodeURIComponent(assetId0)}`, {
+        cache: "no-store",
+      });
+      if (!r.ok) return;
+      const data = (await r.json()) as Record<string, number>;
+      const val = Object.values(data)[0];
+      if (typeof val === "number") setChange24h(val);
+    } catch {
+      /* ignore */
+    }
+  }, [assetId0]);
+
+  usePoll(fetchPriceChange, { intervalMs: PAIR_LIVE_MS.priceChange });
+  usePoll(() => setAgeTick((n) => n + 1), {
+    intervalMs: PAIR_LIVE_MS.ageTick,
+    immediate: false,
+    enabled: bottomTab === "swaps",
+  });
+
+  // Shared pair controls (Favorite / Reverse / Fee / address copies) reused by
+  // the standalone pair-page header and the embedded token-page controls bar.
+  const pairControls = (
+    <>
+      <button
+        type="button"
+        onClick={() => toggleFavorite(pool.pool_name)}
+        className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+          favorited
+            ? "border-amber-500/40 bg-amber-500/10 text-amber-400 hover:border-amber-500/60"
+            : "border-border text-muted-foreground hover:text-amber-400 hover:border-amber-500/40"
+        }`}
+        title={favorited ? "Remove from favorites" : "Add to favorites"}
+        aria-label={favorited ? "Remove from favorites" : "Add to favorites"}
+        aria-pressed={favorited}
+      >
+        <svg
+          className="h-3.5 w-3.5"
+          viewBox="0 0 24 24"
+          fill={favorited ? "currentColor" : "none"}
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+        </svg>
+        <span>{favorited ? "Favorited" : "Favorite"}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setManualFlip((f) => !f)}
+        className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-[10px] text-muted-foreground transition-colors hover:text-primary hover:border-primary/40"
+        title="Reverse pair direction"
+      >
+        <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4" />
+        </svg>
+        <span>Reverse</span>
+      </button>
+      <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+        Fee {feePct}%
+      </span>
+      {pool.pool_hash && (
+        <CopyBtn text={pool.pool_hash} label={`Pool ${pool.pool_hash.slice(0, 8)}…`} />
+      )}
+      <CopyBtn text={tokenImages[assetId0]?.asset_address || assetId0} label={`${symbol0} Address`} />
+      <CopyBtn text={tokenImages[assetId1]?.asset_address || assetId1} label={`${symbol1} Address`} />
+    </>
+  );
 
   return (
-    <div className="space-y-4">
-      {/* Header */}
-      <div className="flex flex-wrap items-center gap-3">
-        <Link href="/" className="text-muted-foreground hover:text-primary text-sm transition-colors">
-          ← Pairs
-        </Link>
-        <h1 className="text-xl font-bold">
-          {symbol0} / {symbol1}
-        </h1>
-        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-          Fee {feePct}%
-        </span>
-        {pool.pool_hash && (
-          <CopyBtn text={pool.pool_hash} label={`Pool ${pool.pool_hash.slice(0, 8)}…`} />
-        )}
-        <CopyBtn text={pool.token0} label={`${symbol0} Address`} />
-        <CopyBtn text={pool.token1} label={`${symbol1} Address`} />
-      </div>
+    <div className={compact ? "flex h-full min-h-0 flex-col" : "space-y-4"}>
+      {!embedded && (
+        <div className="flex flex-wrap items-center gap-3">
+          <Link href="/screener" className="text-muted-foreground hover:text-primary text-sm transition-colors">
+            ← Nest Screener
+          </Link>
+          <h1 className="text-xl font-bold">
+            {symbol0} / {symbol1}
+          </h1>
+          {pairControls}
+        </div>
+      )}
 
-      {/* Chart + Info panel side by side */}
-      <div className="flex gap-0 flex-col lg:flex-row">
+      {embedded && showPairControls && (
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-sm font-semibold text-foreground">
+            {symbol0} / {symbol1}
+          </span>
+          {pairControls}
+        </div>
+      )}
+
+      {/* Chart + Info panel — side by side, or stacked (narrow multi cells) */}
+      <div
+        className={
+          stacked
+            ? `flex min-h-0 flex-1 flex-col gap-2 ${
+                overviewHidden ? "overflow-hidden" : "overflow-y-auto"
+              }`
+            : `flex gap-0 flex-col lg:flex-row ${compact ? "min-h-0 flex-1 lg:items-stretch" : "lg:items-start"}`
+        }
+      >
         {/* Chart card + horizontal drag handle */}
-        <div ref={chartBoxRef} className="flex min-w-0" style={{ flex: "0 0 75%" }}>
-          <div className="flex-1 min-w-0 rounded-lg border border-border bg-card">
-            <div className="flex items-center justify-between px-3 py-2 border-b border-border">
+        <div
+          ref={chartBoxRef}
+          className={`flex min-w-0 ${
+            stacked
+              ? overviewHidden
+                ? "w-full min-h-0 flex-1"
+                : "w-full shrink-0"
+              : ""
+          } ${compact ? "min-h-0" : ""}`}
+          style={stacked ? undefined : { flex: overviewHidden ? "1 1 0%" : compact ? "0 0 75%" : "1 1 0%" }}
+        >
+          <div
+            className={`flex-1 min-w-0 rounded-lg border border-border bg-card ${
+              compact ? "flex min-h-0 flex-col overflow-hidden" : ""
+            }`}
+          >
+            <div className="flex shrink-0 items-center justify-between px-3 py-2 border-b border-border">
               <span className="text-xs font-medium text-muted-foreground">Price chart</span>
-              <div className="flex gap-1">
+              <div className="flex items-center gap-1">
                 {INTERVALS.map((i) => (
                   <button
                     key={i}
+                    type="button"
                     onClick={() => setInterval(i)}
-                    className={`rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    className={`rgl-no-drag rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
                       interval === i
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground"
@@ -294,216 +774,233 @@ export function PairDetailClient({ pool, poolAddress }: PairDetailClientProps) {
                     {i.toUpperCase()}
                   </button>
                 ))}
+                {canToggleOverview ? (
+                  <button
+                    type="button"
+                    onClick={toggleOverview}
+                    className={
+                      stacked
+                        ? "rgl-no-drag ml-1 inline-flex h-6 items-center gap-1 rounded-xl bg-primary px-2.5 text-[10px] font-semibold text-primary-foreground transition-opacity hover:opacity-90"
+                        : `rgl-no-drag ml-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            overviewHidden
+                              ? "text-muted-foreground/70 hover:bg-muted hover:text-foreground"
+                              : "bg-primary/15 text-primary hover:bg-primary/25"
+                          }`
+                    }
+                    title={overviewHidden ? "Show token info" : "Hide token info"}
+                    aria-label={overviewHidden ? "Show token info" : "Hide token info"}
+                    aria-pressed={!overviewHidden}
+                  >
+                    {stacked ? (
+                      <>
+                        Info
+                        <svg
+                          className={`h-3 w-3 transition-transform ${overviewHidden ? "" : "rotate-180"}`}
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden
+                        >
+                          <path d="M6 9l6 6 6-6" />
+                        </svg>
+                      </>
+                    ) : (
+                      <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <line x1="15" y1="4" x2="15" y2="20" />
+                        {overviewHidden ? (
+                          <path d="M9 9l3 3-3 3" />
+                        ) : (
+                          <path d="M12 9l-3 3 3 3" />
+                        )}
+                      </svg>
+                    )}
+                  </button>
+                ) : null}
               </div>
             </div>
-            <div className="p-1">
+            <div className="p-1 shrink-0">
               {loadingCandles ? (
                 <div className="animate-pulse rounded bg-muted/30" style={{ height: chartHeight }} />
               ) : (
-                <PriceChart data={candles} height={chartHeight} onHeightChange={setChartHeight} />
+                <PriceChart
+                  data={reversed ? invertCandles(candles) : candles}
+                  height={chartHeight}
+                  onHeightChange={setChartHeight}
+                  onNeedOlder={loadOlderCandles}
+                />
               )}
             </div>
+
+            {/* Compact mode: recent trades fill the space under the chart
+                (omitted in stacked multi cells, where the panel sits below). */}
+            {compact && !stacked ? (
+              <div className="flex min-h-0 flex-1 flex-col border-t border-border">
+                <div className="flex shrink-0 items-center justify-between px-3 py-1.5">
+                  <span className="text-[11px] font-semibold text-foreground">Recent trades</span>
+                  <span className="relative flex h-1.5 w-1.5">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-400 opacity-75" />
+                    <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-green-500" />
+                  </span>
+                </div>
+                <div className="min-h-[140px] flex-1 overflow-y-auto">
+                  {loadingTrades ? (
+                    <div className="h-24 animate-pulse bg-muted/20" />
+                  ) : trades.length === 0 ? (
+                    <p className="px-3 py-4 text-center text-[11px] text-muted-foreground">No recent trades</p>
+                  ) : (
+                    <table className="w-full text-[11px]">
+                      <thead className="sticky top-0 bg-card">
+                        <tr className="border-b border-border text-[9px] uppercase tracking-wider text-muted-foreground">
+                          <th className="px-2 py-1.5 text-left font-medium">Age</th>
+                          <th className="px-2 py-1.5 text-left font-medium">Type</th>
+                          <th className="px-2 py-1.5 text-right font-medium">USD</th>
+                          <th className="px-2 py-1.5 text-right font-medium">{symbol0}</th>
+                          <th className="px-2 py-1.5 text-right font-medium">Price</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/30">
+                        {trades.slice(0, 40).map((t, i) => {
+                          const rawAmt0 = toNum(t.swap_token_0_amt);
+                          const rawAmt1 = toNum(t.swap_token_1_amt);
+                          const baseAmt = reversed ? rawAmt1 : rawAmt0;
+                          const isBuy =
+                            t.tx_subtype === "buy" || t.tx_subtype === "sell"
+                              ? t.tx_subtype === "buy"
+                              : baseAmt != null && baseAmt > 0;
+                          const usd = toNum(t.usd_volume);
+                          let priceUsd = toNum(t.price_usd);
+                          if (priceUsd == null && usd != null && baseAmt != null) {
+                            const baseAbs = Math.abs(baseAmt);
+                            if (baseAbs > 0) priceUsd = usd / baseAbs;
+                          }
+                          const amt0 = reversed ? rawAmt1 : rawAmt0;
+                          return (
+                            <tr key={tradeRowKey(t) || `${t.tx_number}-${i}`} className="hover:bg-muted/30">
+                              <td className="whitespace-nowrap px-2 py-1 text-muted-foreground">
+                                {t.created_at ? timeAgo(t.created_at) : "—"}
+                              </td>
+                              <td className="px-2 py-1">
+                                <span className={`font-medium ${isBuy ? "text-green-400" : "text-red-400"}`}>
+                                  {isBuy ? "Buy" : "Sell"}
+                                </span>
+                              </td>
+                              <td className="whitespace-nowrap px-2 py-1 text-right tabular-nums text-foreground">
+                                {usd != null ? formatUsd(usd) : "—"}
+                              </td>
+                              <td className="whitespace-nowrap px-2 py-1 text-right tabular-nums text-foreground">
+                                {formatAmt(amt0)}
+                              </td>
+                              <td
+                                className={`whitespace-nowrap px-2 py-1 text-right tabular-nums font-medium ${
+                                  isBuy ? "text-green-400" : "text-red-400"
+                                }`}
+                              >
+                                {formatTokenPrice(priceUsd)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            ) : null}
           </div>
-          {/* Horizontal drag handle */}
+          {/* Horizontal drag handle (not shown when stacked) */}
           <div
             ref={hDragRef}
-            className="hidden lg:flex w-2 cursor-col-resize items-center justify-center hover:bg-primary/20 transition-colors"
+            className={`${stacked || overviewHidden ? "hidden" : "hidden lg:flex"} w-2 cursor-col-resize items-center justify-center hover:bg-primary/20 transition-colors`}
             title="Drag to resize horizontally"
           >
             <div className="h-10 w-[2px] rounded-full bg-muted-foreground/30" />
           </div>
         </div>
 
-        {/* Stats sidebar — 3 sections */}
-        <div className="flex-1 min-w-[280px] flex flex-col gap-3">
-
-          {/* ── Section 1: Price & Market ── */}
-          <div className="rounded-lg border border-border bg-card flex-1">
-            {/* Token pair hero */}
-            <div className="px-4 pt-5 pb-4 flex items-center gap-4">
-              <div className="flex items-center -space-x-3">
-                {img0 ? (
-                  <Image src={img0} alt={symbol0} width={48} height={48} className="rounded-full border-2 border-primary/30 z-10 ring-2 ring-card" />
-                ) : (
-                  <div className="h-12 w-12 rounded-full bg-gradient-to-br from-primary/30 to-primary/10 border-2 border-primary/30 flex items-center justify-center text-lg font-bold text-primary z-10 ring-2 ring-card">{symbol0[0]}</div>
-                )}
-                {img1 ? (
-                  <Image src={img1} alt={symbol1} width={48} height={48} className="rounded-full border-2 border-primary/30 ring-2 ring-card" />
-                ) : (
-                  <div className="h-12 w-12 rounded-full bg-gradient-to-br from-primary/30 to-primary/10 border-2 border-primary/30 flex items-center justify-center text-lg font-bold text-primary ring-2 ring-card">{symbol1[0]}</div>
-                )}
-              </div>
-              <div className="flex-1 min-w-0">
-                <div className="text-lg font-bold text-foreground leading-tight">{symbol0} / {symbol1}</div>
-                <div className="text-[11px] text-muted-foreground mt-0.5">Fee {feePct}%</div>
-              </div>
-            </div>
-
-            {/* 24H Change — big & prominent */}
-            <div className={`mx-4 mb-3 rounded-lg px-4 py-3 flex items-center justify-between ${
-              change24h == null
-                ? "bg-muted/20 border border-border/50"
-                : change24h >= 0
-                  ? "bg-green-500/10 border border-green-500/20"
-                  : "bg-red-500/10 border border-red-500/20"
-            }`}>
-              <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">24H Change</span>
-              <span className={`text-2xl font-black tabular-nums ${
-                change24h == null ? "text-muted-foreground" : change24h >= 0 ? "text-green-400" : "text-red-400"
-              }`}>
-                {change24h == null ? "—" : `${change24h >= 0 ? "+" : ""}${change24h.toFixed(2)}%`}
-              </span>
-            </div>
-
-            {/* Price */}
-            <div className="px-4 py-3 border-t border-border/50">
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground block mb-1">Price</span>
-              <span className="text-xl font-bold tabular-nums text-foreground leading-tight">
-                {price != null && price > 0
-                  ? (price >= 1 ? price.toFixed(4) : price.toFixed(8))
-                  : "—"}
-                <span className="text-xs text-muted-foreground font-normal ml-1.5">{symbol1}</span>
-              </span>
-            </div>
-
-            {/* Token details */}
-            <div className="border-t border-border/50 grid grid-cols-2 gap-px bg-border/20">
-              <div className="bg-card px-4 py-3 flex items-center gap-2">
-                {img0 ? (
-                  <Image src={img0} alt={symbol0} width={20} height={20} className="rounded-full" />
-                ) : (
-                  <div className="h-5 w-5 rounded-full bg-primary/20 flex items-center justify-center text-[9px] font-bold text-primary">{symbol0[0]}</div>
-                )}
-                <div className="min-w-0">
-                  <span className="text-[10px] text-muted-foreground block">{symbol0}</span>
-                  <span className="text-[9px] font-mono text-muted-foreground/50 truncate block">{truncAddr(pool.token0)}</span>
-                </div>
-                <button
-                  onClick={() => navigator.clipboard.writeText(pool.token0)}
-                  className="ml-auto text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
-                  title={`Copy ${symbol0} address`}
-                >
-                  <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
-                </button>
-              </div>
-              <div className="bg-card px-4 py-3 flex items-center gap-2">
-                {img1 ? (
-                  <Image src={img1} alt={symbol1} width={20} height={20} className="rounded-full" />
-                ) : (
-                  <div className="h-5 w-5 rounded-full bg-primary/20 flex items-center justify-center text-[9px] font-bold text-primary">{symbol1[0]}</div>
-                )}
-                <div className="min-w-0">
-                  <span className="text-[10px] text-muted-foreground block">{symbol1}</span>
-                  <span className="text-[9px] font-mono text-muted-foreground/50 truncate block">{truncAddr(pool.token1)}</span>
-                </div>
-                <button
-                  onClick={() => navigator.clipboard.writeText(pool.token1)}
-                  className="ml-auto text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
-                  title={`Copy ${symbol1} address`}
-                >
-                  <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
-                </button>
-              </div>
-            </div>
-
-            {/* Pool hash */}
-            {pool.pool_hash && (
-              <div className="border-t border-border/50 px-4 py-2 flex items-center justify-between">
-                <span className="text-[10px] text-muted-foreground">Pool Hash</span>
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[9px] font-mono text-muted-foreground/50">{truncAddr(pool.pool_hash)}</span>
-                  <button
-                    onClick={() => navigator.clipboard.writeText(pool.pool_hash!)}
-                    className="text-muted-foreground/40 hover:text-primary transition-colors"
-                    title="Copy Pool Hash"
-                  >
-                    <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Links & Socials */}
-            <div className="border-t border-border/50 px-4 py-3">
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium block mb-2">Links &amp; Socials</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {token0PumpLink && (
-                  <a href={token0PumpLink} target="_blank" rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-[10px] text-muted-foreground transition-colors hover:text-primary hover:border-primary/40">
-                    <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M6 3v12l6-3 6 3V3H6z" /></svg>
-                    {symbol0} on Pump
-                  </a>
-                )}
-                {token1PumpLink && (
-                  <a href={token1PumpLink} target="_blank" rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-[10px] text-muted-foreground transition-colors hover:text-primary hover:border-primary/40">
-                    <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M6 3v12l6-3 6 3V3H6z" /></svg>
-                    {symbol1} on Pump
-                  </a>
-                )}
-                <a href="https://galascan.gala.com" target="_blank" rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-[10px] text-muted-foreground transition-colors hover:text-primary hover:border-primary/40">
-                  <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="11" cy="11" r="8" /><path d="M21 21l-4.35-4.35" /></svg>
-                  GalaScan
-                </a>
-                <a href="https://swap.gala.com" target="_blank" rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-[10px] text-muted-foreground transition-colors hover:text-primary hover:border-primary/40">
-                  <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4" /></svg>
-                  Trade on DEX
-                </a>
-                <span className="text-[9px] text-muted-foreground/40 italic ml-1">More socials coming soon</span>
-              </div>
-            </div>
-          </div>
-
-          {/* ── Section 2: Pool Stats ── */}
-          <div className="rounded-lg border border-border bg-card">
-            <div className="px-4 py-2 border-b border-border">
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">Pool Stats</span>
-            </div>
-            <div className="grid grid-cols-2 gap-px bg-border/30">
-              <StatCell label="24H Volume" value={formatUsd(vol24h)} highlight />
-              <StatCell label="7D Volume" value={formatUsd(vol7d)} highlight />
-              <StatCell label="TVL" value={formatUsd(tvl)} highlight />
-              <StatCell label="APR (24H)" value={apr != null ? `${apr.toFixed(2)}%` : "—"} highlight />
-              <StatCell label="Fee Tier" value={`${feePct}%`} />
-              <StatCell label="Liquidity" value={liq != null && liq > 0 ? formatNumber(liq) : "—"} />
-            </div>
-          </div>
-
-          {/* ── Section 3: Reserves ── */}
-          <div className="rounded-lg border border-border bg-card">
-            <div className="px-4 py-2 border-b border-border">
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">Reserves</span>
-            </div>
-            <div className="grid grid-cols-2 gap-px bg-border/30">
-              <StatCell label={`Pooled ${symbol0}`} value={formatNumber(r0)} />
-              <StatCell label={`Pooled ${symbol1}`} value={formatNumber(r1)} />
-            </div>
-            {r0 != null && r1 != null && (r0 + r1) > 0 && (
-              <div className="px-4 py-2.5 border-t border-border/50">
-                <div className="flex justify-between text-[10px] text-muted-foreground mb-1">
-                  <span>{symbol0} ({((r0 / (r0 + r1)) * 100).toFixed(1)}%)</span>
-                  <span>{symbol1} ({((r1 / (r0 + r1)) * 100).toFixed(1)}%)</span>
-                </div>
-                <div className="h-1.5 rounded-full bg-muted/30 overflow-hidden flex">
-                  <div className="bg-primary/70 rounded-l-full" style={{ width: `${Math.min(95, Math.max(5, (r0 / (r0 + r1)) * 100))}%` }} />
-                  <div className="bg-primary/30 flex-1 rounded-r-full" />
-                </div>
-              </div>
-            )}
-            {pool.updated_at && (
-              <div className="border-t border-border/50 flex items-center justify-between px-4 py-2">
-                <span className="text-[10px] uppercase tracking-wider text-muted-foreground">Last Updated</span>
-                <span className="text-xs tabular-nums text-muted-foreground">{timeAgo(String(pool.updated_at))}</span>
-              </div>
-            )}
-          </div>
-
+        {/* Market stats (+ Nest Swap on full pair/token pages) */}
+        <div
+          ref={infoColRef}
+          className={`${overviewHidden ? "hidden" : ""} ${
+            stacked
+              ? "w-full shrink-0"
+              : compact
+              ? showMarketInsights
+                ? "flex min-h-0 min-w-[280px] flex-1 flex-col overflow-hidden"
+                : "min-w-[280px] flex-1 overflow-y-auto"
+              : "flex w-full flex-col gap-3 lg:w-[400px] lg:shrink-0 lg:max-h-[calc(100vh-7rem)] lg:overflow-y-auto"
+          }`}
+        >
+          {!compact &&
+          (() => {
+            // Prefill the swap output with the token being viewed. Prefer the
+            // explicit page token (token pages), then the displayed base token's
+            // resolved contract, then the raw base asset id — first valid wins.
+            const isAddr = (v?: string | null): v is string =>
+              !!v && /^0x[a-fA-F0-9]{40}$/.test(v.trim());
+            const outAddr = [
+              baseTokenInfo?.assetId,
+              tokenImages[assetId0]?.asset_address,
+              assetId0,
+            ]
+              .map((c) => c?.trim())
+              .find(isAddr);
+            return (
+              <SwapClient
+                initialTokenOut={
+                  outAddr ? { chainId: ROBINHOOD_CHAIN_ID, address: outAddr } : undefined
+                }
+              />
+            );
+          })()}
+          {(() => {
+            const marketPanel = (
+              <PairMarketPanel
+                pool={pool}
+                symbol0={symbol0}
+                symbol1={symbol1}
+                assetId0={assetId0}
+                assetId1={assetId1}
+                img0={img0}
+                img1={img1}
+                priceNative={price}
+                change24h={change24h}
+                candles={candles}
+                activity={activity}
+                stats={stats}
+                tokenImages={tokenImages}
+                baseTokenInfo={baseTokenInfo}
+                feePct={feePct}
+                onOpenHolders={() => setBottomTab("holders")}
+              />
+            );
+            // On full pages (and the single chart widget), the market stats
+            // become the default "Overview" tab of the insights panel so the
+            // familiar data stays front-and-center with the extra tabs alongside.
+            // Elsewhere (e.g. the multi-chart grid) show the panel on its own.
+            if (!showMarketInsights || !holdersTokenAddress) return marketPanel;
+            return (
+              <ChartInsightsPanel
+                overview={marketPanel}
+                fill={compact}
+                tokenAddress={holdersTokenAddress}
+                poolAddress={poolAddress}
+                pairHash={pool.pool_hash}
+                symbol={symbol0}
+                tvlUsd={toNum(pool.tvl_usd)}
+                volume24hUsd={toNum(pool.volume_24h_usd)}
+                reversed={reversed}
+              />
+            );
+          })()}
         </div>
       </div>
 
       {/* Recent Swaps / Top Holders tabs */}
+      {!compact && (
       <div className="rounded-lg border border-border bg-card">
         <div className="flex items-center justify-between px-4 py-0 border-b border-border">
           <div className="flex items-center gap-0">
@@ -521,6 +1018,19 @@ export function PairDetailClient({ pool, poolAddress }: PairDetailClientProps) {
               )}
             </button>
             <button
+              onClick={() => setBottomTab("traders")}
+              className={`px-4 py-2.5 text-sm font-bold transition-colors relative ${
+                bottomTab === "traders"
+                  ? "text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Top Traders
+              {bottomTab === "traders" && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary rounded-t" />
+              )}
+            </button>
+            <button
               onClick={() => setBottomTab("holders")}
               className={`px-4 py-2.5 text-sm font-bold transition-colors relative ${
                 bottomTab === "holders"
@@ -533,12 +1043,42 @@ export function PairDetailClient({ pool, poolAddress }: PairDetailClientProps) {
                 <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary rounded-t" />
               )}
             </button>
+            <button
+              onClick={() => setBottomTab("nests")}
+              className={`px-4 py-2.5 text-sm font-bold transition-colors relative ${
+                bottomTab === "nests"
+                  ? "text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Nests
+              {bottomTab === "nests" && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary rounded-t" />
+              )}
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 py-2.5 pr-1">
+            <span className="relative flex h-2 w-2">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-400 opacity-75" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
+            </span>
+            <span className="text-[10px] text-muted-foreground">Live</span>
           </div>
         </div>
 
         {/* ─── Swaps tab content ─── */}
         {bottomTab === "swaps" && (
-          <div className="overflow-x-auto">
+          <div>
+            {/* Buy/sell flow for this token over a selectable window */}
+            <div className="px-4 pt-3">
+              <SwapFlowBar
+                trades={trades}
+                windowMs={flowWindowMs}
+                onWindowChange={setFlowWindowMs}
+                reversed={reversed}
+              />
+            </div>
+            <div className="overflow-x-auto">
             {loadingTrades ? (
               <div className="h-48 animate-pulse bg-muted/30" />
             ) : trades.length === 0 ? (
@@ -547,57 +1087,192 @@ export function PairDetailClient({ pool, poolAddress }: PairDetailClientProps) {
               <table className="screener-table w-full text-xs">
                 <thead>
                   <tr className="border-b border-border text-muted-foreground text-[10px] uppercase tracking-wider">
-                    <th className="px-4 py-2.5 text-left font-medium">Age</th>
-                    <th className="px-4 py-2.5 text-left font-medium">Type</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Amount 0</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Amount 1</th>
-                    <th className="px-4 py-2.5 text-right font-medium">USD</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Tx</th>
+                    <th className="px-3 py-2.5 text-left font-medium">Age</th>
+                    <th className="px-3 py-2.5 text-left font-medium">Type</th>
+                    <th className="px-3 py-2.5 text-center font-medium" title="Trade size tier">Size</th>
+                    <th className="px-3 py-2.5 text-right font-medium">USD</th>
+                    <th className="px-3 py-2.5 text-right font-medium">{symbol0}</th>
+                    <th className="px-3 py-2.5 text-right font-medium">{symbol1}</th>
+                    <th className="px-3 py-2.5 text-right font-medium">Price</th>
+                    <th className="px-3 py-2.5 text-right font-medium" title="Execution vs spot">Impact</th>
+                    <th className="px-3 py-2.5 text-left font-medium">Wallet</th>
+                    <th className="px-3 py-2.5 text-right font-medium">Block</th>
+                    <th className="px-3 py-2.5 text-right font-medium">Tx</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/40">
-                  {trades.slice(0, 30).map((t, i) => {
-                    const amt0 = toNum(t.swap_token_0_amt);
-                    const amt1 = toNum(t.swap_token_1_amt);
-                    const isBuy = amt0 != null && amt0 < 0;
+                  {trades.slice(0, 50).map((t, i) => {
+                    const rawAmt0 = toNum(t.swap_token_0_amt);
+                    const rawAmt1 = toNum(t.swap_token_1_amt);
+                    const amt0 = reversed ? rawAmt1 : rawAmt0;
+                    const amt1 = reversed ? rawAmt0 : rawAmt1;
+                    // Amounts are trader-centric: +base = received (buy), -base = sold.
+                    const baseAmt = reversed ? rawAmt1 : rawAmt0;
+                    const isBuy =
+                      t.tx_subtype === "buy" || t.tx_subtype === "sell"
+                        ? t.tx_subtype === "buy"
+                        : baseAmt != null && baseAmt > 0;
                     const usd = toNum(t.usd_volume);
+                    let priceUsd = toNum(t.price_usd);
+                    if (priceUsd == null && usd != null && baseAmt != null) {
+                      const baseAbs = Math.abs(baseAmt);
+                      if (baseAbs > 0) priceUsd = usd / baseAbs;
+                    }
+                    const sizeTier = tradeSizeTier(usd);
+                    const impact = priceImpactVsSpot(priceUsd, spotUsd, isBuy);
+                    const routed = isRoutedSwap(t);
+                    const wallet = traderWallet(t);
+                    const meta = wallet ? walletMeta.get(wallet.toLowerCase()) : undefined;
+                    const tags = walletTags(meta, routed);
                     const txHash = t.tx_number ?? "";
                     const txShort = txHash.length > 12
                       ? `${txHash.slice(0, 6)}…${txHash.slice(-4)}`
                       : txHash;
-                    const txUrl = `https://chainmeter.net/tx/index.html?tx=${encodeURIComponent(txHash)}`;
+                    const txUrl = explorerBase && txHash
+                      ? `${explorerBase}/tx/${encodeURIComponent(txHash)}`
+                      : null;
+                    const walletShort =
+                      wallet.length > 12
+                        ? `${wallet.slice(0, 6)}…${wallet.slice(-4)}`
+                        : wallet;
+                    const walletUrl =
+                      explorerBase && wallet
+                        ? `${explorerBase}/address/${encodeURIComponent(wallet)}`
+                        : null;
+                    const blockNum = t.block_number ?? null;
+                    const blockUrl =
+                      explorerBase && blockNum != null
+                        ? `${explorerBase}/block/${blockNum}`
+                        : null;
+                    const rowKey = tradeRowKey(t);
+                    const isNewTrade = flashTradeKeys.has(rowKey);
                     return (
-                      <tr key={`${txHash}-${i}`}>
-                        <td className="px-4 py-2.5 text-muted-foreground whitespace-nowrap">
+                      <tr key={rowKey || `${txHash}-${i}`} className={isNewTrade ? "animate-trade-flash" : ""}>
+                        <td className="px-3 py-2.5 text-muted-foreground whitespace-nowrap">
                           {t.created_at ? timeAgo(t.created_at) : "—"}
                         </td>
-                        <td className="px-4 py-2.5">
+                        <td className="px-3 py-2.5">
                           <span className={`inline-flex items-center gap-1 font-medium ${isBuy ? "text-green-400" : "text-red-400"}`}>
                             <span className={`inline-block h-1.5 w-1.5 rounded-full ${isBuy ? "bg-green-400" : "bg-red-400"}`} />
                             {isBuy ? "Buy" : "Sell"}
                           </span>
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
-                          {formatAmt(amt0)} <span className="text-muted-foreground text-[10px]">{symbol0}</span>
+                        <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                          {sizeTier ? (
+                            <span className="text-sm" title={`${sizeTier.label} (≥$${sizeTier.minUsd.toLocaleString()})`}>
+                              {sizeTier.emoji}
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
-                          {formatAmt(amt1)} <span className="text-muted-foreground text-[10px]">{symbol1}</span>
-                        </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums font-medium text-foreground whitespace-nowrap">
+                        <td className="px-3 py-2.5 text-right tabular-nums font-medium text-foreground whitespace-nowrap">
                           {usd != null ? formatUsd(usd) : "—"}
-                          <TradeSizeIcon usd={usd} />
                         </td>
-                        <td className="px-4 py-2.5 text-right">
+                        <td className="px-3 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                          {formatAmt(amt0)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                          {formatAmt(amt1)}
+                        </td>
+                        <td className={`px-3 py-2.5 text-right tabular-nums font-medium whitespace-nowrap ${isBuy ? "text-green-400" : "text-red-400"}`}>
+                          {formatTokenPrice(priceUsd)}
+                        </td>
+                        <td
+                          className={`px-3 py-2.5 text-right tabular-nums whitespace-nowrap text-[11px] ${
+                            impact == null
+                              ? "text-muted-foreground"
+                              : impact.unfavorable
+                                ? "text-red-400/90"
+                                : "text-green-400/90"
+                          }`}
+                          title={spotUsd != null ? `vs spot ${formatTokenPrice(spotUsd)}` : undefined}
+                        >
+                          {formatImpactBps(impact)}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          {wallet ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              {walletUrl ? (
+                                <a
+                                  href={walletUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="font-mono text-primary/80 hover:text-primary hover:underline"
+                                  title={wallet}
+                                >
+                                  {walletShort}
+                                </a>
+                              ) : (
+                                <span className="font-mono text-foreground" title={wallet}>
+                                  {walletShort}
+                                </span>
+                              )}
+                              <button
+                                onClick={() => navigator.clipboard.writeText(wallet)}
+                                className="text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
+                                title="Copy wallet address"
+                              >
+                                <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                </svg>
+                              </button>
+                              <Link
+                                href={nestWalletHref(wallet, { pair: poolAddress, token: assetId0 })}
+                                className="inline-flex shrink-0 items-center rounded border border-primary/25 bg-primary/5 px-1.5 py-0.5 text-[9px] font-semibold text-primary transition-colors hover:border-primary/40 hover:bg-primary/10"
+                                title="View wallet cluster in Nest bubble map"
+                              >
+                                Visit Nest
+                              </Link>
+                              {tags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className={`shrink-0 rounded border px-1 py-px text-[9px] font-medium leading-tight ${TAG_STYLES[tag] ?? TAG_STYLES.Repeat}`}
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+                          {blockNum != null ? (
+                            blockUrl ? (
+                              <a
+                                href={blockUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-mono text-primary/80 hover:text-primary hover:underline"
+                              >
+                                {blockNum.toLocaleString()}
+                              </a>
+                            ) : (
+                              <span className="font-mono text-muted-foreground">{blockNum.toLocaleString()}</span>
+                            )
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
                           <div className="inline-flex items-center gap-1.5 justify-end">
-                            <a
-                              href={txUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="font-mono text-primary/80 hover:text-primary hover:underline transition-colors"
-                              title={txHash}
-                            >
-                              {txShort}
-                            </a>
+                            {txUrl ? (
+                              <a
+                                href={txUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-mono text-primary/80 hover:text-primary hover:underline transition-colors"
+                                title={txHash}
+                              >
+                                {txShort}
+                              </a>
+                            ) : (
+                              <span className="font-mono text-muted-foreground" title={txHash}>
+                                {txShort}
+                              </span>
+                            )}
                             <button
                               onClick={() => navigator.clipboard.writeText(txHash)}
                               className="text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
@@ -613,85 +1288,219 @@ export function PairDetailClient({ pool, poolAddress }: PairDetailClientProps) {
                 </tbody>
               </table>
             )}
+            </div>
           </div>
         )}
 
-        {/* ─── Top Holders tab content (coming soon) ─── */}
+        {/* ─── Top Traders tab content ─── */}
+        {bottomTab === "traders" && (
+          <div className="overflow-x-auto">
+            {loadingTraders ? (
+              <div className="h-48 animate-pulse bg-muted/30" />
+            ) : topTraders.length === 0 ? (
+              <p className="text-muted-foreground text-sm p-4">
+                No trader stats yet — rollup backfill may still be running.
+              </p>
+            ) : (
+              <table className="screener-table w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border text-muted-foreground text-[10px] uppercase tracking-wider">
+                    <th className="px-4 py-2.5 text-left font-medium">#</th>
+                    <th className="px-4 py-2.5 text-left font-medium">Trader</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Bought</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Sold</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Volume</th>
+                    <th className="px-4 py-2.5 text-right font-medium">Txns</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/40">
+                  {topTraders.map((t, i) => {
+                    const short =
+                      t.trader.length > 12
+                        ? `${t.trader.slice(0, 6)}…${t.trader.slice(-4)}`
+                        : t.trader;
+                    return (
+                      <tr key={t.trader} className="hover:bg-muted/20">
+                        <td className="px-4 py-2.5 text-muted-foreground">{i + 1}</td>
+                        <td className="px-4 py-2.5 font-mono">
+                          <a
+                            href={`/nestmaps?address=${encodeURIComponent(t.trader)}`}
+                            className="text-primary hover:underline"
+                          >
+                            {short}
+                          </a>
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-emerald-500">
+                          {formatUsd(t.buyVolumeUsd)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-red-500">
+                          {formatUsd(t.sellVolumeUsd)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums font-medium">
+                          {formatUsd(t.totalVolumeUsd)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right tabular-nums text-muted-foreground">
+                          {t.buyCount + t.sellCount}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* ─── Top Holders tab content ─── */}
         {bottomTab === "holders" && (
-          <div className="flex flex-col items-center justify-center py-16 gap-4">
-            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-primary/10">
-              <svg className="h-7 w-7 text-primary/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                <circle cx="9" cy="7" r="4" />
-                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-              </svg>
-            </div>
-            <h3 className="text-sm font-bold text-foreground">Top Holders</h3>
-            <p className="text-xs text-muted-foreground text-center max-w-sm">
-              View token holder distribution, top wallets, and concentration metrics for this pair.
-            </p>
-            <span className="text-[10px] text-primary/70 border border-primary/30 rounded px-2 py-0.5">
-              Coming Soon
-            </span>
-            <p className="text-[10px] text-amber-300/70 mt-2 max-w-xs leading-snug">
-              Unlock by burning <span className="font-bold text-amber-300">$MOON</span>
-            </p>
+          <div className="overflow-x-auto">
+            {!holdersTokenAddress ? (
+              <p className="text-muted-foreground text-sm p-4">
+                Token address unavailable for this pair.
+              </p>
+            ) : loadingHolders ? (
+              <div className="h-48 animate-pulse bg-muted/30" />
+            ) : holders.length === 0 ? (
+              <p className="text-muted-foreground text-sm p-4">
+                No holders found.
+              </p>
+            ) : (
+              <>
+                {holderCount != null && (
+                  <div className="px-4 py-2 border-b border-border/50 text-[11px] text-muted-foreground">
+                    {holderCount.toLocaleString()} holders · showing top{" "}
+                    {holders.length}
+                  </div>
+                )}
+                <table className="screener-table w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-border text-muted-foreground text-[10px] uppercase tracking-wider">
+                      <th className="px-4 py-2.5 text-left font-medium">#</th>
+                      <th className="px-4 py-2.5 text-left font-medium">
+                        Address
+                      </th>
+                      <th className="px-4 py-2.5 text-right font-medium">
+                        Balance
+                      </th>
+                      <th className="px-4 py-2.5 text-right font-medium">
+                        % Supply
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/40">
+                    {holders.map((h, i) => {
+                      const short =
+                        h.address.length > 12
+                          ? `${h.address.slice(0, 6)}…${h.address.slice(-4)}`
+                          : h.address;
+                      const addrUrl = explorerBase
+                        ? `${explorerBase}/address/${encodeURIComponent(h.address)}`
+                        : null;
+                      return (
+                        <tr key={h.address}>
+                          <td className="px-4 py-2.5 text-muted-foreground tabular-nums">
+                            {i + 1}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <div className="inline-flex items-center gap-1.5">
+                              {addrUrl ? (
+                                <a
+                                  href={addrUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="font-mono text-primary/80 hover:text-primary hover:underline"
+                                  title={h.address}
+                                >
+                                  {short}
+                                </a>
+                              ) : (
+                                <span
+                                  className="font-mono text-foreground"
+                                  title={h.address}
+                                >
+                                  {short}
+                                </span>
+                              )}
+                              {h.is_contract && (
+                                <span className="text-[9px] uppercase tracking-wide text-muted-foreground border border-border rounded px-1 py-px">
+                                  Contract
+                                </span>
+                              )}
+                              <button
+                                onClick={() =>
+                                  navigator.clipboard.writeText(h.address)
+                                }
+                                className="text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
+                                title="Copy address"
+                              >
+                                <svg
+                                  className="h-3 w-3"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                >
+                                  <rect
+                                    x="9"
+                                    y="9"
+                                    width="13"
+                                    height="13"
+                                    rx="2"
+                                  />
+                                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                </svg>
+                              </button>
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                            {formatNumber(h.balance)}{" "}
+                            <span className="text-muted-foreground text-[10px]">
+                              {rawSymbol0}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-right tabular-nums text-foreground">
+                            {h.percentage != null
+                              ? `${h.percentage.toFixed(2)}%`
+                              : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ─── Nests (bubble maps) ─── */}
+        {bottomTab === "nests" && (
+          <div className="p-4">
+            {holdersTokenAddress ? (
+              <BubbleMapPanel address={holdersTokenAddress} initialGraph={null} height={460} />
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-3 px-6 py-16 text-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-full bg-primary/10 text-primary">
+                  <svg className="h-7 w-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                    <circle cx="7" cy="8" r="3" />
+                    <circle cx="17" cy="7" r="2.5" />
+                    <circle cx="12" cy="16" r="4" />
+                    <circle cx="19" cy="15" r="2" />
+                  </svg>
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-foreground">Nests</p>
+                  <p className="mt-1 max-w-sm text-xs text-muted-foreground">
+                    Bubble maps for {symbol0} holder clusters are unavailable for this pair.
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
-
-      {/* ─── Chat pop-out button ─── */}
-      <button
-        onClick={() => setChatOpen(!chatOpen)}
-        className="fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-lg shadow-primary/25 hover:scale-105 hover:shadow-primary/40 transition-all"
-        title="Chat"
-      >
-        {chatOpen ? (
-          <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
-            <path d="M18 6L6 18" /><path d="M6 6l12 12" />
-          </svg>
-        ) : (
-          <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-          </svg>
-        )}
-      </button>
-
-      {/* ─── Chat panel ─── */}
-      {chatOpen && (
-        <div className="fixed bottom-20 right-5 z-50 w-80 rounded-xl border border-border bg-card shadow-2xl overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-3 border-b border-border bg-[hsl(var(--sidebar))]">
-            <div className="flex items-center gap-2">
-              <svg className="h-4 w-4 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-              </svg>
-              <span className="text-sm font-bold text-foreground">Chat</span>
-            </div>
-            <button onClick={() => setChatOpen(false)} className="text-muted-foreground hover:text-foreground transition-colors">
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                <path d="M18 6L6 18" /><path d="M6 6l12 12" />
-              </svg>
-            </button>
-          </div>
-          <div className="flex flex-col items-center justify-center py-12 px-6 gap-3">
-            <svg className="h-10 w-10 text-primary/30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-              <path d="M8 10h.01" /><path d="M12 10h.01" /><path d="M16 10h.01" />
-            </svg>
-            <p className="text-sm font-bold text-foreground">Token Chat</p>
-            <p className="text-xs text-muted-foreground text-center">
-              Discuss this token with other traders in real time.
-            </p>
-            <span className="text-[10px] text-primary/70 border border-primary/30 rounded px-2 py-0.5">
-              Coming Soon
-            </span>
-            <p className="text-[10px] text-amber-300/70 mt-2 max-w-xs leading-snug">
-              Unlock by burning <span className="font-bold text-amber-300">$MOON</span>
-            </p>
-          </div>
-        </div>
       )}
+
     </div>
   );
 }

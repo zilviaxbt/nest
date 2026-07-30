@@ -1,46 +1,45 @@
 /**
- * Shared trending token definitions.
- * Tokens listed here appear in the Trending banner and get a 🔥 badge
- * in the Screener pair table and Live Feed.
+ * Curated trending slots for the banner and screener badges.
+ * Populate via indexer/admin config later — empty placeholders for now.
  */
 
 export interface TrendingDef {
   symbol: string;
   name: string;
-  /** Collection segment as it appears inside pool_name (before the first $) */
+  /** Substring matched against pool_name / token id */
   collection: string;
 }
 
 export const TRENDING_TOKENS: TrendingDef[] = [
-  { symbol: "$MOON", name: "MoonLauncher", collection: "Token$Unit$MOON$" },
-  { symbol: "$BENE", name: "Benefactor", collection: "Token$Unit$BENE$" },
-  { symbol: "$GDOG", name: "GalaDog", collection: "Token$Unit$GDOG$" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_1__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_2__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_3__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_4__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_5__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_6__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_7__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_8__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_9__" },
+  { symbol: "????", name: "TBD", collection: "__placeholder_10__" },
 ];
 
-/** Set of collection strings for fast lookup */
 export const TRENDING_COLLECTIONS = new Set(
-  TRENDING_TOKENS.map((t) => t.collection),
+  TRENDING_TOKENS.map((t) => t.collection)
 );
 
-/**
- * Check whether a pool_name contains any trending token collection.
- * pool_name segments use `$` as separator, e.g. "Token$Unit$MOON$none$none/…"
- */
 export function isPoolTrending(poolName: string): boolean {
   for (const col of TRENDING_COLLECTIONS) {
+    if (col.startsWith("__")) continue;
     if (poolName.includes(col)) return true;
   }
   return false;
 }
 
-/**
- * Check whether a token name (e.g. "MOON", "$MOON") matches a trending token.
- * Compares against both the symbol (with and without $) and the name.
- */
 export function isTokenNameTrending(tokenName: string | null | undefined): boolean {
   if (!tokenName) return false;
   const cleaned = tokenName.replace(/^\$/, "").toUpperCase();
   for (const t of TRENDING_TOKENS) {
+    if (t.collection.startsWith("__")) continue;
     const sym = t.symbol.replace(/^\$/, "").toUpperCase();
     if (cleaned === sym || cleaned === t.name.toUpperCase()) return true;
   }

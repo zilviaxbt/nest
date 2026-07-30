@@ -1,0 +1,501 @@
+import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
+
+import type { PairWindowStats } from "../../interfaces";
+import type { Candle, Swap } from "../../types";
+
+interface SwapRow {
+  id: string;
+  pair: string;
+  block: number;
+  ts: number;
+  tx_hash: string;
+  log_index: number;
+  sender: string;
+  recipient: string;
+  amount0_in: string;
+  amount1_in: string;
+  amount0_out: string;
+  amount1_out: string;
+  price: number | null;
+  price_usd: number | null;
+  amount_native: number | null;
+  amount_usd: number | null;
+}
+
+function toSwap(row: SwapRow): Swap {
+  return {
+    id: row.id,
+    pair: row.pair,
+    block: row.block,
+    ts: row.ts,
+    txHash: row.tx_hash,
+    logIndex: row.log_index,
+    sender: row.sender,
+    recipient: row.recipient,
+    amount0In: row.amount0_in,
+    amount1In: row.amount1_in,
+    amount0Out: row.amount0_out,
+    amount1Out: row.amount1_out,
+    price: row.price,
+    priceUsd: row.price_usd,
+    amountNative: row.amount_native,
+    amountUsd: row.amount_usd,
+  };
+}
+
+/** SQLite-backed swap store + derived analytics (candles, recent trades, stats). */
+export class SwapRepository {
+  private readonly insertStmt: Statement;
+  private readonly recentByPairStmt: Statement;
+  private readonly recentStmt: Statement;
+  private readonly recentSinceStmt: Statement;
+  private readonly recentByWalletStmt: Statement;
+  private readonly candlesStmt: Statement;
+  private readonly windowStmt: Statement;
+  private readonly countStmt: Statement;
+  private readonly pruneStmt: Statement;
+  private readonly pruneChunkStmt: Statement;
+  private readonly distinctPairsStmt: Statement;
+  private readonly boundsStmt: Statement;
+  private readonly activityRowsStmt: Statement;
+  private readonly windowStatsBase0Stmt: Statement;
+  private readonly windowStatsBase1Stmt: Statement;
+  private readonly activityStatsBase0Stmt: Statement;
+  private readonly activityStatsBase1Stmt: Statement;
+  private readonly firstPriceStmt: Statement;
+  private readonly lastPriceStmt: Statement;
+  private readonly hourlyStmt: Statement;
+  private readonly insertManyTx: (swaps: Swap[]) => void;
+
+  constructor(db: SqliteDatabase) {
+    this.insertStmt = db.prepare(`
+      INSERT OR IGNORE INTO swaps
+        (id, pair, block, ts, tx_hash, log_index, sender, recipient,
+         amount0_in, amount1_in, amount0_out, amount1_out, price, price_usd, amount_native, amount_usd)
+      VALUES
+        (@id, @pair, @block, @ts, @txHash, @logIndex, @sender, @recipient,
+         @amount0In, @amount1In, @amount0Out, @amount1Out, @price, @priceUsd, @amountNative, @amountUsd)
+    `);
+    this.recentByPairStmt = db.prepare(
+      `SELECT * FROM swaps WHERE pair = ? ORDER BY ts DESC, log_index DESC LIMIT ?`,
+    );
+    this.recentStmt = db.prepare(`SELECT * FROM swaps ORDER BY ts DESC, log_index DESC LIMIT ?`);
+    this.recentSinceStmt = db.prepare(
+      `SELECT * FROM swaps WHERE ts >= ? ORDER BY ts DESC, log_index DESC LIMIT ?`,
+    );
+    // UNION (not OR) so SQLite can use recipient/sender indexes on large tables.
+    this.recentByWalletStmt = db.prepare(`
+      SELECT * FROM (
+        SELECT * FROM swaps WHERE recipient = ? ORDER BY ts DESC, log_index DESC LIMIT ?
+      )
+      UNION
+      SELECT * FROM (
+        SELECT * FROM swaps WHERE sender = ? ORDER BY ts DESC, log_index DESC LIMIT ?
+      )
+      ORDER BY ts DESC, log_index DESC
+      LIMIT ?
+    `);
+
+    // Integer bucket: bound @interval is REAL in SQLite, so (ts/@interval)*@interval
+    // does not floor — each swap gets its own bucket. Use modulo instead.
+    this.candlesStmt = db.prepare(`
+      WITH pts AS (
+        SELECT
+          (ts - ts % @interval) AS bucket,
+          COALESCE(price_usd, price) AS p,
+          COALESCE(amount_usd, amount_native, 0) AS vol,
+          ROW_NUMBER() OVER (PARTITION BY (ts - ts % @interval) ORDER BY ts ASC, log_index ASC) AS rn_first,
+          ROW_NUMBER() OVER (PARTITION BY (ts - ts % @interval) ORDER BY ts DESC, log_index DESC) AS rn_last
+        FROM swaps
+        WHERE pair = @pair AND ts BETWEEN @from AND @to AND COALESCE(price_usd, price) IS NOT NULL
+      )
+      SELECT
+        bucket AS time,
+        MAX(CASE WHEN rn_first = 1 THEN p END) AS open,
+        MAX(p) AS high,
+        MIN(p) AS low,
+        MAX(CASE WHEN rn_last = 1 THEN p END) AS close,
+        SUM(vol) AS volume
+      FROM pts
+      GROUP BY bucket
+      ORDER BY bucket ASC
+    `);
+
+    this.windowStmt = db.prepare(`
+      WITH pts AS (
+        SELECT
+          pair,
+          COALESCE(amount_usd, 0) AS vusd,
+          COALESCE(amount_native, 0) AS vnat,
+          price,
+          ROW_NUMBER() OVER (PARTITION BY pair ORDER BY ts ASC, log_index ASC) AS rn_first,
+          ROW_NUMBER() OVER (PARTITION BY pair ORDER BY ts DESC, log_index DESC) AS rn_last
+        FROM swaps
+        WHERE ts >= @since
+      )
+      SELECT
+        pair,
+        SUM(vusd) AS volumeUsd,
+        SUM(vnat) AS volumeNative,
+        COUNT(*) AS txCount,
+        MAX(CASE WHEN rn_first = 1 THEN price END) AS priceOpen,
+        MAX(CASE WHEN rn_last = 1 THEN price END) AS priceClose
+      FROM pts
+      GROUP BY pair
+    `);
+
+    this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM swaps`);
+    this.pruneStmt = db.prepare(`DELETE FROM swaps WHERE ts < ?`);
+    // Bounded prune: delete at most `limit` old rows per call so a huge backlog
+    // (e.g. after a multi-day gap) doesn't block the thread in one transaction.
+    // The subquery seeks via idx_swaps_ts; the delete hits the `id` primary key.
+    this.pruneChunkStmt = db.prepare(
+      `DELETE FROM swaps WHERE id IN (SELECT id FROM swaps WHERE ts < ? LIMIT ?)`,
+    );
+    this.distinctPairsStmt = db.prepare(`SELECT DISTINCT pair FROM swaps`);
+    this.boundsStmt = db.prepare(`SELECT MIN(ts) AS minTs, MAX(ts) AS maxTs FROM swaps`);
+    this.activityRowsStmt = db.prepare(`
+      SELECT ts, amount0_in, amount1_in, amount0_out, amount1_out,
+             amount_usd, amount_native, price, price_usd, sender, recipient
+      FROM swaps
+      WHERE pair = ? AND ts >= ?
+    `);
+
+    // Buy orientation: base leaving the pool (net < 0) ⇒ a trader bought. Sign is
+    // exact under REAL because a V2 swap moves each token in XOR out (other side 0).
+    const buyExpr = (baseCol: "0" | "1") =>
+      `(CAST(amount${baseCol}_in AS REAL) - CAST(amount${baseCol}_out AS REAL)) < 0`;
+    // Trader wallet; empty string collapses to NULL so COUNT(DISTINCT) ignores it.
+    const walletExpr = `NULLIF(LOWER(COALESCE(NULLIF(recipient, ''), sender)), '')`;
+
+    // Multi-window pair stats computed entirely in SQLite (no per-row JS
+    // materialization). The four DexScreener windows nest and all end at "now", so
+    // one indexed range scan over the pair's last 24h fills every window via
+    // conditional aggregation.
+    const windowStatsSql = (baseCol: "0" | "1"): string => {
+      const buy = buyExpr(baseCol);
+      const cols: string[] = ["MAX(ts) AS lastTs"];
+      for (let i = 0; i < 4; i++) {
+        const inWin = `ts >= @w${i}`;
+        cols.push(
+          `SUM(CASE WHEN ${inWin} THEN 1 ELSE 0 END) AS txns${i}`,
+          `SUM(CASE WHEN ${inWin} THEN COALESCE(amount_usd, 0) ELSE 0 END) AS vusd${i}`,
+          `SUM(CASE WHEN ${inWin} THEN COALESCE(amount_native, 0) ELSE 0 END) AS vnat${i}`,
+          `SUM(CASE WHEN ${inWin} AND ${buy} THEN 1 ELSE 0 END) AS buys${i}`,
+          `SUM(CASE WHEN ${inWin} AND NOT (${buy}) THEN 1 ELSE 0 END) AS sells${i}`,
+          `SUM(CASE WHEN ${inWin} AND ${buy} THEN COALESCE(amount_usd, 0) ELSE 0 END) AS bvusd${i}`,
+          `SUM(CASE WHEN ${inWin} AND NOT (${buy}) THEN COALESCE(amount_usd, 0) ELSE 0 END) AS svusd${i}`,
+          `COUNT(DISTINCT CASE WHEN ${inWin} THEN ${walletExpr} END) AS makers${i}`,
+        );
+      }
+      return `SELECT ${cols.join(", ")} FROM swaps WHERE pair = @pair AND ts >= @w3`;
+    };
+    this.windowStatsBase0Stmt = db.prepare(windowStatsSql("0"));
+    this.windowStatsBase1Stmt = db.prepare(windowStatsSql("1"));
+
+    // Single-window activity with buy/sell split + DISTINCT buyers/sellers, also
+    // aggregated in SQLite. One indexed range scan over [since, now] for the pair.
+    const activityStatsSql = (baseCol: "0" | "1"): string => {
+      const buy = buyExpr(baseCol);
+      return `SELECT
+        SUM(CASE WHEN ${buy} THEN 1 ELSE 0 END) AS buys,
+        SUM(CASE WHEN NOT (${buy}) THEN 1 ELSE 0 END) AS sells,
+        SUM(CASE WHEN ${buy} THEN COALESCE(amount_usd, 0) ELSE 0 END) AS buyVolumeUsd,
+        SUM(CASE WHEN NOT (${buy}) THEN COALESCE(amount_usd, 0) ELSE 0 END) AS sellVolumeUsd,
+        COUNT(DISTINCT CASE WHEN ${buy} THEN ${walletExpr} END) AS buyers,
+        COUNT(DISTINCT CASE WHEN NOT (${buy}) THEN ${walletExpr} END) AS sellers
+      FROM swaps WHERE pair = @pair AND ts >= @since`;
+    };
+    this.activityStatsBase0Stmt = db.prepare(activityStatsSql("0"));
+    this.activityStatsBase1Stmt = db.prepare(activityStatsSql("1"));
+
+    // First/last non-zero price in a window (indexed LIMIT-1 seeks) → price change.
+    this.firstPriceStmt = db.prepare(
+      `SELECT COALESCE(price_usd, price) AS px FROM swaps
+       WHERE pair = ? AND ts >= ? AND COALESCE(price_usd, price) > 0
+       ORDER BY ts ASC, log_index ASC LIMIT 1`,
+    );
+    this.lastPriceStmt = db.prepare(
+      `SELECT COALESCE(price_usd, price) AS px FROM swaps
+       WHERE pair = ? AND ts >= ? AND COALESCE(price_usd, price) > 0
+       ORDER BY ts DESC, log_index DESC LIMIT 1`,
+    );
+
+    this.hourlyStmt = db.prepare(`
+      WITH pts AS (
+        SELECT
+          pair,
+          (ts - ts % 3600) AS hour,
+          COALESCE(amount_usd, 0) AS vusd,
+          COALESCE(amount_native, 0) AS vnat,
+          price,
+          ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts ASC, log_index ASC) AS rn_first,
+          ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts DESC, log_index DESC) AS rn_last
+        FROM swaps
+        WHERE ts BETWEEN @from AND @to
+      )
+      SELECT
+        pair,
+        hour,
+        SUM(vusd) AS volumeUsd,
+        SUM(vnat) AS volumeNative,
+        COUNT(*) AS txCount,
+        MAX(CASE WHEN rn_first = 1 THEN price END) AS priceOpen,
+        MAX(CASE WHEN rn_last = 1 THEN price END) AS priceClose
+      FROM pts
+      GROUP BY pair, hour
+      ORDER BY pair ASC, hour ASC
+    `);
+
+    // Wrap bulk inserts in a single transaction for speed during backfill.
+    this.insertManyTx = db.transaction((swaps: Swap[]) => {
+      for (const s of swaps) this.insertStmt.run(s);
+    });
+  }
+
+  public insert(swap: Swap): void {
+    this.insertStmt.run(swap);
+  }
+
+  public insertMany(swaps: Swap[]): void {
+    if (swaps.length > 0) this.insertManyTx(swaps);
+  }
+
+  public recentByPair(pair: string, limit: number): Swap[] {
+    return (this.recentByPairStmt.all(pair.toLowerCase(), limit) as SwapRow[]).map(toSwap);
+  }
+
+  public recent(limit: number, sinceTs?: number): Swap[] {
+    if (sinceTs != null) {
+      return (this.recentSinceStmt.all(sinceTs, limit) as SwapRow[]).map(toSwap);
+    }
+    return (this.recentStmt.all(limit) as SwapRow[]).map(toSwap);
+  }
+
+  public recentByWallet(wallet: string, limit: number): Swap[] {
+    const w = wallet.toLowerCase();
+    const lim = Math.max(1, Math.min(limit, 1000));
+    return (this.recentByWalletStmt.all(w, lim, w, lim, lim) as SwapRow[]).map(toSwap);
+  }
+
+  public candles(pair: string, intervalSec: number, from: number, to: number): Candle[] {
+    const interval = Math.max(1, Math.floor(intervalSec));
+    const rows = this.candlesStmt.all({
+      pair: pair.toLowerCase(),
+      interval,
+      from,
+      to,
+    }) as Array<{
+      time: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }>;
+    return rows.map((r) => ({
+      time: r.time,
+      open: r.open,
+      high: r.high,
+      low: r.low,
+      close: r.close,
+      volume: r.volume,
+    }));
+  }
+
+  public windowStats(sinceTs: number): Map<string, PairWindowStats> {
+    const rows = this.windowStmt.all({ since: sinceTs }) as Array<{
+      pair: string;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>;
+    const out = new Map<string, PairWindowStats>();
+    for (const r of rows) out.set(r.pair, r);
+    return out;
+  }
+
+  public count(): number {
+    return (this.countStmt.get() as { c: number }).c;
+  }
+
+  public pruneOlderThan(ts: number): number {
+    return this.pruneStmt.run(ts).changes;
+  }
+
+  /** Delete up to `limit` swaps older than `ts` in one bounded transaction. */
+  public pruneOlderThanChunk(ts: number, limit: number): number {
+    return this.pruneChunkStmt.run(ts, limit).changes;
+  }
+
+  public distinctPairs(): string[] {
+    const rows = this.distinctPairsStmt.all() as Array<{ pair: string }>;
+    return rows.map((r) => r.pair);
+  }
+
+  public activityRows(
+    pair: string,
+    sinceTs: number,
+  ): Array<{
+    ts: number;
+    amount0In: string;
+    amount1In: string;
+    amount0Out: string;
+    amount1Out: string;
+    amountUsd: number | null;
+    amountNative: number | null;
+    price: number | null;
+    priceUsd: number | null;
+    sender: string;
+    recipient: string;
+  }> {
+    const rows = this.activityRowsStmt.all(pair.toLowerCase(), sinceTs) as Array<{
+      ts: number;
+      amount0_in: string;
+      amount1_in: string;
+      amount0_out: string;
+      amount1_out: string;
+      amount_usd: number | null;
+      amount_native: number | null;
+      price: number | null;
+      price_usd: number | null;
+      sender: string;
+      recipient: string;
+    }>;
+    return rows.map((r) => ({
+      ts: r.ts,
+      amount0In: r.amount0_in,
+      amount1In: r.amount1_in,
+      amount0Out: r.amount0_out,
+      amount1Out: r.amount1_out,
+      amountUsd: r.amount_usd,
+      amountNative: r.amount_native,
+      price: r.price,
+      priceUsd: r.price_usd,
+      sender: r.sender,
+      recipient: r.recipient,
+    }));
+  }
+
+  /**
+   * DexScreener-shaped stats for one pair across four nested windows, aggregated
+   * in SQLite (no per-row JS materialization — replaces scanning 100k+ rows into
+   * objects on every request). `cutoffs` are the window start timestamps, longest
+   * last (e.g. [now-5m, now-1h, now-6h, now-24h]); `baseIsToken0` sets which token's
+   * net flow classifies a buy. Open/close prices are indexed LIMIT-1 seeks.
+   */
+  public pairWindowStats(
+    pair: string,
+    cutoffs: readonly [number, number, number, number],
+    baseIsToken0: boolean,
+  ): {
+    lastTs: number;
+    windows: Array<{
+      volumeUsd: number;
+      volumeNative: number;
+      txns: number;
+      buys: number;
+      sells: number;
+      buyVolumeUsd: number;
+      sellVolumeUsd: number;
+      makers: number;
+      openPrice: number | null;
+      closePrice: number | null;
+    }>;
+  } {
+    const p = pair.toLowerCase();
+    const stmt = baseIsToken0 ? this.windowStatsBase0Stmt : this.windowStatsBase1Stmt;
+    const agg = stmt.get({
+      pair: p,
+      w0: cutoffs[0],
+      w1: cutoffs[1],
+      w2: cutoffs[2],
+      w3: cutoffs[3],
+    }) as Record<string, number | null>;
+
+    const windows = cutoffs.map((cut, i) => {
+      const open = (this.firstPriceStmt.get(p, cut) as { px: number } | undefined)?.px ?? null;
+      const close = (this.lastPriceStmt.get(p, cut) as { px: number } | undefined)?.px ?? null;
+      return {
+        volumeUsd: agg[`vusd${i}`] ?? 0,
+        volumeNative: agg[`vnat${i}`] ?? 0,
+        txns: agg[`txns${i}`] ?? 0,
+        buys: agg[`buys${i}`] ?? 0,
+        sells: agg[`sells${i}`] ?? 0,
+        buyVolumeUsd: agg[`bvusd${i}`] ?? 0,
+        sellVolumeUsd: agg[`svusd${i}`] ?? 0,
+        makers: agg[`makers${i}`] ?? 0,
+        openPrice: open,
+        closePrice: close,
+      };
+    });
+
+    return { lastTs: agg.lastTs ?? 0, windows };
+  }
+
+  /**
+   * Single-window buy/sell activity for a pair, aggregated in SQL (buyers/sellers
+   * are DISTINCT wallet counts). `baseIsToken0` sets buy orientation.
+   */
+  public pairActivityStats(
+    pair: string,
+    sinceTs: number,
+    baseIsToken0: boolean,
+  ): {
+    buys: number;
+    sells: number;
+    buyVolumeUsd: number;
+    sellVolumeUsd: number;
+    buyers: number;
+    sellers: number;
+  } {
+    const stmt = baseIsToken0 ? this.activityStatsBase0Stmt : this.activityStatsBase1Stmt;
+    const r = stmt.get({ pair: pair.toLowerCase(), since: sinceTs }) as {
+      buys: number | null;
+      sells: number | null;
+      buyVolumeUsd: number | null;
+      sellVolumeUsd: number | null;
+      buyers: number | null;
+      sellers: number | null;
+    };
+    return {
+      buys: r.buys ?? 0,
+      sells: r.sells ?? 0,
+      buyVolumeUsd: r.buyVolumeUsd ?? 0,
+      sellVolumeUsd: r.sellVolumeUsd ?? 0,
+      buyers: r.buyers ?? 0,
+      sellers: r.sellers ?? 0,
+    };
+  }
+
+  public swapTimeBounds(): { minTs: number; maxTs: number } | null {
+    const row = this.boundsStmt.get() as { minTs: number | null; maxTs: number | null };
+    if (row.minTs == null || row.maxTs == null) return null;
+    return { minTs: row.minTs, maxTs: row.maxTs };
+  }
+
+  public hourlyBuckets(
+    from: number,
+    to: number,
+  ): Array<{
+    pair: string;
+    hour: number;
+    volumeUsd: number;
+    volumeNative: number;
+    txCount: number;
+    priceOpen: number | null;
+    priceClose: number | null;
+  }> {
+    return this.hourlyStmt.all({ from, to }) as Array<{
+      pair: string;
+      hour: number;
+      volumeUsd: number;
+      volumeNative: number;
+      txCount: number;
+      priceOpen: number | null;
+      priceClose: number | null;
+    }>;
+  }
+}

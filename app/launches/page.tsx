@@ -2,8 +2,8 @@ import { Metadata } from "next";
 import { LaunchesClient } from "./LaunchesClient";
 
 export const metadata: Metadata = {
-  title: "New Launches | MoonWatcher",
-  description: "Most recent token launches from Pump.gala.com (GalaChain launchpad)",
+  title: "New Launches | Nest",
+  description: "Most recent token launches from the Robinhood Chain launchpad",
 };
 
 export default function LaunchesPage() {

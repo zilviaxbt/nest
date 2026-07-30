@@ -1,0 +1,896 @@
+import type {
+  IChainClient,
+  ILaunchRepository,
+  ILogger,
+  IPairRepository,
+  ITokenRepository,
+} from "../interfaces";
+import type {
+  AddressRelationship,
+  ExplorerGraphResponse,
+  GraphEdge,
+  GraphFilters,
+  GraphNode,
+  StoredTokenTransfer,
+} from "../types";
+import type { IExplorerRepositories } from "../database/repositories/explorer";
+import { META_EXPLORER_LAST_BLOCK, EXPLORER_DECODER_VERSION } from "../indexers/core/CoreIndexer";
+import type { PriceService } from "../pricing";
+import { BundlingAnalyzer } from "./BundlingAnalyzer";
+import type { LabelService } from "./LabelService";
+
+export interface ExplorerServiceConfig {
+  readonly chainId: number;
+  readonly nativeSymbol: string;
+  readonly maxGraphNodes: number;
+  readonly flags: Record<string, boolean>;
+}
+
+const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+
+function clamp01(x: number): number {
+  return Math.max(0, Math.min(1, x));
+}
+
+/**
+ * Read models for Nest Explorer + Nest Maps. All data comes from the normalized
+ * tables the CoreIndexer/RelationshipAggregator populate — no external explorers.
+ */
+export class ExplorerService {
+  constructor(
+    private readonly explorer: IExplorerRepositories,
+    private readonly tokens: ITokenRepository,
+    private readonly pairs: IPairRepository,
+    private readonly launches: ILaunchRepository,
+    private readonly labels: LabelService,
+    private readonly client: IChainClient,
+    private readonly config: ExplorerServiceConfig,
+    _logger: ILogger,
+    private readonly prices?: PriceService,
+  ) {}
+
+  // Bubble maps derive top-holder balances by scanning every token_transfer for the
+  // token twice (UNION ALL + GROUP BY), which is a multi-hundred-ms to multi-second
+  // synchronous scan for hot tokens (e.g. ~250k transfers). Holder balances move
+  // slowly, so cache each (token, maxNodes) graph briefly to collapse repeated views
+  // into one compute per TTL instead of blocking the API event loop on every request.
+  private readonly bubbleMapCache = new Map<string, { at: number; value: ExplorerGraphResponse }>();
+  private readonly bubbleMapTtlMs = 30_000;
+  private readonly bubbleMapCacheMax = 200;
+
+  /* ----------------------------- Health ----------------------------- */
+
+  public async health() {
+    const indexedBlock = (await this.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)) ?? null;
+    // Fail-fast on the chain-head lookup: this is a polled status endpoint, and the
+    // RPC client retries internally (many attempts w/ backoff), so a rate-limited
+    // RPC would otherwise hang /health for tens of seconds. Cap it at 2s and just
+    // report chainHead:null (=> lag unknown) when the RPC is slow/throttled.
+    let chainHead: number | null = null;
+    try {
+      chainHead = await Promise.race([
+        this.client.getBlockNumber(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+      ]);
+    } catch {
+      chainHead = null;
+    }
+    const lag = chainHead != null && indexedBlock != null ? Math.max(0, chainHead - indexedBlock) : null;
+    const [latestBlocks, blockCount, transactionCount] = await Promise.all([
+      this.explorer.blocks.latest(1),
+      this.explorer.blocks.count(),
+      this.explorer.transactions.count(),
+    ]);
+    return {
+      chainId: this.config.chainId,
+      chainHead,
+      indexedBlock,
+      lag,
+      lastIndexedTs: latestBlocks[0]?.ts ?? null,
+      decoderVersion: EXPLORER_DECODER_VERSION,
+      blockCount,
+      transactionCount,
+      flags: this.config.flags,
+    };
+  }
+
+  /* ----------------------------- Overview ----------------------------- */
+
+  public async overview() {
+    const health = await this.health();
+    const latestBlocks = (await this.explorer.blocks.latest(8)).map((b) => this.blockSummary(b));
+    const latestTxs = (await this.explorer.transactions.latest(10)).map((t) => this.txSummary(t));
+
+    const now = Math.floor(Date.now() / 1000);
+    const dayAgo = now - 86400;
+    const recentBlocks = await this.explorer.blocks.latest(200);
+    const inWindow = recentBlocks.filter((b) => b.ts >= dayAgo);
+    const tx24h = inWindow.reduce((a, b) => a + b.txCount, 0);
+    const transfers24h = inWindow.reduce((a, b) => a + b.tokenTransferCount, 0);
+    const blockTimes: number[] = [];
+    for (let i = 1; i < recentBlocks.length; i++) {
+      const dt = recentBlocks[i - 1]!.ts - recentBlocks[i]!.ts;
+      if (dt > 0 && dt < 3600) blockTimes.push(dt);
+    }
+    const avgBlockTime = blockTimes.length
+      ? blockTimes.reduce((a, b) => a + b, 0) / blockTimes.length
+      : null;
+
+    return {
+      network: {
+        chainId: this.config.chainId,
+        nativeSymbol: this.config.nativeSymbol,
+        latestBlock: health.indexedBlock,
+        chainHead: health.chainHead,
+        indexerLag: health.lag,
+        avgBlockTime,
+        transactions24h: inWindow.length ? tx24h : null,
+        tokenTransfers24h: inWindow.length ? transfers24h : null,
+        totalTransactions: health.transactionCount,
+        totalBlocks: health.blockCount,
+      },
+      indexer: {
+        indexedBlock: health.indexedBlock,
+        chainHead: health.chainHead,
+        lag: health.lag,
+        lastIndexedTs: health.lastIndexedTs,
+        decoderVersion: health.decoderVersion,
+      },
+      latestBlocks,
+      latestTransactions: latestTxs,
+    };
+  }
+
+  /* ----------------------------- Blocks ----------------------------- */
+
+  public async listBlocks(limit: number, cursor?: number) {
+    const blocks = await this.explorer.blocks.latest(limit + 1, cursor);
+    const items = blocks.slice(0, limit).map((b) => this.blockSummary(b));
+    const nextCursor = blocks.length > limit ? blocks[limit - 1]!.number : undefined;
+    return { items, cursor: nextCursor };
+  }
+
+  public async getBlock(numberOrHash: string) {
+    const block = HASH_RE.test(numberOrHash)
+      ? await this.explorer.blocks.getByHash(numberOrHash)
+      : await this.explorer.blocks.getByNumber(Number(numberOrHash));
+    if (!block) return null;
+    const txs = (await this.explorer.transactions.byBlock(block.number, 500)).map((t) => this.txSummary(t));
+    const categories: Record<string, number> = {};
+    for (const t of txs) categories[t.category ?? "OTHER"] = (categories[t.category ?? "OTHER"] ?? 0) + 1;
+    return {
+      block: { ...block, entity: await this.labels.classify(block.miner ?? "") },
+      transactions: txs,
+      categoryDistribution: categories,
+    };
+  }
+
+  /* --------------------------- Transactions --------------------------- */
+
+  public async listTransactions(limit: number, cursor?: number) {
+    const txs = await this.explorer.transactions.latest(limit + 1, cursor);
+    const items = txs.slice(0, limit).map((t) => this.txSummary(t));
+    const nextCursor = txs.length > limit ? txs[limit - 1]!.blockNumber : undefined;
+    return { items, cursor: nextCursor };
+  }
+
+  public async getTransaction(hash: string) {
+    const tx = await this.explorer.transactions.get(hash);
+    if (!tx) return null;
+    const [rawLogs, rawTransfers, nativeTransferRow] = await Promise.all([
+      this.explorer.logs.byTx(hash),
+      this.explorer.tokenTransfers.byTx(hash),
+      this.explorer.nativeTransfers.byTx(hash),
+    ]);
+    const logs = rawLogs.map((l) => ({
+      ...l,
+      decoded: l.decoded ? safeJson(l.decoded) : null,
+    }));
+    const tokenTransfers = rawTransfers.map((t) => this.transferDto(t));
+    const nativeTransfer = nativeTransferRow ?? null;
+    const relatedAddresses = new Set<string>();
+    relatedAddresses.add(tx.from);
+    if (tx.to) relatedAddresses.add(tx.to);
+    for (const t of tokenTransfers) {
+      relatedAddresses.add(t.from);
+      relatedAddresses.add(t.to);
+      relatedAddresses.add(t.token);
+    }
+    const [relatedEntities, entityFrom, entityTo] = await Promise.all([
+      Promise.all([...relatedAddresses].slice(0, 30).map((a) => this.entityRef(a))),
+      this.entityRef(tx.from),
+      tx.to ? this.entityRef(tx.to) : Promise.resolve(null),
+    ]);
+
+    return {
+      transaction: { ...tx, entityFrom, entityTo },
+      logs,
+      tokenTransfers,
+      nativeTransfer,
+      relatedEntities,
+    };
+  }
+
+  /* ----------------------------- Address ----------------------------- */
+
+  public async getAddress(address: string) {
+    const a = address.toLowerCase();
+    const [stat, entity, creation, labels, riskLevel, transactionCount, uniqueCounterparties] =
+      await Promise.all([
+        this.explorer.addresses.get(a),
+        this.labels.classify(a),
+        this.explorer.contractCreations.get(a),
+        this.labels.labelsFor(a),
+        this.labels.riskLevel(a),
+        this.explorer.transactions.countForAddress(a),
+        this.explorer.relationships.countCounterparties(a),
+      ]);
+    let nativeBalance: string | null = null;
+    try {
+      nativeBalance = (await this.client.getBalance(a)).toString();
+    } catch {
+      nativeBalance = null;
+    }
+    let isContract = Boolean(creation) || Boolean(stat?.isContract);
+    if (!isContract && typeof this.client.getCode === "function") {
+      try {
+        const code = await this.client.getCode(a);
+        isContract = Boolean(code && code !== "0x" && code.length > 2);
+      } catch {
+        // keep indexed classification
+      }
+    }
+    return {
+      address: a,
+      entityType: entity.type,
+      entitySubtype: entity.subtype,
+      displayName: entity.displayName,
+      labels,
+      riskLevel,
+      isContract,
+      nativeSymbol: this.config.nativeSymbol,
+      nativeBalance,
+      firstSeenTs: stat?.firstSeenTs ?? null,
+      lastSeenTs: stat?.lastSeenTs ?? null,
+      transactionCount,
+      uniqueCounterparties,
+      createdContracts: stat?.createdContracts ?? 0,
+      creation: creation ?? null,
+    };
+  }
+
+  public async addressTransactions(address: string, direction: "from" | "to" | "all", limit: number, cursor?: number) {
+    const txs = await this.explorer.transactions.byAddress(
+      address,
+      direction,
+      limit + 1,
+      cursor ?? Number.MAX_SAFE_INTEGER,
+    );
+    const items = txs.slice(0, limit).map((t) => this.txSummary(t));
+    const nextCursor = txs.length > limit ? txs[limit - 1]!.blockNumber : undefined;
+    return { items, cursor: nextCursor };
+  }
+
+  public async addressTransfers(address: string, limit: number, cursor?: number) {
+    const rows = await this.explorer.tokenTransfers.byAddress(address, limit + 1, cursor ?? Number.MAX_SAFE_INTEGER);
+    const items = rows.slice(0, limit).map((t) => this.transferDto(t));
+    const nextCursor = rows.length > limit ? rows[limit - 1]!.blockNumber : undefined;
+    return { items, cursor: nextCursor };
+  }
+
+  public async addressCounterparties(address: string, limit: number) {
+    const a = address.toLowerCase();
+    const [outbound, inbound] = await Promise.all([
+      this.explorer.relationships.outbound(a, limit * 2),
+      this.explorer.relationships.inbound(a, limit * 2),
+    ]);
+    const map = new Map<string, {
+      address: string;
+      interactions: number;
+      sent: number;
+      received: number;
+      valueSent: string;
+      valueReceived: string;
+      firstTs: number;
+      lastTs: number;
+      tokenTransfers: number;
+    }>();
+    const ensure = (peer: string) =>
+      map.get(peer) ??
+      map.set(peer, {
+        address: peer,
+        interactions: 0,
+        sent: 0,
+        received: 0,
+        valueSent: "0",
+        valueReceived: "0",
+        firstTs: 0,
+        lastTs: 0,
+        tokenTransfers: 0,
+      }).get(peer)!;
+
+    for (const r of outbound) {
+      const c = ensure(r.dst);
+      c.interactions += r.txCount;
+      c.sent += r.txCount;
+      c.valueSent = addBig(c.valueSent, r.nativeValue);
+      c.tokenTransfers += r.tokenTransferCount;
+      c.firstTs = c.firstTs ? Math.min(c.firstTs, r.firstTs) : r.firstTs;
+      c.lastTs = Math.max(c.lastTs, r.lastTs);
+    }
+    for (const r of inbound) {
+      const c = ensure(r.src);
+      c.interactions += r.txCount;
+      c.received += r.txCount;
+      c.valueReceived = addBig(c.valueReceived, r.nativeValue);
+      c.tokenTransfers += r.tokenTransferCount;
+      c.firstTs = c.firstTs ? Math.min(c.firstTs, r.firstTs) : r.firstTs;
+      c.lastTs = Math.max(c.lastTs, r.lastTs);
+    }
+
+    const total = await this.explorer.relationships.countCounterparties(a);
+    const items = await Promise.all(
+      [...map.values()]
+        .sort((x, y) => y.interactions - x.interactions)
+        .slice(0, limit)
+        .map(async (c) => ({
+          ...c,
+          entity: await this.entityRef(c.address),
+          strength: this.strength({
+            src: a,
+            dst: c.address,
+            txCount: c.interactions,
+            successCount: 0,
+            failCount: 0,
+            nativeValue: addBig(c.valueSent, c.valueReceived),
+            tokenTransferCount: c.tokenTransfers,
+            firstTs: c.firstTs,
+            lastTs: c.lastTs,
+          }),
+        })),
+    );
+    return { items, total };
+  }
+
+  /** ERC-20 token balances held by a wallet (materialized token_balances lookup). */
+  public async addressTokens(address: string, limit: number) {
+    const a = address.toLowerCase();
+    const rows = await this.explorer.tokenTransfers.walletTokens(a, limit);
+    const tokens = await Promise.all(
+      rows.map(async (row) => {
+        const meta = await this.tokens.get(row.address);
+        return {
+          tokenAddress: row.address,
+          symbol: meta?.symbol ?? row.address.slice(2, 8).toUpperCase(),
+          name: meta?.name ?? "Unknown Token",
+          balance: row.balance,
+          decimals: meta?.decimals ?? 18,
+          priceUsd: this.prices?.tokenPriceUsd(row.address) ?? null,
+          image: meta?.logoUrl ?? null,
+        };
+      }),
+    );
+    return { tokens, total: tokens.length };
+  }
+
+  /* ------------------------------ Graph ------------------------------ */
+
+  public async addressGraph(address: string, filters: GraphFilters): Promise<ExplorerGraphResponse> {
+    const a = address.toLowerCase();
+    const maxNodes = Math.min(filters.maxNodes ?? this.config.maxGraphNodes, this.config.maxGraphNodes);
+    const direction = filters.direction ?? "all";
+    const minInteractions = filters.minInteractions ?? 0;
+
+    const rels: AddressRelationship[] = [];
+    if (direction === "out" || direction === "all") rels.push(...(await this.explorer.relationships.outbound(a, maxNodes)));
+    if (direction === "in" || direction === "all") rels.push(...(await this.explorer.relationships.inbound(a, maxNodes)));
+
+    const rootNode = await this.graphNode(a);
+    const nodes = new Map<string, GraphNode>([[a, rootNode]]);
+    const edges: GraphEdge[] = [];
+    let truncated = false;
+
+    for (const r of rels) {
+      if (r.txCount < minInteractions) continue;
+      const peer = r.src === a ? r.dst : r.src;
+      if (peer === a) continue;
+      if (!nodes.has(peer)) {
+        if (nodes.size >= maxNodes) {
+          truncated = true;
+          continue;
+        }
+        nodes.set(peer, await this.graphNode(peer, r.txCount));
+      }
+      const outbound = r.src === a;
+      edges.push({
+        id: `${r.src}-${r.dst}`,
+        source: r.src,
+        target: r.dst,
+        direction: outbound ? "OUTBOUND" : "INBOUND",
+        type: r.tokenTransferCount > 0 ? "TOKEN_TRANSFER" : r.contractCalls > 0 ? "CONTRACT_CALL" : "NATIVE_TRANSFER",
+        transactionCount: r.txCount,
+        firstSeen: r.firstTs ? new Date(r.firstTs * 1000).toISOString() : undefined,
+        lastSeen: r.lastTs ? new Date(r.lastTs * 1000).toISOString() : undefined,
+        strength: this.strength(r),
+      });
+    }
+
+    return {
+      rootNode,
+      nodes: [...nodes.values()],
+      edges,
+      truncated,
+      appliedFilters: { direction, maxNodes, minInteractions },
+    };
+  }
+
+  public async tokenHolderGraph(address: string, filters: GraphFilters): Promise<ExplorerGraphResponse> {
+    const a = address.toLowerCase();
+    const maxNodes = Math.min(filters.maxNodes ?? this.config.maxGraphNodes, this.config.maxGraphNodes);
+    const holders = await this.explorer.tokenTransfers.topHolders(a, Math.max(0, maxNodes - 1));
+    const total = holders.reduce((s, h) => s + Number(h.balance), 0) || 1;
+
+    const rootNode = await this.graphNode(a);
+    rootNode.type = "TOKEN";
+    const tokenMeta = await this.tokens.get(a);
+    if (tokenMeta) {
+      rootNode.symbol = tokenMeta.symbol;
+      rootNode.name = tokenMeta.name;
+    }
+    const nodes: GraphNode[] = [rootNode];
+    const edges: GraphEdge[] = [];
+
+    for (const h of holders) {
+      const node = await this.graphNode(h.address);
+      node.metrics = { ...node.metrics, holderPercentage: (Number(h.balance) / total) * 100 };
+      nodes.push(node);
+      edges.push({
+        id: `${a}-${h.address}`,
+        source: a,
+        target: h.address,
+        direction: "OUTBOUND",
+        type: "TOKEN_TRANSFER",
+        transactionCount: 1,
+        tokenAddresses: [a],
+      });
+    }
+
+    return { rootNode, nodes, edges, truncated: false, appliedFilters: { maxNodes } };
+  }
+
+  /**
+   * Bubble map for a token: top-holder "bubbles" (sized by balance share) plus the
+   * funding/transfer relationships BETWEEN those holders — the inter-holder edges
+   * that distinguish a bubble map from the star-shaped {@link tokenHolderGraph}.
+   *
+   * Data dependency: holders come from `token_transfers` and inter-holder edges
+   * from `address_relationships`, both of which are ONLY populated when full-block
+   * ingestion (`EXPLORER_CORE_INDEXER_ENABLED`) is running. Until then this returns
+   * just the token root node (no bubbles/edges). The API contract is stable either
+   * way, so it lights up the moment ingestion is turned on.
+   *
+   * Edge strength is a documented heuristic, NOT a claim of common ownership.
+   */
+  public async tokenBubbleMap(address: string, filters: GraphFilters): Promise<ExplorerGraphResponse> {
+    const a = address.toLowerCase();
+    const maxNodes = Math.min(filters.maxNodes ?? this.config.maxGraphNodes, this.config.maxGraphNodes);
+
+    const cacheKey = `${a}|${maxNodes}`;
+    const nowMs = Date.now();
+    const cached = this.bubbleMapCache.get(cacheKey);
+    if (cached && nowMs - cached.at < this.bubbleMapTtlMs) return cached.value;
+
+    const holders = await this.explorer.tokenTransfers.topHolders(a, Math.max(1, maxNodes - 1));
+    const totalBalance = holders.reduce((s, h) => s + Number(h.balance), 0) || 1;
+
+    const rootNode = await this.graphNode(a);
+    rootNode.type = "TOKEN";
+    const tokenMeta = await this.tokens.get(a);
+    if (tokenMeta) {
+      rootNode.symbol = tokenMeta.symbol;
+      rootNode.name = tokenMeta.name;
+    }
+
+    const nodes = new Map<string, GraphNode>([[a, rootNode]]);
+    const holderSet = new Set<string>();
+    const edges: GraphEdge[] = [];
+
+    // Bubble nodes + ownership edge (token → holder), sized by balance share.
+    for (const h of holders) {
+      holderSet.add(h.address);
+      const node = await this.graphNode(h.address);
+      node.metrics = { ...node.metrics, holderPercentage: (Number(h.balance) / totalBalance) * 100 };
+      nodes.set(h.address, node);
+      edges.push({
+        id: `${a}-${h.address}`,
+        source: a,
+        target: h.address,
+        direction: "OUTBOUND",
+        type: "TOKEN_TRANSFER",
+        transactionCount: 1,
+        tokenAddresses: [a],
+      });
+    }
+
+    // Inter-holder funding/transfer edges: only when BOTH ends are top holders.
+    const seenEdge = new Set<string>();
+    for (const holder of holderSet) {
+      for (const r of await this.explorer.relationships.outbound(holder, maxNodes)) {
+        if (r.src === r.dst || !holderSet.has(r.dst)) continue;
+        const key = `${r.src}->${r.dst}`;
+        if (seenEdge.has(key)) continue;
+        seenEdge.add(key);
+        edges.push({
+          id: `rel-${r.src}-${r.dst}`,
+          source: r.src,
+          target: r.dst,
+          direction: "OUTBOUND",
+          type:
+            r.tokenTransferCount > 0
+              ? "TOKEN_TRANSFER"
+              : r.contractCalls > 0
+                ? "CONTRACT_CALL"
+                : "NATIVE_TRANSFER",
+          transactionCount: r.txCount,
+          firstSeen: r.firstTs ? new Date(r.firstTs * 1000).toISOString() : undefined,
+          lastSeen: r.lastTs ? new Date(r.lastTs * 1000).toISOString() : undefined,
+          strength: this.strength(r),
+        });
+      }
+    }
+
+    // Launch bundling: early-buy waves + shared funders among top holders.
+    let launchTs: number | null = null;
+    const creation = await this.explorer.contractCreations.get(a);
+    if (creation?.ts) launchTs = creation.ts;
+    if (launchTs == null) {
+      for (const l of await this.launches.list(200)) {
+        if (l.token?.toLowerCase() === a && l.ts) {
+          launchTs = l.ts;
+          break;
+        }
+      }
+    }
+
+    const bundling = await new BundlingAnalyzer(this.explorer).analyze(
+      a,
+      [...holderSet],
+      launchTs,
+    );
+    const bundledWith: Record<string, string[]> = {};
+    for (const [addr, peers] of bundling.bundledWith) bundledWith[addr] = peers;
+
+    const response: ExplorerGraphResponse = {
+      rootNode,
+      nodes: [...nodes.values()],
+      edges,
+      truncated: holders.length >= maxNodes - 1,
+      appliedFilters: { maxNodes },
+      bundles: bundling.clusters,
+      bundledWith,
+    };
+
+    if (this.bubbleMapCache.size >= this.bubbleMapCacheMax) {
+      for (const [k, v] of this.bubbleMapCache) {
+        if (nowMs - v.at >= this.bubbleMapTtlMs) this.bubbleMapCache.delete(k);
+      }
+      if (this.bubbleMapCache.size >= this.bubbleMapCacheMax) {
+        const oldest = this.bubbleMapCache.keys().next().value;
+        if (oldest !== undefined) this.bubbleMapCache.delete(oldest);
+      }
+    }
+    this.bubbleMapCache.set(cacheKey, { at: nowMs, value: response });
+    return response;
+  }
+
+  public async node(address: string): Promise<GraphNode> {
+    return this.graphNode(address.toLowerCase());
+  }
+
+  /* ------------------------------ Token ------------------------------ */
+
+  public async getToken(address: string) {
+    const a = address.toLowerCase();
+    const token = await this.tokens.get(a);
+    if (!token) return null;
+    const launch = await this.launches.get(a);
+    const pairs = (await this.pairs.listByToken(a)).slice(0, 25).map((p) => ({
+      address: p.address,
+      token0: p.token0,
+      token1: p.token1,
+      version: p.version,
+      factory: p.factory,
+    }));
+    const [transferCount, holderCount, labels] = await Promise.all([
+      this.explorer.tokenTransfers.countByToken(a),
+      this.explorer.tokenTransfers.holderCount(a),
+      this.labels.labelsFor(a),
+    ]);
+    return {
+      address: a,
+      symbol: token.symbol,
+      name: token.name,
+      decimals: token.decimals,
+      totalSupply: token.totalSupply,
+      logoUrl: token.logoUrl ?? null,
+      firstSeenBlock: token.firstSeenBlock,
+      deployer: launch?.deployer ?? null,
+      deploymentTx: launch?.txHash ?? null,
+      transferCount,
+      holderCount,
+      pools: pairs,
+      labels,
+      entityType: "TOKEN" as const,
+    };
+  }
+
+  public async tokenTransfers(address: string, limit: number, cursor?: number) {
+    const rows = await this.explorer.tokenTransfers.byToken(address, limit + 1, cursor ?? Number.MAX_SAFE_INTEGER);
+    const items = rows.slice(0, limit).map((t) => this.transferDto(t));
+    const nextCursor = rows.length > limit ? rows[limit - 1]!.blockNumber : undefined;
+    return { items, cursor: nextCursor };
+  }
+
+  public async tokenHolders(address: string, limit: number) {
+    const a = address.toLowerCase();
+    const [holders, holderCount] = await Promise.all([
+      this.explorer.tokenTransfers.topHolders(a, limit),
+      this.explorer.tokenTransfers.holderCount(a),
+    ]);
+    const token = await this.tokens.get(a);
+    const supply = token && token.totalSupply !== "0" ? Number(token.totalSupply) : holders.reduce((s, h) => s + Number(h.balance), 0);
+    return {
+      holders: await Promise.all(
+        holders.map(async (h) => ({
+          address: h.address,
+          balance: h.balance,
+          share: supply > 0 ? (Number(h.balance) / supply) * 100 : null,
+          entity: await this.entityRef(h.address),
+        })),
+      ),
+      total: holders.length,
+      // True positive-balance holder count (indexed COUNT), not just the returned page.
+      holderCount,
+      totalSupply: token?.totalSupply ?? null,
+      decimals: token?.decimals ?? null,
+    };
+  }
+
+  /* ---------------------------- Contract ----------------------------- */
+
+  public async getContract(address: string) {
+    const a = address.toLowerCase();
+    const [creation, stat, entity, labels, transactionCount] = await Promise.all([
+      this.explorer.contractCreations.get(a),
+      this.explorer.addresses.get(a),
+      this.labels.classify(a),
+      this.labels.labelsFor(a),
+      this.explorer.transactions.countForAddress(a),
+    ]);
+    const token = await this.tokens.get(a);
+    const pair = await this.pairs.get(a);
+    if (!creation && !stat?.isContract && !token && !pair) return null;
+    return {
+      address: a,
+      entityType: entity.type,
+      creator: creation?.creator ?? null,
+      creationTx: creation?.txHash ?? null,
+      creationBlock: creation?.blockNumber ?? null,
+      bytecodeHash: creation?.bytecodeHash ?? null,
+      isProxy: Boolean(creation?.isProxy),
+      implementation: creation?.implementation ?? null,
+      tokenStandard: token ? "ERC-20" : null,
+      isPool: Boolean(pair),
+      labels,
+      verified: false,
+      transactionCount,
+    };
+  }
+
+  /* ------------------------------ Pool ------------------------------- */
+
+  public async getPool(address: string) {
+    const a = address.toLowerCase();
+    const pair = await this.pairs.get(a);
+    if (!pair) return null;
+    const token0 = await this.tokens.get(pair.token0);
+    const token1 = await this.tokens.get(pair.token1);
+    return {
+      address: a,
+      version: pair.version,
+      factory: pair.factory,
+      createdBlock: pair.createdBlock,
+      token0: { address: pair.token0, symbol: token0?.symbol ?? null, name: token0?.name ?? null, decimals: token0?.decimals ?? null },
+      token1: { address: pair.token1, symbol: token1?.symbol ?? null, name: token1?.name ?? null, decimals: token1?.decimals ?? null },
+      reserve0: pair.reserve0,
+      reserve1: pair.reserve1,
+      labels: await this.labels.labelsFor(a),
+    };
+  }
+
+  /* ------------------------------ Search ----------------------------- */
+
+  public async search(q: string, limit: number) {
+    const query = q.trim();
+    const results: Array<Record<string, unknown>> = [];
+    if (!query) return { results };
+
+    if (HASH_RE.test(query)) {
+      if (await this.explorer.transactions.get(query)) {
+        results.push({ type: "transaction", hash: query.toLowerCase() });
+      }
+      if (await this.explorer.blocks.getByHash(query)) {
+        results.push({ type: "block", hash: query.toLowerCase() });
+      }
+      return { results };
+    }
+
+    if (/^0x[0-9a-fA-F]{40}$/.test(query)) {
+      const a = query.toLowerCase();
+      const entity = await this.labels.classify(a);
+      results.push({
+        type: entity.type === "TOKEN" ? "token" : entity.type === "LIQUIDITY_POOL" ? "pool" : entity.type === "CONTRACT" || entity.type === "PROXY" ? "contract" : "address",
+        address: a,
+        chainId: this.config.chainId,
+        entityType: entity.type,
+        displayName: entity.displayName,
+      });
+      return { results };
+    }
+
+    if (/^\d+$/.test(query)) {
+      const block = await this.explorer.blocks.getByNumber(Number(query));
+      if (block) results.push({ type: "block", number: block.number, hash: block.hash });
+    }
+
+    for (const t of await this.tokens.search(query, limit)) {
+      results.push({
+        type: "token",
+        address: t.address,
+        chainId: this.config.chainId,
+        symbol: t.symbol,
+        name: t.name,
+      });
+    }
+
+    return { results: results.slice(0, limit) };
+  }
+
+  /* ---------------------------- Internals ---------------------------- */
+
+  private blockSummary(b: import("../types").StoredBlock) {
+    return {
+      number: b.number,
+      hash: b.hash,
+      ts: b.ts,
+      txCount: b.txCount,
+      gasUsed: b.gasUsed,
+      gasLimit: b.gasLimit,
+      baseFee: b.baseFee,
+      nativeValue: b.nativeValue,
+      tokenTransferCount: b.tokenTransferCount,
+      contractDeployments: b.contractDeployments,
+      failedTxCount: b.failedTxCount,
+      miner: b.miner,
+    };
+  }
+
+  private txSummary(t: import("../types").StoredTransaction) {
+    return {
+      hash: t.hash,
+      blockNumber: t.blockNumber,
+      ts: t.ts,
+      from: t.from,
+      to: t.to,
+      createdContract: t.createdContract,
+      value: t.value,
+      fee: t.fee,
+      status: t.status,
+      methodName: t.methodName,
+      methodSelector: t.methodSelector,
+      category: t.category,
+      tokenTransferCount: t.tokenTransferCount,
+    };
+  }
+
+  private transferDto(t: StoredTokenTransfer) {
+    return {
+      txHash: t.txHash,
+      logIndex: t.logIndex,
+      blockNumber: t.blockNumber,
+      ts: t.ts,
+      token: t.token,
+      from: t.from,
+      to: t.to,
+      amount: t.amount,
+      decimals: t.decimals,
+      symbol: t.symbol,
+      name: t.name,
+      isMint: Boolean(t.isMint),
+      isBurn: Boolean(t.isBurn),
+    };
+  }
+
+  private async entityRef(address: string) {
+    const a = address.toLowerCase();
+    const [entity, labels] = await Promise.all([this.labels.classify(a), this.labels.labelsFor(a)]);
+    return {
+      address: a,
+      entityType: entity.type,
+      displayName: entity.displayName,
+      labels: labels.slice(0, 3).map((l) => ({ name: l.name, category: l.category, confidence: l.confidence })),
+    };
+  }
+
+  private async graphNode(address: string, interactionCount?: number): Promise<GraphNode> {
+    const a = address.toLowerCase();
+    const [entity, labels, stat, riskLevel] = await Promise.all([
+      this.labels.classify(a),
+      this.labels.labelsFor(a),
+      this.explorer.addresses.get(a),
+      this.labels.riskLevel(a),
+    ]);
+    const token = await this.tokens.get(a);
+    return {
+      id: a,
+      chainId: this.config.chainId,
+      address: a,
+      type: entity.type,
+      label: labels[0]?.name ?? entity.displayName ?? undefined,
+      symbol: token?.symbol,
+      name: token?.name ?? entity.displayName ?? undefined,
+      riskLevel,
+      metrics: {
+        transactionCount: stat ? stat.sentCount + stat.recvCount : undefined,
+        interactionCount,
+      },
+    };
+  }
+
+  /**
+   * Interaction strength (0..1). Documented weighting — NOT ownership proof.
+   * Inputs: interaction frequency, recency, native value, bidirectionality, token overlap.
+   */
+  private strength(r: {
+    src: string;
+    dst: string;
+    txCount: number;
+    successCount: number;
+    failCount: number;
+    nativeValue: string;
+    tokenTransferCount: number;
+    firstTs: number;
+    lastTs: number;
+  }): number {
+    const now = Math.floor(Date.now() / 1000);
+    const freq = Math.log1p(r.txCount) / Math.log1p(1000);
+    const ageDays = r.lastTs ? (now - r.lastTs) / 86400 : 365;
+    const recency = clamp01(1 - ageDays / 180);
+    let nativeReal = 0;
+    try {
+      nativeReal = Number(BigInt(r.nativeValue || "0") / 10n ** 14n) / 1e4;
+    } catch {
+      nativeReal = 0;
+    }
+    const value = clamp01(Math.log1p(nativeReal) / Math.log1p(1000));
+    const tokenOverlap = clamp01(Math.log1p(r.tokenTransferCount) / Math.log1p(100));
+    const raw = 0.4 * freq + 0.25 * recency + 0.2 * value + 0.15 * tokenOverlap;
+    return Math.round(clamp01(raw) * 1000) / 1000;
+  }
+}
+
+function addBig(a: string, b: string): string {
+  try {
+    return (BigInt(a || "0") + BigInt(b || "0")).toString();
+  } catch {
+    return a || "0";
+  }
+}
+
+function safeJson(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,75 @@
+# Shared infra for local / self-hosted Nest:
+#   - Postgres: Nest Explorer tables (blocks/txs/logs/transfers/relationships).
+#   - Redis: rate limiting, shared cache, chat nonces (multi-instance Next.js).
+#
+# Robinhood Chain Nitro archive RPC (separate compose — heavy NVMe host):
+#   cd infra/robinhood-nitro && cp .env.example .env && docker compose up -d
+#   See infra/robinhood-nitro/README.md
+#
+# The DEX analytics tables stay on SQLite; only the write-heavy explorer dataset
+# moves here to escape SQLite's single-writer lock. Start with:
+#
+#   docker compose up -d
+#
+# then set in backend/.env:
+#   EXPLORER_DB_BACKEND=postgres
+#   EXPLORER_DATABASE_URL=postgres://nest:nest@localhost:5432/nest
+#
+# and in the web app .env.local:
+#   REDIS_URL=redis://127.0.0.1:6379
+#
+# The explorer schema auto-applies on backend boot and cold-starts from chain head
+# (no history copy needed). Data persists in the named volume across restarts.
+services:
+  postgres:
+    image: postgres:16
+    container_name: nest-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nest
+      POSTGRES_PASSWORD: nest
+      POSTGRES_DB: nest
+    ports:
+      - "5432:5432"
+    volumes:
+      - nest-pg-data:/var/lib/postgresql/data
+    # Tuned a little for a write-heavy ingest workload on a dev box. Adjust to taste.
+    command:
+      - "postgres"
+      - "-c"
+      - "max_connections=100"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "synchronous_commit=off"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nest -d nest"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: nest-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - nest-redis-data:/data
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--maxmemory"
+      - "256mb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  nest-pg-data:
+  nest-redis-data:

@@ -45,15 +45,45 @@ function resolveCssColor(varExpr: string, fallback: string): string {
   }
 }
 
-export function PriceChart({ data, height = 320, onHeightChange }: PriceChartProps & { onHeightChange?: (h: number) => void }) {
+export function PriceChart({
+  data,
+  height = 320,
+  onHeightChange,
+  bare = false,
+  onNeedOlder,
+}: PriceChartProps & {
+  onHeightChange?: (h: number) => void;
+  bare?: boolean;
+  /** Called when the user pans/zooms near the left edge — load older history. */
+  onNeedOlder?: () => void;
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = useState(false);
+  const loadingOlderRef = useRef(false);
+  const onNeedOlderRef = useRef(onNeedOlder);
+  onNeedOlderRef.current = onNeedOlder;
 
   useEffect(() => {
     setMounted(true);
   }, []);
 
-  const chartRef = useRef<{ remove: () => void; resize: (h: number, w?: number) => void } | null>(null);
+  const chartRef = useRef<{
+    remove: () => void;
+    resize: (h: number, w?: number) => void;
+    setBars: (
+      bars: Array<{
+        time: import("lightweight-charts").UTCTimestamp;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+      }>,
+      opts?: { preserveView?: boolean },
+    ) => void;
+  } | null>(null);
+  const barCountRef = useRef(0);
+  const dataRef = useRef(data);
+  dataRef.current = data;
 
   const getColors = useCallback(() => {
     const textColor = resolveCssColor("var(--muted-foreground)", "#888");
@@ -61,26 +91,52 @@ export function PriceChart({ data, height = 320, onHeightChange }: PriceChartPro
     return { textColor, borderColor };
   }, []);
 
-  // Create / recreate chart when data or colors change
-  useEffect(() => {
-    if (!mounted || !containerRef.current || data.length === 0) return;
-    let disposed = false;
-    const el = containerRef.current;
-    import("lightweight-charts").then(({ createChart }) => {
-      if (disposed) return;
-      if (!el) return;
-      const { textColor, borderColor } = getColors();
-
-      const sorted = [...data]
-        .map((c) => ({
-          time: c.time as import("lightweight-charts").UTCTimestamp,
+  const toSortedBars = useCallback((candles: Candle[]) => {
+    const byTime = new Map<
+      number,
+      {
+        time: import("lightweight-charts").UTCTimestamp;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+      }
+    >();
+    for (const c of candles) {
+      if (!Number.isFinite(c.open) || !Number.isFinite(c.close) || c.open <= 0 || c.close <= 0) {
+        continue;
+      }
+      const time = c.time as import("lightweight-charts").UTCTimestamp;
+      const existing = byTime.get(c.time);
+      if (!existing) {
+        byTime.set(c.time, {
+          time,
           open: c.open,
           high: c.high,
           low: c.low,
           close: c.close,
-        }))
-        .sort((a, b) => (a.time as number) - (b.time as number));
+        });
+        continue;
+      }
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+    }
+    return [...byTime.values()].sort((a, b) => (a.time as number) - (b.time as number));
+  }, []);
 
+  const hasData = data.length > 0;
+
+  // Create chart once; recreate when shell changes or we go from empty → data.
+  useEffect(() => {
+    if (!mounted || !containerRef.current || !hasData) return;
+    let disposed = false;
+    const el = containerRef.current;
+    const initialBars = toSortedBars(data);
+    import("lightweight-charts").then(({ createChart }) => {
+      if (disposed || !el) return;
+      const { textColor, borderColor } = getColors();
+      const sorted = initialBars;
       if (sorted.length === 0) return;
 
       const chartImpl = createChart(el, {
@@ -99,6 +155,8 @@ export function PriceChart({ data, height = 320, onHeightChange }: PriceChartPro
           borderColor,
           rightOffset: 5,
           barSpacing: 8,
+          timeVisible: true,
+          secondsVisible: false,
         },
         handleScroll: {
           mouseWheel: true,
@@ -112,34 +170,90 @@ export function PriceChart({ data, height = 320, onHeightChange }: PriceChartPro
           pinch: true,
         },
       });
+
+      const samplePrice = sorted[sorted.length - 1]?.close ?? 0;
+      let minMove = 0.01;
+      let precision = 2;
+      if (samplePrice > 0 && samplePrice < 0.0001) {
+        precision = 8;
+        minMove = 0.00000001;
+      } else if (samplePrice < 0.01) {
+        precision = 6;
+        minMove = 0.000001;
+      } else if (samplePrice < 1) {
+        precision = 4;
+        minMove = 0.0001;
+      }
+
       const series = chartImpl.addCandlestickSeries({
         upColor: "#22c55e",
         downColor: "#ef4444",
         wickUpColor: "#22c55e",
         wickDownColor: "#ef4444",
         borderVisible: false,
+        priceFormat: {
+          type: "price",
+          precision,
+          minMove,
+        },
       });
-      series.setData(sorted);
+      // Prefer latest candles if the parent updated while the module was loading.
+      const latest = toSortedBars(dataRef.current);
+      const initial = latest.length > 0 ? latest : sorted;
+      series.setData(initial);
+      barCountRef.current = initial.length;
 
-      // Show the most recent ~80 bars by default instead of fully zoomed out
-      const barsToShow = Math.min(80, sorted.length);
-      if (sorted.length > barsToShow) {
-        const fromIndex = sorted.length - barsToShow;
+      const barsToShow = Math.min(80, initial.length);
+      if (initial.length > barsToShow) {
+        const fromIndex = initial.length - barsToShow;
         chartImpl.timeScale().setVisibleRange({
-          from: sorted[fromIndex].time,
-          to: sorted[sorted.length - 1].time,
+          from: initial[fromIndex]!.time,
+          to: initial[initial.length - 1]!.time,
         });
       } else {
         chartImpl.timeScale().fitContent();
       }
+
+      const onRangeChange = (range: { from: number; to: number } | null) => {
+        if (!range || !onNeedOlderRef.current) return;
+        if (range.from < 10 && !loadingOlderRef.current) {
+          loadingOlderRef.current = true;
+          Promise.resolve(onNeedOlderRef.current())
+            .catch(() => undefined)
+            .finally(() => {
+              setTimeout(() => {
+                loadingOlderRef.current = false;
+              }, 800);
+            });
+        }
+      };
+      chartImpl.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
+
       const onResize = () => {
         if (el) chartImpl.applyOptions({ width: el.clientWidth });
       };
       window.addEventListener("resize", onResize);
       chartRef.current = {
-        remove: () => { window.removeEventListener("resize", onResize); chartImpl.remove(); },
+        remove: () => {
+          chartImpl.timeScale().unsubscribeVisibleLogicalRangeChange(onRangeChange);
+          window.removeEventListener("resize", onResize);
+          chartImpl.remove();
+        },
         resize: (h: number, w?: number) => {
           chartImpl.applyOptions({ height: h, width: w ?? el.clientWidth });
+        },
+        setBars: (bars, opts) => {
+          const prevCount = barCountRef.current;
+          const logical = chartImpl.timeScale().getVisibleLogicalRange();
+          series.setData(bars);
+          barCountRef.current = bars.length;
+          if (opts?.preserveView && logical && bars.length > prevCount) {
+            const added = bars.length - prevCount;
+            chartImpl.timeScale().setVisibleLogicalRange({
+              from: logical.from + added,
+              to: logical.to + added,
+            });
+          }
         },
       };
     }).catch((err) => {
@@ -147,12 +261,24 @@ export function PriceChart({ data, height = 320, onHeightChange }: PriceChartPro
     });
     return () => {
       disposed = true;
+      barCountRef.current = 0;
       if (chartRef.current) {
         chartRef.current.remove();
         chartRef.current = null;
       }
     };
-  }, [mounted, data, height, getColors]);
+    // Recreate when shell / presence of data changes — bar updates go through setBars.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `data` content updates handled below
+  }, [mounted, hasData, height, getColors, toSortedBars]);
+
+  // Push candle updates without remounting (keeps pan/zoom; shifts range when older history prepends).
+  useEffect(() => {
+    if (!chartRef.current || data.length === 0) return;
+    const sorted = toSortedBars(data);
+    if (sorted.length === 0) return;
+    const prepended = sorted.length > barCountRef.current;
+    chartRef.current.setBars(sorted, { preserveView: prepended });
+  }, [data, toSortedBars]);
 
   // Vertical drag-to-resize
   const handleRef = useRef<HTMLDivElement>(null);
@@ -202,12 +328,16 @@ export function PriceChart({ data, height = 320, onHeightChange }: PriceChartPro
   if (data.length === 0) {
     return (
       <div
-        className="rounded-lg border border-border flex items-center justify-center text-muted-foreground"
+        className={`${bare ? "" : "rounded-lg border border-border "}flex items-center justify-center text-muted-foreground text-xs`}
         style={{ height }}
       >
         No candle data
       </div>
     );
+  }
+
+  if (bare) {
+    return <div ref={containerRef} style={{ height }} />;
   }
 
   return (

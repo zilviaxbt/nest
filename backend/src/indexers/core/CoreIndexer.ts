@@ -1,0 +1,1011 @@
+import type {
+  IChainClient,
+  ILifecycle,
+  ILogger,
+  ITokenRepository,
+} from "../../interfaces";
+import type {
+  Log,
+  RpcBlock,
+  RpcReceipt,
+  RpcReceiptLog,
+  StoredBlock,
+  StoredContractCreation,
+  StoredLog,
+  StoredNativeTransfer,
+  StoredTokenTransfer,
+  StoredTransaction,
+} from "../../types";
+import { getCreateAddress } from "ethers";
+import { mapWithConcurrency } from "../../utils/concurrency";
+import type { IExplorerRepositories } from "../../database/repositories/explorer";
+import {
+  addressFromTopic,
+  APPROVAL_TOPIC,
+  bytecodeHash,
+  DEAD_ADDRESS,
+  decodeUint,
+  detectMinimalProxy,
+  KNOWN_SELECTORS,
+  TRANSFER_TOPIC,
+  ZERO_ADDRESS,
+} from "./decode";
+
+export const META_EXPLORER_LAST_BLOCK = "explorerLastBlock";
+/** Lowest block the one-shot history backfill has reached (inclusive). */
+export const META_EXPLORER_BACKFILL_FLOOR = "explorerBackfillFloor";
+
+/** Decoder version stamped onto stored logs — bump on decode-logic changes. */
+export const EXPLORER_DECODER_VERSION = 1;
+
+export interface CoreIndexerConfig {
+  readonly chainId: number;
+  readonly confirmations: number;
+  readonly pollIntervalMs: number;
+  /** Blocks processed per tick (full block + receipts is RPC-heavy → keep small). */
+  readonly maxBlocksPerTick: number;
+  /** How far back to start on a cold start. */
+  readonly backfillBlocks: number;
+  /**
+   * Bounded one-shot history depth (blocks behind head). 0 disables. Walks
+   * backward from the lowest already-indexed block down to `head - N`, then stops.
+   */
+  readonly historyBackfillBlocks: number;
+  /** Max concurrent receipt fetches per block (per-tx fallback path). */
+  readonly receiptConcurrency: number;
+  /** How many blocks to fetch/decode in parallel within a tick. */
+  readonly blockConcurrency: number;
+  /**
+   * If the indexer falls more than this many blocks behind the head, fast-forward
+   * the watermark to `head - backfillBlocks` so live data stays fresh (creates a
+   * permanent history gap). 0 disables the safety valve.
+   */
+  readonly maxLagBlocks: number;
+  /** Whether to resolve bytecode hash / proxy status for new contracts. */
+  readonly resolveBytecode: boolean;
+  /**
+   * Optional hook after a history-backfill window is persisted (e.g. relationship
+   * aggregation). Kept as a callback to avoid a circular import with
+   * RelationshipAggregator.
+   */
+  readonly onHistoryRangePersisted?: (from: number, to: number) => Promise<void>;
+}
+
+/** How many unresolved contracts the background enricher processes per pass. */
+const CONTRACT_ENRICH_BATCH = 50;
+
+/** Result of decoding one block into normalized records (exposed for tests). */
+export interface DecodedBlock {
+  block: StoredBlock;
+  transactions: StoredTransaction[];
+  logs: StoredLog[];
+  tokenTransfers: StoredTokenTransfer[];
+  nativeTransfers: StoredNativeTransfer[];
+  contractCreations: StoredContractCreation[];
+}
+
+/** RPC+decode result ready for DB commit (enables fetch/persist pipelining). */
+interface PreparedWindow {
+  from: number;
+  to: number;
+  decoded: DecodedBlock[];
+  advanceLiveWatermark: boolean;
+  fetchMs: number;
+  logsMs: number;
+}
+
+/**
+ * The explorer's normalized-data ingestion engine.
+ *
+ * Unlike {@link LogPoller} (which fetches only tracked DEX logs), the CoreIndexer
+ * ingests FULL blocks: transactions, all logs, ERC-20 transfers, native transfers
+ * and contract creations — the shared foundation for Explorer + Maps.
+ *
+ * Throughput note: Robinhood Chain produces ~10 blocks/s and its RPC rate-limits
+ * by request weight. Per-block `eth_getBlockReceipts` is by far the heaviest call
+ * (huge payload) and caps clean ingestion at ~5 blk/s — below chain head. The
+ * live {@link tick} loop therefore fetches cheap full block bodies per block plus
+ * ONE range `eth_getLogs` per window (covering all logs at a fraction of the
+ * cost), and derives contract-creation addresses locally. This sustains >10 blk/s
+ * so the explorer keeps pace with the head. Per-tx status/gas (receipt-only
+ * fields) are left null on the live path; the full-fidelity {@link ingestBlock}
+ * path still uses receipts for one-off/backfill ingestion.
+ *
+ * A separate {@link historyBackfillLoop} walks *backward* from the lowest already-
+ * indexed block down to `head - historyBackfillBlocks`, then stops (one-shot,
+ * floor persisted). The live forward loop is never stalled by this pass.
+ *
+ * Every write is idempotent (upsert / INSERT OR IGNORE), so re-processing a block
+ * after a restart or a shallow reorg is safe. It is gated behind
+ * EXPLORER_CORE_INDEXER_ENABLED.
+ */
+export class CoreIndexer implements ILifecycle {
+  private readonly logger: ILogger;
+  private running = false;
+  private timer: NodeJS.Timeout | undefined;
+  private enrichTimer: NodeJS.Timeout | undefined;
+  private historyTimer: NodeJS.Timeout | undefined;
+
+  constructor(
+    private readonly client: IChainClient,
+    private readonly repos: IExplorerRepositories,
+    private readonly tokens: ITokenRepository,
+    private readonly config: CoreIndexerConfig,
+    logger: ILogger,
+  ) {
+    this.logger = logger.child("core-indexer");
+  }
+
+  public async start(): Promise<void> {
+    if (this.running) return;
+    if (typeof this.client.getBlockWithTransactions !== "function") {
+      this.logger.warn("Chain client lacks getBlockWithTransactions — core indexer disabled");
+      return;
+    }
+    this.running = true;
+    this.logger.info("Starting explorer core indexer", {
+      maxBlocksPerTick: this.config.maxBlocksPerTick,
+      blockConcurrency: this.config.blockConcurrency,
+      backfillBlocks: this.config.backfillBlocks,
+      historyBackfillBlocks: this.config.historyBackfillBlocks,
+      maxLagBlocks: this.config.maxLagBlocks,
+    });
+    void this.loop();
+    if (this.config.historyBackfillBlocks > 0) {
+      void this.historyBackfillLoop();
+    }
+    if (this.config.resolveBytecode && typeof this.client.getCode === "function") {
+      void this.enrichLoop();
+    }
+  }
+
+  public async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.enrichTimer) {
+      clearTimeout(this.enrichTimer);
+      this.enrichTimer = undefined;
+    }
+    if (this.historyTimer) {
+      clearTimeout(this.historyTimer);
+      this.historyTimer = undefined;
+    }
+  }
+
+  private async loop(): Promise<void> {
+    await this.sleep(1000);
+    // Prefetch the next window's RPC while the previous window persists to DB —
+    // without this, persist gaps drop sustained RPS to a fraction of the budget.
+    let prefetch: Promise<PreparedWindow | null> | null = null;
+
+    while (this.running) {
+      try {
+        const planned = await this.planLiveWindow();
+        if (!planned && !prefetch) {
+          await this.sleep(this.config.pollIntervalMs);
+          continue;
+        }
+
+        const prepared =
+          (await prefetch) ??
+          (planned
+            ? await this.prepareWindow(planned.from, planned.to, { advanceLiveWatermark: true })
+            : null);
+        prefetch = null;
+
+        if (!prepared) {
+          await this.sleep(this.config.pollIntervalMs);
+          continue;
+        }
+
+        // Kick off the next fetch before commit (watermark still at prepared.to).
+        const nextFrom = prepared.to + 1;
+        const head = await this.client.getBlockNumber();
+        const target = head - this.config.confirmations;
+        if (nextFrom <= target) {
+          const nextTo = Math.min(target, nextFrom + this.config.maxBlocksPerTick - 1);
+          prefetch = this.prepareWindow(nextFrom, nextTo, { advanceLiveWatermark: true });
+        }
+
+        const result = await this.commitWindow(prepared);
+        const lagBlocks = target - result.to;
+        if (lagBlocks > 1000) {
+          this.logger.info("tick", {
+            blocks: result.count,
+            lagBlocks,
+            from: result.from,
+            to: result.to,
+          });
+        } else {
+          this.logger.debug("tick", {
+            blocks: result.count,
+            lagBlocks,
+            from: result.from,
+            to: result.to,
+          });
+        }
+        await this.sleep(50);
+      } catch (err) {
+        prefetch = null;
+        this.logger.error("Core indexer cycle failed; backing off", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        await this.sleep(this.config.pollIntervalMs);
+      }
+    }
+  }
+
+  /** Plan the next live ingest range, or null when caught up / after a fast-forward. */
+  private async planLiveWindow(): Promise<{ from: number; to: number } | null> {
+    const head = await this.client.getBlockNumber();
+    const target = head - this.config.confirmations;
+    const last = await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+
+    if (
+      last !== undefined &&
+      this.config.maxLagBlocks > 0 &&
+      target - last > this.config.maxLagBlocks
+    ) {
+      const jumpTo = Math.max(last + 1, target - this.config.backfillBlocks);
+      this.logger.warn("Explorer indexer too far behind head; fast-forwarding watermark", {
+        blocksBehind: target - last,
+        skipped: jumpTo - (last + 1),
+        resumeFrom: jumpTo,
+      });
+      await this.repos.meta.setNumber(META_EXPLORER_LAST_BLOCK, jumpTo - 1);
+      return null;
+    }
+
+    const cursor =
+      last !== undefined ? last + 1 : Math.max(0, target - this.config.backfillBlocks);
+    if (cursor > target) return null;
+    return {
+      from: cursor,
+      to: Math.min(target, cursor + this.config.maxBlocksPerTick - 1),
+    };
+  }
+
+  /**
+   * One-shot history backfill: walk backward from the lowest *contiguously*
+   * indexed block (the live window floor) down to `head - historyBackfillBlocks`,
+   * persist a floor watermark, then stop. Modeled on {@link LogPoller}'s
+   * backfillLoop. Does NOT move the live watermark. Yields RPC when the live
+   * indexer is catching up.
+   *
+   * Note: `MIN(blocks)` is NOT used as the seed — on-demand address backfill can
+   * insert sparse historical blocks far below the contiguous live window.
+   */
+  private async historyBackfillLoop(): Promise<void> {
+    // Let the live loop establish its watermark / catch up briefly first.
+    await this.historySleep(5000);
+    if (!this.running || this.config.historyBackfillBlocks <= 0) return;
+
+    const head = await this.client.getBlockNumber();
+    const targetFloor = Math.max(0, head - this.config.historyBackfillBlocks);
+    const resumeFloor = await this.repos.meta.getNumber(META_EXPLORER_BACKFILL_FLOOR);
+
+    if (resumeFloor !== undefined && resumeFloor <= targetFloor) {
+      this.logger.info("History backfill already complete", { targetFloor, resumeFloor });
+      return;
+    }
+
+    // Seed the top of the walk: continue from a prior floor, else start just below
+    // the contiguous live window (binary-searched — sparse address-backfill rows
+    // must not count as coverage).
+    let top: number;
+    if (resumeFloor !== undefined) {
+      top = resumeFloor - 1;
+    } else {
+      const liveMax =
+        (await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK)) ??
+        (await this.repos.blocks.maxNumber()) ??
+        head - this.config.confirmations;
+      const contiguousFloor = await this.findContiguousFloor(liveMax);
+      top = contiguousFloor - 1;
+      await this.repos.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, contiguousFloor);
+      this.logger.info("Seeded history backfill floor from contiguous live window", {
+        contiguousFloor,
+        liveMax,
+        targetFloor,
+      });
+    }
+
+    if (top < targetFloor) {
+      await this.repos.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, targetFloor);
+      this.logger.info("History backfill already complete", { targetFloor });
+      return;
+    }
+
+    const chunk = this.config.maxBlocksPerTick;
+    this.logger.info("Starting history backfill (recent-first)", {
+      from: top,
+      to: targetFloor,
+      blocks: top - targetFloor + 1,
+      chunk,
+    });
+
+    let prefetch: Promise<PreparedWindow | null> | null = null;
+
+    while (this.running && top >= targetFloor) {
+      // Yield when live lag is high so catch-up to head wins the RPC budget.
+      const liveLast = await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+      const liveHead = await this.client.getBlockNumber();
+      if (liveLast !== undefined && liveHead - liveLast > 3_500) {
+        prefetch = null;
+        await this.historySleep(this.config.pollIntervalMs);
+        continue;
+      }
+
+      const from = Math.max(targetFloor, top - chunk + 1);
+      try {
+        const prepared =
+          (await prefetch) ??
+          (await this.prepareWindow(from, top, { advanceLiveWatermark: false }));
+        prefetch = null;
+        if (!prepared) {
+          await this.historySleep(this.config.pollIntervalMs);
+          continue;
+        }
+
+        // Prefetch the next lower window while we persist this one.
+        const nextTop = prepared.from - 1;
+        if (nextTop >= targetFloor) {
+          const nextFrom = Math.max(targetFloor, nextTop - chunk + 1);
+          prefetch = this.prepareWindow(nextFrom, nextTop, { advanceLiveWatermark: false });
+        }
+
+        const result = await this.commitWindow(prepared);
+        await this.repos.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, result.from);
+        if (this.config.onHistoryRangePersisted) {
+          // Don't stall the getLogs walker on local SQL rollups.
+          void this.config.onHistoryRangePersisted(result.from, result.to).catch((err) => {
+            this.logger.warn("History range relationship aggregation failed", {
+              from: result.from,
+              to: result.to,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+        const remaining = result.from - targetFloor;
+        if (remaining > 0 && result.from % (chunk * 20) < chunk) {
+          this.logger.info("Backfilling history", {
+            at: result.from,
+            remaining,
+            targetFloor,
+          });
+        }
+        top = result.from - 1;
+      } catch (err) {
+        prefetch = null;
+        this.logger.error("History backfill cycle failed; backing off", {
+          from,
+          to: top,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        await this.historySleep(this.config.pollIntervalMs);
+      }
+    }
+
+    if (top < targetFloor) {
+      await this.repos.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, targetFloor);
+      this.logger.info("History backfill complete", { targetFloor });
+    }
+  }
+
+  /**
+   * Lowest block number such that every block in `[floor, liveMax]` exists in the
+   * DB. Binary-searches with COUNT queries — used once to seed history backfill.
+   */
+  private async findContiguousFloor(liveMax: number): Promise<number> {
+    const hasContiguous = async (lo: number): Promise<boolean> => {
+      const expected = liveMax - lo + 1;
+      if (expected <= 0) return true;
+      // Count rows in range; equality with expected ⇒ no gaps.
+      const count = await this.countBlocksInRange(lo, liveMax);
+      return count >= expected;
+    };
+
+    if (!(await hasContiguous(liveMax))) return liveMax;
+
+    // Expand downward exponentially to find a failing bound, then binary search.
+    let hi = liveMax; // known good (contiguous from hi..liveMax)
+    let step = 1;
+    let probe = liveMax;
+    while (probe > 0) {
+      const next = Math.max(0, probe - step);
+      if (await hasContiguous(next)) {
+        hi = next;
+        probe = next;
+        step = Math.min(step * 2, 100_000);
+      } else {
+        break;
+      }
+    }
+    let lo = Math.max(0, probe - step); // known bad or 0
+    // Binary search for lowest good floor in (lo, hi].
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (await hasContiguous(mid)) hi = mid;
+      else lo = mid;
+    }
+    return hi;
+  }
+
+  private async countBlocksInRange(from: number, to: number): Promise<number> {
+    return this.repos.blocks.countInRange(from, to);
+  }
+
+  /**
+   * Fast-path prepare for a contiguous window: parallel block bodies + range
+   * getLogs + decode (no DB writes yet). When `advanceLiveWatermark` is true,
+   * requires a contiguous prefix from `from`. History backfill requires a
+   * contiguous suffix ending at `to`.
+   */
+  private async prepareWindow(
+    from: number,
+    to: number,
+    opts: { advanceLiveWatermark: boolean },
+  ): Promise<PreparedWindow | null> {
+    if (from > to || !this.running) return null;
+    const range: number[] = [];
+    for (let n = from; n <= to; n++) range.push(n);
+
+    const tFetch0 = Date.now();
+    const fetched = await mapWithConcurrency(
+      range,
+      this.config.blockConcurrency,
+      async (n) => {
+        try {
+          return { n, block: await this.client.getBlockWithTransactions!(n) };
+        } catch (err) {
+          this.logger.debug("Block fetch failed; will retry next tick", {
+            block: n,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return { n, block: null as RpcBlock | null };
+        }
+      },
+    );
+    const byNum = new Map(fetched.map((d) => [d.n, d.block]));
+    const fetchMs = Date.now() - tFetch0;
+
+    let winFrom: number;
+    let winTo: number;
+    if (opts.advanceLiveWatermark) {
+      let lastGood = from - 1;
+      for (let n = from; n <= to; n++) {
+        if (!byNum.get(n)) break;
+        lastGood = n;
+      }
+      if (lastGood < from) return null;
+      winFrom = from;
+      winTo = lastGood;
+    } else {
+      let firstGood = to + 1;
+      for (let n = to; n >= from; n--) {
+        if (!byNum.get(n)) break;
+        firstGood = n;
+      }
+      if (firstGood > to) return null;
+      winFrom = firstGood;
+      winTo = to;
+    }
+
+    const tLogs0 = Date.now();
+    const logsByBlock = await this.fetchWindowLogs(winFrom, winTo);
+    const logsMs = Date.now() - tLogs0;
+
+    const decoded: DecodedBlock[] = [];
+    for (let n = winFrom; n <= winTo && this.running; n++) {
+      const block = byNum.get(n)!;
+      const receipts = this.synthesizeReceipts(block, logsByBlock.get(n) ?? []);
+      decoded.push(await this.decodeBlock(block, receipts));
+      if ((n - winFrom) % 16 === 15) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+    if (!decoded.length) return null;
+
+    return {
+      from: winFrom,
+      to: winTo,
+      decoded,
+      advanceLiveWatermark: opts.advanceLiveWatermark,
+      fetchMs,
+      logsMs,
+    };
+  }
+
+  private async commitWindow(
+    prepared: PreparedWindow,
+  ): Promise<{ from: number; to: number; count: number }> {
+    const tPersist0 = Date.now();
+    await this.repos.transaction(async (tx) => {
+      await this.persistWindow(tx, prepared.decoded);
+      if (prepared.advanceLiveWatermark) {
+        const lastPersisted = prepared.decoded[prepared.decoded.length - 1]?.block.number;
+        if (lastPersisted !== undefined) {
+          await tx.meta.setNumber(META_EXPLORER_LAST_BLOCK, lastPersisted);
+        }
+      }
+    });
+    const count = prepared.decoded.length;
+    this.logger.debug("ingestWindow", {
+      from: prepared.from,
+      to: prepared.to,
+      blocks: count,
+      fetchMs: prepared.fetchMs,
+      logsMs: prepared.logsMs,
+      persistMs: Date.now() - tPersist0,
+      live: prepared.advanceLiveWatermark,
+    });
+    return { from: prepared.from, to: prepared.to, count };
+  }
+
+  /**
+   * All logs for a block range via one `eth_getLogs` (no topic filter), grouped
+   * by block number. Splits the range on failure (e.g. a node result-size cap)
+   * down to single blocks so a hot spot never stalls the whole window.
+   */
+  private async fetchWindowLogs(from: number, to: number): Promise<Map<number, Log[]>> {
+    const byBlock = new Map<number, Log[]>();
+    const collect = async (lo: number, hi: number): Promise<void> => {
+      let logs: Log[];
+      try {
+        logs = await this.client.getLogs({ fromBlock: lo, toBlock: hi });
+      } catch (err) {
+        if (lo >= hi) throw err; // single block still failing — let the tick retry
+        // Split in half and fetch both sub-ranges CONCURRENTLY (the client's
+        // rps/concurrency limiter still paces them). Sequential splitting here was
+        // a hidden throughput ceiling: a busy window that exceeds the node's
+        // result cap could fan out into many awaited-in-series getLogs calls,
+        // dominating tick time regardless of block-fetch concurrency.
+        const mid = Math.floor((lo + hi) / 2);
+        await Promise.all([collect(lo, mid), collect(mid + 1, hi)]);
+        return;
+      }
+      for (const log of logs) {
+        const arr = byBlock.get(log.blockNumber);
+        if (arr) arr.push(log);
+        else byBlock.set(log.blockNumber, [log]);
+      }
+    };
+    await collect(from, to);
+    return byBlock;
+  }
+
+  /**
+   * Build per-transaction "receipts" for a block from range-fetched logs. Logs
+   * and contract-creation addresses are exact; receipt-only fields (status, gas)
+   * are left null on the live path to avoid the heavy per-block receipt call.
+   */
+  private synthesizeReceipts(block: RpcBlock, logs: Log[]): Map<string, RpcReceipt> {
+    const logsByTx = new Map<string, RpcReceiptLog[]>();
+    for (const log of logs) {
+      const entry: RpcReceiptLog = {
+        address: log.address,
+        topics: [...log.topics],
+        data: log.data,
+        index: log.index,
+      };
+      const key = log.transactionHash.toLowerCase();
+      const arr = logsByTx.get(key);
+      if (arr) arr.push(entry);
+      else logsByTx.set(key, [entry]);
+    }
+
+    const receipts = new Map<string, RpcReceipt>();
+    for (const tx of block.transactions) {
+      const key = tx.hash.toLowerCase();
+      // A tx with no `to` deploys a contract; its address is deterministic
+      // (CREATE = keccak(rlp(sender, nonce))), so we derive it without a receipt.
+      const createdContract =
+        tx.to === null ? getCreateAddress({ from: tx.from, nonce: tx.nonce }).toLowerCase() : null;
+      receipts.set(key, {
+        hash: tx.hash,
+        status: null,
+        gasUsed: null,
+        effectiveGasPrice: null,
+        contractAddress: createdContract,
+        logs: logsByTx.get(key) ?? [],
+      });
+    }
+    return receipts;
+  }
+
+  /** Fetch, decode and persist a single block. Idempotent. */
+  public async ingestBlock(blockNumber: number): Promise<void> {
+    const decoded = await this.fetchBlock(blockNumber);
+    if (decoded) await this.repos.transaction((tx) => this.persist(tx, decoded));
+  }
+
+  /** Fetch + decode a block (no DB writes). Returns null if the block is absent. */
+  private async fetchBlock(blockNumber: number): Promise<DecodedBlock | null> {
+    const block = await this.client.getBlockWithTransactions!(blockNumber);
+    if (!block) return null;
+    const receipts = await this.fetchReceipts(block);
+    return await this.decodeBlock(block, receipts);
+  }
+
+  /**
+   * Receipts for a block. Prefers a single `eth_getBlockReceipts` call and falls
+   * back to per-transaction fetches when the RPC doesn't support it (or returns
+   * an incomplete set).
+   */
+  private async fetchReceipts(block: RpcBlock): Promise<Map<string, RpcReceipt>> {
+    const receipts = new Map<string, RpcReceipt>();
+    if (block.transactions.length === 0) return receipts;
+
+    if (typeof this.client.getBlockReceipts === "function") {
+      const list = await this.client.getBlockReceipts(block.number).catch(() => null);
+      if (list && list.length === block.transactions.length) {
+        for (const r of list) receipts.set(r.hash.toLowerCase(), r);
+        return receipts;
+      }
+    }
+
+    if (typeof this.client.getTransactionReceipt === "function") {
+      const getReceipt = this.client.getTransactionReceipt.bind(this.client);
+      await mapWithConcurrency(block.transactions, this.config.receiptConcurrency, async (tx) => {
+        const receipt = await getReceipt(tx.hash).catch(() => null);
+        if (receipt) receipts.set(tx.hash.toLowerCase(), receipt);
+      });
+    }
+    return receipts;
+  }
+
+  /** Pure decoding of a block + receipts into normalized records (unit-testable). */
+  public async decodeBlock(
+    block: RpcBlock,
+    receipts: Map<string, RpcReceipt>,
+  ): Promise<DecodedBlock> {
+    const ts = block.timestamp;
+    const transactions: StoredTransaction[] = [];
+    const logs: StoredLog[] = [];
+    const tokenTransfers: StoredTokenTransfer[] = [];
+    const nativeTransfers: StoredNativeTransfer[] = [];
+    const contractCreations: StoredContractCreation[] = [];
+
+    let blockNativeValue = 0n;
+    let blockTokenTransfers = 0;
+    let deployments = 0;
+    let failedTx = 0;
+
+    for (const tx of block.transactions) {
+      const receipt = receipts.get(tx.hash.toLowerCase());
+      const from = tx.from.toLowerCase();
+      const to = tx.to ? tx.to.toLowerCase() : null;
+      const selector = tx.data && tx.data.length >= 10 ? tx.data.slice(0, 10) : null;
+      const methodName = selector ? (KNOWN_SELECTORS[selector] ?? null) : null;
+
+      let txTokenTransfers = 0;
+      const status = receipt?.status ?? null;
+      if (status === 0) failedTx++;
+
+      // Logs + ERC-20 transfers from the receipt.
+      if (receipt) {
+        for (const log of receipt.logs) {
+          const topics = log.topics;
+          const topic0 = topics[0] ?? null;
+          let eventName: string | null = null;
+          let decodedJson: string | null = null;
+
+          if (topic0 === TRANSFER_TOPIC) {
+            eventName = "Transfer";
+            const tFrom = addressFromTopic(topics[1]);
+            const tTo = addressFromTopic(topics[2]);
+            // ERC-20 Transfer has value in data and exactly 3 topics.
+            // 4 topics => ERC-721 (tokenId indexed) — recorded as a log only.
+            if (tFrom && tTo && topics.length === 3) {
+              const amount = decodeUint(log.data);
+              decodedJson = JSON.stringify({ from: tFrom, to: tTo, value: amount });
+              const tokenAddr = log.address.toLowerCase();
+              const meta = await this.tokens.get(tokenAddr);
+              const isMint = tFrom === ZERO_ADDRESS ? 1 : 0;
+              const isBurn = tTo === ZERO_ADDRESS || tTo === DEAD_ADDRESS ? 1 : 0;
+              tokenTransfers.push({
+                chainId: this.config.chainId,
+                txHash: tx.hash.toLowerCase(),
+                logIndex: log.index,
+                blockNumber: block.number,
+                ts,
+                token: tokenAddr,
+                from: tFrom,
+                to: tTo,
+                amount,
+                decimals: meta?.decimals ?? null,
+                symbol: meta?.symbol ?? null,
+                name: meta?.name ?? null,
+                isMint,
+                isBurn,
+              });
+              txTokenTransfers++;
+              blockTokenTransfers++;
+            } else if (tFrom && tTo && topics.length === 4) {
+              decodedJson = JSON.stringify({ from: tFrom, to: tTo, tokenId: decodeUint("0x" + (topics[3] ?? "").slice(2)) });
+            }
+          } else if (topic0 === APPROVAL_TOPIC) {
+            eventName = "Approval";
+          }
+
+          logs.push({
+            txHash: tx.hash.toLowerCase(),
+            logIndex: log.index,
+            blockNumber: block.number,
+            ts,
+            address: log.address.toLowerCase(),
+            topic0,
+            topic1: topics[1] ?? null,
+            topic2: topics[2] ?? null,
+            topic3: topics[3] ?? null,
+            data: log.data,
+            eventName,
+            decoded: decodedJson,
+            decoder: eventName ? `erc20@v${EXPLORER_DECODER_VERSION}` : null,
+          });
+        }
+      }
+
+      // Top-level native transfer (value moved by the tx itself).
+      if (tx.value > 0n && to) {
+        nativeTransfers.push({
+          txHash: tx.hash.toLowerCase(),
+          blockNumber: block.number,
+          ts,
+          from,
+          to,
+          value: tx.value.toString(),
+          isInternal: 0,
+        });
+        blockNativeValue += tx.value;
+      }
+
+      // Contract creation.
+      const createdContract = receipt?.contractAddress ? receipt.contractAddress.toLowerCase() : null;
+      if (createdContract) {
+        deployments++;
+        contractCreations.push({
+          address: createdContract,
+          creator: from,
+          txHash: tx.hash.toLowerCase(),
+          blockNumber: block.number,
+          ts,
+          bytecodeHash: null,
+          isProxy: 0,
+          implementation: null,
+        });
+      }
+
+      const category = this.classify({ to, createdContract, data: tx.data, value: tx.value, txTokenTransfers });
+      const fee = this.computeFee(receipt);
+
+      transactions.push({
+        hash: tx.hash.toLowerCase(),
+        blockNumber: block.number,
+        blockHash: block.hash || null,
+        ts,
+        txIndex: tx.index,
+        from,
+        to,
+        createdContract,
+        nonce: tx.nonce,
+        value: tx.value.toString(),
+        gas: tx.gasLimit.toString(),
+        gasPrice: tx.gasPrice != null ? tx.gasPrice.toString() : null,
+        maxFee: tx.maxFeePerGas != null ? tx.maxFeePerGas.toString() : null,
+        maxPriorityFee: tx.maxPriorityFeePerGas != null ? tx.maxPriorityFeePerGas.toString() : null,
+        txType: tx.type,
+        input: tx.data,
+        methodSelector: to && tx.data !== "0x" ? selector : null,
+        methodName,
+        status,
+        gasUsed: receipt && receipt.gasUsed != null ? receipt.gasUsed.toString() : null,
+        effectiveGasPrice: receipt?.effectiveGasPrice != null ? receipt.effectiveGasPrice.toString() : null,
+        fee,
+        logCount: receipt?.logs.length ?? 0,
+        tokenTransferCount: txTokenTransfers,
+        category,
+        error: null,
+      });
+    }
+
+    const storedBlock: StoredBlock = {
+      number: block.number,
+      hash: (block.hash || "").toLowerCase(),
+      parentHash: block.parentHash ? block.parentHash.toLowerCase() : null,
+      ts,
+      miner: block.miner ? block.miner.toLowerCase() : null,
+      gasUsed: block.gasUsed.toString(),
+      gasLimit: block.gasLimit.toString(),
+      baseFee: block.baseFeePerGas != null ? block.baseFeePerGas.toString() : null,
+      txCount: block.transactions.length,
+      nativeValue: blockNativeValue.toString(),
+      tokenTransferCount: blockTokenTransfers,
+      contractDeployments: deployments,
+      failedTxCount: failedTx,
+      indexedAt: Math.floor(Date.now() / 1000),
+    };
+
+    return {
+      block: storedBlock,
+      transactions,
+      logs,
+      tokenTransfers,
+      nativeTransfers,
+      contractCreations,
+    };
+  }
+
+  private classify(args: {
+    to: string | null;
+    createdContract: string | null;
+    data: string;
+    value: bigint;
+    txTokenTransfers: number;
+  }): string {
+    if (args.createdContract) return "CONTRACT_CREATION";
+    if (args.txTokenTransfers > 0) return "TOKEN_TRANSFER";
+    if (args.data && args.data !== "0x") return "CONTRACT_CALL";
+    if (args.value > 0n) return "NATIVE_TRANSFER";
+    return "OTHER";
+  }
+
+  private computeFee(receipt: RpcReceipt | undefined): string | null {
+    if (!receipt || receipt.effectiveGasPrice == null || receipt.gasUsed == null) return null;
+    try {
+      return (receipt.gasUsed * receipt.effectiveGasPrice).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Background loop that resolves bytecode hash / proxy status for newly created
+   * contracts. Kept OFF the block-ingestion hot path so contract-creation blocks
+   * don't stall the watermark on extra `getCode` round trips.
+   */
+  private async enrichLoop(): Promise<void> {
+    await this.sleep(3000);
+    while (this.running) {
+      try {
+        const resolved = await this.enrichPendingContracts();
+        await this.sleep(resolved > 0 ? 250 : 5000);
+      } catch (err) {
+        this.logger.debug("Contract enrichment pass failed; backing off", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        await this.sleep(5000);
+      }
+    }
+  }
+
+  private async enrichPendingContracts(): Promise<number> {
+    if (!this.config.resolveBytecode || typeof this.client.getCode !== "function") return 0;
+    const pending = await this.repos.contractCreations.unresolved(CONTRACT_ENRICH_BATCH);
+    if (pending.length === 0) return 0;
+
+    const getCode = this.client.getCode.bind(this.client);
+    await mapWithConcurrency(pending, this.config.receiptConcurrency, async (cc) => {
+      try {
+        const code = await getCode(cc.address);
+        const impl = detectMinimalProxy(code);
+        // Store "" for empty/self-destructed code so the row is marked resolved
+        // and not rescanned every pass.
+        const hash = bytecodeHash(code) ?? "";
+        await this.repos.contractCreations.setResolved(cc.address, hash, impl ? 1 : 0, impl);
+      } catch {
+        /* best-effort — leave unresolved so a later pass retries */
+      }
+    });
+    return pending.length;
+  }
+
+  /** Persist a single decoded block (used by the one-off {@link ingestBlock} path). */
+  private async persist(repos: IExplorerRepositories, d: DecodedBlock): Promise<void> {
+    await this.persistWindow(repos, [d]);
+  }
+
+  /**
+   * Persist a whole window of decoded blocks with ONE bulk write per table.
+   * Rows are concatenated across blocks and address stats are aggregated in
+   * memory (min/max seen, summed counts) so each address yields exactly one
+   * row — required because a single INSERT ... ON CONFLICT cannot touch the same
+   * conflict target twice. Must run inside {@link IExplorerRepositories.transaction}.
+   */
+  private async persistWindow(repos: IExplorerRepositories, blocks: DecodedBlock[]): Promise<void> {
+    if (blocks.length === 0) return;
+
+    const allBlocks: StoredBlock[] = [];
+    const allTxs: StoredTransaction[] = [];
+    const allLogs: StoredLog[] = [];
+    const allTransfers: StoredTokenTransfer[] = [];
+    const allNative: StoredNativeTransfer[] = [];
+    const allCc: StoredContractCreation[] = [];
+
+    interface Touch {
+      firstTs: number;
+      lastTs: number;
+      firstBlock: number;
+      lastBlock: number;
+      sent: number;
+      recv: number;
+      isContract: boolean;
+      created: number;
+    }
+    const touches = new Map<string, Touch>();
+    const seen = (addr: string | null, ts: number, block: number): Touch | undefined => {
+      if (!addr) return undefined;
+      const a = addr.toLowerCase();
+      let cur = touches.get(a);
+      if (!cur) {
+        cur = { firstTs: ts, lastTs: ts, firstBlock: block, lastBlock: block, sent: 0, recv: 0, isContract: false, created: 0 };
+        touches.set(a, cur);
+      } else {
+        if (ts < cur.firstTs) cur.firstTs = ts;
+        if (ts > cur.lastTs) cur.lastTs = ts;
+        if (block < cur.firstBlock) cur.firstBlock = block;
+        if (block > cur.lastBlock) cur.lastBlock = block;
+      }
+      return cur;
+    };
+
+    for (const d of blocks) {
+      allBlocks.push(d.block);
+      for (const tx of d.transactions) allTxs.push(tx);
+      for (const l of d.logs) allLogs.push(l);
+      for (const t of d.tokenTransfers) allTransfers.push(t);
+      for (const nt of d.nativeTransfers) allNative.push(nt);
+      for (const cc of d.contractCreations) allCc.push(cc);
+
+      const ts = d.block.ts;
+      const bn = d.block.number;
+      for (const tx of d.transactions) {
+        const from = seen(tx.from, ts, bn);
+        if (from) from.sent += 1;
+        const to = seen(tx.to, ts, bn);
+        if (to) to.recv += 1;
+      }
+      for (const cc of d.contractCreations) {
+        const created = seen(cc.address, ts, bn);
+        if (created) created.isContract = true;
+        const creator = seen(cc.creator, ts, bn);
+        if (creator) creator.created += 1;
+      }
+    }
+
+    await repos.transactions.upsertMany(allTxs);
+    await repos.logs.upsertMany(allLogs);
+    await repos.tokenTransfers.upsertMany(allTransfers);
+    await repos.nativeTransfers.upsertMany(allNative);
+    await repos.contractCreations.upsertMany(allCc);
+    await repos.blocks.upsertMany(allBlocks);
+    await repos.addresses.touchMany(
+      [...touches.entries()].map(([address, v]) => ({
+        address,
+        ts: v.firstTs,
+        lastTs: v.lastTs,
+        block: v.firstBlock,
+        lastBlock: v.lastBlock,
+        sent: v.sent,
+        recv: v.recv,
+        isContract: v.isContract,
+        createdContracts: v.created,
+      })),
+    );
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.timer = setTimeout(resolve, ms);
+    });
+  }
+
+  private historySleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.historyTimer = setTimeout(resolve, ms);
+    });
+  }
+}

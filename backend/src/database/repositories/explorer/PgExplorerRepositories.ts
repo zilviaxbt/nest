@@ -1,0 +1,1130 @@
+import type {
+  AddressEntity,
+  AddressRelationship,
+  AddressStat,
+  EntityLabel,
+  EntityType,
+  StoredBlock,
+  StoredContractCreation,
+  StoredLog,
+  StoredNativeTransfer,
+  StoredTokenTransfer,
+  StoredTransaction,
+} from "../../../types";
+import type { PgDatabase, PgExecutor } from "../../PgDatabase";
+import type {
+  AddressTouch,
+  HolderBalance,
+  IExplorerMeta,
+  IExplorerRepositories,
+  RelTransferAgg,
+  RelTxAgg,
+  TxDirection,
+  TxReceiptData,
+} from "./IExplorerRepositories";
+
+const MAX_HI = Number.MAX_SAFE_INTEGER;
+const PG_PARAM_LIMIT = 60000;
+
+/** Runs `fn` in a transaction (a fresh client on the pool, or the current one if nested). */
+type Batch = <T>(fn: (exec: PgExecutor) => Promise<T>) => Promise<T>;
+
+/**
+ * Bulk INSERT `rows` (each an ordered value tuple matching `columns`) with a
+ * conflict clause, chunked to stay under Postgres's parameter limit. Returns the
+ * rows produced by `returning` (empty when omitted), flattened across chunks.
+ */
+async function bulkInsert(
+  exec: PgExecutor,
+  table: string,
+  columns: string[],
+  rows: unknown[][],
+  conflict: string,
+  returning = "",
+): Promise<Record<string, unknown>[]> {
+  if (rows.length === 0) return [];
+  const perRow = columns.length;
+  const chunkSize = Math.max(1, Math.floor(PG_PARAM_LIMIT / perRow));
+  const out: Record<string, unknown>[] = [];
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const params: unknown[] = [];
+    const tuples = chunk.map((r) => {
+      const placeholders = r.map((v) => {
+        params.push(v);
+        return `$${params.length}`;
+      });
+      return `(${placeholders.join(",")})`;
+    });
+    const sql =
+      `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${tuples.join(", ")} ${conflict}` +
+      (returning ? ` RETURNING ${returning}` : "");
+    const res = await exec.query(sql, params);
+    if (returning) out.push(...res.rows);
+  }
+  return out;
+}
+
+// --------------------------------- mappers ----------------------------------
+
+interface BlockRow {
+  number: number;
+  hash: string;
+  parent_hash: string | null;
+  ts: number;
+  miner: string | null;
+  gas_used: string;
+  gas_limit: string;
+  base_fee: string | null;
+  tx_count: number;
+  native_value: string;
+  token_transfer_count: number;
+  contract_deployments: number;
+  failed_tx_count: number;
+  indexed_at: number;
+}
+function toBlock(r: BlockRow): StoredBlock {
+  return {
+    number: r.number,
+    hash: r.hash,
+    parentHash: r.parent_hash,
+    ts: r.ts,
+    miner: r.miner,
+    gasUsed: r.gas_used,
+    gasLimit: r.gas_limit,
+    baseFee: r.base_fee,
+    txCount: r.tx_count,
+    nativeValue: r.native_value,
+    tokenTransferCount: r.token_transfer_count,
+    contractDeployments: r.contract_deployments,
+    failedTxCount: r.failed_tx_count,
+    indexedAt: r.indexed_at,
+  };
+}
+
+interface TxRow {
+  hash: string;
+  block_number: number;
+  block_hash: string | null;
+  ts: number;
+  tx_index: number;
+  from_addr: string;
+  to_addr: string | null;
+  created_contract: string | null;
+  nonce: number | null;
+  value: string;
+  gas: string | null;
+  gas_price: string | null;
+  max_fee: string | null;
+  max_priority_fee: string | null;
+  tx_type: number | null;
+  input: string;
+  method_selector: string | null;
+  method_name: string | null;
+  status: number | null;
+  gas_used: string | null;
+  effective_gas_price: string | null;
+  fee: string | null;
+  log_count: number;
+  token_transfer_count: number;
+  category: string | null;
+  error: string | null;
+}
+function toTx(r: TxRow): StoredTransaction {
+  return {
+    hash: r.hash,
+    blockNumber: r.block_number,
+    blockHash: r.block_hash,
+    ts: r.ts,
+    txIndex: r.tx_index,
+    from: r.from_addr,
+    to: r.to_addr,
+    createdContract: r.created_contract,
+    nonce: r.nonce,
+    value: r.value,
+    gas: r.gas,
+    gasPrice: r.gas_price,
+    maxFee: r.max_fee,
+    maxPriorityFee: r.max_priority_fee,
+    txType: r.tx_type,
+    input: r.input,
+    methodSelector: r.method_selector,
+    methodName: r.method_name,
+    status: r.status,
+    gasUsed: r.gas_used,
+    effectiveGasPrice: r.effective_gas_price,
+    fee: r.fee,
+    logCount: r.log_count,
+    tokenTransferCount: r.token_transfer_count,
+    category: r.category,
+    error: r.error,
+  };
+}
+
+interface LogRow {
+  tx_hash: string;
+  log_index: number;
+  block_number: number;
+  ts: number;
+  address: string;
+  topic0: string | null;
+  topic1: string | null;
+  topic2: string | null;
+  topic3: string | null;
+  data: string;
+  event_name: string | null;
+  decoded: string | null;
+  decoder: string | null;
+}
+function toLog(r: LogRow): StoredLog {
+  return {
+    txHash: r.tx_hash,
+    logIndex: r.log_index,
+    blockNumber: r.block_number,
+    ts: r.ts,
+    address: r.address,
+    topic0: r.topic0,
+    topic1: r.topic1,
+    topic2: r.topic2,
+    topic3: r.topic3,
+    data: r.data,
+    eventName: r.event_name,
+    decoded: r.decoded,
+    decoder: r.decoder,
+  };
+}
+
+interface TransferRow {
+  chain_id: number;
+  tx_hash: string;
+  log_index: number;
+  block_number: number;
+  ts: number;
+  token: string;
+  from_addr: string;
+  to_addr: string;
+  amount: string;
+  decimals: number | null;
+  symbol: string | null;
+  name: string | null;
+  is_mint: number;
+  is_burn: number;
+}
+function toTransfer(r: TransferRow): StoredTokenTransfer {
+  return {
+    chainId: r.chain_id,
+    txHash: r.tx_hash,
+    logIndex: r.log_index,
+    blockNumber: r.block_number,
+    ts: r.ts,
+    token: r.token,
+    from: r.from_addr,
+    to: r.to_addr,
+    amount: r.amount,
+    decimals: r.decimals,
+    symbol: r.symbol,
+    name: r.name,
+    isMint: r.is_mint,
+    isBurn: r.is_burn,
+  };
+}
+
+interface NtRow {
+  tx_hash: string;
+  block_number: number;
+  ts: number;
+  from_addr: string;
+  to_addr: string;
+  value: string;
+  is_internal: number;
+}
+function toNt(r: NtRow): StoredNativeTransfer {
+  return {
+    txHash: r.tx_hash,
+    blockNumber: r.block_number,
+    ts: r.ts,
+    from: r.from_addr,
+    to: r.to_addr,
+    value: r.value,
+    isInternal: r.is_internal,
+  };
+}
+
+interface CcRow {
+  address: string;
+  creator: string;
+  tx_hash: string;
+  block_number: number;
+  ts: number;
+  bytecode_hash: string | null;
+  is_proxy: number;
+  implementation: string | null;
+}
+function toCc(r: CcRow): StoredContractCreation {
+  return {
+    address: r.address,
+    creator: r.creator,
+    txHash: r.tx_hash,
+    blockNumber: r.block_number,
+    ts: r.ts,
+    bytecodeHash: r.bytecode_hash,
+    isProxy: r.is_proxy,
+    implementation: r.implementation,
+  };
+}
+
+interface RelRow {
+  src: string;
+  dst: string;
+  first_ts: number;
+  last_ts: number;
+  tx_count: number;
+  success_count: number;
+  fail_count: number;
+  native_value: string;
+  token_transfer_count: number;
+  contract_calls: number;
+}
+function toRel(r: RelRow): AddressRelationship {
+  return {
+    src: r.src,
+    dst: r.dst,
+    firstTs: r.first_ts,
+    lastTs: r.last_ts,
+    txCount: r.tx_count,
+    successCount: r.success_count,
+    failCount: r.fail_count,
+    nativeValue: r.native_value,
+    tokenTransferCount: r.token_transfer_count,
+    contractCalls: r.contract_calls,
+  };
+}
+
+// ------------------------------- repositories --------------------------------
+
+const BLOCK_COLS = [
+  "number", "hash", "parent_hash", "ts", "miner", "gas_used", "gas_limit", "base_fee",
+  "tx_count", "native_value", "token_transfer_count", "contract_deployments",
+  "failed_tx_count", "indexed_at",
+];
+function blockValues(b: StoredBlock): unknown[] {
+  return [
+    b.number, b.hash, b.parentHash, b.ts, b.miner, b.gasUsed, b.gasLimit, b.baseFee,
+    b.txCount, b.nativeValue, b.tokenTransferCount, b.contractDeployments, b.failedTxCount,
+    b.indexedAt,
+  ];
+}
+const BLOCK_CONFLICT = `ON CONFLICT(number) DO UPDATE SET
+  hash=excluded.hash, parent_hash=excluded.parent_hash, ts=excluded.ts, miner=excluded.miner,
+  gas_used=excluded.gas_used, gas_limit=excluded.gas_limit, base_fee=excluded.base_fee,
+  tx_count=excluded.tx_count, native_value=excluded.native_value,
+  token_transfer_count=excluded.token_transfer_count,
+  contract_deployments=excluded.contract_deployments,
+  failed_tx_count=excluded.failed_tx_count, indexed_at=excluded.indexed_at`;
+
+class PgBlockRepository {
+  constructor(private readonly exec: PgExecutor) {}
+  public async upsert(b: StoredBlock): Promise<void> {
+    await bulkInsert(this.exec, "blocks", BLOCK_COLS, [blockValues(b)], BLOCK_CONFLICT);
+  }
+  public async upsertMany(blocks: StoredBlock[]): Promise<void> {
+    if (!blocks.length) return;
+    await bulkInsert(this.exec, "blocks", BLOCK_COLS, blocks.map(blockValues), BLOCK_CONFLICT);
+  }
+  public async getByNumber(n: number): Promise<StoredBlock | undefined> {
+    const { rows } = await this.exec.query<BlockRow>(`SELECT * FROM blocks WHERE number=$1`, [n]);
+    return rows[0] ? toBlock(rows[0]) : undefined;
+  }
+  public async getByHash(hash: string): Promise<StoredBlock | undefined> {
+    const { rows } = await this.exec.query<BlockRow>(`SELECT * FROM blocks WHERE hash=$1`, [
+      hash.toLowerCase(),
+    ]);
+    return rows[0] ? toBlock(rows[0]) : undefined;
+  }
+  public async latest(limit: number, before?: number): Promise<StoredBlock[]> {
+    const { rows } =
+      before != null
+        ? await this.exec.query<BlockRow>(
+            `SELECT * FROM blocks WHERE number < $1 ORDER BY number DESC LIMIT $2`,
+            [before, limit],
+          )
+        : await this.exec.query<BlockRow>(`SELECT * FROM blocks ORDER BY number DESC LIMIT $1`, [
+            limit,
+          ]);
+    return rows.map(toBlock);
+  }
+  public async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM blocks`);
+    return rows[0].c;
+  }
+  public async maxNumber(): Promise<number | null> {
+    const { rows } = await this.exec.query<{ n: number | null }>(`SELECT MAX(number) AS n FROM blocks`);
+    return rows[0]?.n ?? null;
+  }
+  public async minNumber(): Promise<number | null> {
+    const { rows } = await this.exec.query<{ n: number | null }>(`SELECT MIN(number) AS n FROM blocks`);
+    return rows[0]?.n ?? null;
+  }
+  public async countInRange(from: number, to: number): Promise<number> {
+    if (from > to) return 0;
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM blocks WHERE number >= $1 AND number <= $2`,
+      [from, to],
+    );
+    return rows[0]?.c ?? 0;
+  }
+}
+
+const TX_COLS = [
+  "hash", "block_number", "block_hash", "ts", "tx_index", "from_addr", "to_addr",
+  "created_contract", "nonce", "value", "gas", "gas_price", "max_fee", "max_priority_fee",
+  "tx_type", "input", "method_selector", "method_name", "status", "gas_used",
+  "effective_gas_price", "fee", "log_count", "token_transfer_count", "category", "error",
+];
+function txValues(t: StoredTransaction): unknown[] {
+  return [
+    t.hash, t.blockNumber, t.blockHash, t.ts, t.txIndex, t.from, t.to, t.createdContract, t.nonce,
+    t.value, t.gas, t.gasPrice, t.maxFee, t.maxPriorityFee, t.txType, t.input, t.methodSelector,
+    t.methodName, t.status, t.gasUsed, t.effectiveGasPrice, t.fee, t.logCount, t.tokenTransferCount,
+    t.category, t.error,
+  ];
+}
+const TX_CONFLICT = `ON CONFLICT(hash) DO UPDATE SET
+  block_number=excluded.block_number, block_hash=excluded.block_hash, ts=excluded.ts,
+  tx_index=excluded.tx_index, to_addr=excluded.to_addr, created_contract=excluded.created_contract,
+  status=COALESCE(excluded.status, transactions.status),
+  gas_used=COALESCE(excluded.gas_used, transactions.gas_used),
+  effective_gas_price=COALESCE(excluded.effective_gas_price, transactions.effective_gas_price),
+  fee=COALESCE(excluded.fee, transactions.fee),
+  log_count=excluded.log_count, token_transfer_count=excluded.token_transfer_count,
+  category=excluded.category, error=excluded.error, method_name=excluded.method_name`;
+
+class PgTransactionRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  public async upsert(t: StoredTransaction): Promise<void> {
+    await bulkInsert(this.exec, "transactions", TX_COLS, [txValues(t)], TX_CONFLICT);
+  }
+  public async upsertMany(txs: StoredTransaction[]): Promise<void> {
+    if (!txs.length) return;
+    await this.batch((exec) => bulkInsert(exec, "transactions", TX_COLS, txs.map(txValues), TX_CONFLICT));
+  }
+  public async get(hash: string): Promise<StoredTransaction | undefined> {
+    const { rows } = await this.exec.query<TxRow>(`SELECT * FROM transactions WHERE hash=$1`, [
+      hash.toLowerCase(),
+    ]);
+    return rows[0] ? toTx(rows[0]) : undefined;
+  }
+  public async latest(limit: number, before?: number): Promise<StoredTransaction[]> {
+    const { rows } =
+      before != null
+        ? await this.exec.query<TxRow>(
+            `SELECT * FROM transactions WHERE block_number < $1 ORDER BY block_number DESC, tx_index DESC LIMIT $2`,
+            [before, limit],
+          )
+        : await this.exec.query<TxRow>(
+            `SELECT * FROM transactions ORDER BY block_number DESC, tx_index DESC LIMIT $1`,
+            [limit],
+          );
+    return rows.map(toTx);
+  }
+  public async byBlock(blockNumber: number, limit = 1000): Promise<StoredTransaction[]> {
+    const { rows } = await this.exec.query<TxRow>(
+      `SELECT * FROM transactions WHERE block_number=$1 ORDER BY tx_index ASC LIMIT $2`,
+      [blockNumber, limit],
+    );
+    return rows.map(toTx);
+  }
+  public async byAddress(
+    address: string,
+    direction: TxDirection,
+    limit: number,
+    before = MAX_HI,
+  ): Promise<StoredTransaction[]> {
+    const a = address.toLowerCase();
+    if (direction === "from") {
+      const { rows } = await this.exec.query<TxRow>(
+        `SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+        [a, before, limit],
+      );
+      return rows.map(toTx);
+    }
+    if (direction === "to") {
+      const { rows } = await this.exec.query<TxRow>(
+        `SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+        [a, before, limit],
+      );
+      return rows.map(toTx);
+    }
+    const { rows } = await this.exec.query<TxRow>(
+      `SELECT * FROM transactions WHERE (from_addr=$1 OR to_addr=$1) AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+      [a, before, limit],
+    );
+    return rows.map(toTx);
+  }
+  public async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM transactions`);
+    return rows[0].c;
+  }
+  public async countForAddress(address: string): Promise<number> {
+    const a = address.toLowerCase();
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM transactions WHERE from_addr=$1 OR to_addr=$1`,
+      [a],
+    );
+    return rows[0].c;
+  }
+  public async countMissingReceipts(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM transactions WHERE gas_used IS NULL`,
+    );
+    return rows[0].c;
+  }
+  public async blocksMissingReceipts(limit: number): Promise<number[]> {
+    const { rows } = await this.exec.query<{ block_number: number }>(
+      `SELECT DISTINCT block_number FROM transactions WHERE gas_used IS NULL ORDER BY block_number DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map((r) => r.block_number);
+  }
+  public async setReceiptData(rows: TxReceiptData[]): Promise<void> {
+    if (!rows.length) return;
+    // Batched UPDATE ... FROM (VALUES ...) so a whole pass is one round trip.
+    await this.batch(async (exec) => {
+      const perRow = 5;
+      const chunkSize = Math.max(1, Math.floor(PG_PARAM_LIMIT / perRow));
+      for (let i = 0; i < rows.length; i += chunkSize) {
+        const chunk = rows.slice(i, i + chunkSize);
+        const params: unknown[] = [];
+        const tuples = chunk.map((r) => {
+          params.push(r.hash.toLowerCase(), r.status, r.gasUsed, r.effectiveGasPrice, r.fee);
+          const b = params.length;
+          return `($${b - 4}::text, $${b - 3}::int, $${b - 2}::text, $${b - 1}::text, $${b}::text)`;
+        });
+        await exec.query(
+          `UPDATE transactions AS t SET
+             status = v.status, gas_used = v.gas_used,
+             effective_gas_price = v.egp, fee = v.fee
+           FROM (VALUES ${tuples.join(", ")}) AS v(hash, status, gas_used, egp, fee)
+           WHERE t.hash = v.hash`,
+          params,
+        );
+      }
+    });
+  }
+}
+
+class PgLogRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  public async upsertMany(logs: StoredLog[]): Promise<void> {
+    if (!logs.length) return;
+    await this.batch((exec) =>
+      bulkInsert(
+        exec,
+        "logs",
+        [
+          "tx_hash", "log_index", "block_number", "ts", "address", "topic0", "topic1", "topic2",
+          "topic3", "data", "event_name", "decoded", "decoder",
+        ],
+        logs.map((l) => [
+          l.txHash, l.logIndex, l.blockNumber, l.ts, l.address, l.topic0, l.topic1, l.topic2,
+          l.topic3, l.data, l.eventName, l.decoded, l.decoder,
+        ]),
+        `ON CONFLICT(tx_hash, log_index) DO NOTHING`,
+      ),
+    );
+  }
+  public async byTx(hash: string): Promise<StoredLog[]> {
+    const { rows } = await this.exec.query<LogRow>(
+      `SELECT * FROM logs WHERE tx_hash=$1 ORDER BY log_index ASC`,
+      [hash.toLowerCase()],
+    );
+    return rows.map(toLog);
+  }
+  public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredLog[]> {
+    const { rows } = await this.exec.query<LogRow>(
+      `SELECT * FROM logs WHERE address=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
+      [address.toLowerCase(), before, limit],
+    );
+    return rows.map(toLog);
+  }
+}
+
+class PgTokenTransferRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  public async upsertMany(transfers: StoredTokenTransfer[]): Promise<void> {
+    if (!transfers.length) return;
+    await this.batch(async (exec) => {
+      // Insert transfers; RETURNING gives only the newly-inserted rows (ON CONFLICT
+      // DO NOTHING skips dups), so balance maintenance stays idempotent on re-ingest.
+      const inserted = await bulkInsert(
+        exec,
+        "token_transfers",
+        [
+          "chain_id", "tx_hash", "log_index", "block_number", "ts", "token", "from_addr",
+          "to_addr", "amount", "decimals", "symbol", "name", "is_mint", "is_burn",
+        ],
+        transfers.map((t) => [
+          t.chainId, t.txHash, t.logIndex, t.blockNumber, t.ts, t.token, t.from, t.to, t.amount,
+          t.decimals, t.symbol, t.name, t.isMint, t.isBurn,
+        ]),
+        `ON CONFLICT(tx_hash, log_index) DO NOTHING`,
+        "token, from_addr, to_addr, amount",
+      );
+      if (!inserted.length) return;
+      // Aggregate per (token,address) so the additive balance upsert never hits the
+      // same conflict target twice within one statement.
+      const deltas = new Map<string, { token: string; address: string; delta: number }>();
+      const add = (token: string, address: string, delta: number) => {
+        if (!Number.isFinite(delta) || delta === 0) return;
+        const k = `${token}|${address}`;
+        const cur = deltas.get(k);
+        if (cur) cur.delta += delta;
+        else deltas.set(k, { token, address, delta });
+      };
+      for (const r of inserted) {
+        const amt = Number(r.amount as string);
+        add(r.token as string, r.to_addr as string, amt);
+        add(r.token as string, r.from_addr as string, -amt);
+      }
+      await bulkInsert(
+        exec,
+        "token_balances",
+        ["token", "address", "balance"],
+        [...deltas.values()].map((d) => [d.token, d.address, d.delta]),
+        `ON CONFLICT(token, address) DO UPDATE SET balance = token_balances.balance + excluded.balance`,
+      );
+    });
+  }
+  public async backfillBalances(): Promise<number> {
+    return this.batch(async (exec) => {
+      await exec.query(`DELETE FROM token_balances`);
+      await exec.query(`
+        INSERT INTO token_balances (token, address, balance)
+        SELECT token, addr, SUM(delta) AS balance FROM (
+          SELECT token, to_addr AS addr, CAST(amount AS DOUBLE PRECISION) AS delta FROM token_transfers
+          UNION ALL
+          SELECT token, from_addr AS addr, -CAST(amount AS DOUBLE PRECISION) AS delta FROM token_transfers
+        ) s
+        GROUP BY token, addr
+      `);
+      const { rows } = await exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_balances`);
+      return rows[0].c;
+    });
+  }
+  public async byTx(hash: string): Promise<StoredTokenTransfer[]> {
+    const { rows } = await this.exec.query<TransferRow>(
+      `SELECT * FROM token_transfers WHERE tx_hash=$1 ORDER BY log_index ASC`,
+      [hash.toLowerCase()],
+    );
+    return rows.map(toTransfer);
+  }
+  public async byToken(token: string, limit: number, before = MAX_HI): Promise<StoredTokenTransfer[]> {
+    const { rows } = await this.exec.query<TransferRow>(
+      `SELECT * FROM token_transfers WHERE token=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
+      [token.toLowerCase(), before, limit],
+    );
+    return rows.map(toTransfer);
+  }
+  public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredTokenTransfer[]> {
+    const a = address.toLowerCase();
+    const { rows } = await this.exec.query<TransferRow>(
+      `SELECT * FROM token_transfers WHERE (from_addr=$1 OR to_addr=$1) AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
+      [a, before, limit],
+    );
+    return rows.map(toTransfer);
+  }
+  public async countByToken(token: string): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM token_transfers WHERE token=$1`,
+      [token.toLowerCase()],
+    );
+    return rows[0].c;
+  }
+  public async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_transfers`);
+    return rows[0].c;
+  }
+  public async firstInboundByToken(
+    token: string,
+    limit: number,
+  ): Promise<Array<{ address: string; ts: number; blockNumber: number }>> {
+    const { rows } = await this.exec.query<{ address: string; ts: number; block_number: number }>(
+      `SELECT to_addr AS address, MIN(ts) AS ts, MIN(block_number) AS block_number
+       FROM token_transfers
+       WHERE token=$1 AND to_addr != from_addr
+       GROUP BY to_addr
+       ORDER BY ts ASC
+       LIMIT $2`,
+      [token.toLowerCase(), limit],
+    );
+    return rows.map((r) => ({ address: r.address, ts: Number(r.ts), blockNumber: Number(r.block_number) }));
+  }
+
+  public async topHolders(token: string, limit: number): Promise<HolderBalance[]> {
+    const { rows } = await this.exec.query<{ address: string; balance: number }>(
+      `SELECT address, balance FROM token_balances WHERE token=$1 AND balance > 0 ORDER BY balance DESC LIMIT $2`,
+      [token.toLowerCase(), limit],
+    );
+    return rows.map((r) => ({ address: r.address, balance: String(Math.round(r.balance)) }));
+  }
+  public async holderCount(token: string): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM token_balances WHERE token=$1 AND balance > 0`,
+      [token.toLowerCase()],
+    );
+    return rows[0].c;
+  }
+  public async walletTokens(address: string, limit: number): Promise<HolderBalance[]> {
+    const { rows } = await this.exec.query<{ token: string; balance: number }>(
+      `SELECT token, balance FROM token_balances WHERE address=$1 AND balance > 0 ORDER BY balance DESC LIMIT $2`,
+      [address.toLowerCase(), limit],
+    );
+    return rows.map((r) => ({ address: r.token, balance: String(Math.round(r.balance)) }));
+  }
+}
+
+class PgNativeTransferRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  public async upsertMany(rows: StoredNativeTransfer[]): Promise<void> {
+    if (!rows.length) return;
+    await this.batch((exec) =>
+      bulkInsert(
+        exec,
+        "native_transfers",
+        ["tx_hash", "block_number", "ts", "from_addr", "to_addr", "value", "is_internal"],
+        rows.map((r) => [r.txHash, r.blockNumber, r.ts, r.from, r.to, r.value, r.isInternal]),
+        `ON CONFLICT(tx_hash) DO NOTHING`,
+      ),
+    );
+  }
+  public async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM native_transfers`);
+    return rows[0].c;
+  }
+  public async byTx(hash: string): Promise<StoredNativeTransfer | undefined> {
+    const { rows } = await this.exec.query<NtRow>(`SELECT * FROM native_transfers WHERE tx_hash=$1`, [
+      hash.toLowerCase(),
+    ]);
+    return rows[0] ? toNt(rows[0]) : undefined;
+  }
+  public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredNativeTransfer[]> {
+    const a = address.toLowerCase();
+    const { rows } = await this.exec.query<NtRow>(
+      `SELECT * FROM native_transfers WHERE (from_addr=$1 OR to_addr=$1) AND block_number < $2 ORDER BY block_number DESC LIMIT $3`,
+      [a, before, limit],
+    );
+    return rows.map(toNt);
+  }
+}
+
+class PgContractCreationRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  private static readonly COLS = [
+    "address", "creator", "tx_hash", "block_number", "ts", "bytecode_hash", "is_proxy",
+    "implementation",
+  ];
+  private static readonly CONFLICT = `ON CONFLICT(address) DO UPDATE SET
+    bytecode_hash=COALESCE(excluded.bytecode_hash, contract_creations.bytecode_hash),
+    is_proxy=excluded.is_proxy,
+    implementation=COALESCE(excluded.implementation, contract_creations.implementation)`;
+  private static values(cc: StoredContractCreation): unknown[] {
+    return [cc.address, cc.creator, cc.txHash, cc.blockNumber, cc.ts, cc.bytecodeHash, cc.isProxy, cc.implementation];
+  }
+  public async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM contract_creations`);
+    return rows[0].c;
+  }
+  public async unresolved(limit: number): Promise<StoredContractCreation[]> {
+    const { rows } = await this.exec.query<CcRow>(
+      `SELECT * FROM contract_creations WHERE bytecode_hash IS NULL ORDER BY block_number DESC LIMIT $1`,
+      [limit],
+    );
+    return rows.map(toCc);
+  }
+  public async setResolved(
+    address: string,
+    bytecodeHash: string,
+    isProxy: number,
+    implementation: string | null,
+  ): Promise<void> {
+    await this.exec.query(
+      `UPDATE contract_creations SET bytecode_hash=$2, is_proxy=$3, implementation=$4 WHERE address=$1`,
+      [address.toLowerCase(), bytecodeHash, isProxy, implementation],
+    );
+  }
+  public async upsert(cc: StoredContractCreation): Promise<void> {
+    await bulkInsert(
+      this.exec,
+      "contract_creations",
+      PgContractCreationRepository.COLS,
+      [PgContractCreationRepository.values(cc)],
+      PgContractCreationRepository.CONFLICT,
+    );
+  }
+  public async upsertMany(rows: StoredContractCreation[]): Promise<void> {
+    if (!rows.length) return;
+    await this.batch((exec) =>
+      bulkInsert(
+        exec,
+        "contract_creations",
+        PgContractCreationRepository.COLS,
+        rows.map(PgContractCreationRepository.values),
+        PgContractCreationRepository.CONFLICT,
+      ),
+    );
+  }
+  public async get(address: string): Promise<StoredContractCreation | undefined> {
+    const { rows } = await this.exec.query<CcRow>(`SELECT * FROM contract_creations WHERE address=$1`, [
+      address.toLowerCase(),
+    ]);
+    return rows[0] ? toCc(rows[0]) : undefined;
+  }
+  public async byCreator(creator: string, limit: number): Promise<StoredContractCreation[]> {
+    const { rows } = await this.exec.query<CcRow>(
+      `SELECT * FROM contract_creations WHERE creator=$1 ORDER BY block_number DESC LIMIT $2`,
+      [creator.toLowerCase(), limit],
+    );
+    return rows.map(toCc);
+  }
+}
+
+class PgRelationshipRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  public async applyDeltas(deltas: AddressRelationship[]): Promise<void> {
+    if (!deltas.length) return;
+    await this.batch((exec) =>
+      bulkInsert(
+        exec,
+        "address_relationships",
+        [
+          "src", "dst", "first_ts", "last_ts", "tx_count", "success_count", "fail_count",
+          "native_value", "token_transfer_count", "contract_calls",
+        ],
+        deltas.map((d) => [
+          d.src, d.dst, d.firstTs, d.lastTs, d.txCount, d.successCount, d.failCount, d.nativeValue,
+          d.tokenTransferCount, d.contractCalls,
+        ]),
+        `ON CONFLICT(src, dst) DO UPDATE SET
+          first_ts=LEAST(NULLIF(address_relationships.first_ts, 0), excluded.first_ts),
+          last_ts=GREATEST(address_relationships.last_ts, excluded.last_ts),
+          tx_count=address_relationships.tx_count + excluded.tx_count,
+          success_count=address_relationships.success_count + excluded.success_count,
+          fail_count=address_relationships.fail_count + excluded.fail_count,
+          native_value=(address_relationships.native_value::numeric + excluded.native_value::numeric)::text,
+          token_transfer_count=address_relationships.token_transfer_count + excluded.token_transfer_count,
+          contract_calls=address_relationships.contract_calls + excluded.contract_calls`,
+      ),
+    );
+  }
+  public async outbound(address: string, limit: number): Promise<AddressRelationship[]> {
+    const { rows } = await this.exec.query<RelRow>(
+      `SELECT * FROM address_relationships WHERE src=$1 ORDER BY tx_count DESC LIMIT $2`,
+      [address.toLowerCase(), limit],
+    );
+    return rows.map(toRel);
+  }
+  public async inbound(address: string, limit: number): Promise<AddressRelationship[]> {
+    const { rows } = await this.exec.query<RelRow>(
+      `SELECT * FROM address_relationships WHERE dst=$1 ORDER BY tx_count DESC LIMIT $2`,
+      [address.toLowerCase(), limit],
+    );
+    return rows.map(toRel);
+  }
+  public async countCounterparties(address: string): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM (
+         SELECT dst AS peer FROM address_relationships WHERE src=$1
+         UNION
+         SELECT src AS peer FROM address_relationships WHERE dst=$1
+       ) s`,
+      [address.toLowerCase()],
+    );
+    return rows[0].c;
+  }
+  public async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM address_relationships`,
+    );
+    return rows[0].c;
+  }
+  public async nextDataBlock(from: number): Promise<number | null> {
+    const { rows } = await this.exec.query<{ lo: number | null }>(
+      `SELECT MIN(block_number) AS lo FROM transactions WHERE block_number >= $1`,
+      [from],
+    );
+    return rows[0]?.lo ?? null;
+  }
+  public async aggregateTxRange(from: number, to: number): Promise<RelTxAgg[]> {
+    const { rows } = await this.exec.query<RelTxAgg>(
+      `SELECT from_addr AS src, to_addr AS dst,
+              COUNT(*) AS tx,
+              SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS success,
+              SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) AS fail,
+              SUM(CAST(value AS DOUBLE PRECISION)) AS "nativeVal",
+              SUM(CASE WHEN input != '0x' THEN 1 ELSE 0 END) AS calls,
+              MIN(ts) AS "firstTs", MAX(ts) AS "lastTs"
+       FROM transactions
+       WHERE block_number BETWEEN $1 AND $2 AND to_addr IS NOT NULL
+       GROUP BY from_addr, to_addr`,
+      [from, to],
+    );
+    return rows.map((r) => ({
+      src: r.src,
+      dst: r.dst,
+      tx: Number(r.tx),
+      success: Number(r.success),
+      fail: Number(r.fail),
+      nativeVal: r.nativeVal == null ? null : Number(r.nativeVal),
+      calls: Number(r.calls),
+      firstTs: Number(r.firstTs),
+      lastTs: Number(r.lastTs),
+    }));
+  }
+  public async aggregateTransferRange(from: number, to: number): Promise<RelTransferAgg[]> {
+    const { rows } = await this.exec.query<RelTransferAgg>(
+      `SELECT from_addr AS src, to_addr AS dst,
+              COUNT(*) AS tt, MIN(ts) AS "firstTs", MAX(ts) AS "lastTs"
+       FROM token_transfers
+       WHERE block_number BETWEEN $1 AND $2 AND from_addr != to_addr
+       GROUP BY from_addr, to_addr`,
+      [from, to],
+    );
+    return rows.map((r) => ({
+      src: r.src,
+      dst: r.dst,
+      tt: Number(r.tt),
+      firstTs: Number(r.firstTs),
+      lastTs: Number(r.lastTs),
+    }));
+  }
+}
+
+interface StatRow {
+  address: string;
+  first_seen_ts: number;
+  last_seen_ts: number;
+  first_seen_block: number;
+  last_seen_block: number;
+  sent_count: number;
+  recv_count: number;
+  is_contract: number;
+  created_contracts: number;
+}
+interface EntityRow {
+  address: string;
+  chain_id: number;
+  entity_type: string;
+  entity_subtype: string | null;
+  display_name: string | null;
+  confidence: number;
+  source: string;
+  created_at: number;
+  updated_at: number;
+}
+
+class PgAddressRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  public async touchMany(touches: AddressTouch[]): Promise<void> {
+    if (!touches.length) return;
+    await this.batch((exec) =>
+      bulkInsert(
+        exec,
+        "address_stats",
+        [
+          "address", "first_seen_ts", "last_seen_ts", "first_seen_block", "last_seen_block",
+          "sent_count", "recv_count", "is_contract", "created_contracts",
+        ],
+        touches.map((t) => [
+          t.address.toLowerCase(), t.ts, t.lastTs ?? t.ts, t.block, t.lastBlock ?? t.block,
+          t.sent ?? 0, t.recv ?? 0, t.isContract ? 1 : 0, t.createdContracts ?? 0,
+        ]),
+        `ON CONFLICT(address) DO UPDATE SET
+          first_seen_ts=LEAST(address_stats.first_seen_ts, excluded.first_seen_ts),
+          last_seen_ts=GREATEST(address_stats.last_seen_ts, excluded.last_seen_ts),
+          first_seen_block=LEAST(address_stats.first_seen_block, excluded.first_seen_block),
+          last_seen_block=GREATEST(address_stats.last_seen_block, excluded.last_seen_block),
+          sent_count=address_stats.sent_count + excluded.sent_count,
+          recv_count=address_stats.recv_count + excluded.recv_count,
+          is_contract=GREATEST(address_stats.is_contract, excluded.is_contract),
+          created_contracts=address_stats.created_contracts + excluded.created_contracts`,
+      ),
+    );
+  }
+  public async get(address: string): Promise<AddressStat | undefined> {
+    const { rows } = await this.exec.query<StatRow>(`SELECT * FROM address_stats WHERE address=$1`, [
+      address.toLowerCase(),
+    ]);
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      address: r.address,
+      firstSeenTs: r.first_seen_ts,
+      lastSeenTs: r.last_seen_ts,
+      firstSeenBlock: r.first_seen_block,
+      lastSeenBlock: r.last_seen_block,
+      sentCount: r.sent_count,
+      recvCount: r.recv_count,
+      isContract: r.is_contract,
+      createdContracts: r.created_contracts,
+    };
+  }
+  public async upsertEntity(entity: AddressEntity): Promise<void> {
+    await bulkInsert(
+      this.exec,
+      "address_entities",
+      [
+        "address", "chain_id", "entity_type", "entity_subtype", "display_name", "confidence",
+        "source", "created_at", "updated_at",
+      ],
+      [[
+        entity.address.toLowerCase(), entity.chainId, entity.entityType, entity.entitySubtype,
+        entity.displayName, entity.confidence, entity.source, entity.createdAt, entity.updatedAt,
+      ]],
+      `ON CONFLICT(address) DO UPDATE SET
+        entity_type=excluded.entity_type, entity_subtype=excluded.entity_subtype,
+        display_name=COALESCE(excluded.display_name, address_entities.display_name),
+        confidence=excluded.confidence, source=excluded.source, updated_at=excluded.updated_at`,
+    );
+  }
+  public async getEntity(address: string): Promise<AddressEntity | undefined> {
+    const { rows } = await this.exec.query<EntityRow>(`SELECT * FROM address_entities WHERE address=$1`, [
+      address.toLowerCase(),
+    ]);
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      address: r.address,
+      chainId: r.chain_id,
+      entityType: r.entity_type as EntityType,
+      entitySubtype: r.entity_subtype,
+      displayName: r.display_name,
+      confidence: r.confidence,
+      source: r.source,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+}
+
+interface LabelRow {
+  id: number;
+  chain_id: number;
+  address: string;
+  name: string;
+  category: string;
+  source: string;
+  confidence: number;
+  is_public: number;
+  origin: string;
+  evidence: string | null;
+  created_at: number;
+  updated_at: number;
+}
+function toLabel(r: LabelRow): EntityLabel {
+  return {
+    id: r.id,
+    chainId: r.chain_id,
+    address: r.address,
+    name: r.name,
+    category: r.category,
+    source: r.source,
+    confidence: r.confidence,
+    isPublic: r.is_public,
+    origin: r.origin as "manual" | "automatic",
+    evidence: r.evidence,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+class PgLabelRepository {
+  constructor(private readonly exec: PgExecutor) {}
+  public async upsert(label: EntityLabel): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO entity_labels
+         (chain_id, address, name, category, source, confidence, is_public, origin, evidence, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       ON CONFLICT(address, name, source) DO UPDATE SET
+         category=excluded.category, confidence=excluded.confidence, is_public=excluded.is_public,
+         origin=excluded.origin, evidence=excluded.evidence, updated_at=excluded.updated_at`,
+      [
+        label.chainId, label.address.toLowerCase(), label.name, label.category, label.source,
+        label.confidence, label.isPublic, label.origin, label.evidence, label.createdAt,
+        label.updatedAt,
+      ],
+    );
+  }
+  public async forAddress(address: string): Promise<EntityLabel[]> {
+    const { rows } = await this.exec.query<LabelRow>(
+      `SELECT * FROM entity_labels WHERE address=$1 AND is_public=1 ORDER BY confidence DESC`,
+      [address.toLowerCase()],
+    );
+    return rows.map(toLabel);
+  }
+  public async forAddresses(addresses: string[]): Promise<Map<string, EntityLabel[]>> {
+    const out = new Map<string, EntityLabel[]>();
+    for (const a of addresses) {
+      const labels = await this.forAddress(a);
+      if (labels.length) out.set(a.toLowerCase(), labels);
+    }
+    return out;
+  }
+}
+
+class PgExplorerMeta implements IExplorerMeta {
+  constructor(private readonly exec: PgExecutor) {}
+  public async get(key: string): Promise<string | undefined> {
+    const { rows } = await this.exec.query<{ value: string }>(`SELECT value FROM meta WHERE key=$1`, [
+      key,
+    ]);
+    return rows[0]?.value;
+  }
+  public async set(key: string, value: string): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      [key, value],
+    );
+  }
+  public async getNumber(key: string): Promise<number | undefined> {
+    const v = await this.get(key);
+    if (v === undefined) return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  public async setNumber(key: string, value: number): Promise<void> {
+    await this.set(key, String(value));
+  }
+}
+
+/** Build the full explorer repository set bound to one executor (pool or tx client). */
+function buildSet(exec: PgExecutor, batch: Batch): Omit<IExplorerRepositories, "transaction"> {
+  return {
+    blocks: new PgBlockRepository(exec),
+    transactions: new PgTransactionRepository(exec, batch),
+    logs: new PgLogRepository(exec, batch),
+    tokenTransfers: new PgTokenTransferRepository(exec, batch),
+    nativeTransfers: new PgNativeTransferRepository(exec, batch),
+    contractCreations: new PgContractCreationRepository(exec, batch),
+    relationships: new PgRelationshipRepository(exec, batch),
+    addresses: new PgAddressRepository(exec, batch),
+    labels: new PgLabelRepository(exec),
+    meta: new PgExplorerMeta(exec),
+  };
+}
+
+/** Postgres-backed implementation of {@link IExplorerRepositories}. */
+export function createPgExplorerRepositories(pg: PgDatabase): IExplorerRepositories {
+  const make = (exec: PgExecutor, batch: Batch): IExplorerRepositories => ({
+    ...buildSet(exec, batch),
+    transaction: async <T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> =>
+      batch(async (client) => {
+        // Inside the tx, every repo write must land on the same client, and any
+        // nested transaction() reuses it (no new BEGIN).
+        const txRepos = make(client, (f) => f(client));
+        return fn(txRepos);
+      }),
+  });
+
+  const poolBatch: Batch = (fn) => pg.withTransaction((client) => fn(client));
+  return make(pg.exec, poolBatch);
+}

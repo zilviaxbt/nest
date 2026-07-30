@@ -1,0 +1,308 @@
+import { config as loadDotenv } from "dotenv";
+import type { AppConfig, LogLevel, NestRole } from "../types";
+
+/**
+ * Loads and validates configuration from the environment exactly once.
+ *
+ * This is the ONLY place `process.env` is read. Everything else receives a typed
+ * `AppConfig` via dependency injection, keeping the rest of the code free of
+ * global state and easy to test.
+ */
+
+const VALID_LOG_LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
+
+function requireString(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value.trim() === "") {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value.trim();
+}
+
+function optionalString(name: string): string | undefined {
+  const value = process.env[name];
+  return value === undefined || value.trim() === "" ? undefined : value.trim();
+}
+
+function parseInteger(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`Environment variable ${name} must be an integer, got "${raw}"`);
+  }
+  return parsed;
+}
+
+function parseFloatEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseFloat(raw);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`Environment variable ${name} must be a number, got "${raw}"`);
+  }
+  return parsed;
+}
+
+function parseBoolean(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+/** Parse a comma-separated list of addresses into a lowercased, de-duped array. */
+function parseAddressList(name: string): string[] {
+  const raw = process.env[name];
+  if (!raw) return [];
+  return [
+    ...new Set(
+      raw
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => /^0x[0-9a-f]{40}$/.test(s)),
+    ),
+  ];
+}
+
+function parseRole(): NestRole {
+  const raw = process.env.NEST_ROLE?.trim().toLowerCase();
+  if (!raw) return "all";
+  if (raw !== "all" && raw !== "indexer" && raw !== "api" && raw !== "explorer") {
+    throw new Error(`NEST_ROLE must be one of all, indexer, api, explorer, got "${raw}"`);
+  }
+  return raw;
+}
+
+/**
+ * Resolve THIS process's slice of the shared RPC budget.
+ *
+ * The RPC endpoint rate-limits globally (per API key / IP), but the role split
+ * runs indexer/explorer/api as separate processes — each with its OWN
+ * {@link HttpChainClient} and thus its own rate limiter, with no cross-process
+ * coordination. Applying the full `RPC_MAX_RPS` in every process makes the
+ * aggregate arrival rate N× the intended budget, which is exactly what trips the
+ * endpoint's 429 storm (and then every role's retry/backoff piles on).
+ *
+ * So `RPC_MAX_RPS` / `RPC_MAX_CONCURRENCY` are treated as the TOTAL endpoint
+ * budget, and each role gets a fixed slice sized to its RPC appetite:
+ *   - explorer: heaviest — full blocks + range logs + receipt backfill at head.
+ *   - indexer:  moderate — one getLogs window per tick + pair/supply/V3 reads.
+ *   - api:      light — mostly DB reads; only health/read-contract touch the RPC.
+ *   - all:      the whole budget (single legacy process).
+ * Shares default to sum ≈ 1.0 and are env-overridable, so the budget can be
+ * retuned for a beefier RPC (or a different role mix) without code changes.
+ */
+function resolveRpcBudget(role: NestRole): { maxRps: number; maxConcurrency: number } {
+  const totalRps = Math.max(1, parseInteger("RPC_MAX_RPS", 25));
+  const totalConcurrency = Math.max(1, parseInteger("RPC_MAX_CONCURRENCY", 3));
+  const rawShare =
+    role === "explorer"
+      ? parseFloatEnv("RPC_BUDGET_SHARE_EXPLORER", 0.7)
+      : role === "indexer"
+        ? parseFloatEnv("RPC_BUDGET_SHARE_INDEXER", 0.2)
+        : role === "api"
+          ? parseFloatEnv("RPC_BUDGET_SHARE_API", 0.1)
+          : 1; // "all" — a single process owns the whole budget
+  const share = Math.min(1, Math.max(0.01, rawShare));
+  return {
+    maxRps: Math.max(1, Math.round(totalRps * share)),
+    maxConcurrency: Math.max(1, Math.round(totalConcurrency * share)),
+  };
+}
+
+function parseExplorerBackend(): "sqlite" | "postgres" {
+  const raw = process.env.EXPLORER_DB_BACKEND?.trim().toLowerCase();
+  if (!raw || raw === "sqlite") return "sqlite";
+  if (raw === "postgres" || raw === "postgresql" || raw === "pg") return "postgres";
+  throw new Error(`EXPLORER_DB_BACKEND must be one of sqlite, postgres, got "${raw}"`);
+}
+
+function parseDexBackend(): "sqlite" | "postgres" {
+  const raw = process.env.DEX_DB_BACKEND?.trim().toLowerCase();
+  if (!raw || raw === "sqlite") return "sqlite";
+  if (raw === "postgres" || raw === "postgresql" || raw === "pg") return "postgres";
+  throw new Error(`DEX_DB_BACKEND must be one of sqlite, postgres, got "${raw}"`);
+}
+
+function parseLogLevel(fallback: LogLevel): LogLevel {
+  const raw = process.env.LOG_LEVEL?.trim().toLowerCase();
+  if (!raw) return fallback;
+  if (!VALID_LOG_LEVELS.includes(raw as LogLevel)) {
+    throw new Error(`LOG_LEVEL must be one of ${VALID_LOG_LEVELS.join(", ")}, got "${raw}"`);
+  }
+  return raw as LogLevel;
+}
+
+export interface LoadConfigResult {
+  readonly config: AppConfig;
+  /** Non-fatal warnings surfaced during load (logged after the logger exists). */
+  readonly warnings: string[];
+}
+
+export function loadConfig(): LoadConfigResult {
+  // Populate process.env from a local .env file if present.
+  loadDotenv();
+
+  const warnings: string[] = [];
+
+  const rpcUrl = requireString("RPC_URL");
+  if (!/^(wss?|https?):\/\//i.test(rpcUrl)) {
+    warnings.push(`RPC_URL "${rpcUrl}" is not an http(s) or ws(s) URL.`);
+  }
+
+  const chainIdRaw = optionalString("CHAIN_ID");
+  const chainId = chainIdRaw ? Number.parseInt(chainIdRaw, 10) : undefined;
+
+  const wrappedNative = (optionalString("WRAPPED_NATIVE_ADDRESS") ?? "").toLowerCase();
+  if (!wrappedNative) {
+    warnings.push(
+      "WRAPPED_NATIVE_ADDRESS is not set — token pricing will be limited until it is.",
+    );
+  }
+
+  const factories = parseAddressList("DEX_FACTORY_ADDRESSES");
+  if (factories.length === 0) {
+    warnings.push(
+      "DEX_FACTORY_ADDRESSES is empty — pairs will still be discovered dynamically " +
+        "from swap/sync events, but new-pair detection via PairCreated is disabled.",
+    );
+  }
+
+  const role = parseRole();
+  // Split the shared RPC rate/concurrency budget across the role-split processes
+  // so their AGGREGATE load stays within the endpoint's global limit (prevents the
+  // cross-process 429 storm). In "all" mode this is the full budget.
+  const rpcBudget = resolveRpcBudget(role);
+
+  const config: AppConfig = {
+    role,
+    rpcUrl,
+    chainId: Number.isNaN(chainId as number) ? undefined : chainId,
+    port: parseInteger("PORT", 4000),
+    apiWorkers: Math.max(1, parseInteger("API_WORKERS", 1)),
+    apiRateLimitRpm: Math.max(0, parseInteger("API_RATE_LIMIT_RPM", 0)),
+    logLevel: parseLogLevel("info"),
+    logPretty: parseBoolean("LOG_PRETTY", false),
+    databasePath: optionalString("DATABASE_PATH") ?? "./data/nest.db",
+    dexDbBackend: parseDexBackend(),
+    dexDatabaseUrl: process.env.DEX_DATABASE_URL?.trim() || undefined,
+    indexer: {
+      pollIntervalMs: Math.max(500, parseInteger("POLL_INTERVAL_MS", 3000)),
+      logChunkSize: Math.max(100, parseInteger("LOG_CHUNK_SIZE", 4000)),
+      backfillBlocks: Math.max(0, parseInteger("BACKFILL_BLOCKS", 50000)),
+      confirmations: Math.max(0, parseInteger("CONFIRMATIONS", 2)),
+      timestampConcurrency: Math.max(1, parseInteger("TIMESTAMP_CONCURRENCY", 8)),
+      rpcMaxConcurrency: rpcBudget.maxConcurrency,
+      rpcMaxRps: rpcBudget.maxRps,
+      // Provider monthly cap for the dashboard usage projection. Dwellir
+      // Developer = 25M responses/mo; set 0 (or RPC_MONTHLY_CAP=0) when on a
+      // self-hosted node to hide the budget bar.
+      rpcMonthlyCap: Math.max(0, parseInteger("RPC_MONTHLY_CAP", 25_000_000)),
+      swapRetentionHours: Math.max(0, parseInteger("SWAP_RETENTION_HOURS", 36)),
+      candleRetentionDays: Math.max(0, parseInteger("CANDLE_RETENTION_DAYS", 90)),
+      candleFineRetentionDays: Math.max(0, parseInteger("CANDLE_FINE_RETENTION_DAYS", 30)),
+      hourlyStatsRetentionDays: Math.max(0, parseInteger("HOURLY_STATS_RETENTION_DAYS", 30)),
+      // Lower defaults so the API stays responsive while indexing (SQLite +
+      // sync better-sqlite3 share one Node thread with Express).
+      backfillDispatchConcurrency: Math.max(1, parseInteger("BACKFILL_DISPATCH_CONCURRENCY", 8)),
+      liveDispatchConcurrency: Math.max(1, parseInteger("LIVE_DISPATCH_CONCURRENCY", 4)),
+      tokenListingRefreshMs: Math.max(5000, parseInteger("TOKEN_LISTING_REFRESH_MS", 30000)),
+    },
+    monitor: {
+      enabled: parseBoolean("MONITOR_ENABLED", true),
+      port: parseInteger("MONITOR_PORT", 9090),
+      // Bind to loopback by default so the dashboard is never exposed publicly.
+      host: optionalString("MONITOR_HOST") ?? "127.0.0.1",
+      ingestToken: optionalString("MONITOR_INGEST_TOKEN"),
+      // Dashboard budget for Uniswap Trading API calls (match your key's plan).
+      uniswapApiRpsLimit: Math.max(0, parseFloatEnv("UNISWAP_API_RPS_LIMIT", 6)),
+    },
+    treasury: {
+      // Reuse the same addresses the swap widget uses for its fee/discount logic.
+      address: parseAddressList("NEST_TREASURY_ADDRESS")[0],
+      nestTokenAddress: parseAddressList("NEST_TOKEN_ADDRESS")[0],
+      pollIntervalMs: Math.max(15_000, parseInteger("TREASURY_POLL_INTERVAL_MS", 45_000)),
+    },
+    dex: {
+      factories,
+      v3Factories: parseAddressList("DEX_V3_FACTORY_ADDRESSES"),
+      v3RefreshIntervalMs: Math.max(5000, parseInteger("V3_REFRESH_INTERVAL_MS", 20000)),
+      v3RefreshMaxPools: Math.max(0, parseInteger("V3_REFRESH_MAX_POOLS", 200)),
+      wrappedNative,
+      stablecoins: parseAddressList("STABLECOIN_ADDRESSES"),
+      minLiquidityNative: Math.max(0, parseFloatEnv("MIN_LIQUIDITY_NATIVE", 0.001)),
+      minMarketCapLiquidityUsd: Math.max(0, parseFloatEnv("MIN_MARKET_CAP_LIQUIDITY_USD", 1000)),
+      // Default to WETH-only listings; if a whitelist is provided use it, else
+      // fall back to the wrapped native token.
+      listedQuotes: (() => {
+        const list = parseAddressList("LIST_QUOTE_WHITELIST");
+        return list.length > 0 ? list : wrappedNative ? [wrappedNative] : [];
+      })(),
+      excludeStableBases: parseBoolean("EXCLUDE_STABLE_BASES", true),
+      minListingLiquidityUsd: Math.max(0, parseFloatEnv("MIN_LISTING_LIQUIDITY_USD", 50)),
+    },
+    launch: {
+      factories: parseAddressList("LAUNCH_FACTORY_ADDRESS"),
+      launchpadUrl: optionalString("LAUNCHPAD_URL") ?? "https://fun.noxa.fi/rh",
+      graduationTargetNative: parseFloatEnv("LAUNCH_GRADUATION_TARGET_ETH", 4.2),
+      lookbackBlocks: Math.max(0, parseInteger("LAUNCH_LOOKBACK_BLOCKS", 2_000_000)),
+    },
+    dexscreenerLogoFallback: parseBoolean("DEXSCREENER_LOGO_FALLBACK", false),
+    dexscreenerChainId: optionalString("DEXSCREENER_CHAIN_ID") ?? "robinhood",
+    reconnect: {
+      baseDelayMs: Math.max(100, parseInteger("RECONNECT_BASE_DELAY_MS", 1000)),
+      maxDelayMs: Math.max(1000, parseInteger("RECONNECT_MAX_DELAY_MS", 30000)),
+      maxRetries: Math.max(0, parseInteger("RECONNECT_MAX_RETRIES", 0)),
+      readyTimeoutMs: Math.max(1000, parseInteger("CONNECT_READY_TIMEOUT_MS", 15000)),
+    },
+    explorer: {
+      enabled: parseBoolean("EXPLORER_ENABLED", true),
+      coreIndexerEnabled: parseBoolean("EXPLORER_CORE_INDEXER_ENABLED", false),
+      internalTracesEnabled: parseBoolean("EXPLORER_INTERNAL_TRACES_ENABLED", false),
+      nftEnabled: parseBoolean("EXPLORER_NFT_ENABLED", false),
+      readContractEnabled: parseBoolean("EXPLORER_READ_CONTRACT_ENABLED", false),
+      writeContractEnabled: parseBoolean("EXPLORER_WRITE_CONTRACT_ENABLED", false),
+      nativeSymbol: optionalString("NATIVE_CURRENCY_SYMBOL") ?? "ETH",
+      backfillBlocks: Math.max(0, parseInteger("EXPLORER_BACKFILL_BLOCKS", 2000)),
+      historyBackfillBlocks: Math.max(0, parseInteger("EXPLORER_HISTORY_BACKFILL_BLOCKS", 0)),
+      maxBlocksPerTick: Math.max(1, parseInteger("EXPLORER_MAX_BLOCKS_PER_TICK", 4)),
+      receiptConcurrency: Math.max(1, parseInteger("EXPLORER_RECEIPT_CONCURRENCY", 4)),
+      blockConcurrency: Math.max(1, parseInteger("EXPLORER_BLOCK_CONCURRENCY", 6)),
+      maxLagBlocks: Math.max(0, parseInteger("EXPLORER_MAX_LAG_BLOCKS", 0)),
+      resolveBytecode: parseBoolean("EXPLORER_RESOLVE_BYTECODE", true),
+      maxGraphNodes: Math.max(10, parseInteger("EXPLORER_MAX_GRAPH_NODES", 150)),
+      relIntervalMs: Math.max(2000, parseInteger("EXPLORER_REL_INTERVAL_MS", 15000)),
+      relChunkBlocks: Math.max(1, parseInteger("EXPLORER_REL_CHUNK_BLOCKS", 500)),
+      receiptBackfillEnabled: parseBoolean("EXPLORER_RECEIPT_BACKFILL_ENABLED", true),
+      receiptBackfillBatchBlocks: Math.max(1, parseInteger("EXPLORER_RECEIPT_BACKFILL_BATCH", 6)),
+      receiptBackfillConcurrency: Math.max(1, parseInteger("EXPLORER_RECEIPT_BACKFILL_CONCURRENCY", 3)),
+      receiptBackfillIntervalMs: Math.max(50, parseInteger("EXPLORER_RECEIPT_BACKFILL_INTERVAL_MS", 500)),
+      receiptBackfillMaxLagBlocks: Math.max(0, parseInteger("EXPLORER_RECEIPT_BACKFILL_MAX_LAG", 5000)),
+      addressBackfillEnabled: parseBoolean("EXPLORER_ADDRESS_BACKFILL_ENABLED", true),
+      explorerApiUrl: optionalString("EXPLORER_API_URL"),
+      explorerApiKey: optionalString("EXPLORER_API_KEY"),
+      addressBackfillMaxTxs: Math.max(10, parseInteger("EXPLORER_ADDRESS_BACKFILL_MAX_TXS", 200)),
+      addressBackfillMaxBlocks: Math.max(1, parseInteger("EXPLORER_ADDRESS_BACKFILL_MAX_BLOCKS", 120)),
+      addressBackfillConcurrency: Math.max(1, parseInteger("EXPLORER_ADDRESS_BACKFILL_CONCURRENCY", 3)),
+      dbBackend: parseExplorerBackend(),
+      databaseUrl: process.env.EXPLORER_DATABASE_URL?.trim() || undefined,
+    },
+  };
+
+  if (config.monitor.enabled && config.monitor.port === config.port) {
+    warnings.push(
+      `MONITOR_PORT (${config.monitor.port}) must differ from the API PORT — ` +
+        "disable one or change MONITOR_PORT.",
+    );
+  }
+
+  const monitorLoopback = ["127.0.0.1", "localhost", "::1"].includes(config.monitor.host);
+  if (config.monitor.enabled && !monitorLoopback && !config.monitor.ingestToken) {
+    warnings.push(
+      `MONITOR_HOST is "${config.monitor.host}" (not loopback) but MONITOR_INGEST_TOKEN is unset — ` +
+        "the swap-events ingest endpoint would accept unauthenticated writes. Set a token.",
+    );
+  }
+
+  return { config, warnings };
+}

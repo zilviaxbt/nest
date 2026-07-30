@@ -1,0 +1,161 @@
+-- =============================================================================
+-- Nest DEX — PostgreSQL schema (DEX analytics migration target)
+--
+-- Product data for the DEX: tokens, pairs, swaps, OHLC candles, hourly rollups,
+-- screener listings, launches, the per-pair top-trader rollup, and the permanent
+-- compact swap archive. Applied by PgDatabase on startup when DEX_DB_BACKEND=
+-- postgres (idempotent CREATE ... IF NOT EXISTS). Keep in sync with the DEX
+-- tables in backend/src/database/Database.ts.
+--
+-- Type mapping (SQLite -> Postgres): TEXT->TEXT, block/ts/count INTEGER->BIGINT,
+-- log_index/decimals/interval_sec INTEGER->INTEGER, REAL->DOUBLE PRECISION,
+-- uint256 amounts->TEXT (parsed in app). The DEX `meta` watermarks stay on
+-- SQLite (see IRepositories module doc), so there is no `meta` table here.
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS tokens (
+  address           TEXT PRIMARY KEY,
+  symbol            TEXT NOT NULL,
+  name              TEXT NOT NULL,
+  decimals          INTEGER NOT NULL,
+  total_supply      TEXT NOT NULL DEFAULT '0',
+  first_seen_block  BIGINT NOT NULL,
+  logo_url          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pairs (
+  address         TEXT PRIMARY KEY,
+  token0          TEXT NOT NULL,
+  token1          TEXT NOT NULL,
+  factory         TEXT NOT NULL,
+  created_block   BIGINT NOT NULL,
+  reserve0        TEXT NOT NULL DEFAULT '0',
+  reserve1        TEXT NOT NULL DEFAULT '0',
+  version         TEXT NOT NULL DEFAULT 'v2',
+  sqrt_price_x96  TEXT,
+  last_block      BIGINT NOT NULL DEFAULT 0,
+  last_ts         BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pairs_token0 ON pairs(token0);
+CREATE INDEX IF NOT EXISTS idx_pairs_token1 ON pairs(token1);
+
+CREATE TABLE IF NOT EXISTS swaps (
+  id             TEXT PRIMARY KEY,
+  pair           TEXT NOT NULL,
+  block          BIGINT NOT NULL,
+  ts             BIGINT NOT NULL,
+  tx_hash        TEXT NOT NULL,
+  log_index      INTEGER NOT NULL,
+  sender         TEXT NOT NULL,
+  recipient      TEXT NOT NULL,
+  amount0_in     TEXT NOT NULL,
+  amount1_in     TEXT NOT NULL,
+  amount0_out    TEXT NOT NULL,
+  amount1_out    TEXT NOT NULL,
+  price          DOUBLE PRECISION,
+  price_usd      DOUBLE PRECISION,
+  amount_native  DOUBLE PRECISION,
+  amount_usd     DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS idx_swaps_pair_ts ON swaps(pair, ts);
+CREATE INDEX IF NOT EXISTS idx_swaps_ts ON swaps(ts);
+CREATE INDEX IF NOT EXISTS idx_swaps_recipient_ts ON swaps(recipient, ts);
+CREATE INDEX IF NOT EXISTS idx_swaps_sender_ts ON swaps(sender, ts);
+
+CREATE TABLE IF NOT EXISTS launches (
+  token               TEXT PRIMARY KEY,
+  deployer            TEXT NOT NULL,
+  pool                TEXT NOT NULL,
+  pair_token          TEXT NOT NULL,
+  factory             TEXT NOT NULL,
+  block               BIGINT NOT NULL,
+  ts                  BIGINT NOT NULL,
+  tx_hash             TEXT NOT NULL,
+  initial_buy_amount  TEXT NOT NULL DEFAULT '0'
+);
+CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts DESC);
+
+CREATE TABLE IF NOT EXISTS candles (
+  pair          TEXT NOT NULL,
+  interval_sec  INTEGER NOT NULL,
+  time          BIGINT NOT NULL,
+  open          DOUBLE PRECISION NOT NULL,
+  high          DOUBLE PRECISION NOT NULL,
+  low           DOUBLE PRECISION NOT NULL,
+  close         DOUBLE PRECISION NOT NULL,
+  volume        DOUBLE PRECISION NOT NULL DEFAULT 0,
+  PRIMARY KEY (pair, interval_sec, time)
+);
+CREATE INDEX IF NOT EXISTS idx_candles_pair_interval_time
+  ON candles(pair, interval_sec, time DESC);
+
+CREATE TABLE IF NOT EXISTS pair_hourly (
+  pair           TEXT NOT NULL,
+  hour           BIGINT NOT NULL,
+  volume_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+  volume_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  tx_count       BIGINT NOT NULL DEFAULT 0,
+  price_open     DOUBLE PRECISION,
+  price_close    DOUBLE PRECISION,
+  PRIMARY KEY (pair, hour)
+);
+CREATE INDEX IF NOT EXISTS idx_pair_hourly_hour ON pair_hourly(hour DESC);
+CREATE INDEX IF NOT EXISTS idx_pair_hourly_hour_pair ON pair_hourly(hour DESC, pair);
+
+CREATE TABLE IF NOT EXISTS pair_stats_24h (
+  pair           TEXT PRIMARY KEY,
+  volume_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+  volume_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  tx_count       BIGINT NOT NULL DEFAULT 0,
+  price_open     DOUBLE PRECISION,
+  price_close    DOUBLE PRECISION,
+  updated_at     BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS token_listings (
+  address            TEXT PRIMARY KEY,
+  primary_pool       TEXT NOT NULL,
+  volume_24h_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+  volume_24h_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  txns_24h           BIGINT NOT NULL DEFAULT 0,
+  price_change_24h   DOUBLE PRECISION,
+  liquidity_usd      DOUBLE PRECISION,
+  pair_count         BIGINT NOT NULL DEFAULT 0,
+  last_ts            BIGINT NOT NULL DEFAULT 0,
+  updated_at         BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC);
+CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC);
+
+-- Persistent per-pair / per-trader rollup (top-trader leaderboards).
+CREATE TABLE IF NOT EXISTS pair_trader_stats (
+  pair             TEXT NOT NULL,
+  trader           TEXT NOT NULL,
+  buy_volume_usd   DOUBLE PRECISION NOT NULL DEFAULT 0,
+  sell_volume_usd  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  buy_count        BIGINT NOT NULL DEFAULT 0,
+  sell_count       BIGINT NOT NULL DEFAULT 0,
+  net_native       DOUBLE PRECISION NOT NULL DEFAULT 0,
+  first_ts         BIGINT NOT NULL DEFAULT 0,
+  last_ts          BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (pair, trader)
+);
+CREATE INDEX IF NOT EXISTS idx_pair_trader_vol
+  ON pair_trader_stats(pair, ((buy_volume_usd + sell_volume_usd)) DESC);
+
+-- Permanent compact swap archive (never pruned) for full history.
+CREATE TABLE IF NOT EXISTS swap_archive (
+  tx_hash        TEXT NOT NULL,
+  log_index      INTEGER NOT NULL,
+  pair           TEXT NOT NULL,
+  trader         TEXT NOT NULL,
+  side           TEXT NOT NULL,
+  amount_usd     DOUBLE PRECISION,
+  amount_native  DOUBLE PRECISION,
+  price_usd      DOUBLE PRECISION,
+  ts             BIGINT NOT NULL,
+  block          BIGINT NOT NULL,
+  PRIMARY KEY (tx_hash, log_index)
+);
+CREATE INDEX IF NOT EXISTS idx_swap_archive_trader_ts ON swap_archive(trader, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);

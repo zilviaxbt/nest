@@ -1,0 +1,147 @@
+import { NextRequest } from "next/server";
+import { z } from "zod";
+
+import { apiError } from "@/lib/api-error";
+import { resolveChatSession } from "@/lib/chat/auth";
+import { canReadDmRoom } from "@/lib/chat/dm-auth";
+import { canReadGuildRoomAsMember } from "@/lib/chat/guild-auth";
+import { getNicknamesByAddresses } from "@/lib/chat/nickname-store";
+import { appendChatMessage, listChatMessages } from "@/lib/chat/store";
+import { getClientIp } from "@/lib/http/client-ip";
+import { parseGuildIdFromRoom } from "@/lib/guild/chat";
+import { canModerateChat } from "@/lib/moderation/auth";
+import {
+  classifyUserAgent,
+  normalizeTrafficPath,
+  reportTrafficEvent,
+  truncateClientIp,
+} from "@/lib/observability/traffic-reporter";
+import { rateLimit } from "@/lib/rate-limit";
+import { isDmRoom } from "@/lib/social/dm";
+
+const querySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(200).optional().default(100),
+  address: z.string().min(1).max(200).optional(),
+  sessionToken: z.string().min(32).max(128).optional(),
+});
+
+const postSchema = z.object({
+  address: z.string().min(1).max(200),
+  body: z.string().min(1).max(500),
+  sessionToken: z.string().min(32).max(128),
+});
+
+type RouteContext = { params: Promise<{ roomId: string }> };
+
+function postStatusForError(e: unknown): number {
+  if (e instanceof Error && /not authorized|muted|banned/i.test(e.message)) return 403;
+  if (e instanceof Error && /invalid|empty|must be|signature|nonce|session/i.test(e.message)) {
+    return 400;
+  }
+  return 500;
+}
+
+export async function GET(request: NextRequest, context: RouteContext) {
+  try {
+    const { roomId } = await context.params;
+    const { searchParams } = request.nextUrl;
+    const parsed = querySchema.safeParse({
+      limit: searchParams.get("limit") ?? undefined,
+      address: searchParams.get("address") ?? undefined,
+      sessionToken: searchParams.get("sessionToken") ?? undefined,
+    });
+    const limit = parsed.success ? parsed.data.limit : 100;
+    const viewerAddress = parsed.success ? parsed.data.address : searchParams.get("address");
+    const sessionToken = parsed.success ? parsed.data.sessionToken : searchParams.get("sessionToken");
+
+    if (isDmRoom(roomId)) {
+      if (!viewerAddress || !canReadDmRoom(viewerAddress, roomId)) {
+        return Response.json({ error: "Not authorized" }, { status: 403 });
+      }
+    }
+
+    if (parseGuildIdFromRoom(roomId)) {
+      let allowed = Boolean(viewerAddress && canReadGuildRoomAsMember(viewerAddress, roomId));
+      if (!allowed && viewerAddress && sessionToken) {
+        const sessionAddress = await resolveChatSession(sessionToken, viewerAddress);
+        if (sessionAddress && canModerateChat(sessionAddress)) {
+          allowed = true;
+        }
+      }
+      if (!allowed) {
+        return Response.json({ error: "Not authorized" }, { status: 403 });
+      }
+    }
+
+    const messages = await listChatMessages(roomId, limit);
+    const nicknames = await getNicknamesByAddresses(messages.map((m) => m.address));
+    const enriched = messages.map((m) => ({
+      ...m,
+      nickname: nicknames[m.address.toLowerCase()] ?? null,
+    }));
+    return Response.json({ messages: enriched });
+  } catch (e) {
+    console.error("GET /api/chat/[roomId]/messages", e);
+    return apiError(e, e instanceof Error && /invalid/i.test(e.message) ? 400 : 500);
+  }
+}
+
+export async function POST(request: NextRequest, context: RouteContext) {
+  try {
+    const { roomId } = await context.params;
+    const ip = getClientIp(request);
+
+    if (!(await rateLimit(`chat-post:ip:${ip}`, 20, 60_000, { onRedisFailure: "fail-closed" }))) {
+      reportTrafficEvent({
+        source: "web",
+        kind: "rate_limited",
+        method: "POST",
+        path: normalizeTrafficPath(request.nextUrl.pathname),
+        status: 429,
+        ip: truncateClientIp(ip),
+        uaClass: classifyUserAgent(request.headers.get("user-agent")),
+        message: "bucket=chat-post",
+      });
+      return apiError(new Error("Too many requests"), 429);
+    }
+
+    const raw = await request.json();
+    const parsed = postSchema.safeParse(raw);
+    if (!parsed.success) {
+      return Response.json(
+        { error: "Invalid parameters", details: parsed.error.flatten() },
+        { status: 400 },
+      );
+    }
+
+    const { address, body, sessionToken } = parsed.data;
+
+    if (
+      !(await rateLimit(`chat-post:addr:${address.toLowerCase()}`, 30, 60_000, {
+        onRedisFailure: "fail-closed",
+      }))
+    ) {
+      return apiError(new Error("Too many requests"), 429);
+    }
+
+    const sessionAddress = await resolveChatSession(sessionToken, address);
+    if (!sessionAddress) {
+      return Response.json({ error: "Chat session expired. Please authorize again." }, { status: 401 });
+    }
+
+    const message = await appendChatMessage(roomId, sessionAddress, body);
+    const nicknames = await getNicknamesByAddresses([sessionAddress]);
+    return Response.json(
+      {
+        message: {
+          ...message,
+          nickname: nicknames[sessionAddress.toLowerCase()] ?? null,
+        },
+      },
+      { status: 201 },
+    );
+  } catch (e) {
+    console.error("POST /api/chat/[roomId]/messages", e);
+    return apiError(e, postStatusForError(e));
+  }
+}

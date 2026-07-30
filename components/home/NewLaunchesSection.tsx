@@ -6,12 +6,7 @@ import Link from "next/link";
 import type { Launch } from "@/lib/types";
 import { useTokenImages } from "@/lib/token-image-cache";
 
-type LaunchMeta = {
-  source: string;
-  tableAvailable: boolean;
-  tableEmpty: boolean;
-  error?: string;
-};
+/* ─── Helpers (shared with LaunchesClient) ─── */
 
 function toNum(v: string | number | null | undefined): number | null {
   if (v == null) return null;
@@ -23,311 +18,354 @@ function launchDisplayName(launch: Launch): string {
   const typ = launch.selling_token_type;
   if (typ && typ !== "none" && typ !== "null") return typ;
   const col = launch.selling_token_collection;
-  if (col && col !== "none" && col !== "null") return col;
+  if (col && col !== "none" && col !== "null") {
+    if (/^0x[a-fA-F0-9]{40}$/.test(col)) return col.slice(0, 6) + "…" + col.slice(-4);
+    return col;
+  }
   return "Unknown";
 }
 
 function launchAssetId(launch: Launch): string | null {
-  const parts = [
-    launch.selling_token_collection,
-    launch.selling_token_category,
-    launch.selling_token_type,
-    launch.selling_token_additional_key,
-  ];
-  if (!parts[0]) return null;
-  return parts.join("/");
+  const token = (launch as { token_address?: string }).token_address;
+  if (token && /^0x[a-fA-F0-9]{40}$/.test(token)) return token;
+  const col = launch.selling_token_collection;
+  if (col && /^0x[a-fA-F0-9]{40}$/.test(col)) return col;
+  return null;
 }
 
-/** Build pump.gala.com link for a launch */
-function pumpUrl(launch: Launch): string {
-  const type = launch.selling_token_type;
-  const key = launch.selling_token_additional_key;
-  if (type && key) {
-    return `https://pump.gala.com/token/${encodeURIComponent(type)}`;
-  }
-  return "https://pump.gala.com";
+function launchHref(launch: Launch): string {
+  const pair = (launch as { pair_href?: string }).pair_href;
+  if (pair) return pair;
+  const pool = (launch as { pool_address?: string }).pool_address ?? launch.vault_address;
+  if (pool) return `/pair/${pool}`;
+  const pad = (launch as { launchpad_url?: string }).launchpad_url;
+  return pad || "https://fun.noxa.fi/rh";
 }
 
-/** Calculate graduation progress: sold / max_supply */
+function graduationTarget(launch: Launch): number {
+  const t = toNum((launch as { graduation_target?: number }).graduation_target);
+  return t != null && t > 0 ? t : 4.2;
+}
+
 function graduationProgress(launch: Launch): number | null {
-  const maxSupply = toNum(launch.max_supply);
-  const remaining = toNum(launch.selling_token_quantity);
-  if (maxSupply == null || maxSupply <= 0 || remaining == null) return null;
-  const sold = maxSupply - remaining;
-  return Math.max(0, Math.min(100, (sold / maxSupply) * 100));
+  const cached = toNum((launch as { graduation_progress?: number }).graduation_progress);
+  if (cached != null) return cached;
+  if (launch.sale_status?.toLowerCase() === "finished") return 100;
+  const currentPool = toNum(launch.native_token_quantity);
+  if (currentPool == null) return null;
+  return Math.max(0, Math.min(100, (currentPool / graduationTarget(launch)) * 100));
 }
 
-/** Estimate price from bonding curve in GALA units */
-function bondingCurvePrice(launch: Launch): number | null {
-  const base = toNum(launch.base_price);
-  const exp = toNum(launch.exponent_factor);
-  const maxSupply = toNum(launch.max_supply);
-  const remaining = toNum(launch.selling_token_quantity);
-  if (base == null || exp == null || maxSupply == null || remaining == null) return null;
-  if (base <= 0) return null;
-  const sold = maxSupply - remaining;
-  if (sold <= 0) return base;
-  return base * Math.exp(exp * sold);
+function launchPriceUsd(launch: Launch): number | null {
+  return toNum((launch as { price_usd?: number }).price_usd);
 }
 
-function statusLabel(status: string | null | undefined): string {
-  if (!status) return "";
-  const s = status.toLowerCase();
-  if (s === "ongoing") return "Live";
-  if (s === "finished") return "Graduated";
-  return status;
+function launchMcapUsd(launch: Launch): number | null {
+  return toNum((launch as { market_cap_usd?: number }).market_cap_usd);
 }
 
-function statusStyle(status: string | null | undefined): { bg: string; text: string } {
-  if (!status) return { bg: "bg-white/5", text: "text-muted-foreground" };
-  const s = status.toLowerCase();
-  if (s === "ongoing" || s === "active" || s === "live")
-    return { bg: "bg-emerald-500/10", text: "text-emerald-400" };
-  if (s === "finished" || s === "completed" || s === "ended")
-    return { bg: "bg-white/5", text: "text-muted-foreground/60" };
-  if (s === "upcoming")
-    return { bg: "bg-amber-500/10", text: "text-amber-400" };
-  return { bg: "bg-white/5", text: "text-muted-foreground" };
+function launchImageUrl(launch: Launch): string | null {
+  const u = (launch as { image_url?: string | null }).image_url;
+  return u ?? null;
 }
 
-/* ─── Circular progress ring around token icon (small variant) ─── */
-function LaunchAvatar({
-  name,
-  imageUrl,
-  progress,
-}: {
-  name: string;
-  imageUrl?: string | null;
-  progress: number | null;
-}) {
-  const [err, setErr] = useState(false);
+function statusLabel(s: string | null | undefined): string {
+  if (!s) return "—";
+  const l = s.toLowerCase();
+  if (l === "ongoing") return "Live";
+  if (l === "finished") return "Graduated";
+  return s;
+}
+
+function formatUsd(n: number | null): string {
+  if (n == null || n === 0 || !Number.isFinite(n)) return "—";
+  if (n >= 1e9) return "$" + (n / 1e9).toFixed(2) + "B";
+  if (n >= 1e6) return "$" + (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e3) return "$" + (n / 1e3).toFixed(1) + "K";
+  if (n >= 1) return "$" + n.toFixed(2);
+  if (n >= 0.0001) return "$" + n.toFixed(4);
+  if (n > 0) return "$" + n.toFixed(6);
+  return "—";
+}
+
+/* ─── Token image fallback ─── */
+function TokenImg({ name, size = 64 }: { name: string; size?: number }) {
   const letter = (name.slice(0, 1) || "?").toUpperCase();
   const hue = (name.charCodeAt(0) * 17) % 360;
-  const pct = progress ?? 0;
-  const r = 15;
-  const stroke = 2;
-  const size = 36;
-  const center = size / 2;
-  const circumference = 2 * Math.PI * r;
-  const offset = circumference - (pct / 100) * circumference;
-
   return (
-    <div className="relative shrink-0" style={{ width: size, height: size }}>
-      <svg className="absolute inset-0" width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
-        <circle cx={center} cy={center} r={r} fill="none" stroke="currentColor" className="text-white/[0.06]" strokeWidth={stroke} />
-        <circle
-          cx={center} cy={center} r={r} fill="none"
-          stroke="url(#ring-grad-sm)" strokeWidth={stroke} strokeLinecap="round"
-          strokeDasharray={circumference} strokeDashoffset={offset}
-          transform={`rotate(-90 ${center} ${center})`}
-          className="transition-all duration-700"
-        />
-        <defs>
-          <linearGradient id="ring-grad-sm" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="hsl(45 96% 55%)" stopOpacity="0.7" />
-            <stop offset="100%" stopColor="hsl(35 90% 50%)" stopOpacity="0.5" />
-          </linearGradient>
-        </defs>
-      </svg>
-      <div className="absolute inset-0 flex items-center justify-center">
-        {imageUrl && !err ? (
-          <Image
-            src={imageUrl}
-            alt={name}
-            width={26}
-            height={26}
-            className="h-[26px] w-[26px] rounded-full object-cover"
-            onError={() => setErr(true)}
-            unoptimized
-          />
-        ) : (
-          <span
-            className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[9px] font-bold"
-            style={{ backgroundColor: `hsl(${hue} 25% 18%)`, color: `hsl(${hue} 40% 65%)` }}
-          >
-            {letter}
-          </span>
-        )}
-      </div>
+    <span
+      className="inline-flex items-center justify-center rounded-full font-bold shrink-0"
+      style={{
+        width: size,
+        height: size,
+        fontSize: size * 0.35,
+        backgroundColor: `hsl(${hue} 25% 18%)`,
+        color: `hsl(${hue} 40% 65%)`,
+      }}
+    >
+      {letter}
+    </span>
+  );
+}
+
+/* ─── Gradient progress bar ─── */
+function GradientBar({ percent, height = 4 }: { percent: number; height?: number }) {
+  const c = Math.max(0, Math.min(100, percent));
+  return (
+    <div className="w-full rounded-full overflow-hidden bg-white/[0.06]" style={{ height }}>
+      <div
+        className="h-full rounded-full transition-all duration-700"
+        style={{
+          width: `${c}%`,
+          background:
+            c >= 80
+              ? "linear-gradient(90deg, hsl(45 96% 50%), hsl(30 100% 55%))"
+              : c >= 40
+                ? "linear-gradient(90deg, hsl(45 96% 50% / 0.7), hsl(45 96% 50%))"
+                : "linear-gradient(90deg, hsl(45 96% 50% / 0.3), hsl(45 96% 50% / 0.6))",
+        }}
+      />
     </div>
   );
 }
 
+/* ─── Launch Card (New Pairs style) ─── */
+function LaunchCard({
+  launch,
+  images,
+  rank,
+}: {
+  launch: Launch;
+  images: Record<string, { image?: string | null; price_usd?: number | null }>;
+  rank: number;
+}) {
+  const name = launchDisplayName(launch);
+  const assetId = launchAssetId(launch);
+  const img = launchImageUrl(launch) ?? (assetId ? images[assetId]?.image ?? null : null);
+  const progress = graduationProgress(launch);
+  const href = launchHref(launch);
+  const external = href.startsWith("http");
+  const owner = launch.sale_owner;
+  const shortOwner = owner
+    ? owner.length > 20
+      ? owner.slice(0, 8) + ".." + owner.slice(-4)
+      : owner
+    : null;
+
+  let priceUsd = launchPriceUsd(launch);
+  if (priceUsd == null || priceUsd === 0) {
+    priceUsd = assetId ? images[assetId]?.price_usd ?? null : null;
+  }
+  if (priceUsd != null && !Number.isFinite(priceUsd)) priceUsd = null;
+  const mcap = launchMcapUsd(launch);
+
+  return (
+    <Link
+      href={href}
+      {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+      className="group relative flex flex-col rounded-xl overflow-hidden border border-white/[0.06] hover:border-primary/60 bg-gradient-to-b from-white/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-white/[0.06]"
+      style={{ transition: "all 0.2s, box-shadow 0.2s" }}
+      onMouseEnter={(e) => {
+        e.currentTarget.style.boxShadow =
+          "0 0 20px 4px hsl(var(--primary) / 0.3), 0 0 40px 8px hsl(var(--primary) / 0.15)";
+      }}
+      onMouseLeave={(e) => {
+        e.currentTarget.style.boxShadow = "none";
+      }}
+    >
+      {/* Rank badge */}
+      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-black/60 backdrop-blur text-[8px] font-bold text-white/60">
+        {rank}
+      </div>
+      {/* Token image hero */}
+      <div className="relative w-full aspect-[1/1] bg-black/20 overflow-hidden">
+        {img ? (
+          <Image
+            src={img}
+            alt={name}
+            fill
+            unoptimized
+            className="object-cover"
+            onError={(e) => {
+              (e.target as HTMLImageElement).style.display = "none";
+            }}
+          />
+        ) : (
+          <div className="absolute inset-0 flex items-center justify-center">
+            <TokenImg name={name} size={64} />
+          </div>
+        )}
+        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent" />
+        {/* Status pill */}
+        <div className="absolute top-1.5 right-1.5">
+          <span
+            className={`text-[7px] font-semibold px-1 py-[1px] rounded-full backdrop-blur ${
+              launch.sale_status?.toLowerCase() === "ongoing"
+                ? "bg-emerald-500/20 text-emerald-300"
+                : launch.sale_status?.toLowerCase() === "finished"
+                  ? "bg-green-500/20 text-green-300"
+                  : "bg-amber-500/20 text-amber-300"
+            }`}
+          >
+            {statusLabel(launch.sale_status)}
+          </span>
+        </div>
+        {/* Bottom overlay info */}
+        <div className="absolute bottom-0 left-0 right-0 px-2 pb-1.5 pt-5">
+          <div className="text-[11px] font-bold text-white group-hover:text-primary transition-colors truncate">
+            ${name}
+          </div>
+          {shortOwner && (
+            <div className="text-[7px] text-white/35 truncate">by {shortOwner}</div>
+          )}
+        </div>
+      </div>
+      {/* Bottom data section */}
+      <div className="px-1.5 py-1 space-y-0.5">
+        {progress !== null && (
+          <div>
+            <div className="flex justify-between items-center">
+              <span className="text-[7px] text-muted-foreground/50 uppercase tracking-wider">
+                Progress
+              </span>
+              <span
+                className={`text-[9px] font-semibold tabular-nums ${
+                  progress >= 80 ? "text-amber-400" : "text-foreground/80"
+                }`}
+              >
+                {progress.toFixed(1)}%
+              </span>
+            </div>
+            <GradientBar percent={progress} height={3} />
+          </div>
+        )}
+        <div className="grid grid-cols-2 gap-x-1.5">
+          <div>
+            <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">
+              Price
+            </div>
+            <div className="text-[9px] font-medium tabular-nums text-foreground/90">
+              {formatUsd(priceUsd)}
+            </div>
+          </div>
+          <div className="text-right">
+            <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">
+              Mkt Cap
+            </div>
+            <div className="text-[9px] font-medium tabular-nums text-foreground/90">
+              {formatUsd(Number.isFinite(mcap ?? NaN) ? mcap : null)}
+            </div>
+          </div>
+        </div>
+      </div>
+    </Link>
+  );
+}
+
+/* ─── Main section for home page ─── */
 export function NewLaunchesSection() {
   const [launches, setLaunches] = useState<Launch[]>([]);
   const [loading, setLoading] = useState(true);
-  const [meta, setMeta] = useState<LaunchMeta | null>(null);
 
   useEffect(() => {
     fetch("/api/launches")
       .then(async (r) => {
-        if (!r.ok) return { launches: [] as Launch[], meta: null };
+        if (!r.ok) return [];
         const data = await r.json();
-        if (Array.isArray(data)) return { launches: data, meta: null };
-        return {
-          launches: (data.launches ?? []) as Launch[],
-          meta: data._meta ?? null,
-        };
+        if (Array.isArray(data)) return data;
+        return (data.launches ?? []) as Launch[];
       })
-      .then(({ launches: list, meta: m }) => {
-        setLaunches(list);
-        if (list.length === 0) {
-          fetch("/api/launches?diagnostic=1")
-            .then((r) => (r.ok ? r.json() : { _meta: null }))
-            .then((d: { _meta?: LaunchMeta | null }) => setMeta(d._meta ?? null))
-            .catch(() => setMeta(null));
-        } else {
-          setMeta(null);
-        }
-      })
+      .then((list) => setLaunches(list))
       .catch(() => setLaunches([]))
       .finally(() => setLoading(false));
   }, []);
 
-  // Shared global token image cache — includes GALA for bonding curve conversion
   const launchAssetIds = useMemo(() => {
-    const ids = launches.map((l) => launchAssetId(l)).filter((id): id is string => id !== null);
-    ids.push("GALA/Unit/none/none");
-    return ids;
+    return launches
+      .map((l) => launchAssetId(l))
+      .filter((id): id is string => id !== null);
   }, [launches]);
   const images = useTokenImages(launchAssetIds);
-  const galaPriceUsd = images["GALA/Unit/none/none"]?.price_usd ?? null;
 
-  // Sort launches for each section
-  const recentLaunches = [...launches].sort((a, b) => {
-    const da = a.created_at ? new Date(a.created_at).getTime() : 0;
-    const db = b.created_at ? new Date(b.created_at).getTime() : 0;
-    return db - da; // newest first
-  });
-
-  const hotLaunches = [...launches]
-    .filter((l) => {
-      const s = l.sale_status?.toLowerCase();
-      return s === "ongoing" || s === "active" || s === "live";
-    })
-    .sort((a, b) => {
-      const pa = graduationProgress(a) ?? 0;
-      const pb = graduationProgress(b) ?? 0;
-      return pb - pa; // closest to graduating first
-    });
-
-  const renderStrip = (items: Launch[]) => (
-    <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-none">
-      {items.slice(0, 12).map((launch, i) => {
-        const name = launchDisplayName(launch);
-        const assetId = launchAssetId(launch);
-        const img = assetId ? images[assetId]?.image ?? null : null;
-        const progress = graduationProgress(launch);
-        const href = pumpUrl(launch);
-        const sLabel = statusLabel(launch.sale_status);
-        const sStyle = statusStyle(launch.sale_status);
-
-        return (
-          <a
-            key={`${name}-${i}`}
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="group flex-shrink-0 flex items-center gap-2 rounded-lg px-2.5 py-2 min-w-[170px] max-w-[210px] transition-all duration-200 bg-white/[0.025] hover:bg-white/[0.055] border border-white/[0.04] hover:border-primary/20"
-          >
-            <LaunchAvatar name={name} imageUrl={img} progress={progress} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1 mb-0.5">
-                <span className="text-[11px] font-semibold text-foreground/90 truncate group-hover:text-primary transition-colors">
-                  ${name}
-                </span>
-                {sLabel && (
-                  <span className={`shrink-0 text-[8px] font-medium px-1 py-[1px] rounded-full ${sStyle.bg} ${sStyle.text}`}>
-                    {sLabel}
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                {progress !== null && (
-                  <span className="text-[10px] tabular-nums text-muted-foreground/50">
-                    {progress.toFixed(1)}%
-                  </span>
-                )}
-                {(() => {
-                  let priceUsd = assetId ? images[assetId]?.price_usd ?? null : null;
-                  if ((priceUsd == null || priceUsd === 0) && galaPriceUsd != null) {
-                    const curvePrice = bondingCurvePrice(launch);
-                    if (curvePrice != null && curvePrice > 0) {
-                      priceUsd = curvePrice * galaPriceUsd;
-                    }
-                  }
-                  const maxSupply = toNum(launch.max_supply);
-                  if (priceUsd != null && priceUsd > 0 && maxSupply != null && maxSupply > 0) {
-                    const mcap = priceUsd * maxSupply;
-                    const fmt = mcap >= 1e6 ? "$" + (mcap / 1e6).toFixed(2) + "M"
-                      : mcap >= 1e3 ? "$" + (mcap / 1e3).toFixed(1) + "K"
-                      : "$" + mcap.toFixed(0);
-                    return <span className="text-[9px] tabular-nums text-muted-foreground/40">MC {fmt}</span>;
-                  }
-                  return null;
-                })()}
-              </div>
-            </div>
-          </a>
-        );
-      })}
-    </div>
+  // Closest to graduating first
+  const hotLaunches = useMemo(
+    () =>
+      [...launches]
+        .filter((l) => {
+          const s = l.sale_status?.toLowerCase();
+          return !s || s === "ongoing" || s === "active" || s === "live";
+        })
+        .sort((a, b) => {
+          const pa = graduationProgress(a) ?? -1;
+          const pb = graduationProgress(b) ?? -1;
+          if (pb !== pa) return pb - pa;
+          const ta = a.created_at ? Date.parse(a.created_at) : 0;
+          const tb = b.created_at ? Date.parse(b.created_at) : 0;
+          return tb - ta;
+        }),
+    [launches]
   );
 
-  const loadingSkeleton = (
-    <div className="flex gap-2">
-      {Array.from({ length: 6 }).map((_, i) => (
-        <div key={i} className="h-14 w-44 animate-pulse rounded-lg bg-white/[0.03]" />
-      ))}
-    </div>
-  );
+  if (loading) {
+    return (
+      <section className="min-w-0 w-full overflow-hidden">
+        <div className="flex items-center gap-3 mb-2">
+          <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
+            New Pairs
+          </h2>
+        </div>
+        <div className="flex gap-2 overflow-hidden">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <div
+              key={i}
+              className="flex-shrink-0 w-[120px] aspect-[3/4] animate-pulse rounded-xl bg-white/[0.03]"
+            />
+          ))}
+        </div>
+      </section>
+    );
+  }
 
-  const emptyState = (
-    <div className="rounded-lg bg-white/[0.03] px-3 py-2 text-[10px] text-muted-foreground space-y-1">
-      <p className="font-medium text-foreground/80">No launchpad tokens found</p>
-      {meta && !meta.tableAvailable && meta.error && (
-        <p>Launchpad unavailable: {meta.error.slice(0, 120)}</p>
-      )}
-      {meta && meta.tableAvailable && meta.tableEmpty && (
-        <p><code className="bg-muted px-1 rounded text-[9px]">dim_gc_launchpad</code> is empty.</p>
-      )}
-    </div>
-  );
+  if (hotLaunches.length === 0) return null;
 
   return (
-    <div className="space-y-4">
-      {/* Recent Launches */}
-      <section>
-        <div className="flex items-center gap-3 mb-2">
-          <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">Newest Launches</h2>
-          <a
-            href="https://pump.gala.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-[10px] text-primary hover:underline"
+    <section className="min-w-0 w-full overflow-hidden">
+      <div className="flex items-center gap-3 mb-2">
+        <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
+          New Pairs
+        </h2>
+        <span className="text-[10px] text-muted-foreground/40">
+          closest to graduating
+        </span>
+        <a
+          href="https://fun.noxa.fi/rh"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[10px] text-muted-foreground/50 hover:text-foreground transition-colors"
+        >
+          NOXA Fun
+        </a>
+        <Link
+          href="/launches"
+          className="text-[10px] text-muted-foreground hover:text-foreground transition-colors ml-auto"
+        >
+          View all →
+        </Link>
+      </div>
+      <div className="flex min-w-0 gap-2 overflow-x-auto py-6 -my-5 px-2 -mx-2 scrollbar-none">
+        {hotLaunches.slice(0, 12).map((launch, i) => (
+          <div
+            key={(launch as { token_address?: string }).token_address ?? launch.vault_address ?? i}
+            className="flex-shrink-0 w-[100px] sm:w-[110px]"
           >
-            pump.gala.com
-          </a>
-          <Link href="/launches" className="text-[10px] text-muted-foreground hover:text-foreground transition-colors">
-            View all →
-          </Link>
-        </div>
-        {loading ? loadingSkeleton : launches.length === 0 ? emptyState : renderStrip(recentLaunches)}
-      </section>
-
-      {/* Hot Launches */}
-      {!loading && hotLaunches.length > 0 && (
-        <section>
-          <div className="flex items-center gap-3 mb-2">
-            <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">Hottest Launches</h2>
-            <span className="text-[10px] text-muted-foreground/50">Closest to graduating</span>
-            <Link href="/launches" className="text-[10px] text-muted-foreground hover:text-foreground transition-colors">
-              View all →
-            </Link>
+            <LaunchCard
+              launch={launch}
+              images={images}
+              rank={i + 1}
+            />
           </div>
-          {renderStrip(hotLaunches)}
-        </section>
-      )}
-    </div>
+        ))}
+      </div>
+    </section>
   );
 }

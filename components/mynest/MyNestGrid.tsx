@@ -1,0 +1,333 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Responsive,
+  WidthProvider,
+  type Layout,
+  type LayoutItem,
+  type ResponsiveLayouts,
+} from "react-grid-layout/legacy";
+import { Lock, LockOpen, RotateCcw } from "lucide-react";
+import "react-grid-layout/css/styles.css";
+import "react-resizable/css/styles.css";
+
+const ResponsiveGridLayout = WidthProvider(Responsive);
+
+export interface GridWidget {
+  id: string;
+  node: ReactNode;
+}
+
+/** A single widget's default placement/size on the 12-column grid. */
+export interface WidgetLayout {
+  i: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  minW?: number;
+  minH?: number;
+  maxW?: number;
+  maxH?: number;
+}
+
+const DEFAULT_STORAGE_KEY = "mynest-layout-v4";
+
+/** Breakpoints and column counts. Below `sm` the grid collapses to a stack. */
+const BREAKPOINTS = { lg: 1024, md: 640, sm: 0 } as const;
+const COLS = { lg: 12, md: 12, sm: 1 } as const;
+const ROW_HEIGHT = 30;
+const MARGIN: [number, number] = [16, 16];
+
+interface StoredLayout {
+  layouts: ResponsiveLayouts;
+  locked: boolean;
+}
+
+/**
+ * Reconcile a stored responsive-layouts object with the widgets that currently
+ * exist. For every breakpoint present in storage (and always `lg`):
+ *  - drop items for widgets that no longer exist,
+ *  - append a default placement for any widget missing from that breakpoint
+ *    (so widgets added after a layout was saved show up at a sane size instead
+ *    of react-grid-layout's tiny 1x1 auto-placement), and
+ *  - heal items that were previously persisted smaller than their allowed
+ *    minimum (e.g. a 1x1 auto-placement that got saved) by restoring defaults.
+ */
+function reconcile(
+  stored: ResponsiveLayouts,
+  defaultLayout: WidgetLayout[],
+  validIds: Set<string>
+): ResponsiveLayouts {
+  const defById = new Map(defaultLayout.map((d) => [d.i, d]));
+  const out: Record<string, LayoutItem[]> = {};
+
+  const breakpoints = new Set<string>(Object.keys(stored));
+  breakpoints.add("lg");
+
+  for (const bp of breakpoints) {
+    const items = (stored[bp] ?? [])
+      .filter((it) => validIds.has(it.i))
+      .map((it) => {
+        const def = defById.get(it.i);
+        if (!def) return { ...it };
+        // Only heal the clear "shrunk to a dot" corruption: both dimensions
+        // below the widget's minimums. This avoids false positives on the
+        // single-column `sm` breakpoint where widths are legitimately clamped.
+        if (it.w < (def.minW ?? 1) && it.h < (def.minH ?? 1)) {
+          return { ...def };
+        }
+        // Carry the widget's current size constraints onto the persisted item so
+        // react-grid-layout keeps enforcing them, and snap any item saved beyond
+        // a newly-tightened max (e.g. before a maxH cap existed) back to default.
+        const merged: LayoutItem = {
+          ...it,
+          minW: def.minW,
+          minH: def.minH,
+          maxW: def.maxW,
+          maxH: def.maxH,
+        };
+        if (def.maxH != null && merged.h > def.maxH) merged.h = def.h;
+        if (def.maxW != null && merged.w > def.maxW) merged.w = def.w;
+        return merged;
+      });
+
+    const present = new Set(items.map((it) => it.i));
+    for (const def of defaultLayout) {
+      if (!present.has(def.i)) items.push({ ...def });
+    }
+    out[bp] = items;
+  }
+
+  return out;
+}
+
+function idsKey(ids: Set<string>): string {
+  return [...ids].sort().join("|");
+}
+
+/**
+ * A draggable, resizable tiling dashboard for My Nest, built on
+ * react-grid-layout. Unlock "arrange mode" via the top-right toggle to drag
+ * widgets anywhere and resize them from their right/bottom edges; the remaining
+ * widgets reflow to fill freed space (vertical compaction). Layout and lock
+ * state persist to localStorage.
+ */
+export function MyNestGrid({
+  widgets,
+  defaultLayout,
+  title,
+  subtitle,
+  storageKey = DEFAULT_STORAGE_KEY,
+  toolbar,
+}: {
+  widgets: GridWidget[];
+  defaultLayout: WidgetLayout[];
+  title?: string;
+  subtitle?: string;
+  /** localStorage key for layout + lock state. Defaults to My Nest's key. */
+  storageKey?: string;
+  /** Extra controls rendered beside Reset / Lock (e.g. Multi Chart count). */
+  toolbar?: ReactNode;
+}) {
+  const validIds = useMemo(() => new Set(widgets.map((w) => w.id)), [widgets]);
+  const validIdsKey = useMemo(() => idsKey(validIds), [validIds]);
+  const defaultLayouts = useMemo<ResponsiveLayouts>(
+    () => ({ lg: defaultLayout.map((it) => ({ ...it })) }),
+    [defaultLayout]
+  );
+
+  const [layouts, setLayouts] = useState<ResponsiveLayouts>(defaultLayouts);
+  const [locked, setLocked] = useState(true);
+  const hydrated = useRef(false);
+  const prevIdsKey = useRef<string | null>(null);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const gridRootRef = useRef<HTMLDivElement>(null);
+
+  /** Strip orphaned RGL drag/resize chrome (stuck placeholder / classes). */
+  const clearArrangeArtifacts = useCallback(() => {
+    const root = gridRootRef.current;
+    if (!root) return;
+    root.querySelectorAll(".react-grid-placeholder").forEach((el) => el.remove());
+    root.querySelectorAll(".react-grid-item").forEach((el) => {
+      el.classList.remove("react-draggable-dragging", "resizing");
+    });
+  }, []);
+
+  const persist = useCallback(
+    (next: StoredLayout) => {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(next));
+      } catch {
+        /* storage may be unavailable */
+      }
+    },
+    [storageKey]
+  );
+
+  // Load persisted layout on the client after mount to avoid hydration drift.
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as StoredLayout;
+        setLayouts(reconcile(parsed.layouts ?? defaultLayouts, defaultLayout, validIds));
+        if (typeof parsed.locked === "boolean") setLocked(parsed.locked);
+      } else {
+        setLayouts(defaultLayouts);
+      }
+    } catch {
+      /* ignore malformed storage */
+    }
+    hydrated.current = true;
+    prevIdsKey.current = validIdsKey;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storageKey]);
+
+  // When the widget set changes (e.g. Multi Chart count), drop orphans and
+  // append defaults for new ids without wiping existing placements.
+  useEffect(() => {
+    if (!hydrated.current) return;
+    if (prevIdsKey.current === validIdsKey) return;
+    prevIdsKey.current = validIdsKey;
+    setLayouts((prev) => {
+      const next = reconcile(prev, defaultLayout, validIds);
+      persist({ layouts: next, locked: lockedRef.current });
+      return next;
+    });
+  }, [validIdsKey, validIds, defaultLayout, persist]);
+
+  const onLayoutChange = useCallback(
+    (_current: Layout, allLayouts: ResponsiveLayouts) => {
+      if (!hydrated.current) return;
+      setLayouts(allLayouts);
+      persist({ layouts: allLayouts, locked });
+    },
+    [locked, persist]
+  );
+
+  const editing = !locked;
+
+  // When locking (or after a gesture ends while locked), clear any leftover
+  // placeholder / dragging classes so a tile can't stay yellow-highlighted.
+  useEffect(() => {
+    if (editing) return;
+    clearArrangeArtifacts();
+  }, [editing, clearArrangeArtifacts]);
+
+  const toggleLock = () => {
+    setLocked((prev) => {
+      const next = !prev;
+      if (next) {
+        // next === locked; clear before paint settles
+        requestAnimationFrame(() => clearArrangeArtifacts());
+      }
+      persist({ layouts, locked: next });
+      return next;
+    });
+  };
+
+  const resetView = () => {
+    const fresh = { lg: defaultLayout.map((it) => ({ ...it })) };
+    setLayouts(fresh);
+    persist({ layouts: fresh, locked });
+  };
+
+  // Nudge charts / canvases to re-measure after a resize or move settles.
+  const notifyResize = useCallback(() => {
+    window.dispatchEvent(new Event("resize"));
+  }, []);
+
+  const onDragStop = useCallback(() => {
+    notifyResize();
+    if (lockedRef.current) clearArrangeArtifacts();
+  }, [notifyResize, clearArrangeArtifacts]);
+
+  const onResizeStop = useCallback(() => {
+    notifyResize();
+    if (lockedRef.current) clearArrangeArtifacts();
+    else {
+      // Still clear orphan placeholders; keep editing outlines.
+      const root = gridRootRef.current;
+      root?.querySelectorAll(".react-grid-placeholder").forEach((el) => el.remove());
+    }
+  }, [notifyResize, clearArrangeArtifacts]);
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          {title ? (
+            <h1 className="truncate text-lg font-bold leading-tight text-foreground">{title}</h1>
+          ) : null}
+          <p className="truncate text-[12px] leading-tight text-muted-foreground/70">
+            {editing
+              ? "Arrange mode — drag widgets to move them, or drag an edge to resize."
+              : subtitle ?? ""}
+          </p>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {toolbar}
+          <button
+            type="button"
+            onClick={resetView}
+            className="inline-flex items-center gap-1.5 rounded-full border border-border/70 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            title="Reset widgets to their default positions and sizes"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Reset view
+          </button>
+          <button
+            type="button"
+            onClick={toggleLock}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
+              editing
+                ? "border-primary/50 bg-primary/10 text-primary hover:bg-primary/15"
+                : "border-border/70 text-muted-foreground hover:bg-muted hover:text-foreground"
+            }`}
+            title={editing ? "Lock layout" : "Unlock to rearrange and resize widgets"}
+            aria-pressed={editing}
+          >
+            {editing ? <LockOpen className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+            {editing ? "Layout unlocked" : "Layout locked"}
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={gridRootRef}
+        className={editing ? "mynest-grid mynest-grid--editing" : "mynest-grid"}
+      >
+        <ResponsiveGridLayout
+          layouts={layouts}
+          breakpoints={BREAKPOINTS}
+          cols={COLS}
+          rowHeight={ROW_HEIGHT}
+          margin={MARGIN}
+          containerPadding={[0, 0]}
+          isDraggable={editing}
+          isResizable={editing}
+          resizeHandles={["s", "e", "se"]}
+          compactType="vertical"
+          measureBeforeMount
+          useCSSTransforms={false}
+          draggableCancel="input,textarea,select,.rgl-no-drag"
+          onLayoutChange={onLayoutChange}
+          onResize={notifyResize}
+          onResizeStop={onResizeStop}
+          onDragStop={onDragStop}
+        >
+          {widgets.map((w) => (
+            <div key={w.id} className="mynest-grid-item h-full">
+              {w.node}
+            </div>
+          ))}
+        </ResponsiveGridLayout>
+      </div>
+    </div>
+  );
+}
+
+export type { LayoutItem };

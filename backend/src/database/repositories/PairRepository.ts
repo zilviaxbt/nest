@@ -1,0 +1,152 @@
+import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
+
+import type { Pair, PairVersion } from "../../types";
+
+interface PairRow {
+  address: string;
+  token0: string;
+  token1: string;
+  factory: string;
+  created_block: number;
+  reserve0: string;
+  reserve1: string;
+  version: string;
+  sqrt_price_x96: string | null;
+  last_block: number;
+  last_ts: number;
+}
+
+function toPair(row: PairRow): Pair {
+  return {
+    address: row.address,
+    token0: row.token0,
+    token1: row.token1,
+    factory: row.factory,
+    createdBlock: row.created_block,
+    reserve0: row.reserve0,
+    reserve1: row.reserve1,
+    version: (row.version as PairVersion) ?? "v2",
+    sqrtPriceX96: row.sqrt_price_x96 ?? null,
+    lastBlock: row.last_block,
+    lastTs: row.last_ts,
+  };
+}
+
+/** SQLite-backed pair store. */
+export class PairRepository {
+  private readonly upsertStmt: Statement;
+  private readonly getStmt: Statement;
+  private readonly updateReservesStmt: Statement;
+  private readonly updateV3StateStmt: Statement;
+  private readonly updateSqrtPriceStmt: Statement;
+  private readonly listStmt: Statement;
+  private readonly byTokenStmt: Statement;
+  private readonly byQuoteStmt: Statement;
+  private readonly countStmt: Statement;
+
+  constructor(db: SqliteDatabase) {
+    this.upsertStmt = db.prepare(`
+      INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, last_block, last_ts)
+      VALUES (@address, @token0, @token1, @factory, @createdBlock, @reserve0, @reserve1, @version, @sqrtPriceX96, @lastBlock, @lastTs)
+      ON CONFLICT(address) DO UPDATE SET
+        token0 = excluded.token0,
+        token1 = excluded.token1,
+        factory = excluded.factory,
+        version = excluded.version
+    `);
+    this.getStmt = db.prepare(`SELECT * FROM pairs WHERE address = ?`);
+    this.updateReservesStmt = db.prepare(`
+      UPDATE pairs SET reserve0 = @reserve0, reserve1 = @reserve1, last_block = @lastBlock, last_ts = @lastTs
+      WHERE address = @address AND @lastBlock >= last_block
+    `);
+    // Refreshes full V3 state (price + balances) — used by the state refresher.
+    this.updateV3StateStmt = db.prepare(`
+      UPDATE pairs SET sqrt_price_x96 = @sqrtPriceX96, reserve0 = @reserve0, reserve1 = @reserve1,
+        last_block = @lastBlock, last_ts = @lastTs
+      WHERE address = @address AND @lastBlock >= last_block
+    `);
+    // Updates only the V3 spot price (cheap, applied on every swap in-order).
+    this.updateSqrtPriceStmt = db.prepare(`
+      UPDATE pairs SET sqrt_price_x96 = @sqrtPriceX96, last_block = @lastBlock, last_ts = @lastTs
+      WHERE address = @address AND @lastBlock >= last_block
+    `);
+    this.listStmt = db.prepare(`SELECT * FROM pairs ORDER BY created_block DESC LIMIT ?`);
+    // Cap results — WETH alone has tens of thousands of pools; loading them all
+    // for every price walk freezes the Nest event loop for minutes.
+    this.byTokenStmt = db.prepare(`
+      SELECT * FROM pairs
+      WHERE token0 = ? OR token1 = ?
+      ORDER BY last_ts DESC
+      LIMIT 128
+    `);
+    // Uncapped variant for building screener listings, where every pool quoted
+    // in a listed asset (e.g. WETH) must be considered — not just recent ones.
+    this.byQuoteStmt = db.prepare(`
+      SELECT * FROM pairs
+      WHERE token0 = @quote OR token1 = @quote
+      ORDER BY last_ts DESC
+      LIMIT @limit
+    `);
+    this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM pairs`);
+  }
+
+  public upsert(pair: Pair): void {
+    this.upsertStmt.run(pair);
+  }
+
+  public get(address: string): Pair | undefined {
+    const row = this.getStmt.get(address.toLowerCase()) as PairRow | undefined;
+    return row ? toPair(row) : undefined;
+  }
+
+  public updateReserves(
+    address: string,
+    reserve0: string,
+    reserve1: string,
+    block: number,
+    ts: number,
+  ): void {
+    this.updateReservesStmt.run({ address: address.toLowerCase(), reserve0, reserve1, lastBlock: block, lastTs: ts });
+  }
+
+  public updateV3State(
+    address: string,
+    sqrtPriceX96: string,
+    reserve0: string,
+    reserve1: string,
+    block: number,
+    ts: number,
+  ): void {
+    this.updateV3StateStmt.run({
+      address: address.toLowerCase(),
+      sqrtPriceX96,
+      reserve0,
+      reserve1,
+      lastBlock: block,
+      lastTs: ts,
+    });
+  }
+
+  public updateSqrtPrice(address: string, sqrtPriceX96: string, block: number, ts: number): void {
+    this.updateSqrtPriceStmt.run({ address: address.toLowerCase(), sqrtPriceX96, lastBlock: block, lastTs: ts });
+  }
+
+  public list(limit = 1000): Pair[] {
+    return (this.listStmt.all(limit) as PairRow[]).map(toPair);
+  }
+
+  public listByToken(token: string): Pair[] {
+    const t = token.toLowerCase();
+    return (this.byTokenStmt.all(t, t) as PairRow[]).map(toPair);
+  }
+
+  public listByQuote(token: string, limit = 200_000): Pair[] {
+    return (
+      this.byQuoteStmt.all({ quote: token.toLowerCase(), limit }) as PairRow[]
+    ).map(toPair);
+  }
+
+  public count(): number {
+    return (this.countStmt.get() as { c: number }).c;
+  }
+}

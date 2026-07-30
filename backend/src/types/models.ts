@@ -1,0 +1,105 @@
+/**
+ * Domain models — the shapes Nest stores and serves.
+ *
+ * All numeric on-chain values that can exceed JS safe-integer range are stored as
+ * decimal strings (reserves, raw amounts). Derived analytics that are safe as
+ * floats (USD prices, volumes) are numbers.
+ */
+
+export interface Token {
+  /** Lowercased contract address (primary key). */
+  address: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  /** Raw total supply (base units) as a decimal string; "0" if unknown. */
+  totalSupply: string;
+  /** Block at which we first saw this token. */
+  firstSeenBlock: number;
+  /**
+   * Resolved logo URL from on-chain `logo()` (NOXA launchpad tokens).
+   * `null`/`undefined` = not checked yet; `""` = checked, none available.
+   */
+  logoUrl?: string | null;
+}
+
+/** AMM protocol family of a pool. */
+export type PairVersion = "v2" | "v3";
+
+export interface Pair {
+  /** Lowercased pair contract address (primary key). */
+  address: string;
+  token0: string;
+  token1: string;
+  /** Factory that created the pair (lowercased). */
+  factory: string;
+  createdBlock: number;
+  /**
+   * Latest reserves (raw, as decimal strings). For V2 these are the AMM reserves;
+   * for V3 these are the pool contract's raw token balances (used for TVL).
+   */
+  reserve0: string;
+  reserve1: string;
+  /** AMM version — determines how price is derived (reserves vs sqrtPriceX96). */
+  version: PairVersion;
+  /** V3 only: current sqrt price (Q64.96) as a decimal string; null for V2. */
+  sqrtPriceX96: string | null;
+  /** Block/timestamp the reserves were last updated at. */
+  lastBlock: number;
+  lastTs: number;
+}
+
+export interface Swap {
+  /** Globally unique id: `${blockNumber}-${logIndex}`. */
+  id: string;
+  pair: string;
+  block: number;
+  ts: number;
+  txHash: string;
+  logIndex: number;
+  sender: string;
+  recipient: string;
+  amount0In: string;
+  amount1In: string;
+  amount0Out: string;
+  amount1Out: string;
+  /** Price of the non-native token in native (WETH) terms at swap time. */
+  price: number | null;
+  /** Price of the non-native token in USD at swap time, if derivable. */
+  priceUsd: number | null;
+  /** Native-token (WETH) value traded, if determinable. */
+  amountNative: number | null;
+  /** USD value traded, if a native/USD reference is available. */
+  amountUsd: number | null;
+}
+
+/** A token launch observed from a launchpad factory (e.g. NOXA `TokenLaunched`). */
+export interface Launch {
+  /** Launched token address (lowercased, primary key). */
+  token: string;
+  /** Address that deployed/created the launch. */
+  deployer: string;
+  /** The AMM pool/pair created for the launch. */
+  pool: string;
+  /** The quote token paired against (usually WETH). */
+  pairToken: string;
+  /** Factory that emitted the launch event (lowercased). */
+  factory: string;
+  block: number;
+  ts: number;
+  txHash: string;
+  /** Raw initial buy amount from the launch event (decimal string). */
+  initialBuyAmount: string;
+}
+
+/** OHLC candle (computed from swaps). */
+export interface Candle {
+  /** Bucket start (unix seconds). */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  /** Volume in USD (falls back to native when USD unavailable). */
+  volume: number;
+}

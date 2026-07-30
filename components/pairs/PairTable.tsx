@@ -1,13 +1,20 @@
 "use client";
 
-import { useEffect, useState, useMemo, useRef, useCallback } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
+import { usePriceChanges } from "@/lib/price-change-cache";
 import type { PoolSortBy } from "@/lib/sort-pools";
-import type { Pool, Trade } from "@/lib/types";
+import type { Pool } from "@/lib/types";
 import { isPoolTrending } from "@/lib/trending";
+import { shouldReversePair } from "@/lib/pair-reverse";
+import { useFavorites } from "@/lib/hooks/useFavorites";
+import { useLiveTrades, liveTradeKey } from "@/lib/hooks/useLiveTrades";
+
+const explorerBase =
+  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
 
 function toNum(v: string | number | null | undefined): number | null {
   if (v == null) return null;
@@ -77,11 +84,51 @@ function formatPct(n: number | null): string {
   return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
 }
 
-function formatFee(bps: number): string {
-  const pct = bps / 10000;
-  if (pct >= 1) return pct.toFixed(0) + "%";
-  if (pct >= 0.1) return pct.toFixed(1) + "%";
-  return pct.toFixed(2) + "%";
+function shortPoolAddr(addr: string): string {
+  if (addr.length < 12) return addr;
+  return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
+}
+
+/** Fee in hundredths of a bip → display like 0.3% */
+function formatFeeBps(fee: number | null | undefined): string | null {
+  if (fee == null || !Number.isFinite(fee) || fee <= 0) return null;
+  const pct = fee / 10_000;
+  if (pct >= 1) return `${pct.toFixed(0)}%`;
+  if (pct >= 0.1) return `${pct.toFixed(1)}%`;
+  return `${pct.toFixed(2)}%`;
+}
+
+function poolMeta(pool: Pool): {
+  version: string | null;
+  feeLabel: string | null;
+  address: string | null;
+  dex: string | null;
+} {
+  const ext = pool as Pool & {
+    pool_version?: string | null;
+    labels?: string[] | null;
+    dex_id?: string | null;
+  };
+  const address =
+    (pool.pool_hash && /^0x[a-fA-F0-9]{40}$/i.test(pool.pool_hash)
+      ? pool.pool_hash
+      : null) ||
+    (/^0x[a-fA-F0-9]{40}$/i.test(pool.pool_name) ? pool.pool_name : null);
+
+  let version = ext.pool_version ?? null;
+  if (!version && Array.isArray(ext.labels)) {
+    if (ext.labels.includes("v4")) version = "V4";
+    else if (ext.labels.includes("v3")) version = "V3";
+    else if (ext.labels.includes("v2")) version = "V2";
+  }
+
+  const feeLabel = formatFeeBps(pool.fee);
+  const dexRaw = ext.dex_id?.replace(/^robinhood[_-]?/i, "") ?? null;
+  const dex = dexRaw
+    ? dexRaw.replace(/[_-]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+    : null;
+
+  return { version, feeLabel, address, dex };
 }
 
 type PairTableProps = {
@@ -89,6 +136,8 @@ type PairTableProps = {
   sortBy: PoolSortBy;
   onSortChange: (by: PoolSortBy) => void;
   compact?: boolean;
+  /** One row per token — links go to /token, pool column shows pool count. */
+  rollupMode?: boolean;
 };
 
 function ColHeader({
@@ -146,50 +195,24 @@ function StarButton({ active, onClick }: { active: boolean; onClick: () => void 
   );
 }
 
-function useFavorites(): [Set<string>, (poolName: string) => void] {
-  const [favorites, setFavorites] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    try {
-      const stored = localStorage.getItem("moonscreener_favorites");
-      if (stored) setFavorites(new Set(JSON.parse(stored)));
-    } catch {}
-  }, []);
-
-  const toggle = (poolName: string) => {
-    setFavorites((prev) => {
-      const next = new Set(prev);
-      if (next.has(poolName)) next.delete(poolName);
-      else next.add(poolName);
-      try {
-        localStorage.setItem("moonscreener_favorites", JSON.stringify([...next]));
-      } catch {}
-      return next;
-    });
-  };
-
-  return [favorites, toggle];
-}
-
-export function PairTable({ pools, sortBy, onSortChange, compact }: PairTableProps) {
+export function PairTable({ pools, sortBy, onSortChange, compact, rollupMode = false }: PairTableProps) {
   const [launchpadStatus, setLaunchpadStatus] = useState<Record<string, string>>({});
-  const [priceChanges, setPriceChanges] = useState<Record<string, number>>({});
-  const [favorites, toggleFavorite] = useFavorites();
+  const { favorites, toggleFavorite } = useFavorites();
 
-  // Collect unique asset_ids for fetching
-  const assetIds = useMemo(() => {
+  // Only enrich IDs that are missing image/price on the pool payload.
+  const missingImageOrPriceIds = useMemo(() => {
     const ids = new Set<string>();
     for (const pool of pools) {
+      const ext = pool as Pool & { price_usd?: number | null };
       const id0 = pool.token0_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[0];
       const id1 = pool.token1_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[1];
-      if (id0) ids.add(id0);
-      if (id1) ids.add(id1);
+      if (id0 && (!pool.token0_image || ext.price_usd == null)) ids.add(id0);
+      if (id1 && !pool.token1_image) ids.add(id1);
     }
     return Array.from(ids);
   }, [pools]);
 
-  // Shared global token image cache
-  const tokenInfo = useTokenImages(assetIds);
+  const tokenInfo = useTokenImages(missingImageOrPriceIds);
 
   // Fetch launchpad graduation status
   useEffect(() => {
@@ -199,84 +222,60 @@ export function PairTable({ pools, sortBy, onSortChange, compact }: PairTablePro
       .catch(() => {});
   }, []);
 
-  // ── Live trade flash: poll recent trades and flash matching pool rows ──
-  // Use a counter per pool so React key changes force animation replay
+  // ── Live trade flash: shared poller (same feed as LatestTradeWidget) ──
+  const liveTrades = useLiveTrades();
   const [flashCounters, setFlashCounters] = useState<Record<string, number>>({});
   const knownTradeKeysRef = useRef<Set<string>>(new Set());
   const isFirstTradeLoad = useRef(true);
 
-  const fetchRecentTrades = useCallback(async () => {
-    try {
-      const res = await fetch("/api/live-trades?limit=50");
-      if (!res.ok) return;
-      const data: (Trade & Record<string, unknown>)[] = await res.json();
-      if (!Array.isArray(data)) return;
-
-      // Build unique key per trade including op_index + pool to handle multi-trade txs
-      const makeKey = (t: Trade & Record<string, unknown>) =>
-        (t.tx_number ?? "") + "|" + (t.created_at ?? "") + "|" + (t.op_index ?? "") + "|" + (t._pool_name ?? "");
-
-      if (!isFirstTradeLoad.current) {
-        const newPools = new Set<string>();
-        for (const t of data) {
-          const key = makeKey(t);
-          if (!knownTradeKeysRef.current.has(key) && typeof t._pool_name === "string") {
-            newPools.add(t._pool_name);
-          }
-        }
-        if (newPools.size > 0) {
-          // Increment counter for each pool with new trades — this changes
-          // the React key on the <tr>, forcing it to remount & replay the animation
-          setFlashCounters((prev) => {
-            const next = { ...prev };
-            for (const pn of newPools) {
-              next[pn] = (next[pn] || 0) + 1;
-            }
-            return next;
-          });
-        }
-      }
-
-      const nextKeys = new Set<string>();
-      for (const t of data) {
-        nextKeys.add(makeKey(t));
-      }
-      knownTradeKeysRef.current = nextKeys;
-      isFirstTradeLoad.current = false;
-    } catch { /* ignore */ }
-  }, []);
-
   useEffect(() => {
-    fetchRecentTrades();
-    const id = setInterval(fetchRecentTrades, 10_000);
-    return () => clearInterval(id);
-  }, [fetchRecentTrades]);
+    if (liveTrades.length === 0) return;
 
-  // Fetch 24h price changes using token price dispatcher (token0 = base token)
-  const token0AssetIds = useMemo(() => {
+    if (!isFirstTradeLoad.current) {
+      const newPools = new Set<string>();
+      for (const t of liveTrades) {
+        const key = liveTradeKey(t);
+        if (!knownTradeKeysRef.current.has(key) && typeof t._pool_name === "string") {
+          newPools.add(t._pool_name);
+        }
+      }
+      if (newPools.size > 0) {
+        setFlashCounters((prev) => {
+          const next = { ...prev };
+          for (const pn of newPools) {
+            next[pn] = (next[pn] || 0) + 1;
+          }
+          return next;
+        });
+      }
+    }
+
+    const nextKeys = new Set<string>();
+    for (const t of liveTrades) nextKeys.add(liveTradeKey(t));
+    knownTradeKeysRef.current = nextKeys;
+    isFirstTradeLoad.current = false;
+  }, [liveTrades]);
+
+  // Gap-fill %24h only when the pool row lacks price_change_24h.
+  const missingPriceChangeIds = useMemo(() => {
     const ids = new Set<string>();
     for (const pool of pools) {
+      const ext = pool as Pool & { price_change_24h?: number | null };
+      if (ext.price_change_24h != null && Number.isFinite(Number(ext.price_change_24h))) {
+        continue;
+      }
+      const s0 = tokenDisplayName(pool.token0);
+      const s1 = tokenDisplayName(pool.token1);
+      const reversed = shouldReversePair(s0, s1);
       const id0 = pool.token0_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[0];
-      if (id0) ids.add(id0);
+      const id1 = pool.token1_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[1];
+      const displayBaseId = reversed ? id1 : id0;
+      if (displayBaseId) ids.add(displayBaseId);
     }
     return Array.from(ids);
   }, [pools]);
 
-  useEffect(() => {
-    if (token0AssetIds.length === 0) return;
-    const chunks: string[][] = [];
-    for (let i = 0; i < token0AssetIds.length; i += 40) {
-      chunks.push(token0AssetIds.slice(i, i + 40));
-    }
-    for (const chunk of chunks) {
-      fetch(`/api/price-changes?ids=${chunk.map(encodeURIComponent).join(",")}`)
-        .then((r) => (r.ok ? r.json() : {}))
-        .then((data: Record<string, number>) => {
-          setPriceChanges((prev) => ({ ...prev, ...data }));
-        })
-        .catch(() => {});
-    }
-  }, [token0AssetIds]);
+  const priceChanges = usePriceChanges(missingPriceChangeIds);
 
   return (
     <div className="overflow-x-auto rounded border border-border bg-card">
@@ -290,53 +289,85 @@ export function PairTable({ pools, sortBy, onSortChange, compact }: PairTablePro
               </svg>
             </th>
             <th className="px-2 py-1.5 text-left text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">Pair</th>
+            <th
+              className="px-2 py-1.5 text-left text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap"
+              title={rollupMode ? "Number of WETH pools for this token" : "Liquidity pool contract — distinguishes multiple pools for the same tokens"}
+            >
+              {rollupMode ? "Pools" : "Pool"}
+            </th>
             <th className="px-2 py-1.5 text-right text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">Price</th>
             <th className="px-2 py-1.5 text-right text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">%24H</th>
             <ColHeader label="Vol 24h" sortKey="volume" current={sortBy} onSort={onSortChange} />
-            <ColHeader label="Vol 7d" sortKey="volume7d" current={sortBy} onSort={onSortChange} />
-            <ColHeader label="Mkt Cap" sortKey="tvl" current={sortBy} onSort={onSortChange} />
-            <ColHeader label="TVL" sortKey="reserves" current={sortBy} onSort={onSortChange} />
-            <th className="px-2 py-1.5 text-center text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">Fee</th>
-            <ColHeader label="APR 24h" sortKey="apr" current={sortBy} onSort={onSortChange} />
-            <th className="px-2 py-1.5 text-center text-[10px] font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap">Graduated</th>
-            {!compact && (
-              <ColHeader label="Updated" sortKey="recent" current={sortBy} onSort={onSortChange} />
-            )}
+            <ColHeader label="Mkt Cap" sortKey="mcap" current={sortBy} onSort={onSortChange} />
+            <ColHeader label="TVL" sortKey="tvl" current={sortBy} onSort={onSortChange} />
           </tr>
         </thead>
         <tbody className="divide-y divide-border">
           {pools.map((pool, idx) => {
-            const poolAddress = encodePoolNameForUrl(pool.pool_name);
-            const symbol0 = tokenDisplayName(pool.token0);
-            const symbol1 = tokenDisplayName(pool.token1);
+            const poolExt = pool as Pool & {
+              market_cap_usd?: number | null;
+              fdv_usd?: number | null;
+              price_usd?: number | null;
+              price_change_24h?: number | null;
+              rollup?: boolean;
+              pool_count?: number;
+              token_address?: string;
+              primary_pool?: string;
+            };
+            const isRollup = rollupMode || poolExt.rollup === true;
+            const rawSymbol0 = tokenDisplayName(pool.token0);
+            const rawSymbol1 = tokenDisplayName(pool.token1);
             const volume24h = toNum(pool.volume_24h_usd);
-            const volume7d = toNum(pool.volume_7d_usd);
             const tvl = toNum(pool.tvl_usd);
-            const apr = toNum(pool.apr_24h);
-            const r0 = toNum(pool.token0_amount);
-            const r1 = toNum(pool.token1_amount);
-            const age = pool.updated_at ? formatAge(pool.updated_at) : "—";
+            const mcap =
+              toNum(poolExt.market_cap_usd) ??
+              toNum(poolExt.fdv_usd);
+            const meta = poolMeta(pool);
 
             // Resolve asset IDs
-            const id0 = pool.token0_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[0];
-            const id1 = pool.token1_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[1];
+            const rawId0 = pool.token0_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[0];
+            const rawId1 = pool.token1_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[1];
 
             // Images
-            const img0 = pool.token0_image ?? (id0 ? tokenInfo[id0]?.image : null) ?? null;
-            const img1 = pool.token1_image ?? (id1 ? tokenInfo[id1]?.image : null) ?? null;
+            const rawImg0 = pool.token0_image ?? (rawId0 ? tokenInfo[rawId0]?.image : null) ?? null;
+            const rawImg1 = pool.token1_image ?? (rawId1 ? tokenInfo[rawId1]?.image : null) ?? null;
 
-            // Price (token0 USD price)
-            const priceFromOverview = toNum(pool.price_token1_per_token0);
-            const token1PriceUsd = id1 ? tokenInfo[id1]?.price_usd ?? null : null;
+            // ── Pair reversal: put quote (WETH/stable) second when needed ──
+            const reversed = shouldReversePair(rawSymbol0, rawSymbol1);
+            const symbol0 = reversed ? rawSymbol1 : rawSymbol0;
+            const symbol1 = reversed ? rawSymbol0 : rawSymbol1;
+            const img0 = reversed ? rawImg1 : rawImg0;
+            const img1 = reversed ? rawImg0 : rawImg1;
+            const id0 = reversed ? rawId1 : rawId0;
+            const id1 = reversed ? rawId0 : rawId1;
+
+            const tokenAddress = poolExt.token_address ?? id0 ?? pool.pool_name;
+            const pairHref = isRollup
+              ? `/token/${encodeURIComponent(tokenAddress)}`
+              : `/pair/${encodePoolNameForUrl(pool.pool_name)}`;
+            const favKey = isRollup ? tokenAddress : pool.pool_name;
+            const rowKey = isRollup ? tokenAddress : pool.pool_name;
+
+            // Price: prefer DexScreener USD price, then token image cache / derived
             const token0PriceUsd = id0 ? tokenInfo[id0]?.price_usd ?? null : null;
-            const price = token0PriceUsd
-              ?? (priceFromOverview != null && token1PriceUsd != null ? priceFromOverview * token1PriceUsd : null);
+            const token1PriceUsd = id1 ? tokenInfo[id1]?.price_usd ?? null : null;
+            const priceFromOverview = toNum(pool.price_token1_per_token0);
+            const price =
+              toNum(poolExt.price_usd) ??
+              token0PriceUsd ??
+              (reversed && priceFromOverview != null && priceFromOverview > 0 && token1PriceUsd != null
+                ? (1 / priceFromOverview) * token1PriceUsd
+                : (!reversed && priceFromOverview != null && token1PriceUsd != null
+                  ? priceFromOverview * token1PriceUsd
+                  : null));
 
-            // Market cap estimate: price * token0 reserve amount
-            const mcap = price != null && r0 != null && r0 > 0 ? price * r0 : null;
-
-            // 24h price change (keyed by token0 asset_id)
-            const change24h = id0 ? priceChanges[id0] ?? null : null;
+            // 24h price change — prefer pool field (same Nest source); API fills gaps only.
+            const change24h =
+              poolExt.price_change_24h != null && Number.isFinite(Number(poolExt.price_change_24h))
+                ? Number(poolExt.price_change_24h)
+                : id0
+                  ? priceChanges[id0] ?? priceChanges[id0.toLowerCase()] ?? null
+                  : null;
 
             // Launchpad graduation status
             const lpStatus0 = id0 ? launchpadStatus[id0] : undefined;
@@ -347,29 +378,80 @@ export function PairTable({ pools, sortBy, onSortChange, compact }: PairTablePro
 
             return (
               <tr
-                key={`${pool.pool_name}-${flashCounters[pool.pool_name] || 0}`}
+                key={`${rowKey}-${flashCounters[pool.pool_name] || 0}`}
                 className={`group ${flashCounters[pool.pool_name] ? "animate-trade-flash" : ""}`}
               >
                 <td className="px-2 py-1 text-muted-foreground/50 tabular-nums whitespace-nowrap">{idx + 1}</td>
                 <td className="px-1 py-1 text-center whitespace-nowrap">
-                  <StarButton active={favorites.has(pool.pool_name)} onClick={() => toggleFavorite(pool.pool_name)} />
+                  <StarButton active={favorites.has(favKey)} onClick={() => toggleFavorite(favKey)} />
                 </td>
                 <td className="px-2 py-1 whitespace-nowrap">
                   <Link
-                    href={`/pair/${poolAddress}`}
+                    href={pairHref}
                     className="group/pair flex items-center gap-1.5 text-foreground transition-colors"
                   >
                     <span className="flex -space-x-1">
                       <TokenIcon symbol={symbol0} imageUrl={img0} />
                       <TokenIcon symbol={symbol1} imageUrl={img1} />
                     </span>
-                    <span className="group-hover/pair:text-primary transition-colors">{symbol0}</span>
+                    <span className="pair-label transition-colors">{symbol0}</span>
                     <span className="text-muted-foreground/60">/</span>
-                    <span className="group-hover/pair:text-primary transition-colors">{symbol1}</span>
+                    <span className="pair-label transition-colors">{symbol1}</span>
                     {isPoolTrending(pool.pool_name) && (
                       <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
                     )}
                   </Link>
+                </td>
+                {/* Pool identity — per-pool address, or pool count in rollup mode */}
+                <td className="px-2 py-1 whitespace-nowrap">
+                  {isRollup ? (
+                    <span
+                      className="text-[10px] tabular-nums text-muted-foreground"
+                      title={`${poolExt.pool_count ?? 1} WETH pool${(poolExt.pool_count ?? 1) !== 1 ? "s" : ""}`}
+                    >
+                      {(poolExt.pool_count ?? 1) === 1 ? "1 pool" : `${poolExt.pool_count} pools`}
+                    </span>
+                  ) : meta.address ? (
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {meta.version && (
+                        <span
+                          className="shrink-0 rounded border border-border/80 bg-muted/40 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-muted-foreground"
+                          title={meta.dex ? `${meta.dex} ${meta.version}` : meta.version}
+                        >
+                          {meta.version}
+                        </span>
+                      )}
+                      {meta.feeLabel && meta.version !== "V2" && (
+                        <span
+                          className="shrink-0 text-[9px] tabular-nums text-muted-foreground/80"
+                          title="Pool fee tier"
+                        >
+                          {meta.feeLabel}
+                        </span>
+                      )}
+                      {explorerBase ? (
+                        <a
+                          href={`${explorerBase}/address/${encodeURIComponent(meta.address)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="font-mono text-[10px] text-muted-foreground hover:text-primary transition-colors"
+                          title={meta.address}
+                        >
+                          {shortPoolAddr(meta.address)}
+                        </a>
+                      ) : (
+                        <span
+                          className="font-mono text-[10px] text-muted-foreground"
+                          title={meta.address}
+                        >
+                          {shortPoolAddr(meta.address)}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-muted-foreground/30">—</span>
+                  )}
                 </td>
                 {/* Price */}
                 <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
@@ -393,12 +475,6 @@ export function PairTable({ pools, sortBy, onSortChange, compact }: PairTablePro
                     {formatUsd(volume24h)}
                   </span>
                 </td>
-                {/* Volume 7d */}
-                <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
-                  <span className={volume7d != null && volume7d > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsd(volume7d)}
-                  </span>
-                </td>
                 {/* Market Cap */}
                 <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                   <span className={mcap != null && mcap > 0 ? "text-foreground" : "text-muted-foreground/50"}>
@@ -411,33 +487,6 @@ export function PairTable({ pools, sortBy, onSortChange, compact }: PairTablePro
                     {formatUsd(tvl)}
                   </span>
                 </td>
-                {/* Fee Tier */}
-                <td className="px-2 py-1 text-center tabular-nums text-muted-foreground/70 text-[10px] whitespace-nowrap">
-                  {formatFee(pool.fee)}
-                </td>
-                {/* APR 24h */}
-                <td className="px-2 py-1 text-right tabular-nums whitespace-nowrap">
-                  {apr != null && apr > 0 ? (
-                    <span className="text-green-400">{apr.toFixed(1)}%</span>
-                  ) : (
-                    <span className="text-muted-foreground/50">—</span>
-                  )}
-                </td>
-                {/* Graduated */}
-                <td className="px-2 py-1 text-center whitespace-nowrap">
-                  {graduated ? (
-                    <span className="text-green-400" title="Graduated from Launchpad">✓</span>
-                  ) : onLaunchpad ? (
-                    <span className="text-yellow-400" title="Active on Launchpad">●</span>
-                  ) : isLaunchpad ? (
-                    <span className="text-muted-foreground/50">—</span>
-                  ) : null}
-                </td>
-                {!compact && (
-                  <td className="px-2 py-1 text-right tabular-nums text-muted-foreground/70 text-[10px] whitespace-nowrap">
-                    {age}
-                  </td>
-                )}
               </tr>
             );
           })}

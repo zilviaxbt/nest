@@ -1,0 +1,34 @@
+# Nest backend — systemd units (production role split)
+#
+# Install (as root, after `npm run build` and a populated /etc/nest/backend.env):
+#   cp nest-*.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now nest-indexer nest-explorer nest-api
+#
+# Environment file should contain the same keys as backend/.env, including:
+#   RPC_URL, EXPLORER_DATABASE_URL, EXPLORER_DB_BACKEND=postgres
+#   RPC_BUDGET_SHARE_INDEXER / _EXPLORER / _API
+#   MONITOR_INGEST_TOKEN (required if MONITOR_HOST is not loopback)
+#   API_RATE_LIMIT_RPM (e.g. 120)
+#   EXPLORER_HISTORY_BACKFILL_BLOCKS (0 once the one-shot pass is done, or keep
+#     the completed floor; raising it later resumes a deeper genesis pass)
+
+[Unit]
+Description=Nest DEX indexer (NEST_ROLE=indexer)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nest
+WorkingDirectory=/opt/nest/backend
+EnvironmentFile=/etc/nest/backend.env
+Environment=NODE_ENV=production
+Environment=NEST_ROLE=indexer
+ExecStart=/usr/bin/node dist/index.js
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

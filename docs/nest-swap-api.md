@@ -1,0 +1,199 @@
+# Nest Swap — API Reference
+
+All swap endpoints live under `app/api/swap/*` and are the only path through
+which the browser reaches the Uniswap Trading API. The browser never receives
+the Uniswap API key or raw upstream payloads.
+
+Every response on failure uses the structured error body:
+
+```jsonc
+{
+  "error": "Human-friendly message.",
+  "code": "QUOTE_EXPIRED",          // stable machine code (SwapErrorCode)
+  "retryable": false,
+  "correlationId": "..",            // Nest correlation id for this request
+  "requiresAcknowledgement": false  // present when the client must confirm a warning
+}
+```
+
+Correlation: every request generates a Nest correlation id (returned on errors,
+attached to structured logs). The Uniswap request id, when present, is preserved
+internally for debugging and never returned to the client.
+
+---
+
+## `GET /api/swap/config`
+
+Public, non-secret configuration + feature flags. Consumed by `useSwapConfig`.
+
+```jsonc
+{
+  "enabled": true,
+  "supportedChains": [
+    { "chainId": 1, "name": "Ethereum" },
+    { "chainId": 4663, "name": "Robinhood Chain" }
+  ],
+  "defaultFeeBps": 15,
+  "defaultFeePercent": "0.15",
+  "supportedTradeTypes": ["EXACT_INPUT"],
+  "crossChainEnabled": true,
+  "uniswapXEnabled": false,
+  "defaultSlippageBps": 50,
+  "maxSlippageBps": 500,
+  "featureFlags": {
+    "swapEnabled": true,
+    "sameChainEnabled": true,
+    "crossChainEnabled": true,
+    "uniswapXEnabled": false,
+    "ethereumToRobinhoodEthEnabled": true,
+    "ethereumToRobinhoodTokenEnabled": false
+  }
+}
+```
+
+The Uniswap API key is never included.
+
+---
+
+## `GET /api/swap/token?chainId={id}&address={0x..}`
+
+Resolves a `TokenRef` (identity = `chainId` + `address`). Native ETH resolves
+without a network call; ERC-20 metadata is read from the chain RPC, and pasted
+tokens are verified to have bytecode on the selected chain.
+
+```jsonc
+{ "token": { "chainId": 4663, "address": "0x..", "symbol": "USDC", "name": "USD Coin", "decimals": 6, "isNative": false } }
+```
+
+Errors: `UNSUPPORTED_CHAIN`, `INVALID_TOKEN`, `PROVIDER_UNAVAILABLE` (no RPC).
+
+---
+
+## `POST /api/swap/quote`
+
+Request (`NestQuoteRequest`):
+
+```ts
+{
+  swapper: `0x${string}`;
+  tokenInChainId: 1 | 4663;
+  tokenOutChainId: 1 | 4663;
+  tokenIn: `0x${string}`;   // 0x0..0 for native ETH
+  tokenOut: `0x${string}`;
+  amount: string;           // base-unit integer string
+  tradeType: "EXACT_INPUT";
+  slippageBps?: number;     // clamped to server max
+}
+```
+
+Server behavior: validates wallet + chains + tokens + amount, rejects same
+token on the same chain, enforces exact-input, clamps/rejects slippage, applies
+the **server-side** fee policy, requests a provider quote, normalizes it,
+persists the raw provider quote server-side (short TTL, ownership-bound), and
+returns a sanitized `NestSwapQuote` including `quoteId`, `nestFeeDisplay`, route
+summary, warnings, and estimated costs.
+
+Rate limited per-IP and per-wallet.
+
+Errors: `UNSUPPORTED_CHAIN`, `UNSUPPORTED_ROUTE`, `INVALID_TOKEN`,
+`INVALID_AMOUNT`, `INVALID_SLIPPAGE`, `NO_ROUTE`, `PROVIDER_RATE_LIMITED`,
+`PROVIDER_UNAVAILABLE`.
+
+---
+
+## `POST /api/swap/approval`
+
+Returns the normalized approval requirement for a stored quote:
+
+```ts
+type ApprovalRequirement =
+  | { kind: "NONE" }
+  | { kind: "TRANSACTION"; chainId: number; transaction: WalletTransactionRequest; token: TokenRef; spender: `0x${string}`; unlimited: boolean }
+  | { kind: "TYPED_DATA"; chainId: number; typedData: TypedDataPayload };
+```
+
+The spender comes from the provider; Nest never guesses it and never routes an
+approval to the treasury.
+
+---
+
+## `POST /api/swap/execute`
+
+Request (`NestExecuteRequest`):
+
+```ts
+{ quoteId: string; walletAddress: `0x${string}`; permitSignature?: `0x${string}` }
+```
+
+Loads the server-stored quote and verifies ownership, expiry, single-use, fee
+integrity, chains/tokens/amount/recipient. Returns the next normalized action
+(`SwapExecutionResponse`):
+
+```ts
+{ swapId: string; status: NestSwapStatus; action: SwapAction; planId?: string }
+```
+
+- **Classic**: may first return `SIGN_TYPED_DATA` (Permit2), then, when re-called
+  with `permitSignature`, a `SEND_TRANSACTION`. The quote is consumed only when a
+  terminal on-chain action is produced.
+- **UniswapX** (flagged): typed-data signing → order submission.
+- **Chained**: initializes a plan and returns the first step's action.
+
+Rate limited per-IP.
+
+---
+
+## `POST /api/swap/plans/:planId/advance`
+
+Request (`AdvancePlanRequest`):
+
+```ts
+{ quoteId: string; swapId: string; completedStepId?: string; transactionHash?: `0x${string}`; signature?: `0x${string}` }
+```
+
+The server determines the active step from live plan state (it does not trust a
+client-supplied step index), verifies submitted transactions via RPC where
+feasible, advances the Uniswap plan, and returns the next `SwapExecutionResponse`.
+
+---
+
+## `GET /api/swap/:swapId/status`
+
+Normalized status (`SwapStatusResponse`):
+
+```ts
+{
+  swapId: string;
+  status: NestSwapStatus;
+  action?: SwapAction;                    // next action, if any
+  sourceTransactionHash?: string;
+  destinationTransactionHash?: string;
+  actualAmountOut?: string;
+  failureCode?: string;
+  failureMessage?: string;
+}
+```
+
+Cross-chain swaps are never reported `COMPLETED` on source confirmation alone —
+only when destination delivery is confirmed by the provider and/or chain.
+
+---
+
+## `POST /api/swap/:swapId/submission`
+
+Reports a wallet-broadcast transaction hash for a classic swap
+(`SubmissionReport`):
+
+```ts
+{ actionId: string; chainId: number; transactionHash: `0x${string}` }
+```
+
+The server validates format, correlates it with the expected action, verifies it
+through RPC, records it against the swap, and returns the updated status.
+
+---
+
+## Status transitions
+
+See `swap/domain/swap-status.ts` for the authoritative transition table.
+Terminal states: `COMPLETED`, `FAILED`, `CANCELLED`, `QUOTE_EXPIRED`.
