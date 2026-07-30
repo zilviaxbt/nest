@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Nest">
+  <!-- Colours are the app's own brand tokens from globals.css: the Midnight
+       Amber theme's --background (225 30% 5%) and --primary (45 96% 50%).
+       Shapes are kept deliberately heavy because this renders at 16px in a
+       browser tab, where thin strokes and small gaps disappear. -->
+  <rect width="32" height="32" rx="7" fill="#0A0E17"/>
+  <!-- egg -->
+  <ellipse cx="16" cy="13.4" rx="5.1" ry="5.9" fill="#FFE9A3"/>
+  <!-- nest: a thick bowl the egg sits in -->
+  <path d="M4.6 17.2a11.4 7.6 0 0 0 22.8 0" fill="none" stroke="#FBBE0A" stroke-width="4.4" stroke-linecap="round"/>
+  <!-- woven rim, drawn as one bold bar so it survives downscaling -->
+  <path d="M5.2 17.1h21.6" stroke="#FBBE0A" stroke-width="3" stroke-linecap="round"/>
+</svg>

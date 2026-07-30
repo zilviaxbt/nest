@@ -236,7 +236,7 @@ export function PairDetailClient({
   const favorited = isFavorite(pool.pool_name);
   const [candles, setCandles] = useState<Candle[]>([]);
   const [trades, setTrades] = useState<Trade[]>([]);
-  const [interval, setInterval] = useState<(typeof INTERVALS)[number]>("1h");
+  const [candleInterval, setCandleInterval] = useState<(typeof INTERVALS)[number]>("1h");
   const [loadingCandles, setLoadingCandles] = useState(true);
   const [loadingTrades, setLoadingTrades] = useState(true);
   const [chartHeight, setChartHeight] = useState(stacked ? 300 : compact ? 400 : 800);
@@ -392,7 +392,7 @@ export function PairDetailClient({
       // First paint uses the cached BFF path (no live=1); subsequent polls go live.
       const live = candlesFirstLoad.current ? "" : "&live=1";
       const r = await fetch(
-        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${interval}&limit=1000${live}`,
+        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${candleInterval}&limit=1000${live}`,
         candlesFirstLoad.current ? undefined : { cache: "no-store" },
       );
       if (r.ok) {
@@ -405,14 +405,14 @@ export function PairDetailClient({
       setLoadingCandles(false);
       candlesFirstLoad.current = false;
     }
-  }, [pool.pool_name, interval]);
+  }, [pool.pool_name, candleInterval]);
 
   const loadOlderCandles = useCallback(async () => {
     if (candles.length === 0) return;
     const oldest = candles[0]!.time;
     try {
       const r = await fetch(
-        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${interval}&limit=500&to=${oldest - 1}`,
+        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${candleInterval}&limit=500&to=${oldest - 1}`,
       );
       if (!r.ok) return;
       const data = await r.json();
@@ -426,7 +426,7 @@ export function PairDetailClient({
     } catch {
       /* ignore */
     }
-  }, [candles, pool.pool_name, interval]);
+  }, [candles, pool.pool_name, candleInterval]);
 
   const fetchTrades = useCallback(async () => {
     try {
@@ -491,7 +491,7 @@ export function PairDetailClient({
 
   useEffect(() => {
     candlesFirstLoad.current = true;
-  }, [pool.pool_name, interval]);
+  }, [pool.pool_name, candleInterval]);
 
   usePoll(fetchCandles, { intervalMs: PAIR_LIVE_MS.candles });
   usePoll(fetchTrades, { intervalMs: PAIR_LIVE_MS.trades });
@@ -592,7 +592,7 @@ export function PairDetailClient({
   }, [pool.pool_name, pool.token0, pool.token1, pool.token0_asset_id, pool.token1_asset_id]);
   const tokenImages = useTokenImages(pairAssetIds);
 
-  // ── Pair reversal: auto-reverse GALA pairs, with manual toggle ──
+  // ── Pair reversal: auto-reverse when token0 is the quote side, manual toggle ──
   const rawSymbol0 = tokenDisplayName(pool.token0);
   const rawSymbol1 = tokenDisplayName(pool.token1);
   const autoReverse = shouldReversePair(rawSymbol0, rawSymbol1);
@@ -764,9 +764,9 @@ export function PairDetailClient({
                   <button
                     key={i}
                     type="button"
-                    onClick={() => setInterval(i)}
+                    onClick={() => setCandleInterval(i)}
                     className={`rgl-no-drag rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                      interval === i
+                      candleInterval === i
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground"
                     }`}

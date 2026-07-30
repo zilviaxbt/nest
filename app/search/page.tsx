@@ -322,7 +322,7 @@ function SearchResults() {
           </p>
           <p className="text-xs text-muted-foreground/40">
             Try a ticker like{" "}
-            <span className="text-primary/60 font-medium">$GALA</span>, a token
+            <span className="text-primary/60 font-medium">$NEST</span>, a token
             name, or a contract address
           </p>
         </div>

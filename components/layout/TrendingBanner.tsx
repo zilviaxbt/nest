@@ -57,10 +57,8 @@ function toNum(v: string | number | null | undefined): number {
 
 /** Build banner tokens from curated list when set, else top pools by volume. */
 function buildFromPools(pools: Pool[]): ResolvedToken[] {
-  const curatedActive = TRENDING_TOKENS.filter((t) => t.symbol !== "????");
-
-  if (curatedActive.length > 0) {
-    return curatedActive.map((t, idx) => {
+  if (TRENDING_TOKENS.length > 0) {
+    return TRENDING_TOKENS.map((t, idx) => {
       const match = pools.find(
         (p) =>
           p.pool_name.includes(t.collection) ||

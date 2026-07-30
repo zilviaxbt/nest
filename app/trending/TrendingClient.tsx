@@ -4,6 +4,7 @@ import { useEffect, useState, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
+import { shouldReversePair } from "@/lib/pair-reverse";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import type { Pool, Launch } from "@/lib/types";
@@ -95,23 +96,19 @@ function tokenTicker(raw: string): string {
 }
 
 /* ─── Pair label helper ─── */
-const STABLECOINS = new Set(["GUSDT", "GUSDC", "USDT", "USDC", "DAI", "BUSD"]);
-
-function isStablecoin(symbol: string): boolean {
-  return STABLECOINS.has(symbol.toUpperCase());
-}
 
 /**
- * Build a display pair label like "TOKEN/ETH" or "ETH/USDC".
+ * Build a display pair label like "TOKEN/ETH" or "ETH/USDC" — base first, quote
+ * second.
  *
  * Extracts tickers from pool_name (which has the full $-separated segments)
  * since pool.token0/token1 may only have collection names.
  *
  * pool_name format: "Token$Unit$ABC$none/ETH$Unit$none$none/3000"
  *
- * Rules:
- *  - If one side is a stablecoin, put the non-stable first when possible.
- *  - Otherwise, prefer non-native quote second.
+ * Ordering defers to shouldReversePair so this page agrees with the pair and
+ * token detail views; that helper derives its quote set from the active chain
+ * config rather than a list held here.
  */
 function poolPairLabel(pool: Pool): string {
   // Split pool_name by "/" to get token segments + fee
@@ -121,19 +118,7 @@ function poolPairLabel(pool: Pool): string {
   const sym0 = tokenSegments[0] ? tokenTicker(tokenSegments[0]) : tokenTicker(pool.token0);
   const sym1 = tokenSegments[1] ? tokenTicker(tokenSegments[1]) : tokenTicker(pool.token1);
 
-  const is0Gala = sym0.toUpperCase() === "GALA";
-  const is1Gala = sym1.toUpperCase() === "GALA";
-
-  // If native is paired against a stablecoin, show native first
-  if (is0Gala && isStablecoin(sym1)) return `${sym0}/${sym1}`;
-  if (is1Gala && isStablecoin(sym0)) return `${sym1}/${sym0}`;
-
-  // Otherwise non-native first
-  if (is0Gala && !is1Gala) return `${sym1}/${sym0}`;
-  if (is1Gala && !is0Gala) return `${sym0}/${sym1}`;
-
-  // Neither is native — token0/token1 as-is
-  return `${sym0}/${sym1}`;
+  return shouldReversePair(sym0, sym1) ? `${sym1}/${sym0}` : `${sym0}/${sym1}`;
 }
 
 /* ─── Launch / graduation helpers ─── */
@@ -533,7 +518,6 @@ export default function TrendingClient() {
       { assetId: string; href: string; pool: Pool }
     >();
     for (const t of TRENDING_TOKENS) {
-      if (t.symbol === "????") continue;
       const candidates = pools.filter((p) => p.pool_name.includes(t.collection));
       const match = candidates[0];
       if (match) {
@@ -556,7 +540,7 @@ export default function TrendingClient() {
 
   /* Top pools by 24h volume (to fill remaining slots after curated trending) */
   const trendingCollections = useMemo(
-    () => new Set(TRENDING_TOKENS.filter((t) => t.symbol !== "????").map((t) => t.collection)),
+    () => new Set(TRENDING_TOKENS.map((t) => t.collection)),
     []
   );
 
@@ -641,7 +625,6 @@ export default function TrendingClient() {
   const displayTokens = useMemo<ResolvedTrending[]>(() => {
     // 1. Curated trending tokens
     const curated: ResolvedTrending[] = TRENDING_TOKENS
-      .filter((t) => t.symbol !== "????")
       .map((t, idx) => {
         const m = matchMap.get(t.collection);
         return {
