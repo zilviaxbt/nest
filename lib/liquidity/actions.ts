@@ -81,6 +81,9 @@ function publicClient(): LiquidityReadClient {
  */
 export const MAX_SLIPPAGE_BPS = 5_000;
 
+/** The tolerance every entry point applies unless a caller overrides it. */
+export const DEFAULT_SLIPPAGE_BPS = 100;
+
 export function minBpsFor(slippageBps: number): bigint {
   const clamped = Math.min(MAX_SLIPPAGE_BPS, Math.max(0, Math.floor(slippageBps)));
   return BigInt(10_000 - clamped);
@@ -156,12 +159,45 @@ async function waitReceipt(
   throw new Error("Timed out waiting for confirmation");
 }
 
-async function ensureApproval(
+/**
+ * How much of a token the router is allowed to pull.
+ *
+ * "exact" grants only what this transaction spends, so nothing is left standing
+ * once it is mined. "unlimited" grants maxUint256 once and skips the approval on
+ * every later deposit — cheaper, and the usual DEX default, but it is a standing
+ * permission over the user's whole balance granted to an address they never saw.
+ *
+ * Exact is the default here because the cost of the alternative is invisible and
+ * permanent while the cost of exact is one extra approval per deposit, which the
+ * user can opt out of. See liquiditySpender / depositDisclosure for what the UI
+ * has to show before either is signed.
+ */
+export type ApprovalMode = "exact" | "unlimited";
+
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = "exact";
+
+async function approve(
   provider: EIP1193Provider,
   owner: Address,
   token: Address,
   spender: Address,
   amount: bigint
+): Promise<void> {
+  const data = encodeFunctionData({
+    abi: ERC20_ABI,
+    functionName: "approve",
+    args: [spender, amount],
+  });
+  await waitReceipt(await sendTx(provider, owner, token, data));
+}
+
+async function ensureApproval(
+  provider: EIP1193Provider,
+  owner: Address,
+  token: Address,
+  spender: Address,
+  amount: bigint,
+  mode: ApprovalMode
 ): Promise<void> {
   if (token.toLowerCase() === WETH_ADDRESS.toLowerCase() && amount === 0n) return;
   const client = publicClient();
@@ -172,13 +208,18 @@ async function ensureApproval(
     args: [owner, spender],
   })) as bigint;
   if (allowance >= amount) return;
-  const data = encodeFunctionData({
-    abi: ERC20_ABI,
-    functionName: "approve",
-    args: [spender, maxUint256],
-  });
-  const hash = await sendTx(provider, owner, token, data);
-  await waitReceipt(hash);
+  // USDT and its clones revert on a non-zero -> non-zero approve. Exact approvals
+  // leave dust behind whenever a router pulls less than it was offered — which the
+  // v2 router does whenever it rebalances to the pool ratio — so a partial standing
+  // allowance is the normal case here, not an exotic one.
+  if (allowance > 0n) await approve(provider, owner, token, spender, 0n);
+  await approve(
+    provider,
+    owner,
+    token,
+    spender,
+    mode === "unlimited" ? maxUint256 : amount,
+  );
 }
 
 /**
@@ -302,10 +343,12 @@ export type AddLiquidityParams = {
    */
   amountA: string;
   amountB: string;
-  /** Slippage in bps (default 100 = 1%). */
+  /** Slippage in bps (default DEFAULT_SLIPPAGE_BPS). */
   slippageBps?: number;
   /** Use native ETH for the WETH side when true. */
   useNativeEth?: boolean;
+  /** How much the spender may pull (default DEFAULT_APPROVAL_MODE). */
+  approvalMode?: ApprovalMode;
   /**
    * No `fee` either. For v3 it selects the target pool, so it is read back off
    * poolAddress rather than accepted from UI state. See readPoolFee.
@@ -321,8 +364,9 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     tokenB,
     amountA,
     amountB,
-    slippageBps = 100,
+    slippageBps = DEFAULT_SLIPPAGE_BPS,
     useNativeEth = true,
+    approvalMode = DEFAULT_APPROVAL_MODE,
   } = params;
 
   const [decimalsA, decimalsB] = await Promise.all([
@@ -366,10 +410,24 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
       : 0n;
 
     if (!(payEth && is0Weth)) {
-      await ensureApproval(provider, owner, token0, V3_POSITION_MANAGER, amount0Desired);
+      await ensureApproval(
+        provider,
+        owner,
+        token0,
+        V3_POSITION_MANAGER,
+        amount0Desired,
+        approvalMode,
+      );
     }
     if (!(payEth && is1Weth)) {
-      await ensureApproval(provider, owner, token1, V3_POSITION_MANAGER, amount1Desired);
+      await ensureApproval(
+        provider,
+        owner,
+        token1,
+        V3_POSITION_MANAGER,
+        amount1Desired,
+        approvalMode,
+      );
     }
 
     const mintData = encodeFunctionData({
@@ -431,7 +489,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     const tokenMin = aIsWeth ? amountBMin : amountAMin;
     const ethAmt = aIsWeth ? amtA : amtB;
     const ethMin = aIsWeth ? amountAMin : amountBMin;
-    await ensureApproval(provider, owner, token, V2_ROUTER, tokenAmt);
+    await ensureApproval(provider, owner, token, V2_ROUTER, tokenAmt, approvalMode);
     const data = encodeFunctionData({
       abi: V2_ROUTER_ABI,
       functionName: "addLiquidityETH",
@@ -442,8 +500,8 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     return hash;
   }
 
-  await ensureApproval(provider, owner, tokenA, V2_ROUTER, amtA);
-  await ensureApproval(provider, owner, tokenB, V2_ROUTER, amtB);
+  await ensureApproval(provider, owner, tokenA, V2_ROUTER, amtA, approvalMode);
+  await ensureApproval(provider, owner, tokenB, V2_ROUTER, amtB, approvalMode);
   const data = encodeFunctionData({
     abi: V2_ROUTER_ABI,
     functionName: "addLiquidity",
@@ -461,12 +519,18 @@ export type RemoveV3Params = {
   liquidity: bigint;
   /** Percent of liquidity to remove 1–100. */
   percent?: number;
-  /** Slippage in bps (default 100 = 1%). */
+  /** Slippage in bps (default DEFAULT_SLIPPAGE_BPS). */
   slippageBps?: number;
 };
 
 export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${string}`> {
-  const { provider, owner, tokenId, liquidity, slippageBps = 100 } = params;
+  const {
+    provider,
+    owner,
+    tokenId,
+    liquidity,
+    slippageBps = DEFAULT_SLIPPAGE_BPS,
+  } = params;
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
     pct >= 100 ? liquidity : (liquidity * BigInt(pct)) / 100n;
@@ -549,8 +613,10 @@ export type RemoveV2Params = {
   liquidity: bigint;
   percent?: number;
   useNativeEth?: boolean;
-  /** Slippage in bps (default 100 = 1%). */
+  /** Slippage in bps (default DEFAULT_SLIPPAGE_BPS). */
   slippageBps?: number;
+  /** How much LP the router may pull (default DEFAULT_APPROVAL_MODE). */
+  approvalMode?: ApprovalMode;
 };
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -726,7 +792,8 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
     tokenA,
     tokenB,
     useNativeEth = true,
-    slippageBps = 100,
+    slippageBps = DEFAULT_SLIPPAGE_BPS,
+    approvalMode = DEFAULT_APPROVAL_MODE,
   } = params;
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
@@ -746,7 +813,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
     requireLiquidity: false,
   });
 
-  await ensureApproval(provider, owner, pair, V2_ROUTER, liq);
+  await ensureApproval(provider, owner, pair, V2_ROUTER, liq, approvalMode);
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
   const aIsWeth = tokenA.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const bIsWeth = tokenB.toLowerCase() === WETH_ADDRESS.toLowerCase();
@@ -815,4 +882,120 @@ export function formatRaw(amount: bigint, decimals: number): string {
   if (!Number.isFinite(n)) return s;
   if (n >= 1) return n.toFixed(4);
   return n.toPrecision(4);
+}
+
+/** The contract that gets the allowance for a deposit, by pool version. */
+export function liquiditySpender(version: "v2" | "v3"): {
+  address: Address;
+  name: string;
+} {
+  return version === "v3"
+    ? { address: V3_POSITION_MANAGER, name: "Uniswap v3 position manager" }
+    : { address: V2_ROUTER, name: "Uniswap v2 router" };
+}
+
+/**
+ * The floor the router will enforce for `amount`, in the units the user typed.
+ *
+ * Display only — a deposit's real minimum is derived from on-chain decimals and a
+ * withdrawal's from quoted reserves. It shares minBpsFor with them so the number
+ * shown and the number enforced cannot drift apart in the direction that matters.
+ */
+export function minAmountDisplay(amount: string, slippageBps: number): string {
+  const trimmed = amount.trim();
+  if (!/^\d*\.?\d*$/.test(trimmed) || !(Number(trimmed) > 0)) return "";
+  const scale = 18;
+  return formatRaw((parseUnits(trimmed, scale) * minBpsFor(slippageBps)) / 10_000n, scale);
+}
+
+export type DisclosureRow = {
+  label: string;
+  value: string;
+  /** Set when the value names a contract being granted an allowance. */
+  address?: Address;
+};
+
+function slippageLabel(slippageBps: number): string {
+  // Read back off minBpsFor so a clamped tolerance is shown as what will apply.
+  return `${(10_000 - Number(minBpsFor(slippageBps))) / 100}%`;
+}
+
+/**
+ * What a deposit commits the user to, as rows a surface can render verbatim.
+ *
+ * It lives beside the send path rather than in the components because it is a
+ * description OF that path: the tolerance, the minimums it produces, and the
+ * standing permission it asks for. Two surfaces show it, and neither should be
+ * able to describe a transaction the module would not send.
+ */
+export function depositDisclosure(opts: {
+  version: "v2" | "v3";
+  symbolA: string;
+  symbolB: string;
+  amountA: string;
+  amountB: string;
+  slippageBps?: number;
+  approvalMode?: ApprovalMode;
+}): DisclosureRow[] {
+  const slippageBps = opts.slippageBps ?? DEFAULT_SLIPPAGE_BPS;
+  const mode = opts.approvalMode ?? DEFAULT_APPROVAL_MODE;
+  const spender = liquiditySpender(opts.version);
+  const minA = minAmountDisplay(opts.amountA, slippageBps);
+  const minB = minAmountDisplay(opts.amountB, slippageBps);
+  return [
+    { label: "Max slippage", value: slippageLabel(slippageBps) },
+    {
+      label: `Minimum ${opts.symbolA}`,
+      value: minA ? `${minA} ${opts.symbolA}` : "—",
+    },
+    {
+      label: `Minimum ${opts.symbolB}`,
+      value: minB ? `${minB} ${opts.symbolB}` : "—",
+    },
+    { label: "Approving", value: spender.name, address: spender.address },
+    {
+      label: "Approval amount",
+      value:
+        mode === "unlimited"
+          ? "Unlimited, until you revoke it"
+          : "Only the amounts above",
+    },
+  ];
+}
+
+/**
+ * What a withdrawal commits the user to. The minimums are not knowable here: a
+ * burn pays out a share of reserves as they stand when it executes, so they are
+ * quoted on chain at submission (expectedV2Burn / the v3 simulation) rather than
+ * predicted from indexed values. Say that rather than show a stale guess.
+ */
+export function withdrawalDisclosure(opts: {
+  version: "v2" | "v3";
+  slippageBps?: number;
+  approvalMode?: ApprovalMode;
+  /** LP being burned, in display units. v2 only — a v3 position is an NFT. */
+  lpAmount?: string;
+}): DisclosureRow[] {
+  const slippageBps = opts.slippageBps ?? DEFAULT_SLIPPAGE_BPS;
+  const mode = opts.approvalMode ?? DEFAULT_APPROVAL_MODE;
+  const rows: DisclosureRow[] = [
+    { label: "Max slippage", value: slippageLabel(slippageBps) },
+    { label: "Minimum received", value: "Quoted on chain when you sign" },
+  ];
+  if (opts.version === "v3") {
+    rows.push({ label: "Approving", value: "Not required — the NFT is already held" });
+    return rows;
+  }
+  const spender = liquiditySpender("v2");
+  rows.push({ label: "Approving", value: spender.name, address: spender.address });
+  rows.push({
+    label: "Approval amount",
+    value:
+      mode === "unlimited"
+        ? "Unlimited LP, until you revoke it"
+        : opts.lpAmount
+          ? `${opts.lpAmount} LP`
+          : "Only the LP being burned",
+  });
+  return rows;
 }

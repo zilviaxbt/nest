@@ -7,12 +7,17 @@ import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 import {
   addLiquidity,
+  depositDisclosure,
   fetchV2LpBalance,
   fetchV3Positions,
   quoteOtherAmount,
   readPoolFee,
   removeV2Liquidity,
   removeV3Liquidity,
+  withdrawalDisclosure,
+  DEFAULT_SLIPPAGE_BPS,
+  type ApprovalMode,
+  type DisclosureRow,
   type V3Position,
   formatRaw,
 } from "@/lib/liquidity/actions";
@@ -38,6 +43,71 @@ import {
 } from "./lp-shared";
 
 type Tab = "add" | "remove";
+
+/**
+ * What the next signature commits the user to, above the button that asks for it.
+ *
+ * The rows come from lib/liquidity/actions so they describe the transaction that
+ * module will actually build. Shared with NewPositionFlow, which asks for the same
+ * signature from a different surface.
+ */
+export function LiquidityDisclosure({
+  rows,
+  explorer,
+  unlimited,
+  onUnlimitedChange,
+}: {
+  rows: DisclosureRow[];
+  explorer: string;
+  /** Omit both to hide the choice, for an action that grants no allowance. */
+  unlimited?: boolean;
+  onUnlimitedChange?: (value: boolean) => void;
+}) {
+  if (rows.length === 0) return null;
+  return (
+    <div className="rounded-2xl bg-muted/30 px-3.5 py-3">
+      <div className="space-y-1.5">
+        {rows.map((r) => (
+          <div
+            key={r.label}
+            className="flex items-start justify-between gap-3 text-[12px]"
+          >
+            <span className="shrink-0 text-muted-foreground">{r.label}</span>
+            {r.address ? (
+              <a
+                href={`${explorer}/address/${r.address}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-w-0 text-right text-foreground hover:underline"
+              >
+                {r.value}{" "}
+                <span className="font-mono text-muted-foreground">
+                  {r.address.slice(0, 6)}…{r.address.slice(-4)}
+                </span>
+              </a>
+            ) : (
+              <span className="min-w-0 text-right text-foreground">{r.value}</span>
+            )}
+          </div>
+        ))}
+      </div>
+      {onUnlimitedChange && (
+        <label className="mt-2.5 flex cursor-pointer items-start gap-2 border-t border-border/40 pt-2.5 text-[11px] text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={Boolean(unlimited)}
+            onChange={(e) => onUnlimitedChange(e.target.checked)}
+            className="mt-0.5 h-3 w-3 shrink-0 accent-primary"
+          />
+          <span>
+            Approve an unlimited amount instead, so later deposits skip this step.
+            It stays granted until you revoke it.
+          </span>
+        </label>
+      )}
+    </div>
+  );
+}
 
 export function LiquidityModal({
   pool: initialPool,
@@ -86,6 +156,9 @@ export function LiquidityModal({
   const [v2Lp, setV2Lp] = useState<bigint>(0n);
   const [removePct, setRemovePct] = useState(100);
   const [selectedPos, setSelectedPos] = useState<bigint | null>(null);
+  const [unlimitedApproval, setUnlimitedApproval] = useState(false);
+
+  const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
   const pairPools = useMemo(() => {
     if (!tokenA || !tokenB) return [];
@@ -176,6 +249,32 @@ export function LiquidityModal({
     }
   }, [matchingPositions, selectedPos]);
 
+  const addRows = useMemo<DisclosureRow[]>(() => {
+    if (!pool || !depositA || !depositB) return [];
+    return depositDisclosure({
+      version: pool.version,
+      symbolA: depositA.symbol,
+      symbolB: depositB.symbol,
+      amountA: amount0,
+      amountB: amount1,
+      slippageBps: DEFAULT_SLIPPAGE_BPS,
+      approvalMode,
+    });
+  }, [pool, depositA, depositB, amount0, amount1, approvalMode]);
+
+  const removeRows = useMemo<DisclosureRow[]>(() => {
+    if (!pool) return [];
+    return withdrawalDisclosure({
+      version: pool.version,
+      slippageBps: DEFAULT_SLIPPAGE_BPS,
+      approvalMode,
+      lpAmount:
+        pool.version === "v2" && v2Lp > 0n
+          ? formatRaw((v2Lp * BigInt(removePct)) / 100n, 18)
+          : undefined,
+    });
+  }, [pool, approvalMode, v2Lp, removePct]);
+
   const onAmount0 = (v: string) => {
     setAmount0(v);
     if (pool) setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1));
@@ -225,6 +324,10 @@ export function LiquidityModal({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
+        // Passed explicitly, not left to defaults: these are the two numbers the
+        // summary above the button promised, so they have to be the same numbers.
+        slippageBps: DEFAULT_SLIPPAGE_BPS,
+        approvalMode,
       });
       setTxHash(hash);
       setStatus("Liquidity added");
@@ -260,6 +363,7 @@ export function LiquidityModal({
           tokenId: pos.tokenId,
           liquidity: pos.liquidity,
           percent: removePct,
+          slippageBps: DEFAULT_SLIPPAGE_BPS,
         });
       } else {
         if (v2Lp <= 0n) throw new Error("No LP tokens in this pool");
@@ -271,6 +375,8 @@ export function LiquidityModal({
           tokenB: pool.token1Address as Address,
           liquidity: v2Lp,
           percent: removePct,
+          slippageBps: DEFAULT_SLIPPAGE_BPS,
+          approvalMode,
         });
       }
       setTxHash(hash);
@@ -473,6 +579,12 @@ export function LiquidityModal({
                       ? "Amounts quoted from reserves. Mints a full-range V3 NFT."
                       : "Amounts quoted from reserves. Uses the Uniswap V2 router."}
                 </p>
+                <LiquidityDisclosure
+                  rows={addRows}
+                  explorer={explorer}
+                  unlimited={unlimitedApproval}
+                  onUnlimitedChange={setUnlimitedApproval}
+                />
                 {unroutable && (
                   <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
                     {UNSUPPORTED_DEX_MESSAGE}
@@ -589,6 +701,15 @@ export function LiquidityModal({
                     ))}
                   </div>
                 </div>
+
+                <LiquidityDisclosure
+                  rows={removeRows}
+                  explorer={explorer}
+                  unlimited={pool.version === "v2" ? unlimitedApproval : undefined}
+                  onUnlimitedChange={
+                    pool.version === "v2" ? setUnlimitedApproval : undefined
+                  }
+                />
 
                 {unroutable && (
                   <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">

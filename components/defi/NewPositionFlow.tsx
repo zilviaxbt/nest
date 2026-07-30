@@ -7,8 +7,11 @@ import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 import {
   addLiquidity,
+  depositDisclosure,
   quoteOtherAmount,
   readPoolFee,
+  DEFAULT_SLIPPAGE_BPS,
+  type ApprovalMode,
 } from "@/lib/liquidity/actions";
 import { formatFeePercent } from "@/lib/liquidity/constants";
 import type { WalletHolding } from "@/lib/swap/hooks/useWalletBalances";
@@ -23,6 +26,7 @@ import {
   type LpToken,
   type PickSide,
 } from "./lp-shared";
+import { LiquidityDisclosure } from "./LiquidityModal";
 import { PoolLiquidityChart } from "./PoolLiquidityChart";
 
 type Step = 1 | 2;
@@ -55,6 +59,9 @@ export function NewPositionFlow({
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [walletOpen, setWalletOpen] = useState(false);
+  const [unlimitedApproval, setUnlimitedApproval] = useState(false);
+
+  const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
   const pairPools = useMemo(() => {
     if (!tokenA || !tokenB) return [];
@@ -103,6 +110,19 @@ export function NewPositionFlow({
 
   const canContinue = Boolean(tokenA && tokenB && pool);
 
+  const disclosureRows = useMemo(() => {
+    if (!pool || !depositA || !depositB) return [];
+    return depositDisclosure({
+      version: pool.version,
+      symbolA: depositA.symbol,
+      symbolB: depositB.symbol,
+      amountA: amount0,
+      amountB: amount1,
+      slippageBps: DEFAULT_SLIPPAGE_BPS,
+      approvalMode,
+    });
+  }, [pool, depositA, depositB, amount0, amount1, approvalMode]);
+
   const reset = () => {
     setStep(1);
     setTokenA(ETH_TOKEN);
@@ -115,6 +135,7 @@ export function NewPositionFlow({
     setError(null);
     setTxHash(null);
     setPickSide(null);
+    setUnlimitedApproval(false);
   };
 
   const selectToken = (t: LpToken) => {
@@ -166,6 +187,10 @@ export function NewPositionFlow({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
+        // Passed explicitly, not left to defaults: these are the two numbers the
+        // summary above the button promised, so they have to be the same numbers.
+        slippageBps: DEFAULT_SLIPPAGE_BPS,
+        approvalMode,
       });
       setTxHash(hash);
       setStatus("Liquidity added");
@@ -544,6 +569,13 @@ export function NewPositionFlow({
                       ? "Amounts quoted from reserves. Mints a full-range V3 NFT."
                       : "Amounts quoted from reserves. Uses the Uniswap V2 router."}
                 </p>
+
+                <LiquidityDisclosure
+                  rows={disclosureRows}
+                  explorer={explorer}
+                  unlimited={unlimitedApproval}
+                  onUnlimitedChange={setUnlimitedApproval}
+                />
 
                 <button
                   type="button"

@@ -1,46 +1,87 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { getAddress, type Address } from "viem";
-
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  decodeFunctionData,
+  getAddress,
+  maxUint256,
+  parseUnits,
+  type Address,
+  type EIP1193Provider,
+} from "viem";
+
+import { ERC20_ABI, V2_ROUTER_ABI } from "./abis";
+import {
+  DEFAULT_SLIPPAGE_BPS,
   MAX_SLIPPAGE_BPS,
+  addLiquidity,
   assertPoolIdentity,
+  depositDisclosure,
   expectedV2Burn,
+  minAmountDisplay,
   minBpsFor,
   readPoolFee,
+  removeV2Liquidity,
   setLiquidityReadClient,
   tokenDecimals,
+  withdrawalDisclosure,
   type LiquidityReadClient,
 } from "./actions";
-import { UNSUPPORTED_DEX_MESSAGE, V2_FACTORY, V3_FACTORY } from "./constants";
+import { TARGET_CHAIN } from "@/lib/wallet/chain";
+import {
+  UNSUPPORTED_DEX_MESSAGE,
+  V2_FACTORY,
+  V2_ROUTER,
+  V3_FACTORY,
+  V3_POSITION_MANAGER,
+  WETH_ADDRESS,
+} from "./constants";
 
 /**
- * Tests for the guards on the client-side liquidity path.
+ * Tests for the client-side liquidity path.
  *
  * Every function here stands between a user and a transaction that moves their
- * funds to the wrong place or at the wrong scale, and until now none of them was
- * covered. They are reachable in a test because actions.ts exposes its read client
- * as a seam; the write path still needs an EIP-1193 provider and is not covered.
+ * funds to the wrong place or at the wrong scale. The read guards are reachable
+ * because actions.ts exposes its read client as a seam; the write path is reachable
+ * because an EIP-1193 provider is one method, so it is stubbed below rather than
+ * left as the one part of a money path nothing exercises.
  */
 
 const POOL = getAddress("0x1111111111111111111111111111111111111111");
 const OTHER_POOL = getAddress("0x2222222222222222222222222222222222222222");
 const TOKEN_A = getAddress("0xaaaa000000000000000000000000000000000001");
 const TOKEN_B = getAddress("0xbbbb000000000000000000000000000000000002");
+const OWNER = getAddress("0xcccc000000000000000000000000000000000003");
+const WETH = getAddress(WETH_ADDRESS);
+/** Sorts below WETH, so a pair with it puts WETH in the token1 slot. */
+const LOW_TOKEN = getAddress("0x0000000000000000000000000000000000000005");
 const ZERO = "0x0000000000000000000000000000000000000000";
 
 type Call = { address: string; functionName: string; args?: readonly unknown[] };
 
+type TxRequest = {
+  from: string;
+  to: string;
+  data: `0x${string}`;
+  chainId?: string;
+  value?: string;
+};
+
 /**
  * A read client that answers from a lookup keyed by `functionName`, and records
  * every call so a test can assert what was NOT read.
+ *
+ * `log` interleaves reads, receipts and (via fakeProvider) sends in one ordered
+ * list. Order is the whole point on this path: an approval mined after the call it
+ * was meant to authorise is not an approval.
  */
 function fakeClient(
   answers: Record<string, unknown | ((call: Call) => unknown)>,
-): { client: LiquidityReadClient; calls: Call[] } {
+): { client: LiquidityReadClient; calls: Call[]; log: string[] } {
   const calls: Call[] = [];
+  const log: string[] = [];
   const client = {
     async readContract(call: Call) {
       calls.push(call);
+      log.push(`read:${call.functionName}`);
       const answer = answers[call.functionName];
       if (answer === undefined) {
         throw new Error(`unstubbed read: ${call.functionName}`);
@@ -52,15 +93,65 @@ function fakeClient(
     async simulateContract() {
       throw new Error("not used");
     },
-    async getTransactionReceipt() {
-      throw new Error("not used");
+    async getTransactionReceipt({ hash }: { hash: string }) {
+      log.push(`receipt:${hash}`);
+      return { status: "success" };
     },
   };
-  return { client: client as unknown as LiquidityReadClient, calls };
+  return { client: client as unknown as LiquidityReadClient, calls, log };
+}
+
+/**
+ * The wallet side of the seam: enough of EIP-1193 to record what would have been
+ * broadcast. `chainIdHex` defaults to the chain the app targets so ensureTargetChain
+ * is satisfied without a switch; override it to model a wallet elsewhere.
+ */
+function fakeProvider(
+  log: string[],
+  opts?: { chainIdHex?: string },
+): { provider: EIP1193Provider; sent: TxRequest[] } {
+  const sent: TxRequest[] = [];
+  const provider = {
+    async request({ method, params }: { method: string; params?: unknown[] }) {
+      if (method === "eth_chainId") return opts?.chainIdHex ?? TARGET_CHAIN.chainIdHex;
+      if (method === "eth_sendTransaction") {
+        const req = (params as TxRequest[])[0];
+        sent.push(req);
+        log.push(`send:${req.to.toLowerCase()}`);
+        return `0x${String(sent.length).padStart(64, "0")}`;
+      }
+      log.push(`rpc:${method}`);
+      throw new Error(`unexpected provider call: ${method}`);
+    },
+  };
+  return { provider: provider as unknown as EIP1193Provider, sent };
+}
+
+/** The ordered sends and confirmations, with the reads stripped out. */
+function txOrder(log: string[]): string[] {
+  return log.filter((e) => e.startsWith("send:") || e.startsWith("receipt:"));
+}
+
+function sendsTo(sent: TxRequest[]): string[] {
+  return sent.map((t) => t.to.toLowerCase());
+}
+
+function decodeApproval(tx: TxRequest): { spender: string; amount: bigint } {
+  const { functionName, args } = decodeFunctionData({ abi: ERC20_ABI, data: tx.data });
+  if (functionName !== "approve") throw new Error(`not an approval: ${functionName}`);
+  const [spender, amount] = args as readonly [Address, bigint];
+  return { spender, amount };
+}
+
+function decodeRouterCall(tx: TxRequest): { functionName: string; args: readonly unknown[] } {
+  const decoded = decodeFunctionData({ abi: V2_ROUTER_ABI, data: tx.data });
+  return { functionName: decoded.functionName, args: decoded.args as readonly unknown[] };
 }
 
 afterEach(() => {
   setLiquidityReadClient(null);
+  vi.unstubAllEnvs();
+  vi.resetModules();
 });
 
 describe("minBpsFor", () => {
@@ -284,6 +375,397 @@ describe("expectedV2Burn", () => {
   });
 });
 
+describe("sendTx", () => {
+  const removeCall = (provider: EIP1193Provider) => ({
+    provider,
+    owner: OWNER,
+    pair: POOL,
+    tokenA: TOKEN_A,
+    tokenB: TOKEN_B,
+    liquidity: 50n,
+  });
+
+  it("refuses when the app targets a chain these addresses are not deployed on", async () => {
+    // Every address in ./constants is a chain-4663 deployment; the chain the wallet
+    // is pointed at comes from NEXT_PUBLIC_CHAIN_ID. On chain 1 the router address
+    // is somebody else's contract, or nobody's.
+    vi.resetModules();
+    vi.stubEnv("NEXT_PUBLIC_CHAIN_ID", "1");
+    const mod = await import("./actions");
+
+    const { client, log } = fakeClient({ getPair: POOL, allowance: 0n });
+    // A wallet already sitting on chain 1, so nothing but this guard stands between
+    // the calldata and a broadcast.
+    const { provider, sent } = fakeProvider(log, { chainIdHex: "0x1" });
+    mod.setLiquidityReadClient(client);
+
+    await expect(mod.removeV2Liquidity(removeCall(provider))).rejects.toThrow(
+      /refusing to send/i,
+    );
+    expect(sent).toEqual([]);
+    mod.setLiquidityReadClient(null);
+  });
+
+  it("pins the target chain in every request it broadcasts", async () => {
+    // A compliant wallet rejects a mismatch rather than broadcasting chain-specific
+    // calldata wherever it happens to be pointed.
+    const { client, log } = fakeClient({
+      getPair: POOL,
+      allowance: 0n,
+      getReserves: [1_000n, 8_000n, 0],
+      totalSupply: 100n,
+      token0: TOKEN_A,
+    });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await removeV2Liquidity(removeCall(provider));
+
+    expect(sent).toHaveLength(2);
+    for (const tx of sent) {
+      expect(tx.chainId).toBe(TARGET_CHAIN.chainIdHex);
+      expect(tx.from).toBe(OWNER);
+    }
+  });
+});
+
+describe("ensureApproval", () => {
+  const answers = (allowance: bigint) => ({
+    getPair: POOL,
+    allowance,
+    getReserves: [1_000n, 8_000n, 0],
+    totalSupply: 100n,
+    token0: TOKEN_A,
+  });
+
+  const remove = (provider: EIP1193Provider, approvalMode?: "exact" | "unlimited") =>
+    removeV2Liquidity({
+      provider,
+      owner: OWNER,
+      pair: POOL,
+      tokenA: TOKEN_A,
+      tokenB: TOKEN_B,
+      liquidity: 50n,
+      approvalMode,
+    });
+
+  it("skips the approval when the standing allowance already covers the amount", async () => {
+    const { client, log } = fakeClient(answers(50n));
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await remove(provider);
+
+    // One transaction, and it is the router call — no redundant approval to sign.
+    expect(sendsTo(sent)).toEqual([V2_ROUTER.toLowerCase()]);
+  });
+
+  it("approves, waits for that to confirm, and only then transacts", async () => {
+    const { client, log } = fakeClient(answers(0n));
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await remove(provider);
+
+    const order = txOrder(log);
+    // An approval broadcast after the call it authorises, or not waited on, is
+    // worthless — the router call would revert for want of an allowance.
+    expect(order.map((e) => e.split(":")[0])).toEqual([
+      "send",
+      "receipt",
+      "send",
+      "receipt",
+    ]);
+    expect(order[0]).toBe(`send:${POOL.toLowerCase()}`);
+    expect(order[2]).toBe(`send:${V2_ROUTER.toLowerCase()}`);
+    expect(decodeApproval(sent[0]).spender).toBe(V2_ROUTER);
+  });
+
+  it("approves exactly what the transaction spends by default", async () => {
+    const { client, log } = fakeClient(answers(0n));
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await remove(provider);
+
+    expect(decodeApproval(sent[0]).amount).toBe(50n);
+  });
+
+  it("approves maxUint256 only when the user opts into an unlimited allowance", async () => {
+    const { client, log } = fakeClient(answers(0n));
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await remove(provider, "unlimited");
+
+    expect(decodeApproval(sent[0]).amount).toBe(maxUint256);
+  });
+
+  it("clears a partial allowance first, since some ERC-20s reject a direct change", async () => {
+    const { client, log } = fakeClient(answers(20n));
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await remove(provider);
+
+    expect(sendsTo(sent)).toEqual([
+      POOL.toLowerCase(),
+      POOL.toLowerCase(),
+      V2_ROUTER.toLowerCase(),
+    ]);
+    expect(decodeApproval(sent[0]).amount).toBe(0n);
+    expect(decodeApproval(sent[1]).amount).toBe(50n);
+  });
+});
+
+describe("removeV2Liquidity", () => {
+  // A quarter-ish of a lopsided pool, so the two minimums can never be confused:
+  // 1000 * 50/100 * 0.99 = 495 and 8000 * 50/100 * 0.99 = 3960.
+  const reserves = {
+    getPair: POOL,
+    allowance: maxUint256,
+    getReserves: [1_000n, 8_000n, 0],
+    totalSupply: 100n,
+  };
+  const MIN_RESERVE0 = 495n;
+  const MIN_RESERVE1 = 3_960n;
+
+  async function removeAndDecode(
+    answers: Record<string, unknown>,
+    params: { tokenA: Address; tokenB: Address },
+  ) {
+    const { client, log } = fakeClient(answers);
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await removeV2Liquidity({
+      provider,
+      owner: OWNER,
+      pair: POOL,
+      tokenA: params.tokenA,
+      tokenB: params.tokenB,
+      liquidity: 50n,
+    });
+    return decodeRouterCall(sent[sent.length - 1]);
+  }
+
+  it("caps each side of removeLiquidity by the reserve that side actually holds", async () => {
+    // The pair holds tokenA as token1, so tokenA's floor comes from reserve1.
+    const call = await removeAndDecode(
+      { ...reserves, token0: TOKEN_B },
+      { tokenA: TOKEN_A, tokenB: TOKEN_B },
+    );
+    expect(call.functionName).toBe("removeLiquidity");
+    expect(call.args).toEqual([
+      TOKEN_A,
+      TOKEN_B,
+      50n,
+      MIN_RESERVE1,
+      MIN_RESERVE0,
+      OWNER,
+      expect.any(BigInt),
+    ]);
+  });
+
+  it("follows the pair's own ordering, not the caller's argument order", async () => {
+    // Same call, opposite pair ordering: the minimums must swap with it. Wiring
+    // these to the argument order instead caps the wrong side, which reverts at
+    // best and accepts a sandwiched payout at worst.
+    const call = await removeAndDecode(
+      { ...reserves, token0: TOKEN_A },
+      { tokenA: TOKEN_A, tokenB: TOKEN_B },
+    );
+    expect(call.args).toEqual([
+      TOKEN_A,
+      TOKEN_B,
+      50n,
+      MIN_RESERVE0,
+      MIN_RESERVE1,
+      OWNER,
+      expect.any(BigInt),
+    ]);
+  });
+
+  it("splits removeLiquidityETH's two minimums by which slot holds WETH", async () => {
+    // WETH sorts below 0xbbbb…, so it is this pair's token0: the ETH minimum comes
+    // from reserve0 and the token minimum from reserve1.
+    const call = await removeAndDecode(
+      { ...reserves, token0: WETH },
+      { tokenA: WETH, tokenB: TOKEN_B },
+    );
+    expect(call.functionName).toBe("removeLiquidityETH");
+    expect(call.args).toEqual([
+      TOKEN_B,
+      50n,
+      MIN_RESERVE1,
+      MIN_RESERVE0,
+      OWNER,
+      expect.any(BigInt),
+    ]);
+  });
+
+  it("swaps that split when WETH is the pair's token1 instead", async () => {
+    // 0x0000…05 sorts below WETH, so here WETH is token1 and the two minimums
+    // exchange places. removeLiquidityETH's argument order does not.
+    const call = await removeAndDecode(
+      { ...reserves, token0: LOW_TOKEN },
+      { tokenA: WETH, tokenB: LOW_TOKEN },
+    );
+    expect(call.functionName).toBe("removeLiquidityETH");
+    expect(call.args).toEqual([
+      LOW_TOKEN,
+      50n,
+      MIN_RESERVE0,
+      MIN_RESERVE1,
+      OWNER,
+      expect.any(BigInt),
+    ]);
+  });
+});
+
+describe("addLiquidity", () => {
+  const add = (provider: EIP1193Provider, over: Partial<Parameters<typeof addLiquidity>[0]>) =>
+    addLiquidity({
+      provider,
+      owner: OWNER,
+      version: "v2",
+      poolAddress: POOL,
+      tokenA: TOKEN_A,
+      tokenB: TOKEN_B,
+      amountA: "1",
+      amountB: "2",
+      ...over,
+    });
+
+  it("sends nothing when the router would resolve a different pool", async () => {
+    const { client, log } = fakeClient({
+      decimals: 18,
+      getPair: OTHER_POOL,
+      allowance: 0n,
+    });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await expect(add(provider, {})).rejects.toThrow(UNSUPPORTED_DEX_MESSAGE);
+    // Not even the approval: an allowance granted for a deposit that is then
+    // refused is a standing permission the user got nothing for.
+    expect(sent).toEqual([]);
+    expect(log).not.toContain("read:allowance");
+  });
+
+  it("sends nothing when no v3 pool exists at the pool's own fee tier", async () => {
+    const { client, log } = fakeClient({
+      decimals: 18,
+      fee: 500,
+      getPool: ZERO,
+      allowance: 0n,
+    });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await expect(add(provider, { version: "v3" })).rejects.toThrow(/no pool exists/i);
+    expect(sent).toEqual([]);
+  });
+
+  it("scales each side by its own decimals and caps the right addLiquidityETH argument", async () => {
+    const { client, log } = fakeClient({
+      decimals: (c: Call) => (c.address === WETH ? 18 : 6),
+      getPair: POOL,
+      getReserves: [1n, 1n, 0],
+      allowance: 0n,
+    });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+
+    await add(provider, { tokenA: WETH, tokenB: TOKEN_B, amountA: "1", amountB: "2000" });
+
+    const tokenAmt = parseUnits("2000", 6);
+    const ethAmt = parseUnits("1", 18);
+    const call = decodeRouterCall(sent[sent.length - 1]);
+    expect(call.functionName).toBe("addLiquidityETH");
+    expect(call.args).toEqual([
+      TOKEN_B,
+      tokenAmt,
+      (tokenAmt * 9_900n) / 10_000n,
+      (ethAmt * 9_900n) / 10_000n,
+      OWNER,
+      expect.any(BigInt),
+    ]);
+    // The ETH side rides as value, so only the ERC-20 side needs an allowance.
+    expect(sendsTo(sent)).toEqual([TOKEN_B.toLowerCase(), V2_ROUTER.toLowerCase()]);
+    expect(decodeApproval(sent[0]).amount).toBe(tokenAmt);
+    expect(sent[sent.length - 1].value).toBe(`0x${ethAmt.toString(16)}`);
+  });
+});
+
+describe("minAmountDisplay", () => {
+  it("applies the same tolerance the router will enforce", () => {
+    expect(minAmountDisplay("100", DEFAULT_SLIPPAGE_BPS)).toBe("99.0000");
+    expect(minAmountDisplay("1", 250)).toBe("0.9750");
+  });
+
+  it("shows nothing rather than a wrong number for input that is not an amount", () => {
+    for (const v of ["", "  ", "abc", "0", "-1", "1e18"]) {
+      expect(minAmountDisplay(v, DEFAULT_SLIPPAGE_BPS)).toBe("");
+    }
+  });
+});
+
+describe("depositDisclosure", () => {
+  const base = {
+    version: "v2" as const,
+    symbolA: "ETH",
+    symbolB: "USDC",
+    amountA: "1",
+    amountB: "2000",
+  };
+
+  it("states the tolerance, both minimums and the spender before anything is signed", () => {
+    const rows = depositDisclosure(base);
+    const by = (label: string) => rows.find((r) => r.label === label);
+    expect(by("Max slippage")?.value).toBe("1%");
+    expect(by("Minimum ETH")?.value).toBe("0.9900 ETH");
+    expect(by("Minimum USDC")?.value).toBe("1980.0000 USDC");
+    expect(by("Approving")?.address).toBe(V2_ROUTER);
+  });
+
+  it("names the position manager for v3, which is a different spender entirely", () => {
+    const rows = depositDisclosure({ ...base, version: "v3" });
+    expect(rows.find((r) => r.label === "Approving")?.address).toBe(V3_POSITION_MANAGER);
+  });
+
+  it("says when the allowance is unlimited instead of leaving it implicit", () => {
+    const exact = depositDisclosure(base);
+    const unlimited = depositDisclosure({ ...base, approvalMode: "unlimited" });
+    expect(exact.find((r) => r.label === "Approval amount")?.value).toMatch(
+      /only the amounts above/i,
+    );
+    expect(unlimited.find((r) => r.label === "Approval amount")?.value).toMatch(
+      /unlimited/i,
+    );
+  });
+
+  it("shows the tolerance that will apply, not the one that was asked for", () => {
+    const rows = depositDisclosure({ ...base, slippageBps: 9_999 });
+    expect(rows.find((r) => r.label === "Max slippage")?.value).toBe(
+      `${MAX_SLIPPAGE_BPS / 100}%`,
+    );
+  });
+});
+
+describe("withdrawalDisclosure", () => {
+  it("does not predict a minimum it cannot know until the burn executes", () => {
+    const rows = withdrawalDisclosure({ version: "v2", lpAmount: "0.0031" });
+    expect(rows.find((r) => r.label === "Minimum received")?.value).toMatch(/quoted on chain/i);
+    expect(rows.find((r) => r.label === "Approving")?.address).toBe(V2_ROUTER);
+  });
+
+  it("reports that a v3 withdrawal grants no allowance at all", () => {
+    const rows = withdrawalDisclosure({ version: "v3" });
+    expect(rows.find((r) => r.label === "Approving")?.address).toBeUndefined();
+    expect(rows.some((r) => r.label === "Approval amount")).toBe(false);
+  });
+});
+
 describe("the read-client seam", () => {
   it("restores the real client when cleared, so tests cannot leak into each other", async () => {
     const { client } = fakeClient({ decimals: 6 });
@@ -297,7 +779,3 @@ describe("the read-client seam", () => {
     expect(await tokenDecimals(TOKEN_A)).toBe(8);
   });
 });
-
-// Referenced so the address constants stay honest if the module is refactored.
-const _addressType: Address = POOL;
-void _addressType;
