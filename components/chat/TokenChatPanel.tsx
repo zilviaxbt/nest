@@ -17,6 +17,7 @@ import type { ChatMessage } from "@/lib/chat/types";
 import { isDmRoom } from "@/lib/social/dm";
 import { usePoll } from "@/lib/hooks/usePoll";
 import { useWallet } from "@/lib/wallet/context";
+import { SESSION_HEADER } from "@/lib/chat/session-header";
 
 const POLL_MS = 5_000;
 const MAX_BODY_LENGTH = 500;
@@ -115,16 +116,23 @@ export function TokenChatPanel({
   const fetchMessages = useCallback(async () => {
     try {
       const params = new URLSearchParams();
-      // Guild/DM reads are authorized by viewer address (+ optional mod session).
+      // Guild/DM reads are authorized from the session, never from this address —
+      // it is sent only so the server can scope the read. The token goes in a
+      // header, not the query string: it is a 24h credential and URLs reach access
+      // logs, proxy logs, browser history and Referer.
+      const headers: Record<string, string> = {};
       if (address) {
         params.set("address", address);
         const session = readChatSession(address);
-        if (session?.token) params.set("sessionToken", session.token);
+        if (session?.token) headers[SESSION_HEADER] = session.token;
       } else if (isDmRoom(roomId)) {
         throw new Error("Connect wallet to view this chat");
       }
       const qs = params.toString();
-      const res = await fetch(`/api/chat/${encodeURIComponent(roomId)}/messages${qs ? `?${qs}` : ""}`);
+      const res = await fetch(
+        `/api/chat/${encodeURIComponent(roomId)}/messages${qs ? `?${qs}` : ""}`,
+        { headers },
+      );
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(data.error ?? "Failed to load chat");

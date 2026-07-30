@@ -1,19 +1,29 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 
+import { requireWalletSession } from "@/app/api/_lib/session";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { assertNotBanned } from "@/lib/moderation/store";
 import { sendFriendRequest } from "@/lib/social/store";
 
 const bodySchema = z.object({
-  fromAddress: z.string().min(1).max(200),
   toAddress: z.string().min(1).max(200),
 });
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const parsed = bodySchema.safeParse(body);
+    const limited = await enforceRateLimit(request, "friends-write", 20, 60_000, "fail-closed");
+    if (limited) return limited;
+
+    const session = await requireWalletSession(request);
+    if (!session.ok) return session.response;
+
+    const body = await readJsonBody(request);
+    if (!body.ok) return body.response;
+
+    const parsed = bodySchema.safeParse(body.data);
     if (!parsed.success) {
       return Response.json(
         { error: "Invalid parameters", details: parsed.error.flatten() },
@@ -21,8 +31,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    assertNotBanned(parsed.data.fromAddress);
-    const request_ = await sendFriendRequest(parsed.data.fromAddress, parsed.data.toAddress);
+    assertNotBanned(session.address);
+    const request_ = await sendFriendRequest(session.address, parsed.data.toAddress);
     return Response.json({ request: request_ }, { status: 201 });
   } catch (e) {
     console.error("POST /api/friends/request", e);

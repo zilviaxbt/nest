@@ -1,26 +1,19 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 
+import { requireModeratorWalletSession } from "@/app/api/_lib/session";
 import { apiError } from "@/lib/api-error";
-import { getClientIp } from "@/lib/http/client-ip";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { isProtectedModerator } from "@/lib/moderation/auth";
-import { requireModeratorSession } from "@/lib/moderation/require-moderator";
 import {
   banAddress,
   clearRestriction,
   listRestrictions,
   muteAddress,
 } from "@/lib/moderation/store";
-import { rateLimit } from "@/lib/rate-limit";
-
-const listSchema = z.object({
-  moderatorAddress: z.string().min(1).max(200),
-  sessionToken: z.string().min(32).max(128),
-});
 
 const mutateSchema = z.object({
-  moderatorAddress: z.string().min(1).max(200),
-  sessionToken: z.string().min(32).max(128),
   targetAddress: z.string().min(1).max(200),
   kind: z.enum(["mute", "ban"]).optional(),
   reason: z.string().max(200).optional().nullable(),
@@ -36,21 +29,10 @@ function statusForError(e: unknown): number {
 /** List active mutes/bans (moderators only). */
 export async function GET(request: NextRequest) {
   try {
-    const ip = getClientIp(request);
-    if (!(await rateLimit(`mod-list:ip:${ip}`, 60, 60_000))) {
-      return apiError(new Error("Too many requests"), 429);
-    }
+    const limited = await enforceRateLimit(request, "mod-list", 60);
+    if (limited) return limited;
 
-    const { searchParams } = request.nextUrl;
-    const parsed = listSchema.safeParse({
-      moderatorAddress: searchParams.get("moderatorAddress") ?? "",
-      sessionToken: searchParams.get("sessionToken") ?? "",
-    });
-    if (!parsed.success) {
-      return Response.json({ error: "Invalid parameters" }, { status: 400 });
-    }
-
-    await requireModeratorSession(parsed.data.moderatorAddress, parsed.data.sessionToken);
+    await requireModeratorWalletSession(request);
     const restrictions = listRestrictions();
     return Response.json(
       { restrictions },
@@ -65,12 +47,15 @@ export async function GET(request: NextRequest) {
 /** Mute (chat post block) or ban (platform-wide block). */
 export async function POST(request: NextRequest) {
   try {
-    const ip = getClientIp(request);
-    if (!(await rateLimit(`mod-set:ip:${ip}`, 30, 60_000, { onRedisFailure: "fail-closed" }))) {
-      return apiError(new Error("Too many requests"), 429);
-    }
+    const limited = await enforceRateLimit(request, "mod-set", 30, 60_000, "fail-closed");
+    if (limited) return limited;
 
-    const parsed = mutateSchema.safeParse(await request.json());
+    const moderator = await requireModeratorWalletSession(request);
+
+    const body = await readJsonBody(request);
+    if (!body.ok) return body.response;
+
+    const parsed = mutateSchema.safeParse(body.data);
     if (!parsed.success) {
       return Response.json(
         { error: "Invalid parameters", details: parsed.error.flatten() },
@@ -78,12 +63,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { moderatorAddress, sessionToken, targetAddress, kind, reason } = parsed.data;
+    const { targetAddress, kind, reason } = parsed.data;
     if (kind !== "mute" && kind !== "ban") {
       return Response.json({ error: "kind is required (mute or ban)" }, { status: 400 });
     }
 
-    const moderator = await requireModeratorSession(moderatorAddress, sessionToken);
     if (isProtectedModerator(targetAddress)) {
       throw new Error("Cannot mute or ban the admin wallet");
     }
@@ -103,12 +87,15 @@ export async function POST(request: NextRequest) {
 /** Revoke mute or ban. */
 export async function DELETE(request: NextRequest) {
   try {
-    const ip = getClientIp(request);
-    if (!(await rateLimit(`mod-clear:ip:${ip}`, 30, 60_000, { onRedisFailure: "fail-closed" }))) {
-      return apiError(new Error("Too many requests"), 429);
-    }
+    const limited = await enforceRateLimit(request, "mod-clear", 30, 60_000, "fail-closed");
+    if (limited) return limited;
 
-    const parsed = mutateSchema.safeParse(await request.json());
+    await requireModeratorWalletSession(request);
+
+    const body = await readJsonBody(request);
+    if (!body.ok) return body.response;
+
+    const parsed = mutateSchema.safeParse(body.data);
     if (!parsed.success) {
       return Response.json(
         { error: "Invalid parameters", details: parsed.error.flatten() },
@@ -116,7 +103,6 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
-    await requireModeratorSession(parsed.data.moderatorAddress, parsed.data.sessionToken);
     const cleared = await clearRestriction(parsed.data.targetAddress);
     if (!cleared) {
       return Response.json({ error: "No restriction found for that address" }, { status: 404 });

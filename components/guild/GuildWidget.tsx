@@ -180,7 +180,7 @@ export function GuildWidget() {
               onSubmit={(e) => {
                 e.preventDefault();
                 void run(async () => {
-                  await inviteToGuild(address, guildView.guild.id, inviteAddress);
+                  await inviteToGuild(guildView.guild.id, inviteAddress);
                   setInviteAddress("");
                 });
               }}
@@ -223,7 +223,7 @@ export function GuildWidget() {
                       disabled={busy}
                       onClick={() =>
                         void run(async () => {
-                          await respondToJoinRequest(address, request.id, true);
+                          await respondToJoinRequest(request.id, true);
                         })
                       }
                       className="rounded-md bg-primary px-2 py-1 text-[10px] font-semibold text-primary-foreground"
@@ -235,7 +235,7 @@ export function GuildWidget() {
                       disabled={busy}
                       onClick={() =>
                         void run(async () => {
-                          await respondToJoinRequest(address, request.id, false);
+                          await respondToJoinRequest(request.id, false);
                         })
                       }
                       className="rounded-md border border-border px-2 py-1 text-[10px]"
@@ -251,7 +251,7 @@ export function GuildWidget() {
           <button
             type="button"
             disabled={busy}
-            onClick={() => void run(async () => leaveGuild(address))}
+            onClick={() => void run(() => leaveGuild())}
             className="w-full rounded-lg border border-border px-3 py-2 text-[11px] font-semibold text-foreground hover:bg-muted/40 disabled:opacity-50"
           >
             Leave guild
@@ -278,7 +278,7 @@ export function GuildWidget() {
                       disabled={busy}
                       onClick={() =>
                         void run(async () => {
-                          await respondToInvite(address, invite.id, true);
+                          await respondToInvite(invite.id, true);
                         })
                       }
                       className="rounded-md bg-primary px-2.5 py-1 text-[10px] font-semibold text-primary-foreground"
@@ -290,7 +290,7 @@ export function GuildWidget() {
                       disabled={busy}
                       onClick={() =>
                         void run(async () => {
-                          await respondToInvite(address, invite.id, false);
+                          await respondToInvite(invite.id, false);
                         })
                       }
                       className="rounded-md border border-border px-2.5 py-1 text-[10px]"
@@ -309,7 +309,7 @@ export function GuildWidget() {
               onSubmit={(e) => {
                 e.preventDefault();
                 void run(async () => {
-                  await createGuild(address, guildName);
+                  await createGuild(guildName);
                   setGuildName("");
                 });
               }}
@@ -388,7 +388,7 @@ export function GuildWidget() {
                       disabled={busy}
                       onClick={() =>
                         void run(async () => {
-                          await requestJoinGuild(address, guild.id);
+                          await requestJoinGuild(guild.id);
                         })
                       }
                       className="rounded-md bg-primary px-2 py-1 text-[10px] font-semibold text-primary-foreground"

@@ -15,6 +15,8 @@ import type { GuildPublicSummary } from "@/lib/guild/types";
 import type { ChatRestriction, RestrictionKind } from "@/lib/moderation/types";
 import { shortenAddress } from "@/lib/explorer/format";
 import { useWallet } from "@/lib/wallet/context";
+import { SESSION_HEADER } from "@/lib/chat/session-header";
+
 
 async function ensureSession(
   address: string,
@@ -79,11 +81,9 @@ export function ModerationPanel() {
     setError(null);
     try {
       const sessionToken = await ensureSession(address, signMessage);
-      const params = new URLSearchParams({
-        moderatorAddress: address,
-        sessionToken,
+      const res = await fetch("/api/moderation/restrictions", {
+        headers: { [SESSION_HEADER]: sessionToken },
       });
-      const res = await fetch(`/api/moderation/restrictions?${params}`);
       const data = (await res.json()) as { restrictions?: ChatRestriction[]; error?: string };
       if (res.status === 401 || res.status === 403) {
         clearChatSession(address);
@@ -105,13 +105,11 @@ export function ModerationPanel() {
       setError(null);
       try {
         const sessionToken = await ensureSession(address, signMessage);
-        const params = new URLSearchParams({
-          moderatorAddress: address,
-          sessionToken,
-          limit: "200",
-        });
+        const params = new URLSearchParams({ limit: "200" });
         if (q?.trim()) params.set("q", q.trim());
-        const res = await fetch(`/api/moderation/guilds?${params}`);
+        const res = await fetch(`/api/moderation/guilds?${params}`, {
+          headers: { [SESSION_HEADER]: sessionToken },
+        });
         const data = (await res.json()) as { guilds?: GuildPublicSummary[]; error?: string };
         if (res.status === 401 || res.status === 403) {
           clearChatSession(address);
@@ -141,10 +139,8 @@ export function ModerationPanel() {
       const sessionToken = await ensureSession(address, signMessage);
       const res = await fetch("/api/moderation/restrictions", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", [SESSION_HEADER]: sessionToken },
         body: JSON.stringify({
-          moderatorAddress: address,
-          sessionToken,
           targetAddress: target.trim(),
           kind,
           reason: reason.trim() || null,
@@ -170,12 +166,8 @@ export function ModerationPanel() {
       const sessionToken = await ensureSession(address, signMessage);
       const res = await fetch("/api/moderation/restrictions", {
         method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          moderatorAddress: address,
-          sessionToken,
-          targetAddress,
-        }),
+        headers: { "Content-Type": "application/json", [SESSION_HEADER]: sessionToken },
+        body: JSON.stringify({ targetAddress }),
       });
       const data = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(data.error ?? "Failed to revoke");

@@ -15,7 +15,9 @@ export function FriendsPanel() {
     status,
     loading,
     error,
+    needsAuthorization,
     refresh,
+    authorize,
     updatePrivacy,
     sendFriendRequest,
     respondToFriendRequest,
@@ -45,6 +47,30 @@ export function FriendsPanel() {
     return (
       <div className="flex items-center justify-center py-8 text-muted-foreground">
         <Loader2 className="h-5 w-5 animate-spin" />
+      </div>
+    );
+  }
+
+  if (needsAuthorization) {
+    return (
+      <div className="space-y-3 text-xs">
+        {(error || actionError) && (
+          <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-300">
+            {actionError ?? error}
+          </p>
+        )}
+        <p className="text-[11px] text-muted-foreground">
+          Your friends list and DM privacy are private to your wallet. Authorize once with an
+          off-chain signature (not a transaction) to unlock them for 24h.
+        </p>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void run(authorize)}
+          className="w-full rounded-lg bg-primary px-3 py-2 text-[11px] font-semibold text-primary-foreground disabled:opacity-50"
+        >
+          {busy ? "Authorizing…" : "Authorize"}
+        </button>
       </div>
     );
   }
@@ -96,7 +122,7 @@ export function FriendsPanel() {
         onSubmit={(e) => {
           e.preventDefault();
           void run(async () => {
-            await sendFriendRequest(address, friendAddress);
+            await sendFriendRequest(friendAddress);
             setFriendAddress("");
           });
         }}
@@ -139,7 +165,7 @@ export function FriendsPanel() {
                   disabled={busy}
                   onClick={() =>
                     void run(async () => {
-                      await respondToFriendRequest(address, request.id, true);
+                      await respondToFriendRequest(request.id, true);
                     })
                   }
                   className="rounded-md bg-primary px-2 py-1 text-[10px] font-semibold text-primary-foreground"
@@ -151,7 +177,7 @@ export function FriendsPanel() {
                   disabled={busy}
                   onClick={() =>
                     void run(async () => {
-                      await respondToFriendRequest(address, request.id, false);
+                      await respondToFriendRequest(request.id, false);
                     })
                   }
                   className="rounded-md border border-border px-2 py-1 text-[10px]"
@@ -206,7 +232,7 @@ export function FriendsPanel() {
                     disabled={busy}
                     onClick={() =>
                       void run(async () => {
-                        await removeFriend(address, friend.address);
+                        await removeFriend(friend.address);
                       })
                     }
                     className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[10px] text-red-300 hover:bg-red-500/10"

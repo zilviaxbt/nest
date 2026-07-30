@@ -124,7 +124,13 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   const { address, isConnected } = useWallet();
   const { pairRoom } = useChat();
   const { status: guildStatus } = useGuild(address);
-  const { status: friendsStatus } = useFriends(address);
+  const {
+    status: friendsStatus,
+    needsAuthorization: friendsNeedAuthorization,
+    authorize: authorizeFriends,
+  } = useFriends(address);
+  const [authorizing, setAuthorizing] = useState(false);
+  const [authorizeError, setAuthorizeError] = useState<string | null>(null);
   const { selectedDmPeer, setSelectedDmPeer, requestedChatChannel, clearChatChannelRequest } =
     useSocial();
   const [channel, setChannel] = useState<ChatChannel>("general");
@@ -228,6 +234,40 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
         </div>
       ) : showGuildPlaceholder ? (
         <GuildJoinPrompt embedded={embedded} />
+      ) : channel === "dm" && friendsNeedAuthorization ? (
+        // The friend list is private to the wallet, so it needs a session before
+        // it can be read. Without this the picker would just look empty.
+        <div
+          className={`flex flex-col items-center justify-center gap-3 px-5 text-center ${
+            embedded ? "min-h-[220px] flex-1" : "h-96"
+          }`}
+        >
+          <MessageCircle className="h-8 w-8 text-primary/30" />
+          <p className="text-xs font-semibold text-foreground">Authorize private messages</p>
+          <p className="max-w-xs text-[11px] text-muted-foreground">
+            Your friends list is private to your wallet. Authorize once with an off-chain
+            signature — not a transaction — to unlock DMs for 24h.
+          </p>
+          {authorizeError && (
+            <p className="max-w-xs text-[11px] text-red-300">{authorizeError}</p>
+          )}
+          <button
+            type="button"
+            disabled={authorizing}
+            onClick={() => {
+              setAuthorizing(true);
+              setAuthorizeError(null);
+              void authorizeFriends()
+                .catch((e: unknown) =>
+                  setAuthorizeError(e instanceof Error ? e.message : "Failed to authorize"),
+                )
+                .finally(() => setAuthorizing(false));
+            }}
+            className="rounded-lg bg-primary px-3 py-2 text-[11px] font-semibold text-primary-foreground disabled:opacity-50"
+          >
+            {authorizing ? "Authorizing…" : "Authorize"}
+          </button>
+        </div>
       ) : showDmPicker ? (
         <DmPeerPicker
           embedded={embedded}

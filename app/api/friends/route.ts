@@ -1,22 +1,22 @@
 import { NextRequest } from "next/server";
-import { z } from "zod";
 
+import { requireWalletSession } from "@/app/api/_lib/session";
 import { apiError } from "@/lib/api-error";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { getFriendsStatus } from "@/lib/social/store";
 
-const addressQuery = z.object({
-  address: z.string().min(1).max(200),
-});
-
+/** A wallet's friend list and pending requests — readable only by that wallet. */
 export async function GET(request: NextRequest) {
   try {
-    const parsed = addressQuery.safeParse({
-      address: request.nextUrl.searchParams.get("address") ?? "",
+    const limited = await enforceRateLimit(request, "friends-read", 240);
+    if (limited) return limited;
+
+    const session = await requireWalletSession(request);
+    if (!session.ok) return session.response;
+
+    return Response.json(getFriendsStatus(session.address), {
+      headers: { "Cache-Control": "private, no-store" },
     });
-    if (!parsed.success) {
-      return Response.json({ error: "address is required" }, { status: 400 });
-    }
-    return Response.json(getFriendsStatus(parsed.data.address));
   } catch (e) {
     console.error("GET /api/friends", e);
     return apiError(e, e instanceof Error && /invalid/i.test(e.message) ? 400 : 500);

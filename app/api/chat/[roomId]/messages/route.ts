@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 
+import { resolveWalletSession } from "@/app/api/_lib/session";
 import { apiError } from "@/lib/api-error";
 import { resolveChatSession } from "@/lib/chat/auth";
 import { canReadDmRoom } from "@/lib/chat/dm-auth";
@@ -8,6 +9,8 @@ import { canReadGuildRoomAsMember } from "@/lib/chat/guild-auth";
 import { getNicknamesByAddresses } from "@/lib/chat/nickname-store";
 import { appendChatMessage, listChatMessages } from "@/lib/chat/store";
 import { getClientIp } from "@/lib/http/client-ip";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { parseGuildIdFromRoom } from "@/lib/guild/chat";
 import { canModerateChat } from "@/lib/moderation/auth";
 import {
@@ -21,8 +24,6 @@ import { isDmRoom } from "@/lib/social/dm";
 
 const querySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).optional().default(100),
-  address: z.string().min(1).max(200).optional(),
-  sessionToken: z.string().min(32).max(128).optional(),
 });
 
 const postSchema = z.object({
@@ -44,36 +45,42 @@ function postStatusForError(e: unknown): number {
 export async function GET(request: NextRequest, context: RouteContext) {
   try {
     const { roomId } = await context.params;
+
+    // Generous: every open chat panel polls this every 5s, and users share NAT IPs.
+    const limited = await enforceRateLimit(request, "chat-read", 600);
+    if (limited) return limited;
+
     const { searchParams } = request.nextUrl;
     const parsed = querySchema.safeParse({
       limit: searchParams.get("limit") ?? undefined,
-      address: searchParams.get("address") ?? undefined,
-      sessionToken: searchParams.get("sessionToken") ?? undefined,
     });
-    const limit = parsed.success ? parsed.data.limit : 100;
-    const viewerAddress = parsed.success ? parsed.data.address : searchParams.get("address");
-    const sessionToken = parsed.success ? parsed.data.sessionToken : searchParams.get("sessionToken");
+    if (!parsed.success) {
+      return Response.json(
+        { error: "Invalid parameters", details: parsed.error.flatten() },
+        { status: 400 },
+      );
+    }
+
+    // Private rooms are authorized by the session header, never by a claimed
+    // address and never by a token in the query string. Any `?address=` is used
+    // only to scope the read, and is ignored for authorization.
+    const isPrivateRoom = isDmRoom(roomId) || parseGuildIdFromRoom(roomId) !== null;
+    const viewerAddress = isPrivateRoom ? await resolveWalletSession(request) : null;
 
     if (isDmRoom(roomId)) {
       if (!viewerAddress || !canReadDmRoom(viewerAddress, roomId)) {
         return Response.json({ error: "Not authorized" }, { status: 403 });
       }
-    }
-
-    if (parseGuildIdFromRoom(roomId)) {
-      let allowed = Boolean(viewerAddress && canReadGuildRoomAsMember(viewerAddress, roomId));
-      if (!allowed && viewerAddress && sessionToken) {
-        const sessionAddress = await resolveChatSession(sessionToken, viewerAddress);
-        if (sessionAddress && canModerateChat(sessionAddress)) {
-          allowed = true;
-        }
-      }
+    } else if (parseGuildIdFromRoom(roomId)) {
+      const allowed =
+        viewerAddress !== null &&
+        (canReadGuildRoomAsMember(viewerAddress, roomId) || canModerateChat(viewerAddress));
       if (!allowed) {
         return Response.json({ error: "Not authorized" }, { status: 403 });
       }
     }
 
-    const messages = await listChatMessages(roomId, limit);
+    const messages = await listChatMessages(roomId, parsed.data.limit);
     const nicknames = await getNicknamesByAddresses(messages.map((m) => m.address));
     const enriched = messages.map((m) => ({
       ...m,
@@ -105,8 +112,10 @@ export async function POST(request: NextRequest, context: RouteContext) {
       return apiError(new Error("Too many requests"), 429);
     }
 
-    const raw = await request.json();
-    const parsed = postSchema.safeParse(raw);
+    const raw = await readJsonBody(request);
+    if (!raw.ok) return raw.response;
+
+    const parsed = postSchema.safeParse(raw.data);
     if (!parsed.success) {
       return Response.json(
         { error: "Invalid parameters", details: parsed.error.flatten() },

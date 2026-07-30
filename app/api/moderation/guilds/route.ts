@@ -1,15 +1,12 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 
+import { requireModeratorWalletSession } from "@/app/api/_lib/session";
 import { apiError } from "@/lib/api-error";
-import { getClientIp } from "@/lib/http/client-ip";
-import { requireModeratorSession } from "@/lib/moderation/require-moderator";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { listGuilds, searchGuilds } from "@/lib/guild/store";
-import { rateLimit } from "@/lib/rate-limit";
 
 const querySchema = z.object({
-  moderatorAddress: z.string().min(1).max(200),
-  sessionToken: z.string().min(32).max(128),
   q: z.string().max(100).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional().default(200),
 });
@@ -19,15 +16,11 @@ const querySchema = z.object({
  */
 export async function GET(request: NextRequest) {
   try {
-    const ip = getClientIp(request);
-    if (!(await rateLimit(`mod-guilds:ip:${ip}`, 60, 60_000))) {
-      return apiError(new Error("Too many requests"), 429);
-    }
+    const limited = await enforceRateLimit(request, "mod-guilds", 60);
+    if (limited) return limited;
 
     const { searchParams } = request.nextUrl;
     const parsed = querySchema.safeParse({
-      moderatorAddress: searchParams.get("moderatorAddress") ?? "",
-      sessionToken: searchParams.get("sessionToken") ?? "",
       q: searchParams.get("q") ?? undefined,
       limit: searchParams.get("limit") ?? undefined,
     });
@@ -35,7 +28,7 @@ export async function GET(request: NextRequest) {
       return Response.json({ error: "Invalid parameters" }, { status: 400 });
     }
 
-    await requireModeratorSession(parsed.data.moderatorAddress, parsed.data.sessionToken);
+    await requireModeratorWalletSession(request);
 
     const q = parsed.data.q?.trim() ?? "";
     const guilds = q
