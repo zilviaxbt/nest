@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { usePoll } from "@/lib/hooks/usePoll";
 import { fetchFeeTier } from "../client";
 import type { NestFeeTier } from "../types";
 
@@ -12,7 +13,8 @@ const REFRESH_INTERVAL_MS = 30_000;
  *
  * The USD value of $NEST holdings is re-checked every 30s so the widget can show
  * whether the wallet qualifies for the discounted fee. The server remains the
- * source of truth for the fee actually charged on a quote.
+ * source of truth for the fee actually charged on a quote. Polling runs through
+ * usePoll so a hidden tab doesn't keep hitting the endpoint.
  */
 export function useNestFeeTier(address: string | null | undefined): {
   feeTier: NestFeeTier | null;
@@ -20,38 +22,38 @@ export function useNestFeeTier(address: string | null | undefined): {
 } {
   const [feeTier, setFeeTier] = useState<NestFeeTier | null>(null);
   const [loading, setLoading] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
+  const load = useCallback(() => {
+    abortRef.current?.abort();
     const controller = new AbortController();
-
-    const load = () => {
-      setLoading(true);
-      fetchFeeTier(address ?? null, controller.signal)
-        .then((t) => {
-          if (!cancelled) setFeeTier(t);
-        })
-        .catch(() => {
-          /* keep last known tier on transient failure */
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    };
-
-    load();
-    // Only poll on-chain holdings while a wallet is connected.
-    if (address) {
-      timerRef.current = setInterval(load, REFRESH_INTERVAL_MS);
-    }
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
+    abortRef.current = controller;
+    setLoading(true);
+    fetchFeeTier(address ?? null, controller.signal)
+      .then((t) => {
+        if (!controller.signal.aborted) setFeeTier(t);
+      })
+      .catch(() => {
+        /* keep last known tier on transient failure */
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
   }, [address]);
+
+  // One immediate load (also fires on wallet change); the poll below owns the
+  // 30s cadence.
+  useEffect(() => {
+    load();
+    return () => abortRef.current?.abort();
+  }, [load]);
+
+  // Only poll on-chain holdings while a wallet is connected.
+  usePoll(load, {
+    intervalMs: REFRESH_INTERVAL_MS,
+    immediate: false,
+    enabled: !!address,
+  });
 
   return { feeTier, loading };
 }

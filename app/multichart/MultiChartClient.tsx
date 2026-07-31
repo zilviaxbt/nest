@@ -13,6 +13,7 @@ import {
 } from "@/components/mynest/MultiChartGrid";
 import { tokensFromPools } from "@/components/mynest/WidgetTokenPicker";
 import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
+import { multiChartPollScale } from "@/lib/multichart-poll";
 import { PremiumGate } from "@/components/PremiumGate";
 
 const MyNestGrid = dynamic(
@@ -154,6 +155,10 @@ export function MultiChartClient() {
 
   const defaultLayout = useMemo(() => layoutForCount(count), [count]);
 
+  // Slow every tile's pollers as the desk grows past 9 lanes; offscreen tiles
+  // additionally pause entirely (each cell watches its own viewport).
+  const pollScale = multiChartPollScale(count);
+
   const widgets: GridWidget[] = useMemo(
     () =>
       Array.from({ length: count }, (_, i) => {
@@ -167,12 +172,13 @@ export function MultiChartClient() {
               fallbackSymbol={slot.symbol}
               index={i}
               variant="desk"
+              pollScale={pollScale}
               onChange={(next) => updateSlot(i, next)}
             />
           ),
         };
       }),
-    [count, slots, pools, updateSlot]
+    [count, slots, pools, updateSlot, pollScale]
   );
 
   const countToolbar = (

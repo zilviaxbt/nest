@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import type { Pool } from "@/lib/types";
+import { useInView } from "@/lib/hooks/useInView";
+import { multiChartPollScale } from "@/lib/multichart-poll";
 import { WidgetTokenPicker, tokensFromPools, type WidgetTokenOption } from "./WidgetTokenPicker";
 import { useResolvedPool } from "./useResolvedPool";
 
@@ -69,6 +71,7 @@ export function MultiChartCell({
   fallbackSymbol,
   index,
   variant = "default",
+  pollScale = 1,
   onChange,
   className = "",
 }: {
@@ -77,11 +80,16 @@ export function MultiChartCell({
   fallbackSymbol: string;
   index: number;
   variant?: "default" | "desk";
+  /** Live-refresh interval multiplier from the grid size (see multiChartPollScale). */
+  pollScale?: number;
   onChange: (next: MultiChartSlot) => void;
   className?: string;
 }) {
   const [picked, setPicked] = useState<WidgetTokenOption | null>(null);
   const { resolved, loading, error } = useResolvedPool(assetId || null);
+  // Pause this tile's pollers while it's scrolled offscreen — usePoll only
+  // pauses on tab-hidden, so a 16-tile desk would otherwise poll at full tilt.
+  const { ref: viewRef, inView } = useInView<HTMLDivElement>("120px 0px");
 
   const currentSymbol =
     resolved?.token.asset_type ?? picked?.symbol ?? (fallbackSymbol || "—");
@@ -90,6 +98,7 @@ export function MultiChartCell({
 
   return (
     <div
+      ref={viewRef}
       className={
         (desk
           ? "group relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-md border border-border/70 bg-card/40 shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.08)] backdrop-blur-[2px] transition-[border-color,box-shadow] hover:border-primary/35 hover:shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.16),0_0_0_1px_hsl(var(--primary)/0.08)]"
@@ -153,6 +162,8 @@ export function MultiChartCell({
             compact
             stacked
             overviewCollapsible
+            live={inView}
+            pollScale={pollScale}
             holdersTokenAddress={resolved.token.asset_id}
             baseTokenInfo={{
               assetId: resolved.token.asset_address ?? resolved.token.asset_id,
@@ -264,6 +275,7 @@ export function MultiChartGrid({
   }, [slots, storageKey, storageReady]);
 
   const colClass = useMemo(() => gridColClass(visible), [visible]);
+  const pollScale = multiChartPollScale(visible);
 
   return (
     <div className={`grid h-full min-h-0 grid-cols-1 gap-2 ${colClass}`}>
@@ -275,6 +287,7 @@ export function MultiChartGrid({
           fallbackSymbol={slot.symbol}
           index={i}
           variant={variant}
+          pollScale={pollScale}
           onChange={(next) => {
             setSlots((prev) => {
               const copy = [...prev];

@@ -1,10 +1,15 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import { isPriceStale, PRICE_STALE_MS } from "@/lib/cache-staleness";
+import { usePoll } from "@/lib/hooks/usePoll";
 
 /** Global in-memory 24h price-change cache (percent), shared across components. */
 const cache = new Map<string, number>();
 const inflight = new Map<string, Promise<void>>();
+// Last fetch/seed time per lowercased id — entries older than PRICE_STALE_MS
+// are re-fetched instead of frozen at their first value forever.
+const fetchedAt = new Map<string, number>();
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -31,6 +36,10 @@ async function fetchAndCache(ids: string[]): Promise<void> {
         );
         if (!res.ok) return;
         const data: Record<string, number> = await res.json();
+        // Stamp every requested id — even ones the server had no value for —
+        // so the staleness predicate throttles retries to one per TTL.
+        const now = Date.now();
+        for (const id of chunk) fetchedAt.set(id.toLowerCase(), now);
         for (const [id, value] of Object.entries(data)) {
           if (typeof value === "number" && Number.isFinite(value)) {
             cache.set(id, value);
@@ -75,15 +84,18 @@ function flushPending(): void {
   }
 }
 
-/** Request 24h % changes for IDs not yet cached. Debounced + coalesced. */
+/** Request 24h % changes for IDs not yet cached or gone stale. Debounced + coalesced. */
 export function ensurePriceChanges(ids: string[]): void {
+  const now = Date.now();
   let added = false;
   for (const id of ids) {
     if (!id) continue;
     const lower = id.toLowerCase();
+    // Cached values expire after PRICE_STALE_MS; pool-covered ids are stamped
+    // fresh by hydratePriceChangesFromPools so this stays a no-op for them.
+    const known = cache.has(id) || cache.has(lower);
+    if (known && !isPriceStale(fetchedAt.get(lower), now)) continue;
     if (
-      !cache.has(id) &&
-      !cache.has(lower) &&
       !inflight.has(id) &&
       !inflight.has(lower) &&
       !pendingIds.has(id) &&
@@ -112,10 +124,15 @@ type PoolChangeSeed = {
 /**
  * Seed %24h from pool rows so banner/table skip `/api/price-changes`
  * for tokens Nest already included on `/listed-tokens`.
+ *
+ * Overwrites cached values — pool payloads are the freshest source, and the
+ * old skip-if-cached seeding left this cache frozen at first paint even as
+ * the pools poller refreshed the table rows around it.
  */
 export function hydratePriceChangesFromPools(pools: PoolChangeSeed[]): void {
   if (!Array.isArray(pools) || pools.length === 0) return;
-  let added = false;
+  let changed = false;
+  const now = Date.now();
   for (const p of pools) {
     const pct = p.price_change_24h;
     if (pct == null || !Number.isFinite(Number(pct))) continue;
@@ -123,13 +140,15 @@ export function hydratePriceChangesFromPools(pools: PoolChangeSeed[]): void {
     // Rollup rows price the base (token0) token.
     const id = p.token0_asset_id;
     if (!id) continue;
-    if (!cache.has(id) && !cache.has(id.toLowerCase())) {
+    const lower = id.toLowerCase();
+    fetchedAt.set(lower, now);
+    if (cache.get(id) !== value || cache.get(lower) !== value) {
       cache.set(id, value);
-      cache.set(id.toLowerCase(), value);
-      added = true;
+      cache.set(lower, value);
+      changed = true;
     }
   }
-  if (added) notify();
+  if (changed) notify();
 }
 
 /**
@@ -159,6 +178,11 @@ export function usePriceChanges(assetIds: string[]): Record<string, number> {
       doFetch();
     }
   }, [idsKey, doFetch]);
+
+  // Re-ensure on the staleness cadence so %24h refreshes even when the ids
+  // list never changes. Pool-covered ids are stamped fresh by the pools
+  // poller's hydrate, so this only fetches ids that actually went stale.
+  usePoll(doFetch, { intervalMs: PRICE_STALE_MS, immediate: false });
 
   const result: Record<string, number> = {};
   for (const id of assetIds) {

@@ -18,10 +18,58 @@ let lastError: string | null = null;
 
 const CACHE_TTL_MS = 30_000; // 30s — matches server-side cache TTL
 
+// Check faster than the TTL so a refresh lands shortly after expiry instead of
+// up to a full extra interval later; ticks are no-ops while the cache is fresh.
+const REFRESH_CHECK_MS = 10_000;
+
 type Listener = () => void;
 const listeners = new Set<Listener>();
 function notify() {
   for (const fn of listeners) fn();
+}
+
+// ── Shared background refresh ──────────────────────────────────────────
+// One poller for all subscribers (same pattern as useLiveTrades): while any
+// component is mounted and the tab is visible, re-fetch once the TTL lapses.
+// Without this the screener froze at first paint while trade-flash made it
+// look live.
+let subscriberCount = 0;
+let refreshTimer: ReturnType<typeof setInterval> | null = null;
+// The refresh must satisfy the largest limit any subscriber ever asked for,
+// otherwise a small widget's refresh could shrink the shared list.
+let refreshLimit = 100;
+let lastRefreshAttempt = 0;
+
+function refreshTick() {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  const now = Date.now();
+  if (cachedPools && now - cacheTimestamp < CACHE_TTL_MS) return; // still fresh
+  // Back off failed refreshes to the TTL cadence instead of every check tick.
+  if (now - lastRefreshAttempt < CACHE_TTL_MS) return;
+  lastRefreshAttempt = now;
+  fetchPoolsOnce(refreshLimit).catch(() => {
+    // Keep showing the stale-but-working data; the next TTL lapse retries.
+  });
+}
+
+function startRefresh() {
+  if (!refreshTimer) refreshTimer = setInterval(refreshTick, REFRESH_CHECK_MS);
+}
+
+function stopRefresh() {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
+function onVisibility() {
+  if (document.visibilityState === "visible" && subscriberCount > 0) {
+    refreshTick();
+    startRefresh();
+  } else {
+    stopRefresh();
+  }
 }
 
 function hydrateFromPools(pools: Pool[]): void {
@@ -52,6 +100,7 @@ export function seedPoolsData(pools: Pool[], opts?: { notifyListeners?: boolean 
 }
 
 async function fetchPoolsOnce(limit: number): Promise<Pool[]> {
+  refreshLimit = Math.max(refreshLimit, limit);
   const now = Date.now();
   if (cachedPools && now - cacheTimestamp < CACHE_TTL_MS) {
     return cachedPools;
@@ -80,9 +129,13 @@ async function fetchPoolsOnce(limit: number): Promise<Pool[]> {
     })
     .catch((e: unknown) => {
       // cachedPools / cacheTimestamp stay untouched so the next caller retries
-      // instead of reading a failure back out of the 30s cache.
-      lastError = e instanceof Error ? e.message : "Failed to load";
-      notify();
+      // instead of reading a failure back out of the 30s cache. Only surface
+      // the error when there is nothing to show — a background refresh hiccup
+      // must not flip a populated screener into an error state.
+      if (!cachedPools) {
+        lastError = e instanceof Error ? e.message : "Failed to load";
+        notify();
+      }
       throw e;
     })
     .finally(() => {
@@ -113,15 +166,25 @@ export function usePoolsData(limit = 100): {
       if (mounted.current) setTick((n) => n + 1);
     };
     listeners.add(listener);
+    subscriberCount += 1;
+    if (subscriberCount === 1) {
+      document.addEventListener("visibilitychange", onVisibility);
+      startRefresh();
+    }
     return () => {
       mounted.current = false;
       listeners.delete(listener);
+      subscriberCount = Math.max(0, subscriberCount - 1);
+      if (subscriberCount === 0) {
+        stopRefresh();
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     };
   }, []);
 
   const doFetch = useCallback(() => {
-    // If SSR already seeded, still schedule a background refresh when TTL expires
-    // via the normal fetchPoolsOnce TTL check — but don't block UI.
+    // Even when SSR already seeded, this records the limit and warms the cache;
+    // the shared refresh poller re-fetches once the 30s TTL lapses.
     fetchPoolsOnce(limit).catch(() => {
       // Failure state lives in the shared store; the notify() re-renders us.
     });

@@ -7,7 +7,9 @@ import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { getOrSet } from "@/lib/indexer/cache";
 
 const querySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(5000).optional().default(100),
+  // Cap matches the backend /trades limit — 5,000-row responses were multi-MB
+  // payloads fetched every poll by the Live Feed.
+  limit: z.coerce.number().int().min(1).max(1000).optional().default(100),
   sinceHours: z.coerce.number().positive().max(48).optional(),
 });
 

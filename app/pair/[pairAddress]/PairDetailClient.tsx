@@ -121,6 +121,16 @@ type PairDetailClientProps = {
    * the narrow 2×2 multi-chart grid cells where a side panel would be clipped.
    */
   stacked?: boolean;
+  /**
+   * When false, every live poller for this pair pauses (used for offscreen
+   * multi-chart tiles). Initial data loads on the first flip to true.
+   */
+  live?: boolean;
+  /**
+   * Multiplier applied to the live-refresh intervals. The multi-chart desk
+   * slows its tiles down as the grid grows past 9 lanes.
+   */
+  pollScale?: number;
   /** Override which token address to load holders for (token detail pages). */
   holdersTokenAddress?: string;
   /** Optional base-token metadata (token detail pages). */
@@ -182,6 +192,8 @@ export function PairDetailClient({
   showInsights = false,
   overviewCollapsible = false,
   stacked = false,
+  live = true,
+  pollScale = 1,
   holdersTokenAddress: holdersTokenOverride,
   baseTokenInfo,
 }: PairDetailClientProps) {
@@ -341,18 +353,49 @@ export function PairDetailClient({
     return () => ro.disconnect();
   }, [stacked, compact, overviewCollapsed]);
 
+  // Newest loaded candle time, kept in a ref so fetchCandles' identity doesn't
+  // churn with every candle update (usePoll reads the latest via cbRef anyway).
+  const lastCandleTimeRef = useRef<number | null>(null);
+  useEffect(() => {
+    lastCandleTimeRef.current =
+      candles.length > 0 ? candles[candles.length - 1]!.time : null;
+  }, [candles]);
+
   const fetchCandles = useCallback(async () => {
     try {
-      if (candlesFirstLoad.current) setLoadingCandles(true);
-      // First paint uses the cached BFF path (no live=1); subsequent polls go live.
-      const live = candlesFirstLoad.current ? "" : "&live=1";
+      const firstLoad = candlesFirstLoad.current;
+      const sinceTime = firstLoad ? null : lastCandleTimeRef.current;
+      if (firstLoad) setLoadingCandles(true);
+      // First paint uses the cached BFF path (no live=1) for the full window;
+      // subsequent polls go live and fetch incrementally from the last known
+      // candle (the still-forming bar refreshes too) instead of re-downloading
+      // 1,000 candles every tick.
+      const params = firstLoad
+        ? "&limit=1000"
+        : sinceTime != null
+          ? `&limit=1000&from=${sinceTime}&live=1`
+          : "&limit=1000&live=1";
       const r = await fetch(
-        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${candleInterval}&limit=1000${live}`,
-        candlesFirstLoad.current ? undefined : { cache: "no-store" },
+        `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${candleInterval}${params}`,
+        firstLoad ? undefined : { cache: "no-store" },
       );
       if (r.ok) {
         const data = await r.json();
-        if (Array.isArray(data)) setCandles(data);
+        if (Array.isArray(data)) {
+          if (sinceTime != null) {
+            if (data.length > 0) {
+              // Merge like loadOlderCandles — fresh fetch wins per bucket.
+              setCandles((prev) => {
+                const byT = new Map<number, (typeof prev)[number]>();
+                for (const c of prev) byT.set(c.time, c);
+                for (const c of data) byT.set(c.time, c);
+                return [...byT.values()].sort((a, b) => a.time - b.time);
+              });
+            }
+          } else {
+            setCandles(data);
+          }
+        }
       }
     } catch {
       /* ignore */
@@ -448,11 +491,25 @@ export function PairDetailClient({
     candlesFirstLoad.current = true;
   }, [pool.pool_name, candleInterval]);
 
-  usePoll(fetchCandles, { intervalMs: PAIR_LIVE_MS.candles });
-  usePoll(fetchTrades, { intervalMs: PAIR_LIVE_MS.trades });
-  usePoll(fetchActivity, { intervalMs: PAIR_LIVE_MS.activity });
-  usePoll(fetchStats, { intervalMs: PAIR_LIVE_MS.activity });
-  usePoll(fetchPool, { intervalMs: PAIR_LIVE_MS.pool });
+  // Multi-chart desks stretch the cadence as the grid grows (pollScale ≥ 1).
+  const scaleMs = (ms: number) => Math.round(ms * pollScale);
+
+  // Candles load immediately on mount, pool/interval switch, or tile reveal —
+  // waiting for the poll timer would leave the chart skeleton up for a full
+  // tick. Declared after the first-load reset above so it sees the flag.
+  useEffect(() => {
+    if (live) void fetchCandles();
+  }, [fetchCandles, live]);
+
+  usePoll(fetchCandles, {
+    intervalMs: scaleMs(PAIR_LIVE_MS.candles),
+    immediate: false,
+    enabled: live,
+  });
+  usePoll(fetchTrades, { intervalMs: scaleMs(PAIR_LIVE_MS.trades), enabled: live });
+  usePoll(fetchActivity, { intervalMs: scaleMs(PAIR_LIVE_MS.activity), enabled: live });
+  usePoll(fetchStats, { intervalMs: scaleMs(PAIR_LIVE_MS.activity), enabled: live });
+  usePoll(fetchPool, { intervalMs: scaleMs(PAIR_LIVE_MS.pool), enabled: live });
 
   // Project token for holders = non-quote side (token0 in our DexScreener mapping).
   const holdersTokenAddress =
@@ -605,11 +662,15 @@ export function PairDetailClient({
     }
   }, [assetId0]);
 
-  usePoll(fetchPriceChange, { intervalMs: PAIR_LIVE_MS.priceChange });
+  usePoll(fetchPriceChange, {
+    intervalMs: scaleMs(PAIR_LIVE_MS.priceChange),
+    enabled: live,
+  });
+  // Age tick is render-only (no network) — gate by visibility but don't scale.
   usePoll(() => setAgeTick((n) => n + 1), {
     intervalMs: PAIR_LIVE_MS.ageTick,
     immediate: false,
-    enabled: bottomTab === "swaps",
+    enabled: live && bottomTab === "swaps",
   });
 
   // Shared pair controls (Favorite / Reverse / Fee / address copies) reused by

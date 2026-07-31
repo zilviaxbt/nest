@@ -12,6 +12,7 @@ import {
   tokenAvatarLetter,
 } from "@/lib/format";
 import { useTokenImages } from "@/lib/token-image-cache";
+import { usePriceChanges } from "@/lib/price-change-cache";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import type { Pool, Launch } from "@/lib/types";
 import { TRENDING_TOKENS, type TrendingDef } from "@/lib/trending";
@@ -569,21 +570,10 @@ export default function TrendingClient() {
 
   const images = useTokenImages(allAssetIds);
 
-  /* Fetch 24h price changes */
-  const [priceChanges, setPriceChanges] = useState<Record<string, number>>({});
-  useEffect(() => {
-    if (allAssetIds.length === 0) return;
-    fetch(
-      `/api/price-changes?ids=${allAssetIds.map(encodeURIComponent).join(",")}`
-    )
-      .then((r) => (r.ok ? r.json() : {}))
-      .then((data: unknown) => {
-        if (data && typeof data === "object" && !Array.isArray(data)) {
-          setPriceChanges(data as Record<string, number>);
-        }
-      })
-      .catch(() => {});
-  }, [allAssetIds]);
+  /* 24h price changes — shared module cache (deduped with banner/tables and
+     kept fresh by the pools poller + staleness re-ensure) instead of a private
+     one-shot fetch into local state. */
+  const priceChanges = usePriceChanges(allAssetIds);
 
   /* Launch asset IDs for image fetching */
   const launchAssetIds = useMemo(() => {

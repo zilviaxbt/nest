@@ -330,10 +330,11 @@ export class ApiServer implements ILifecycle {
 
     // Recent trades across all pairs (display-friendly, base/quote-resolved).
     // Optional sinceHours filters to a rolling window (used by Live Feed FLOW).
+    // Capped at 1,000 — the old 5,000 max let one poller pull multi-MB payloads.
     r.get(
       "/trades",
       this.wrap(async (req, res) => {
-        const limit = this.limit(req, 50, 5000);
+        const limit = this.limit(req, 50, 1000);
         const sinceHoursRaw = Number.parseFloat(String(req.query.sinceHours ?? ""));
         const sinceTs =
           Number.isFinite(sinceHoursRaw) && sinceHoursRaw > 0

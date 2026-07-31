@@ -8,7 +8,9 @@ import { tokenDisplayName, formatNumber, encodePoolNameForUrl } from "@/lib/util
 import { useTokenImages } from "@/lib/token-image-cache";
 import { isPoolTrending, isTokenNameTrending } from "@/lib/trending";
 import { shouldReversePair } from "@/lib/pair-reverse";
-import { tradeRowKey } from "@/lib/trade-display";
+import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
+import { flowFetchLimit } from "@/lib/live-feed-flow";
+import { usePoll } from "@/lib/hooks/usePoll";
 import {
   formatTimeAgo,
   formatUsdCompactCents,
@@ -27,18 +29,20 @@ const explorerBase =
   process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
 
 const TABLE_LIMIT = 100;
-const FLOW_FETCH_LIMIT = 5000;
 
-/** Trade size sea creature icon */
+/** Trade size sea creature icon — shared tiers from lib/trade-display so the
+ *  Live Feed matches the pair page instead of hard-coding its own cutoffs. */
 function TradeSizeIcon({ usd }: { usd: number | null }) {
-  if (usd == null || usd === 0) return null;
-  const abs = Math.abs(usd);
-  if (abs < 10)     return <span className="text-[10px] ml-1" title="Shrimp (<$10)">🦐</span>;
-  if (abs < 100)    return <span className="text-[10px] ml-1" title="Small fish (<$100)">🐟</span>;
-  if (abs < 1000)   return <span className="text-[10px] ml-1" title="Fish (<$1K)">🐠</span>;
-  if (abs < 10_000) return <span className="text-[10px] ml-1" title="Dolphin (<$10K)">🐬</span>;
-  if (abs < 100_000) return <span className="text-[10px] ml-1" title="Whale (<$100K)">🐋</span>;
-  return <span className="text-[10px] ml-1" title="Mega Whale (>$100K)">🐋🔥</span>;
+  const tier = tradeSizeTier(usd);
+  if (!tier) return null;
+  return (
+    <span
+      className="text-[10px] ml-1"
+      title={`${tier.label} (≥$${tier.minUsd.toLocaleString()})`}
+    >
+      {tier.emoji}
+    </span>
+  );
 }
 
 function TokenImg({ image, name }: { image?: string | null; name: string }) {
@@ -68,11 +72,6 @@ function TokenImg({ image, name }: { image?: string | null; name: string }) {
   );
 }
 
-/** Build a unique key for a trade row based on its identity, not position */
-function tradeKey(t: Trade): string {
-  return tradeRowKey(t);
-}
-
 export function LiveFeedClient() {
   const [trades, setTrades] = useState<Trade[]>([]);
   const [loading, setLoading] = useState(true);
@@ -86,15 +85,21 @@ export function LiveFeedClient() {
 
   const fetchTrades = useCallback(async () => {
     try {
-      const res = await fetch(`/api/live-trades?limit=${FLOW_FETCH_LIMIT}&sinceHours=24`);
+      // Fetch just enough for the table plus the selected flow window instead
+      // of a fixed 5,000-row multi-MB payload every poll.
+      const limit = flowFetchLimit(flowWindowMs);
+      const res = await fetch(`/api/live-trades?limit=${limit}&sinceHours=24`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
+          // Multi-swap transactions collide on tradeRowKey — dedupe before the
+          // keys reach React (mirrors the pair page's fetchTrades).
+          const rows = dedupeTrades(data);
           // Flash only for new rows that will appear in the table
           if (!isFirstLoad.current) {
             const newFlash = new Set<string>();
-            data.slice(0, TABLE_LIMIT).forEach((t: Trade) => {
-              const k = tradeKey(t);
+            rows.slice(0, TABLE_LIMIT).forEach((t: Trade) => {
+              const k = tradeRowKey(t);
               if (!knownKeysRef.current.has(k)) {
                 newFlash.add(k);
               }
@@ -105,27 +110,25 @@ export function LiveFeedClient() {
             }
           }
           const nextKeys = new Set<string>();
-          data.slice(0, TABLE_LIMIT).forEach((t: Trade) => nextKeys.add(tradeKey(t)));
+          rows.slice(0, TABLE_LIMIT).forEach((t: Trade) => nextKeys.add(tradeRowKey(t)));
           knownKeysRef.current = nextKeys;
           isFirstLoad.current = false;
 
-          setTrades(data);
+          setTrades(rows);
         }
       }
     } catch { /* ignore */ }
     setLoading(false);
-  }, []);
+  }, [flowWindowMs]);
 
+  // Fetch on mount and whenever the flow window resizes the fetch; the poll
+  // below owns the steady-state cadence.
   useEffect(() => {
-    fetchTrades();
+    void fetchTrades();
   }, [fetchTrades]);
 
-  // Auto-refresh every 10 seconds
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const id = setInterval(fetchTrades, 10_000);
-    return () => clearInterval(id);
-  }, [autoRefresh, fetchTrades]);
+  // Auto-refresh every 10 seconds — pauses while the tab is hidden.
+  usePoll(fetchTrades, { intervalMs: 10_000, immediate: false, enabled: autoRefresh });
 
   // Collect unique asset IDs from table rows (visible set)
   const assetIds = useMemo(() => {
@@ -213,7 +216,7 @@ export function LiveFeedClient() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/40">
-                {tableTrades.map((t, i) => {
+                {tableTrades.map((t) => {
                   const ext = t as Trade & Record<string, unknown>;
                   const rawAmt0 = toFiniteNumber(t.swap_token_0_amt);
                   const rawAmt1 = toFiniteNumber(t.swap_token_1_amt);
@@ -250,11 +253,13 @@ export function LiveFeedClient() {
                     return sign + formatNumber(abs);
                   };
 
-                  const rowKey = tradeKey(t);
+                  // Rows are deduped in fetchTrades, so the identity key is
+                  // unique — index keys made every row remount on each poll.
+                  const rowKey = tradeRowKey(t);
                   const isNew = flashKeys.has(rowKey);
 
                   return (
-                    <tr key={`${txHash}-${i}`} className={isNew ? "animate-trade-flash" : ""}>
+                    <tr key={rowKey} className={isNew ? "animate-trade-flash" : ""}>
                       <td className="px-4 py-2.5 text-muted-foreground whitespace-nowrap">
                         {t.created_at ? formatTimeAgo(t.created_at) : "—"}
                       </td>

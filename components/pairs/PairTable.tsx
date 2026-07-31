@@ -247,7 +247,9 @@ export function PairTable({
 
   // ── Live trade flash: shared poller (same feed as LatestTradeWidget) ──
   const liveTrades = useLiveTrades();
-  const [flashCounters, setFlashCounters] = useState<Record<string, number>>({});
+  // Pools whose flash animation is currently running; entries are removed by
+  // the row's onAnimationEnd so the next trade can re-trigger the animation.
+  const [flashPools, setFlashPools] = useState<Set<string>>(new Set());
   const knownTradeKeysRef = useRef<Set<string>>(new Set());
   const isFirstTradeLoad = useRef(true);
 
@@ -263,11 +265,9 @@ export function PairTable({
         }
       }
       if (newPools.size > 0) {
-        setFlashCounters((prev) => {
-          const next = { ...prev };
-          for (const pn of newPools) {
-            next[pn] = (next[pn] || 0) + 1;
-          }
+        setFlashPools((prev) => {
+          const next = new Set(prev);
+          for (const pn of newPools) next.add(pn);
           return next;
         });
       }
@@ -404,10 +404,28 @@ export function PairTable({
             const graduated = lpStatus0 === "Finished" || lpStatus1 === "Finished";
             const onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
 
+            const flashing = flashPools.has(pool.pool_name);
+
             return (
               <tr
-                key={`${rowKey}-${flashCounters[pool.pool_name] || 0}`}
-                className={`group ${flashCounters[pool.pool_name] ? "animate-trade-flash" : ""}`}
+                // Stable key + class toggle: baking the flash counter into the
+                // key remounted the whole row (incl. both token Images) on
+                // every live trade just to restart a CSS animation.
+                key={rowKey}
+                className={`group ${flashing ? "animate-trade-flash" : ""}`}
+                onAnimationEnd={
+                  flashing
+                    ? (e) => {
+                        if (e.animationName !== "trade-flash") return;
+                        setFlashPools((prev) => {
+                          if (!prev.has(pool.pool_name)) return prev;
+                          const next = new Set(prev);
+                          next.delete(pool.pool_name);
+                          return next;
+                        });
+                      }
+                    : undefined
+                }
               >
                 <td className={`px-2 ${tdPadY} text-muted-foreground/50 tabular-nums whitespace-nowrap`}>{idx + 1}</td>
                 <td className={`px-1 ${tdPadY} text-center whitespace-nowrap`}>

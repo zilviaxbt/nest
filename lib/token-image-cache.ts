@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import { isPriceStale, PRICE_STALE_MS } from "@/lib/cache-staleness";
+import { usePoll } from "@/lib/hooks/usePoll";
 
 // ── Types ──────────────────────────────────────────────────────────────
 export type TokenImgInfo = {
@@ -15,6 +17,9 @@ export type TokenImgInfo = {
 // ── Global in-memory cache (persists across client-side navigations) ──
 const cache = new Map<string, TokenImgInfo>();
 const inflight = new Map<string, Promise<void>>();
+// Last fetch/seed time per lowercased id — price fields go stale after
+// PRICE_STALE_MS and get re-fetched; images themselves never expire.
+const priceFetchedAt = new Map<string, number>();
 
 // Listeners that get notified when new data arrives
 type Listener = () => void;
@@ -44,11 +49,20 @@ async function fetchAndCache(ids: string[]): Promise<void> {
         );
         if (!res.ok) return;
         const data: Record<string, TokenImgInfo> = await res.json();
+        // Stamp every requested id — even ones the server had nothing for — so
+        // the staleness predicate throttles retries to one attempt per TTL.
+        const now = Date.now();
+        for (const id of chunk) priceFetchedAt.set(id.toLowerCase(), now);
         for (const [id, info] of Object.entries(data)) {
           // Cache rows with images (or price data). Skip caching image-less rows so
           // DexScreener / backend backfill can populate logos on a later pass.
           if (info.image || info.price_usd != null) {
-            cache.set(id, info);
+            // Images are immortal: a price-only refresh must not drop a logo.
+            const existing = cache.get(id) ?? cache.get(id.toLowerCase());
+            cache.set(
+              id,
+              existing ? { ...info, image: info.image ?? existing.image ?? null } : info,
+            );
           }
         }
         notify();
@@ -77,16 +91,40 @@ type PoolLogoSeed = {
 /**
  * Seed the image cache from pool rows so components don't re-hit
  * `/api/token-images` for logos/prices Nest already returned.
+ *
+ * Pool payloads are the freshest price source, so on refresh they OVERWRITE
+ * cached price fields — the old skip-if-cached seeding meant the pools poller
+ * fixed table rows while the fallback caches stayed frozen at first paint.
+ * Images are immortal: a missing pool image never clears a known logo.
  */
 export function hydrateTokenImagesFromPools(pools: PoolLogoSeed[]): void {
   if (!Array.isArray(pools) || pools.length === 0) return;
-  let added = false;
+  let changed = false;
+  const now = Date.now();
   const put = (id: string, info: TokenImgInfo) => {
     const lower = id.toLowerCase();
-    if (cache.has(id) || cache.has(lower)) return;
-    cache.set(id, info);
-    if (lower !== id) cache.set(lower, info);
-    added = true;
+    const existing = cache.get(id) ?? cache.get(lower);
+    const next: TokenImgInfo = existing
+      ? {
+          ...existing,
+          image: info.image ?? existing.image ?? null,
+          // token1 seeds carry no price — never null-out a cached one.
+          price_usd: info.price_usd ?? existing.price_usd ?? null,
+          asset_address: existing.asset_address ?? info.asset_address ?? null,
+        }
+      : info;
+    if (info.price_usd != null) priceFetchedAt.set(lower, now);
+    if (
+      existing &&
+      existing.image === next.image &&
+      existing.price_usd === next.price_usd &&
+      existing.asset_address === next.asset_address
+    ) {
+      return; // identical — skip the notify-triggering write
+    }
+    cache.set(id, next);
+    if (lower !== id) cache.set(lower, next);
+    changed = true;
   };
   for (const p of pools) {
     const id0 = p.token0_asset_id;
@@ -106,7 +144,7 @@ export function hydrateTokenImagesFromPools(pools: PoolLogoSeed[]): void {
       });
     }
   }
-  if (added) notify();
+  if (changed) notify();
 }
 
 // ── Debounce buffer: coalesce rapid ensureTokenImages calls ──────────
@@ -135,13 +173,17 @@ function flushPending(): void {
  *  Calls are debounced (150ms) to coalesce rapid successive calls into
  *  fewer, larger batches — prevents the 20+ request spam from launches page. */
 export function ensureTokenImages(ids: string[]): void {
+  const now = Date.now();
   let added = false;
   for (const id of ids) {
     if (!id) continue;
     const lower = id.toLowerCase();
+    // Cached entries still need a refetch once their price data goes stale;
+    // pool-covered tokens are stamped fresh by hydrateTokenImagesFromPools so
+    // this stays a no-op for them.
+    const known = cache.has(id) || cache.has(lower);
+    if (known && !isPriceStale(priceFetchedAt.get(lower), now)) continue;
     if (
-      !cache.has(id) &&
-      !cache.has(lower) &&
       !inflight.has(id) &&
       !inflight.has(lower) &&
       !pendingIds.has(id) &&
@@ -191,6 +233,12 @@ export function useTokenImages(
       doFetch();
     }
   }, [idsKey, doFetch]);
+
+  // Re-ensure on the staleness cadence so price fields refresh even when the
+  // ids list never changes (static screeners). Tokens covered by the pools
+  // payload are refreshed sooner via hydrateTokenImagesFromPools, which stamps
+  // them fresh — for those this tick is a no-op.
+  usePoll(doFetch, { intervalMs: PRICE_STALE_MS, immediate: false });
 
   // Build result from cache
   const result: Record<string, TokenImgInfo> = {};

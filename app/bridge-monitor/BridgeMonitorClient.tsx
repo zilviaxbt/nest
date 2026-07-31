@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import type { BridgeTx } from "@/lib/types";
+import { usePoll } from "@/lib/hooks/usePoll";
 import { knownTokenLogo } from "@/lib/known-token-logos";
 import {
   formatTimeAgo,
@@ -298,11 +299,8 @@ export function BridgeMonitorClient() {
     fetchBridgeTxs();
   }, [fetchBridgeTxs]);
 
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const id = setInterval(fetchBridgeTxs, 15_000);
-    return () => clearInterval(id);
-  }, [autoRefresh, fetchBridgeTxs]);
+  // Auto-refresh every 15s — pauses while the tab is hidden.
+  usePoll(fetchBridgeTxs, { intervalMs: 15_000, immediate: false, enabled: autoRefresh });
 
   const filtered = useMemo(() => {
     const q = tokenQuery.trim().toLowerCase();
