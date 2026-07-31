@@ -386,6 +386,42 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_token_balances_rank ON token_balances(token, balance DESC);
       CREATE INDEX IF NOT EXISTS idx_token_balances_wallet ON token_balances(address, balance DESC);
 
+      -- ERC-721 transfers (4-topic Transfer logs). token_id is TEXT: ids are
+      -- uint256 and routinely exceed SQLite's integer range.
+      CREATE TABLE IF NOT EXISTS nft_transfers (
+        tx_hash       TEXT NOT NULL,
+        log_index     INTEGER NOT NULL,
+        block_number  INTEGER NOT NULL,
+        ts            INTEGER NOT NULL,
+        contract      TEXT NOT NULL,
+        token_id      TEXT NOT NULL,
+        from_addr     TEXT NOT NULL,
+        to_addr       TEXT NOT NULL,
+        PRIMARY KEY (tx_hash, log_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_nft_tr_token ON nft_transfers(contract, token_id);
+      CREATE INDEX IF NOT EXISTS idx_nft_tr_to ON nft_transfers(to_addr);
+      CREATE INDEX IF NOT EXISTS idx_nft_tr_from ON nft_transfers(from_addr);
+      CREATE INDEX IF NOT EXISTS idx_nft_tr_contract_block ON nft_transfers(contract, block_number DESC);
+
+      -- Current owner per (contract, token_id), latest-wins by (block, log_index)
+      -- — same coalescing rule the DEX side uses; stale writes are rejected by the
+      -- upsert guard. A burned token's owner is the burn address (honest data).
+      -- token_uri/image_url are lazily resolved on read and cached here.
+      CREATE TABLE IF NOT EXISTS nft_tokens (
+        contract            TEXT NOT NULL,
+        token_id            TEXT NOT NULL,
+        owner               TEXT NOT NULL,
+        last_block          INTEGER NOT NULL,
+        last_log_index      INTEGER NOT NULL,
+        last_ts             INTEGER NOT NULL,
+        token_uri           TEXT,
+        image_url           TEXT,
+        metadata_fetched_ts INTEGER,
+        PRIMARY KEY (contract, token_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_nft_tokens_owner ON nft_tokens(owner, last_block DESC);
+
       CREATE TABLE IF NOT EXISTS native_transfers (
         tx_hash       TEXT PRIMARY KEY,
         block_number  INTEGER NOT NULL,

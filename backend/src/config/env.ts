@@ -280,7 +280,10 @@ export function loadConfig(): LoadConfigResult {
       enabled: parseBoolean("EXPLORER_ENABLED", true),
       coreIndexerEnabled: parseBoolean("EXPLORER_CORE_INDEXER_ENABLED", false),
       internalTracesEnabled: parseBoolean("EXPLORER_INTERNAL_TRACES_ENABLED", false),
-      nftEnabled: parseBoolean("EXPLORER_NFT_ENABLED", false),
+      // ON by default: NFTs are a first-party feature (live ERC-721 decode +
+      // log-derived backfill + wallet/collection endpoints). Kept as a kill
+      // switch — false stops NFT writes, the backfiller and the endpoints.
+      nftEnabled: parseBoolean("EXPLORER_NFT_ENABLED", true),
       readContractEnabled: parseBoolean("EXPLORER_READ_CONTRACT_ENABLED", false),
       writeContractEnabled: parseBoolean("EXPLORER_WRITE_CONTRACT_ENABLED", false),
       nativeSymbol: optionalString("NATIVE_CURRENCY_SYMBOL") ?? "ETH",

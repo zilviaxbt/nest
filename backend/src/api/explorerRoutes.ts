@@ -133,6 +133,17 @@ export function createExplorerRouter(
     res.json(await service.addressTokens(a, limitOf(req, 50, 200)));
   }));
 
+  // Wallet NFT gallery, newest-acquired first: { items: NftItem[], total }.
+  // limit/offset paging (the DTO carries a total, unlike the cursor lists).
+  // With EXPLORER_NFT_ENABLED off this serves an empty list (kill switch).
+  r.get("/addresses/:address/nfts", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const rawOffset = Number.parseInt(String(req.query.offset ?? ""), 10);
+    const offset = Number.isNaN(rawOffset) || rawOffset < 0 ? 0 : Math.min(rawOffset, 10_000);
+    res.json(await service.addressNfts(a, limitOf(req, 24, 100), offset));
+  }));
+
   r.get("/addresses/:address/graph", wrap(async (req, res) => {
     const a = requireAddress(req, res);
     if (!a) return;
@@ -179,6 +190,21 @@ export function createExplorerRouter(
     const a = requireAddress(req, res);
     if (!a) return;
     res.json(await service.tokenBubbleMap(a, { maxNodes: limitOf(req, 60, 150) }));
+  }));
+
+  // ERC-721 collection overview (holder/token/transfer counts + name/symbol).
+  r.get("/nft-collections/:address", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const c = await service.nftCollection(a);
+    if (!c) return res.status(404).json({ error: "nft collection not found" });
+    return res.json(c);
+  }));
+
+  r.get("/nft-collections/:address/transfers", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.nftCollectionTransfers(a, limitOf(req, 25, 100), cursorOf(req)));
   }));
 
   r.get("/contracts/:address", wrap(async (req, res) => {

@@ -13,6 +13,7 @@ import type {
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
+  StoredNftTransfer,
   StoredTokenTransfer,
   StoredTransaction,
 } from "../../types";
@@ -64,6 +65,12 @@ export interface CoreIndexerConfig {
   /** Whether to resolve bytecode hash / proxy status for new contracts. */
   readonly resolveBytecode: boolean;
   /**
+   * Emit nft_transfers + nft_tokens ownership rows for 4-topic (ERC-721)
+   * Transfer logs. Kill switch (EXPLORER_NFT_ENABLED); the raw log row is
+   * stored either way.
+   */
+  readonly nftEnabled?: boolean;
+  /**
    * Fetch real per-block receipts on the window ingest paths (live + history)
    * instead of synthesizing them from range logs, so status/gasUsed/fee land at
    * ingest time. Off (default) is the hosted-RPC mode: per-block receipts are so
@@ -89,6 +96,7 @@ export interface DecodedBlock {
   transactions: StoredTransaction[];
   logs: StoredLog[];
   tokenTransfers: StoredTokenTransfer[];
+  nftTransfers: StoredNftTransfer[];
   nativeTransfers: StoredNativeTransfer[];
   contractCreations: StoredContractCreation[];
 }
@@ -739,6 +747,7 @@ export class CoreIndexer implements ILifecycle {
     const transactions: StoredTransaction[] = [];
     const logs: StoredLog[] = [];
     const tokenTransfers: StoredTokenTransfer[] = [];
+    const nftTransfers: StoredNftTransfer[] = [];
     const nativeTransfers: StoredNativeTransfer[] = [];
     const contractCreations: StoredContractCreation[] = [];
 
@@ -798,7 +807,23 @@ export class CoreIndexer implements ILifecycle {
               txTokenTransfers++;
               blockTokenTransfers++;
             } else if (tFrom && tTo && topics.length === 4) {
-              decodedJson = JSON.stringify({ from: tFrom, to: tTo, tokenId: decodeUint("0x" + (topics[3] ?? "").slice(2)) });
+              // ERC-721: tokenId is the 4th (indexed) topic. Mints (from == zero)
+              // and burns (to == zero/dead) are ordinary transfers here — a burned
+              // token's owner becomes the burn address (honest data).
+              const tokenId = decodeUint(topics[3] ?? "0x");
+              decodedJson = JSON.stringify({ from: tFrom, to: tTo, tokenId });
+              if (this.config.nftEnabled) {
+                nftTransfers.push({
+                  txHash: tx.hash.toLowerCase(),
+                  logIndex: log.index,
+                  blockNumber: block.number,
+                  ts,
+                  contract: log.address.toLowerCase(),
+                  tokenId,
+                  from: tFrom,
+                  to: tTo,
+                });
+              }
             }
           } else if (topic0 === APPROVAL_TOPIC) {
             eventName = "Approval";
@@ -907,6 +932,7 @@ export class CoreIndexer implements ILifecycle {
       transactions,
       logs,
       tokenTransfers,
+      nftTransfers,
       nativeTransfers,
       contractCreations,
     };
@@ -995,6 +1021,7 @@ export class CoreIndexer implements ILifecycle {
     const allTxs: StoredTransaction[] = [];
     const allLogs: StoredLog[] = [];
     const allTransfers: StoredTokenTransfer[] = [];
+    const allNft: StoredNftTransfer[] = [];
     const allNative: StoredNativeTransfer[] = [];
     const allCc: StoredContractCreation[] = [];
 
@@ -1030,6 +1057,7 @@ export class CoreIndexer implements ILifecycle {
       for (const tx of d.transactions) allTxs.push(tx);
       for (const l of d.logs) allLogs.push(l);
       for (const t of d.tokenTransfers) allTransfers.push(t);
+      for (const n of d.nftTransfers) allNft.push(n);
       for (const nt of d.nativeTransfers) allNative.push(nt);
       for (const cc of d.contractCreations) allCc.push(cc);
 
@@ -1052,6 +1080,7 @@ export class CoreIndexer implements ILifecycle {
     await repos.transactions.upsertMany(allTxs);
     await repos.logs.upsertMany(allLogs);
     await repos.tokenTransfers.upsertMany(allTransfers);
+    await repos.nft.upsertTransfers(allNft);
     await repos.nativeTransfers.upsertMany(allNative);
     await repos.contractCreations.upsertMany(allCc);
     await repos.blocks.upsertMany(allBlocks);

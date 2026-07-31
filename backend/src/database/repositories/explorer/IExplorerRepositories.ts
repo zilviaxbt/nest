@@ -7,15 +7,19 @@ import type {
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
+  StoredNftToken,
+  StoredNftTransfer,
   StoredTokenTransfer,
   StoredTransaction,
 } from "../../../types";
 import type { AddressTouch } from "./AddressRepository";
+import type { NftCollectionStats, NftTransferLogRow } from "./NftRepository";
 import type { TxDirection, TxReceiptData } from "./TransactionRepository";
 import type { HolderBalance } from "./TokenTransferRepository";
 
 export type { AddressTouch } from "./AddressRepository";
 export type { HolderBalance } from "./TokenTransferRepository";
+export type { NftCollectionStats, NftTransferLogRow } from "./NftRepository";
 export type { TxDirection, TxReceiptData } from "./TransactionRepository";
 
 /**
@@ -103,6 +107,44 @@ export interface ITokenTransferRepository {
   walletTokens(address: string, limit: number): Promise<HolderBalance[]>;
   /** Earliest inbound transfer of `token` per recipient (for bundling analysis). */
   firstInboundByToken(token: string, limit: number): Promise<FirstInboundTransfer[]>;
+}
+
+/**
+ * ERC-721 store: append-only nft_transfers + derived nft_tokens ownership,
+ * maintained latest-wins by (block, logIndex). All writes idempotent, so live
+ * re-ingest and backfill re-runs over the same logs are safe.
+ */
+export interface INftRepository {
+  /** Insert transfers and apply coalesced latest-wins ownership upserts. */
+  upsertTransfers(rows: StoredNftTransfer[]): Promise<void>;
+  transfersByContract(
+    contract: string,
+    limit: number,
+    beforeBlock?: number,
+  ): Promise<StoredNftTransfer[]>;
+  /** A wallet's tokens, newest-acquired first (paged by limit/offset). */
+  tokensByOwner(owner: string, limit: number, offset?: number): Promise<StoredNftToken[]>;
+  countByOwner(owner: string): Promise<number>;
+  getToken(contract: string, tokenId: string): Promise<StoredNftToken | undefined>;
+  /** Cache lazily-resolved metadata (tokenURI + display image) on the token row. */
+  setMetadata(
+    contract: string,
+    tokenId: string,
+    tokenUri: string | null,
+    imageUrl: string | null,
+    fetchedTs: number,
+  ): Promise<void>;
+  /** Holder/token/transfer counts (holders exclude burn addresses). */
+  collectionStats(contract: string): Promise<NftCollectionStats>;
+  /** Whether the contract has any tracked ERC-721 tokens (tokenStandard chip). */
+  hasActivity(contract: string): Promise<boolean>;
+  count(): Promise<number>;
+  /** Stored 4-topic Transfer logs in [fromBlock, toBlock] (backfill source — no RPC). */
+  transferLogsInRange(
+    topic0: string,
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<NftTransferLogRow[]>;
 }
 
 export interface INativeTransferRepository {
@@ -196,6 +238,7 @@ export interface IExplorerRepositories {
   readonly transactions: ITransactionRepository;
   readonly logs: ILogRepository;
   readonly tokenTransfers: ITokenTransferRepository;
+  readonly nft: INftRepository;
   readonly nativeTransfers: INativeTransferRepository;
   readonly contractCreations: IContractCreationRepository;
   readonly relationships: IRelationshipRepository;

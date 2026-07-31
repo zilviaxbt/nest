@@ -67,6 +67,7 @@ import {
   PairHourlyBackfiller,
   PairHourlyPruner,
   FeeTierBackfiller,
+  NftBackfiller,
   SupplyBackfiller,
   SwapArchiveBackfiller,
   SwapPruner,
@@ -410,6 +411,7 @@ export class Application {
           blockConcurrency: config.explorer.blockConcurrency,
           maxLagBlocks: config.explorer.maxLagBlocks,
           resolveBytecode: config.explorer.resolveBytecode,
+          nftEnabled: config.explorer.nftEnabled,
           liveReceipts: config.explorer.liveReceipts,
           onHistoryRangePersisted: (from, to) =>
             this.relationshipAggregator!.aggregateRange(from, to),
@@ -712,6 +714,27 @@ export class Application {
           ...(launchBackfiller ? [launchBackfiller] : []),
         ]
       : [];
+    // Derives ALL historical ERC-721 ownership from the logs already stored by
+    // the core indexer (no RPC), then stops — the live path keeps it current.
+    // Runs only where the explorer ingestion runs, behind the NFT kill switch.
+    const nftBackfiller =
+      config.explorer.coreIndexerEnabled && config.explorer.nftEnabled
+        ? new NftBackfiller(
+            explorerRepos,
+            this.client,
+            {
+              enabled: true,
+              chunkBlocks: 2_000,
+              pauseMs: 200,
+              // Same operating window the receipt enricher uses: while live
+              // catch-up is beyond it, the walk yields.
+              maxLagBlocks: config.explorer.receiptBackfillMaxLagBlocks,
+              gateSleepMs: 5_000,
+            },
+            this.logger,
+          )
+        : undefined;
+
     // Full-block explorer ingestion — its own process (or part of "all") so it
     // can track the sub-second block head without competing with the DEX poller.
     const explorerStartables: ILifecycle[] = runExplorer
@@ -720,6 +743,7 @@ export class Application {
           ...(this.relationshipAggregator ? [this.relationshipAggregator] : []),
           ...(this.receiptEnricher ? [this.receiptEnricher] : []),
           ...(this.addressBackfiller && this.coreIndexer ? [this.addressBackfiller] : []),
+          ...(nftBackfiller ? [nftBackfiller] : []),
         ]
       : [];
 

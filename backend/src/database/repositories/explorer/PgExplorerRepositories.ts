@@ -9,6 +9,8 @@ import type {
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
+  StoredNftToken,
+  StoredNftTransfer,
   StoredTokenTransfer,
   StoredTransaction,
 } from "../../../types";
@@ -19,11 +21,14 @@ import type {
   HolderBalance,
   IExplorerMeta,
   IExplorerRepositories,
+  NftCollectionStats,
+  NftTransferLogRow,
   RelTransferAgg,
   RelTxAgg,
   TxDirection,
   TxReceiptData,
 } from "./IExplorerRepositories";
+import { coalesceNftOwnership, NFT_BURN_ADDRESSES } from "./NftRepository";
 
 const MAX_HI = Number.MAX_SAFE_INTEGER;
 const PG_PARAM_LIMIT = 60000;
@@ -726,6 +731,195 @@ class PgTokenTransferRepository {
   }
 }
 
+interface NftTransferRow {
+  tx_hash: string;
+  log_index: number;
+  block_number: number;
+  ts: number;
+  contract: string;
+  token_id: string;
+  from_addr: string;
+  to_addr: string;
+}
+function toNftTransfer(r: NftTransferRow): StoredNftTransfer {
+  return {
+    txHash: r.tx_hash,
+    logIndex: r.log_index,
+    blockNumber: Number(r.block_number),
+    ts: Number(r.ts),
+    contract: r.contract,
+    tokenId: r.token_id,
+    from: r.from_addr,
+    to: r.to_addr,
+  };
+}
+
+interface NftTokenRow {
+  contract: string;
+  token_id: string;
+  owner: string;
+  last_block: number;
+  last_log_index: number;
+  last_ts: number;
+  token_uri: string | null;
+  image_url: string | null;
+  metadata_fetched_ts: number | null;
+}
+function toNftToken(r: NftTokenRow): StoredNftToken {
+  return {
+    contract: r.contract,
+    tokenId: r.token_id,
+    owner: r.owner,
+    lastBlock: Number(r.last_block),
+    lastLogIndex: Number(r.last_log_index),
+    lastTs: Number(r.last_ts),
+    tokenUri: r.token_uri,
+    imageUrl: r.image_url,
+    metadataFetchedTs: r.metadata_fetched_ts == null ? null : Number(r.metadata_fetched_ts),
+  };
+}
+
+class PgNftRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+  public async upsertTransfers(rows: StoredNftTransfer[]): Promise<void> {
+    if (!rows.length) return;
+    await this.batch(async (exec) => {
+      await bulkInsert(
+        exec,
+        "nft_transfers",
+        ["tx_hash", "log_index", "block_number", "ts", "contract", "token_id", "from_addr", "to_addr"],
+        rows.map((r) => [r.txHash, r.logIndex, r.blockNumber, r.ts, r.contract, r.tokenId, r.from, r.to]),
+        `ON CONFLICT(tx_hash, log_index) DO NOTHING`,
+      );
+      // One ownership tuple per (contract, token_id) — a single INSERT ... ON
+      // CONFLICT must not hit the same conflict target twice — with a latest-wins
+      // guard so a stale (older block/log_index) write can never regress an owner.
+      await bulkInsert(
+        exec,
+        "nft_tokens",
+        ["contract", "token_id", "owner", "last_block", "last_log_index", "last_ts"],
+        coalesceNftOwnership(rows).map((r) => [
+          r.contract, r.tokenId, r.to, r.blockNumber, r.logIndex, r.ts,
+        ]),
+        `ON CONFLICT(contract, token_id) DO UPDATE SET
+          owner = excluded.owner,
+          last_block = excluded.last_block,
+          last_log_index = excluded.last_log_index,
+          last_ts = excluded.last_ts
+        WHERE excluded.last_block > nft_tokens.last_block
+           OR (excluded.last_block = nft_tokens.last_block
+               AND excluded.last_log_index >= nft_tokens.last_log_index)`,
+      );
+    });
+  }
+  public async transfersByContract(
+    contract: string,
+    limit: number,
+    before = MAX_HI,
+  ): Promise<StoredNftTransfer[]> {
+    const { rows } = await this.exec.query<NftTransferRow>(
+      `SELECT * FROM nft_transfers WHERE contract=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
+      [contract.toLowerCase(), before, limit],
+    );
+    return rows.map(toNftTransfer);
+  }
+  public async tokensByOwner(owner: string, limit: number, offset = 0): Promise<StoredNftToken[]> {
+    const { rows } = await this.exec.query<NftTokenRow>(
+      `SELECT * FROM nft_tokens WHERE owner=$1 ORDER BY last_block DESC, last_log_index DESC LIMIT $2 OFFSET $3`,
+      [owner.toLowerCase(), limit, offset],
+    );
+    return rows.map(toNftToken);
+  }
+  public async countByOwner(owner: string): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM nft_tokens WHERE owner=$1`,
+      [owner.toLowerCase()],
+    );
+    return Number(rows[0]?.c ?? 0);
+  }
+  public async getToken(contract: string, tokenId: string): Promise<StoredNftToken | undefined> {
+    const { rows } = await this.exec.query<NftTokenRow>(
+      `SELECT * FROM nft_tokens WHERE contract=$1 AND token_id=$2`,
+      [contract.toLowerCase(), tokenId],
+    );
+    return rows[0] ? toNftToken(rows[0]) : undefined;
+  }
+  public async setMetadata(
+    contract: string,
+    tokenId: string,
+    tokenUri: string | null,
+    imageUrl: string | null,
+    fetchedTs: number,
+  ): Promise<void> {
+    await this.exec.query(
+      `UPDATE nft_tokens SET token_uri=$3, image_url=$4, metadata_fetched_ts=$5 WHERE contract=$1 AND token_id=$2`,
+      [contract.toLowerCase(), tokenId, tokenUri, imageUrl, fetchedTs],
+    );
+  }
+  public async collectionStats(contract: string): Promise<NftCollectionStats> {
+    const c = contract.toLowerCase();
+    // Burn addresses never count as holders; burned tokens still count as tokens.
+    const [holders, tokens, transfers] = await Promise.all([
+      this.exec.query<{ c: number }>(
+        `SELECT COUNT(DISTINCT owner) AS c FROM nft_tokens WHERE contract=$1 AND owner <> ALL($2)`,
+        [c, [...NFT_BURN_ADDRESSES]],
+      ),
+      this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM nft_tokens WHERE contract=$1`, [c]),
+      this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM nft_transfers WHERE contract=$1`, [c]),
+    ]);
+    return {
+      holderCount: Number(holders.rows[0]?.c ?? 0),
+      tokenCount: Number(tokens.rows[0]?.c ?? 0),
+      transferCount: Number(transfers.rows[0]?.c ?? 0),
+    };
+  }
+  public async hasActivity(contract: string): Promise<boolean> {
+    const { rows } = await this.exec.query<{ one: number }>(
+      `SELECT 1 AS one FROM nft_tokens WHERE contract=$1 LIMIT 1`,
+      [contract.toLowerCase()],
+    );
+    return rows.length > 0;
+  }
+  public async count(): Promise<number> {
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "nft_transfers", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM nft_transfers`);
+      return rows[0].c;
+    });
+  }
+  public async transferLogsInRange(
+    topic0: string,
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<NftTransferLogRow[]> {
+    const { rows } = await this.exec.query<{
+      tx_hash: string;
+      log_index: number;
+      block_number: number;
+      ts: number;
+      address: string;
+      topic1: string | null;
+      topic2: string | null;
+      topic3: string | null;
+    }>(
+      `SELECT tx_hash, log_index, block_number, ts, address, topic1, topic2, topic3
+       FROM logs
+       WHERE topic0=$1 AND topic3 IS NOT NULL AND block_number BETWEEN $2 AND $3`,
+      [topic0, fromBlock, toBlock],
+    );
+    return rows.map((r) => ({
+      txHash: r.tx_hash,
+      logIndex: r.log_index,
+      blockNumber: Number(r.block_number),
+      ts: Number(r.ts),
+      address: r.address,
+      topic1: r.topic1,
+      topic2: r.topic2,
+      topic3: r.topic3,
+    }));
+  }
+}
+
 class PgNativeTransferRepository {
   constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
   public async upsertMany(rows: StoredNativeTransfer[]): Promise<void> {
@@ -1165,6 +1359,7 @@ function buildSet(exec: PgExecutor, batch: Batch): Omit<IExplorerRepositories, "
     transactions: new PgTransactionRepository(exec, batch),
     logs: new PgLogRepository(exec, batch),
     tokenTransfers: new PgTokenTransferRepository(exec, batch),
+    nft: new PgNftRepository(exec, batch),
     nativeTransfers: new PgNativeTransferRepository(exec, batch),
     contractCreations: new PgContractCreationRepository(exec, batch),
     relationships: new PgRelationshipRepository(exec, batch),

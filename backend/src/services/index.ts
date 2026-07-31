@@ -27,5 +27,6 @@ export * from "./TraderBackfiller";
 export * from "./SwapArchiveBackfiller";
 export * from "./TokenListingService";
 export * from "./ExplorerService";
+export * from "./NftBackfiller";
 export * from "./LabelService";
 export * from "./BundlingAnalyzer";

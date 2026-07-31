@@ -104,6 +104,35 @@ export interface StoredTokenTransfer {
   isBurn: number;
 }
 
+/** One decoded ERC-721 Transfer (4-topic Transfer log; tokenId is a decimal string). */
+export interface StoredNftTransfer {
+  txHash: string;
+  logIndex: number;
+  blockNumber: number;
+  ts: number;
+  contract: string;
+  tokenId: string;
+  from: string;
+  to: string;
+}
+
+/**
+ * Current ownership row for one (contract, tokenId), maintained latest-wins by
+ * (block, logIndex). A burned token's owner is the burn address (honest data).
+ * Metadata columns are filled lazily on read (tokenURI resolution) and cached.
+ */
+export interface StoredNftToken {
+  contract: string;
+  tokenId: string;
+  owner: string;
+  lastBlock: number;
+  lastLogIndex: number;
+  lastTs: number;
+  tokenUri: string | null;
+  imageUrl: string | null;
+  metadataFetchedTs: number | null;
+}
+
 export interface StoredNativeTransfer {
   txHash: string;
   blockNumber: number;

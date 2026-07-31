@@ -1,3 +1,5 @@
+import { Interface } from "ethers";
+
 import type {
   IChainClient,
   ILaunchRepository,
@@ -11,11 +13,15 @@ import type {
   GraphEdge,
   GraphFilters,
   GraphNode,
+  StoredNftToken,
+  StoredNftTransfer,
   StoredTokenTransfer,
 } from "../types";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK, EXPLORER_DECODER_VERSION } from "../indexers/core/CoreIndexer";
+import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
 import type { PriceService } from "../pricing";
+import { resolveTokenLogoUri } from "../utils/logoUri";
 import { BundlingAnalyzer } from "./BundlingAnalyzer";
 import type { LabelService } from "./LabelService";
 
@@ -30,6 +36,51 @@ const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 
 function clamp01(x: number): number {
   return Math.max(0, Math.min(1, x));
+}
+
+/** Minimal ERC-721 readers (tokenURI + the name/symbol shared with ERC-20). */
+const ERC721 = new Interface([
+  "function tokenURI(uint256 tokenId) view returns (string)",
+  "function name() view returns (string)",
+  "function symbol() view returns (string)",
+]);
+
+/** Max NFT tokenURI resolutions per request — lazy, bounded, fail-soft. */
+const NFT_METADATA_BATCH = 12;
+/** Re-attempt a failed/empty tokenURI resolution after this many seconds. */
+const NFT_METADATA_RETRY_SEC = 86_400;
+/** Longest raw tokenURI stored (giant data: URIs are dropped, not persisted). */
+const NFT_URI_MAX_LEN = 2048;
+
+/** Wallet-gallery item — the SHARED DTO CONTRACT shape for /addresses/:a/nfts. */
+export interface NftItem {
+  contract: string;
+  tokenId: string;
+  standard: "erc721";
+  name: string | null;
+  symbol: string | null;
+  tokenUri: string | null;
+  /** Display-ready URL (ipfs:// rewritten to the gateway) or null when unresolved. */
+  imageUrl: string | null;
+  acquiredTs: number | null;
+}
+
+/**
+ * Normalize a raw on-chain tokenURI into (stored tokenUri, display imageUrl):
+ * ipfs:// is rewritten to the gateway (lib/token-logo.ts convention, replicated
+ * server-side); http(s) passes through; other schemes are stored raw (honest
+ * data) but never used as an image. imageUrl is set ONLY when the resolved URL
+ * is itself an ipfs-rewritten URL or looks like an image — v1 fetches no JSON
+ * metadata, so anything else renders as a placeholder in the UI.
+ */
+export function resolveNftUris(raw: string): { tokenUri: string | null; imageUrl: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > NFT_URI_MAX_LEN) return { tokenUri: null, imageUrl: null };
+  const isIpfs = trimmed.toLowerCase().startsWith("ipfs://");
+  const rewritten = resolveTokenLogoUri(trimmed);
+  const tokenUri = rewritten ?? trimmed;
+  const imageLooking = /\.(png|jpe?g|gif|webp|svg|avif)([?#]|$)/i.test(tokenUri);
+  return { tokenUri, imageUrl: rewritten && (isIpfs || imageLooking) ? rewritten : null };
 }
 
 /**
@@ -71,6 +122,11 @@ export class ExplorerService {
   private readonly counterpartyCountCache = new Map<string, { at: number; value: number }>();
   private readonly counterpartyCountTtlMs = 30_000;
   private readonly counterpartyCountCacheMax = 500;
+
+  // Collection name/symbol are immutable contract reads; cache them so a wallet
+  // gallery page costs at most one name()+symbol() pair per NEW contract, ever.
+  private readonly nftCollectionMetaCache = new Map<string, { name: string | null; symbol: string | null }>();
+  private readonly nftCollectionMetaCacheMax = 500;
 
   /* ----------------------------- Health ----------------------------- */
 
@@ -740,6 +796,193 @@ export class ExplorerService {
     };
   }
 
+  /* ------------------------------- NFTs ------------------------------ */
+
+  /** Whether the NFT feature (index + endpoints) is switched on. */
+  public get nftEnabled(): boolean {
+    return this.config.flags.nft === true;
+  }
+
+  /**
+   * A wallet's ERC-721 tokens, newest-acquired first, per the shared DTO
+   * contract: `{ items: NftItem[], total: number }`. Metadata (tokenURI → image)
+   * is resolved lazily for at most {@link NFT_METADATA_BATCH} tokens per request
+   * and cached in nft_tokens, so galleries warm up as they are viewed without
+   * ever stampeding the RPC.
+   */
+  public async addressNfts(address: string, limit: number, offset = 0): Promise<{ items: NftItem[]; total: number }> {
+    if (!this.nftEnabled) return { items: [], total: 0 };
+    const a = address.toLowerCase();
+    const [rows, total] = await Promise.all([
+      this.explorer.nft.tokensByOwner(a, limit, offset),
+      this.explorer.nft.countByOwner(a),
+    ]);
+    const resolved = await this.resolveNftMetadata(rows);
+    const contracts = [...new Set(resolved.map((t) => t.contract))];
+    const metaByContract = new Map(
+      await Promise.all(
+        contracts.map(async (c) => [c, await this.nftCollectionMeta(c)] as const),
+      ),
+    );
+    const items: NftItem[] = resolved.map((t) => {
+      const meta = metaByContract.get(t.contract);
+      return {
+        contract: t.contract,
+        tokenId: t.tokenId,
+        standard: "erc721",
+        name: meta?.name ?? null,
+        symbol: meta?.symbol ?? null,
+        tokenUri: t.tokenUri,
+        imageUrl: t.imageUrl,
+        acquiredTs: t.lastTs || null,
+      };
+    });
+    return { items, total };
+  }
+
+  /** Collection overview: counts from the index + name/symbol (cached reads). */
+  public async nftCollection(contract: string) {
+    if (!this.nftEnabled) return null;
+    const a = contract.toLowerCase();
+    const stats = await this.explorer.nft.collectionStats(a);
+    if (stats.tokenCount === 0 && stats.transferCount === 0) return null;
+    const meta = await this.nftCollectionMeta(a);
+    return {
+      contract: a,
+      name: meta.name,
+      symbol: meta.symbol,
+      holderCount: stats.holderCount,
+      tokenCount: stats.tokenCount,
+      transferCount: stats.transferCount,
+    };
+  }
+
+  /**
+   * A collection's transfers, newest first (same cursor idiom as
+   * tokenTransfers — including its known wart: the cursor is a bare block
+   * number with `block_number < cursor` semantics, so a single block holding
+   * more transfers than one page (mint bursts) skips the block's remainder on
+   * the next page. Fix is a composite (block, logIndex) cursor, to be applied
+   * to BOTH transfer listings together so the pagination idiom stays uniform.
+   */
+  public async nftCollectionTransfers(contract: string, limit: number, cursor?: number) {
+    if (!this.nftEnabled) return { items: [], cursor: undefined as number | undefined };
+    const rows = await this.explorer.nft.transfersByContract(
+      contract,
+      limit + 1,
+      cursor ?? Number.MAX_SAFE_INTEGER,
+    );
+    const items = rows.slice(0, limit).map((t) => this.nftTransferDto(t));
+    const nextCursor = rows.length > limit ? rows[limit - 1].blockNumber : undefined;
+    return { items, cursor: nextCursor };
+  }
+
+  private nftTransferDto(t: StoredNftTransfer) {
+    return {
+      txHash: t.txHash,
+      logIndex: t.logIndex,
+      blockNumber: t.blockNumber,
+      ts: t.ts,
+      contract: t.contract,
+      tokenId: t.tokenId,
+      from: t.from,
+      to: t.to,
+      standard: "erc721" as const,
+      isMint: t.from === ZERO_ADDRESS,
+      isBurn: t.to === ZERO_ADDRESS || t.to === DEAD_ADDRESS,
+    };
+  }
+
+  /**
+   * Lazily resolve tokenURI for rows that never resolved (or whose failed
+   * attempt has gone stale): ONE bounded concurrent batch of ≤12 eth_calls,
+   * fail-soft per token — a reverting/dead contract gets its attempt stamped
+   * (so page views don't re-call it until the retry window passes) and renders
+   * as a placeholder. v1 stores only tokenUri (+ image when the URI itself is
+   * displayable); no server-side JSON metadata fetch.
+   */
+  private async resolveNftMetadata(rows: StoredNftToken[]): Promise<StoredNftToken[]> {
+    const now = Math.floor(Date.now() / 1000);
+    const pending = rows
+      .filter(
+        (t) =>
+          t.tokenUri === null &&
+          (t.metadataFetchedTs === null || now - t.metadataFetchedTs > NFT_METADATA_RETRY_SEC),
+      )
+      .slice(0, NFT_METADATA_BATCH);
+    if (pending.length === 0) return rows;
+
+    const updated = new Map<string, { tokenUri: string | null; imageUrl: string | null }>();
+    await Promise.all(
+      pending.map(async (t) => {
+        let tokenUri: string | null = null;
+        let imageUrl: string | null = null;
+        try {
+          const res = await this.client.call(
+            t.contract,
+            ERC721.encodeFunctionData("tokenURI", [BigInt(t.tokenId)]),
+          );
+          const raw = ERC721.decodeFunctionResult("tokenURI", res)[0] as string;
+          ({ tokenUri, imageUrl } = resolveNftUris(String(raw)));
+        } catch {
+          // fail-soft: stamp the attempt below so this token is not re-called
+          // on every page view; it retries after NFT_METADATA_RETRY_SEC.
+        }
+        try {
+          await this.explorer.nft.setMetadata(t.contract, t.tokenId, tokenUri, imageUrl, now);
+          updated.set(`${t.contract}|${t.tokenId}`, { tokenUri, imageUrl });
+        } catch {
+          // cache write is best-effort; the response below still carries the value
+          updated.set(`${t.contract}|${t.tokenId}`, { tokenUri, imageUrl });
+        }
+      }),
+    );
+
+    return rows.map((t) => {
+      const u = updated.get(`${t.contract}|${t.tokenId}`);
+      return u ? { ...t, tokenUri: u.tokenUri, imageUrl: u.imageUrl, metadataFetchedTs: now } : t;
+    });
+  }
+
+  /** Collection name/symbol: tokens table first, then cached on-chain reads. */
+  private async nftCollectionMeta(contract: string): Promise<{ name: string | null; symbol: string | null }> {
+    const hit = this.nftCollectionMetaCache.get(contract);
+    if (hit) return hit;
+
+    let name: string | null;
+    let symbol: string | null;
+    const known = await this.tokens.get(contract);
+    if (known) {
+      name = known.name;
+      symbol = known.symbol;
+    } else {
+      // name()/symbol() share the ERC-20 signatures — same eth_call idiom as
+      // Contracts.ts, fail-soft to null (many collections implement neither).
+      [name, symbol] = await Promise.all([
+        this.readNftString(contract, "name"),
+        this.readNftString(contract, "symbol"),
+      ]);
+    }
+
+    const value = { name, symbol };
+    if (this.nftCollectionMetaCache.size >= this.nftCollectionMetaCacheMax) {
+      const oldest = this.nftCollectionMetaCache.keys().next().value;
+      if (oldest !== undefined) this.nftCollectionMetaCache.delete(oldest);
+    }
+    this.nftCollectionMetaCache.set(contract, value);
+    return value;
+  }
+
+  private async readNftString(contract: string, fn: "name" | "symbol"): Promise<string | null> {
+    try {
+      const res = await this.client.call(contract, ERC721.encodeFunctionData(fn));
+      const out = (ERC721.decodeFunctionResult(fn, res)[0] as string).trim();
+      return out || null;
+    } catch {
+      return null;
+    }
+  }
+
   /* ---------------------------- Contract ----------------------------- */
 
   public async getContract(address: string) {
@@ -753,7 +996,11 @@ export class ExplorerService {
     ]);
     const token = await this.tokens.get(a);
     const pair = await this.pairs.get(a);
-    if (!creation && !stat?.isContract && !token && !pair) return null;
+    // ERC-721 activity in the NFT index outranks the ERC-20 tokens table: a
+    // collection whose Transfer(…, tokenId) logs we indexed is an NFT contract
+    // even when something also recorded it as a "token".
+    const isNftContract = this.nftEnabled && (await this.explorer.nft.hasActivity(a));
+    if (!creation && !stat?.isContract && !token && !pair && !isNftContract) return null;
     return {
       address: a,
       entityType: entity.type,
@@ -763,7 +1010,7 @@ export class ExplorerService {
       bytecodeHash: creation?.bytecodeHash ?? null,
       isProxy: Boolean(creation?.isProxy),
       implementation: creation?.implementation ?? null,
-      tokenStandard: token ? "ERC-20" : null,
+      tokenStandard: isNftContract ? "ERC-721" : token ? "ERC-20" : null,
       isPool: Boolean(pair),
       labels,
       verified: false,

@@ -132,6 +132,22 @@ export function createSqliteExplorerAdapter(
       walletTokens: async (a, limit) => sync.tokenTransfers.walletTokens(a, limit),
       firstInboundByToken: async (t, limit) => sync.tokenTransfers.firstInboundByToken(t, limit),
     },
+    nft: {
+      upsertTransfers: async (rows) => {
+        sync.nft.upsertTransfers(rows);
+      },
+      transfersByContract: async (c, limit, before) => sync.nft.transfersByContract(c, limit, before),
+      tokensByOwner: async (o, limit, offset) => sync.nft.tokensByOwner(o, limit, offset),
+      countByOwner: async (o) => sync.nft.countByOwner(o),
+      getToken: async (c, id) => sync.nft.getToken(c, id),
+      setMetadata: async (c, id, uri, img, ts) => {
+        sync.nft.setMetadata(c, id, uri, img, ts);
+      },
+      collectionStats: async (c) => sync.nft.collectionStats(c),
+      hasActivity: async (c) => sync.nft.hasActivity(c),
+      count: async () => sync.nft.count(),
+      transferLogsInRange: async (topic0, from, to) => sync.nft.transferLogsInRange(topic0, from, to),
+    },
     nativeTransfers: {
       upsertMany: async (rows) => {
         sync.nativeTransfers.upsertMany(rows);
