@@ -1,7 +1,6 @@
 export * from "./IBackfillTracker";
 export * from "./ILogger";
 export * from "./IMetrics";
-export * from "./IBlockchainProvider";
 export * from "./IChainClient";
 export * from "./IRepositories";
 export * from "./IAbiRegistry";

@@ -61,9 +61,6 @@ export default tseslint.config(
       "node_modules/**",
       "*.mjs",
       "scripts/**",
-      // Dead code (never constructed; audit 2026-07-30) pending deletion
-      // approval — not worth lint-polishing. Remove this line with the file.
-      "src/rpc/ReconnectingWebSocketProvider.ts",
     ],
   },
 );
