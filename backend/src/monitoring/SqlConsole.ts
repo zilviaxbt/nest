@@ -232,7 +232,7 @@ export class SqlConsole {
       if (timedOut) throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`);
       return this.packRows(rawRows, limit, started, sql);
     } catch (err) {
-      if (timedOut) throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`);
+      if (timedOut) throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`, { cause: err });
       throw err instanceof Error ? err : new Error(String(err));
     } finally {
       clearTimeout(timer);
@@ -272,7 +272,7 @@ export class SqlConsole {
       }
       const msg = err instanceof Error ? err.message : String(err);
       if (/statement timeout|canceling statement/i.test(msg)) {
-        throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`);
+        throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`, { cause: err });
       }
       throw err instanceof Error ? err : new Error(msg);
     } finally {

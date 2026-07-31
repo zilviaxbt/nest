@@ -55,7 +55,6 @@ export class LogoBackfiller implements ILifecycle {
 
     this.logger.info("Backfilling token logos", { count: missing.length });
     let filled = 0;
-    let scanned = 0;
     const concurrency = 16;
     for (let i = 0; i < missing.length; i += concurrency) {
       if (!this.running) break;
@@ -84,7 +83,7 @@ export class LogoBackfiller implements ILifecycle {
           }
         }),
       );
-      scanned = Math.min(i + concurrency, missing.length);
+      const scanned = Math.min(i + concurrency, missing.length);
       this.tracker?.update("logo-onchain", {
         current: scanned,
         progressPercent: (scanned / missing.length) * 100,

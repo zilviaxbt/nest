@@ -66,7 +66,8 @@ export class ExplorerService {
     // RPC client retries internally (many attempts w/ backoff), so a rate-limited
     // RPC would otherwise hang /health for tens of seconds. Cap it at 2s and just
     // report chainHead:null (=> lag unknown) when the RPC is slow/throttled.
-    let chainHead: number | null = null;
+    // No initializer: try and catch both assign, so one here would be dead.
+    let chainHead: number | null;
     try {
       chainHead = await Promise.race([
         this.client.getBlockNumber(),
@@ -225,7 +226,7 @@ export class ExplorerService {
         this.explorer.transactions.countForAddress(a),
         this.explorer.relationships.countCounterparties(a),
       ]);
-    let nativeBalance: string | null = null;
+    let nativeBalance: string | null;
     try {
       nativeBalance = (await this.client.getBalance(a)).toString();
     } catch {
@@ -866,7 +867,7 @@ export class ExplorerService {
     const freq = Math.log1p(r.txCount) / Math.log1p(1000);
     const ageDays = r.lastTs ? (now - r.lastTs) / 86400 : 365;
     const recency = clamp01(1 - ageDays / 180);
-    let nativeReal = 0;
+    let nativeReal: number;
     try {
       nativeReal = Number(BigInt(r.nativeValue || "0") / 10n ** 14n) / 1e4;
     } catch {
