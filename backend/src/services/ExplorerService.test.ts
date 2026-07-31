@@ -168,6 +168,24 @@ describe("ExplorerService", () => {
     expect(out.network.tokenTransfers24h).toBeNull();
   });
 
+  it("survives a failing 24h aggregate instead of 500ing the overview", async () => {
+    // Regression: the first cold run of countsSince under catch-up I/O exceeded
+    // the api-role statement timeout and took the whole overview page down.
+    // A nicety stat must degrade to unknown, never sink the endpoint.
+    const spy = vi
+      .spyOn(ctx.env.explorer.blocks, "countsSince")
+      .mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+
+    const out = await ctx.service.overview();
+    expect(out.network.transactions24h).toBeNull();
+    expect(out.network.latestBlock).not.toBeNull(); // rest of the page intact
+
+    // The failure is cached with a retry backoff — the next call inside that
+    // window must not re-run the struggling aggregate.
+    await ctx.service.overview();
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
   it("derives getAddress transactionCount from address_stats, not COUNT(*)", async () => {
     const countSpy = vi.spyOn(ctx.env.explorer.transactions, "countForAddress");
     const stat = await ctx.env.explorer.addresses.get(WALLET_A);

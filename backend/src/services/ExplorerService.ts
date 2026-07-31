@@ -133,14 +133,27 @@ export class ExplorerService {
     const nowMs = Date.now();
     let counts = this.overviewCountsCache;
     if (!counts || nowMs - counts.at >= this.overviewCountsTtlMs) {
-      const agg = await this.explorer.blocks.countsSince(Math.floor(nowMs / 1000) - 86400);
-      // Zero blocks in the window means "no data yet" (cold index) — report
-      // unknown (null), never a misleading 0.
-      counts = {
-        at: nowMs,
-        tx24h: agg.blocks ? agg.txCount : null,
-        transfers24h: agg.blocks ? agg.tokenTransferCount : null,
-      };
+      try {
+        const agg = await this.explorer.blocks.countsSince(Math.floor(nowMs / 1000) - 86400);
+        // Zero blocks in the window means "no data yet" (cold index) — report
+        // unknown (null), never a misleading 0.
+        counts = {
+          at: nowMs,
+          tx24h: agg.blocks ? agg.txCount : null,
+          transfers24h: agg.blocks ? agg.tokenTransferCount : null,
+        };
+      } catch {
+        // A cold run of the range aggregate under heavy I/O (indexer catch-up)
+        // can exceed the api-role statement timeout. The overview page must not
+        // 500 over one nicety stat: keep serving the previous figures (or
+        // unknown), and back off ~10s before retrying rather than re-running a
+        // struggling aggregate on every request.
+        counts = {
+          at: nowMs - this.overviewCountsTtlMs + 10_000,
+          tx24h: counts?.tx24h ?? null,
+          transfers24h: counts?.transfers24h ?? null,
+        };
+      }
       this.overviewCountsCache = counts;
     }
 
