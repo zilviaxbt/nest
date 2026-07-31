@@ -1,0 +1,146 @@
+import { describe, expect, it } from "vitest";
+
+import { NoopLogger } from "../test/kit";
+import { HttpChainClient } from "./HttpChainClient";
+
+/** The slice of ethers' JsonRpcProvider these tests exercise. */
+interface FakeProvider {
+  getBlockNumber(): Promise<number>;
+  getBlock(blockNumber: number): Promise<{ timestamp: number } | null>;
+}
+
+/**
+ * Build a client whose internal provider is swapped for a controllable fake.
+ * The URL is never contacted (a static network suppresses auto-detection, and
+ * the fake replaces the provider before any call). maxRetries: 0 keeps failure
+ * tests instant; a huge maxRps keeps the pacer out of the way.
+ */
+function makeClient(provider: Partial<FakeProvider>): HttpChainClient {
+  const client = new HttpChainClient(
+    {
+      url: "http://127.0.0.1:1",
+      chainId: 4663,
+      maxRetries: 0,
+      retryDelayMs: 1,
+      rateLimitDelayMs: 1,
+      maxRps: 10_000,
+      maxConcurrency: 16,
+    },
+    new NoopLogger(),
+  );
+  (client as unknown as { provider: Partial<FakeProvider> }).provider = provider;
+  return client;
+}
+
+/** A promise with its resolve/reject handles exposed. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("HttpChainClient.getBlockNumber micro-cache", () => {
+  it("coalesces concurrent callers into a single RPC", async () => {
+    let calls = 0;
+    const gate = deferred<number>();
+    const client = makeClient({
+      getBlockNumber: () => {
+        calls++;
+        return gate.promise;
+      },
+    });
+
+    const results = Promise.all([
+      client.getBlockNumber(),
+      client.getBlockNumber(),
+      client.getBlockNumber(),
+      client.getBlockNumber(),
+    ]);
+    gate.resolve(4_663_000);
+
+    expect(await results).toEqual([4_663_000, 4_663_000, 4_663_000, 4_663_000]);
+    expect(calls).toBe(1);
+  });
+
+  it("serves from the cache within the TTL and refetches after expiry", async () => {
+    let calls = 0;
+    const heads = [100, 200];
+    const client = makeClient({
+      getBlockNumber: async () => heads[calls++],
+    });
+
+    expect(await client.getBlockNumber()).toBe(100);
+    // Sequential (non-concurrent) call inside the TTL: still the cached head.
+    expect(await client.getBlockNumber()).toBe(100);
+    expect(calls).toBe(1);
+
+    // Past the 300ms TTL the cached promise is stale and a fresh head is fetched.
+    await new Promise((r) => setTimeout(r, 350));
+    expect(await client.getBlockNumber()).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  it("drops the cached promise on rejection so the next caller retries", async () => {
+    let calls = 0;
+    const client = makeClient({
+      getBlockNumber: async () => {
+        calls++;
+        if (calls === 1) throw new Error("boom");
+        return 777;
+      },
+    });
+
+    // Concurrent callers share the failure (one RPC, both reject)...
+    const [a, b] = await Promise.allSettled([client.getBlockNumber(), client.getBlockNumber()]);
+    expect(a.status).toBe("rejected");
+    expect(b.status).toBe("rejected");
+    expect(calls).toBe(1);
+
+    // ...but the rejected promise is not retained: the next call refetches
+    // immediately instead of replaying the failure for the rest of the TTL.
+    expect(await client.getBlockNumber()).toBe(777);
+    expect(calls).toBe(2);
+  });
+});
+
+describe("HttpChainClient.getBlockTimestamp coalescing", () => {
+  it("coalesces concurrent misses for the same block into one getBlock", async () => {
+    let calls = 0;
+    const gate = deferred<{ timestamp: number }>();
+    const client = makeClient({
+      getBlock: () => {
+        calls++;
+        return gate.promise;
+      },
+    });
+
+    const results = Promise.all([client.getBlockTimestamp(42), client.getBlockTimestamp(42)]);
+    gate.resolve({ timestamp: 1_700_000_123 });
+
+    expect(await results).toEqual([1_700_000_123, 1_700_000_123]);
+    expect(calls).toBe(1);
+
+    // Later hits are served from the cache without another RPC.
+    expect(await client.getBlockTimestamp(42)).toBe(1_700_000_123);
+    expect(calls).toBe(1);
+  });
+
+  it("evicts a rejected fetch so later calls retry instead of caching the failure", async () => {
+    let calls = 0;
+    const client = makeClient({
+      getBlock: async () => {
+        calls++;
+        if (calls === 1) throw new Error("boom");
+        return { timestamp: 1_700_000_999 };
+      },
+    });
+
+    await expect(client.getBlockTimestamp(7)).rejects.toThrow(/boom/);
+    expect(await client.getBlockTimestamp(7)).toBe(1_700_000_999);
+    expect(calls).toBe(2);
+  });
+});

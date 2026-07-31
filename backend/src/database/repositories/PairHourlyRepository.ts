@@ -1,6 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
-import type { PairWindowStats } from "../../interfaces";
+import type { PairHourlyDelta, PairWindowStats } from "../../interfaces";
 
 export interface HourlyBucket {
   pair: string;
@@ -21,17 +21,21 @@ export class PairHourlyRepository {
   private readonly pruneStmt: Statement;
   private readonly countStmt: Statement;
   private readonly upsertManyTx: (rows: HourlyBucket[]) => void;
+  private readonly touchManyTx: (deltas: PairHourlyDelta[]) => void;
   private readonly replaceMaterializedTx: (stats: PairWindowStats[]) => void;
   private readonly listMaterializedStmt: Statement;
 
   constructor(db: SqliteDatabase) {
+    // Folded batch delta: tx_count advances by the delta's swap count, and
+    // price_open is absent from the DO UPDATE list — it's fixed by whichever
+    // write created the bucket row.
     this.touchStmt = db.prepare(`
       INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close)
-      VALUES (@pair, @hour, @volumeUsd, @volumeNative, 1, @price, @price)
+      VALUES (@pair, @hour, @volumeUsd, @volumeNative, @txCount, @priceOpen, @priceClose)
       ON CONFLICT(pair, hour) DO UPDATE SET
         volume_usd = pair_hourly.volume_usd + excluded.volume_usd,
         volume_native = pair_hourly.volume_native + excluded.volume_native,
-        tx_count = MIN(pair_hourly.tx_count + 1, 1000000000),
+        tx_count = MIN(pair_hourly.tx_count + excluded.tx_count, 1000000000),
         price_close = excluded.price_close
     `);
 
@@ -81,6 +85,23 @@ export class PairHourlyRepository {
       }
     });
 
+    // In-process SQLite has no per-statement round trip, so a prepared-statement
+    // loop inside one transaction is already the batched form here.
+    this.touchManyTx = db.transaction((deltas: PairHourlyDelta[]) => {
+      for (const d of deltas) {
+        this.touchStmt.run({
+          pair: d.pair.toLowerCase(),
+          hour: d.hour,
+          volumeUsd: d.volumeUsd,
+          volumeNative: d.volumeNative,
+          txCount: d.txCount,
+          // Null prices persist as 0, matching the old per-row touch.
+          priceOpen: d.priceOpen ?? 0,
+          priceClose: d.priceClose ?? 0,
+        });
+      }
+    });
+
     const deleteMaterialized = db.prepare(`DELETE FROM pair_stats_24h`);
     const insertMaterialized = db.prepare(`
       INSERT INTO pair_stats_24h (
@@ -112,20 +133,9 @@ export class PairHourlyRepository {
     `);
   }
 
-  public touch(
-    pair: string,
-    hour: number,
-    volumeUsd: number,
-    volumeNative: number,
-    price: number | null,
-  ): void {
-    this.touchStmt.run({
-      pair: pair.toLowerCase(),
-      hour,
-      volumeUsd,
-      volumeNative,
-      price: price ?? 0,
-    });
+  /** Apply one flush's folded hourly deltas (see {@link PairHourlyDelta}). */
+  public touchMany(deltas: PairHourlyDelta[]): void {
+    if (deltas.length > 0) this.touchManyTx(deltas);
   }
 
   public rolling24h(sinceTs: number): Map<string, PairWindowStats> {

@@ -3,7 +3,9 @@ import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
 import type {
   ArchivedSwap,
+  CandleBucketDelta,
   IRepositories,
+  PairHourlyDelta,
   PairWindowStats,
   TokenListingRow,
   TraderStatsRow,
@@ -741,16 +743,40 @@ class PgCandleRepository {
     private readonly pg: PgDatabase,
   ) {}
 
-  async touch(pair: string, intervalSec: number, time: number, price: number, volume: number): Promise<void> {
-    await this.exec.query(
-      `INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume)
-       VALUES ($1,$2,$3,$4,$4,$4,$4,$5)
-       ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
-         high = GREATEST(candles.high, EXCLUDED.high),
-         low = LEAST(candles.low, EXCLUDED.low),
-         close = EXCLUDED.close,
-         volume = candles.volume + EXCLUDED.volume`,
-      [pair.toLowerCase(), intervalSec, time, price, volume],
+  /**
+   * One multi-row INSERT..ON CONFLICT per flush — this replaced a per-swap
+   * per-interval `touch` that cost 6 autocommit round trips per swap. The
+   * caller (CandleRollupService) guarantees rows are unique by
+   * (pair, interval_sec, time); a statement whose conflict target is hit twice
+   * would be rejected outright.
+   *
+   * `open` is deliberately absent from the DO UPDATE list: a bucket's open is
+   * fixed by whichever write created the row, so the incoming batch open only
+   * seeds brand-new buckets.
+   */
+  async touchMany(deltas: CandleBucketDelta[]): Promise<void> {
+    if (deltas.length === 0) return;
+    await this.pg.withTransaction((exec) =>
+      bulkInsert(
+        exec,
+        "candles",
+        ["pair", "interval_sec", "time", "open", "high", "low", "close", "volume"],
+        deltas.map((d) => [
+          d.pair.toLowerCase(),
+          d.intervalSec,
+          d.time,
+          d.open,
+          d.high,
+          d.low,
+          d.close,
+          d.volume,
+        ]),
+        `ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
+           high = GREATEST(candles.high, EXCLUDED.high),
+           low = LEAST(candles.low, EXCLUDED.low),
+           close = EXCLUDED.close,
+           volume = candles.volume + EXCLUDED.volume`,
+      ),
     );
   }
   async list(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]> {
@@ -763,25 +789,37 @@ class PgCandleRepository {
   }
   async upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void> {
     if (rows.length === 0) return;
-    await this.pg.withTransaction(async (exec) => {
-      // Row-by-row upsert (a single INSERT with duplicate PKs can't ON CONFLICT twice).
-      for (const r of rows) {
-        await exec.query(
-          `INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-           ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
-             open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
-             close = EXCLUDED.close, volume = EXCLUDED.volume`,
-          [r.pair.toLowerCase(), r.intervalSec, r.time, r.open, r.high, r.low, r.close, r.volume ?? 0],
-        );
-      }
-    });
+    // A single INSERT with duplicate PKs can't ON CONFLICT twice, so dedupe by
+    // PK first — last row wins, matching what the old row-by-row loop left
+    // behind. Backfiller rows are already bucketed, so this is nearly a no-op.
+    const byKey = new Map<string, Candle & { pair: string; intervalSec: number }>();
+    for (const r of rows) byKey.set(`${r.pair.toLowerCase()}|${r.intervalSec}|${r.time}`, r);
+    await this.pg.withTransaction((exec) =>
+      bulkInsert(
+        exec,
+        "candles",
+        ["pair", "interval_sec", "time", "open", "high", "low", "close", "volume"],
+        [...byKey.values()].map((r) => [
+          r.pair.toLowerCase(),
+          r.intervalSec,
+          r.time,
+          r.open,
+          r.high,
+          r.low,
+          r.close,
+          r.volume ?? 0,
+        ]),
+        `ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
+           open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+           close = EXCLUDED.close, volume = EXCLUDED.volume`,
+      ),
+    );
   }
   async pruneOlderThan(cutoffTs: number, intervals?: readonly number[]): Promise<number> {
     if (intervals && intervals.length > 0) {
       const res = await this.exec.query(
         `DELETE FROM candles WHERE time < $1 AND interval_sec = ANY($2)`,
-        [cutoffTs, intervals as readonly number[]],
+        [cutoffTs, intervals],
       );
       return res.rowCount ?? 0;
     }
@@ -800,23 +838,38 @@ class PgPairHourlyRepository {
     private readonly pg: PgDatabase,
   ) {}
 
-  async touch(
-    pair: string,
-    hour: number,
-    volumeUsd: number,
-    volumeNative: number,
-    price: number | null,
-  ): Promise<void> {
-    const p = price ?? 0;
-    await this.exec.query(
-      `INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close)
-       VALUES ($1,$2,$3,$4,1,$5,$5)
-       ON CONFLICT (pair, hour) DO UPDATE SET
-         volume_usd = pair_hourly.volume_usd + EXCLUDED.volume_usd,
-         volume_native = pair_hourly.volume_native + EXCLUDED.volume_native,
-         tx_count = LEAST(pair_hourly.tx_count + 1, 1000000000),
-         price_close = EXCLUDED.price_close`,
-      [pair.toLowerCase(), hour, volumeUsd, volumeNative, p],
+  /**
+   * One multi-row INSERT..ON CONFLICT per flush — replaced a per-swap `touch`
+   * (one autocommit round trip and tx_count += 1 each). The caller
+   * (VolumeRollupService) guarantees rows are unique by (pair, hour), and
+   * tx_count advances by the delta's folded swap count instead of 1.
+   *
+   * `price_open` is deliberately absent from the DO UPDATE list — same
+   * insert-only semantic as the candle open.
+   */
+  async touchMany(deltas: PairHourlyDelta[]): Promise<void> {
+    if (deltas.length === 0) return;
+    await this.pg.withTransaction((exec) =>
+      bulkInsert(
+        exec,
+        "pair_hourly",
+        ["pair", "hour", "volume_usd", "volume_native", "tx_count", "price_open", "price_close"],
+        deltas.map((d) => [
+          d.pair.toLowerCase(),
+          d.hour,
+          d.volumeUsd,
+          d.volumeNative,
+          d.txCount,
+          // Null prices persist as 0, matching the old per-row touch.
+          d.priceOpen ?? 0,
+          d.priceClose ?? 0,
+        ]),
+        `ON CONFLICT (pair, hour) DO UPDATE SET
+           volume_usd = pair_hourly.volume_usd + EXCLUDED.volume_usd,
+           volume_native = pair_hourly.volume_native + EXCLUDED.volume_native,
+           tx_count = LEAST(pair_hourly.tx_count + EXCLUDED.tx_count, 1000000000),
+           price_close = EXCLUDED.price_close`,
+      ),
     );
   }
   async rolling24h(sinceTs: number): Promise<Map<string, PairWindowStats>> {
@@ -895,21 +948,26 @@ class PgPairHourlyRepository {
     }>,
   ): Promise<void> {
     if (rows.length === 0) return;
-    await this.pg.withTransaction(async (exec) => {
-      for (const r of rows) {
-        const tx = Number(r.txCount);
-        const txCount = Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0;
-        await exec.query(
-          `INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)
-           ON CONFLICT (pair, hour) DO UPDATE SET
-             volume_usd = EXCLUDED.volume_usd, volume_native = EXCLUDED.volume_native,
-             tx_count = EXCLUDED.tx_count, price_open = EXCLUDED.price_open,
-             price_close = EXCLUDED.price_close`,
-          [r.pair.toLowerCase(), r.hour, r.volumeUsd, r.volumeNative, txCount, r.priceOpen, r.priceClose],
-        );
-      }
-    });
+    // Dedupe by PK (last row wins, matching the old row-by-row loop) so the
+    // multi-row ON CONFLICT never sees the same (pair, hour) twice.
+    const byKey = new Map<string, (typeof rows)[number]>();
+    for (const r of rows) byKey.set(`${r.pair.toLowerCase()}|${r.hour}`, r);
+    await this.pg.withTransaction((exec) =>
+      bulkInsert(
+        exec,
+        "pair_hourly",
+        ["pair", "hour", "volume_usd", "volume_native", "tx_count", "price_open", "price_close"],
+        [...byKey.values()].map((r) => {
+          const tx = Number(r.txCount);
+          const txCount = Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0;
+          return [r.pair.toLowerCase(), r.hour, r.volumeUsd, r.volumeNative, txCount, r.priceOpen, r.priceClose];
+        }),
+        `ON CONFLICT (pair, hour) DO UPDATE SET
+           volume_usd = EXCLUDED.volume_usd, volume_native = EXCLUDED.volume_native,
+           tx_count = EXCLUDED.tx_count, price_open = EXCLUDED.price_open,
+           price_close = EXCLUDED.price_close`,
+      ),
+    );
   }
 
   private async ensurePairStats24h(exec: PgExecutor = this.exec): Promise<void> {
@@ -1153,34 +1211,44 @@ class PgTraderStatsRepository {
         });
       }
     }
-    await this.pg.withTransaction(async (exec) => {
-      for (const m of merged.values()) {
-        await exec.query(
-          `INSERT INTO pair_trader_stats
-             (pair, trader, buy_volume_usd, sell_volume_usd, buy_count, sell_count, net_native, first_ts, last_ts)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-           ON CONFLICT (pair, trader) DO UPDATE SET
-             buy_volume_usd = pair_trader_stats.buy_volume_usd + EXCLUDED.buy_volume_usd,
-             sell_volume_usd = pair_trader_stats.sell_volume_usd + EXCLUDED.sell_volume_usd,
-             buy_count = pair_trader_stats.buy_count + EXCLUDED.buy_count,
-             sell_count = pair_trader_stats.sell_count + EXCLUDED.sell_count,
-             net_native = pair_trader_stats.net_native + EXCLUDED.net_native,
-             first_ts = LEAST(pair_trader_stats.first_ts, EXCLUDED.first_ts),
-             last_ts = GREATEST(pair_trader_stats.last_ts, EXCLUDED.last_ts)`,
-          [
-            m.pair,
-            m.trader,
-            m.buyVolumeUsd,
-            m.sellVolumeUsd,
-            m.buyCount,
-            m.sellCount,
-            m.netNative,
-            m.firstTs,
-            m.lastTs,
-          ],
-        );
-      }
-    });
+    // The merge above made every (pair, trader) unique, so the whole batch is
+    // legal as one multi-row statement instead of one round trip per row.
+    await this.pg.withTransaction((exec) =>
+      bulkInsert(
+        exec,
+        "pair_trader_stats",
+        [
+          "pair",
+          "trader",
+          "buy_volume_usd",
+          "sell_volume_usd",
+          "buy_count",
+          "sell_count",
+          "net_native",
+          "first_ts",
+          "last_ts",
+        ],
+        [...merged.values()].map((m) => [
+          m.pair,
+          m.trader,
+          m.buyVolumeUsd,
+          m.sellVolumeUsd,
+          m.buyCount,
+          m.sellCount,
+          m.netNative,
+          m.firstTs,
+          m.lastTs,
+        ]),
+        `ON CONFLICT (pair, trader) DO UPDATE SET
+           buy_volume_usd = pair_trader_stats.buy_volume_usd + EXCLUDED.buy_volume_usd,
+           sell_volume_usd = pair_trader_stats.sell_volume_usd + EXCLUDED.sell_volume_usd,
+           buy_count = pair_trader_stats.buy_count + EXCLUDED.buy_count,
+           sell_count = pair_trader_stats.sell_count + EXCLUDED.sell_count,
+           net_native = pair_trader_stats.net_native + EXCLUDED.net_native,
+           first_ts = LEAST(pair_trader_stats.first_ts, EXCLUDED.first_ts),
+           last_ts = GREATEST(pair_trader_stats.last_ts, EXCLUDED.last_ts)`,
+      ),
+    );
   }
   async topByPair(pair: string, limit: number, sort: "volume" | "net" = "volume"): Promise<TraderStatsRow[]> {
     const lim = Math.max(1, Math.min(limit, 500));

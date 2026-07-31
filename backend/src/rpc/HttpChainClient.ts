@@ -44,8 +44,27 @@ export class HttpChainClient implements IChainClient {
   /** Paces every outgoing request evenly so bursts never trip the rate limit. */
   private readonly rateLimiter: RateLimiter;
 
-  /** In-memory cache of block number -> unix timestamp (seconds). */
-  private readonly timestampCache = new Map<number, number>();
+  /**
+   * In-memory cache of block number -> unix timestamp (seconds). Values are
+   * PROMISES so concurrent misses for the same block coalesce into a single
+   * getBlock instead of each paying a full paced round trip.
+   */
+  private readonly timestampCache = new Map<number, Promise<number>>();
+
+  /**
+   * Micro-cache for the chain head. ~A dozen independent loops poll
+   * getBlockNumber (DEX live tail, every waitWhileDexLiveLagHigh gate, swap
+   * archive, explorer core indexer, receipt enricher, ...); one in-flight
+   * promise coalesces concurrent callers and a short TTL absorbs near-
+   * simultaneous polls. Staleness is safe for every consumer: they only ever
+   * SUBTRACT from the head (confirmations, lag-gate thresholds), so a value up
+   * to ~300ms (≈3 blocks here) old merely makes them marginally more
+   * conservative — it can never claim a block past the true head.
+   */
+  private headPromise: Promise<number> | undefined;
+  /** When {@link headPromise} resolved (epoch ms); undefined while in flight. */
+  private headResolvedAt: number | undefined;
+  private static readonly HEAD_CACHE_TTL_MS = 300;
 
   /** Tri-state support flag for eth_getBlockReceipts (probed on first use). */
   private blockReceiptsSupported: boolean | undefined;
@@ -85,7 +104,32 @@ export class HttpChainClient implements IChainClient {
   }
 
   public async getBlockNumber(): Promise<number> {
-    return this.withRetry("getBlockNumber", () => this.provider.getBlockNumber());
+    if (this.headPromise !== undefined) {
+      const fresh =
+        this.headResolvedAt === undefined || // still in flight — always share
+        Date.now() - this.headResolvedAt < HttpChainClient.HEAD_CACHE_TTL_MS;
+      if (fresh) return this.headPromise;
+    }
+
+    const fetch = this.withRetry("getBlockNumber", () => this.provider.getBlockNumber());
+    this.headPromise = fetch;
+    this.headResolvedAt = undefined;
+    fetch.then(
+      () => {
+        // TTL runs from resolution, not issuance, so a slow (retried) fetch
+        // keeps coalescing callers instead of spawning a second one mid-flight.
+        if (this.headPromise === fetch) this.headResolvedAt = Date.now();
+      },
+      () => {
+        // Drop a rejected fetch so the next caller retries immediately rather
+        // than replaying the failure for the rest of the TTL.
+        if (this.headPromise === fetch) {
+          this.headPromise = undefined;
+          this.headResolvedAt = undefined;
+        }
+      },
+    );
+    return fetch;
   }
 
   public async getLogs(filter: LogFilter): Promise<Log[]> {
@@ -103,15 +147,25 @@ export class HttpChainClient implements IChainClient {
     const cached = this.timestampCache.get(blockNumber);
     if (cached !== undefined) return cached;
 
-    const block = await this.withRetry("getBlock", () => this.provider.getBlock(blockNumber));
-    const ts = block?.timestamp ?? Math.floor(Date.now() / 1000);
-    this.timestampCache.set(blockNumber, ts);
+    // Cache the promise BEFORE it settles so concurrent misses for the same
+    // block (e.g. adjacent log batches sharing a boundary block) share one
+    // getBlock instead of each issuing their own.
+    const fetch = this.withRetry("getBlock", () => this.provider.getBlock(blockNumber)).then(
+      (block) => block?.timestamp ?? Math.floor(Date.now() / 1000),
+    );
+    this.timestampCache.set(blockNumber, fetch);
+    fetch.catch(() => {
+      // Evict on rejection so a transient RPC failure isn't cached forever.
+      if (this.timestampCache.get(blockNumber) === fetch) {
+        this.timestampCache.delete(blockNumber);
+      }
+    });
     // Keep the cache from growing without bound during long backfills.
     if (this.timestampCache.size > 20000) {
       const oldest = this.timestampCache.keys().next().value;
       if (oldest !== undefined) this.timestampCache.delete(oldest);
     }
-    return ts;
+    return fetch;
   }
 
   public async call(to: string, data: string): Promise<string> {
@@ -133,7 +187,9 @@ export class HttpChainClient implements IChainClient {
       this.provider.getBlock(blockNumber, true),
     );
     if (!block) return null;
-    if (block.timestamp != null) this.timestampCache.set(block.number, block.timestamp);
+    if (block.timestamp != null) {
+      this.timestampCache.set(block.number, Promise.resolve(block.timestamp));
+    }
 
     const txs: RpcTransaction[] = [];
     for (const tx of block.prefetchedTransactions) {

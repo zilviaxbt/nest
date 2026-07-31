@@ -221,16 +221,36 @@ export interface IMetaRepository {
   setNumber(key: string, value: number): void;
 }
 
+/**
+ * One flush batch's worth of swaps folded into a single OHLC bucket delta.
+ * Produced by CandleRollupService; rows handed to a repository are unique by
+ * (pair, intervalSec, time) — that pre-merge is what makes a multi-row
+ * INSERT..ON CONFLICT legal (Postgres rejects a statement whose conflict
+ * target is hit twice).
+ */
+export interface CandleBucketDelta {
+  pair: string;
+  intervalSec: number;
+  /** Bucket start (unix seconds). */
+  time: number;
+  /** Batch open — only kept when this write creates the bucket row. */
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  /** Summed volume of every swap folded into this delta. */
+  volume: number;
+}
+
 /** Persistence for pre-aggregated OHLC candles (survives swap pruning). */
 export interface ICandleRepository {
-  /** Incrementally update one bucket from a swap. */
-  touch(
-    pair: string,
-    intervalSec: number,
-    time: number,
-    price: number,
-    volume: number,
-  ): Promise<void>;
+  /**
+   * Apply one flush's folded bucket deltas in a single batched write.
+   * On an existing bucket: widen high/low, take the delta's close, add volume —
+   * and leave `open` alone (a bucket's open is fixed by whichever write
+   * created the row).
+   */
+  touchMany(deltas: CandleBucketDelta[]): Promise<void>;
   list(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]>;
   upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void>;
   /**
@@ -241,15 +261,32 @@ export interface ICandleRepository {
   count(): Promise<number>;
 }
 
+/**
+ * One flush batch's worth of swaps folded into a single hourly bucket delta.
+ * Produced by VolumeRollupService; rows are unique by (pair, hour) for the
+ * same ON CONFLICT reason as {@link CandleBucketDelta}.
+ */
+export interface PairHourlyDelta {
+  pair: string;
+  /** Hour bucket start (unix seconds). */
+  hour: number;
+  volumeUsd: number;
+  volumeNative: number;
+  /** Number of swaps folded in — tx_count advances by this much. */
+  txCount: number;
+  /** Batch open — only kept when this write creates the bucket row. */
+  priceOpen: number | null;
+  priceClose: number | null;
+}
+
 /** Hourly per-pair buckets for rolling 24h volume/price stats. */
 export interface IPairHourlyRepository {
-  touch(
-    pair: string,
-    hour: number,
-    volumeUsd: number,
-    volumeNative: number,
-    price: number | null,
-  ): Promise<void>;
+  /**
+   * Apply one flush's folded hourly deltas in a single batched write.
+   * On an existing bucket: add volumes, advance tx_count by the delta's
+   * txCount, take the delta's price_close — and leave price_open alone.
+   */
+  touchMany(deltas: PairHourlyDelta[]): Promise<void>;
   rolling24h(sinceTs: number): Promise<Map<string, PairWindowStats>>;
   /** Rolling 24h stats for a small set of pairs (token page — avoids full-table scan). */
   rolling24hForPairs(sinceTs: number, pairs: readonly string[]): Promise<Map<string, PairWindowStats>>;

@@ -72,8 +72,8 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       hourlyBuckets: async (from, to) => sync.swaps.hourlyBuckets(from, to),
     },
     candles: {
-      touch: async (p, i, time, price, vol) => {
-        sync.candles.touch(p, i, time, price, vol);
+      touchMany: async (deltas) => {
+        sync.candles.touchMany(deltas);
       },
       list: async (p, i, from, to) => sync.candles.list(p, i, from, to),
       upsertMany: async (rows) => {
@@ -83,8 +83,8 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       count: async () => sync.candles.count(),
     },
     pairHourly: {
-      touch: async (p, hour, vusd, vnat, price) => {
-        sync.pairHourly.touch(p, hour, vusd, vnat, price);
+      touchMany: async (deltas) => {
+        sync.pairHourly.touchMany(deltas);
       },
       rolling24h: async (since) => sync.pairHourly.rolling24h(since),
       rolling24hForPairs: async (since, pairs) => sync.pairHourly.rolling24hForPairs(since, pairs),

@@ -1,5 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
+import type { CandleBucketDelta } from "../../interfaces";
 import type { Candle } from "../../types";
 
 /**
@@ -26,11 +27,16 @@ export class CandleRepository {
   private readonly pruneStmt: Statement;
   private readonly countStmt: Statement;
   private readonly insertManyTx: (rows: Array<Candle & { pair: string; intervalSec: number }>) => void;
+  private readonly touchManyTx: (deltas: CandleBucketDelta[]) => void;
 
   constructor(db: SqliteDatabase) {
+    // Distinct OHLC per column (a folded batch delta), unlike the old per-swap
+    // touch that seeded all four from one price. `open` is absent from the
+    // DO UPDATE list on purpose: a bucket's open is fixed by whichever write
+    // created the row.
     this.touchStmt = db.prepare(`
       INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume)
-      VALUES (@pair, @intervalSec, @time, @price, @price, @price, @price, @volume)
+      VALUES (@pair, @intervalSec, @time, @open, @high, @low, @close, @volume)
       ON CONFLICT(pair, interval_sec, time) DO UPDATE SET
         high = MAX(candles.high, excluded.high),
         low = MIN(candles.low, excluded.low),
@@ -76,22 +82,28 @@ export class CandleRepository {
         }
       },
     );
+
+    // In-process SQLite has no per-statement round trip, so a prepared-statement
+    // loop inside one transaction is already the batched form here.
+    this.touchManyTx = db.transaction((deltas: CandleBucketDelta[]) => {
+      for (const d of deltas) {
+        this.touchStmt.run({
+          pair: d.pair.toLowerCase(),
+          intervalSec: d.intervalSec,
+          time: d.time,
+          open: d.open,
+          high: d.high,
+          low: d.low,
+          close: d.close,
+          volume: d.volume,
+        });
+      }
+    });
   }
 
-  public touch(
-    pair: string,
-    intervalSec: number,
-    time: number,
-    price: number,
-    volume: number,
-  ): void {
-    this.touchStmt.run({
-      pair: pair.toLowerCase(),
-      intervalSec,
-      time,
-      price,
-      volume,
-    });
+  /** Apply one flush's folded bucket deltas (see {@link CandleBucketDelta}). */
+  public touchMany(deltas: CandleBucketDelta[]): void {
+    if (deltas.length > 0) this.touchManyTx(deltas);
   }
 
   public list(pair: string, intervalSec: number, from: number, to: number): Candle[] {

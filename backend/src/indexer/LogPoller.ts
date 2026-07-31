@@ -12,6 +12,7 @@ import { PairService } from "../services/PairService";
 import type { AppConfig, DecodedEvent, Log } from "../types";
 import { mapWithConcurrency } from "../utils/concurrency";
 import {
+  DEX_LIVE_LAG_YIELD_BLOCKS,
   META_DEX_BACKFILL_FLOOR,
   META_DEX_LAST_BLOCK,
   waitWhileDexLiveLagHigh,
@@ -20,19 +21,42 @@ import {
 const META_LAST_BLOCK = META_DEX_LAST_BLOCK;
 const META_BACKFILL_FLOOR = META_DEX_BACKFILL_FLOOR;
 
-/** Blocks the live tail covers on a cold start / skip-ahead (history fills gaps). */
-const LIVE_WARMUP_BLOCKS = 800;
+/**
+ * Blocks the live tail covers on a cold start / skip-ahead (history fills gaps).
+ *
+ * INVARIANT: the skip floor must land BELOW {@link DEX_LIVE_LAG_YIELD_BLOCKS}.
+ * Every gated job (DEX history backfill, swap archive, explorer history) only
+ * resumes once live lag drops under that threshold, and immediately after a
+ * skip the lag IS this value plus CONFIRMATIONS. The old independent constant
+ * of 800 landed every skip above the 500-block gate, so gated jobs could never
+ * resume and lag sawtoothed between ~900 and ~2100 forever. Deriving it from
+ * the gate (with 100 blocks of headroom for CONFIRMATIONS) keeps the invariant
+ * true even if the threshold is retuned. Exported for the invariant test.
+ */
+export const LIVE_WARMUP_BLOCKS = DEX_LIVE_LAG_YIELD_BLOCKS - 100;
 /**
  * If the live cursor is farther behind than this, skip ahead to head - warmup.
  * Checked continuously (not only at boot) so a dense getLogs window can't bury
  * the tail while the chain keeps producing ~10 blk/s.
  */
-const MAX_LIVE_CATCHUP_BLOCKS = 1_500;
+export const MAX_LIVE_CATCHUP_BLOCKS = 1_500;
 /** Live getLogs windows — keep small so the watermark advances every few seconds. */
 const LIVE_LOG_CHUNK_BLOCKS = 100;
+/**
+ * During catch-up, refetch the chain head at most once per this many windows.
+ * A stale head only yields a smaller/equal target — never one past the true
+ * head — so reusing it is always safe; this bound just keeps the target from
+ * drifting too far behind a chain producing ~10 blk/s.
+ */
+const HEAD_REFRESH_WINDOWS = 10;
 
 interface ProcessRangeOptions {
   backfill?: boolean;
+  /**
+   * An already-issued getLogs fetch covering EXACTLY [from, to] (live pipeline
+   * prefetch). On rejection the normal split path takes over with fresh fetches.
+   */
+  prefetchedLogs?: Promise<Log[]>;
 }
 
 /**
@@ -169,9 +193,27 @@ export class LogPoller implements ILifecycle {
     await this.sleep(750);
     let cursor = startBlock;
 
+    // Known chain head, reused across catch-up windows. The previous target
+    // stays valid for many 100-block windows, and a stale head only yields a
+    // smaller/equal target — never one past the true head — so the
+    // CONFIRMATIONS arithmetic is unaffected and we save one paced RPC round
+    // trip per window. Refetched once the cursor reaches the known target
+    // (which every at-tip iteration does) or after HEAD_REFRESH_WINDOWS
+    // windows, whichever comes first.
+    let head = -1;
+    let windowsSinceHead = 0;
+
+    // One-deep getLogs pipeline: while window W decodes/dispatches/flushes,
+    // the fetch for W+1 is already in flight, overlapping the two halves of
+    // the hottest loop in the backend instead of running them back to back.
+    let prefetch: { from: number; to: number; logs: Promise<Log[]> } | undefined;
+
     while (this.running) {
       try {
-        const head = await this.client.getBlockNumber();
+        if (cursor > head - this.config.indexer.confirmations || windowsSinceHead >= HEAD_REFRESH_WINDOWS) {
+          head = await this.client.getBlockNumber();
+          windowsSinceHead = 0;
+        }
         const target = head - this.config.indexer.confirmations;
 
         // Skip ahead if a slow/dense window let lag blow out mid-run.
@@ -185,6 +227,7 @@ export class LogPoller implements ILifecycle {
           });
           cursor = skippedTo;
           this.meta.setNumber(META_LAST_BLOCK, Math.max(0, cursor - 1));
+          prefetch = undefined; // the prefetched window is now behind the cursor
         }
 
         if (cursor > target) {
@@ -197,14 +240,43 @@ export class LogPoller implements ILifecycle {
         const liveChunk = Math.min(this.config.indexer.logChunkSize, LIVE_LOG_CHUNK_BLOCKS);
         const to = Math.min(target, cursor + liveChunk - 1);
         this.logger.debug("Live window", { from: cursor, to, lag: target - cursor });
-        await this.processRange(cursor, to, { backfill: false });
+
+        // Adopt the prefetched fetch only when it covers EXACTLY this window;
+        // anything else (skip-ahead, resized window) is dropped unused.
+        let prefetchedLogs: Promise<Log[]> | undefined;
+        if (prefetch && prefetch.from === cursor && prefetch.to === to) {
+          prefetchedLogs = prefetch.logs;
+        }
+        prefetch = undefined;
+
+        // Issue W+1's fetch before processing W so it overlaps decode/dispatch/
+        // flush. Only full windows are worth prefetching: a partial window means
+        // we are at the tip, where the next bounds depend on a head we have not
+        // fetched yet and the fetch would likely be discarded.
+        const nextFrom = to + 1;
+        const nextTo = nextFrom + liveChunk - 1;
+        if (nextTo <= target) {
+          const logs = this.client.getLogs({ fromBlock: nextFrom, toBlock: nextTo, topics: [this.topics] });
+          // Pre-attach a no-op rejection handler: the fetch can reject while W
+          // is still flushing (or after being discarded), and an unawaited
+          // rejection is fatal in Node. Awaiting `logs` later still throws.
+          logs.catch(() => {});
+          prefetch = { from: nextFrom, to: nextTo, logs };
+        }
+
+        await this.processRange(cursor, to, { backfill: false, prefetchedLogs });
         this.meta.setNumber(META_LAST_BLOCK, to);
         cursor = to + 1;
+        windowsSinceHead++;
         if ((to & 0x3ff) < liveChunk) {
           this.logger.info("Live catch-up", { at: to, behind: Math.max(0, target - to) });
         }
         await new Promise<void>((r) => setImmediate(r));
       } catch (err) {
+        // Back off and refetch cleanly. A prefetch issued into the same RPC
+        // hiccup has most likely failed too; keeping it would only trigger a
+        // pointless bisect of a range that a fresh fetch handles whole.
+        prefetch = undefined;
         this.logger.error("Live poll cycle failed; backing off", {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -279,13 +351,19 @@ export class LogPoller implements ILifecycle {
   private async processRange(from: number, to: number, opts: ProcessRangeOptions = {}): Promise<void> {
     let logs: Log[];
     try {
-      logs = await this.client.getLogs({ fromBlock: from, toBlock: to, topics: [this.topics] });
+      logs = opts.prefetchedLogs
+        ? await opts.prefetchedLogs
+        : await this.client.getLogs({ fromBlock: from, toBlock: to, topics: [this.topics] });
     } catch (err) {
       if (from >= to) throw err;
       const mid = Math.floor((from + to) / 2);
       this.logger.debug("Splitting range after getLogs failure", { from, to, mid });
-      await this.processRange(from, mid, opts);
-      await this.processRange(mid + 1, to, opts);
+      // Sub-ranges must refetch: a prefetched promise belongs to the ORIGINAL
+      // range and has already failed if we got here — passing it down would
+      // just replay the rejection all the way to single-block ranges.
+      const splitOpts: ProcessRangeOptions = { backfill: opts.backfill };
+      await this.processRange(from, mid, splitOpts);
+      await this.processRange(mid + 1, to, splitOpts);
       return;
     }
 
@@ -306,8 +384,8 @@ export class LogPoller implements ILifecycle {
 
     if (events.length === 0) return;
 
-    const minBlock = events[0]!.block;
-    const batchTs = events[events.length - 1]!.ts;
+    const minBlock = events[0].block;
+    const batchTs = events[events.length - 1].ts;
 
     // PairCreated first — provides token addresses without pool-state RPC.
     for (const event of events) {
@@ -339,8 +417,8 @@ export class LogPoller implements ILifecycle {
 
   /** Sample the batch's block range endpoints and interpolate between them. */
   private async buildTimestampResolver(logs: Log[]): Promise<(block: number) => number> {
-    const minBlock = logs[0]!.blockNumber;
-    const maxBlock = logs[logs.length - 1]!.blockNumber;
+    const minBlock = logs[0].blockNumber;
+    const maxBlock = logs[logs.length - 1].blockNumber;
 
     const tsMin = await this.client.getBlockTimestamp(minBlock);
     const tsMax = minBlock === maxBlock ? tsMin : await this.client.getBlockTimestamp(maxBlock);
