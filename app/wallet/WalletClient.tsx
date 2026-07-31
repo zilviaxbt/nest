@@ -1,12 +1,12 @@
 ﻿"use client";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { formatSignedAmount, formatTimeAgo, formatUsdCompactMicro } from "@/lib/format";
 import { useWallet } from "@/lib/wallet/context";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
-import { GuildWidget } from "@/components/guild/GuildWidget";
 
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
@@ -1840,13 +1840,23 @@ export default function WalletClient() {
           <NestTierWidget />
         </div>
 
-        {/* -- Guild -- */}
+        {/* -- Guild & Friends pointer — the management UI moved to /social,
+              but a card stays in the old spot so users aren't stranded. -- */}
         <div className="mt-4">
           <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest mb-3">
             Guild & Friends
           </h2>
-          <div className="rounded-2xl border border-border bg-card/50 p-4">
-            <GuildWidget />
+          <div className="rounded-2xl border border-border bg-card/50 p-4 flex items-center justify-between gap-3">
+            <p className="text-[11px] text-muted-foreground">
+              Friends &amp; guilds moved to{" "}
+              <span className="font-semibold text-foreground">Social</span>.
+            </p>
+            <Link
+              href="/social"
+              className="shrink-0 rounded-lg bg-primary px-3 py-1.5 text-[11px] font-semibold text-primary-foreground"
+            >
+              Open Social
+            </Link>
           </div>
         </div>
 

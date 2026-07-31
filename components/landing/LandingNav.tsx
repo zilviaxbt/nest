@@ -42,8 +42,11 @@ export function LandingNav() {
         <Link href="/explorer" className="transition-colors hover:text-foreground">
           Explorer
         </Link>
-        <Link href="/socials" className="transition-colors hover:text-foreground">
-          Socials
+        <Link href="/social" className="transition-colors hover:text-foreground">
+          Social
+        </Link>
+        <Link href="/contactus" className="transition-colors hover:text-foreground">
+          Contact
         </Link>
       </nav>
 

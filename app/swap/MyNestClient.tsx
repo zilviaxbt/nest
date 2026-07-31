@@ -1,10 +1,11 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import Link from "next/link";
+import { Users } from "lucide-react";
 import { NestfolioHoldingsWidget } from "@/components/mynest/NestfolioHoldingsWidget";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
 import { LiquidityWidget } from "@/components/mynest/LiquidityWidget";
-import { GuildWidget } from "@/components/guild/GuildWidget";
 import { NestChatPanel } from "@/components/chat/NestChatPanel";
 import { NewsWidget } from "@/components/mynest/NewsWidget";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
@@ -127,10 +128,25 @@ export function MyNestClient({
       ),
     },
     {
+      // Guild & friends management moved to /social. The widget id ("guild")
+      // and frame stay so users' saved grid layouts keep resolving; the cell
+      // now just points at the new page.
       id: "guild",
       node: (
         <WidgetFrame title="Guild & Friends">
-          <GuildWidget />
+          <div className="flex h-full flex-col items-center justify-center gap-3 px-3 py-6 text-center">
+            <Users className="h-6 w-6 text-muted-foreground/50" />
+            <p className="text-[12px] text-muted-foreground">
+              Friends &amp; guilds moved to{" "}
+              <span className="font-semibold text-foreground">Social</span>.
+            </p>
+            <Link
+              href="/social"
+              className="rounded-2xl bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground"
+            >
+              Open Social
+            </Link>
+          </div>
         </WidgetFrame>
       ),
     },

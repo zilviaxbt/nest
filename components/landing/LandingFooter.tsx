@@ -31,6 +31,11 @@ export function LandingFooter() {
                   My Nest
                 </Link>
               </li>
+              <li>
+                <Link href="/social" className="hover:text-foreground">
+                  Social
+                </Link>
+              </li>
             </ul>
           </div>
           <div>
@@ -42,7 +47,7 @@ export function LandingFooter() {
                 </Link>
               </li>
               <li>
-                <Link href="/socials" className="hover:text-foreground">
+                <Link href="/contactus" className="hover:text-foreground">
                   Contact
                 </Link>
               </li>
