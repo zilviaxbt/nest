@@ -1,0 +1,229 @@
+import { NextRequest } from "next/server";
+import { verifyMessage } from "viem";
+import { z } from "zod";
+
+import { requireWalletSession } from "@/app/api/_lib/session";
+import { apiError } from "@/lib/api-error";
+import { consumeChatNonce } from "@/lib/chat/auth";
+import { explorerClient } from "@/lib/explorer/client";
+import { publicCache } from "@/lib/http/cache-headers";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { buildProfileClaimMessage } from "@/lib/profile/sign-message";
+import {
+  getProfile,
+  getProfileClaimProof,
+  saveProfile,
+  saveProfileClaimProof,
+  type NftAvatar,
+  type PublicProfile,
+} from "@/lib/profile/store";
+import type { ProfileWithClaim } from "@/lib/profile/types";
+import {
+  PROFILE_BIO_MAX_LENGTH,
+  PROFILE_DISPLAY_NAME_MAX_LENGTH,
+  profileValidationMessage,
+  validateProfileBio,
+  validateProfileDisplayName,
+} from "@/lib/profile/validation";
+import { rateLimit } from "@/lib/rate-limit";
+
+const getSchema = z.object({
+  address: z.string().min(1).max(200),
+});
+
+const postSchema = z.object({
+  address: z.string().min(1).max(200),
+  // Generous raw caps — real limits are enforced post-sanitization below.
+  displayName: z.string().min(1).max(PROFILE_DISPLAY_NAME_MAX_LENGTH * 4),
+  bio: z
+    .string()
+    .max(PROFILE_BIO_MAX_LENGTH * 4)
+    .optional()
+    .default(""),
+  // undefined = keep current avatar; null = clear it; object = claim this NFT.
+  avatar: z
+    .object({ contract: z.string().min(1).max(100), tokenId: z.string().min(1).max(100) })
+    .nullable()
+    .optional(),
+  // Required on first claim only (fresh signature over the claim message).
+  nonce: z.string().min(16).max(64).optional(),
+  signature: z.string().min(1).max(500).optional(),
+});
+
+
+async function profileResponseBody(profile: PublicProfile): Promise<ProfileWithClaim> {
+  const claim = await getProfileClaimProof(profile.address);
+  return { ...profile, claim };
+}
+
+/**
+ * GET — a wallet's public profile (or JSON null when unclaimed). Public data,
+ * short CDN cache like other explorer data routes.
+ */
+export async function GET(request: NextRequest) {
+  try {
+    const limited = await enforceRateLimit(request, "profile-read", 240);
+    if (limited) return limited;
+
+    const parsed = getSchema.safeParse({
+      address: request.nextUrl.searchParams.get("address") ?? undefined,
+    });
+    if (!parsed.success) {
+      return Response.json({ error: "Address is required" }, { status: 400 });
+    }
+
+    const profile = await getProfile(parsed.data.address);
+    if (!profile) {
+      return Response.json(null, { headers: publicCache(10, 30) });
+    }
+    return Response.json(await profileResponseBody(profile), {
+      headers: publicCache(10, 30),
+    });
+  } catch (e) {
+    console.error("GET /api/profile", e);
+    return apiError(e, e instanceof Error && /invalid/i.test(e.message) ? 400 : 500);
+  }
+}
+
+/**
+ * POST — claim or update the session wallet's profile.
+ *
+ * Identity comes from the wallet session header (same idiom as /api/friends);
+ * the body address must match it. First claim additionally requires a fresh
+ * signed claim message (chat nonce infra + viem verifyMessage) which is stored
+ * verbatim for public verifiability. Avatar claims are ownership-verified
+ * against the backend NFT index — never trusted from the client.
+ */
+export async function POST(request: NextRequest) {
+  try {
+    const limited = await enforceRateLimit(request, "profile-write", 30);
+    if (limited) return limited;
+
+    const session = await requireWalletSession(request);
+    if (!session.ok) return session.response;
+
+    const parsed = postSchema.safeParse(await request.json());
+    if (!parsed.success) {
+      return Response.json(
+        { error: "Invalid parameters", details: parsed.error.flatten() },
+        { status: 400 },
+      );
+    }
+    const body = parsed.data;
+
+    // The session proves the wallet; the body only names which profile the
+    // client thinks it is editing. They must agree.
+    if (body.address.toLowerCase() !== session.address.toLowerCase()) {
+      return Response.json(
+        { error: "Session wallet does not match the profile address" },
+        { status: 403 },
+      );
+    }
+    const address = session.address;
+
+    if (
+      !(await rateLimit(`profile-write:addr:${address.toLowerCase()}`, 10, 60_000, {
+        onRedisFailure: "fail-closed",
+      }))
+    ) {
+      return apiError(new Error("Too many requests"), 429);
+    }
+
+    const name = validateProfileDisplayName(body.displayName);
+    if (!name.ok) {
+      return Response.json({ error: profileValidationMessage("displayName", name) }, { status: 400 });
+    }
+    const bio = validateProfileBio(body.bio);
+    if (!bio.ok) {
+      return Response.json({ error: profileValidationMessage("bio", bio) }, { status: 400 });
+    }
+
+    const existing = await getProfile(address);
+    const now = Date.now();
+
+    // First claim requires a fresh wallet signature over the claim message —
+    // the session alone is not enough to mint a *verifiable* public identity.
+    let claimProof: { message: string; signature: string; signedAt: number } | null = null;
+    if (!existing) {
+      if (!body.nonce || !body.signature) {
+        return Response.json(
+          { error: "Claiming a profile requires a signed claim message" },
+          { status: 400 },
+        );
+      }
+      const message = buildProfileClaimMessage({ address, nonce: body.nonce });
+      let valid = false;
+      try {
+        valid = await verifyMessage({
+          address,
+          message,
+          signature: body.signature as `0x${string}`,
+        });
+      } catch {
+        valid = false;
+      }
+      if (!valid) {
+        return Response.json({ error: "Invalid signature" }, { status: 400 });
+      }
+      if (!(await consumeChatNonce(address, body.nonce))) {
+        return Response.json({ error: "Invalid or expired nonce" }, { status: 400 });
+      }
+      claimProof = { message, signature: body.signature, signedAt: now };
+    }
+
+    // Avatar: undefined keeps the current one, null clears, object must be
+    // ownership-verified against the backend NFT index right now.
+    let avatar: NftAvatar | null;
+    if (body.avatar === undefined) {
+      avatar = existing?.avatar ?? null;
+    } else if (body.avatar === null) {
+      avatar = null;
+    } else {
+      // Authorization-grade check: uncached (a display cache warmed by public
+      // page views must never answer an auth decision) and paged through the
+      // wallet's full collection, so owning >100 NFTs doesn't block the rest.
+      const requested = body.avatar;
+      const owned = await explorerClient.findOwnedNft(address, requested.contract, requested.tokenId);
+      if (!owned) {
+        // Fail closed: "not found" and "index unreachable" both land here —
+        // an avatar is never granted on anything less than verified ownership.
+        return Response.json(
+          {
+            error:
+              "Could not verify this wallet owns that NFT — it isn't in the wallet's indexed collection (or the NFT index is briefly unavailable; try again shortly)",
+          },
+          { status: 403 },
+        );
+      }
+      avatar = { contract: owned.contract, tokenId: owned.tokenId, imageUrl: owned.imageUrl };
+    }
+
+    const profile: PublicProfile = {
+      address,
+      displayName: name.value,
+      bio: bio.value,
+      avatar,
+      claimedAt: existing?.claimedAt ?? now,
+      updatedAt: now,
+    };
+
+    await saveProfile(profile);
+    if (claimProof) {
+      await saveProfileClaimProof(address, claimProof);
+    }
+
+    return Response.json(await profileResponseBody(profile), {
+      status: existing ? 200 : 201,
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (e) {
+    console.error("POST /api/profile", e);
+    const msg = e instanceof Error ? e.message : "Failed to save profile";
+    const status = /banned/i.test(msg)
+      ? 403
+      : /invalid|required|must be|cannot|nonce|signature|reserved/i.test(msg)
+        ? 400
+        : 500;
+    return apiError(e, status);
+  }
+}

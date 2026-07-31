@@ -5,6 +5,7 @@ import { Users } from "lucide-react";
 
 import { FriendsPanel } from "@/components/social/FriendsPanel";
 import { GuildWidget } from "@/components/guild/GuildWidget";
+import { ProfileEditor } from "@/components/social/ProfileEditor";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import { useWallet } from "@/lib/wallet/context";
 
@@ -72,6 +73,17 @@ export function SocialClient() {
         /* Two-column card layout in the Nestfolio section idiom (label above a
            bg-card/50 card). items-start keeps the shorter card from stretching. */
         <div className="grid items-start gap-4 lg:grid-cols-2">
+          {/* Verified explorer identity: claim once, edit anytime. Full width —
+              it is the page's headline feature and the picker wants room. */}
+          <section className="lg:col-span-2">
+            <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
+              My profile
+            </h2>
+            <div className="rounded-2xl border border-border bg-card/50 p-4">
+              <ProfileEditor />
+            </div>
+          </section>
+
           <section>
             <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
               Friends
