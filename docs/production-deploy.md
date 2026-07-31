@@ -44,12 +44,13 @@ explorer load.
 ### Preferred: self-hosted Nitro archive
 
 Run a private Robinhood Chain archive node on a high-spec host (local NVMe,
-64–128 GB RAM). See [`infra/robinhood-nitro/README.md`](../infra/robinhood-nitro/README.md).
+64–128 GB RAM). See [`infra/robinhood-nitro/README.md`](../infra/robinhood-nitro/README.md),
+and the full runbook in [Archive-node cutover](#archive-node-cutover) below.
 
 1. Sync until `node infra/robinhood-nitro/scripts/verify-sync.mjs` exits 0.
 2. Merge [`infra/robinhood-nitro/nest-cutover.env`](../infra/robinhood-nitro/nest-cutover.env)
    into `backend/.env` (`RPC_URL=http://127.0.0.1:8547`, `RPC_MONTHLY_CAP=0`,
-   raised `RPC_MAX_RPS` / `RPC_MAX_CONCURRENCY`).
+   `RPC_MAX_RPS=0` for unpaced mode, tuned `RPC_MAX_CONCURRENCY`).
 3. Keep a paid archive URL commented for 1–2 weeks as emergency fallback.
 4. You still need cheap Ethereum L1 execution + beacon RPCs for Nitro itself.
 
@@ -134,3 +135,68 @@ the reverse proxy. With multiple API workers the effective app-level cap is
   (`explorerBackfillFloor`) resumes automatically.
 - Set back to `0` after the pass if you want the worker to stay idle (completed
   floors also short-circuit on restart).
+
+## Archive-node cutover
+
+The ordered runbook for moving Nest from a hosted RPC to the self-hosted Nitro
+archive node. Node bring-up itself lives in
+[`infra/robinhood-nitro/README.md`](../infra/robinhood-nitro/README.md); this is
+the Nest side. Product decisions baked in (2026-07-30): launch as a **full
+explorer** — full retention, no partitioning, walk history to genesis; head
+tracking stays on HTTP polling (the client caches and coalesces head reads).
+
+### Day 0 — deploy
+
+1. `verify-sync.mjs` exits 0 with no `--allow-syncing`.
+2. **Fresh clone + `npm ci && npm run build`** on the new host. Never rsync a
+   working tree: `dist/` is gitignored, pm2/systemd run `dist/index.js`
+   directly, and the process refuses to start when `src/` is newer than the
+   build (`DIST_FRESHNESS_CHECK=off` is the emergency override).
+3. Author `backend/.env` from `backend/.env.example` + `nest-cutover.env`.
+   The keys that MUST change from their hosted-endpoint values:
+   - `RPC_URL=http://127.0.0.1:8547`, `RPC_MONTHLY_CAP=0`
+   - `RPC_MAX_RPS=0` — pacing off; `RPC_MAX_CONCURRENCY` (start 64–128) is the
+     only governor. The role-share splits (`RPC_BUDGET_SHARE_*`) become
+     irrelevant in unpaced mode.
+   - `LOG_CHUNK_SIZE=20000` — the poller bisects on rejection, so oversizing
+     degrades gracefully.
+   - `EXPLORER_MAX_LAG_BLOCKS=0` — the fast-forward valve punched permanent
+     history gaps; on a local node catch-up happens by throughput.
+   - `EXPLORER_LIVE_RECEIPTS=true` — real `eth_getBlockReceipts` instead of
+     synthesized receipts (status/gas/fee were NULL under the quota regime).
+   - `NEST_ROLE` per process (pm2/systemd inject it), `WRAPPED_NATIVE_ADDRESS`
+     (boot-required), `API_RATE_LIMIT_RPM` non-zero.
+4. Web app: set **both** `RPC_URL` and `ROBINHOOD_RPC_URL` to the loopback
+   node; `NEXT_PUBLIC_RPC_URL` stays on the public endpoint (browsers cannot
+   reach your loopback).
+5. Start roles, watch the ops dashboard: indexer lag should converge to
+   ~confirmations (2), `ingest_gaps` should drain to empty, no 429s anywhere.
+
+### Day 0+ — data completion (in this order)
+
+1. **Receipt backlog.** With live receipts on, the ReceiptEnricher's job
+   becomes finite: drain the historical NULL-status transactions at the raised
+   `EXPLORER_RECEIPT_BACKFILL_*` settings until
+   `COUNT(*) FROM transactions WHERE gas_used IS NULL` stops moving.
+2. **`address_relationships` repair.** Success/fail counts were aggregated
+   while status was NULL, so nearly every existing row says 0/0. AFTER the
+   backlog drains, recompute the two columns from `transactions` in one
+   UPDATE…FROM GROUP BY pass (no RPC needed). Backfill
+   `blocks.failed_tx_count` in the same pass.
+3. **Explorer history to genesis.** `EXPLORER_HISTORY_BACKFILL_BLOCKS` high
+   enough to reach block 0 (e.g. `100000000`); the floor watermark resumes
+   automatically. Full retention: size the disk, watch autovacuum on
+   blocks/transactions/logs/token_transfers.
+4. **DEX archive fill.** SwapArchiveBackfiller Phase B walks genesis→head with
+   exact per-block timestamps (batched at `TIMESTAMP_CONCURRENCY`); a failed
+   chunk retries rather than skipping — completeness over liveness.
+5. **`token_balances` → NUMERIC migration** (planned): double-precision wei
+   arithmetic invents/drops dust holders; migrate the column, switch the two
+   write paths to `::numeric`, rerun the existing `backfillBalances()` rebuild.
+
+### Rollback
+
+Point `RPC_URL` back at the commented hosted endpoint and restore the paced
+values (`RPC_MAX_RPS=98`, shares, `RPC_MONTHLY_CAP=25000000`,
+`EXPLORER_LIVE_RECEIPTS=false`). Everything else keeps working — the ingestion
+pipeline is identical in both modes, only slower and receipt-synthesizing.

@@ -87,15 +87,31 @@ Checks: `eth_chainId=4663`, `eth_syncing=false`, local tip within 50 blocks of `
 
 ## Nest cutover
 
+Full runbook with the post-cutover data tasks: `docs/production-deploy.md`
+→ "Archive-node cutover" (repo root). Condensed:
+
 1. Pass `verify-sync.mjs` (no `--allow-syncing`).
-2. Merge [`nest-cutover.env`](./nest-cutover.env) into `backend/.env`:
-   - `RPC_URL=http://127.0.0.1:8547`
-   - `RPC_MONTHLY_CAP=0`
-   - raise `RPC_MAX_RPS` / `RPC_MAX_CONCURRENCY`
+2. Deploy the backend by **fresh clone + `npm ci && npm run build`** — never
+   copy a working directory. `dist/` is gitignored, pm2/systemd execute
+   `dist/index.js` directly, and the process refuses to boot a build older than
+   its `src/` (`DIST_FRESHNESS_CHECK=off` overrides in an emergency).
+3. Merge [`nest-cutover.env`](./nest-cutover.env) into `backend/.env`:
+   - `RPC_URL=http://127.0.0.1:8547`, `RPC_MONTHLY_CAP=0`
+   - `RPC_MAX_RPS=0` — pacing OFF (supported since 2026-07-31; earlier builds
+     clamp 0 to 1 rps). `RPC_MAX_CONCURRENCY` becomes the only governor —
+     start ~64–128 and tune against the node.
+   - `LOG_CHUNK_SIZE=20000`, `EXPLORER_MAX_LAG_BLOCKS=0` (catch up by
+     throughput, never by gap-punching)
+   - `EXPLORER_LIVE_RECEIPTS=true` — real receipts instead of synthesized
+     NULL-status rows; raise the receipt-backfill knobs per the env comments
    - keep the old Dwellir URL commented as a 1–2 week fallback
-3. If the Next.js server reads chain on the same host, set `ROBINHOOD_RPC_URL=http://127.0.0.1:8547`. Keep `NEXT_PUBLIC_RPC_URL` on the **public** Robinhood RPC (wallets in browsers cannot use your loopback).
-4. Restart Nest roles; confirm indexer lag ~0–2 and no 429 storms on the ops dashboard.
-5. After a stable week, cancel/downgrade the paid archive plan.
+4. Web app on the same host: set **both** `RPC_URL` and `ROBINHOOD_RPC_URL` to
+   `http://127.0.0.1:8547` (the app reads each in different code paths). Keep
+   `NEXT_PUBLIC_RPC_URL` on the **public** Robinhood RPC (browsers cannot
+   reach your loopback).
+5. Restart Nest roles; confirm indexer lag ~0–2, `ingest_gaps` drains to empty,
+   and no 429 storms on the ops dashboard.
+6. After a stable week, cancel/downgrade the paid archive plan.
 
 ## What Nest does not need on day one
 
