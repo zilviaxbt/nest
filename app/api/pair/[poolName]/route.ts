@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
-import { publicCache } from "@/lib/http/cache-headers";
+import { privateNoStore, publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { getOrSet } from "@/lib/indexer/cache";
 import { decodePoolNameFromUrl } from "@/lib/utils";
@@ -21,8 +21,11 @@ export async function GET(
 
     const { poolName } = await context.params;
     const decoded = decodePoolNameFromUrl(poolName);
+    // live must bypass every cache layer: noStore skips the adapter's Next fetch
+    // cache, and the no-store response header keeps CDNs from re-introducing the
+    // staleness one layer up.
     const pool = live
-      ? await getServices().pools.fetchPoolById(decoded)
+      ? await getServices().pools.fetchPoolById(decoded, { noStore: true })
       : await getOrSet(
           `pair:${decoded}`,
           () => getServices().pools.fetchPoolById(decoded),
@@ -31,7 +34,9 @@ export async function GET(
     if (!pool) {
       return Response.json({ error: "Pool not found" }, { status: 404 });
     }
-    return Response.json(pool, { headers: publicCache(30, 60) });
+    return Response.json(pool, {
+      headers: live ? privateNoStore() : publicCache(30, 60),
+    });
   } catch (e) {
     console.error("GET /api/pair/[poolName]", e);
     return apiError(e);

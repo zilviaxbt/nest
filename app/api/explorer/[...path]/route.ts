@@ -1,5 +1,7 @@
 import { NextRequest } from "next/server";
 import { env } from "@/lib/env";
+import { publicCache } from "@/lib/http/cache-headers";
+import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { nestApiHeaders } from "@/lib/http/nest-api";
 
 /**
@@ -20,6 +22,25 @@ const ALLOWED_ROOTS = new Set([
   "search",
   "node",
 ]);
+
+/**
+ * CDN TTL (seconds) per path root, mirroring the revalidate windows the SSR
+ * twin uses (lib/explorer/client.ts) so client polling and server rendering
+ * agree on freshness. The proxy itself stays no-store toward Nest — the
+ * Cache-Control header is this route's single cache layer.
+ */
+const GET_TTL_SECONDS: Record<string, number> = {
+  overview: 3,
+  health: 5,
+  blocks: 3,
+  transactions: 3,
+  addresses: 5,
+  tokens: 5,
+  contracts: 30,
+  pools: 15,
+  search: 2,
+  node: 5,
+};
 
 const SAFE_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 
@@ -69,21 +90,36 @@ async function proxyExplorer(request: NextRequest, path: string[], method: "GET"
       cache: "no-store",
     });
     const body = await res.text();
-    return new Response(body, {
-      status: res.status,
-      headers: { "content-type": res.headers.get("content-type") ?? "application/json" },
-    });
+    const headers: Record<string, string> = {
+      "content-type": res.headers.get("content-type") ?? "application/json",
+    };
+    // Successful GETs are safe to share briefly at the CDN; errors and the
+    // backfill POST must never be.
+    const ttl = GET_TTL_SECONDS[path[0]];
+    if (method === "GET" && res.ok && ttl) {
+      Object.assign(headers, publicCache(ttl, ttl * 2));
+    }
+    return new Response(body, { status: res.status, headers });
   } catch {
     return Response.json({ error: "Explorer backend unavailable" }, { status: 502 });
   }
 }
 
 export async function GET(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
+  // Generous bucket: explorer pages fan out to several endpoints and poll a few
+  // of them, but even busy tabs stay far below this; scrapers do not.
+  const limited = await enforceRateLimit(request, "explorer", 300);
+  if (limited) return limited;
+
   const { path } = await context.params;
   return proxyExplorer(request, path, "GET");
 }
 
 export async function POST(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
+  // Backfill triggers upstream work — much tighter than the read bucket.
+  const limited = await enforceRateLimit(request, "explorer-backfill", 10);
+  if (limited) return limited;
+
   const { path } = await context.params;
   // Only allow POST on address backfill endpoints.
   if (path.length !== 3 || path[0] !== "addresses" || path[2] !== "backfill") {

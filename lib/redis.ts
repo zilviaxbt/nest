@@ -61,6 +61,9 @@ export function getRedis(): Redis | null {
 export async function ensureRedis(): Promise<Redis | null> {
   const redis = getRedis();
   if (!redis) return null;
+  // Fast path: an established connection needs no PING round-trip — this runs on
+  // every cached read/rate-limit check, so the extra RTT was pure overhead.
+  if (redis.status === "ready") return redis;
   try {
     if (redis.status === "wait" || redis.status === "end" || redis.status === "close") {
       await redis.connect();

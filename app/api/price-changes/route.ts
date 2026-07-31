@@ -78,10 +78,13 @@ export async function GET(request: NextRequest) {
         .map((id) => id.toLowerCase())
         .sort()
         .join(",")}`;
+      // localOnly: this key only coalesces concurrent identical miss-batches in
+      // this process; the per-id cache above is the real store.
       const changes = await getOrSet(
         flightKey,
         () => getServices().tokens.getPriceChanges(misses),
         5_000,
+        { localOnly: true },
       );
 
       for (const id of misses) {
@@ -97,7 +100,9 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    return Response.json(out, { headers: publicCache(120, 300) });
+    // s-maxage matches the per-id positive TTL — a CDN copy must not outlive
+    // the freshness the server itself enforces.
+    return Response.json(out, { headers: publicCache(30, 60) });
   } catch (e) {
     console.error("GET /api/price-changes", e);
     return apiError(e);

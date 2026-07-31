@@ -9,6 +9,7 @@
  * Returns true when the request is allowed.
  */
 
+import type Redis from "ioredis";
 import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 
 interface MemoryBucket {
@@ -48,6 +49,44 @@ function memoryAllow(key: string, limit: number, windowMs: number): boolean {
   return allowed;
 }
 
+/**
+ * Sliding-window check-and-consume in one atomic script. The previous
+ * read-then-add pipeline pair raced under concurrency (every in-flight request
+ * saw the same count and all were admitted); a single EVAL makes the
+ * count + conditional add indivisible, so exactly `limit` requests pass per
+ * window. Returns 1 when admitted, 0 when limited.
+ */
+const RATE_LIMIT_LUA = `
+redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, ARGV[1])
+local allowed = 0
+if redis.call('ZCARD', KEYS[1]) < tonumber(ARGV[2]) then
+  redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+  allowed = 1
+end
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return allowed
+`;
+
+/** ioredis client with our script attached via defineCommand (EVALSHA + auto-reload). */
+type RateLimitRedis = Redis & {
+  nestRateLimit?: (
+    key: string,
+    windowStart: number,
+    limit: number,
+    now: number,
+    member: string,
+    windowMs: number,
+  ) => Promise<number>;
+};
+
+function rateLimitCommand(redis: Redis): NonNullable<RateLimitRedis["nestRateLimit"]> {
+  const r = redis as RateLimitRedis;
+  if (typeof r.nestRateLimit !== "function") {
+    r.defineCommand("nestRateLimit", { numberOfKeys: 1, lua: RATE_LIMIT_LUA });
+  }
+  return r.nestRateLimit!.bind(r);
+}
+
 async function redisAllow(key: string, limit: number, windowMs: number): Promise<boolean | null> {
   const redis = await ensureRedis();
   if (!redis) return null;
@@ -58,25 +97,15 @@ async function redisAllow(key: string, limit: number, windowMs: number): Promise
   const member = `${now}:${Math.random().toString(36).slice(2, 10)}`;
 
   try {
-    // Atomic-ish pipeline: drop stale, count, add if under limit.
-    const pipeline = redis.multi();
-    pipeline.zremrangebyscore(redisKey, 0, windowStart);
-    pipeline.zcard(redisKey);
-    const results = await pipeline.exec();
-    if (!results) return null;
-
-    const count = Number(results[1]?.[1] ?? 0);
-    if (count >= limit) {
-      await redis.pexpire(redisKey, windowMs);
-      return false;
-    }
-
-    await redis
-      .multi()
-      .zadd(redisKey, now, member)
-      .pexpire(redisKey, windowMs)
-      .exec();
-    return true;
+    const allowed = await rateLimitCommand(redis)(
+      redisKey,
+      windowStart,
+      limit,
+      now,
+      member,
+      windowMs,
+    );
+    return allowed === 1;
   } catch (err) {
     console.error("[rate-limit] redis error", err instanceof Error ? err.message : err);
     return null;

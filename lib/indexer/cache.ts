@@ -89,6 +89,16 @@ async function redisSet(key: string, value: unknown, ttlMs: number): Promise<voi
   }
 }
 
+export interface GetOrSetOptions {
+  /**
+   * Skip Redis L2 for this key. Meant for short-lived single-flight ("flight")
+   * keys whose only job is coalescing concurrent misses in this process —
+   * round-tripping those through Redis costs two commands per miss for a value
+   * another instance will almost never reuse within its 5s TTL.
+   */
+  localOnly?: boolean;
+}
+
 /**
  * Cache-aside with Redis L2 and single-flight coalescing.
  * Empty arrays use a short TTL so transient upstream failures recover quickly.
@@ -97,15 +107,20 @@ export async function getOrSet<T>(
   key: string,
   fn: () => Promise<T>,
   ttlMs = DEFAULT_TTL_MS,
+  options?: GetOrSetOptions,
 ): Promise<T> {
+  const localOnly = options?.localOnly === true;
+
   const local = get<T>(key);
   if (local !== undefined) return local;
 
-  const remote = await redisGet<T>(key);
-  if (remote !== undefined) {
-    // Short L1 so this process doesn't re-hit Redis every request.
-    set(key, remote, Math.min(ttlMs, 5_000));
-    return remote;
+  if (!localOnly) {
+    const remote = await redisGet<T>(key);
+    if (remote !== undefined) {
+      // Short L1 so this process doesn't re-hit Redis every request.
+      set(key, remote, Math.min(ttlMs, 5_000));
+      return remote;
+    }
   }
 
   const existing = inflight.get(key);
@@ -117,7 +132,7 @@ export async function getOrSet<T>(
       const emptyArray = Array.isArray(value) && value.length === 0;
       const effectiveTtl = emptyArray ? Math.min(ttlMs, 5_000) : ttlMs;
       set(key, value, effectiveTtl);
-      await redisSet(key, value, effectiveTtl);
+      if (!localOnly) await redisSet(key, value, effectiveTtl);
       return value;
     } finally {
       inflight.delete(key);

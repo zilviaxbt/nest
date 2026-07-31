@@ -91,10 +91,13 @@ export async function GET(request: NextRequest) {
         .map((id) => id.toLowerCase())
         .sort()
         .join(",")}`;
+      // localOnly: this key only coalesces concurrent identical miss-batches in
+      // this process; the per-id cache above is the real store.
       const meta = await getOrSet(
         flightKey,
         () => getServices().tokens.getTokenMetadataBatch(misses),
         5_000,
+        { localOnly: true },
       );
 
       for (const id of misses) {

@@ -8,7 +8,7 @@ export class PoolsService {
     return this.indexer.fetchPools(options);
   }
 
-  fetchPoolById(poolId: string): Promise<Pool | null> {
-    return this.indexer.fetchPoolById(poolId);
+  fetchPoolById(poolId: string, opts?: { noStore?: boolean }): Promise<Pool | null> {
+    return this.indexer.fetchPoolById(poolId, opts);
   }
 }

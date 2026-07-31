@@ -104,7 +104,12 @@ export interface PremiumTransferCheck {
  */
 export interface IndexerPort {
   fetchPools(options?: FetchPoolsOptions): Promise<Pool[]>;
-  fetchPoolById(poolId: string): Promise<Pool | null>;
+  /**
+   * `noStore` bypasses any adapter-level HTTP caching (Next fetch cache) —
+   * live pollers need every call to reach the upstream. Adapters without such
+   * caching may ignore it.
+   */
+  fetchPoolById(poolId: string, opts?: { noStore?: boolean }): Promise<Pool | null>;
   fetchPoolTrades(poolId: string, limit?: number): Promise<Trade[]>;
   fetchRecentTrades(limit?: number, sinceHours?: number): Promise<Trade[]>;
   fetchCandles(options: FetchCandlesOptions): Promise<Candle[]>;

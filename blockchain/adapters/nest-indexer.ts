@@ -15,7 +15,7 @@ import type { TokenInfo } from "../types/token";
 import { env } from "@/lib/env";
 import { nestApiHeaders } from "@/lib/http/nest-api";
 import { knownTokenLogo } from "@/lib/known-token-logos";
-import { fetchDexscreenerLogos } from "@/lib/dexscreener-logo";
+import { fetchDexscreenerLogos, LogoCache } from "@/lib/dexscreener-logo";
 
 /* ---------- Backend DTO shapes (see backend/src/api/AnalyticsService.ts) ---------- */
 
@@ -138,6 +138,22 @@ interface NestLaunch {
 }
 
 /**
+ * True when `info` matches the fabricated stub `fetchTokenMetadata` emits for
+ * addresses Nest has never indexed (symbol = address prefix, name = address,
+ * decimals assumed 18). fetchTokenMetadata never returns a miss, so callers
+ * that can do better for unindexed tokens (e.g. TokensService reading the
+ * chain) must detect the stub shape instead of checking for absence.
+ */
+export function isStubTokenInfo(info: Pick<TokenInfo, "address" | "symbol" | "name">): boolean {
+  const addr = info.address?.toLowerCase() ?? "";
+  return (
+    /^0x[a-f0-9]{40}$/.test(addr) &&
+    info.name?.toLowerCase() === addr &&
+    info.symbol?.toLowerCase() === addr.slice(0, 8)
+  );
+}
+
+/**
  * Indexer backed by our own self-hosted Nest backend (see /backend).
  *
  * All screener data (pools, pairs, trades, candles, tokens, search, price
@@ -150,12 +166,8 @@ interface NestLaunch {
 export class NestIndexer implements IndexerPort {
   private tokensCache: { at: number; byAddr: Map<string, NestTokenStats> } | null = null;
   private readonly tokensCacheTtlMs = 10_000;
-  /** Cached 24h price changes (percent) per token address. */
-  private readonly priceChangeCache = new Map<string, { at: number; value: number | null }>();
-  private readonly priceChangeCacheTtlMs = 60_000;
-  private readonly priceChangeNullTtlMs = 5_000;
-  /** In-memory cache for DexScreener fallback logos (null = checked, none found). */
-  private readonly logoCache = new Map<string, string | null>();
+  /** DexScreener fallback logos: permanent hits, TTL'd misses, size-capped. */
+  private readonly logoCache = new LogoCache();
 
   constructor(
     private readonly baseUrl: string,
@@ -268,9 +280,9 @@ export class NestIndexer implements IndexerPort {
   /** Backend-stored logo, with DexScreener + hardcoded fallbacks. */
   private logoUrl(token: { address: string; symbol?: string | null; logoUrl?: string | null }): string | null {
     if (token.logoUrl) return token.logoUrl;
-    const cached = this.logoCache.get(token.address.toLowerCase());
-    if (cached !== undefined) return cached;
-    return knownTokenLogo(token.address, token.symbol) || null;
+    // A cached DexScreener miss (null) still falls through to the hardcoded
+    // list — a known logo should never be hidden by a DS negative entry.
+    return this.logoCache.get(token.address) || knownTokenLogo(token.address, token.symbol) || null;
   }
 
   private mapListedToken(t: NestListedToken): Pool {
@@ -311,8 +323,11 @@ export class NestIndexer implements IndexerPort {
     if (options?.rollup) {
       const sort = mapOrderToSort(options?.order);
       const limit = options?.limit ?? 100;
+      // no-store: /api/pools' getOrSet is the single server cache for this data;
+      // a Next fetch cache underneath it only adds a second, misaligned TTL.
       const data = await this.getJson<NestListedToken[]>(
         `/listed-tokens?sort=${sort}&limit=${limit}`,
+        { noStore: true },
       );
       if (!data) return [];
       const pools = data.map((t) => this.mapListedToken(t));
@@ -352,7 +367,13 @@ export class NestIndexer implements IndexerPort {
     }
 
     const sort = mapOrderToSort(options?.order);
-    const data = await this.getJson<NestPair[]>(`/pairs?sort=${sort}&limit=1000`);
+    // Request only what the caller can use (was a fixed limit=1000 sliced to
+    // <=200 — Nest serialized 5x the rows any caller ever saw). no-store for the
+    // same reason as the rollup path above.
+    const data = await this.getJson<NestPair[]>(
+      `/pairs?sort=${sort}&limit=${Math.min(limit, 1000)}`,
+      { noStore: true },
+    );
     if (!data) return [];
     const pools = data.map((p) => this.mapPair(p)).slice(0, limit);
     this.applyCachedLogos(pools);
@@ -408,9 +429,12 @@ export class NestIndexer implements IndexerPort {
         need,
         12,
       );
-      for (const [addr, url] of ds) {
-        if (!url) continue;
+      for (const addr of need) {
+        // Record misses too (TTL'd inside LogoCache) — without a negative entry
+        // every logo-less token re-hit DexScreener on each pools refresh.
+        const url = ds.get(addr) ?? null;
         this.logoCache.set(addr, url);
+        if (!url) continue;
         for (const pool of pools) {
           if (
             !pool.token0_image &&
@@ -441,15 +465,24 @@ export class NestIndexer implements IndexerPort {
     await work;
   }
 
-  async fetchPoolById(poolId: string): Promise<Pool | null> {
+  async fetchPoolById(
+    poolId: string,
+    opts?: { noStore?: boolean },
+  ): Promise<Pool | null> {
     const id = poolId.trim().toLowerCase();
     if (!id) return null;
 
-    const pair = await this.getJson<NestPair>(`/pairs/${encodeURIComponent(id)}`);
+    // live polling (multichart/pair page live=1) must reach Nest every time —
+    // without noStore these GETs sit in the 15s Next fetch cache and "live"
+    // quotes silently go stale. Same pattern as fetchCandles.
+    const noStore = opts?.noStore === true;
+    const pair = await this.getJson<NestPair>(`/pairs/${encodeURIComponent(id)}`, { noStore });
     if (pair) return this.mapPair(pair);
 
     // Might be a token address — fall back to its deepest pair.
-    const token = await this.getJson<NestTokenDetail>(`/tokens/${encodeURIComponent(id)}`);
+    const token = await this.getJson<NestTokenDetail>(`/tokens/${encodeURIComponent(id)}`, {
+      noStore,
+    });
     if (token?.pairList?.length) return this.mapPair(token.pairList[0]);
 
     return null;
@@ -604,7 +637,8 @@ export class NestIndexer implements IndexerPort {
       if (hit) out[id] = this.mapToken(hit);
     }
 
-    // Ensure every requested address has a stub entry.
+    // Ensure every requested address has a stub entry. Shape must stay in sync
+    // with isStubTokenInfo above — that is how callers tell stub from real.
     for (const id of unique) {
       if (out[id] || !/^0x[a-fA-F0-9]{40}$/.test(id)) continue;
       out[id] = {
@@ -667,35 +701,22 @@ export class NestIndexer implements IndexerPort {
     const out: Record<string, number> = {};
     if (ids.length === 0) return out;
 
+    // No adapter-level cache here on purpose: the only consumer is
+    // /api/price-changes, which already caches per-id (30s hit / 10s null) and
+    // single-flights its misses — a second TTL layer underneath just made the
+    // effective staleness unpredictable.
     const unique = [...new Set(ids.map((id) => id.toLowerCase()))].filter((id) =>
       /^0x[a-f0-9]{40}$/.test(id),
     );
-    const needFetch: string[] = [];
-    const now = Date.now();
+    if (unique.length === 0) return out;
 
+    const byAddr = await this.fetchTokensLiteBatch(unique);
     for (const id of unique) {
-      const cached = this.priceChangeCache.get(id);
-      if (cached) {
-        const ttl =
-          cached.value != null ? this.priceChangeCacheTtlMs : this.priceChangeNullTtlMs;
-        if (now - cached.at < ttl) {
-          if (cached.value != null) out[id] = cached.value;
-          continue;
-        }
-      }
-      needFetch.push(id);
-    }
-
-    if (needFetch.length === 0) return out;
-
-    const byAddr = await this.fetchTokensLiteBatch(needFetch);
-    for (const id of needFetch) {
       const t = byAddr.get(id);
       const pct =
         t?.priceChange24h != null && Number.isFinite(t.priceChange24h)
           ? t.priceChange24h * 100
           : null;
-      this.priceChangeCache.set(id, { at: now, value: pct });
       if (pct != null) out[id] = pct;
     }
 

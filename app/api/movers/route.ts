@@ -55,16 +55,18 @@ function mapPairs(rows: NestPairDTO[]): MoverEntry[] {
 }
 
 async function fetchMoversSplit(limit: number): Promise<MoversPayload> {
+  // no-store: the route's getOrSet is the single server cache; a Next fetch
+  // cache underneath it only stacked a second 30s TTL on the same data.
   const [gRes, lRes] = await Promise.all([
     fetchUpstream(`${env.NEST_API_URL}/gainers?limit=${limit}`, {
       headers: { Accept: "application/json", ...nestApiHeaders() },
       timeoutMs: 15_000,
-      next: { revalidate: 30 },
+      cache: "no-store",
     }),
     fetchUpstream(`${env.NEST_API_URL}/losers?limit=${limit}`, {
       headers: { Accept: "application/json", ...nestApiHeaders() },
       timeoutMs: 15_000,
-      next: { revalidate: 30 },
+      cache: "no-store",
     }),
   ]);
   const gainers = gRes.ok ? mapPairs((await gRes.json()) as NestPairDTO[]) : [];
@@ -81,7 +83,8 @@ async function fetchMoversUpstream(): Promise<MoversPayload> {
     {
       headers: { Accept: "application/json", ...nestApiHeaders() },
       timeoutMs: 15_000,
-      next: { revalidate: 30 },
+      // no-store: see fetchMoversSplit — getOrSet is the single cache layer.
+      cache: "no-store",
     },
   );
   if (res.ok) {
