@@ -172,6 +172,8 @@ export interface TxDetailResponse {
     gasUsed: string | null;
     effectiveGasPrice: string | null;
     logCount: number;
+    /** Indexed revert reason for failed txs. Optional: older backends omit it. */
+    error?: string | null;
     entityFrom: EntityRef;
     entityTo: EntityRef | null;
   };
@@ -199,6 +201,11 @@ export interface AddressDetail {
   isContract: boolean;
   nativeSymbol: string;
   nativeBalance: string | null;
+  /**
+   * USD value of `nativeBalance` at the current native price. Optional:
+   * older backends omit it; null when the chain has no priced native pool.
+   */
+  nativeUsd?: number | null;
   firstSeenTs: number | null;
   lastSeenTs: number | null;
   transactionCount: number;

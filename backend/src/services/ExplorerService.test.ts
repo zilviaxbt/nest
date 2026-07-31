@@ -214,6 +214,42 @@ describe("ExplorerService", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
+  it("prices the native balance in USD on getAddress (awaited, additive)", async () => {
+    // Async fake proves the value is awaited, not a Promise that would
+    // JSON-serialize as {} — the same regression class addressTokens had.
+    const prices = {
+      getNativeUsd: async () => 2500,
+    } as unknown as import("../pricing").PriceService;
+    const { service } = await setup(prices);
+
+    const out = await service.getAddress(WALLET_A);
+    expect(out.nativeBalance).toBe("42"); // wei, from the fake client
+    expect(out.nativeUsd).toBeCloseTo((42 / 1e18) * 2500, 15);
+  });
+
+  it("degrades nativeUsd to null instead of failing getAddress", async () => {
+    // Throwing price source: balance survives, USD is unknown.
+    const throwing = {
+      getNativeUsd: async () => {
+        throw new Error("rpc down");
+      },
+    } as unknown as import("../pricing").PriceService;
+    const { service } = await setup(throwing);
+    const out = await service.getAddress(WALLET_A);
+    expect(out.nativeUsd).toBeNull();
+    expect(out.nativeBalance).toBe("42");
+
+    // Unpriced chain (no WETH/stable pool yet): null, not $0.
+    const unpriced = {
+      getNativeUsd: async () => null,
+    } as unknown as import("../pricing").PriceService;
+    const { service: s2 } = await setup(unpriced);
+    expect((await s2.getAddress(WALLET_A)).nativeUsd).toBeNull();
+
+    // No price service wired at all (ctx default): field present, null.
+    expect((await ctx.service.getAddress(WALLET_A)).nativeUsd).toBeNull();
+  });
+
   it("joins wallet holdings with token metadata and an awaited USD price", async () => {
     // A fake async price source proves the value is awaited: the old code
     // assigned the bare Promise, which JSON-serializes as {} and broke the UI.

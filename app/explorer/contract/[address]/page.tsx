@@ -3,15 +3,18 @@ import Link from "next/link";
 import { FileCode } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { SectionCard, ErrorState, DetailRow, StatCard } from "@/components/explorer/ui/primitives";
+import { NATIVE_SYMBOL } from "@/lib/explorer/format";
+import { holdingsTotalUsd } from "@/lib/explorer/holdings";
+import { SectionCard, ErrorState, DetailRow } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
-import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
+import { EntityBadge } from "@/components/explorer/ui/badges";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { Tabs } from "@/components/explorer/ui/Tabs";
 import { TransactionTable } from "@/components/explorer/tables";
 import { AddressHoldings } from "@/components/explorer/AddressHoldings";
 import { RelationshipGraphPanel } from "@/components/explorer/graph/RelationshipGraphPanel";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
+import { AddressHero } from "@/components/explorer/AddressHero";
 
 export const dynamic = "force-dynamic";
 
@@ -21,10 +24,13 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
   const { address } = await params;
   if (!ADDRESS_RE.test(address)) notFound();
 
-  // Contracts hold ERC-20 balances just like wallets (routers, lockers,
-  // treasuries), so the holdings view is shared with the address page.
-  const [contract, txs, holdings, graph] = await Promise.all([
+  // Contracts hold ETH and ERC-20 balances just like wallets (routers, lockers,
+  // treasuries), so the balance hero + holdings view are shared with the
+  // address page: getAddress supplies the wallet-shaped facts (native balance,
+  // first/last seen, counterparties) that the contract DTO doesn't carry.
+  const [contract, addr, txs, holdings, graph] = await Promise.all([
     explorerClient.getContract(address),
+    explorerClient.getAddress(address),
     explorerClient.addressTransactions(address, "all", 30),
     explorerClient.addressTokens(address, 100),
     explorerFlags.graph ? explorerClient.addressGraph(address, "all", 40) : Promise.resolve(null),
@@ -54,35 +60,56 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
     </div>
   );
 
+  // One symbol for hero and tables alike — the address page does the same.
+  const sym = addr?.nativeSymbol || NATIVE_SYMBOL;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-start gap-3">
           <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400"><FileCode className="h-5 w-5" /></span>
           <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-bold text-foreground">Contract</h1>
-              <EntityBadge type={contract.entityType} />
-              {contract.isProxy && <span className="rounded-full bg-fuchsia-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-fuchsia-400 ring-1 ring-fuchsia-500/30">Proxy</span>}
-            </div>
+            <h1 className="text-lg font-bold text-foreground">{addr?.displayName ?? "Contract"}</h1>
             <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground"><span className="break-all">{contract.address}</span><CopyButton value={contract.address} /></p>
-            {contract.labels.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">{contract.labels.map((l) => <LabelChip key={l.name} label={l} />)}</div>}
           </div>
         </div>
         <OpenInNestMapsButton address={address} mode="wallet" />
       </div>
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        <StatCard label="Transactions" value={contract.transactionCount.toLocaleString()} />
-        <StatCard label="Verified" value={contract.verified ? "Yes" : "No"} />
-        <StatCard label="Proxy" value={contract.isProxy ? "Yes" : "No"} />
-        <StatCard label="Token" value={contract.tokenStandard ?? "—"} />
-      </div>
+      <AddressHero
+        nativeSymbol={sym}
+        nativeBalance={addr?.nativeBalance ?? null}
+        nativeUsd={addr?.nativeUsd ?? null}
+        holdingsCount={holdings?.tokens.length ?? 0}
+        holdingsUsd={holdings ? holdingsTotalUsd(holdings.tokens) : null}
+        transactionCount={contract.transactionCount}
+        uniqueCounterparties={addr?.uniqueCounterparties ?? null}
+        createdContracts={addr?.createdContracts ?? null}
+        firstSeenTs={addr?.firstSeenTs ?? null}
+        lastSeenTs={addr?.lastSeenTs ?? null}
+        entityType={contract.entityType}
+        riskLevel={addr?.riskLevel}
+        labels={contract.labels}
+        tabsId="contract-tabs"
+        contract={{
+          creator: contract.creator,
+          creationTx: contract.creationTx,
+          isProxy: contract.isProxy,
+          tokenStandard: contract.tokenStandard,
+          verified: contract.verified,
+        }}
+      />
 
+      <div id="contract-tabs" className="scroll-mt-20">
       <Tabs
+        // Land on Transactions: the hero above already shows the Overview tab's
+        // headline facts (creator, creation tx, badges) — opening Overview by
+        // default rendered them twice at first paint. Raw details stay one click
+        // away, nothing removed.
+        initial="txns"
         tabs={[
           { id: "overview", label: "Overview", content: overview },
-          { id: "txns", label: "Transactions", count: txs?.items.length, content: <TransactionTable transactions={txs?.items ?? []} showBlock /> },
+          { id: "txns", label: "Transactions", count: txs?.items.length, content: <TransactionTable transactions={txs?.items ?? []} showBlock nativeSymbol={sym} /> },
           {
             id: "holdings",
             label: "Holdings",
@@ -92,6 +119,7 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
           ...(explorerFlags.graph ? [{ id: "rel", label: "Relationships", content: <RelationshipGraphPanel address={address} mode="wallet" initialGraph={graph} /> }] : []),
         ]}
       />
+      </div>
     </div>
   );
 }

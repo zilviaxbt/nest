@@ -4,11 +4,12 @@ import Image from "next/image";
 import { Coins } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { formatAmount, formatNumber, formatTimestamp } from "@/lib/explorer/format";
+import { formatAmount, formatNumber } from "@/lib/explorer/format";
 import { SectionCard, ErrorState, StatCard } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
+import { TimeModeHeader } from "@/components/explorer/ui/TimeModeHeader";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { Tabs } from "@/components/explorer/ui/Tabs";
 import { TokenHolders } from "@/components/explorer/TokenHolders";
@@ -41,12 +42,12 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
             <th className="pb-2 font-medium">From</th>
             <th className="pb-2 font-medium">To</th>
             <th className="pb-2 text-right font-medium">Amount</th>
-            <th className="pb-2 font-medium">Age</th>
+            <th className="pb-2 font-medium"><TimeModeHeader /></th>
           </tr>
         </thead>
         <tbody className="divide-y divide-border/50">
           {(transfers?.items ?? []).map((t) => (
-            <tr key={`${t.txHash}-${t.logIndex}`} className="hover:bg-accent/30">
+            <tr key={`${t.txHash}-${t.logIndex}`} className="transition-colors hover:bg-accent/30">
               <td className="py-2.5"><Link href={`/explorer/tx/${t.txHash}`} className="font-mono text-primary hover:underline">{t.txHash.slice(0, 10)}…</Link></td>
               <td className="py-2.5"><AddressChip address={t.from} showCopy={false} /></td>
               <td className="py-2.5"><AddressChip address={t.to} showCopy={false} /></td>
@@ -97,7 +98,6 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
         <StatCard
           label="Created"
           value={token.creationTs ? <BlockAge ts={token.creationTs} /> : token.deploymentTx ? "Yes" : "—"}
-          hint={token.creationTs ? formatTimestamp(token.creationTs) : undefined}
         />
       </div>
 

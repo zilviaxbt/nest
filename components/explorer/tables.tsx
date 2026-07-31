@@ -6,6 +6,7 @@ import { AddressChip } from "./ui/AddressChip";
 import { BlockAge } from "./ui/BlockAge";
 import { MethodBadge, StatusBadge } from "./ui/badges";
 import { EmptyState } from "./ui/primitives";
+import { TimeModeHeader } from "./ui/TimeModeHeader";
 
 export function BlockTable({ blocks, nativeSymbol = "ETH" }: { blocks: BlockSummary[]; nativeSymbol?: string }) {
   if (!blocks.length) return <EmptyState title="No blocks indexed yet" />;
@@ -15,7 +16,7 @@ export function BlockTable({ blocks, nativeSymbol = "ETH" }: { blocks: BlockSumm
         <thead>
           <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
             <th className="pb-2 font-medium">Block</th>
-            <th className="pb-2 font-medium">Age</th>
+            <th className="pb-2 font-medium"><TimeModeHeader /></th>
             <th className="pb-2 text-right font-medium">Txns</th>
             <th className="pb-2 text-right font-medium">Transfers</th>
             <th className="pb-2 text-right font-medium">Gas used</th>
@@ -62,7 +63,7 @@ export function TransactionTable({
             <th className="pb-2 font-medium">Txn hash</th>
             <th className="pb-2 font-medium">Method</th>
             {showBlock && <th className="pb-2 font-medium">Block</th>}
-            <th className="pb-2 font-medium">Age</th>
+            <th className="pb-2 font-medium"><TimeModeHeader /></th>
             <th className="pb-2 font-medium">From</th>
             <th className="pb-2 font-medium">To</th>
             <th className="pb-2 text-right font-medium">Value</th>

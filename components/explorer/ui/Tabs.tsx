@@ -21,6 +21,9 @@ export function Tabs({ tabs, initial }: { tabs: TabDef[]; initial?: string }) {
           <button
             key={t.id}
             type="button"
+            // Stable machine-readable hook: external controls (the hero's
+            // holdings jump) target tabs by id, not by visible label text.
+            data-tab-id={t.id}
             onClick={() => setActive(t.id)}
             className={cn(
               "relative px-3 py-2 text-sm font-medium transition-colors",

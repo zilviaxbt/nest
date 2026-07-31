@@ -2,11 +2,12 @@ import { notFound } from "next/navigation";
 import { Wallet, FileCode } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { formatNative, formatTimestamp, formatAmount } from "@/lib/explorer/format";
-import { SectionCard, ErrorState, StatCard } from "@/components/explorer/ui/primitives";
+import { formatAmount } from "@/lib/explorer/format";
+import { holdingsTotalUsd } from "@/lib/explorer/holdings";
+import { SectionCard, ErrorState } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
-import { EntityBadge, RiskBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
+import { TimeModeHeader } from "@/components/explorer/ui/TimeModeHeader";
 import { Tabs } from "@/components/explorer/ui/Tabs";
 import { TransactionTable } from "@/components/explorer/tables";
 import { CounterpartyTable } from "@/components/explorer/CounterpartyTable";
@@ -16,6 +17,7 @@ import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton
 import { RelationshipGraphPanel } from "@/components/explorer/graph/RelationshipGraphPanel";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { AddressBackfillBanner } from "@/components/explorer/AddressBackfillBanner";
+import { AddressHero } from "@/components/explorer/AddressHero";
 
 export const dynamic = "force-dynamic";
 
@@ -52,20 +54,11 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
         <div className="flex items-start gap-3">
           <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary"><Icon className="h-5 w-5" /></span>
           <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-bold text-foreground">{detail.displayName ?? (detail.isContract ? "Contract" : "Wallet")}</h1>
-              <EntityBadge type={detail.entityType} />
-              <RiskBadge level={detail.riskLevel} />
-            </div>
+            <h1 className="text-lg font-bold text-foreground">{detail.displayName ?? (detail.isContract ? "Contract" : "Wallet")}</h1>
             <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
               <span className="break-all">{detail.address}</span>
               <CopyButton value={detail.address} />
             </p>
-            {detail.labels.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {detail.labels.map((l) => <LabelChip key={l.name} label={l} />)}
-              </div>
-            )}
           </div>
         </div>
         <OpenInNestMapsButton address={address} mode="wallet" />
@@ -73,14 +66,22 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
 
       <AddressBackfillBanner address={address} needsBackfill={needsBackfill} initial={backfill} />
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-6">
-        <StatCard label={`${sym} balance`} value={detail.nativeBalance != null ? formatNative(detail.nativeBalance, sym, 4) : "—"} accent="primary" />
-        <StatCard label="Transactions" value={detail.transactionCount.toLocaleString()} />
-        <StatCard label="Counterparties" value={detail.uniqueCounterparties.toLocaleString()} />
-        <StatCard label="Contracts made" value={detail.createdContracts.toLocaleString()} />
-        <StatCard label="First seen" value={detail.firstSeenTs ? <BlockAge ts={detail.firstSeenTs} /> : "—"} hint={detail.firstSeenTs ? formatTimestamp(detail.firstSeenTs) : undefined} />
-        <StatCard label="Last active" value={detail.lastSeenTs ? <BlockAge ts={detail.lastSeenTs} /> : "—"} />
-      </div>
+      <AddressHero
+        nativeSymbol={sym}
+        nativeBalance={detail.nativeBalance}
+        nativeUsd={detail.nativeUsd ?? null}
+        holdingsCount={holdings?.tokens.length ?? 0}
+        holdingsUsd={holdings ? holdingsTotalUsd(holdings.tokens) : null}
+        transactionCount={detail.transactionCount}
+        uniqueCounterparties={detail.uniqueCounterparties}
+        createdContracts={detail.createdContracts}
+        firstSeenTs={detail.firstSeenTs}
+        lastSeenTs={detail.lastSeenTs}
+        entityType={detail.entityType}
+        riskLevel={detail.riskLevel}
+        labels={detail.labels}
+        tabsId="address-tabs"
+      />
 
       {explorerFlags.graph && (
         <SectionCard title="Counterparty relationships">
@@ -88,6 +89,7 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
         </SectionCard>
       )}
 
+      <div id="address-tabs" className="scroll-mt-20">
       <Tabs
         tabs={[
           { id: "activity", label: "Activity", content: timeline },
@@ -105,12 +107,12 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
                       <th className="pb-2 font-medium">From</th>
                       <th className="pb-2 font-medium">To</th>
                       <th className="pb-2 text-right font-medium">Amount</th>
-                      <th className="pb-2 font-medium">Age</th>
+                      <th className="pb-2 font-medium"><TimeModeHeader /></th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/50">
                     {(transfers?.items ?? []).map((t) => (
-                      <tr key={`${t.txHash}-${t.logIndex}`} className="hover:bg-accent/30">
+                      <tr key={`${t.txHash}-${t.logIndex}`} className="transition-colors hover:bg-accent/30">
                         <td className="py-2.5"><AddressChip address={t.token} name={t.symbol ?? undefined} kind="token" showCopy={false} /></td>
                         <td className="py-2.5"><AddressChip address={t.from} showCopy={false} /></td>
                         <td className="py-2.5"><AddressChip address={t.to} showCopy={false} /></td>
@@ -132,6 +134,7 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
           { id: "counterparties", label: "Counterparties", count: counterparties?.items.length, content: <CounterpartyTable items={counterparties?.items ?? []} nativeSymbol={sym} /> },
         ]}
       />
+      </div>
     </div>
   );
 }

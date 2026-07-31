@@ -6,6 +6,7 @@ import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
 import { StatusBadge, MethodBadge, EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { TransactionFlow } from "@/components/explorer/TransactionFlow";
+import { TxSummary, CollapsibleCard } from "@/components/explorer/TxSummary";
 import { AssetMovementList } from "@/components/explorer/AssetMovementList";
 import { EventLogViewer } from "@/components/explorer/EventLogViewer";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
@@ -21,15 +22,13 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
 
   const tx = data.transaction;
   const fee = tx.gasUsed && tx.effectiveGasPrice ? (BigInt(tx.gasUsed) * BigInt(tx.effectiveGasPrice)).toString() : tx.fee;
+  const movementCount = data.tokenTransfers.length + (tx.value !== "0" ? 1 : 0);
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold text-foreground">Transaction</h1>
-            <StatusBadge status={tx.status} />
-          </div>
+          <h1 className="text-xl font-bold text-foreground">Transaction</h1>
           <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
             <span className="break-all">{tx.hash}</span>
             <CopyButton value={tx.hash} />
@@ -37,6 +36,24 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
         </div>
         <OpenInNestMapsButton address={tx.from} mode="wallet" label="Investigate in Nest Maps" />
       </div>
+
+      {/* Human-first summary: the action headline, failure never buried. */}
+      <TxSummary
+        from={tx.from}
+        fromName={tx.entityFrom.displayName}
+        to={tx.to}
+        toName={tx.entityTo?.displayName}
+        createdContract={tx.createdContract}
+        methodName={tx.methodName}
+        category={tx.category}
+        value={tx.value}
+        fee={fee}
+        status={tx.status}
+        error={tx.error}
+        ts={tx.ts}
+        tokenTransfers={data.tokenTransfers}
+        nativeSymbol={NATIVE_SYMBOL}
+      />
 
       <SectionCard title="Visual flow">
         <TransactionFlow
@@ -50,9 +67,14 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
         />
       </SectionCard>
 
-      <SectionCard title="Summary">
+      <CollapsibleCard title="Asset movements" count={movementCount} defaultOpen>
+        <AssetMovementList tokenTransfers={data.tokenTransfers} nativeTransfer={data.nativeTransfer} nativeValue={tx.value} nativeSymbol={NATIVE_SYMBOL} from={tx.from} to={tx.to} />
+      </CollapsibleCard>
+
+      <CollapsibleCard title="Transaction details" defaultOpen>
         <dl>
           <DetailRow label="Status"><StatusBadge status={tx.status} /></DetailRow>
+          {tx.error && <DetailRow label="Revert reason"><span className="font-mono text-destructive">{tx.error}</span></DetailRow>}
           <DetailRow label="Block"><Link href={`/explorer/block/${tx.blockNumber}`} className="text-primary hover:underline">{tx.blockNumber.toLocaleString()}</Link></DetailRow>
           <DetailRow label="Timestamp"><BlockAge ts={tx.ts} /> · {formatTimestamp(tx.ts)}</DetailRow>
           <DetailRow label="From">
@@ -81,17 +103,13 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
           <DetailRow label="Nonce">{tx.nonce ?? "—"}</DetailRow>
           <DetailRow label="Txn type">{tx.txType ?? "—"}</DetailRow>
         </dl>
-      </SectionCard>
+      </CollapsibleCard>
 
-      <SectionCard title="Asset movements">
-        <AssetMovementList tokenTransfers={data.tokenTransfers} nativeTransfer={data.nativeTransfer} nativeValue={tx.value} nativeSymbol={NATIVE_SYMBOL} from={tx.from} to={tx.to} />
-      </SectionCard>
-
-      <SectionCard title={`Event logs (${data.logs.length})`}>
+      <CollapsibleCard title="Event logs" count={data.logs.length}>
         <EventLogViewer logs={data.logs} />
-      </SectionCard>
+      </CollapsibleCard>
 
-      <SectionCard title="Input data">
+      <CollapsibleCard title="Input data">
         <div className="space-y-2 text-sm">
           <div className="flex items-center gap-2">
             <span className="text-xs uppercase text-muted-foreground">Method selector</span>
@@ -105,7 +123,7 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
             </div>
           </div>
         </div>
-      </SectionCard>
+      </CollapsibleCard>
 
       {data.relatedEntities.length > 0 && (
         <SectionCard title="Related entities">

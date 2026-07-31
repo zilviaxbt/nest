@@ -279,6 +279,23 @@ export class ExplorerService {
     } catch {
       nativeBalance = null;
     }
+    // USD garnish for the balance hero (additive field). Same contract as the
+    // addressTokens pricing path: the value must be awaited (a bare Promise
+    // JSON-serializes as {}), and a throwing/absent price source degrades to
+    // null — it must never take the address page down. Double-precision wei→ETH
+    // is fine here: this is a display value, not accounting.
+    let nativeUsd: number | null = null;
+    if (nativeBalance !== null && this.prices) {
+      try {
+        const price = await this.prices.getNativeUsd();
+        if (price !== null) {
+          const eth = Number(nativeBalance) / 1e18;
+          nativeUsd = Number.isFinite(eth) ? eth * price : null;
+        }
+      } catch {
+        nativeUsd = null;
+      }
+    }
     let isContract = Boolean(creation) || Boolean(stat?.isContract);
     if (!isContract && typeof this.client.getCode === "function") {
       try {
@@ -298,6 +315,7 @@ export class ExplorerService {
       isContract,
       nativeSymbol: this.config.nativeSymbol,
       nativeBalance,
+      nativeUsd,
       firstSeenTs: stat?.firstSeenTs ?? null,
       lastSeenTs: stat?.lastSeenTs ?? null,
       transactionCount,

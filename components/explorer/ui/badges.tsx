@@ -31,7 +31,15 @@ export function EntityBadge({ type, className }: { type: EntityType; className?:
 
 export function StatusBadge({ status }: { status: number | null | undefined }) {
   if (status == null) {
-    return <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground ring-1 ring-border">Pending</span>;
+    // Amber + pulse: pending is a live, in-motion state — the muted gray it had
+    // before read as "unknown". One primitive so the tx hero and every table
+    // agree on what pending looks like.
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-yellow-500/10 px-2 py-0.5 text-[11px] font-medium text-yellow-400 ring-1 ring-yellow-500/30">
+        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-yellow-400" />
+        Pending
+      </span>
+    );
   }
   const ok = status === 1;
   return (

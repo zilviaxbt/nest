@@ -4,6 +4,7 @@ import { AddressChip } from "./ui/AddressChip";
 import { EntityBadge } from "./ui/badges";
 import { BlockAge } from "./ui/BlockAge";
 import { EmptyState } from "./ui/primitives";
+import { TimeModeHeader } from "./ui/TimeModeHeader";
 import { cn } from "@/lib/utils";
 
 /** Strength bar — visualizes normalized interaction strength (0..1). */
@@ -35,7 +36,7 @@ export function CounterpartyTable({ items, nativeSymbol = "ETH" }: { items: Coun
             <th className="pb-2 text-right font-medium">Value sent</th>
             <th className="pb-2 text-right font-medium">Value recv</th>
             <th className="pb-2 text-right font-medium">Tokens</th>
-            <th className="pb-2 font-medium">Last seen</th>
+            <th className="pb-2 font-medium"><TimeModeHeader ageLabel="Last seen" absoluteLabel="Seen at" /></th>
             <th className="pb-2 font-medium">Strength</th>
           </tr>
         </thead>
