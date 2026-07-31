@@ -51,6 +51,17 @@ const nextConfig: NextConfig = {
       },
     ];
   },
+  async redirects() {
+    return [
+      // /socials was renamed to /contactus; keep old links (bookmarks, in-flight
+      // nav components) working with a permanent redirect.
+      {
+        source: "/socials",
+        destination: "/contactus",
+        permanent: true,
+      },
+    ];
+  },
   experimental: {
     optimizePackageImports: ["viem", "@xyflow/react", "lucide-react"],
   },

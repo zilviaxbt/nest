@@ -108,7 +108,7 @@ export default function DexBoostPage() {
 
         <p className="mt-4 text-[10px] text-muted-foreground/40 leading-relaxed">
           DEX Boost is currently in development. Interested in promoting your
-          project? <a href="/socials" className="text-primary hover:underline">Reach out to the Nest team</a> to get early access.
+          project? <a href="/contactus" className="text-primary hover:underline">Reach out to the Nest team</a> to get early access.
         </p>
       </div>
 
