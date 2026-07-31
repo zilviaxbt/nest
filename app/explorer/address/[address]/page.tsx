@@ -10,6 +10,7 @@ import { BlockAge } from "@/components/explorer/ui/BlockAge";
 import { Tabs } from "@/components/explorer/ui/Tabs";
 import { TransactionTable } from "@/components/explorer/tables";
 import { CounterpartyTable } from "@/components/explorer/CounterpartyTable";
+import { AddressHoldings } from "@/components/explorer/AddressHoldings";
 import { ActivityTimeline } from "@/components/explorer/ActivityTimeline";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
 import { RelationshipGraphPanel } from "@/components/explorer/graph/RelationshipGraphPanel";
@@ -24,11 +25,12 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
   const { address } = await params;
   if (!ADDRESS_RE.test(address)) notFound();
 
-  const [detail, txs, transfers, counterparties, graph] = await Promise.all([
+  const [detail, txs, transfers, counterparties, holdings, graph] = await Promise.all([
     explorerClient.getAddress(address),
     explorerClient.addressTransactions(address, "all", 30),
     explorerClient.addressTransfers(address, 30),
     explorerClient.addressCounterparties(address, 25),
+    explorerClient.addressTokens(address, 100),
     explorerFlags.graph ? explorerClient.addressGraph(address, "all", 40) : Promise.resolve(null),
   ]);
 
@@ -120,6 +122,12 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
                 </table>
               </div>
             ),
+          },
+          {
+            id: "holdings",
+            label: "Holdings",
+            count: holdings?.tokens.length,
+            content: holdings ? <AddressHoldings data={holdings} /> : <ErrorState title="Holdings unavailable" description="Could not load token balances from the backend." />,
           },
           { id: "counterparties", label: "Counterparties", count: counterparties?.items.length, content: <CounterpartyTable items={counterparties?.items ?? []} nativeSymbol={sym} /> },
         ]}

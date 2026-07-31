@@ -4,7 +4,7 @@ import Image from "next/image";
 import { Coins } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { formatAmount, formatNumber } from "@/lib/explorer/format";
+import { formatAmount, formatNumber, formatTimestamp } from "@/lib/explorer/format";
 import { SectionCard, ErrorState, StatCard } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
@@ -88,12 +88,17 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
       </div>
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
-        <StatCard label="Total supply" value={formatAmount(token.totalSupply, token.decimals, 0)} />
+        {/* The tokens table stores "0" for unknown supply — render an em dash, not a fake zero. */}
+        <StatCard label="Total supply" value={token.totalSupply !== "0" ? formatAmount(token.totalSupply, token.decimals, 0) : "—"} />
         <StatCard label="Holders" value={token.holderCount.toLocaleString()} />
         <StatCard label="Transfers" value={formatNumber(token.transferCount, 0)} />
         <StatCard label="Decimals" value={token.decimals} />
         <StatCard label="Pools" value={token.pools.length} />
-        <StatCard label="Deployed" value={token.deploymentTx ? "Yes" : "—"} />
+        <StatCard
+          label="Created"
+          value={token.creationTs ? <BlockAge ts={token.creationTs} /> : token.deploymentTx ? "Yes" : "—"}
+          hint={token.creationTs ? formatTimestamp(token.creationTs) : undefined}
+        />
       </div>
 
       <Tabs
@@ -108,9 +113,13 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
                 </SectionCard>
                 <SectionCard title="Details">
                   <dl className="text-sm">
+                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Contract</dt><dd><AddressChip address={token.address} kind="contract" /></dd></div>
+                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Token standard</dt><dd>ERC-20</dd></div>
+                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Total supply</dt><dd className="tabular-nums">{token.totalSupply !== "0" ? `${formatAmount(token.totalSupply, token.decimals, 0)} ${token.symbol}` : "—"}</dd></div>
                     <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployer</dt><dd>{token.deployer ? <AddressChip address={token.deployer} /> : "—"}</dd></div>
                     <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployment tx</dt><dd>{token.deploymentTx ? <Link href={`/explorer/tx/${token.deploymentTx}`} className="font-mono text-primary hover:underline">{token.deploymentTx.slice(0, 10)}…</Link> : "—"}</dd></div>
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">First seen block</dt><dd className="tabular-nums">{token.firstSeenBlock.toLocaleString()}</dd></div>
+                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Creation block</dt><dd className="tabular-nums">{token.creationBlock != null ? <Link href={`/explorer/block/${token.creationBlock}`} className="text-primary hover:underline">{token.creationBlock.toLocaleString()}</Link> : "—"}</dd></div>
+                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">First seen block</dt><dd className="tabular-nums"><Link href={`/explorer/block/${token.firstSeenBlock}`} className="text-primary hover:underline">{token.firstSeenBlock.toLocaleString()}</Link></dd></div>
                   </dl>
                 </SectionCard>
               </div>

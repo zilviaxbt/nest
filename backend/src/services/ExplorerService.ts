@@ -394,13 +394,23 @@ export class ExplorerService {
     const tokens = await Promise.all(
       rows.map(async (row) => {
         const meta = await this.tokens.get(row.address);
+        // tokenPriceUsd is async — the await matters: without it the DTO field
+        // holds a Promise, which JSON-serializes as {} and breaks USD display.
+        // Pricing is garnish; a throwing price source must never 500 holdings.
+        // No initializer: try and catch both assign, so one here would be dead.
+        let priceUsd: number | null;
+        try {
+          priceUsd = (await this.prices?.tokenPriceUsd(row.address)) ?? null;
+        } catch {
+          priceUsd = null;
+        }
         return {
           tokenAddress: row.address,
           symbol: meta?.symbol ?? row.address.slice(2, 8).toUpperCase(),
           name: meta?.name ?? "Unknown Token",
           balance: row.balance,
           decimals: meta?.decimals ?? 18,
-          priceUsd: this.prices?.tokenPriceUsd(row.address) ?? null,
+          priceUsd,
           image: meta?.logoUrl ?? null,
         };
       }),
@@ -629,6 +639,10 @@ export class ExplorerService {
     const token = await this.tokens.get(a);
     if (!token) return null;
     const launch = await this.launches.get(a);
+    // Launch rows only cover launchpad tokens. Ordinary ERC-20 deployments are
+    // recorded in contract_creations by the core indexer, so fall back there —
+    // creator/creation-tx provenance should be complete for every token.
+    const creation = launch ? null : await this.explorer.contractCreations.get(a);
     const pairs = (await this.pairs.listByToken(a)).slice(0, 25).map((p) => ({
       address: p.address,
       token0: p.token0,
@@ -649,8 +663,12 @@ export class ExplorerService {
       totalSupply: token.totalSupply,
       logoUrl: token.logoUrl ?? null,
       firstSeenBlock: token.firstSeenBlock,
-      deployer: launch?.deployer ?? null,
-      deploymentTx: launch?.txHash ?? null,
+      deployer: launch?.deployer ?? creation?.creator ?? null,
+      deploymentTx: launch?.txHash ?? creation?.txHash ?? null,
+      // Additive fields (2026-07): creation block/timestamp for the explorer
+      // token page. Null when neither a launch nor a creation row is indexed.
+      creationBlock: launch?.block ?? creation?.blockNumber ?? null,
+      creationTs: launch?.ts ?? creation?.ts ?? null,
       transferCount,
       holderCount,
       pools: pairs,

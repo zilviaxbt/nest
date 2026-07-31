@@ -59,7 +59,7 @@ function block(): { block: RpcBlock; receipts: Record<string, RpcReceipt> } {
   return { block: b, receipts };
 }
 
-async function setup() {
+async function setup(prices?: import("../pricing").PriceService) {
   const env = makeEnv();
   const { block: b, receipts } = block();
   const client = fakeClient({ head: 60, blocks: { 50: b }, receipts, balances: { [WALLET_A]: 42n } });
@@ -89,6 +89,7 @@ async function setup() {
     client,
     { chainId: 4663, nativeSymbol: "ETH", maxGraphNodes: 50, flags: { explorer: true } },
     env.logger,
+    prices,
   );
   return { env, service };
 }
@@ -193,6 +194,58 @@ describe("ExplorerService", () => {
     await ctx.service.getAddress(WALLET_A);
     await ctx.service.addressCounterparties(WALLET_A, 10);
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("joins wallet holdings with token metadata and an awaited USD price", async () => {
+    // A fake async price source proves the value is awaited: the old code
+    // assigned the bare Promise, which JSON-serializes as {} and broke the UI.
+    const prices = {
+      tokenPriceUsd: async (t: string) => (t === TOKEN ? 0.25 : null),
+    } as unknown as import("../pricing").PriceService;
+    const { service } = await setup(prices);
+
+    const out = await service.addressTokens(WALLET_B, 50);
+    expect(out.total).toBe(1);
+    const holding = out.tokens[0];
+    expect(holding.tokenAddress).toBe(TOKEN);
+    expect(holding.balance).toBe("500");
+    expect(holding.symbol).toBe("TKN");
+    expect(holding.name).toBe("Test Token");
+    expect(holding.decimals).toBe(18);
+    expect(holding.priceUsd).toBe(0.25);
+  });
+
+  it("degrades holdings priceUsd to null when the price source throws", async () => {
+    const prices = {
+      tokenPriceUsd: async () => {
+        throw new Error("rpc down");
+      },
+    } as unknown as import("../pricing").PriceService;
+    const { service } = await setup(prices);
+
+    const out = await service.addressTokens(WALLET_B, 50);
+    expect(out.tokens[0].priceUsd).toBeNull();
+    expect(out.tokens[0].balance).toBe("500");
+  });
+
+  it("falls back to contract_creations for token creation provenance", async () => {
+    // No launch row exists for TOKEN in this fixture — only a creation record.
+    await ctx.env.explorer.contractCreations.upsert({
+      address: TOKEN,
+      creator: WALLET_A,
+      txHash: "0xcreate",
+      blockNumber: 49,
+      ts: 1_699_999_000,
+      bytecodeHash: null,
+      isProxy: 0,
+      implementation: null,
+    });
+
+    const token = await ctx.service.getToken(TOKEN);
+    expect(token?.deployer).toBe(WALLET_A);
+    expect(token?.deploymentTx).toBe("0xcreate");
+    expect(token?.creationBlock).toBe(49);
+    expect(token?.creationTs).toBe(1_699_999_000);
   });
 
   it("returns a self-transfer exactly once from addressTransactions('all')", async () => {

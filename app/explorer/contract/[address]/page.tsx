@@ -9,6 +9,7 @@ import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { Tabs } from "@/components/explorer/ui/Tabs";
 import { TransactionTable } from "@/components/explorer/tables";
+import { AddressHoldings } from "@/components/explorer/AddressHoldings";
 import { RelationshipGraphPanel } from "@/components/explorer/graph/RelationshipGraphPanel";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
 
@@ -20,9 +21,12 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
   const { address } = await params;
   if (!ADDRESS_RE.test(address)) notFound();
 
-  const [contract, txs, graph] = await Promise.all([
+  // Contracts hold ERC-20 balances just like wallets (routers, lockers,
+  // treasuries), so the holdings view is shared with the address page.
+  const [contract, txs, holdings, graph] = await Promise.all([
     explorerClient.getContract(address),
     explorerClient.addressTransactions(address, "all", 30),
+    explorerClient.addressTokens(address, 100),
     explorerFlags.graph ? explorerClient.addressGraph(address, "all", 40) : Promise.resolve(null),
   ]);
 
@@ -79,6 +83,12 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
         tabs={[
           { id: "overview", label: "Overview", content: overview },
           { id: "txns", label: "Transactions", count: txs?.items.length, content: <TransactionTable transactions={txs?.items ?? []} showBlock /> },
+          {
+            id: "holdings",
+            label: "Holdings",
+            count: holdings?.tokens.length,
+            content: holdings ? <AddressHoldings data={holdings} /> : <ErrorState title="Holdings unavailable" description="Could not load token balances from the backend." />,
+          },
           ...(explorerFlags.graph ? [{ id: "rel", label: "Relationships", content: <RelationshipGraphPanel address={address} mode="wallet" initialGraph={graph} /> }] : []),
         ]}
       />

@@ -61,6 +61,12 @@ export function TokenHolders({ data }: { data: HoldersResponse }) {
             ))}
           </tbody>
         </table>
+        {/* holderCount is the true positive-balance count; the table is only the top page. */}
+        {data.holderCount != null && data.holderCount > data.holders.length && (
+          <p className="pt-3 text-[11px] text-muted-foreground/70">
+            Top {data.holders.length.toLocaleString()} of {data.holderCount.toLocaleString()} holders
+          </p>
+        )}
       </div>
     </div>
   );

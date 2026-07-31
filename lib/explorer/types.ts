@@ -253,6 +253,9 @@ export interface TokenDetail {
   firstSeenBlock: number;
   deployer: string | null;
   deploymentTx: string | null;
+  /** Creation provenance (launch row or contract_creations). Optional: older backends omit them. */
+  creationBlock?: number | null;
+  creationTs?: number | null;
   transferCount: number;
   holderCount: number;
   pools: Array<{ address: string; token0: string; token1: string; version: string; factory: string }>;
