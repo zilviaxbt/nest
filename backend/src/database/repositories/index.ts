@@ -1,5 +1,6 @@
 import type { Database } from "../Database";
 import { CandleRepository } from "./CandleRepository";
+import { IngestGapRepository } from "./IngestGapRepository";
 import { LaunchRepository } from "./LaunchRepository";
 import { MetaRepository } from "./MetaRepository";
 import { PairHourlyRepository } from "./PairHourlyRepository";
@@ -12,6 +13,7 @@ import { TraderStatsRepository } from "./TraderStatsRepository";
 
 export {
   CandleRepository,
+  IngestGapRepository,
   LaunchRepository,
   MetaRepository,
   PairHourlyRepository,
@@ -41,6 +43,7 @@ export interface SyncDexRepositories {
   readonly tokenListings: TokenListingRepository;
   readonly traderStats: TraderStatsRepository;
   readonly swapArchive: SwapArchiveRepository;
+  readonly ingestGaps: IngestGapRepository;
   readonly launches: LaunchRepository;
   readonly meta: MetaRepository;
 }
@@ -56,6 +59,7 @@ export function createSyncDexRepositories(database: Database): SyncDexRepositori
     tokenListings: new TokenListingRepository(database.db),
     traderStats: new TraderStatsRepository(database.db),
     swapArchive: new SwapArchiveRepository(database.db),
+    ingestGaps: new IngestGapRepository(database.db),
     launches: new LaunchRepository(database.db),
     meta: new MetaRepository(database.db),
   };

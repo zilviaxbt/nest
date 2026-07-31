@@ -53,9 +53,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       insert: async (s) => {
         sync.swaps.insert(s);
       },
-      insertMany: async (ss) => {
-        sync.swaps.insertMany(ss);
-      },
+      insertMany: async (ss) => sync.swaps.insertMany(ss),
       recentByPair: async (p, limit) => sync.swaps.recentByPair(p, limit),
       recent: async (limit, sinceTs) => sync.swaps.recent(limit, sinceTs),
       recentByWallet: async (w, limit) => sync.swaps.recentByWallet(w, limit),
@@ -120,6 +118,19 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       byPair: async (p, limit, before) => sync.swapArchive.byPair(p, limit, before),
       count: async () => sync.swapArchive.count(),
       minBlock: async () => sync.swapArchive.minBlock(),
+    },
+    ingestGaps: {
+      record: async (gap) => {
+        sync.ingestGaps.record(gap);
+      },
+      list: async () => sync.ingestGaps.list(),
+      advance: async (from, to, newFrom) => {
+        sync.ingestGaps.advance(from, to, newFrom);
+      },
+      delete: async (from, to) => {
+        sync.ingestGaps.delete(from, to);
+      },
+      count: async () => sync.ingestGaps.count(),
     },
     launches: {
       upsert: async (l) => {

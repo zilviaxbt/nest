@@ -1,0 +1,168 @@
+import type {
+  IChainClient,
+  IIngestGapRepository,
+  ILifecycle,
+  ILogger,
+  IMetaRepository,
+  IngestGap,
+} from "../interfaces";
+import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import type { AppConfig } from "../types";
+
+/**
+ * Ingests a block range through the standard fetch/decode/dispatch/flush
+ * pipeline. Satisfied by LogPoller.ingestRange — an interface seam so tests can
+ * drive the replayer without a chain.
+ */
+export interface IRangeIngester {
+  ingestRange(from: number, to: number): Promise<void>;
+}
+
+/** Staggered behind the other startup backfills (same rationale as fee tiers). */
+const START_DELAY_MS = 40_000;
+/** Between drain passes — new gaps appear whenever the live tail skips ahead. */
+const IDLE_POLL_MS = 60_000;
+
+/**
+ * Replays the block ranges the live tail skipped over, making skip-ahead
+ * lossless.
+ *
+ * When live lag blows past MAX_LIVE_CATCHUP_BLOCKS, LogPoller rewrites the
+ * watermark to near-head so the API stays responsive — and records the range it
+ * jumped over in `ingest_gaps`. Nothing else ever revisits those blocks (the
+ * history backfill only walks DOWN from its boot floor), so without this
+ * service their trades would be permanently missing from every table.
+ *
+ * Draining goes through the SAME ingestion path as live blocks
+ * (LogPoller.ingestRange), chunked at the configured log chunk size. That is
+ * safe to run over ranges that partially overlap ingested data because the
+ * pipeline itself dedupes: swaps collapse on their PK and SwapIndexer feeds the
+ * additive rollups only the rows the insert reported as genuinely new. Progress
+ * is persisted per chunk (the gap's lower bound advances; the row is deleted
+ * when drained), so a restart resumes mid-gap instead of re-scanning.
+ *
+ * Follows the FeeTierBackfiller lifecycle shape, including consulting the
+ * live-lag gate once per CHUNK — the gate costs a getBlockNumber round trip,
+ * and the live tail it protects is exactly what replay competes with for RPC.
+ */
+export class GapReplayer implements ILifecycle {
+  private readonly logger: ILogger;
+  /**
+   * Cancellation flag, not a started flag — `stop()` clears it to abandon a
+   * pass mid-flight. It starts true so `runOnce()` is a self-contained pass
+   * rather than something that silently no-ops unless `start()` scheduled it.
+   */
+  private running = true;
+  private scheduled?: ReturnType<typeof setTimeout>;
+
+  constructor(
+    private readonly gaps: IIngestGapRepository,
+    private readonly ingester: IRangeIngester,
+    private readonly client: IChainClient,
+    private readonly meta: IMetaRepository,
+    private readonly config: AppConfig,
+    logger: ILogger,
+  ) {
+    this.logger = logger.child("gap-replay");
+  }
+
+  public async start(): Promise<void> {
+    this.running = true;
+    this.schedule(START_DELAY_MS);
+  }
+
+  public async stop(): Promise<void> {
+    this.running = false;
+    if (this.scheduled) {
+      clearTimeout(this.scheduled);
+      this.scheduled = undefined;
+    }
+  }
+
+  /** unref'd so a pending pass never holds a shutdown open. */
+  private schedule(delayMs: number): void {
+    this.scheduled = setTimeout(() => void this.pass(), delayMs);
+    this.scheduled.unref?.();
+  }
+
+  /** One scheduled pass; re-arms itself while running (gaps arrive at runtime). */
+  private async pass(): Promise<void> {
+    try {
+      await this.runOnce();
+    } catch (err) {
+      // A repository/RPC failure aborts this pass; the gap rows are still there
+      // (delete-on-completion), so the next pass simply picks up where it died.
+      this.logger.warn("Gap replay pass failed; will retry", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (this.running) this.schedule(IDLE_POLL_MS);
+  }
+
+  /** Drain every pending gap once. Public so it can be driven directly under test. */
+  public async runOnce(): Promise<void> {
+    while (this.running) {
+      // Re-list each round: drain() re-keys its row as it advances, and new
+      // gaps recorded mid-pass should be picked up before going idle.
+      const gap = (await this.gaps.list())[0];
+      if (!gap) return;
+      await this.drain(gap);
+    }
+  }
+
+  /** Replay one gap chunk-by-chunk, persisting progress after every chunk. */
+  private async drain(gap: IngestGap): Promise<void> {
+    const chunk = Math.max(1, this.config.indexer.logChunkSize);
+    this.logger.info("Replaying skipped range", {
+      from: gap.fromBlock,
+      to: gap.toBlock,
+      blocks: gap.toBlock - gap.fromBlock + 1,
+    });
+
+    let from = gap.fromBlock;
+    // The persisted row's current lower bound — advance() re-keys the row, so
+    // every advance/delete after the first must address the moved key.
+    let rowFrom = gap.fromBlock;
+    while (this.running && from <= gap.toBlock) {
+      // Once per CHUNK, not once per block: the gate calls getBlockNumber(), so
+      // a finer check would spend an RPC round trip asking permission for every
+      // round trip of actual work (the FeeTierBackfiller lesson).
+      const ok = await waitWhileDexLiveLagHigh(
+        () => this.running,
+        this.client,
+        this.meta,
+        this.logger,
+        this.config.indexer.pollIntervalMs,
+        "Gap replay",
+      );
+      if (!ok) return;
+
+      const to = Math.min(gap.toBlock, from + chunk - 1);
+      try {
+        await this.ingester.ingestRange(from, to);
+      } catch (err) {
+        this.logger.warn("Gap replay chunk failed; backing off", {
+          from,
+          to,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        await this.sleep(this.config.indexer.pollIntervalMs);
+        continue; // retry the same chunk — progress below only moves on success
+      }
+
+      if (to >= gap.toBlock) {
+        // Fully drained — restarts owe nothing for this range.
+        await this.gaps.delete(rowFrom, gap.toBlock);
+        this.logger.info("Skipped range replayed", { from: gap.fromBlock, to: gap.toBlock });
+      } else {
+        await this.gaps.advance(rowFrom, gap.toBlock, to + 1);
+        rowFrom = to + 1;
+      }
+      from = to + 1;
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}

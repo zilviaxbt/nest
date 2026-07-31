@@ -7,6 +7,16 @@ import type { TokenMetadataService } from "./TokenMetadataService";
 const PAIR_TOUCH_EVENTS = new Set(["Swap", "Sync", "Mint", "Burn"]);
 
 /**
+ * How long a cached pair row may serve reads before it is refreshed. Only the
+ * mutable fields (reserves, sqrtPriceX96, feeTier) can drift within this window;
+ * the sole hot consumer of those through `ensure` is PriceService.valueSwap's
+ * dust check, whose FACTOR=50 tolerance band dwarfs 5 seconds of reserve drift.
+ */
+const CACHE_TTL_MS = 5_000;
+/** Hard cap on cached rows — coldest (insertion-order) entry evicted past this. */
+const CACHE_MAX = 50_000;
+
+/**
  * Resolves and persists trading pairs.
  *
  * Pairs are discovered two ways:
@@ -23,6 +33,17 @@ export class PairService {
   private readonly pending = new Map<string, Promise<Pair | undefined>>();
   /** Pool addresses that are not valid AMM contracts (execution reverted). */
   private readonly failed = new Set<string>();
+  /**
+   * Positive cache of pair rows, keyed by lowercased address.
+   *
+   * Before this existed, `ensure` issued a SELECT for every single Sync/Swap
+   * event (the `pending` map only dedupes in-flight CHAIN fetches). Pairs are
+   * never deleted, so a cached row can never turn into a ghost — the TTL exists
+   * solely to bound staleness of the mutable fields, not to re-check existence.
+   * That is also why expired entries are refreshed rather than removed: even a
+   * stale entry proves the pair exists (see `ensureMany`).
+   */
+  private readonly cache = new Map<string, { pair: Pair; at: number }>();
 
   constructor(
     private readonly pairs: IPairRepository,
@@ -39,8 +60,14 @@ export class PairService {
 
     if (this.failed.has(key)) return undefined;
 
+    const cached = this.cache.get(key);
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.pair;
+
     const existing = await this.pairs.get(key);
-    if (existing) return existing;
+    if (existing) {
+      this.remember(existing);
+      return existing;
+    }
 
     const inFlight = this.pending.get(key);
     if (inFlight) return inFlight;
@@ -48,6 +75,18 @@ export class PairService {
     const promise = this.fetchAndStore(key, block, ts).finally(() => this.pending.delete(key));
     this.pending.set(key, promise);
     return promise;
+  }
+
+  /** Cache a row we just read or wrote, evicting the coldest entry past the cap. */
+  private remember(pair: Pair): void {
+    // Delete-then-set moves refreshed entries to the back of the Map's insertion
+    // order, so the cap below always evicts the entry refreshed longest ago.
+    this.cache.delete(pair.address);
+    this.cache.set(pair.address, { pair, at: Date.now() });
+    if (this.cache.size > CACHE_MAX) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
   }
 
   /**
@@ -66,7 +105,14 @@ export class PairService {
     const need = (
       await mapWithConcurrency(unique, Math.min(32, Math.max(8, concurrency)), async (a) => {
         if (this.failed.has(a) || this.pending.has(a)) return null;
-        if (await this.pairs.get(a)) return null;
+        // A cached entry — even a TTL-expired one — proves existence, because
+        // pairs are never deleted. This is an existence check, not a state read.
+        if (this.cache.has(a)) return null;
+        const row = await this.pairs.get(a);
+        if (row) {
+          this.remember(row);
+          return null;
+        }
         return a;
       })
     ).filter((a): a is string => a != null);
@@ -117,6 +163,7 @@ export class PairService {
       lastTs: ts,
     };
     await this.pairs.upsert(pair);
+    this.remember(pair);
     this.logger.debug("Pair created", { address: key });
     return pair;
   }
@@ -144,6 +191,7 @@ export class PairService {
         lastTs: ts,
       };
       await this.pairs.upsert(pair);
+      this.remember(pair);
       this.logger.debug("Pair discovered lazily", { address, version: state.version });
       return pair;
     } catch (err) {

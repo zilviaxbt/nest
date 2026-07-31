@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { RpcBlock, RpcReceipt } from "../../types";
+import type { Log, RpcBlock, RpcReceipt } from "../../types";
 import { fakeClient, makeEnv, topic, uint } from "../../test/kit";
 import { CoreIndexer, META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { RelationshipAggregator } from "./RelationshipAggregator";
@@ -202,6 +202,151 @@ describe("CoreIndexer receipts source", () => {
     // Transfers only exist if receipt logs were read via eth_getBlockReceipts.
     expect(await env.explorer.tokenTransfers.byTx("0xtx1")).toHaveLength(2);
     expect((await env.explorer.contractCreations.get(NEW_CONTRACT))?.creator).toBe(WALLET_B);
+  });
+});
+
+/** Private-method seam: the live/history loops drive prepareWindow → commitWindow. */
+interface WindowSeam {
+  running: boolean;
+  prepareWindow(
+    from: number,
+    to: number,
+    opts: { advanceLiveWatermark: boolean },
+  ): Promise<unknown>;
+  commitWindow(prepared: unknown): Promise<{ from: number; to: number; count: number }>;
+}
+
+describe("CoreIndexer live receipts (EXPLORER_LIVE_RECEIPTS)", () => {
+  const windowConfig = (liveReceipts: boolean) => ({
+    chainId: 4663,
+    confirmations: 2,
+    pollIntervalMs: 1000,
+    maxBlocksPerTick: 4,
+    backfillBlocks: 10,
+    historyBackfillBlocks: 0,
+    receiptConcurrency: 2,
+    blockConcurrency: 2,
+    maxLagBlocks: 0,
+    resolveBytecode: false,
+    liveReceipts,
+  });
+
+  /** The block's logs as a range-getLogs result (what the synthesized path reads). */
+  function rangeLogs(receipts: Record<string, RpcReceipt>): Log[] {
+    return Object.values(receipts).flatMap((r) =>
+      r.logs.map(
+        (l) =>
+          ({
+            address: l.address,
+            topics: l.topics,
+            data: l.data,
+            index: l.index,
+            transactionHash: r.hash,
+            blockNumber: 100,
+          }) as unknown as Log,
+      ),
+    );
+  }
+
+  it("routes prepareWindow to real per-block receipts and skips the range getLogs", async () => {
+    const env = makeEnv();
+    const { block, receipts } = buildBlock();
+    const list = Object.values(receipts);
+    let logCalls = 0;
+    let receiptCalls = 0;
+    const client = {
+      ...fakeClient({ head: 105, blocks: { 100: block } }),
+      getLogs: async () => {
+        logCalls++;
+        return [];
+      },
+      getBlockReceipts: async (n: number) => {
+        receiptCalls++;
+        return n === 100 ? list : null;
+      },
+    };
+    const indexer = new CoreIndexer(client, env.explorer, env.repos.tokens, windowConfig(true), env.logger);
+    const seam = indexer as unknown as WindowSeam;
+    seam.running = true;
+
+    const prepared = await seam.prepareWindow(100, 100, { advanceLiveWatermark: true });
+    expect(prepared).not.toBeNull();
+    const result = await seam.commitWindow(prepared);
+    expect(result.count).toBe(1);
+
+    expect(receiptCalls).toBe(1);
+    // Receipts carry their own logs — the range getLogs must not be issued.
+    expect(logCalls).toBe(0);
+    // Receipt-only fields land at ingest instead of waiting on the enricher.
+    const tx1 = await env.explorer.transactions.get("0xtx1");
+    expect(tx1?.status).toBe(1);
+    expect(tx1?.gasUsed).toBe("51000");
+    expect(tx1?.fee).toBe("510000");
+    expect(await env.explorer.tokenTransfers.byTx("0xtx1")).toHaveLength(2);
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(100);
+  });
+
+  it("falls back to synthesized receipts for a block whose receipts fail", async () => {
+    const env = makeEnv();
+    const { block, receipts } = buildBlock();
+    let logCalls = 0;
+    const client = {
+      ...fakeClient({ head: 105, blocks: { 100: block } }),
+      getLogs: async () => {
+        logCalls++;
+        return rangeLogs(receipts);
+      },
+      // Receipts are down entirely: block-level throws, per-tx has nothing.
+      getBlockReceipts: async () => {
+        throw new Error("receipts unavailable");
+      },
+      getTransactionReceipt: async () => null,
+    };
+    const indexer = new CoreIndexer(client, env.explorer, env.repos.tokens, windowConfig(true), env.logger);
+    const seam = indexer as unknown as WindowSeam;
+    seam.running = true;
+
+    const prepared = await seam.prepareWindow(100, 100, { advanceLiveWatermark: true });
+    expect(prepared).not.toBeNull();
+    await seam.commitWindow(prepared);
+
+    // Degraded, not stalled: the window still lands via range logs...
+    expect(logCalls).toBeGreaterThan(0);
+    expect(await env.explorer.transactions.count()).toBe(2);
+    expect(await env.explorer.tokenTransfers.byTx("0xtx1")).toHaveLength(2);
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(100);
+    // ...with receipt-only fields null (the enricher's job), like the fast path.
+    const tx1 = await env.explorer.transactions.get("0xtx1");
+    expect(tx1).toBeDefined();
+    expect(tx1?.status ?? null).toBeNull();
+    expect(tx1?.gasUsed ?? null).toBeNull();
+  });
+
+  it("never fetches receipts on the window path when the flag is off (default)", async () => {
+    const env = makeEnv();
+    const { block, receipts } = buildBlock();
+    let receiptCalls = 0;
+    const client = {
+      ...fakeClient({ head: 105, blocks: { 100: block } }),
+      getLogs: async () => rangeLogs(receipts),
+      getBlockReceipts: async () => {
+        receiptCalls++;
+        return Object.values(receipts);
+      },
+      getTransactionReceipt: async () => {
+        receiptCalls++;
+        return null;
+      },
+    };
+    const indexer = new CoreIndexer(client, env.explorer, env.repos.tokens, windowConfig(false), env.logger);
+    const seam = indexer as unknown as WindowSeam;
+    seam.running = true;
+
+    const prepared = await seam.prepareWindow(100, 100, { advanceLiveWatermark: true });
+    await seam.commitWindow(prepared);
+
+    expect(receiptCalls).toBe(0);
+    expect(await env.explorer.transactions.count()).toBe(2);
   });
 });
 

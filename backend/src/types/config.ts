@@ -53,8 +53,24 @@ export interface IndexerConfig {
    * Sustained average RPC calls/sec, evenly paced across every indexer. This is
    * the primary throttle for token-bucket-limited endpoints: even pacing avoids
    * 429s, while bursts (which the concurrency cap alone allows) get penalised.
+   *
+   * 0 disables pacing entirely (self-hosted node): rate is the wrong knob
+   * against a local node — `rpcMaxConcurrency` is then the only governor.
    */
   readonly rpcMaxRps: number;
+  /**
+   * Burst ceiling: calls that may fire back-to-back after an idle gap before
+   * even pacing resumes. 24 (the default) is Dwellir's tolerance in practice;
+   * raise for endpoints with real burst headroom. Ignored when rpcMaxRps is 0.
+   */
+  readonly rpcMaxBurst: number;
+  /**
+   * ethers `batchMaxCount`: JSON-RPC calls allowed to share one HTTP request.
+   * 1 (the default) keeps batching OFF — geth-lineage servers execute a batch's
+   * items sequentially in one handler, so batching can REDUCE parallelism.
+   * Purely a benchmark knob for the self-hosted archive node.
+   */
+  readonly rpcBatchMaxCount: number;
   /**
    * Provider's monthly RPC/response cap (e.g. Dwellir Developer = 25M/mo). Used
    * only to project self-tracked usage against the plan on the dashboard; 0
@@ -219,6 +235,15 @@ export interface ExplorerConfig {
   readonly relIntervalMs: number;
   /** Blocks aggregated per relationship pass. */
   readonly relChunkBlocks: number;
+  /**
+   * Fetch REAL per-block receipts (status / gas used / fee) on the window
+   * ingest paths (live + history) instead of synthesizing them from range logs.
+   * Off by default: per-block receipts capped hosted-RPC ingestion at ~5 blk/s,
+   * below the ~10 blk/s head rate — flip it on the self-hosted archive node.
+   * A block whose receipts fail falls back to synthesized rows (never stalls
+   * ingestion); the receipt backfill enricher fills those in later.
+   */
+  readonly liveReceipts: boolean;
   /** Backfill receipt fields (gas used / fee / status) left null by the fast path. */
   readonly receiptBackfillEnabled: boolean;
   /** Blocks enriched per receipt-backfill pass (each = one getBlockReceipts call). */

@@ -1,0 +1,112 @@
+import { afterEach, describe, expect, it } from "vitest";
+
+import { loadConfig } from "./env";
+
+/**
+ * Every env var these tests touch. Each is snapshotted on first write and
+ * restored after each test, so this file leaves process.env exactly as found.
+ */
+const TOUCHED = [
+  "RPC_URL",
+  "CHAIN_ID",
+  "WRAPPED_NATIVE_ADDRESS",
+  "NEST_ROLE",
+  "RPC_MAX_RPS",
+  "RPC_MAX_CONCURRENCY",
+  "RPC_MAX_BURST",
+  "RPC_BATCH_MAX_COUNT",
+  "RPC_BUDGET_SHARE_EXPLORER",
+  "RPC_BUDGET_SHARE_INDEXER",
+  "RPC_BUDGET_SHARE_API",
+  "EXPLORER_LIVE_RECEIPTS",
+] as const;
+
+const saved = new Map<string, string | undefined>();
+
+/**
+ * Pin every touched var, then apply per-test overrides. The empty string reads
+ * as "unset" to every parser (so defaults are exercised) while still COUNTING
+ * as set to dotenv — which loadConfig invokes — so values from a developer's
+ * real backend/.env can never leak into these assertions.
+ */
+function setEnv(overrides: Record<string, string> = {}): void {
+  const base: Record<string, string> = {
+    RPC_URL: "http://127.0.0.1:8547",
+    CHAIN_ID: "4663",
+    WRAPPED_NATIVE_ADDRESS: "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
+    NEST_ROLE: "all",
+    RPC_MAX_RPS: "",
+    RPC_MAX_CONCURRENCY: "",
+    RPC_MAX_BURST: "",
+    RPC_BATCH_MAX_COUNT: "",
+    RPC_BUDGET_SHARE_EXPLORER: "",
+    RPC_BUDGET_SHARE_INDEXER: "",
+    RPC_BUDGET_SHARE_API: "",
+    EXPLORER_LIVE_RECEIPTS: "",
+    ...overrides,
+  };
+  for (const key of TOUCHED) {
+    if (!saved.has(key)) saved.set(key, process.env[key]);
+    process.env[key] = base[key];
+  }
+}
+
+afterEach(() => {
+  for (const [key, value] of saved) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  saved.clear();
+});
+
+describe("RPC budget resolution (loadConfig)", () => {
+  it("passes RPC_MAX_RPS=0 through unclamped — unpaced mode, not 1 rps", () => {
+    setEnv({ RPC_MAX_RPS: "0" });
+    const { config } = loadConfig();
+    expect(config.indexer.rpcMaxRps).toBe(0);
+    // Concurrency stays the (floored) governor when pacing is off.
+    expect(config.indexer.rpcMaxConcurrency).toBeGreaterThanOrEqual(1);
+  });
+
+  it("does not apply role shares to 0 — a share of 'off' is still 'off'", () => {
+    setEnv({ RPC_MAX_RPS: "0", NEST_ROLE: "explorer" });
+    const { config } = loadConfig();
+    expect(config.indexer.rpcMaxRps).toBe(0);
+  });
+
+  it("still splits a positive budget by role share", () => {
+    setEnv({ RPC_MAX_RPS: "100", RPC_MAX_CONCURRENCY: "20", NEST_ROLE: "explorer" });
+    const { config } = loadConfig();
+    // Default explorer share is 0.7.
+    expect(config.indexer.rpcMaxRps).toBe(70);
+    expect(config.indexer.rpcMaxConcurrency).toBe(14);
+  });
+
+  it("defaults RPC_MAX_BURST to 24 and RPC_BATCH_MAX_COUNT to 1 (current behavior)", () => {
+    setEnv();
+    const { config } = loadConfig();
+    expect(config.indexer.rpcMaxBurst).toBe(24);
+    expect(config.indexer.rpcBatchMaxCount).toBe(1);
+  });
+
+  it("plumbs RPC_MAX_BURST and RPC_BATCH_MAX_COUNT overrides through", () => {
+    setEnv({ RPC_MAX_BURST: "200", RPC_BATCH_MAX_COUNT: "10" });
+    const { config } = loadConfig();
+    expect(config.indexer.rpcMaxBurst).toBe(200);
+    expect(config.indexer.rpcBatchMaxCount).toBe(10);
+  });
+});
+
+describe("EXPLORER_LIVE_RECEIPTS (loadConfig)", () => {
+  it("defaults to false — synthesized receipts remain the hosted-RPC mode", () => {
+    setEnv();
+    const { config } = loadConfig();
+    expect(config.explorer.liveReceipts).toBe(false);
+  });
+
+  it("parses true", () => {
+    setEnv({ EXPLORER_LIVE_RECEIPTS: "true" });
+    const { config } = loadConfig();
+    expect(config.explorer.liveReceipts).toBe(true);
+  });
+});

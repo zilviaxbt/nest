@@ -14,9 +14,13 @@ import type { VolumeRollupService } from "../../services/VolumeRollupService";
 import type { PairService } from "../../services";
 import type { PriceService } from "../../pricing";
 import type { DecodedEvent, Swap } from "../../types";
+import { mapWithConcurrency } from "../../utils/concurrency";
 
 /** ABI name the registry assigns to Uniswap V3 pool logs. */
 const V3_ABI = "UniswapV3Pool";
+
+/** Concurrent UPDATEs at flush hit distinct rows, so a small pool is safe. */
+const FLUSH_CONCURRENCY = 8;
 
 /** Directional amounts as the V2 `amountXIn/Out` convention. */
 interface Directional {
@@ -35,6 +39,14 @@ interface PendingSwap {
   baseIsToken0: boolean;
 }
 
+/** Chain-latest V3 sqrtPriceX96 observed for one pool within the current batch. */
+interface PendingSqrtPrice {
+  sqrtPriceX96: string;
+  block: number;
+  logIndex: number;
+  ts: number;
+}
+
 /**
  * SwapIndexer — records every trade and its computed value, for both Uniswap V2
  * and V3 pools. Buffers swaps per log batch and flushes in one transaction.
@@ -45,6 +57,7 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   private readonly logger: ILogger;
   private readonly wnative: string;
   private pending: PendingSwap[] = [];
+  private readonly pendingSqrtPrice = new Map<string, PendingSqrtPrice>();
 
   constructor(
     private readonly pairService: PairService,
@@ -93,12 +106,24 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     const amounts = isV3 ? this.v3Amounts(event) : this.v2Amounts(event);
 
     if (isV3 && event.args.sqrtPriceX96 !== undefined && event.args.sqrtPriceX96 !== null) {
-      await this.pairs.updateSqrtPrice(
-        pair.address,
-        String(event.args.sqrtPriceX96),
-        event.block,
-        event.ts,
-      );
+      // Coalesced like the swaps below: dispatch delivers completion-ordered, so
+      // per-event UPDATEs on a hot pool queued on one row lock and could land a
+      // mid-block price last. Keep the chain-latest by (block, logIndex) and
+      // write once per pool at flush.
+      const next: PendingSqrtPrice = {
+        sqrtPriceX96: String(event.args.sqrtPriceX96),
+        block: event.block,
+        logIndex: event.logIndex,
+        ts: event.ts,
+      };
+      const prev = this.pendingSqrtPrice.get(pair.address);
+      if (
+        !prev ||
+        next.block > prev.block ||
+        (next.block === prev.block && next.logIndex > prev.logIndex)
+      ) {
+        this.pendingSqrtPrice.set(pair.address, next);
+      }
     }
 
     const valuation = await this.priceService.valueSwap(
@@ -133,16 +158,39 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   }
 
   public async flush(): Promise<void> {
+    // Pair state first, so a pool's spot price is current before any reader
+    // triggered by the swap rows below looks at it. Flushed independently of
+    // `pending`: a valuation failure can leave a buffered price with no swap.
+    if (this.pendingSqrtPrice.size > 0) {
+      const prices = [...this.pendingSqrtPrice.entries()];
+      this.pendingSqrtPrice.clear();
+      await mapWithConcurrency(prices, FLUSH_CONCURRENCY, ([address, p]) =>
+        this.pairs.updateSqrtPrice(address, p.sqrtPriceX96, p.block, p.ts),
+      );
+    }
+
     if (this.pending.length === 0) return;
     const pending = this.pending;
     this.pending = [];
     const batch = pending.map((p) => p.swap);
-    await this.swaps.insertMany(batch);
-    await this.candleRollup.applyMany(batch);
-    await this.volumeRollup.applyMany(batch);
-    await this.traderRollup.applyMany(batch);
-    await this.swapArchive.insertMany(this.toArchive(pending));
-    this.metrics?.recordSwapsIngested?.(batch.length);
+    // The insert reports which rows were genuinely NEW (the swaps PK dedupes
+    // re-ingested rows), and only those feed the rollups: candle/hourly/trader
+    // rollups are additive upserts, so re-applying a swap that already exists —
+    // a GapReplayer range overlapping ingested blocks, or a crash-replayed live
+    // window — would double-count its volume forever. A swap already present
+    // has, by construction, already been rolled up. (The residual crash window
+    // flips direction: dying between insert and rollup now UNDER-counts that
+    // one batch on replay, where dying after the rollups used to DOUBLE-count
+    // it — the bounded, non-compounding failure of the two.)
+    const insertedIds = new Set(await this.swaps.insertMany(batch));
+    if (insertedIds.size === 0) return;
+    const fresh = pending.filter((p) => insertedIds.has(p.swap.id));
+    const freshSwaps = fresh.map((p) => p.swap);
+    await this.candleRollup.applyMany(freshSwaps);
+    await this.volumeRollup.applyMany(freshSwaps);
+    await this.traderRollup.applyMany(freshSwaps);
+    await this.swapArchive.insertMany(this.toArchive(fresh));
+    this.metrics?.recordSwapsIngested?.(freshSwaps.length);
   }
 
   private toArchive(pending: PendingSwap[]): ArchivedSwap[] {

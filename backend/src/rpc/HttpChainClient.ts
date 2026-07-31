@@ -1,4 +1,7 @@
-import { JsonRpcProvider, Network, toQuantity } from "ethers";
+import { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
+
+import { FetchRequest, JsonRpcProvider, Network, toQuantity } from "ethers";
 
 import type { IChainClient, ILogger, IMetrics, LogFilter } from "../interfaces";
 import type { ChainNetwork, Log, RpcBlock, RpcReceipt, RpcTransaction } from "../types";
@@ -18,8 +21,27 @@ export interface HttpChainClientOptions {
    * This is the primary defence against the endpoint's token-bucket rate limit:
    * even pacing at/below this rate avoids 429s entirely, whereas bursts (which a
    * concurrency cap alone permits) trigger a punishing 429 storm.
+   *
+   * 0 disables pacing entirely (self-hosted node): request rate is the wrong
+   * knob against a local node — there is no token bucket to appease, and even
+   * pacing only adds artificial latency. The concurrency semaphore (which
+   * bounds the actual in-flight load on the node) stays as the only governor.
    */
   readonly maxRps?: number;
+  /**
+   * Burst ceiling: how many calls may fire back-to-back after an idle gap
+   * before even pacing resumes. Defaults to 24, tuned against Dwellir's burst
+   * tolerance; raise it for endpoints with real burst headroom. Irrelevant when
+   * `maxRps` is 0 (unpaced).
+   */
+  readonly maxBurst?: number;
+  /**
+   * ethers `batchMaxCount` — how many JSON-RPC calls may share one HTTP
+   * request. Defaults to 1 (batching OFF): geth-lineage servers execute a
+   * batch's items sequentially in a single handler, so batching can REDUCE
+   * parallelism vs. concurrent single calls. Benchmark knob only.
+   */
+  readonly batchMaxCount?: number;
   /** Extra backoff applied when the endpoint returns HTTP 429. */
   readonly rateLimitDelayMs?: number;
 }
@@ -43,6 +65,13 @@ export class HttpChainClient implements IChainClient {
   private readonly semaphore: Semaphore;
   /** Paces every outgoing request evenly so bursts never trip the rate limit. */
   private readonly rateLimiter: RateLimiter;
+  /**
+   * False when maxRps is 0: every acquire site skips the limiter entirely, so
+   * no call — including retries and the getBlockReceipts probe — ever waits on
+   * a pacing slot. The semaphore is then the only governor (the right knob for
+   * a self-hosted node, which has no rate limit to appease).
+   */
+  private readonly paced: boolean;
 
   /**
    * In-memory cache of block number -> unix timestamp (seconds). Values are
@@ -82,24 +111,45 @@ export class HttpChainClient implements IChainClient {
     // whole pipeline the moment the endpoint pushed back even once.
     this.rateLimitDelayMs = options.rateLimitDelayMs ?? 2000;
     const maxConcurrency = Math.max(1, options.maxConcurrency ?? 3);
-    const maxRps = Math.max(1, options.maxRps ?? 25);
+    // 0 = unpaced (see the option's doc): rate is the wrong knob against a
+    // self-hosted node; the concurrency semaphore is the right one.
+    const maxRps = Math.max(0, options.maxRps ?? 25);
+    this.paced = maxRps > 0;
     this.semaphore = new Semaphore(maxConcurrency);
-    // Dwellir allows burst 500; keep a modest idle catch-up burst so we refill
-    // the pipe after sleeps without recreating multi-process 429 storms.
-    const maxBurst = Math.min(24, Math.max(8, Math.round(maxRps * 0.2)));
-    this.rateLimiter = new RateLimiter(maxRps, maxBurst);
+    // Idle catch-up burst so we refill the pipe after sleeps. The ceiling was
+    // hardcoded to 24 for Dwellir (nominal burst 500, but multi-process bursts
+    // above ~24 recreated 429 storms); maxBurst raises it for endpoints with
+    // real headroom. Still constructed when unpaced — the acquire sites skip it
+    // via `paced`, which also lets tests swap in a counting fake.
+    const maxBurst = Math.min(Math.max(1, options.maxBurst ?? 24), Math.max(8, Math.round(maxRps * 0.2)));
+    this.rateLimiter = new RateLimiter(Math.max(1, maxRps), maxBurst);
     // Surface the effective per-process RPC budget. With the role split this is a
     // SLICE of the endpoint's total budget (see resolveRpcBudget in config/env),
     // so the aggregate across indexer+explorer+api stays under the global limit.
-    this.logger.info("RPC budget", { maxRps, maxConcurrency });
+    this.logger.info("RPC budget", { maxRps, maxConcurrency, paced: this.paced });
+
+    // ethers' Node transport only reuses TCP connections when an explicit agent
+    // is supplied, and the engines range permits Node 18 where the global agent
+    // does NOT keep-alive by default — at archive-node request rates that is
+    // hundreds of TCP(+TLS) handshakes per second of pure churn. Pin a
+    // keep-alive agent via the sanctioned hook; maxSockets matches the
+    // semaphore because more sockets than concurrent requests can never be used.
+    const agent = /^https:/i.test(options.url)
+      ? new HttpsAgent({ keepAlive: true, maxSockets: maxConcurrency })
+      : new HttpAgent({ keepAlive: true, maxSockets: maxConcurrency });
+    const connection = new FetchRequest(options.url);
+    connection.getUrlFunc = FetchRequest.createGetUrlFunc({ agent });
 
     // Providing a static network avoids an extra round-trip per call and prevents
     // ethers from auto-detecting on every request.
     const network =
       options.chainId !== undefined ? Network.from(options.chainId) : undefined;
-    this.provider = new JsonRpcProvider(options.url, network, {
+    this.provider = new JsonRpcProvider(connection, network, {
       staticNetwork: network ?? undefined,
-      batchMaxCount: 1,
+      // Batching defaults OFF (1): geth-lineage servers run a batch's items
+      // sequentially in one handler, so batching can REDUCE parallelism.
+      // Tunable purely as a benchmark experiment against the archive node.
+      batchMaxCount: Math.max(1, options.batchMaxCount ?? 1),
     });
   }
 
@@ -257,7 +307,7 @@ export class HttpChainClient implements IChainClient {
    */
   public async getBlockReceipts(blockNumber: number): Promise<RpcReceipt[] | null> {
     if (this.blockReceiptsSupported === false) return null;
-    await this.rateLimiter.acquire();
+    if (this.paced) await this.rateLimiter.acquire();
     const release = await this.semaphore.acquire();
     const startedAt = Date.now();
     try {
@@ -293,7 +343,8 @@ export class HttpChainClient implements IChainClient {
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       // Pace first: every request (including retries) takes an evenly-spaced
       // slot so concurrent callers never burst past the endpoint's rate limit.
-      await this.rateLimiter.acquire();
+      // Unpaced mode (maxRps 0, self-hosted node) skips the slot entirely.
+      if (this.paced) await this.rateLimiter.acquire();
       // Hold a concurrency slot only for the actual request — never during the
       // backoff sleep, otherwise a rate-limited call would block other callers
       // (e.g. the live poller) for the entire cooldown and stall the pipeline.

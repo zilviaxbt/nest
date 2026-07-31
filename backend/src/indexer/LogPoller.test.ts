@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import type { IChainClient, LogFilter } from "../interfaces";
+import type {
+  IChainClient,
+  IIngestGapRepository,
+  IMetaRepository,
+  IngestGap,
+  LogFilter,
+} from "../interfaces";
 import type { PairService } from "../services/PairService";
 import { NoopLogger } from "../test/kit";
 import type { AppConfig, Log } from "../types";
-import { DEX_LIVE_LAG_YIELD_BLOCKS } from "./dexLivePriority";
+import { DEX_LIVE_LAG_YIELD_BLOCKS, META_DEX_LAST_BLOCK } from "./dexLivePriority";
 import { LIVE_WARMUP_BLOCKS, LogPoller, MAX_LIVE_CATCHUP_BLOCKS } from "./LogPoller";
 
 /** Private-method seam: the live pipeline hands prefetched fetches to processRange. */
@@ -16,9 +22,12 @@ interface ProcessRangeSeam {
   ): Promise<void>;
 }
 
-function makeClient(getLogs: (filter: LogFilter) => Promise<Log[]>): IChainClient {
+function makeClient(
+  getLogs: (filter: LogFilter) => Promise<Log[]>,
+  getBlockNumber: () => Promise<number> = async () => 0,
+): IChainClient {
   return {
-    getBlockNumber: async () => 0,
+    getBlockNumber,
     getLogs,
     getBlockTimestamp: async () => 1_700_000_000,
     call: async () => "0x",
@@ -27,7 +36,10 @@ function makeClient(getLogs: (filter: LogFilter) => Promise<Log[]>): IChainClien
   };
 }
 
-function makePoller(client: IChainClient): ProcessRangeSeam {
+function makePoller(
+  client: IChainClient,
+  opts: { meta?: IMetaRepository; gaps?: IIngestGapRepository } = {},
+): LogPoller {
   const config = {
     indexer: {
       logChunkSize: 100,
@@ -39,19 +51,62 @@ function makePoller(client: IChainClient): ProcessRangeSeam {
       rpcMaxConcurrency: 2,
     },
   } as AppConfig;
-  const poller = new LogPoller(
+  return new LogPoller(
     client,
     { decode: () => null }, // every log drops out before dispatch — RPC flow is under test
     { register: () => {}, dispatch: async () => {}, flush: async () => {} },
     {} as unknown as PairService, // never reached: zero decoded events short-circuits
-    { get: () => undefined, set: () => {}, getNumber: () => undefined, setNumber: () => {} },
+    opts.meta ??
+      { get: () => undefined, set: () => {}, getNumber: () => undefined, setNumber: () => {} },
+    // Gap ledger — only the skip-ahead tests below exercise it.
+    opts.gaps ??
+      {
+        record: async () => {},
+        list: async () => [],
+        advance: async () => {},
+        delete: async () => {},
+        count: async () => 0,
+      },
     { register: () => {}, getByTopic: () => undefined, topicsForEvents: () => ["0xdeadbeef"], size: () => 1 },
     config,
     ["Swap"],
     undefined,
     new NoopLogger(),
   );
-  return poller as unknown as ProcessRangeSeam;
+}
+
+/** Meta fake that serves reads back and appends every write to `events`. */
+function recordingMeta(initial: Record<string, number>, events: string[]): IMetaRepository {
+  const store = new Map(Object.entries(initial));
+  return {
+    get: () => undefined,
+    set: () => {},
+    getNumber: (key) => store.get(key),
+    setNumber: (key, value) => {
+      store.set(key, value);
+      events.push(`meta:${key}=${value}`);
+    },
+  };
+}
+
+/** Gap fake that appends every record to `events` (for ordering assertions). */
+function recordingGaps(
+  events: string[],
+  onRecord?: () => void,
+): { repo: IIngestGapRepository; recorded: IngestGap[] } {
+  const recorded: IngestGap[] = [];
+  const repo: IIngestGapRepository = {
+    record: async (gap) => {
+      recorded.push(gap);
+      events.push(`gap:${gap.fromBlock}-${gap.toBlock}`);
+      onRecord?.();
+    },
+    list: async () => [...recorded],
+    advance: async () => {},
+    delete: async () => {},
+    count: async () => recorded.length,
+  };
+  return { repo, recorded };
 }
 
 describe("LogPoller skip-ahead floor", () => {
@@ -76,7 +131,7 @@ describe("LogPoller.processRange prefetch handling", () => {
         calls++;
         return [];
       }),
-    );
+    ) as unknown as ProcessRangeSeam;
 
     await poller.processRange(0, 99, { backfill: false, prefetchedLogs: Promise.resolve([]) });
     expect(calls).toBe(0);
@@ -92,7 +147,7 @@ describe("LogPoller.processRange prefetch handling", () => {
         ranges.push([filter.fromBlock, filter.toBlock]);
         return [];
       }),
-    );
+    ) as unknown as ProcessRangeSeam;
 
     const dead = Promise.reject<Log[]>(new Error("query returned more than 10000 results"));
     dead.catch(() => {}); // pre-handled, exactly as the live loop issues it
@@ -102,5 +157,90 @@ describe("LogPoller.processRange prefetch handling", () => {
       [0, 4],
       [5, 9],
     ]);
+  });
+});
+
+describe("LogPoller skip-ahead gap recording", () => {
+  /**
+   * Skip-ahead used to be lossy: rewriting the watermark to head-warmup threw
+   * the skipped range away with nothing ever replaying it (the history
+   * backfill only walks DOWN from its boot floor). These pin the fix — the gap
+   * is persisted the moment the skip fires, and STRICTLY BEFORE the watermark
+   * rewrite, so a crash between the two re-records rather than losing the
+   * range silently.
+   */
+  it("records the skipped range before the watermark rewrite on a boot-time skip", async () => {
+    const events: string[] = [];
+    const head = 10_000;
+    const gaps = recordingGaps(events);
+    const poller = makePoller(
+      makeClient(async () => [], async () => head),
+      {
+        // Resuming 9,899 blocks behind — far past MAX_LIVE_CATCHUP_BLOCKS.
+        meta: recordingMeta({ [META_DEX_LAST_BLOCK]: 100 }, events),
+        gaps: gaps.repo,
+      },
+    );
+
+    await poller.start();
+    await poller.stop();
+
+    // The skip lands at head - LIVE_WARMUP_BLOCKS; the gap covers everything
+    // between the resume point and the block below the new cursor.
+    const skippedTo = head - LIVE_WARMUP_BLOCKS;
+    expect(gaps.recorded).toHaveLength(1);
+    expect(gaps.recorded[0]).toMatchObject({ fromBlock: 101, toBlock: skippedTo - 1 });
+
+    // Crash-safety ordering: gap persisted BEFORE the watermark moved.
+    const gapAt = events.indexOf(`gap:101-${skippedTo - 1}`);
+    const watermarkAt = events.indexOf(`meta:${META_DEX_LAST_BLOCK}=${skippedTo - 1}`);
+    expect(gapAt).toBeGreaterThanOrEqual(0);
+    expect(watermarkAt).toBeGreaterThanOrEqual(0);
+    expect(gapAt).toBeLessThan(watermarkAt);
+  });
+
+  it("records the skipped range before the watermark rewrite on a mid-run skip", async () => {
+    const events: string[] = [];
+    let recordedResolve!: () => void;
+    const recordedOnce = new Promise<void>((resolve) => {
+      recordedResolve = resolve;
+    });
+    const gaps = recordingGaps(events, recordedResolve);
+
+    // Cold start against a 2,000 head (no boot skip), then the head "runs away"
+    // to 50,000 while the live loop is mid-run — the dense-window scenario.
+    let bootHeadServed = false;
+    const client = makeClient(
+      async () => [],
+      async () => {
+        if (!bootHeadServed) {
+          bootHeadServed = true;
+          return 2_000;
+        }
+        return 50_000;
+      },
+    );
+    const poller = makePoller(client, { meta: recordingMeta({}, events), gaps: gaps.repo });
+
+    await poller.start();
+    // Boot took the cold-start path — nothing skipped, nothing recorded yet.
+    expect(gaps.recorded).toHaveLength(0);
+
+    await recordedOnce;
+    await poller.stop();
+
+    // Cold start put the cursor at 2,000 - LIVE_WARMUP_BLOCKS; the live loop
+    // then saw target = 50,000 - confirmations and skipped to target - warmup + 1.
+    const cursor = 2_000 - LIVE_WARMUP_BLOCKS;
+    const target = 50_000 - 2;
+    const skippedTo = target - LIVE_WARMUP_BLOCKS + 1;
+    expect(gaps.recorded).toHaveLength(1);
+    expect(gaps.recorded[0]).toMatchObject({ fromBlock: cursor, toBlock: skippedTo - 1 });
+
+    const gapAt = events.indexOf(`gap:${cursor}-${skippedTo - 1}`);
+    const watermarkAt = events.indexOf(`meta:${META_DEX_LAST_BLOCK}=${skippedTo - 1}`);
+    expect(gapAt).toBeGreaterThanOrEqual(0);
+    expect(watermarkAt).toBeGreaterThanOrEqual(0);
+    expect(gapAt).toBeLessThan(watermarkAt);
   });
 });

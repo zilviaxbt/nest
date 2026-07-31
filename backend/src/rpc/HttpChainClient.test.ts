@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
 
 import { NoopLogger } from "../test/kit";
-import { HttpChainClient } from "./HttpChainClient";
+import { HttpChainClient, type HttpChainClientOptions } from "./HttpChainClient";
 
 /** The slice of ethers' JsonRpcProvider these tests exercise. */
 interface FakeProvider {
   getBlockNumber(): Promise<number>;
   getBlock(blockNumber: number): Promise<{ timestamp: number } | null>;
+  send(method: string, params: unknown[]): Promise<unknown>;
+}
+
+/** Private seam: the pacing limiter, swappable for a counting fake. */
+interface LimiterSeam {
+  rateLimiter: { acquire(): Promise<void>; maxBurst?: number };
 }
 
 /**
@@ -15,7 +21,10 @@ interface FakeProvider {
  * the fake replaces the provider before any call). maxRetries: 0 keeps failure
  * tests instant; a huge maxRps keeps the pacer out of the way.
  */
-function makeClient(provider: Partial<FakeProvider>): HttpChainClient {
+function makeClient(
+  provider: Partial<FakeProvider>,
+  overrides: Partial<HttpChainClientOptions> = {},
+): HttpChainClient {
   const client = new HttpChainClient(
     {
       url: "http://127.0.0.1:1",
@@ -25,6 +34,7 @@ function makeClient(provider: Partial<FakeProvider>): HttpChainClient {
       rateLimitDelayMs: 1,
       maxRps: 10_000,
       maxConcurrency: 16,
+      ...overrides,
     },
     new NoopLogger(),
   );
@@ -104,6 +114,72 @@ describe("HttpChainClient.getBlockNumber micro-cache", () => {
     // immediately instead of replaying the failure for the rest of the TTL.
     expect(await client.getBlockNumber()).toBe(777);
     expect(calls).toBe(2);
+  });
+});
+
+describe("HttpChainClient unpaced mode (maxRps: 0)", () => {
+  /** Swap in a limiter that only counts; any acquire in unpaced mode is a bug. */
+  function plantCountingLimiter(client: HttpChainClient): () => number {
+    let acquires = 0;
+    (client as unknown as LimiterSeam).rateLimiter = {
+      acquire: async () => {
+        acquires++;
+      },
+    };
+    return () => acquires;
+  }
+
+  it("never touches the rate limiter — neither withRetry nor the getBlockReceipts probe", async () => {
+    const client = makeClient(
+      { getBlockNumber: async () => 42, send: async () => [] },
+      { maxRps: 0 },
+    );
+    const acquires = plantCountingLimiter(client);
+
+    expect(await client.getBlockNumber()).toBe(42);
+    expect(await client.getBlockReceipts(7)).toEqual([]);
+    expect(acquires()).toBe(0);
+  });
+
+  it("still paces both sites when a positive rate is configured (control)", async () => {
+    const client = makeClient({ getBlockNumber: async () => 42, send: async () => [] });
+    const acquires = plantCountingLimiter(client);
+
+    await client.getBlockNumber();
+    await client.getBlockReceipts(7);
+    expect(acquires()).toBe(2);
+  });
+});
+
+describe("HttpChainClient burst / batch knobs", () => {
+  it("caps the limiter burst at 24 by default (Dwellir behavior preserved)", () => {
+    // maxRps 10_000 would put the rps-derived term at 2000 — the ceiling wins.
+    const { rateLimiter } = makeClient({}) as unknown as LimiterSeam;
+    expect(rateLimiter.maxBurst).toBe(24);
+  });
+
+  it("plumbs maxBurst (RPC_MAX_BURST) through as the new ceiling", () => {
+    const { rateLimiter } = makeClient({}, { maxBurst: 500 }) as unknown as LimiterSeam;
+    expect(rateLimiter.maxBurst).toBe(500);
+  });
+
+  it("keeps JSON-RPC batching pinned off unless batchMaxCount is raised", () => {
+    // makeClient swaps in a fake provider, so build real clients here — the
+    // URL is never contacted (static network, no calls issued).
+    interface ProviderOptionsSeam {
+      provider: { _getOption(key: "batchMaxCount"): number };
+    }
+    const def = new HttpChainClient(
+      { url: "http://127.0.0.1:1", chainId: 4663 },
+      new NoopLogger(),
+    ) as unknown as ProviderOptionsSeam;
+    expect(def.provider._getOption("batchMaxCount")).toBe(1);
+
+    const batched = new HttpChainClient(
+      { url: "http://127.0.0.1:1", chainId: 4663, batchMaxCount: 8 },
+      new NoopLogger(),
+    ) as unknown as ProviderOptionsSeam;
+    expect(batched.provider._getOption("batchMaxCount")).toBe(8);
   });
 });
 

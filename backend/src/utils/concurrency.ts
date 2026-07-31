@@ -47,6 +47,11 @@ export async function mapWithConcurrency<T, R>(
  * running concurrently are still throttled to the configured average rate with
  * even spacing. A small burst allowance lets short idle gaps be used up quickly
  * without overwhelming the endpoint.
+ *
+ * "Unpaced" mode (RPC_MAX_RPS=0, self-hosted node) is deliberately NOT modelled
+ * here: against a local node request rate is the wrong knob entirely — bounding
+ * in-flight load is the {@link Semaphore}'s job — so {@link HttpChainClient}
+ * skips `acquire()` altogether rather than asking this class for an infinite rate.
  */
 export class RateLimiter {
   private readonly intervalMs: number;

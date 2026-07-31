@@ -65,7 +65,7 @@ export class SwapRepository {
   private readonly firstPriceStmt: Statement;
   private readonly lastPriceStmt: Statement;
   private readonly hourlyStmt: Statement;
-  private readonly insertManyTx: (swaps: Swap[]) => void;
+  private readonly insertManyTx: (swaps: Swap[]) => string[];
 
   constructor(db: SqliteDatabase) {
     this.insertStmt = db.prepare(`
@@ -248,8 +248,14 @@ export class SwapRepository {
     `);
 
     // Wrap bulk inserts in a single transaction for speed during backfill.
+    // INSERT OR IGNORE reports changes=0 for a row the PK already holds, which
+    // is how the genuinely-new ids the interface promises are collected.
     this.insertManyTx = db.transaction((swaps: Swap[]) => {
-      for (const s of swaps) this.insertStmt.run(s);
+      const inserted: string[] = [];
+      for (const s of swaps) {
+        if (this.insertStmt.run(s).changes > 0) inserted.push(s.id);
+      }
+      return inserted;
     });
   }
 
@@ -257,8 +263,8 @@ export class SwapRepository {
     this.insertStmt.run(swap);
   }
 
-  public insertMany(swaps: Swap[]): void {
-    if (swaps.length > 0) this.insertManyTx(swaps);
+  public insertMany(swaps: Swap[]): string[] {
+    return swaps.length > 0 ? this.insertManyTx(swaps) : [];
   }
 
   public recentByPair(pair: string, limit: number): Swap[] {

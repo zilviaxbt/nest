@@ -63,6 +63,7 @@ import {
   DexscreenerLogoService,
   LogoBackfiller,
   LogoEnrichmentService,
+  GapReplayer,
   PairHourlyBackfiller,
   PairHourlyPruner,
   FeeTierBackfiller,
@@ -219,6 +220,8 @@ export class Application {
         chainId: config.chainId,
         maxConcurrency: config.indexer.rpcMaxConcurrency,
         maxRps: config.indexer.rpcMaxRps,
+        maxBurst: config.indexer.rpcMaxBurst,
+        batchMaxCount: config.indexer.rpcBatchMaxCount,
       },
       this.logger,
       metrics,
@@ -313,10 +316,23 @@ export class Application {
       dispatcher,
       pairService,
       this.repositories.meta,
+      this.repositories.ingestGaps,
       registry,
       config,
       trackedEvents,
       metrics,
+      this.logger,
+    );
+
+    // Replays the ranges the live tail skipped over (LogPoller skip-ahead
+    // records them in ingest_gaps) through the poller's own pipeline, so
+    // skipping keeps the API responsive without permanently losing the trades.
+    const gapReplayer = new GapReplayer(
+      this.repositories.ingestGaps,
+      this.poller,
+      this.client,
+      this.repositories.meta,
+      config,
       this.logger,
     );
 
@@ -394,6 +410,7 @@ export class Application {
           blockConcurrency: config.explorer.blockConcurrency,
           maxLagBlocks: config.explorer.maxLagBlocks,
           resolveBytecode: config.explorer.resolveBytecode,
+          liveReceipts: config.explorer.liveReceipts,
           onHistoryRangePersisted: (from, to) =>
             this.relationshipAggregator!.aggregateRange(from, to),
         },
@@ -641,6 +658,7 @@ export class Application {
       this.repositories.meta,
       config.dex.wrappedNative,
       config.indexer.backfillBlocks,
+      config.indexer.timestampConcurrency,
       this.logger,
       backfillTracker,
     );
@@ -677,6 +695,7 @@ export class Application {
           this.monitoringServer,
           this.metricsHistory,
           this.poller,
+          gapReplayer,
           supplyBackfiller,
           feeTierBackfiller,
           logoBackfiller,

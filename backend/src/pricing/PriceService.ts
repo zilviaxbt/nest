@@ -31,6 +31,9 @@ const PRICE_TTL_MS = 4000;
  */
 const DUST_RESERVE = 1e-9;
 
+/** Hard cap on memoized token rows — oldest (insertion-order) evicted past this. */
+const TOKEN_MEMO_MAX = 50_000;
+
 export interface SwapValuation {
   price: number | null;
   priceUsd: number | null;
@@ -63,6 +66,20 @@ export class PriceService {
 
   private readonly priceMemo = new Map<string, { value: number | null; at: number }>();
 
+  /**
+   * Memoized token metadata (decimals + symbol-derived stable flag). An ERC-20's
+   * decimals and symbol are immutable once the token row is indexed, so entries
+   * never expire — only the size cap bounds memory. This sits under both the
+   * indexer's valueSwap and nearly every hot API endpoint (buildPairDTO →
+   * pairLiquidity), which previously paid a token SELECT per decimals() call.
+   *
+   * Two things must never go through this map:
+   *  - Unknown tokens: a repo miss is NOT cached, or a token indexed later would
+   *    be stuck with the 18-decimals fallback forever.
+   *  - Mutable state (prices, reserves): those keep their own short-TTL caches.
+   */
+  private readonly tokenMemo = new Map<string, { decimals: number; stable: boolean }>();
+
   constructor(
     private readonly pairs: IPairRepository,
     private readonly tokens: ITokenRepository,
@@ -73,14 +90,31 @@ export class PriceService {
     this.minLiquidityNative = dex.minLiquidityNative;
   }
 
+  /** Immutable metadata for an indexed token, memoized forever; miss = not indexed. */
+  private async tokenMeta(address: string): Promise<{ decimals: number; stable: boolean } | undefined> {
+    const hit = this.tokenMemo.get(address);
+    if (hit) return hit;
+
+    const token = await this.tokens.get(address);
+    if (!token) return undefined; // not indexed yet — deliberately not cached
+
+    const sym = token.symbol?.toUpperCase();
+    const meta = { decimals: token.decimals, stable: sym ? STABLE_SYMBOLS.has(sym) : false };
+    this.tokenMemo.set(address, meta);
+    if (this.tokenMemo.size > TOKEN_MEMO_MAX) {
+      const oldest = this.tokenMemo.keys().next().value;
+      if (oldest !== undefined) this.tokenMemo.delete(oldest);
+    }
+    return meta;
+  }
+
   private async decimals(address: string): Promise<number> {
-    return (await this.tokens.get(address))?.decimals ?? 18;
+    return (await this.tokenMeta(address))?.decimals ?? 18;
   }
 
   private async isStable(address: string): Promise<boolean> {
     if (this.stablecoins.has(address)) return true;
-    const sym = (await this.tokens.get(address))?.symbol?.toUpperCase();
-    return sym ? STABLE_SYMBOLS.has(sym) : false;
+    return (await this.tokenMeta(address))?.stable ?? false;
   }
 
   /** Public: is this token a stablecoin (by configured address or known symbol)? */
@@ -306,6 +340,10 @@ export class PriceService {
    * against the pool's current reserve ratio. Real trades stay within a generous
    * band; dust/rounding artifacts (off by 100x–10000x) are rejected. Returns true
    * when the ratio can't be established (nothing to check against).
+   *
+   * The `pair` row may arrive via PairService's ~5s cache with reserves from a
+   * previous batch flush — fine here: FACTOR=50 is a 50x band, and no real pool
+   * moves anywhere near that in 5 seconds. The check targets 100x+ artifacts.
    */
   private async priceNearReserveRatio(pair: Pair, quoteToken: string, price: number): Promise<boolean> {
     const FACTOR = 50;

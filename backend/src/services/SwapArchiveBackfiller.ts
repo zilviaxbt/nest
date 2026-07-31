@@ -15,7 +15,8 @@ import {
   isDexHistoryBackfillComplete,
   waitWhileDexLiveLagHigh,
 } from "../indexer/dexLivePriority";
-import type { Pair, Swap } from "../types";
+import type { DecodedEvent, Pair, Swap } from "../types";
+import { mapWithConcurrency } from "../utils/concurrency";
 import { TraderRollupService } from "./TraderRollupService";
 
 export const META_SWAP_ARCHIVE_BACKFILLED = "swapArchiveBackfilled";
@@ -38,7 +39,12 @@ export class SwapArchiveBackfiller implements ILifecycle {
   private readonly logger: ILogger;
   private readonly traderRollup: TraderRollupService;
   private readonly wnative: string;
-  private running = false;
+  /**
+   * Cancellation flag, not a started flag — `stop()` clears it to abandon a run
+   * mid-flight. It starts true so `run()` is a self-contained pass that can be
+   * driven directly under test without going through `start()`.
+   */
+  private running = true;
 
   constructor(
     private readonly client: IChainClient,
@@ -50,6 +56,8 @@ export class SwapArchiveBackfiller implements ILifecycle {
     private readonly meta: IMetaRepository,
     wrappedNative: string,
     private readonly backfillBlocks: number,
+    /** Parallel block-timestamp fetches per Phase B chunk (TIMESTAMP_CONCURRENCY). */
+    private readonly timestampConcurrency: number,
     logger: ILogger,
     private readonly tracker?: IBackfillTracker,
   ) {
@@ -72,7 +80,8 @@ export class SwapArchiveBackfiller implements ILifecycle {
     this.running = false;
   }
 
-  private async run(): Promise<void> {
+  /** One full backfill pass (both phases). Public so tests can drive it directly. */
+  public async run(): Promise<void> {
     try {
       // Wait for ingest after a store cutover instead of archiving nothing.
       let pairAddrs = await this.swaps.distinctPairs();
@@ -136,7 +145,6 @@ export class SwapArchiveBackfiller implements ILifecycle {
       const chunk = 2_000;
       const startFloor = floor;
       const span = Math.max(1, head - startFloor);
-      const tsCache = new Map<number, number>();
       this.logger.info("Starting swap-archive Phase B (eth_getLogs)", {
         floor,
         head,
@@ -164,21 +172,43 @@ export class SwapArchiveBackfiller implements ILifecycle {
           topics: [[V2_SWAP_TOPIC, V3_SWAP_TOPIC]],
         });
 
-        const batch: ArchivedSwap[] = [];
-        const swaps: Swap[] = [];
-
+        // Decode first so the chunk's distinct blocks are known up front.
+        const decodedLogs: Array<{ addr: string; pairRow: Pair; decoded: DecodedEvent }> = [];
         for (const log of logs) {
           const addr = log.address.toLowerCase();
           const pairRow = pairByAddress.get(addr);
           if (!pairRow) continue;
           const decoded = this.decoder.decode(log);
           if (!decoded || decoded.event !== "Swap") continue;
+          decodedLogs.push({ addr, pairRow, decoded });
+        }
 
-          let ts = tsCache.get(decoded.block);
-          if (ts == null) {
-            ts = await this.client.getBlockTimestamp(decoded.block);
-            tsCache.set(decoded.block, ts);
-          }
+        // Resolve every distinct block timestamp for the chunk in parallel.
+        // Serially awaiting per block meant up to `chunk` (2000) paced RPCs
+        // (~a minute) per chunk on this sub-second-block chain — for a walk
+        // that starts at genesis. The chain client already caches timestamps
+        // and coalesces concurrent misses, so repeat blocks are free and no
+        // extra cache is kept here. Timestamps stay EXACT rather than
+        // interpolated: these rows seed the permanent archive, and on the
+        // self-hosted post-cutover node the extra calls cost nothing.
+        const blocks = [...new Set(decodedLogs.map((d) => d.decoded.block))];
+        const tsByBlock = new Map<number, number>();
+        await mapWithConcurrency(blocks, this.timestampConcurrency, async (block) => {
+          // Deliberately NOT caught: a block that exists always has a timestamp,
+          // so a post-retry failure here is an RPC outage, not bad data. Skipping
+          // would punch a permanent, silent hole in the archive; throwing lands
+          // in the outer catch, the floor does not advance past this chunk, and
+          // the next pass retries it. Completeness beats liveness for a
+          // permanent-archive fill.
+          tsByBlock.set(block, await this.client.getBlockTimestamp(block));
+        });
+
+        const batch: ArchivedSwap[] = [];
+        const swaps: Swap[] = [];
+
+        for (const { addr, pairRow, decoded } of decodedLogs) {
+          const ts = tsByBlock.get(decoded.block);
+          if (ts == null) continue; // unreachable: a resolve failure fails the chunk
 
           const isV3 = decoded.abi === "UniswapV3Pool";
           let amount0In = "0",

@@ -215,6 +215,17 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_swap_archive_trader_ts ON swap_archive(trader, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);
 
+      -- Block ranges the live tail skipped over (LogPoller skip-ahead) awaiting
+      -- replay by GapReplayer. Recorded BEFORE the watermark rewrite so a crash
+      -- between the two re-records rather than silently losing the range; rows
+      -- are deleted once replayed. Keep in sync with db/postgres/schema-dex.sql.
+      CREATE TABLE IF NOT EXISTS ingest_gaps (
+        from_block  INTEGER NOT NULL,
+        to_block    INTEGER NOT NULL,
+        created_ts  INTEGER NOT NULL,
+        PRIMARY KEY (from_block, to_block)
+      );
+
       CREATE TABLE IF NOT EXISTS metrics_history (
         ts                        INTEGER PRIMARY KEY,
         health_score              REAL NOT NULL,

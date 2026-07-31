@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { CandleBucketDelta, PairHourlyDelta } from "../../interfaces";
 import { makeEnv } from "../../test/kit";
 import type { PgExecutor } from "../PgDatabase";
+import type { Swap } from "../../types";
 import { createPgDexRepositories } from "./PgDexRepositories";
 
 /**
@@ -185,5 +186,77 @@ describe("PgPairHourlyRepository", () => {
     expect(statements).toHaveLength(1);
     expect(statements[0].params).toHaveLength(14);
     expect(statements[0].params[4]).toBe(9);
+  });
+});
+
+/** A minimal Swap for the insertMany statement-shape checks. */
+function swapRow(id: string): Swap {
+  const [block, logIndex] = id.split("-").map(Number);
+  return {
+    id,
+    pair: "0xPOOL",
+    block,
+    ts: 1,
+    txHash: "0xtx",
+    logIndex,
+    sender: "0xs",
+    recipient: "0xr",
+    amount0In: "1",
+    amount1In: "0",
+    amount0Out: "0",
+    amount1Out: "2",
+    price: 1,
+    priceUsd: 1,
+    amountNative: 1,
+    amountUsd: 1,
+  };
+}
+
+describe("PgSwapRepository.insertMany", () => {
+  it("asks Postgres to report the genuinely-inserted ids", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.insertMany([swapRow("1-0"), swapRow("1-1")]);
+
+    expect(statements).toHaveLength(1);
+    // DO NOTHING + RETURNING is the whole mechanism: conflicting (re-ingested)
+    // rows are absent from RETURNING, so only new ids come back — the rollup
+    // double-count guard SwapIndexer relies on.
+    expect(statements[0].text).toContain("ON CONFLICT (id) DO NOTHING RETURNING id");
+  });
+
+  it("maps the RETURNING rows to the new-id report", async () => {
+    // The pool dropped 1-0 as a conflict and returned only 1-1.
+    const exec: PgExecutor = {
+      query: async <T>() => ({ rows: [{ id: "1-1" }] as T[], rowCount: 1 }),
+    };
+    const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+
+    expect(await repos.swaps.insertMany([swapRow("1-0"), swapRow("1-1")])).toEqual(["1-1"]);
+  });
+});
+
+describe("PgIngestGapRepository", () => {
+  it("records a gap idempotently on its (from_block, to_block) key", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.ingestGaps.record({ fromBlock: 100, toBlock: 200, createdTs: 1 });
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("INSERT INTO ingest_gaps");
+    // The crash between "record gap" and "rewrite watermark" re-records the
+    // same range on restart; the conflict clause is what collapses that.
+    expect(statements[0].text).toContain("ON CONFLICT (from_block, to_block) DO NOTHING");
+    expect(statements[0].params).toEqual([100, 200, 1]);
+  });
+
+  it("advance re-keys the row and delete addresses the moved key", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.ingestGaps.advance(100, 200, 150);
+    await repos.ingestGaps.delete(150, 200);
+
+    expect(statements[0].text).toContain("UPDATE ingest_gaps SET from_block=$3");
+    expect(statements[0].params).toEqual([100, 200, 150]);
+    expect(statements[1].text).toContain("DELETE FROM ingest_gaps");
+    expect(statements[1].params).toEqual([150, 200]);
   });
 });

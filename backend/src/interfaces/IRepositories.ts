@@ -103,7 +103,15 @@ export interface ArchivedSwap {
 /** Persistence for swaps + derived queries (candles, recent trades, stats). */
 export interface ISwapRepository {
   insert(swap: Swap): Promise<void>;
-  insertMany(swaps: Swap[]): Promise<void>;
+  /**
+   * Insert a batch, returning the ids of the rows that were GENUINELY new
+   * (the PK dedupes re-ingested rows). Callers that derive additive rollups
+   * from a batch (SwapIndexer) must feed the rollups only these — a swap that
+   * already existed has, by construction, already been rolled up, and folding
+   * it in again would double-count its volume. That is what makes gap replay
+   * safe to run through the exact same pipeline as live ingestion.
+   */
+  insertMany(swaps: Swap[]): Promise<string[]>;
   /** Most recent swaps for a pair. */
   recentByPair(pair: string, limit: number): Promise<Swap[]>;
   /** Most recent swaps across all pairs. */
@@ -375,6 +383,43 @@ export interface ISwapArchiveRepository {
   minBlock(): Promise<number | null>;
 }
 
+/**
+ * A block range the live tail skipped over (recorded the moment skip-ahead
+ * rewrites the watermark) and has not yet replayed.
+ */
+export interface IngestGap {
+  fromBlock: number;
+  toBlock: number;
+  /** When the skip happened (unix seconds). Diagnostic only. */
+  createdTs: number;
+}
+
+/**
+ * Persistence for skipped live-tail block ranges awaiting replay.
+ *
+ * Rows are deleted on completion rather than flagged: a replayed gap carries no
+ * information the swaps/rollup tables don't already hold, and delete-on-done
+ * keeps "what does a restart still owe?" a plain `list()` with no filtering.
+ * Ranges are keyed (from_block, to_block) so a crash between recording a gap
+ * and rewriting the watermark — which re-records the same or an overlapping
+ * range on restart — collapses or stays harmless (replay is idempotent).
+ */
+export interface IIngestGapRepository {
+  /** Record a skipped range (idempotent on (from_block, to_block)). */
+  record(gap: IngestGap): Promise<void>;
+  /** All pending gaps, lowest range first. */
+  list(): Promise<IngestGap[]>;
+  /**
+   * Persist chunked replay progress by raising a gap's lower bound, so a
+   * restart resumes after the last completed chunk instead of re-scanning the
+   * whole range. The row is re-keyed: subsequent calls must use `newFromBlock`.
+   */
+  advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void>;
+  /** Remove a fully-replayed gap. */
+  delete(fromBlock: number, toBlock: number): Promise<void>;
+  count(): Promise<number>;
+}
+
 /** Aggregate of all repositories, injected as one unit. */
 export interface IRepositories {
   readonly tokens: ITokenRepository;
@@ -385,6 +430,7 @@ export interface IRepositories {
   readonly tokenListings: ITokenListingRepository;
   readonly traderStats: ITraderStatsRepository;
   readonly swapArchive: ISwapArchiveRepository;
+  readonly ingestGaps: IIngestGapRepository;
   readonly launches: ILaunchRepository;
   /** Synchronous, SQLite-backed indexer bookkeeping (see module doc). */
   readonly meta: IMetaRepository;

@@ -64,6 +64,15 @@ export interface CoreIndexerConfig {
   /** Whether to resolve bytecode hash / proxy status for new contracts. */
   readonly resolveBytecode: boolean;
   /**
+   * Fetch real per-block receipts on the window ingest paths (live + history)
+   * instead of synthesizing them from range logs, so status/gasUsed/fee land at
+   * ingest time. Off (default) is the hosted-RPC mode: per-block receipts are so
+   * heavy there that they capped ingestion at ~5 blk/s. A block whose receipts
+   * fail falls back to synthesized rows — RPC degradation must never stall
+   * ingestion — and the receipt enricher backfills them later.
+   */
+  readonly liveReceipts?: boolean;
+  /**
    * Optional hook after a history-backfill window is persisted (e.g. relationship
    * aggregation). Kept as a callback to avoid a circular import with
    * RelationshipAggregator.
@@ -109,7 +118,10 @@ interface PreparedWindow {
  * cost), and derives contract-creation addresses locally. This sustains >10 blk/s
  * so the explorer keeps pace with the head. Per-tx status/gas (receipt-only
  * fields) are left null on the live path; the full-fidelity {@link ingestBlock}
- * path still uses receipts for one-off/backfill ingestion.
+ * path still uses receipts for one-off/backfill ingestion. On a self-hosted
+ * archive node receipts stop being the bottleneck, so `liveReceipts`
+ * (EXPLORER_LIVE_RECEIPTS) switches the window paths to real per-block receipts
+ * with a per-block synthesized fallback.
  *
  * A separate {@link historyBackfillLoop} walks *backward* from the lowest already-
  * indexed block down to `head - historyBackfillBlocks`, then stops (one-shot,
@@ -495,13 +507,35 @@ export class CoreIndexer implements ILifecycle {
     }
 
     const tLogs0 = Date.now();
-    const logsByBlock = await this.fetchWindowLogs(winFrom, winTo);
+    // Real receipts per block when enabled (archive-node mode) — status/gas/fee
+    // land at ingest instead of waiting on the receipt enricher. Blocks whose
+    // receipts fail are simply absent from the map and take the synthesized
+    // fallback below; the TX upsert COALESCE-protects receipt fields, so mixed
+    // real/synthesized rows are safe and the enricher completes the rest.
+    const realReceipts = this.config.liveReceipts
+      ? await this.fetchWindowReceipts(winFrom, winTo, byNum)
+      : undefined;
+    // Receipts carry their own logs, so the range getLogs is only needed for
+    // blocks WITHOUT real receipts — skip it entirely when every block has them.
+    let needsRangeLogs = realReceipts === undefined;
+    if (realReceipts !== undefined) {
+      for (let n = winFrom; n <= winTo; n++) {
+        if (!realReceipts.has(n)) {
+          needsRangeLogs = true;
+          break;
+        }
+      }
+    }
+    const logsByBlock = needsRangeLogs
+      ? await this.fetchWindowLogs(winFrom, winTo)
+      : new Map<number, Log[]>();
     const logsMs = Date.now() - tLogs0;
 
     const decoded: DecodedBlock[] = [];
     for (let n = winFrom; n <= winTo && this.running; n++) {
       const block = byNum.get(n)!;
-      const receipts = this.synthesizeReceipts(block, logsByBlock.get(n) ?? []);
+      const receipts =
+        realReceipts?.get(n) ?? this.synthesizeReceipts(block, logsByBlock.get(n) ?? []);
       decoded.push(await this.decodeBlock(block, receipts));
       if ((n - winFrom) % 16 === 15) {
         await new Promise<void>((r) => setImmediate(r));
@@ -575,6 +609,45 @@ export class CoreIndexer implements ILifecycle {
     };
     await collect(from, to);
     return byBlock;
+  }
+
+  /**
+   * Real receipts for every block in `[from, to]`, fetched per block with the
+   * same concurrency as block bodies (each {@link fetchReceipts} prefers one
+   * eth_getBlockReceipts call). Blocks whose receipt set fails or comes back
+   * incomplete are OMITTED — an incomplete set would silently drop some tx's
+   * logs, so the caller falls back to synthesized receipts for those blocks
+   * instead of stalling the window on RPC degradation.
+   */
+  private async fetchWindowReceipts(
+    from: number,
+    to: number,
+    byNum: Map<number, RpcBlock | null>,
+  ): Promise<Map<number, Map<string, RpcReceipt>>> {
+    const range: number[] = [];
+    for (let n = from; n <= to; n++) range.push(n);
+
+    const results = new Map<number, Map<string, RpcReceipt>>();
+    const failed: number[] = [];
+    await mapWithConcurrency(range, this.config.blockConcurrency, async (n) => {
+      const block = byNum.get(n);
+      if (!block) return;
+      try {
+        const receipts = await this.fetchReceipts(block);
+        if (receipts.size === block.transactions.length) results.set(n, receipts);
+        else failed.push(n);
+      } catch {
+        failed.push(n);
+      }
+    });
+    if (failed.length > 0) {
+      this.logger.warn("Per-block receipts unavailable; falling back to synthesized", {
+        blocks: failed.length,
+        first: Math.min(...failed),
+        last: Math.max(...failed),
+      });
+    }
+    return results;
   }
 
   /**

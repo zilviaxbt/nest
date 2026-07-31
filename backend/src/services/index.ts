@@ -8,6 +8,7 @@
 export * from "./TokenMetadataService";
 export * from "./PairService";
 export * from "./FeeTierBackfiller";
+export * from "./GapReplayer";
 export * from "./SupplyBackfiller";
 export * from "./LogoBackfiller";
 export * from "./LogoEnrichmentService";

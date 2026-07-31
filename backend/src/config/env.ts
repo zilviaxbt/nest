@@ -91,9 +91,14 @@ function parseRole(): NestRole {
  *   - all:      the whole budget (single legacy process).
  * Shares default to sum ≈ 1.0 and are env-overridable, so the budget can be
  * retuned for a beefier RPC (or a different role mix) without code changes.
+ *
+ * RPC_MAX_RPS=0 means "no pacing at all" (self-hosted node): rate is the wrong
+ * knob against a local node — the concurrency cap is the right governor — so 0
+ * passes through unclamped and role shares don't apply to it (a share of "off"
+ * is still "off"). Concurrency keeps its share split either way.
  */
 function resolveRpcBudget(role: NestRole): { maxRps: number; maxConcurrency: number } {
-  const totalRps = Math.max(1, parseInteger("RPC_MAX_RPS", 25));
+  const totalRps = Math.max(0, parseInteger("RPC_MAX_RPS", 25));
   const totalConcurrency = Math.max(1, parseInteger("RPC_MAX_CONCURRENCY", 3));
   const rawShare =
     role === "explorer"
@@ -105,7 +110,7 @@ function resolveRpcBudget(role: NestRole): { maxRps: number; maxConcurrency: num
           : 1; // "all" — a single process owns the whole budget
   const share = Math.min(1, Math.max(0.01, rawShare));
   return {
-    maxRps: Math.max(1, Math.round(totalRps * share)),
+    maxRps: totalRps === 0 ? 0 : Math.max(1, Math.round(totalRps * share)),
     maxConcurrency: Math.max(1, Math.round(totalConcurrency * share)),
   };
 }
@@ -204,6 +209,12 @@ export function loadConfig(): LoadConfigResult {
       timestampConcurrency: Math.max(1, parseInteger("TIMESTAMP_CONCURRENCY", 8)),
       rpcMaxConcurrency: rpcBudget.maxConcurrency,
       rpcMaxRps: rpcBudget.maxRps,
+      // Not share-split: the ceiling was a global constant (24) before it became
+      // tunable, and burst tolerance is a property of the endpoint, not a budget.
+      rpcMaxBurst: Math.max(1, parseInteger("RPC_MAX_BURST", 24)),
+      // 1 = JSON-RPC batching off (the long-standing pinned value). Benchmark
+      // knob for the archive node only — see HttpChainClientOptions.batchMaxCount.
+      rpcBatchMaxCount: Math.max(1, parseInteger("RPC_BATCH_MAX_COUNT", 1)),
       // Provider monthly cap for the dashboard usage projection. Dwellir
       // Developer = 25M responses/mo; set 0 (or RPC_MONTHLY_CAP=0) when on a
       // self-hosted node to hide the budget bar.
@@ -283,6 +294,7 @@ export function loadConfig(): LoadConfigResult {
       maxGraphNodes: Math.max(10, parseInteger("EXPLORER_MAX_GRAPH_NODES", 150)),
       relIntervalMs: Math.max(2000, parseInteger("EXPLORER_REL_INTERVAL_MS", 15000)),
       relChunkBlocks: Math.max(1, parseInteger("EXPLORER_REL_CHUNK_BLOCKS", 500)),
+      liveReceipts: parseBoolean("EXPLORER_LIVE_RECEIPTS", false),
       receiptBackfillEnabled: parseBoolean("EXPLORER_RECEIPT_BACKFILL_ENABLED", true),
       receiptBackfillBatchBlocks: Math.max(1, parseInteger("EXPLORER_RECEIPT_BACKFILL_BATCH", 6)),
       receiptBackfillConcurrency: Math.max(1, parseInteger("EXPLORER_RECEIPT_BACKFILL_CONCURRENCY", 3)),

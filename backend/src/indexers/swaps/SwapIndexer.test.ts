@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ArchivedSwap } from "../../interfaces";
-import type { DecodedEvent, Pair } from "../../types";
+import type { DecodedEvent, Pair, Swap } from "../../types";
 import { SwapIndexer } from "./SwapIndexer";
 
 /**
@@ -62,7 +62,9 @@ async function archive(opts: {
         amountUsd: 1,
       }),
     } as never,
-    { insertMany: noop } as never,
+    // The swaps repo must report which ids were genuinely new — the flush feeds
+    // rollups/archive only those, so a void fake would silence the whole batch.
+    { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) } as never,
     { updateSqrtPrice: noop } as never,
     { applyMany: noop } as never,
     { applyMany: noop } as never,
@@ -245,5 +247,212 @@ describe("SwapIndexer archived side", () => {
 
   it("starts once a wrapped native is configured", async () => {
     await expect(startable(WNATIVE)).resolves.toBeUndefined();
+  });
+});
+
+/**
+ * Regression cover for the coalesced V3 sqrtPrice flush.
+ *
+ * The per-event path ran one updateSqrtPrice per V3 Swap, dispatched at
+ * concurrency 16 in COMPLETION order — and the repository guard
+ * (`block >= last_block`) admits same-block ties, so a hot pool's persisted
+ * spot price could end on a mid-block value. These cases pin the fix: latest
+ * (block, logIndex) wins regardless of arrival order, one UPDATE per pool at
+ * flush, and V2 swaps never touch sqrtPrice.
+ */
+describe("SwapIndexer V3 sqrtPrice coalescing", () => {
+  interface SqrtWrite {
+    address: string;
+    sqrtPriceX96: string;
+    block: number;
+    ts: number;
+  }
+
+  /** Indexer whose pair repo captures sqrtPrice writes; pairs echo the contract. */
+  function sqrtHarness() {
+    const writes: SqrtWrite[] = [];
+    const noop = async () => {};
+    const indexer = new SwapIndexer(
+      {
+        ensure: async (address: string) => ({ ...pair(BASE, WNATIVE), address }),
+      } as never,
+      {
+        valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
+      } as never,
+      { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) } as never,
+      {
+        updateSqrtPrice: async (address: string, sqrtPriceX96: string, block: number, ts: number) => {
+          writes.push({ address, sqrtPriceX96, block, ts });
+        },
+      } as never,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      { insertMany: noop } as never,
+      undefined,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+    );
+    return { writes, indexer };
+  }
+
+  /** A V3 Swap at a specific chain position carrying a specific spot price. */
+  function v3At(contract: string, block: number, logIndex: number, sqrtPriceX96: bigint): DecodedEvent {
+    return {
+      abi: "UniswapV3Pool",
+      contract,
+      block,
+      ts: 1_700_000_000 + block,
+      txHash: "0xtx",
+      logIndex,
+      args: { amount0: -100n, amount1: 10n, recipient: TRADER, sqrtPriceX96 },
+    } as unknown as DecodedEvent;
+  }
+
+  const POOL_B = "0xp00lb00000000000000000000000000000000000";
+
+  it("folds same-pool swaps into one UPDATE carrying the chain-latest price", async () => {
+    const { writes, indexer } = sqrtHarness();
+    // Completion order: chain-last first, same-block tie-break, chain-first last.
+    await indexer.handleEvent(v3At(POOL, 102, 7, 555n));
+    await indexer.handleEvent(v3At(POOL, 102, 0, 999n));
+    await indexer.handleEvent(v3At(POOL, 101, 3, 333n));
+    await indexer.flush();
+
+    expect(writes).toHaveLength(1);
+    // Block 102 logIndex 7 — chain-latest, even though it ARRIVED first.
+    expect(writes[0]).toEqual({
+      address: POOL,
+      sqrtPriceX96: "555",
+      block: 102,
+      ts: 1_700_000_000 + 102,
+    });
+  });
+
+  it("writes each touched pool once, with its own latest price", async () => {
+    const { writes, indexer } = sqrtHarness();
+    await indexer.handleEvent(v3At(POOL_B, 100, 1, 111n));
+    await indexer.handleEvent(v3At(POOL, 101, 0, 222n));
+    await indexer.handleEvent(v3At(POOL_B, 101, 5, 444n));
+    await indexer.flush();
+
+    expect(writes).toHaveLength(2);
+    const byPool = new Map(writes.map((w) => [w.address, w.sqrtPriceX96]));
+    expect(byPool.get(POOL)).toBe("222");
+    expect(byPool.get(POOL_B)).toBe("444");
+  });
+
+  it("clears the buffer on flush so a later empty flush writes nothing", async () => {
+    const { writes, indexer } = sqrtHarness();
+    await indexer.handleEvent(v3At(POOL, 100, 0, 111n));
+    await indexer.flush();
+    await indexer.flush();
+    expect(writes).toHaveLength(1);
+  });
+
+  it("never touches sqrtPrice for V2 swaps", async () => {
+    const { writes, indexer } = sqrtHarness();
+    await indexer.handleEvent(v2({ amount0In: 100n, amount1In: 0n, amount0Out: 0n, amount1Out: 10n }));
+    await indexer.flush();
+    expect(writes).toHaveLength(0);
+  });
+});
+
+/**
+ * The double-count guard behind lossless skip-ahead replay.
+ *
+ * GapReplayer drains skipped ranges through the SAME pipeline as live blocks,
+ * and a replayed range can partially overlap already-ingested data (the crash
+ * paths re-record overlapping ranges on purpose). Raw swaps dedupe on their PK
+ * — but the candle/hourly/trader rollups are additive upserts with no memory
+ * of which swaps they folded in, so feeding them a swap that already exists
+ * would double-count its volume forever. The flush must therefore feed the
+ * rollups (and the archive/metrics) ONLY the rows insertMany reported as
+ * genuinely new.
+ */
+describe("SwapIndexer flush double-count guard", () => {
+  function dedupHarness(existingIds: string[]) {
+    const existing = new Set(existingIds);
+    const candleBatches: Swap[][] = [];
+    const volumeBatches: Swap[][] = [];
+    const traderBatches: Swap[][] = [];
+    const archived: ArchivedSwap[] = [];
+    const ingestedCounts: number[] = [];
+    const noop = async () => {};
+    const indexer = new SwapIndexer(
+      { ensure: async () => pair(BASE, WNATIVE) } as never,
+      {
+        valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
+      } as never,
+      {
+        // Honors the real contract: only ids the PK did not already hold come
+        // back, and a re-sent id is silently dropped (INSERT OR IGNORE /
+        // ON CONFLICT DO NOTHING).
+        insertMany: async (rows: Swap[]) => {
+          const fresh = rows.filter((r) => !existing.has(r.id));
+          for (const r of fresh) existing.add(r.id);
+          return fresh.map((r) => r.id);
+        },
+      } as never,
+      { updateSqrtPrice: noop } as never,
+      { applyMany: async (b: Swap[]) => void candleBatches.push(b) } as never,
+      { applyMany: async (b: Swap[]) => void volumeBatches.push(b) } as never,
+      { applyMany: async (b: Swap[]) => void traderBatches.push(b) } as never,
+      { insertMany: async (rows: ArchivedSwap[]) => void archived.push(...rows) } as never,
+      { recordSwapsIngested: (n: number) => void ingestedCounts.push(n) } as never,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+    );
+    return { indexer, candleBatches, volumeBatches, traderBatches, archived, ingestedCounts };
+  }
+
+  /** A V2 buy at a distinct log position (id is `${block}-${logIndex}`). */
+  function buyAt(block: number, logIndex: number): DecodedEvent {
+    return {
+      abi: "UniswapV2Pair",
+      contract: POOL,
+      block,
+      ts: 1_700_000_000,
+      txHash: "0xtx",
+      logIndex,
+      args: { amount0In: 0n, amount1In: 10n, amount0Out: 100n, amount1Out: 0n, to: TRADER },
+    } as unknown as DecodedEvent;
+  }
+
+  it("feeds rollups, archive and metrics only the genuinely-new swaps", async () => {
+    const h = dedupHarness(["100-0"]); // this swap was ingested live already
+    await h.indexer.handleEvent(buyAt(100, 0)); // replayed duplicate
+    await h.indexer.handleEvent(buyAt(100, 1)); // genuinely new
+    await h.indexer.flush();
+
+    for (const batches of [h.candleBatches, h.volumeBatches, h.traderBatches]) {
+      expect(batches).toHaveLength(1);
+      expect(batches[0].map((s) => s.id)).toEqual(["100-1"]);
+    }
+    expect(h.archived.map((a) => a.logIndex)).toEqual([1]);
+    expect(h.ingestedCounts).toEqual([1]);
+  });
+
+  it("applies zero rollups when every swap in the replayed batch already exists", async () => {
+    const h = dedupHarness(["100-0", "100-1"]);
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await h.indexer.handleEvent(buyAt(100, 1));
+    await h.indexer.flush();
+
+    expect(h.candleBatches).toHaveLength(0);
+    expect(h.volumeBatches).toHaveLength(0);
+    expect(h.traderBatches).toHaveLength(0);
+    expect(h.archived).toHaveLength(0);
+    expect(h.ingestedCounts).toEqual([]);
+  });
+
+  it("feeds everything through when nothing existed before (the live-tail norm)", async () => {
+    const h = dedupHarness([]);
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await h.indexer.handleEvent(buyAt(100, 1));
+    await h.indexer.flush();
+
+    expect(h.candleBatches[0].map((s) => s.id)).toEqual(["100-0", "100-1"]);
+    expect(h.ingestedCounts).toEqual([2]);
   });
 });

@@ -1,0 +1,61 @@
+import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
+
+import type { IngestGap } from "../../interfaces";
+
+interface GapRow {
+  from_block: number;
+  to_block: number;
+  created_ts: number;
+}
+
+function toGap(row: GapRow): IngestGap {
+  return { fromBlock: row.from_block, toBlock: row.to_block, createdTs: row.created_ts };
+}
+
+/**
+ * SQLite-backed store of skipped live-tail block ranges (LogPoller skip-ahead)
+ * awaiting replay. Rows are deleted once GapReplayer drains them; `advance`
+ * persists chunked progress so a restart resumes mid-gap. INSERT OR IGNORE on
+ * the (from_block, to_block) key makes re-recording after a crash between
+ * "record gap" and "rewrite watermark" collapse instead of piling up.
+ */
+export class IngestGapRepository {
+  private readonly recordStmt: Statement;
+  private readonly listStmt: Statement;
+  private readonly advanceStmt: Statement;
+  private readonly deleteStmt: Statement;
+  private readonly countStmt: Statement;
+
+  constructor(db: SqliteDatabase) {
+    this.recordStmt = db.prepare(`
+      INSERT OR IGNORE INTO ingest_gaps (from_block, to_block, created_ts)
+      VALUES (@fromBlock, @toBlock, @createdTs)
+    `);
+    this.listStmt = db.prepare(`SELECT * FROM ingest_gaps ORDER BY from_block ASC, to_block ASC`);
+    this.advanceStmt = db.prepare(
+      `UPDATE ingest_gaps SET from_block = ? WHERE from_block = ? AND to_block = ?`,
+    );
+    this.deleteStmt = db.prepare(`DELETE FROM ingest_gaps WHERE from_block = ? AND to_block = ?`);
+    this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM ingest_gaps`);
+  }
+
+  public record(gap: IngestGap): void {
+    this.recordStmt.run(gap);
+  }
+
+  public list(): IngestGap[] {
+    return (this.listStmt.all() as GapRow[]).map(toGap);
+  }
+
+  public advance(fromBlock: number, toBlock: number, newFromBlock: number): void {
+    this.advanceStmt.run(newFromBlock, fromBlock, toBlock);
+  }
+
+  public delete(fromBlock: number, toBlock: number): void {
+    this.deleteStmt.run(fromBlock, toBlock);
+  }
+
+  public count(): number {
+    return (this.countStmt.get() as { c: number }).c;
+  }
+}

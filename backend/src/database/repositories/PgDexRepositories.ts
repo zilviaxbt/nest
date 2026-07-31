@@ -4,6 +4,7 @@ import { MetaRepository } from "./MetaRepository";
 import type {
   ArchivedSwap,
   CandleBucketDelta,
+  IngestGap,
   IRepositories,
   PairHourlyDelta,
   PairWindowStats,
@@ -14,15 +15,22 @@ import type { Candle, Launch, Pair, PairVersion, Swap, Token } from "../../types
 
 const PG_PARAM_LIMIT = 60000;
 
-/** Bulk INSERT ordered value tuples, chunked under Postgres's parameter limit. */
+/**
+ * Bulk INSERT ordered value tuples, chunked under Postgres's parameter limit.
+ * When `returning` names a column, its values are collected across chunks and
+ * returned — with ON CONFLICT DO NOTHING, RETURNING emits only the rows that
+ * were genuinely inserted, which is how insertMany reports new-row ids.
+ */
 async function bulkInsert(
   exec: PgExecutor,
   table: string,
   columns: string[],
   rows: unknown[][],
   conflict: string,
-): Promise<void> {
-  if (rows.length === 0) return;
+  returning?: string,
+): Promise<unknown[]> {
+  const out: unknown[] = [];
+  if (rows.length === 0) return out;
   const perRow = columns.length;
   const chunkSize = Math.max(1, Math.floor(PG_PARAM_LIMIT / perRow));
   for (let i = 0; i < rows.length; i += chunkSize) {
@@ -35,11 +43,16 @@ async function bulkInsert(
       });
       return `(${placeholders.join(",")})`;
     });
-    await exec.query(
-      `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${tuples.join(", ")} ${conflict}`,
+    const res = await exec.query(
+      `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${tuples.join(", ")} ${conflict}` +
+        (returning ? ` RETURNING ${returning}` : ""),
       params,
     );
+    if (returning) {
+      for (const row of res.rows) out.push(row[returning]);
+    }
   }
+  return out;
 }
 
 // --------------------------------- mappers ----------------------------------
@@ -392,17 +405,21 @@ class PgSwapRepository {
   async insert(s: Swap): Promise<void> {
     await this.insertMany([s]);
   }
-  async insertMany(swaps: Swap[]): Promise<void> {
-    if (swaps.length === 0) return;
-    await this.pg.withTransaction((exec) =>
+  async insertMany(swaps: Swap[]): Promise<string[]> {
+    if (swaps.length === 0) return [];
+    // RETURNING id under DO NOTHING yields only genuinely-inserted rows — the
+    // new-row report the interface promises (rollup double-count guard).
+    const inserted = await this.pg.withTransaction((exec) =>
       bulkInsert(
         exec,
         "swaps",
         PgSwapRepository.COLS,
         swaps.map((s) => PgSwapRepository.row(s)),
         "ON CONFLICT (id) DO NOTHING",
+        "id",
       ),
     );
+    return inserted.map(String);
   }
   async recentByPair(pair: string, limit: number): Promise<Swap[]> {
     const { rows } = await this.exec.query<SwapRow>(
@@ -1372,6 +1389,47 @@ class PgSwapArchiveRepository {
   }
 }
 
+/**
+ * Skipped live-tail block ranges awaiting replay (see IIngestGapRepository).
+ * ON CONFLICT DO NOTHING on the (from_block, to_block) key collapses the
+ * re-record a crash between "record gap" and "rewrite watermark" produces.
+ */
+class PgIngestGapRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  async record(gap: IngestGap): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO ingest_gaps (from_block, to_block, created_ts) VALUES ($1,$2,$3)
+       ON CONFLICT (from_block, to_block) DO NOTHING`,
+      [gap.fromBlock, gap.toBlock, gap.createdTs],
+    );
+  }
+  async list(): Promise<IngestGap[]> {
+    const { rows } = await this.exec.query<{
+      from_block: number;
+      to_block: number;
+      created_ts: number;
+    }>(`SELECT * FROM ingest_gaps ORDER BY from_block ASC, to_block ASC`);
+    return rows.map((r) => ({ fromBlock: r.from_block, toBlock: r.to_block, createdTs: r.created_ts }));
+  }
+  async advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void> {
+    await this.exec.query(
+      `UPDATE ingest_gaps SET from_block=$3 WHERE from_block=$1 AND to_block=$2`,
+      [fromBlock, toBlock, newFromBlock],
+    );
+  }
+  async delete(fromBlock: number, toBlock: number): Promise<void> {
+    await this.exec.query(`DELETE FROM ingest_gaps WHERE from_block=$1 AND to_block=$2`, [
+      fromBlock,
+      toBlock,
+    ]);
+  }
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM ingest_gaps`);
+    return rows[0]?.c ?? 0;
+  }
+}
+
 class PgLaunchRepository {
   constructor(private readonly exec: PgExecutor) {}
 
@@ -1430,6 +1488,7 @@ export function createPgDexRepositories(pg: PgDatabase, sqliteDb: Database): IRe
     tokenListings: new PgTokenListingRepository(exec, pg),
     traderStats: new PgTraderStatsRepository(exec, pg),
     swapArchive: new PgSwapArchiveRepository(exec, pg),
+    ingestGaps: new PgIngestGapRepository(exec),
     launches: new PgLaunchRepository(exec),
     meta: new MetaRepository(sqliteDb.db),
   };

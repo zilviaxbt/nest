@@ -2,6 +2,7 @@ import type {
   IAbiRegistry,
   IChainClient,
   IEventDispatcher,
+  IIngestGapRepository,
   ILifecycle,
   ILogDecoder,
   ILogger,
@@ -93,6 +94,8 @@ export class LogPoller implements ILifecycle {
     private readonly dispatcher: IEventDispatcher,
     private readonly pairService: PairService,
     private readonly meta: IMetaRepository,
+    /** Skipped-range ledger — written at skip-ahead, drained by GapReplayer. */
+    private readonly gaps: IIngestGapRepository,
     registry: IAbiRegistry,
     private readonly config: AppConfig,
     /** Event names to track (their topic0 hashes form the getLogs filter). */
@@ -152,14 +155,35 @@ export class LogPoller implements ILifecycle {
 
     if (head - liveStart > MAX_LIVE_CATCHUP_BLOCKS) {
       const skippedTo = Math.max(0, head - LIVE_WARMUP_BLOCKS);
-      this.logger.warn("Live cursor too far behind — skipping ahead so API stays responsive", {
-        head,
-        resumeFrom: liveStart,
-        lagBlocks: head - liveStart,
-        skippedTo,
-      });
-      liveStart = skippedTo;
-      this.meta.setNumber(META_LAST_BLOCK, Math.max(0, liveStart - 1));
+      try {
+        // Persist the skipped range BEFORE the watermark moves. A crash between
+        // the two re-derives the same skip on restart and re-records it (the
+        // (from_block, to_block) key and idempotent replay absorb the overlap);
+        // moving the watermark first would lose the range silently.
+        await this.gaps.record({
+          fromBlock: liveStart,
+          toBlock: skippedTo - 1,
+          createdTs: Math.floor(Date.now() / 1000),
+        });
+        this.logger.warn("Live cursor too far behind — skipping ahead so API stays responsive", {
+          head,
+          resumeFrom: liveStart,
+          lagBlocks: head - liveStart,
+          skippedTo,
+          gapRecorded: true,
+        });
+        liveStart = skippedTo;
+        this.meta.setNumber(META_LAST_BLOCK, Math.max(0, liveStart - 1));
+      } catch (err) {
+        // Recording failed (DB hiccup): skipping anyway would lose the range,
+        // so start behind instead — liveLoop's own skip-ahead branch retries
+        // the record through the normal live backoff path on its first pass.
+        this.logger.error("Could not record skip-ahead gap; starting behind instead", {
+          from: liveStart,
+          to: skippedTo - 1,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
     this.logger.info("Starting ingestion", {
@@ -219,11 +243,21 @@ export class LogPoller implements ILifecycle {
         // Skip ahead if a slow/dense window let lag blow out mid-run.
         if (cursor <= target && target - cursor > MAX_LIVE_CATCHUP_BLOCKS) {
           const skippedTo = Math.max(cursor, target - LIVE_WARMUP_BLOCKS + 1);
+          // Persist the skipped range BEFORE the watermark rewrite, so a crash
+          // (or DB error — a throw here lands in the catch below and retries
+          // with the cursor unmoved) between the two can never lose the range
+          // silently. GapReplayer drains it through this same pipeline later.
+          await this.gaps.record({
+            fromBlock: cursor,
+            toBlock: skippedTo - 1,
+            createdTs: Math.floor(Date.now() / 1000),
+          });
           this.logger.warn("Live cursor too far behind — skipping ahead so API stays responsive", {
             head,
             resumeFrom: cursor,
             lagBlocks: target - cursor + this.config.indexer.confirmations,
             skippedTo,
+            gapRecorded: true,
           });
           cursor = skippedTo;
           this.meta.setNumber(META_LAST_BLOCK, Math.max(0, cursor - 1));
@@ -342,6 +376,18 @@ export class LogPoller implements ILifecycle {
     if (top < targetFloor) {
       this.logger.info("History backfill complete", { targetFloor });
     }
+  }
+
+  /**
+   * Ingest [from, to] through the exact pipeline live blocks take (fetch →
+   * decode → pair resolution → dispatch → flush). GapReplayer's entry point:
+   * replaying skipped ranges through the same path keeps every derived table in
+   * step, and re-ingested swaps dedupe on the swaps PK (SwapIndexer feeds the
+   * rollups only genuinely-new rows). Backfill dispatch concurrency — replay is
+   * background work and must not crowd the live tail.
+   */
+  public async ingestRange(from: number, to: number): Promise<void> {
+    await this.processRange(from, to, { backfill: true });
   }
 
   /**
