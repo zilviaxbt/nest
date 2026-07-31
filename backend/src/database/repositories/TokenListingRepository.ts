@@ -11,6 +11,7 @@ export class TokenListingRepository {
   private readonly listByVolumeStmt: Statement;
   private readonly listByLiquidityStmt: Statement;
   private readonly listByRecentStmt: Statement;
+  private readonly getStmt: Statement;
 
   constructor(db: SqliteDatabase) {
     const deleteAll = db.prepare(`DELETE FROM token_listings`);
@@ -61,6 +62,7 @@ export class TokenListingRepository {
     this.listByVolumeStmt = db.prepare(`${listCols} ORDER BY volume_24h_native DESC LIMIT @limit`);
     this.listByLiquidityStmt = db.prepare(`${listCols} ORDER BY liquidity_usd DESC LIMIT @limit`);
     this.listByRecentStmt = db.prepare(`${listCols} ORDER BY last_ts DESC LIMIT @limit`);
+    this.getStmt = db.prepare(`${listCols} WHERE address = ?`);
   }
 
   public replaceAll(rows: TokenListingRow[]): void {
@@ -75,6 +77,18 @@ export class TokenListingRepository {
           ? this.listByRecentStmt
           : this.listByVolumeStmt;
     return stmt.all({ limit }) as TokenListingRow[];
+  }
+
+  /** Batch point-get keyed by (lowercased) address. In-process SQLite has no
+   *  per-query round trip, so a prepared point-get per address is already the
+   *  batched form here (the Postgres backend uses one `= ANY($1)` query). */
+  public getMany(addresses: string[]): Map<string, TokenListingRow> {
+    const out = new Map<string, TokenListingRow>();
+    for (const addr of new Set(addresses.map((a) => a.toLowerCase()))) {
+      const row = this.getStmt.get(addr) as TokenListingRow | undefined;
+      if (row) out.set(row.address, row);
+    }
+    return out;
   }
 
   public count(): number {

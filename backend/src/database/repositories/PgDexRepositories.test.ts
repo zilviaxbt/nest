@@ -236,6 +236,154 @@ describe("PgSwapRepository.insertMany", () => {
   });
 });
 
+/** A repo set over an executor that returns canned rows (for read-path tests). */
+function fakeReposWithRows(rows: unknown[]) {
+  const statements: Array<{ text: string; params: unknown[] }> = [];
+  const exec: PgExecutor = {
+    query: async <T>(text: string, params?: readonly unknown[]) => {
+      statements.push({ text, params: [...(params ?? [])] });
+      return { rows: rows as T[], rowCount: rows.length };
+    },
+  };
+  const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+  const repos = createPgDexRepositories(pg as never, makeEnv().db);
+  return { statements, repos };
+}
+
+describe("PgPairRepository.getMany", () => {
+  it("fetches a batch in one ANY($1) query with lowercased addresses", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairs.getMany(["0xAAA", "0xbbb"]);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("WHERE address = ANY($1)");
+    expect(statements[0].params).toEqual([["0xaaa", "0xbbb"]]);
+  });
+
+  it("skips the round trip entirely for an empty batch", async () => {
+    const { statements, repos } = fakeRepos();
+    expect((await repos.pairs.getMany([])).size).toBe(0);
+    expect(statements).toHaveLength(0);
+  });
+});
+
+describe("PgCandleRepository.listRecent", () => {
+  it("reads newest-first under LIMIT and returns the series ascending", async () => {
+    // The point of the method: `list(pair, interval, 0, now)` + a head slice
+    // keeps the OLDEST buckets, freezing any series past the slice size.
+    const { statements, repos } = fakeReposWithRows([
+      { time: 300, open: 1, high: 1, low: 1, close: 3, volume: 0 },
+      { time: 240, open: 1, high: 1, low: 1, close: 2, volume: 0 },
+      { time: 180, open: 1, high: 1, low: 1, close: 1, volume: 0 },
+    ]);
+
+    const rows = await repos.candles.listRecent("0xPAIR", 60, 3);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("ORDER BY time DESC LIMIT $3");
+    expect(statements[0].params).toEqual(["0xpair", 60, 3]);
+    // Ascending on the way out — chart consumers expect time-sorted series.
+    expect(rows.map((r) => r.time)).toEqual([180, 240, 300]);
+  });
+});
+
+describe("PgCandleRepository.pruneOlderThanChunk", () => {
+  it("bounds each delete via a ctid subselect filtered to the given intervals", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.candles.pruneOlderThanChunk(1_000, 20_000, [60, 300, 900]);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("DELETE FROM candles WHERE ctid IN");
+    expect(statements[0].text).toContain("interval_sec = ANY($2)");
+    expect(statements[0].text).toContain("LIMIT $3");
+    expect(statements[0].params).toEqual([1_000, [60, 300, 900], 20_000]);
+  });
+
+  it("prunes every interval when none are given, still ctid-bounded", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.candles.pruneOlderThanChunk(1_000, 500);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("DELETE FROM candles WHERE ctid IN");
+    expect(statements[0].params).toEqual([1_000, 500]);
+  });
+});
+
+describe("PgPairHourlyRepository.rolling24h", () => {
+  it("folds volume and first-open/last-close into ONE row per pair, one statement", async () => {
+    // The old shape ran a second query that shipped EVERY pair_hourly row in
+    // the window to JS just to take each pair's first/last price.
+    const { statements, repos } = fakeReposWithRows([
+      { pair: "0xp", volumeUsd: "10", volumeNative: "1", txCount: "5", priceOpen: 2, priceClose: 3 },
+    ]);
+
+    const map = await repos.pairHourly.rolling24h(86_400);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("GROUP BY pair");
+    expect(statements[0].text).toContain("(ARRAY_AGG(price_open ORDER BY hour ASC))[1]");
+    expect(statements[0].text).toContain("(ARRAY_AGG(price_close ORDER BY hour DESC))[1]");
+    expect(statements[0].params).toEqual([86_400]);
+    expect(map.get("0xp")).toEqual({
+      pair: "0xp",
+      volumeUsd: 10,
+      volumeNative: 1,
+      txCount: 5,
+      priceOpen: 2,
+      priceClose: 3,
+    });
+  });
+
+  it("rolling24hForPairs adds the lowercased pair filter to the same statement", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairHourly.rolling24hForPairs(7_200, ["0xA"]);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("pair = ANY($2)");
+    expect(statements[0].params).toEqual([7_200, ["0xa"]]);
+  });
+});
+
+describe("PgPairHourlyRepository pair_stats_24h snapshot", () => {
+  it("materialized24h reads without re-running CREATE TABLE DDL", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairHourly.materialized24h();
+
+    // The screener polls this constantly; schema-dex.sql owns the table, so
+    // the read path must be exactly one SELECT.
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).not.toContain("CREATE TABLE");
+    expect(statements[0].text).toContain("FROM pair_stats_24h");
+  });
+
+  it("replaceMaterialized24h still guards a fresh DB inside its own transaction", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairHourly.replaceMaterialized24h([
+      { pair: "0xP", volumeUsd: 1, volumeNative: 1, txCount: 1, priceOpen: 1, priceClose: 1 },
+    ]);
+
+    expect(statements.some((s) => s.text.includes("CREATE TABLE IF NOT EXISTS pair_stats_24h"))).toBe(true);
+    expect(statements.some((s) => s.text.includes("DELETE FROM pair_stats_24h"))).toBe(true);
+  });
+});
+
+describe("PgTokenListingRepository.getMany", () => {
+  it("fetches listing rows in one ANY($1) query with lowercased addresses", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.getMany(["0xAAA"]);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("FROM token_listings WHERE address = ANY($1)");
+    expect(statements[0].params).toEqual([["0xaaa"]]);
+  });
+
+  it("skips the round trip entirely for an empty batch", async () => {
+    const { statements, repos } = fakeRepos();
+    expect((await repos.tokenListings.getMany([])).size).toBe(0);
+    expect(statements).toHaveLength(0);
+  });
+});
+
 describe("PgIngestGapRepository", () => {
   it("records a gap idempotently on its (from_block, to_block) key", async () => {
     const { statements, repos } = fakeRepos();

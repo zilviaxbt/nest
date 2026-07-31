@@ -52,6 +52,63 @@ describe("swaps.insertMany new-row reporting (SQLite)", () => {
   });
 });
 
+describe("candles.listRecent (SQLite)", () => {
+  it("returns the newest N buckets in ascending order", async () => {
+    const { repos } = makeEnv();
+    await repos.candles.upsertMany(
+      [10, 20, 30, 40, 50].map((t) => ({
+        pair: "0xP",
+        intervalSec: 60,
+        time: t,
+        open: 1,
+        high: 1,
+        low: 1,
+        close: t,
+        volume: 0,
+      })),
+    );
+
+    // Newest 3 of 5 — a series read this way keeps advancing as buckets land,
+    // unlike list(pair, interval, 0, now) + head slice (oldest-first).
+    const rows = await repos.candles.listRecent("0xP", 60, 3);
+    expect(rows.map((r) => r.time)).toEqual([30, 40, 50]);
+    expect(rows.map((r) => r.close)).toEqual([30, 40, 50]);
+  });
+});
+
+describe("candles.pruneOlderThanChunk (SQLite)", () => {
+  it("deletes at most `limit` rows per call, restricted to the given intervals", async () => {
+    const { repos } = makeEnv();
+    const row = (intervalSec: number, time: number) => ({
+      pair: "0xP",
+      intervalSec,
+      time,
+      open: 1,
+      high: 1,
+      low: 1,
+      close: 1,
+      volume: 0,
+    });
+    await repos.candles.upsertMany([
+      // Four fine rows past the cutoff…
+      row(60, 10),
+      row(60, 20),
+      row(60, 30),
+      row(60, 40),
+      // …one coarse row past the cutoff and one fine row inside it.
+      row(3_600, 10),
+      row(60, 500),
+    ]);
+
+    // Chunked drain: full chunk, then the remainder, then done.
+    expect(await repos.candles.pruneOlderThanChunk(100, 3, [60])).toBe(3);
+    expect(await repos.candles.pruneOlderThanChunk(100, 3, [60])).toBe(1);
+    expect(await repos.candles.pruneOlderThanChunk(100, 3, [60])).toBe(0);
+    // The coarse bucket and the in-window fine bucket both survive.
+    expect(await repos.candles.count()).toBe(2);
+  });
+});
+
 describe("ingestGaps (SQLite)", () => {
   it("round-trips a recorded gap, lowest range first", async () => {
     const { repos } = makeEnv();

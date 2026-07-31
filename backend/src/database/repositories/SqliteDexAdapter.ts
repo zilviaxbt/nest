@@ -35,6 +35,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
         sync.pairs.upsert(p);
       },
       get: async (a) => sync.pairs.get(a),
+      getMany: async (addrs) => sync.pairs.getMany(addrs),
       updateReserves: async (a, r0, r1, b, ts) => {
         sync.pairs.updateReserves(a, r0, r1, b, ts);
       },
@@ -74,10 +75,13 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
         sync.candles.touchMany(deltas);
       },
       list: async (p, i, from, to) => sync.candles.list(p, i, from, to),
+      listRecent: async (p, i, limit) => sync.candles.listRecent(p, i, limit),
       upsertMany: async (rows) => {
         sync.candles.upsertMany(rows);
       },
       pruneOlderThan: async (cutoff, intervals) => sync.candles.pruneOlderThan(cutoff, intervals),
+      pruneOlderThanChunk: async (cutoff, limit, intervals) =>
+        sync.candles.pruneOlderThanChunk(cutoff, limit, intervals),
       count: async () => sync.candles.count(),
     },
     pairHourly: {
@@ -101,6 +105,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
         sync.tokenListings.replaceAll(rows);
       },
       list: async (limit, sort) => sync.tokenListings.list(limit, sort),
+      getMany: async (addrs) => sync.tokenListings.getMany(addrs),
       count: async () => sync.tokenListings.count(),
     },
     traderStats: {

@@ -2,7 +2,7 @@ import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfa
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import type { PriceService } from "../pricing";
 import type { Candle, DexConfig, LaunchConfig, Pair, Swap, Token } from "../types";
-import { mapWithConcurrency, rawToNumber } from "../utils";
+import { rawToNumber } from "../utils";
 
 const DAY = 86400;
 
@@ -312,6 +312,16 @@ export class AnalyticsService {
   /** Cold-start single-flight so parallel /gainers+/losers share one pairs(500). */
   private readonly pairsListInflight = new Map<string, Promise<PairDTO[]>>();
 
+  // Per-query search cache. Typeahead re-fires the same normalized query from
+  // many clients at once; a few seconds of staleness collapses those into one
+  // candidate scan + rollup read.
+  private readonly searchCache = new Map<
+    string,
+    { at: number; value: { tokens: TokenStatsDTO[]; pairs: PairDTO[] } }
+  >();
+  private readonly searchCacheTtlMs = 10_000;
+  private readonly searchCacheMax = 500;
+
   constructor(
     private readonly repos: IRepositories,
     private readonly price: PriceService,
@@ -396,15 +406,9 @@ export class AnalyticsService {
     };
   }
 
-  /** Distinct pools for a set of addresses — one read per pool, not per row. */
+  /** Distinct pools for a set of addresses — one batched read, not per row. */
   private async pairsByAddress(addresses: string[]): Promise<Map<string, Pair>> {
-    const unique = [...new Set(addresses.map((a) => a.toLowerCase()))];
-    const fetched = await mapWithConcurrency(unique, 12, (addr) => this.repos.pairs.get(addr));
-    const out = new Map<string, Pair>();
-    for (const pair of fetched) {
-      if (pair) out.set(pair.address, pair);
-    }
-    return out;
+    return await this.repos.pairs.getMany([...new Set(addresses.map((a) => a.toLowerCase()))]);
   }
 
   /** Both sides of every pair in one token read (base/quote are token0/token1). */
@@ -701,14 +705,7 @@ export class AnalyticsService {
     if (eligible.length === 0) return [];
 
     const tokensByAddr = await this.repos.tokens.getMany(eligible.map((r) => r.address));
-    const poolAddrs = [...new Set(eligible.map((r) => r.primaryPool.toLowerCase()))];
-    const pairEntries = await Promise.all(
-      poolAddrs.map(async (addr) => [addr, await this.repos.pairs.get(addr)] as const),
-    );
-    const pairsByAddr = new Map<string, Pair>();
-    for (const [addr, pair] of pairEntries) {
-      if (pair) pairsByAddr.set(addr, pair);
-    }
+    const pairsByAddr = await this.pairsByAddress(eligible.map((r) => r.primaryPool));
 
     const quote = await this.tokenDTO(this.wnative);
     const ethUsd = await this.price.getNativeUsd();
@@ -910,11 +907,81 @@ export class AnalyticsService {
   }
 
   public async tokens(limit = 100): Promise<TokenStatsDTO[]> {
-    const stats = await this.dayStats();
-    const tokens = await this.repos.tokens.list(2000);
-    const dtos: TokenStatsDTO[] = [];
-    for (const t of tokens) dtos.push(await this.buildTokenStats(t, stats));
+    // Serve from the token_listings rollup (same source as /listed-tokens). The
+    // old path awaited buildTokenStats serially for up to 2000 tokens — a
+    // pairs.listByToken + pairLiquidity walk per token, i.e. thousands of
+    // sequential queries every time the web adapter's 10s cache expired.
+    // Headroom covers rows skipped because their token metadata is missing.
+    const rows = await this.repos.tokenListings.list(limit + 40, "volume");
+    if (rows.length === 0) {
+      // Cold start before TokenListingRefresher seeds the rollup: serve bare
+      // metadata rather than reviving the serial per-token stats walk.
+      const tokens = await this.repos.tokens.list(limit);
+      return tokens.map((t) => this.tokenStatsPlaceholder(t));
+    }
+    const dtos = await this.tokenStatsFromListings(rows);
     return dtos.sort((a, b) => b.volume24hNative - a.volume24hNative).slice(0, limit);
+  }
+
+  /**
+   * TokenStatsDTO rows from pre-aggregated token_listings — volume/liquidity/
+   * change come straight from the rollup; only the spot price is resolved live,
+   * from each row's primary pool (batched pair + token reads, no per-token walk).
+   */
+  private async tokenStatsFromListings(rows: TokenListingRow[]): Promise<TokenStatsDTO[]> {
+    if (rows.length === 0) return [];
+    const [tokensByAddr, pairsByAddr, ethUsd] = await Promise.all([
+      this.repos.tokens.getMany(rows.map((r) => r.address)),
+      this.pairsByAddress(rows.map((r) => r.primaryPool)),
+      this.price.getNativeUsd(),
+    ]);
+
+    const out: TokenStatsDTO[] = [];
+    for (const row of rows) {
+      const token = tokensByAddr.get(row.address.toLowerCase());
+      if (!token) continue;
+      const pair = pairsByAddr.get(row.primaryPool.toLowerCase());
+      const priceNative = pair
+        ? await this.price.spotPriceNativeFromPair(pair, token.address)
+        : null;
+      const priceUsd =
+        priceNative !== null && ethUsd !== null ? priceNative * ethUsd : null;
+      out.push({
+        address: token.address,
+        symbol: token.symbol,
+        name: token.name,
+        decimals: token.decimals,
+        logoUrl: token.logoUrl?.trim() || null,
+        priceNative,
+        priceUsd,
+        marketCapUsd: this.marketCapUsdFromToken(token, priceUsd, row.liquidityUsd),
+        liquidityUsd: row.liquidityUsd,
+        volume24hUsd: row.volume24hUsd,
+        volume24hNative: row.volume24hNative,
+        priceChange24h: sanitizeChange(row.priceChange24h),
+        pairs: row.pairCount,
+      });
+    }
+    return out;
+  }
+
+  /** Metadata-only stats row for a token absent from the rollup (no pool walk). */
+  private tokenStatsPlaceholder(token: Token): TokenStatsDTO {
+    return {
+      address: token.address,
+      symbol: token.symbol,
+      name: token.name,
+      decimals: token.decimals,
+      logoUrl: token.logoUrl?.trim() || null,
+      priceNative: null,
+      priceUsd: null,
+      marketCapUsd: null,
+      liquidityUsd: null,
+      volume24hUsd: 0,
+      volume24hNative: 0,
+      priceChange24h: null,
+      pairs: 0,
+    };
   }
 
   public async token(
@@ -1462,7 +1529,6 @@ export class AnalyticsService {
   ): Promise<Record<string, CandleClosePoint[]>> {
     const out: Record<string, CandleClosePoint[]> = {};
     const seen = new Set<string>();
-    const now = this.now();
     const weth = this.wnative;
 
     for (const input of inputs) {
@@ -1486,10 +1552,12 @@ export class AnalyticsService {
       let bestScore = -1;
       for (const interval of CANDLE_CLOSE_INTERVALS) {
         for (const p of ranked) {
-          const rows = await this.repos.candles.list(p.address, interval, 0, now);
+          // NEWEST 500 buckets, ascending. The previous list(pair, interval,
+          // 0, now) + slice(0, 500) kept the OLDEST 500, so once a pair
+          // outgrew 500 buckets its sparkline froze at that point forever.
+          const rows = await this.repos.candles.listRecent(p.address, interval, 500);
           if (rows.length < 2) continue;
           const series = rows
-            .slice(0, 500)
             .map((r) => {
               const close = saneCloseForSpot(Number(r.close), spot);
               return close != null ? { t: Number(r.time), close } : null;
@@ -1514,13 +1582,32 @@ export class AnalyticsService {
     const q = query.trim().toLowerCase();
     if (!q) return { tokens: [], pairs: [] };
 
+    const cacheKey = `${q}|${limit}`;
+    const nowMs = Date.now();
+    const cached = this.searchCache.get(cacheKey);
+    if (cached && nowMs - cached.at < this.searchCacheTtlMs) return cached.value;
+
     const isAddress = /^0x[0-9a-f]{40}$/.test(q);
     // Pull a wider candidate set so market-cap re-ranking isn't clipped by the
     // SQL order (exact symbol / recency), then sort and slice to `limit`.
     const candidates = await this.repos.tokens.search(q, Math.max(limit * 5, 100));
-    const dayStats = await this.dayStats();
-    const scored: TokenStatsDTO[] = [];
-    for (const t of candidates) scored.push(await this.buildTokenStats(t, dayStats));
+    // Score from the token_listings rollup — the old path ran buildTokenStats
+    // (pairs.listByToken + pairLiquidity per pair) for every candidate, i.e.
+    // hundreds of sequential queries per keystroke. Candidates absent from the
+    // rollup (unlisted / no listable pool) keep a metadata-only row: they'd
+    // score zero volume/liquidity in the old ranking anyway.
+    const listings = await this.repos.tokenListings.getMany(candidates.map((t) => t.address));
+    const listedRows: TokenListingRow[] = [];
+    for (const t of candidates) {
+      const row = listings.get(t.address.toLowerCase());
+      if (row) listedRows.push(row);
+    }
+    const statsByAddr = new Map(
+      (await this.tokenStatsFromListings(listedRows)).map((d) => [d.address, d]),
+    );
+    const scored = candidates.map(
+      (t) => statsByAddr.get(t.address.toLowerCase()) ?? this.tokenStatsPlaceholder(t),
+    );
     const tokens = scored
       .sort((a, b) => {
         // Exact contract matches always win when the query is a full address.
@@ -1546,6 +1633,14 @@ export class AnalyticsService {
       const pair = await this.pair(q);
       if (pair) pairs.push(pair);
     }
-    return { tokens, pairs };
+
+    const value = { tokens, pairs };
+    if (this.searchCache.size >= this.searchCacheMax) {
+      for (const [k, v] of this.searchCache) {
+        if (nowMs - v.at >= this.searchCacheTtlMs) this.searchCache.delete(k);
+      }
+    }
+    this.searchCache.set(cacheKey, { at: nowMs, value });
+    return value;
   }
 }

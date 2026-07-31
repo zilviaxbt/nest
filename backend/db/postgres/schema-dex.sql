@@ -94,6 +94,9 @@ CREATE TABLE IF NOT EXISTS candles (
 );
 CREATE INDEX IF NOT EXISTS idx_candles_pair_interval_time
   ON candles(pair, interval_sec, time DESC);
+-- Serves the fine-candle prune (interval_sec IN (...) AND time < cutoff). Both
+-- other candle indexes lead with pair, which forced the prune to full-scan.
+CREATE INDEX IF NOT EXISTS idx_candles_interval_time ON candles(interval_sec, time);
 
 CREATE TABLE IF NOT EXISTS pair_hourly (
   pair           TEXT NOT NULL,

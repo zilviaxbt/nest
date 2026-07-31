@@ -24,6 +24,7 @@ export class CandleRepository {
   private readonly touchStmt: Statement;
   private readonly upsertStmt: Statement;
   private readonly listStmt: Statement;
+  private readonly listRecentStmt: Statement;
   private readonly pruneStmt: Statement;
   private readonly countStmt: Statement;
   private readonly insertManyTx: (rows: Array<Candle & { pair: string; intervalSec: number }>) => void;
@@ -60,6 +61,16 @@ export class CandleRepository {
       FROM candles
       WHERE pair = @pair AND interval_sec = @intervalSec AND time BETWEEN @from AND @to
       ORDER BY time ASC
+    `);
+
+    // DESC + LIMIT walks the (pair, interval_sec, time DESC) index from the
+    // newest bucket; reversed in JS so callers still get an ascending series.
+    this.listRecentStmt = db.prepare(`
+      SELECT time, open, high, low, close, volume
+      FROM candles
+      WHERE pair = @pair AND interval_sec = @intervalSec
+      ORDER BY time DESC
+      LIMIT @limit
     `);
 
     this.pruneStmt = db.prepare(`DELETE FROM candles WHERE time < @cutoff`);
@@ -115,6 +126,16 @@ export class CandleRepository {
     }) as Candle[];
   }
 
+  /** The newest `limit` buckets, in ascending time order (see ICandleRepository). */
+  public listRecent(pair: string, intervalSec: number, limit: number): Candle[] {
+    const rows = this.listRecentStmt.all({
+      pair: pair.toLowerCase(),
+      intervalSec,
+      limit,
+    }) as Candle[];
+    return rows.reverse();
+  }
+
   public upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): void {
     if (rows.length > 0) this.insertManyTx(rows);
   }
@@ -128,6 +149,28 @@ export class CandleRepository {
       return stmt.run(cutoffTs, ...intervals).changes;
     }
     return this.pruneStmt.run({ cutoff: cutoffTs }).changes;
+  }
+
+  /**
+   * Bounded prune (mirrors swaps.pruneOlderThanChunk): the subquery seeks via
+   * idx_candles_interval_time and the outer DELETE hits at most `limit` rowids,
+   * so a large backlog drains across short transactions instead of one
+   * unbounded full-scan DELETE blocking the writer.
+   */
+  public pruneOlderThanChunk(cutoffTs: number, limit: number, intervals?: readonly number[]): number {
+    if (intervals && intervals.length > 0) {
+      const placeholders = intervals.map(() => "?").join(", ");
+      const stmt = this.db.prepare(
+        `DELETE FROM candles WHERE rowid IN (
+           SELECT rowid FROM candles WHERE time < ? AND interval_sec IN (${placeholders}) LIMIT ?
+         )`,
+      );
+      return stmt.run(cutoffTs, ...intervals, limit).changes;
+    }
+    const stmt = this.db.prepare(
+      `DELETE FROM candles WHERE rowid IN (SELECT rowid FROM candles WHERE time < ? LIMIT ?)`,
+    );
+    return stmt.run(cutoffTs, limit).changes;
   }
 
   public count(): number {

@@ -295,6 +295,18 @@ class PgPairRepository {
     ]);
     return rows[0] ? toPair(rows[0]) : undefined;
   }
+  async getMany(addresses: string[]): Promise<Map<string, Pair>> {
+    const out = new Map<string, Pair>();
+    if (addresses.length === 0) return out;
+    const { rows } = await this.exec.query<PairRow>(`SELECT * FROM pairs WHERE address = ANY($1)`, [
+      addresses.map((a) => a.toLowerCase()),
+    ]);
+    for (const r of rows) {
+      const p = toPair(r);
+      out.set(p.address, p);
+    }
+    return out;
+  }
   async updateReserves(
     address: string,
     reserve0: string,
@@ -808,6 +820,16 @@ class PgCandleRepository {
     );
     return rows;
   }
+  async listRecent(pair: string, intervalSec: number, limit: number): Promise<Candle[]> {
+    // DESC + LIMIT walks the (pair, interval_sec, time DESC) index from the
+    // newest bucket; reversed in JS so callers still get ascending series.
+    const { rows } = await this.exec.query<Candle>(
+      `SELECT time, open, high, low, close, volume FROM candles
+       WHERE pair=$1 AND interval_sec=$2 ORDER BY time DESC LIMIT $3`,
+      [pair.toLowerCase(), intervalSec, limit],
+    );
+    return rows.reverse();
+  }
   async upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void> {
     if (rows.length === 0) return;
     // A single INSERT with duplicate PKs can't ON CONFLICT twice, so dedupe by
@@ -845,6 +867,32 @@ class PgCandleRepository {
       return res.rowCount ?? 0;
     }
     const res = await this.exec.query(`DELETE FROM candles WHERE time < $1`, [cutoffTs]);
+    return res.rowCount ?? 0;
+  }
+  async pruneOlderThanChunk(
+    cutoffTs: number,
+    limit: number,
+    intervals?: readonly number[],
+  ): Promise<number> {
+    // Bounded prune (same ctid-loop pattern as swaps): the subquery seeks via
+    // idx_candles_interval_time and the outer DELETE hits at most `limit` rows,
+    // so a large backlog is drained across short transactions instead of one
+    // unbounded full-scan DELETE holding locks for minutes.
+    if (intervals && intervals.length > 0) {
+      const res = await this.exec.query(
+        `DELETE FROM candles WHERE ctid IN (
+           SELECT ctid FROM candles WHERE time < $1 AND interval_sec = ANY($2) LIMIT $3
+         )`,
+        [cutoffTs, intervals, limit],
+      );
+      return res.rowCount ?? 0;
+    }
+    const res = await this.exec.query(
+      `DELETE FROM candles WHERE ctid IN (
+         SELECT ctid FROM candles WHERE time < $1 LIMIT $2
+       )`,
+      [cutoffTs, limit],
+    );
     return res.rowCount ?? 0;
   }
   async count(): Promise<number> {
@@ -918,33 +966,24 @@ class PgPairHourlyRepository {
     const sinceHour = sinceTs - (sinceTs % 3600);
     const pairFilter = pairs ? ` AND pair = ANY($2)` : "";
     const params: unknown[] = pairs ? [sinceHour, pairs] : [sinceHour];
+    // Ordered aggregates pick each pair's first open / last close in SQL. The
+    // previous shape shipped EVERY pair_hourly row in the window (24h × every
+    // pair) to JS just to fold first/last prices — one row per pair instead.
     const { rows } = await this.exec.query<{
       pair: string;
       volumeUsd: number;
       volumeNative: number;
       txCount: number;
-    }>(
-      `SELECT pair, SUM(volume_usd) AS "volumeUsd", SUM(volume_native) AS "volumeNative",
-              SUM(tx_count) AS "txCount"
-       FROM pair_hourly WHERE hour >= $1${pairFilter} GROUP BY pair`,
-      params,
-    );
-    const extents = await this.exec.query<{
-      pair: string;
-      hour: number;
       priceOpen: number | null;
       priceClose: number | null;
     }>(
-      `SELECT pair, hour, price_open AS "priceOpen", price_close AS "priceClose"
-       FROM pair_hourly WHERE hour >= $1${pairFilter} ORDER BY pair ASC, hour ASC`,
+      `SELECT pair, SUM(volume_usd) AS "volumeUsd", SUM(volume_native) AS "volumeNative",
+              SUM(tx_count) AS "txCount",
+              (ARRAY_AGG(price_open ORDER BY hour ASC))[1] AS "priceOpen",
+              (ARRAY_AGG(price_close ORDER BY hour DESC))[1] AS "priceClose"
+       FROM pair_hourly WHERE hour >= $1${pairFilter} GROUP BY pair`,
       params,
     );
-    const openByPair = new Map<string, number | null>();
-    const closeByPair = new Map<string, number | null>();
-    for (const row of extents.rows) {
-      if (!openByPair.has(row.pair)) openByPair.set(row.pair, row.priceOpen);
-      closeByPair.set(row.pair, row.priceClose);
-    }
     const out = new Map<string, PairWindowStats>();
     for (const row of rows) {
       const tx = Number(row.txCount);
@@ -954,8 +993,8 @@ class PgPairHourlyRepository {
         volumeNative: Number(row.volumeNative) || 0,
         // Guard against corrupted/overflowed aggregates (seen as 1e17+ "txns").
         txCount: Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0,
-        priceOpen: openByPair.get(row.pair) ?? null,
-        priceClose: closeByPair.get(row.pair) ?? null,
+        priceOpen: row.priceOpen ?? null,
+        priceClose: row.priceClose ?? null,
       });
     }
     return out;
@@ -994,7 +1033,10 @@ class PgPairHourlyRepository {
     );
   }
 
-  private async ensurePairStats24h(exec: PgExecutor = this.exec): Promise<void> {
+  // Only called inside replaceMaterialized24h's transaction: schema-dex.sql
+  // creates the table on startup, but the writer can race a fresh DB whose
+  // schema apply hasn't finished — the read path must NOT pay this DDL per call.
+  private async ensurePairStats24h(exec: PgExecutor): Promise<void> {
     await exec.query(`
       CREATE TABLE IF NOT EXISTS pair_stats_24h (
         pair           TEXT PRIMARY KEY,
@@ -1046,7 +1088,6 @@ class PgPairHourlyRepository {
   }
 
   async materialized24h(): Promise<Map<string, PairWindowStats>> {
-    await this.ensurePairStats24h();
     const { rows } = await this.exec.query<{
       pair: string;
       volumeUsd: number;
@@ -1166,6 +1207,20 @@ class PgTokenListingRepository {
       [limit],
     );
     return rows;
+  }
+  async getMany(addresses: string[]): Promise<Map<string, TokenListingRow>> {
+    const out = new Map<string, TokenListingRow>();
+    if (addresses.length === 0) return out;
+    const { rows } = await this.exec.query<TokenListingRow>(
+      `SELECT address, primary_pool AS "primaryPool", volume_24h_usd AS "volume24hUsd",
+              volume_24h_native AS "volume24hNative", txns_24h AS "txns24h",
+              price_change_24h AS "priceChange24h", liquidity_usd AS "liquidityUsd",
+              pair_count AS "pairCount", last_ts AS "lastTs", updated_at AS "updatedAt"
+       FROM token_listings WHERE address = ANY($1)`,
+      [addresses.map((a) => a.toLowerCase())],
+    );
+    for (const r of rows) out.set(r.address, r);
+    return out;
   }
   async count(): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_listings`);

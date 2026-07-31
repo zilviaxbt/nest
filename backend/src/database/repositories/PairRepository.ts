@@ -103,6 +103,18 @@ export class PairRepository {
     return row ? toPair(row) : undefined;
   }
 
+  /** Batch point-get keyed by (lowercased) address. In-process SQLite has no
+   *  per-query round trip, so a prepared point-get per address is already the
+   *  batched form here (the Postgres backend uses one `= ANY($1)` query). */
+  public getMany(addresses: string[]): Map<string, Pair> {
+    const out = new Map<string, Pair>();
+    for (const addr of new Set(addresses.map((a) => a.toLowerCase()))) {
+      const row = this.getStmt.get(addr) as PairRow | undefined;
+      if (row) out.set(row.address, toPair(row));
+    }
+    return out;
+  }
+
   public updateReserves(
     address: string,
     reserve0: string,

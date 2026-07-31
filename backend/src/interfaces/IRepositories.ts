@@ -37,6 +37,8 @@ export interface ITokenRepository {
 export interface IPairRepository {
   upsert(pair: Pair): Promise<void>;
   get(address: string): Promise<Pair | undefined>;
+  /** Batch point-get — one query, keyed by (lowercased) address. */
+  getMany(addresses: string[]): Promise<Map<string, Pair>>;
   updateReserves(
     address: string,
     reserve0: string,
@@ -260,12 +262,24 @@ export interface ICandleRepository {
    */
   touchMany(deltas: CandleBucketDelta[]): Promise<void>;
   list(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]>;
+  /**
+   * The NEWEST `limit` buckets for a pair/interval, returned in ascending time
+   * order. Exists because `list(pair, interval, 0, now)` + a head slice keeps
+   * the OLDEST buckets — a series built that way stops advancing forever once
+   * the pair outgrows the slice.
+   */
+  listRecent(pair: string, intervalSec: number, limit: number): Promise<Candle[]>;
   upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void>;
   /**
    * Delete candles older than `cutoffTs`, optionally restricted to a set of
    * interval seconds (tiered retention: prune fine intervals, keep coarse ones).
    */
   pruneOlderThan(cutoffTs: number, intervals?: readonly number[]): Promise<number>;
+  /**
+   * Delete up to `limit` candles older than `cutoffTs` in one bounded
+   * transaction (same backlog-draining contract as swaps.pruneOlderThanChunk).
+   */
+  pruneOlderThanChunk(cutoffTs: number, limit: number, intervals?: readonly number[]): Promise<number>;
   count(): Promise<number>;
 }
 
@@ -338,6 +352,8 @@ export interface TokenListingRow {
 export interface ITokenListingRepository {
   replaceAll(rows: TokenListingRow[]): Promise<void>;
   list(limit: number, sort?: "volume" | "liquidity" | "recent"): Promise<TokenListingRow[]>;
+  /** Batch point-get — one query, keyed by (lowercased) token address. */
+  getMany(addresses: string[]): Promise<Map<string, TokenListingRow>>;
   count(): Promise<number>;
 }
 
