@@ -1,3 +1,4 @@
+import { approxPgCount } from "../pgCount";
 import type {
   AddressEntity,
   AddressRelationship,
@@ -354,8 +355,11 @@ class PgBlockRepository {
     return rows.map(toBlock);
   }
   public async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM blocks`);
-    return rows[0].c;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "blocks", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM blocks`);
+      return rows[0].c;
+    });
   }
   public async maxNumber(): Promise<number | null> {
     const { rows } = await this.exec.query<{ n: number | null }>(`SELECT MAX(number) AS n FROM blocks`);
@@ -462,8 +466,11 @@ class PgTransactionRepository {
     return rows.map(toTx);
   }
   public async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM transactions`);
-    return rows[0].c;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "transactions", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM transactions`);
+      return rows[0].c;
+    });
   }
   public async countForAddress(address: string): Promise<number> {
     const a = address.toLowerCase();
@@ -641,8 +648,11 @@ class PgTokenTransferRepository {
     return rows[0].c;
   }
   public async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_transfers`);
-    return rows[0].c;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "token_transfers", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_transfers`);
+      return rows[0].c;
+    });
   }
   public async firstInboundByToken(
     token: string,
@@ -698,8 +708,11 @@ class PgNativeTransferRepository {
     );
   }
   public async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM native_transfers`);
-    return rows[0].c;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "native_transfers", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM native_transfers`);
+      return rows[0].c;
+    });
   }
   public async byTx(hash: string): Promise<StoredNativeTransfer | undefined> {
     const { rows } = await this.exec.query<NtRow>(`SELECT * FROM native_transfers WHERE tx_hash=$1`, [

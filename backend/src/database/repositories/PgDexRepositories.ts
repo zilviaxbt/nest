@@ -1,4 +1,5 @@
 import type { Database } from "../Database";
+import { approxPgCount } from "./pgCount";
 import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
 import type {
@@ -517,8 +518,11 @@ class PgSwapRepository {
     return out;
   }
   async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM swaps`);
-    return rows[0]?.c ?? 0;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "swaps", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM swaps`);
+      return rows[0]?.c ?? 0;
+    });
   }
   async pruneOlderThan(ts: number): Promise<number> {
     const res = await this.exec.query(`DELETE FROM swaps WHERE ts < $1`, [ts]);
@@ -844,8 +848,11 @@ class PgCandleRepository {
     return res.rowCount ?? 0;
   }
   async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM candles`);
-    return rows[0]?.c ?? 0;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "candles", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM candles`);
+      return rows[0]?.c ?? 0;
+    });
   }
 }
 
@@ -1289,8 +1296,11 @@ class PgTraderStatsRepository {
     return rows;
   }
   async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM pair_trader_stats`);
-    return rows[0]?.c ?? 0;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "pair_trader_stats", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM pair_trader_stats`);
+      return rows[0]?.c ?? 0;
+    });
   }
 }
 
@@ -1380,8 +1390,11 @@ class PgSwapArchiveRepository {
       : this.query(`pair=$1`, [p, lim]);
   }
   async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM swap_archive`);
-    return rows[0]?.c ?? 0;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "swap_archive", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM swap_archive`);
+      return rows[0]?.c ?? 0;
+    });
   }
   async minBlock(): Promise<number | null> {
     const { rows } = await this.exec.query<{ b: number | null }>(`SELECT MIN(block) AS b FROM swap_archive`);

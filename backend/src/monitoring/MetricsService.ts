@@ -80,6 +80,14 @@ const SNAPSHOT_FIRST_BYTE_MS = 1_500;
  * last-known / zero over wedging the monitor pool.
  */
 const COUNT_TIMEOUT_MS = 2_000;
+/**
+ * How long a completed table count may be served before re-querying. Distinct
+ * from the wait budget above: the dashboard ticks every 3s, and re-issuing
+ * counts at that cadence bought nothing while guaranteeing that any count
+ * slower than the tick had a fresh copy stacked behind it. Row totals move
+ * slowly; a minute of staleness is invisible on an ops chart.
+ */
+const COUNT_CACHE_MS = 60_000;
 
 /**
  * Assembles the full {@link MetricsSnapshot} from every source: the system
@@ -411,7 +419,7 @@ export class MetricsService {
     if (existing?.inflight) {
       return withTimeout(existing.inflight, COUNT_TIMEOUT_MS, existing.value ?? fallback);
     }
-    if (existing && Date.now() - existing.at < COUNT_TIMEOUT_MS) {
+    if (existing && Date.now() - existing.at < COUNT_CACHE_MS) {
       return existing.value;
     }
 
