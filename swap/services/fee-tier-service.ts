@@ -114,7 +114,17 @@ export class FeeTierService {
       return build(0, null, null, null);
     }
 
-    const holding = await this.holdings.getHoldingUsd(wallet);
+    // A holdings failure must never block the swap itself: NestHoldingsService
+    // returns nulls on its own failures, but a throwing implementation (or a bug
+    // reached through it) would otherwise propagate up and fail quote creation
+    // outright — QuoteService awaits this unguarded. Unknown holdings charge the
+    // standard fee; they never deny service and never grant a discount.
+    let holding: Awaited<ReturnType<typeof this.holdings.getHoldingUsd>>;
+    try {
+      holding = await this.holdings.getHoldingUsd(wallet);
+    } catch {
+      return build(0, null, null, null);
+    }
     if (holding.usdValue == null) {
       return build(0, null, holding.balance, holding.priceUsd);
     }
