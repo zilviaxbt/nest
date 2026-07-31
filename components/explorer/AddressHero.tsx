@@ -5,12 +5,14 @@ import Link from "next/link";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { EntityType, LabelDto, RiskLevel } from "@/lib/explorer/types";
+import type { PublicProfile } from "@/lib/profile/types";
 import { formatBalanceEth, formatBalanceUsd } from "@/lib/explorer/balance-display";
 import { shortenHash } from "@/lib/explorer/format";
 import { EntityBadge, RiskBadge, LabelChip } from "./ui/badges";
 import { BlockAge } from "./ui/BlockAge";
 import { CopyButton } from "./ui/CopyButton";
 import { AddressChip } from "./ui/AddressChip";
+import { ProfileBadge } from "./ProfileBadge";
 
 /** Contract-specific facts surfaced in the hero's third card. */
 export interface AddressHeroContractFacts {
@@ -41,6 +43,8 @@ export interface AddressHeroProps {
   /** id of the element wrapping the page <Tabs>, for the holdings jump. */
   tabsId: string;
   contract?: AddressHeroContractFacts;
+  /** Claimed social profile — turns the Profile card into the social identity. */
+  profile?: PublicProfile | null;
 }
 
 /**
@@ -79,6 +83,9 @@ export function AddressHero(props: AddressHeroProps) {
       </HeroCard>
 
       <HeroCard label={c ? "Contract" : "Profile"}>
+        {/* Claimed wallets lead with the social identity; entity/risk badges
+            move beneath it. Contracts keep the provenance card unchanged. */}
+        {!c && props.profile && <ProfileBadge profile={props.profile} className="mb-3" />}
         <div className="flex flex-wrap items-center gap-1.5">
           <EntityBadge type={props.entityType} />
           {props.riskLevel && <RiskBadge level={props.riskLevel} />}
@@ -129,10 +136,24 @@ export function AddressHero(props: AddressHeroProps) {
             </HeroRow>
           </dl>
         ) : (
-          props.labels.length === 0 && (
-            <p className="mt-2.5 text-xs text-muted-foreground">
-              No labels for this address yet. Labels appear as the indexer classifies on-chain behavior.
-            </p>
+          !props.profile && (
+            <>
+              {props.labels.length === 0 && (
+                <p className="mt-2.5 text-xs text-muted-foreground">
+                  No labels for this address yet. Labels appear as the indexer classifies on-chain behavior.
+                </p>
+              )}
+              {/* Only wallets can claim (a claim is a wallet signature) — don't
+                  invite routers/pools/tokens viewed via the address page. */}
+              {(props.entityType === "WALLET" || props.entityType === "UNKNOWN") && (
+                <p className="mt-2.5 text-xs text-muted-foreground">
+                  Is this your wallet?{" "}
+                  <Link href="/social" className="text-primary hover:underline">
+                    Claim your profile in Social
+                  </Link>
+                </p>
+              )}
+            </>
           )
         )}
       </HeroCard>

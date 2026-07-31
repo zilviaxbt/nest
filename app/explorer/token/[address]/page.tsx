@@ -1,10 +1,12 @@
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
-import { Coins } from "lucide-react";
+import { Coins, Images } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { formatAmount, formatNumber } from "@/lib/explorer/format";
+import { formatAmount, formatNumber, shortenHash } from "@/lib/explorer/format";
+import { formatTokenId } from "@/lib/explorer/nft-display";
+import type { NftCollectionDetail, NftTransferDto, Paginated, TokenDetail } from "@/lib/explorer/types";
 import { SectionCard, ErrorState, StatCard } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
@@ -24,12 +26,22 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
   const { address } = await params;
   if (!ADDRESS_RE.test(address)) notFound();
 
-  const [token, transfers, holders, bubbleMap] = await Promise.all([
+  // nftCollection is the ERC-721 authority: non-null → render the collection
+  // view instead of pretending this is an ERC-20. It nulls for real ERC-20s
+  // AND on backends that predate the endpoint, so the ERC-20 path below is the
+  // graceful default either way.
+  const [token, transfers, holders, collection, nftTransfers, bubbleMap] = await Promise.all([
     explorerClient.getToken(address),
     explorerClient.tokenTransfers(address, 30),
     explorerClient.tokenHolders(address, 50),
+    explorerClient.nftCollection(address),
+    explorerClient.nftCollectionTransfers(address, 30),
     explorerFlags.graph ? explorerClient.tokenBubbleMap(address, 60) : Promise.resolve(null),
   ]);
+
+  if (collection) {
+    return <NftCollectionView collection={collection} token={token} transfers={nftTransfers} address={address} />;
+  }
 
   if (!token) return <ErrorState title="Token not found" description="This token contract is not indexed yet, or the address is invalid." />;
 
@@ -149,6 +161,129 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
                 content: <BubbleMapPanel address={address} initialGraph={bubbleMap} height={460} />,
               }]
             : []),
+        ]}
+      />
+    </div>
+  );
+}
+
+/**
+ * ERC-721 collection view: collection stats (holders / tokens / transfers)
+ * and an NFT-transfers tab. ERC-20 concepts (supply, decimals, pools, balance
+ * holders) do not apply and are not faked. `token` is enrichment only — many
+ * collections have no row in the ERC-20 tokens table.
+ */
+function NftCollectionView({
+  collection,
+  token,
+  transfers,
+  address,
+}: {
+  collection: NftCollectionDetail;
+  token: TokenDetail | null;
+  transfers: Paginated<NftTransferDto> | null;
+  address: string;
+}) {
+  const name = collection.name?.trim() || token?.name || "NFT Collection";
+  const symbol = collection.symbol?.trim() || token?.symbol || null;
+  const labels = token?.labels ?? [];
+
+  const transfersTable = transfers?.items.length ? (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm">
+        <thead>
+          <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
+            <th className="pb-2 font-medium">Txn</th>
+            <th className="pb-2 font-medium">Token ID</th>
+            <th className="pb-2 font-medium">From</th>
+            <th className="pb-2 font-medium">To</th>
+            <th className="pb-2 font-medium">Type</th>
+            <th className="pb-2 font-medium"><TimeModeHeader /></th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border/50">
+          {transfers.items.map((t) => (
+            <tr key={`${t.txHash}-${t.logIndex}`} className="transition-colors hover:bg-accent/30">
+              <td className="py-2.5"><Link href={`/explorer/tx/${t.txHash}`} className="font-mono text-primary hover:underline">{shortenHash(t.txHash, 4)}</Link></td>
+              <td className="py-2.5 font-mono tabular-nums" title={`Token ID ${t.tokenId}`}>#{formatTokenId(t.tokenId, 12)}</td>
+              <td className="py-2.5"><AddressChip address={t.from} showCopy={false} /></td>
+              <td className="py-2.5"><AddressChip address={t.to} showCopy={false} /></td>
+              <td className="py-2.5">
+                {t.isMint ? (
+                  <span className="inline-flex items-center rounded-full bg-success/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-success ring-1 ring-success/30">Mint</span>
+                ) : t.isBurn ? (
+                  <span className="inline-flex items-center rounded-full bg-destructive/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-destructive ring-1 ring-destructive/30">Burn</span>
+                ) : (
+                  <span className="text-xs text-muted-foreground">Transfer</span>
+                )}
+              </td>
+              <td className="py-2.5 text-muted-foreground"><BlockAge ts={t.ts} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  ) : (
+    <ErrorState title="No transfers" description="No ERC-721 transfers indexed for this collection yet." />
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-3">
+          {token?.logoUrl ? (
+            <Image src={token.logoUrl} alt={symbol ?? name} width={44} height={44} className="h-11 w-11 rounded-xl object-cover" unoptimized />
+          ) : (
+            <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400"><Images className="h-5 w-5" /></span>
+          )}
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg font-bold text-foreground">{name}</h1>
+              {symbol && <span className="text-sm text-muted-foreground">{symbol}</span>}
+              <EntityBadge type="TOKEN" />
+              <span className="rounded-full bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-purple-400 ring-1 ring-purple-500/30">
+                ERC-721
+              </span>
+            </div>
+            <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
+              <span className="break-all">{collection.contract}</span>
+              <CopyButton value={collection.contract} />
+            </p>
+            {labels.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">{labels.map((l) => <LabelChip key={l.name} label={l} />)}</div>}
+          </div>
+        </div>
+        <OpenInNestMapsButton address={address} mode="token" />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        <StatCard label="Holders" value={collection.holderCount.toLocaleString()} hint="unique owners" />
+        <StatCard label="Tokens" value={collection.tokenCount.toLocaleString()} hint="indexed token IDs" />
+        <StatCard label="Transfers" value={formatNumber(collection.transferCount, 0)} />
+        <StatCard
+          label="Created"
+          value={token?.creationTs ? <BlockAge ts={token.creationTs} /> : token?.deploymentTx ? "Yes" : "—"}
+        />
+      </div>
+
+      <Tabs
+        initial="transfers"
+        tabs={[
+          { id: "transfers", label: "NFT Transfers", count: transfers?.items.length, content: transfersTable },
+          {
+            id: "overview",
+            label: "Details",
+            content: (
+              <SectionCard title="Details">
+                <dl className="text-sm">
+                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Contract</dt><dd><AddressChip address={collection.contract} kind="contract" /></dd></div>
+                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Token standard</dt><dd>ERC-721</dd></div>
+                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployer</dt><dd>{token?.deployer ? <AddressChip address={token.deployer} /> : "—"}</dd></div>
+                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployment tx</dt><dd>{token?.deploymentTx ? <Link href={`/explorer/tx/${token.deploymentTx}`} className="font-mono text-primary hover:underline">{shortenHash(token.deploymentTx, 4)}</Link> : "—"}</dd></div>
+                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Creation block</dt><dd className="tabular-nums">{token?.creationBlock != null ? <Link href={`/explorer/block/${token.creationBlock}`} className="text-primary hover:underline">{token.creationBlock.toLocaleString()}</Link> : "—"}</dd></div>
+                </dl>
+              </SectionCard>
+            ),
+          },
         ]}
       />
     </div>

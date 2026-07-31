@@ -236,6 +236,57 @@ export interface AddressTokensResponse {
   total: number;
 }
 
+/**
+ * An NFT owned by an address (SHARED DTO CONTRACT — do not change shape).
+ * `imageUrl` is the resolved, display-ready URL (ipfs:// already rewritten to
+ * the gateway, per lib/token-logo.ts conventions) or null when unresolved.
+ */
+export interface NftItem {
+  contract: string;
+  tokenId: string;
+  standard: "erc721";
+  name: string | null;
+  symbol: string | null;
+  tokenUri: string | null;
+  imageUrl: string | null;
+  acquiredTs: number | null;
+}
+
+/** GET /explorer/addresses/:address/nfts */
+export interface AddressNftsResponse {
+  items: NftItem[];
+  total: number;
+}
+
+/**
+ * GET /explorer/nft-collections/:address — ERC-721 collection overview.
+ * 404s (→ null) for non-collections and on backends that predate the endpoint,
+ * so callers must treat null as "render as ERC-20".
+ */
+export interface NftCollectionDetail {
+  contract: string;
+  name: string | null;
+  symbol: string | null;
+  holderCount: number;
+  tokenCount: number;
+  transferCount: number;
+}
+
+/** One ERC-721 transfer (GET /explorer/nft-collections/:address/transfers). */
+export interface NftTransferDto {
+  txHash: string;
+  logIndex: number;
+  blockNumber: number;
+  ts: number;
+  contract: string;
+  tokenId: string;
+  from: string;
+  to: string;
+  standard: "erc721";
+  isMint: boolean;
+  isBurn: boolean;
+}
+
 export interface Counterparty {
   address: string;
   interactions: number;

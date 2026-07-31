@@ -1,9 +1,13 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { Wallet, FileCode } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
 import { formatAmount } from "@/lib/explorer/format";
 import { holdingsTotalUsd } from "@/lib/explorer/holdings";
+import { addressPageTitle } from "@/lib/explorer/profile-display";
+import { getProfile } from "@/lib/profile/store";
+import type { PublicProfile } from "@/lib/profile/types";
 import { SectionCard, ErrorState } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
@@ -18,21 +22,47 @@ import { RelationshipGraphPanel } from "@/components/explorer/graph/Relationship
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { AddressBackfillBanner } from "@/components/explorer/AddressBackfillBanner";
 import { AddressHero } from "@/components/explorer/AddressHero";
+import { NftGrid, NFT_PAGE_SIZE } from "@/components/explorer/NftGrid";
 
 export const dynamic = "force-dynamic";
 
 const ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
 
+/** Profile lookup that never crashes the page (store/Redis hiccups → null). */
+async function getProfileSafe(address: string): Promise<PublicProfile | null> {
+  try {
+    return await getProfile(address);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Claimed addresses are titled "DisplayName (0x1234…abcd)" so profiles are
+ * findable by name in search engines and shared links; unclaimed addresses
+ * keep the plain shortened-address title.
+ */
+export async function generateMetadata({ params }: { params: Promise<{ address: string }> }): Promise<Metadata> {
+  const { address } = await params;
+  if (!ADDRESS_RE.test(address)) return {};
+  const profile = await getProfileSafe(address);
+  const title = `${addressPageTitle(profile?.displayName, address)} — Nest Explorer`;
+  const description = profile?.bio?.trim() || undefined;
+  return { title, description, openGraph: { title, description } };
+}
+
 export default async function AddressPage({ params }: { params: Promise<{ address: string }> }) {
   const { address } = await params;
   if (!ADDRESS_RE.test(address)) notFound();
 
-  const [detail, txs, transfers, counterparties, holdings, graph] = await Promise.all([
+  const [detail, txs, transfers, counterparties, holdings, nfts, profile, graph] = await Promise.all([
     explorerClient.getAddress(address),
     explorerClient.addressTransactions(address, "all", 30),
     explorerClient.addressTransfers(address, 30),
     explorerClient.addressCounterparties(address, 25),
     explorerClient.addressTokens(address, 100),
+    explorerClient.addressNfts(address, NFT_PAGE_SIZE),
+    getProfileSafe(address),
     explorerFlags.graph ? explorerClient.addressGraph(address, "all", 40) : Promise.resolve(null),
   ]);
 
@@ -54,7 +84,9 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
         <div className="flex items-start gap-3">
           <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary"><Icon className="h-5 w-5" /></span>
           <div>
-            <h1 className="text-lg font-bold text-foreground">{detail.displayName ?? (detail.isContract ? "Contract" : "Wallet")}</h1>
+            {/* The claimed profile name wins the page heading — it is what the
+                browser tab shows too (generateMetadata above). */}
+            <h1 className="text-lg font-bold text-foreground">{profile?.displayName ?? detail.displayName ?? (detail.isContract ? "Contract" : "Wallet")}</h1>
             <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
               <span className="break-all">{detail.address}</span>
               <CopyButton value={detail.address} />
@@ -81,6 +113,7 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
         riskLevel={detail.riskLevel}
         labels={detail.labels}
         tabsId="address-tabs"
+        profile={profile}
       />
 
       {explorerFlags.graph && (
@@ -130,6 +163,12 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
             label: "Holdings",
             count: holdings?.tokens.length,
             content: holdings ? <AddressHoldings data={holdings} /> : <ErrorState title="Holdings unavailable" description="Could not load token balances from the backend." />,
+          },
+          {
+            id: "nfts",
+            label: "NFTs",
+            count: nfts?.total,
+            content: nfts ? <NftGrid address={address} initial={nfts} /> : <ErrorState title="NFTs unavailable" description="Could not load the NFT index from the backend." />,
           },
           { id: "counterparties", label: "Counterparties", count: counterparties?.items.length, content: <CounterpartyTable items={counterparties?.items ?? []} nativeSymbol={sym} /> },
         ]}

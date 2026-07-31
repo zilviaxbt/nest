@@ -1,0 +1,147 @@
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import Image from "next/image";
+import { Loader2 } from "lucide-react";
+import { cn } from "@/lib/utils";
+import type { AddressNftsResponse, NftItem } from "@/lib/explorer/types";
+import {
+  formatTokenId,
+  isNextImageAllowed,
+  nftDisplayName,
+  nftMonogram,
+  placeholderGradient,
+} from "@/lib/explorer/nft-display";
+import { EmptyState } from "./ui/primitives";
+
+/** Server-fetched page size; "Load more" pulls the same amount via the BFF. */
+export const NFT_PAGE_SIZE = 24;
+
+/**
+ * NFT gallery for address/contract explorer pages. The first page is
+ * server-fetched (SSR — the grid paints with the page); "Load more" appends
+ * further pages through the /api/explorer BFF proxy. Tiles with no resolved
+ * image render a deterministic gradient monogram placeholder instead of a
+ * broken image — every owned token is shown, resolved or not.
+ */
+export function NftGrid({ address, initial }: { address: string; initial: AddressNftsResponse }) {
+  const [items, setItems] = useState<NftItem[]>(initial.items);
+  const [total, setTotal] = useState(initial.total);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (items.length === 0) {
+    return (
+      <EmptyState
+        title="No NFTs"
+        description="No ERC-721 tokens indexed for this address. NFTs appear as Transfer events are indexed."
+      />
+    );
+  }
+
+  const loadMore = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/explorer/addresses/${encodeURIComponent(address)}/nfts?limit=${NFT_PAGE_SIZE}&offset=${items.length}`,
+      );
+      if (!res.ok) throw new Error("Request failed");
+      const data = (await res.json()) as AddressNftsResponse;
+      // Dedupe on (contract, tokenId): ownership can shift between pages.
+      const seen = new Set(items.map((i) => `${i.contract}|${i.tokenId}`));
+      setItems([...items, ...data.items.filter((i) => !seen.has(`${i.contract}|${i.tokenId}`))]);
+      setTotal(data.total);
+    } catch {
+      setError("Could not load more NFTs. The indexer may be busy — try again.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+        {items.map((item) => (
+          <NftTile key={`${item.contract}-${item.tokenId}`} item={item} />
+        ))}
+      </div>
+
+      {items.length < total && (
+        <div className="flex flex-col items-center gap-2">
+          <button
+            type="button"
+            onClick={loadMore}
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:opacity-60"
+          >
+            {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+            Load more
+            <span className="text-xs tabular-nums text-muted-foreground">
+              {items.length.toLocaleString("en-US")} / {total.toLocaleString("en-US")}
+            </span>
+          </button>
+          {error && <p className="text-xs text-destructive">{error}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** One square tile: image (or gradient monogram) + name/symbol and #tokenId. */
+function NftTile({ item }: { item: NftItem }) {
+  const [broken, setBroken] = useState(false);
+  const url = broken ? null : item.imageUrl;
+  const label = item.name?.trim() || item.symbol?.trim() || "Unknown collection";
+
+  return (
+    <Link
+      href={`/explorer/token/${item.contract}`}
+      title={nftDisplayName(item)}
+      className="group overflow-hidden rounded-xl border border-border bg-card/50 transition-all hover:border-primary/40 hover:ring-2 hover:ring-primary/20"
+    >
+      <div className="relative aspect-square w-full overflow-hidden bg-background/40">
+        {url ? (
+          isNextImageAllowed(url) ? (
+            <Image
+              src={url}
+              alt={nftDisplayName(item)}
+              fill
+              sizes="(max-width: 640px) 50vw, (max-width: 768px) 33vw, (max-width: 1280px) 25vw, 200px"
+              className="object-cover transition-transform duration-300 group-hover:scale-105"
+              onError={() => setBroken(true)}
+            />
+          ) : (
+            // Arbitrary tokenURI hosts are outside next.config remotePatterns —
+            // the optimizer would throw, so these load as a plain lazy <img>.
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={url}
+              alt={nftDisplayName(item)}
+              loading="lazy"
+              onError={() => setBroken(true)}
+              className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+            />
+          )
+        ) : (
+          <div
+            className={cn(
+              "flex h-full w-full flex-col items-center justify-center gap-1.5 bg-gradient-to-br",
+              placeholderGradient(item.contract, item.tokenId),
+            )}
+          >
+            <span className="text-2xl font-bold tracking-wider text-foreground/60">{nftMonogram(item)}</span>
+            <span className="font-mono text-[10px] text-muted-foreground">#{formatTokenId(item.tokenId)}</span>
+          </div>
+        )}
+      </div>
+      <div className="flex items-baseline justify-between gap-1.5 px-2.5 py-2">
+        <span className="truncate text-xs font-medium text-foreground">{label}</span>
+        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground" title={`Token ID ${item.tokenId}`}>
+          #{formatTokenId(item.tokenId, 8)}
+        </span>
+      </div>
+    </Link>
+  );
+}

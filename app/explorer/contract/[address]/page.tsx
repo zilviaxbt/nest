@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { FileCode } from "lucide-react";
@@ -5,6 +6,7 @@ import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
 import { NATIVE_SYMBOL } from "@/lib/explorer/format";
 import { holdingsTotalUsd } from "@/lib/explorer/holdings";
+import { addressPageTitle } from "@/lib/explorer/profile-display";
 import { SectionCard, ErrorState, DetailRow } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { EntityBadge } from "@/components/explorer/ui/badges";
@@ -15,10 +17,18 @@ import { AddressHoldings } from "@/components/explorer/AddressHoldings";
 import { RelationshipGraphPanel } from "@/components/explorer/graph/RelationshipGraphPanel";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
 import { AddressHero } from "@/components/explorer/AddressHero";
+import { NftGrid, NFT_PAGE_SIZE } from "@/components/explorer/NftGrid";
 
 export const dynamic = "force-dynamic";
 
 const ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
+
+export async function generateMetadata({ params }: { params: Promise<{ address: string }> }): Promise<Metadata> {
+  const { address } = await params;
+  if (!ADDRESS_RE.test(address)) return {};
+  const title = `${addressPageTitle(null, address, "Contract")} — Nest Explorer`;
+  return { title, openGraph: { title } };
+}
 
 export default async function ContractPage({ params }: { params: Promise<{ address: string }> }) {
   const { address } = await params;
@@ -28,11 +38,12 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
   // treasuries), so the balance hero + holdings view are shared with the
   // address page: getAddress supplies the wallet-shaped facts (native balance,
   // first/last seen, counterparties) that the contract DTO doesn't carry.
-  const [contract, addr, txs, holdings, graph] = await Promise.all([
+  const [contract, addr, txs, holdings, nfts, graph] = await Promise.all([
     explorerClient.getContract(address),
     explorerClient.getAddress(address),
     explorerClient.addressTransactions(address, "all", 30),
     explorerClient.addressTokens(address, 100),
+    explorerClient.addressNfts(address, NFT_PAGE_SIZE),
     explorerFlags.graph ? explorerClient.addressGraph(address, "all", 40) : Promise.resolve(null),
   ]);
 
@@ -115,6 +126,12 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
             label: "Holdings",
             count: holdings?.tokens.length,
             content: holdings ? <AddressHoldings data={holdings} /> : <ErrorState title="Holdings unavailable" description="Could not load token balances from the backend." />,
+          },
+          {
+            id: "nfts",
+            label: "NFTs",
+            count: nfts?.total,
+            content: nfts ? <NftGrid address={address} initial={nfts} /> : <ErrorState title="NFTs unavailable" description="Could not load the NFT index from the backend." />,
           },
           ...(explorerFlags.graph ? [{ id: "rel", label: "Relationships", content: <RelationshipGraphPanel address={address} mode="wallet" initialGraph={graph} /> }] : []),
         ]}
