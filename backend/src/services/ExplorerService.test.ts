@@ -1,6 +1,6 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 
-import type { RpcBlock, RpcReceipt } from "../types";
+import type { RpcBlock, RpcReceipt, StoredBlock, StoredTransaction } from "../types";
 import { fakeClient, makeEnv, topic, uint } from "../test/kit";
 import { CoreIndexer, META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { RelationshipAggregator } from "../indexers/core/RelationshipAggregator";
@@ -139,4 +139,121 @@ describe("ExplorerService", () => {
     const holders = await ctx.service.tokenHolders(TOKEN, 10);
     expect(holders.holders.find((h) => h.address === WALLET_B)?.balance).toBe("500");
   });
+
+  it("derives overview 24h totals from the range aggregate and caches it", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    // Two blocks inside the trailing 24h; the ingested block 50 (2023 ts) is far
+    // outside it — under the old latest-200 filter these were indistinguishable.
+    await ctx.env.explorer.blocks.upsertMany([
+      freshBlock(51, "0xb51", nowSec - 120, 5, 2),
+      freshBlock(52, "0xb52", nowSec - 60, 7, 3),
+    ]);
+    const spy = vi.spyOn(ctx.env.explorer.blocks, "countsSince");
+
+    const first = await ctx.service.overview();
+    expect(first.network.transactions24h).toBe(12);
+    expect(first.network.tokenTransfers24h).toBe(5);
+
+    // Second call inside the TTL serves the cached sums — no second aggregate.
+    const second = await ctx.service.overview();
+    expect(second.network.transactions24h).toBe(12);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports unknown (null) 24h totals when the window has no blocks", async () => {
+    // Only block 50 exists and its ts is years outside the window.
+    const out = await ctx.service.overview();
+    expect(out.network.transactions24h).toBeNull();
+    expect(out.network.tokenTransfers24h).toBeNull();
+  });
+
+  it("derives getAddress transactionCount from address_stats, not COUNT(*)", async () => {
+    const countSpy = vi.spyOn(ctx.env.explorer.transactions, "countForAddress");
+    const stat = await ctx.env.explorer.addresses.get(WALLET_A);
+    expect(stat).toBeDefined();
+
+    const out = await ctx.service.getAddress(WALLET_A);
+    // Documented display-count semantic: sent + recv (a self-transfer would
+    // count twice here where an OR-count counted it once).
+    expect(out.transactionCount).toBe(stat!.sentCount + stat!.recvCount);
+    expect(countSpy).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the exact count when the stats row is missing", async () => {
+    const unknown = "0x9999999999999999999999999999999999999999";
+    const countSpy = vi.spyOn(ctx.env.explorer.transactions, "countForAddress");
+
+    const out = await ctx.service.getAddress(unknown);
+    expect(countSpy).toHaveBeenCalledTimes(1);
+    expect(out.transactionCount).toBe(0);
+  });
+
+  it("caches the counterparty count across getAddress and addressCounterparties", async () => {
+    const spy = vi.spyOn(ctx.env.explorer.relationships, "countCounterparties");
+    await ctx.service.getAddress(WALLET_A);
+    await ctx.service.addressCounterparties(WALLET_A, 10);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a self-transfer exactly once from addressTransactions('all')", async () => {
+    const self = "0x7777777777777777777777777777777777777777";
+    await ctx.env.explorer.transactions.upsertMany([
+      selfTx({ hash: "0xselftx", from: self, to: self, blockNumber: 51 }),
+    ]);
+
+    const { items } = await ctx.service.addressTransactions(self, "all", 10);
+    expect(items).toHaveLength(1);
+    expect(items[0].hash).toBe("0xselftx");
+  });
 });
+
+function freshBlock(number: number, hash: string, ts: number, txCount: number, tokenTransferCount: number): StoredBlock {
+  return {
+    number,
+    hash,
+    parentHash: null,
+    ts,
+    miner: null,
+    gasUsed: "0",
+    gasLimit: "0",
+    baseFee: null,
+    txCount,
+    nativeValue: "0",
+    tokenTransferCount,
+    contractDeployments: 0,
+    failedTxCount: 0,
+    indexedAt: ts,
+  };
+}
+
+function selfTx(over: Partial<StoredTransaction>): StoredTransaction {
+  return {
+    hash: "0xtx",
+    blockNumber: 1,
+    blockHash: null,
+    ts: 1000,
+    txIndex: 0,
+    from: WALLET_A,
+    to: WALLET_B,
+    createdContract: null,
+    nonce: null,
+    value: "0",
+    gas: null,
+    gasPrice: null,
+    maxFee: null,
+    maxPriorityFee: null,
+    txType: null,
+    input: "0x",
+    methodSelector: null,
+    methodName: null,
+    status: 1,
+    gasUsed: null,
+    effectiveGasPrice: null,
+    fee: null,
+    logCount: 0,
+    tokenTransferCount: 0,
+    category: null,
+    error: null,
+    ...over,
+  };
+}

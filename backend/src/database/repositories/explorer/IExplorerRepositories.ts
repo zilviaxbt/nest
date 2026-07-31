@@ -29,6 +29,14 @@ export type { TxDirection, TxReceiptData } from "./TransactionRepository";
  * RelationshipAggregator, ExplorerService, LabelService, metrics) depend on
  * these interfaces, never on a concrete driver.
  */
+/** Aggregated per-block counters over a trailing time window (overview "24h" stats). */
+export interface BlockWindowCounts {
+  /** Blocks whose ts falls in the window. 0 means "no data", not "zero activity". */
+  blocks: number;
+  txCount: number;
+  tokenTransferCount: number;
+}
+
 export interface IBlockRepository {
   upsert(block: StoredBlock): Promise<void>;
   upsertMany(blocks: StoredBlock[]): Promise<void>;
@@ -41,6 +49,13 @@ export interface IBlockRepository {
   minNumber(): Promise<number | null>;
   /** Count of blocks with number in the inclusive range [from, to]. */
   countInRange(from: number, to: number): Promise<number>;
+  /**
+   * Sums of per-block tx/token-transfer counters for blocks with ts >= since —
+   * one indexed range aggregate (idx_blocks_ts). This is how the overview gets
+   * true 24h totals: on this sub-second chain a latest-N window covers well under
+   * a minute of chain time, so summing it undercounts a day by orders of magnitude.
+   */
+  countsSince(since: number): Promise<BlockWindowCounts>;
 }
 
 export interface ITransactionRepository {

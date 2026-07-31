@@ -15,6 +15,7 @@ import type {
 import type { PgDatabase, PgExecutor } from "../../PgDatabase";
 import type {
   AddressTouch,
+  BlockWindowCounts,
   HolderBalance,
   IExplorerMeta,
   IExplorerRepositories,
@@ -377,6 +378,23 @@ class PgBlockRepository {
     );
     return rows[0]?.c ?? 0;
   }
+  public async countsSince(since: number): Promise<BlockWindowCounts> {
+    // One idx_blocks_ts range aggregate. ::bigint keeps pg's OID-20 parser in
+    // play — SUM(bigint) is NUMERIC, which the driver returns as a string.
+    const { rows } = await this.exec.query<{ blocks: number; tx: number; tt: number }>(
+      `SELECT COUNT(*)::bigint AS blocks,
+              COALESCE(SUM(tx_count), 0)::bigint AS tx,
+              COALESCE(SUM(token_transfer_count), 0)::bigint AS tt
+       FROM blocks WHERE ts >= $1`,
+      [since],
+    );
+    const r = rows[0];
+    return {
+      blocks: Number(r?.blocks ?? 0),
+      txCount: Number(r?.tx ?? 0),
+      tokenTransferCount: Number(r?.tt ?? 0),
+    };
+  }
 }
 
 const TX_COLS = [
@@ -459,8 +477,17 @@ class PgTransactionRepository {
       );
       return rows.map(toTx);
     }
+    // "all" as two ordered LIMIT probes (idx_tx_from_block / idx_tx_to_block)
+    // instead of an OR predicate, whose BitmapOr materializes EVERY matching row
+    // for a hot address before the top-N sort. UNION, not UNION ALL: a
+    // self-transfer (from_addr = to_addr) matches both branches and must not
+    // duplicate — same shape as PgSwapRepository.recentByWallet.
     const { rows } = await this.exec.query<TxRow>(
-      `SELECT * FROM transactions WHERE (from_addr=$1 OR to_addr=$1) AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+      `SELECT * FROM (
+         (SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
+         UNION
+         (SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
+       ) u ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
       [a, before, limit],
     );
     return rows.map(toTx);
@@ -634,8 +661,14 @@ class PgTokenTransferRepository {
   }
   public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredTokenTransfer[]> {
     const a = address.toLowerCase();
+    // Ordered LIMIT probes + UNION (not ALL — a from=to self-transfer matches
+    // both branches) instead of a BitmapOr that materializes all matches.
     const { rows } = await this.exec.query<TransferRow>(
-      `SELECT * FROM token_transfers WHERE (from_addr=$1 OR to_addr=$1) AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
+      `SELECT * FROM (
+         (SELECT * FROM token_transfers WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3)
+         UNION
+         (SELECT * FROM token_transfers WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3)
+       ) u ORDER BY block_number DESC, log_index DESC LIMIT $3`,
       [a, before, limit],
     );
     return rows.map(toTransfer);
@@ -722,8 +755,14 @@ class PgNativeTransferRepository {
   }
   public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredNativeTransfer[]> {
     const a = address.toLowerCase();
+    // Ordered LIMIT probes + UNION (not ALL — a from=to self-send matches both
+    // branches) instead of a BitmapOr that materializes all matches.
     const { rows } = await this.exec.query<NtRow>(
-      `SELECT * FROM native_transfers WHERE (from_addr=$1 OR to_addr=$1) AND block_number < $2 ORDER BY block_number DESC LIMIT $3`,
+      `SELECT * FROM (
+         (SELECT * FROM native_transfers WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC LIMIT $3)
+         UNION
+         (SELECT * FROM native_transfers WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC LIMIT $3)
+       ) u ORDER BY block_number DESC LIMIT $3`,
       [a, before, limit],
     );
     return rows.map(toNt);
@@ -1076,9 +1115,19 @@ class PgLabelRepository {
   }
   public async forAddresses(addresses: string[]): Promise<Map<string, EntityLabel[]>> {
     const out = new Map<string, EntityLabel[]>();
-    for (const a of addresses) {
-      const labels = await this.forAddress(a);
-      if (labels.length) out.set(a.toLowerCase(), labels);
+    if (!addresses.length) return out;
+    // One ANY($1) round trip instead of a query per address — this sits behind
+    // graph/counterparty enrichment, which asks for dozens of addresses at once.
+    // Global confidence DESC + JS grouping preserves forAddress's per-address order.
+    const unique = [...new Set(addresses.map((a) => a.toLowerCase()))];
+    const { rows } = await this.exec.query<LabelRow>(
+      `SELECT * FROM entity_labels WHERE address = ANY($1) AND is_public=1 ORDER BY confidence DESC`,
+      [unique],
+    );
+    for (const r of rows) {
+      const list = out.get(r.address);
+      if (list) list.push(toLabel(r));
+      else out.set(r.address, [toLabel(r)]);
     }
     return out;
   }

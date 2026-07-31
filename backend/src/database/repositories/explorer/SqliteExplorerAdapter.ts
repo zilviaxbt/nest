@@ -62,6 +62,14 @@ export function createSqliteExplorerAdapter(
     WHERE block_number BETWEEN @from AND @to AND from_addr != to_addr
     GROUP BY from_addr, to_addr
   `);
+  // Overview "24h" rollup — one idx_blocks_ts range aggregate mirroring the Pg
+  // implementation, prepared here so the sync BlockRepository stays untouched.
+  const blockCountsSinceStmt = db.prepare(`
+    SELECT COUNT(*) AS blocks,
+           COALESCE(SUM(tx_count), 0) AS tx,
+           COALESCE(SUM(token_transfer_count), 0) AS tt
+    FROM blocks WHERE ts >= @since
+  `);
 
   const adapter: IExplorerRepositories = {
     blocks: {
@@ -78,6 +86,10 @@ export function createSqliteExplorerAdapter(
       maxNumber: async () => sync.blocks.maxNumber(),
       minNumber: async () => sync.blocks.minNumber(),
       countInRange: async (from, to) => sync.blocks.countInRange(from, to),
+      countsSince: async (since) => {
+        const r = blockCountsSinceStmt.get({ since }) as { blocks: number; tx: number; tt: number };
+        return { blocks: r.blocks, txCount: r.tx, tokenTransferCount: r.tt };
+      },
     },
     transactions: {
       upsert: async (tx) => {

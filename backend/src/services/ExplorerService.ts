@@ -58,6 +58,20 @@ export class ExplorerService {
   private readonly bubbleMapTtlMs = 30_000;
   private readonly bubbleMapCacheMax = 200;
 
+  // Overview "24h" totals come from one indexed range aggregate over blocks —
+  // cheap, but the overview endpoint is polled by every open dashboard tab, so
+  // cache the sums briefly instead of re-aggregating a day of blocks per request.
+  private overviewCountsCache: { at: number; tx24h: number | null; transfers24h: number | null } | null =
+    null;
+  private readonly overviewCountsTtlMs = 30_000;
+
+  // countCounterparties is a two-direction UNION scan over address_relationships.
+  // getAddress AND addressCounterparties both need it on every page view for the
+  // same address, so cache it per address for a beat.
+  private readonly counterpartyCountCache = new Map<string, { at: number; value: number }>();
+  private readonly counterpartyCountTtlMs = 30_000;
+  private readonly counterpartyCountCacheMax = 500;
+
   /* ----------------------------- Health ----------------------------- */
 
   public async health() {
@@ -102,12 +116,11 @@ export class ExplorerService {
     const latestBlocks = (await this.explorer.blocks.latest(8)).map((b) => this.blockSummary(b));
     const latestTxs = (await this.explorer.transactions.latest(10)).map((t) => this.txSummary(t));
 
-    const now = Math.floor(Date.now() / 1000);
-    const dayAgo = now - 86400;
+    // avgBlockTime converges within the latest-200 window; the 24h totals must
+    // NOT come from it — 200 blocks is well under a minute of chain time on this
+    // sub-second chain, so summing that window undercounts a day by orders of
+    // magnitude. They come from a cached idx_blocks_ts range aggregate instead.
     const recentBlocks = await this.explorer.blocks.latest(200);
-    const inWindow = recentBlocks.filter((b) => b.ts >= dayAgo);
-    const tx24h = inWindow.reduce((a, b) => a + b.txCount, 0);
-    const transfers24h = inWindow.reduce((a, b) => a + b.tokenTransferCount, 0);
     const blockTimes: number[] = [];
     for (let i = 1; i < recentBlocks.length; i++) {
       const dt = recentBlocks[i - 1].ts - recentBlocks[i].ts;
@@ -117,6 +130,20 @@ export class ExplorerService {
       ? blockTimes.reduce((a, b) => a + b, 0) / blockTimes.length
       : null;
 
+    const nowMs = Date.now();
+    let counts = this.overviewCountsCache;
+    if (!counts || nowMs - counts.at >= this.overviewCountsTtlMs) {
+      const agg = await this.explorer.blocks.countsSince(Math.floor(nowMs / 1000) - 86400);
+      // Zero blocks in the window means "no data yet" (cold index) — report
+      // unknown (null), never a misleading 0.
+      counts = {
+        at: nowMs,
+        tx24h: agg.blocks ? agg.txCount : null,
+        transfers24h: agg.blocks ? agg.tokenTransferCount : null,
+      };
+      this.overviewCountsCache = counts;
+    }
+
     return {
       network: {
         chainId: this.config.chainId,
@@ -125,8 +152,8 @@ export class ExplorerService {
         chainHead: health.chainHead,
         indexerLag: health.lag,
         avgBlockTime,
-        transactions24h: inWindow.length ? tx24h : null,
-        tokenTransfers24h: inWindow.length ? transfers24h : null,
+        transactions24h: counts.tx24h,
+        tokenTransfers24h: counts.transfers24h,
         totalTransactions: health.transactionCount,
         totalBlocks: health.blockCount,
       },
@@ -216,16 +243,23 @@ export class ExplorerService {
 
   public async getAddress(address: string) {
     const a = address.toLowerCase();
-    const [stat, entity, creation, labels, riskLevel, transactionCount, uniqueCounterparties] =
-      await Promise.all([
-        this.explorer.addresses.get(a),
-        this.labels.classify(a),
-        this.explorer.contractCreations.get(a),
-        this.labels.labelsFor(a),
-        this.labels.riskLevel(a),
-        this.explorer.transactions.countForAddress(a),
-        this.explorer.relationships.countCounterparties(a),
-      ]);
+    const [stat, entity, creation, labels, riskLevel, uniqueCounterparties] = await Promise.all([
+      this.explorer.addresses.get(a),
+      this.labels.classify(a),
+      this.explorer.contractCreations.get(a),
+      this.labels.labelsFor(a),
+      this.labels.riskLevel(a),
+      this.countCounterpartiesCached(a),
+    ]);
+    // address_stats' sent/recv counters are maintained incrementally by the
+    // indexer, so prefer their sum over COUNT(*) with an OR predicate — that
+    // count walks millions of index entries for hot addresses, on every page
+    // view. Accepted skew: a self-transfer (from = to) bumps both counters, so
+    // it counts twice here where the OR-count counted it once. This is a display
+    // count, not accounting. Exact-count fallback when the stats row is missing.
+    const transactionCount = stat
+      ? stat.sentCount + stat.recvCount
+      : await this.explorer.transactions.countForAddress(a);
     let nativeBalance: string | null;
     try {
       nativeBalance = (await this.client.getBalance(a)).toString();
@@ -329,7 +363,7 @@ export class ExplorerService {
       c.lastTs = Math.max(c.lastTs, r.lastTs);
     }
 
-    const total = await this.explorer.relationships.countCounterparties(a);
+    const total = await this.countCounterpartiesCached(a);
     const items = await Promise.all(
       [...map.values()]
         .sort((x, y) => y.interactions - x.interactions)
@@ -758,6 +792,25 @@ export class ExplorerService {
   }
 
   /* ---------------------------- Internals ---------------------------- */
+
+  /** relationships.countCounterparties behind a short per-address cache. */
+  private async countCounterpartiesCached(address: string): Promise<number> {
+    const now = Date.now();
+    const hit = this.counterpartyCountCache.get(address);
+    if (hit && now - hit.at < this.counterpartyCountTtlMs) return hit.value;
+    const value = await this.explorer.relationships.countCounterparties(address);
+    if (this.counterpartyCountCache.size >= this.counterpartyCountCacheMax) {
+      for (const [k, v] of this.counterpartyCountCache) {
+        if (now - v.at >= this.counterpartyCountTtlMs) this.counterpartyCountCache.delete(k);
+      }
+      if (this.counterpartyCountCache.size >= this.counterpartyCountCacheMax) {
+        const oldest = this.counterpartyCountCache.keys().next().value;
+        if (oldest !== undefined) this.counterpartyCountCache.delete(oldest);
+      }
+    }
+    this.counterpartyCountCache.set(address, { at: now, value });
+    return value;
+  }
 
   private blockSummary(b: import("../types").StoredBlock) {
     return {

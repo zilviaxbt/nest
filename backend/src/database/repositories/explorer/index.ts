@@ -33,6 +33,7 @@ export type {
   IRelationshipRepository,
   IAddressRepository,
   ILabelRepository,
+  BlockWindowCounts,
   RelTxAgg,
   RelTransferAgg,
 } from "./IExplorerRepositories";
