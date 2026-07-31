@@ -36,7 +36,7 @@ function sanitizeCandles(candles: Candle[]): Candle[] {
     .filter((v) => Number.isFinite(v) && v > 0)
     .sort((a, b) => a - b);
   if (closes.length === 0) return [];
-  const median = closes[Math.floor(closes.length / 2)]!;
+  const median = closes[Math.floor(closes.length / 2)];
   const BAND = 50; // drop buckets whose body is >50x off the median
   const INTRABAR = 12; // clamp a single bucket's wick to 12x its body
   const lo = median / BAND;
@@ -88,7 +88,7 @@ function saneCloseForSpot(close: number, spotUsd: number | null): number | null 
 function medianOf(nums: number[]): number | null {
   if (nums.length === 0) return null;
   const s = [...nums].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)]!;
+  return s[Math.floor(s.length / 2)];
 }
 
 /** Prefer series whose median close is closest to live spot (and has enough points). */
@@ -794,7 +794,7 @@ export class AnalyticsService {
       let liquidityUsd = 0;
       let txns24h = 0;
       let lastTs = 0;
-      let primaryPool = poolDtos[0]!.address;
+      let primaryPool = poolDtos[0].address;
       let deepestLiq = -1;
       let priceChange24h: number | null = null;
 
@@ -1186,8 +1186,8 @@ export class AnalyticsService {
       priceUsd: spotUsd,
       priceNative: spotNative,
       windows: {
-        m5: fromSwap(shortWin.windows[0]!),
-        h1: fromSwap(shortWin.windows[1]!),
+        m5: fromSwap(shortWin.windows[0]),
+        h1: fromSwap(shortWin.windows[1]),
         h6: fromHourly(6 / 24),
         h24: {
           ...fromHourly(1),
@@ -1429,7 +1429,7 @@ export class AnalyticsService {
     limit: number,
     opts?: { from?: number; to?: number },
   ): Promise<{ interval: string; candles: Candle[] }> {
-    const sec = INTERVALS[interval] ?? INTERVALS["1h"]!;
+    const sec = INTERVALS[interval] ?? INTERVALS["1h"];
     const capped = Math.max(1, Math.min(limit, 1000));
     const to = opts?.to != null && Number.isFinite(opts.to) ? Math.floor(opts.to) : this.now();
     const from =

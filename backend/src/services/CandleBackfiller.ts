@@ -55,7 +55,7 @@ export class CandleBackfiller implements ILifecycle {
 
       let buckets = 0;
       for (let i = 0; i < pairs.length; i++) {
-        const pair = pairs[i]!;
+        const pair = pairs[i];
         for (const intervalSec of PERSISTED_CANDLE_INTERVALS) {
           const rows = await this.swaps.candles(pair, intervalSec, bounds.minTs, bounds.maxTs);
           if (rows.length === 0) continue;

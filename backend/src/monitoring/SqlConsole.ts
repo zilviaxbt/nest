@@ -290,7 +290,7 @@ export class SqlConsole {
     const sliced = truncated ? rawRows.slice(0, limit) : rawRows;
     const columns =
       sliced.length > 0
-        ? Object.keys(sliced[0]!)
+        ? Object.keys(sliced[0])
         : [];
     const rows = sliced.map((row) => {
       const out: Record<string, string | number | boolean | null> = {};

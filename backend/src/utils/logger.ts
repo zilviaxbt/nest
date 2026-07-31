@@ -59,7 +59,7 @@ export class ConsoleLogger implements ILogger {
     if (this.pretty) {
       const scope = this.scope ? ` [${this.scope}]` : "";
       const metaStr = meta && Object.keys(meta).length ? ` ${safeStringify(meta)}` : "";
-      // eslint-disable-next-line no-console
+       
       console.log(`${new Date().toISOString()} ${level.toUpperCase()}${scope} ${message}${metaStr}`);
       return;
     }
@@ -71,7 +71,7 @@ export class ConsoleLogger implements ILogger {
       msg: message,
       ...meta,
     };
-    // eslint-disable-next-line no-console
+     
     console.log(safeStringify(record));
   }
 }

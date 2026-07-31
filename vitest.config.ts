@@ -5,7 +5,11 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["**/*.test.ts", "**/*.spec.ts"],
-    exclude: ["**/node_modules/**", "**/._*", "**/.*/**"],
+    // backend/ is its own package with its own vitest version, tsconfig, and no
+    // "@" alias — its tests must run via `npm test` in backend/, not be swept
+    // into the web run under the wrong toolchain (the web count was silently
+    // inflated by them until this exclude).
+    exclude: ["**/node_modules/**", "**/._*", "**/.*/**", "backend/**"],
     // Redirects the JSON-backed stores away from the live ./data directory for
     // every test file, not just the ones that remember to. See vitest.setup.ts.
     setupFiles: ["./vitest.setup.ts"],

@@ -582,7 +582,7 @@ class PgTokenTransferRepository {
         else deltas.set(k, { token, address, delta });
       };
       for (const r of inserted) {
-        const amt = Number(r.amount as string);
+        const amt = Number(r.amount);
         add(r.token as string, r.to_addr as string, amt);
         add(r.token as string, r.from_addr as string, -amt);
       }
@@ -768,7 +768,7 @@ class PgContractCreationRepository {
         exec,
         "contract_creations",
         PgContractCreationRepository.COLS,
-        rows.map(PgContractCreationRepository.values),
+        rows.map((r) => PgContractCreationRepository.values(r)),
         PgContractCreationRepository.CONFLICT,
       ),
     );

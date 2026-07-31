@@ -18,7 +18,7 @@ export class AbiRegistry implements IAbiRegistry {
 
   public register(abiName: string, abi: AbiDefinition): void {
     // ethers accepts human-readable string ABIs or JSON fragment arrays.
-    const iface = new Interface(abi as string[]);
+    const iface = new Interface(abi);
 
     iface.forEachEvent((fragment) => {
       const topic = fragment.topicHash;

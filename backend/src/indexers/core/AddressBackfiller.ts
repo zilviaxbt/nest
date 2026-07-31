@@ -267,8 +267,8 @@ export class AddressBackfiller implements ILifecycle {
         }
       });
 
-      const min = blocks[0]!;
-      const max = blocks[blocks.length - 1]!;
+      const min = blocks[0];
+      const max = blocks[blocks.length - 1];
       await this.relationships!.aggregateRange(min, max);
 
       await this.writeStatus(a, {

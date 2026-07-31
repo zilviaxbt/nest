@@ -93,7 +93,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
       let archived = 0;
       for (let i = 0; i < pairAddrs.length; i++) {
         if (!this.running) return;
-        const pair = pairAddrs[i]!;
+        const pair = pairAddrs[i];
         const pairRow = await this.pairs.get(pair);
         const rows = await this.swaps.recentByPair(pair, 5000);
         const mapped = rows

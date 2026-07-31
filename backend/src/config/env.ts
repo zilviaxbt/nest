@@ -187,7 +187,7 @@ export function loadConfig(): LoadConfigResult {
   const config: AppConfig = {
     role,
     rpcUrl,
-    chainId: Number.isNaN(chainId as number) ? undefined : chainId,
+    chainId: Number.isNaN(chainId) ? undefined : chainId,
     port: parseInteger("PORT", 4000),
     apiWorkers: Math.max(1, parseInteger("API_WORKERS", 1)),
     apiRateLimitRpm: Math.max(0, parseInteger("API_RATE_LIMIT_RPM", 0)),

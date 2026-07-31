@@ -18,7 +18,7 @@ function cursorOf(req: Request): number | undefined {
   return Number.isNaN(raw) || raw < 0 ? undefined : raw;
 }
 
-function wrap(fn: (req: Request, res: Response) => Promise<unknown> | unknown) {
+function wrap(fn: (req: Request, res: Response) => unknown) {
   return (req: Request, res: Response, next: NextFunction): void => {
     Promise.resolve(fn(req, res)).catch(next);
   };

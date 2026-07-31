@@ -118,7 +118,7 @@ export class LaunchBackfiller implements ILifecycle {
 
       for (let i = 0; i < selected.length; i++) {
         if (!this.running) break;
-        const log = selected[i]!;
+        const log = selected[i];
         const decoded = this.decoder.decode(log);
         if (!decoded) continue;
         const ts = await this.client.getBlockTimestamp(log.blockNumber).catch(() => 0);

@@ -718,7 +718,7 @@ export class MetricsService {
     const status: BackfillTask["status"] =
       explorer.indexedBlock == null ? "pending" : explorer.synced ? "complete" : "running";
     return {
-      ...TASK_DEFS["explorer-ingestion"]!,
+      ...TASK_DEFS["explorer-ingestion"],
       id: "explorer-ingestion",
       status,
       progressPercent: explorer.synced ? 100 : explorer.backfillProgressPercent,
@@ -755,7 +755,7 @@ export class MetricsService {
     const status: BackfillTask["status"] =
       total === 0 ? "pending" : done ? "complete" : paused ? "pending" : "running";
     return {
-      ...TASK_DEFS["explorer-receipts"]!,
+      ...TASK_DEFS["explorer-receipts"],
       id: "explorer-receipts",
       status,
       progressPercent: explorer.receiptsEnrichedPercent,
@@ -782,7 +782,7 @@ export class MetricsService {
 
     const chainEta = this.chainIngestionEtaSec(indexer);
     const chainTask: BackfillTask = {
-      ...TASK_DEFS["chain-ingestion"]!,
+      ...TASK_DEFS["chain-ingestion"],
       id: "chain-ingestion",
       status:
         indexer.backfillComplete && indexer.synced
@@ -864,7 +864,7 @@ export class MetricsService {
     const byId = new Map(tasks.map((t) => [t.id, t]));
 
     if (!byId.has("token-listings")) {
-      const def = TASK_DEFS["token-listings"]!;
+      const def = TASK_DEFS["token-listings"];
       let status: BackfillTask["status"] = "pending";
       let detail: string | null = "Waiting for swap aggregates";
       if (database.tokenListings > 0) {

@@ -130,13 +130,13 @@ describe("CoreIndexer.decodeBlock", () => {
     expect(decoded.contractCreations).toHaveLength(1);
 
     // Method name resolved from real selector.
-    expect(decoded.transactions[0]!.methodName).toBe("transfer");
+    expect(decoded.transactions[0].methodName).toBe("transfer");
     // Mint flagged.
     const mint = decoded.tokenTransfers.find((t) => t.from === ZERO_ADDRESS);
     expect(mint?.isMint).toBe(1);
     // Contract creation captured with creator.
-    expect(decoded.contractCreations[0]!.address).toBe(NEW_CONTRACT);
-    expect(decoded.contractCreations[0]!.creator).toBe(WALLET_B);
+    expect(decoded.contractCreations[0].address).toBe(NEW_CONTRACT);
+    expect(decoded.contractCreations[0].creator).toBe(WALLET_B);
     // Raw logs always retained.
     expect(decoded.logs).toHaveLength(2);
     // Block aggregate token transfer count.

@@ -50,7 +50,8 @@ export class BlockscoutClient {
       if (cursor) {
         for (const [k, v] of Object.entries(cursor)) qs.set(k, String(v));
       }
-      const suffix = qs.toString() ? `?${qs}` : "";
+      const params = qs.toString();
+      const suffix = params ? `?${params}` : "";
       const data = await this.get<{
         items?: Array<{
           hash?: string;

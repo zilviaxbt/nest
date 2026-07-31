@@ -56,7 +56,7 @@ export class SupplyBackfiller implements ILifecycle {
     this.logger.info("Backfilling token total supply", { count: missing.length });
     let filled = 0;
     for (let i = 0; i < missing.length; i++) {
-      const token = missing[i]!;
+      const token = missing[i];
       if (!this.running) break;
       const ok = await waitWhileDexLiveLagHigh(
         () => this.running,
@@ -70,7 +70,7 @@ export class SupplyBackfiller implements ILifecycle {
       try {
         const totalSupply = await this.contracts.getTotalSupply(token.address);
         if (totalSupply !== "0") {
-          this.tokens.upsert({ ...token, totalSupply });
+          await this.tokens.upsert({ ...token, totalSupply });
           filled++;
         }
       } catch (err) {

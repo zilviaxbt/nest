@@ -109,7 +109,7 @@ export class ExplorerService {
     const transfers24h = inWindow.reduce((a, b) => a + b.tokenTransferCount, 0);
     const blockTimes: number[] = [];
     for (let i = 1; i < recentBlocks.length; i++) {
-      const dt = recentBlocks[i - 1]!.ts - recentBlocks[i]!.ts;
+      const dt = recentBlocks[i - 1].ts - recentBlocks[i].ts;
       if (dt > 0 && dt < 3600) blockTimes.push(dt);
     }
     const avgBlockTime = blockTimes.length
@@ -146,7 +146,7 @@ export class ExplorerService {
   public async listBlocks(limit: number, cursor?: number) {
     const blocks = await this.explorer.blocks.latest(limit + 1, cursor);
     const items = blocks.slice(0, limit).map((b) => this.blockSummary(b));
-    const nextCursor = blocks.length > limit ? blocks[limit - 1]!.number : undefined;
+    const nextCursor = blocks.length > limit ? blocks[limit - 1].number : undefined;
     return { items, cursor: nextCursor };
   }
 
@@ -170,7 +170,7 @@ export class ExplorerService {
   public async listTransactions(limit: number, cursor?: number) {
     const txs = await this.explorer.transactions.latest(limit + 1, cursor);
     const items = txs.slice(0, limit).map((t) => this.txSummary(t));
-    const nextCursor = txs.length > limit ? txs[limit - 1]!.blockNumber : undefined;
+    const nextCursor = txs.length > limit ? txs[limit - 1].blockNumber : undefined;
     return { items, cursor: nextCursor };
   }
 
@@ -267,14 +267,14 @@ export class ExplorerService {
       cursor ?? Number.MAX_SAFE_INTEGER,
     );
     const items = txs.slice(0, limit).map((t) => this.txSummary(t));
-    const nextCursor = txs.length > limit ? txs[limit - 1]!.blockNumber : undefined;
+    const nextCursor = txs.length > limit ? txs[limit - 1].blockNumber : undefined;
     return { items, cursor: nextCursor };
   }
 
   public async addressTransfers(address: string, limit: number, cursor?: number) {
     const rows = await this.explorer.tokenTransfers.byAddress(address, limit + 1, cursor ?? Number.MAX_SAFE_INTEGER);
     const items = rows.slice(0, limit).map((t) => this.transferDto(t));
-    const nextCursor = rows.length > limit ? rows[limit - 1]!.blockNumber : undefined;
+    const nextCursor = rows.length > limit ? rows[limit - 1].blockNumber : undefined;
     return { items, cursor: nextCursor };
   }
 
@@ -627,7 +627,7 @@ export class ExplorerService {
   public async tokenTransfers(address: string, limit: number, cursor?: number) {
     const rows = await this.explorer.tokenTransfers.byToken(address, limit + 1, cursor ?? Number.MAX_SAFE_INTEGER);
     const items = rows.slice(0, limit).map((t) => this.transferDto(t));
-    const nextCursor = rows.length > limit ? rows[limit - 1]!.blockNumber : undefined;
+    const nextCursor = rows.length > limit ? rows[limit - 1].blockNumber : undefined;
     return { items, cursor: nextCursor };
   }
 

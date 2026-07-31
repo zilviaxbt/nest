@@ -136,8 +136,8 @@ describe("FeeTierBackfiller", () => {
     await h.run();
 
     expect(h.upserted).toHaveLength(1);
-    expect(h.upserted[0]!.address).toBe("0xgood");
-    expect(h.upserted[0]!.feeTier).toBe(500);
+    expect(h.upserted[0].address).toBe("0xgood");
+    expect(h.upserted[0].feeTier).toBe(500);
   });
 
   it("reads the most recently traded pools first", async () => {

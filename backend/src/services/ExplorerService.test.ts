@@ -77,7 +77,7 @@ async function setup() {
   await agg.runOnce();
 
   // Seed a token metadata row so classification returns TOKEN.
-  env.repos.tokens.upsert({ address: TOKEN, symbol: "TKN", name: "Test Token", decimals: 18, totalSupply: "1000", firstSeenBlock: 50 });
+  await env.repos.tokens.upsert({ address: TOKEN, symbol: "TKN", name: "Test Token", decimals: 18, totalSupply: "1000", firstSeenBlock: 50 });
 
   const labels = new LabelService(env.explorer, env.repos.tokens, env.repos.pairs, env.repos.launches, 4663);
   const service = new ExplorerService(

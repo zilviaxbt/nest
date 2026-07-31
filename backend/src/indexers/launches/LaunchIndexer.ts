@@ -60,7 +60,7 @@ export class LaunchIndexer implements IEventHandler, ILifecycle {
       txHash: event.txHash,
       initialBuyAmount: String(event.args.initialBuyAmount ?? "0"),
     };
-    this.launches.upsert(launch);
+    await this.launches.upsert(launch);
     this.logger.debug("Launch indexed", { token, pool });
   }
 }

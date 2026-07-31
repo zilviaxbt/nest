@@ -63,9 +63,9 @@ export class SwapPruner implements ILifecycle {
     }
     this.running = true;
     this.logger.info("started", { retentionHours: this.retentionHours });
-    this.timer = setInterval(() => this.prune(), this.intervalMs);
+    this.timer = setInterval(() => void this.prune(), this.intervalMs);
     // Delay the first prune so it never competes with startup/backfill warm-up.
-    setTimeout(() => this.prune(), 5 * 60_000);
+    setTimeout(() => void this.prune(), 5 * 60_000);
   }
 
   public async stop(): Promise<void> {

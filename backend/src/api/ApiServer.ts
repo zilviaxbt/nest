@@ -196,7 +196,12 @@ export class ApiServer implements ILifecycle {
       const startedAt = Date.now();
       res.on("finish", () => {
         const pattern = req.route?.path ?? "";
-        const label = `${req.method} ${req.baseUrl}${pattern}` || `${req.method} ${req.path}`;
+        // Fall back to the raw path only when no route matched (404s, bare
+        // prefix hits) — the old `||` fallback could never fire, since the
+        // template above is non-empty even with an empty pattern.
+        const label = pattern
+          ? `${req.method} ${req.baseUrl}${pattern}`
+          : `${req.method} ${req.path}`;
         const status = res.statusCode;
         const durationMs = Date.now() - startedAt;
         this.metrics?.recordApiRequest(label, status, durationMs);
@@ -477,7 +482,7 @@ export class ApiServer implements ILifecycle {
     );
 
     r.get("/launches", this.wrap(async (req, res) => res.json(await this.analytics.launches(this.limit(req, 60, 200)))));
-    r.get("/launchpad-status", this.wrap(async (_req, res) => res.json(await this.analytics.launchpadStatus())));
+    r.get("/launchpad-status", this.wrap((_req, res) => res.json(this.analytics.launchpadStatus())));
 
     r.get("/trending", this.wrap(async (req, res) => {
       const pairs = await this.analytics.trending(this.limit(req, 50, 200));
@@ -532,9 +537,13 @@ export class ApiServer implements ILifecycle {
   }
 
   /** Wrap an async handler so thrown errors reach the error middleware. */
-  private wrap(fn: (req: Request, res: Response) => Promise<unknown>) {
+  private wrap(fn: (req: Request, res: Response) => unknown) {
     return (req: Request, res: Response, next: NextFunction): void => {
-      fn(req, res).catch(next);
+      // Promise.resolve so sync handlers (and their throws) route through the
+      // same error path as async ones.
+      Promise.resolve()
+        .then(() => fn(req, res))
+        .catch(next);
     };
   }
 
@@ -684,7 +693,7 @@ function forwardedForIp(req: Request, hops: number): string | null {
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
   if (chain.length === 0) return null;
-  return chain[Math.max(chain.length - hops, 0)]!.slice(0, MAX_IP_LENGTH);
+  return chain[Math.max(chain.length - hops, 0)].slice(0, MAX_IP_LENGTH);
 }
 
 /**

@@ -18,7 +18,7 @@ export async function mapWithConcurrency<T, R>(
     let processed = 0;
     while (cursor < items.length) {
       const index = cursor++;
-      results[index] = await fn(items[index] as T, index);
+      results[index] = await fn(items[index], index);
       // Yield periodically so Express can serve while dispatch does sync DB work.
       processed += 1;
       if (processed % 8 === 0) {

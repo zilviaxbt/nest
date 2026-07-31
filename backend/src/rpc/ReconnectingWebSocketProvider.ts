@@ -105,7 +105,7 @@ export class ReconnectingWebSocketProvider implements IBlockchainProvider {
     });
 
     // Hand ethers our pre-created socket. ethers manages the JSON-RPC framing.
-    const provider = new WebSocketProvider(() => socket as unknown as WebSocket);
+    const provider = new WebSocketProvider(() => socket);
     this.provider = provider;
 
     // Re-attach every block subscription to the new provider.

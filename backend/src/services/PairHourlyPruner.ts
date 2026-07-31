@@ -22,8 +22,8 @@ export class PairHourlyPruner implements ILifecycle {
     }
     this.running = true;
     this.logger.info("started", { retentionDays: this.retentionDays });
-    this.timer = setInterval(() => this.prune(), this.intervalMs);
-    setTimeout(() => this.prune(), 12 * 60_000);
+    this.timer = setInterval(() => void this.prune(), this.intervalMs);
+    setTimeout(() => void this.prune(), 12 * 60_000);
   }
 
   public async stop(): Promise<void> {

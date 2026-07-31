@@ -1,0 +1,44 @@
+# Gates every push: typecheck + lint + tests for both packages. The two jobs are
+# independent — the web app and backend/ are separate npm packages with separate
+# toolchains (different vitest majors, different tsconfigs), and neither suite
+# touches the network, Postgres, or Redis (vitest.setup.ts redirects the web
+# app's data dir; backend tests run on :memory: SQLite and fakes).
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Commands invoked directly rather than via package.json scripts so this
+      # workflow, not the dev scripts, owns the gate flags (--max-warnings=0).
+      - run: npx tsc --noEmit
+      - run: npx eslint app components lib blockchain swap shared middleware.ts --max-warnings=0
+      - run: npx vitest run
+
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test

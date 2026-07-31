@@ -58,7 +58,7 @@ export class TraderBackfiller implements ILifecycle {
 
       let deltas = 0;
       for (let i = 0; i < pairAddrs.length; i++) {
-        const pairAddr = pairAddrs[i]!;
+        const pairAddr = pairAddrs[i];
         const pair = await this.pairs.get(pairAddr);
         if (!pair) {
           this.tracker?.update("trader-stats", {

@@ -142,7 +142,7 @@ describe("SwapIndexer archived side", () => {
       event: v2({ amount0In: 0n, amount1In: 10n, amount0Out: 100n, amount1Out: 0n }),
     });
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.side).toBe("buy");
+    expect(rows[0].side).toBe("buy");
   });
 
   it("marks base entering the pool as a sell (V2, base = token0)", async () => {
@@ -151,7 +151,7 @@ describe("SwapIndexer archived side", () => {
       token1: WNATIVE,
       event: v2({ amount0In: 100n, amount1In: 0n, amount0Out: 0n, amount1Out: 10n }),
     });
-    expect(rows[0]!.side).toBe("sell");
+    expect(rows[0].side).toBe("sell");
   });
 
   it("tracks the base token when the pair is the other way round (V2, base = token1)", async () => {
@@ -160,14 +160,14 @@ describe("SwapIndexer archived side", () => {
       token1: BASE,
       event: v2({ amount0In: 10n, amount1In: 0n, amount0Out: 0n, amount1Out: 100n }),
     });
-    expect(buy[0]!.side).toBe("buy");
+    expect(buy[0].side).toBe("buy");
 
     const sell = await archive({
       token0: WNATIVE,
       token1: BASE,
       event: v2({ amount0In: 0n, amount1In: 100n, amount0Out: 10n, amount1Out: 0n }),
     });
-    expect(sell[0]!.side).toBe("sell");
+    expect(sell[0].side).toBe("sell");
   });
 
   it("reads V3's signed amounts (base = token0)", async () => {
@@ -177,14 +177,14 @@ describe("SwapIndexer archived side", () => {
       token1: WNATIVE,
       event: v3({ amount0: -100n, amount1: 10n }),
     });
-    expect(buy[0]!.side).toBe("buy");
+    expect(buy[0].side).toBe("buy");
 
     const sell = await archive({
       token0: BASE,
       token1: WNATIVE,
       event: v3({ amount0: 100n, amount1: -10n }),
     });
-    expect(sell[0]!.side).toBe("sell");
+    expect(sell[0].side).toBe("sell");
   });
 
   it("reads V3's signed amounts (base = token1)", async () => {
@@ -193,14 +193,14 @@ describe("SwapIndexer archived side", () => {
       token1: BASE,
       event: v3({ amount0: 10n, amount1: -100n }),
     });
-    expect(buy[0]!.side).toBe("buy");
+    expect(buy[0].side).toBe("buy");
 
     const sell = await archive({
       token0: WNATIVE,
       token1: BASE,
       event: v3({ amount0: -10n, amount1: 100n }),
     });
-    expect(sell[0]!.side).toBe("sell");
+    expect(sell[0].side).toBe("sell");
   });
 
   it("does not report every swap as a buy", async () => {
@@ -211,12 +211,12 @@ describe("SwapIndexer archived side", () => {
         token0: BASE,
         token1: WNATIVE,
         event: v2({ amount0In: 100n, amount1In: 0n, amount0Out: 0n, amount1Out: 10n }),
-      }))[0]!.side,
+      }))[0].side,
       (await archive({
         token0: BASE,
         token1: WNATIVE,
         event: v2({ amount0In: 0n, amount1In: 10n, amount0Out: 100n, amount1Out: 0n }),
-      }))[0]!.side,
+      }))[0].side,
     ];
     expect(sides).toEqual(["sell", "buy"]);
   });
@@ -228,7 +228,7 @@ describe("SwapIndexer archived side", () => {
       event: v2({ amount0In: 100n, amount1In: 0n, amount0Out: 0n, amount1Out: 10n }),
       wrappedNative: "",
     });
-    expect(rows[0]!.side).toBe("sell");
+    expect(rows[0].side).toBe("sell");
   });
 
   /**
