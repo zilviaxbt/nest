@@ -159,6 +159,55 @@ CREATE TABLE IF NOT EXISTS nft_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_nft_tokens_owner ON nft_tokens(owner, last_block DESC);
 
+-- ERC-1155 transfer legs: TransferSingle is one row (transfer_index 0); a
+-- TransferBatch expands to one row per (id, value), transfer_index keeping the
+-- PK unique. token_id/amount are TEXT: both are uint256.
+CREATE TABLE IF NOT EXISTS nft_1155_transfers (
+  tx_hash        TEXT NOT NULL,
+  log_index      INTEGER NOT NULL,
+  transfer_index INTEGER NOT NULL,
+  block_number   BIGINT NOT NULL,
+  ts             BIGINT NOT NULL,
+  contract       TEXT NOT NULL,
+  token_id       TEXT NOT NULL,
+  from_addr      TEXT NOT NULL,
+  to_addr        TEXT NOT NULL,
+  amount         TEXT NOT NULL DEFAULT '0',
+  PRIMARY KEY (tx_hash, log_index, transfer_index)
+);
+CREATE INDEX IF NOT EXISTS idx_nft1155_tr_contract_block ON nft_1155_transfers(contract, block_number DESC);
+CREATE INDEX IF NOT EXISTS idx_nft1155_tr_token ON nft_1155_transfers(contract, token_id);
+
+-- ERC-1155 balances are ADDITIVE (amount deltas from genuinely-new transfer
+-- legs only), NOT latest-wins like nft_tokens — replaying a delta would
+-- double-count, so the insert-reports-new guard feeds them. amount is a raw
+-- signed decimal-string sum: order-independent, so the backward backfill walk
+-- may leave it transiently negative until the matching mint lands. Reads
+-- clamp/hide non-positive amounts.
+CREATE TABLE IF NOT EXISTS nft_1155_balances (
+  contract        TEXT NOT NULL,
+  token_id        TEXT NOT NULL,
+  owner           TEXT NOT NULL,
+  amount          TEXT NOT NULL DEFAULT '0',
+  last_block      BIGINT NOT NULL DEFAULT 0,
+  last_log_index  INTEGER NOT NULL DEFAULT 0,
+  last_ts         BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (contract, token_id, owner)
+);
+CREATE INDEX IF NOT EXISTS idx_nft1155_bal_owner ON nft_1155_balances(owner, last_block DESC);
+
+-- Per-token ERC-1155 metadata cache (uri(id) with the {id} substitution
+-- applied, lazily resolved on read). Separate from balances so metadata is
+-- written once per token, not duplicated per owner.
+CREATE TABLE IF NOT EXISTS nft_1155_tokens (
+  contract            TEXT NOT NULL,
+  token_id            TEXT NOT NULL,
+  token_uri           TEXT,
+  image_url           TEXT,
+  metadata_fetched_ts BIGINT,
+  PRIMARY KEY (contract, token_id)
+);
+
 CREATE TABLE IF NOT EXISTS native_transfers (
   tx_hash       TEXT PRIMARY KEY,
   block_number  BIGINT NOT NULL,

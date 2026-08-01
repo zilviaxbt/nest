@@ -129,7 +129,10 @@ export const explorerClient = {
     get<ExplorerGraphResponse>(`/addresses/${encodeURIComponent(address)}/graph${qs({ direction, limit: maxNodes })}`, 10),
 
   getToken: (address: string) => get<TokenDetail>(`/tokens/${encodeURIComponent(address)}`, 15),
-  tokenTransfers: (address: string, limit = 25, cursor?: number) =>
+  // cursor: prefer the composite `nextCursor` string from the previous page
+  // (paged tuple-exact through same-block bursts); the legacy bare block
+  // number keeps working against every backend.
+  tokenTransfers: (address: string, limit = 25, cursor?: number | string) =>
     get<Paginated<TransferDto>>(`/tokens/${encodeURIComponent(address)}/transfers${qs({ limit, cursor })}`, 5),
   tokenHolders: (address: string, limit = 50) =>
     get<HoldersResponse>(`/tokens/${encodeURIComponent(address)}/holders${qs({ limit })}`, 15),
@@ -144,7 +147,8 @@ export const explorerClient = {
   // predate the endpoint — callers fall back to ERC-20 rendering on null.
   nftCollection: (address: string) =>
     get<NftCollectionDetail>(`/nft-collections/${encodeURIComponent(address)}`, 15),
-  nftCollectionTransfers: (address: string, limit = 25, cursor?: number) =>
+  // Same composite-cursor idiom as tokenTransfers.
+  nftCollectionTransfers: (address: string, limit = 25, cursor?: number | string) =>
     get<Paginated<NftTransferDto>>(`/nft-collections/${encodeURIComponent(address)}/transfers${qs({ limit, cursor })}`, 5),
 
   getContract: (address: string) => get<ContractDetail>(`/contracts/${encodeURIComponent(address)}`, 30),

@@ -18,6 +18,18 @@ function cursorOf(req: Request): number | undefined {
   return Number.isNaN(raw) || raw < 0 ? undefined : raw;
 }
 
+/**
+ * Transfer-list cursor: the legacy bare block number OR the opaque composite
+ * `"<block>:<logIndex>"` the transfer listings hand out as `nextCursor`.
+ * Anything else reads as "no cursor" (first page) — same permissiveness as
+ * {@link cursorOf}, and the service re-validates the parse.
+ */
+const TRANSFER_CURSOR_RE = /^\d{1,15}(?::\d{1,9})?$/;
+function transferCursorOf(req: Request): string | undefined {
+  const raw = String(req.query.cursor ?? "").trim();
+  return TRANSFER_CURSOR_RE.test(raw) ? raw : undefined;
+}
+
 function wrap(fn: (req: Request, res: Response) => unknown) {
   return (req: Request, res: Response, next: NextFunction): void => {
     Promise.resolve(fn(req, res)).catch(next);
@@ -166,10 +178,12 @@ export function createExplorerRouter(
     return res.json(token);
   }));
 
+  // Composite (block:logIndex) cursor accepted alongside the legacy bare block
+  // number; responses carry both `cursor` (legacy) and `nextCursor` (composite).
   r.get("/tokens/:address/transfers", wrap(async (req, res) => {
     const a = requireAddress(req, res);
     if (!a) return;
-    res.json(await service.tokenTransfers(a, limitOf(req, 25, 100), cursorOf(req)));
+    res.json(await service.tokenTransfers(a, limitOf(req, 25, 100), transferCursorOf(req)));
   }));
 
   r.get("/tokens/:address/holders", wrap(async (req, res) => {
@@ -201,10 +215,11 @@ export function createExplorerRouter(
     return res.json(c);
   }));
 
+  // Same composite-cursor idiom as /tokens/:address/transfers.
   r.get("/nft-collections/:address/transfers", wrap(async (req, res) => {
     const a = requireAddress(req, res);
     if (!a) return;
-    res.json(await service.nftCollectionTransfers(a, limitOf(req, 25, 100), cursorOf(req)));
+    res.json(await service.nftCollectionTransfers(a, limitOf(req, 25, 100), transferCursorOf(req)));
   }));
 
   r.get("/contracts/:address", wrap(async (req, res) => {

@@ -13,6 +13,7 @@ import type {
   GraphEdge,
   GraphFilters,
   GraphNode,
+  StoredNft1155Balance,
   StoredNftToken,
   StoredNftTransfer,
   StoredTokenTransfer,
@@ -45,7 +46,10 @@ const ERC721 = new Interface([
   "function symbol() view returns (string)",
 ]);
 
-/** Max NFT tokenURI resolutions per request — lazy, bounded, fail-soft. */
+/** ERC-1155 metadata reader (uri(id); see {@link substitute1155Id}). */
+const ERC1155 = new Interface(["function uri(uint256 id) view returns (string)"]);
+
+/** Max NFT tokenURI/uri(id) resolutions per request PER STANDARD — lazy, bounded, fail-soft. */
 const NFT_METADATA_BATCH = 12;
 /** Re-attempt a failed/empty tokenURI resolution after this many seconds. */
 const NFT_METADATA_RETRY_SEC = 86_400;
@@ -56,13 +60,53 @@ const NFT_URI_MAX_LEN = 2048;
 export interface NftItem {
   contract: string;
   tokenId: string;
-  standard: "erc721";
+  standard: "erc721" | "erc1155";
   name: string | null;
   symbol: string | null;
   tokenUri: string | null;
   /** Display-ready URL (ipfs:// rewritten to the gateway) or null when unresolved. */
   imageUrl: string | null;
   acquiredTs: number | null;
+  /** Quantity held — ERC-1155 only (fungible amounts); ERC-721 items omit it. */
+  amount?: string;
+}
+
+/**
+ * The ERC-1155 metadata `{id}` substitution (EIP-1155 spec): clients MUST
+ * replace `{id}` in the uri(id) result with the token id as 64 lowercase hex
+ * characters, zero-padded, WITHOUT a 0x prefix. Applied before any URI
+ * rewriting so the substituted URL is what gets cached and displayed.
+ */
+export function substitute1155Id(uri: string, tokenId: string): string {
+  if (!uri.includes("{id}")) return uri;
+  try {
+    const hex = BigInt(tokenId).toString(16).toLowerCase().padStart(64, "0");
+    return uri.split("{id}").join(hex);
+  } catch {
+    return uri;
+  }
+}
+
+/**
+ * Parse a transfers-list cursor: either the legacy bare block number (kept
+ * working — logIndex 0 makes the tuple query behave exactly like
+ * `block_number < b`) or the composite opaque `"<block>:<logIndex>"` string
+ * that {@link ExplorerService.tokenTransfers} hands out as `nextCursor`.
+ * Invalid input reads as "no cursor" (first page), never an error.
+ */
+export function parseTransferCursor(
+  cursor: number | string | undefined,
+): { block: number; logIndex: number } | undefined {
+  if (cursor === undefined) return undefined;
+  if (typeof cursor === "number") {
+    return Number.isFinite(cursor) && cursor >= 0 ? { block: cursor, logIndex: 0 } : undefined;
+  }
+  const m = /^(\d+)(?::(\d+))?$/.exec(cursor.trim());
+  if (!m) return undefined;
+  const block = Number(m[1]);
+  const logIndex = m[2] !== undefined ? Number(m[2]) : 0;
+  if (!Number.isSafeInteger(block) || !Number.isSafeInteger(logIndex)) return undefined;
+  return { block, logIndex };
 }
 
 /**
@@ -764,11 +808,30 @@ export class ExplorerService {
     };
   }
 
-  public async tokenTransfers(address: string, limit: number, cursor?: number) {
-    const rows = await this.explorer.tokenTransfers.byToken(address, limit + 1, cursor ?? Number.MAX_SAFE_INTEGER);
+  /**
+   * A token's transfers, newest first, paged by a composite (block, logIndex)
+   * tuple so a single block holding more transfers than one page (mint bursts)
+   * pages through completely instead of skipping the block's remainder. The
+   * request accepts the legacy bare block number OR the opaque
+   * `"<block>:<logIndex>"` string; the response carries BOTH the legacy
+   * `cursor` (block number, additive-contract compatibility) and the composite
+   * `nextCursor` new clients should prefer.
+   */
+  public async tokenTransfers(address: string, limit: number, cursor?: number | string) {
+    const c = parseTransferCursor(cursor);
+    const rows = await this.explorer.tokenTransfers.byToken(
+      address,
+      limit + 1,
+      c?.block ?? Number.MAX_SAFE_INTEGER,
+      c?.logIndex ?? 0,
+    );
     const items = rows.slice(0, limit).map((t) => this.transferDto(t));
-    const nextCursor = rows.length > limit ? rows[limit - 1].blockNumber : undefined;
-    return { items, cursor: nextCursor };
+    const last = rows.length > limit ? rows[limit - 1] : undefined;
+    return {
+      items,
+      cursor: last?.blockNumber,
+      nextCursor: last ? `${last.blockNumber}:${last.logIndex}` : undefined,
+    };
   }
 
   public async tokenHolders(address: string, limit: number) {
@@ -804,77 +867,150 @@ export class ExplorerService {
   }
 
   /**
-   * A wallet's ERC-721 tokens, newest-acquired first, per the shared DTO
-   * contract: `{ items: NftItem[], total: number }`. Metadata (tokenURI → image)
-   * is resolved lazily for at most {@link NFT_METADATA_BATCH} tokens per request
-   * and cached in nft_tokens, so galleries warm up as they are viewed without
-   * ever stampeding the RPC.
+   * A wallet's NFTs — ERC-721 ownership rows MERGED with positive ERC-1155
+   * balances — newest-acquired first, per the shared DTO contract:
+   * `{ items: NftItem[], total: number }`. 1155 items carry the additive
+   * `standard: "erc1155"` + `amount` fields; 721 items omit `amount`.
+   *
+   * Paging: both sources are fetched to `offset + limit` depth and merge-sorted
+   * by (lastBlock, lastLogIndex) before slicing — a single offset cannot be
+   * split across two independently-ordered listings. Depth is bounded by the
+   * route caps (limit ≤ 100, offset ≤ 10k) and the rows are narrow.
+   *
+   * Metadata (tokenURI / uri(id) → image) is resolved lazily for at most
+   * {@link NFT_METADATA_BATCH} tokens per standard per request and cached, so
+   * galleries warm up as they are viewed without ever stampeding the RPC.
    */
   public async addressNfts(address: string, limit: number, offset = 0): Promise<{ items: NftItem[]; total: number }> {
     if (!this.nftEnabled) return { items: [], total: 0 };
     const a = address.toLowerCase();
-    const [rows, total] = await Promise.all([
-      this.explorer.nft.tokensByOwner(a, limit, offset),
+    const depth = offset + limit;
+    const [rows721, rows1155, count721, count1155] = await Promise.all([
+      this.explorer.nft.tokensByOwner(a, depth, 0),
+      this.explorer.nft.holdings1155ByOwner(a, depth, 0),
       this.explorer.nft.countByOwner(a),
+      this.explorer.nft.count1155ByOwner(a),
     ]);
-    const resolved = await this.resolveNftMetadata(rows);
-    const contracts = [...new Set(resolved.map((t) => t.contract))];
+
+    type MergedRow =
+      | { standard: "erc721"; row: StoredNftToken }
+      | { standard: "erc1155"; row: StoredNft1155Balance };
+    const merged: MergedRow[] = [
+      ...rows721.map((row) => ({ standard: "erc721" as const, row })),
+      ...rows1155.map((row) => ({ standard: "erc1155" as const, row })),
+    ];
+    merged.sort(
+      (x, y) =>
+        y.row.lastBlock - x.row.lastBlock || y.row.lastLogIndex - x.row.lastLogIndex,
+    );
+    const page = merged.slice(offset, offset + limit);
+
+    // Lazy metadata for just the served page, per standard.
+    const page721 = page.filter((m): m is Extract<MergedRow, { standard: "erc721" }> => m.standard === "erc721");
+    const page1155 = page.filter((m): m is Extract<MergedRow, { standard: "erc1155" }> => m.standard === "erc1155");
+    const resolved721 = await this.resolveNftMetadata(page721.map((m) => m.row));
+    const meta721 = new Map(resolved721.map((t) => [`${t.contract}|${t.tokenId}`, t]));
+    const meta1155 = await this.resolve1155Metadata(page1155.map((m) => m.row));
+
+    const contracts = [...new Set(page.map((m) => m.row.contract))];
     const metaByContract = new Map(
       await Promise.all(
         contracts.map(async (c) => [c, await this.nftCollectionMeta(c)] as const),
       ),
     );
-    const items: NftItem[] = resolved.map((t) => {
-      const meta = metaByContract.get(t.contract);
+
+    const items: NftItem[] = page.map((m) => {
+      const meta = metaByContract.get(m.row.contract);
+      const key = `${m.row.contract}|${m.row.tokenId}`;
+      if (m.standard === "erc721") {
+        const t = meta721.get(key) ?? m.row;
+        return {
+          contract: t.contract,
+          tokenId: t.tokenId,
+          standard: "erc721" as const,
+          name: meta?.name ?? null,
+          symbol: meta?.symbol ?? null,
+          tokenUri: t.tokenUri,
+          imageUrl: t.imageUrl,
+          acquiredTs: t.lastTs || null,
+        };
+      }
+      const u = meta1155.get(key);
       return {
-        contract: t.contract,
-        tokenId: t.tokenId,
-        standard: "erc721",
+        contract: m.row.contract,
+        tokenId: m.row.tokenId,
+        standard: "erc1155" as const,
         name: meta?.name ?? null,
         symbol: meta?.symbol ?? null,
-        tokenUri: t.tokenUri,
-        imageUrl: t.imageUrl,
-        acquiredTs: t.lastTs || null,
+        tokenUri: u?.tokenUri ?? m.row.tokenUri,
+        imageUrl: u?.imageUrl ?? m.row.imageUrl,
+        acquiredTs: m.row.lastTs || null,
+        amount: m.row.amount,
       };
     });
-    return { items, total };
+    return { items, total: count721 + count1155 };
   }
 
-  /** Collection overview: counts from the index + name/symbol (cached reads). */
+  /**
+   * Collection overview: counts from the index + name/symbol (cached reads).
+   * Covers both standards; `standard` (additive field) reports which one the
+   * contract indexes as — ERC-721 wins for the rare dual-standard contract,
+   * matching {@link getContract}'s tokenStandard precedence. Dual-standard
+   * counts are summed (display figures; an owner holding under both standards
+   * counts once per standard — accepted display skew, not accounting).
+   */
   public async nftCollection(contract: string) {
     if (!this.nftEnabled) return null;
     const a = contract.toLowerCase();
-    const stats = await this.explorer.nft.collectionStats(a);
-    if (stats.tokenCount === 0 && stats.transferCount === 0) return null;
+    const [s721, s1155] = await Promise.all([
+      this.explorer.nft.collectionStats(a),
+      this.explorer.nft.collection1155Stats(a),
+    ]);
+    const has721 = s721.tokenCount > 0 || s721.transferCount > 0;
+    const has1155 = s1155.tokenCount > 0 || s1155.transferCount > 0;
+    if (!has721 && !has1155) return null;
     const meta = await this.nftCollectionMeta(a);
     return {
       contract: a,
       name: meta.name,
       symbol: meta.symbol,
-      holderCount: stats.holderCount,
-      tokenCount: stats.tokenCount,
-      transferCount: stats.transferCount,
+      standard: has721 ? ("erc721" as const) : ("erc1155" as const),
+      holderCount: s721.holderCount + s1155.holderCount,
+      tokenCount: s721.tokenCount + s1155.tokenCount,
+      transferCount: s721.transferCount + s1155.transferCount,
     };
   }
 
   /**
-   * A collection's transfers, newest first (same cursor idiom as
-   * tokenTransfers — including its known wart: the cursor is a bare block
-   * number with `block_number < cursor` semantics, so a single block holding
-   * more transfers than one page (mint bursts) skips the block's remainder on
-   * the next page. Fix is a composite (block, logIndex) cursor, to be applied
-   * to BOTH transfer listings together so the pagination idiom stays uniform.
+   * A collection's ERC-721 transfers, newest first, paged by the same
+   * composite (block, logIndex) tuple as {@link tokenTransfers} — the two
+   * transfer listings share one pagination idiom, so a mint burst that packs
+   * more transfers than a page into one block pages through completely.
+   * Accepts the legacy bare block cursor; responds with legacy `cursor` AND
+   * the composite `nextCursor` new clients should prefer.
    */
-  public async nftCollectionTransfers(contract: string, limit: number, cursor?: number) {
-    if (!this.nftEnabled) return { items: [], cursor: undefined as number | undefined };
+  public async nftCollectionTransfers(contract: string, limit: number, cursor?: number | string) {
+    if (!this.nftEnabled) {
+      return {
+        items: [],
+        cursor: undefined as number | undefined,
+        nextCursor: undefined as string | undefined,
+      };
+    }
+    const c = parseTransferCursor(cursor);
     const rows = await this.explorer.nft.transfersByContract(
       contract,
       limit + 1,
-      cursor ?? Number.MAX_SAFE_INTEGER,
+      c?.block ?? Number.MAX_SAFE_INTEGER,
+      c?.logIndex ?? 0,
     );
     const items = rows.slice(0, limit).map((t) => this.nftTransferDto(t));
-    const nextCursor = rows.length > limit ? rows[limit - 1].blockNumber : undefined;
-    return { items, cursor: nextCursor };
+    const last = rows.length > limit ? rows[limit - 1] : undefined;
+    return {
+      items,
+      cursor: last?.blockNumber,
+      nextCursor: last ? `${last.blockNumber}:${last.logIndex}` : undefined,
+    };
   }
 
   private nftTransferDto(t: StoredNftTransfer) {
@@ -944,6 +1080,59 @@ export class ExplorerService {
     });
   }
 
+  /**
+   * ERC-1155 twin of {@link resolveNftMetadata}: uri(id) with the spec's
+   * hex-padded `{id}` substitution applied, one bounded batch per request,
+   * fail-soft per token with the attempt stamped in the per-token cache
+   * (nft_1155_tokens) so dead contracts are not re-called on every view.
+   * Returns resolved values keyed by `contract|tokenId` for the whole page
+   * (cached rows included via their joined columns on the balance row).
+   */
+  private async resolve1155Metadata(
+    rows: StoredNft1155Balance[],
+  ): Promise<Map<string, { tokenUri: string | null; imageUrl: string | null }>> {
+    const out = new Map<string, { tokenUri: string | null; imageUrl: string | null }>();
+    const now = Math.floor(Date.now() / 1000);
+    const seen = new Set<string>();
+    const pending: StoredNft1155Balance[] = [];
+    for (const t of rows) {
+      const key = `${t.contract}|${t.tokenId}`;
+      if (seen.has(key)) continue; // metadata is per token — resolve each once
+      seen.add(key);
+      if (
+        t.tokenUri === null &&
+        (t.metadataFetchedTs === null || now - t.metadataFetchedTs > NFT_METADATA_RETRY_SEC)
+      ) {
+        pending.push(t);
+      }
+    }
+    const batch = pending.slice(0, NFT_METADATA_BATCH);
+    await Promise.all(
+      batch.map(async (t) => {
+        let tokenUri: string | null = null;
+        let imageUrl: string | null = null;
+        try {
+          const res = await this.client.call(
+            t.contract,
+            ERC1155.encodeFunctionData("uri", [BigInt(t.tokenId)]),
+          );
+          const raw = ERC1155.decodeFunctionResult("uri", res)[0] as string;
+          ({ tokenUri, imageUrl } = resolveNftUris(substitute1155Id(String(raw), t.tokenId)));
+        } catch {
+          // fail-soft: stamp the attempt below so this token is not re-called
+          // on every page view; it retries after NFT_METADATA_RETRY_SEC.
+        }
+        try {
+          await this.explorer.nft.set1155Metadata(t.contract, t.tokenId, tokenUri, imageUrl, now);
+        } catch {
+          // cache write is best-effort; the response below still carries the value
+        }
+        out.set(`${t.contract}|${t.tokenId}`, { tokenUri, imageUrl });
+      }),
+    );
+    return out;
+  }
+
   /** Collection name/symbol: tokens table first, then cached on-chain reads. */
   private async nftCollectionMeta(contract: string): Promise<{ name: string | null; symbol: string | null }> {
     const hit = this.nftCollectionMetaCache.get(contract);
@@ -996,11 +1185,16 @@ export class ExplorerService {
     ]);
     const token = await this.tokens.get(a);
     const pair = await this.pairs.get(a);
-    // ERC-721 activity in the NFT index outranks the ERC-20 tokens table: a
-    // collection whose Transfer(…, tokenId) logs we indexed is an NFT contract
-    // even when something also recorded it as a "token".
-    const isNftContract = this.nftEnabled && (await this.explorer.nft.hasActivity(a));
-    if (!creation && !stat?.isContract && !token && !pair && !isNftContract) return null;
+    // NFT activity in the NFT index outranks the ERC-20 tokens table: a
+    // collection whose Transfer(…, tokenId) / TransferSingle logs we indexed
+    // is an NFT contract even when something also recorded it as a "token".
+    // ERC-721 wins for the rare dual-standard contract (matches nftCollection).
+    const is721Contract = this.nftEnabled && (await this.explorer.nft.hasActivity(a));
+    const is1155Contract =
+      this.nftEnabled && !is721Contract && (await this.explorer.nft.has1155Activity(a));
+    if (!creation && !stat?.isContract && !token && !pair && !is721Contract && !is1155Contract) {
+      return null;
+    }
     return {
       address: a,
       entityType: entity.type,
@@ -1010,7 +1204,7 @@ export class ExplorerService {
       bytecodeHash: creation?.bytecodeHash ?? null,
       isProxy: Boolean(creation?.isProxy),
       implementation: creation?.implementation ?? null,
-      tokenStandard: isNftContract ? "ERC-721" : token ? "ERC-20" : null,
+      tokenStandard: is721Contract ? "ERC-721" : is1155Contract ? "ERC-1155" : token ? "ERC-20" : null,
       isPool: Boolean(pair),
       labels,
       verified: false,

@@ -86,7 +86,11 @@ export function Skeleton({ className }: { className?: string }) {
   return <div className={cn("animate-pulse rounded bg-muted/50", className)} />;
 }
 
-/** Cursor-based pagination controls (server-friendly links). */
+/**
+ * Cursor-based pagination controls (server-friendly links). Cursors may be
+ * numbers (legacy block cursors) or opaque composite strings ("block:logIndex")
+ * from the transfer listings' `nextCursor`.
+ */
 export function CursorPager({
   basePath,
   nextCursor,
@@ -94,11 +98,11 @@ export function CursorPager({
   extraParams = {},
 }: {
   basePath: string;
-  nextCursor?: number | null;
-  prevCursor?: number | null;
+  nextCursor?: number | string | null;
+  prevCursor?: number | string | null;
   extraParams?: Record<string, string | number | undefined>;
 }) {
-  const build = (cursor?: number | null) => {
+  const build = (cursor?: number | string | null) => {
     const sp = new URLSearchParams();
     for (const [k, v] of Object.entries(extraParams)) if (v != null && v !== "") sp.set(k, String(v));
     if (cursor != null) sp.set("cursor", String(cursor));

@@ -13,6 +13,7 @@ import type {
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
+  StoredNft1155Transfer,
   StoredNftTransfer,
   StoredTokenTransfer,
   StoredTransaction,
@@ -25,9 +26,13 @@ import {
   APPROVAL_TOPIC,
   bytecodeHash,
   DEAD_ADDRESS,
+  decode1155Batch,
+  decode1155Single,
   decodeUint,
   detectMinimalProxy,
   KNOWN_SELECTORS,
+  TRANSFER_BATCH_TOPIC,
+  TRANSFER_SINGLE_TOPIC,
   TRANSFER_TOPIC,
   ZERO_ADDRESS,
 } from "./decode";
@@ -66,8 +71,9 @@ export interface CoreIndexerConfig {
   readonly resolveBytecode: boolean;
   /**
    * Emit nft_transfers + nft_tokens ownership rows for 4-topic (ERC-721)
-   * Transfer logs. Kill switch (EXPLORER_NFT_ENABLED); the raw log row is
-   * stored either way.
+   * Transfer logs, and nft_1155_transfers + additive nft_1155_balances for
+   * TransferSingle/TransferBatch logs. Kill switch (EXPLORER_NFT_ENABLED); the
+   * raw log rows are stored either way.
    */
   readonly nftEnabled?: boolean;
   /**
@@ -97,6 +103,7 @@ export interface DecodedBlock {
   logs: StoredLog[];
   tokenTransfers: StoredTokenTransfer[];
   nftTransfers: StoredNftTransfer[];
+  nft1155Transfers: StoredNft1155Transfer[];
   nativeTransfers: StoredNativeTransfer[];
   contractCreations: StoredContractCreation[];
 }
@@ -748,6 +755,7 @@ export class CoreIndexer implements ILifecycle {
     const logs: StoredLog[] = [];
     const tokenTransfers: StoredTokenTransfer[] = [];
     const nftTransfers: StoredNftTransfer[] = [];
+    const nft1155Transfers: StoredNft1155Transfer[] = [];
     const nativeTransfers: StoredNativeTransfer[] = [];
     const contractCreations: StoredContractCreation[] = [];
 
@@ -825,10 +833,57 @@ export class CoreIndexer implements ILifecycle {
                 });
               }
             }
+          } else if (topic0 === TRANSFER_SINGLE_TOPIC || topic0 === TRANSFER_BATCH_TOPIC) {
+            // ERC-1155: operator/from/to are indexed; ids and values live in
+            // DATA. A batch expands to one row per (id, value) with a
+            // transfer_index so the (tx, log, leg) PK stays unique. Malformed
+            // data decodes to null and records nothing beyond the raw log row.
+            const isSingle = topic0 === TRANSFER_SINGLE_TOPIC;
+            eventName = isSingle ? "TransferSingle" : "TransferBatch";
+            const operator = addressFromTopic(topics[1]);
+            const tFrom = addressFromTopic(topics[2]);
+            const tTo = addressFromTopic(topics[3]);
+            if (operator && tFrom && tTo) {
+              const single = isSingle ? decode1155Single(log.data) : null;
+              const legs = isSingle ? (single ? [single] : null) : decode1155Batch(log.data);
+              if (legs) {
+                decodedJson = JSON.stringify(
+                  isSingle
+                    ? { operator, from: tFrom, to: tTo, tokenId: legs[0].tokenId, amount: legs[0].amount }
+                    : {
+                        operator,
+                        from: tFrom,
+                        to: tTo,
+                        tokenIds: legs.map((l) => l.tokenId),
+                        amounts: legs.map((l) => l.amount),
+                      },
+                );
+                if (this.config.nftEnabled) {
+                  for (let i = 0; i < legs.length; i++) {
+                    nft1155Transfers.push({
+                      txHash: tx.hash.toLowerCase(),
+                      logIndex: log.index,
+                      transferIndex: i,
+                      blockNumber: block.number,
+                      ts,
+                      contract: log.address.toLowerCase(),
+                      tokenId: legs[i].tokenId,
+                      from: tFrom,
+                      to: tTo,
+                      amount: legs[i].amount,
+                    });
+                  }
+                }
+              }
+            }
           } else if (topic0 === APPROVAL_TOPIC) {
             eventName = "Approval";
           }
 
+          const decoderFamily =
+            topic0 === TRANSFER_SINGLE_TOPIC || topic0 === TRANSFER_BATCH_TOPIC
+              ? "erc1155"
+              : "erc20";
           logs.push({
             txHash: tx.hash.toLowerCase(),
             logIndex: log.index,
@@ -842,7 +897,7 @@ export class CoreIndexer implements ILifecycle {
             data: log.data,
             eventName,
             decoded: decodedJson,
-            decoder: eventName ? `erc20@v${EXPLORER_DECODER_VERSION}` : null,
+            decoder: eventName ? `${decoderFamily}@v${EXPLORER_DECODER_VERSION}` : null,
           });
         }
       }
@@ -933,6 +988,7 @@ export class CoreIndexer implements ILifecycle {
       logs,
       tokenTransfers,
       nftTransfers,
+      nft1155Transfers,
       nativeTransfers,
       contractCreations,
     };
@@ -1022,6 +1078,7 @@ export class CoreIndexer implements ILifecycle {
     const allLogs: StoredLog[] = [];
     const allTransfers: StoredTokenTransfer[] = [];
     const allNft: StoredNftTransfer[] = [];
+    const allNft1155: StoredNft1155Transfer[] = [];
     const allNative: StoredNativeTransfer[] = [];
     const allCc: StoredContractCreation[] = [];
 
@@ -1058,6 +1115,7 @@ export class CoreIndexer implements ILifecycle {
       for (const l of d.logs) allLogs.push(l);
       for (const t of d.tokenTransfers) allTransfers.push(t);
       for (const n of d.nftTransfers) allNft.push(n);
+      for (const n of d.nft1155Transfers) allNft1155.push(n);
       for (const nt of d.nativeTransfers) allNative.push(nt);
       for (const cc of d.contractCreations) allCc.push(cc);
 
@@ -1081,6 +1139,15 @@ export class CoreIndexer implements ILifecycle {
     await repos.logs.upsertMany(allLogs);
     await repos.tokenTransfers.upsertMany(allTransfers);
     await repos.nft.upsertTransfers(allNft);
+    const res1155 = await repos.nft.upsert1155Transfers(allNft1155);
+    if (res1155.negativeBalances > 0) {
+      // The live path is forward-ordered, so a negative additive balance here
+      // means genuinely bad transfer data (a contract moving more than it
+      // minted). Never a throw — the raw sum is stored and reads clamp it.
+      this.logger.warn("ERC-1155 balance(s) driven negative by ingested transfers", {
+        balances: res1155.negativeBalances,
+      });
+    }
     await repos.nativeTransfers.upsertMany(allNative);
     await repos.contractCreations.upsertMany(allCc);
     await repos.blocks.upsertMany(allBlocks);

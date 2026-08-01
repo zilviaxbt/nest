@@ -73,9 +73,16 @@ export class TokenTransferRepository {
          @decimals, @symbol, @name, @isMint, @isBurn)
     `);
     this.byTxStmt = db.prepare(`SELECT * FROM token_transfers WHERE tx_hash = ? ORDER BY log_index ASC`);
-    this.byTokenStmt = db.prepare(
-      `SELECT * FROM token_transfers WHERE token = ? AND block_number < ? ORDER BY block_number DESC, log_index DESC LIMIT ?`,
-    );
+    // Composite (block, logIndex) tuple cursor via OR expansion (SQLite has no
+    // row-value comparison). beforeLog = 0 reproduces the legacy bare-block
+    // cursor exactly: (b < B OR (b = B AND l < 0)) ≡ b < B.
+    this.byTokenStmt = db.prepare(`
+      SELECT * FROM token_transfers
+      WHERE token = @token
+        AND (block_number < @before
+             OR (block_number = @before AND log_index < @beforeLog))
+      ORDER BY block_number DESC, log_index DESC LIMIT @limit
+    `);
     this.byAddressStmt = db.prepare(`
       SELECT * FROM token_transfers
       WHERE (from_addr = @a OR to_addr = @a) AND block_number < @before
@@ -181,8 +188,25 @@ export class TokenTransferRepository {
     return (this.byTxStmt.all(hash.toLowerCase()) as TransferRow[]).map(toTransfer);
   }
 
-  public byToken(token: string, limit: number, beforeBlock = Number.MAX_SAFE_INTEGER): StoredTokenTransfer[] {
-    return (this.byTokenStmt.all(token.toLowerCase(), beforeBlock, limit) as TransferRow[]).map(toTransfer);
+  /**
+   * A token's transfers, newest first. The cursor is a (block, logIndex)
+   * tuple: `beforeLogIndex` 0 (the default) degrades to the legacy bare-block
+   * `block_number < beforeBlock` semantics, so old callers page identically.
+   */
+  public byToken(
+    token: string,
+    limit: number,
+    beforeBlock = Number.MAX_SAFE_INTEGER,
+    beforeLogIndex = 0,
+  ): StoredTokenTransfer[] {
+    return (
+      this.byTokenStmt.all({
+        token: token.toLowerCase(),
+        before: beforeBlock,
+        beforeLog: beforeLogIndex,
+        limit,
+      }) as TransferRow[]
+    ).map(toTransfer);
   }
 
   public byAddress(address: string, limit: number, beforeBlock = Number.MAX_SAFE_INTEGER): StoredTokenTransfer[] {

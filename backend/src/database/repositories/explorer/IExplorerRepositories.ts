@@ -7,19 +7,31 @@ import type {
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
+  StoredNft1155Balance,
+  StoredNft1155Transfer,
   StoredNftToken,
   StoredNftTransfer,
   StoredTokenTransfer,
   StoredTransaction,
 } from "../../../types";
 import type { AddressTouch } from "./AddressRepository";
-import type { NftCollectionStats, NftTransferLogRow } from "./NftRepository";
+import type {
+  Nft1155ApplyResult,
+  Nft1155LogRow,
+  NftCollectionStats,
+  NftTransferLogRow,
+} from "./NftRepository";
 import type { TxDirection, TxReceiptData } from "./TransactionRepository";
 import type { HolderBalance } from "./TokenTransferRepository";
 
 export type { AddressTouch } from "./AddressRepository";
 export type { HolderBalance } from "./TokenTransferRepository";
-export type { NftCollectionStats, NftTransferLogRow } from "./NftRepository";
+export type {
+  Nft1155ApplyResult,
+  Nft1155LogRow,
+  NftCollectionStats,
+  NftTransferLogRow,
+} from "./NftRepository";
 export type { TxDirection, TxReceiptData } from "./TransactionRepository";
 
 /**
@@ -97,7 +109,17 @@ export interface ITokenTransferRepository {
   upsertMany(transfers: StoredTokenTransfer[]): Promise<void>;
   backfillBalances(): Promise<number>;
   byTx(hash: string): Promise<StoredTokenTransfer[]>;
-  byToken(token: string, limit: number, beforeBlock?: number): Promise<StoredTokenTransfer[]>;
+  /**
+   * Newest-first transfers with a composite (block, logIndex) tuple cursor:
+   * rows strictly before (beforeBlock, beforeLogIndex). beforeLogIndex 0 (the
+   * default) reproduces the legacy bare-block cursor, so both stay supported.
+   */
+  byToken(
+    token: string,
+    limit: number,
+    beforeBlock?: number,
+    beforeLogIndex?: number,
+  ): Promise<StoredTokenTransfer[]>;
   byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredTokenTransfer[]>;
   countByToken(token: string): Promise<number>;
   count(): Promise<number>;
@@ -110,17 +132,25 @@ export interface ITokenTransferRepository {
 }
 
 /**
- * ERC-721 store: append-only nft_transfers + derived nft_tokens ownership,
- * maintained latest-wins by (block, logIndex). All writes idempotent, so live
- * re-ingest and backfill re-runs over the same logs are safe.
+ * NFT store. ERC-721: append-only nft_transfers + derived nft_tokens ownership,
+ * maintained latest-wins by (block, logIndex). ERC-1155: append-only
+ * nft_1155_transfers + ADDITIVE nft_1155_balances, where only genuinely-new
+ * transfer legs apply deltas (replays would double-count). All writes are
+ * idempotent, so live re-ingest and backfill re-runs over the same logs are safe.
  */
 export interface INftRepository {
   /** Insert transfers and apply coalesced latest-wins ownership upserts. */
   upsertTransfers(rows: StoredNftTransfer[]): Promise<void>;
+  /**
+   * Newest-first transfers with a composite (block, logIndex) tuple cursor:
+   * rows strictly before (beforeBlock, beforeLogIndex). beforeLogIndex 0 (the
+   * default) reproduces the legacy bare-block cursor, so both stay supported.
+   */
   transfersByContract(
     contract: string,
     limit: number,
     beforeBlock?: number,
+    beforeLogIndex?: number,
   ): Promise<StoredNftTransfer[]>;
   /** A wallet's tokens, newest-acquired first (paged by limit/offset). */
   tokensByOwner(owner: string, limit: number, offset?: number): Promise<StoredNftToken[]>;
@@ -145,6 +175,43 @@ export interface INftRepository {
     fromBlock: number,
     toBlock: number,
   ): Promise<NftTransferLogRow[]>;
+  /**
+   * Insert 1155 transfer legs; balance deltas apply ONLY to genuinely-new legs
+   * (the double-count guard). Reports fresh-leg and negative-balance counts so
+   * the caller picks the log level.
+   */
+  upsert1155Transfers(rows: StoredNft1155Transfer[]): Promise<Nft1155ApplyResult>;
+  /** A wallet's positive 1155 holdings, newest-touched first (limit/offset). */
+  holdings1155ByOwner(owner: string, limit: number, offset?: number): Promise<StoredNft1155Balance[]>;
+  count1155ByOwner(owner: string): Promise<number>;
+  /** One balance row (amount clamped ≥ 0 at the read boundary), or undefined. */
+  get1155Balance(
+    contract: string,
+    tokenId: string,
+    owner: string,
+  ): Promise<StoredNft1155Balance | undefined>;
+  /** Cache lazily-resolved uri(id) metadata per (contract, tokenId). */
+  set1155Metadata(
+    contract: string,
+    tokenId: string,
+    tokenUri: string | null,
+    imageUrl: string | null,
+    fetchedTs: number,
+  ): Promise<void>;
+  /** 1155 collection aggregates (positive-balance holders; transferCount is legs). */
+  collection1155Stats(contract: string): Promise<NftCollectionStats>;
+  /** Whether the contract has any tracked ERC-1155 balances (tokenStandard chip). */
+  has1155Activity(contract: string): Promise<boolean>;
+  count1155(): Promise<number>;
+  /** Balance rows whose raw additive sum is negative (bad data diagnostics). */
+  count1155Negative(): Promise<number>;
+  /** Stored TransferSingle/TransferBatch logs in range (backfill source — no RPC). */
+  transfer1155LogsInRange(
+    singleTopic: string,
+    batchTopic: string,
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<Nft1155LogRow[]>;
 }
 
 export interface INativeTransferRepository {

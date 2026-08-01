@@ -9,6 +9,8 @@ import type {
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
+  StoredNft1155Balance,
+  StoredNft1155Transfer,
   StoredNftToken,
   StoredNftTransfer,
   StoredTokenTransfer,
@@ -21,6 +23,8 @@ import type {
   HolderBalance,
   IExplorerMeta,
   IExplorerRepositories,
+  Nft1155ApplyResult,
+  Nft1155LogRow,
   NftCollectionStats,
   NftTransferLogRow,
   RelTransferAgg,
@@ -28,7 +32,7 @@ import type {
   TxDirection,
   TxReceiptData,
 } from "./IExplorerRepositories";
-import { coalesceNftOwnership, NFT_BURN_ADDRESSES } from "./NftRepository";
+import { aggregate1155Deltas, coalesceNftOwnership, NFT_BURN_ADDRESSES } from "./NftRepository";
 
 const MAX_HI = Number.MAX_SAFE_INTEGER;
 const PG_PARAM_LIMIT = 60000;
@@ -657,10 +661,17 @@ class PgTokenTransferRepository {
     );
     return rows.map(toTransfer);
   }
-  public async byToken(token: string, limit: number, before = MAX_HI): Promise<StoredTokenTransfer[]> {
+  public async byToken(
+    token: string,
+    limit: number,
+    before = MAX_HI,
+    beforeLog = 0,
+  ): Promise<StoredTokenTransfer[]> {
+    // Composite cursor via Pg row-value comparison; (before, 0) reproduces the
+    // legacy bare-block `block_number < before` exactly.
     const { rows } = await this.exec.query<TransferRow>(
-      `SELECT * FROM token_transfers WHERE token=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
-      [token.toLowerCase(), before, limit],
+      `SELECT * FROM token_transfers WHERE token=$1 AND (block_number, log_index) < ($2, $3) ORDER BY block_number DESC, log_index DESC LIMIT $4`,
+      [token.toLowerCase(), before, beforeLog, limit],
     );
     return rows.map(toTransfer);
   }
@@ -779,6 +790,34 @@ function toNftToken(r: NftTokenRow): StoredNftToken {
   };
 }
 
+interface Balance1155Row {
+  contract: string;
+  token_id: string;
+  owner: string;
+  amount: string;
+  last_block: number;
+  last_log_index: number;
+  last_ts: number;
+  token_uri: string | null;
+  image_url: string | null;
+  metadata_fetched_ts: number | null;
+}
+function toBalance1155Pg(r: Balance1155Row): StoredNft1155Balance {
+  return {
+    contract: r.contract,
+    tokenId: r.token_id,
+    owner: r.owner,
+    // Serve-side clamp: a negative raw sum must never leave the repository.
+    amount: r.amount.startsWith("-") ? "0" : r.amount,
+    lastBlock: Number(r.last_block),
+    lastLogIndex: Number(r.last_log_index),
+    lastTs: Number(r.last_ts),
+    tokenUri: r.token_uri,
+    imageUrl: r.image_url,
+    metadataFetchedTs: r.metadata_fetched_ts == null ? null : Number(r.metadata_fetched_ts),
+  };
+}
+
 class PgNftRepository {
   constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
   public async upsertTransfers(rows: StoredNftTransfer[]): Promise<void> {
@@ -816,10 +855,13 @@ class PgNftRepository {
     contract: string,
     limit: number,
     before = MAX_HI,
+    beforeLog = 0,
   ): Promise<StoredNftTransfer[]> {
+    // Composite cursor via Pg row-value comparison; (before, 0) reproduces the
+    // legacy bare-block `block_number < before` exactly.
     const { rows } = await this.exec.query<NftTransferRow>(
-      `SELECT * FROM nft_transfers WHERE contract=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
-      [contract.toLowerCase(), before, limit],
+      `SELECT * FROM nft_transfers WHERE contract=$1 AND (block_number, log_index) < ($2, $3) ORDER BY block_number DESC, log_index DESC LIMIT $4`,
+      [contract.toLowerCase(), before, beforeLog, limit],
     );
     return rows.map(toNftTransfer);
   }
@@ -916,6 +958,229 @@ class PgNftRepository {
       topic1: r.topic1,
       topic2: r.topic2,
       topic3: r.topic3,
+    }));
+  }
+
+  /* ------------------------------ ERC-1155 ------------------------------ */
+
+  public async upsert1155Transfers(rows: StoredNft1155Transfer[]): Promise<Nft1155ApplyResult> {
+    if (!rows.length) return { inserted: 0, negativeBalances: 0 };
+    // Dedupe within the input batch by the composite key: fresh legs are
+    // recovered by filtering the INPUT against the RETURNING key set, so two
+    // copies of one key inside a single call would both pass that filter and
+    // double-apply the delta. No current caller sends duplicates; this keeps
+    // the guarantee independent of callers (and byte-identical to SQLite's).
+    const byKey = new Map<string, StoredNft1155Transfer>();
+    for (const r of rows) byKey.set(`${r.txHash}|${r.logIndex}|${r.transferIndex}`, r);
+    rows = [...byKey.values()];
+    return this.batch(async (exec) => {
+      // The SwapIndexer.flush pattern: RETURNING yields only the genuinely-new
+      // legs (ON CONFLICT DO NOTHING skips dups), and ONLY those feed the
+      // additive balance deltas — replaying one would double-count forever.
+      const inserted = await bulkInsert(
+        exec,
+        "nft_1155_transfers",
+        [
+          "tx_hash", "log_index", "transfer_index", "block_number", "ts", "contract", "token_id",
+          "from_addr", "to_addr", "amount",
+        ],
+        rows.map((r) => [
+          r.txHash, r.logIndex, r.transferIndex, r.blockNumber, r.ts, r.contract, r.tokenId,
+          r.from, r.to, r.amount,
+        ]),
+        `ON CONFLICT(tx_hash, log_index, transfer_index) DO NOTHING`,
+        "tx_hash, log_index, transfer_index",
+      );
+      if (!inserted.length) return { inserted: 0, negativeBalances: 0 };
+      const freshKeys = new Set(
+        inserted.map((r) => `${String(r.tx_hash)}|${String(r.log_index)}|${String(r.transfer_index)}`),
+      );
+      const fresh = rows.filter((r) => freshKeys.has(`${r.txHash}|${r.logIndex}|${r.transferIndex}`));
+      const deltas = aggregate1155Deltas(fresh);
+      if (!deltas.length) return { inserted: inserted.length, negativeBalances: 0 };
+      // ADDITIVE in SQL (numeric is exact arbitrary-precision decimal — never
+      // float) so concurrent writers of disjoint delta sets compose instead of
+      // losing updates. No write-time clamp: the raw sum must stay commutative
+      // (the backward backfill applies spends before mints); reads clamp.
+      await bulkInsert(
+        exec,
+        "nft_1155_balances",
+        ["contract", "token_id", "owner", "amount", "last_block", "last_log_index", "last_ts"],
+        deltas.map((d) => [
+          d.contract, d.tokenId, d.owner, d.delta.toString(), d.lastBlock, d.lastLogIndex, d.lastTs,
+        ]),
+        `ON CONFLICT(contract, token_id, owner) DO UPDATE SET
+          amount = (nft_1155_balances.amount::numeric + excluded.amount::numeric)::text,
+          last_block = GREATEST(nft_1155_balances.last_block, excluded.last_block),
+          last_log_index = CASE
+            WHEN excluded.last_block > nft_1155_balances.last_block
+              OR (excluded.last_block = nft_1155_balances.last_block
+                  AND excluded.last_log_index > nft_1155_balances.last_log_index)
+            THEN excluded.last_log_index ELSE nft_1155_balances.last_log_index END,
+          last_ts = GREATEST(nft_1155_balances.last_ts, excluded.last_ts)`,
+      );
+      // Negative-balance diagnostic over the touched keys (chunked tuple IN).
+      let negativeBalances = 0;
+      const perTuple = 3;
+      const chunkSize = Math.max(1, Math.floor(PG_PARAM_LIMIT / perTuple));
+      for (let i = 0; i < deltas.length; i += chunkSize) {
+        const chunk = deltas.slice(i, i + chunkSize);
+        const params: unknown[] = [];
+        const tuples = chunk.map((d) => {
+          params.push(d.contract, d.tokenId, d.owner);
+          const b = params.length;
+          return `($${b - 2}, $${b - 1}, $${b})`;
+        });
+        const { rows: neg } = await exec.query<{ c: number }>(
+          `SELECT COUNT(*) AS c FROM nft_1155_balances
+           WHERE (contract, token_id, owner) IN (${tuples.join(", ")}) AND amount::numeric < 0`,
+          params,
+        );
+        negativeBalances += Number(neg[0]?.c ?? 0);
+      }
+      return { inserted: inserted.length, negativeBalances };
+    });
+  }
+
+  public async holdings1155ByOwner(
+    owner: string,
+    limit: number,
+    offset = 0,
+  ): Promise<StoredNft1155Balance[]> {
+    const { rows } = await this.exec.query<Balance1155Row>(
+      `SELECT b.*, t.token_uri, t.image_url, t.metadata_fetched_ts
+       FROM nft_1155_balances b
+       LEFT JOIN nft_1155_tokens t ON t.contract = b.contract AND t.token_id = b.token_id
+       WHERE b.owner=$1 AND b.amount::numeric > 0
+       ORDER BY b.last_block DESC, b.last_log_index DESC
+       LIMIT $2 OFFSET $3`,
+      [owner.toLowerCase(), limit, offset],
+    );
+    return rows.map(toBalance1155Pg);
+  }
+
+  public async count1155ByOwner(owner: string): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM nft_1155_balances WHERE owner=$1 AND amount::numeric > 0`,
+      [owner.toLowerCase()],
+    );
+    return Number(rows[0]?.c ?? 0);
+  }
+
+  public async get1155Balance(
+    contract: string,
+    tokenId: string,
+    owner: string,
+  ): Promise<StoredNft1155Balance | undefined> {
+    const { rows } = await this.exec.query<Balance1155Row>(
+      `SELECT b.*, t.token_uri, t.image_url, t.metadata_fetched_ts
+       FROM nft_1155_balances b
+       LEFT JOIN nft_1155_tokens t ON t.contract = b.contract AND t.token_id = b.token_id
+       WHERE b.contract=$1 AND b.token_id=$2 AND b.owner=$3`,
+      [contract.toLowerCase(), tokenId, owner.toLowerCase()],
+    );
+    return rows[0] ? toBalance1155Pg(rows[0]) : undefined;
+  }
+
+  public async set1155Metadata(
+    contract: string,
+    tokenId: string,
+    tokenUri: string | null,
+    imageUrl: string | null,
+    fetchedTs: number,
+  ): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO nft_1155_tokens (contract, token_id, token_uri, image_url, metadata_fetched_ts)
+       VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT(contract, token_id) DO UPDATE SET
+         token_uri=excluded.token_uri, image_url=excluded.image_url,
+         metadata_fetched_ts=excluded.metadata_fetched_ts`,
+      [contract.toLowerCase(), tokenId, tokenUri, imageUrl, fetchedTs],
+    );
+  }
+
+  public async collection1155Stats(contract: string): Promise<NftCollectionStats> {
+    const c = contract.toLowerCase();
+    const [holders, tokens, transfers] = await Promise.all([
+      this.exec.query<{ c: number }>(
+        `SELECT COUNT(DISTINCT owner) AS c FROM nft_1155_balances WHERE contract=$1 AND amount::numeric > 0`,
+        [c],
+      ),
+      this.exec.query<{ c: number }>(
+        `SELECT COUNT(DISTINCT token_id) AS c FROM nft_1155_balances WHERE contract=$1`,
+        [c],
+      ),
+      this.exec.query<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM nft_1155_transfers WHERE contract=$1`,
+        [c],
+      ),
+    ]);
+    return {
+      holderCount: Number(holders.rows[0]?.c ?? 0),
+      tokenCount: Number(tokens.rows[0]?.c ?? 0),
+      transferCount: Number(transfers.rows[0]?.c ?? 0),
+    };
+  }
+
+  public async has1155Activity(contract: string): Promise<boolean> {
+    const { rows } = await this.exec.query<{ one: number }>(
+      `SELECT 1 AS one FROM nft_1155_balances WHERE contract=$1 LIMIT 1`,
+      [contract.toLowerCase()],
+    );
+    return rows.length > 0;
+  }
+
+  public async count1155(): Promise<number> {
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "nft_1155_transfers", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM nft_1155_transfers`,
+      );
+      return rows[0].c;
+    });
+  }
+
+  public async count1155Negative(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM nft_1155_balances WHERE amount::numeric < 0`,
+    );
+    return Number(rows[0]?.c ?? 0);
+  }
+
+  public async transfer1155LogsInRange(
+    singleTopic: string,
+    batchTopic: string,
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<Nft1155LogRow[]> {
+    const { rows } = await this.exec.query<{
+      tx_hash: string;
+      log_index: number;
+      block_number: number;
+      ts: number;
+      address: string;
+      topic0: string | null;
+      topic1: string | null;
+      topic2: string | null;
+      topic3: string | null;
+      data: string;
+    }>(
+      `SELECT tx_hash, log_index, block_number, ts, address, topic0, topic1, topic2, topic3, data
+       FROM logs
+       WHERE topic0 IN ($1, $2) AND block_number BETWEEN $3 AND $4`,
+      [singleTopic, batchTopic, fromBlock, toBlock],
+    );
+    return rows.map((r) => ({
+      txHash: r.tx_hash,
+      logIndex: r.log_index,
+      blockNumber: Number(r.block_number),
+      ts: Number(r.ts),
+      address: r.address,
+      topic0: r.topic0,
+      topic1: r.topic1,
+      topic2: r.topic2,
+      topic3: r.topic3,
+      data: r.data,
     }));
   }
 }

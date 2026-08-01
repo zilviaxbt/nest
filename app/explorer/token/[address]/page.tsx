@@ -7,7 +7,7 @@ import { explorerFlags } from "@/lib/explorer/flags";
 import { formatAmount, formatNumber, shortenHash } from "@/lib/explorer/format";
 import { formatTokenId } from "@/lib/explorer/nft-display";
 import type { NftCollectionDetail, NftTransferDto, Paginated, TokenDetail } from "@/lib/explorer/types";
-import { SectionCard, ErrorState, StatCard } from "@/components/explorer/ui/primitives";
+import { SectionCard, ErrorState, StatCard, CursorPager } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
@@ -21,26 +21,44 @@ import { BubbleMapPanel } from "@/components/explorer/graph/BubbleMapPanel";
 export const dynamic = "force-dynamic";
 
 const ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
+// Legacy bare block number OR the composite "block:logIndex" nextCursor.
+const CURSOR_RE = /^\d+(?::\d+)?$/;
 
-export default async function TokenPage({ params }: { params: Promise<{ address: string }> }) {
+export default async function TokenPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ address: string }>;
+  searchParams: Promise<{ cursor?: string }>;
+}) {
   const { address } = await params;
   if (!ADDRESS_RE.test(address)) notFound();
+  const { cursor: rawCursor } = await searchParams;
+  const cursor = rawCursor && CURSOR_RE.test(rawCursor) ? rawCursor : undefined;
 
-  // nftCollection is the ERC-721 authority: non-null → render the collection
+  // nftCollection is the NFT authority: non-null → render the collection
   // view instead of pretending this is an ERC-20. It nulls for real ERC-20s
   // AND on backends that predate the endpoint, so the ERC-20 path below is the
   // graceful default either way.
   const [token, transfers, holders, collection, nftTransfers, bubbleMap] = await Promise.all([
     explorerClient.getToken(address),
-    explorerClient.tokenTransfers(address, 30),
+    explorerClient.tokenTransfers(address, 30, cursor),
     explorerClient.tokenHolders(address, 50),
     explorerClient.nftCollection(address),
-    explorerClient.nftCollectionTransfers(address, 30),
+    explorerClient.nftCollectionTransfers(address, 30, cursor),
     explorerFlags.graph ? explorerClient.tokenBubbleMap(address, 60) : Promise.resolve(null),
   ]);
 
   if (collection) {
-    return <NftCollectionView collection={collection} token={token} transfers={nftTransfers} address={address} />;
+    return (
+      <NftCollectionView
+        collection={collection}
+        token={token}
+        transfers={nftTransfers}
+        address={address}
+        paged={Boolean(cursor)}
+      />
+    );
   }
 
   if (!token) return <ErrorState title="Token not found" description="This token contract is not indexed yet, or the address is invalid." />;
@@ -69,6 +87,12 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
           ))}
         </tbody>
       </table>
+      {/* Prefer the composite nextCursor: the bare block cursor skips a
+          block's remainder when one block holds more transfers than a page. */}
+      <CursorPager
+        basePath={`/explorer/token/${address}`}
+        nextCursor={transfers?.nextCursor ?? transfers?.cursor ?? null}
+      />
     </div>
   );
 
@@ -114,6 +138,9 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
       </div>
 
       <Tabs
+        // A pager navigation carries ?cursor= — land on the transfers tab the
+        // pager belongs to instead of resetting to the overview.
+        initial={cursor ? "transfers" : undefined}
         tabs={[
           {
             id: "overview",
@@ -168,27 +195,31 @@ export default async function TokenPage({ params }: { params: Promise<{ address:
 }
 
 /**
- * ERC-721 collection view: collection stats (holders / tokens / transfers)
+ * NFT collection view: collection stats (holders / tokens / transfers)
  * and an NFT-transfers tab. ERC-20 concepts (supply, decimals, pools, balance
  * holders) do not apply and are not faked. `token` is enrichment only — many
- * collections have no row in the ERC-20 tokens table.
+ * collections have no row in the ERC-20 tokens table. `standard` comes from
+ * the backend (older backends omit it → ERC-721, the only standard they index).
  */
 function NftCollectionView({
   collection,
   token,
   transfers,
   address,
+  paged,
 }: {
   collection: NftCollectionDetail;
   token: TokenDetail | null;
   transfers: Paginated<NftTransferDto> | null;
   address: string;
+  paged: boolean;
 }) {
   const name = collection.name?.trim() || token?.name || "NFT Collection";
   const symbol = collection.symbol?.trim() || token?.symbol || null;
   const labels = token?.labels ?? [];
+  const standardLabel = collection.standard === "erc1155" ? "ERC-1155" : "ERC-721";
 
-  const transfersTable = transfers?.items.length ? (
+  const transfersTable = transfers?.items.length || paged ? (
     <div className="overflow-x-auto">
       <table className="w-full text-sm">
         <thead>
@@ -202,7 +233,7 @@ function NftCollectionView({
           </tr>
         </thead>
         <tbody className="divide-y divide-border/50">
-          {transfers.items.map((t) => (
+          {(transfers?.items ?? []).map((t) => (
             <tr key={`${t.txHash}-${t.logIndex}`} className="transition-colors hover:bg-accent/30">
               <td className="py-2.5"><Link href={`/explorer/tx/${t.txHash}`} className="font-mono text-primary hover:underline">{shortenHash(t.txHash, 4)}</Link></td>
               <td className="py-2.5 font-mono tabular-nums" title={`Token ID ${t.tokenId}`}>#{formatTokenId(t.tokenId, 12)}</td>
@@ -222,9 +253,23 @@ function NftCollectionView({
           ))}
         </tbody>
       </table>
+      {/* Prefer the composite nextCursor: the bare block cursor skips a
+          block's remainder when one block holds more transfers than a page
+          (exactly the mint-burst case NFT collections hit). */}
+      <CursorPager
+        basePath={`/explorer/token/${address}`}
+        nextCursor={transfers?.nextCursor ?? transfers?.cursor ?? null}
+      />
     </div>
   ) : (
-    <ErrorState title="No transfers" description="No ERC-721 transfers indexed for this collection yet." />
+    <ErrorState
+      title="No transfers"
+      description={
+        collection.standard === "erc1155"
+          ? "This collection's ERC-1155 activity is indexed as holder balances; the per-collection transfer list covers ERC-721 transfers only for now."
+          : "No ERC-721 transfers indexed for this collection yet."
+      }
+    />
   );
 
   return (
@@ -242,7 +287,7 @@ function NftCollectionView({
               {symbol && <span className="text-sm text-muted-foreground">{symbol}</span>}
               <EntityBadge type="TOKEN" />
               <span className="rounded-full bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-purple-400 ring-1 ring-purple-500/30">
-                ERC-721
+                {standardLabel}
               </span>
             </div>
             <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
@@ -276,7 +321,7 @@ function NftCollectionView({
               <SectionCard title="Details">
                 <dl className="text-sm">
                   <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Contract</dt><dd><AddressChip address={collection.contract} kind="contract" /></dd></div>
-                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Token standard</dt><dd>ERC-721</dd></div>
+                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Token standard</dt><dd>{standardLabel}</dd></div>
                   <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployer</dt><dd>{token?.deployer ? <AddressChip address={token.deployer} /> : "—"}</dd></div>
                   <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployment tx</dt><dd>{token?.deploymentTx ? <Link href={`/explorer/tx/${token.deploymentTx}`} className="font-mono text-primary hover:underline">{shortenHash(token.deploymentTx, 4)}</Link> : "—"}</dd></div>
                   <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Creation block</dt><dd className="tabular-nums">{token?.creationBlock != null ? <Link href={`/explorer/block/${token.creationBlock}`} className="text-primary hover:underline">{token.creationBlock.toLocaleString()}</Link> : "—"}</dd></div>

@@ -133,6 +133,50 @@ export interface StoredNftToken {
   metadataFetchedTs: number | null;
 }
 
+/**
+ * One decoded ERC-1155 transfer leg. A TransferSingle log yields exactly one
+ * row (transferIndex 0); a TransferBatch expands to one row per (id, value)
+ * pair, with transferIndex preserving the in-log position so the
+ * (txHash, logIndex, transferIndex) PK stays unique. amount is a uint256
+ * decimal string — 1155 amounts are fungible quantities, never floats.
+ */
+export interface StoredNft1155Transfer {
+  txHash: string;
+  logIndex: number;
+  transferIndex: number;
+  blockNumber: number;
+  ts: number;
+  contract: string;
+  tokenId: string;
+  from: string;
+  to: string;
+  amount: string;
+}
+
+/**
+ * Materialized ERC-1155 balance for one (contract, tokenId, owner). Unlike
+ * nft_tokens (latest-wins ownership), these rows are maintained ADDITIVELY:
+ * each genuinely-new transfer leg applies a +/- delta exactly once, so the
+ * stored amount is a raw signed sum that is order-independent (backward
+ * backfill chunks may drive it transiently negative until the matching mint
+ * lands). Read paths clamp negatives to "0" and hide non-positive holdings.
+ * last* track the newest transfer that touched the balance (gallery ordering).
+ * tokenUri/imageUrl/metadataFetchedTs are read via a join from the per-token
+ * nft_1155_tokens metadata cache (written once per token, not per owner).
+ */
+export interface StoredNft1155Balance {
+  contract: string;
+  tokenId: string;
+  owner: string;
+  amount: string;
+  lastBlock: number;
+  lastLogIndex: number;
+  lastTs: number;
+  tokenUri: string | null;
+  imageUrl: string | null;
+  metadataFetchedTs: number | null;
+}
+
 export interface StoredNativeTransfer {
   txHash: string;
   blockNumber: number;

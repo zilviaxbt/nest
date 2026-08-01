@@ -1,9 +1,14 @@
+import { AbiCoder } from "ethers";
 import { describe, expect, it } from "vitest";
 
 import { fakeClient, makeEnv, topic, uint } from "../test/kit";
 import type { StoredBlock, StoredLog } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
-import { TRANSFER_TOPIC } from "../indexers/core/decode";
+import {
+  TRANSFER_BATCH_TOPIC,
+  TRANSFER_SINGLE_TOPIC,
+  TRANSFER_TOPIC,
+} from "../indexers/core/decode";
 import { META_NFT_BACKFILL_FLOOR, NftBackfiller } from "./NftBackfiller";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -119,6 +124,81 @@ describe("NftBackfiller", () => {
     expect(await env.explorer.nft.count()).toBe(2);
     expect(await env.explorer.nft.getToken(NFT, "2")).toBeUndefined();
     expect(await env.explorer.meta.getNumber(META_NFT_BACKFILL_FLOOR)).toBe(10);
+  });
+
+  it("derives ERC-1155 balances from stored logs despite the backward walk", async () => {
+    const env = makeEnv();
+    await env.explorer.blocks.upsertMany([seedBlock(10), seedBlock(20)]);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 20);
+    const abi = AbiCoder.defaultAbiCoder();
+    const OPERATOR = topic(WALLET_A);
+    await env.explorer.logs.upsertMany([
+      // Mint 10× token 1 and 2× token 2 to A at block 10 (TransferSingle ×2).
+      nftLog({
+        txHash: "0x1155mint",
+        blockNumber: 10,
+        ts: 100,
+        topic0: TRANSFER_SINGLE_TOPIC,
+        topic1: OPERATOR,
+        topic2: topic(ZERO),
+        topic3: topic(WALLET_A),
+        data: uint(1n) + uint(10n).slice(2),
+      }),
+      nftLog({
+        txHash: "0x1155mint2",
+        blockNumber: 10,
+        ts: 100,
+        logIndex: 1,
+        topic0: TRANSFER_SINGLE_TOPIC,
+        topic1: OPERATOR,
+        topic2: topic(ZERO),
+        topic3: topic(WALLET_A),
+        data: uint(2n) + uint(2n).slice(2),
+      }),
+      // Batch at block 18: A sends 4× token 1 and 2× token 2 to B. With
+      // chunkBlocks 4 this chunk lands BEFORE the mint chunk — A's balance
+      // goes transiently negative and must net out exactly (no write clamp).
+      nftLog({
+        txHash: "0x1155batch",
+        blockNumber: 18,
+        ts: 180,
+        topic0: TRANSFER_BATCH_TOPIC,
+        topic1: OPERATOR,
+        topic2: topic(WALLET_A),
+        topic3: topic(WALLET_B),
+        data: abi.encode(["uint256[]", "uint256[]"], [[1n, 2n], [4n, 2n]]),
+      }),
+      // Malformed batch data — skipped, never guessed.
+      nftLog({
+        txHash: "0x1155bad",
+        blockNumber: 17,
+        topic0: TRANSFER_BATCH_TOPIC,
+        topic1: OPERATOR,
+        topic2: topic(WALLET_A),
+        topic3: topic(WALLET_B),
+        data: "0x12",
+      }),
+    ]);
+    const backfiller = new NftBackfiller(
+      env.explorer,
+      fakeClient({ head: 25 }),
+      { enabled: true, chunkBlocks: 4, pauseMs: 0, maxLagBlocks: 1_000, gateSleepMs: 1 },
+      env.logger,
+    );
+    await backfiller.run();
+
+    expect(await env.explorer.nft.count1155()).toBe(4); // two singles + two batch legs
+    expect((await env.explorer.nft.get1155Balance(NFT, "1", WALLET_A))?.amount).toBe("6");
+    expect((await env.explorer.nft.get1155Balance(NFT, "1", WALLET_B))?.amount).toBe("4");
+    expect((await env.explorer.nft.get1155Balance(NFT, "2", WALLET_A))?.amount).toBe("0"); // 2 - 2
+    expect((await env.explorer.nft.get1155Balance(NFT, "2", WALLET_B))?.amount).toBe("2");
+    expect(await env.explorer.nft.count1155Negative()).toBe(0);
+
+    // Full re-run: the insert-reports-new guard blocks re-applied deltas.
+    await env.explorer.meta.setNumber(META_NFT_BACKFILL_FLOOR, 20);
+    await backfiller.run();
+    expect(await env.explorer.nft.count1155()).toBe(4);
+    expect((await env.explorer.nft.get1155Balance(NFT, "1", WALLET_A))?.amount).toBe("6");
   });
 
   it("does nothing once complete or when disabled", async () => {

@@ -123,7 +123,8 @@ export function createSqliteExplorerAdapter(
       },
       backfillBalances: async () => sync.tokenTransfers.backfillBalances(),
       byTx: async (h) => sync.tokenTransfers.byTx(h),
-      byToken: async (t, limit, before) => sync.tokenTransfers.byToken(t, limit, before),
+      byToken: async (t, limit, before, beforeLog) =>
+        sync.tokenTransfers.byToken(t, limit, before, beforeLog),
       byAddress: async (a, limit, before) => sync.tokenTransfers.byAddress(a, limit, before),
       countByToken: async (t) => sync.tokenTransfers.countByToken(t),
       count: async () => sync.tokenTransfers.count(),
@@ -136,7 +137,8 @@ export function createSqliteExplorerAdapter(
       upsertTransfers: async (rows) => {
         sync.nft.upsertTransfers(rows);
       },
-      transfersByContract: async (c, limit, before) => sync.nft.transfersByContract(c, limit, before),
+      transfersByContract: async (c, limit, before, beforeLog) =>
+        sync.nft.transfersByContract(c, limit, before, beforeLog),
       tokensByOwner: async (o, limit, offset) => sync.nft.tokensByOwner(o, limit, offset),
       countByOwner: async (o) => sync.nft.countByOwner(o),
       getToken: async (c, id) => sync.nft.getToken(c, id),
@@ -147,6 +149,19 @@ export function createSqliteExplorerAdapter(
       hasActivity: async (c) => sync.nft.hasActivity(c),
       count: async () => sync.nft.count(),
       transferLogsInRange: async (topic0, from, to) => sync.nft.transferLogsInRange(topic0, from, to),
+      upsert1155Transfers: async (rows) => sync.nft.upsert1155Transfers(rows),
+      holdings1155ByOwner: async (o, limit, offset) => sync.nft.holdings1155ByOwner(o, limit, offset),
+      count1155ByOwner: async (o) => sync.nft.count1155ByOwner(o),
+      get1155Balance: async (c, id, o) => sync.nft.get1155Balance(c, id, o),
+      set1155Metadata: async (c, id, uri, img, ts) => {
+        sync.nft.set1155Metadata(c, id, uri, img, ts);
+      },
+      collection1155Stats: async (c) => sync.nft.collection1155Stats(c),
+      has1155Activity: async (c) => sync.nft.has1155Activity(c),
+      count1155: async () => sync.nft.count1155(),
+      count1155Negative: async () => sync.nft.count1155Negative(),
+      transfer1155LogsInRange: async (single, batch, from, to) =>
+        sync.nft.transfer1155LogsInRange(single, batch, from, to),
     },
     nativeTransfers: {
       upsertMany: async (rows) => {

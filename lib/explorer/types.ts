@@ -41,6 +41,13 @@ export interface EntityRef {
 export interface Paginated<T> {
   items: T[];
   cursor?: number;
+  /**
+   * Opaque composite cursor (`"<block>:<logIndex>"`) served by the transfer
+   * listings. Prefer it over the legacy `cursor`: the bare block number skips
+   * a block's remainder when one block holds more rows than a page (mint
+   * bursts). Optional: older backends omit it.
+   */
+  nextCursor?: string;
 }
 
 export interface BlockSummary {
@@ -237,19 +244,24 @@ export interface AddressTokensResponse {
 }
 
 /**
- * An NFT owned by an address (SHARED DTO CONTRACT — do not change shape).
+ * An NFT owned by an address (SHARED DTO CONTRACT — additive changes only).
  * `imageUrl` is the resolved, display-ready URL (ipfs:// already rewritten to
  * the gateway, per lib/token-logo.ts conventions) or null when unresolved.
+ * ERC-1155 holdings carry `standard: "erc1155"` plus the fungible `amount`;
+ * ERC-721 items omit `amount`.
  */
 export interface NftItem {
   contract: string;
   tokenId: string;
-  standard: "erc721";
+  /** Optional for deploy-skew: backends predating ERC-1155 omit it — treat absent as "erc721". */
+  standard?: "erc721" | "erc1155";
   name: string | null;
   symbol: string | null;
   tokenUri: string | null;
   imageUrl: string | null;
   acquiredTs: number | null;
+  /** Quantity held — present on erc1155 items only (uint256 decimal string). */
+  amount?: string;
 }
 
 /** GET /explorer/addresses/:address/nfts */
@@ -259,7 +271,7 @@ export interface AddressNftsResponse {
 }
 
 /**
- * GET /explorer/nft-collections/:address — ERC-721 collection overview.
+ * GET /explorer/nft-collections/:address — NFT collection overview.
  * 404s (→ null) for non-collections and on backends that predate the endpoint,
  * so callers must treat null as "render as ERC-20".
  */
@@ -267,6 +279,8 @@ export interface NftCollectionDetail {
   contract: string;
   name: string | null;
   symbol: string | null;
+  /** Which standard the contract indexes as. Optional: older backends omit it (ERC-721 era). */
+  standard?: "erc721" | "erc1155";
   holderCount: number;
   tokenCount: number;
   transferCount: number;

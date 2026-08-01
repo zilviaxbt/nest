@@ -22,8 +22,14 @@ export {
   TokenTransferRepository,
   TransactionRepository,
 };
-export { NFT_BURN_ADDRESSES, coalesceNftOwnership } from "./NftRepository";
-export type { NftCollectionStats, NftTransferLogRow } from "./NftRepository";
+export { NFT_BURN_ADDRESSES, aggregate1155Deltas, coalesceNftOwnership } from "./NftRepository";
+export type {
+  Nft1155ApplyResult,
+  Nft1155Delta,
+  Nft1155LogRow,
+  NftCollectionStats,
+  NftTransferLogRow,
+} from "./NftRepository";
 export type { TxDirection, TxReceiptData } from "./TransactionRepository";
 export type {
   IExplorerRepositories,

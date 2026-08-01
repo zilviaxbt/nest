@@ -2,8 +2,13 @@ import { describe, expect, it } from "vitest";
 import { Interface } from "ethers";
 
 import { fakeClient, makeEnv } from "../test/kit";
-import type { StoredNftTransfer } from "../types";
-import { ExplorerService, resolveNftUris } from "./ExplorerService";
+import type { StoredNft1155Transfer, StoredNftTransfer, StoredTokenTransfer } from "../types";
+import {
+  ExplorerService,
+  parseTransferCursor,
+  resolveNftUris,
+  substitute1155Id,
+} from "./ExplorerService";
 import { LabelService } from "./LabelService";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -18,6 +23,7 @@ const ERC721 = new Interface([
   "function name() view returns (string)",
   "function symbol() view returns (string)",
 ]);
+const ERC1155 = new Interface(["function uri(uint256 id) view returns (string)"]);
 
 function transfer(over: Partial<StoredNftTransfer>): StoredNftTransfer {
   return {
@@ -33,13 +39,29 @@ function transfer(over: Partial<StoredNftTransfer>): StoredNftTransfer {
   };
 }
 
+function transfer1155(over: Partial<StoredNft1155Transfer>): StoredNft1155Transfer {
+  return {
+    txHash: "0x1155tx",
+    logIndex: 0,
+    transferIndex: 0,
+    blockNumber: 10,
+    ts: 1_000,
+    contract: NFT,
+    tokenId: "1",
+    from: ZERO,
+    to: WALLET_A,
+    amount: "5",
+    ...over,
+  };
+}
+
 /**
- * Fake chain client whose eth_call answers tokenURI/name/symbol for NFT and
- * reverts for BROKEN_NFT — counts tokenURI calls to prove lazy caching.
+ * Fake chain client whose eth_call answers tokenURI/uri/name/symbol for NFT and
+ * reverts for BROKEN_NFT — counts resolution calls to prove lazy caching.
  */
-function nftClient(uriByTokenId: Record<string, string>) {
+function nftClient(uriByTokenId: Record<string, string>, uri1155ByTokenId: Record<string, string> = {}) {
   const base = fakeClient({ head: 100 });
-  const calls = { tokenUri: 0 };
+  const calls = { tokenUri: 0, uri: 0 };
   const client = {
     ...base,
     call: async (to: string, data: string) => {
@@ -51,6 +73,13 @@ function nftClient(uriByTokenId: Record<string, string>) {
         const uri = uriByTokenId[String(id)];
         if (uri === undefined) throw new Error("nonexistent token");
         return ERC721.encodeFunctionResult("tokenURI", [uri]);
+      }
+      if (selector === ERC1155.getFunction("uri")!.selector) {
+        calls.uri += 1;
+        const [id] = ERC1155.decodeFunctionData("uri", data);
+        const uri = uri1155ByTokenId[String(id)];
+        if (uri === undefined) throw new Error("nonexistent token");
+        return ERC1155.encodeFunctionResult("uri", [uri]);
       }
       if (selector === ERC721.getFunction("name")!.selector) {
         return ERC721.encodeFunctionResult("name", ["Moon Punks"]);
@@ -64,9 +93,9 @@ function nftClient(uriByTokenId: Record<string, string>) {
   return { client, calls };
 }
 
-async function setup(opts?: { nft?: boolean; uris?: Record<string, string> }) {
+async function setup(opts?: { nft?: boolean; uris?: Record<string, string>; uris1155?: Record<string, string> }) {
   const env = makeEnv();
-  const { client, calls } = nftClient(opts?.uris ?? { "1": "ipfs://QmHash/1.png" });
+  const { client, calls } = nftClient(opts?.uris ?? { "1": "ipfs://QmHash/1.png" }, opts?.uris1155 ?? {});
   const labels = new LabelService(env.explorer, env.repos.tokens, env.repos.pairs, env.repos.launches, 4663);
   const service = new ExplorerService(
     env.explorer,
@@ -159,6 +188,7 @@ describe("ExplorerService NFTs", () => {
       contract: NFT,
       name: "Moon Punks",
       symbol: "MPUNK",
+      standard: "erc721",
       holderCount: 1, // burn address excluded
       tokenCount: 2,
       transferCount: 3,
@@ -202,6 +232,204 @@ describe("ExplorerService NFTs", () => {
       firstSeenBlock: 1,
     });
     expect((await service.getContract(WALLET_B))?.tokenStandard).toBe("ERC-20");
+  });
+});
+
+describe("ExplorerService ERC-1155", () => {
+  it("merges 721 ownership and 1155 holdings into one newest-first gallery", async () => {
+    const { env, service } = await setup({ uris1155: { "9": "ipfs://Qm1155/9.json" } });
+    await env.explorer.nft.upsertTransfers([
+      transfer({ txHash: "0xa", tokenId: "1", blockNumber: 10, ts: 111 }),
+      transfer({ txHash: "0xb", tokenId: "2", blockNumber: 14, ts: 222 }),
+    ]);
+    await env.explorer.nft.upsert1155Transfers([
+      transfer1155({ txHash: "0xc", tokenId: "9", blockNumber: 12, ts: 333, amount: "25" }),
+    ]);
+
+    const out = await service.addressNfts(WALLET_A, 24);
+    expect(out.total).toBe(3);
+    // Interleaved by lastBlock: 14 (721) > 12 (1155) > 10 (721).
+    expect(out.items.map((i) => [i.standard, i.tokenId])).toEqual([
+      ["erc721", "2"],
+      ["erc1155", "9"],
+      ["erc721", "1"],
+    ]);
+
+    const item1155 = out.items[1];
+    // MERGED LISTING SHAPE: 1155 items carry amount; 721 items omit it.
+    expect(item1155).toEqual({
+      contract: NFT,
+      tokenId: "9",
+      standard: "erc1155",
+      name: "Moon Punks",
+      symbol: "MPUNK",
+      tokenUri: "https://ipfs.io/ipfs/Qm1155/9.json",
+      imageUrl: "https://ipfs.io/ipfs/Qm1155/9.json",
+      acquiredTs: 333,
+      amount: "25",
+    });
+    expect(out.items[0].amount).toBeUndefined();
+    expect("amount" in out.items[0]).toBe(false);
+
+    // limit/offset paging slices the MERGED ordering.
+    const page2 = await service.addressNfts(WALLET_A, 2, 1);
+    expect(page2.items.map((i) => [i.standard, i.tokenId])).toEqual([
+      ["erc1155", "9"],
+      ["erc721", "1"],
+    ]);
+    expect(page2.total).toBe(3);
+  });
+
+  it("resolves uri(id) lazily with the hex-padded {id} substitution and caches it", async () => {
+    const { env, service, calls } = await setup({
+      uris1155: { "9": "https://meta.x/{id}.json" },
+    });
+    await env.explorer.nft.upsert1155Transfers([transfer1155({ tokenId: "9" })]);
+
+    const out = await service.addressNfts(WALLET_A, 24);
+    // {id} → 64-char zero-padded lowercase hex of tokenId 9 (the EIP-1155 spec).
+    const padded = "9".padStart(64, "0");
+    expect(out.items[0].tokenUri).toBe(`https://meta.x/${padded}.json`);
+
+    // Second view: served from the per-token cache — no further uri() calls.
+    const callsAfterFirst = calls.uri;
+    const again = await service.addressNfts(WALLET_A, 24);
+    expect(calls.uri).toBe(callsAfterFirst);
+    expect(again.items[0].tokenUri).toBe(`https://meta.x/${padded}.json`);
+  });
+
+  it("survives a reverting 1155 contract (fail-soft, attempt stamped)", async () => {
+    const { env, service } = await setup();
+    await env.explorer.nft.upsert1155Transfers([
+      transfer1155({ contract: BROKEN_NFT, tokenId: "3" }),
+    ]);
+    const out = await service.addressNfts(WALLET_A, 24);
+    expect(out.total).toBe(1);
+    expect(out.items[0].tokenUri).toBeNull();
+    expect(out.items[0].imageUrl).toBeNull();
+    // Attempt stamped in the per-token cache so views don't hammer the contract.
+    expect(
+      (await env.explorer.nft.get1155Balance(BROKEN_NFT, "3", WALLET_A))?.metadataFetchedTs,
+    ).not.toBeNull();
+  });
+
+  it("reports the collection standard: erc1155 for 1155-only collections", async () => {
+    const { env, service } = await setup();
+    await env.explorer.nft.upsert1155Transfers([
+      transfer1155({ txHash: "0xa", tokenId: "1", to: WALLET_A, amount: "5" }),
+      transfer1155({ txHash: "0xb", tokenId: "2", blockNumber: 11, to: WALLET_B, amount: "1" }),
+    ]);
+    const col = await service.nftCollection(NFT);
+    expect(col?.standard).toBe("erc1155");
+    expect(col?.holderCount).toBe(2);
+    expect(col?.tokenCount).toBe(2);
+    expect(col?.transferCount).toBe(2);
+  });
+
+  it("feeds tokenStandard ERC-1155 for 1155-only contracts (721 wins when dual)", async () => {
+    const { env, service } = await setup();
+    await env.explorer.nft.upsert1155Transfers([transfer1155({})]);
+    expect((await service.getContract(NFT))?.tokenStandard).toBe("ERC-1155");
+
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    expect((await service.getContract(NFT))?.tokenStandard).toBe("ERC-721");
+    expect((await service.nftCollection(NFT))?.standard).toBe("erc721");
+  });
+
+  it("is behind the same kill switch as the 721 surfaces", async () => {
+    const { env, service } = await setup({ nft: false });
+    await env.explorer.nft.upsert1155Transfers([transfer1155({})]);
+    expect(await service.addressNfts(WALLET_A, 24)).toEqual({ items: [], total: 0 });
+    expect(await service.nftCollection(NFT)).toBeNull();
+  });
+});
+
+describe("composite transfer cursors", () => {
+  function erc20Transfer(over: Partial<StoredTokenTransfer>): StoredTokenTransfer {
+    return {
+      chainId: 4663,
+      txHash: "0xtt",
+      logIndex: 0,
+      blockNumber: 10,
+      ts: 1_000,
+      token: NFT,
+      from: WALLET_A,
+      to: WALLET_B,
+      amount: "1",
+      decimals: 18,
+      symbol: "T",
+      name: "T",
+      isMint: 0,
+      isBurn: 0,
+      ...over,
+    };
+  }
+
+  it("token transfers page through a same-block burst to exhaustion", async () => {
+    const { env, service } = await setup();
+    // 5 transfers in ONE block (> pageSize 2) + one older row. The legacy
+    // bare-block cursor lost the block's remainder here — the mint-burst wart.
+    await env.explorer.tokenTransfers.upsertMany([
+      ...[0, 1, 2, 3, 4].map((i) => erc20Transfer({ txHash: `0xt${i}`, logIndex: i, blockNumber: 10 })),
+      erc20Transfer({ txHash: "0xolder", blockNumber: 9 }),
+    ]);
+
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await service.tokenTransfers(NFT, 2, cursor);
+      seen.push(...page.items.map((t) => t.txHash));
+      if (!page.nextCursor) break;
+      // Responses carry BOTH shapes: composite preferred, legacy kept.
+      expect(page.cursor).toBe(Number(page.nextCursor.split(":")[0]));
+      cursor = page.nextCursor;
+    }
+    expect(seen).toEqual(["0xt4", "0xt3", "0xt2", "0xt1", "0xt0", "0xolder"]);
+
+    // Legacy numeric cursor still honored with its historic semantics.
+    const legacy = await service.tokenTransfers(NFT, 10, 10);
+    expect(legacy.items.map((t) => t.txHash)).toEqual(["0xolder"]);
+  });
+
+  it("nft collection transfers share the same idiom", async () => {
+    const { env, service } = await setup();
+    await env.explorer.nft.upsertTransfers(
+      [0, 1, 2].map((i) =>
+        transfer({ txHash: `0xn${i}`, blockNumber: 10, logIndex: i, tokenId: String(i) }),
+      ),
+    );
+    const page1 = await service.nftCollectionTransfers(NFT, 2);
+    expect(page1.items.map((t) => t.txHash)).toEqual(["0xn2", "0xn1"]);
+    expect(page1.nextCursor).toBe("10:1");
+    const page2 = await service.nftCollectionTransfers(NFT, 2, page1.nextCursor);
+    expect(page2.items.map((t) => t.txHash)).toEqual(["0xn0"]);
+    expect(page2.nextCursor).toBeUndefined();
+  });
+
+  it("parses legacy, composite, and garbage cursors safely", () => {
+    expect(parseTransferCursor(undefined)).toBeUndefined();
+    expect(parseTransferCursor(123)).toEqual({ block: 123, logIndex: 0 });
+    expect(parseTransferCursor("123")).toEqual({ block: 123, logIndex: 0 });
+    expect(parseTransferCursor("123:45")).toEqual({ block: 123, logIndex: 45 });
+    expect(parseTransferCursor("-5")).toBeUndefined();
+    expect(parseTransferCursor("12:34:56")).toBeUndefined();
+    expect(parseTransferCursor("abc")).toBeUndefined();
+    expect(parseTransferCursor(Number.NaN)).toBeUndefined();
+  });
+});
+
+describe("substitute1155Id", () => {
+  it("replaces every {id} with 64-char zero-padded lowercase hex, no 0x", () => {
+    const padded255 = "ff".padStart(64, "0");
+    expect(substitute1155Id("https://x/{id}.json", "255")).toBe(`https://x/${padded255}.json`);
+    expect(substitute1155Id("ipfs://Qm/{id}/{id}", "1")).toBe(
+      `ipfs://Qm/${"1".padStart(64, "0")}/${"1".padStart(64, "0")}`,
+    );
+  });
+
+  it("passes through URIs without {id} and survives bad token ids", () => {
+    expect(substitute1155Id("https://x/9.json", "9")).toBe("https://x/9.json");
+    expect(substitute1155Id("https://x/{id}", "not-a-number")).toBe("https://x/{id}");
   });
 });
 

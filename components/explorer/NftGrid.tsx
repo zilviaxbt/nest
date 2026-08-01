@@ -35,7 +35,7 @@ export function NftGrid({ address, initial }: { address: string; initial: Addres
     return (
       <EmptyState
         title="No NFTs"
-        description="No ERC-721 tokens indexed for this address. NFTs appear as Transfer events are indexed."
+        description="No NFTs indexed for this address. ERC-721 and ERC-1155 tokens appear as transfer events are indexed."
       />
     );
   }
@@ -49,9 +49,11 @@ export function NftGrid({ address, initial }: { address: string; initial: Addres
       );
       if (!res.ok) throw new Error("Request failed");
       const data = (await res.json()) as AddressNftsResponse;
-      // Dedupe on (contract, tokenId): ownership can shift between pages.
-      const seen = new Set(items.map((i) => `${i.contract}|${i.tokenId}`));
-      setItems([...items, ...data.items.filter((i) => !seen.has(`${i.contract}|${i.tokenId}`))]);
+      // Dedupe on (standard, contract, tokenId): ownership can shift between
+      // pages, and a dual-standard contract may list the same id under both.
+      const key = (i: NftItem) => `${i.standard ?? "erc721"}|${i.contract}|${i.tokenId}`;
+      const seen = new Set(items.map(key));
+      setItems([...items, ...data.items.filter((i) => !seen.has(key(i)))]);
       setTotal(data.total);
     } catch {
       setError("Could not load more NFTs. The indexer may be busy — try again.");
@@ -64,7 +66,7 @@ export function NftGrid({ address, initial }: { address: string; initial: Addres
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
         {items.map((item) => (
-          <NftTile key={`${item.contract}-${item.tokenId}`} item={item} />
+          <NftTile key={`${item.standard ?? "erc721"}-${item.contract}-${item.tokenId}`} item={item} />
         ))}
       </div>
 
@@ -89,11 +91,18 @@ export function NftGrid({ address, initial }: { address: string; initial: Addres
   );
 }
 
+/** Compact "×N" quantity for 1155 tiles; huge uint256 amounts are truncated. */
+function formatAmountChip(amount: string): string {
+  return amount.length > 9 ? `${amount.slice(0, 7)}…` : amount;
+}
+
 /** One square tile: image (or gradient monogram) + name/symbol and #tokenId. */
 function NftTile({ item }: { item: NftItem }) {
   const [broken, setBroken] = useState(false);
   const url = broken ? null : item.imageUrl;
   const label = item.name?.trim() || item.symbol?.trim() || "Unknown collection";
+  // ERC-1155 holdings are fungible quantities — surface the amount as a chip.
+  const amountChip = item.standard === "erc1155" && item.amount != null ? item.amount : null;
 
   return (
     <Link
@@ -134,6 +143,14 @@ function NftTile({ item }: { item: NftItem }) {
             <span className="text-2xl font-bold tracking-wider text-foreground/60">{nftMonogram(item)}</span>
             <span className="font-mono text-[10px] text-muted-foreground">#{formatTokenId(item.tokenId)}</span>
           </div>
+        )}
+        {amountChip && (
+          <span
+            title={`Quantity: ${amountChip}`}
+            className="absolute right-1.5 top-1.5 rounded-full bg-background/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-foreground ring-1 ring-border backdrop-blur-sm"
+          >
+            ×{formatAmountChip(amountChip)}
+          </span>
         )}
       </div>
       <div className="flex items-baseline justify-between gap-1.5 px-2.5 py-2">
