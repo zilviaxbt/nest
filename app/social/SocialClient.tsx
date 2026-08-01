@@ -5,8 +5,10 @@ import { Users } from "lucide-react";
 
 import { FriendsPanel } from "@/components/social/FriendsPanel";
 import { GuildWidget } from "@/components/guild/GuildWidget";
+import { ProfileDirectory } from "@/components/social/ProfileDirectory";
 import { ProfileEditor } from "@/components/social/ProfileEditor";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
+import type { PublicProfile } from "@/lib/profile/types";
 import { useWallet } from "@/lib/wallet/context";
 
 /**
@@ -21,7 +23,14 @@ import { useWallet } from "@/lib/wallet/context";
  * column here overlaps with its Friends tab; the guild card is the primary
  * guild surface.
  */
-export function SocialClient() {
+export function SocialClient({
+  directoryItems,
+  directoryTotal,
+}: {
+  /** First Community page, server-rendered by app/social/page.tsx. */
+  directoryItems: PublicProfile[];
+  directoryTotal: number;
+}) {
   const { address, isConnected, isConnecting } = useWallet();
   const [walletModalOpen, setWalletModalOpen] = useState(false);
 
@@ -103,6 +112,17 @@ export function SocialClient() {
           </section>
         </div>
       )}
+
+      {/* Public discovery — deliberately OUTSIDE the wallet gate: the
+          community exists whether or not this visitor has connected. */}
+      <section>
+        <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
+          Community
+        </h2>
+        <div className="rounded-2xl border border-border bg-card/50 p-4">
+          <ProfileDirectory initialItems={directoryItems} initialTotal={directoryTotal} />
+        </div>
+      </section>
     </div>
   );
 }

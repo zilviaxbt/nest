@@ -1,14 +1,17 @@
 "use client";
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { MessageCircle, Users } from "lucide-react";
 
 import { TokenChatPanel } from "@/components/chat/TokenChatPanel";
+import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
 import { ANNOUNCEMENTS_CHAT_ROOM_ID, GENERAL_CHAT_ROOM_ID } from "@/lib/chat/constants";
 import { useChat } from "@/lib/chat/context";
 import { readChatSession } from "@/lib/chat/session-client";
 import { useGuild } from "@/lib/guild/hooks/useGuild";
+import { useProfiles } from "@/lib/profile/use-profiles";
 import { dmRoomId } from "@/lib/social/dm";
 import { useSocial } from "@/lib/social/context";
 import { useFriends } from "@/lib/social/hooks/useFriends";
@@ -65,7 +68,11 @@ function GuildJoinPrompt({ embedded }: { embedded?: boolean }) {
       <div className="space-y-1">
         <p className="text-sm font-semibold text-foreground">Join a guild</p>
         <p className="max-w-xs text-[11px] text-muted-foreground">
-          Guild chat unlocks once you create or join a guild. Use the Guild tab in the Guild & Friends widget.
+          Guild chat unlocks once you create or join a guild. Head to the{" "}
+          <Link href="/social" className="font-semibold text-primary hover:underline">
+            Social page
+          </Link>{" "}
+          to get started.
         </p>
       </div>
     </div>
@@ -83,6 +90,9 @@ function DmPeerPicker({
   selectedPeer: string | null;
   onSelect: (address: string) => void;
 }) {
+  // Claimed friends show avatar + display name; the rest keep the raw address row.
+  const { profileFor } = useProfiles(friends.map((f) => f.address));
+
   return (
     <div className={`flex flex-col ${embedded ? "min-h-[220px] flex-1" : "h-96"}`}>
       <div className="border-b border-border px-3 py-2">
@@ -96,24 +106,46 @@ function DmPeerPicker({
             <MessageCircle className="h-8 w-8 text-primary/30" />
             <p className="text-xs font-semibold text-foreground">No friends yet</p>
             <p className="max-w-xs text-[11px] text-muted-foreground">
-              Add friends in the Guild & Friends widget to start private messages.
+              Add friends on the{" "}
+              <Link href="/social" className="font-semibold text-primary hover:underline">
+                Social page
+              </Link>{" "}
+              to start private messages.
             </p>
           </div>
         ) : (
-          friends.map((friend) => (
-            <button
-              key={friend.address}
-              type="button"
-              onClick={() => onSelect(friend.address)}
-              className={`w-full rounded-2xl border px-2.5 py-2 text-left font-mono text-[10px] transition-colors ${
-                selectedPeer?.toLowerCase() === friend.address.toLowerCase()
-                  ? "border-primary bg-primary/10 text-primary"
-                  : "border-border bg-muted/20 hover:bg-muted/40"
-              }`}
-            >
-              {friend.address}
-            </button>
-          ))
+          friends.map((friend) => {
+            const profile = profileFor(friend.address);
+            return (
+              <button
+                key={friend.address}
+                type="button"
+                onClick={() => onSelect(friend.address)}
+                title={friend.address}
+                className={`w-full rounded-2xl border px-2.5 py-2 text-left transition-colors ${
+                  selectedPeer?.toLowerCase() === friend.address.toLowerCase()
+                    ? "border-primary bg-primary/10 text-primary"
+                    : "border-border bg-muted/20 hover:bg-muted/40"
+                }`}
+              >
+                {profile ? (
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ProfileAvatarThumb profile={profile} size={20} />
+                    <span className="min-w-0">
+                      <span className="block truncate text-[11px] font-semibold">
+                        {profile.displayName}
+                      </span>
+                      <span className="block truncate font-mono text-[9px] text-muted-foreground">
+                        {shortenAddress(friend.address, 6)}
+                      </span>
+                    </span>
+                  </span>
+                ) : (
+                  <span className="block break-all font-mono text-[10px]">{friend.address}</span>
+                )}
+              </button>
+            );
+          })
         )}
       </div>
     </div>
@@ -143,6 +175,11 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   const urlPairId = useMemo(() => pairIdFromPath(pathname), [pathname]);
   const guildRoom = guildStatus?.guild ?? null;
   const friends = friendsStatus?.friends ?? [];
+
+  // Selected DM peer's claimed profile (if any) names the tab/header; the
+  // module cache is shared with the picker, so this is usually already warm.
+  const { profileFor } = useProfiles(selectedDmPeer ? [selectedDmPeer] : []);
+  const dmPeerProfile = selectedDmPeer ? profileFor(selectedDmPeer) : undefined;
 
   const activePairRoom = useMemo(() => {
     if (pairRoom) return pairRoom;
@@ -197,7 +234,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
         : channel === "guild" && guildRoom
           ? `Chat with ${guildRoom.guild.name} members.`
           : channel === "dm" && selectedDmPeer
-            ? `Private chat with ${shortenAddress(selectedDmPeer, 6)}.`
+            ? `Private chat with ${dmPeerProfile?.displayName ?? shortenAddress(selectedDmPeer, 6)}.`
             : "Say hi to the Nest community.";
 
   const canPost = channel !== "announcements";
@@ -210,7 +247,9 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
           ? "This wallet only accepts messages from friends."
           : "You cannot post in this channel.";
 
-  const dmTabLabel = selectedDmPeer ? shortenAddress(selectedDmPeer, 4) : "DMs";
+  const dmTabLabel = selectedDmPeer
+    ? (dmPeerProfile?.displayName ?? shortenAddress(selectedDmPeer, 4))
+    : "DMs";
 
   return (
     <div className={`flex flex-col overflow-hidden ${embedded ? "h-full min-h-0" : ""}`}>
@@ -297,10 +336,16 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
       ) : (
         <>
           {channel === "dm" && selectedDmPeer ? (
-            <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
-              <p className="truncate font-mono text-[10px] text-primary" title={selectedDmPeer}>
-                {selectedDmPeer}
-              </p>
+            <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5">
+              <span className="flex min-w-0 items-center gap-1.5">
+                {dmPeerProfile ? <ProfileAvatarThumb profile={dmPeerProfile} size={18} /> : null}
+                <p
+                  className={`truncate text-[10px] text-primary ${dmPeerProfile ? "font-semibold" : "font-mono"}`}
+                  title={selectedDmPeer}
+                >
+                  {dmPeerProfile ? dmPeerProfile.displayName : selectedDmPeer}
+                </p>
+              </span>
               <button
                 type="button"
                 onClick={() => setSelectedDmPeer(null)}

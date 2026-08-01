@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BadgeCheck, ImageOff, Loader2, UserCircle2 } from "lucide-react";
 
+import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { clearChatSession } from "@/lib/chat/session-client";
 import type { NftItem } from "@/lib/explorer/types";
 import {
@@ -12,6 +13,7 @@ import {
   type SaveProfileInput,
 } from "@/lib/profile/client";
 import { buildProfileClaimMessage } from "@/lib/profile/sign-message";
+import { profileSlug } from "@/lib/profile/slug";
 import type { NftAvatar, ProfileWithClaim } from "@/lib/profile/types";
 import {
   PROFILE_BIO_MAX_LENGTH,
@@ -250,6 +252,17 @@ export function ProfileEditor() {
   const previewName = draftName.trim() || "Your name";
   const previewBio = draftBio.trim();
 
+  // Vanity URL preview: names that slug to "" (all-emoji, non-Latin) are
+  // valid but non-addressable — no link row for them. The link only resolves
+  // once the name is SAVED, so an unsaved draft gets a "(live after you
+  // save)" hint instead of pretending the URL already works.
+  const vanitySlug = profileSlug(draftName);
+  const savedSlug = claimed && profile ? profileSlug(profile.displayName) : "";
+  const vanityUrl =
+    vanitySlug && typeof window !== "undefined"
+      ? `${window.location.origin}/u/${vanitySlug}`
+      : `/u/${vanitySlug}`;
+
   return (
     <div className="space-y-4">
       {!claimed ? (
@@ -278,6 +291,18 @@ export function ProfileEditor() {
               </span>
             </div>
             <p className="text-[10px] font-mono text-muted-foreground">{shortAddress(address)}</p>
+            {vanitySlug ? (
+              <p className="mt-0.5 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground">
+                <span className="truncate">
+                  Your public link:{" "}
+                  <span className="font-mono text-primary">/u/{vanitySlug}</span>
+                  {vanitySlug !== savedSlug ? (
+                    <span className="text-muted-foreground/60"> (live after you save)</span>
+                  ) : null}
+                </span>
+                <CopyButton value={vanityUrl} label="Copy your public link" className="shrink-0" />
+              </p>
+            ) : null}
             {previewBio ? (
               <p className="mt-1 whitespace-pre-line break-words text-[11px] leading-relaxed text-muted-foreground">
                 {previewBio}

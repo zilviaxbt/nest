@@ -1,8 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Loader2, MessageCircle, UserMinus, UserPlus } from "lucide-react";
 
+import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
+import { useProfiles } from "@/lib/profile/use-profiles";
 import { useSocial } from "@/lib/social/context";
 import { useFriends } from "@/lib/social/hooks/useFriends";
 import { shortenAddress } from "@/lib/explorer/format";
@@ -27,6 +29,18 @@ export function FriendsPanel() {
   const [friendAddress, setFriendAddress] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // One batched profile lookup covering every wallet this panel renders —
+  // friends lead with avatar + display name when claimed, requests get names.
+  const panelAddresses = useMemo(() => {
+    if (!status) return [] as string[];
+    return [
+      ...status.friends.map((f) => f.address),
+      ...status.incomingRequests.map((r) => r.fromAddress),
+      ...status.outgoingRequests.map((r) => r.toAddress),
+    ];
+  }, [status]);
+  const { profileFor } = useProfiles(panelAddresses);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -153,12 +167,26 @@ export function FriendsPanel() {
           <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
             Friend requests
           </p>
-          {status.incomingRequests.map((request) => (
+          {status.incomingRequests.map((request) => {
+            const requester = profileFor(request.fromAddress);
+            return (
             <div
               key={request.id}
               className="flex items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/5 px-2.5 py-2"
             >
-              <span className="font-mono text-[10px]">{shortenAddress(request.fromAddress, 5)}</span>
+              {requester ? (
+                <span
+                  className="flex min-w-0 items-center gap-1.5"
+                  title={request.fromAddress}
+                >
+                  <ProfileAvatarThumb profile={requester} size={18} />
+                  <span className="truncate text-[11px] font-semibold">{requester.displayName}</span>
+                </span>
+              ) : (
+                <span className="font-mono text-[10px]" title={request.fromAddress}>
+                  {shortenAddress(request.fromAddress, 5)}
+                </span>
+              )}
               <div className="flex gap-1">
                 <button
                   type="button"
@@ -186,15 +214,17 @@ export function FriendsPanel() {
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 
       {status?.outgoingRequests.length ? (
         <div className="space-y-1">
           {status.outgoingRequests.map((request) => (
-            <p key={request.id} className="text-[10px] text-muted-foreground">
-              Pending request to {shortenAddress(request.toAddress, 5)}
+            <p key={request.id} className="text-[10px] text-muted-foreground" title={request.toAddress}>
+              Pending request to{" "}
+              {profileFor(request.toAddress)?.displayName ?? shortenAddress(request.toAddress, 5)}
             </p>
           ))}
         </div>
@@ -208,15 +238,35 @@ export function FriendsPanel() {
           <p className="text-[11px] text-muted-foreground">No friends yet. Send a request by wallet address.</p>
         ) : (
           <div className="space-y-1">
-            {status.friends.map((friend) => (
+            {status.friends.map((friend) => {
+              const profile = profileFor(friend.address);
+              return (
               <div
                 key={friend.address}
                 className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-2"
               >
-                <span className="font-mono text-[10px]" title={friend.address}>
-                  {friend.address}
-                </span>
-                <div className="flex gap-1">
+                {profile ? (
+                  /* Claimed: avatar + display name lead, address secondary. */
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ProfileAvatarThumb profile={profile} size={24} />
+                    <span className="min-w-0">
+                      <span className="block truncate text-[11px] font-semibold text-foreground">
+                        {profile.displayName}
+                      </span>
+                      <span
+                        className="block truncate font-mono text-[9px] text-muted-foreground"
+                        title={friend.address}
+                      >
+                        {shortenAddress(friend.address, 6)}
+                      </span>
+                    </span>
+                  </span>
+                ) : (
+                  <span className="font-mono text-[10px]" title={friend.address}>
+                    {friend.address}
+                  </span>
+                )}
+                <div className="flex shrink-0 gap-1">
                   <button
                     type="button"
                     disabled={busy}
@@ -242,7 +292,8 @@ export function FriendsPanel() {
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

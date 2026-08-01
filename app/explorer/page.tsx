@@ -1,14 +1,23 @@
 import Link from "next/link";
 import { explorerClient } from "@/lib/explorer/client";
 import { formatNumber } from "@/lib/explorer/format";
+import { listProfiles } from "@/lib/profile/store";
+import type { PublicProfile } from "@/lib/profile/types";
 import { StatCard, SectionCard, ErrorState } from "@/components/explorer/ui/primitives";
 import { BlockTable, TransactionTable } from "@/components/explorer/tables";
 import { LiveActivity } from "@/components/explorer/LiveActivity";
+import { RecentProfilesStrip } from "@/components/explorer/RecentProfilesStrip";
 
 export const dynamic = "force-dynamic";
 
 export default async function ExplorerHomePage() {
-  const overview = await explorerClient.overview();
+  const [overview, recentProfiles] = await Promise.all([
+    explorerClient.overview(),
+    // Discovery strip: gracefully absent on an empty directory or store hiccup.
+    listProfiles({ limit: 6, offset: 0 })
+      .then((r) => r.items)
+      .catch((): PublicProfile[] => []),
+  ]);
 
   if (!overview) {
     return (
@@ -35,6 +44,8 @@ export default async function ExplorerHomePage() {
           accent={network.indexerLag != null && network.indexerLag > 5 ? "warning" : "success"}
         />
       </div>
+
+      <RecentProfilesStrip profiles={recentProfiles} />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div className="lg:col-span-2 space-y-6">

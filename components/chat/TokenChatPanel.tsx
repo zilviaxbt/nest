@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 
 import { ChatNicknameControls } from "@/components/chat/ChatNicknameControls";
+import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import { canPostToAnnouncementsClient } from "@/lib/chat/dev-wallet";
 import {
@@ -14,6 +15,7 @@ import {
 import { buildChatSessionSignMessage } from "@/lib/chat/sign-message";
 import { shortenAddress, timeAgo } from "@/lib/explorer/format";
 import type { ChatMessage } from "@/lib/chat/types";
+import { useProfiles } from "@/lib/profile/use-profiles";
 import { isDmRoom } from "@/lib/social/dm";
 import { usePoll } from "@/lib/hooks/usePoll";
 import { useWallet } from "@/lib/wallet/context";
@@ -104,6 +106,15 @@ export function TokenChatPanel({
   };
 
   const postingAllowed = canPost || canPostToAnnouncementsClient(address);
+
+  // Sender identity: one batched profile lookup for every distinct wallet on
+  // screen. Claimed senders render avatar + display name; the rest keep the
+  // nickname-or-address line unchanged.
+  const senderAddresses = useMemo(
+    () => Array.from(new Set(messages.map((m) => m.address.toLowerCase()))),
+    [messages],
+  );
+  const { profileFor } = useProfiles(senderAddresses);
 
   useEffect(() => {
     if (!address) {
@@ -232,6 +243,7 @@ export function TokenChatPanel({
           ) : (
             messages.map((message) => {
               const isSelf = address?.toLowerCase() === message.address.toLowerCase();
+              const profile = profileFor(message.address);
               const hasNickname = Boolean(message.nickname?.trim());
               const displayName = hasNickname
                 ? message.nickname!
@@ -250,16 +262,27 @@ export function TokenChatPanel({
                       type="button"
                       onClick={() => toggleAddressReveal(message.id)}
                       className={`max-w-full text-left text-[10px] text-primary transition-opacity hover:opacity-80 ${
-                        hasNickname ? "font-semibold" : "break-all font-mono"
+                        profile || hasNickname ? "font-semibold" : "break-all font-mono"
                       }`}
                       title={
-                        addressRevealed
-                          ? "Hide wallet address"
-                          : "Show wallet address"
+                        // Claimed senders keep the wallet one hover away; click
+                        // still expands it inline for tap devices.
+                        profile
+                          ? message.address
+                          : addressRevealed
+                            ? "Hide wallet address"
+                            : "Show wallet address"
                       }
                       aria-expanded={addressRevealed}
                     >
-                      {displayName}
+                      {profile ? (
+                        <span className="inline-flex max-w-full items-center gap-1.5 align-middle">
+                          <ProfileAvatarThumb profile={profile} size={16} />
+                          <span className="truncate">{profile.displayName}</span>
+                        </span>
+                      ) : (
+                        displayName
+                      )}
                     </button>
                     {addressRevealed ? (
                       <p

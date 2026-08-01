@@ -1,0 +1,112 @@
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import { Loader2 } from "lucide-react";
+
+import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
+import { fetchProfileDirectory } from "@/lib/profile/client";
+import {
+  bioPreview,
+  claimedAgoLabel,
+  PROFILE_DIRECTORY_PAGE_SIZE,
+} from "@/lib/profile/directory-display";
+import type { PublicProfile } from "@/lib/profile/types";
+
+/**
+ * "Community" on /social — recently-claimed profiles as cards linking to
+ * their explorer address page (the ONE canonical profile surface). The first
+ * page arrives server-rendered from the page component (direct store read)
+ * so the listing is crawlable; "Show more" pages client-side through
+ * GET /api/profile/directory.
+ *
+ * Names and bios are public user content: rendered strictly as text nodes.
+ */
+export function ProfileDirectory({
+  initialItems,
+  initialTotal,
+}: {
+  initialItems: PublicProfile[];
+  initialTotal: number;
+}) {
+  const [items, setItems] = useState<PublicProfile[]>(initialItems);
+  const [total, setTotal] = useState(initialTotal);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const showMore = async () => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const data = await fetchProfileDirectory(PROFILE_DIRECTORY_PAGE_SIZE, items.length);
+      setTotal(data.total);
+      setItems((prev) => {
+        // Claims landing between pages shift offsets — dedupe by address so a
+        // profile can never appear twice after "Show more".
+        const seen = new Set(prev.map((p) => p.address.toLowerCase()));
+        return [...prev, ...data.items.filter((p) => !seen.has(p.address.toLowerCase()))];
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load more profiles");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  if (items.length === 0) {
+    return (
+      <p className="py-4 text-center text-[11px] text-muted-foreground">
+        No profiles claimed yet — connect a wallet above and be the first.
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+        {items.map((profile) => {
+          const claimedAgo = claimedAgoLabel(profile.claimedAt);
+          const bio = bioPreview(profile.bio);
+          return (
+            <Link
+              key={profile.address}
+              href={`/explorer/address/${profile.address}`}
+              title={profile.address}
+              className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/20 p-3 transition-colors hover:border-primary/40 hover:bg-muted/40"
+            >
+              <ProfileAvatarThumb profile={profile} size={36} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-semibold text-foreground">
+                  {profile.displayName}
+                </span>
+                {claimedAgo ? (
+                  <span className="block text-[10px] text-muted-foreground/70">{claimedAgo}</span>
+                ) : null}
+                {bio ? (
+                  <span className="mt-1 block truncate text-[11px] text-muted-foreground">
+                    {bio}
+                  </span>
+                ) : null}
+              </span>
+            </Link>
+          );
+        })}
+      </div>
+
+      {error ? <p className="text-center text-[11px] text-red-400">{error}</p> : null}
+
+      {items.length < total ? (
+        <button
+          type="button"
+          onClick={() => void showMore()}
+          disabled={loadingMore}
+          className="mx-auto flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-[11px] font-semibold text-foreground transition-colors hover:bg-muted/50 disabled:opacity-50"
+        >
+          {loadingMore ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+          Show more
+        </button>
+      ) : null}
+    </div>
+  );
+}
