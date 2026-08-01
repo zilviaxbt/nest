@@ -13,6 +13,7 @@ import { BlockAge } from "./ui/BlockAge";
 import { CopyButton } from "./ui/CopyButton";
 import { AddressChip } from "./ui/AddressChip";
 import { ProfileBadge } from "./ProfileBadge";
+import { AddFriendButton } from "./AddFriendButton";
 
 /** Contract-specific facts surfaced in the hero's third card. */
 export interface AddressHeroContractFacts {
@@ -85,7 +86,15 @@ export function AddressHero(props: AddressHeroProps) {
       <HeroCard label={c ? "Contract" : "Profile"}>
         {/* Claimed wallets lead with the social identity; entity/risk badges
             move beneath it. Contracts keep the provenance card unchanged. */}
-        {!c && props.profile && <ProfileBadge profile={props.profile} className="mb-3" />}
+        {!c && props.profile && (
+          <>
+            <ProfileBadge profile={props.profile} className="mb-3" />
+            {/* Visitor→owner friend request. The claimed wallet address rides
+                on the profile itself, so the hero's prop contract is untouched.
+                Renders nothing when the viewer IS the owner. */}
+            <AddFriendButton profileAddress={props.profile.address} className="mb-3" />
+          </>
+        )}
         <div className="flex flex-wrap items-center gap-1.5">
           <EntityBadge type={props.entityType} />
           {props.riskLevel && <RiskBadge level={props.riskLevel} />}
