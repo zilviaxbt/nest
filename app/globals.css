@@ -395,6 +395,13 @@
 @keyframes nest-edge-flow {
   to { stroke-dashoffset: -18; }
 }
+@keyframes tx-flow-energy-pulse {
+  0%, 100% { opacity: 0.2; filter: blur(1.5px); }
+  50% { opacity: 0.42; filter: blur(2.5px); }
+}
+@keyframes tx-flow-call-drift {
+  to { stroke-dashoffset: -12; }
+}
 .nest-graph-canvas .nest-transfer-edge {
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -402,6 +409,16 @@
 /* Flowing dashes — only when Display → Animate transfers is on */
 .nest-graph-canvas .nest-transfer-edge.nest-edge-flowing {
   animation: nest-edge-flow 1.1s linear infinite;
+}
+/* Explorer Visual Flow — stronger “energy” stream along asset hops */
+.nest-graph-canvas .nest-transfer-edge.tx-flow-energy {
+  animation: nest-edge-flow 0.85s linear infinite;
+}
+.nest-graph-canvas .tx-flow-energy-glow {
+  animation: tx-flow-energy-pulse 2s ease-in-out infinite;
+}
+.nest-graph-canvas .nest-transfer-edge.tx-flow-call-dash {
+  animation: tx-flow-call-drift 1.6s linear infinite;
 }
 /* Soft glow underlay — drawn only on hover/highlight in TransferEdge */
 .nest-graph-canvas .nest-transfer-edge-glow {
@@ -414,6 +431,14 @@
 .nest-graph-canvas .react-flow__edge.animated path.react-flow__edge-interaction {
   animation: none !important;
   stroke-dasharray: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .nest-graph-canvas .nest-transfer-edge.nest-edge-flowing,
+  .nest-graph-canvas .nest-transfer-edge.tx-flow-energy,
+  .nest-graph-canvas .nest-transfer-edge.tx-flow-call-dash,
+  .nest-graph-canvas .tx-flow-energy-glow {
+    animation: none !important;
+  }
 }
 
 .filter-input {

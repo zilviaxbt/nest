@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { Share2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { explorerFlags } from "@/lib/explorer/flags";
 
@@ -9,6 +8,25 @@ export interface OpenInNestMapsButtonProps {
   label?: string;
   className?: string;
   variant?: "primary" | "ghost";
+}
+
+/** Classic magnifying glass with a longer handle than Lucide's Search. */
+function MagnifyingGlassIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden
+    >
+      <circle cx="10" cy="10" r="6.5" />
+      <path d="M15 15l6.5 6.5" />
+    </svg>
+  );
 }
 
 /**
@@ -44,7 +62,7 @@ export function OpenInNestMapsButton({
         className,
       )}
     >
-      <Share2 className="h-4 w-4" />
+      <MagnifyingGlassIcon className="h-4 w-4" />
       {label ?? (mode === "token" ? "Investigate token in Nest Maps" : "Investigate in Nest Maps")}
     </Link>
   );

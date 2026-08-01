@@ -21,7 +21,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <>
       <Sidebar />
-      <div className="ml-0 md:ml-14 flex min-h-screen flex-col">
+      <div className="ml-0 md:ml-[var(--app-sidebar-width,3.5rem)] flex min-h-screen flex-col transition-[margin] duration-200 ease-in-out">
         <Header />
         <TrendingBanner />
         <main className="flex-1 px-4 py-3">{children}</main>

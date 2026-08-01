@@ -19,6 +19,7 @@ const NAV_ITEMS = [
   { href: "/watchlist", label: "Favorites", icon: "star" },
   { href: "/wallet", label: "Nestfolio", icon: "wallet" },
   { href: "/notifications", label: "Notifications", icon: "bell" },
+  { href: "/social", label: "Social", icon: "social" },
   { href: "/airdrop", label: "Air Drop", icon: "parachute" },
   { href: "/staking", label: "Staking", icon: "staking" },
   { href: "/dex-boost", label: "DEX Boost", icon: "flame-boost" },
@@ -204,17 +205,77 @@ function NavIcon({ icon }: { icon: string }) {
           <circle cx="12" cy="12" r="3" /><path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
         </svg>
       );
+    case "social":
+      // Two-person group — friends & guilds (lucide "users" outline).
+      return (
+        <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+        </svg>
+      );
     default:
       return null;
   }
 }
 
+const SIDEBAR_PINNED_KEY = "nest_sidebar_pinned";
+const SIDEBAR_WIDTH_COLLAPSED = "3.5rem"; // w-14
+const SIDEBAR_WIDTH_EXPANDED = "11rem"; // w-44
+
+function setSidebarWidthVar(pinned: boolean) {
+  document.documentElement.style.setProperty(
+    "--app-sidebar-width",
+    pinned ? SIDEBAR_WIDTH_EXPANDED : SIDEBAR_WIDTH_COLLAPSED,
+  );
+}
+
+function ChevronsIcon({ direction }: { direction: "left" | "right" }) {
+  return (
+    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      {direction === "right" ? (
+        <>
+          <path d="m13 17 5-5-5-5" />
+          <path d="m6 17 5-5-5-5" />
+        </>
+      ) : (
+        <>
+          <path d="m11 17-5-5 5-5" />
+          <path d="m18 17-5-5 5-5" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function Sidebar() {
   const pathname = usePathname();
-  const [expanded, setExpanded] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const [mounted, setMounted] = useState(false);
 
-  useEffect(() => setMounted(true), []);
+  useEffect(() => {
+    let stored = false;
+    try {
+      stored = localStorage.getItem(SIDEBAR_PINNED_KEY) === "1";
+    } catch {
+      // ignore
+    }
+    setPinned(stored);
+    setSidebarWidthVar(stored);
+    setMounted(true);
+  }, []);
+
+  useEffect(() => {
+    if (!mounted) return;
+    try {
+      localStorage.setItem(SIDEBAR_PINNED_KEY, pinned ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    setSidebarWidthVar(pinned);
+  }, [pinned, mounted]);
 
   // Avoid hydration mismatch — render a static shell on the server
   if (!mounted) {
@@ -223,14 +284,30 @@ export function Sidebar() {
     );
   }
 
+  // Pinned stays open; collapsed still auto-expands on hover.
+  const expanded = pinned || hovered;
+
   return (
     <aside
-      onMouseEnter={() => setExpanded(true)}
-      onMouseLeave={() => setExpanded(false)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       className={`fixed left-0 top-0 z-40 hidden md:flex h-screen flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 transition-[width] duration-200 ease-in-out overflow-x-hidden overflow-y-auto scrollbar-none ${
         expanded ? "w-44" : "w-14"
       }`}
     >
+      <button
+        type="button"
+        onClick={() => setPinned((value) => !value)}
+        title={pinned ? "Collapse panel" : "Expand panel"}
+        aria-label={pinned ? "Collapse panel" : "Expand panel"}
+        aria-expanded={pinned}
+        className="flex h-10 items-center rounded-lg transition-colors mx-2 px-2 shrink-0 text-muted-foreground hover:bg-primary/10 hover:text-primary"
+      >
+        <span className="flex h-6 w-6 items-center justify-center shrink-0 rounded-md border border-border/60 bg-background/40">
+          <ChevronsIcon direction={pinned ? "left" : "right"} />
+        </span>
+      </button>
+
       {/* Nav items */}
       {NAV_ITEMS.map((item) => {
         // Match on a segment boundary so sibling routes that share a textual
@@ -264,13 +341,13 @@ export function Sidebar() {
       {/* Bottom-pinned links */}
       <div className="mt-auto flex flex-col gap-1 border-t border-border/50 pt-2 mx-2">
         {(() => {
-          const socialsActive = pathname === "/socials";
+          const contactActive = pathname === "/contactus";
           return (
             <Link
-              href="/socials"
-              title="Socials & Contact"
+              href="/contactus"
+              title="Contact Us"
               className={`flex h-10 items-center gap-3 rounded-lg transition-colors px-2 shrink-0 ${
-                socialsActive
+                contactActive
                   ? "bg-primary/15 text-primary"
                   : "text-muted-foreground hover:bg-primary/10 hover:text-primary"
               }`}
@@ -286,7 +363,7 @@ export function Sidebar() {
                   expanded ? "opacity-100" : "opacity-0"
                 }`}
               >
-                Socials
+                Contact Us
               </span>
             </Link>
           );

@@ -2,6 +2,7 @@ import Link from "next/link";
 import { cn } from "@/lib/utils";
 import { shortenAddress } from "@/lib/explorer/format";
 import { CopyButton } from "./CopyButton";
+import { TokenSymbolMenu } from "./TokenSymbolMenu";
 
 export interface AddressChipProps {
   address: string | null | undefined;
@@ -29,6 +30,18 @@ export function AddressChip({
   if (!address) return <span className="text-muted-foreground">—</span>;
 
   const display = name || shortenAddress(address, size);
+
+  // Tokens get a menu (View info / View chart) so users can pick a destination
+  // while still supporting right-click → open in new tab via real <a> tags.
+  if (kind === "token" && !noLink) {
+    return (
+      <span className={cn("inline-flex items-center gap-1 text-foreground", className)}>
+        <TokenSymbolMenu address={address} symbol={display} />
+        {showCopy && <CopyButton value={address} label="Copy address" />}
+      </span>
+    );
+  }
+
   const href = `/explorer/${kind}/${address}`;
 
   const inner = (
