@@ -12,6 +12,8 @@ import { parseSqlSourceId, type SqlConsole } from "./SqlConsole";
 import type { SwapOpsCollector } from "./SwapOpsCollector";
 import type { TrafficOpsCollector } from "./TrafficOpsCollector";
 import type { SwapOpsEventInput, TrafficEventInput } from "./types";
+import { buildWarRoomPayload } from "./warroom";
+import { WARROOM_HTML } from "./warroomPage";
 
 const DB_LOOKUP_KINDS = new Set<DbLookupKind>(["all", "dex", "explorer"]);
 
@@ -89,6 +91,29 @@ export class MonitoringServer implements ILifecycle {
     // Dedicated DB lookup / SQL explorer page (not buried in the ops dashboard).
     this.app.get("/db", (_req: Request, res: Response) => {
       res.type("html").send(DB_LOOKUP_HTML);
+    });
+
+    // War Room — the interactive system map (moved here from the public web
+    // app; internal tools live on :9090). Same security posture as the rest of
+    // the monitor: loopback bind / SSH tunnel. The JSON feed is shaped by
+    // buildWarRoomPayload, which never forwards the raw (keyed) RPC endpoint.
+    this.app.get("/warroom", (_req: Request, res: Response) => {
+      res.type("html").send(WARROOM_HTML);
+    });
+
+    this.app.get("/warroom.json", (_req: Request, res: Response) => {
+      // Defense in depth: the payload is credential-scrubbed, but ops JSON
+      // still has no business in a browser's disk cache on direct navigation.
+      res.set("Cache-Control", "no-store");
+      this.metrics
+        .snapshot()
+        .then((snapshot) => res.json(buildWarRoomPayload(snapshot)))
+        .catch((err: unknown) => {
+          this.logger.error("Failed to build war room payload", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+          res.status(500).json({ error: "failed to build war room payload" });
+        });
     });
 
     // Ingest events pushed from the public web app (separate process). JSON

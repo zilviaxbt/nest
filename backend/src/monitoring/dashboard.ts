@@ -441,6 +441,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       <a href="#traffic"><span class="icon">↔</span> Traffic</a>
       <a href="#treasury"><span class="icon">🏦</span> Treasury</a>
       <div class="nav-group">Tools</div>
+      <a href="/warroom"><span class="icon">⌖</span> War Room</a>
       <a href="/db"><span class="icon">⌕</span> DB lookup</a>
       <div class="nav-group">Storage &amp; host</div>
       <a href="#data"><span class="icon">▦</span> Data &amp; storage</a>
