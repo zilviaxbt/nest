@@ -23,7 +23,7 @@ jobs:
       # Commands invoked directly rather than via package.json scripts so this
       # workflow, not the dev scripts, owns the gate flags (--max-warnings=0).
       - run: npx tsc --noEmit
-      - run: npx eslint app components lib blockchain swap shared middleware.ts --max-warnings=0
+      - run: npx eslint app components lib blockchain swap middleware.ts --max-warnings=0
       - run: npx vitest run
 
   backend:

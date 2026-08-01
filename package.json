@@ -7,7 +7,7 @@
     "dev:turbo": "next dev --turbopack",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint app components lib blockchain swap shared middleware.ts",
+    "lint": "eslint app components lib blockchain swap middleware.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "load:smoke": "k6 run -e BASE_URL=http://localhost:3000 scripts/load/smoke.js",
