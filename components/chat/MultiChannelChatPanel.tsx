@@ -9,6 +9,8 @@ import { TokenChatPanel } from "@/components/chat/TokenChatPanel";
 import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
 import { ANNOUNCEMENTS_CHAT_ROOM_ID, GENERAL_CHAT_ROOM_ID } from "@/lib/chat/constants";
 import { useChat } from "@/lib/chat/context";
+import { mergeDmPeers, type DmRequestSummary } from "@/lib/chat/dm-requests";
+import { useDmThreads } from "@/lib/chat/hooks/useDmThreads";
 import { readChatSession } from "@/lib/chat/session-client";
 import { useGuild } from "@/lib/guild/hooks/useGuild";
 import { useProfiles } from "@/lib/profile/use-profiles";
@@ -81,17 +83,39 @@ function GuildJoinPrompt({ embedded }: { embedded?: boolean }) {
 
 function DmPeerPicker({
   embedded,
-  friends,
+  peers,
+  requests,
   selectedPeer,
   onSelect,
+  onSelectRequest,
 }: {
   embedded?: boolean;
-  friends: Array<{ address: string }>;
+  /** Friends plus accepted/outgoing thread peers (lib/chat/dm-requests merge). */
+  peers: string[];
+  requests: DmRequestSummary[];
   selectedPeer: string | null;
   onSelect: (address: string) => void;
+  onSelectRequest: (address: string) => void;
 }) {
-  // Claimed friends show avatar + display name; the rest keep the raw address row.
-  const { profileFor } = useProfiles(friends.map((f) => f.address));
+  // Claimed wallets show avatar + display name; the rest keep the raw address row.
+  const { profileFor } = useProfiles([...peers, ...requests.map((r) => r.peerAddress)]);
+
+  const identityFor = (address: string) => {
+    const profile = profileFor(address);
+    return profile ? (
+      <span className="flex min-w-0 items-center gap-2">
+        <ProfileAvatarThumb profile={profile} size={20} />
+        <span className="min-w-0">
+          <span className="block truncate text-[11px] font-semibold">{profile.displayName}</span>
+          <span className="block truncate font-mono text-[9px] text-muted-foreground">
+            {shortenAddress(address, 6)}
+          </span>
+        </span>
+      </span>
+    ) : (
+      <span className="block break-all font-mono text-[10px]">{address}</span>
+    );
+  };
 
   return (
     <div className={`flex flex-col ${embedded ? "min-h-[220px] flex-1" : "h-96"}`}>
@@ -101,7 +125,40 @@ function DmPeerPicker({
         </p>
       </div>
       <div className="flex-1 overflow-y-auto p-3 space-y-1">
-        {!friends.length ? (
+        {requests.length > 0 && (
+          <>
+            <div className="flex items-center justify-between px-1 pb-1">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+                Message requests
+              </p>
+              <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-primary">
+                {requests.length}
+              </span>
+            </div>
+            {requests.map((request) => (
+              <button
+                key={request.roomId}
+                type="button"
+                onClick={() => onSelectRequest(request.peerAddress)}
+                title={request.peerAddress}
+                className="w-full rounded-2xl border border-primary/30 bg-primary/5 px-2.5 py-2 text-left transition-colors hover:bg-primary/10"
+              >
+                {identityFor(request.peerAddress)}
+                {request.lastMessage ? (
+                  <span className="mt-1 block truncate text-[10px] text-muted-foreground">
+                    {request.lastMessage.body}
+                  </span>
+                ) : null}
+              </button>
+            ))}
+            {peers.length > 0 && (
+              <p className="px-1 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+                Chats
+              </p>
+            )}
+          </>
+        )}
+        {!peers.length && !requests.length ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
             <MessageCircle className="h-8 w-8 text-primary/30" />
             <p className="text-xs font-semibold text-foreground">No friends yet</p>
@@ -114,38 +171,21 @@ function DmPeerPicker({
             </p>
           </div>
         ) : (
-          friends.map((friend) => {
-            const profile = profileFor(friend.address);
-            return (
-              <button
-                key={friend.address}
-                type="button"
-                onClick={() => onSelect(friend.address)}
-                title={friend.address}
-                className={`w-full rounded-2xl border px-2.5 py-2 text-left transition-colors ${
-                  selectedPeer?.toLowerCase() === friend.address.toLowerCase()
-                    ? "border-primary bg-primary/10 text-primary"
-                    : "border-border bg-muted/20 hover:bg-muted/40"
-                }`}
-              >
-                {profile ? (
-                  <span className="flex min-w-0 items-center gap-2">
-                    <ProfileAvatarThumb profile={profile} size={20} />
-                    <span className="min-w-0">
-                      <span className="block truncate text-[11px] font-semibold">
-                        {profile.displayName}
-                      </span>
-                      <span className="block truncate font-mono text-[9px] text-muted-foreground">
-                        {shortenAddress(friend.address, 6)}
-                      </span>
-                    </span>
-                  </span>
-                ) : (
-                  <span className="block break-all font-mono text-[10px]">{friend.address}</span>
-                )}
-              </button>
-            );
-          })
+          peers.map((peer) => (
+            <button
+              key={peer.toLowerCase()}
+              type="button"
+              onClick={() => onSelect(peer)}
+              title={peer}
+              className={`w-full rounded-2xl border px-2.5 py-2 text-left transition-colors ${
+                selectedPeer?.toLowerCase() === peer.toLowerCase()
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border bg-muted/20 hover:bg-muted/40"
+              }`}
+            >
+              {identityFor(peer)}
+            </button>
+          ))
         )}
       </div>
     </div>
@@ -172,14 +212,32 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
     useSocial();
   const [channel, setChannel] = useState<ChatChannel>("general");
 
+  // Message requests + non-friend threads (client mirror; server authoritative).
+  const {
+    requests: dmRequests,
+    threadPeers: dmThreadPeers,
+    loading: dmThreadsLoading,
+    respond: respondToDmRequest,
+  } = useDmThreads(address);
+  /** The pending request currently open in the Accept/Decline preview. */
+  const [dmRequestPeer, setDmRequestPeer] = useState<string | null>(null);
+  const [dmRequestBusy, setDmRequestBusy] = useState(false);
+  const [dmRequestError, setDmRequestError] = useState<string | null>(null);
+
   const urlPairId = useMemo(() => pairIdFromPath(pathname), [pathname]);
   const guildRoom = guildStatus?.guild ?? null;
   const friends = friendsStatus?.friends ?? [];
+  // The DM list is friends plus accepted / viewer-initiated threads.
+  const dmPeers = mergeDmPeers(
+    friends.map((f) => f.address),
+    dmThreadPeers,
+  );
 
   // Selected DM peer's claimed profile (if any) names the tab/header; the
   // module cache is shared with the picker, so this is usually already warm.
-  const { profileFor } = useProfiles(selectedDmPeer ? [selectedDmPeer] : []);
+  const { profileFor } = useProfiles([selectedDmPeer, dmRequestPeer]);
   const dmPeerProfile = selectedDmPeer ? profileFor(selectedDmPeer) : undefined;
+  const dmRequestPeerProfile = dmRequestPeer ? profileFor(dmRequestPeer) : undefined;
 
   const activePairRoom = useMemo(() => {
     if (pairRoom) return pairRoom;
@@ -190,6 +248,9 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   useEffect(() => {
     if (requestedChatChannel) {
       setChannel(requestedChatChannel);
+      // A programmatic DM open (openDmWith) targets a thread, never a stale
+      // request preview.
+      setDmRequestPeer(null);
       clearChatChannelRequest();
     }
   }, [requestedChatChannel, clearChatChannelRequest]);
@@ -197,6 +258,36 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   useEffect(() => {
     if (!activePairRoom && channel === "pair") setChannel("general");
   }, [activePairRoom, channel]);
+
+  // Close the request preview once its request is gone (accepted/declined here
+  // or resolved elsewhere). Skipped while a refresh is in flight so the preview
+  // doesn't flicker away on transiently empty data.
+  useEffect(() => {
+    if (
+      dmRequestPeer &&
+      !dmThreadsLoading &&
+      !dmRequests.some((r) => r.peerAddress.toLowerCase() === dmRequestPeer.toLowerCase())
+    ) {
+      setDmRequestPeer(null);
+    }
+  }, [dmRequestPeer, dmRequests, dmThreadsLoading]);
+
+  const respondToRequest = (peer: string, accept: boolean) => {
+    setDmRequestBusy(true);
+    setDmRequestError(null);
+    void (async () => {
+      try {
+        await respondToDmRequest(peer, accept);
+        setDmRequestPeer(null);
+        // Accepted threads move into the normal DM list live — open it now.
+        if (accept) setSelectedDmPeer(peer);
+      } catch (err) {
+        setDmRequestError(err instanceof Error ? err.message : "Action failed");
+      } finally {
+        setDmRequestBusy(false);
+      }
+    })();
+  };
 
   const guildTabLabel = guildRoom ? guildRoom.guild.name : "Guild";
   const showGuildPlaceholder = channel === "guild" && !guildRoom;
@@ -249,7 +340,9 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
 
   const dmTabLabel = selectedDmPeer
     ? (dmPeerProfile?.displayName ?? shortenAddress(selectedDmPeer, 4))
-    : "DMs";
+    : dmRequests.length > 0
+      ? `DMs (${dmRequests.length})`
+      : "DMs";
 
   return (
     <div className={`flex flex-col overflow-hidden ${embedded ? "h-full min-h-0" : ""}`}>
@@ -326,12 +419,77 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
             {authorizing ? "Authorizing…" : "Authorize"}
           </button>
         </div>
+      ) : showDmPicker && dmRequestPeer && address ? (
+        // Message-request preview: read the thread, then Accept or Decline.
+        <div className={`flex flex-col ${embedded ? "min-h-[220px] flex-1" : ""}`}>
+          <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5">
+            <span className="flex min-w-0 items-center gap-1.5">
+              {dmRequestPeerProfile ? (
+                <ProfileAvatarThumb profile={dmRequestPeerProfile} size={18} />
+              ) : null}
+              <span className="min-w-0">
+                <p
+                  className={`truncate text-[10px] text-primary ${dmRequestPeerProfile ? "font-semibold" : "font-mono"}`}
+                  title={dmRequestPeer}
+                >
+                  {dmRequestPeerProfile ? dmRequestPeerProfile.displayName : dmRequestPeer}
+                </p>
+                <p className="text-[9px] uppercase tracking-wider text-muted-foreground/70">
+                  Message request
+                </p>
+              </span>
+            </span>
+            <span className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={dmRequestBusy}
+                onClick={() => respondToRequest(dmRequestPeer, true)}
+                className="rounded-lg bg-primary px-2.5 py-1 text-[10px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                disabled={dmRequestBusy}
+                onClick={() => respondToRequest(dmRequestPeer, false)}
+                className="rounded-lg border border-border px-2.5 py-1 text-[10px] font-medium text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-50"
+              >
+                Decline
+              </button>
+              <button
+                type="button"
+                onClick={() => setDmRequestPeer(null)}
+                className="text-[10px] text-muted-foreground hover:text-foreground"
+              >
+                Back
+              </button>
+            </span>
+          </div>
+          {dmRequestError && (
+            <p className="border-b border-border px-3 py-1.5 text-[11px] text-red-400">
+              {dmRequestError}
+            </p>
+          )}
+          <TokenChatPanel
+            key={dmRoomId(address, dmRequestPeer)}
+            roomId={dmRoomId(address, dmRequestPeer)}
+            emptyHint=""
+            canPost={false}
+            readOnlyHint="Accept this request to reply."
+            embedded={embedded}
+          />
+        </div>
       ) : showDmPicker ? (
         <DmPeerPicker
           embedded={embedded}
-          friends={friends}
+          peers={dmPeers}
+          requests={dmRequests}
           selectedPeer={selectedDmPeer}
           onSelect={setSelectedDmPeer}
+          onSelectRequest={(peer) => {
+            setDmRequestError(null);
+            setDmRequestPeer(peer);
+          }}
         />
       ) : (
         <>

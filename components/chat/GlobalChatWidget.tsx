@@ -1,11 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { MultiChannelChatPanel } from "@/components/chat/MultiChannelChatPanel";
+import { useChat } from "@/lib/chat/context";
 
 export function GlobalChatWidget() {
   const [open, setOpen] = useState(false);
+  const { widgetOpenRequestId } = useChat();
+
+  // Honor programmatic open requests (e.g. a profile's "Send message" button):
+  // every bump re-opens the widget, even if the user closed it since the last.
+  useEffect(() => {
+    if (widgetOpenRequestId > 0) setOpen(true);
+  }, [widgetOpenRequestId]);
 
   return (
     <>

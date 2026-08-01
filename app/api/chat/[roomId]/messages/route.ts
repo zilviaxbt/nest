@@ -5,6 +5,7 @@ import { resolveWalletSession } from "@/app/api/_lib/session";
 import { apiError } from "@/lib/api-error";
 import { resolveChatSession } from "@/lib/chat/auth";
 import { canReadDmRoom } from "@/lib/chat/dm-auth";
+import { dmSendUsesRequestBucket } from "@/lib/chat/dm-request-store";
 import { canReadGuildRoomAsMember } from "@/lib/chat/guild-auth";
 import { getNicknamesByAddresses } from "@/lib/chat/nickname-store";
 import { appendChatMessage, listChatMessages } from "@/lib/chat/store";
@@ -35,7 +36,9 @@ const postSchema = z.object({
 type RouteContext = { params: Promise<{ roomId: string }> };
 
 function postStatusForError(e: unknown): number {
-  if (e instanceof Error && /not authorized|muted|banned/i.test(e.message)) return 403;
+  if (e instanceof Error && /not authorized|muted|banned|unanswered message requests/i.test(e.message)) {
+    return 403;
+  }
   if (e instanceof Error && /invalid|empty|must be|signature|nonce|session/i.test(e.message)) {
     return 400;
   }
@@ -136,6 +139,20 @@ export async function POST(request: NextRequest, context: RouteContext) {
     const sessionAddress = await resolveChatSession(sessionToken, address);
     if (!sessionAddress) {
       return Response.json({ error: "Chat session expired. Please authorize again." }, { status: 401 });
+    }
+
+    // Messages into a not-yet-accepted non-friend thread ride a much tighter
+    // bucket than normal DMs: request spam burns out fast without touching
+    // friend or accepted conversations. Advisory check here; the authoritative
+    // state transitions live in the store (applyDmSend).
+    if (
+      isDmRoom(roomId) &&
+      dmSendUsesRequestBucket(sessionAddress, roomId) &&
+      !(await rateLimit(`chat-dm-request:addr:${sessionAddress.toLowerCase()}`, 5, 5 * 60_000, {
+        onRedisFailure: "fail-closed",
+      }))
+    ) {
+      return apiError(new Error("Too many requests"), 429);
     }
 
     const message = await appendChatMessage(roomId, sessionAddress, body);

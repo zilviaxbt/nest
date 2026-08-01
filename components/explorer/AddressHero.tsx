@@ -14,6 +14,7 @@ import { CopyButton } from "./ui/CopyButton";
 import { AddressChip } from "./ui/AddressChip";
 import { ProfileBadge } from "./ProfileBadge";
 import { AddFriendButton } from "./AddFriendButton";
+import { SendMessageButton } from "./SendMessageButton";
 
 /** Contract-specific facts surfaced in the hero's third card. */
 export interface AddressHeroContractFacts {
@@ -89,10 +90,14 @@ export function AddressHero(props: AddressHeroProps) {
         {!c && props.profile && (
           <>
             <ProfileBadge profile={props.profile} className="mb-3" />
-            {/* Visitor→owner friend request. The claimed wallet address rides
+            {/* Visitor→owner social actions. The claimed wallet address rides
                 on the profile itself, so the hero's prop contract is untouched.
-                Renders nothing when the viewer IS the owner. */}
-            <AddFriendButton profileAddress={props.profile.address} className="mb-3" />
+                "Send message" ignores friend state by design — non-friend
+                messages land in the recipient's message requests. */}
+            <div className="mb-3 flex flex-wrap items-start gap-2">
+              <AddFriendButton profileAddress={props.profile.address} />
+              <SendMessageButton profileAddress={props.profile.address} />
+            </div>
           </>
         )}
         <div className="flex flex-wrap items-center gap-1.5">

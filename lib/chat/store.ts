@@ -10,6 +10,7 @@ import {
 } from "./constants";
 import { canPostToAnnouncements } from "./dev-wallet";
 import { canPostToDmRoom } from "./dm-auth";
+import { applyDmSend } from "./dm-request-store";
 import { canPostToGuildRoom } from "./guild-auth";
 import { parseGuildIdFromRoom } from "@/lib/guild/chat";
 import { assertCanSpeakInChat, nestDataDir, nestDataFile } from "@/lib/moderation/store";
@@ -185,8 +186,21 @@ export async function appendChatMessage(
     throw new Error("Not authorized to post in this channel");
   }
 
-  if (isDmRoom(normalizedRoom) && !canPostToDmRoom(normalizedAddress, normalizedRoom)) {
-    throw new Error("Not authorized to post in this channel");
+  if (isDmRoom(normalizedRoom)) {
+    // Privacy first: an explicit friends_only setting still hard-rejects
+    // non-friends — message requests never weaken it.
+    if (!canPostToDmRoom(normalizedAddress, normalizedRoom)) {
+      throw new Error("Not authorized to post in this channel");
+    }
+    // Then the request pipeline: a first non-friend message opens a pending
+    // (recipient-quarantined) thread, a declined thread refuses the send, and
+    // the recipient replying normalizes the thread. History is injected so the
+    // request store never has to import this module back.
+    await applyDmSend({
+      senderAddress: normalizedAddress,
+      roomId: normalizedRoom,
+      loadHistory: () => listChatMessages(normalizedRoom, MAX_MESSAGES_PER_ROOM),
+    });
   }
 
   const message: ChatMessage = {
