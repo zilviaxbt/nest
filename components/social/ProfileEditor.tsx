@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { BadgeCheck, ImageOff, Loader2, UserCircle2 } from "lucide-react";
 
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { ProfileSocialLinks } from "@/components/social/ProfileSocialLinks";
 import { clearChatSession } from "@/lib/chat/session-client";
 import type { NftItem } from "@/lib/explorer/types";
 import {
@@ -14,7 +15,12 @@ import {
 } from "@/lib/profile/client";
 import { buildProfileClaimMessage } from "@/lib/profile/sign-message";
 import { profileSlug } from "@/lib/profile/slug";
-import type { NftAvatar, ProfileWithClaim } from "@/lib/profile/types";
+import {
+  normalizeTelegramHandle,
+  normalizeXHandle,
+  type SocialLinkResult,
+} from "@/lib/profile/social-links";
+import type { NftAvatar, ProfileLinks, ProfileWithClaim } from "@/lib/profile/types";
 import {
   PROFILE_BIO_MAX_LENGTH,
   PROFILE_DISPLAY_NAME_MAX_LENGTH,
@@ -92,6 +98,12 @@ export function ProfileEditor() {
   const [draftName, setDraftName] = useState("");
   const [draftBio, setDraftBio] = useState("");
   const [draftAvatar, setDraftAvatar] = useState<NftAvatar | null>(null);
+  // Social handles: raw input ("@handle", handle, or pasted profile URL);
+  // normalized to the bare handle on blur / save. Same lib as the server.
+  const [draftX, setDraftX] = useState("");
+  const [draftTelegram, setDraftTelegram] = useState("");
+  const [xError, setXError] = useState<string | null>(null);
+  const [telegramError, setTelegramError] = useState<string | null>(null);
 
   const [nfts, setNfts] = useState<NftItem[] | null>(null);
   const [nftsError, setNftsError] = useState<string | null>(null);
@@ -111,6 +123,10 @@ export function ProfileEditor() {
       setDraftName(data?.displayName ?? "");
       setDraftBio(data?.bio ?? "");
       setDraftAvatar(data?.avatar ?? null);
+      setDraftX(data?.links?.x ?? "");
+      setDraftTelegram(data?.links?.telegram ?? "");
+      setXError(null);
+      setTelegramError(null);
     } catch (err) {
       if ((err as Error)?.name === "AbortError") return;
       setLoadError(err instanceof Error ? err.message : "Failed to load profile");
@@ -146,9 +162,45 @@ export function ProfileEditor() {
     return (
       draftName !== (profile?.displayName ?? "") ||
       draftBio !== (profile?.bio ?? "") ||
-      !sameAvatar(draftAvatar, profile?.avatar ?? null)
+      !sameAvatar(draftAvatar, profile?.avatar ?? null) ||
+      draftX.trim() !== (profile?.links?.x ?? "") ||
+      draftTelegram.trim() !== (profile?.links?.telegram ?? "")
     );
-  }, [claimed, draftAvatar, draftBio, draftName, profile]);
+  }, [claimed, draftAvatar, draftBio, draftName, draftTelegram, draftX, profile]);
+
+  // What the icons will actually show strangers: only handles that normalize
+  // cleanly make it into the preview (exactly the server's acceptance rule).
+  const previewLinks = useMemo<ProfileLinks | undefined>(() => {
+    const x = draftX.trim() ? normalizeXHandle(draftX) : null;
+    const telegram = draftTelegram.trim() ? normalizeTelegramHandle(draftTelegram) : null;
+    const out: ProfileLinks = {};
+    if (x?.ok) out.x = x.handle;
+    if (telegram?.ok) out.telegram = telegram.handle;
+    return out.x || out.telegram ? out : undefined;
+  }, [draftTelegram, draftX]);
+
+  // Blur: snap a valid input to its bare handle, surface the lib reason
+  // otherwise. The server re-validates on save either way.
+  const handleSocialBlur = (
+    raw: string,
+    normalize: (value: string) => SocialLinkResult,
+    setValue: (value: string) => void,
+    setError: (value: string | null) => void,
+  ) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setValue("");
+      setError(null);
+      return;
+    }
+    const result = normalize(trimmed);
+    if (result.ok) {
+      setValue(result.handle);
+      setError(null);
+    } else {
+      setError(result.reason);
+    }
+  };
 
   const handleSave = async () => {
     if (!address || saving) return;
@@ -164,6 +216,29 @@ export function ProfileEditor() {
     if (!bio.ok) {
       setSaveError(profileValidationMessage("bio", bio));
       return;
+    }
+
+    // Handles: empty clears; anything else must normalize (same lib as the
+    // server, which stays authoritative).
+    let xHandle = "";
+    if (draftX.trim()) {
+      const result = normalizeXHandle(draftX);
+      if (!result.ok) {
+        setXError(result.reason);
+        setSaveError(result.reason);
+        return;
+      }
+      xHandle = result.handle;
+    }
+    let telegramHandle = "";
+    if (draftTelegram.trim()) {
+      const result = normalizeTelegramHandle(draftTelegram);
+      if (!result.ok) {
+        setTelegramError(result.reason);
+        setSaveError(result.reason);
+        return;
+      }
+      telegramHandle = result.handle;
     }
 
     setSaving(true);
@@ -185,6 +260,15 @@ export function ProfileEditor() {
           ? { contract: draftAvatar.contract, tokenId: draftAvatar.tokenId }
           : null;
       }
+
+      // Only send handles that changed: string sets, null clears, omitted
+      // keeps the current value.
+      const links: NonNullable<SaveProfileInput["links"]> = {};
+      if (xHandle !== (profile?.links?.x ?? "")) links.x = xHandle || null;
+      if (telegramHandle !== (profile?.links?.telegram ?? "")) {
+        links.telegram = telegramHandle || null;
+      }
+      if (Object.keys(links).length > 0) input.links = links;
 
       if (!claimed) {
         // First claim: a fresh, human-readable signed message that anyone can
@@ -211,6 +295,10 @@ export function ProfileEditor() {
       setDraftName(saved.displayName);
       setDraftBio(saved.bio);
       setDraftAvatar(saved.avatar);
+      setDraftX(saved.links?.x ?? "");
+      setDraftTelegram(saved.links?.telegram ?? "");
+      setXError(null);
+      setTelegramError(null);
       setSavedAt(Date.now());
     } catch (err) {
       if (isSessionRejected(err)) {
@@ -290,6 +378,8 @@ export function ProfileEditor() {
                 <BadgeCheck className="h-3 w-3" /> Verified
               </span>
             </div>
+            {/* Exactly what strangers get: icons linking to constructed URLs. */}
+            <ProfileSocialLinks links={previewLinks} className="mt-1" />
             <p className="text-[10px] font-mono text-muted-foreground">{shortAddress(address)}</p>
             {vanitySlug ? (
               <p className="mt-0.5 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground">
@@ -357,6 +447,70 @@ export function ProfileEditor() {
             maxLength={PROFILE_BIO_MAX_LENGTH}
             className="w-full resize-none rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
           />
+        </div>
+
+        <div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="profile-link-x"
+                className="mb-1 block text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60"
+              >
+                X (Twitter)
+              </label>
+              <input
+                id="profile-link-x"
+                type="text"
+                value={draftX}
+                onChange={(e) => {
+                  setDraftX(e.target.value);
+                  setXError(null);
+                }}
+                onBlur={() => handleSocialBlur(draftX, normalizeXHandle, setDraftX, setXError)}
+                placeholder="@handle or profile URL"
+                disabled={saving}
+                maxLength={120}
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+              />
+              {xError ? <p className="mt-1 text-[10px] text-red-400">{xError}</p> : null}
+            </div>
+            <div>
+              <label
+                htmlFor="profile-link-telegram"
+                className="mb-1 block text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60"
+              >
+                Telegram
+              </label>
+              <input
+                id="profile-link-telegram"
+                type="text"
+                value={draftTelegram}
+                onChange={(e) => {
+                  setDraftTelegram(e.target.value);
+                  setTelegramError(null);
+                }}
+                onBlur={() =>
+                  handleSocialBlur(
+                    draftTelegram,
+                    normalizeTelegramHandle,
+                    setDraftTelegram,
+                    setTelegramError,
+                  )
+                }
+                placeholder="@handle or profile URL"
+                disabled={saving}
+                maxLength={120}
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+              />
+              {telegramError ? (
+                <p className="mt-1 text-[10px] text-red-400">{telegramError}</p>
+              ) : null}
+            </div>
+          </div>
+          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground/60">
+            Optional. Shown as icons on your profile, marked owner-declared —
+            Nest doesn&apos;t verify them. Leave blank to remove.
+          </p>
         </div>
 
         <div>

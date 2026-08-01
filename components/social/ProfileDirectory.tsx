@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Loader2 } from "lucide-react";
 
 import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
+import { ProfileSocialLinks } from "@/components/social/ProfileSocialLinks";
 import { fetchProfileDirectory } from "@/lib/profile/client";
 import {
   bioPreview,
@@ -69,27 +70,40 @@ export function ProfileDirectory({
           const claimedAgo = claimedAgoLabel(profile.claimedAt);
           const bio = bioPreview(profile.bio);
           return (
-            <Link
+            // Anchors can't nest, so the card is a div: the profile Link
+            // stretches over it via an ::after overlay, and the social-icon
+            // anchors sit above that overlay (relative z-10) so both work.
+            <div
               key={profile.address}
-              href={`/explorer/address/${profile.address}`}
-              title={profile.address}
-              className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/20 p-3 transition-colors hover:border-primary/40 hover:bg-muted/40"
+              className="relative flex flex-col rounded-xl border border-border bg-muted/20 p-3 transition-colors hover:border-primary/40 hover:bg-muted/40"
             >
-              <ProfileAvatarThumb profile={profile} size={36} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-xs font-semibold text-foreground">
-                  {profile.displayName}
-                </span>
-                {claimedAgo ? (
-                  <span className="block text-[10px] text-muted-foreground/70">{claimedAgo}</span>
-                ) : null}
-                {bio ? (
-                  <span className="mt-1 block truncate text-[11px] text-muted-foreground">
-                    {bio}
+              <Link
+                href={`/explorer/address/${profile.address}`}
+                title={profile.address}
+                className="flex items-start gap-2.5 after:absolute after:inset-0 after:content-['']"
+              >
+                <ProfileAvatarThumb profile={profile} size={36} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-semibold text-foreground">
+                    {profile.displayName}
                   </span>
-                ) : null}
-              </span>
-            </Link>
+                  {claimedAgo ? (
+                    <span className="block text-[10px] text-muted-foreground/70">{claimedAgo}</span>
+                  ) : null}
+                  {bio ? (
+                    <span className="mt-1 block truncate text-[11px] text-muted-foreground">
+                      {bio}
+                    </span>
+                  ) : null}
+                </span>
+              </Link>
+              {/* Card footer: owner-declared handles, constructed links only. */}
+              <ProfileSocialLinks
+                links={profile.links}
+                size={14}
+                className="relative z-10 mt-2 justify-end"
+              />
+            </div>
           );
         })}
       </div>

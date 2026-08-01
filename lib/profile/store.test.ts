@@ -68,6 +68,23 @@ describe("profile store", () => {
     expect(await getProfile(randomAddress())).toBeNull();
   });
 
+  it("round-trips owner-declared links; profiles without them omit the field", async () => {
+    const address = randomAddress();
+    await saveProfile(makeProfile(address, { links: { x: "moonwalker", telegram: "nest_chat" } }));
+    expect((await getProfile(address))?.links).toEqual({ x: "moonwalker", telegram: "nest_chat" });
+
+    // Saving without links clears them (the API layer implements "keep").
+    await saveProfile(makeProfile(address, { updatedAt: 2_000 }));
+    expect((await getProfile(address))?.links).toBeUndefined();
+
+    // Rows that never had the field stay valid and simply omit it.
+    const bare = randomAddress();
+    await saveProfile(makeProfile(bare, { displayName: "No Links" }));
+    const loadedBare = await getProfile(bare);
+    expect(loadedBare).not.toBeNull();
+    expect(loadedBare?.links).toBeUndefined();
+  });
+
   it("rejects invalid addresses", async () => {
     await expect(getProfile("nope")).rejects.toThrow(/invalid address/i);
     await expect(saveProfile(makeProfile("0x123"))).rejects.toThrow(/invalid address/i);

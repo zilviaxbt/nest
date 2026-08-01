@@ -315,6 +315,76 @@ describe("POST /api/profile", () => {
   });
 });
 
+describe("POST /api/profile — owner-declared links", () => {
+  it("normalizes @handles and profile URLs to bare handles and serves them on GET", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const { res } = await claimProfile(account, {
+      links: { x: "@MoonWalker", telegram: "https://t.me/nest_chat?start=ref" },
+    });
+    expect(res.status).toBe(201);
+    // Only the handles are stored — never the pasted URL.
+    expect(((await res.json()) as ProfileWithClaim).links).toEqual({
+      x: "MoonWalker",
+      telegram: "nest_chat",
+    });
+
+    const fetched = (await (await GET(getReq(account.address))).json()) as ProfileWithClaim;
+    expect(fetched.links).toEqual({ x: "MoonWalker", telegram: "nest_chat" });
+  });
+
+  it("omitted links keep the current handles; null and empty clear them", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const { token, res } = await claimProfile(account, {
+      links: { x: "moonwalker", telegram: "nest_chat" },
+    });
+    expect(res.status).toBe(201);
+
+    // No links field at all → both handles survive the edit.
+    const kept = await POST(
+      post(
+        { address: account.address, displayName: "Moon Walker", bio: "still gm" },
+        { [SESSION_HEADER]: token },
+      ),
+    );
+    expect(((await kept.json()) as ProfileWithClaim).links).toEqual({
+      x: "moonwalker",
+      telegram: "nest_chat",
+    });
+
+    // null and "" both clear; with nothing left the field disappears entirely.
+    const cleared = await POST(
+      post(
+        {
+          address: account.address,
+          displayName: "Moon Walker",
+          bio: "still gm",
+          links: { x: null, telegram: "" },
+        },
+        { [SESSION_HEADER]: token },
+      ),
+    );
+    expect(cleared.status).toBe(200);
+    expect(((await cleared.json()) as ProfileWithClaim).links).toBeUndefined();
+    expect((await getProfile(account.address))?.links).toBeUndefined();
+  });
+
+  it("rejects invalid handles with the lib reason and stores nothing", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    // Hostile shapes: a scheme'd string and a URL on a host we don't know —
+    // neither may ever be minable into an href.
+    const { res } = await claimProfile(account, { links: { x: "javascript:alert(1)" } });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/x profile|handle/i);
+    expect(await (await GET(getReq(account.address))).json()).toBeNull();
+
+    const evil = await claimProfile(account, {
+      links: { telegram: "https://evil.com/t.me/nest_chat" },
+    });
+    expect(evil.res.status).toBe(400);
+    expect(await (await GET(getReq(account.address))).json()).toBeNull();
+  });
+});
+
 describe("GET /api/profile — lazy avatar re-check", () => {
   const STALE_AGE = 7 * 60 * 60 * 1000; // > the 6h re-check interval
   const CONTRACT = "0x00000000000000000000000000000000000000aa";

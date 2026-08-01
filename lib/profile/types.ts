@@ -18,6 +18,20 @@ export interface NftAvatar {
   recheckedAt?: number;
 }
 
+/**
+ * Owner-declared social handles — HANDLES ONLY, never URLs. Outbound links
+ * are constructed at render time from the validated handle
+ * (lib/profile/social-links.ts xUrl/telegramUrl), so a stored value can never
+ * smuggle an arbitrary href. Declared by the verified wallet owner but NOT
+ * platform-verified — the UI must say so.
+ */
+export interface ProfileLinks {
+  /** X (Twitter) handle, no "@": 1–15 word chars. */
+  x?: string;
+  /** Telegram handle, no "@": 5–32 word chars, letter-first. */
+  telegram?: string;
+}
+
 /** What strangers see on the explorer. All content is validated server-side. */
 export interface PublicProfile {
   address: string;
@@ -26,6 +40,8 @@ export interface PublicProfile {
   avatar: NftAvatar | null;
   claimedAt: number;
   updatedAt: number;
+  /** Absent on profiles that never declared any social handle. */
+  links?: ProfileLinks;
 }
 
 /**

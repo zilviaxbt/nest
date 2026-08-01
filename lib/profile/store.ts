@@ -15,10 +15,10 @@ import { getAddress, isAddress } from "viem";
 
 import { nestDataDir, nestDataFile } from "@/lib/moderation/store";
 import { profileSlug } from "@/lib/profile/slug";
-import type { NftAvatar, ProfileClaimProof, PublicProfile } from "@/lib/profile/types";
+import type { NftAvatar, ProfileClaimProof, ProfileLinks, PublicProfile } from "@/lib/profile/types";
 import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 
-export type { NftAvatar, ProfileClaimProof, PublicProfile } from "@/lib/profile/types";
+export type { NftAvatar, ProfileClaimProof, ProfileLinks, PublicProfile } from "@/lib/profile/types";
 
 /**
  * Thrown when a display name's slug is already owned by ANOTHER wallet.
@@ -50,6 +50,11 @@ interface StoredProfileRow {
   avatar: NftAvatar | null;
   claimedAt: number;
   updatedAt: number;
+  /**
+   * Owner-declared social handles (handles only — see ProfileLinks). Absent
+   * on rows saved before the field existed; those stay valid as-is.
+   */
+  links?: ProfileLinks;
   proof?: ProfileClaimProof;
 }
 
@@ -116,8 +121,21 @@ function slugKey(slug: string): string {
  */
 const DIRECTORY_KEY = "profile:directory";
 
+/**
+ * Shape-check stored links on the way out: only non-empty string handles pass
+ * (rows are written through API validation, but the store never trusts disk).
+ */
+function rowLinks(row: StoredProfileRow): ProfileLinks | undefined {
+  const x = typeof row.links?.x === "string" && row.links.x ? row.links.x : undefined;
+  const telegram =
+    typeof row.links?.telegram === "string" && row.links.telegram ? row.links.telegram : undefined;
+  if (!x && !telegram) return undefined;
+  return { ...(x ? { x } : {}), ...(telegram ? { telegram } : {}) };
+}
+
 function rowToProfile(address: `0x${string}`, row: StoredProfileRow | undefined): PublicProfile | null {
   if (!row?.displayName) return null;
+  const links = rowLinks(row);
   return {
     address,
     displayName: row.displayName,
@@ -125,6 +143,7 @@ function rowToProfile(address: `0x${string}`, row: StoredProfileRow | undefined)
     avatar: row.avatar ?? null,
     claimedAt: typeof row.claimedAt === "number" ? row.claimedAt : 0,
     updatedAt: typeof row.updatedAt === "number" ? row.updatedAt : 0,
+    ...(links ? { links } : {}),
   };
 }
 
@@ -271,6 +290,7 @@ export async function saveProfile(profile: PublicProfile): Promise<void> {
         avatar: profile.avatar,
         claimedAt: profile.claimedAt,
         updatedAt: profile.updatedAt,
+        ...(profile.links ? { links: profile.links } : {}),
         ...(existing?.proof ? { proof: existing.proof } : {}),
       };
       try {
@@ -330,6 +350,7 @@ export async function saveProfile(profile: PublicProfile): Promise<void> {
       avatar: profile.avatar,
       claimedAt: profile.claimedAt,
       updatedAt: profile.updatedAt,
+      ...(profile.links ? { links: profile.links } : {}),
       ...(existing?.proof ? { proof: existing.proof } : {}),
     };
     persistFile(data);

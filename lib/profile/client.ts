@@ -77,6 +77,12 @@ export interface SaveProfileInput {
   bio: string;
   /** undefined = keep current avatar; null = clear; object = claim this NFT. */
   avatar?: Pick<NftAvatar, "contract" | "tokenId"> | null;
+  /**
+   * Owner-declared social handles. Per field: undefined = keep current,
+   * null/empty = clear, string = "@handle"/handle/profile URL (server
+   * normalizes to the bare handle or rejects — handles only are stored).
+   */
+  links?: { x?: string | null; telegram?: string | null };
   /** First claim only. */
   nonce?: string;
   signature?: string;

@@ -5,6 +5,7 @@ import { BadgeCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { PublicProfile } from "@/lib/profile/types";
 import { profileMonogram } from "@/lib/explorer/profile-display";
+import { ProfileSocialLinks } from "@/components/social/ProfileSocialLinks";
 
 /**
  * Social identity block for claimed wallets on the explorer (AddressHero's
@@ -23,6 +24,8 @@ export function ProfileBadge({ profile, className }: { profile: PublicProfile; c
           </p>
           <VerifiedOwnerBadge />
         </div>
+        {/* Owner-declared handles — links constructed from the handle, never user URLs. */}
+        <ProfileSocialLinks links={profile.links} className="mt-1" />
         {profile.bio && (
           <p className="mt-1 line-clamp-3 break-words text-xs leading-relaxed text-muted-foreground">
             {profile.bio}

@@ -11,6 +11,7 @@ import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { refreshStaleAvatars } from "@/lib/profile/avatar-recheck";
 import { buildProfileClaimMessage } from "@/lib/profile/sign-message";
 import { profileSlug } from "@/lib/profile/slug";
+import { normalizeTelegramHandle, normalizeXHandle } from "@/lib/profile/social-links";
 import {
   getProfile,
   getProfileByName,
@@ -21,7 +22,7 @@ import {
   type NftAvatar,
   type PublicProfile,
 } from "@/lib/profile/store";
-import type { ProfileWithClaim } from "@/lib/profile/types";
+import type { ProfileLinks, ProfileWithClaim } from "@/lib/profile/types";
 import {
   PROFILE_BIO_MAX_LENGTH,
   PROFILE_DISPLAY_NAME_MAX_LENGTH,
@@ -48,6 +49,15 @@ const postSchema = z.object({
   avatar: z
     .object({ contract: z.string().min(1).max(100), tokenId: z.string().min(1).max(100) })
     .nullable()
+    .optional(),
+  // Owner-declared social handles. Per field: undefined = keep current,
+  // null/empty = clear, string = "@handle" / handle / profile URL — validated
+  // below via lib/profile/social-links (handles ONLY are stored, never URLs).
+  links: z
+    .object({
+      x: z.string().max(300).nullable().optional(),
+      telegram: z.string().max(300).nullable().optional(),
+    })
     .optional(),
   // Required on first claim only (fresh signature over the claim message).
   nonce: z.string().min(16).max(64).optional(),
@@ -160,6 +170,39 @@ export async function POST(request: NextRequest) {
     const existing = await getProfile(address);
     const now = Date.now();
 
+    // Social handles: per field, undefined keeps the current value, null/empty
+    // clears it, and a string must normalize to a bare handle or the save 400s
+    // with the lib's reason. Only the validated HANDLE is ever stored — links
+    // are constructed from it at render time, never taken from the client.
+    // Resolved BEFORE the claim signature so a bad handle can't burn a signed
+    // nonce (same philosophy as the advisory name check above).
+    let xHandle = existing?.links?.x;
+    let telegramHandle = existing?.links?.telegram;
+    if (body.links) {
+      if (body.links.x !== undefined) {
+        if (body.links.x === null || body.links.x.trim() === "") {
+          xHandle = undefined;
+        } else {
+          const result = normalizeXHandle(body.links.x);
+          if (!result.ok) return Response.json({ error: result.reason }, { status: 400 });
+          xHandle = result.handle;
+        }
+      }
+      if (body.links.telegram !== undefined) {
+        if (body.links.telegram === null || body.links.telegram.trim() === "") {
+          telegramHandle = undefined;
+        } else {
+          const result = normalizeTelegramHandle(body.links.telegram);
+          if (!result.ok) return Response.json({ error: result.reason }, { status: 400 });
+          telegramHandle = result.handle;
+        }
+      }
+    }
+    const links: ProfileLinks | undefined =
+      xHandle || telegramHandle
+        ? { ...(xHandle ? { x: xHandle } : {}), ...(telegramHandle ? { telegram: telegramHandle } : {}) }
+        : undefined;
+
     // First claim requires a fresh wallet signature over the claim message —
     // the session alone is not enough to mint a *verifiable* public identity.
     let claimProof: { message: string; signature: string; signedAt: number } | null = null;
@@ -224,6 +267,7 @@ export async function POST(request: NextRequest) {
       avatar,
       claimedAt: existing?.claimedAt ?? now,
       updatedAt: now,
+      ...(links ? { links } : {}),
     };
 
     await saveProfile(profile);
