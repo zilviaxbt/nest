@@ -56,6 +56,25 @@ describe("formatBalanceUsd", () => {
   it("formats ordinary and huge values with grouped two-decimal dollars", () => {
     expect(formatBalanceUsd(1234.5)).toBe("$1,234.50");
     expect(formatBalanceUsd(0.25)).toBe("$0.25");
-    expect(formatBalanceUsd(1234567890123.45)).toBe("$1,234,567,890,123.45");
+    expect(formatBalanceUsd(1234567890123.45)).toBe("$1.23T");
+  });
+});
+
+describe("formatBalanceUsd compact notation", () => {
+  // A junk-priced token once pushed a 51-digit dollar string into the address
+  // hero. The backend now rejects artifact prices at the source; this pins the
+  // display-side belt: large totals compact instead of wrecking the layout.
+  it("compacts totals at a million and above", () => {
+    expect(formatBalanceUsd(1_000_000)).toBe("$1M");
+    expect(formatBalanceUsd(2_410_000_000)).toBe("$2.41B");
+  });
+
+  it("keeps exact grouped dollars below a million", () => {
+    expect(formatBalanceUsd(999_999.99)).toBe("$999,999.99");
+    expect(formatBalanceUsd(815.88)).toBe("$815.88");
+  });
+
+  it("stays finite-length even for absurd inputs", () => {
+    expect(formatBalanceUsd(2.08e50)).toBe("—");
   });
 });

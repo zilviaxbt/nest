@@ -31,6 +31,27 @@ const PRICE_TTL_MS = 4000;
  */
 const DUST_RESERVE = 1e-9;
 
+/**
+ * Hard ceiling on a plausible per-token price, denominated in native (WETH).
+ * 1e6 WETH/token (~$2B at current prices) is four-plus orders of magnitude
+ * above any real asset; prices beyond it are always pool artifacts — a V3 pool
+ * initialized at a fantasy sqrtPriceX96, or a near-dust V2 reserve ratio. We
+ * observed live "prices" of 8e44 USD from exactly these shapes, which valued a
+ * junk airdrop at more money than has ever existed and wrecked every USD total
+ * it touched. A route past the ceiling is skipped (a sane pool can still win);
+ * the resulting null renders as "unpriced", which is the honest answer.
+ */
+const MAX_PLAUSIBLE_PRICE_NATIVE = 1e6;
+
+/**
+ * V3-only sanity: sqrtPriceX96 is state, not a market — anyone can initialize
+ * a pool at any price with near-zero backing. If valuing the pool's own token
+ * reserve at the claimed spot price exceeds its native-side depth by more than
+ * this factor, the price is fiction (one-sided concentrated ranges legitimately
+ * skew a few orders of magnitude; forty is not legitimate).
+ */
+const V3_PRICE_RESERVE_SLACK = 1e6;
+
 /** Hard cap on memoized token rows — oldest (insertion-order) evicted past this. */
 const TOKEN_MEMO_MAX = 50_000;
 
@@ -210,6 +231,12 @@ export class PriceService {
       if (tokenInOther === null || !Number.isFinite(tokenInOther) || tokenInOther <= 0) continue;
 
       const price = tokenInOther * otherPriceNative;
+      // Artifact guards — see the constants' doc comments. Skip the route, not
+      // the token: a healthier pool later in the list can still price it.
+      if (price > MAX_PLAUSIBLE_PRICE_NATIVE) continue;
+      if (pair.version === "v3" && tokenReserve * price > depthNative * V3_PRICE_RESERVE_SLACK) {
+        continue;
+      }
       if (depthNative > bestDepth) {
         bestDepth = depthNative;
         best = price;

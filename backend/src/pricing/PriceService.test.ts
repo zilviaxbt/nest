@@ -104,3 +104,90 @@ describe("PriceService token-metadata memo", () => {
     expect(counts.get(late)).toBe(2);
   });
 });
+
+/**
+ * Artifact-price guards. Live incident: a junk airdrop "priced" at 8e44 USD —
+ * a V3 pool initialized at a fantasy sqrtPriceX96 with just enough reserve to
+ * pass the depth gate — put a 51-digit USD total on the explorer's address
+ * hero. Prices beyond MAX_PLAUSIBLE_PRICE_NATIVE, and V3 spot prices that
+ * value the pool's own token reserve at more than 1e6x its native-side depth,
+ * are routes to skip, not information.
+ */
+describe("PriceService artifact-price guards", () => {
+  const SCAM = "0x5555000000000000000000000000000000000000";
+
+  function pricedHarness(pairs: Pair[], tokens: Token[]) {
+    const store = new Map<string, Token>(tokens.map((t) => [t.address, t]));
+    return new PriceService(
+      {
+        listByToken: async (addr: string) =>
+          pairs.filter((p) => p.token0 === addr || p.token1 === addr),
+      } as never,
+      { get: async (address: string) => store.get(address) } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0.001 } as never,
+    );
+  }
+
+  function pair(overrides: Partial<Pair>): Pair {
+    return { ...wethPair(), ...overrides };
+  }
+
+  it("rejects a V2 route whose reserve ratio implies an implausible price", async () => {
+    // 10 WETH against 3 wei of token: passes dust + depth gates, "prices" the
+    // token at ~3.3e18 WETH each. The ceiling must reject it -> unpriced.
+    const scamPool = pair({
+      address: "0xscam000000000000000000000000000000000000",
+      token0: WETH,
+      token1: SCAM,
+      reserve0: "10000000000000000000", // 10 WETH
+      reserve1: "3", // 3 wei of an 18-decimals token
+    });
+    const svc = pricedHarness([scamPool], [token(WETH, "WETH", 18), token(SCAM, "SCAM", 18)]);
+
+    expect(await svc.tokenPriceNative(SCAM)).toBeNull();
+  });
+
+  it("rejects a V3 spot price inconsistent with the pool's actual depth", async () => {
+    // sqrtPriceX96 chosen so token1's price is ~1e5 WETH — under the absolute
+    // ceiling, but valuing the pool's 1,000-token reserve at ~1e8 WETH against
+    // a 2-WETH depth: 5e7x the slack allows. State, not a market.
+    const sqrtAbsurd = String(BigInt(Math.round(Math.sqrt(1e-5) * 2 ** 48)) << 48n);
+    const v3Scam = pair({
+      address: "0xv3sc000000000000000000000000000000000000",
+      token0: WETH,
+      token1: SCAM,
+      version: "v3",
+      sqrtPriceX96: sqrtAbsurd,
+      reserve0: "2000000000000000000", // 2 WETH real depth
+      reserve1: "1000000000000000000000", // 1,000 tokens
+    });
+    const svc = pricedHarness([v3Scam], [token(WETH, "WETH", 18), token(SCAM, "SCAM", 18)]);
+
+    expect(await svc.tokenPriceNative(SCAM)).toBeNull();
+  });
+
+  it("still prices a token when a sane pool coexists with an artifact pool", async () => {
+    const scamPool = pair({
+      address: "0xscam000000000000000000000000000000000000",
+      token0: WETH,
+      token1: SCAM,
+      reserve0: "10000000000000000000",
+      reserve1: "3",
+    });
+    const sanePool = pair({
+      address: "0xsane000000000000000000000000000000000000",
+      token0: WETH,
+      token1: SCAM,
+      reserve0: "1000000000000000000", // 1 WETH
+      reserve1: "2000000000000000000000", // 2,000 tokens -> 0.0005 WETH each
+    });
+    const svc = pricedHarness(
+      [scamPool, sanePool],
+      [token(WETH, "WETH", 18), token(SCAM, "SCAM", 18)],
+    );
+
+    const price = await svc.tokenPriceNative(SCAM);
+    expect(price).not.toBeNull();
+    expect(price!).toBeCloseTo(0.0005, 6);
+  });
+});

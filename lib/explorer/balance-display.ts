@@ -35,5 +35,19 @@ export function formatBalanceUsd(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value) || value < 0) return "—";
   if (value === 0) return "$0.00";
   if (value < 0.005) return "<$0.01";
+  // Compact above $1M: a whale's (or a junk-priced token's) full digit string
+  // wrecks the hero layout, and "$2.41B" reads better than 10 grouped digits.
+  // The backend also guards against artifact prices, so astronomically large
+  // values should no longer arrive at all — this keeps the layout safe anyway.
+  // Past a quadrillion dollars nothing is real (all global wealth is ~$0.5Q)
+  // and Intl compact notation runs out of suffixes anyway — render unpriced.
+  if (value >= 1e15) return "—";
+  if (value >= 1_000_000) {
+    return `$${value.toLocaleString(LOCALE, {
+      notation: "compact",
+      compactDisplay: "short",
+      maximumFractionDigits: 2,
+    })}`;
+  }
   return `$${value.toLocaleString(LOCALE, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
