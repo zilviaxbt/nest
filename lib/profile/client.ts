@@ -5,7 +5,12 @@
 
 import { SESSION_HEADER } from "@/lib/chat/session-header";
 import type { AddressNftsResponse } from "@/lib/explorer/types";
-import type { NftAvatar, ProfileWithClaim } from "@/lib/profile/types";
+import type {
+  NftAvatar,
+  ProfileBatchResponse,
+  ProfileDirectoryResponse,
+  ProfileWithClaim,
+} from "@/lib/profile/types";
 
 async function parseJson<T>(res: Response): Promise<T> {
   const data = (await res.json()) as T & { error?: string };
@@ -26,6 +31,32 @@ export async function fetchProfile(
 ): Promise<ProfileWithClaim | null> {
   const res = await fetch(`/api/profile?address=${encodeURIComponent(address)}`, { signal });
   return parseJson<ProfileWithClaim | null>(res);
+}
+
+/**
+ * Claimed profiles for up to 50 wallets in one call, keyed by LOWERCASED
+ * address (unclaimed wallets absent). Feed chat/friends avatar rows from this
+ * instead of N single-profile fetches.
+ */
+export async function fetchProfilesBatch(
+  addresses: string[],
+  signal?: AbortSignal,
+): Promise<ProfileBatchResponse> {
+  const res = await fetch(
+    `/api/profile/batch?addresses=${encodeURIComponent(addresses.join(","))}`,
+    { signal },
+  );
+  return parseJson<ProfileBatchResponse>(res);
+}
+
+/** Recently-claimed profiles (newest first) for the public directory. */
+export async function fetchProfileDirectory(
+  limit = 20,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<ProfileDirectoryResponse> {
+  const res = await fetch(`/api/profile/directory?limit=${limit}&offset=${offset}`, { signal });
+  return parseJson<ProfileDirectoryResponse>(res);
 }
 
 /** The wallet's NFTs via the BFF explorer proxy (avatar picker source). */

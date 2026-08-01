@@ -10,6 +10,12 @@ export interface NftAvatar {
   contract: string;
   tokenId: string;
   imageUrl: string | null;
+  /**
+   * When ownership was last re-confirmed against the NFT index (lazy re-check
+   * on read; absent on rows saved before the field existed — those fall back
+   * to the profile's updatedAt, which was an ownership check too).
+   */
+  recheckedAt?: number;
 }
 
 /** What strangers see on the explorer. All content is validated server-side. */
@@ -34,3 +40,17 @@ export interface ProfileClaimProof {
 
 /** GET /api/profile payload: the public profile plus its claim proof. */
 export type ProfileWithClaim = PublicProfile & { claim: ProfileClaimProof | null };
+
+/**
+ * GET /api/profile/batch payload: claimed profiles keyed by LOWERCASED
+ * address; wallets without a profile are simply absent (mirrors getProfiles).
+ */
+export interface ProfileBatchResponse {
+  profiles: Record<string, PublicProfile>;
+}
+
+/** GET /api/profile/directory payload: recently claimed profiles, newest first. */
+export interface ProfileDirectoryResponse {
+  items: PublicProfile[];
+  total: number;
+}

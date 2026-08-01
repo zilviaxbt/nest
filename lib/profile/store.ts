@@ -14,10 +14,23 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { getAddress, isAddress } from "viem";
 
 import { nestDataDir, nestDataFile } from "@/lib/moderation/store";
+import { profileSlug } from "@/lib/profile/slug";
 import type { NftAvatar, ProfileClaimProof, PublicProfile } from "@/lib/profile/types";
 import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 
 export type { NftAvatar, ProfileClaimProof, PublicProfile } from "@/lib/profile/types";
+
+/**
+ * Thrown when a display name's slug is already owned by ANOTHER wallet.
+ * The message is served to users verbatim (ProfileEditor surfaces API error
+ * strings as-is), so it must stay clean and user-readable.
+ */
+export class ProfileNameTakenError extends Error {
+  constructor() {
+    super("That name is taken");
+    this.name = "ProfileNameTakenError";
+  }
+}
 
 function dataFile(): string {
   return nestDataFile("profiles.json");
@@ -28,12 +41,11 @@ interface StoredProfileRow {
   displayName: string;
   bio: string;
   /**
-   * Ownership is verified at SAVE time only (a known v1 tradeoff): if the
-   * wallet later sells the token, the profile keeps rendering it until the next
-   * avatar edit — and the buyer can legitimately claim the same token, so two
-   * profiles may briefly wear one NFT. Harmless (an avatar grants nothing), but
-   * a lazy re-check on read (null the avatar when the index shows a different
-   * owner and updatedAt is old) is the planned follow-up.
+   * Ownership is verified at SAVE time, then lazily re-checked on read once
+   * the last check is ~6h old (lib/profile/avatar-recheck.ts): still-owned
+   * avatars get `recheckedAt` stamped, sold ones are nulled via
+   * {@link patchProfileAvatar}. Between checks a sold token can briefly render
+   * on two profiles — harmless (an avatar grants nothing).
    */
   avatar: NftAvatar | null;
   claimedAt: number;
@@ -91,6 +103,18 @@ function withWriteLock<T>(fn: () => T): Promise<T> {
 function redisKey(address: string): string {
   return `profile:addr:${address.toLowerCase()}`;
 }
+
+/** slug → lowercased owner address. The atomic arbiter for name uniqueness. */
+function slugKey(slug: string): string {
+  return `profile:slug:${slug}`;
+}
+
+/**
+ * Sorted set of lowercased addresses scored by claimedAt, feeding the
+ * directory listing. Maintained on save; nothing pre-dating it needs
+ * migrating (no prod profiles worth keeping — same call as the slug index).
+ */
+const DIRECTORY_KEY = "profile:directory";
 
 function rowToProfile(address: `0x${string}`, row: StoredProfileRow | undefined): PublicProfile | null {
   if (!row?.displayName) return null;
@@ -205,17 +229,233 @@ export async function getProfiles(addresses: string[]): Promise<Map<string, Publ
 /**
  * Create or replace a wallet's profile. Preserves any stored claim proof —
  * edits do not re-sign. Caller must already have authenticated the wallet.
+ *
+ * Enforces case-insensitive display-name uniqueness via the slug index and
+ * throws {@link ProfileNameTakenError} when the slug belongs to another
+ * wallet. The check-and-set lives INSIDE the write path so two simultaneous
+ * claims cannot both win. Names that slug to "" (all-emoji, non-Latin) are
+ * valid but non-addressable: they skip uniqueness and get no vanity URL.
  */
 export async function saveProfile(profile: PublicProfile): Promise<void> {
   const addr = normalizeAddress(profile.address);
-  const existing = await getRow(addr);
-  await putRow(addr, {
-    displayName: profile.displayName,
-    bio: profile.bio,
-    avatar: profile.avatar,
-    claimedAt: profile.claimedAt,
-    updatedAt: profile.updatedAt,
-    ...(existing?.proof ? { proof: existing.proof } : {}),
+  const addrLower = addr.toLowerCase();
+  const slug = profileSlug(profile.displayName);
+
+  if (isRedisConfigured()) {
+    const redis = await ensureRedis();
+    if (redis) {
+      // Redis path: SET NX on the slug key is the atomic arbiter — exactly one
+      // concurrent claimant's NX succeeds; the loser re-reads the key and, when
+      // it is not theirs, gets "name taken". (Same idiom as claimChatNickname.)
+      const existing = parseRow(await redis.get(redisKey(addr)));
+      const oldSlug = existing ? profileSlug(existing.displayName) : "";
+
+      let slugNewlyClaimed = false;
+      if (slug && slug !== oldSlug) {
+        const owner = await redis.get(slugKey(slug));
+        if (owner && owner !== addrLower) throw new ProfileNameTakenError();
+        if (!owner) {
+          const set = await redis.set(slugKey(slug), addrLower, "NX");
+          if (set !== "OK") {
+            const raced = await redis.get(slugKey(slug));
+            if (raced !== addrLower) throw new ProfileNameTakenError();
+          } else {
+            slugNewlyClaimed = true;
+          }
+        }
+      }
+
+      const row: StoredProfileRow = {
+        displayName: profile.displayName,
+        bio: profile.bio,
+        avatar: profile.avatar,
+        claimedAt: profile.claimedAt,
+        updatedAt: profile.updatedAt,
+        ...(existing?.proof ? { proof: existing.proof } : {}),
+      };
+      try {
+        await redis.set(redisKey(addr), JSON.stringify(row));
+      } catch (err) {
+        // Don't strand the name: a slug claimed in THIS call whose profile row
+        // failed to write would block the name for everyone while pointing at
+        // no profile. (A same-wallet retry would self-heal — owner matches —
+        // but the name must not depend on that retry ever happening.)
+        if (slugNewlyClaimed) await redis.del(slugKey(slug)).catch(() => undefined);
+        throw err;
+      }
+      await redis.zadd(DIRECTORY_KEY, row.claimedAt, addrLower);
+
+      // Renames release the previous vanity slug — but only when we still own
+      // it (a raced claimant may already hold it legitimately).
+      if (oldSlug && oldSlug !== slug) {
+        const oldOwner = await redis.get(slugKey(oldSlug));
+        if (oldOwner === addrLower) await redis.del(slugKey(oldSlug));
+      }
+
+      // Best-effort file mirror for local inspection.
+      void withWriteLock(() => {
+        const data = loadFile();
+        data.byAddress[addrLower] = row;
+        persistFile(data);
+      }).catch(() => undefined);
+      return;
+    }
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("Profile storage unavailable");
+    }
+  }
+
+  // JSON path: every mutation is chained through the module-level writeChain
+  // promise (withWriteLock), so this check-and-set runs to completion before
+  // any competing claim's check starts — the second claim always sees the
+  // first one's row and loses. That serialization is enough because the JSON
+  // store is by design single-process (local/dev fallback); multi-instance
+  // production runs the Redis path above where SET NX arbitrates instead.
+  // The slug "index" here is derived from the rows on each pass — nothing to
+  // migrate, nothing that can drift; O(rows) is fine at launch scale.
+  await withWriteLock(() => {
+    const data = loadFile();
+    if (slug) {
+      for (const [otherAddr, row] of Object.entries(data.byAddress)) {
+        if (otherAddr === addrLower) continue;
+        if (row?.displayName && profileSlug(row.displayName) === slug) {
+          throw new ProfileNameTakenError();
+        }
+      }
+    }
+    const existing = data.byAddress[addrLower];
+    data.byAddress[addrLower] = {
+      displayName: profile.displayName,
+      bio: profile.bio,
+      avatar: profile.avatar,
+      claimedAt: profile.claimedAt,
+      updatedAt: profile.updatedAt,
+      ...(existing?.proof ? { proof: existing.proof } : {}),
+    };
+    persistFile(data);
+  });
+}
+
+/**
+ * Resolve a vanity name (raw display name or slug — both normalize the same
+ * way) to its claimed profile. Empty slugs are non-addressable → null.
+ */
+export async function getProfileByName(name: string): Promise<PublicProfile | null> {
+  const slug = profileSlug(name);
+  if (!slug) return null;
+
+  if (isRedisConfigured()) {
+    const redis = await ensureRedis();
+    if (redis) {
+      const owner = await redis.get(slugKey(slug));
+      if (owner && isAddress(owner)) {
+        const addr = getAddress(owner);
+        const profile = rowToProfile(addr, parseRow(await redis.get(redisKey(addr))));
+        if (profile) return profile;
+      }
+      if (process.env.NODE_ENV === "production") return null;
+    } else if (process.env.NODE_ENV === "production") {
+      return null;
+    }
+  }
+
+  // JSON path: scan the rows (the derived index — see saveProfile).
+  const data = loadFile();
+  for (const [addrLower, row] of Object.entries(data.byAddress)) {
+    if (!row?.displayName || profileSlug(row.displayName) !== slug) continue;
+    if (!isAddress(addrLower)) continue;
+    return rowToProfile(getAddress(addrLower), row);
+  }
+  return null;
+}
+
+/**
+ * Recently-claimed profiles (claimedAt desc) for the public directory.
+ *
+ * Scale note: the JSON path loads and sorts EVERY row per call — fine for a
+ * launch-scale profile count (hundreds); past that, the Redis path's
+ * claimedAt-scored zset is the real index and the JSON store should grow a
+ * persisted one (or be retired) before it matters.
+ */
+export async function listProfiles(options: {
+  limit: number;
+  offset: number;
+}): Promise<{ items: PublicProfile[]; total: number }> {
+  const limit = Math.max(0, Math.floor(options.limit));
+  const offset = Math.max(0, Math.floor(options.offset));
+
+  if (isRedisConfigured()) {
+    const redis = await ensureRedis();
+    if (redis) {
+      const total = await redis.zcard(DIRECTORY_KEY);
+      if (total === 0 || limit === 0) return { items: [], total };
+      const members = await redis.zrevrange(DIRECTORY_KEY, offset, offset + limit - 1);
+      const valid = members.filter((m): m is string => typeof m === "string" && isAddress(m));
+      if (valid.length === 0) return { items: [], total };
+      const rows = await redis.mget(...valid.map((m) => redisKey(m)));
+      const items: PublicProfile[] = [];
+      rows.forEach((raw, i) => {
+        const profile = rowToProfile(getAddress(valid[i]), parseRow(raw));
+        if (profile) items.push(profile);
+      });
+      return { items, total };
+    }
+    if (process.env.NODE_ENV === "production") return { items: [], total: 0 };
+  }
+
+  const data = loadFile();
+  const all: PublicProfile[] = [];
+  for (const [addrLower, row] of Object.entries(data.byAddress)) {
+    if (!isAddress(addrLower)) continue;
+    const profile = rowToProfile(getAddress(addrLower), row);
+    if (profile) all.push(profile);
+  }
+  // claimedAt desc; address tiebreak keeps paging deterministic.
+  all.sort((a, b) => b.claimedAt - a.claimedAt || a.address.localeCompare(b.address));
+  return { items: all.slice(offset, offset + limit), total: all.length };
+}
+
+/**
+ * Persist ONLY the avatar field — the lazy ownership re-check's write path
+ * (stamp recheckedAt, or null a sold avatar). Deliberately NOT saveProfile:
+ * a hygiene write must not re-run name uniqueness nor resurrect name/bio
+ * fields read before a concurrent edit. No-op when the profile has vanished.
+ */
+export async function patchProfileAvatar(
+  address: string,
+  avatar: NftAvatar | null,
+): Promise<void> {
+  const addr = normalizeAddress(address);
+  const addrLower = addr.toLowerCase();
+
+  if (isRedisConfigured()) {
+    const redis = await ensureRedis();
+    if (redis) {
+      // Read-modify-write without a transaction: a concurrent profile edit can
+      // race this, worst case the stamp/null is lost and the next stale read
+      // redoes it — self-healing hygiene, not worth WATCH/MULTI.
+      const existing = parseRow(await redis.get(redisKey(addr)));
+      if (!existing) return;
+      const row: StoredProfileRow = { ...existing, avatar };
+      await redis.set(redisKey(addr), JSON.stringify(row));
+      void withWriteLock(() => {
+        const data = loadFile();
+        data.byAddress[addrLower] = row;
+        persistFile(data);
+      }).catch(() => undefined);
+      return;
+    }
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("Profile storage unavailable");
+    }
+  }
+
+  await withWriteLock(() => {
+    const data = loadFile();
+    const existing = data.byAddress[addrLower];
+    if (!existing) return;
+    data.byAddress[addrLower] = { ...existing, avatar };
+    persistFile(data);
   });
 }
 

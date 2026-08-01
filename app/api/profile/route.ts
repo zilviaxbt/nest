@@ -8,10 +8,14 @@ import { consumeChatNonce } from "@/lib/chat/auth";
 import { explorerClient } from "@/lib/explorer/client";
 import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { refreshStaleAvatars } from "@/lib/profile/avatar-recheck";
 import { buildProfileClaimMessage } from "@/lib/profile/sign-message";
+import { profileSlug } from "@/lib/profile/slug";
 import {
   getProfile,
+  getProfileByName,
   getProfileClaimProof,
+  ProfileNameTakenError,
   saveProfile,
   saveProfileClaimProof,
   type NftAvatar,
@@ -76,7 +80,11 @@ export async function GET(request: NextRequest) {
     if (!profile) {
       return Response.json(null, { headers: publicCache(10, 30) });
     }
-    return Response.json(await profileResponseBody(profile), {
+    // Lazy avatar hygiene: stale ownership gets re-checked (and a sold avatar
+    // nulled + persisted) before serving. Bounded so it can never dominate the
+    // response path; failures serve the stored profile unchanged.
+    const [served] = await refreshStaleAvatars([profile], 2);
+    return Response.json(await profileResponseBody(served), {
       headers: publicCache(10, 30),
     });
   } catch (e) {
@@ -136,6 +144,17 @@ export async function POST(request: NextRequest) {
     const bio = validateProfileBio(body.bio);
     if (!bio.ok) {
       return Response.json({ error: profileValidationMessage("bio", bio) }, { status: 400 });
+    }
+
+    // Advisory name-availability check BEFORE the claim signature/nonce is
+    // consumed — a first-time claimer shouldn't burn a signed nonce on a name
+    // that was never available. Authoritative enforcement (race-proof) stays
+    // inside saveProfile's write path; this just fails the obvious case early.
+    if (profileSlug(name.value)) {
+      const nameOwner = await getProfileByName(name.value);
+      if (nameOwner && nameOwner.address.toLowerCase() !== address.toLowerCase()) {
+        return Response.json({ error: "That name is taken" }, { status: 409 });
+      }
     }
 
     const existing = await getProfile(address);
@@ -217,6 +236,11 @@ export async function POST(request: NextRequest) {
       headers: { "Cache-Control": "no-store" },
     });
   } catch (e) {
+    // Race-lost claim (another wallet won the slug between the advisory check
+    // and the write): clean body, ProfileEditor shows the string verbatim.
+    if (e instanceof ProfileNameTakenError) {
+      return Response.json({ error: "That name is taken" }, { status: 409 });
+    }
     console.error("POST /api/profile", e);
     const msg = e instanceof Error ? e.message : "Failed to save profile";
     const status = /banned/i.test(msg)

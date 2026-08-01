@@ -7,8 +7,12 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 import {
   getProfile,
+  getProfileByName,
   getProfileClaimProof,
   getProfiles,
+  listProfiles,
+  patchProfileAvatar,
+  ProfileNameTakenError,
   resetMemoryProfileStore,
   saveProfile,
   saveProfileClaimProof,
@@ -91,6 +95,116 @@ describe("profile store", () => {
     expect(map.get(a.toLowerCase())?.displayName).toBe("Alpha");
     expect(map.get(b.toLowerCase())?.displayName).toBe("Beta");
     expect(map.has(missing.toLowerCase())).toBe(false);
+  });
+
+  it("rejects a name whose slug another address owns — case/spacing-insensitively", async () => {
+    const a = randomAddress();
+    const b = randomAddress();
+    await saveProfile(makeProfile(a, { displayName: "Moon Walker" }));
+
+    for (const clash of ["Moon Walker", "MOON   walker", " moon-walker "]) {
+      await expect(
+        saveProfile(makeProfile(b, { displayName: clash })),
+      ).rejects.toBeInstanceOf(ProfileNameTakenError);
+    }
+    // The losing claim stored nothing.
+    expect(await getProfile(b)).toBeNull();
+  });
+
+  it("allows the same address to re-save and rename its own name", async () => {
+    const a = randomAddress();
+    await saveProfile(makeProfile(a, { displayName: "Moon Walker" }));
+    // Same slug, same owner — a re-save is not a collision.
+    await saveProfile(makeProfile(a, { displayName: "MOON WALKER", updatedAt: 2_000 }));
+    await saveProfile(makeProfile(a, { displayName: "Night Owl", updatedAt: 3_000 }));
+    expect((await getProfile(a))?.displayName).toBe("Night Owl");
+  });
+
+  it("frees the old slug after a rename so another wallet can claim it", async () => {
+    const a = randomAddress();
+    const b = randomAddress();
+    await saveProfile(makeProfile(a, { displayName: "Moon Walker" }));
+    await saveProfile(makeProfile(a, { displayName: "Night Owl", updatedAt: 2_000 }));
+
+    await saveProfile(makeProfile(b, { displayName: "Moon Walker" }));
+    expect((await getProfileByName("moon-walker"))?.address).toBe(getAddress(b));
+    expect((await getProfileByName("night-owl"))?.address).toBe(getAddress(a));
+  });
+
+  it("serializes simultaneous claims — exactly one wins", async () => {
+    const a = randomAddress();
+    const b = randomAddress();
+    const results = await Promise.allSettled([
+      saveProfile(makeProfile(a, { displayName: "Same Name" })),
+      saveProfile(makeProfile(b, { displayName: "same  NAME" })),
+    ]);
+    // The write lock chains the claims: the first wins, the second sees its row.
+    expect(results[0].status).toBe("fulfilled");
+    expect(results[1].status).toBe("rejected");
+    expect((await getProfileByName("same-name"))?.address).toBe(getAddress(a));
+    expect(await getProfile(b)).toBeNull();
+  });
+
+  it("empty-slug names skip uniqueness and are non-addressable", async () => {
+    const a = randomAddress();
+    const b = randomAddress();
+    // Both slug to "" — valid display names that may coexist, no vanity URL.
+    await saveProfile(makeProfile(a, { displayName: "🌙🦉" }));
+    await saveProfile(makeProfile(b, { displayName: "🦉🌙" }));
+    expect((await getProfile(a))?.displayName).toBe("🌙🦉");
+    expect((await getProfile(b))?.displayName).toBe("🦉🌙");
+    expect(await getProfileByName("🌙🦉")).toBeNull();
+    expect(await getProfileByName("")).toBeNull();
+  });
+
+  it("resolves vanity names from any casing/spacing of the name or slug", async () => {
+    const a = randomAddress();
+    await saveProfile(makeProfile(a, { displayName: "Moon Walker" }));
+
+    for (const lookup of ["moon-walker", "Moon Walker", "MOON   WALKER", " moon-walker "]) {
+      expect((await getProfileByName(lookup))?.address).toBe(getAddress(a));
+    }
+    expect(await getProfileByName("unknown-name")).toBeNull();
+  });
+
+  it("listProfiles orders by claimedAt desc with limit/offset and total", async () => {
+    const a = randomAddress();
+    const b = randomAddress();
+    const c = randomAddress();
+    await saveProfile(makeProfile(a, { displayName: "First In", claimedAt: 1_000 }));
+    await saveProfile(makeProfile(b, { displayName: "Second In", claimedAt: 2_000 }));
+    await saveProfile(makeProfile(c, { displayName: "Third In", claimedAt: 3_000 }));
+
+    const page = await listProfiles({ limit: 2, offset: 0 });
+    expect(page.total).toBe(3);
+    expect(page.items.map((p) => p.displayName)).toEqual(["Third In", "Second In"]);
+
+    const rest = await listProfiles({ limit: 2, offset: 2 });
+    expect(rest.total).toBe(3);
+    expect(rest.items.map((p) => p.displayName)).toEqual(["First In"]);
+  });
+
+  it("patchProfileAvatar changes only the avatar and preserves the claim proof", async () => {
+    const address = randomAddress();
+    const avatar = { contract: randomAddress(), tokenId: "7", imageUrl: "https://x/7.png" };
+    const proof = { message: "Nest profile claim\n…", signature: "0xabc", signedAt: 1_234 };
+    await saveProfile(makeProfile(address, { avatar }));
+    await saveProfileClaimProof(address, proof);
+
+    // Stamp: same avatar plus recheckedAt.
+    await patchProfileAvatar(address, { ...avatar, recheckedAt: 5_000 });
+    let loaded = await getProfile(address);
+    expect(loaded?.avatar).toEqual({ ...avatar, recheckedAt: 5_000 });
+    expect(loaded?.displayName).toBe("Moon Walker");
+
+    // Null: the sold-avatar path.
+    await patchProfileAvatar(address, null);
+    loaded = await getProfile(address);
+    expect(loaded?.avatar).toBeNull();
+    expect(await getProfileClaimProof(address)).toEqual(proof);
+
+    // Unknown wallet: silent no-op, never a crash on the read path.
+    await patchProfileAvatar(randomAddress(), null);
   });
 
   it("claim proof: requires a saved profile, round-trips, survives edits", async () => {

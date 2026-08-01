@@ -10,7 +10,12 @@ import { buildChatSessionSignMessage } from "@/lib/chat/sign-message";
 import { explorerClient } from "@/lib/explorer/client";
 import type { NftItem } from "@/lib/explorer/types";
 import { buildProfileClaimMessage } from "@/lib/profile/sign-message";
-import { resetMemoryProfileStore } from "@/lib/profile/store";
+import {
+  getProfile,
+  resetMemoryProfileStore,
+  saveProfile,
+  type PublicProfile,
+} from "@/lib/profile/store";
 import type { ProfileWithClaim } from "@/lib/profile/types";
 
 // Ownership checks must hit our mock, never a live backend.
@@ -23,12 +28,15 @@ vi.mock("@/lib/explorer/client", () => ({
   },
 }));
 const findOwnedNftMock = vi.mocked(explorerClient.findOwnedNft);
+const addressNftsMock = vi.mocked(explorerClient.addressNfts);
 
 afterEach(() => {
   resetMemoryChatAuth();
   resetMemoryProfileStore();
   findOwnedNftMock.mockReset();
   findOwnedNftMock.mockResolvedValue(null);
+  addressNftsMock.mockReset();
+  addressNftsMock.mockResolvedValue({ items: [], total: 0 });
 });
 
 async function mintSession(account: PrivateKeyAccount): Promise<string> {
@@ -265,5 +273,105 @@ describe("POST /api/profile", () => {
       avatar: { contract: "0x00000000000000000000000000000000000000aa", tokenId: "1" },
     });
     expect(res.status).toBe(403);
+  });
+
+  it("409 with the clean 'name taken' body when another wallet owns the name", async () => {
+    const first = privateKeyToAccount(generatePrivateKey());
+    const second = privateKeyToAccount(generatePrivateKey());
+    expect((await claimProfile(first)).res.status).toBe(201);
+
+    // Same slug, different wallet ("MOON  walker" ≡ "Moon Walker").
+    const { res } = await claimProfile(second, { displayName: "MOON  walker" });
+    expect(res.status).toBe(409);
+    // Exact body — ProfileEditor surfaces this string verbatim.
+    expect(await res.json()).toEqual({ error: "That name is taken" });
+    expect(await (await GET(getReq(second.address))).json()).toBeNull();
+  });
+
+  it("renaming onto another wallet's name is a 409; onto your own is fine", async () => {
+    const walletA = privateKeyToAccount(generatePrivateKey());
+    const walletB = privateKeyToAccount(generatePrivateKey());
+    expect((await claimProfile(walletA)).res.status).toBe(201); // "Moon Walker"
+    const { token, res } = await claimProfile(walletB, { displayName: "Night Owl" });
+    expect(res.status).toBe(201);
+
+    const clash = await POST(
+      post(
+        { address: walletB.address, displayName: "moon walker", bio: "gm" },
+        { [SESSION_HEADER]: token },
+      ),
+    );
+    expect(clash.status).toBe(409);
+    expect(await clash.json()).toEqual({ error: "That name is taken" });
+
+    // Re-saving your own name (any casing) is not a collision.
+    const keep = await POST(
+      post(
+        { address: walletB.address, displayName: "NIGHT OWL", bio: "gm" },
+        { [SESSION_HEADER]: token },
+      ),
+    );
+    expect(keep.status).toBe(200);
+  });
+});
+
+describe("GET /api/profile — lazy avatar re-check", () => {
+  const STALE_AGE = 7 * 60 * 60 * 1000; // > the 6h re-check interval
+  const CONTRACT = "0x00000000000000000000000000000000000000aa";
+
+  /** Seeds a claimed profile whose avatar check is `age` ms old. */
+  async function seedStale(account: PrivateKeyAccount, age = STALE_AGE): Promise<PublicProfile> {
+    const profile: PublicProfile = {
+      address: account.address,
+      displayName: "Stale Avatar",
+      bio: "gm",
+      avatar: { contract: CONTRACT, tokenId: "7", imageUrl: "https://x/7.png" },
+      claimedAt: Date.now() - age,
+      updatedAt: Date.now() - age,
+    };
+    await saveProfile(profile);
+    return profile;
+  }
+
+  it("nulls, persists, and serves a stale avatar the wallet no longer owns", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    await seedStale(account);
+    // Index reachable, collection paged, token gone — a confirmed sale.
+    addressNftsMock.mockResolvedValue({ items: [], total: 0 });
+
+    const res = await GET(getReq(account.address));
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as ProfileWithClaim).avatar).toBeNull();
+    // The nulled avatar was persisted, not just served.
+    expect((await getProfile(account.address))?.avatar).toBeNull();
+  });
+
+  it("stamps recheckedAt when the avatar is still owned", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    await seedStale(account);
+    addressNftsMock.mockResolvedValue({ items: [nft(CONTRACT, "7", "https://x/7.png")], total: 1 });
+
+    const body = (await (await GET(getReq(account.address))).json()) as ProfileWithClaim;
+    expect(body.avatar?.contract).toBe(CONTRACT);
+    expect(typeof body.avatar?.recheckedAt).toBe("number");
+    expect((await getProfile(account.address))?.avatar?.recheckedAt).toBe(body.avatar?.recheckedAt);
+  });
+
+  it("keeps the avatar unstamped when the index is down — hygiene, not authorization", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const seeded = await seedStale(account);
+    addressNftsMock.mockResolvedValue(null); // index unreachable
+
+    const body = (await (await GET(getReq(account.address))).json()) as ProfileWithClaim;
+    expect(body.avatar).toEqual(seeded.avatar); // kept, no recheckedAt stamp
+    expect((await getProfile(account.address))?.avatar).toEqual(seeded.avatar);
+  });
+
+  it("does not probe fresh avatars at all", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    await seedStale(account, 60_000); // checked a minute ago
+    const res = await GET(getReq(account.address));
+    expect(res.status).toBe(200);
+    expect(addressNftsMock).not.toHaveBeenCalled();
   });
 });
