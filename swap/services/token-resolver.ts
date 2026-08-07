@@ -1,4 +1,5 @@
 import { erc20Abi, getAddress } from "viem";
+import { ETH_LOGO, knownTokenLogo } from "@/lib/known-token-logos";
 import { SwapError } from "../domain/errors";
 import { isNativeAddress, normalizeTokenAddress } from "../domain/native-token";
 import { isSupportedChainId } from "../domain/chains";
@@ -11,7 +12,11 @@ const NATIVE_ETH: Omit<TokenRef, "chainId"> = {
   name: "Ether",
   decimals: 18,
   isNative: true,
-  logoUrl: null,
+  // The resolver is what the swap ticket renders from, so it must carry the
+  // logo or the panel falls back to letter-tiles. ERC-20 metadata reads give
+  // us symbol/name/decimals but never an image — the known-logo table is the
+  // same one the token modal already uses, so both surfaces agree.
+  logoUrl: ETH_LOGO,
 };
 
 /**
@@ -77,6 +82,7 @@ export class TokenResolver {
       symbol: symbol !== undefined ? String(symbol) : undefined,
       name: name !== undefined ? String(name) : undefined,
       decimals: Number(decimals),
+      logoUrl: knownTokenLogo(normalized, symbol !== undefined ? String(symbol) : undefined),
     });
     this.cache.set(key, { ref, expires: Date.now() + this.ttlMs });
     return ref;

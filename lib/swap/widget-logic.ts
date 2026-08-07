@@ -164,8 +164,13 @@ export function formatUsd(value: number | undefined): string | undefined {
 /**
  * Derive per-side USD display values from whatever token prices are known. USD
  * value is (approximately) conserved across a swap, so when only one side's
- * price is available we mirror it to the other side. Each side only renders once
- * it has a concrete amount, so the "You receive" side stays blank until quoted.
+ * price is available we mirror it to the other side.
+ *
+ * An IDLE ticket (nothing entered) reads "$0" on both sides rather than blank:
+ * zero of anything is worth zero, so that is arithmetic, not a guess, and it
+ * gives the ticket the resting readout traders expect. The moment an amount IS
+ * entered the honesty rule takes over — the receive side stays BLANK while its
+ * quote is in flight, because a pending value is unknown, not zero.
  */
 export function computeUsdValues(input: {
   amountIn?: number;
@@ -178,8 +183,13 @@ export function computeUsdValues(input: {
     amountIn !== undefined && priceInUsd !== undefined ? amountIn * priceInUsd : undefined;
   const rawOut =
     amountOut !== undefined && priceOutUsd !== undefined ? amountOut * priceOutUsd : undefined;
+  const idle = amountIn === undefined || amountIn === 0;
+  if (idle) {
+    const zero = formatUsd(0);
+    return { usdIn: zero, usdOut: zero };
+  }
   return {
-    usdIn: amountIn !== undefined ? formatUsd(rawIn ?? rawOut) : undefined,
+    usdIn: formatUsd(rawIn ?? rawOut),
     usdOut: amountOut !== undefined ? formatUsd(rawOut ?? rawIn) : undefined,
   };
 }

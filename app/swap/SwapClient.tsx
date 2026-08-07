@@ -28,9 +28,13 @@ import { CrossChainRouteSummary } from "@/components/swap/CrossChainRouteSummary
 import { SwapWarningPanel } from "@/components/swap/SwapWarningPanel";
 import { SwapProgressTracker } from "@/components/swap/SwapProgressTracker";
 import { TokenSelectionModal } from "@/components/swap/TokenSelectionModal";
+import { ETH_LOGO } from "@/lib/known-token-logos";
 import { tokenChoiceKey } from "@/components/swap/TokenList";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 
+// Native ETH never round-trips to /api/swap/token (see useTokenRef), so this
+// literal — not the server resolver — is what the ticket renders. It has to
+// carry the logo itself or the panel falls back to a letter tile.
 const NATIVE_ETH = (chainId: number): TokenRef => ({
   chainId,
   address: NATIVE_TOKEN_ADDRESS,
@@ -38,6 +42,7 @@ const NATIVE_ETH = (chainId: number): TokenRef => ({
   name: "Ether",
   decimals: 18,
   isNative: true,
+  logoUrl: ETH_LOGO,
 });
 
 /** Resolve a TokenRef; native ETH resolves locally, ERC-20 via the server. */

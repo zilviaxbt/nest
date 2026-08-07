@@ -157,4 +157,24 @@ describe("computeUsdValues", () => {
     expect(usdIn).toBe("$15.00");
     expect(usdOut).toBeUndefined();
   });
+
+  it("rests at $0 on both sides when nothing is entered", () => {
+    // Zero of anything is worth zero, so the idle ticket may say so outright
+    // — even with no prices known at all.
+    expect(computeUsdValues({})).toEqual({ usdIn: "$0.00", usdOut: "$0.00" });
+    expect(computeUsdValues({ amountIn: 0, priceInUsd: 1700 })).toEqual({
+      usdIn: "$0.00",
+      usdOut: "$0.00",
+    });
+  });
+
+  it("does NOT read $0 while a quote is in flight — pending is unknown, not zero", () => {
+    const { usdIn, usdOut } = computeUsdValues({
+      amountIn: 2,
+      priceInUsd: 1700,
+      // amountOut absent: the quote has not landed yet.
+    });
+    expect(usdIn).toBe("$3,400.00");
+    expect(usdOut).toBeUndefined();
+  });
 });
