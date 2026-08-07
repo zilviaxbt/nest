@@ -25,10 +25,10 @@ const MyNestGrid = dynamic(
     ssr: false,
     loading: () => (
       <div className="space-y-3">
-        <div className="h-8 w-64 motion-safe:animate-pulse rounded bg-muted/30" />
+        <div className="skeleton h-8 w-64 rounded" />
         <div className="grid grid-cols-2 gap-3 md:grid-cols-2">
           {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="h-[280px] motion-safe:animate-pulse rounded-md bg-muted/20" />
+            <div key={i} className="skeleton h-[280px] rounded-lg" />
           ))}
         </div>
       </div>
@@ -275,8 +275,10 @@ export function MultiChartClient() {
 
   const countToolbar = (
     <div className="flex flex-wrap items-center gap-2">
+      {/* Segmented control per the component grammar: bordered container
+          p-0.5, h-7 segments, active = bg-secondary text-foreground. */}
       <div
-        className="flex items-center gap-0.5 rounded-md border border-border/60 bg-muted/30 p-0.5"
+        className="flex items-center gap-0.5 rounded border border-border p-0.5"
         role="group"
         aria-label="Chart layout presets"
       >
@@ -285,10 +287,10 @@ export function MultiChartClient() {
             key={n}
             type="button"
             onClick={() => updateCount(n)}
-            className={`rgl-no-drag min-w-[2rem] rounded px-2 py-1 font-mono text-[11px] font-semibold tabular-nums transition-colors ${
+            className={`rgl-no-drag flex h-7 min-w-[2rem] items-center justify-center rounded px-2.5 font-mono text-[12px] tabular-nums transition-colors duration-150 ${
               count === n
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                ? "bg-secondary text-foreground"
+                : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
             }`}
             title={`${n} charts`}
           >
@@ -297,12 +299,12 @@ export function MultiChartClient() {
         ))}
       </div>
 
-      <div className="flex items-center gap-1 rounded-md border border-border/60 bg-muted/30 p-0.5">
+      <div className="flex items-center gap-1 rounded border border-border p-0.5">
         <button
           type="button"
           onClick={() => updateCount(count - 1)}
           disabled={count <= MIN_MULTICHART}
-          className="rgl-no-drag flex h-7 w-7 items-center justify-center rounded font-mono text-sm text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground disabled:opacity-30"
+          className="rgl-no-drag flex h-7 w-7 items-center justify-center rounded font-mono text-sm text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           aria-label="Fewer charts"
         >
           −
@@ -323,12 +325,12 @@ export function MultiChartClient() {
           type="button"
           onClick={() => updateCount(count + 1)}
           disabled={count >= MAX_MULTICHART}
-          className="rgl-no-drag flex h-7 w-7 items-center justify-center rounded font-mono text-sm text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground disabled:opacity-30"
+          className="rgl-no-drag flex h-7 w-7 items-center justify-center rounded font-mono text-sm text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           aria-label="More charts"
         >
           +
         </button>
-        <span className="min-w-[2.25rem] pr-1.5 text-center font-mono text-[11px] tabular-nums text-foreground">
+        <span className="num min-w-[2.25rem] pr-1.5 text-center text-[11px] text-foreground">
           {count}
         </span>
       </div>
@@ -336,7 +338,7 @@ export function MultiChartClient() {
   );
 
   return (
-    <div className="relative flex min-h-[600px] flex-col gap-3">
+    <div className="page-enter relative flex min-h-[600px] flex-col gap-3">
       {/* Atmosphere — subtle chain grid, theme-safe */}
       <div
         aria-hidden
@@ -357,14 +359,11 @@ export function MultiChartClient() {
         description="Multi Chart is a premium tool for viewing multiple Robinhood Chain DEX charts side by side in real time."
       />
 
-      {/* Slim desk branding strip */}
-      <div className="relative flex shrink-0 flex-wrap items-center gap-3 rounded-md border border-border/70 bg-card/50 px-3 py-2 shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.1)] backdrop-blur-sm">
-        <div
-          aria-hidden
-          className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary/55 to-transparent"
-        />
+      {/* Slim desk branding strip — Desk surface: translucent panel, hairline
+          border, no ambient glow (decoration never emits excitement). */}
+      <div className="flex shrink-0 flex-wrap items-center gap-3 rounded-lg border border-border bg-card/75 px-3 py-2">
         <div className="flex items-center gap-2.5">
-          <div className="relative flex h-8 w-8 items-center justify-center rounded-md border border-primary/25 bg-primary/10 text-primary">
+          <div className="flex h-8 w-8 items-center justify-center rounded border border-primary/25 bg-primary/10 text-primary">
             <svg
               className="h-3.5 w-3.5"
               viewBox="0 0 24 24"
@@ -379,16 +378,13 @@ export function MultiChartClient() {
               <rect x="2" y="13" width="9" height="9" rx="1" />
               <rect x="13" y="13" width="9" height="9" rx="1" />
             </svg>
-            <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-sm bg-primary" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <span className="text-sm font-bold tracking-tight text-foreground">Multi Chart</span>
-              <span className="hidden font-mono text-[9px] tracking-[0.18em] text-muted-foreground/50 sm:inline">
-                DESK
-              </span>
+              <span className="text-sm font-semibold tracking-tight text-foreground">Multi Chart</span>
+              <span className="terminal-title hidden sm:inline">Desk</span>
             </div>
-            <p className="font-mono text-[10px] text-muted-foreground/55">
+            <p className="font-mono text-[10px] tabular-nums text-muted-foreground/55">
               {hydrated ? `${count} lanes` : "—"} · RH chain · modular tiles
             </p>
           </div>
@@ -405,10 +401,10 @@ export function MultiChartClient() {
         />
       ) : (
         <div className="space-y-3">
-          <div className="h-8 w-64 motion-safe:animate-pulse rounded bg-muted/30" />
+          <div className="skeleton h-8 w-64 rounded" />
           <div className="grid grid-cols-2 gap-3">
             {Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="h-[280px] motion-safe:animate-pulse rounded-md bg-muted/20" />
+              <div key={i} className="skeleton h-[280px] rounded-lg" />
             ))}
           </div>
         </div>

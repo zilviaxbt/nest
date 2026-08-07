@@ -3,6 +3,7 @@
 import { useState } from "react";
 import Image from "next/image";
 import { formatUsdCompact, formatUsdPrice, toFiniteNumber } from "@/lib/format";
+import { deltaCell, EM_DASH } from "@/lib/market-format";
 import type { Candle, Pool } from "@/lib/types";
 import { formatNumber, rawTokenToNumber } from "@/lib/utils";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
@@ -90,7 +91,7 @@ const PERF_WINDOWS = [
 ] as const;
 
 function formatNativeSubscript(price: number, symbol: string): string {
-  if (!Number.isFinite(price) || price <= 0) return "—";
+  if (!Number.isFinite(price) || price <= 0) return EM_DASH;
   if (price >= 0.0001) return `${price.toFixed(6)} ${symbol}`;
   const s = price.toFixed(24);
   const m = s.match(/^0\.(0+)([1-9]\d{0,3})/);
@@ -104,7 +105,7 @@ function formatNativeSubscript(price: number, symbol: string): string {
 }
 
 function formatDuration(sec: number | null): string {
-  if (sec == null || sec < 0) return "—";
+  if (sec == null || sec < 0) return EM_DASH;
   const d = Math.floor(sec / 86400);
   sec %= 86400;
   const h = Math.floor(sec / 3600);
@@ -132,15 +133,17 @@ function priceChangeInWindow(candles: Candle[], windowSec: number): number | nul
   return ((close - open) / open) * 100;
 }
 
+/** Buy/sell pressure bar — raw market hues (fills speak positive/negative). */
 function MiniBar({ buyPct }: { buyPct: number }) {
   return (
     <div className="h-1 rounded-full overflow-hidden flex bg-muted/40">
-      <div className="bg-green-500/80" style={{ width: `${buyPct}%` }} />
-      <div className="bg-red-500/80 flex-1" />
+      <div className="bg-positive/80" style={{ width: `${buyPct}%` }} />
+      <div className="bg-negative/80 flex-1" />
     </div>
   );
 }
 
+/** Address chip — chip grammar, mono (addresses are the market's voice). */
 function AddrChip({
   label,
   address,
@@ -154,30 +157,30 @@ function AddrChip({
     ? `${explorerBase}/address/${encodeURIComponent(address)}`
     : null;
   return (
-    <div className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-muted/20 px-1.5 py-0.5">
+    <div className="inline-flex h-6 items-center gap-1 rounded border border-border bg-card/60 px-1.5">
       {imgSrc ? (
         <Image src={imgSrc} alt={label} width={12} height={12} className="rounded-full" />
       ) : (
         <span className="text-[8px] font-bold text-muted-foreground">{label[0]}</span>
       )}
-      <span className="text-[9px] text-muted-foreground">{label}</span>
+      <span className="text-[10px] text-muted-foreground">{label}</span>
       {url ? (
         <a
           href={url}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-[9px] font-mono text-primary/80 hover:text-primary"
+          className="font-mono text-[10px] text-primary/80 hover:text-primary"
           title={address}
         >
           {truncAddr(address)}
         </a>
       ) : (
-        <span className="text-[9px] font-mono text-muted-foreground">{truncAddr(address)}</span>
+        <span className="font-mono text-[10px] text-muted-foreground">{truncAddr(address)}</span>
       )}
       <button
         type="button"
         onClick={() => navigator.clipboard.writeText(address)}
-        className="text-muted-foreground/40 hover:text-primary"
+        className="text-muted-foreground/40 transition-colors duration-150 hover:text-primary"
         title="Copy"
       >
         <svg className="h-2.5 w-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -190,8 +193,10 @@ function AddrChip({
 }
 
 /**
- * Dense market-stats panel for pair / token pages. Kept informational but
- * tight so a Nest Swap widget can sit above it without burying the data.
+ * Dense market-stats panel for pair / token pages, on the Aurora component
+ * grammar: .terminal-title labels, right-of-label .num values, hairline
+ * dividers, segmented window tabs, market-format deltas. Kept informational
+ * but tight so a Nest Swap widget can sit above it without burying the data.
  */
 export function PairMarketPanel({
   pool,
@@ -261,6 +266,10 @@ export function PairMarketPanel({
 
   const [selectedPerf, setSelectedPerf] = useState<(typeof PERF_WINDOWS)[number]["id"]>("24h");
   const activePerf = perfChanges.find((p) => p.id === selectedPerf) ?? perfChanges[3]!;
+  // Header delta rides the full intensity ladder; the window segments keep
+  // the collapsed text-only ladder (chip chrome inside a segmented control
+  // would fight the tab grammar).
+  const headerDelta = deltaCell(activePerf.pct);
 
   // Activity block follows the selected window when backend stats are available;
   // otherwise it shows the single 24h `activity` payload (legacy behavior).
@@ -285,56 +294,46 @@ export function PairMarketPanel({
   const txnsDisplay = toFiniteNumber(poolExt.txns_24h) ?? txTotal;
 
   return (
-    <div className="rounded-xl border border-border/70 bg-card overflow-hidden">
+    <div className="rounded-lg border border-border bg-card overflow-hidden">
       {/* Header + price */}
-      <div className="flex items-start gap-2.5 px-3 pt-3 pb-2.5 border-b border-border/40">
+      <div className="flex items-start gap-2.5 px-3 pt-3 pb-2.5 border-b border-border/60">
         <div className="flex items-center -space-x-1.5 shrink-0 pt-0.5">
           {img0 ? (
             <Image src={img0} alt={symbol0} width={32} height={32} className="rounded-full border-2 border-card z-10" />
           ) : (
-            <div className="h-8 w-8 rounded-full bg-primary/20 flex items-center justify-center text-xs font-bold text-primary z-10 border-2 border-card">
+            <div className="h-8 w-8 rounded-full bg-muted flex items-center justify-center text-xs font-bold text-muted-foreground z-10 border-2 border-card">
               {symbol0[0]}
             </div>
           )}
           {img1 ? (
             <Image src={img1} alt={symbol1} width={32} height={32} className="rounded-full border-2 border-card" />
           ) : (
-            <div className="h-8 w-8 rounded-full bg-primary/20 flex items-center justify-center text-xs font-bold text-primary border-2 border-card">
+            <div className="h-8 w-8 rounded-full bg-muted flex items-center justify-center text-xs font-bold text-muted-foreground border-2 border-card">
               {symbol1[0]}
             </div>
           )}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-sm font-bold truncate">
+            <span className="text-sm font-semibold truncate text-foreground">
               {symbol0}
-              <span className="text-muted-foreground/50 font-medium"> / {symbol1}</span>
+              <span className="text-muted-foreground/60 font-medium"> / {symbol1}</span>
             </span>
-            <span className="text-[9px] text-muted-foreground/70">
+            <span className="num text-[9px] text-muted-foreground/80">
               V2
               {feePct !== null && ` · ${feePct}%`}
             </span>
           </div>
           <div className="mt-0.5 flex items-baseline gap-2 flex-wrap">
-            <span className="text-xl font-black tabular-nums leading-none text-foreground">
+            <span className="num text-xl font-medium leading-none text-foreground">
               {formatUsdPrice(usdPrice)}
             </span>
-            <span
-              className={`text-sm font-bold tabular-nums ${
-                activePerf.pct == null
-                  ? "text-muted-foreground"
-                  : activePerf.pct >= 0
-                    ? "text-green-400"
-                    : "text-red-400"
-              }`}
-            >
-              {activePerf.pct == null
-                ? "—"
-                : `${activePerf.pct >= 0 ? "+" : ""}${activePerf.pct.toFixed(2)}%`}
+            <span className={`num text-sm ${headerDelta.className}`} title={`${activePerf.label} change`}>
+              {headerDelta.text}
             </span>
           </div>
           {priceNative != null && priceNative > 0 ? (
-            <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
+            <div className="num mt-0.5 text-[11px] text-muted-foreground">
               {formatNativeSubscript(priceNative, symbol1)}
             </div>
           ) : null}
@@ -343,87 +342,84 @@ export function PairMarketPanel({
           <button
             type="button"
             onClick={onOpenHolders}
-            className="shrink-0 rounded-md border border-border px-2 py-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground hover:border-primary/40"
+            className="shrink-0 rounded border border-border bg-card/60 px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-foreground/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             Holders
           </button>
         ) : null}
       </div>
 
-      {/* Liquidity · FDV · Mkt Cap */}
-      <div className="grid grid-cols-3 divide-x divide-border/40 border-b border-border/40">
+      {/* Liquidity · FDV · Mkt Cap — stat grid: terminal-title labels, mono values */}
+      <div className="grid grid-cols-3 divide-x divide-border/60 border-b border-border/60">
         {[
           { label: "Liq", value: formatUsdCompact(liquidityUsd) },
           { label: "FDV", value: formatUsdCompact(fdv) },
           { label: "MCap", value: formatUsdCompact(mcap) },
         ].map((cell) => (
           <div key={cell.label} className="px-2 py-2 text-center">
-            <div className="text-[8px] uppercase tracking-wider text-muted-foreground/80">{cell.label}</div>
-            <div className="text-[12px] font-bold tabular-nums text-foreground">{cell.value}</div>
+            <div className="terminal-title">{cell.label}</div>
+            <div className="num text-[12px] font-medium text-foreground">{cell.value}</div>
           </div>
         ))}
       </div>
 
-      {/* Performance windows — all four visible */}
-      <div className="grid grid-cols-4 gap-1 border-b border-border/40 px-2 py-2">
-        {perfChanges.map((p) => {
-          const selected = selectedPerf === p.id;
-          const color =
-            p.pct == null
-              ? "text-muted-foreground"
-              : p.pct >= 0
-                ? "text-green-400"
-                : "text-red-400";
-          return (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => setSelectedPerf(p.id)}
-              className={`rounded-md px-1 py-1.5 text-center transition-colors ${
-                selected ? "bg-muted" : "hover:bg-muted/50"
-              }`}
-            >
-              <div className="text-[8px] font-semibold uppercase tracking-wider text-muted-foreground">
-                {p.label}
-              </div>
-              <div className={`text-[11px] font-bold tabular-nums ${color}`}>
-                {p.pct == null ? "—" : `${p.pct >= 0 ? "+" : ""}${p.pct.toFixed(1)}%`}
-              </div>
-            </button>
-          );
-        })}
+      {/* Performance windows — segmented control grammar; deltas keep the
+          collapsed text ladder (sign + market color, never accent). */}
+      <div className="border-b border-border/60 px-2 py-2">
+        <div className="flex items-stretch gap-0.5 rounded border border-border p-0.5">
+          {perfChanges.map((p) => {
+            const selected = selectedPerf === p.id;
+            const delta = deltaCell(p.pct, { density: "dense" });
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setSelectedPerf(p.id)}
+                aria-pressed={selected}
+                className={`flex h-9 flex-1 flex-col items-center justify-center rounded transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                  selected ? "bg-secondary" : "hover:bg-secondary/50"
+                }`}
+              >
+                <span
+                  className={`text-[9px] font-medium leading-tight ${
+                    selected ? "text-foreground" : "text-muted-foreground"
+                  }`}
+                >
+                  {p.label}
+                </span>
+                <span className={`num text-[11px] leading-tight ${delta.className}`}>
+                  {delta.text}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Activity for the selected window (falls back to 24h) — condensed */}
       {showActivity ? (
-        <div className="space-y-1.5 border-b border-border/40 px-3 py-2">
+        <div className="space-y-1.5 border-b border-border/60 px-3 py-2">
           <div className="flex items-center justify-between">
-            <span className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {actLabel} Txns
-            </span>
-            <span className="text-[10px] tabular-nums">
-              <span className="text-green-400">{actBuys.toLocaleString()}</span>
+            <span className="terminal-title">{actLabel} Txns</span>
+            <span className="num text-[10px]">
+              <span className="text-positive-text">{actBuys.toLocaleString()}</span>
               <span className="mx-1 text-muted-foreground/40">/</span>
-              <span className="text-red-400">{actSells.toLocaleString()}</span>
+              <span className="text-negative-text">{actSells.toLocaleString()}</span>
             </span>
           </div>
           <MiniBar buyPct={actTxBuyPct} />
           <div className="flex items-center justify-between">
-            <span className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Volume
-            </span>
-            <span className="text-[10px] tabular-nums">
-              <span className="text-green-400">{formatUsdCompact(actBuyVol)}</span>
+            <span className="terminal-title">Volume</span>
+            <span className="num text-[10px]">
+              <span className="text-positive-text">{formatUsdCompact(actBuyVol)}</span>
               <span className="mx-1 text-muted-foreground/40">/</span>
-              <span className="text-red-400">{formatUsdCompact(actSellVol)}</span>
+              <span className="text-negative-text">{formatUsdCompact(actSellVol)}</span>
             </span>
           </div>
           <MiniBar buyPct={actVolBuyPct} />
           <div className="flex items-center justify-between">
-            <span className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Makers
-            </span>
-            <span className="text-[10px] tabular-nums text-foreground">
+            <span className="terminal-title">Makers</span>
+            <span className="num text-[10px] text-foreground">
               {actMakers.toLocaleString()}
             </span>
           </div>
@@ -431,32 +427,28 @@ export function PairMarketPanel({
       ) : null}
 
       {/* Reserves + 24h summary in one denser grid */}
-      <div className="grid grid-cols-2 gap-px bg-border/30 border-b border-border/40 text-[11px]">
+      <div className="grid grid-cols-2 gap-px bg-border/30 border-b border-border/60 text-[11px]">
         <div className="bg-card px-3 py-2">
-          <div className="text-[8px] uppercase tracking-wider text-muted-foreground">
-            Pooled {symbol0}
-          </div>
-          <div className="font-semibold tabular-nums text-foreground">{formatNumber(r0)}</div>
+          <div className="terminal-title">Pooled {symbol0}</div>
+          <div className="num font-medium text-foreground">{formatNumber(r0)}</div>
           {usdR0 != null && usdR0 > 0 ? (
-            <div className="text-[10px] tabular-nums text-muted-foreground">{formatUsdCompact(usdR0)}</div>
+            <div className="num text-[10px] text-muted-foreground">{formatUsdCompact(usdR0)}</div>
           ) : null}
         </div>
         <div className="bg-card px-3 py-2">
-          <div className="text-[8px] uppercase tracking-wider text-muted-foreground">
-            Pooled {symbol1}
-          </div>
-          <div className="font-semibold tabular-nums text-foreground">{formatNumber(r1)}</div>
+          <div className="terminal-title">Pooled {symbol1}</div>
+          <div className="num font-medium text-foreground">{formatNumber(r1)}</div>
           {usdR1 != null && usdR1 > 0 ? (
-            <div className="text-[10px] tabular-nums text-muted-foreground">{formatUsdCompact(usdR1)}</div>
+            <div className="num text-[10px] text-muted-foreground">{formatUsdCompact(usdR1)}</div>
           ) : null}
         </div>
         <div className="bg-card px-3 py-2">
-          <div className="text-[8px] uppercase tracking-wider text-muted-foreground">24H Vol</div>
-          <div className="font-bold tabular-nums text-primary">{formatUsdCompact(vol24h)}</div>
+          <div className="terminal-title">24H Vol</div>
+          <div className="num font-medium text-foreground">{formatUsdCompact(vol24h)}</div>
         </div>
         <div className="bg-card px-3 py-2">
-          <div className="text-[8px] uppercase tracking-wider text-muted-foreground">24H Txns</div>
-          <div className="font-bold tabular-nums text-foreground">{txnsDisplay.toLocaleString()}</div>
+          <div className="terminal-title">24H Txns</div>
+          <div className="num font-medium text-foreground">{txnsDisplay.toLocaleString()}</div>
         </div>
       </div>
 
@@ -464,7 +456,7 @@ export function PairMarketPanel({
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2">
         <span className="text-[10px] text-muted-foreground">
           Created{" "}
-          <span className="tabular-nums text-foreground">
+          <span className="num text-foreground">
             {formatDuration(activity?.poolAgeSec ?? null)} ago
           </span>
         </span>
@@ -480,7 +472,7 @@ export function PairMarketPanel({
             href={`https://twitter.com/search?q=${encodeURIComponent(token0Addr)}`}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[10px] text-muted-foreground hover:text-primary"
+            className="text-[10px] text-muted-foreground transition-colors duration-150 hover:text-primary"
           >
             Search on X
           </a>

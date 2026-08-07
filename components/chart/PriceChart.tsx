@@ -1,5 +1,23 @@
 "use client";
 
+/**
+ * PriceChart — lightweight-charts themed per docs/AURORA.md → "Data-viz
+ * rules" (CHART CHROME / CANDLES). All colors are getComputedStyle reads of
+ * the theme tokens at chart creation (canvas needs concrete strings — the
+ * same re-point pattern the chart always used):
+ *
+ *   - candles: raw --positive/--negative bodies, wicks at /70
+ *   - volume bars (when the feed carries volume): positive/negative at /35,
+ *     overlaid on the bottom fifth of the pane
+ *   - axis text: 10px Geist Mono in --muted-foreground
+ *   - gridlines: --border at /40; scale borders: --border
+ *   - crosshair: 1px dashed --foreground/30, axis readout chips on
+ *     --popover (the L2 surface)
+ *   - last-price line: the governed token accent via the optional
+ *     `accentColor` prop (a bare "H S% L%" triple or "var(--x)") — one of
+ *     the pair page's three sanctioned accent surfaces
+ */
+
 import { useEffect, useRef, useState, useCallback } from "react";
 import type { Candle } from "@/lib/types";
 
@@ -9,8 +27,8 @@ type PriceChartProps = {
   interval?: string;
 };
 
-/** Convert HSL components "215 14% 50%" to a hex color string for canvas libraries. */
-function hslToHex(h: number, s: number, l: number): string {
+/** Convert HSL components "215 14% 50%" (+ alpha) to hex for canvas use. */
+function hslToHex(h: number, s: number, l: number, alpha = 1): string {
   s /= 100;
   l /= 100;
   const a = s * Math.min(l, 1 - l);
@@ -19,31 +37,65 @@ function hslToHex(h: number, s: number, l: number): string {
     const color = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
     return Math.round(255 * color).toString(16).padStart(2, "0");
   };
-  return `#${f(0)}${f(8)}${f(4)}`;
+  const rgb = `#${f(0)}${f(8)}${f(4)}`;
+  if (alpha >= 1) return rgb;
+  return `${rgb}${Math.round(Math.max(0, alpha) * 255)
+    .toString(16)
+    .padStart(2, "0")}`;
 }
 
-/** Resolve a CSS variable (e.g. "var(--border)") to a hex color for canvas use. */
-function resolveCssColor(varExpr: string, fallback: string): string {
+/** Parse a bare "H S% L%" triple into a hex color, or null. */
+function tripleToHex(raw: string, alpha = 1): string | null {
+  const parts = raw.match(/^(-?[\d.]+)\s+([\d.]+)%\s+([\d.]+)%$/);
+  if (!parts) return null;
+  return hslToHex(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]), alpha);
+}
+
+/**
+ * Resolve a CSS variable (e.g. "var(--border)") to a hex color for canvas
+ * libraries; optional alpha composes onto the resolved triple. The keyword
+ * fallback only fires when a theme var is missing entirely.
+ */
+function resolveCssColor(varExpr: string, alpha = 1, fallback = "gray"): string {
   if (typeof window === "undefined") return fallback;
   try {
     const match = varExpr.match(/var\(--([^)]+)\)/);
-    if (!match) return varExpr;
+    if (!match) {
+      // Already a concrete value ("H S% L%", hex, rgb…)
+      return tripleToHex(varExpr.trim(), alpha) ?? varExpr;
+    }
     const raw = getComputedStyle(document.documentElement)
       .getPropertyValue(`--${match[1]}`)
       .trim();
     if (!raw) return fallback;
-    // If already hex or rgb, return as-is
     if (raw.startsWith("#") || raw.startsWith("rgb")) return raw;
-    // Parse HSL components like "215 14% 50%"
-    const parts = raw.match(/([\d.]+)\s+([\d.]+)%\s+([\d.]+)%/);
-    if (parts) {
-      return hslToHex(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
-    }
-    return fallback;
+    // Emitted vars can alias each other (--chart-1: var(--primary)).
+    const nested = raw.match(/^var\(--([^)]+)\)$/);
+    if (nested) return resolveCssColor(raw, alpha, fallback);
+    return tripleToHex(raw, alpha) ?? fallback;
   } catch {
     return fallback;
   }
 }
+
+/** The data voice for axis labels — Geist Mono, read off the body font vars. */
+function resolveMonoFontFamily(): string {
+  const stack = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+  if (typeof window === "undefined") return stack;
+  const geist = getComputedStyle(document.body)
+    .getPropertyValue("--font-geist-mono")
+    .trim();
+  return geist ? `${geist}, ${stack}` : stack;
+}
+
+type SortedBar = {
+  time: import("lightweight-charts").UTCTimestamp;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number | null;
+};
 
 export function PriceChart({
   data,
@@ -51,11 +103,17 @@ export function PriceChart({
   onHeightChange,
   bare = false,
   onNeedOlder,
+  accentColor,
 }: PriceChartProps & {
   onHeightChange?: (h: number) => void;
   bare?: boolean;
   /** Called when the user pans/zooms near the left edge — load older history. */
   onNeedOlder?: () => void;
+  /**
+   * Governed token accent for the last-price line (bare "H S% L%" triple or
+   * "var(--x)"). Omit to keep lightweight-charts' bar-colored default.
+   */
+  accentColor?: string;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = useState(false);
@@ -70,43 +128,39 @@ export function PriceChart({
   const chartRef = useRef<{
     remove: () => void;
     resize: (h: number, w?: number) => void;
-    setBars: (
-      bars: Array<{
-        time: import("lightweight-charts").UTCTimestamp;
-        open: number;
-        high: number;
-        low: number;
-        close: number;
-      }>,
-      opts?: { preserveView?: boolean },
-    ) => void;
+    setBars: (bars: SortedBar[], opts?: { preserveView?: boolean }) => void;
+    setAccent: (color: string) => void;
   } | null>(null);
   const barCountRef = useRef(0);
   const dataRef = useRef(data);
   dataRef.current = data;
+  const accentRef = useRef(accentColor);
+  accentRef.current = accentColor;
 
   const getColors = useCallback(() => {
-    const textColor = resolveCssColor("var(--muted-foreground)", "#888");
-    const borderColor = resolveCssColor("var(--border)", "#333");
-    return { textColor, borderColor };
+    return {
+      textColor: resolveCssColor("var(--muted-foreground)"),
+      borderColor: resolveCssColor("var(--border)"),
+      gridColor: resolveCssColor("var(--border)", 0.4),
+      crosshairColor: resolveCssColor("var(--foreground)", 0.3),
+      crosshairLabelBg: resolveCssColor("var(--popover)"),
+      up: resolveCssColor("var(--positive)"),
+      down: resolveCssColor("var(--negative)"),
+      wickUp: resolveCssColor("var(--positive)", 0.7),
+      wickDown: resolveCssColor("var(--negative)", 0.7),
+      volUp: resolveCssColor("var(--positive)", 0.35),
+      volDown: resolveCssColor("var(--negative)", 0.35),
+    };
   }, []);
 
-  const toSortedBars = useCallback((candles: Candle[]) => {
-    const byTime = new Map<
-      number,
-      {
-        time: import("lightweight-charts").UTCTimestamp;
-        open: number;
-        high: number;
-        low: number;
-        close: number;
-      }
-    >();
+  const toSortedBars = useCallback((candles: Candle[]): SortedBar[] => {
+    const byTime = new Map<number, SortedBar>();
     for (const c of candles) {
       if (!Number.isFinite(c.open) || !Number.isFinite(c.close) || c.open <= 0 || c.close <= 0) {
         continue;
       }
       const time = c.time as import("lightweight-charts").UTCTimestamp;
+      const volume = Number.isFinite(c.volume) ? (c.volume as number) : null;
       const existing = byTime.get(c.time);
       if (!existing) {
         byTime.set(c.time, {
@@ -115,12 +169,14 @@ export function PriceChart({
           high: c.high,
           low: c.low,
           close: c.close,
+          volume,
         });
         continue;
       }
       existing.high = Math.max(existing.high, c.high);
       existing.low = Math.min(existing.low, c.low);
       existing.close = c.close;
+      if (volume != null) existing.volume = (existing.volume ?? 0) + volume;
     }
     return [...byTime.values()].sort((a, b) => (a.time as number) - (b.time as number));
   }, []);
@@ -133,9 +189,9 @@ export function PriceChart({
     let disposed = false;
     const el = containerRef.current;
     const initialBars = toSortedBars(data);
-    import("lightweight-charts").then(({ createChart }) => {
+    import("lightweight-charts").then(({ createChart, LineStyle }) => {
       if (disposed || !el) return;
-      const { textColor, borderColor } = getColors();
+      const colors = getColors();
       const sorted = initialBars;
       if (sorted.length === 0) return;
 
@@ -144,15 +200,31 @@ export function PriceChart({
         height,
         layout: {
           background: { color: "transparent" },
-          textColor,
+          textColor: colors.textColor,
+          fontSize: 10,
+          fontFamily: resolveMonoFontFamily(),
         },
         grid: {
-          vertLines: { color: borderColor },
-          horzLines: { color: borderColor },
+          vertLines: { color: colors.gridColor },
+          horzLines: { color: colors.gridColor },
         },
-        rightPriceScale: { borderColor },
+        crosshair: {
+          vertLine: {
+            color: colors.crosshairColor,
+            width: 1,
+            style: LineStyle.Dashed,
+            labelBackgroundColor: colors.crosshairLabelBg,
+          },
+          horzLine: {
+            color: colors.crosshairColor,
+            width: 1,
+            style: LineStyle.Dashed,
+            labelBackgroundColor: colors.crosshairLabelBg,
+          },
+        },
+        rightPriceScale: { borderColor: colors.borderColor },
         timeScale: {
-          borderColor,
+          borderColor: colors.borderColor,
           rightOffset: 5,
           barSpacing: 8,
           timeVisible: true,
@@ -186,10 +258,10 @@ export function PriceChart({
       }
 
       const series = chartImpl.addCandlestickSeries({
-        upColor: "#22c55e",
-        downColor: "#ef4444",
-        wickUpColor: "#22c55e",
-        wickDownColor: "#ef4444",
+        upColor: colors.up,
+        downColor: colors.down,
+        wickUpColor: colors.wickUp,
+        wickDownColor: colors.wickDown,
         borderVisible: false,
         priceFormat: {
           type: "price",
@@ -197,10 +269,41 @@ export function PriceChart({
           minMove,
         },
       });
+
+      // Volume histogram — only when the feed actually carries volume.
+      // Bottom-fifth overlay, direction hues at the spec's /35 alpha.
+      const hasVolume = sorted.some((b) => b.volume != null && b.volume > 0);
+      const volSeries = hasVolume
+        ? chartImpl.addHistogramSeries({
+            priceScaleId: "pair-volume",
+            priceFormat: { type: "volume" },
+            priceLineVisible: false,
+            lastValueVisible: false,
+          })
+        : null;
+      volSeries?.priceScale().applyOptions({
+        scaleMargins: { top: 0.82, bottom: 0 },
+      });
+      const toVolumePoints = (bars: SortedBar[]) =>
+        bars
+          .filter((b) => b.volume != null && b.volume > 0)
+          .map((b) => ({
+            time: b.time,
+            value: b.volume as number,
+            color: b.close >= b.open ? colors.volUp : colors.volDown,
+          }));
+
+      const applyAccent = (color: string) => {
+        const resolved = resolveCssColor(color);
+        series.applyOptions({ priceLineColor: resolved, priceLineWidth: 1 });
+      };
+      if (accentRef.current) applyAccent(accentRef.current);
+
       // Prefer latest candles if the parent updated while the module was loading.
       const latest = toSortedBars(dataRef.current);
       const initial = latest.length > 0 ? latest : sorted;
       series.setData(initial);
+      volSeries?.setData(toVolumePoints(initial));
       barCountRef.current = initial.length;
 
       const barsToShow = Math.min(80, initial.length);
@@ -246,6 +349,7 @@ export function PriceChart({
           const prevCount = barCountRef.current;
           const logical = chartImpl.timeScale().getVisibleLogicalRange();
           series.setData(bars);
+          volSeries?.setData(toVolumePoints(bars));
           barCountRef.current = bars.length;
           if (opts?.preserveView && logical && bars.length > prevCount) {
             const added = bars.length - prevCount;
@@ -255,6 +359,7 @@ export function PriceChart({
             });
           }
         },
+        setAccent: applyAccent,
       };
     }).catch((err) => {
       console.error("Failed to load chart:", err);
@@ -279,6 +384,12 @@ export function PriceChart({
     const prepended = sorted.length > barCountRef.current;
     chartRef.current.setBars(sorted, { preserveView: prepended });
   }, [data, toSortedBars]);
+
+  // Re-point the last-price line when the governed accent changes (pair
+  // reverse flips the base symbol without recreating the chart).
+  useEffect(() => {
+    if (accentColor && chartRef.current) chartRef.current.setAccent(accentColor);
+  }, [accentColor]);
 
   // Vertical drag-to-resize
   const handleRef = useRef<HTMLDivElement>(null);

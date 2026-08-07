@@ -12,15 +12,19 @@ const PairDetailClient = dynamic(
   },
 );
 
+/** Geometry-matched to the Aurora pair organism (page-header strip,
+ * masthead, chart + panel, trades card); numbers never skeleton — these
+ * blocks hold layout only, with the sanctioned two-step .skeleton breathe. */
 function PairDetailSkeleton() {
   return (
     <div className="space-y-4">
-      <div className="h-10 w-full max-w-md motion-safe:animate-pulse rounded-lg bg-muted/20" />
+      <div className="skeleton h-10 w-full max-w-md rounded-lg" />
+      <div className="skeleton h-16 w-full max-w-lg rounded-lg" />
       <div className="flex flex-col gap-3 lg:flex-row">
-        <div className="h-[420px] min-w-0 flex-1 motion-safe:animate-pulse rounded-lg bg-muted/20" />
-        <div className="h-[420px] w-full shrink-0 motion-safe:animate-pulse rounded-lg bg-muted/20 lg:w-[400px]" />
+        <div className="skeleton h-[420px] min-w-0 flex-1 rounded-lg" />
+        <div className="skeleton h-[420px] w-full shrink-0 rounded-lg lg:w-[400px]" />
       </div>
-      <div className="h-48 w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />
+      <div className="skeleton h-48 w-full rounded-lg" />
     </div>
   );
 }

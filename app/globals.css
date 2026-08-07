@@ -544,7 +544,7 @@
     --muted-foreground: 72 2.8% 53.9%;
     --accent: 159 17.5% 14.7%;
     --accent-foreground: 42 28% 90%;
-    --destructive: 356 68% 52%; /* negative family, own token */
+    --destructive: 356 68% 58%; /* negative family, own token */
     --success: 142 71% 45%;
     --border: 159 10.2% 12.9%;
     --input: 162 13.7% 10%;
@@ -554,8 +554,8 @@
     --graph-edge: 150 25% 45%; /* override: fidelity: felt-green edges (formula's bg→fg mix goes muddy warm, ΔEok 0.111) */
     --positive: 150 85% 40%; /* override: mint — taste, documented */
     --positive-text: 143 51.8% 53%;
-    --negative: 356 68% 52%; /* override: oxblood, not alarm-red — taste, documented */
-    --negative-text: 359 69.8% 60.1%;
+    --negative: 356 68% 58%; /* override: oxblood, not alarm-red — taste, documented. L 52→58 (Wave 2 ruling): the fixed SELL button ink hsl(356 80% 8%) needs ≥4.5:1 on this fill (4.74 at L58 vs 4.03 at L52); hue+sat carry the oxblood identity */
+    --negative-text: 358 70.2% 64.3%;
     --heat: 22 92% 54%;
     --spark: 43 90% 54%;
     --chart-1: var(--primary);

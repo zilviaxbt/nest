@@ -1,16 +1,23 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import type { CSSProperties } from "react";
 import dynamic from "next/dynamic";
+import Image from "next/image";
 import Link from "next/link";
 import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { DensityToggle } from "@/components/layout/DensityToggle";
 import {
   formatDeltaAmount,
   formatTimeAgo,
   formatUsdCompactMicro,
   formatUsdPrice,
   toFiniteNumber,
+  tokenAccentTriple,
 } from "@/lib/format";
+import { deltaCell, EM_DASH } from "@/lib/market-format";
+import { guardedTokenAccent } from "@/lib/token-accent";
 import { formatNumber, tokenDisplayName } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
 import type { Pool } from "@/lib/types";
@@ -44,7 +51,7 @@ const PriceChart = dynamic(
   () => import("@/components/chart/PriceChart").then((m) => m.PriceChart),
   {
     ssr: false,
-    loading: () => <div className="h-[360px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="skeleton h-[360px] w-full rounded-lg" />,
   },
 );
 
@@ -52,7 +59,7 @@ const SwapClient = dynamic(
   () => import("@/app/swap/SwapClient").then((m) => m.SwapClient),
   {
     ssr: false,
-    loading: () => <div className="h-[320px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="skeleton h-[320px] w-full rounded-lg" />,
   },
 );
 
@@ -61,7 +68,7 @@ const ChartInsightsPanel = dynamic(
     import("@/components/mynest/ChartInsightsPanel").then((m) => m.ChartInsightsPanel),
   {
     ssr: false,
-    loading: () => <div className="h-[280px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="skeleton h-[280px] w-full rounded-lg" />,
   },
 );
 
@@ -70,7 +77,7 @@ const BubbleMapPanel = dynamic(
     import("@/components/explorer/graph/BubbleMapPanel").then((m) => m.BubbleMapPanel),
   {
     ssr: false,
-    loading: () => <div className="h-[460px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="skeleton h-[460px] w-full rounded-lg" />,
   },
 );
 
@@ -93,9 +100,10 @@ type PairDetailClientProps = {
   /** When true, omit the pair page header (used on token detail pages). */
   embedded?: boolean;
   /**
-   * When embedded, still render a compact pair-controls bar (Reverse, Fee,
-   * Pool/token address copies) so token pages get the same options as the
-   * standalone pair page. Off for the small My Nest dashboard chart widgets.
+   * When embedded, still render the full pair masthead (identity, 44px mono
+   * price + ladder delta, BUY/SELL, pair-control chips) so token pages share
+   * the standalone pair page's masthead grammar without forking it. Off for
+   * the small My Nest dashboard chart widgets.
    */
   showPairControls?: boolean;
   /**
@@ -145,14 +153,35 @@ type PairDetailClientProps = {
 
 const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"] as const;
 
+/** Wallet-tag chips — token-voiced furniture: gold = repeat whale, primary =
+ * first-seen; the rest stay muted (the word is the differentiator). */
 const TAG_STYLES: Record<string, string> = {
-  Top: "bg-amber-500/15 text-amber-400 border-amber-500/25",
-  New: "bg-sky-500/15 text-sky-400 border-sky-500/25",
-  Repeat: "bg-muted/80 text-muted-foreground border-border",
-  Router: "bg-violet-500/15 text-violet-400 border-violet-500/25",
+  Top: "bg-gold/[0.12] text-gold border-gold/25",
+  New: "bg-primary/[0.10] text-primary border-primary/25",
+  Repeat: "bg-muted/60 text-muted-foreground border-border",
+  Router: "bg-muted/60 text-muted-foreground border-border",
 };
 
-/** Small copy button */
+/** Trades feed freshness budget — past this the age tick reads "stale". */
+const TRADES_FRESH_BUDGET_MS = 30_000;
+
+/** Data-age tick for the trades feed (docs/AURORA.md → trust chrome): the
+ * counting tick IS the liveness proof — nothing pulses. */
+function TradesAgeTick({ fetchedAt }: { fetchedAt: number | null }) {
+  if (fetchedAt == null) return null;
+  const ageMs = Math.max(0, Date.now() - fetchedAt);
+  const stale = ageMs > TRADES_FRESH_BUDGET_MS;
+  return (
+    <span
+      className={`num text-[9px] ${stale ? "text-destructive" : "text-muted-foreground"}`}
+      title={stale ? "Feed older than 30s" : "Seconds since the last trades payload"}
+    >
+      {stale ? "stale" : `${Math.round(ageMs / 1000)}s`}
+    </span>
+  );
+}
+
+/** Small copy chip — interactive chip grammar, mono (addresses are market voice). */
 function CopyBtn({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
   const copy = useCallback(() => {
@@ -164,11 +193,11 @@ function CopyBtn({ text, label }: { text: string; label: string }) {
   return (
     <button
       onClick={copy}
-      className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-[10px] font-mono text-muted-foreground transition-colors hover:text-primary hover:border-primary/40"
+      className="inline-flex h-6 items-center gap-1 rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground transition-colors duration-150 hover:border-foreground/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       title={`Copy ${label}`}
     >
       {copied ? (
-        <svg className="h-3 w-3 text-green-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="20 6 9 17 4 12" /></svg>
+        <svg className="h-3 w-3 text-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="20 6 9 17 4 12" /></svg>
       ) : (
         <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
       )}
@@ -235,6 +264,11 @@ export function PairDetailClient({
   const [stats, setStats] = useState<PairStats | null>(null);
   const [flashTradeKeys, setFlashTradeKeys] = useState<Set<string>>(new Set());
   const [, setAgeTick] = useState(0);
+  // Timestamp of the last trades payload — drives the feed's data-age tick.
+  const [tradesAt, setTradesAt] = useState<number | null>(null);
+  // BUY/SELL masthead buttons re-seed the swap widget's direction.
+  const [swapSide, setSwapSide] = useState<"buy" | "sell">("buy");
+  const swapPanelRef = useRef<HTMLDivElement>(null);
 
   const tradesFirstLoad = useRef(true);
   const knownTradeKeys = useRef<Set<string>>(new Set());
@@ -451,6 +485,7 @@ export function PairDetailClient({
       knownTradeKeys.current = new Set(rows.map(tradeRowKey));
       tradesFirstLoad.current = false;
       setTrades(rows);
+      setTradesAt(Date.now());
     } catch {
       /* ignore */
     } finally {
@@ -674,17 +709,59 @@ export function PairDetailClient({
     enabled: live && bottomTab === "swaps",
   });
 
+  // ── Aurora Wave 2: token-accent governance + masthead derivations ──
+  // The governed accent (accentGuard: symbol hue must keep ≥25° from the
+  // theme's positive/negative hues, else var(--primary)) is set inline as
+  // --token-accent on the page root. Exactly three surfaces consume it:
+  // the masthead symbol underline, the base-token avatar ring, and the
+  // chart's last-price line. Nothing else may.
+  const tokenAccent = guardedTokenAccent(tokenAccentTriple(symbol0));
+
+  // Masthead 24h delta — prefer the backend stats window, fall back to the
+  // price-change poll (same order the market panel uses).
+  const masthead24hPct =
+    stats?.windows?.h24?.priceChange != null
+      ? stats.windows.h24.priceChange * 100
+      : change24h;
+  const mastheadDelta = deltaCell(masthead24hPct);
+
+  // Swap prefill target: the token being viewed. Prefer the explicit page
+  // token (token pages), then the displayed base token's resolved contract,
+  // then the raw base asset id — first valid wins.
+  const swapTokenAddress = useMemo(() => {
+    const isAddr = (v?: string | null): v is string =>
+      !!v && /^0x[a-fA-F0-9]{40}$/.test(v.trim());
+    return [baseTokenInfo?.assetId, tokenImages[assetId0]?.asset_address, assetId0]
+      .map((c) => c?.trim())
+      .find(isAddr);
+  }, [baseTokenInfo?.assetId, tokenImages, assetId0]);
+
+  // BUY/SELL: re-seed the swap widget's direction and bring it into view.
+  const focusSwap = useCallback((side: "buy" | "sell") => {
+    setSwapSide(side);
+    requestAnimationFrame(() => {
+      const reduce =
+        typeof window !== "undefined" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      swapPanelRef.current?.scrollIntoView({
+        behavior: reduce ? "auto" : "smooth",
+        block: "nearest",
+      });
+    });
+  }, []);
+
   // Shared pair controls (Favorite / Reverse / Fee / address copies) reused by
-  // the standalone pair-page header and the embedded token-page controls bar.
+  // the standalone pair-page header strip and the embedded token-page bar.
+  // Interactive-chip grammar: h-6, hairline border, hover sharpens.
   const pairControls = (
     <>
       <button
         type="button"
         onClick={() => toggleFavorite(pool.pool_name)}
-        className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+        className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
           favorited
-            ? "border-amber-500/40 bg-amber-500/10 text-amber-400 hover:border-amber-500/60"
-            : "border-border text-muted-foreground hover:text-amber-400 hover:border-amber-500/40"
+            ? "border-gold/40 bg-gold/[0.10] text-gold hover:border-gold/60"
+            : "border-border bg-card/60 text-muted-foreground hover:border-foreground/25 hover:text-foreground"
         }`}
         title={favorited ? "Remove from favorites" : "Add to favorites"}
         aria-label={favorited ? "Remove from favorites" : "Add to favorites"}
@@ -706,7 +783,7 @@ export function PairDetailClient({
       <button
         type="button"
         onClick={() => setManualFlip((f) => !f)}
-        className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-[10px] text-muted-foreground transition-colors hover:text-primary hover:border-primary/40"
+        className="inline-flex h-6 items-center gap-1 rounded border border-border bg-card/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-foreground/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         title="Reverse pair direction"
       >
         <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -714,11 +791,6 @@ export function PairDetailClient({
         </svg>
         <span>Reverse</span>
       </button>
-      {feePct !== null && (
-        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-          Fee {feePct}%
-        </span>
-      )}
       {pool.pool_hash && (
         <CopyBtn text={pool.pool_hash} label={`Pool ${pool.pool_hash.slice(0, 8)}…`} />
       )}
@@ -728,26 +800,119 @@ export function PairDetailClient({
   );
 
   return (
-    <div className={compact ? "flex h-full min-h-0 flex-col" : "space-y-4"}>
+    <div
+      className={
+        compact
+          ? "flex h-full min-h-0 flex-col"
+          : embedded
+            ? "space-y-4"
+            : "page-enter space-y-4"
+      }
+      data-surface={!embedded && !compact ? "solid" : undefined}
+      style={{ "--token-accent": tokenAccent } as CSSProperties}
+    >
       {!embedded && (
-        <div className="flex flex-wrap items-center gap-3">
-          <Link href="/screener" className="text-muted-foreground hover:text-primary text-sm transition-colors">
-            ← Nest Screener
-          </Link>
-          <h1 className="text-xl font-bold">
-            {symbol0} / {symbol1}
-          </h1>
-          {pairControls}
-        </div>
+        /* Page-header grammar: mono breadcrumb, page-scoped controls right.
+           The pair action chips live on the masthead's wrapping title row
+           instead — the 40px strip never has to wrap. Embedded token pages
+           render their own strip (MARKETS / SYMBOL), so this one is
+           standalone-only. */
+        <PageHeader breadcrumb={["Markets", `${symbol0} / ${symbol1}`]}>
+          <DensityToggle />
+        </PageHeader>
       )}
 
-      {embedded && showPairControls && (
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="text-sm font-semibold text-foreground">
-            {symbol0} / {symbol1}
-          </span>
-          {pairControls}
-        </div>
+      {(!embedded || showPairControls) && (
+        <>
+          {/* Masthead — identity left (avatars, underlined base symbol, mono
+              chips), the 44px mono price + ladder delta, order commitment
+              right. Shared verbatim by the standalone pair page and the
+              embedded token page (showPairControls), so both mastheads stay
+              one grammar. Spec: docs/AURORA.md → Typography (masthead price)
+              and Component grammar (BUY/SELL). */}
+          <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="flex shrink-0 -space-x-1.5">
+                {/* Accent surface 2 of 3: the base-token avatar ring. The
+                    letter fallback stays neutral — only the ring is accent. */}
+                {img0 ? (
+                  <Image
+                    src={img0}
+                    alt={symbol0}
+                    width={40}
+                    height={40}
+                    className="z-10 h-10 w-10 rounded-full object-cover ring-2 ring-token-accent"
+                    unoptimized
+                  />
+                ) : (
+                  <span className="z-10 flex h-10 w-10 items-center justify-center rounded-full bg-muted text-sm font-bold text-muted-foreground ring-2 ring-token-accent">
+                    {symbol0.slice(0, 1).toUpperCase() || "?"}
+                  </span>
+                )}
+                {img1 ? (
+                  <Image
+                    src={img1}
+                    alt={symbol1}
+                    width={40}
+                    height={40}
+                    className="h-10 w-10 rounded-full border-2 border-background object-cover"
+                    unoptimized
+                  />
+                ) : (
+                  <span className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-background bg-muted text-sm font-bold text-muted-foreground">
+                    {symbol1.slice(0, 1).toUpperCase() || "?"}
+                  </span>
+                )}
+              </span>
+              <div className="min-w-0">
+                {/* Title row wraps freely: identity, mono chips, action chips. */}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                  <h1 className="text-xl font-semibold leading-tight text-foreground">
+                    {/* Accent surface 1 of 3: the base-symbol 2px underline. */}
+                    <span className="underline decoration-token-accent decoration-2 underline-offset-4">
+                      {symbol0}
+                    </span>
+                    <span className="text-muted-foreground/60"> / {symbol1}</span>
+                  </h1>
+                  <span className="num inline-flex h-6 items-center gap-1 rounded border border-border bg-card/60 px-2 text-[11px] text-muted-foreground">
+                    V2{feePct !== null ? ` · ${feePct}%` : ""}
+                  </span>
+                  {pairControls}
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <span className="num text-[44px] font-medium leading-none text-foreground">
+                    {spotUsd != null ? (
+                      formatUsdPrice(spotUsd)
+                    ) : (
+                      <span className="text-muted-foreground/50">{EM_DASH}</span>
+                    )}
+                  </span>
+                  <span className={`num text-sm ${mastheadDelta.className}`} title="24h change">
+                    {mastheadDelta.text}
+                  </span>
+                </div>
+              </div>
+            </div>
+            {/* BUY/SELL — the system's only solid market green/red, reserved
+                for order commitment. Ink constants per the paired-ink law. */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => focusSwap("buy")}
+                className="h-9 rounded bg-positive px-4 text-[13px] font-semibold text-[hsl(152_80%_8%)] transition-colors duration-150 hover:bg-positive/90 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              >
+                Buy {symbol0}
+              </button>
+              <button
+                type="button"
+                onClick={() => focusSwap("sell")}
+                className="h-9 rounded bg-negative px-4 text-[13px] font-semibold text-[hsl(356_80%_8%)] transition-colors duration-150 hover:bg-negative/90 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              >
+                Sell {symbol0}
+              </button>
+            </div>
+          </div>
+        </>
       )}
 
       {/* Chart + Info panel — side by side, or stacked (narrow multi cells) */}
@@ -777,23 +942,29 @@ export function PairDetailClient({
               compact ? "flex min-h-0 flex-col overflow-hidden" : ""
             }`}
           >
-            <div className="flex shrink-0 items-center justify-between px-3 py-2 border-b border-border">
-              <span className="text-xs font-medium text-muted-foreground">Price chart</span>
+            <div className="flex shrink-0 items-center justify-between px-3 py-1.5 border-b border-border">
+              <span className="terminal-title">Price chart</span>
               <div className="flex items-center gap-1">
-                {INTERVALS.map((i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    onClick={() => setCandleInterval(i)}
-                    className={`rgl-no-drag rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                      candleInterval === i
-                        ? "bg-primary text-primary-foreground"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    {i.toUpperCase()}
-                  </button>
-                ))}
+                {/* Interval switcher — control-level segmented grammar. */}
+                <div className="flex items-center rounded border border-border p-0.5">
+                  {INTERVALS.map((i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => setCandleInterval(i)}
+                      aria-pressed={candleInterval === i}
+                      className={`rgl-no-drag rounded font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                        compact ? "h-6 px-1.5 text-[10px]" : "h-7 px-2 text-[12px]"
+                      } ${
+                        candleInterval === i
+                          ? "bg-secondary text-foreground"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {i}
+                    </button>
+                  ))}
+                </div>
                 {canToggleOverview ? (
                   <button
                     type="button"
@@ -844,13 +1015,15 @@ export function PairDetailClient({
             </div>
             <div className="p-1 shrink-0">
               {loadingCandles ? (
-                <div className="motion-safe:animate-pulse rounded bg-muted/30" style={{ height: chartHeight }} />
+                <div className="skeleton rounded" style={{ height: chartHeight }} />
               ) : (
                 <PriceChart
                   data={reversed ? invertCandles(candles) : candles}
                   height={chartHeight}
                   onHeightChange={setChartHeight}
                   onNeedOlder={loadOlderCandles}
+                  /* Accent surface 3 of 3: the chart's last-price line. */
+                  accentColor={tokenAccent}
                 />
               )}
             </div>
@@ -861,25 +1034,25 @@ export function PairDetailClient({
               <div className="flex min-h-0 flex-1 flex-col border-t border-border">
                 <div className="flex shrink-0 items-center justify-between px-3 py-1.5">
                   <span className="text-[11px] font-semibold text-foreground">Recent trades</span>
-                  <span className="relative flex h-1.5 w-1.5">
-                    <span className="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-green-400 opacity-75" />
-                    <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-green-500" />
-                  </span>
+                  <TradesAgeTick fetchedAt={tradesAt} />
                 </div>
                 <div className="min-h-[140px] flex-1 overflow-y-auto">
                   {loadingTrades ? (
-                    <div className="h-24 motion-safe:animate-pulse bg-muted/20" />
+                    <div className="skeleton h-24" />
                   ) : trades.length === 0 ? (
                     <p className="px-3 py-4 text-center text-[11px] text-muted-foreground">No recent trades</p>
                   ) : (
+                    /* Embedded preview — fixed geometry (the widget's
+                       exemption from density governance); voice + tokens
+                       still follow the organism. */
                     <table className="w-full text-[11px]">
                       <thead className="sticky top-0 bg-card">
-                        <tr className="border-b border-border text-[9px] uppercase tracking-wider text-muted-foreground">
-                          <th className="px-2 py-1.5 text-left font-medium">Age</th>
-                          <th className="px-2 py-1.5 text-left font-medium">Type</th>
-                          <th className="px-2 py-1.5 text-right font-medium">USD</th>
-                          <th className="px-2 py-1.5 text-right font-medium">{symbol0}</th>
-                          <th className="px-2 py-1.5 text-right font-medium">Price</th>
+                        <tr className="border-b border-border">
+                          <th className="terminal-title px-2 py-1.5 text-left font-medium">Age</th>
+                          <th className="terminal-title px-2 py-1.5 text-left font-medium">Type</th>
+                          <th className="terminal-title px-2 py-1.5 text-right font-medium">USD</th>
+                          <th className="terminal-title px-2 py-1.5 text-right font-medium">{symbol0}</th>
+                          <th className="terminal-title px-2 py-1.5 text-right font-medium">Price</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border/30">
@@ -900,23 +1073,23 @@ export function PairDetailClient({
                           const amt0 = reversed ? rawAmt1 : rawAmt0;
                           return (
                             <tr key={tradeRowKey(t) || `${t.tx_number}-${i}`} className="hover:bg-muted/30">
-                              <td className="whitespace-nowrap px-2 py-1 text-muted-foreground">
-                                {t.created_at ? formatTimeAgo(t.created_at) : "—"}
+                              <td className="num whitespace-nowrap px-2 py-1 text-muted-foreground">
+                                {t.created_at ? formatTimeAgo(t.created_at) : EM_DASH}
                               </td>
                               <td className="px-2 py-1">
-                                <span className={`font-medium ${isBuy ? "text-green-400" : "text-red-400"}`}>
+                                <span className={`font-medium ${isBuy ? "text-positive-text" : "text-negative-text"}`}>
                                   {isBuy ? "Buy" : "Sell"}
                                 </span>
                               </td>
-                              <td className="whitespace-nowrap px-2 py-1 text-right tabular-nums text-foreground">
-                                {usd != null ? formatUsdCompactMicro(usd) : "—"}
+                              <td className="num whitespace-nowrap px-2 py-1 text-right text-foreground">
+                                {usd != null ? formatUsdCompactMicro(usd) : EM_DASH}
                               </td>
-                              <td className="whitespace-nowrap px-2 py-1 text-right tabular-nums text-foreground">
+                              <td className="num whitespace-nowrap px-2 py-1 text-right text-foreground">
                                 {formatDeltaAmount(amt0)}
                               </td>
                               <td
-                                className={`whitespace-nowrap px-2 py-1 text-right tabular-nums font-medium ${
-                                  isBuy ? "text-green-400" : "text-red-400"
+                                className={`num whitespace-nowrap px-2 py-1 text-right font-medium ${
+                                  isBuy ? "text-positive-text" : "text-negative-text"
                                 }`}
                               >
                                 {formatUsdPrice(priceUsd)}
@@ -954,28 +1127,27 @@ export function PairDetailClient({
               : "flex w-full flex-col gap-3 lg:w-[400px] lg:shrink-0 lg:max-h-[calc(100vh-7rem)] lg:overflow-y-auto"
           }`}
         >
-          {!compact &&
-          (() => {
-            // Prefill the swap output with the token being viewed. Prefer the
-            // explicit page token (token pages), then the displayed base token's
-            // resolved contract, then the raw base asset id — first valid wins.
-            const isAddr = (v?: string | null): v is string =>
-              !!v && /^0x[a-fA-F0-9]{40}$/.test(v.trim());
-            const outAddr = [
-              baseTokenInfo?.assetId,
-              tokenImages[assetId0]?.asset_address,
-              assetId0,
-            ]
-              .map((c) => c?.trim())
-              .find(isAddr);
-            return (
+          {!compact && (
+            // The order ticket. Buy (default) prefills the viewed token as the
+            // output; the masthead Sell button re-seeds it as the input. The
+            // key remount on side flip is deliberate — a deterministic reset
+            // beats mutating a half-typed ticket underneath the trader.
+            <div ref={swapPanelRef}>
               <SwapClient
+                key={swapSide}
+                initialTokenIn={
+                  swapSide === "sell" && swapTokenAddress
+                    ? { chainId: ROBINHOOD_CHAIN_ID, address: swapTokenAddress }
+                    : undefined
+                }
                 initialTokenOut={
-                  outAddr ? { chainId: ROBINHOOD_CHAIN_ID, address: outAddr } : undefined
+                  swapSide === "buy" && swapTokenAddress
+                    ? { chainId: ROBINHOOD_CHAIN_ID, address: swapTokenAddress }
+                    : undefined
                 }
               />
-            );
-          })()}
+            </div>
+          )}
           {(() => {
             const marketPanel = (
               <PairMarketPanel
@@ -1026,7 +1198,7 @@ export function PairDetailClient({
           <div className="flex items-center gap-0">
             <button
               onClick={() => setBottomTab("swaps")}
-              className={`px-4 py-2.5 text-sm font-bold transition-colors relative ${
+              className={`relative h-9 px-4 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 bottomTab === "swaps"
                   ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground"
@@ -1034,12 +1206,12 @@ export function PairDetailClient({
             >
               Recent Swaps
               {bottomTab === "swaps" && (
-                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary rounded-t" />
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary" />
               )}
             </button>
             <button
               onClick={() => setBottomTab("traders")}
-              className={`px-4 py-2.5 text-sm font-bold transition-colors relative ${
+              className={`relative h-9 px-4 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 bottomTab === "traders"
                   ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground"
@@ -1047,12 +1219,12 @@ export function PairDetailClient({
             >
               Top Traders
               {bottomTab === "traders" && (
-                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary rounded-t" />
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary" />
               )}
             </button>
             <button
               onClick={() => setBottomTab("holders")}
-              className={`px-4 py-2.5 text-sm font-bold transition-colors relative ${
+              className={`relative h-9 px-4 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 bottomTab === "holders"
                   ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground"
@@ -1060,12 +1232,12 @@ export function PairDetailClient({
             >
               Top Holders
               {bottomTab === "holders" && (
-                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary rounded-t" />
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary" />
               )}
             </button>
             <button
               onClick={() => setBottomTab("nests")}
-              className={`px-4 py-2.5 text-sm font-bold transition-colors relative ${
+              className={`relative h-9 px-4 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 bottomTab === "nests"
                   ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground"
@@ -1073,17 +1245,19 @@ export function PairDetailClient({
             >
               Nests
               {bottomTab === "nests" && (
-                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary rounded-t" />
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary" />
               )}
             </button>
           </div>
-          <div className="flex items-center gap-1.5 py-2.5 pr-1">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-green-400 opacity-75" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
-            </span>
-            <span className="text-[10px] text-muted-foreground">Live</span>
-          </div>
+          {/* Trust chrome: the counting data-age tick replaces the pulsing
+              dot (docs/AURORA.md motion law — nothing pulses, ever). Only
+              rendered while the feed it describes is on screen. */}
+          {bottomTab === "swaps" ? (
+            <div className="flex items-center gap-1.5 py-2.5 pr-1">
+              <span className="terminal-title">Feed</span>
+              <TradesAgeTick fetchedAt={tradesAt} />
+            </div>
+          ) : null}
         </div>
 
         {/* ─── Swaps tab content ─── */}
@@ -1100,24 +1274,27 @@ export function PairDetailClient({
             </div>
             <div className="overflow-x-auto">
             {loadingTrades ? (
-              <div className="h-48 motion-safe:animate-pulse bg-muted/30" />
+              <div className="skeleton h-48" />
             ) : trades.length === 0 ? (
               <p className="text-muted-foreground text-sm p-4">No swaps found.</p>
             ) : (
-              <table className="screener-table w-full text-xs">
+              /* Wave-1 table organism: density-governed rows (--row-h /
+                 --table-fs), .terminal-title headers, right-aligned .num
+                 numerics, spark flash on new prints. */
+              <table className="screener-table w-full text-[length:var(--table-fs)]">
                 <thead>
-                  <tr className="border-b border-border text-muted-foreground text-[10px] uppercase tracking-wider">
-                    <th className="px-3 py-2.5 text-left font-medium">Age</th>
-                    <th className="px-3 py-2.5 text-left font-medium">Type</th>
-                    <th className="px-3 py-2.5 text-center font-medium" title="Trade size tier">Size</th>
-                    <th className="px-3 py-2.5 text-right font-medium">USD</th>
-                    <th className="px-3 py-2.5 text-right font-medium">{symbol0}</th>
-                    <th className="px-3 py-2.5 text-right font-medium">{symbol1}</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Price</th>
-                    <th className="px-3 py-2.5 text-right font-medium" title="Execution vs spot">Impact</th>
-                    <th className="px-3 py-2.5 text-left font-medium">Wallet</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Block</th>
-                    <th className="px-3 py-2.5 text-right font-medium">Tx</th>
+                  <tr className="border-b border-border">
+                    <th className="terminal-title h-8 px-3 text-left align-middle font-medium whitespace-nowrap">Age</th>
+                    <th className="terminal-title h-8 px-3 text-left align-middle font-medium whitespace-nowrap">Type</th>
+                    <th className="terminal-title h-8 px-3 text-center align-middle font-medium whitespace-nowrap" title="Trade size tier">Size</th>
+                    <th className="terminal-title h-8 px-3 text-right align-middle font-medium whitespace-nowrap">USD</th>
+                    <th className="terminal-title h-8 px-3 text-right align-middle font-medium whitespace-nowrap">{symbol0}</th>
+                    <th className="terminal-title h-8 px-3 text-right align-middle font-medium whitespace-nowrap">{symbol1}</th>
+                    <th className="terminal-title h-8 px-3 text-right align-middle font-medium whitespace-nowrap">Price</th>
+                    <th className="terminal-title h-8 px-3 text-right align-middle font-medium whitespace-nowrap" title="Execution vs spot">Impact</th>
+                    <th className="terminal-title h-8 px-3 text-left align-middle font-medium whitespace-nowrap">Wallet</th>
+                    <th className="terminal-title h-8 px-3 text-right align-middle font-medium whitespace-nowrap">Block</th>
+                    <th className="terminal-title h-8 px-3 text-right align-middle font-medium whitespace-nowrap">Tx</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/40">
@@ -1167,50 +1344,52 @@ export function PairDetailClient({
                     const rowKey = tradeRowKey(t);
                     const isNewTrade = flashTradeKeys.has(rowKey);
                     return (
-                      <tr key={rowKey || `${txHash}-${i}`} className={isNewTrade ? "animate-trade-flash" : ""}>
-                        <td className="px-3 py-2.5 text-muted-foreground whitespace-nowrap">
-                          {t.created_at ? formatTimeAgo(t.created_at) : "—"}
+                      <tr
+                        key={rowKey || `${txHash}-${i}`}
+                        className={`h-[var(--row-h)] ${isNewTrade ? "animate-trade-flash" : ""}`}
+                      >
+                        <td className="num px-3 py-0 text-muted-foreground whitespace-nowrap">
+                          {t.created_at ? formatTimeAgo(t.created_at) : EM_DASH}
                         </td>
-                        <td className="px-3 py-2.5">
-                          <span className={`inline-flex items-center gap-1 font-medium ${isBuy ? "text-green-400" : "text-red-400"}`}>
-                            <span className={`inline-block h-1.5 w-1.5 rounded-full ${isBuy ? "bg-green-400" : "bg-red-400"}`} />
+                        <td className="px-3 py-0">
+                          <span className={`font-medium ${isBuy ? "text-positive-text" : "text-negative-text"}`}>
                             {isBuy ? "Buy" : "Sell"}
                           </span>
                         </td>
-                        <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                        <td className="px-3 py-0 text-center whitespace-nowrap">
                           {sizeTier ? (
                             <span className="text-sm" title={`${sizeTier.label} (≥$${sizeTier.minUsd.toLocaleString()})`}>
                               {sizeTier.emoji}
                             </span>
                           ) : (
-                            <span className="text-muted-foreground">—</span>
+                            <span className="text-muted-foreground/50">{EM_DASH}</span>
                           )}
                         </td>
-                        <td className="px-3 py-2.5 text-right tabular-nums font-medium text-foreground whitespace-nowrap">
-                          {usd != null ? formatUsdCompactMicro(usd) : "—"}
+                        <td className="num px-3 py-0 text-right font-medium text-foreground whitespace-nowrap">
+                          {usd != null ? formatUsdCompactMicro(usd) : EM_DASH}
                         </td>
-                        <td className="px-3 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                        <td className="num px-3 py-0 text-right text-foreground whitespace-nowrap">
                           {formatDeltaAmount(amt0)}
                         </td>
-                        <td className="px-3 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                        <td className="num px-3 py-0 text-right text-foreground whitespace-nowrap">
                           {formatDeltaAmount(amt1)}
                         </td>
-                        <td className={`px-3 py-2.5 text-right tabular-nums font-medium whitespace-nowrap ${isBuy ? "text-green-400" : "text-red-400"}`}>
+                        <td className={`num px-3 py-0 text-right font-medium whitespace-nowrap ${isBuy ? "text-positive-text" : "text-negative-text"}`}>
                           {formatUsdPrice(priceUsd)}
                         </td>
                         <td
-                          className={`px-3 py-2.5 text-right tabular-nums whitespace-nowrap text-[11px] ${
+                          className={`num px-3 py-0 text-right whitespace-nowrap text-[11px] ${
                             impact == null
                               ? "text-muted-foreground"
                               : impact.unfavorable
-                                ? "text-red-400/90"
-                                : "text-green-400/90"
+                                ? "text-negative-text/90"
+                                : "text-positive-text/90"
                           }`}
                           title={spotUsd != null ? `vs spot ${formatUsdPrice(spotUsd)}` : undefined}
                         >
                           {formatImpactBps(impact)}
                         </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">
+                        <td className="px-3 py-0 whitespace-nowrap">
                           {wallet ? (
                             <div className="inline-flex items-center gap-1.5">
                               {walletUrl ? (
@@ -1255,28 +1434,28 @@ export function PairDetailClient({
                               ))}
                             </div>
                           ) : (
-                            <span className="text-muted-foreground">—</span>
+                            <span className="text-muted-foreground/50">{EM_DASH}</span>
                           )}
                         </td>
-                        <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+                        <td className="num px-3 py-0 text-right whitespace-nowrap">
                           {blockNum != null ? (
                             blockUrl ? (
                               <a
                                 href={blockUrl}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="font-mono text-primary/80 hover:text-primary hover:underline"
+                                className="text-primary/80 hover:text-primary hover:underline"
                               >
                                 {blockNum.toLocaleString()}
                               </a>
                             ) : (
-                              <span className="font-mono text-muted-foreground">{blockNum.toLocaleString()}</span>
+                              <span className="text-muted-foreground">{blockNum.toLocaleString()}</span>
                             )
                           ) : (
-                            <span className="text-muted-foreground">—</span>
+                            <span className="text-muted-foreground/50">{EM_DASH}</span>
                           )}
                         </td>
-                        <td className="px-3 py-2.5 text-right">
+                        <td className="px-3 py-0 text-right">
                           <div className="inline-flex items-center gap-1.5 justify-end">
                             {txUrl ? (
                               <a
@@ -1316,21 +1495,21 @@ export function PairDetailClient({
         {bottomTab === "traders" && (
           <div className="overflow-x-auto">
             {loadingTraders ? (
-              <div className="h-48 motion-safe:animate-pulse bg-muted/30" />
+              <div className="skeleton h-48" />
             ) : topTraders.length === 0 ? (
               <p className="text-muted-foreground text-sm p-4">
                 No trader stats yet — rollup backfill may still be running.
               </p>
             ) : (
-              <table className="screener-table w-full text-xs">
+              <table className="screener-table w-full text-[length:var(--table-fs)]">
                 <thead>
-                  <tr className="border-b border-border text-muted-foreground text-[10px] uppercase tracking-wider">
-                    <th className="px-4 py-2.5 text-left font-medium">#</th>
-                    <th className="px-4 py-2.5 text-left font-medium">Trader</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Bought</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Sold</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Volume</th>
-                    <th className="px-4 py-2.5 text-right font-medium">Txns</th>
+                  <tr className="border-b border-border">
+                    <th className="terminal-title h-8 px-4 text-left align-middle font-medium whitespace-nowrap">#</th>
+                    <th className="terminal-title h-8 px-4 text-left align-middle font-medium whitespace-nowrap">Trader</th>
+                    <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">Bought</th>
+                    <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">Sold</th>
+                    <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">Volume</th>
+                    <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">Txns</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/40">
@@ -1340,9 +1519,9 @@ export function PairDetailClient({
                         ? `${t.trader.slice(0, 6)}…${t.trader.slice(-4)}`
                         : t.trader;
                     return (
-                      <tr key={t.trader} className="hover:bg-muted/20">
-                        <td className="px-4 py-2.5 text-muted-foreground">{i + 1}</td>
-                        <td className="px-4 py-2.5 font-mono">
+                      <tr key={t.trader} className="h-[var(--row-h)]">
+                        <td className="num px-4 py-0 text-muted-foreground/50">{i + 1}</td>
+                        <td className="px-4 py-0 font-mono">
                           <a
                             href={`/nestmaps?address=${encodeURIComponent(t.trader)}`}
                             className="text-primary hover:underline"
@@ -1350,16 +1529,16 @@ export function PairDetailClient({
                             {short}
                           </a>
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-emerald-500">
+                        <td className="num px-4 py-0 text-right text-positive-text">
                           {formatUsdCompactMicro(t.buyVolumeUsd)}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-red-500">
+                        <td className="num px-4 py-0 text-right text-negative-text">
                           {formatUsdCompactMicro(t.sellVolumeUsd)}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums font-medium">
+                        <td className="num px-4 py-0 text-right font-medium text-foreground">
                           {formatUsdCompactMicro(t.totalVolumeUsd)}
                         </td>
-                        <td className="px-4 py-2.5 text-right tabular-nums text-muted-foreground">
+                        <td className="num px-4 py-0 text-right text-muted-foreground">
                           {t.buyCount + t.sellCount}
                         </td>
                       </tr>
@@ -1379,7 +1558,7 @@ export function PairDetailClient({
                 Token address unavailable for this pair.
               </p>
             ) : loadingHolders ? (
-              <div className="h-48 motion-safe:animate-pulse bg-muted/30" />
+              <div className="skeleton h-48" />
             ) : holders.length === 0 ? (
               <p className="text-muted-foreground text-sm p-4">
                 No holders found.
@@ -1387,22 +1566,22 @@ export function PairDetailClient({
             ) : (
               <>
                 {holderCount != null && (
-                  <div className="px-4 py-2 border-b border-border/50 text-[11px] text-muted-foreground">
+                  <div className="num px-4 py-2 border-b border-border/50 text-[11px] text-muted-foreground">
                     {holderCount.toLocaleString()} holders · showing top{" "}
                     {holders.length}
                   </div>
                 )}
-                <table className="screener-table w-full text-xs">
+                <table className="screener-table w-full text-[length:var(--table-fs)]">
                   <thead>
-                    <tr className="border-b border-border text-muted-foreground text-[10px] uppercase tracking-wider">
-                      <th className="px-4 py-2.5 text-left font-medium">#</th>
-                      <th className="px-4 py-2.5 text-left font-medium">
+                    <tr className="border-b border-border">
+                      <th className="terminal-title h-8 px-4 text-left align-middle font-medium whitespace-nowrap">#</th>
+                      <th className="terminal-title h-8 px-4 text-left align-middle font-medium whitespace-nowrap">
                         Address
                       </th>
-                      <th className="px-4 py-2.5 text-right font-medium">
+                      <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
                         Balance
                       </th>
-                      <th className="px-4 py-2.5 text-right font-medium">
+                      <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
                         % Supply
                       </th>
                     </tr>
@@ -1417,11 +1596,11 @@ export function PairDetailClient({
                         ? `${explorerBase}/address/${encodeURIComponent(h.address)}`
                         : null;
                       return (
-                        <tr key={h.address}>
-                          <td className="px-4 py-2.5 text-muted-foreground tabular-nums">
+                        <tr key={h.address} className="h-[var(--row-h)]">
+                          <td className="num px-4 py-0 text-muted-foreground/50">
                             {i + 1}
                           </td>
-                          <td className="px-4 py-2.5">
+                          <td className="px-4 py-0">
                             <div className="inline-flex items-center gap-1.5">
                               {addrUrl ? (
                                 <a
@@ -1442,7 +1621,7 @@ export function PairDetailClient({
                                 </span>
                               )}
                               {h.is_contract && (
-                                <span className="text-[9px] uppercase tracking-wide text-muted-foreground border border-border rounded px-1 py-px">
+                                <span className="terminal-title rounded border border-border px-1 py-px">
                                   Contract
                                 </span>
                               )}
@@ -1472,16 +1651,16 @@ export function PairDetailClient({
                               </button>
                             </div>
                           </td>
-                          <td className="px-4 py-2.5 text-right tabular-nums text-foreground whitespace-nowrap">
+                          <td className="num px-4 py-0 text-right text-foreground whitespace-nowrap">
                             {formatNumber(h.balance)}{" "}
                             <span className="text-muted-foreground text-[10px]">
                               {rawSymbol0}
                             </span>
                           </td>
-                          <td className="px-4 py-2.5 text-right tabular-nums text-foreground">
+                          <td className="num px-4 py-0 text-right text-foreground">
                             {h.percentage != null
                               ? `${h.percentage.toFixed(2)}%`
-                              : "—"}
+                              : EM_DASH}
                           </td>
                         </tr>
                       );

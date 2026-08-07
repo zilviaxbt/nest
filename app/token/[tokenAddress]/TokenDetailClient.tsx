@@ -2,22 +2,36 @@
 
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
-import Link from "next/link";
 import Image from "next/image";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { DensityToggle } from "@/components/layout/DensityToggle";
 import { PairCard } from "@/components/pairs/PairCard";
-import type { Pool } from "@/lib/types";
-import type { Token } from "@/lib/types";
+import type { Pool, Token } from "@/lib/types";
 
 const PairDetailClient = dynamic(
   () =>
     import("@/app/pair/[pairAddress]/PairDetailClient").then((m) => m.PairDetailClient),
   {
     ssr: false,
-    loading: () => (
-      <div className="h-[480px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />
-    ),
+    loading: () => <TokenPairSkeleton />,
   },
 );
+
+/** Geometry-matched to the embedded pair organism (masthead, chart + panel,
+ * trades card) — numbers never skeleton, these blocks hold layout only with
+ * the sanctioned two-step .skeleton breathe (docs/AURORA.md → Skeletons). */
+function TokenPairSkeleton() {
+  return (
+    <div className="space-y-4">
+      <div className="skeleton h-16 w-full max-w-lg rounded-lg" />
+      <div className="flex flex-col gap-3 lg:flex-row">
+        <div className="skeleton h-[420px] min-w-0 flex-1 rounded-lg" />
+        <div className="skeleton h-[420px] w-full shrink-0 rounded-lg lg:w-[400px]" />
+      </div>
+      <div className="skeleton h-48 w-full rounded-lg" />
+    </div>
+  );
+}
 
 type TokenDetailClientProps = {
   token: Token;
@@ -26,6 +40,15 @@ type TokenDetailClientProps = {
   primaryPoolAddress: string | null;
 };
 
+/**
+ * Aurora Wave 2 — token detail chrome. The page composes the pair organism
+ * (PairDetailClient embedded + showPairControls), which brings the shared
+ * masthead (44px mono price, token-accent surfaces, BUY/SELL), token-info
+ * panels (supply / holders / description via baseTokenInfo → PairMarketPanel)
+ * and the density-governed trades/holders tables. This wrapper owns only the
+ * route chrome: page-header strip, solid data surface, page-enter, and the
+ * other-pairs grid.
+ */
 export function TokenDetailClient({
   token,
   pairs,
@@ -42,6 +65,11 @@ export function TokenDetailClient({
     primaryPool != null
       ? pairs.filter((p) => p.pool_name !== primaryPool.pool_name)
       : pairs;
+  // Address is market voice: mono, middle-ellipsis, full value in the title.
+  const shortAddress =
+    token.asset_id.length > 14
+      ? `${token.asset_id.slice(0, 6)}…${token.asset_id.slice(-4)}`
+      : token.asset_id;
 
   // Defer the heavy chart/swap client until after first paint.
   useEffect(() => {
@@ -50,49 +78,64 @@ export function TokenDetailClient({
   }, []);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center gap-4">
-        <Link href="/pairs" className="text-muted-foreground hover:text-foreground text-sm">
-          ← Pairs
-        </Link>
-        <div className="flex items-center gap-3">
+    <div className="page-enter space-y-4" data-surface="solid">
+      {/* Page-header grammar: mono breadcrumb (MARKETS / SYMBOL), page-scoped
+          density control for the trades/holders tables below. */}
+      <PageHeader breadcrumb={["Markets", symbol]}>
+        <DensityToggle />
+      </PageHeader>
+
+      {primaryPool && primaryPoolAddress ? (
+        mountDetail ? (
+          <PairDetailClient
+            pool={primaryPool}
+            poolAddress={primaryPoolAddress}
+            embedded
+            showPairControls
+            holdersTokenAddress={token.asset_id}
+            baseTokenInfo={{
+              assetId: token.asset_address ?? token.asset_id,
+              supply: token.supply,
+              decimals: token.decimals ?? 18,
+              holders: token.holders,
+            }}
+          />
+        ) : (
+          <TokenPairSkeleton />
+        )
+      ) : (
+        /* No pool to price a masthead from — identity row only. The pair
+           masthead (and its token-accent surfaces) belongs to the organism. */
+        <div className="flex flex-wrap items-center gap-3">
           {token.asset_image ? (
             <Image
               src={token.asset_image}
               alt={symbol}
-              width={32}
-              height={32}
-              className="rounded-full"
+              width={40}
+              height={40}
+              className="h-10 w-10 rounded-full object-cover"
             />
           ) : (
-            <div className="h-8 w-8 rounded-full bg-muted" />
+            <span className="flex h-10 w-10 items-center justify-center rounded-full bg-muted text-sm font-bold text-muted-foreground">
+              {symbol.slice(0, 1).toUpperCase() || "?"}
+            </span>
           )}
-          <h1 className="text-2xl font-bold">{symbol}</h1>
+          <h1 className="text-xl font-semibold leading-tight text-foreground">
+            {symbol}
+          </h1>
+          <span
+            className="num text-[11px] text-muted-foreground"
+            title={token.asset_id}
+          >
+            {shortAddress}
+          </span>
         </div>
-        <span className="text-muted-foreground text-sm break-all">{token.asset_id}</span>
-      </div>
-
-      {primaryPool && primaryPoolAddress && mountDetail ? (
-        <PairDetailClient
-          pool={primaryPool}
-          poolAddress={primaryPoolAddress}
-          embedded
-          showPairControls
-          holdersTokenAddress={token.asset_id}
-          baseTokenInfo={{
-            assetId: token.asset_address ?? token.asset_id,
-            supply: token.supply,
-            decimals: token.decimals ?? 18,
-            holders: token.holders,
-          }}
-        />
-      ) : primaryPool && primaryPoolAddress ? (
-        <div className="h-[480px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />
-      ) : null}
+      )}
 
       {otherPairs.length > 0 && (
         <section>
-          <h2 className="text-lg font-semibold mb-4">
+          {/* Section heading — 16px Satoshi 600 (docs/AURORA.md → Typography). */}
+          <h2 className="mb-3 text-base font-semibold text-foreground">
             {primaryPool ? "Other pairs" : "Top pairs"}
           </h2>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -104,7 +147,9 @@ export function TokenDetailClient({
       )}
 
       {pairs.length === 0 && (
-        <p className="text-muted-foreground text-sm">No pairs found for this token.</p>
+        <p className="text-sm text-muted-foreground">
+          No pairs found for this token.
+        </p>
       )}
     </div>
   );

@@ -190,12 +190,14 @@ characterize("formatUsdPrice", formatUsdPrice, {
   one: "$1.00",
   oneAndAHalf: "$1.50",
   justUnderThousand: "$999.99",
-  thousand: "$1,000",
+  // >= $1000 pins two decimals — the masthead price is live and must not
+  // change width between ticks (Aurora: "tnum + fixed decimals, zero reflow").
+  thousand: "$1,000.00",
   thousands: "$1,234.57",
-  million: "$1,000,000",
-  millionAndAHalf: "$1,500,000",
-  billion: "$1,000,000,000",
-  billions: "$1,230,000,000",
+  million: "$1,000,000.00",
+  millionAndAHalf: "$1,500,000.00",
+  billion: "$1,000,000,000.00",
+  billions: "$1,230,000,000.00",
   infinity: "—",
   negInfinity: "—",
   nan: "—",
@@ -349,6 +351,6 @@ describe("locale is pinned", () => {
     // The variants that passed `undefined` here rendered "1.234,57" for a
     // de-DE viewer. Grouping must not depend on the environment.
     expect(formatUsdCents(1234.5678)).toBe("$1,234.57");
-    expect(formatUsdPrice(1e6)).toBe("$1,000,000");
+    expect(formatUsdPrice(1e6)).toBe("$1,000,000.00");
   });
 });

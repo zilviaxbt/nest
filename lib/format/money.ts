@@ -128,6 +128,12 @@ export function formatUsdCompactPlain(
  * decimals down to eight for long-tail tokens. Only positive prices exist, so
  * zero and below are missing data.
  *
+ * Every band renders a FIXED decimal count (docs/AURORA.md → Typography:
+ * the 44px masthead price is live — "tnum + fixed decimals, zero reflow" —
+ * and this is the formatter behind it). The >= $1000 band pins two decimals;
+ * `maximumFractionDigits` alone dropped trailing zeros, so an ETH-class
+ * masthead jittered between "$3,401.5" / "$3,401.52" / "$3,402" on ticks.
+ *
  * Reproduces: PairDetailClient:148 (`formatTokenPrice`),
  * NestfolioHoldingsWidget:21 (`formatTokenPrice`), and PairMarketPanel:109
  * (`formatUsdPrice`) for v >= 0.0001.
@@ -135,7 +141,11 @@ export function formatUsdCompactPlain(
 export function formatUsdPrice(value: string | number | null | undefined): string {
   const n = toFiniteNumber(value);
   if (n == null || n <= 0) return EM_DASH;
-  if (n >= 1000) return `$${n.toLocaleString(LOCALE, { maximumFractionDigits: 2 })}`;
+  if (n >= 1000)
+    return `$${n.toLocaleString(LOCALE, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
   if (n >= 1) return `$${n.toFixed(2)}`;
   if (n >= 0.01) return `$${n.toFixed(4)}`;
   if (n >= 0.0001) return `$${n.toFixed(6)}`;

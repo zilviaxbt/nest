@@ -14,7 +14,7 @@ const PairDetailClient = dynamic(
     import("@/app/pair/[pairAddress]/PairDetailClient").then((m) => m.PairDetailClient),
   {
     ssr: false,
-    loading: () => <div className="h-full min-h-[160px] motion-safe:animate-pulse rounded-md bg-muted/30" />,
+    loading: () => <div className="skeleton h-full min-h-[160px] rounded-md" />,
   },
 );
 
@@ -101,21 +101,17 @@ export function MultiChartCell({
       ref={viewRef}
       className={
         (desk
-          ? "group relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-md border border-border/70 bg-card/40 shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.08)] backdrop-blur-[2px] transition-[border-color,box-shadow] hover:border-primary/35 hover:shadow-[inset_0_1px_0_0_hsl(var(--primary)/0.16),0_0_0_1px_hsl(var(--primary)/0.08)]"
+          ? // Widget chrome (docs/AURORA.md → Widget chrome): rounded-lg frame,
+            // hairline border, translucent bg-card on Desk surfaces; hover
+            // sharpens the border — never thickens, never glows.
+            "group relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card/75 transition-colors hover:border-foreground/25"
           : "flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-border/60 bg-background/30 p-2") +
         (className ? ` ${className}` : "")
       }
     >
-      {desk ? (
-        <div
-          aria-hidden
-          className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-primary/50 to-transparent opacity-70"
-        />
-      ) : null}
-
       <div
         className={`flex shrink-0 items-center justify-between gap-2 ${
-          desk ? "border-b border-border/50 bg-muted/20 px-2 py-1.5" : "mb-1.5 px-0"
+          desk ? "h-9 border-b border-border px-2.5" : "mb-1.5 px-0"
         }`}
       >
         <div className="flex min-w-0 items-center gap-2">
@@ -140,19 +136,19 @@ export function MultiChartCell({
             href={`/pair/${resolved.poolAddress}`}
             className={
               desk
-                ? "rgl-no-drag shrink-0 font-mono text-[10px] tracking-wide text-muted-foreground/70 transition-colors hover:text-primary"
+                ? "rgl-no-drag shrink-0 font-mono text-[10px] text-muted-foreground transition-colors duration-150 hover:text-foreground"
                 : "rgl-no-drag shrink-0 rounded-full px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-primary"
             }
             title="View full chart"
           >
-            {desk ? "OPEN ↗" : "Full ↗"}
+            {desk ? "Open ↗" : "Full ↗"}
           </Link>
         ) : null}
       </div>
 
       <div className={`min-h-0 flex-1 overflow-hidden ${desk ? "p-1.5" : ""}`}>
         {assetId && loading && !resolved ? (
-          <div className="h-full motion-safe:animate-pulse rounded-md bg-muted/20" />
+          <div className="skeleton h-full rounded-md" />
         ) : resolved ? (
           <PairDetailClient
             key={resolved.poolAddress}
@@ -174,8 +170,8 @@ export function MultiChartCell({
           />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-1 px-3 text-center">
-            <p className={`text-xs font-medium text-foreground ${desk ? "font-mono tracking-wide" : ""}`}>
-              {error ?? (desk ? "EMPTY SLOT" : "Pick a token")}
+            <p className="text-xs font-medium text-foreground">
+              {error ?? (desk ? "Empty lane" : "Pick a token")}
             </p>
             <p className="text-[11px] text-muted-foreground/70">
               {desk ? "Assign a pooled token to this lane." : "Use the selector above."}

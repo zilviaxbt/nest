@@ -20,8 +20,8 @@
       "reason": "mint — taste, documented"
     },
     "negative": {
-      "value": "356 68% 52%",
-      "reason": "oxblood, not alarm-red — taste, documented"
+      "value": "356 68% 58%",
+      "reason": "oxblood, not alarm-red — taste, documented. L 52→58 (Wave 2 ruling): the fixed SELL button ink hsl(356 80% 8%) needs ≥4.5:1 on this fill (4.74 at L58 vs 4.03 at L52); hue+sat carry the oxblood identity"
     },
     "primary-foreground": {
       "value": "42 80% 6%",
