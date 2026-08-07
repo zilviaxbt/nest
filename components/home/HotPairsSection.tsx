@@ -51,7 +51,7 @@ function HotPairCard({ pair, rank }: { pair: HotPair; rank: number }) {
   return (
     <Link
       href={pair.href}
-      className="group relative flex flex-col rounded-xl overflow-hidden border border-white/[0.06] hover:border-primary/60 bg-gradient-to-b from-white/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-white/[0.06]"
+      className="group relative flex flex-col rounded-xl overflow-hidden border border-border/60 hover:border-primary/60 bg-gradient-to-b from-foreground/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-foreground/[0.06]"
       style={{ transition: "all 0.2s, box-shadow 0.2s" }}
       onMouseEnter={(e) => {
         e.currentTarget.style.boxShadow =
@@ -61,7 +61,9 @@ function HotPairCard({ pair, rank }: { pair: HotPair; rank: number }) {
         e.currentTarget.style.boxShadow = "none";
       }}
     >
-      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-black/60 backdrop-blur text-[8px] font-bold text-white/60">
+      {/* Rank readout rides the image on its own solid L2 ground (theme-true
+          in both polarities — a literal black/white pairing is not). */}
+      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-popover/85 text-[8px] font-bold text-muted-foreground">
         {rank}
       </div>
       <div className="relative w-full aspect-[1/1] bg-black/20 overflow-hidden">
@@ -85,12 +87,12 @@ function HotPairCard({ pair, rank }: { pair: HotPair; rank: number }) {
         {change != null && (
           <div className="absolute top-1.5 right-1.5">
             <span
-              className={`text-[7px] font-semibold px-1 py-[1px] rounded-full backdrop-blur ${
+              className={`text-[7px] font-semibold px-1 py-[1px] rounded-full bg-popover/85 ${
                 change > 0
-                  ? "bg-emerald-500/20 text-emerald-300"
+                  ? "text-positive-text"
                   : change < 0
-                    ? "bg-red-500/20 text-red-300"
-                    : "bg-white/10 text-white/50"
+                    ? "text-negative-text"
+                    : "text-muted-foreground"
               }`}
             >
               {formatPercentCompact(change, { decimals: 1 })}
@@ -98,7 +100,11 @@ function HotPairCard({ pair, rank }: { pair: HotPair; rank: number }) {
           </div>
         )}
         <div className="absolute bottom-0 left-0 right-0 px-2 pb-1.5 pt-5">
-          <div className="text-[11px] font-bold text-white group-hover:text-primary transition-colors truncate">
+          {/* Scrim-anchored ink stays literal white — the from-black/70 scrim
+              guarantees its ground on any image in any theme. The primary
+              hover recolor is dropped: a light theme's dark primary would
+              sink into the scrim (the border + glow already carry hover). */}
+          <div className="text-[11px] font-bold text-white transition-colors truncate">
             ${pair.symbol}
           </div>
           <div className="text-[7px] text-white/35 truncate">/{pair.quote}</div>

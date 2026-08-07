@@ -5,7 +5,7 @@ import Link from "next/link";
 import { Maximize2, RefreshCw } from "lucide-react";
 import type { ExplorerGraphResponse } from "@/lib/explorer/types";
 import { shortenAddress } from "@/lib/explorer/format";
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { MiniGraph } from "./MiniGraph";
 import { OpenInNestMapsButton } from "../OpenInNestMapsButton";
 
@@ -128,7 +128,7 @@ export function BubbleMapPanel({ address, initialGraph, height = 460 }: BubbleMa
               <span title={selectedNode.address}>
                 {shortenAddress(selectedNode.address, 8)}
               </span>
-              <CopyButton value={selectedNode.address} label="Copy address" />
+              <CopyAckButton variant="quiet" value={selectedNode.address} label="Copy address" />
             </p>
             {selectedNode.metrics?.holderPercentage != null && (
               <p className="num text-xs text-muted-foreground">

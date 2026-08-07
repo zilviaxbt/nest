@@ -1,9 +1,6 @@
 import Link from "next/link";
+import { LandingTape } from "@/components/landing/LandingTape";
 import { NestMark } from "@/components/landing/NestMark";
-import {
-  formatStatCount,
-  type LandingStats,
-} from "@/lib/landing/fetch-stats";
 
 const NAV_LINKS = [
   { label: "Screener", href: "/screener" },
@@ -14,46 +11,13 @@ const NAV_LINKS = [
   { label: "Social", href: "/social" },
 ] as const;
 
-const STATIC_TICKER_ITEMS = [
-  "BLOCKS ▲ LIVE",
-  "NEW-LAUNCH RADAR: ARMED",
-  "BRIDGE MONITOR: NOMINAL",
-  "ROUTE SIM: READY",
-  "ALERTS: ARMED",
-];
-
-function tickerItems(live: LandingStats | null): string[] {
-  if (!live) return STATIC_TICKER_ITEMS;
-  return [
-    "BLOCKS ▲ LIVE",
-    `PAIRS INDEXED ${formatStatCount(live.pairs)}`,
-    `TOKENS TRACKED ${formatStatCount(live.tokens)}`,
-    `SWAPS INDEXED ${formatStatCount(live.swaps)}`,
-    "NEW-LAUNCH RADAR: ARMED",
-    "BRIDGE MONITOR: NOMINAL",
-    "ROUTE SIM: READY",
-    "ALERTS: ARMED",
-  ];
-}
-
-function TickerRow({ items }: { items: string[] }) {
-  return (
-    <div className="flex items-center gap-6 whitespace-nowrap pr-6 font-mono text-xs text-muted-foreground">
-      {items.map((item, i) => (
-        // Static list: order is identity, so the index is a stable key.
-        <span key={i} className="flex items-center gap-6">
-          <span>{item}</span>
-          <span className="text-primary/70">◆</span>
-        </span>
-      ))}
-    </div>
-  );
-}
-
-/** Terminal chrome: nav bar + live status ticker. Pure RSC — no JS shipped. */
-export function StatusRail({ live }: { live: LandingStats | null }) {
-  const items = tickerItems(live);
-
+/**
+ * Terminal chrome: nav bar + the live tape. The nav row stays RSC; the
+ * ticker row is the LandingTape client island — the literal Tape organism
+ * the app shell mounts (Wave 6 surgical move 1), with the PAUSE control
+ * and the deterministic-placeholder hydration contract preserved.
+ */
+export function StatusRail() {
   return (
     <header className="relative z-20">
       <div className="h-14 border-b border-border bg-background">
@@ -85,45 +49,18 @@ export function StatusRail({ live }: { live: LandingStats | null }) {
             ))}
           </nav>
 
+          {/* Button grammar, default size; .landing-cta-primary carries the
+              documented marketing-only shadow exception (globals.css). */}
           <Link
             href="/screener"
-            className="landing-cta-primary inline-flex items-center justify-center rounded-lg px-4 py-2 text-sm font-semibold text-primary-foreground"
+            className="landing-cta-primary inline-flex h-9 items-center justify-center rounded px-4 text-[13px] font-semibold text-primary-foreground active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           >
-            Open App
+            Open app
           </Link>
         </div>
       </div>
 
-      <div className="relative flex h-9 items-center overflow-hidden border-b border-border bg-background motion-reduce:overflow-x-auto">
-        <p className="sr-only">
-          Nest status: live indexing on Robinhood Chain and EVM networks.
-          {live &&
-            ` ${formatStatCount(live.pairs)} pairs indexed, ${formatStatCount(
-              live.tokens,
-            )} tokens tracked, ${formatStatCount(live.swaps)} swaps indexed.`}
-        </p>
-        <input
-          type="checkbox"
-          id="deck-ticker-pause"
-          aria-label="Pause the status ticker"
-          className="peer sr-only"
-        />
-        <div
-          aria-hidden
-          className="flex w-max motion-safe:animate-[deck-marquee_40s_linear_infinite] peer-checked:[animation-play-state:paused]"
-        >
-          <TickerRow items={items} />
-          <div className="motion-reduce:hidden">
-            <TickerRow items={items} />
-          </div>
-        </div>
-        <label
-          htmlFor="deck-ticker-pause"
-          className="absolute right-0 top-0 z-10 hidden h-full cursor-pointer select-none items-center border-l border-border bg-background pl-3 pr-5 font-mono text-[10px] tracking-widest text-muted-foreground transition-colors hover:text-foreground peer-checked:text-primary peer-focus-visible:ring-2 peer-focus-visible:ring-primary motion-safe:flex lg:pr-8"
-        >
-          PAUSE
-        </label>
-      </div>
+      <LandingTape />
     </header>
   );
 }

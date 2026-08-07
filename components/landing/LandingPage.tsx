@@ -10,14 +10,16 @@ import { fetchLandingStats } from "@/lib/landing/fetch-stats";
 
 /**
  * The marketing landing — a live trading command deck. RSC throughout except
- * the LiveFeedPanel island inside the hero.
+ * three client islands: the LiveFeedPanel inside the hero, the LandingTape
+ * in the StatusRail (the shared Tape organism), and the RoostStrip in the
+ * ProofRow (live top-3 movers).
  */
 export async function LandingPage() {
   const live = await fetchLandingStats();
 
   return (
     <div className="landing-page relative min-h-screen overflow-x-hidden bg-background text-foreground">
-      <StatusRail live={live} />
+      <StatusRail />
       <main>
         <CommandDeckHero />
         <TabGraveyard />

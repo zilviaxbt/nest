@@ -62,6 +62,27 @@ function poolNameToAssetIds(poolName: string): [string, string] | null {
   return [parts[0].replace(/\$/g, "/"), parts[1].replace(/\$/g, "/")];
 }
 
+/**
+ * Favorites key for a row — the exact key the star column stores via
+ * useFavorites: rollup rows key by base-token address (post pair-reversal,
+ * matching the row's favKey below), pool rows by pool_name. Exported so list
+ * consumers (PairList's favorites-first partition) never fork the keying
+ * rules the stars were saved under (First Flight stars use the same key).
+ */
+export function poolFavoriteKey(pool: Pool, rollupMode: boolean): string {
+  const poolExt = pool as Pool & { rollup?: boolean; token_address?: string };
+  const isRollup = rollupMode || poolExt.rollup === true;
+  if (!isRollup) return pool.pool_name;
+  if (poolExt.token_address) return poolExt.token_address;
+  const rawId0 = pool.token0_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[0];
+  const rawId1 = pool.token1_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[1];
+  const reversed = shouldReversePair(
+    tokenDisplayName(pool.token0),
+    tokenDisplayName(pool.token1)
+  );
+  return (reversed ? rawId1 : rawId0) ?? pool.pool_name;
+}
+
 /** Numbers never skeleton — a muted em dash holds the cell until data lands. */
 function Dash() {
   return <span className="text-muted-foreground/50">{EM_DASH}</span>;
@@ -480,7 +501,9 @@ export function PairTable({
             const pairHref = isRollup
               ? `/token/${encodeURIComponent(tokenAddress)}`
               : `/pair/${encodePoolNameForUrl(pool.pool_name)}`;
-            const favKey = isRollup ? tokenAddress : pool.pool_name;
+            // Same value as before, via the shared helper so the star column
+            // and list-level favorites partitions can never drift apart.
+            const favKey = poolFavoriteKey(pool, rollupMode);
             const rowKey = isRollup ? tokenAddress : pool.pool_name;
 
             // Price: prefer DexScreener USD price, then token image cache / derived

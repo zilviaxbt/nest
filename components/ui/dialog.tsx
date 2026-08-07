@@ -17,7 +17,7 @@ const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      "fixed inset-0 z-50 bg-black/70 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
+      "fixed inset-0 z-50 bg-black/60 backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
       className
     )}
     {...props}
@@ -37,11 +37,14 @@ const DialogContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        // Desktop: centered card. Mobile: bottom sheet flush to the edges.
-        "fixed z-50 flex flex-col gap-4 border border-border bg-card text-card-foreground shadow-2xl focus:outline-none",
+        // L3 surface (docs/AURORA.md → Shape & elevation): popover ground,
+        // 1px border, the system's ONLY drop shadow. Desktop: centered card.
+        // Mobile: bottom sheet flush to the edges (rounded-t-lg + grab-handle
+        // grammar lives with the callers that need it).
+        "fixed z-50 flex flex-col gap-4 border border-border bg-popover text-popover-foreground shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] focus:outline-none",
         "data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
-        "inset-x-0 bottom-0 max-h-[85vh] rounded-t-3xl p-4",
-        "sm:inset-auto sm:left-1/2 sm:top-1/2 sm:bottom-auto sm:max-h-[80vh] sm:w-[440px] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-3xl sm:p-5",
+        "inset-x-0 bottom-0 max-h-[85vh] rounded-t-lg p-4",
+        "sm:inset-auto sm:left-1/2 sm:top-1/2 sm:bottom-auto sm:max-h-[80vh] sm:w-[440px] sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-lg sm:p-5",
         "data-[state=closed]:slide-out-to-bottom sm:data-[state=closed]:slide-out-to-bottom-0",
         className
       )}
@@ -50,7 +53,7 @@ const DialogContent = React.forwardRef<
       {children}
       {!hideClose && (
         <DialogPrimitive.Close
-          className="absolute right-4 top-4 rounded-full p-1 text-muted-foreground opacity-70 transition-opacity hover:bg-muted hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring"
+          className="absolute right-4 top-4 rounded p-1 text-muted-foreground opacity-70 transition-opacity hover:bg-muted hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring"
           aria-label="Close"
         >
           <X className="h-4 w-4" />

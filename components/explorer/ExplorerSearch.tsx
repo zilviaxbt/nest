@@ -37,7 +37,8 @@ function labelFor(r: SearchResult): string {
 /**
  * Explorer front-door search — Aurora Wave 4. Input follows the INPUTS
  * grammar (h-9, bg-input, mono — it mostly eats addresses/hashes); the
- * results panel is an L2 popover (solid bg-popover, hairline, no shadow)
+ * results panel is an L2 popover (solid bg-popover, hairline; casts only
+ * under light-polarity themes via l2-cast)
  * with the palette's selection grammar: active row = bg-primary/[0.10] +
  * the machined heat edge. Addresses render mono with middle-ellipsis.
  */
@@ -163,7 +164,7 @@ export function ExplorerSearch({ size = "md", autoFocus = false }: { size?: "md"
       </div>
 
       {open && (q.trim().length >= 2 || recent.length > 0) && (
-        <div className="animate-dropdown-in absolute z-50 mt-1 max-h-96 w-full overflow-y-auto rounded border border-border bg-popover">
+        <div className="l2-cast animate-dropdown-in absolute z-50 mt-1 max-h-96 w-full overflow-y-auto rounded border border-border bg-popover">
           {results.length > 0 ? (
             results.map((r, i) => (
               <button

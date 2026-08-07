@@ -4,7 +4,7 @@ import { Waves } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { formatAmount } from "@/lib/explorer/format";
 import { SectionCard, ErrorState, DetailRow, StatCard } from "@/components/explorer/ui/primitives";
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
@@ -35,7 +35,7 @@ export default async function PoolPage({ params }: { params: Promise<{ address: 
               <EntityBadge type="LIQUIDITY_POOL" />
               <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">{pool.version}</span>
             </div>
-            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground"><span className="break-all">{pool.address}</span><CopyButton value={pool.address} /></p>
+            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground"><span className="break-all">{pool.address}</span><CopyAckButton variant="quiet" value={pool.address} /></p>
             {pool.labels.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">{pool.labels.map((l) => <LabelChip key={l.name} label={l} />)}</div>}
           </div>
         </div>

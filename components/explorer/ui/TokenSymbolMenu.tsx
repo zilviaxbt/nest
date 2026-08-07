@@ -74,7 +74,7 @@ export function TokenSymbolMenu({
         <div
           id={menuId}
           role="menu"
-          className="animate-dropdown-in absolute right-0 top-full z-50 mt-1 min-w-[148px] overflow-hidden rounded border border-border bg-popover p-1"
+          className="l2-cast animate-dropdown-in absolute right-0 top-full z-50 mt-1 min-w-[148px] overflow-hidden rounded border border-border bg-popover p-1"
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >

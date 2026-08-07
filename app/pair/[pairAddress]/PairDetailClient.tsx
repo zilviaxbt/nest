@@ -6,11 +6,13 @@ import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
+import { ShareCardDialog } from "@/components/pair/ShareCardDialog";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { DensityToggle } from "@/components/layout/DensityToggle";
 import {
   formatDeltaAmount,
   formatTimeAgo,
+  formatUsdCompact,
   formatUsdCompactMicro,
   formatUsdPrice,
   toFiniteNumber,
@@ -268,6 +270,8 @@ export function PairDetailClient({
   const [tradesAt, setTradesAt] = useState<number | null>(null);
   // BUY/SELL masthead buttons re-seed the swap widget's direction.
   const [swapSide, setSwapSide] = useState<"buy" | "sell">("buy");
+  // Masthead "Share" action (Wave 6 share cards).
+  const [shareOpen, setShareOpen] = useState(false);
   const swapPanelRef = useRef<HTMLDivElement>(null);
 
   const tradesFirstLoad = useRef(true);
@@ -725,6 +729,24 @@ export function PairDetailClient({
       : change24h;
   const mastheadDelta = deltaCell(masthead24hPct);
 
+  // Share-card stats — real data only: a window the backend hasn't produced
+  // is omitted from the card, never faked (the grid just narrows).
+  const shareStats = useMemo(() => {
+    const out: Array<{ label: string; value: string }> = [];
+    const tvl = toFiniteNumber(pool.tvl_usd);
+    if (tvl != null && tvl > 0) out.push({ label: "TVL", value: formatUsdCompact(tvl) });
+    const vol24 = stats?.windows?.h24?.volumeUsd;
+    if (vol24 != null && Number.isFinite(vol24) && vol24 > 0) {
+      out.push({ label: "24h volume", value: formatUsdCompact(vol24) });
+    }
+    const txns24 = stats?.windows?.h24?.txns;
+    if (txns24 != null && Number.isFinite(txns24) && txns24 > 0) {
+      out.push({ label: "24h trades", value: formatNumber(txns24) });
+    }
+    if (feePct !== null) out.push({ label: "Fee", value: `${feePct}%` });
+    return out;
+  }, [pool.tvl_usd, stats, feePct]);
+
   // Swap prefill target: the token being viewed. Prefer the explicit page
   // token (token pages), then the displayed base token's resolved contract,
   // then the raw base asset id — first valid wins.
@@ -805,6 +827,23 @@ export function PairDetailClient({
         </svg>
         <span>Create alert</span>
       </Link>
+      {/* Share card (Wave 6) — the masthead's marketing artifact. */}
+      <button
+        type="button"
+        onClick={() => setShareOpen(true)}
+        className="inline-flex h-6 items-center gap-1 rounded border border-border bg-card/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-foreground/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        title={`Share a ${symbol0} / ${symbol1} card`}
+        aria-haspopup="dialog"
+        aria-expanded={shareOpen}
+      >
+        <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="18" cy="5" r="3" />
+          <circle cx="6" cy="12" r="3" />
+          <circle cx="18" cy="19" r="3" />
+          <path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4" />
+        </svg>
+        <span>Share</span>
+      </button>
       {pool.pool_hash && (
         <CopyBtn text={pool.pool_hash} label={`Pool ${pool.pool_hash.slice(0, 8)}…`} />
       )}
@@ -926,6 +965,24 @@ export function PairDetailClient({
               </button>
             </div>
           </div>
+
+          {/* Share card modal (L3, portaled): the masthead numbers as a
+              marketing artifact. Token accent passed through — the portal
+              can't inherit this wrapper's inline var. */}
+          {shareOpen ? (
+            <ShareCardDialog
+              baseSymbol={symbol0}
+              quoteSymbol={symbol1}
+              priceText={spotUsd != null ? formatUsdPrice(spotUsd) : EM_DASH}
+              deltaText={mastheadDelta.text}
+              deltaDirection={mastheadDelta.direction}
+              deltaMultiplier={mastheadDelta.multiplier}
+              stats={shareStats}
+              poolAddress={poolAddress}
+              tokenAccent={tokenAccent}
+              onClose={() => setShareOpen(false)}
+            />
+          ) : null}
         </>
       )}
 
@@ -989,7 +1046,7 @@ export function PairDetailClient({
                         : `rgl-no-drag ml-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                             overviewHidden
                               ? "text-muted-foreground/70 hover:bg-muted hover:text-foreground"
-                              : "bg-primary/15 text-primary hover:bg-primary/25"
+                              : "bg-primary/[0.10] text-primary hover:bg-primary/[0.12]"
                           }`
                     }
                     title={overviewHidden ? "Show token info" : "Hide token info"}
@@ -1121,7 +1178,7 @@ export function PairDetailClient({
           {/* Horizontal drag handle (not shown when stacked) */}
           <div
             ref={hDragRef}
-            className={`${stacked || overviewHidden ? "hidden" : "hidden lg:flex"} w-2 cursor-col-resize items-center justify-center hover:bg-primary/20 transition-colors`}
+            className={`${stacked || overviewHidden ? "hidden" : "hidden lg:flex"} w-2 cursor-col-resize items-center justify-center hover:bg-primary/[0.12] transition-colors`}
             title="Drag to resize horizontally"
           >
             <div className="h-10 w-[2px] rounded-full bg-muted-foreground/30" />

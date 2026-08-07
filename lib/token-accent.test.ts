@@ -63,12 +63,13 @@ const themes = seedIds()
   .filter((t): t is { id: string; hues: MarketHues } => t.hues != null);
 
 describe("accentGuard across every emitted theme", () => {
-  it("covers all 15 emitted themes (parked seeds excluded)", () => {
-    expect(themes.length).toBeGreaterThanOrEqual(15);
-    // Every skipped seed must be a known parked one, never a parse failure.
+  it("covers every emitted theme (no seed skipped)", () => {
+    // Wave 6: daybreak shipped (light polarity), so no seed is parked any
+    // more — every seed must emit, and a skip can only be a parse failure.
+    expect(themes.length).toBeGreaterThanOrEqual(16);
     const emitted = new Set(themes.map((t) => t.id));
     const skipped = seedIds().filter((id) => !emitted.has(id));
-    expect(skipped).toEqual(["daybreak"]);
+    expect(skipped).toEqual([]);
   });
 
   for (const { id, hues } of themes) {

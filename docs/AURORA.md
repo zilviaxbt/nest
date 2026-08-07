@@ -290,3 +290,41 @@ GLOBAL DEFINITION OF DONE — a surface (and finally the program) ships only whe
 10. BRAND: bowl-mark only in absence; egg-dots only as status/rank/progress instruments; round shapes only on market objects and the mobile Swap CTA; the loud/calm classification recorded for every route (MARKETS/INTEL = loud data on solid calm chrome; DESK = calm translucent; landing = showroom).
 11. REGRESSION: per-wave screenshot diffs across the 4 reference themes (midnight-amber, phosphor, kingfisher, obsidian) + Daybreak from Wave 6; the Command Deck's 11s demos, squiggle, and section structure byte-stable except the four sanctioned moves; Lighthouse accessibility ≥95 on landing/screener/pair at program close.
 12. THE OWNER'S LAW, testable: no pulsing dots, no glow soup, no generic SaaS cards — every animated pixel either carries information or acknowledges a user action exactly once; excitement is emitted by data, never by decoration.
+
+## Program log (close-out — final QA, 2026-08-07)
+
+### Waves → commits (branch redesign/aurora, base master 469a5c9)
+- 0c6776b — Aurora: the design constitution (this document)
+- a5c4747 — Wave 0: foundations (generator + seeds, market/chart tokens, Clash load, density/surface plumbing, motion sweep, CI gates) · 5370bc4 cleanup
+- de4e9e5 — Wave 1: Markets Core
+- f33b591 — Wave 2: Pair/Token Detail + design rulings
+- 4a510a2 — Wave 3: The Desk
+- 259c0b5 — Wave 4: Intel
+- 55ed6b7 — Wave 5: System
+- Wave 6 (Landing harmony · Daybreak + system-auto · P2 features · debt closure) — in working tree at QA time; commits after this log lands.
+
+### Rulings made along the way (all documented at their site of effect)
+- TOKEN-ACCENT SURFACES (Wave 2): the flood is three pair-page surfaces + widget context chips; the ghost watermark and the BUY-ring were DROPPED — identity colors identity, never decoration or direction (recorded in "Data-viz rules" → TOKEN-ACCENT GUARDRAILS).
+- VAULT INK (Wave 2, themes/seeds/vault.json): oxblood negative raised L 52→58 so the fixed SELL ink hsl(356 80% 8%) clears 4.5:1 on the fill (4.74:1); hue+sat keep the oxblood identity. Hand primary-foreground pinned on the gold-leaf fill (ΔEok 0.083 fidelity override).
+- KINGFISHER PIN (themes/seeds/kingfisher.json): the 356→8° negative collision guard MISFIRES for a brand at 24° — it slides negative toward brand and into the heat band — so negative is pinned to the hand rose-red 353 82% 58% (31° from brand, 159° from positive); negative-text/destructive re-derive from the pin. Plus the known cool-hued muted-foreground fidelity override.
+- PHOSPHOR PRECEDENT: positive PINNED 120 90% 50% (green IS the identity) — the template for every "pin is a decision, not a guard failure" override since, including Daybreak's.
+- DAYBREAK DEUTERANOPIA PIN (Wave 6, themes/seeds/daybreak.json): light-polarity formula tiers collapse to deutan ΔL(ok) 0.018 (Brettel); negative-text pinned 4 74% 30% restores 0.083 (floor 0.06) at 9.68:1 on card. Brand seed darkened 48%→38% L for 1.4.11 (3.33:1 vs bg), which also makes gold=brand pass on card (3.52:1).
+- NEON-ORCHID INK: brandInk="light" accepted as a documented warning (2.73:1 on primary) — fidelity to the theme's shipped light-ink identity.
+- ALERTS ENTRY (Wave 3, app/pair PairDetailClient): "created inline from any pair row's context menu" adapted — PairTable has no hover-action/context-menu affordance, so inline creation lives on the pair masthead chips, prefiling the Alerts Center picker via /notifications?create=<pool>.
+- ROOST-IN-EARN (Wave 5, lib/nav-zones.ts): The Roost lives in EARN, not MARKETS — the ranked room sits with the earn surfaces; MARKETS stays a pure data zone.
+- MOBILE BAR COMPOSITION (Wave 5, components/layout/Sidebar.tsx): five slots are concrete flagships — Screener · My Nest · Swap (the one round 44px CTA) · Explorer · More (opens the palette sheet) — not zone tabs; the bar shows <md and the sidebar ≥md, so the sm–md range is covered (no dead zone; the spec's <lg boundary moved to <md).
+- SHOWROOM EXCEPTION FAMILY (Waves 5–6, scripts/aurora-lint.mjs): CommandDeckHero's ambient primary wash and TabGraveyard's live-tab underglow join .landing-cta-primary as the marketing-only shadow exceptions; chain-brand glyph fills (Wave 3) and Nest Maps node/edge palettes (Wave 4) are sanctioned data-voice color, not chrome.
+- WAVE 6 LANDING MOVES (the only deck changes, verified byte-level at close): deck-marquee (the StatusRail ticker's own 40s loop) deleted in favor of the real Tape; deck-swap-best-row's ring box-shadow became the inset heat edge. Every percent mark, duration, easing, and 11s registration is byte-identical to Wave 5; the squiggle is untouched.
+
+### Close-out QA fixes (this audit)
+- lib/workspaces.ts hardening: extraCharts validated against the known chart vocabulary (deduped, order kept) — an imported #ws= payload could previously carry up to 40 arbitrary ids that applyWorkspaceToBoard would mount as 40 chart widgets; "__proto__"/"constructor"/"prototype" breakpoint keys now reject as shape errors (a naive re-key would silently re-parent the layouts object). +7 adversarial import tests.
+- app/pair PairDetailClient: two pre-Aurora tint overages brought under the 0.12 chrome cap (bg-primary/15→[0.10], hover /25 and /20→[0.12]).
+- Tailwind ambiguity warnings zeroed: duration-[120ms]/duration-[2980ms] → [transition-duration:...] (tailwindcss-animate registers a competing duration-* matcher; emitted CSS unchanged).
+- The last three scheduled shadow-gate allowlist entries BURNED (their waves had passed): components/ui/card.tsx dropped shadow-sm (light comes from lightness); components/ui/dialog.tsx adopted the L3 recipe (popover ground, the sanctioned shadow literal, backdrop /60, lg radii, square close button); components/home/LatestTradeWidget.tsx swapped its hover glow + scale for the border-sharpen grammar (transition-colors, hover:border-foreground/25). SHADOW_ALLOW now holds only the two Wave-4 maps-mechanics sanctions. Residue reported, not fixed: dialog.tsx still animates via tailwindcss-animate's ungated one-shot enter/exit classes rather than the gated modal-in/out CSS pattern.
+
+### OPEN items at program close
+- Mobile zone-sheets: DEFERRED — the bar links flagships directly; per-zone bottom sheets (rounded-t-lg, grab handle) remain unbuilt.
+- Keyboard layer (P2): unbuilt AND unscheduled — no wave ever carried it. ⌘K and ⌘1–9 exist; J/K row focus, "?" overlay, W watchlist, S swap do not. Acceptance criterion 8 is PARTIAL until it lands or is descoped by ruling.
+- Lighthouse a11y ≥95 (landing/screener/pair): not re-run in the close-out environment (no browser); last asserted per-wave. Needs one CI/manual run to stamp criterion 11.
+- Logo-derived token accent: explicitly deferred by the constitution (v1 is symbol-hash only) — unchanged.
+- MyNestClient's own prefs-read path caps extraCharts at 3 but does not dedupe/vocabulary-filter (self-inflicted hand-edited-storage only; the shared-URL vector is closed at the module).

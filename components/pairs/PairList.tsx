@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState, useMemo } from "react";
-import { PairTable } from "./PairTable";
+import { PairTable, poolFavoriteKey } from "./PairTable";
 import { markPairListFetched } from "./pair-list-feed";
 import { sortPools, type PoolSortBy } from "@/lib/sort-pools";
+import { useFavorites } from "@/lib/hooks/useFavorites";
 import type { Pool } from "@/lib/types";
 
 type ViewMode = "rollup" | "pools";
@@ -32,6 +33,14 @@ type PairListProps = {
    * widget so its data-age tick counts a live feed. Ignored with externalPools.
    */
   refreshMs?: number;
+  /**
+   * Pin favorited rows above the rest, each group keeping the chosen sort.
+   * Applied only when favorites exist, so an unstarred board is untouched.
+   * Opt-in (the My Nest Live DEX Tokens widget) — this is how First Flight's
+   * starred tokens shape the board (docs/AURORA.md → First Flight onboarding:
+   * "assembling the user's initial My Nest").
+   */
+  favoritesFirst?: boolean;
 };
 
 const SORT_OPTIONS: { key: PoolSortBy; label: string }[] = [
@@ -57,6 +66,7 @@ export function PairList({
   externalError,
   lockView,
   refreshMs,
+  favoritesFirst = false,
 }: PairListProps) {
   const [pools, setPools] = useState<Pool[]>(externalPools ?? []);
   const [loading, setLoading] = useState(externalPools == null);
@@ -66,6 +76,9 @@ export function PairList({
   // Bumped by the silent-refresh interval; data updates SNAP (motion table) —
   // no skeleton, no row animation.
   const [refreshTick, setRefreshTick] = useState(0);
+  // Live favorites (localStorage-synced) for the opt-in favorites-first
+  // partition — starring anywhere reorders here on the same tick.
+  const { favorites } = useFavorites();
   const useExternal = externalPools != null;
   // Tracks whether the CURRENT query params already delivered rows, so a
   // background refresh never flashes the skeleton over live data.
@@ -121,9 +134,16 @@ export function PairList({
   }, [refreshMs, useExternal]);
 
   const sortedPools = useMemo(() => {
-    const sorted = sortPools(pools, sortBy);
+    let sorted = sortPools(pools, sortBy);
+    if (favoritesFirst && favorites.size > 0) {
+      // Stable partition: starred rows lead, both groups keep the chosen
+      // sort. Keyed exactly as the star column stores them (poolFavoriteKey).
+      const isFav = (p: Pool) =>
+        favorites.has(poolFavoriteKey(p, viewMode === "rollup"));
+      sorted = [...sorted.filter(isFav), ...sorted.filter((p) => !isFav(p))];
+    }
     return displayLimit != null ? sorted.slice(0, displayLimit) : sorted;
-  }, [pools, sortBy, displayLimit]);
+  }, [pools, sortBy, displayLimit, favoritesFirst, favorites, viewMode]);
 
   const toggleVisible = showViewToggle && !lockView;
 

@@ -1,3 +1,4 @@
+import { RoostStrip } from "@/components/landing/RoostStrip";
 import { SectionKicker } from "@/components/landing/SectionKicker";
 import {
   formatStatCount,
@@ -13,7 +14,9 @@ type Cell = {
 
 /**
  * "04 / INSTRUMENTATION" — live proof row. Real counts or an honest
- * "SYNCING" state; never invented totals.
+ * "SYNCING" state; never invented totals. Below the counters, the RoostStrip
+ * client island shows the live top-3 movers from the shared pools cache
+ * (Wave 6: "ProofRow gains the live Roost strip").
  */
 export function ProofRow({ live }: { live: LandingStats | null }) {
   const count = (n: number | undefined, sublabel: string): Pick<Cell, "value" | "valueClass" | "sublabel"> =>
@@ -58,6 +61,7 @@ export function ProofRow({ live }: { live: LandingStats | null }) {
             </div>
           ))}
         </div>
+        <RoostStrip />
       </div>
     </section>
   );

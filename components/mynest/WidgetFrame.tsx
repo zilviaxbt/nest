@@ -32,6 +32,12 @@ export type { WidgetFeedSpec };
  * --spark). Reduced motion: a 2px heat-edge tick appears and clears with no
  * transition (.widget-spark-edge).
  *
+ * Focused-pair broadcast (Wave 6): when the board marks this widget focused
+ * (⌘1–9 / palette), the frame carries the inset heat edge on its left border
+ * — the platform's one emphasis gesture. Depth means attention, never
+ * decoration; the edge composes with the maximized L3 shadow via the
+ * --tw-shadow var so neither clobbers the other.
+ *
  * Maximized = L3: solid bg-card, the system's only drop shadow, the existing
  * fixed-inset overlay with the one sanctioned blur; Esc always closes.
  */
@@ -80,6 +86,7 @@ export function WidgetFrame({
   feed,
   actions,
   contextChip,
+  focused = false,
 }: {
   title: string;
   children: ReactNode;
@@ -95,6 +102,11 @@ export function WidgetFrame({
    * permitted in chrome.
    */
   contextChip?: ReactNode;
+  /**
+   * Board focus (focused-pair broadcast): the frame carries the left heat
+   * edge. Purely visual — focus state lives with the board client.
+   */
+  focused?: boolean;
 }) {
   const [maximized, setMaximized] = useState(false);
   const [flashSeq, setFlashSeq] = useState(0);
@@ -154,11 +166,12 @@ export function WidgetFrame({
         />
       ) : null}
       <section
+        data-desk-focused={focused || undefined}
         className={`flex h-full w-full flex-col overflow-hidden rounded-lg border border-border ${
           maximized
             ? "fixed inset-3 z-[60] bg-card shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] sm:inset-6"
             : "relative bg-card/72"
-        }${edgeTick ? " widget-spark-edge" : ""}`}
+        }${focused ? " heat-edge-primary" : ""}${edgeTick ? " widget-spark-edge" : ""}`}
       >
         {flashSeq > 0 ? (
           <div

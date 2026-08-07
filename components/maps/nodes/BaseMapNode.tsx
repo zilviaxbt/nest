@@ -125,7 +125,11 @@ function BaseMapNode({ data }: NodeProps) {
         style={{
           width: size,
           height: size,
-          background: `radial-gradient(circle at 35% 30%, ${accent}55 0%, ${accent}18 45%, hsl(222 30% 8% / 0.85) 100%)`,
+          // Outer stop is the node's GROUND, not palette voice — it follows
+          // the canvas (GraphCanvas gradients --background → --card), so CORE
+          // themes read through. Was the old hard-coded navy `222 30% 8%`
+          // (Wave 6 debt closure; the accent/glow palette stays verbatim).
+          background: `radial-gradient(circle at 35% 30%, ${accent}55 0%, ${accent}18 45%, hsl(var(--card) / 0.85) 100%)`,
           border: `${dashed ? "1.5px dashed" : "1.5px solid"} ${
             isSelected || isHovered || inBundleHighlight ? accent : `${accent}66`
           }`,

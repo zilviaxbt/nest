@@ -7,8 +7,9 @@ import { cn } from "@/lib/utils";
 
 /**
  * Gear button + popover for transaction settings, on the component grammar:
- * the panel is an L2 surface (solid bg-popover, 1px hairline, no shadow —
- * dark themes never cast), the slippage field is a grammar input (bg-input,
+ * the panel is an L2 surface (solid bg-popover, 1px hairline; dark themes
+ * never cast — l2-cast shades only under light-polarity themes), the
+ * slippage field is a grammar input (bg-input,
  * mono numerics, focus ring), and Auto is a segmented-style toggle (active =
  * bg-secondary). Slippage is expressed to the user as a percentage (e.g.
  * 0.5%) while remaining basis points internally.
@@ -75,7 +76,7 @@ export function SwapSettingsPopover({
           id={panelId}
           role="dialog"
           aria-label="Transaction settings"
-          className="absolute right-0 top-full z-20 mt-2 w-64 rounded border border-border bg-popover p-3 motion-safe:animate-in motion-safe:fade-in-0 motion-safe:slide-in-from-top-1"
+          className="l2-cast absolute right-0 top-full z-20 mt-2 w-64 rounded border border-border bg-popover p-3 motion-safe:animate-in motion-safe:fade-in-0 motion-safe:slide-in-from-top-1"
         >
           <p className="mb-2 text-[13px] font-semibold text-foreground">Max slippage</p>
           <div className="flex items-center gap-2">

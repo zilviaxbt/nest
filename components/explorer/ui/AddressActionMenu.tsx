@@ -68,7 +68,7 @@ export function AddressActionMenu({
     <div
       id={menuId}
       role="menu"
-      className="animate-dropdown-in min-w-[148px] overflow-hidden rounded border border-border bg-popover p-1"
+      className="l2-cast animate-dropdown-in min-w-[148px] overflow-hidden rounded border border-border bg-popover p-1"
     >
       <Link
         href={infoHref}

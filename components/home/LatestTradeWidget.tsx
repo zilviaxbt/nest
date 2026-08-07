@@ -127,7 +127,7 @@ export function LatestTradeWidget() {
               isNew ? "animate-trade-flash" : ""
             }`}
           >
-            <span className={`text-[10px] font-bold shrink-0 ${isBuy ? "text-green-400" : "text-red-400"}`}>
+            <span className={`text-[10px] font-bold shrink-0 ${isBuy ? "text-positive-text" : "text-negative-text"}`}>
               {isBuy ? "Buy" : "Sell"}
             </span>
             <TokenImg image={img0 as string | null} name={sym0} />
@@ -149,16 +149,14 @@ export function LatestTradeWidget() {
         const chip = poolName ? (
           <Link
             href={`/pair/${encodePoolNameForUrl(poolName)}`}
-            className="flex items-center px-2 py-1 rounded-md shrink-0 transition-all duration-200
-              bg-white/[0.025] border border-white/[0.04]
-              hover:bg-primary/[0.1] hover:border-primary/30
-              hover:shadow-[0_0_18px_hsl(45,96%,50%,0.35),0_0_40px_hsl(45,96%,50%,0.12)]
-              hover:scale-[1.04]"
+            className="flex items-center px-2 py-1 rounded-md shrink-0 transition-colors duration-150
+              bg-card/60 border border-border/60
+              hover:bg-primary/[0.1] hover:border-foreground/25"
           >
             {chipContent}
           </Link>
         ) : (
-          <div className="flex items-center px-2 py-1 rounded-md shrink-0 bg-white/[0.025] border border-white/[0.04]">
+          <div className="flex items-center px-2 py-1 rounded-md shrink-0 bg-card/60 border border-border/60">
             {chipContent}
           </div>
         );

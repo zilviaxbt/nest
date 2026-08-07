@@ -7,7 +7,7 @@ import { explorerFlags } from "@/lib/explorer/flags";
 import { formatAmount, formatNumber, shortenAddress, shortenHash } from "@/lib/explorer/format";
 import type { NftCollectionDetail, NftTransferDto, Paginated, TokenDetail } from "@/lib/explorer/types";
 import { SectionCard, ErrorState, StatCard, CursorPager, DetailRow } from "@/components/explorer/ui/primitives";
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
@@ -96,7 +96,7 @@ export default async function TokenPage({
             </div>
             <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
               <span className="break-all">{token.address}</span>
-              <CopyButton value={token.address} />
+              <CopyAckButton variant="quiet" value={token.address} />
             </p>
             {token.labels.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">{token.labels.map((l) => <LabelChip key={l.name} label={l} />)}</div>}
           </div>
@@ -254,7 +254,7 @@ function NftCollectionView({
             </div>
             <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
               <span className="break-all">{collection.contract}</span>
-              <CopyButton value={collection.contract} />
+              <CopyAckButton variant="quiet" value={collection.contract} />
             </p>
             {labels.length > 0 && <div className="mt-2 flex flex-wrap gap-1.5">{labels.map((l) => <LabelChip key={l.name} label={l} />)}</div>}
           </div>

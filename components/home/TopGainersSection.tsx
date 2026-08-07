@@ -34,7 +34,7 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
   return (
     <Link
       href={`/pair/${entry.poolAddress}`}
-      className="group relative flex flex-col rounded-xl overflow-hidden border border-white/[0.06] hover:border-primary/60 bg-gradient-to-b from-white/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-white/[0.06]"
+      className="group relative flex flex-col rounded-xl overflow-hidden border border-border/60 hover:border-primary/60 bg-gradient-to-b from-foreground/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-foreground/[0.06]"
       style={{ transition: "all 0.2s, box-shadow 0.2s" }}
       onMouseEnter={(e) => {
         e.currentTarget.style.boxShadow =
@@ -44,8 +44,9 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
         e.currentTarget.style.boxShadow = "none";
       }}
     >
-      {/* Rank badge */}
-      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-black/60 backdrop-blur text-[8px] font-bold text-white/60">
+      {/* Rank readout rides the image on its own solid L2 ground (theme-true
+          in both polarities — a literal black/white pairing is not). */}
+      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-popover/85 text-[8px] font-bold text-muted-foreground">
         {rank}
       </div>
 
@@ -71,8 +72,8 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
 
         {/* Change pill */}
         <div className="absolute top-1.5 right-1.5">
-          <span className={`text-[7px] font-semibold px-1 py-[1px] rounded-full backdrop-blur ${
-            isGainer ? "bg-emerald-500/20 text-emerald-300" : "bg-red-500/20 text-red-300"
+          <span className={`text-[7px] font-semibold px-1 py-[1px] rounded-full bg-popover/85 ${
+            isGainer ? "text-positive-text" : "text-negative-text"
           }`}>
             {formatPercentCompact(entry.change24h)}
           </span>
@@ -80,7 +81,9 @@ function TokenCard({ entry, rank }: { entry: TokenChangeEntry; rank: number }) {
 
         {/* Bottom overlay */}
         <div className="absolute bottom-0 left-0 right-0 px-2 pb-1.5 pt-5">
-          <div className="text-[11px] font-bold text-white group-hover:text-primary transition-colors truncate leading-tight">
+          {/* Scrim-anchored white ink (see HotPairsSection) — hover recolor
+              dropped so a light theme's dark primary never sinks into it. */}
+          <div className="text-[11px] font-bold text-white transition-colors truncate leading-tight">
             ${entry.symbol}
           </div>
           <div className="text-[8px] text-white/50 tabular-nums leading-tight">

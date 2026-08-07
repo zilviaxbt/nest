@@ -53,16 +53,18 @@ export function OneBasketCta() {
           <p className="mx-auto mt-4 max-w-md text-muted-foreground">
             Six tools. One login. Zero tabs.
           </p>
+          {/* Button grammar, lg size; the primary keeps .landing-cta-primary —
+              the documented marketing-only shadow exception (globals.css). */}
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
             <Link
               href="/screener"
-              className="landing-cta-primary inline-flex items-center justify-center rounded-lg px-8 py-3.5 text-sm font-semibold text-primary-foreground"
+              className="landing-cta-primary inline-flex h-11 items-center justify-center rounded px-6 text-[14px] font-semibold text-primary-foreground active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
             >
-              Open App
+              Open app
             </Link>
             <Link
               href="/explorer"
-              className="inline-flex items-center justify-center rounded-lg border border-border px-8 py-3.5 text-sm font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+              className="inline-flex h-11 items-center justify-center rounded border border-border bg-secondary/50 px-6 text-[14px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
             >
               Explore the chain first
             </Link>

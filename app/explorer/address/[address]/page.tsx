@@ -8,7 +8,7 @@ import { addressPageTitle } from "@/lib/explorer/profile-display";
 import { getProfile } from "@/lib/profile/store";
 import type { PublicProfile } from "@/lib/profile/types";
 import { SectionCard, ErrorState } from "@/components/explorer/ui/primitives";
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { Tabs } from "@/components/explorer/ui/Tabs";
 import { TransactionTable, TransferTable } from "@/components/explorer/tables";
 import { CounterpartyTable } from "@/components/explorer/CounterpartyTable";
@@ -88,7 +88,7 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
             <h1 className="text-[20px] font-semibold leading-tight text-foreground">{profile?.displayName ?? detail.displayName ?? (detail.isContract ? "Contract" : "Wallet")}</h1>
             <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
               <span className="break-all">{detail.address}</span>
-              <CopyButton value={detail.address} />
+              <CopyAckButton variant="quiet" value={detail.address} />
             </p>
           </div>
         </div>

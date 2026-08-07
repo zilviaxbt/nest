@@ -2,12 +2,38 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Users } from "lucide-react";
 import {
   WidgetManager,
   type WidgetCatalogEntry,
 } from "@/components/mynest/WidgetManager";
+import { toast } from "@/components/ui/Toaster";
+import {
+  onFocusChart,
+  onPairBroadcast,
+  parseChartHotkey,
+  setFocusableCharts,
+} from "@/lib/pair-broadcast";
+import {
+  MYNEST_LAYOUT_STORAGE_KEY,
+  applyWorkspaceLayouts,
+  deleteWorkspace,
+  getWorkspacesServerSnapshot,
+  getWorkspacesSnapshot,
+  importWorkspaceFromHash,
+  readStoredLayouts,
+  saveWorkspace,
+  subscribeWorkspaces,
+  type Workspace,
+  type WorkspaceImportReason,
+} from "@/lib/workspaces";
 import { NestfolioHoldingsWidget } from "@/components/mynest/NestfolioHoldingsWidget";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
 import {
@@ -134,12 +160,32 @@ const DEFAULT_LAYOUT: WidgetLayout[] = [
   { i: "live-dex-tokens", x: 0, y: 51, w: 8, h: 13, minW: 3, minH: 6 },
 ];
 
+/** Toast copy for the typed workspace-import rejections (lib/workspaces). */
+const IMPORT_REASON_COPY: Record<WorkspaceImportReason, string> = {
+  "too-large": "That workspace link is larger than any real board could be.",
+  encoding: "That workspace link is damaged and couldn't be decoded.",
+  version: "That workspace was exported by a newer version of Nest.",
+  shape: "That workspace link didn't validate as a board.",
+  full: "Your workspace list is full — delete one and try the link again.",
+};
+
 /**
  * "My Nest" dashboard. A composable set of modular widgets on a tiling grid.
  * Toggle the top-right lock to enter arrange mode, then drag widgets anywhere
  * or resize them from their edges; the rest reflow to fill freed space.
  *
  * Heavy chart/swap/grid bundles load after first paint via dynamic imports.
+ *
+ * Wave 6 board mechanics owned here:
+ *  - WORKSPACES: named layout+prefs presets (lib/workspaces). Applying one
+ *    writes the grid's storage key and remounts the grid (boardRevision) so
+ *    it re-reads in one settle; saving captures the stored layouts plus the
+ *    widget prefs this client already owns. /my-nest#ws=… imports on mount.
+ *  - FOCUSED-PAIR BROADCAST: ⌘/Ctrl+1–9 (or the palette's "> focus chart N")
+ *    focuses the Nth visible chart widget; the focused chart announces its
+ *    pair (lib/pair-broadcast) and the swap widget reseeds its ticket from
+ *    the announcement. Repeating the shortcut on the focused chart clears
+ *    focus. Absent the shortcut, nothing changes.
  */
 export function MyNestClient({
   initialTokenIn,
@@ -152,6 +198,15 @@ export function MyNestClient({
   const [extraCharts, setExtraCharts] = useState<string[]>([]);
   const [liveFeedRows, setLiveFeedRows] = useState<LiveFeedRows>(10);
   const [prefsReady, setPrefsReady] = useState(false);
+  /** Bumped when a workspace is applied — remounts the grid to re-read storage. */
+  const [boardRevision, setBoardRevision] = useState(0);
+  /** The board-focused chart widget id, or null (the default: no mechanic). */
+  const [focusedChartId, setFocusedChartId] = useState<string | null>(null);
+  /** The last broadcast pair's token — reseeds the swap ticket when set. */
+  const [broadcastTokenOut, setBroadcastTokenOut] = useState<{
+    chainId: number;
+    address: string;
+  } | null>(null);
 
   useEffect(() => {
     try {
@@ -198,6 +253,153 @@ export function MyNestClient({
     }
   }, [hidden, extraCharts, liveFeedRows, prefsReady]);
 
+  /* ── Focused-pair broadcast (docs/AURORA.md → Widget chrome) ──────── */
+
+  // The ⌘N target list: the built-in chart plus extra charts, minus hidden —
+  // in board order, so ⌘1 is always the first visible chart.
+  const chartIds = useMemo(
+    () => ["chart", ...extraCharts].filter((id) => !hidden.includes(id)),
+    [extraCharts, hidden],
+  );
+
+  // Register the count so the palette's "> focus chart N" actions exist
+  // exactly while this board is mounted ("every control is real or absent").
+  useEffect(() => {
+    setFocusableCharts(chartIds.length);
+    return () => setFocusableCharts(0);
+  }, [chartIds.length]);
+
+  const focusChart = useCallback(
+    (index: number) => {
+      const id = chartIds[index - 1];
+      if (!id) return;
+      // Repeat on the focused chart = unfocus (the mechanic's off switch).
+      setFocusedChartId((prev) => (prev === id ? null : id));
+    },
+    [chartIds],
+  );
+
+  // ⌘/Ctrl+1–9. Only claimed when the Nth chart exists — otherwise the
+  // browser keeps its own digit shortcuts. (Some browsers reserve these at
+  // the OS level; the palette actions are the always-available path.)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const index = parseChartHotkey(e);
+      if (index == null || chartIds[index - 1] == null) return;
+      e.preventDefault();
+      focusChart(index);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [chartIds, focusChart]);
+
+  // Palette bridge: "> focus chart N" dispatches the same request.
+  useEffect(() => onFocusChart(focusChart), [focusChart]);
+
+  // The focused chart's announcement retargets the swap ticket. SwapClient's
+  // own "never clobber a manual pick" prefill rule applies unchanged.
+  useEffect(
+    () =>
+      onPairBroadcast((p) => {
+        if (p.tokenAddress) {
+          setBroadcastTokenOut({ chainId: p.chainId, address: p.tokenAddress });
+        }
+      }),
+    [],
+  );
+
+  // A hidden/removed chart cannot stay focused.
+  useEffect(() => {
+    if (focusedChartId && !chartIds.includes(focusedChartId)) {
+      setFocusedChartId(null);
+    }
+  }, [chartIds, focusedChartId]);
+
+  /* ── Workspaces (docs/AURORA.md → "New features" P2) ──────────────── */
+
+  const workspaces = useSyncExternalStore(
+    subscribeWorkspaces,
+    getWorkspacesSnapshot,
+    getWorkspacesServerSnapshot,
+  );
+
+  const applyWorkspaceToBoard = useCallback((ws: Workspace) => {
+    applyWorkspaceLayouts(MYNEST_LAYOUT_STORAGE_KEY, ws);
+    setHidden([...ws.widgets.hidden]);
+    setExtraCharts([...ws.widgets.extraCharts]);
+    setLiveFeedRows(
+      LIVE_FEED_ROW_OPTIONS.includes(ws.widgets.liveFeedRows as LiveFeedRows)
+        ? (ws.widgets.liveFeedRows as LiveFeedRows)
+        : 10,
+    );
+    setFocusedChartId(null);
+    setBoardRevision((r) => r + 1);
+    toast({
+      kind: "confirm",
+      label: "Workspace applied",
+      message: `“${ws.name}” is on the board.`,
+    });
+  }, []);
+
+  const saveCurrentWorkspace = useCallback(
+    (name: string): boolean => {
+      const ws = saveWorkspace(name, {
+        layouts: readStoredLayouts(MYNEST_LAYOUT_STORAGE_KEY),
+        widgets: { hidden, extraCharts, liveFeedRows },
+      });
+      if (ws) {
+        toast({
+          kind: "confirm",
+          label: "Workspace saved",
+          message: `“${ws.name}” now holds this board.`,
+        });
+        return true;
+      }
+      toast({
+        kind: "error",
+        label: "Save failed",
+        message: "The name or this board's layout didn't validate.",
+      });
+      return false;
+    },
+    [hidden, extraCharts, liveFeedRows],
+  );
+
+  const removeWorkspace = useCallback((ws: Workspace) => {
+    if (deleteWorkspace(ws.id)) {
+      toast({
+        kind: "info",
+        label: "Workspace deleted",
+        message: `“${ws.name}” was removed.`,
+      });
+    }
+  }, []);
+
+  // /my-nest#ws=<payload> — import once on mount, then strip the fragment so
+  // refresh/back never re-imports. Malformed payloads toast, never crash.
+  useEffect(() => {
+    const result = importWorkspaceFromHash(window.location.hash);
+    if (result == null) return;
+    window.history.replaceState(
+      null,
+      "",
+      window.location.pathname + window.location.search,
+    );
+    if (result.ok) {
+      toast({
+        kind: "confirm",
+        label: "Workspace imported",
+        message: `“${result.workspace.name}” was added to your workspaces.`,
+      });
+    } else {
+      toast({
+        kind: "error",
+        label: "Import rejected",
+        message: IMPORT_REASON_COPY[result.reason],
+      });
+    }
+  }, []);
+
   const toggleWidget = useCallback((id: string) => {
     setHidden((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
@@ -228,6 +430,8 @@ export function MyNestClient({
           defaultAssetId={DEFAULT_CHART_ASSET_ID}
           defaultSymbol={DEFAULT_CHART_SYMBOL}
           compact
+          widgetId="chart"
+          focused={focusedChartId === "chart"}
         />
       ),
     },
@@ -235,9 +439,12 @@ export function MyNestClient({
       id: "swap",
       node: (
         <div className="mynest-swap-cell flex h-full w-full flex-col overflow-y-auto">
+          {/* A focused chart's broadcast reseeds the ticket via the same
+              prefill contract token pages use; absent a broadcast the page
+              props pass through untouched. */}
           <SwapClient
             initialTokenIn={initialTokenIn}
-            initialTokenOut={initialTokenOut}
+            initialTokenOut={broadcastTokenOut ?? initialTokenOut}
           />
         </div>
       ),
@@ -324,7 +531,15 @@ export function MyNestClient({
             label: "pairs feed",
           }}
         >
-          <PairList limit={100} showSort refreshMs={LIVE_DEX_REFRESH_MS} />
+          {/* favoritesFirst: First Flight's starred tokens (and any star
+              toggled later) lead this board — the onboarding stars literally
+              shape My Nest (docs/AURORA.md → First Flight onboarding). */}
+          <PairList
+            limit={100}
+            showSort
+            refreshMs={LIVE_DEX_REFRESH_MS}
+            favoritesFirst
+          />
         </WidgetFrame>
       ),
     },
@@ -350,10 +565,19 @@ export function MyNestClient({
           defaultAssetId={DEFAULT_CHART_ASSET_ID}
           defaultSymbol={DEFAULT_CHART_SYMBOL}
           compact
+          widgetId={id}
+          focused={focusedChartId === id}
         />
       ),
     })),
-  ], [extraCharts, initialTokenIn, initialTokenOut, liveFeedRows]);
+  ], [
+    broadcastTokenOut,
+    extraCharts,
+    focusedChartId,
+    initialTokenIn,
+    initialTokenOut,
+    liveFeedRows,
+  ]);
 
   const widgets = useMemo(
     () => allWidgets.filter((w) => !hidden.includes(w.id)),
@@ -396,6 +620,10 @@ export function MyNestClient({
 
   return (
     <MyNestGrid
+      // Remount on workspace apply so the grid re-reads the storage key the
+      // apply just wrote — one settle, no live-grid resync fight.
+      key={`board-${boardRevision}`}
+      storageKey={MYNEST_LAYOUT_STORAGE_KEY}
       widgets={widgets}
       defaultLayout={defaultLayout}
       layoutRevision={liveFeedRows}
@@ -410,6 +638,10 @@ export function MyNestClient({
           onToggle={toggleWidget}
           onAddChart={addChart}
           onRemoveChart={removeChart}
+          workspaces={workspaces}
+          onApplyWorkspace={applyWorkspaceToBoard}
+          onSaveWorkspace={saveCurrentWorkspace}
+          onDeleteWorkspace={removeWorkspace}
         />
       }
     />

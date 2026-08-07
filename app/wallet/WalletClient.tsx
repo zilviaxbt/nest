@@ -10,12 +10,32 @@ import { useTokenImages } from "@/lib/token-image-cache";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { DensityToggle } from "@/components/layout/DensityToggle";
+import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
 const nativeSymbol =
   process.env.NEXT_PUBLIC_NATIVE_CURRENCY_SYMBOL || "ETH";
+
+/** One-shot page fetch per address; anything older than 2 minutes is honestly
+ * stale (same budget as the /defi one-shot page feed). */
+const BALANCES_BUDGET_MS = 120_000;
+
+/** Epoch ms of this page's last successful /api/wallet-balances payload — the
+ * module stamp read by the header data-age tick via getter (the DefiClient /
+ * LiquidityWidget pattern: stamp lives at the page's OWN fetch site, so the
+ * tick can never claim freshness the page didn't earn). */
+let walletBalancesLastFetchMs: number | null = null;
+
+function markWalletBalancesFetched() {
+  walletBalancesLastFetchMs = Date.now();
+}
+
+export function getWalletBalancesLastFetch(): number | null {
+  return walletBalancesLastFetchMs;
+}
 
 /* ===============================================================
    Shared helpers & icons
@@ -42,37 +62,6 @@ function WalletIcon({ src, name, size = 32 }: { src: string; name: string; size?
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img src={src} alt={name} width={size} height={size} className="rounded-lg" />
-  );
-}
-
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* ignore */
-    }
-  };
-  return (
-    <button
-      onClick={handleCopy}
-      className="ml-2 shrink-0 rounded p-1 text-muted-foreground/40 transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px"
-      title="Copy to clipboard"
-    >
-      {copied ? (
-        <svg className="h-3.5 w-3.5 text-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-          <polyline points="20 6 9 17 4 12" />
-        </svg>
-      ) : (
-        <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-          <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1" />
-        </svg>
-      )}
-    </button>
   );
 }
 
@@ -520,6 +509,7 @@ function PortfolioChartStandalone({ address }: { address: string }) {
           const balances: BalanceEntry[] = Array.isArray(balData.balances)
             ? balData.balances
             : [];
+          if (Array.isArray(balData.balances)) markWalletBalancesFetched();
           setLiveValue(
             balances.reduce((s, b) => s + (b.valueUsd ?? 0), 0)
           );
@@ -788,7 +778,10 @@ function PortfolioSection({ address }: { address: string }) {
       ]);
       if (balRes.ok) {
         const data = await balRes.json();
-        if (Array.isArray(data.balances)) setBalances(data.balances);
+        if (Array.isArray(data.balances)) {
+          setBalances(data.balances);
+          markWalletBalancesFetched();
+        }
       }
       if (pnlRes.ok) {
         const data = await pnlRes.json();
@@ -1753,6 +1746,14 @@ export default function WalletClient() {
             is a DESK surface — panels stay translucent; only the Holdings
             table below sits on solid card. */}
         <PageHeader breadcrumb={["Desk", "Nestfolio"]}>
+          {/* Data-age tick off this page's own /api/wallet-balances stamp —
+              one-shot fetch, so the tick honestly counts up from page load
+              (trust chrome: the counting tick IS the liveness proof). */}
+          <WidgetDataAge
+            getLastUpdated={getWalletBalancesLastFetch}
+            budgetMs={BALANCES_BUDGET_MS}
+            label="balances feed"
+          />
           <DensityToggle />
         </PageHeader>
 
@@ -1804,7 +1805,14 @@ export default function WalletClient() {
           <span className="text-[11px] font-mono font-semibold text-foreground truncate select-all">
             {address}
           </span>
-          <CopyButton text={address} />
+          {/* Canonical copy-ack (Wave 6 consolidation) — className preserves
+              this bar's exact pre-consolidation look. */}
+          <CopyAckButton
+            value={address}
+            label="Copy wallet address"
+            variant="quiet"
+            className="ml-2 p-1 text-muted-foreground/40 hover:bg-muted/50 active:translate-y-px"
+          />
         </div>
 
         {/* -- Portfolio Value Chart (full width) -- */}

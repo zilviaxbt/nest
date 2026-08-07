@@ -646,6 +646,47 @@
     --chart-6: 330 75% 60%;
   }
   /* @theme:obsidian:end */
+
+  /* @theme:daybreak:begin */
+  /* GENERATED from themes/seeds/daybreak.json — do not hand-edit. Regenerate: npm run themes */
+  [data-theme="daybreak"] {
+    --background: 40 33% 97%;
+    --foreground: 28 16% 13%;
+    --card: 0 0% 100%;
+    --card-foreground: 28 16% 13%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 28 16% 13%;
+    --primary: 38 96% 38%;
+    --primary-foreground: 22 99.5% 0.9%;
+    --secondary: 38 11.5% 90.4%;
+    --secondary-foreground: 28 16% 13%;
+    --muted: 39 15.6% 93.2%;
+    --muted-foreground: 30 4.7% 40.1%;
+    --accent: 38 11.5% 90.4%;
+    --accent-foreground: 28 16% 13%;
+    --destructive: 4 74% 44%; /* negative family, own token */
+    --success: 142 71% 45%;
+    --border: 36 7.6% 83.8%;
+    --input: 39 15.6% 93.2%;
+    --ring: 38 96% 38%;
+    --sidebar: 39 17.8% 94.1%;
+    --gold: 38 96% 38%;
+    --graph-edge: 31 3.8% 55.1%;
+    --positive: 152 65% 33%;
+    --positive-text: 152 66.9% 27.3%;
+    --negative: 4 74% 44%;
+    --negative-text: 4 74% 30%; /* override: deuteranopia separation (validation 9): the light-polarity formula tiers collapse to ΔL(ok) 0.018 under Brettel simulation; pinning L 36.7→30 restores ΔL 0.083 (≥ 0.06) at 9.68:1 on card — hue+sat keep Aviary's red identity */
+    --heat: 32 92% 54%;
+    --spark: 38 96% 38%;
+    --shadow-color: 28 16.2% 12.9%;
+    --chart-1: var(--primary);
+    --chart-2: var(--graph-edge);
+    --chart-3: 199 80% 55%;
+    --chart-4: 280 65% 62%;
+    --chart-5: 75 90% 55%;
+    --chart-6: 330 75% 60%;
+  }
+  /* @theme:daybreak:end */
 }
 
 @layer base {
@@ -932,6 +973,17 @@ tr.row-edge-negative > td:first-child {
     var(--tw-ring-offset-shadow, 0 0 rgb(0 0 0 / 0)),
     var(--tw-ring-shadow, 0 0 rgb(0 0 0 / 0)),
     var(--tw-shadow, 0 0 rgb(0 0 0 / 0));
+}
+
+/* L2 cast — light polarity only (docs/AURORA.md → Shape & elevation: "Light
+   themes may additionally use --shadow-color at L2"). Only light-polarity
+   seeds emit --shadow-color; on dark themes the var() is unresolved, the
+   declaration is invalid at computed-value time, and box-shadow computes to
+   none — dark themes never cast, byte-for-byte. On Daybreak the popover and
+   card ladders are both near-white, so floating L2 chrome (dropdowns, panels,
+   toasts) needs this cast to separate from the canvas. */
+.l2-cast {
+  box-shadow: 0 12px 32px -16px hsl(var(--shadow-color) / 0.3);
 }
 
 /* Whole-row link: the pair link is the tab stop; keyboard focus reads at row
@@ -1472,10 +1524,14 @@ tr.row-edge-negative > td:first-child {
 .landing-gradient-text {
   /* Solid-primary fallback for browsers without color-mix — stays theme-correct. */
   background: hsl(var(--primary));
+  /* The shimmer stop leans toward the theme's INK, not literal white: on dark
+     polarities fg is near-white (visually identical to the old mix), while on
+     light polarities the hero brightening toward white would sink into the
+     paper canvas — toward ink it deepens instead (Daybreak light audit). */
   background: linear-gradient(
     105deg,
     hsl(var(--primary)) 0%,
-    color-mix(in oklab, hsl(var(--primary)) 72%, white) 60%,
+    color-mix(in oklab, hsl(var(--primary)) 72%, hsl(var(--foreground))) 60%,
     hsl(var(--primary)) 100%
   );
   -webkit-background-clip: text;
@@ -1483,6 +1539,12 @@ tr.row-edge-negative > td:first-child {
   color: transparent;
 }
 
+/* .landing-cta-primary — THE documented marketing-only shadow exception
+   (docs/AURORA.md → Shape & elevation: the only shadows are L3, the heat
+   edge, and this class; aurora-lint gate 4 sanctions it by name). Wave 6:
+   the landing CTAs otherwise adopt the button grammar at the call sites
+   (h-9/h-11, sentence case, paired ink, focus ring) — only this glow and
+   its hover lift remain special, and only on the showroom. */
 .landing-cta-primary {
   background: hsl(var(--primary));
   background: linear-gradient(
@@ -1507,6 +1569,12 @@ tr.row-edge-negative > td:first-child {
     0 12px 32px -4px hsl(var(--primary) / 0.55);
 }
 
+/* Button-grammar press acknowledgment (active:translate-y-px) — declared
+   after :hover at equal specificity so the press wins while both apply. */
+.landing-cta-primary:active {
+  transform: translateY(1px);
+}
+
 /* Command-deck motion — every use is additionally gated behind Tailwind's
    motion-safe:; registrations live inside the house gate regardless. */
 @media (prefers-reduced-motion: no-preference) {
@@ -1521,11 +1589,8 @@ tr.row-edge-negative > td:first-child {
     }
   }
 
-  @keyframes deck-marquee {
-    to {
-      transform: translateX(-50%);
-    }
-  }
+  /* deck-marquee was the StatusRail ticker's 40s loop; Wave 6 move 1
+     replaced that ticker with the real Tape (.animate-marquee, 25s). */
 
   @keyframes deck-breathe {
     50% {
@@ -1876,8 +1941,12 @@ tr.row-edge-negative > td:first-child {
      31–36.5  receive fills, details stagger in, the ✓ pops
      37–100   hold into the wrap */
 
+/* Wave 6 surgical move 4: the BEST row's halo ring became the platform's
+   real selection grammar — the machined inset 2px heat edge (the winning-
+   route treatment QuoteSummary ships). Values only; the 11s timeline, every
+   stop, and every easing in the keyframes below are untouched. */
 .deck-swap-best-row {
-  box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+  box-shadow: inset 2px 0 0 hsl(var(--primary));
 }
 
 .deck-swap-caret {
@@ -1934,32 +2003,34 @@ tr.row-edge-negative > td:first-child {
   100% { opacity: 1; transform: translateY(0); }
 }
 
-/* The winning row starts neutral and gets its gold on the BEST beat. */
+/* The winning row starts neutral and gets its heat edge on the BEST beat
+   (Wave 6: ring → inset edge; zero-alpha edge in the cleared stops keeps
+   the box-shadow interpolable — stops and easings byte-identical). */
 @keyframes deck-swap-best-row {
   0%, 17% {
     border-color: hsl(var(--primary) / 0.4);
     background: hsl(var(--primary) / 0.05);
-    box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+    box-shadow: inset 2px 0 0 hsl(var(--primary));
   }
   19% {
     border-color: transparent;
     background: transparent;
-    box-shadow: 0 0 0 1px transparent;
+    box-shadow: inset 2px 0 0 hsl(var(--primary) / 0);
   }
   29% {
     border-color: transparent;
     background: transparent;
-    box-shadow: 0 0 0 1px transparent;
+    box-shadow: inset 2px 0 0 hsl(var(--primary) / 0);
   }
   30.5% {
     border-color: hsl(var(--primary) / 0.4);
     background: hsl(var(--primary) / 0.05);
-    box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+    box-shadow: inset 2px 0 0 hsl(var(--primary));
   }
   100% {
     border-color: hsl(var(--primary) / 0.4);
     background: hsl(var(--primary) / 0.05);
-    box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+    box-shadow: inset 2px 0 0 hsl(var(--primary));
   }
 }
 

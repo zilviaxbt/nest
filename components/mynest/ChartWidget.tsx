@@ -1,11 +1,14 @@
 "use client";
 
-import { useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import { tokenAccentTriple } from "@/lib/format";
 import { guardedTokenAccent } from "@/lib/token-accent";
+import { broadcastPair, pickTokenAddress } from "@/lib/pair-broadcast";
+import { ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
+import { tokenDisplayName } from "@/lib/utils";
 import { WidgetFrame } from "./WidgetFrame";
 import { WidgetTokenPicker, type WidgetTokenOption } from "./WidgetTokenPicker";
 import { DEFAULT_MULTICHART_TOKENS, type DefaultChartToken } from "./MultiChartGrid";
@@ -52,16 +55,29 @@ type ViewMode = "single" | "multi";
  * governed --token-accent) — plus the view toggle, open link, picker, and
  * maximize. The trades data-age tick lives inside the embedded pair organism,
  * next to the feed it measures.
+ *
+ * Focused-pair broadcast (Wave 6, opt-in): when the board marks this widget
+ * focused (⌘1–9 / palette "> focus chart N"), the frame carries the heat
+ * edge and the widget announces its resolved pair via lib/pair-broadcast so
+ * sibling widgets that can retarget follow (the swap ticket reseeds; other
+ * charts may). It re-announces when the focused chart's token changes.
+ * Absent focus, nothing is dispatched — zero behavior change.
  */
 export function ChartWidget({
   defaultAssetId,
   defaultSymbol,
   compact = false,
+  widgetId = "chart",
+  focused = false,
 }: {
   defaultAssetId: string;
   defaultSymbol: string;
   /** Render a slimmer chart (no bottom swaps/holders table or chat) for dashboards. */
   compact?: boolean;
+  /** Grid widget id — the broadcast's source tag ("chart", "chart-2", …). */
+  widgetId?: string;
+  /** Board focus (set by ⌘1–9 / the palette); drives edge + broadcast. */
+  focused?: boolean;
 }) {
   const { pools } = usePoolsData(100);
   const [assetId, setAssetId] = useState(defaultAssetId);
@@ -85,8 +101,30 @@ export function ChartWidget({
   // with the theme's market colors → falls back to var(--primary).
   const tokenAccent = guardedTokenAccent(tokenAccentTriple(currentSymbol));
 
+  // Focused-pair broadcast: only while focused, only in single view, only
+  // once a pool actually resolved — and again when the pool changes while
+  // focus is held. Payloads are validated in lib/pair-broadcast.
+  useEffect(() => {
+    if (!focused || view !== "single" || !resolved) return;
+    const s0 = tokenDisplayName(resolved.pool.token0);
+    const s1 = tokenDisplayName(resolved.pool.token1);
+    const baseIsToken0 =
+      (resolved.pool.token0_asset_id ?? "").toLowerCase() ===
+      resolved.token.asset_id.toLowerCase();
+    broadcastPair({
+      source: widgetId,
+      poolName: resolved.pool.pool_name,
+      poolAddress: resolved.poolAddress,
+      baseSymbol: resolved.token.asset_type ?? (baseIsToken0 ? s0 : s1),
+      quoteSymbol: baseIsToken0 ? s1 : s0,
+      tokenAddress: pickTokenAddress(resolved.token.asset_address, resolved.token.asset_id),
+      chainId: ROBINHOOD_CHAIN_ID,
+    });
+  }, [focused, view, resolved, widgetId]);
+
   return (
     <WidgetFrame
+      focused={focused}
       title={view === "multi" ? "Chart — Multi-lane desk" : "Chart — Token & pool"}
       contextChip={
         view === "single" ? (

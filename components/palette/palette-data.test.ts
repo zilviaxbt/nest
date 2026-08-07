@@ -152,6 +152,30 @@ describe("actions registry", () => {
     expect(actions.find((a) => a.id === "density:pit")?.current).toBe(true);
   });
 
+  it("System action exists only when a pair is registered, and owns 'current' under a system preference", () => {
+    // No pair in the base ctx → no System row (real or absent).
+    expect(buildPaletteActions(ctx).find((a) => a.id === "theme:system")).toBeUndefined();
+
+    const paired: PaletteActionContext = {
+      ...ctx,
+      themes: [
+        ...ctx.themes,
+        { id: "daybreak", label: "Daybreak", swatch: { bg: "#faf8f5", accent: "#be7a04" } },
+      ],
+      systemPair: { light: "daybreak", dark: "midnight-amber" },
+      activeThemeId: "system",
+    };
+    const actions = buildPaletteActions(paired);
+    const system = actions.find((a) => a.id === "theme:system");
+    expect(system?.arg).toBe("system");
+    expect(system?.current).toBe(true);
+    expect(system?.sub).toBe("Daybreak ⇄ Midnight Amber with your OS");
+    // The sentinel matches no concrete theme row.
+    for (const a of actions.filter((x) => x.kind === "theme" && x.id !== "theme:system")) {
+      expect(a.current).toBe(false);
+    }
+  });
+
   it("board actions exist only on grid routes (real or absent)", () => {
     const off = buildPaletteActions(ctx).map((a) => a.kind);
     expect(off).not.toContain("grid-lock");
@@ -160,6 +184,25 @@ describe("actions registry", () => {
     expect(on).toContain("grid-lock");
     expect(on).toContain("grid-reset");
     expect(on).toContain("open-feed");
+  });
+
+  it("focus-chart rows mirror the board's registered chart count exactly", () => {
+    // No registered charts (or no board) → no rows.
+    expect(
+      buildPaletteActions({ ...ctx, onGridRoute: true }).filter((a) => a.kind === "focus-chart")
+    ).toHaveLength(0);
+    expect(
+      buildPaletteActions({ ...ctx, focusableCharts: 3 }).filter((a) => a.kind === "focus-chart")
+    ).toHaveLength(0); // off grid routes the board can't exist
+    const rows = buildPaletteActions({ ...ctx, onGridRoute: true, focusableCharts: 2 }).filter(
+      (a) => a.kind === "focus-chart"
+    );
+    expect(rows.map((a) => a.id)).toEqual(["focus-chart:1", "focus-chart:2"]);
+    expect(rows.map((a) => a.arg)).toEqual(["1", "2"]);
+    // "> focus chart 2" resolves its row first; the count clamps at 9.
+    const all = buildPaletteActions({ ...ctx, onGridRoute: true, focusableCharts: 99 });
+    expect(all.filter((a) => a.kind === "focus-chart")).toHaveLength(9);
+    expect(rankActions(rows, "focus chart 2")[0]?.id).toBe("focus-chart:2");
   });
 
   it("rankActions resolves the spec's '> density pit' and '> theme phosphor'", () => {

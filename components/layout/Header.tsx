@@ -266,11 +266,12 @@ function AccountMenu() {
       </button>
 
       {open ? (
-        // L2 surface: solid popover, hairline border, no shadow (elevation
-        // spec — light comes from lightness; only L3 casts).
+        // L2 surface: solid popover, hairline border; on dark themes light
+        // comes from lightness and l2-cast resolves to nothing, while light
+        // themes cast their sanctioned --shadow-color (elevation spec).
         <div
           role="menu"
-          className="animate-dropdown-in absolute right-0 z-[100] mt-2 w-56 overflow-hidden rounded border border-border bg-popover p-2"
+          className="l2-cast animate-dropdown-in absolute right-0 z-[100] mt-2 w-56 overflow-hidden rounded border border-border bg-popover p-2"
         >
           <div className="flex items-center gap-2.5 rounded px-2.5 py-2.5">
             {connectedWallet?.icon ? (

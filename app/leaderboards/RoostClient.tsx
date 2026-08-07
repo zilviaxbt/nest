@@ -18,7 +18,11 @@
  *                 WEEKLY IS DELIBERATELY OMITTED: no real 7d price-change
  *                 field exists (pool rollups carry price_change_24h only;
  *                 volume_7d_usd is null from the nest adapter) — a weekly
- *                 tab would be a fabricated leaderboard.
+ *                 tab would be a fabricated leaderboard. Re-confirmed at
+ *                 Wave 6 close: blockchain/types/pool.ts declares the field
+ *                 but BOTH adapters (nest-indexer.ts, dexscreener-indexer.ts)
+ *                 emit `volume_7d_usd: null` — Weekly stays omitted until an
+ *                 adapter delivers real 7d data.
  *   Whales      · the shared live-trades window (the Tape's own feed),
  *                 aggregated by trader wallet and labeled with the honest
  *                 window ("last N prints").

@@ -145,13 +145,14 @@ export function WidgetTokenPicker({
   const menu =
     open && mounted && pos
       ? createPortal(
-          // L2 popover grammar: SOLID bg-popover, 1px hairline, no shadow —
-          // light comes from lightness. Enter per the motion table (120ms
-          // nest-out, opacity-only under reduce).
+          // L2 popover grammar: SOLID bg-popover, 1px hairline; dark themes
+          // get no shadow (light comes from lightness — l2-cast resolves to
+          // none), light themes cast their sanctioned --shadow-color. Enter
+          // per the motion table (120ms nest-out, opacity-only under reduce).
           <div
             ref={menuRef}
             role="listbox"
-            className="animate-dropdown-in fixed z-[200] w-72 overflow-hidden rounded border border-border bg-popover"
+            className="l2-cast animate-dropdown-in fixed z-[200] w-72 overflow-hidden rounded border border-border bg-popover"
             style={{ top: pos.top, left: pos.left, maxHeight: pos.maxHeight }}
           >
             <div className="border-b border-border/40 p-2.5">

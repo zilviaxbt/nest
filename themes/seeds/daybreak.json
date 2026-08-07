@@ -2,10 +2,9 @@
   "id": "daybreak",
   "label": "Daybreak",
   "description": "Warm paper-white with amber actions — the light sibling of Midnight Amber.",
-  "parked": true,
   "seeds": {
     "bg": "40 33% 97%",
-    "brand": "38 94% 48%",
+    "brand": "38 96% 38%",
     "fg": "28 16% 13%",
     "accent": null,
     "tint": null
@@ -15,6 +14,11 @@
     "focus": "brand",
     "tintScope": "hover"
   },
-  "overrides": {},
+  "overrides": {
+    "negative-text": {
+      "value": "4 74% 30%",
+      "reason": "deuteranopia separation (validation 9): the light-polarity formula tiers collapse to ΔL(ok) 0.018 under Brettel simulation; pinning L 36.7→30 restores ΔL 0.083 (≥ 0.06) at 9.68:1 on card — hue+sat keep Aviary's red identity"
+    }
+  },
   "pair": "midnight-amber"
 }

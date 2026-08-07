@@ -35,16 +35,14 @@ const RAW_COLOR_ALLOW = new Set([
   "components/swap/TokenLogoWithChainBadge.tsx", // SANCTIONED (Wave 3 ruling): chain BRAND glyph fills (Ethereum blue, Robinhood green) are market objects like token logos, not themeable chrome
   "components/maps/edges/TransferEdge.tsx", // SANCTIONED (Wave 4 ruling): graph EDGE mechanics — per-category flow colors are the map's data voice, kept verbatim per "maps keep all graph mechanics"
   "components/maps/nodes/BaseMapNode.tsx", // SANCTIONED (Wave 4 ruling): graph NODE mechanics — entity-category palette (NODE_COLORS) is data-viz identity, not themeable chrome
-  "components/home/LatestTradeWidget.tsx", // Wave 6 — landing/home close
-  "components/home/NewLaunchesSection.tsx", // Wave 6 — landing/home close
+  // (Wave 6 Daybreak light audit burned down the LatestTradeWidget and
+  // NewLaunchesSection entries: their raw ambers now speak tokens.)
 ]);
 
 // Gate 3 — animate-pulse/ping usage (motion-safe: gated in Wave 0; the class
 // itself is removed when each surface migrates: skeletons → two-step opacity,
 // numbers → em-dash, status dots → egg instruments).
-const PULSE_ALLOW = new Set([
-  "components/landing/CommandDeckHero.tsx", // Wave 6 — landing close
-]);
+const PULSE_ALLOW = new Set([]);
 
 // Gate 4 — shadow-* utilities. Sanctioned forever (never allowlist-needed):
 // the L3 modal shadow literal below, the heat edge (inset box-shadow in CSS,
@@ -54,13 +52,13 @@ const SHADOW_SANCTIONED = new Set([
   "shadow-none", // removal is always allowed
 ]);
 const SHADOW_ALLOW = new Set([
-  "components/ui/card.tsx", // Wave 1 — primitive recipe rewrite
-  "components/ui/dialog.tsx", // Wave 3 — modal L3 adoption
+  // (Program close burned the last scheduled entries: card.tsx dropped its
+  // shadow-sm, dialog.tsx adopted the sanctioned L3 literal, and
+  // LatestTradeWidget's hover glow became the border-sharpen grammar.)
   "components/maps/edges/TransferEdge.tsx", // SANCTIONED (Wave 4 ruling): graph edge mechanics (hover glow underlay), kept per "maps keep all graph mechanics"
   "components/maps/nodes/BaseMapNode.tsx", // SANCTIONED (Wave 4 ruling): graph node mechanics, kept per "maps keep all graph mechanics"
-  "components/home/LatestTradeWidget.tsx", // Wave 6 — landing/home close
-  "components/landing/CommandDeckHero.tsx", // Wave 6 — landing close
-  "components/landing/TabGraveyard.tsx", // Wave 6 — landing close
+  "components/landing/CommandDeckHero.tsx", // SANCTIONED (Wave 6 ruling): the headline panel's ambient primary wash — showroom register, same marketing-only exception family as .landing-cta-primary; sections outside the four surgical moves stay byte-stable (acceptance #11)
+  "components/landing/TabGraveyard.tsx", // SANCTIONED (Wave 6 ruling): the live Nest tab's underglow — showroom register, same marketing-only exception family as .landing-cta-primary
 ]);
 
 // Gate 5 — font-display (Clash leash). Only the leash's enumerated surfaces
@@ -74,6 +72,9 @@ const FONT_DISPLAY_ALLOW = new Set([
   "components/explorer/ui/primitives.tsx", // Wave 4 — explorer bowl empty-state headline (20px, leash-permitted surface)
   "app/search/page.tsx", // Wave 5 — zero-result-search bowl empty-state headline (20px, leash-permitted surface)
   "app/leaderboards/RoostClient.tsx", // SANCTIONED (Wave 5): Roost rank numerals — the leash's enumerated leaderboard-rank surface (Clash at 22px, ≥20px floor)
+  "components/landing/CommandDeckHero.tsx", // SANCTIONED (Wave 6): landing hero headline — Clash 600 at 40/64px, the leash's enumerated landing surface
+  "components/landing/RoostStrip.tsx", // SANCTIONED (Wave 6): ProofRow Roost-strip rank numerals — the leaderboard-rank surface at 22px, mirroring RoostClient's PerchRank
+  "components/pair/ShareCardDialog.tsx", // SANCTIONED (Wave 6): share-card featured numerals — the P2 spec's "Clash numerals" surface (52/24px, ≥20px floor)
 ]);
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */

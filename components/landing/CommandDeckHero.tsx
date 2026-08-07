@@ -71,11 +71,14 @@ function ExplorerBody() {
   return (
     <div className="flex min-h-0 flex-1 items-stretch gap-1.5 p-1.5">
       {BLOCKS.map((b) => (
+        // Newest block carries the platform's one selection gesture — the
+        // machined inset heat edge (Wave 6 surgical move 4) — over the
+        // selection tint; the border stays a hairline.
         <div
           key={b.num}
           className={`flex min-w-0 flex-1 flex-col justify-center rounded-md border px-2 py-1 ${
             b.newest
-              ? "border-primary/40 bg-primary/10"
+              ? "heat-edge-primary border-border bg-primary/10"
               : "border-border bg-secondary/40"
           }`}
         >
@@ -119,7 +122,11 @@ function HeadlinePanel() {
             SOMETIMES YOU SHOULD KEEP ALL YOUR EGGS IN ONE BASKET
           </span>
         </p>
-        <h1 className="mt-4 text-3xl font-bold leading-[1.06] tracking-tight text-foreground xl:text-4xl">
+        {/* The landing hero headline — a leash-enumerated Clash Display
+            surface (docs/AURORA.md → Typography: "64 landing hero, Clash
+            600, tracking-tight"); this file is allowlisted in
+            scripts/aurora-lint.mjs gate 5. The gradient stays. */}
+        <h1 className="mt-4 font-display text-[40px] font-semibold leading-[1.15] tracking-tight text-foreground xl:text-[64px]">
           <span className="block">Every egg.</span>
           <span className="landing-gradient-text block">One basket.</span>
           <span className="block">On purpose.</span>
@@ -129,16 +136,19 @@ function HeadlinePanel() {
           entire on-chain stack for Robinhood Chain + EVM, running in one
           window. Stop tabbing. Start seeing.
         </p>
+        {/* Button grammar, lg size (h-11 px-6 text-[14px]); the primary keeps
+            .landing-cta-primary — the documented marketing-only shadow
+            exception (globals.css). */}
         <div className="mt-6 flex flex-wrap items-center gap-3">
           <Link
             href="/screener"
-            className="landing-cta-primary inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-semibold text-primary-foreground"
+            className="landing-cta-primary inline-flex h-11 items-center justify-center rounded px-6 text-[14px] font-semibold text-primary-foreground active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           >
-            Open App →
+            Open app →
           </Link>
           <Link
             href="/explorer"
-            className="inline-flex items-center justify-center rounded-lg border border-border px-5 py-2.5 text-sm font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+            className="inline-flex h-11 items-center justify-center rounded border border-border bg-secondary/50 px-6 text-[14px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
           >
             Watch the chain live
           </Link>
@@ -195,11 +205,12 @@ export function CommandDeckHero() {
           <NestDeckDemo />
         </DataPanel>
 
+        {/* No pulsing egg-dot here anymore (the owner's law; Wave 6 burned
+            the aurora-lint pulse allowlist down to zero) — the title bar's
+            default static EggDot stands, and the cycling feed rows below
+            ARE the liveness proof. */}
         <DataPanel
           title="LIVE FEED"
-          titleRight={
-            <EggDot className="text-[hsl(var(--success)/0.9)] motion-safe:animate-pulse" />
-          }
           href="/social"
           ariaLabel="Open the social live feed"
           delayMs={240}

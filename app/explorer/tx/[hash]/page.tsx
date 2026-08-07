@@ -1,7 +1,7 @@
 import { explorerClient } from "@/lib/explorer/client";
 import { formatNative, formatNumber, formatTimestamp, NATIVE_SYMBOL } from "@/lib/explorer/format";
 import { SectionCard, ErrorState, DetailRow } from "@/components/explorer/ui/primitives";
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
 import { StatusBadge, MethodBadge, EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
@@ -32,7 +32,7 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
           <h1 className="text-[20px] font-semibold leading-tight text-foreground">Transaction</h1>
           <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
             <span className="break-all">{tx.hash}</span>
-            <CopyButton value={tx.hash} />
+            <CopyAckButton variant="quiet" value={tx.hash} />
           </p>
         </div>
         <OpenInNestMapsButton address={tx.from} mode="wallet" label="Investigate in Nest Maps" />
@@ -120,7 +120,7 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
             <span className="terminal-title">Raw calldata</span>
             <div className="mt-1 flex items-start gap-2">
               <pre className="max-h-40 flex-1 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] break-all text-muted-foreground">{tx.input || "0x"}</pre>
-              <CopyButton value={tx.input || "0x"} label="Copy calldata" />
+              <CopyAckButton variant="quiet" value={tx.input || "0x"} label="Copy calldata" />
             </div>
           </div>
         </div>

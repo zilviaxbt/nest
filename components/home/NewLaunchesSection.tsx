@@ -103,17 +103,20 @@ function TokenImg({ name, size = 64 }: { name: string; size?: number }) {
 function GradientBar({ percent, height = 4 }: { percent: number; height?: number }) {
   const c = Math.max(0, Math.min(100, percent));
   return (
-    <div className="w-full rounded-full overflow-hidden bg-white/[0.06]" style={{ height }}>
+    <div className="w-full rounded-full overflow-hidden bg-foreground/10" style={{ height }}>
+      {/* Graduation heat speaks the gold→heat tokens (on midnight-amber these
+          resolve to the strip's old hand-tuned amber ramp; on light themes
+          they auto-darken with the seed instead of washing out). */}
       <div
         className="h-full rounded-full transition-all duration-700"
         style={{
           width: `${c}%`,
           background:
             c >= 80
-              ? "linear-gradient(90deg, hsl(45 96% 50%), hsl(30 100% 55%))"
+              ? "linear-gradient(90deg, hsl(var(--gold)), hsl(var(--heat)))"
               : c >= 40
-                ? "linear-gradient(90deg, hsl(45 96% 50% / 0.7), hsl(45 96% 50%))"
-                : "linear-gradient(90deg, hsl(45 96% 50% / 0.3), hsl(45 96% 50% / 0.6))",
+                ? "linear-gradient(90deg, hsl(var(--gold) / 0.7), hsl(var(--gold)))"
+                : "linear-gradient(90deg, hsl(var(--gold) / 0.3), hsl(var(--gold) / 0.6))",
         }}
       />
     </div>
@@ -154,7 +157,7 @@ function LaunchCard({
     <Link
       href={href}
       {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
-      className="group relative flex flex-col rounded-xl overflow-hidden border border-white/[0.06] hover:border-primary/60 bg-gradient-to-b from-white/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-white/[0.06]"
+      className="group relative flex flex-col rounded-xl overflow-hidden border border-border/60 hover:border-primary/60 bg-gradient-to-b from-foreground/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-foreground/[0.06]"
       style={{ transition: "all 0.2s, box-shadow 0.2s" }}
       onMouseEnter={(e) => {
         e.currentTarget.style.boxShadow =
@@ -164,8 +167,9 @@ function LaunchCard({
         e.currentTarget.style.boxShadow = "none";
       }}
     >
-      {/* Rank badge */}
-      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-black/60 backdrop-blur text-[8px] font-bold text-white/60">
+      {/* Rank readout rides the image on its own solid L2 ground (theme-true
+          in both polarities — a literal black/white pairing is not). */}
+      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-popover/85 text-[8px] font-bold text-muted-foreground">
         {rank}
       </div>
       {/* Token image hero */}
@@ -187,15 +191,17 @@ function LaunchCard({
           </div>
         )}
         <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent" />
-        {/* Status pill */}
-        <div className="absolute top-1.5 right-1.5">
+        {/* Status pill — the launches/PairTable vocabulary (live bonding
+            speaks heat, graduated speaks positive), nested on a solid L2
+            ground so the tint composes on a themed surface, not raw imagery. */}
+        <div className="absolute top-1.5 right-1.5 overflow-hidden rounded-full bg-popover/85">
           <span
-            className={`text-[7px] font-semibold px-1 py-[1px] rounded-full backdrop-blur ${
+            className={`block text-[7px] font-semibold px-1 py-[1px] rounded-full ${
               launch.sale_status?.toLowerCase() === "ongoing"
-                ? "bg-emerald-500/20 text-emerald-300"
+                ? "bg-heat/[0.12] text-heat"
                 : launch.sale_status?.toLowerCase() === "finished"
-                  ? "bg-green-500/20 text-green-300"
-                  : "bg-amber-500/20 text-amber-300"
+                  ? "bg-positive/[0.12] text-positive-text"
+                  : "bg-muted/40 text-muted-foreground"
             }`}
           >
             {statusLabel(launch.sale_status)}
@@ -203,7 +209,9 @@ function LaunchCard({
         </div>
         {/* Bottom overlay info */}
         <div className="absolute bottom-0 left-0 right-0 px-2 pb-1.5 pt-5">
-          <div className="text-[11px] font-bold text-white group-hover:text-primary transition-colors truncate">
+          {/* Scrim-anchored white ink (see HotPairsSection) — hover recolor
+              dropped so a light theme's dark primary never sinks into it. */}
+          <div className="text-[11px] font-bold text-white transition-colors truncate">
             ${name}
           </div>
           {shortOwner && (
@@ -219,9 +227,12 @@ function LaunchCard({
               <span className="text-[7px] text-muted-foreground/50 uppercase tracking-wider">
                 Progress
               </span>
+              {/* ≥80: full-ink emphasis only — the bar right below carries the
+                  gold/heat blaze, and a fixed amber ink can't clear 4.5:1 on
+                  light canvases. */}
               <span
                 className={`text-[9px] font-semibold tabular-nums ${
-                  progress >= 80 ? "text-amber-400" : "text-foreground/80"
+                  progress >= 80 ? "text-foreground" : "text-foreground/80"
                 }`}
               >
                 {progress.toFixed(1)}%

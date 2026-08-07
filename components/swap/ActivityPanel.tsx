@@ -93,7 +93,7 @@ function TwoStageDestructiveButton({
       {armed ? (
         <span
           aria-hidden
-          className="absolute bottom-0 left-0 h-px bg-white/80 motion-safe:transition-[width] motion-safe:duration-[2980ms] motion-safe:ease-linear"
+          className="absolute bottom-0 left-0 h-px bg-white/80 motion-safe:transition-[width] motion-safe:[transition-duration:2980ms] motion-safe:ease-linear"
           style={{ width: draining ? "0%" : "100%" }}
         />
       ) : null}

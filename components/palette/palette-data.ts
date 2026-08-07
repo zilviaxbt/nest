@@ -179,6 +179,7 @@ export function rankRoutes(query: string, limit = PALETTE_ROUTES.length): Palett
 export type PaletteActionKind =
   | "grid-lock"
   | "grid-reset"
+  | "focus-chart"
   | "open-feed"
   | "theme"
   | "density";
@@ -207,11 +208,26 @@ export interface PaletteActionContext {
     retired?: boolean;
     swatch: { bg: string; accent: string };
   }>;
+  /**
+   * The active theme PREFERENCE: a concrete theme id, or "system" — the
+   * sentinel marks the System action as current instead of any theme row.
+   */
   activeThemeId: string;
+  /**
+   * prefers-color-scheme pairing from the theme registry. The System action
+   * renders only when this exists ("every control is real or absent").
+   */
+  systemPair?: { light: string; dark: string } | null;
   densities: ReadonlyArray<{ id: string; label: string }>;
   activeDensity: string;
   /** Whether the current route mounts a widget board (lock/reset are real there). */
   onGridRoute: boolean;
+  /**
+   * Chart widgets the mounted board exposes to focus (lib/pair-broadcast
+   * registry). "> focus chart N" rows exist for exactly these — a board
+   * with no charts (or no board at all) offers none.
+   */
+  focusableCharts?: number;
 }
 
 /**
@@ -236,6 +252,19 @@ export function buildPaletteActions(ctx: PaletteActionContext): PaletteAction[] 
       sub: "restore the default widget layout",
       keywords: "reset view layout default widgets board",
     });
+    // Focused-pair broadcast (Wave 6): one row per chart the board actually
+    // mounts — the palette mirror of ⌘1–9.
+    const charts = Math.max(0, Math.min(ctx.focusableCharts ?? 0, 9));
+    for (let n = 1; n <= charts; n++) {
+      actions.push({
+        kind: "focus-chart",
+        id: `focus-chart:${n}`,
+        label: `Focus chart ${n}`,
+        sub: "broadcast its pair to sibling widgets",
+        keywords: `focus chart ${n} broadcast pair desk widgets ⌘${n}`,
+        arg: String(n),
+      });
+    }
   }
   actions.push({
     kind: "open-feed",
@@ -244,6 +273,19 @@ export function buildPaletteActions(ctx: PaletteActionContext): PaletteAction[] 
     sub: "/live-feed",
     keywords: "open full feed live trades tape",
   });
+  if (ctx.systemPair) {
+    const labelOf = (id: string) =>
+      ctx.themes.find((t) => t.id === id)?.label ?? id;
+    actions.push({
+      kind: "theme",
+      id: "theme:system",
+      label: "Theme: System",
+      sub: `${labelOf(ctx.systemPair.light)} ⇄ ${labelOf(ctx.systemPair.dark)} with your OS`,
+      keywords: "theme system auto os light dark prefers-color-scheme",
+      current: ctx.activeThemeId === "system",
+      arg: "system",
+    });
+  }
   for (const t of ctx.themes) {
     if (t.retired) continue;
     actions.push({

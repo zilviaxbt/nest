@@ -9,8 +9,15 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import {
+  dispatchFocusChart,
+  getFocusableCharts,
+  getFocusableChartsServer,
+  subscribeFocusableCharts,
+} from "@/lib/pair-broadcast";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import { useDensity } from "@/lib/hooks/useDensity";
 import { DENSITIES, setDensity, isDensityLevel } from "@/lib/density";
@@ -213,7 +220,7 @@ export function CommandPalette({
 }) {
   const router = useRouter();
   const pathname = usePathname();
-  const { themes, themeId, setTheme } = useTheme();
+  const { themes, preference, systemPair, setTheme } = useTheme();
   const density = useDensity();
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -222,6 +229,14 @@ export function CommandPalette({
   const [activeIdx, setActiveIdx] = useState(0);
   const [closing, setClosing] = useState(false);
   const closingRef = useRef(false);
+
+  // Chart-focus targets the mounted board registered (0 = no board/charts) —
+  // drives the "> focus chart N" rows, real or absent.
+  const focusableCharts = useSyncExternalStore(
+    subscribeFocusableCharts,
+    getFocusableCharts,
+    getFocusableChartsServer
+  );
 
   const parsed = useMemo(() => parsePaletteQuery(query), [query]);
 
@@ -301,14 +316,20 @@ export function CommandPalette({
     } else if (parsed.mode === "actions") {
       const all = buildPaletteActions({
         themes,
-        activeThemeId: themeId,
+        activeThemeId: preference, // "system" marks the System row, not a theme
+        systemPair,
         densities: DENSITIES,
         activeDensity: density,
         onGridRoute: isGridRoute(pathname),
+        focusableCharts,
       });
       const filtered = rankActions(all, parsed.body);
       const board = filtered.filter(
-        (a) => a.kind === "grid-lock" || a.kind === "grid-reset" || a.kind === "open-feed"
+        (a) =>
+          a.kind === "grid-lock" ||
+          a.kind === "grid-reset" ||
+          a.kind === "focus-chart" ||
+          a.kind === "open-feed"
       );
       const themeActions = filtered.filter((a) => a.kind === "theme");
       const densityActions = filtered.filter((a) => a.kind === "density");
@@ -381,7 +402,7 @@ export function CommandPalette({
       }
     }
     return g;
-  }, [parsed, apiTokens, apiPools, cachedPools, themes, themeId, density, pathname]);
+  }, [parsed, apiTokens, apiPools, cachedPools, themes, preference, systemPair, density, pathname, focusableCharts]);
 
   const flat = useMemo(() => groups.flatMap((group) => group.rows), [groups]);
   const indexByKey = useMemo(
@@ -449,6 +470,12 @@ export function CommandPalette({
           window.dispatchEvent(new Event(GRID_RESET_VIEW_EVENT));
           requestClose();
           return;
+        case "focus-chart": {
+          const index = Number(action.arg);
+          if (Number.isInteger(index)) dispatchFocusChart(index);
+          requestClose();
+          return;
+        }
         case "open-feed":
           navigate("/live-feed");
           return;
@@ -746,7 +773,7 @@ export function CommandPalette({
         tabIndex={-1}
         onClick={requestClose}
         className={`absolute inset-0 h-full w-full cursor-default bg-black/60 backdrop-blur-sm ${
-          closing ? "opacity-0 transition-opacity duration-[120ms] ease-in" : ""
+          closing ? "opacity-0 transition-opacity [transition-duration:120ms] ease-in" : ""
         }`}
       />
       <div className="pointer-events-none absolute inset-x-0 top-[10vh] flex justify-center px-3">

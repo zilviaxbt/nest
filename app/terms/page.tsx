@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { PageHeader } from "@/components/layout/PageHeader";
 
 export const metadata = {
   title: "Terms of Service | Nest",
@@ -7,28 +8,48 @@ export const metadata = {
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
 
+/**
+ * /terms — Wave 6 grammar pass: page-header grammar (mono breadcrumb, 20px
+ * Satoshi 600 title), section headings on the 16px Satoshi 600 step,
+ * sentence case throughout, mono timestamp, tokens only (the raw
+ * border-white hairline is gone). Legal copy unchanged.
+ */
+
+const SECTION_H = "mb-2 text-base font-semibold text-foreground";
+
 export default function TermsPage() {
   return (
-    <div className="mx-auto max-w-3xl px-4 py-12">
-      <Link
-        href="/wallet"
-        className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors mb-8"
-      >
-        <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <polyline points="15 18 9 12 15 6" />
-        </svg>
-        Back to Wallet
-      </Link>
+    <div data-surface="solid" className="page-enter mx-auto w-full max-w-3xl space-y-4">
+      <PageHeader breadcrumb={["System", "Terms"]} title="Terms of service" />
 
-      <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Terms of Service</h1>
-      <p className="mt-2 text-xs text-muted-foreground">
-        Last updated: February 16, 2026
-      </p>
+      <div className="flex items-center justify-between gap-4">
+        <p className="font-mono text-[11px] text-muted-foreground">
+          Last updated: February 16, 2026
+        </p>
+        <Link
+          href="/wallet"
+          className="inline-flex h-8 items-center gap-1 rounded px-2 text-[12px] font-semibold text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          <svg
+            className="h-3.5 w-3.5"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden
+          >
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+          Back to wallet
+        </Link>
+      </div>
 
-      <div className="mt-8 space-y-8 text-[13px] text-muted-foreground leading-relaxed">
+      <div className="space-y-8 text-[13px] leading-relaxed text-muted-foreground">
         {/* 1 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">1. Acceptance of Terms</h2>
+          <h2 className={SECTION_H}>1. Acceptance of terms</h2>
           <p>
             By accessing or using Nest (&ldquo;the Service&rdquo;), you agree to be bound by
             these Terms of Service. If you do not agree with any part of these terms, you must not
@@ -39,9 +60,9 @@ export default function TermsPage() {
 
         {/* 2 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">2. Experimental Beta Service</h2>
+          <h2 className={SECTION_H}>2. Experimental beta service</h2>
           <p>
-            Nest is provided as an <span className="text-foreground/80 font-medium">experimental beta service</span>.
+            Nest is provided as an <span className="font-medium text-foreground/80">experimental beta service</span>.
             Features, functionality, and availability may change, break, or be removed at any time
             without prior notice. You acknowledge that the Service is under active development and
             may contain bugs, errors, incomplete features, and unexpected behavior.
@@ -50,7 +71,7 @@ export default function TermsPage() {
 
         {/* 3 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">3. Use at Your Own Risk</h2>
+          <h2 className={SECTION_H}>3. Use at your own risk</h2>
           <p>
             You use Nest entirely at your own risk. The Service is provided on an
             &ldquo;as-is&rdquo; and &ldquo;as-available&rdquo; basis without warranties of any kind,
@@ -62,9 +83,9 @@ export default function TermsPage() {
 
         {/* 4 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">4. Premium Subscription</h2>
+          <h2 className={SECTION_H}>4. Premium subscription</h2>
           <p>
-            Premium access is granted by sending <span className="text-foreground/80 font-medium">4,000 ${premiumSymbol} tokens</span> to
+            Premium access is granted by sending <span className="font-medium text-foreground/80">4,000 ${premiumSymbol} tokens</span> to
             the designated Robinhood Chain address. Each payment unlocks premium features for a period of
             30 days from the date of the transaction. Premium status is verified automatically from
             on-chain transaction data.
@@ -73,9 +94,9 @@ export default function TermsPage() {
 
         {/* 5 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">5. No Refunds</h2>
+          <h2 className={SECTION_H}>5. No refunds</h2>
           <p>
-            All ${premiumSymbol} token payments for premium access are <span className="text-foreground/80 font-medium">final and non-refundable</span>.
+            All ${premiumSymbol} token payments for premium access are <span className="font-medium text-foreground/80">final and non-refundable</span>.
             Once tokens have been sent to the designated address, they cannot be returned under any
             circumstances, including but not limited to: Service downtime, bugs, feature removal,
             dissatisfaction with the Service, accidental overpayment, or early cancellation. By
@@ -85,7 +106,7 @@ export default function TermsPage() {
 
         {/* 6 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">6. Limitation of Liability</h2>
+          <h2 className={SECTION_H}>6. Limitation of liability</h2>
           <p>
             To the fullest extent permitted by applicable law, Nest, its creators,
             contributors, and affiliates shall not be liable for any direct, indirect, incidental,
@@ -98,7 +119,7 @@ export default function TermsPage() {
 
         {/* 7 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">7. No Financial Advice</h2>
+          <h2 className={SECTION_H}>7. No financial advice</h2>
           <p>
             Nothing on Nest constitutes financial, investment, trading, or any other form of
             professional advice. All data, charts, metrics, and information displayed on the Service
@@ -109,7 +130,7 @@ export default function TermsPage() {
 
         {/* 8 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">8. Data Accuracy</h2>
+          <h2 className={SECTION_H}>8. Data accuracy</h2>
           <p>
             While we strive to provide accurate and up-to-date information, we make no guarantees
             regarding the accuracy, completeness, or timeliness of any data displayed on the Service.
@@ -121,7 +142,7 @@ export default function TermsPage() {
 
         {/* 9 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">9. Service Availability</h2>
+          <h2 className={SECTION_H}>9. Service availability</h2>
           <p>
             We reserve the right to modify, suspend, or discontinue the Service (or any part thereof)
             at any time, with or without notice. We shall not be liable to you or any third party for
@@ -131,7 +152,7 @@ export default function TermsPage() {
 
         {/* 10 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">10. Changes to Terms</h2>
+          <h2 className={SECTION_H}>10. Changes to terms</h2>
           <p>
             We reserve the right to update or modify these Terms of Service at any time. Changes
             take effect immediately upon posting. It is your responsibility to review these terms
@@ -142,7 +163,7 @@ export default function TermsPage() {
 
         {/* 11 */}
         <section>
-          <h2 className="text-sm font-bold text-foreground mb-2">11. Contact</h2>
+          <h2 className={SECTION_H}>11. Contact</h2>
           <p>
             If you have any questions about these Terms of Service, please reach out through the
             official Nest community channels.
@@ -150,7 +171,7 @@ export default function TermsPage() {
         </section>
       </div>
 
-      <div className="mt-10 border-t border-white/[0.06] pt-6">
+      <div className="border-t border-border/60 pt-6">
         <p className="text-[11px] text-muted-foreground/50">
           By using Nest, you acknowledge that you have read, understood, and agree to these Terms of Service.
         </p>

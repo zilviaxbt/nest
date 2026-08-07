@@ -93,7 +93,7 @@ export function NestTierWidget() {
                 {holdingUsd != null ? `${formatUsd(Math.max(0, next.minUsd - holdingUsd))} to go` : ""}
               </span>
             </div>
-            <div className="h-1 overflow-hidden rounded-full bg-white/[0.06]">
+            <div className="h-1 overflow-hidden rounded-full bg-foreground/10">
               <div
                 className="h-full rounded-full bg-primary transition-[width]"
                 style={{ width: `${progressPct}%` }}
@@ -120,7 +120,7 @@ export function NestTierWidget() {
                 key={t.tier}
                 className={cn(
                   "grid grid-cols-[0.9fr_0.8fr_0.6fr_0.7fr_0.7fr] items-center gap-1 px-2.5 py-1 text-[10.5px]",
-                  active ? "bg-primary/10" : "odd:bg-white/[0.015]"
+                  active ? "bg-primary/10" : "odd:bg-foreground/[0.02]"
                 )}
               >
                 <span className="flex items-center gap-1 font-medium text-foreground">

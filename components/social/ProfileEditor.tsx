@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BadgeCheck, ImageOff, Loader2, UserCircle2 } from "lucide-react";
 
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { ProfileSocialLinks } from "@/components/social/ProfileSocialLinks";
 import { clearChatSession } from "@/lib/chat/session-client";
 import type { NftItem } from "@/lib/explorer/types";
@@ -388,7 +388,7 @@ export function ProfileEditor() {
                     <span className="text-muted-foreground/60"> (live after you save)</span>
                   ) : null}
                 </span>
-                <CopyButton value={vanityUrl} label="Copy your public link" className="shrink-0" />
+                <CopyAckButton variant="quiet" value={vanityUrl} label="Copy your public link" className="shrink-0" />
               </p>
             ) : null}
             {previewBio ? (

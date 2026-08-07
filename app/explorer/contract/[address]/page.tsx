@@ -8,7 +8,7 @@ import { NATIVE_SYMBOL, shortenHash } from "@/lib/explorer/format";
 import { holdingsTotalUsd } from "@/lib/explorer/holdings";
 import { addressPageTitle } from "@/lib/explorer/profile-display";
 import { SectionCard, ErrorState, DetailRow } from "@/components/explorer/ui/primitives";
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EntityBadge } from "@/components/explorer/ui/badges";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { Tabs } from "@/components/explorer/ui/Tabs";
@@ -68,7 +68,7 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
             {contract.bytecodeHash ? (
               <span className="inline-flex items-center gap-1">
                 <span className="font-mono text-xs" title={contract.bytecodeHash}>{shortenHash(contract.bytecodeHash, 12)}</span>
-                <CopyButton value={contract.bytecodeHash} label="Copy bytecode hash" />
+                <CopyAckButton variant="quiet" value={contract.bytecodeHash} label="Copy bytecode hash" />
               </span>
             ) : (
               "—"
@@ -93,7 +93,7 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded border border-border bg-primary/10 text-primary"><FileCode className="h-5 w-5" /></span>
           <div className="min-w-0">
             <h1 className="text-[20px] font-semibold leading-tight text-foreground">{addr?.displayName ?? "Contract"}</h1>
-            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground"><span className="break-all">{contract.address}</span><CopyButton value={contract.address} /></p>
+            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground"><span className="break-all">{contract.address}</span><CopyAckButton variant="quiet" value={contract.address} /></p>
           </div>
         </div>
         <OpenInNestMapsButton address={address} mode="wallet" />

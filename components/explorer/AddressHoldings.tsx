@@ -4,7 +4,7 @@ import type { AddressTokensResponse } from "@/lib/explorer/types";
 import { formatAmount, formatUsd } from "@/lib/explorer/format";
 import { formatUsdPrice } from "@/lib/format";
 import { holdingValueUsd, holdingsTotalUsd, sortHoldings } from "@/lib/explorer/holdings";
-import { CopyButton } from "./ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EmptyState } from "./ui/primitives";
 import { Th } from "./tables";
 
@@ -77,7 +77,7 @@ export function AddressHoldings({ data }: { data: AddressTokensResponse }) {
                         {t.symbol}
                       </Link>
                       <span className="max-w-[14rem] truncate text-muted-foreground">{t.name}</span>
-                      <CopyButton value={t.tokenAddress} label="Copy token address" />
+                      <CopyAckButton variant="quiet" value={t.tokenAddress} label="Copy token address" />
                     </span>
                   </td>
                   <td className="num px-2 py-0 text-right whitespace-nowrap">{formatAmount(t.balance, t.decimals)}</td>

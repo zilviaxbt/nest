@@ -10,7 +10,7 @@ import { formatBalanceEth, formatBalanceUsd } from "@/lib/explorer/balance-displ
 import { shortenHash } from "@/lib/explorer/format";
 import { EntityBadge, RiskBadge, LabelChip } from "./ui/badges";
 import { BlockAge } from "./ui/BlockAge";
-import { CopyButton } from "./ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { AddressChip } from "./ui/AddressChip";
 import { ProfileBadge } from "./ProfileBadge";
 import { AddFriendButton } from "./AddFriendButton";
@@ -220,7 +220,7 @@ function BalanceCard({
         <div className="mt-2 flex items-center gap-1.5 rounded border border-border/60 bg-background/40 px-2 py-1.5">
           <span className="terminal-title shrink-0">Wei</span>
           <span className="num min-w-0 flex-1 break-all text-xs text-foreground">{nativeBalance}</span>
-          <CopyButton value={nativeBalance} label="Copy wei balance" />
+          <CopyAckButton variant="quiet" value={nativeBalance} label="Copy wei balance" />
         </div>
       )}
       <button

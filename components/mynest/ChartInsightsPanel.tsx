@@ -207,7 +207,10 @@ export function ChartInsightsPanel({
 function ConcentrationBar({ top10Pct }: { top10Pct: number | null }) {
   if (top10Pct == null) return null;
   const pct = Math.min(100, top10Pct);
-  const tone = pct <= 40 ? "bg-green-500" : pct <= 65 ? "bg-amber-500" : "bg-red-500";
+  // Severity speaks the UI-state tier (success/heat/destructive) — raw
+  // palette-500 fills were tuned for dark canvases and are not themeable.
+  const tone =
+    pct <= 40 ? "bg-success" : pct <= 65 ? "bg-heat" : "bg-destructive";
   return (
     <div className="border-b border-border/40 px-3 py-2">
       <div className="mb-1 flex items-center justify-between text-[11px]">
@@ -329,7 +332,7 @@ function WhalesTab({
             return (
               <tr key={w.key} className="hover:bg-muted/30">
                 <td className="px-3 py-1.5">
-                  <span className={`font-medium ${w.isBuy ? "text-green-400" : "text-red-400"}`}>
+                  <span className={`font-medium ${w.isBuy ? "text-positive-text" : "text-negative-text"}`}>
                     {w.isBuy ? "Buy" : "Sell"}
                   </span>
                 </td>
@@ -379,13 +382,14 @@ function SafetyRow({
   tone: SafetyTone;
   note: string;
 }) {
+  // Egg-dot severity via the UI-state tier — themeable in both polarities.
   const dot =
     tone === "good"
-      ? "bg-green-500"
+      ? "bg-success"
       : tone === "warn"
-        ? "bg-amber-500"
+        ? "bg-heat"
         : tone === "bad"
-          ? "bg-red-500"
+          ? "bg-destructive"
           : "bg-muted-foreground/40";
   return (
     <div className="flex items-start gap-2.5 border-b border-border/30 px-3 py-2.5 last:border-b-0">

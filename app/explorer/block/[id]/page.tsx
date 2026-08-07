@@ -2,7 +2,7 @@ import { Cuboid } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { formatNative, formatNumber, formatTimestamp, shortenHash, NATIVE_SYMBOL } from "@/lib/explorer/format";
 import { SectionCard, ErrorState, DetailRow, StatCard } from "@/components/explorer/ui/primitives";
-import { CopyButton } from "@/components/explorer/ui/CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
 import { TransactionTable } from "@/components/explorer/tables";
@@ -27,7 +27,7 @@ export default async function BlockPage({ params }: { params: Promise<{ id: stri
         <div>
           <h1 className="flex items-center gap-2 text-[20px] font-semibold leading-tight text-foreground">
             Block <span className="num">#{block.number.toLocaleString()}</span>
-            <CopyButton value={String(block.number)} label="Copy block number" />
+            <CopyAckButton variant="quiet" value={String(block.number)} label="Copy block number" />
           </h1>
           <p className="num mt-0.5 text-[13px] text-muted-foreground"><BlockAge ts={block.ts} /> · {formatTimestamp(block.ts)}</p>
         </div>
@@ -45,7 +45,7 @@ export default async function BlockPage({ params }: { params: Promise<{ id: stri
           <DetailRow label="Hash">
             <span className="inline-flex items-center gap-1">
               <span className="font-mono" title={block.hash}>{shortenHash(block.hash, 12)}</span>
-              <CopyButton value={block.hash} label="Copy block hash" />
+              <CopyAckButton variant="quiet" value={block.hash} label="Copy block hash" />
             </span>
           </DetailRow>
           <DetailRow label="Timestamp"><span className="num">{formatTimestamp(block.ts)}</span></DetailRow>

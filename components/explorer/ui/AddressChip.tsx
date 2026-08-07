@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { cn } from "@/lib/utils";
 import { shortenAddress } from "@/lib/explorer/format";
-import { CopyButton } from "./CopyButton";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { TokenSymbolMenu } from "./TokenSymbolMenu";
 
 export interface AddressChipProps {
@@ -42,7 +42,7 @@ export function AddressChip({
     return (
       <span className={cn("inline-flex items-center gap-1 text-foreground", className)}>
         <TokenSymbolMenu address={address} symbol={display} mono={!name} />
-        {showCopy && <CopyButton value={address} label="Copy address" />}
+        {showCopy && <CopyAckButton variant="quiet" value={address} label="Copy address" />}
       </span>
     );
   }
@@ -58,7 +58,7 @@ export function AddressChip({
   return (
     <span className={cn("inline-flex items-center gap-1", className)}>
       {noLink ? inner : <Link href={href} title={address} className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{inner}</Link>}
-      {showCopy && <CopyButton value={address} label="Copy address" />}
+      {showCopy && <CopyAckButton variant="quiet" value={address} label="Copy address" />}
     </span>
   );
 }

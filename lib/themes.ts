@@ -130,6 +130,13 @@ export const THEMES: Theme[] = [
     description: "Pure neutral graphite with a near-white accent — only the data has color.",
     swatch: { bg: "#090909", accent: "#ededed" },
   },
+  {
+    id: "daybreak",
+    label: "Daybreak",
+    description: "Warm paper-white with amber actions — the light sibling of Midnight Amber.",
+    pair: "midnight-amber",
+    swatch: { bg: "#faf8f5", accent: "#be7a04" },
+  },
 ];
 // @themes:registry:end
 
@@ -146,4 +153,113 @@ export function isThemeId(value: unknown): value is string {
 
 export function getTheme(id: string): Theme | undefined {
   return THEMES.find((t) => t.id === id);
+}
+
+/* ── System-auto pairing (Wave 6) ────────────────────────────────────────
+ * "system" is a persisted PREFERENCE, not a theme id: it resolves to one
+ * side of the registry's light⇄dark pair via prefers-color-scheme. The
+ * pairing itself comes from the seeds' `pair` metadata (daybreak declares
+ * pair="midnight-amber"); which member is the light one is read off the
+ * swatch bg, mirroring the generator's OK-L(bg) ≥ 0.5 polarity rule.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+/** Sentinel stored under THEME_STORAGE_KEY when the user picks "System". */
+export const SYSTEM_THEME_ID = "system";
+
+export interface SystemThemePair {
+  /** Theme id applied under prefers-color-scheme: light. */
+  light: string;
+  /** Theme id applied otherwise (dark / no-preference). */
+  dark: string;
+}
+
+/**
+ * Polarity of a swatch bg hex — OK-L approximated as cbrt of WCAG relative
+ * luminance (exact for achromatic canvases, within a hair for tinted ones;
+ * every registry bg sits far from the 0.5 boundary on either side).
+ */
+function swatchIsLight(bgHex: string): boolean {
+  const hex = bgHex.replace("#", "");
+  const chan = (i: number) => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  const y = 0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4);
+  return Math.cbrt(y) >= 0.5;
+}
+
+function findSystemPair(): SystemThemePair | null {
+  for (const t of THEMES) {
+    if (!t.pair || t.retired) continue;
+    const sibling = getTheme(t.pair);
+    if (!sibling || sibling.retired) continue;
+    const tLight = swatchIsLight(t.swatch.bg);
+    if (tLight === swatchIsLight(sibling.swatch.bg)) continue; // must span polarities
+    return tLight
+      ? { light: t.id, dark: sibling.id }
+      : { light: sibling.id, dark: t.id };
+  }
+  return null;
+}
+
+/**
+ * The registry's prefers-color-scheme pairing (daybreak ⇄ midnight-amber),
+ * or null if no cross-polarity pair is registered — consumers must render
+ * the System option only when this exists ("every control is real or absent").
+ */
+export const SYSTEM_THEME_PAIR: SystemThemePair | null = findSystemPair();
+
+/** A valid persisted value: any registry theme id, or the "system" sentinel. */
+export function isThemePreference(value: unknown): value is string {
+  return value === SYSTEM_THEME_ID || isThemeId(value);
+}
+
+/** Resolve a persisted preference to the concrete theme id to apply. */
+export function resolveThemePreference(
+  preference: string,
+  prefersLight: boolean,
+): string {
+  if (preference === SYSTEM_THEME_ID) {
+    if (!SYSTEM_THEME_PAIR) return DEFAULT_THEME_ID;
+    return prefersLight ? SYSTEM_THEME_PAIR.light : SYSTEM_THEME_PAIR.dark;
+  }
+  return isThemeId(preference) ? preference : DEFAULT_THEME_ID;
+}
+
+/* ── Switcher shelves (docs/AURORA.md, seed table §5) ────────────────────
+ * The switcher is curated, not alphabetical: CORE holds the distinct
+ * personalities (Daybreak joins in Wave 6, next to its midnight sibling);
+ * everything else non-retired rides the FLIGHT DECK shelf. Retired ids
+ * (test-1) keep working as persisted aliases but are never listed.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+export const CORE_SHELF_IDS = [
+  "midnight-amber",
+  "daybreak",
+  "golden-night",
+  "modern-tech",
+  "phosphor",
+  "kingfisher",
+  "outrun",
+  "vault",
+  "obsidian",
+] as const;
+
+export interface ThemeShelf {
+  id: "core" | "flight-deck";
+  /** Rendered as a micro-label (the CSS uppercases it). */
+  label: string;
+  themes: Theme[];
+}
+
+export function getThemeShelves(): ThemeShelf[] {
+  const core = CORE_SHELF_IDS.map((id) => getTheme(id)).filter(
+    (t): t is Theme => Boolean(t && !t.retired),
+  );
+  const coreIds = new Set<string>(CORE_SHELF_IDS);
+  const deck = THEMES.filter((t) => !t.retired && !coreIds.has(t.id));
+  return [
+    { id: "core", label: "Core", themes: core },
+    { id: "flight-deck", label: "Flight deck", themes: deck },
+  ];
 }

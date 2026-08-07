@@ -298,7 +298,10 @@ function TransferEdgeComponent({
               "absolute flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[9px] font-medium ring-1 backdrop-blur-sm transition-opacity duration-200",
               highlighted
                 ? "bg-cyan-400/15 text-cyan-300 ring-cyan-400/30 opacity-100"
-                : "bg-[hsl(222_28%_8%/0.88)] text-white/55 ring-white/10 opacity-75",
+                : // Label ground rides --card so it sits on the token-derived
+                  // canvas in every CORE theme (was hard-coded navy 222 28% 8%
+                  // — Wave 6 debt closure; edge palette voice unchanged).
+                  "bg-card/[0.88] text-white/55 ring-white/10 opacity-75",
             )}
           >
             {symbol && canOpenToken ? (
