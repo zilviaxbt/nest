@@ -1,0 +1,36 @@
+{
+  "id": "vault",
+  "label": "Vault",
+  "description": "Emerald felt with gold-leaf actions, cream ledger text, mint gains, oxblood losses.",
+  "seeds": {
+    "bg": "168 32% 4.5%",
+    "brand": "43 90% 54%",
+    "fg": "42 28% 90%",
+    "accent": null,
+    "tint": "158 26% 30%"
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "positive": {
+      "value": "150 85% 40%",
+      "reason": "mint — taste, documented"
+    },
+    "negative": {
+      "value": "356 68% 52%",
+      "reason": "oxblood, not alarm-red — taste, documented"
+    },
+    "primary-foreground": {
+      "value": "42 80% 6%",
+      "reason": "fidelity: hand ink on the gold-leaf fill (ΔEok 0.083 from formula)"
+    },
+    "graph-edge": {
+      "value": "150 25% 45%",
+      "reason": "fidelity: felt-green edges (formula's bg→fg mix goes muddy warm, ΔEok 0.111)"
+    }
+  },
+  "pair": null
+}

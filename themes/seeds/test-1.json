@@ -1,0 +1,37 @@
+{
+  "id": "test-1",
+  "label": "Test 1",
+  "description": "Near-black slate with teal accent, amber numbers, and chart-friendly secondaries.",
+  "retired": true,
+  "seeds": {
+    "bg": "213 29% 6%",
+    "brand": "172 66% 50%",
+    "fg": "212 43% 93%",
+    "accent": "234 89% 74%",
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "gold": {
+      "value": "38 92% 50%",
+      "reason": "quiet nest-egg amber, kept from the hand block"
+    },
+    "border": {
+      "value": "217 31% 20%",
+      "reason": "fidelity: hand hairlines sit brighter than the formula (ΔEok 0.053)"
+    },
+    "primary-foreground": {
+      "value": "173 80% 5%",
+      "reason": "fidelity: hand ink on the teal fill (ΔEok 0.077 from formula)"
+    },
+    "graph-edge": {
+      "value": "234 89% 74%",
+      "reason": "fidelity: #818CF8 soft indigo chart secondary (ΔEok 0.196 from the S/L-clamped formula)"
+    }
+  },
+  "pair": null
+}

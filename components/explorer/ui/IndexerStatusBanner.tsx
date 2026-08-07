@@ -28,7 +28,7 @@ export function IndexerStatusBanner({ indexedBlock, chainHead, lag, className }:
 
   return (
     <div className={cn("inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-medium ring-1", tone, className)}>
-      <span className={cn("h-1.5 w-1.5 rounded-full", unavailable ? "bg-muted-foreground" : behind ? "bg-yellow-400 animate-pulse" : "bg-success")} />
+      <span className={cn("h-1.5 w-1.5 rounded-full", unavailable ? "bg-muted-foreground" : behind ? "bg-yellow-400 motion-safe:animate-pulse" : "bg-success")} />
       {text}
       {indexedBlock != null && chainHead != null && (
         <span className="text-muted-foreground">· {indexedBlock.toLocaleString()} / {chainHead.toLocaleString()}</span>

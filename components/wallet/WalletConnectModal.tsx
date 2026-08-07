@@ -77,7 +77,7 @@ export function WalletConnectModal({
                     <img src={w.icon} alt={w.name} width={32} height={32} className="rounded-lg" />
                     <span className="flex-1 text-sm font-semibold text-foreground">{w.name}</span>
                     {busy ? (
-                      <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+                      <Loader2 className="h-4 w-4 motion-safe:animate-spin text-muted-foreground" />
                     ) : null}
                   </button>
                 );

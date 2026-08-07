@@ -248,7 +248,7 @@ export function ModerationPanel() {
         </p>
         {loading ? (
           <div className="flex justify-center py-4 text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
+            <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
           </div>
         ) : restrictions.length === 0 ? (
           <p className="rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-[11px] text-muted-foreground">
@@ -309,13 +309,13 @@ export function ModerationPanel() {
             onClick={() => void loadGuilds(guildQuery)}
             className="rounded-lg border border-border px-3 py-2 text-[11px] font-semibold disabled:opacity-50"
           >
-            {guildsLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Search"}
+            {guildsLoading ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : "Search"}
           </button>
         </div>
         <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted/20 p-1.5">
           {guildsLoading && guilds.length === 0 ? (
             <div className="flex justify-center py-3 text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
             </div>
           ) : guilds.length === 0 ? (
             <p className="px-2 py-2 text-[11px] text-muted-foreground">No guilds found.</p>

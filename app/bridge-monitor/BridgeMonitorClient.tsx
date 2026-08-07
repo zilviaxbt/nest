@@ -419,7 +419,7 @@ export function BridgeMonitorClient() {
           <div className="flex items-center gap-1.5">
             <span className="relative flex h-2 w-2">
               <span
-                className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                className={`motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
                   autoRefresh ? "bg-green-400" : "bg-muted-foreground"
                 }`}
               />

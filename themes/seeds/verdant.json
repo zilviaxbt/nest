@@ -1,0 +1,28 @@
+{
+  "id": "verdant",
+  "label": "Robin Nest",
+  "description": "Ghostly near-black canvas with a vivid leaf-green accent.",
+  "seeds": {
+    "bg": "150 12% 2.5%",
+    "brand": "96 82% 50%",
+    "fg": "130 8% 90%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "primary-foreground": {
+      "value": "100 75% 5%",
+      "reason": "fidelity: hand ink on the leaf-green fill (ΔEok 0.068 from formula)"
+    },
+    "graph-edge": {
+      "value": "140 8% 46%",
+      "reason": "fidelity: hand-tuned ghost-green edges (ΔEok 0.086 from formula)"
+    }
+  },
+  "pair": null
+}

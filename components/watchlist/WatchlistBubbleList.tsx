@@ -163,7 +163,7 @@ export function WatchlistBubbleList({
     return (
       <div className="space-y-2">
         {Array.from({ length: compact ? 3 : 5 }).map((_, i) => (
-          <div key={i} className="h-[68px] animate-pulse rounded-lg bg-muted/25" />
+          <div key={i} className="h-[68px] motion-safe:animate-pulse rounded-lg bg-muted/25" />
         ))}
       </div>
     );

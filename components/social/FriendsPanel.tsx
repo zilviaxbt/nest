@@ -60,7 +60,7 @@ export function FriendsPanel() {
   if (loading && !status) {
     return (
       <div className="flex items-center justify-center py-8 text-muted-foreground">
-        <Loader2 className="h-5 w-5 animate-spin" />
+        <Loader2 className="h-5 w-5 motion-safe:animate-spin" />
       </div>
     );
   }
@@ -300,7 +300,7 @@ export function FriendsPanel() {
 
       {busy ? (
         <div className="flex justify-center text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
+          <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
         </div>
       ) : null}
     </div>

@@ -22,7 +22,7 @@ export function LiveDexSkeleton({ dexUrl = "" }: { dexUrl?: string }) {
       </div>
       <div className="space-y-1 rounded border border-border bg-card p-2">
         {Array.from({ length: 12 }).map((_, i) => (
-          <div key={i} className="h-7 animate-pulse rounded bg-muted/30" />
+          <div key={i} className="h-7 motion-safe:animate-pulse rounded bg-muted/30" />
         ))}
       </div>
     </section>

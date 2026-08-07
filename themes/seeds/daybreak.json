@@ -1,0 +1,20 @@
+{
+  "id": "daybreak",
+  "label": "Daybreak",
+  "description": "Warm paper-white with amber actions — the light sibling of Midnight Amber.",
+  "parked": true,
+  "seeds": {
+    "bg": "40 33% 97%",
+    "brand": "38 94% 48%",
+    "fg": "28 16% 13%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {},
+  "pair": "midnight-amber"
+}

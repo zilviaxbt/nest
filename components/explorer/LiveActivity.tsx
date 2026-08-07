@@ -65,7 +65,7 @@ export function LiveActivity({ initial, nativeSymbol = "ETH" }: { initial: TxSum
             live ? "bg-success/10 text-success ring-success/30" : "bg-muted text-muted-foreground ring-border",
           )}
         >
-          <Radio className={cn("h-3 w-3", live && "animate-pulse")} /> {live ? "Live" : "Paused"}
+          <Radio className={cn("h-3 w-3", live && "motion-safe:animate-pulse")} /> {live ? "Live" : "Paused"}
         </button>
       </div>
       <ul className="space-y-1">

@@ -27,7 +27,7 @@ export function SwapPrimaryButton({
           : "bg-primary text-primary-foreground hover:bg-primary/90"
       )}
     >
-      {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+      {loading ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : null}
       {label}
     </button>
   );

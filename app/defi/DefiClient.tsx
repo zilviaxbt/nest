@@ -635,7 +635,7 @@ export function DefiClient() {
                 {Array.from({ length: 5 }).map((_, i) => (
                   <div
                     key={i}
-                    className="h-[68px] rounded-lg bg-muted/25 animate-pulse"
+                    className="h-[68px] rounded-lg bg-muted/25 motion-safe:animate-pulse"
                   />
                 ))}
               </div>
@@ -731,7 +731,7 @@ export function DefiClient() {
                   Array.from({ length: 8 }).map((_, i) => (
                     <tr key={i} className="border-b border-border/25">
                       <td colSpan={8} className="px-4 py-3">
-                        <div className="h-10 rounded-xl bg-muted/30 animate-pulse" />
+                        <div className="h-10 rounded-xl bg-muted/30 motion-safe:animate-pulse" />
                       </td>
                     </tr>
                   ))
@@ -849,7 +849,7 @@ export function DefiClient() {
                   Array.from({ length: 8 }).map((_, i) => (
                     <tr key={i} className="border-b border-border/25">
                       <td colSpan={7} className="px-4 py-3">
-                        <div className="h-10 rounded-xl bg-muted/30 animate-pulse" />
+                        <div className="h-10 rounded-xl bg-muted/30 motion-safe:animate-pulse" />
                       </td>
                     </tr>
                   ))

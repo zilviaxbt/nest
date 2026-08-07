@@ -23,10 +23,10 @@ const MyNestGrid = dynamic(
     ssr: false,
     loading: () => (
       <div className="space-y-3">
-        <div className="h-8 w-48 animate-pulse rounded bg-muted/30" />
+        <div className="h-8 w-48 motion-safe:animate-pulse rounded bg-muted/30" />
         <div className="grid grid-cols-12 gap-3">
-          <div className="col-span-8 h-[420px] animate-pulse rounded-lg bg-muted/20" />
-          <div className="col-span-4 h-[420px] animate-pulse rounded-lg bg-muted/20" />
+          <div className="col-span-8 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
+          <div className="col-span-4 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
         </div>
       </div>
     ),
@@ -37,7 +37,7 @@ const ChartWidget = dynamic(
   () => import("@/components/mynest/ChartWidget").then((m) => m.ChartWidget),
   {
     ssr: false,
-    loading: () => <div className="h-full min-h-[280px] animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="h-full min-h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/20" />,
   },
 );
 
@@ -45,7 +45,7 @@ const SwapClient = dynamic(
   () => import("./SwapClient").then((m) => m.SwapClient),
   {
     ssr: false,
-    loading: () => <div className="h-full min-h-[280px] animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="h-full min-h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/20" />,
   },
 );
 
@@ -62,7 +62,7 @@ const PairList = dynamic(
     loading: () => (
       <div className="space-y-1">
         {Array.from({ length: 6 }).map((_, i) => (
-          <div key={i} className="h-7 animate-pulse rounded bg-muted/30" />
+          <div key={i} className="h-7 motion-safe:animate-pulse rounded bg-muted/30" />
         ))}
       </div>
     ),
@@ -336,10 +336,10 @@ export function MyNestClient({
   if (!prefsReady) {
     return (
       <div className="space-y-3">
-        <div className="h-8 w-48 animate-pulse rounded bg-muted/30" />
+        <div className="h-8 w-48 motion-safe:animate-pulse rounded bg-muted/30" />
         <div className="grid grid-cols-12 gap-3">
-          <div className="col-span-8 h-[420px] animate-pulse rounded-lg bg-muted/20" />
-          <div className="col-span-4 h-[420px] animate-pulse rounded-lg bg-muted/20" />
+          <div className="col-span-8 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
+          <div className="col-span-4 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
         </div>
       </div>
     );

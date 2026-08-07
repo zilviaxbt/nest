@@ -1,0 +1,36 @@
+{
+  "id": "kingfisher",
+  "label": "Kingfisher",
+  "description": "Petrol blue, burnt-orange actions, electric-cyan focus and graph edges, cream text, gold numbers.",
+  "seeds": {
+    "bg": "201 45% 5.5%",
+    "brand": "24 94% 55%",
+    "fg": "40 18% 91%",
+    "accent": "187 92% 48%",
+    "tint": "192 48% 30%"
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "accent",
+    "tintScope": "hover+lines"
+  },
+  "overrides": {
+    "gold": {
+      "value": "42 95% 55%",
+      "reason": "true gold for featured numbers — brand orange is too close to read as gold"
+    },
+    "primary-foreground": {
+      "value": "20 85% 6%",
+      "reason": "fidelity: hand ink on the burnt-orange fill (ΔEok 0.075 from formula)"
+    },
+    "muted-foreground": {
+      "value": "196 22% 56%",
+      "reason": "the known case: cool-hued muted ink (formula warms it via the cream fg); hand value clears 4.6:1 on card+popover"
+    },
+    "destructive": {
+      "value": "353 82% 58%",
+      "reason": "fidelity: hand rose-red UI danger; market --negative slides to 8 by guard, UI state keeps the hand hue"
+    }
+  },
+  "pair": null
+}

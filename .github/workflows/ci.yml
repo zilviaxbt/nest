@@ -20,6 +20,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Aurora design gates (docs/AURORA.md → Rollout waves, Wave 0):
+      # seed⇄CSS drift check + the five lint greps. Zero-dep node scripts.
+      - run: node scripts/generate-theme.mjs --check
+      - run: node scripts/aurora-lint.mjs
       # Commands invoked directly rather than via package.json scripts so this
       # workflow, not the dev scripts, owns the gate flags (--max-warnings=0).
       - run: npx tsc --noEmit

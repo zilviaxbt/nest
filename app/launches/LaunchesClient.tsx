@@ -381,12 +381,12 @@ export function LaunchesClient() {
       <div className="space-y-6">
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="aspect-square rounded-xl animate-pulse bg-white/[0.03]" />
+            <div key={i} className="aspect-square rounded-xl motion-safe:animate-pulse bg-white/[0.03]" />
           ))}
         </div>
         <div className="space-y-0">
           {Array.from({ length: 8 }).map((_, i) => (
-            <div key={i} className="h-12 animate-pulse border-b border-border bg-muted/10" />
+            <div key={i} className="h-12 motion-safe:animate-pulse border-b border-border bg-muted/10" />
           ))}
         </div>
       </div>

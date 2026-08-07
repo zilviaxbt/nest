@@ -95,7 +95,7 @@ export function PairList({
     return (
       <div className="space-y-1">
         {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className={`${compact ? "h-5" : "h-7"} animate-pulse rounded bg-muted/30`} />
+          <div key={i} className={`${compact ? "h-5" : "h-7"} motion-safe:animate-pulse rounded bg-muted/30`} />
         ))}
       </div>
     );

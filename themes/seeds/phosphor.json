@@ -1,0 +1,40 @@
+{
+  "id": "phosphor",
+  "label": "Phosphor",
+  "description": "Pure-black CRT with classic green-phosphor text.",
+  "seeds": {
+    "bg": "120 25% 2%",
+    "brand": "120 100% 55%",
+    "fg": "120 85% 62%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "positive": {
+      "value": "120 90% 50%",
+      "reason": "green IS the identity — pinned, not a guard failure"
+    },
+    "border": {
+      "value": "120 30% 11%",
+      "reason": "hot hairlines"
+    },
+    "primary-foreground": {
+      "value": "120 100% 4%",
+      "reason": "fidelity: hand ink on the phosphor fill (ΔEok 0.049 from formula)"
+    },
+    "graph-edge": {
+      "value": "120 30% 38%",
+      "reason": "fidelity: hand-tuned low-intensity phosphor edges (ΔEok 0.088)"
+    },
+    "success": {
+      "value": "120 90% 50%",
+      "reason": "fidelity: UI-state green stays phosphor green, matching the pinned positive"
+    }
+  },
+  "pair": null
+}

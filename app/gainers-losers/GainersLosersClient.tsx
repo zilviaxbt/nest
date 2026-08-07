@@ -145,17 +145,17 @@ export default function GainersLosersClient() {
       <div className="space-y-6">
         <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="rounded-md border border-white/[0.06] bg-white/[0.02] px-2.5 py-3 animate-pulse h-12" />
+            <div key={i} className="rounded-md border border-white/[0.06] bg-white/[0.02] px-2.5 py-3 motion-safe:animate-pulse h-12" />
           ))}
         </div>
         <div className="flex gap-2">
           {Array.from({ length: 8 }).map((_, i) => (
-            <div key={i} className="flex-shrink-0 w-[120px] aspect-[3/4] animate-pulse rounded-xl bg-white/[0.03]" />
+            <div key={i} className="flex-shrink-0 w-[120px] aspect-[3/4] motion-safe:animate-pulse rounded-xl bg-white/[0.03]" />
           ))}
         </div>
         <div className="space-y-0">
           {Array.from({ length: 8 }).map((_, i) => (
-            <div key={i} className="h-12 animate-pulse border-b border-border bg-muted/10" />
+            <div key={i} className="h-12 motion-safe:animate-pulse border-b border-border bg-muted/10" />
           ))}
         </div>
       </div>

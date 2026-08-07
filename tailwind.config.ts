@@ -1,4 +1,5 @@
 import type { Config } from "tailwindcss";
+import plugin from "tailwindcss/plugin";
 
 export default {
   darkMode: ["class"],
@@ -22,6 +23,9 @@ export default {
           "Menlo",
           "monospace",
         ],
+        // The pit-board voice — Clash Display, leashed to enumerated
+        // surfaces via the font-display utility (docs/AURORA.md).
+        display: ["var(--font-clash)", "var(--font-satoshi)", "ui-sans-serif"],
       },
       colors: {
         // `/ <alpha-value>` lets every token take opacity modifiers
@@ -46,6 +50,27 @@ export default {
         input: "hsl(var(--input) / <alpha-value>)",
         ring: "hsl(var(--ring) / <alpha-value>)",
         sidebar: "hsl(var(--sidebar) / <alpha-value>)",
+        // Aurora market tier — the market's voice (docs/AURORA.md → Token
+        // constitution). Series colors are never semantic; direction belongs
+        // exclusively to positive/negative.
+        positive: "hsl(var(--positive) / <alpha-value>)",
+        negative: "hsl(var(--negative) / <alpha-value>)",
+        "positive-text": "hsl(var(--positive-text) / <alpha-value>)",
+        "negative-text": "hsl(var(--negative-text) / <alpha-value>)",
+        up: "hsl(var(--up) / <alpha-value>)",
+        down: "hsl(var(--down) / <alpha-value>)",
+        "up-text": "hsl(var(--up-text) / <alpha-value>)",
+        "down-text": "hsl(var(--down-text) / <alpha-value>)",
+        heat: "hsl(var(--heat) / <alpha-value>)",
+        spark: "hsl(var(--spark) / <alpha-value>)",
+        gold: "hsl(var(--gold) / <alpha-value>)",
+        "token-accent": "hsl(var(--token-accent) / <alpha-value>)",
+        "chart-1": "hsl(var(--chart-1) / <alpha-value>)",
+        "chart-2": "hsl(var(--chart-2) / <alpha-value>)",
+        "chart-3": "hsl(var(--chart-3) / <alpha-value>)",
+        "chart-4": "hsl(var(--chart-4) / <alpha-value>)",
+        "chart-5": "hsl(var(--chart-5) / <alpha-value>)",
+        "chart-6": "hsl(var(--chart-6) / <alpha-value>)",
       },
       borderRadius: {
         // Nest Terminal: the whole rounding scale derives from --radius
@@ -61,5 +86,18 @@ export default {
       },
     },
   },
-  plugins: [require("tailwindcss-animate")],
+  plugins: [
+    require("tailwindcss-animate"),
+    // .num — the data voice for live numbers: mono + tabular digits so
+    // updating values never jitter (docs/AURORA.md → Typography).
+    plugin(({ addUtilities, theme }) => {
+      addUtilities({
+        ".num": {
+          // plugin theme() pre-joins fontFamily arrays into a string
+          fontFamily: theme("fontFamily.mono", "monospace"),
+          fontVariantNumeric: "tabular-nums",
+        },
+      });
+    }),
+  ],
 } satisfies Config;

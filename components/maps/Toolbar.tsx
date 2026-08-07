@@ -132,7 +132,7 @@ export function Toolbar() {
 
           <ToolbarButton title="Refresh" onClick={() => refresh()} disabled={loading}>
             <svg
-              className={cn("h-4 w-4", loading && "animate-spin")}
+              className={cn("h-4 w-4", loading && "motion-safe:animate-spin")}
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"

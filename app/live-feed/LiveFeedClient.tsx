@@ -163,7 +163,7 @@ export function LiveFeedClient() {
           </div>
           <div className="flex items-center gap-1.5">
             <span className="relative flex h-2 w-2">
-              <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${autoRefresh ? "bg-green-400" : "bg-muted-foreground"}`} />
+              <span className={`motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${autoRefresh ? "bg-green-400" : "bg-muted-foreground"}`} />
               <span className={`relative inline-flex rounded-full h-2 w-2 ${autoRefresh ? "bg-green-500" : "bg-muted-foreground"}`} />
             </span>
             <span className="text-[10px] text-muted-foreground">{autoRefresh ? "Online" : "Paused"}</span>
@@ -200,7 +200,7 @@ export function LiveFeedClient() {
       <div className="rounded-lg border border-border bg-card">
         <div className="overflow-x-auto">
           {loading ? (
-            <div className="h-64 animate-pulse bg-muted/30 rounded" />
+            <div className="h-64 motion-safe:animate-pulse bg-muted/30 rounded" />
           ) : tableTrades.length === 0 ? (
             <p className="text-muted-foreground text-sm p-8 text-center">No trades found.</p>
           ) : (

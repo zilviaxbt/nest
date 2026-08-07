@@ -548,7 +548,7 @@ function PortfolioChartStandalone({ address }: { address: string }) {
   if (loading) {
     return (
       <div className="mt-4 rounded-xl border border-border/50 bg-card/50 p-4">
-        <div className="h-[180px] animate-pulse bg-muted/20 rounded" />
+        <div className="h-[180px] motion-safe:animate-pulse bg-muted/20 rounded" />
       </div>
     );
   }
@@ -626,7 +626,7 @@ function RecentActivity({ address }: { address: string }) {
     return (
       <div className="rounded-xl border border-border/50 bg-card/50 p-6">
         <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
-          <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+          <svg className="h-4 w-4 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
           </svg>
@@ -956,7 +956,7 @@ function PortfolioSection({ address }: { address: string }) {
         {/* Skeleton cards */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {[...Array(4)].map((_, i) => (
-            <div key={i} className="rounded-xl border border-border/50 bg-card/50 p-4 animate-pulse">
+            <div key={i} className="rounded-xl border border-border/50 bg-card/50 p-4 motion-safe:animate-pulse">
               <div className="h-2 w-12 rounded bg-white/[0.06] mb-3" />
               <div className="h-5 w-20 rounded bg-white/[0.06]" />
             </div>
@@ -964,7 +964,7 @@ function PortfolioSection({ address }: { address: string }) {
         </div>
         <div className="rounded-xl border border-border/50 bg-card/50 p-8">
           <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
-            <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+            <svg className="h-4 w-4 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
               <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
               <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
             </svg>
@@ -1414,7 +1414,7 @@ function DexSwapsSection({ address }: { address: string }) {
       </div>
       {loading ? (
         <div className="p-6 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-          <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+          <svg className="h-4 w-4 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
           </svg>
@@ -1654,7 +1654,7 @@ function GetPremiumBanner() {
               </span>
             )}
             {premiumLoading && isConnected && (
-              <svg className="h-3.5 w-3.5 animate-spin text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <svg className="h-3.5 w-3.5 motion-safe:animate-spin text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
                 <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
               </svg>
@@ -1800,7 +1800,7 @@ export default function WalletClient() {
               </div>
               <div className="flex items-center gap-1.5 mt-0.5">
                 <span className="relative flex h-1.5 w-1.5">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  <span className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
                   <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500" />
                 </span>
                 <span className="text-[11px] text-muted-foreground">
@@ -1974,7 +1974,7 @@ export default function WalletClient() {
             {/* Connecting spinner */}
             {isConnecting && (
               <div className="mt-4 flex items-center justify-center gap-2 text-[11px] text-violet-300 rounded-lg bg-violet-500/[0.06] border border-violet-500/20 px-3 py-2.5">
-                <svg className="h-3.5 w-3.5 animate-spin" viewBox="0 0 24 24" fill="none">
+                <svg className="h-3.5 w-3.5 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                 </svg>

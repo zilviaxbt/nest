@@ -44,7 +44,7 @@ const PriceChart = dynamic(
   () => import("@/components/chart/PriceChart").then((m) => m.PriceChart),
   {
     ssr: false,
-    loading: () => <div className="h-[360px] w-full animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="h-[360px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
   },
 );
 
@@ -52,7 +52,7 @@ const SwapClient = dynamic(
   () => import("@/app/swap/SwapClient").then((m) => m.SwapClient),
   {
     ssr: false,
-    loading: () => <div className="h-[320px] w-full animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="h-[320px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
   },
 );
 
@@ -61,7 +61,7 @@ const ChartInsightsPanel = dynamic(
     import("@/components/mynest/ChartInsightsPanel").then((m) => m.ChartInsightsPanel),
   {
     ssr: false,
-    loading: () => <div className="h-[280px] w-full animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="h-[280px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
   },
 );
 
@@ -70,7 +70,7 @@ const BubbleMapPanel = dynamic(
     import("@/components/explorer/graph/BubbleMapPanel").then((m) => m.BubbleMapPanel),
   {
     ssr: false,
-    loading: () => <div className="h-[460px] w-full animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="h-[460px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />,
   },
 );
 
@@ -844,7 +844,7 @@ export function PairDetailClient({
             </div>
             <div className="p-1 shrink-0">
               {loadingCandles ? (
-                <div className="animate-pulse rounded bg-muted/30" style={{ height: chartHeight }} />
+                <div className="motion-safe:animate-pulse rounded bg-muted/30" style={{ height: chartHeight }} />
               ) : (
                 <PriceChart
                   data={reversed ? invertCandles(candles) : candles}
@@ -862,13 +862,13 @@ export function PairDetailClient({
                 <div className="flex shrink-0 items-center justify-between px-3 py-1.5">
                   <span className="text-[11px] font-semibold text-foreground">Recent trades</span>
                   <span className="relative flex h-1.5 w-1.5">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-400 opacity-75" />
+                    <span className="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-green-400 opacity-75" />
                     <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-green-500" />
                   </span>
                 </div>
                 <div className="min-h-[140px] flex-1 overflow-y-auto">
                   {loadingTrades ? (
-                    <div className="h-24 animate-pulse bg-muted/20" />
+                    <div className="h-24 motion-safe:animate-pulse bg-muted/20" />
                   ) : trades.length === 0 ? (
                     <p className="px-3 py-4 text-center text-[11px] text-muted-foreground">No recent trades</p>
                   ) : (
@@ -1079,7 +1079,7 @@ export function PairDetailClient({
           </div>
           <div className="flex items-center gap-1.5 py-2.5 pr-1">
             <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-400 opacity-75" />
+              <span className="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-green-400 opacity-75" />
               <span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
             </span>
             <span className="text-[10px] text-muted-foreground">Live</span>
@@ -1100,7 +1100,7 @@ export function PairDetailClient({
             </div>
             <div className="overflow-x-auto">
             {loadingTrades ? (
-              <div className="h-48 animate-pulse bg-muted/30" />
+              <div className="h-48 motion-safe:animate-pulse bg-muted/30" />
             ) : trades.length === 0 ? (
               <p className="text-muted-foreground text-sm p-4">No swaps found.</p>
             ) : (
@@ -1316,7 +1316,7 @@ export function PairDetailClient({
         {bottomTab === "traders" && (
           <div className="overflow-x-auto">
             {loadingTraders ? (
-              <div className="h-48 animate-pulse bg-muted/30" />
+              <div className="h-48 motion-safe:animate-pulse bg-muted/30" />
             ) : topTraders.length === 0 ? (
               <p className="text-muted-foreground text-sm p-4">
                 No trader stats yet — rollup backfill may still be running.
@@ -1379,7 +1379,7 @@ export function PairDetailClient({
                 Token address unavailable for this pair.
               </p>
             ) : loadingHolders ? (
-              <div className="h-48 animate-pulse bg-muted/30" />
+              <div className="h-48 motion-safe:animate-pulse bg-muted/30" />
             ) : holders.length === 0 ? (
               <p className="text-muted-foreground text-sm p-4">
                 No holders found.

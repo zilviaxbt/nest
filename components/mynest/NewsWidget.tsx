@@ -105,8 +105,8 @@ export function NewsWidget() {
       <div className="min-w-0 flex-1">
         {loading ? (
           <div className="flex items-center gap-2">
-            <span className="h-4 w-16 animate-pulse rounded bg-muted/60" />
-            <span className="h-4 w-2/3 animate-pulse rounded bg-muted/40" />
+            <span className="h-4 w-16 motion-safe:animate-pulse rounded bg-muted/60" />
+            <span className="h-4 w-2/3 motion-safe:animate-pulse rounded bg-muted/40" />
           </div>
         ) : current ? (
           <a

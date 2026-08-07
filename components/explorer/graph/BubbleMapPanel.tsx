@@ -56,7 +56,7 @@ export function BubbleMapPanel({ address, initialGraph, height = 460 }: BubbleMa
   if (loading && (!graph || graph.nodes.length <= 1)) {
     return (
       <div className="flex h-64 flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-border text-sm text-muted-foreground">
-        <RefreshCw className="h-4 w-4 animate-spin" />
+        <RefreshCw className="h-4 w-4 motion-safe:animate-spin" />
         <p>Loading bubble map…</p>
       </div>
     );
@@ -71,7 +71,7 @@ export function BubbleMapPanel({ address, initialGraph, height = 460 }: BubbleMa
           onClick={refresh}
           className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs text-foreground hover:bg-accent"
         >
-          <RefreshCw className={loading ? "h-3 w-3 animate-spin" : "h-3 w-3"} /> Refresh
+          <RefreshCw className={loading ? "h-3 w-3 motion-safe:animate-spin" : "h-3 w-3"} /> Refresh
         </button>
       </div>
     );
@@ -103,7 +103,7 @@ export function BubbleMapPanel({ address, initialGraph, height = 460 }: BubbleMa
             onClick={refresh}
             className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-xs text-foreground hover:bg-accent"
           >
-            <RefreshCw className={loading ? "h-3 w-3 animate-spin" : "h-3 w-3"} /> Refresh
+            <RefreshCw className={loading ? "h-3 w-3 motion-safe:animate-spin" : "h-3 w-3"} /> Refresh
           </button>
           <OpenInNestMapsButton address={address} mode="token" variant="ghost" label="Full Nest Maps" />
         </div>

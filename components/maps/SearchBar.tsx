@@ -91,7 +91,7 @@ export function SearchBar({ compact = false }: { compact?: boolean }) {
           )}
         />
         {loading && (
-          <div className="absolute right-3 top-1/2 h-3 w-3 -translate-y-1/2 animate-spin rounded-full border border-cyan-400 border-t-transparent" />
+          <div className="absolute right-3 top-1/2 h-3 w-3 -translate-y-1/2 motion-safe:animate-spin rounded-full border border-cyan-400 border-t-transparent" />
         )}
       </div>
 

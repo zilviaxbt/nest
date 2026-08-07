@@ -117,7 +117,7 @@ export function ProfileDirectory({
           disabled={loadingMore}
           className="mx-auto flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-[11px] font-semibold text-foreground transition-colors hover:bg-muted/50 disabled:opacity-50"
         >
-          {loadingMore ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+          {loadingMore ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : null}
           Show more
         </button>
       ) : null}

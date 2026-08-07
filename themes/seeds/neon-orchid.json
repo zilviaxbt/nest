@@ -1,0 +1,28 @@
+{
+  "id": "neon-orchid",
+  "label": "Neon Orchid",
+  "description": "Deep violet with a vivid magenta/orchid accent.",
+  "seeds": {
+    "bg": "265 40% 6%",
+    "brand": "300 84% 62%",
+    "fg": "280 18% 93%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "light",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "graph-edge": {
+      "value": "275 14% 48%",
+      "reason": "fidelity: hand-tuned violet-gray edges (ΔEok 0.053 from formula)"
+    },
+    "success": {
+      "value": "160 70% 45%",
+      "reason": "fidelity: hand-tuned sea-green UI state (ΔEok 0.062 from the fixed base)"
+    }
+  },
+  "pair": null
+}

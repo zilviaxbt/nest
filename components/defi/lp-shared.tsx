@@ -343,10 +343,10 @@ export function TokenPickerSheet({
             <div className="space-y-1">
               {[0, 1, 2].map((i) => (
                 <div key={i} className="flex items-center gap-3 px-3 py-2.5">
-                  <div className="h-8 w-8 animate-pulse rounded-full bg-muted" />
+                  <div className="h-8 w-8 motion-safe:animate-pulse rounded-full bg-muted" />
                   <div className="flex-1 space-y-1.5">
-                    <div className="h-3 w-16 animate-pulse rounded bg-muted" />
-                    <div className="h-2.5 w-24 animate-pulse rounded bg-muted/70" />
+                    <div className="h-3 w-16 motion-safe:animate-pulse rounded bg-muted" />
+                    <div className="h-2.5 w-24 motion-safe:animate-pulse rounded bg-muted/70" />
                   </div>
                 </div>
               ))}

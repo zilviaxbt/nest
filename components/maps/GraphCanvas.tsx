@@ -166,7 +166,7 @@ export function GraphCanvas() {
       {loading && (
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-[hsl(222_40%_4%/0.55)] backdrop-blur-sm">
           <div className="flex flex-col items-center gap-3">
-            <div className="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+            <div className="h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
             <p className="text-xs text-white/50">Loading graph…</p>
           </div>
         </div>

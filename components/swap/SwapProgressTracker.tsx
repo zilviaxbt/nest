@@ -37,7 +37,7 @@ export function SwapProgressTracker({
       {isDone ? <FeatherDropAnimation /> : null}
       <div className="flex items-center gap-2">
         {!isDone && !isFailed ? (
-          <span className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+          <span className="h-3 w-3 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" />
         ) : (
           <span
             className={`flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold ${

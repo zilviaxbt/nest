@@ -46,3 +46,28 @@ export function tokenAvatarHue(symbol: string | null | undefined): number {
   if (bare === "") return 0;
   return (bare.charCodeAt(0) * 17) % 360;
 }
+
+/**
+ * Bare `H S% L%` triple for the per-token identity accent (`--token-accent`).
+ *
+ * Aurora token constitution: v1 uses ONLY the deterministic symbol-hash hue
+ * (tokenAvatarHue) — no logo pixel averaging. Saturation and lightness are
+ * fixed mid-range values inside the constitution's clamps (S ≤ 70, L 45–62)
+ * so the accent can sit in chrome without out-shouting market color.
+ *
+ * Consumed inline, composing with the theme system's alpha contract:
+ *   style={{ "--token-accent": tokenAccentTriple(symbol) }}
+ */
+const TOKEN_ACCENT_MAX_S = 70;
+const TOKEN_ACCENT_MIN_L = 45;
+const TOKEN_ACCENT_MAX_L = 62;
+
+export function tokenAccentTriple(
+  symbol: string | null | undefined,
+  saturation = TOKEN_ACCENT_MAX_S,
+  lightness = 54,
+): string {
+  const s = Math.min(TOKEN_ACCENT_MAX_S, Math.max(0, saturation));
+  const l = Math.min(TOKEN_ACCENT_MAX_L, Math.max(TOKEN_ACCENT_MIN_L, lightness));
+  return `${tokenAvatarHue(symbol)} ${s}% ${l}%`;
+}

@@ -119,12 +119,12 @@ export function NestfolioHoldingsWidget() {
           <div className="space-y-2 px-1 py-1">
             {[0, 1, 2, 3].map((i) => (
               <div key={i} className="flex items-center gap-2.5 py-1.5">
-                <div className="h-8 w-8 animate-pulse rounded-full bg-muted" />
+                <div className="h-8 w-8 motion-safe:animate-pulse rounded-full bg-muted" />
                 <div className="flex-1 space-y-1.5">
-                  <div className="h-3 w-20 animate-pulse rounded bg-muted" />
-                  <div className="h-2 w-28 animate-pulse rounded bg-muted/70" />
+                  <div className="h-3 w-20 motion-safe:animate-pulse rounded bg-muted" />
+                  <div className="h-2 w-28 motion-safe:animate-pulse rounded bg-muted/70" />
                 </div>
-                <div className="h-3 w-14 animate-pulse rounded bg-muted" />
+                <div className="h-3 w-14 motion-safe:animate-pulse rounded bg-muted" />
               </div>
             ))}
           </div>

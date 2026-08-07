@@ -121,7 +121,7 @@ export function TopGainersSection() {
           {Array.from({ length: 10 }).map((_, i) => (
             <div
               key={i}
-              className="flex-shrink-0 w-[100px] sm:w-[110px] aspect-square animate-pulse rounded-lg bg-white/[0.03]"
+              className="flex-shrink-0 w-[100px] sm:w-[110px] aspect-square motion-safe:animate-pulse rounded-lg bg-white/[0.03]"
             />
           ))}
         </div>

@@ -309,7 +309,7 @@ export function NewLaunchesSection() {
           {Array.from({ length: 8 }).map((_, i) => (
             <div
               key={i}
-              className="flex-shrink-0 w-[120px] aspect-[3/4] animate-pulse rounded-xl bg-white/[0.03]"
+              className="flex-shrink-0 w-[120px] aspect-[3/4] motion-safe:animate-pulse rounded-xl bg-white/[0.03]"
             />
           ))}
         </div>

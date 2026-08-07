@@ -42,4 +42,4 @@ export {
 
 export { formatTimeAgo, type TimeAgoOptions } from "./time";
 
-export { tokenAvatarHue, tokenAvatarLetter } from "./avatar";
+export { tokenAccentTriple, tokenAvatarHue, tokenAvatarLetter } from "./avatar";

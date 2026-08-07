@@ -83,7 +83,7 @@ export function ErrorState({
 }
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded bg-muted/50", className)} />;
+  return <div className={cn("motion-safe:animate-pulse rounded bg-muted/50", className)} />;
 }
 
 /**

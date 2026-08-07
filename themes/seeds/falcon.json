@@ -1,0 +1,32 @@
+{
+  "id": "falcon",
+  "label": "Falcon",
+  "description": "Warm basalt canvas, cold sky-blue actions, copper highlights, sandstone borders.",
+  "seeds": {
+    "bg": "30 10% 5%",
+    "brand": "205 92% 55%",
+    "fg": "36 16% 90%",
+    "accent": null,
+    "tint": "213 18% 30%"
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "gold": {
+      "value": "28 85% 55%",
+      "reason": "copper — talon and dusk"
+    },
+    "graph-edge": {
+      "value": "205 55% 48%",
+      "reason": "sky-tinted edges over warm ground"
+    },
+    "primary-foreground": {
+      "value": "210 85% 6%",
+      "reason": "fidelity: hand ink on the sky-blue fill (ΔEok 0.071 from formula)"
+    }
+  },
+  "pair": null
+}

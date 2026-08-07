@@ -470,10 +470,10 @@ function CardSkeleton() {
   return (
     <div className="flex-shrink-0 w-[120px] sm:w-[130px]">
       <div className="flex flex-col rounded-xl overflow-hidden border border-white/[0.04] bg-white/[0.02]">
-        <div className="w-full aspect-[1/1] animate-pulse bg-white/[0.04]" />
+        <div className="w-full aspect-[1/1] motion-safe:animate-pulse bg-white/[0.04]" />
         <div className="px-1.5 py-1 space-y-0.5">
-          <div className="h-2 w-12 rounded bg-white/[0.06] animate-pulse" />
-          <div className="h-1.5 w-full rounded bg-white/[0.04] animate-pulse" />
+          <div className="h-2 w-12 rounded bg-white/[0.06] motion-safe:animate-pulse" />
+          <div className="h-1.5 w-full rounded bg-white/[0.04] motion-safe:animate-pulse" />
         </div>
       </div>
     </div>

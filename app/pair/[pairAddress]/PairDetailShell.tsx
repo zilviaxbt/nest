@@ -15,12 +15,12 @@ const PairDetailClient = dynamic(
 function PairDetailSkeleton() {
   return (
     <div className="space-y-4">
-      <div className="h-10 w-full max-w-md animate-pulse rounded-lg bg-muted/20" />
+      <div className="h-10 w-full max-w-md motion-safe:animate-pulse rounded-lg bg-muted/20" />
       <div className="flex flex-col gap-3 lg:flex-row">
-        <div className="h-[420px] min-w-0 flex-1 animate-pulse rounded-lg bg-muted/20" />
-        <div className="h-[420px] w-full shrink-0 animate-pulse rounded-lg bg-muted/20 lg:w-[400px]" />
+        <div className="h-[420px] min-w-0 flex-1 motion-safe:animate-pulse rounded-lg bg-muted/20" />
+        <div className="h-[420px] w-full shrink-0 motion-safe:animate-pulse rounded-lg bg-muted/20 lg:w-[400px]" />
       </div>
-      <div className="h-48 w-full animate-pulse rounded-lg bg-muted/20" />
+      <div className="h-48 w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />
     </div>
   );
 }

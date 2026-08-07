@@ -152,7 +152,7 @@ export function ExplorerSearch({ size = "md", autoFocus = false }: { size?: "md"
             size === "lg" ? "h-14 text-base" : "h-11 text-sm",
           )}
         />
-        {loading && <Loader2 className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-muted-foreground" />}
+        {loading && <Loader2 className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 motion-safe:animate-spin text-muted-foreground" />}
       </div>
 
       {open && (q.trim().length >= 2 || recent.length > 0) && (

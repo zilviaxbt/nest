@@ -126,7 +126,7 @@ export function AddFriendButton({
                 : "border-border/60 bg-background/40 text-muted-foreground hover:border-destructive/40 hover:text-destructive"
             }`}
           >
-            {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <UserMinus className="h-3 w-3" />}
+            {busy ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" /> : <UserMinus className="h-3 w-3" />}
             {confirmRemove ? "Confirm remove?" : "Remove friend"}
           </button>
         </span>
@@ -154,7 +154,7 @@ export function AddFriendButton({
           }
           className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-[11px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
         >
-          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <UserPlus className="h-3.5 w-3.5" />}
+          {busy ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : <UserPlus className="h-3.5 w-3.5" />}
           {state.kind === "request-received" ? "Accept request" : "Add friend"}
         </button>
       )}

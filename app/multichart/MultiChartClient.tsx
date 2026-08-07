@@ -25,10 +25,10 @@ const MyNestGrid = dynamic(
     ssr: false,
     loading: () => (
       <div className="space-y-3">
-        <div className="h-8 w-64 animate-pulse rounded bg-muted/30" />
+        <div className="h-8 w-64 motion-safe:animate-pulse rounded bg-muted/30" />
         <div className="grid grid-cols-2 gap-3 md:grid-cols-2">
           {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="h-[280px] animate-pulse rounded-md bg-muted/20" />
+            <div key={i} className="h-[280px] motion-safe:animate-pulse rounded-md bg-muted/20" />
           ))}
         </div>
       </div>
@@ -405,10 +405,10 @@ export function MultiChartClient() {
         />
       ) : (
         <div className="space-y-3">
-          <div className="h-8 w-64 animate-pulse rounded bg-muted/30" />
+          <div className="h-8 w-64 motion-safe:animate-pulse rounded bg-muted/30" />
           <div className="grid grid-cols-2 gap-3">
             {Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="h-[280px] animate-pulse rounded-md bg-muted/20" />
+              <div key={i} className="h-[280px] motion-safe:animate-pulse rounded-md bg-muted/20" />
             ))}
           </div>
         </div>

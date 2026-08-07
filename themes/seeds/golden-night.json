@@ -1,0 +1,24 @@
+{
+  "id": "golden-night",
+  "label": "Golden Night",
+  "description": "Neutral black/gray midnight canvas with rich gold accents.",
+  "seeds": {
+    "bg": "0 0% 4%",
+    "brand": "43 88% 52%",
+    "fg": "45 8% 92%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "primary-foreground": {
+      "value": "40 60% 5%",
+      "reason": "fidelity: hand ink on the gold fill (ΔEok 0.060 from formula)"
+    }
+  },
+  "pair": null
+}

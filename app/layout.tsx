@@ -39,6 +39,30 @@ const geistMono = Geist_Mono({
   display: "swap",
 });
 
+/**
+ * Clash Display (Fontshare) — the pit-board voice, SHOUTED things only.
+ * Access is leashed to the `font-display` utility on enumerated surfaces
+ * (docs/AURORA.md → Typography). preload:false — it never renders above
+ * the fold on app routes.
+ */
+const clashDisplay = localFont({
+  src: [
+    {
+      path: "./fonts/ClashDisplay-Medium.woff2",
+      weight: "500",
+      style: "normal",
+    },
+    {
+      path: "./fonts/ClashDisplay-Semibold.woff2",
+      weight: "600",
+      style: "normal",
+    },
+  ],
+  variable: "--font-clash",
+  display: "swap",
+  preload: false,
+});
+
 export const metadata: Metadata = {
   title: "Nest — Blockchain Analytics",
   description:
@@ -54,6 +78,11 @@ export const metadata: Metadata = {
 // also matches the `:root` block in globals.css.
 const themeInitScript = `(function(){try{var t=localStorage.getItem("nest-theme");document.documentElement.setAttribute("data-theme",t||"midnight-amber");}catch(e){document.documentElement.setAttribute("data-theme","midnight-amber");}})();`;
 
+// Same no-flash pattern for table density (Aurora density system; levels and
+// storage key live in lib/density.ts). Unknown/absent values fall back to
+// "comfortable", matching the `:root` --row-h fallback in globals.css.
+const densityInitScript = `(function(){try{var d=localStorage.getItem("nest-density");document.documentElement.setAttribute("data-density",d==="dense"||d==="pit"?d:"comfortable");}catch(e){document.documentElement.setAttribute("data-density","comfortable");}})();`;
+
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -64,13 +93,18 @@ export default function RootLayout({
       lang="en"
       className="dark"
       data-theme="midnight-amber"
+      data-density="comfortable"
       suppressHydrationWarning
     >
       <head>
-        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+        <script
+          dangerouslySetInnerHTML={{
+            __html: themeInitScript + densityInitScript,
+          }}
+        />
       </head>
       <body
-        className={`${satoshi.variable} ${geistMono.variable} font-sans antialiased min-h-screen`}
+        className={`${satoshi.variable} ${geistMono.variable} ${clashDisplay.variable} font-sans antialiased min-h-screen`}
       >
         <Providers>
           <AppShell>{children}</AppShell>

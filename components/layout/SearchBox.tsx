@@ -285,7 +285,7 @@ export function SearchBox() {
           {loading && tokens.length === 0 && pools.length === 0 ? (
             <div className="space-y-2 p-3">
               {Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className="h-9 animate-pulse rounded-lg bg-muted/40" />
+                <div key={i} className="h-9 motion-safe:animate-pulse rounded-lg bg-muted/40" />
               ))}
             </div>
           ) : noResults ? (
@@ -363,7 +363,7 @@ export function SearchBox() {
                             );
                           }
                           return loading ? (
-                            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-primary/40" />
+                            <span className="h-2 w-2 shrink-0 motion-safe:animate-pulse rounded-full bg-primary/40" />
                           ) : null;
                         })()}
                       </Link>

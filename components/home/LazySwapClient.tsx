@@ -7,7 +7,7 @@ const SwapClient = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="h-[420px] w-full animate-pulse rounded-lg bg-muted/20" />
+      <div className="h-[420px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />
     ),
   },
 );

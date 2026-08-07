@@ -1,0 +1,32 @@
+{
+  "id": "outrun",
+  "label": "Outrun",
+  "description": "Violet night, hot-pink actions, cyan focus and wireframes, chrome-gold numbers.",
+  "seeds": {
+    "bg": "260 38% 6.5%",
+    "brand": "326 97% 60%",
+    "fg": "268 22% 93%",
+    "accent": "188 95% 55%",
+    "tint": "282 32% 30%"
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "accent",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "gold": {
+      "value": "45 100% 58%",
+      "reason": "chrome gold"
+    },
+    "primary-foreground": {
+      "value": "325 85% 7%",
+      "reason": "fidelity: hand ink on the hot-pink fill (ΔEok 0.082 from formula)"
+    },
+    "success": {
+      "value": "162 85% 44%",
+      "reason": "fidelity: spearmint UI state (ΔEok 0.069 from the fixed base)"
+    }
+  },
+  "pair": null
+}

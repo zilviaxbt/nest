@@ -15,8 +15,8 @@ const PairDetailClient = dynamic(
     ssr: false,
     loading: () => (
       <div className="space-y-3">
-        <div className="h-[280px] animate-pulse rounded-lg bg-muted/30" />
-        <div className="h-24 animate-pulse rounded-lg bg-muted/20" />
+        <div className="h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/30" />
+        <div className="h-24 motion-safe:animate-pulse rounded-lg bg-muted/20" />
       </div>
     ),
   },
@@ -29,7 +29,7 @@ const MultiChartGrid = dynamic(
     loading: () => (
       <div className="grid h-full grid-cols-2 gap-2">
         {Array.from({ length: 4 }).map((_, i) => (
-          <div key={i} className="animate-pulse rounded-lg bg-muted/30" />
+          <div key={i} className="motion-safe:animate-pulse rounded-lg bg-muted/30" />
         ))}
       </div>
     ),
@@ -146,8 +146,8 @@ export function ChartWidget({
             <MultiChartGrid pools={pools} defaults={multiDefaults} />
           ) : loading && !resolved ? (
             <div className="space-y-3">
-              <div className="h-[280px] animate-pulse rounded-lg bg-muted/30" />
-              <div className="h-24 animate-pulse rounded-lg bg-muted/20" />
+              <div className="h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/30" />
+              <div className="h-24 motion-safe:animate-pulse rounded-lg bg-muted/20" />
             </div>
           ) : resolved ? (
             <PairDetailClient

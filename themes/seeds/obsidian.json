@@ -1,0 +1,24 @@
+{
+  "id": "obsidian",
+  "label": "Obsidian",
+  "description": "Pure neutral graphite with a near-white accent — only the data has color.",
+  "seeds": {
+    "bg": "0 0% 3.5%",
+    "brand": "0 0% 93%",
+    "fg": "0 0% 93%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "primary-foreground": {
+      "value": "0 0% 7%",
+      "reason": "fidelity: hand ink on the near-white fill (ΔEok 0.049 from formula)"
+    }
+  },
+  "pair": null
+}

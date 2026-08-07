@@ -317,7 +317,7 @@ export function ProfileEditor() {
   if (loading) {
     return (
       <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
-        <Loader2 className="h-4 w-4 animate-spin" /> Loading your profile…
+        <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> Loading your profile…
       </div>
     );
   }
@@ -519,7 +519,7 @@ export function ProfileEditor() {
           </p>
           {nfts === null ? (
             <div className="flex items-center gap-2 py-3 text-[11px] text-muted-foreground">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading your NFTs…
+              <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> Loading your NFTs…
             </div>
           ) : nfts.length === 0 ? (
             <p className="rounded-xl border border-border/60 bg-muted/20 p-3 text-[11px] text-muted-foreground">
@@ -592,7 +592,7 @@ export function ProfileEditor() {
           className="w-full rounded-xl bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
         >
           {saving ? (
-            <Loader2 className="mx-auto h-4 w-4 animate-spin" />
+            <Loader2 className="mx-auto h-4 w-4 motion-safe:animate-spin" />
           ) : claimed ? (
             "Save changes"
           ) : (

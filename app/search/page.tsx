@@ -338,7 +338,7 @@ function SearchResults() {
     return (
       <div className="space-y-1">
         {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className="h-7 animate-pulse rounded bg-muted/30" />
+          <div key={i} className="h-7 motion-safe:animate-pulse rounded bg-muted/30" />
         ))}
       </div>
     );
@@ -482,12 +482,12 @@ export default function SearchPage() {
     <Suspense
       fallback={
         <div className="space-y-4">
-          <div className="h-4 w-40 rounded bg-muted/30 animate-pulse" />
+          <div className="h-4 w-40 rounded bg-muted/30 motion-safe:animate-pulse" />
           <div className="space-y-1">
             {Array.from({ length: 6 }).map((_, i) => (
               <div
                 key={i}
-                className="h-7 rounded bg-muted/20 animate-pulse"
+                className="h-7 rounded bg-muted/20 motion-safe:animate-pulse"
               />
             ))}
           </div>

@@ -1,0 +1,28 @@
+{
+  "id": "hood-nest",
+  "label": "Hood Nest",
+  "description": "Stormy deep indigo with an electric green lightning accent.",
+  "seeds": {
+    "bg": "250 34% 7%",
+    "brand": "88 90% 55%",
+    "fg": "250 14% 93%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "primary-foreground": {
+      "value": "96 80% 5%",
+      "reason": "fidelity: hand ink on the lime fill (formula ink is ΔEok 0.065 darker)"
+    },
+    "graph-edge": {
+      "value": "250 12% 50%",
+      "reason": "fidelity: hand-tuned indigo-gray edges (ΔEok 0.051 from formula)"
+    }
+  },
+  "pair": null
+}

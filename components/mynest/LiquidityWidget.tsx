@@ -308,7 +308,7 @@ export function LiquidityWidget() {
               {Array.from({ length: 6 }).map((_, i) => (
                 <div
                   key={i}
-                  className="mb-1 h-6 animate-pulse rounded-sm bg-muted/25"
+                  className="mb-1 h-6 motion-safe:animate-pulse rounded-sm bg-muted/25"
                 />
               ))}
             </div>

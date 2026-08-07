@@ -1,0 +1,48 @@
+{
+  "id": "modern-tech",
+  "label": "Blue Dream",
+  "description": "Blue-black canvas with a bright cyan primary and violet accents.",
+  "seeds": {
+    "bg": "223 22% 6%",
+    "brand": "186 100% 50%",
+    "fg": "220 13% 91%",
+    "accent": "250 100% 66%",
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "card": {
+      "value": "223 11% 12%",
+      "reason": "fidelity: the hand ladder floats card well above the seed formula (ΔEok 0.045)"
+    },
+    "popover": {
+      "value": "223 10% 13.6%",
+      "reason": "the sanctioned popover lift applied to the overridden card (mix(card, fg, 2.5%))"
+    },
+    "secondary": {
+      "value": "223 12% 15%",
+      "reason": "fidelity: keep the hand ladder's hover/panel gap above the overridden card"
+    },
+    "accent": {
+      "value": "223 12% 15%",
+      "reason": "fidelity: hand hover surface — must stay visibly above the overridden card"
+    },
+    "input": {
+      "value": "223 12% 14%",
+      "reason": "fidelity: hand ladder step between muted and secondary"
+    },
+    "primary-foreground": {
+      "value": "200 80% 6%",
+      "reason": "fidelity: hand ink on the cyan fill (ΔEok 0.061 from formula)"
+    },
+    "graph-edge": {
+      "value": "250 100% 66%",
+      "reason": "fidelity: #6A4DFF violet chart secondary is the theme's identity (ΔEok 0.089)"
+    }
+  },
+  "pair": null
+}

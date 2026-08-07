@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { tokenAvatarHue, tokenAvatarLetter } from "./avatar";
+import { tokenAccentTriple, tokenAvatarHue, tokenAvatarLetter } from "./avatar";
 
 const SYMBOLS: readonly (string | null | undefined)[] = [
   null,
@@ -68,5 +68,25 @@ describe("tokenAvatarHue", () => {
   it("agrees with the letter, so a symbol and its $-prefixed form match", () => {
     expect(tokenAvatarHue("$NEST")).toBe(tokenAvatarHue("NEST"));
     expect(tokenAvatarLetter("$NEST")).toBe(tokenAvatarLetter("NEST"));
+  });
+});
+
+describe("tokenAccentTriple", () => {
+  it("emits a bare H S% L% triple keyed off the avatar hue", () => {
+    expect(tokenAccentTriple("GALA")).toBe("127 70% 54%");
+    expect(tokenAccentTriple("$NEST")).toBe("246 70% 54%");
+    expect(tokenAccentTriple(null)).toBe("0 70% 54%");
+  });
+
+  it("clamps saturation to ≤ 70 and lightness to 45–62 (Aurora constitution)", () => {
+    expect(tokenAccentTriple("G", 100, 90)).toBe("127 70% 62%");
+    expect(tokenAccentTriple("G", -5, 10)).toBe("127 0% 45%");
+    expect(tokenAccentTriple("G", 55, 50)).toBe("127 55% 50%");
+  });
+
+  it("matches the hue of the plain avatar derivation", () => {
+    for (const s of SYMBOLS) {
+      expect(tokenAccentTriple(s).startsWith(`${tokenAvatarHue(s)} `)).toBe(true);
+    }
   });
 });

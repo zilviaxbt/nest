@@ -24,7 +24,7 @@ export function SwapAmountInput({
 }) {
   if (readOnly && loading) {
     return (
-      <div className="h-[30px] w-full max-w-[60%] animate-pulse self-center rounded-md bg-muted/70" aria-label={`${ariaLabel} loading`} />
+      <div className="h-[30px] w-full max-w-[60%] motion-safe:animate-pulse self-center rounded-md bg-muted/70" aria-label={`${ariaLabel} loading`} />
     );
   }
   return (

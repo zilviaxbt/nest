@@ -78,7 +78,7 @@ export function NftGrid({ address, initial }: { address: string; initial: Addres
             disabled={loading}
             className="inline-flex items-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:opacity-60"
           >
-            {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+            {loading && <Loader2 className="h-4 w-4 motion-safe:animate-spin" />}
             Load more
             <span className="text-xs tabular-nums text-muted-foreground">
               {items.length.toLocaleString("en-US")} / {total.toLocaleString("en-US")}

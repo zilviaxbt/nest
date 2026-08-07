@@ -1,0 +1,25 @@
+{
+  "id": "midnight-amber",
+  "label": "Midnight Amber",
+  "description": "Near-black navy with warm gold/amber accents.",
+  "default": true,
+  "seeds": {
+    "bg": "225 30% 5%",
+    "brand": "45 96% 50%",
+    "fg": "210 20% 92%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "muted-foreground": {
+      "value": "215 14% 51.5%",
+      "reason": "fidelity: keep the hand value's cool steel cast (formula desaturates); L raised from 50% to clear 4.6:1 on card+popover"
+    }
+  },
+  "pair": null
+}

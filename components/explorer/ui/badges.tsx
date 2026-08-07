@@ -36,7 +36,7 @@ export function StatusBadge({ status }: { status: number | null | undefined }) {
     // agree on what pending looks like.
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-yellow-500/10 px-2 py-0.5 text-[11px] font-medium text-yellow-400 ring-1 ring-yellow-500/30">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-yellow-400" />
+        <span className="h-1.5 w-1.5 motion-safe:animate-pulse rounded-full bg-yellow-400" />
         Pending
       </span>
     );

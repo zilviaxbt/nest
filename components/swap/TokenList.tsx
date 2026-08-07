@@ -91,10 +91,10 @@ export function TokenList({
       <div className="space-y-1 py-1">
         {[0, 1, 2, 3, 4].map((i) => (
           <div key={i} className="flex items-center gap-3 px-2 py-2.5">
-            <div className="h-9 w-9 animate-pulse rounded-full bg-muted" />
+            <div className="h-9 w-9 motion-safe:animate-pulse rounded-full bg-muted" />
             <div className="flex-1 space-y-1.5">
-              <div className="h-3 w-20 animate-pulse rounded bg-muted" />
-              <div className="h-2.5 w-32 animate-pulse rounded bg-muted/70" />
+              <div className="h-3 w-20 motion-safe:animate-pulse rounded bg-muted" />
+              <div className="h-2.5 w-32 motion-safe:animate-pulse rounded bg-muted/70" />
             </div>
           </div>
         ))}

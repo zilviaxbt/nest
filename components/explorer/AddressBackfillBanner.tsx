@@ -144,7 +144,7 @@ export function AddressBackfillBanner({ address, needsBackfill, initial }: Props
       }`}
     >
       {(status?.status === "pending" || status?.status === "running") && (
-        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />
+        <Loader2 className="h-4 w-4 shrink-0 motion-safe:animate-spin text-primary" />
       )}
       <div>
         <p className={`font-medium ${done ? "text-success" : "text-primary"}`}>

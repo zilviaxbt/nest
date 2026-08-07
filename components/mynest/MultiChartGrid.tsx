@@ -14,7 +14,7 @@ const PairDetailClient = dynamic(
     import("@/app/pair/[pairAddress]/PairDetailClient").then((m) => m.PairDetailClient),
   {
     ssr: false,
-    loading: () => <div className="h-full min-h-[160px] animate-pulse rounded-md bg-muted/30" />,
+    loading: () => <div className="h-full min-h-[160px] motion-safe:animate-pulse rounded-md bg-muted/30" />,
   },
 );
 
@@ -152,7 +152,7 @@ export function MultiChartCell({
 
       <div className={`min-h-0 flex-1 overflow-hidden ${desk ? "p-1.5" : ""}`}>
         {assetId && loading && !resolved ? (
-          <div className="h-full animate-pulse rounded-md bg-muted/20" />
+          <div className="h-full motion-safe:animate-pulse rounded-md bg-muted/20" />
         ) : resolved ? (
           <PairDetailClient
             key={resolved.poolAddress}

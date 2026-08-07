@@ -1,0 +1,36 @@
+{
+  "id": "hood-nest-2",
+  "label": "Fresh Soil",
+  "description": "Warm brown-black terminal with an ambient golden-phosphor glow.",
+  "seeds": {
+    "bg": "36 20% 5%",
+    "brand": "66 72% 54%",
+    "fg": "44 24% 88%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "primary-foreground": {
+      "value": "60 70% 6%",
+      "reason": "fidelity: hand ink on the golden fill (ΔEok 0.092 from formula)"
+    },
+    "muted-foreground": {
+      "value": "42 13% 58%",
+      "reason": "fidelity: hand value keeps its warmth and already clears 4.6:1 on card+popover"
+    },
+    "graph-edge": {
+      "value": "42 12% 48%",
+      "reason": "fidelity: hand-tuned warm edges (ΔEok 0.095 from formula)"
+    },
+    "destructive": {
+      "value": "6 80% 60%",
+      "reason": "fidelity: hand-tuned warm red UI state (ΔEok 0.045 from the negative family)"
+    }
+  },
+  "pair": null
+}

@@ -14,7 +14,7 @@ const PairDetailClient = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="h-[480px] w-full animate-pulse rounded-lg bg-muted/20" />
+      <div className="h-[480px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />
     ),
   },
 );
@@ -87,7 +87,7 @@ export function TokenDetailClient({
           }}
         />
       ) : primaryPool && primaryPoolAddress ? (
-        <div className="h-[480px] w-full animate-pulse rounded-lg bg-muted/20" />
+        <div className="h-[480px] w-full motion-safe:animate-pulse rounded-lg bg-muted/20" />
       ) : null}
 
       {otherPairs.length > 0 && (

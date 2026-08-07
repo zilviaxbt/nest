@@ -234,7 +234,7 @@ function HoldersTab({
   top10Pct: number | null;
   symbol: string;
 }) {
-  if (loading) return <div className="m-3 h-40 animate-pulse rounded-lg bg-muted/20" />;
+  if (loading) return <div className="m-3 h-40 motion-safe:animate-pulse rounded-lg bg-muted/20" />;
   if (holders.length === 0)
     return <p className="p-4 text-center text-xs text-muted-foreground">No holders found.</p>;
   return (
@@ -306,7 +306,7 @@ function WhalesTab({
   whales: { usd: number; isBuy: boolean; wallet: string | null; at: string; key: string }[];
   loading: boolean;
 }) {
-  if (loading) return <div className="m-3 h-40 animate-pulse rounded-lg bg-muted/20" />;
+  if (loading) return <div className="m-3 h-40 motion-safe:animate-pulse rounded-lg bg-muted/20" />;
   if (whales.length === 0)
     return <p className="p-4 text-center text-xs text-muted-foreground">No recent trades.</p>;
   return (
@@ -452,7 +452,7 @@ function SafetyTab({
         tone={conc}
         note={conc === "good" ? "Low whale concentration" : conc === "warn" ? "Somewhat concentrated" : conc === "bad" ? "Highly concentrated — dump risk" : "Loading"}
       />
-      {loading ? <div className="m-3 h-4 animate-pulse rounded bg-muted/20" /> : null}
+      {loading ? <div className="m-3 h-4 motion-safe:animate-pulse rounded bg-muted/20" /> : null}
     </div>
   );
 }
