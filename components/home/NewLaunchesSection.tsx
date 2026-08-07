@@ -300,16 +300,14 @@ export function NewLaunchesSection() {
   if (loading) {
     return (
       <section className="min-w-0 w-full overflow-hidden">
-        <div className="flex items-center gap-3 mb-2">
-          <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
-            New Pairs
-          </h2>
+        <div className="mb-2 flex items-center gap-3">
+          <h2 className="terminal-title">New Pairs</h2>
         </div>
         <div className="flex gap-2 overflow-hidden">
           {Array.from({ length: 8 }).map((_, i) => (
             <div
               key={i}
-              className="flex-shrink-0 w-[120px] aspect-[3/4] motion-safe:animate-pulse rounded-xl bg-white/[0.03]"
+              className="skeleton flex-shrink-0 w-[120px] aspect-[3/4] rounded-xl"
             />
           ))}
         </div>
@@ -321,24 +319,22 @@ export function NewLaunchesSection() {
 
   return (
     <section className="min-w-0 w-full overflow-hidden">
-      <div className="flex items-center gap-3 mb-2">
-        <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
-          New Pairs
-        </h2>
-        <span className="text-[10px] text-muted-foreground/40">
+      <div className="mb-2 flex items-center gap-3">
+        <h2 className="terminal-title">New Pairs</h2>
+        <span className="font-mono text-[10px] text-muted-foreground/60">
           closest to graduating
         </span>
         <a
           href="https://fun.noxa.fi/rh"
           target="_blank"
           rel="noopener noreferrer"
-          className="text-[10px] text-muted-foreground/50 hover:text-foreground transition-colors"
+          className="terminal-title rounded transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           NOXA Fun
         </a>
         <Link
           href="/launches"
-          className="text-[10px] text-muted-foreground hover:text-foreground transition-colors ml-auto"
+          className="terminal-title ml-auto rounded transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           View all →
         </Link>

@@ -1,15 +1,26 @@
 "use client";
 
+/**
+ * Launches — Wave 1 MARKETS CORE surface (docs/AURORA.md).
+ * Structure unchanged (stats, card strips, full table); skin/organs adopt the
+ * grammar: tokens only (positive/heat/gold vocabulary matching PairTable's
+ * launchpad badges), mono numerics via .num, --row-h rows inheriting the
+ * reference organism's .pair-table/.screener-table CSS, em-dash placeholders,
+ * no hover transforms or glows, static (non-pulsing) layout skeletons.
+ */
+
 import { useEffect, useState, useMemo, useCallback } from "react";
+import type { CSSProperties } from "react";
 import Image from "next/image";
 import type { Launch } from "@/lib/types";
 import { useTokenImages, type TokenImgInfo } from "@/lib/token-image-cache";
 import { isTokenNameTrending } from "@/lib/trending";
 import {
+  EM_DASH,
   formatTimeAgo,
   formatUsdCompact,
   toFiniteNumber,
-  tokenAvatarHue,
+  tokenAccentTriple,
   tokenAvatarLetter,
 } from "@/lib/format";
 
@@ -77,7 +88,7 @@ function launchImageUrl(launch: Launch): string | null {
 }
 
 function statusLabel(s: string | null | undefined): string {
-  if (!s) return "—";
+  if (!s) return EM_DASH;
   const l = s.toLowerCase();
   if (l === "ongoing") return "In Progress";
   if (l === "finished") return "Graduated";
@@ -85,8 +96,17 @@ function statusLabel(s: string | null | undefined): string {
   return s;
 }
 
+/** Launchpad state → market voice: live bonding speaks heat, graduated speaks
+ *  positive (same vocabulary as PairTable's LaunchpadBadge). */
+function statusTone(s: string | null | undefined): string {
+  const l = s?.toLowerCase();
+  if (l === "ongoing") return "bg-heat/[0.12] text-heat";
+  if (l === "finished") return "bg-positive/[0.12] text-positive-text";
+  return "bg-muted/40 text-muted-foreground";
+}
+
 function formatEth(n: number | null): string {
-  if (n == null || !Number.isFinite(n)) return "—";
+  if (n == null || !Number.isFinite(n)) return EM_DASH;
   if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
   if (n >= 1) return n.toFixed(3);
   if (n >= 0.0001) return n.toFixed(4);
@@ -97,7 +117,6 @@ function formatEth(n: number | null): string {
 function TokenImg({ name, url, size = 40 }: { name: string; url?: string | null; size?: number }) {
   const [err, setErr] = useState(false);
   const letter = tokenAvatarLetter(name);
-  const hue = tokenAvatarHue(name);
   if (url && !err) {
     return (
       <Image
@@ -108,30 +127,31 @@ function TokenImg({ name, url, size = 40 }: { name: string; url?: string | null;
       />
     );
   }
+  // Market object: round, tinted by the clamped per-token identity var.
   return (
     <span
-      className="inline-flex items-center justify-center rounded-full font-bold shrink-0"
-      style={{ width: size, height: size, fontSize: size * 0.35, backgroundColor: `hsl(${hue} 25% 18%)`, color: `hsl(${hue} 40% 65%)` }}
+      className="inline-flex items-center justify-center rounded-full bg-token-accent/20 font-bold text-token-accent shrink-0"
+      style={{ width: size, height: size, fontSize: size * 0.35, "--token-accent": tokenAccentTriple(name) } as CSSProperties}
     >
       {letter}
     </span>
   );
 }
 
-/* ─── Gradient progress bar ─── */
+/* ─── Graduation progress bar — gold is the moonshot register ─── */
 function GradientBar({ percent, height = 6 }: { percent: number; height?: number }) {
   const c = Math.max(0, Math.min(100, percent));
   return (
-    <div className="w-full rounded-full overflow-hidden bg-white/[0.06]" style={{ height }}>
+    <div className="w-full overflow-hidden rounded-full bg-muted/60" style={{ height }}>
       <div
         className="h-full rounded-full transition-all duration-700"
         style={{
           width: `${c}%`,
           background: c >= 80
-            ? "linear-gradient(90deg, hsl(45 96% 50%), hsl(30 100% 55%))"
+            ? "linear-gradient(90deg, hsl(var(--gold)), hsl(var(--heat)))"
             : c >= 40
-              ? "linear-gradient(90deg, hsl(45 96% 50% / 0.7), hsl(45 96% 50%))"
-              : "linear-gradient(90deg, hsl(45 96% 50% / 0.3), hsl(45 96% 50% / 0.6))",
+              ? "linear-gradient(90deg, hsl(var(--gold) / 0.7), hsl(var(--gold)))"
+              : "linear-gradient(90deg, hsl(var(--gold) / 0.3), hsl(var(--gold) / 0.6))",
         }}
       />
     </div>
@@ -139,15 +159,15 @@ function GradientBar({ percent, height = 6 }: { percent: number; height?: number
 }
 
 /* ─── Stat card for the overview widget ─── */
-function StatCard({ label, value, sub, accent }: { label: string; value: string; sub?: string; accent?: "emerald" | "amber" }) {
-  const valueColor = accent === "emerald" ? "text-emerald-400" : accent === "amber" ? "text-amber-400" : "text-foreground";
+function StatCard({ label, value, sub, accent }: { label: string; value: string; sub?: string; accent?: "positive" | "gold" }) {
+  const valueColor = accent === "positive" ? "text-positive-text" : accent === "gold" ? "text-gold" : "text-foreground";
   return (
-    <div className="rounded-md border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 flex items-center gap-2">
+    <div className="flex items-center gap-2 rounded border border-border bg-card px-2.5 py-1.5">
       <div className="min-w-0">
-        <div className="text-[7px] text-muted-foreground/50 uppercase tracking-widest font-medium leading-none">{label}</div>
-        <div className={`text-sm font-bold tabular-nums leading-tight mt-0.5 ${valueColor}`}>{value}</div>
+        <div className="font-mono text-[7px] font-medium uppercase leading-none tracking-[0.1em] text-muted-foreground/60">{label}</div>
+        <div className={`num mt-0.5 text-sm font-bold leading-tight ${valueColor}`}>{value}</div>
       </div>
-      {sub && <div className="text-[8px] text-muted-foreground/40 tabular-nums whitespace-nowrap">{sub}</div>}
+      {sub && <div className="num whitespace-nowrap text-[8px] text-muted-foreground/50">{sub}</div>}
     </div>
   );
 }
@@ -180,17 +200,14 @@ function LaunchCard({
     <a
       href={href}
       {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
-      className="group relative flex flex-col rounded-xl overflow-hidden border border-white/[0.06] hover:border-primary/60 bg-gradient-to-b from-white/[0.03] to-transparent transition-all duration-200 hover:scale-[1.03] hover:brightness-110 hover:bg-white/[0.06]"
-      style={{ transition: "all 0.2s, box-shadow 0.2s" }}
-      onMouseEnter={(e) => { e.currentTarget.style.boxShadow = "0 0 20px 4px hsl(var(--primary) / 0.3), 0 0 40px 8px hsl(var(--primary) / 0.15)"; }}
-      onMouseLeave={(e) => { e.currentTarget.style.boxShadow = "none"; }}
+      className="group relative flex flex-col overflow-hidden rounded-lg border border-border bg-card transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
     >
       {/* Rank badge */}
-      <div className="absolute top-1.5 left-1.5 z-10 h-4 w-4 flex items-center justify-center rounded-full bg-black/60 backdrop-blur text-[8px] font-bold text-white/60">
+      <div className="num absolute left-1.5 top-1.5 z-10 flex h-4 w-4 items-center justify-center rounded-full bg-background/70 text-[8px] font-bold text-foreground/70">
         {rank}
       </div>
       {/* Token image hero — image fills the card */}
-      <div className="relative w-full aspect-[1/1] bg-black/20 overflow-hidden">
+      <div className="relative aspect-[1/1] w-full overflow-hidden bg-background/40">
         {img ? (
           <Image
             src={img} alt={name} fill unoptimized
@@ -202,33 +219,29 @@ function LaunchCard({
             <TokenImg name={name} url={null} size={64} />
           </div>
         )}
-        <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-t from-background/80 via-background/10 to-transparent" />
         {/* Status pill */}
-        <div className="absolute top-1.5 right-1.5">
-          <span className={`text-[7px] font-semibold px-1 py-[1px] rounded-full backdrop-blur ${
-            launch.sale_status?.toLowerCase() === "ongoing" ? "bg-emerald-500/20 text-emerald-300" :
-            launch.sale_status?.toLowerCase() === "finished" ? "bg-green-500/20 text-green-300" :
-            "bg-amber-500/20 text-amber-300"
-          }`}>
+        <div className="absolute right-1.5 top-1.5">
+          <span className={`rounded-full px-1 py-[1px] text-[7px] font-semibold ${statusTone(launch.sale_status)}`}>
             {statusLabel(launch.sale_status)}
           </span>
         </div>
         {/* Bottom overlay info */}
         <div className="absolute bottom-0 left-0 right-0 px-2 pb-1.5 pt-5">
-          <div className="text-[11px] font-bold text-white group-hover:text-primary transition-colors truncate">${name}</div>
+          <div className="truncate text-[11px] font-bold text-foreground transition-colors group-hover:text-primary">${name}</div>
           {shortOwner && (
-            <div className="text-[7px] text-white/35 truncate">by {shortOwner}</div>
+            <div className="num truncate text-[7px] text-muted-foreground/70">by {shortOwner}</div>
           )}
         </div>
       </div>
       {/* Bottom data section */}
-      <div className="px-1.5 py-1 space-y-0.5">
+      <div className="space-y-0.5 px-1.5 py-1">
         {/* Progress */}
         {progress !== null && (
           <div>
-            <div className="flex justify-between items-center">
-              <span className="text-[7px] text-muted-foreground/50 uppercase tracking-wider">Progress</span>
-              <span className={`text-[9px] font-semibold tabular-nums ${progress >= 80 ? "text-amber-400" : "text-foreground/80"}`}>
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[7px] uppercase tracking-[0.1em] text-muted-foreground/50">Progress</span>
+              <span className={`num text-[9px] font-semibold ${progress >= 80 ? "text-gold" : "text-foreground/80"}`}>
                 {progress.toFixed(1)}%
               </span>
             </div>
@@ -238,16 +251,16 @@ function LaunchCard({
         {/* Stats row */}
         <div className="grid grid-cols-2 gap-x-1.5">
           <div>
-            <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">Price</div>
-            <div className="text-[9px] font-medium tabular-nums text-foreground/90">{formatUsdCompact(priceUsd)}</div>
+            <div className="font-mono text-[6px] uppercase tracking-[0.1em] text-muted-foreground/40">Price</div>
+            <div className="num text-[9px] font-medium text-foreground/90">{formatUsdCompact(priceUsd)}</div>
           </div>
           <div className="text-right">
-            <div className="text-[6px] text-muted-foreground/40 uppercase tracking-wider">Mkt Cap</div>
-            <div className="text-[9px] font-medium tabular-nums text-foreground/90">{formatUsdCompact(mcap)}</div>
+            <div className="font-mono text-[6px] uppercase tracking-[0.1em] text-muted-foreground/40">Mkt Cap</div>
+            <div className="num text-[9px] font-medium text-foreground/90">{formatUsdCompact(mcap)}</div>
           </div>
         </div>
         {(nativePool != null || age) && (
-          <div className="flex justify-between text-[7px] text-muted-foreground/40">
+          <div className="num flex justify-between text-[7px] text-muted-foreground/50">
             <span>{nativePool != null ? `${formatEth(nativePool)} ETH` : ""}</span>
             <span>{age}</span>
           </div>
@@ -375,18 +388,19 @@ export function LaunchesClient() {
     return { total, active, graduated, upcoming, totalEthLocked, avgProgress, totalMcap, creators: creators.size, gradRate };
   }, [launches]);
 
-  /* ─── Loading skeleton ─── */
+  /* ─── Loading — geometry-matched skeletons (two-step breathe, no pulse);
+     numbers never skeleton, they land as em dashes ─── */
   if (loading) {
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="aspect-square rounded-xl motion-safe:animate-pulse bg-white/[0.03]" />
+            <div key={i} className="skeleton aspect-square rounded-lg" />
           ))}
         </div>
-        <div className="space-y-0">
+        <div className="space-y-1">
           {Array.from({ length: 8 }).map((_, i) => (
-            <div key={i} className="h-12 motion-safe:animate-pulse border-b border-border bg-muted/10" />
+            <div key={i} className="skeleton h-[var(--row-h)] rounded" />
           ))}
         </div>
       </div>
@@ -396,14 +410,14 @@ export function LaunchesClient() {
   /* ─── Empty state ─── */
   if (launches.length === 0) {
     return (
-      <div className="rounded-xl border border-border bg-card px-6 py-8 text-center space-y-3">
+      <div className="space-y-3 rounded border border-border bg-card px-6 py-8 text-center">
         <p className="font-medium text-foreground">No launchpad tokens found</p>
         <p className="text-xs text-muted-foreground">
           Scanning NOXA Fun launches on Robinhood. Check{" "}
           <a href="https://fun.noxa.fi/rh" target="_blank" rel="noopener noreferrer" className="underline hover:text-foreground">
             fun.noxa.fi/rh
           </a>
-          {" "}or set <code className="bg-muted px-1 rounded">LAUNCH_FACTORY_ADDRESS</code>.
+          {" "}or set <code className="rounded bg-muted px-1">LAUNCH_FACTORY_ADDRESS</code>.
         </p>
         {meta && (
           <p className="text-xs text-muted-foreground">{meta.note}</p>
@@ -416,21 +430,21 @@ export function LaunchesClient() {
     <div className="space-y-6">
       {/* ─── Launchpad Overview Stats ─── */}
       <section>
-        <div className="flex items-center gap-2 mb-1.5">
-          <h2 className="text-xs font-bold text-foreground uppercase tracking-wider">Launchpad Overview</h2>
+        <div className="mb-1.5 flex items-center gap-2">
+          <h2 className="terminal-title text-foreground">Launchpad Overview</h2>
           <a
             href="https://fun.noxa.fi/rh"
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[10px] text-muted-foreground/50 hover:text-foreground transition-colors"
+            className="text-[10px] text-muted-foreground/60 transition-colors hover:text-foreground"
           >
             NOXA Fun →
           </a>
         </div>
-        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
+        <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6">
           <StatCard label="Total Shown" value={stats.total.toString()} />
-          <StatCard label="Active" value={stats.active.toString()} accent="emerald" />
-          <StatCard label="Graduated" value={stats.graduated.toString()} accent="amber" sub={`${stats.gradRate.toFixed(0)}% grad rate`} />
+          <StatCard label="Active" value={stats.active.toString()} accent="positive" />
+          <StatCard label="Graduated" value={stats.graduated.toString()} accent="gold" sub={`${stats.gradRate.toFixed(0)}% grad rate`} />
           <StatCard
             label="ETH in Pools"
             value={formatEth(stats.totalEthLocked)}
@@ -443,15 +457,15 @@ export function LaunchesClient() {
 
       {/* ─── New Launches — single row, horizontal scroll ─── */}
       <section>
-        <div className="flex items-center justify-between mb-2">
+        <div className="mb-2 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-bold text-foreground uppercase tracking-wider">New Pairs</h2>
+            <h2 className="terminal-title text-foreground">New Pairs</h2>
             <span className="text-[9px] text-muted-foreground/40">Recently created</span>
           </div>
         </div>
-        <div className="flex gap-2 overflow-x-auto pb-2 scrollbar-none">
+        <div className="scrollbar-none flex gap-2 overflow-x-auto pb-2">
           {recentLaunches.slice(0, 16).map((launch, i) => (
-            <div key={(launch as { token_address?: string }).token_address ?? i} className="flex-shrink-0 w-[120px] sm:w-[130px]">
+            <div key={(launch as { token_address?: string }).token_address ?? i} className="w-[120px] flex-shrink-0 sm:w-[130px]">
               <LaunchCard launch={launch} images={images} rank={i + 1} />
             </div>
           ))}
@@ -461,13 +475,13 @@ export function LaunchesClient() {
       {/* ─── Top Launches — 2 rows of cards ─── */}
       {hotLaunches.length > 0 && (
         <section>
-          <div className="flex items-center justify-between mb-2">
+          <div className="mb-2 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold text-foreground uppercase tracking-wider">Top Launches</h2>
+              <h2 className="terminal-title text-foreground">Top Launches</h2>
               <span className="text-[9px] text-muted-foreground/40">Closest to graduating (4.2 ETH)</span>
             </div>
           </div>
-          <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 gap-2">
+          <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8">
             {hotLaunches.slice(0, 16).map((launch, i) => (
               <LaunchCard key={(launch as { token_address?: string }).token_address ?? i} launch={launch} images={images} rank={i + 1} />
             ))}
@@ -475,46 +489,46 @@ export function LaunchesClient() {
         </section>
       )}
 
-      {/* ─── Full data table ─── */}
+      {/* ─── Full data table — inherits the reference organism grammar ─── */}
       <section>
-        <div className="flex items-center justify-between mb-2">
+        <div className="mb-2 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <h2 className="text-sm font-bold text-foreground uppercase tracking-wider">All Launches</h2>
+            <h2 className="terminal-title text-foreground">All Launches</h2>
             <button
               onClick={() => { setHideGraduated((v) => !v); setCurrentPage(1); }}
-              className="flex items-center gap-1.5 cursor-pointer select-none group/cb"
+              className="group/cb flex cursor-pointer select-none items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
-              <span className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded border transition-colors ${
+              <span className={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border transition-colors ${
                 hideGraduated
-                  ? "bg-primary/80 border-primary/60"
-                  : "bg-white/[0.04] border-white/[0.12] group-hover/cb:border-white/[0.25]"
+                  ? "border-primary/60 bg-primary"
+                  : "border-border bg-muted/30 group-hover/cb:border-foreground/25"
               }`}>
                 {hideGraduated && (
-                  <svg viewBox="0 0 12 12" className="w-2.5 h-2.5 text-white" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <svg viewBox="0 0 12 12" className="h-2.5 w-2.5 text-primary-foreground" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M2.5 6l2.5 2.5 4.5-5" />
                   </svg>
                 )}
               </span>
-              <span className="text-[10px] text-muted-foreground/60 group-hover/cb:text-muted-foreground/80 transition-colors">Hide graduated</span>
+              <span className="text-[10px] text-muted-foreground/60 transition-colors group-hover/cb:text-muted-foreground">Hide graduated</span>
             </button>
           </div>
-          <span className="text-[10px] text-muted-foreground/40 tabular-nums">{allSorted.length} tokens</span>
+          <span className="num text-[10px] text-muted-foreground/40">{allSorted.length} tokens</span>
         </div>
-        <div className="overflow-x-auto rounded-lg border border-border bg-card/50">
-          <table className="screener-table w-full text-[11px]">
+        <div className="overflow-x-auto rounded border border-border bg-card">
+          <table className="launch-table screener-table w-full text-[length:var(--table-fs)]">
             <thead>
-              <tr className="border-b border-border bg-white/[0.02]">
-                <th className="w-8 px-3 py-2.5 text-left text-[9px] font-semibold text-muted-foreground uppercase tracking-widest">#</th>
-                <th className="px-3 py-2.5 text-left text-[9px] font-semibold text-muted-foreground uppercase tracking-widest">Token</th>
-                <th className="px-3 py-2.5 text-left text-[9px] font-semibold text-muted-foreground uppercase tracking-widest" style={{ minWidth: 140 }}>Progress</th>
-                <th className="px-3 py-2.5 text-center text-[9px] font-semibold text-muted-foreground uppercase tracking-widest">Status</th>
-                <th className="px-3 py-2.5 text-right text-[9px] font-semibold text-muted-foreground uppercase tracking-widest">Price</th>
-                <th className="px-3 py-2.5 text-right text-[9px] font-semibold text-muted-foreground uppercase tracking-widest">Mkt Cap</th>
-                <th className="px-3 py-2.5 text-right text-[9px] font-semibold text-muted-foreground uppercase tracking-widest">ETH Pool</th>
-                <th className="px-3 py-2.5 text-right text-[9px] font-semibold text-muted-foreground uppercase tracking-widest">Liquidity</th>
+              <tr className="border-b border-border">
+                <th className="terminal-title h-8 w-8 px-2 text-left align-middle font-medium whitespace-nowrap">#</th>
+                <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Token</th>
+                <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap" style={{ minWidth: 140 }}>Progress</th>
+                <th className="terminal-title h-8 px-2 text-center align-middle font-medium whitespace-nowrap">Status</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Price</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Mkt Cap</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">ETH Pool</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Liquidity</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/[0.04]">
+            <tbody className="divide-y divide-border">
               {pagedLaunches.map((launch, idx) => {
                 const globalIdx = (currentPage - 1) * PAGE_SIZE + idx;
                 const name = launchDisplayName(launch);
@@ -525,11 +539,10 @@ export function LaunchesClient() {
                 const href = launchHref(launch);
                 const external = href.startsWith("http");
                 const sLabel = statusLabel(launch.sale_status);
-                const isLive = launch.sale_status?.toLowerCase() === "ongoing";
                 const owner = launch.sale_owner;
                 const shortOwner = owner
                   ? owner.length > 16 ? owner.slice(0, 6) + ".." + owner.slice(-4) : owner
-                  : "—";
+                  : null;
 
                 let priceUsd = launchPriceUsd(launch);
                 if (priceUsd == null || priceUsd === 0) {
@@ -540,67 +553,69 @@ export function LaunchesClient() {
                 const liq = toFiniteNumber((launch as { liquidity_usd?: number }).liquidity_usd);
 
                 return (
-                  <tr key={(launch as { token_address?: string }).token_address ?? globalIdx} className="group hover:bg-white/[0.02] transition-colors">
-                    <td className="px-3 py-3 text-muted-foreground/40 tabular-nums">{globalIdx + 1}</td>
-                    <td className="px-3 py-3">
+                  <tr key={(launch as { token_address?: string }).token_address ?? globalIdx} className="group h-[var(--row-h)]">
+                    <td className="num px-2 py-0 whitespace-nowrap text-muted-foreground/50">{globalIdx + 1}</td>
+                    <td className="px-2 py-0 whitespace-nowrap">
                       <a
                         href={href}
                         {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
-                        className="flex items-center gap-2.5 group/token"
+                        className="group/token flex items-center gap-1.5"
                       >
-                        <TokenImg name={name} url={img} size={36} />
-                        <span className="font-semibold text-foreground group-hover/token:text-primary transition-colors">
+                        <TokenImg name={name} url={img} size={20} />
+                        <span className="pair-label font-semibold text-foreground transition-colors">
                           ${name}
                           {isTokenNameTrending(name) && (
-                            <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
+                            <span className="ml-0.5 text-[10px]" title="Trending">🔥</span>
                           )}
                         </span>
+                        {shortOwner && (
+                          <span className="num text-[9px] text-muted-foreground/60">{shortOwner}</span>
+                        )}
                       </a>
-                      <div className="text-[8px] text-muted-foreground/35 mt-0.5 pl-[46px]">{shortOwner}</div>
                     </td>
-                    <td className="px-3 py-3">
+                    <td className="px-2 py-0 whitespace-nowrap">
                       {progress !== null ? (
                         <div className="flex items-center gap-2">
                           <div className="w-[80px]">
-                            <GradientBar percent={progress} height={5} />
+                            <GradientBar percent={progress} height={4} />
                           </div>
-                          <span className={`text-[10px] tabular-nums font-medium shrink-0 ${
-                            progress >= 100 ? "text-green-400" : progress >= 60 ? "text-amber-400" : progress >= 30 ? "text-foreground/80" : "text-foreground/60"
+                          <span className={`num shrink-0 text-[10px] font-medium ${
+                            progress >= 100 ? "text-positive-text" : progress >= 60 ? "text-gold" : progress >= 30 ? "text-foreground/80" : "text-foreground/60"
                           }`}>
                             {progress.toFixed(1)}%
                           </span>
                         </div>
                       ) : (
-                        <span className="text-muted-foreground/30">—</span>
+                        <span className="text-muted-foreground/50">{EM_DASH}</span>
                       )}
                     </td>
-                    <td className="px-3 py-3 text-center">
-                      <span className={`text-[9px] font-semibold px-2 py-0.5 rounded-full ${
-                        isLive ? "bg-emerald-500/10 text-emerald-400" :
-                        launch.sale_status?.toLowerCase() === "finished" ? "bg-green-500/10 text-green-400" :
-                        "bg-amber-500/10 text-amber-400"
-                      }`}>
+                    <td className="px-2 py-0 text-center whitespace-nowrap">
+                      <span className={`rounded-full px-2 py-0.5 text-[9px] font-semibold ${statusTone(launch.sale_status)}`}>
                         {sLabel}
                       </span>
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums">
-                      <span className={priceUsd != null ? "text-foreground" : "text-muted-foreground/30"}>
-                        {formatUsdCompact(priceUsd)}
-                      </span>
+                    <td className="num px-2 py-0 text-right whitespace-nowrap">
+                      {priceUsd != null ? (
+                        <span className="text-foreground">{formatUsdCompact(priceUsd)}</span>
+                      ) : (
+                        <span className="text-muted-foreground/50">{EM_DASH}</span>
+                      )}
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums">
-                      <span className={mcap != null && Number.isFinite(mcap) ? "text-foreground" : "text-muted-foreground/30"}>
-                        {formatUsdCompact(mcap)}
-                      </span>
+                    <td className="num px-2 py-0 text-right whitespace-nowrap">
+                      {mcap != null && Number.isFinite(mcap) ? (
+                        <span className="text-foreground">{formatUsdCompact(mcap)}</span>
+                      ) : (
+                        <span className="text-muted-foreground/50">{EM_DASH}</span>
+                      )}
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums text-foreground/60">
+                    <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/60">
                       {launch.sale_status?.toLowerCase() === "finished"
                         ? "Graduated"
                         : nativePool != null
                           ? formatEth(nativePool)
-                          : "—"}
+                          : EM_DASH}
                     </td>
-                    <td className="px-3 py-3 text-right tabular-nums text-foreground/60">
+                    <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/60">
                       {formatUsdCompact(liq)}
                     </td>
                   </tr>
@@ -612,15 +627,15 @@ export function LaunchesClient() {
 
         {/* ─── Pagination controls ─── */}
         {totalPages > 1 && (
-          <div className="flex items-center justify-between mt-3 px-1">
-            <span className="text-[10px] text-muted-foreground/50 tabular-nums">
+          <div className="mt-3 flex items-center justify-between px-1">
+            <span className="num text-[10px] text-muted-foreground/50">
               Showing {((currentPage - 1) * PAGE_SIZE) + 1}–{Math.min(currentPage * PAGE_SIZE, allSorted.length)} of {allSorted.length}
             </span>
             <div className="flex items-center gap-1.5">
               <button
                 onClick={handlePrevPage}
                 disabled={currentPage <= 1}
-                className="px-2.5 py-1 text-[10px] font-medium rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                className="rounded border border-border bg-secondary/50 px-2.5 py-1 text-[10px] font-medium text-foreground transition-colors hover:bg-secondary disabled:pointer-events-none disabled:opacity-40"
               >
                 ← Prev
               </button>
@@ -645,10 +660,10 @@ export function LaunchesClient() {
                     <button
                       key={p}
                       onClick={() => setCurrentPage(p)}
-                      className={`w-7 h-7 text-[10px] font-medium rounded-md border transition-colors ${
+                      className={`num h-7 w-7 rounded border text-[10px] font-medium transition-colors ${
                         p === currentPage
-                          ? "border-primary/60 bg-primary/10 text-primary"
-                          : "border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] text-muted-foreground/60"
+                          ? "border-primary/60 bg-primary/[0.10] text-foreground"
+                          : "border-border bg-secondary/50 text-muted-foreground hover:bg-secondary"
                       }`}
                     >
                       {p}
@@ -659,7 +674,7 @@ export function LaunchesClient() {
               <button
                 onClick={handleNextPage}
                 disabled={currentPage >= totalPages}
-                className="px-2.5 py-1 text-[10px] font-medium rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                className="rounded border border-border bg-secondary/50 px-2.5 py-1 text-[10px] font-medium text-foreground transition-colors hover:bg-secondary disabled:pointer-events-none disabled:opacity-40"
               >
                 Next →
               </button>

@@ -1,16 +1,46 @@
 "use client";
 
+/**
+ * PairTable — the Aurora reference table organism (docs/AURORA.md →
+ * "Component grammar" → TABLES; built in Wave 1, inherited by every later
+ * table). The grammar, in one place:
+ *
+ *   - row height = var(--row-h): all three densities (comfortable/dense/pit)
+ *     re-skin via <html data-density> with zero component forks; cell text
+ *     follows var(--table-fs) (12px comfortable / 11px dense+pit)
+ *   - sticky solid-card thead; headers are .terminal-title micro-labels;
+ *     the active sort shows an 8px ▼ in primary (sortPools is descending)
+ *   - numerics: right-aligned .num (Geist Mono, tabular) with fixed decimals
+ *   - deltas: lib/market-format's 4-step intensity ladder (chip step is
+ *     Comfortable-only; ripping rows carry the raw-hue inset heat edge)
+ *   - loading/missing numbers render a muted em dash — never a skeleton
+ *   - hover = the machined inset 2px heat edge (.screener-table rules);
+ *     resort/data updates SNAP — rows never animate position
+ *   - whole row navigates; the pair link is the tab stop and the row shows
+ *     an inset focus ring (.pair-table :has rule in globals.css)
+ *   - <sm: Dense values are forced and the #/★/pair columns pin left
+ *     (globals.css .pair-table mobile block)
+ */
+
 import { useEffect, useState, useMemo, useRef } from "react";
+import type {
+  CSSProperties,
+  MouseEvent as ReactMouseEvent,
+  ReactNode,
+} from "react";
 import Image from "next/image";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
-  formatPercentCompact,
+  EM_DASH,
   formatUsdCompact,
   formatUsdPriceShort,
   toFiniteNumber,
-  tokenAvatarHue,
+  tokenAccentTriple,
   tokenAvatarLetter,
 } from "@/lib/format";
+import { deltaCell } from "@/lib/market-format";
+import { useEffectiveTableDensity } from "@/lib/hooks/useDensity";
 import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { usePriceChanges } from "@/lib/price-change-cache";
@@ -32,6 +62,11 @@ function poolNameToAssetIds(poolName: string): [string, string] | null {
   return [parts[0].replace(/\$/g, "/"), parts[1].replace(/\$/g, "/")];
 }
 
+/** Numbers never skeleton — a muted em dash holds the cell until data lands. */
+function Dash() {
+  return <span className="text-muted-foreground/50">{EM_DASH}</span>;
+}
+
 function TokenIcon({
   symbol,
   imageUrl,
@@ -43,7 +78,6 @@ function TokenIcon({
 }) {
   const [imgError, setImgError] = useState(false);
   const letter = tokenAvatarLetter(symbol);
-  const hue = tokenAvatarHue(symbol);
   const box = compact ? "h-4 w-4" : "h-5 w-5";
   const px = compact ? 16 : 20;
 
@@ -61,12 +95,15 @@ function TokenIcon({
     );
   }
 
+  // Letter fallback rides the per-token identity var (clamped by
+  // tokenAccentTriple) instead of raw hsl() literals — market objects stay
+  // round and token-tinted, chrome tokens stay untouched.
   return (
     <span
-      className={`inline-flex ${box} flex-shrink-0 items-center justify-center rounded-full ${
+      className={`inline-flex ${box} flex-shrink-0 items-center justify-center rounded-full bg-token-accent/20 text-token-accent ${
         compact ? "text-[8px]" : "text-[9px]"
       } font-bold`}
-      style={{ backgroundColor: `hsl(${hue} 35% 22%)`, color: `hsl(${hue} 50% 75%)` }}
+      style={{ "--token-accent": tokenAccentTriple(symbol) } as CSSProperties}
     >
       {letter}
     </span>
@@ -125,14 +162,42 @@ type PairTableProps = {
   sortBy: PoolSortBy;
   onSortChange: (by: PoolSortBy) => void;
   /**
-   * Denser layout for embedded previews (home widgets): tighter rows, smaller
-   * type and icons, and the Pool + TVL columns dropped.
+   * Denser layout for embedded previews (home widgets): fixed pit-tier rows,
+   * smaller type and icons, and the Pool + TVL columns dropped. Embedded
+   * previews are not density-governed — the page tables are.
    */
   compact?: boolean;
   /** One row per token — links go to /token, pool column shows pool count. */
   rollupMode?: boolean;
 };
 
+/** Plain (non-sortable) header cell — .terminal-title furniture. */
+function Th({
+  children,
+  align = "left",
+  compact = false,
+  className = "",
+  title,
+}: {
+  children?: ReactNode;
+  align?: "left" | "right" | "center";
+  compact?: boolean;
+  className?: string;
+  title?: string;
+}) {
+  const alignCls =
+    align === "right" ? "text-right" : align === "center" ? "text-center" : "text-left";
+  return (
+    <th
+      className={`terminal-title ${compact ? "h-7" : "h-8"} px-2 align-middle font-medium whitespace-nowrap ${alignCls} ${className}`}
+      title={title}
+    >
+      {children}
+    </th>
+  );
+}
+
+/** Sortable header cell — same voice, plus the 8px ▼ in primary when active. */
 function ColHeader({
   label,
   sortKey,
@@ -148,16 +213,22 @@ function ColHeader({
 }) {
   const active = current === sortKey;
   return (
-    <th className={`px-2 ${compact ? "py-1" : "py-1.5"} text-right font-medium whitespace-nowrap`}>
+    <th
+      className={`terminal-title ${compact ? "h-7" : "h-8"} px-2 align-middle text-right font-medium whitespace-nowrap`}
+      aria-sort={active ? "descending" : undefined}
+    >
       <button
         type="button"
         onClick={() => onSort(sortKey)}
-        className={`${compact ? "text-[9px]" : "text-[10px]"} uppercase tracking-wider transition-colors ${
-          active ? "text-primary" : "text-muted-foreground hover:text-foreground"
-        }`}
+        data-active={active || undefined}
+        className="inline-flex items-center gap-0.5 align-middle transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         {label}
-        {active && <span className="ml-0.5">▾</span>}
+        {active && (
+          <span aria-hidden className="text-[8px] leading-none text-primary">
+            ▼
+          </span>
+        )}
       </button>
     </th>
   );
@@ -168,7 +239,9 @@ function LaunchpadBadge({ graduated }: { graduated: boolean }) {
   return (
     <span
       className={`shrink-0 rounded-full px-1 py-px text-[9px] font-semibold ${
-        graduated ? "bg-green-500/10 text-green-400" : "bg-emerald-500/10 text-emerald-400"
+        graduated
+          ? "bg-positive/[0.12] text-positive-text"
+          : "bg-heat/[0.12] text-heat"
       }`}
       title={
         graduated
@@ -191,19 +264,25 @@ function StarButton({ active, onClick }: { active: boolean; onClick: () => void 
         e.stopPropagation();
         onClick();
       }}
-      className="transition-colors duration-150"
+      className={`inline-flex items-center justify-center p-1.5 transition-colors duration-150 ${
+        active ? "text-gold" : "text-muted-foreground/30 hover:text-primary/60"
+      }`}
       title={active ? "Remove from favorites" : "Add to favorites"}
       aria-label={active ? "Remove from favorites" : "Add to favorites"}
+      aria-pressed={active}
     >
-      {active ? (
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="hsl(45 96% 50%)" stroke="hsl(45 96% 50%)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-        </svg>
-      ) : (
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" className="text-muted-foreground/30 hover:text-primary/60" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-        </svg>
-      )}
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill={active ? "currentColor" : "none"}
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+      </svg>
     </button>
   );
 }
@@ -215,13 +294,18 @@ export function PairTable({
   compact = false,
   rollupMode = false,
 }: PairTableProps) {
+  const router = useRouter();
   const [launchpadStatus, setLaunchpadStatus] = useState<Record<string, string>>({});
   const { favorites, toggleFavorite } = useFavorites();
 
-  // ── Compact density: tighter rows, smaller type, fewer columns ──
-  const thPadY = compact ? "py-1" : "py-1.5";
-  const tdPadY = compact ? "py-0.5" : "py-1";
-  const headText = compact ? "text-[9px]" : "text-[10px]";
+  // Effective density for the delta ladder's chip step (DECISION D5). Row
+  // geometry needs no JS — it rides var(--row-h). Embedded previews are
+  // always pit-tier.
+  const density = useEffectiveTableDensity();
+  const ladderDensity = compact ? "pit" : density;
+
+  // Row height: density var for page tables; fixed 24px for embedded strips.
+  const rowH = compact ? "h-6" : "h-[var(--row-h)]";
 
   // Only enrich IDs that are missing image/price on the pool payload.
   const missingImageOrPriceIds = useMemo(() => {
@@ -303,26 +387,49 @@ export function PairTable({
 
   return (
     <div className="overflow-x-auto rounded border border-border bg-card">
-      <table className={`screener-table w-full ${compact ? "text-[10px]" : "text-[11px]"}`}>
+      <table
+        className={`pair-table screener-table w-full ${
+          compact ? "text-[10px]" : "text-[length:var(--table-fs)]"
+        }`}
+      >
         <thead>
           <tr className="border-b border-border">
-            <th className={`w-8 px-2 ${thPadY} text-left ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>#</th>
-            <th className={`w-8 px-1 ${thPadY} text-center whitespace-nowrap`} title="Favorites — connect wallet to sync across devices (coming soon)">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="hsl(45 96% 50%)" stroke="hsl(45 96% 50%)" className="inline" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <Th compact={compact} className="w-8">#</Th>
+            <Th
+              compact={compact}
+              align="center"
+              className="w-8 !px-1"
+              title="Favorites — connect wallet to sync across devices (coming soon)"
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                stroke="currentColor"
+                className="inline text-gold"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
                 <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
               </svg>
-            </th>
-            <th className={`px-2 ${thPadY} text-left ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>Pair</th>
+            </Th>
+            <Th compact={compact}>Pair</Th>
             {!compact && (
-              <th
-                className={`px-2 ${thPadY} text-left ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}
-                title={rollupMode ? "Number of WETH pools for this token" : "Liquidity pool contract — distinguishes multiple pools for the same tokens"}
+              <Th
+                compact={compact}
+                title={
+                  rollupMode
+                    ? "Number of WETH pools for this token"
+                    : "Liquidity pool contract — distinguishes multiple pools for the same tokens"
+                }
               >
                 {rollupMode ? "Pools" : "Pool"}
-              </th>
+              </Th>
             )}
-            <th className={`px-2 ${thPadY} text-right ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>Price</th>
-            <th className={`px-2 ${thPadY} text-right ${headText} font-medium text-muted-foreground uppercase tracking-wider whitespace-nowrap`}>%24H</th>
+            <Th compact={compact} align="right">Price</Th>
+            <Th compact={compact} align="right">%24H</Th>
             <ColHeader label="Vol 24h" sortKey="volume" current={sortBy} onSort={onSortChange} compact={compact} />
             <ColHeader label="Mkt Cap" sortKey="mcap" current={sortBy} onSort={onSortChange} compact={compact} />
             {!compact && (
@@ -397,6 +504,9 @@ export function PairTable({
                   ? priceChanges[id0] ?? priceChanges[id0.toLowerCase()] ?? null
                   : null;
 
+            // Delta ladder: text + tokens for the cell, heat edge for the row.
+            const delta = deltaCell(change24h, { density: ladderDensity });
+
             // Launchpad graduation status from /api/launchpad-status. Only the two
             // states the launchpad actually reports get a badge — anything else
             // (including a token that never launched there) renders nothing.
@@ -407,13 +517,24 @@ export function PairTable({
 
             const flashing = flashPools.has(pool.pool_name);
 
+            // Whole-row navigation; inner links/buttons keep their own
+            // behavior (star, explorer address) — clicks on them bail here.
+            const handleRowClick = (e: ReactMouseEvent<HTMLTableRowElement>) => {
+              if (e.defaultPrevented) return;
+              if ((e.target as HTMLElement).closest("a,button")) return;
+              router.push(pairHref);
+            };
+
             return (
               <tr
                 // Stable key + class toggle: baking the flash counter into the
                 // key remounted the whole row (incl. both token Images) on
                 // every live trade just to restart a CSS animation.
                 key={rowKey}
-                className={`group ${flashing ? "animate-trade-flash" : ""}`}
+                className={["group cursor-pointer", rowH, flashing ? "animate-trade-flash" : "", delta.rowEdgeClass]
+                  .filter(Boolean)
+                  .join(" ")}
+                onClick={handleRowClick}
                 onAnimationEnd={
                   flashing
                     ? (e) => {
@@ -428,22 +549,22 @@ export function PairTable({
                     : undefined
                 }
               >
-                <td className={`px-2 ${tdPadY} text-muted-foreground/50 tabular-nums whitespace-nowrap`}>{idx + 1}</td>
-                <td className={`px-1 ${tdPadY} text-center whitespace-nowrap`}>
+                <td className="num px-2 py-0 text-muted-foreground/50 whitespace-nowrap">{idx + 1}</td>
+                <td className="px-1 py-0 text-center whitespace-nowrap">
                   <StarButton active={favorites.has(favKey)} onClick={() => toggleFavorite(favKey)} />
                 </td>
-                <td className={`px-2 ${tdPadY} whitespace-nowrap`}>
+                <td className="px-2 py-0 whitespace-nowrap">
                   <Link
                     href={pairHref}
-                    className="group/pair flex items-center gap-1.5 text-foreground transition-colors"
+                    className="row-link group/pair flex items-center gap-1.5 text-foreground transition-colors focus-visible:outline-none"
                   >
                     <span className="flex -space-x-1">
                       <TokenIcon symbol={symbol0} imageUrl={img0} compact={compact} />
                       <TokenIcon symbol={symbol1} imageUrl={img1} compact={compact} />
                     </span>
-                    <span className="pair-label transition-colors">{symbol0}</span>
+                    <span className="pair-label font-semibold transition-colors">{symbol0}</span>
                     <span className="text-muted-foreground/60">/</span>
-                    <span className="pair-label transition-colors">{symbol1}</span>
+                    <span className="pair-label font-semibold transition-colors">{symbol1}</span>
                     {isPoolTrending(pool.pool_name) && (
                       <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
                     )}
@@ -452,10 +573,10 @@ export function PairTable({
                 </td>
                 {/* Pool identity — per-pool address, or pool count in rollup mode */}
                 {!compact && (
-                  <td className={`px-2 ${tdPadY} whitespace-nowrap`}>
+                  <td className="px-2 py-0 whitespace-nowrap">
                     {isRollup ? (
                       <span
-                        className="text-[10px] tabular-nums text-muted-foreground"
+                        className="num text-[10px] text-muted-foreground"
                         title={`${poolExt.pool_count ?? 1} WETH pool${(poolExt.pool_count ?? 1) !== 1 ? "s" : ""}`}
                       >
                         {(poolExt.pool_count ?? 1) === 1 ? "1 pool" : `${poolExt.pool_count} pools`}
@@ -472,7 +593,7 @@ export function PairTable({
                         )}
                         {meta.feeLabel && meta.version !== "V2" && (
                           <span
-                            className="shrink-0 text-[9px] tabular-nums text-muted-foreground/80"
+                            className="num shrink-0 text-[9px] text-muted-foreground/80"
                             title="Pool fee tier"
                           >
                             {meta.feeLabel}
@@ -499,44 +620,46 @@ export function PairTable({
                         )}
                       </div>
                     ) : (
-                      <span className="text-muted-foreground/30">—</span>
+                      <Dash />
                     )}
                   </td>
                 )}
-                {/* Price */}
-                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
-                  <span className={price != null ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsdPriceShort(price)}
-                  </span>
-                </td>
-                {/* 24H% Change */}
-                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
-                  {change24h !== null ? (
-                    <span className={change24h > 0 ? "text-green-400" : change24h < 0 ? "text-red-400" : "text-muted-foreground"}>
-                      {formatPercentCompact(change24h)}
-                    </span>
+                {/* Price — fixed decimals, mono, right-aligned */}
+                <td className="num px-2 py-0 text-right whitespace-nowrap">
+                  {price != null ? (
+                    <span className="text-foreground">{formatUsdPriceShort(price)}</span>
                   ) : (
-                    <span className="text-muted-foreground/30">—</span>
+                    <Dash />
                   )}
                 </td>
+                {/* 24H% delta through the intensity ladder */}
+                <td className="num px-2 py-0 text-right whitespace-nowrap">
+                  <span className={delta.className}>{delta.text}</span>
+                </td>
                 {/* Volume 24h */}
-                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
-                  <span className={volume24h != null && volume24h > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsdCompact(volume24h)}
-                  </span>
+                <td className="num px-2 py-0 text-right whitespace-nowrap">
+                  {volume24h != null && volume24h > 0 ? (
+                    <span className="text-foreground">{formatUsdCompact(volume24h)}</span>
+                  ) : (
+                    <Dash />
+                  )}
                 </td>
                 {/* Market Cap */}
-                <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
-                  <span className={mcap != null && mcap > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                    {formatUsdCompact(mcap)}
-                  </span>
+                <td className="num px-2 py-0 text-right whitespace-nowrap">
+                  {mcap != null && mcap > 0 ? (
+                    <span className="text-foreground">{formatUsdCompact(mcap)}</span>
+                  ) : (
+                    <Dash />
+                  )}
                 </td>
                 {/* TVL */}
                 {!compact && (
-                  <td className={`px-2 ${tdPadY} text-right tabular-nums whitespace-nowrap`}>
-                    <span className={tvl != null && tvl > 0 ? "text-foreground" : "text-muted-foreground/50"}>
-                      {formatUsdCompact(tvl)}
-                    </span>
+                  <td className="num px-2 py-0 text-right whitespace-nowrap">
+                    {tvl != null && tvl > 0 ? (
+                      <span className="text-foreground">{formatUsdCompact(tvl)}</span>
+                    ) : (
+                      <Dash />
+                    )}
                   </td>
                 )}
               </tr>

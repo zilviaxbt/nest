@@ -20,6 +20,15 @@ function notify() {
   for (const fn of listeners) fn();
 }
 
+/** Epoch ms of the last SUCCESSFUL feed poll — even when the payload was
+ * unchanged. This is the honest "is the pipe alive" signal (the Tape's FEED
+ * tick); print timestamps measure market activity, not feed health. */
+let lastFetchMs: number | null = null;
+
+export function getLiveTradesLastFetch(): number | null {
+  return lastFetchMs;
+}
+
 async function fetchLiveTradesOnce(): Promise<LiveTrade[]> {
   if (inflight) return inflight;
 
@@ -28,6 +37,7 @@ async function fetchLiveTradesOnce(): Promise<LiveTrade[]> {
       if (!r.ok) return cached;
       const data = await r.json();
       if (!Array.isArray(data)) return cached;
+      lastFetchMs = Date.now();
       cached = data as LiveTrade[];
       notify();
       return cached;

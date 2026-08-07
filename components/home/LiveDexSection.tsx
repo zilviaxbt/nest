@@ -52,16 +52,14 @@ export function LiveDexSection({
 
   return (
     <section id="live-dex-pairs">
-      <div className="flex items-center gap-3 mb-2">
-        <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider shrink-0">
-          Live DEX Tokens
-        </h2>
+      <div className="mb-2 flex items-center gap-3">
+        <h2 className="terminal-title shrink-0">Live DEX Tokens</h2>
         {dexUrl ? (
           <a
             href={dexUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[10px] text-primary hover:text-primary/80 transition-colors"
+            className="terminal-title rounded transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             Open DEX ↗
           </a>

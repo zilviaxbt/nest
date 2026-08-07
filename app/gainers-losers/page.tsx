@@ -1,4 +1,6 @@
 import GainersLosersClient from "./GainersLosersClient";
+import { DensityToggle } from "@/components/layout/DensityToggle";
+import { PageHeader } from "@/components/layout/PageHeader";
 
 export const metadata = {
   title: "Gainers & Losers | Nest",
@@ -6,5 +8,12 @@ export const metadata = {
 };
 
 export default function GainersLosersPage() {
-  return <GainersLosersClient />;
+  return (
+    <div data-surface="solid" className="page-enter space-y-4">
+      <PageHeader breadcrumb={["Markets", "Gainers & Losers"]} title="Gainers & Losers">
+        <DensityToggle />
+      </PageHeader>
+      <GainersLosersClient />
+    </div>
+  );
 }

@@ -92,10 +92,12 @@ export function PairList({
   const toggleVisible = showViewToggle && !lockView;
 
   if (loading) {
+    // Geometry-matched to the organism: page tables ride var(--row-h),
+    // compact previews match PairTable's fixed h-6 rows. No pulse.
     return (
       <div className="space-y-1">
         {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className={`${compact ? "h-5" : "h-7"} motion-safe:animate-pulse rounded bg-muted/30`} />
+          <div key={i} className={`skeleton rounded ${compact ? "h-6" : "h-[var(--row-h)]"}`} />
         ))}
       </div>
     );
@@ -113,44 +115,51 @@ export function PairList({
   const rollupMode = viewMode === "rollup";
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1.5">
         {toggleVisible && (
-          <div className="flex items-center rounded border border-border overflow-hidden mr-1">
-            <button
-              type="button"
-              onClick={() => setViewMode("rollup")}
-              className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                viewMode === "rollup"
-                  ? "bg-primary/15 text-primary"
-                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
-              }`}
-            >
-              Tokens
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("pools")}
-              className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                viewMode === "pools"
-                  ? "bg-primary/15 text-primary"
-                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
-              }`}
-            >
-              Pools
-            </button>
+          // Control-level segmented control (component grammar): bordered
+          // container, h-7 segments, active = bg-secondary text-foreground.
+          <div
+            role="group"
+            aria-label="View mode"
+            className="mr-1 inline-flex items-center rounded border border-border p-0.5"
+          >
+            {(
+              [
+                ["rollup", "Tokens"],
+                ["pools", "Pools"],
+              ] as const
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={viewMode === mode}
+                onClick={() => setViewMode(mode)}
+                className={`h-7 rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                  viewMode === mode
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         )}
         {showSort && (
           <>
             {SORT_OPTIONS.map(({ key, label }) => (
+              // Chip grammar: h-6 hairline chips; selected = bg-primary/[0.10]
+              // (tint elevation), border sharpens on hover — never thickens.
               <button
                 key={key}
                 type="button"
+                aria-pressed={sortBy === key}
                 onClick={() => setSortBy(key)}
-                className={`rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                className={`h-6 rounded border px-2 text-[11px] font-mono transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                   sortBy === key
-                    ? "bg-primary/15 text-primary"
-                    : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                    ? "border-border bg-primary/[0.10] text-foreground"
+                    : "border-border bg-card/60 text-muted-foreground hover:border-foreground/25 hover:text-foreground"
                 }`}
               >
                 {label}
@@ -158,7 +167,7 @@ export function PairList({
             ))}
           </>
         )}
-        <span className="ml-auto text-[10px] text-muted-foreground/50">
+        <span className="num ml-auto text-[10px] text-muted-foreground/50">
           {sortedPools.length} {rollupMode ? "tokens" : "pairs"}
         </span>
       </div>

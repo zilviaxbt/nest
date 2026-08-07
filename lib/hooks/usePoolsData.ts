@@ -107,6 +107,15 @@ export function seedPoolsData(pools: Pool[], opts?: { notifyListeners?: boolean 
   if (shouldNotify) notify();
 }
 
+/**
+ * Epoch ms of the last successful pools payload (SSR seed or client fetch);
+ * null before any data lands. Drives the screener page header's data-age
+ * tick (docs/AURORA.md → trust chrome).
+ */
+export function getPoolsLastUpdated(): number | null {
+  return cacheTimestamp > 0 ? cacheTimestamp : null;
+}
+
 async function fetchPoolsOnce(limit: number): Promise<Pool[]> {
   refreshLimit = Math.max(refreshLimit, limit);
   const now = Date.now();

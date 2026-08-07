@@ -464,7 +464,7 @@
     --muted-foreground: 196 22% 56%; /* override: the known case: cool-hued muted ink (formula warms it via the cream fg); hand value clears 4.6:1 on card+popover */
     --accent: 196 28.6% 15.7%;
     --accent-foreground: 40 18% 91%;
-    --destructive: 353 82% 58%; /* override: fidelity: hand rose-red UI danger; market --negative slides to 8 by guard, UI state keeps the hand hue */
+    --destructive: 353 82% 58%; /* negative family, own token */
     --success: 142 71% 45%;
     --border: 196 26.4% 17.9%;
     --input: 196 30.7% 15.7%;
@@ -474,8 +474,8 @@
     --graph-edge: 187 73.6% 48%;
     --positive: 152 72% 46%;
     --positive-text: 147 58% 56.8%;
-    --negative: 8 84% 58%;
-    --negative-text: 9 87% 64.1%;
+    --negative: 353 82% 58%; /* override: guard misfire for an orange brand: the 356→8 slide moves negative TOWARD brand 24 (28°→16°) and into the heat band (heat slides to 32 here), so Wave-1 delta cells would speak brand-orange for losses; pinned to the hand rose-red (31° from brand, 159° from positive) — negative-text and destructive re-derive from this pin, matching the pre-Aurora hand danger hue exactly */
+    --negative-text: 356 85.1% 65.3%;
     --heat: 32 92% 54%;
     --spark: 24 94% 55%;
     --chart-1: var(--primary);
@@ -711,15 +711,33 @@
    forks. The :root value is the fallback for script-blocked environments. */
 :root {
   --row-h: 36px;
+  --table-fs: 12px;
 }
 [data-density="comfortable"] {
   --row-h: 36px;
+  --table-fs: 12px;
 }
 [data-density="dense"] {
   --row-h: 32px;
+  --table-fs: 11px;
 }
 [data-density="pit"] {
   --row-h: 28px;
+  --table-fs: 11px;
+}
+
+/* Below sm, tables force Dense values regardless of the persisted level
+   (Wave 1 acceptance; the shell hides the density toggle there). Selector
+   note: html[data-density] (0,1,1) outranks [data-density="…"] (0,1,0), and
+   :root covers the attribute-less first paint. The delta ladder's JS mirror
+   of this force lives in lib/hooks/useDensity.ts — keep the breakpoints in
+   sync. */
+@media (max-width: 639.98px) {
+  :root,
+  html[data-density] {
+    --row-h: 32px;
+    --table-fs: 11px;
+  }
 }
 
 /* Surface modes — DECISION D1: dense data sits on SOLID ground. A route
@@ -782,6 +800,30 @@
   }
 }
 
+/* Skeleton — static geometry-matched blocks with the single sanctioned
+   two-step opacity breathe (Component grammar → SKELETONS): 0.5→0.8→0.5,
+   1.2s ease-in-out, NO shimmer sweep ever. Numbers never skeleton — this
+   class holds geometry only (cards, rows); numeric slots get em-dashes.
+   Reduced-motion: static at 0.6 (the base declaration below). */
+.skeleton {
+  background: hsl(var(--muted) / 0.6);
+  opacity: 0.6;
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes skeleton-breathe {
+    0%,
+    100% {
+      opacity: 0.5;
+    }
+    50% {
+      opacity: 0.8;
+    }
+  }
+  .skeleton {
+    animation: skeleton-breathe 1.2s ease-in-out infinite;
+  }
+}
+
 /* Scrollbar — square, terminal-style */
 ::-webkit-scrollbar {
   width: 6px;
@@ -829,6 +871,92 @@
 }
 .screener-table tbody tr:hover .pair-label {
   color: hsl(var(--primary));
+}
+
+/* ── Wave 1: the reference table organism (components/pairs/PairTable) ──
+   Layered on top of .screener-table via the .pair-table class; later tables
+   inherit by carrying both classes. docs/AURORA.md → Component grammar. */
+
+/* Ripping deltas (ladder step 4) mark the whole ROW with the machined inset
+   heat edge in the raw market hue — the platform's one emphasis gesture.
+   Painted on the first cell too: on mobile the pinned columns carry a solid
+   card background that would otherwise cover the row's edge. (Row hover
+   keeps precedence: .screener-table tbody tr:hover outranks these.) */
+tr.row-edge-positive,
+tr.row-edge-positive > td:first-child {
+  box-shadow: inset 2px 0 0 hsl(var(--positive));
+}
+tr.row-edge-negative,
+tr.row-edge-negative > td:first-child {
+  box-shadow: inset 2px 0 0 hsl(var(--negative));
+}
+
+/* Whole-row link: the pair link is the tab stop; keyboard focus reads at row
+   scope as an inset ring (the link's own outline is suppressed in JSX). */
+.pair-table tbody tr:has(.row-link:focus-visible) {
+  background-color: hsl(var(--primary) / 0.06);
+  box-shadow: inset 0 0 0 2px hsl(var(--ring) / 0.5);
+}
+
+/* Sort headers stay .terminal-title furniture; interaction sharpens the
+   label to foreground (the 8px ▼ carries primary on its own span). */
+.pair-table thead th button:hover,
+.pair-table thead th button[data-active="true"] {
+  color: hsl(var(--foreground));
+}
+
+/* Mobile (<sm): the identity columns (#, ★, pair) pin left under the
+   organism's overflow-x-auto so a row stays identified while its numeric
+   columns scroll. Solid card ground — hover tints don't exist on touch.
+   Widths on the first two columns make the third's offset exact. */
+@media (max-width: 639.98px) {
+  .pair-table th:nth-child(-n + 3),
+  .pair-table td:nth-child(-n + 3) {
+    position: sticky;
+    z-index: 2;
+    background: hsl(var(--card));
+  }
+  .pair-table thead th:nth-child(-n + 3) {
+    z-index: 11; /* above the sticky-top header row's z-10 */
+  }
+  .pair-table th:nth-child(1),
+  .pair-table td:nth-child(1) {
+    left: 0;
+    width: 36px;
+    min-width: 36px;
+  }
+  .pair-table th:nth-child(2),
+  .pair-table td:nth-child(2) {
+    left: 36px;
+    width: 28px;
+    min-width: 28px;
+  }
+  .pair-table th:nth-child(3),
+  .pair-table td:nth-child(3) {
+    left: 64px;
+  }
+
+  /* Launches table (app/launches) — same pinning contract, its own column
+     set: # then Token pin left; the numeric columns scroll behind them. */
+  .launch-table th:nth-child(-n + 2),
+  .launch-table td:nth-child(-n + 2) {
+    position: sticky;
+    z-index: 2;
+    background: hsl(var(--card));
+  }
+  .launch-table thead th:nth-child(-n + 2) {
+    z-index: 11; /* above the sticky-top header row's z-10 */
+  }
+  .launch-table th:nth-child(1),
+  .launch-table td:nth-child(1) {
+    left: 0;
+    width: 36px;
+    min-width: 36px;
+  }
+  .launch-table th:nth-child(2),
+  .launch-table td:nth-child(2) {
+    left: 36px;
+  }
 }
 
 /* ── Flow visualizer animations ──
@@ -885,10 +1013,12 @@
   }
 }
 
-/* Yellow flash for new trades — one-shot acknowledgment, never loops */
+/* Spark flash for new trades — one-shot acknowledgment, never loops.
+   Motion table: trade-flash is retargeted from --primary to --spark (the
+   market's tick voice; spark = brand seed, so default themes are unchanged). */
 @media (prefers-reduced-motion: no-preference) {
   @keyframes trade-flash {
-    0%   { background-color: hsl(var(--primary) / 0.25); }
+    0%   { background-color: hsl(var(--spark) / 0.25); }
     100% { background-color: transparent; }
   }
   .animate-trade-flash {

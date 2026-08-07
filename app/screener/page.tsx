@@ -1,4 +1,7 @@
 import { Suspense, cache } from "react";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { DensityToggle } from "@/components/layout/DensityToggle";
+import { ScreenerDataAge } from "@/components/home/ScreenerDataAge";
 import { LatestTradeWidget } from "@/components/home/LatestTradeWidget";
 import { LiveDexSection } from "@/components/home/LiveDexSection";
 import { LiveDexSkeleton } from "@/components/home/LiveDexSkeleton";
@@ -49,17 +52,22 @@ async function LiveDexStream() {
  */
 export default function ScreenerPage() {
   return (
-    <div className="space-y-4">
+    <div className="page-enter space-y-4">
       <Suspense fallback={null}>
         <EarlyPoolSeed />
       </Suspense>
 
+      {/* Page-header grammar (docs/AURORA.md → Navigation shell): mono
+          breadcrumb, data-age tick + density toggle right, title below. */}
+      <PageHeader breadcrumb={["Markets", "Screener"]} title="Screener">
+        <ScreenerDataAge />
+        <DensityToggle />
+      </PageHeader>
+
       <BuildYourNestBanner />
 
       <div className="flex items-center gap-3">
-        <h1 className="text-xs font-semibold text-foreground uppercase tracking-wider shrink-0">
-          Latest Swaps
-        </h1>
+        <h2 className="terminal-title shrink-0">Latest Swaps</h2>
         <LatestTradeWidget />
       </div>
 

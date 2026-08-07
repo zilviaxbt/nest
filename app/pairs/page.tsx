@@ -1,4 +1,6 @@
 import { Metadata } from "next";
+import { DensityToggle } from "@/components/layout/DensityToggle";
+import { PageHeader } from "@/components/layout/PageHeader";
 import { PairList } from "@/components/pairs/PairList";
 
 export const metadata: Metadata = {
@@ -9,21 +11,22 @@ export const metadata: Metadata = {
 const dexUrl = process.env.NEXT_PUBLIC_DEX_URL?.replace(/\/$/, "") || "";
 
 export default function PairsPage() {
+  // Full-bleed table route: page-header strip only, no 20px title (grammar).
   return (
-    <div className="space-y-3">
-      <div className="flex items-center gap-3">
-        <h1 className="text-xs font-semibold text-foreground uppercase tracking-wider">All Pairs</h1>
+    <div data-surface="solid" className="page-enter space-y-3">
+      <PageHeader breadcrumb={["Markets", "All Pairs"]}>
         {dexUrl ? (
           <a
             href={dexUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[10px] text-muted-foreground hover:text-primary transition-colors"
+            className="text-[11px] text-muted-foreground transition-colors hover:text-primary"
           >
             Open DEX ↗
           </a>
         ) : null}
-      </div>
+        <DensityToggle />
+      </PageHeader>
       <PairList limit={100} showSort defaultView="pools" />
     </div>
   );

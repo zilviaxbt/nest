@@ -27,9 +27,9 @@
       "value": "196 22% 56%",
       "reason": "the known case: cool-hued muted ink (formula warms it via the cream fg); hand value clears 4.6:1 on card+popover"
     },
-    "destructive": {
+    "negative": {
       "value": "353 82% 58%",
-      "reason": "fidelity: hand rose-red UI danger; market --negative slides to 8 by guard, UI state keeps the hand hue"
+      "reason": "guard misfire for an orange brand: the 356→8 slide moves negative TOWARD brand 24 (28°→16°) and into the heat band (heat slides to 32 here), so Wave-1 delta cells would speak brand-orange for losses; pinned to the hand rose-red (31° from brand, 159° from positive) — negative-text and destructive re-derive from this pin, matching the pre-Aurora hand danger hue exactly"
     }
   },
   "pair": null

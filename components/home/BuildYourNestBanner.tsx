@@ -7,9 +7,14 @@ import { ArrowRight, X } from "lucide-react";
 const STORAGE_KEY = "screener-build-nest-banner-dismissed";
 
 /**
- * Prominent call-to-action banner on the Screener page that links to the
- * "My Nest" dashboard. Dismissible; the dismissal persists to localStorage so
- * it stays hidden until storage is cleared.
+ * Call-to-action banner on the Screener page linking to "My Nest".
+ * Dismissible; the dismissal persists to localStorage so it stays hidden
+ * until storage is cleared.
+ *
+ * Aurora component grammar: an L1 panel (rounded 4px, hairline border,
+ * solid card ground) carrying the inset 2px heat edge in primary — the
+ * toast vocabulary for "Nest speaking" — with the spec primary button.
+ * No gradients, no drop shadow, no round buttons, no uppercase.
  */
 export function BuildYourNestBanner() {
   const [dismissed, setDismissed] = useState(true);
@@ -30,28 +35,33 @@ export function BuildYourNestBanner() {
   };
 
   return (
-    <div className="relative overflow-hidden rounded-3xl border border-primary/40 bg-gradient-to-r from-primary/20 via-primary/10 to-transparent p-5 shadow-lg sm:p-6">
+    <div
+      className="relative rounded border border-border bg-card p-4 sm:p-5"
+      // The sanctioned emphasis gesture — a machined inset heat edge, never a glow.
+      style={{ boxShadow: "inset 2px 0 0 hsl(var(--primary))" }}
+    >
       <button
         type="button"
         onClick={close}
         aria-label="Dismiss banner"
-        className="absolute right-3 top-3 rounded-full p-1.5 text-muted-foreground/70 transition-colors hover:bg-background/60 hover:text-foreground"
+        className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         <X className="h-4 w-4" />
       </button>
 
-      <div className="flex flex-col gap-4 pr-6 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 pr-8 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
-          <h2 className="text-xl font-bold text-foreground sm:text-2xl">
+          <h2 className="text-base font-semibold text-foreground">
             Build your nest here
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Create your personal dashboard — swap, track holdings, and watch charts all in one place.
+          <p className="mt-1 text-[13px] text-muted-foreground">
+            Create your personal dashboard — swap, track holdings, and watch
+            charts all in one place.
           </p>
         </div>
         <Link
           href="/my-nest"
-          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-full bg-primary px-5 py-3 text-sm font-semibold text-primary-foreground shadow-md transition-colors hover:bg-primary/90"
+          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded bg-primary px-4 text-[13px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
         >
           Go to My Nest
           <ArrowRight className="h-4 w-4" />

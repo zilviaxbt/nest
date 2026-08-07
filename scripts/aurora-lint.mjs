@@ -31,7 +31,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // outside this gate's scope) and the BUY/SELL ink constants (Wave 2, not yet
 // built). Everything below is pre-Aurora debt.
 const RAW_COLOR_ALLOW = new Set([
-  "components/pairs/PairTable.tsx", // Wave 1 — reference table organism rebuild
   "components/chart/PriceChart.tsx", // Wave 2 — chart chrome conventions
   "components/mynest/NestfolioHoldingsWidget.tsx", // Wave 3 — WidgetFrame v2 pass
   "components/swap/FeatherDropAnimation.tsx", // Wave 3 — swap grammar pass
@@ -57,11 +56,6 @@ const RAW_COLOR_ALLOW = new Set([
 // itself is removed when each surface migrates: skeletons → two-step opacity,
 // numbers → em-dash, status dots → egg instruments).
 const PULSE_ALLOW = new Set([
-  "app/gainers-losers/GainersLosersClient.tsx", // Wave 1 — markets core
-  "app/launches/LaunchesClient.tsx", // Wave 1 — markets core
-  "app/screener/loading.tsx", // Wave 1 — markets core
-  "app/trending/TrendingClient.tsx", // Wave 1 — markets core
-  "components/pairs/PairList.tsx", // Wave 1 — markets core
   "app/multichart/MultiChartClient.tsx", // Wave 2 — pair/token detail
   "app/pair/[pairAddress]/PairDetailClient.tsx", // Wave 2 — pair/token detail
   "app/pair/[pairAddress]/PairDetailShell.tsx", // Wave 2 — pair/token detail
@@ -95,12 +89,6 @@ const PULSE_ALLOW = new Set([
   "app/staking/page.tsx", // Wave 5 — earn surfaces
   "components/layout/RouteLoading.tsx", // Wave 5 — shell restructure
   "components/layout/SearchBox.tsx", // Wave 5 — replaced by ⌘K trigger
-  "components/home/HotPairsSection.tsx", // Wave 6 — landing/home close
-  "components/home/LazySwapClient.tsx", // Wave 6 — landing/home close
-  "components/home/LiveDexSkeleton.tsx", // Wave 6 — landing/home close
-  "components/home/NewLaunchesSection.tsx", // Wave 6 — landing/home close
-  "components/home/ScreenerSectionFallbacks.tsx", // Wave 6 — landing/home close
-  "components/home/TopGainersSection.tsx", // Wave 6 — landing/home close
   "components/landing/CommandDeckHero.tsx", // Wave 6 — landing close
 ]);
 
@@ -149,7 +137,6 @@ const SHADOW_ALLOW = new Set([
   "components/layout/SearchBox.tsx", // Wave 5 — replaced by ⌘K trigger
   "components/layout/WatchlistPanel.tsx", // Wave 5 — shell restructure
   "components/legal/WelcomeTermsModal.tsx", // Wave 5 — system surfaces
-  "components/home/BuildYourNestBanner.tsx", // Wave 6 — landing/home close
   "components/home/LatestTradeWidget.tsx", // Wave 6 — landing/home close
   "components/landing/CommandDeckHero.tsx", // Wave 6 — landing close
   "components/landing/TabGraveyard.tsx", // Wave 6 — landing close

@@ -111,17 +111,15 @@ export function TopGainersSection() {
   if (loading) {
     return (
       <section className="min-w-0 w-full overflow-hidden">
-        <div className="flex items-center gap-3 mb-2">
-          <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
-            Top Gainers & Losers
-          </h2>
-          <span className="text-[10px] text-muted-foreground/40">24H</span>
+        <div className="mb-2 flex items-center gap-3">
+          <h2 className="terminal-title">Top Gainers & Losers</h2>
+          <span className="font-mono text-[10px] text-muted-foreground/60">24h</span>
         </div>
         <div className="flex gap-2 overflow-hidden">
           {Array.from({ length: 10 }).map((_, i) => (
             <div
               key={i}
-              className="flex-shrink-0 w-[100px] sm:w-[110px] aspect-square motion-safe:animate-pulse rounded-lg bg-white/[0.03]"
+              className="skeleton flex-shrink-0 w-[100px] sm:w-[110px] aspect-square rounded-lg"
             />
           ))}
         </div>
@@ -133,14 +131,12 @@ export function TopGainersSection() {
 
   return (
     <section className="min-w-0 w-full overflow-hidden">
-      <div className="flex items-center gap-3 mb-2">
-        <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
-          Top Gainers & Losers
-        </h2>
-        <span className="text-[10px] text-muted-foreground/40">24H</span>
+      <div className="mb-2 flex items-center gap-3">
+        <h2 className="terminal-title">Top Gainers & Losers</h2>
+        <span className="font-mono text-[10px] text-muted-foreground/60">24h</span>
         <Link
           href="/gainers-losers"
-          className="text-[10px] text-muted-foreground hover:text-foreground transition-colors ml-auto"
+          className="terminal-title ml-auto rounded transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           View all →
         </Link>
