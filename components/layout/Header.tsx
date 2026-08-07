@@ -222,7 +222,7 @@ export function Header() {
 
   return (
     <>
-      <header className="sticky top-0 z-30 grid h-12 grid-cols-[1fr_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background/90 px-3 backdrop-blur">
+      <header className="sticky top-0 z-30 grid h-12 grid-cols-[1fr_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3">
         <div />
         <SearchBox />
         <div className="flex items-center justify-end gap-0.5 sm:gap-1">

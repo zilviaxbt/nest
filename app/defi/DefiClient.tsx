@@ -522,7 +522,7 @@ export function DefiClient() {
           </p>
 
           {!isConnected ? (
-            <div className="rounded-[28px] border border-border/40 bg-muted/25 px-6 py-14 text-center">
+            <div className="rounded-lg border border-border/40 bg-muted/25 px-6 py-14 text-center">
               <div className="text-[18px] font-semibold mb-1">No positions</div>
               <p className="text-[14px] text-muted-foreground max-w-sm mx-auto mb-6">
                 Connect a wallet to see your liquidity, or browse Nest pools
@@ -546,7 +546,7 @@ export function DefiClient() {
               </div>
             </div>
           ) : openPositions.length === 0 ? (
-            <div className="rounded-[28px] border border-border/40 bg-muted/25 px-6 py-14 text-center">
+            <div className="rounded-lg border border-border/40 bg-muted/25 px-6 py-14 text-center">
               <div className="text-[18px] font-semibold mb-1">No positions</div>
               <p className="text-[14px] text-muted-foreground max-w-sm mx-auto mb-6">
                 Your open V3 NFT positions show up here. Browse Nest pools to
@@ -578,7 +578,7 @@ export function DefiClient() {
                     key={String(pos.tokenId)}
                     type="button"
                     onClick={() => pool && openPool(pool)}
-                    className="w-full rounded-[24px] bg-muted/30 hover:bg-muted/45 border border-border/30 px-4 py-4 flex items-center gap-3 text-left transition-colors"
+                    className="w-full rounded-lg bg-muted/30 hover:bg-muted/45 border border-border/30 px-4 py-4 flex items-center gap-3 text-left transition-colors"
                   >
                     {pool ? (
                       <PairIcons pool={pool} size={32} />
@@ -635,12 +635,12 @@ export function DefiClient() {
                 {Array.from({ length: 5 }).map((_, i) => (
                   <div
                     key={i}
-                    className="h-[68px] rounded-[22px] bg-muted/25 animate-pulse"
+                    className="h-[68px] rounded-lg bg-muted/25 animate-pulse"
                   />
                 ))}
               </div>
             ) : topPools.length === 0 ? (
-              <div className="rounded-[22px] border border-border/40 bg-muted/20 px-5 py-8 text-center text-[13px] text-muted-foreground">
+              <div className="rounded-lg border border-border/40 bg-muted/20 px-5 py-8 text-center text-[13px] text-muted-foreground">
                 No pools indexed yet.
               </div>
             ) : (
@@ -651,7 +651,7 @@ export function DefiClient() {
                   return (
                     <div
                       key={pool.poolHash}
-                      className="rounded-[22px] bg-muted/30 border border-border/25 px-3.5 py-3 flex items-center gap-3"
+                      className="rounded-lg bg-muted/30 border border-border/25 px-3.5 py-3 flex items-center gap-3"
                     >
                       <span className="w-5 text-[12px] text-muted-foreground/50 tabular-nums shrink-0 text-center">
                         {idx + 1}
@@ -711,7 +711,7 @@ export function DefiClient() {
 
       {/* Pools explore table */}
       {tab === "pools" && (
-        <section className="rounded-[28px] border border-border/40 bg-muted/15 overflow-hidden">
+        <section className="rounded-lg border border-border/40 bg-muted/15 overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full min-w-[720px] text-[13px]">
               <thead>
@@ -830,7 +830,7 @@ export function DefiClient() {
 
       {/* Tokens explore table */}
       {tab === "tokens" && (
-        <section className="rounded-[28px] border border-border/40 bg-muted/15 overflow-hidden">
+        <section className="rounded-lg border border-border/40 bg-muted/15 overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full min-w-[680px] text-[13px]">
               <thead>

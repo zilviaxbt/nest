@@ -41,6 +41,7 @@ import {
   type LpToken,
   type PickSide,
 } from "./lp-shared";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 type Tab = "add" | "remove";
 
@@ -390,10 +391,7 @@ export function LiquidityModal({
     }
   };
 
-  const explorer = (
-    process.env.NEXT_PUBLIC_EXPLORER_URL ||
-    "https://robinhoodchain.blockscout.com"
-  ).replace(/\/$/, "");
+  const explorer = EXPLORER_BASE;
 
   const title =
     tokenA && tokenB
@@ -407,7 +405,7 @@ export function LiquidityModal({
         onClick={onClose}
       >
         <div
-          className="relative w-full max-w-[420px] max-h-[92vh] rounded-[28px] border border-border/50 bg-card shadow-2xl overflow-hidden flex flex-col"
+          className="relative w-full max-w-[420px] max-h-[92vh] rounded-lg border border-border/50 bg-card shadow-2xl overflow-hidden flex flex-col"
           onClick={(e) => e.stopPropagation()}
         >
           {pickSide && (

@@ -24,9 +24,10 @@ import {
   DEFAULT_FLOW_WINDOW_MS,
   type FlowWindowMs,
 } from "@/components/live-feed/SwapFlowBar";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 const explorerBase =
-  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+  EXPLORER_BASE;
 
 const TABLE_LIMIT = 100;
 

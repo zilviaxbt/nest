@@ -1,13 +1,13 @@
 import { LandingPage } from "@/components/landing/LandingPage";
 
 export const metadata = {
-  title: "Nest — Blockchain Analytics",
+  title: "Nest — Every egg. One basket. On purpose.",
   description:
-    "Screen markets, track wallets, and trade on Robinhood Chain and other EVM networks.",
+    "Screener, swap, explorer, wallet maps, portfolio, and live feed — the entire on-chain stack for Robinhood Chain + EVM in one window.",
   openGraph: {
-    title: "Nest — Blockchain Analytics",
+    title: "Nest — Every egg. One basket. On purpose.",
     description:
-      "Live screener, portfolio, and explorer — chain intelligence in one nest.",
+      "The on-chain everything-app: screen, trace, chart, and act without leaving the window.",
   },
 };
 

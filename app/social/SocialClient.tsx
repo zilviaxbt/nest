@@ -38,7 +38,7 @@ export function SocialClient({
     <div className="space-y-5">
       {/* Page header — same icon-tile idiom as the Watchlist page. */}
       <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-[14px] border border-primary/25 bg-primary/10">
+        <div className="flex h-10 w-10 items-center justify-center rounded-md border border-primary/25 bg-primary/10">
           <Users className="h-5 w-5 text-primary" />
         </div>
         <div className="min-w-0 flex-1">
@@ -58,7 +58,7 @@ export function SocialClient({
          * plus the shared wallet modal.
          */
         <>
-          <div className="rounded-[28px] border border-border/40 bg-muted/20 px-6 py-16 text-center">
+          <div className="rounded-lg border border-border/40 bg-muted/20 px-6 py-16 text-center">
             <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-muted/30">
               <Users className="h-7 w-7 text-muted-foreground/40" />
             </div>

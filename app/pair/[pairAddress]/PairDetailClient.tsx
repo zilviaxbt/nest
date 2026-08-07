@@ -38,6 +38,7 @@ import {
   type FlowWindowMs,
 } from "@/components/live-feed/SwapFlowBar";
 import { useChat } from "@/lib/chat/context";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 const PriceChart = dynamic(
   () => import("@/components/chart/PriceChart").then((m) => m.PriceChart),
@@ -74,7 +75,7 @@ const BubbleMapPanel = dynamic(
 );
 
 const explorerBase =
-  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+  EXPLORER_BASE;
 
 /** Live refresh intervals for the pair detail page (ms). */
 const PAIR_LIVE_MS = {

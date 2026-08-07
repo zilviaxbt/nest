@@ -5,9 +5,10 @@ import Image from "next/image";
 import { formatUsdCompact, formatUsdPrice, toFiniteNumber } from "@/lib/format";
 import type { Candle, Pool } from "@/lib/types";
 import { formatNumber, rawTokenToNumber } from "@/lib/utils";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 const explorerBase =
-  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+  EXPLORER_BASE;
 
 export type PairActivity = {
   windowSec: number;

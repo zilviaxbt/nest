@@ -12,9 +12,12 @@ import { Maximize2, Minimize2 } from "lucide-react";
 export function WidgetFrame({
   title,
   children,
+  flush = false,
 }: {
   title: string;
   children: ReactNode;
+  /** Omit content padding so full-bleed widgets (rows, feeds) sit flush. */
+  flush?: boolean;
 }) {
   const [maximized, setMaximized] = useState(false);
 
@@ -27,17 +30,19 @@ export function WidgetFrame({
         />
       ) : null}
       <section
-        className={`flex h-full w-full flex-col overflow-hidden rounded-[26px] border border-border/70 bg-card shadow-xl ${
-          maximized ? "fixed inset-3 z-[60] sm:inset-6" : "relative"
+        className={`flex h-full w-full flex-col overflow-hidden rounded-lg border border-border ${
+          maximized ? "fixed inset-3 z-[60] bg-card sm:inset-6" : "relative bg-card/75"
         }`}
       >
-        <header className="flex shrink-0 items-center gap-2 border-b border-border/50 px-3 py-2.5 sm:px-4">
-          <h2 className="truncate text-sm font-semibold text-foreground">{title}</h2>
+        <header className="flex h-7 shrink-0 items-center gap-2 border-b border-border px-2.5">
+          <h2 className="truncate font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+            {title}
+          </h2>
           <div className="ml-auto flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => setMaximized((m) => !m)}
-              className="rgl-no-drag rounded-md p-1.5 text-muted-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
+              className="rgl-no-drag rounded-sm p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               title={maximized ? "Restore" : "Maximize"}
               aria-label={maximized ? "Restore widget" : "Maximize widget"}
             >
@@ -50,7 +55,11 @@ export function WidgetFrame({
           </div>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-auto px-3 py-3 sm:px-4">{children}</div>
+        <div
+          className={`min-h-0 flex-1 overflow-auto ${flush ? "" : "px-3 py-3 sm:px-4"}`}
+        >
+          {children}
+        </div>
       </section>
     </>
   );

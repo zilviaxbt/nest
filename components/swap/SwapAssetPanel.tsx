@@ -6,9 +6,9 @@ import { SwapAmountInput } from "./SwapAmountInput";
 import { TokenSelectorButton } from "./TokenSelectorButton";
 
 /**
- * One stacked asset panel ("You pay" / "You receive"): a large amount on the
- * left and a token-selector pill on the right, with USD value and balance/MAX
- * below. Soft surface, minimal borders — familiar Uniswap/CoW styling.
+ * One asset pill ("YOU PAY" / "YOU RECEIVE") in the landing route-sim
+ * language: mono uppercase label with balance/MAX on the top row, amount
+ * input + token selector on the main row, USD readout below.
  */
 export function SwapAssetPanel({
   label,
@@ -39,10 +39,31 @@ export function SwapAssetPanel({
 }) {
   const hasBalance = balance !== undefined && Number.isFinite(balance);
   return (
-    <div className="rounded-3xl bg-muted/40 p-4 transition-colors focus-within:bg-muted/60">
-      <div className="mb-2 text-[13px] font-medium text-muted-foreground">{label}</div>
+    <div className="rounded-md border border-border bg-secondary/60 px-3 py-2.5 transition-colors focus-within:border-primary/40">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
+          {label}
+        </span>
+        {hasBalance ? (
+          <span className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
+            <span className="tabular-nums normal-case">
+              Bal {formatBalanceDisplay(balance)}
+              {token ? ` ${token.symbol}` : ""}
+            </span>
+            {showMax && onMax ? (
+              <button
+                type="button"
+                onClick={onMax}
+                className="rounded px-1 py-0.5 font-semibold text-primary transition-colors hover:bg-primary/10"
+              >
+                MAX
+              </button>
+            ) : null}
+          </span>
+        ) : null}
+      </div>
 
-      <div className="flex items-center gap-3">
+      <div className="mt-1.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <SwapAmountInput
             value={amount}
@@ -55,27 +76,8 @@ export function SwapAssetPanel({
         <TokenSelectorButton token={token} chainId={chainId} onClick={onSelectToken} />
       </div>
 
-      <div className="mt-2 flex items-center justify-between text-[12px] text-muted-foreground">
-        <span>{usdValue ? usdValue : "\u00A0"}</span>
-        {hasBalance ? (
-          <span className="flex items-center gap-1.5">
-            <span>
-              Balance: {formatBalanceDisplay(balance)}
-              {token ? ` ${token.symbol}` : ""}
-            </span>
-            {showMax && onMax ? (
-              <button
-                type="button"
-                onClick={onMax}
-                className="rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary/10"
-              >
-                MAX
-              </button>
-            ) : null}
-          </span>
-        ) : (
-          <span>&nbsp;</span>
-        )}
+      <div className="mt-1 h-[14px] font-mono text-[10px] tabular-nums text-muted-foreground">
+        {usdValue ?? " "}
       </div>
     </div>
   );

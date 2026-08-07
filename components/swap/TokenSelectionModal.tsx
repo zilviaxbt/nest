@@ -9,7 +9,7 @@ import { knownTokenLogo, ETH_LOGO } from "@/lib/known-token-logos";
 import { NATIVE_TOKEN_ADDRESS, ETHEREUM_CHAIN_ID, ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
 import { useWalletBalances } from "@/lib/swap/hooks/useWalletBalances";
 import type { Pool } from "@/lib/types";
-import { NetworkTabs } from "./NetworkTabs";
+import { NetworkTabs, ALL_NETWORKS } from "./NetworkTabs";
 import { TokenSearchInput } from "./TokenSearchInput";
 import { TokenList, tokenChoiceKey, type TokenChoice } from "./TokenList";
 import { TokenLogo } from "./TokenLogoWithChainBadge";
@@ -58,9 +58,11 @@ interface SearchToken {
 }
 
 /**
- * Familiar token-selection modal: network tabs, search (name / symbol / pasted
- * address), a popular row, and a token list with balances. Network + token are
- * chosen together here so the main card stays clean.
+ * Familiar token-selection modal: network tabs (All networks / per chain),
+ * search (name / symbol / pasted address), a popular row, and a token list
+ * with balances. When a wallet is connected, everything it holds on any
+ * supported EVM chain floats to the top — the "All networks" tab is the
+ * wallet-first view and the default landing tab for connected users.
  */
 export function TokenSelectionModal({
   open,
@@ -77,38 +79,64 @@ export function TokenSelectionModal({
   address: string | null;
   onSelect: (chainId: number, tokenAddress: string) => void;
 }) {
-  const [activeChain, setActiveChain] = useState(initialChainId);
+  const [activeChain, setActiveChain] = useState<number>(initialChainId);
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TokenChoice[]>([]);
   const [searching, setSearching] = useState(false);
 
   const { pools, loading: poolsLoading } = usePoolsData(100);
-  const { getBalance, getPriceUsd } = useWalletBalances(address);
+  const { getBalance, getPriceUsd, holdings } = useWalletBalances(address, {
+    includeEthereum: true,
+  });
 
-  // Reset transient state whenever the modal (re)opens.
+  // Reset transient state whenever the modal (re)opens. Connected wallets
+  // land on the wallet-first "All networks" view; guests land on the chain
+  // the widget side is currently set to.
   useEffect(() => {
     if (open) {
-      setActiveChain(initialChainId);
+      setActiveChain(address ? ALL_NETWORKS : initialChainId);
       setQuery("");
       setSearchResults([]);
     }
-  }, [open, initialChainId]);
+  }, [open, initialChainId, address]);
 
   const robinhoodBase = useMemo(() => {
     return [NATIVE_ETH_CHOICE(ROBINHOOD_CHAIN_ID), ...poolTokenChoices(pools)];
   }, [pools]);
 
+  // Everything the wallet holds, as selectable choices (already USD-sorted).
+  const heldChoices = useMemo<TokenChoice[]>(
+    () =>
+      holdings.map((h) => ({
+        chainId: h.chainId,
+        address: h.assetId === "native" ? NATIVE_TOKEN_ADDRESS : h.assetId,
+        symbol: h.symbol,
+        name: h.symbol,
+        logoUrl:
+          h.image ??
+          (h.assetId === "native"
+            ? ETH_LOGO
+            : knownTokenLogo(h.assetId, h.symbol)),
+      })),
+    [holdings]
+  );
+
   // Enrich Robinhood logos from the shared token-image cache.
   const imageIds = useMemo(
-    () => robinhoodBase.filter((t) => !t.logoUrl).map((t) => t.address),
-    [robinhoodBase]
+    () =>
+      [...robinhoodBase, ...heldChoices.filter((t) => t.chainId === ROBINHOOD_CHAIN_ID)]
+        .filter((t) => !t.logoUrl && t.address !== NATIVE_TOKEN_ADDRESS)
+        .map((t) => t.address),
+    [robinhoodBase, heldChoices]
   );
   const images = useTokenImages(imageIds);
 
   // Debounced Robinhood search against the existing screener endpoint.
   useEffect(() => {
     const q = query.trim();
-    if (!open || activeChain !== ROBINHOOD_CHAIN_ID || q.length < 1 || isAddress(q)) {
+    const robinhoodVisible =
+      activeChain === ROBINHOOD_CHAIN_ID || activeChain === ALL_NETWORKS;
+    if (!open || !robinhoodVisible || q.length < 1 || isAddress(q)) {
       setSearchResults([]);
       setSearching(false);
       return;
@@ -150,38 +178,47 @@ export function TokenSelectionModal({
 
   const displayed = useMemo<TokenChoice[]>(() => {
     const q = query.trim().toLowerCase();
+    // A pasted address imports on the tab's chain; on "All networks" it is
+    // ambiguous, so offer it once per chain (rows carry a chain badge).
+    const importChains =
+      activeChain === ALL_NETWORKS ? SWAP_CHAIN_IDS : [activeChain];
     const pasted = isAddress(query.trim())
-      ? [
-          {
-            chainId: activeChain,
-            address: query.trim(),
-            symbol: `${query.trim().slice(0, 6)}…${query.trim().slice(-4)}`,
-            name: "Imported token",
-          } as TokenChoice,
-        ]
+      ? importChains.map(
+          (chainId) =>
+            ({
+              chainId,
+              address: query.trim(),
+              symbol: `${query.trim().slice(0, 6)}…${query.trim().slice(-4)}`,
+              name: "Imported token",
+            }) as TokenChoice
+        )
       : [];
 
+    const matches = (t: TokenChoice) =>
+      t.symbol.toLowerCase().includes(q) ||
+      t.name.toLowerCase().includes(q) ||
+      t.address.toLowerCase().includes(q);
+
+    const held = withLogos(
+      heldChoices.filter(
+        (t) => activeChain === ALL_NETWORKS || t.chainId === activeChain
+      )
+    );
+
     if (activeChain === ETHEREUM_CHAIN_ID) {
-      const base = [NATIVE_ETH_CHOICE(ETHEREUM_CHAIN_ID)];
-      const filtered = q
-        ? base.filter(
-            (t) => t.symbol.toLowerCase().includes(q) || t.name.toLowerCase().includes(q)
-          )
-        : base;
-      return dedupe([...pasted, ...filtered]);
+      const base = dedupe([...held, NATIVE_ETH_CHOICE(ETHEREUM_CHAIN_ID)]);
+      return dedupe([...pasted, ...(q ? base.filter(matches) : base)]);
     }
 
-    const base = withLogos(robinhoodBase);
+    const robinhood = withLogos(robinhoodBase);
+    const base =
+      activeChain === ALL_NETWORKS
+        ? dedupe([...held, NATIVE_ETH_CHOICE(ETHEREUM_CHAIN_ID), ...robinhood])
+        : dedupe([...held, ...robinhood]);
     if (!q) return base;
-    const filteredBase = base.filter(
-      (t) =>
-        t.symbol.toLowerCase().includes(q) ||
-        t.name.toLowerCase().includes(q) ||
-        t.address.toLowerCase().includes(q)
-    );
-    return dedupe([...pasted, ...withLogos(searchResults), ...filteredBase]);
+    return dedupe([...pasted, ...withLogos(searchResults), ...base.filter(matches)]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, activeChain, robinhoodBase, searchResults, images]);
+  }, [query, activeChain, robinhoodBase, heldChoices, searchResults, images]);
 
   const popular = useMemo(() => withLogos(robinhoodBase).slice(0, 5), [robinhoodBase, images]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -207,15 +244,14 @@ export function TokenSelectionModal({
   // price is known, otherwise by raw balance). A pasted-address import stays
   // pinned first; everything else keeps its pool-ranked order. Stable sort.
   const sortedDisplayed = useMemo(() => {
-    const pastedKey =
-      isAddress(query.trim()) && displayed.length > 0 ? tokenChoiceKey(displayed[0]) : null;
+    const pastedPinned = isAddress(query.trim());
     const scored = displayed.map((t, i) => {
       const bal = getBalance(tokenRefOf(t)) ?? 0;
       const price = getPriceUsd(tokenRefOf(t));
       return {
         t,
         i,
-        pinned: pastedKey !== null && tokenChoiceKey(t) === pastedKey,
+        pinned: pastedPinned && t.name === "Imported token",
         held: bal > 0,
         usd: price !== undefined ? bal * price : undefined,
         bal,
@@ -239,16 +275,25 @@ export function TokenSelectionModal({
     onClose();
   };
 
-  const showPopular = activeChain === ROBINHOOD_CHAIN_ID && query.trim() === "";
+  const showPopular =
+    (activeChain === ROBINHOOD_CHAIN_ID || activeChain === ALL_NETWORKS) &&
+    query.trim() === "";
 
   return (
     <Dialog open={open} onOpenChange={(o) => (!o ? onClose() : undefined)}>
       <DialogContent className="gap-3">
-        <DialogTitle>Select a token</DialogTitle>
+        <DialogTitle className="font-mono text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
+          Select token
+        </DialogTitle>
 
         <TokenSearchInput value={query} onChange={setQuery} autoFocus />
 
-        <NetworkTabs chains={SWAP_CHAIN_IDS} active={activeChain} onChange={setActiveChain} />
+        <NetworkTabs
+          chains={SWAP_CHAIN_IDS}
+          active={activeChain}
+          onChange={setActiveChain}
+          includeAll
+        />
 
         {showPopular && popular.length > 0 ? (
           <div className="flex flex-wrap gap-2">
@@ -257,9 +302,9 @@ export function TokenSelectionModal({
                 key={tokenChoiceKey(t)}
                 type="button"
                 onClick={() => handleSelect(t)}
-                className="flex items-center gap-1.5 rounded-full border border-border bg-muted/40 py-1 pl-1 pr-3 text-[13px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-muted"
+                className="flex items-center gap-1.5 rounded-md border border-border bg-muted/40 py-1 pl-1 pr-2.5 font-mono text-[12px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-muted"
               >
-                <TokenLogo logoUrl={t.logoUrl} symbol={t.symbol} size={22} />
+                <TokenLogo logoUrl={t.logoUrl} symbol={t.symbol} size={20} />
                 {t.symbol}
               </button>
             ))}
@@ -273,10 +318,14 @@ export function TokenSelectionModal({
             getUsdValue={usdFor}
             selectedKey={selectedKey}
             onSelect={handleSelect}
-            loading={activeChain === ROBINHOOD_CHAIN_ID && poolsLoading && displayed.length <= 1}
+            loading={
+              activeChain !== ETHEREUM_CHAIN_ID && poolsLoading && displayed.length <= 1
+            }
             emptyLabel={
               activeChain === ETHEREUM_CHAIN_ID
-                ? "Paste an Ethereum token address to import it."
+                ? address
+                  ? "No Ethereum balances found. Paste a token address to import it."
+                  : "Connect your wallet to see your Ethereum tokens, or paste an address."
                 : searching
                   ? "Searching…"
                   : "No tokens found. Paste a contract address to import."

@@ -13,7 +13,7 @@ export function TokenSearchInput({
   autoFocus?: boolean;
 }) {
   return (
-    <div className="flex items-center gap-2 rounded-2xl bg-muted/50 px-3.5 py-3 ring-1 ring-transparent focus-within:ring-primary/40">
+    <div className="flex items-center gap-2 rounded-md border border-border bg-muted/50 px-3 py-2.5 ring-1 ring-transparent focus-within:ring-primary/40">
       <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
       <input
         autoFocus={autoFocus}

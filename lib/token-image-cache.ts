@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { isPriceStale, PRICE_STALE_MS } from "@/lib/cache-staleness";
 import { usePoll } from "@/lib/hooks/usePoll";
+import { useHydrated } from "@/lib/use-hydrated";
 
 // ── Types ──────────────────────────────────────────────────────────────
 export type TokenImgInfo = {
@@ -97,7 +98,10 @@ type PoolLogoSeed = {
  * fixed table rows while the fallback caches stayed frozen at first paint.
  * Images are immortal: a missing pool image never clears a known logo.
  */
-export function hydrateTokenImagesFromPools(pools: PoolLogoSeed[]): void {
+export function hydrateTokenImagesFromPools(
+  pools: PoolLogoSeed[],
+  opts?: { notifyListeners?: boolean },
+): void {
   if (!Array.isArray(pools) || pools.length === 0) return;
   let changed = false;
   const now = Date.now();
@@ -144,7 +148,9 @@ export function hydrateTokenImagesFromPools(pools: PoolLogoSeed[]): void {
       });
     }
   }
-  if (changed) notify();
+  // notifyListeners:false lets render-phase seeding fill the cache without
+  // setState-ing subscribed components mid-render (React forbids that).
+  if (changed && opts?.notifyListeners !== false) notify();
 }
 
 // ── Debounce buffer: coalesce rapid ensureTokenImages calls ──────────
@@ -209,6 +215,7 @@ export function ensureTokenImages(ids: string[]): void {
 export function useTokenImages(
   assetIds: string[]
 ): Record<string, TokenImgInfo> {
+  const hydrated = useHydrated();
   const [, setTick] = useState(0);
   const prevIds = useRef("");
 
@@ -240,8 +247,11 @@ export function useTokenImages(
   // them fresh — for those this tick is a no-op.
   usePoll(doFetch, { intervalMs: PRICE_STALE_MS, immediate: false });
 
-  // Build result from cache
+  // Build result from cache. Hydration must not see it — streamed sections
+  // hydrate after the shell may have seeded/refreshed the cache, and reading
+  // here would diverge from the server-rendered HTML (see lib/use-hydrated).
   const result: Record<string, TokenImgInfo> = {};
+  if (!hydrated) return result;
   for (const id of assetIds) {
     const cached = cache.get(id) ?? cache.get(id.toLowerCase());
     if (cached) result[id] = cached;

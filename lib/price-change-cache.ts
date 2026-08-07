@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { isPriceStale, PRICE_STALE_MS } from "@/lib/cache-staleness";
 import { usePoll } from "@/lib/hooks/usePoll";
+import { useHydrated } from "@/lib/use-hydrated";
 
 /** Global in-memory 24h price-change cache (percent), shared across components. */
 const cache = new Map<string, number>();
@@ -129,7 +130,10 @@ type PoolChangeSeed = {
  * old skip-if-cached seeding left this cache frozen at first paint even as
  * the pools poller refreshed the table rows around it.
  */
-export function hydratePriceChangesFromPools(pools: PoolChangeSeed[]): void {
+export function hydratePriceChangesFromPools(
+  pools: PoolChangeSeed[],
+  opts?: { notifyListeners?: boolean },
+): void {
   if (!Array.isArray(pools) || pools.length === 0) return;
   let changed = false;
   const now = Date.now();
@@ -148,7 +152,8 @@ export function hydratePriceChangesFromPools(pools: PoolChangeSeed[]): void {
       changed = true;
     }
   }
-  if (changed) notify();
+  // See hydrateTokenImagesFromPools — silent mode for render-phase seeding.
+  if (changed && opts?.notifyListeners !== false) notify();
 }
 
 /**
@@ -156,6 +161,7 @@ export function hydratePriceChangesFromPools(pools: PoolChangeSeed[]): void {
  * Fetches any IDs not yet in the global cache; re-renders on updates.
  */
 export function usePriceChanges(assetIds: string[]): Record<string, number> {
+  const hydrated = useHydrated();
   const [, setTick] = useState(0);
   const prevIds = useRef("");
 
@@ -184,7 +190,11 @@ export function usePriceChanges(assetIds: string[]): Record<string, number> {
   // poller's hydrate, so this only fetches ids that actually went stale.
   usePoll(doFetch, { intervalMs: PRICE_STALE_MS, immediate: false });
 
+  // Hydration must not see the cache: streamed sections hydrate after the
+  // shell has already seeded/refreshed it, so reading here would diverge
+  // from the server-rendered HTML (%24h cells flashing hydration errors).
   const result: Record<string, number> = {};
+  if (!hydrated) return result;
   for (const id of assetIds) {
     const cached = cache.get(id) ?? cache.get(id.toLowerCase());
     if (cached != null) {

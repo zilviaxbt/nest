@@ -129,7 +129,7 @@ export function PoolLiquidityChart({
   ];
 
   return (
-    <div className="rounded-[24px] border border-border/40 bg-muted/20 overflow-hidden">
+    <div className="rounded-lg border border-border/40 bg-muted/20 overflow-hidden">
       <div className="flex items-start justify-between gap-3 px-4 sm:px-5 pt-4 pb-2">
         <div className="min-w-0">
           <div className="text-[13px] font-semibold">

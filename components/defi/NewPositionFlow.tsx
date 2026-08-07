@@ -28,6 +28,7 @@ import {
 } from "./lp-shared";
 import { LiquidityDisclosure } from "./LiquidityModal";
 import { PoolLiquidityChart } from "./PoolLiquidityChart";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 type Step = 1 | 2;
 
@@ -204,10 +205,7 @@ export function NewPositionFlow({
     }
   };
 
-  const explorer = (
-    process.env.NEXT_PUBLIC_EXPLORER_URL ||
-    "https://robinhoodchain.blockscout.com"
-  ).replace(/\/$/, "");
+  const explorer = EXPLORER_BASE;
 
   const TokenPickButton = ({
     token,
@@ -221,7 +219,7 @@ export function NewPositionFlow({
     <button
       type="button"
       onClick={() => setPickSide(side)}
-      className={`flex-1 flex items-center justify-center gap-2.5 rounded-[20px] px-4 py-4 min-w-0 transition-colors border ${
+      className={`flex-1 flex items-center justify-center gap-2.5 rounded-lg px-4 py-4 min-w-0 transition-colors border ${
         token
           ? "bg-muted/40 hover:bg-muted/55 border-border/40"
           : emphasizeEmpty
@@ -309,7 +307,7 @@ export function NewPositionFlow({
         </div>
 
         {/* Mobile step strip */}
-        <div className="lg:hidden mb-4 flex items-center gap-2 rounded-[20px] border border-border/40 bg-muted/25 px-4 py-3">
+        <div className="lg:hidden mb-4 flex items-center gap-2 rounded-lg border border-border/40 bg-muted/25 px-4 py-3">
           <span
             className={`flex h-7 w-7 items-center justify-center rounded-full text-[12px] font-bold ${
               step === 1
@@ -329,7 +327,7 @@ export function NewPositionFlow({
 
         <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-5 items-start">
           {/* Left stepper */}
-          <aside className="hidden lg:block rounded-[28px] border border-border/40 bg-muted/25 p-5">
+          <aside className="hidden lg:block rounded-lg border border-border/40 bg-muted/25 p-5">
             <ol className="relative space-y-0">
               <li className="relative pb-8 pl-10">
                 <div
@@ -387,7 +385,7 @@ export function NewPositionFlow({
           </aside>
 
           {/* Main panel */}
-          <div className="rounded-[28px] border border-border/40 bg-card shadow-sm overflow-hidden">
+          <div className="rounded-lg border border-border/40 bg-card shadow-sm overflow-hidden">
             {step === 1 ? (
               <div className="p-5 sm:p-6 space-y-6">
                 <div>

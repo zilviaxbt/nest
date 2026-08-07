@@ -1,9 +1,25 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
 import { PremiumGate } from "@/components/PremiumGate";
-import { NestMapsShell } from "@/components/maps/NestMapsLayout";
+
+// The maps bundle (React Flow + 15 map components) is the heaviest client
+// graph in the app — load it as its own chunk, client-only, so the route
+// shell paints immediately and SSR never compiles @xyflow/react.
+const NestMapsShell = dynamic(
+  () => import("@/components/maps/NestMapsLayout").then((m) => m.NestMapsShell),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-[calc(100vh-3rem)] items-center justify-center gap-2 font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+        <span className="h-1.5 w-1.5 rounded-full bg-primary motion-safe:animate-pulse" />
+        Loading map engine
+      </div>
+    ),
+  },
+);
 import {
   DEMO_WALLET,
   NestMapsProvider,

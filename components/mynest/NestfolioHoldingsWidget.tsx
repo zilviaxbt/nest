@@ -62,44 +62,41 @@ export function NestfolioHoldingsWidget() {
 
   return (
     <section
-      className="relative flex h-full w-full flex-col overflow-hidden rounded-[26px] border border-border/70 bg-card shadow-xl"
+      className="relative flex h-full w-full flex-col overflow-hidden rounded-lg border border-border bg-card/75"
     >
-      <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/50 px-3.5 pb-2.5 pt-3.5 sm:px-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">Nestfolio</h2>
-            {isConnected && holdings.length > 0 ? (
-              <span className="rounded-full bg-muted/60 px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-                {holdings.length} token{holdings.length === 1 ? "" : "s"}
-              </span>
-            ) : null}
-          </div>
-          <p className="text-[11px] text-muted-foreground/70">Your holdings</p>
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border px-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="truncate font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+            Nestfolio — Holdings
+          </h2>
+          {isConnected && holdings.length > 0 ? (
+            <span className="rounded-sm bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+              {holdings.length}
+            </span>
+          ) : null}
         </div>
-        <div className="flex shrink-0 flex-col items-end gap-1">
+        <div className="flex shrink-0 items-center gap-2.5">
           {isConnected && totalUsd > 0 ? (
-            <span className="text-base font-bold tabular-nums leading-none text-foreground">
+            <span className="font-mono text-[12px] font-bold tabular-nums text-foreground">
               {formatUsd(totalUsd)}
             </span>
           ) : null}
-          <div className="flex items-center gap-2">
-            {isConnected ? (
-              <button
-                type="button"
-                onClick={() => refresh()}
-                className="text-[11px] text-muted-foreground/70 transition-colors hover:text-foreground"
-                title="Refresh balances"
-              >
-                Refresh
-              </button>
-            ) : null}
-            <Link
-              href="/wallet"
-              className="text-[11px] font-medium text-primary hover:text-primary/80"
+          {isConnected ? (
+            <button
+              type="button"
+              onClick={() => refresh()}
+              className="rgl-no-drag font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:text-foreground"
+              title="Refresh balances"
             >
-              Open →
-            </Link>
-          </div>
+              Refresh
+            </button>
+          ) : null}
+          <Link
+            href="/wallet"
+            className="rgl-no-drag font-mono text-[10px] uppercase tracking-widest text-primary hover:text-primary/80"
+          >
+            Open →
+          </Link>
         </div>
       </div>
 
@@ -112,7 +109,7 @@ export function NestfolioHoldingsWidget() {
             <button
               type="button"
               onClick={() => setWalletModalOpen(true)}
-              className="rounded-full bg-primary px-4 py-1.5 text-[12px] font-semibold text-primary-foreground hover:bg-primary/90"
+              className="rounded-md bg-primary px-4 py-1.5 text-[12px] font-semibold text-primary-foreground hover:bg-primary/90"
             >
               Connect Wallet
             </button>

@@ -20,9 +20,10 @@ import { isPoolTrending } from "@/lib/trending";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { useLiveTrades, liveTradeKey } from "@/lib/hooks/useLiveTrades";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 const explorerBase =
-  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+  EXPLORER_BASE;
 
 /** Extract asset_ids from pool_name */
 function poolNameToAssetIds(poolName: string): [string, string] | null {

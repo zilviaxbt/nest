@@ -87,18 +87,14 @@ export function NewsWidget() {
 
   return (
     <section
-      className="flex h-full w-full items-center gap-3 overflow-hidden rounded-[26px] border border-border/70 bg-card px-3 shadow-xl sm:px-4"
+      className="flex h-full w-full items-center gap-3 overflow-hidden rounded-lg border border-border bg-card/75 px-3 sm:px-4"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
     >
       {/* Live label */}
       <div className="flex shrink-0 items-center gap-2 pr-3">
-        <span className="relative flex h-2 w-2">
-          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary/70" />
-          <span className="relative inline-flex h-2 w-2 rounded-full bg-primary" />
-        </span>
         <Newspaper className="h-4 w-4 text-primary" />
-        <span className="hidden text-[11px] font-bold uppercase tracking-wider text-foreground sm:inline">
+        <span className="hidden font-mono text-[10px] uppercase tracking-widest text-muted-foreground sm:inline">
           News
         </span>
       </div>

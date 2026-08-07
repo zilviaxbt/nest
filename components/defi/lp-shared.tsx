@@ -278,7 +278,7 @@ export function TokenPickerSheet({
 
   const panel = (
     <div
-      className={`flex flex-col rounded-[28px] bg-card border border-border/50 ${
+      className={`flex flex-col rounded-lg bg-card border border-border/50 ${
         presentation === "overlay"
           ? "relative w-full max-w-[420px] max-h-[min(92vh,640px)] shadow-2xl overflow-hidden"
           : "absolute inset-0 z-10"

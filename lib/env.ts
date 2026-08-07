@@ -33,6 +33,17 @@ const envSchema = z.object({
   EXPLORER_URL: optionalUrl,
   EXPLORER_API_URL: optionalUrl,
   EXPLORER_API_KEY: z.string().optional(),
+  /**
+   * Blockscout instance for Ethereum-mainnet wallet balances (swap token
+   * autofill). The public instance works unauthenticated; self-host or proxy
+   * if rate limits bite.
+   */
+  ETHEREUM_BLOCKSCOUT_URL: z
+    .string()
+    .optional()
+    .transform((v) =>
+      v && v.length > 0 ? v.replace(/\/$/, "") : "https://eth.blockscout.com"
+    ),
   INDEXER_URL: optionalUrl,
   /**
    * Base URL of our self-hosted Nest backend REST API (server-side only).
@@ -150,6 +161,7 @@ function loadEnv(): Env {
       EXPLORER_URL: process.env.EXPLORER_URL,
       EXPLORER_API_URL: process.env.EXPLORER_API_URL,
       EXPLORER_API_KEY: process.env.EXPLORER_API_KEY,
+      ETHEREUM_BLOCKSCOUT_URL: process.env.ETHEREUM_BLOCKSCOUT_URL,
       INDEXER_URL: process.env.INDEXER_URL,
       NEST_API_URL: process.env.NEST_API_URL,
       NEST_API_TOKEN: process.env.NEST_API_TOKEN,

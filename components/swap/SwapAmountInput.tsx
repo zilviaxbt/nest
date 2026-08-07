@@ -24,7 +24,7 @@ export function SwapAmountInput({
 }) {
   if (readOnly && loading) {
     return (
-      <div className="h-[40px] w-full max-w-[60%] animate-pulse self-center rounded-lg bg-muted/70" aria-label={`${ariaLabel} loading`} />
+      <div className="h-[30px] w-full max-w-[60%] animate-pulse self-center rounded-md bg-muted/70" aria-label={`${ariaLabel} loading`} />
     );
   }
   return (
@@ -48,7 +48,7 @@ export function SwapAmountInput({
           : undefined
       }
       className={cn(
-        "w-full min-w-0 border-0 bg-transparent p-0 text-[34px] font-medium leading-none tracking-tight text-foreground outline-none placeholder:text-muted-foreground/50 focus:outline-none focus:ring-0",
+        "w-full min-w-0 border-0 bg-transparent p-0 font-mono text-[24px] font-medium leading-[30px] tabular-nums tracking-tight text-foreground outline-none placeholder:text-muted-foreground/50 focus:outline-none focus:ring-0",
         readOnly && "cursor-default"
       )}
     />

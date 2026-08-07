@@ -36,6 +36,8 @@ const nextConfig: NextConfig = {
       { protocol: "https", hostname: "raw.githubusercontent.com" },
       { protocol: "https", hostname: "robinhoodchain.blockscout.com" },
       { protocol: "https", hostname: "**.blockscout.com" },
+      // Token logos for pump-launched assets (Cloudflare Images CDN).
+      { protocol: "https", hostname: "imagedelivery.net" },
       // Token logos stored as ipfs://… are rewritten to this gateway (see lib/token-logo.ts).
       { protocol: "https", hostname: "ipfs.io" },
       { protocol: "https", hostname: "**.ipfs.io" },
@@ -64,6 +66,12 @@ const nextConfig: NextConfig = {
   },
   experimental: {
     optimizePackageImports: ["viem", "@xyflow/react", "lucide-react"],
+  },
+  // Webpack-dev fallback only (turbopack ignores this): keep compiled routes
+  // hot much longer than the 5-entry/60s default so revisits don't recompile.
+  onDemandEntries: {
+    maxInactiveAge: 60 * 60 * 1000,
+    pagesBufferLength: 20,
   },
 };
 

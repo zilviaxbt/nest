@@ -27,10 +27,10 @@ export function TokenSelectorButton({
       onClick={onClick}
       aria-haspopup="dialog"
       className={cn(
-        "group flex shrink-0 items-center gap-2 rounded-full py-1.5 pl-1.5 pr-3 text-sm font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring/50",
+        "group flex shrink-0 items-center gap-1.5 rounded-md py-1 pl-1 pr-2 font-mono text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring/50",
         selected
-          ? "bg-muted text-foreground hover:bg-accent"
-          : "bg-primary pl-3 text-primary-foreground hover:bg-primary/90"
+          ? "border border-border bg-muted/40 text-foreground hover:border-primary/40 hover:bg-muted"
+          : "border border-primary bg-primary px-2.5 py-1.5 text-[10px] uppercase tracking-widest text-primary-foreground hover:bg-primary/90"
       )}
     >
       {selected && token ? (
@@ -39,14 +39,14 @@ export function TokenSelectorButton({
             logoUrl={token.logoUrl}
             symbol={token.symbol}
             chainId={token.chainId ?? chainId}
-            size={28}
+            size={22}
           />
           <span className="max-w-[7rem] truncate">{token.symbol}</span>
         </>
       ) : (
         <span>Select token</span>
       )}
-      <ChevronDown className="h-4 w-4 opacity-70 transition-transform group-hover:translate-y-0.5" />
+      <ChevronDown className="h-3.5 w-3.5 opacity-70 transition-transform group-hover:translate-y-0.5" />
     </button>
   );
 }

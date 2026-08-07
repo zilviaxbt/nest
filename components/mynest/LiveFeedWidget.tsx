@@ -1,0 +1,250 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pause, Play } from "lucide-react";
+import { useLiveTrades } from "@/lib/hooks/useLiveTrades";
+import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
+import { formatTimeAgo, formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
+import { tokenDisplayName } from "@/lib/utils";
+import type { Trade } from "@/lib/types";
+import type { LiveFeedRows } from "@/app/swap/MyNestClient";
+
+/** Rows at or above this USD size get the WHALE tag instead of BUY/SELL. */
+const WHALE_USD = 10_000;
+/** Cap on remembered row keys — resets to the visible set when exceeded. */
+const SEEN_CAP = 500;
+
+/** View prefs owned by the widget (rows live in MyNestClient — they size the grid). */
+const VIEW_PREFS_KEY = "mynest-livefeed-v1";
+
+const ROW_OPTIONS: readonly LiveFeedRows[] = [10, 20, 30];
+
+const MIN_USD_OPTIONS = [
+  { value: 0, label: "ALL" },
+  { value: 100, label: "$100+" },
+  { value: 1_000, label: "$1K+" },
+  { value: 10_000, label: "$10K+" },
+] as const;
+
+type SortMode = "new" | "top";
+
+type FeedTag = { label: string; className: string };
+
+function tagFor(t: Trade): FeedTag {
+  const usd = toFiniteNumber(t.usd_volume);
+  if (usd != null && usd >= WHALE_USD) {
+    return { label: "WHALE", className: "text-primary" };
+  }
+  if (t.tx_subtype === "sell") {
+    return { label: "SELL", className: "text-[hsl(var(--destructive))]" };
+  }
+  return { label: "BUY", className: "text-[hsl(var(--success))]" };
+}
+
+function pairLabel(t: Trade): string {
+  const a = tokenDisplayName(t.swap_token_0_name);
+  const b = tokenDisplayName(t.swap_token_1_name);
+  if (a && b) return `${a}/${b}`;
+  const poolName = (t as Record<string, unknown>)._pool_name;
+  return typeof poolName === "string" && poolName ? poolName : "—";
+}
+
+/**
+ * My Nest live-feed widget on the real trade stream. Row count is a lifted
+ * pref (it drives the widget's grid height); min-size filter and sort are
+ * local. Rows stretch to fill the panel so no height shows dead space.
+ */
+export function LiveFeedWidget({
+  rows,
+  onRowsChange,
+}: {
+  rows: LiveFeedRows;
+  onRowsChange: (rows: LiveFeedRows) => void;
+}) {
+  const liveTrades = useLiveTrades();
+  const [paused, setPaused] = useState(false);
+  const [minUsd, setMinUsd] = useState<number>(0);
+  const [sort, setSort] = useState<SortMode>("new");
+  const frozenRef = useRef<Trade[]>([]);
+  if (!paused) frozenRef.current = liveTrades;
+  const source = paused ? frozenRef.current : liveTrades;
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(VIEW_PREFS_KEY);
+      if (!raw) return;
+      const p = JSON.parse(raw) as { minUsd?: unknown; sort?: unknown };
+      if (MIN_USD_OPTIONS.some((o) => o.value === p.minUsd)) {
+        setMinUsd(p.minUsd as number);
+      }
+      if (p.sort === "new" || p.sort === "top") setSort(p.sort);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(VIEW_PREFS_KEY, JSON.stringify({ minUsd, sort }));
+    } catch {
+      /* ignore */
+    }
+  }, [minUsd, sort]);
+
+  const trades = useMemo(() => {
+    let out = dedupeTrades(source);
+    if (minUsd > 0) {
+      out = out.filter((t) => {
+        const usd = toFiniteNumber(t.usd_volume);
+        return usd != null && usd >= minUsd;
+      });
+    }
+    if (sort === "top") {
+      out = [...out].sort(
+        (a, b) =>
+          (toFiniteNumber(b.usd_volume) ?? 0) - (toFiniteNumber(a.usd_volume) ?? 0),
+      );
+    }
+    return out.slice(0, rows);
+  }, [source, minUsd, sort, rows]);
+
+  const seenRef = useRef<Set<string>>(new Set());
+  const [, forceTick] = useState(0);
+
+  // Re-render every 10s so the age column stays honest between polls.
+  // Skips hidden tabs — no wasted renders while the dashboard is backgrounded.
+  useEffect(() => {
+    if (paused) return;
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      forceTick((n) => n + 1);
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, [paused]);
+
+  // Track which rows have been seen so only genuinely new rows flash.
+  const isNew = (key: string) => {
+    if (seenRef.current.has(key)) return false;
+    return seenRef.current.size > 0; // first batch renders without flashing
+  };
+  useEffect(() => {
+    for (const t of trades) seenRef.current.add(tradeRowKey(t));
+    if (seenRef.current.size > SEEN_CAP) {
+      seenRef.current = new Set(trades.map(tradeRowKey));
+    }
+  });
+
+  const cycleMinUsd = () => {
+    const i = MIN_USD_OPTIONS.findIndex((o) => o.value === minUsd);
+    setMinUsd(MIN_USD_OPTIONS[(i + 1) % MIN_USD_OPTIONS.length]!.value);
+  };
+  const minLabel =
+    MIN_USD_OPTIONS.find((o) => o.value === minUsd)?.label ?? "ALL";
+
+  return (
+    <div className="flex h-full flex-col">
+      {/* Controls: rows / min-size / sort */}
+      <div className="flex h-6 shrink-0 items-center gap-2 border-b border-border px-2 font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
+        <span className="flex items-center gap-1" role="group" aria-label="Visible rows">
+          {ROW_OPTIONS.map((n) => (
+            <button
+              key={n}
+              type="button"
+              onClick={() => onRowsChange(n)}
+              aria-pressed={rows === n}
+              className={`rgl-no-drag rounded-sm px-1 py-px tabular-nums transition-colors ${
+                rows === n
+                  ? "bg-primary/10 text-primary"
+                  : "hover:text-foreground"
+              }`}
+            >
+              {n}
+            </button>
+          ))}
+        </span>
+        <span aria-hidden className="text-border">|</span>
+        <button
+          type="button"
+          onClick={cycleMinUsd}
+          className={`rgl-no-drag rounded-sm px-1 py-px transition-colors ${
+            minUsd > 0 ? "bg-primary/10 text-primary" : "hover:text-foreground"
+          }`}
+          title="Only show trades at or above this size"
+        >
+          Min {minLabel}
+        </button>
+        <span aria-hidden className="text-border">|</span>
+        <button
+          type="button"
+          onClick={() => setSort((s) => (s === "new" ? "top" : "new"))}
+          className="rgl-no-drag rounded-sm px-1 py-px transition-colors hover:text-foreground"
+          title="Sort by newest or largest"
+        >
+          Sort <span className="text-foreground">{sort === "new" ? "Newest" : "Largest"}</span>
+        </button>
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-1.5 py-1">
+        {trades.length === 0 ? (
+          <div className="flex flex-1 items-center justify-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+            {minUsd > 0 ? `No trades ≥ ${minLabel}` : "Syncing — live index"}
+          </div>
+        ) : (
+          trades.map((t) => {
+            const key = tradeRowKey(t);
+            const tag = tagFor(t);
+            const usd = toFiniteNumber(t.usd_volume);
+            const tier = tradeSizeTier(usd);
+            return (
+              <div
+                key={key}
+                className={`flex min-h-0 flex-1 items-center gap-2 border-b border-border/50 px-1 font-mono text-[11px] last:border-0 ${
+                  isNew(key)
+                    ? "motion-safe:animate-[landing-fade-up_0.4s_ease-out]"
+                    : ""
+                }`}
+              >
+                <span className={`w-11 shrink-0 uppercase ${tag.className}`}>
+                  {tag.label}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-foreground/75">
+                  {usd != null ? formatUsdCompactCents(usd) : "—"} ·{" "}
+                  {pairLabel(t)}
+                  {tier && usd != null && usd >= WHALE_USD ? ` ${tier.emoji}` : ""}
+                </span>
+                <span className="shrink-0 text-muted-foreground">
+                  {formatTimeAgo(t.created_at, { suffix: false })}
+                </span>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <div className="flex h-7 shrink-0 items-stretch border-t border-border">
+        <button
+          type="button"
+          onClick={() => setPaused((p) => !p)}
+          aria-pressed={paused}
+          className={`rgl-no-drag flex items-center gap-1.5 border-r border-border px-2.5 font-mono text-[10px] uppercase tracking-widest transition-colors ${
+            paused
+              ? "text-primary"
+              : "text-muted-foreground hover:text-foreground"
+          }`}
+          title={paused ? "Resume the live feed" : "Pause the live feed"}
+        >
+          {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+          {paused ? "Resume" : "Pause"}
+        </button>
+        <Link
+          href="/live-feed"
+          className="rgl-no-drag flex flex-1 items-center justify-between px-2.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:text-primary"
+        >
+          <span>Open full feed</span>
+          <span aria-hidden>→</span>
+        </Link>
+      </div>
+    </div>
+  );
+}

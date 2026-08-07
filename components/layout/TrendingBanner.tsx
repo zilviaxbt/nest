@@ -137,7 +137,7 @@ export function TrendingBanner() {
 
       <div className="relative flex items-center gap-2 px-3 py-1.5">
         <Link href="/trending" className="flex items-center gap-1 shrink-0 z-10 group">
-          <span className="text-[10px] font-extrabold uppercase tracking-widest text-primary group-hover:text-primary/80 transition-colors">
+          <span className="font-mono text-[10px] font-bold uppercase tracking-widest text-primary group-hover:text-primary/80 transition-colors">
             Trending
           </span>
         </Link>
@@ -150,7 +150,7 @@ export function TrendingBanner() {
               ? Array.from({ length: 10 }).map((_, i) => (
                   <span
                     key={`empty-${i}`}
-                    className="flex items-center gap-1.5 shrink-0 px-2 py-1 rounded-lg border border-dashed border-white/[0.06] bg-white/[0.015]"
+                    className="flex items-center gap-1.5 shrink-0 px-2 py-1 rounded-md border border-dashed border-white/[0.06] bg-white/[0.015]"
                   >
                     <span className="text-[9px] font-bold tabular-nums shrink-0 text-muted-foreground/20">
                       #{(i % 10) + 1}
@@ -166,11 +166,9 @@ export function TrendingBanner() {
                     <Link
                       key={`${token.symbol}-${i}`}
                       href={token.href}
-                      className="group flex items-center gap-1.5 shrink-0 px-2 py-1 rounded-lg transition-all duration-200
+                      className="group flex items-center gap-1.5 shrink-0 px-2 py-1 rounded-md transition-colors duration-200
                         bg-white/[0.03] border border-transparent
-                        hover:bg-primary/[0.1] hover:border-primary/30
-                        hover:shadow-[0_0_18px_hsl(var(--primary)/0.35),0_0_40px_hsl(var(--primary)/0.12)]
-                        hover:scale-[1.04]"
+                        hover:bg-primary/[0.08] hover:border-primary/40"
                     >
                       <span
                         className={`text-[9px] font-bold tabular-nums shrink-0 ${
@@ -214,15 +212,12 @@ export function TrendingBanner() {
 
         <Link
           href="/dex-boost"
-          className="ml-auto shrink-0 z-10 group relative flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider transition-all
-            bg-gradient-to-r from-red-600 via-orange-500 to-yellow-500
-            text-white shadow-[0_0_14px_rgba(239,68,68,0.4)]
-            hover:shadow-[0_0_22px_rgba(239,68,68,0.6)] hover:scale-[1.04]
-            active:scale-[0.98]"
+          className="ml-auto shrink-0 z-10 group relative flex items-center gap-1.5 rounded-md px-3 py-1.5 font-mono text-[10px] font-bold uppercase tracking-widest transition-colors
+            bg-gradient-to-r from-red-600 via-orange-700 to-amber-700
+            text-white hover:brightness-110"
         >
-          <span className="absolute inset-0 rounded-md bg-gradient-to-r from-red-500/40 via-orange-400/30 to-yellow-400/20 blur-sm animate-pulse pointer-events-none" />
           <svg
-            className="relative h-3.5 w-3.5 shrink-0 drop-shadow-[0_0_4px_rgba(251,146,60,0.7)]"
+            className="relative h-3.5 w-3.5 shrink-0"
             viewBox="0 0 24 24"
             fill="currentColor"
           >

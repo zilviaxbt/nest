@@ -38,12 +38,9 @@ async function EarlyPoolSeed() {
 
 async function LiveDexStream() {
   const pools = await getHomePools();
-  return (
-    <>
-      <SeedPoolsData pools={pools} />
-      <LiveDexSection initialPools={pools} limit={100} dexUrl={dexUrl} />
-    </>
-  );
+  // EarlyPoolSeed already renders <SeedPoolsData> for this same payload —
+  // seeding here too serialized all 100 pools into the RSC stream twice.
+  return <LiveDexSection initialPools={pools} limit={100} dexUrl={dexUrl} />;
 }
 
 /**

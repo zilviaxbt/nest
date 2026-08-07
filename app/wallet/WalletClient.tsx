@@ -7,6 +7,7 @@ import { formatSignedAmount, formatTimeAgo, formatUsdCompactMicro } from "@/lib/
 import { useWallet } from "@/lib/wallet/context";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
@@ -567,8 +568,7 @@ function RecentActivity({ address }: { address: string }) {
   const [txs, setTxs] = useState<RawTx[]>([]);
   const [loading, setLoading] = useState(true);
   const [txCount, setTxCount] = useState(0);
-  const explorerBase =
-    process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+  const explorerBase = EXPLORER_BASE;
 
   useEffect(() => {
     (async () => {
@@ -1351,8 +1351,7 @@ function DexSwapsSection({ address }: { address: string }) {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
-  const explorerBase =
-    process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+  const explorerBase = EXPLORER_BASE;
 
   const load = useCallback(
     async (before?: number, append = false) => {

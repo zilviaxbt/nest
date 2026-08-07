@@ -22,7 +22,7 @@ export function FeeTierNotice({ feeTier }: { feeTier: NestFeeTier | null }) {
   return (
     <div
       className={cn(
-        "flex items-start gap-2 rounded-2xl px-3.5 py-2.5 text-[12px]",
+        "flex items-start gap-2 rounded-md border border-border px-3 py-2 text-[12px]",
         atTop
           ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
           : "bg-muted/40 text-muted-foreground"

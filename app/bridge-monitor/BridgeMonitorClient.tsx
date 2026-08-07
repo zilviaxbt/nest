@@ -18,10 +18,11 @@ import {
   NATIVE_TOKEN_ADDRESS,
   ROBINHOOD_CHAIN_ID,
 } from "@/lib/swap/constants";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
-const rhExplorer =
-  process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") ||
-  "https://robinhoodchain.blockscout.com";
+const rhExplorer = EXPLORER_BASE;
+// L1 (Ethereum) side still needs an external explorer — Nest Explorer only
+// indexes Robinhood Chain.
 const ethExplorer = "https://etherscan.io";
 
 /** Deep-link into My Nest swap: ETH on Ethereum → ETH on Robinhood (Across). */

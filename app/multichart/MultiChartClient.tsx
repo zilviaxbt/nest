@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import {
@@ -15,6 +15,9 @@ import { tokensFromPools } from "@/components/mynest/WidgetTokenPicker";
 import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
 import { multiChartPollScale } from "@/lib/multichart-poll";
 import { PremiumGate } from "@/components/PremiumGate";
+import { toFiniteNumber } from "@/lib/format";
+import { tokenDisplayName } from "@/lib/utils";
+import type { Pool } from "@/lib/types";
 
 const MyNestGrid = dynamic(
   () => import("@/components/mynest/MyNestGrid").then((m) => m.MyNestGrid),
@@ -35,11 +38,46 @@ const MyNestGrid = dynamic(
 
 const COUNT_STORAGE_KEY = "nest-multichart-count";
 const SLOTS_STORAGE_KEY = "nest-multichart-slots";
+const SLOTS_STORAGE_KEY_V2 = "nest-multichart-slots-v2";
 const LAYOUT_STORAGE_KEY = "multichart-layout-v1";
 const PRESETS = [4, 6, 9, 12, 16] as const;
 
+/** A desk slot: `pinned` means the user picked it explicitly, so auto-fill
+ * never touches it. Unpinned slots track the current top tokens. */
+type DeskSlot = MultiChartSlot & { pinned?: boolean };
+
+/** Pair-quote assets that shouldn't count as a "top coin" for a chart lane. */
+const QUOTE_SYMBOLS = new Set(["WETH", "ETH", "USDC", "USDT", "DAI", "WBTC"]);
+
 function clampCount(n: number) {
   return Math.min(MAX_MULTICHART, Math.max(MIN_MULTICHART, Math.round(n)));
+}
+
+/** Top tokens right now: highest 24h-volume pools first, quote assets skipped. */
+function topTokensFromPools(pools: Pool[]): MultiChartSlot[] {
+  const sorted = [...pools].sort(
+    (a, b) =>
+      (toFiniteNumber(b.volume_24h_usd) ?? 0) -
+      (toFiniteNumber(a.volume_24h_usd) ?? 0),
+  );
+  const out: MultiChartSlot[] = [];
+  const seen = new Set<string>();
+  for (const p of sorted) {
+    const sides = [
+      { id: p.token0_asset_id, sym: tokenDisplayName(p.token0) },
+      { id: p.token1_asset_id, sym: tokenDisplayName(p.token1) },
+    ];
+    for (const s of sides) {
+      if (!s.id || !s.sym) continue;
+      if (QUOTE_SYMBOLS.has(s.sym.toUpperCase())) continue;
+      const key = s.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ symbol: s.sym, assetId: s.id });
+      if (out.length >= MAX_MULTICHART) return out;
+    }
+  }
+  return out;
 }
 
 /** Equal-tile default layout on the 12-col My Nest grid for N charts. */
@@ -67,34 +105,64 @@ function layoutForCount(count: number): WidgetLayout[] {
 export function MultiChartClient() {
   const { pools } = usePoolsData(100);
   const [count, setCount] = useState(MIN_MULTICHART);
-  const [slots, setSlots] = useState<MultiChartSlot[]>(() =>
+  const [slots, setSlots] = useState<DeskSlot[]>(() =>
     buildMultiChartSlots(DEFAULT_MULTICHART_TOKENS)
   );
   const [hydrated, setHydrated] = useState(false);
   const [slotsReady, setSlotsReady] = useState(false);
+  const autoFilledRef = useRef(false);
 
   useEffect(() => {
     try {
       const rawCount = window.localStorage.getItem(COUNT_STORAGE_KEY);
       if (rawCount) setCount(clampCount(Number(rawCount)));
 
-      const rawSlots = window.localStorage.getItem(SLOTS_STORAGE_KEY);
-      if (rawSlots) {
-        const parsed = JSON.parse(rawSlots) as MultiChartSlot[];
+      const rawV2 = window.localStorage.getItem(SLOTS_STORAGE_KEY_V2);
+      if (rawV2) {
+        const parsed = JSON.parse(rawV2) as DeskSlot[];
         if (Array.isArray(parsed) && parsed.length > 0) {
           setSlots((prev) => {
             const next = [...prev];
             for (let i = 0; i < Math.min(parsed.length, MAX_MULTICHART); i++) {
               const p = parsed[i];
-              if (p && typeof p.assetId === "string" && p.assetId) {
+              if (p && typeof p.assetId === "string") {
                 next[i] = {
                   symbol: typeof p.symbol === "string" ? p.symbol : "",
                   assetId: p.assetId,
+                  pinned: p.pinned === true,
                 };
               }
             }
             return next;
           });
+        }
+      } else {
+        // Legacy slots: only picks that differ from the old static defaults
+        // count as explicit; untouched defaults get upgraded to live top
+        // tokens by the auto-fill below.
+        const rawSlots = window.localStorage.getItem(SLOTS_STORAGE_KEY);
+        if (rawSlots) {
+          const parsed = JSON.parse(rawSlots) as MultiChartSlot[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setSlots((prev) => {
+              const next = [...prev];
+              for (let i = 0; i < Math.min(parsed.length, MAX_MULTICHART); i++) {
+                const p = parsed[i];
+                if (!p || typeof p.assetId !== "string" || !p.assetId) continue;
+                const legacyDefault = DEFAULT_MULTICHART_TOKENS[i];
+                const isUntouchedDefault =
+                  legacyDefault != null &&
+                  (p.symbol ?? "").toUpperCase() ===
+                    legacyDefault.symbol.toUpperCase();
+                next[i] = {
+                  symbol: typeof p.symbol === "string" ? p.symbol : "",
+                  assetId: p.assetId,
+                  pinned: !isUntouchedDefault,
+                };
+              }
+              return next;
+            });
+          }
         }
       }
     } catch {
@@ -104,7 +172,31 @@ export function MultiChartClient() {
     setHydrated(true);
   }, []);
 
-  // Resolve symbol-only defaults once the pools feed is available.
+  // Auto-fill: once per visit, point every unpinned slot at the top tokens
+  // right now (by 24h volume), skipping tokens already pinned elsewhere.
+  useEffect(() => {
+    if (!slotsReady || autoFilledRef.current) return;
+    const top = topTokensFromPools(pools);
+    if (top.length === 0) return;
+    autoFilledRef.current = true;
+
+    setSlots((prev) => {
+      const pinnedIds = new Set(
+        prev
+          .filter((s) => s.pinned && s.assetId)
+          .map((s) => s.assetId.toLowerCase()),
+      );
+      const queue = top.filter((t) => !pinnedIds.has(t.assetId.toLowerCase()));
+      let qi = 0;
+      return prev.map((s) => {
+        if (s.pinned && s.assetId) return s;
+        const t = queue[qi++];
+        return t ? { ...t, pinned: false } : s;
+      });
+    });
+  }, [pools, slotsReady]);
+
+  // Resolve symbol-only pinned slots once the pools feed is available.
   useEffect(() => {
     const bySymbol = new Map<string, string>();
     for (const t of tokensFromPools(pools)) {
@@ -129,7 +221,7 @@ export function MultiChartClient() {
   useEffect(() => {
     if (!slotsReady) return;
     try {
-      window.localStorage.setItem(SLOTS_STORAGE_KEY, JSON.stringify(slots));
+      window.localStorage.setItem(SLOTS_STORAGE_KEY_V2, JSON.stringify(slots));
     } catch {
       /* ignore */
     }
@@ -148,7 +240,7 @@ export function MultiChartClient() {
   const updateSlot = useCallback((index: number, next: MultiChartSlot) => {
     setSlots((prev) => {
       const copy = [...prev];
-      copy[index] = next;
+      copy[index] = { ...next, pinned: true };
       return copy;
     });
   }, []);
@@ -255,7 +347,7 @@ export function MultiChartClient() {
             linear-gradient(hsl(var(--border) / 0.35) 1px, transparent 1px),
             linear-gradient(90deg, hsl(var(--border) / 0.35) 1px, transparent 1px)
           `,
-          backgroundSize: "100% 100%, 28px 28px, 28px 28px",
+          backgroundSize: "100% 100%, 56px 28px, 56px 28px",
           maskImage: "linear-gradient(to bottom, black 0%, black 40%, transparent 85%)",
         }}
       />
@@ -287,7 +379,7 @@ export function MultiChartClient() {
               <rect x="2" y="13" width="9" height="9" rx="1" />
               <rect x="13" y="13" width="9" height="9" rx="1" />
             </svg>
-            <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-sm bg-primary shadow-[0_0_6px_hsl(var(--primary)/0.8)]" />
+            <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-sm bg-primary" />
           </div>
           <div>
             <div className="flex items-center gap-2">
@@ -300,13 +392,6 @@ export function MultiChartClient() {
               {hydrated ? `${count} lanes` : "—"} · RH chain · modular tiles
             </p>
           </div>
-        </div>
-        <div className="flex items-center gap-1.5 rounded-md border border-border/60 bg-background/40 px-2 py-1">
-          <span className="relative flex h-1.5 w-1.5">
-            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-success/70 opacity-60" />
-            <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-success" />
-          </span>
-          <span className="font-mono text-[10px] tracking-wider text-muted-foreground/70">LIVE</span>
         </div>
       </div>
 

@@ -3,10 +3,10 @@
 import type { ExecutionState } from "@/lib/swap/hooks/useSwapExecution";
 import type { NestSwapQuote } from "@/lib/swap/types";
 import { formatTokenAmount } from "@/lib/swap/format";
-import { TARGET_CHAIN } from "@/lib/wallet/chain";
 import { FeatherDropAnimation } from "@/components/swap/FeatherDropAnimation";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
-const explorerBase = TARGET_CHAIN.explorerUrl;
+const explorerBase = EXPLORER_BASE;
 
 function txLink(hash?: string): string | null {
   if (!hash) return null;
@@ -33,7 +33,7 @@ export function SwapProgressTracker({
       : state.currentAction?.label ?? humanStatus(state.status);
 
   return (
-    <div className="relative space-y-3 overflow-hidden rounded-3xl bg-muted/40 p-5">
+    <div className="relative space-y-3 overflow-hidden rounded-md border border-border bg-muted/40 p-4">
       {isDone ? <FeatherDropAnimation /> : null}
       <div className="flex items-center gap-2">
         {!isDone && !isFailed ? (
@@ -96,7 +96,7 @@ export function SwapProgressTracker({
         <button
           type="button"
           onClick={onReset}
-          className="w-full rounded-2xl bg-muted py-3 text-sm font-semibold text-foreground transition-colors hover:bg-accent"
+          className="w-full rounded-md bg-muted py-3 font-mono text-[12px] font-bold uppercase tracking-widest text-foreground transition-colors hover:bg-accent"
         >
           {isDone ? "New swap" : "Try again"}
         </button>

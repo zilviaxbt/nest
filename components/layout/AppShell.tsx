@@ -20,6 +20,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <>
+      <div aria-hidden className="app-backdrop" />
       <Sidebar />
       <div className="ml-0 md:ml-[var(--app-sidebar-width,3.5rem)] flex min-h-screen flex-col transition-[margin] duration-200 ease-in-out">
         <Header />

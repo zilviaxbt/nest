@@ -1,6 +1,7 @@
 "use client";
 
-import { EXPLORER_BASE, LABEL_DISPLAY, NODE_COLORS } from "@/lib/maps/constants";
+import { LABEL_DISPLAY, NODE_COLORS } from "@/lib/maps/constants";
+import { explorerAddressUrl } from "@/lib/explorer/links";
 import { formatTimestamp, formatUsd, shortenAddress } from "@/lib/maps/format";
 import { useNestMaps } from "@/lib/maps/hooks/useNestMapsStore";
 import type { NestNode } from "@/lib/maps/types";
@@ -78,7 +79,7 @@ export function NodeDetails({
         <ActionButton label="Copy" onClick={copyAddress} />
         <ActionButton
           label="Explorer"
-          onClick={() => window.open(`${EXPLORER_BASE}/${address}`, "_blank")}
+          onClick={() => window.open(explorerAddressUrl(address), "_blank")}
         />
         <ActionButton
           label="Center"

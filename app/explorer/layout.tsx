@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import type { ReactNode } from "react";
+import { Suspense, type ReactNode } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { explorerClient } from "@/lib/explorer/client";
@@ -18,10 +18,23 @@ const TABS = [
   { href: "/explorer/transactions", label: "Transactions" },
 ];
 
-export default async function ExplorerLayout({ children }: { children: ReactNode }) {
-  if (!explorerFlags.enabled) notFound();
-
+/**
+ * Streams in after first paint so the explorer shell never blocks on the
+ * backend health round-trip (worst case was a 15s frozen navigation).
+ */
+async function ExplorerIndexerStatus() {
   const health = await explorerClient.health();
+  return (
+    <IndexerStatusBanner
+      indexedBlock={health?.indexedBlock ?? null}
+      chainHead={health?.chainHead ?? null}
+      lag={health?.lag ?? null}
+    />
+  );
+}
+
+export default function ExplorerLayout({ children }: { children: ReactNode }) {
+  if (!explorerFlags.enabled) notFound();
 
   return (
     <div className="mx-auto w-full max-w-7xl">
@@ -35,7 +48,9 @@ export default async function ExplorerLayout({ children }: { children: ReactNode
             <ExplorerSearch />
           </div>
           <div className="hidden shrink-0 lg:block">
-            <IndexerStatusBanner indexedBlock={health?.indexedBlock ?? null} chainHead={health?.chainHead ?? null} lag={health?.lag ?? null} />
+            <Suspense fallback={null}>
+              <ExplorerIndexerStatus />
+            </Suspense>
           </div>
         </div>
         <nav className="mt-3 flex items-center gap-1 text-sm">

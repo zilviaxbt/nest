@@ -163,7 +163,7 @@ export function WatchlistBubbleList({
     return (
       <div className="space-y-2">
         {Array.from({ length: compact ? 3 : 5 }).map((_, i) => (
-          <div key={i} className="h-[68px] animate-pulse rounded-[22px] bg-muted/25" />
+          <div key={i} className="h-[68px] animate-pulse rounded-lg bg-muted/25" />
         ))}
       </div>
     );
@@ -171,7 +171,7 @@ export function WatchlistBubbleList({
 
   if (pools.length === 0) {
     return (
-      <div className="rounded-[22px] border border-border/40 bg-muted/20 px-5 py-8 text-center text-[13px] text-muted-foreground">
+      <div className="rounded-lg border border-border/40 bg-muted/20 px-5 py-8 text-center text-[13px] text-muted-foreground">
         {emptyHint ?? "No favorites yet."}
       </div>
     );
@@ -220,7 +220,7 @@ export function WatchlistBubbleList({
         return (
           <div
             key={favKey}
-            className="flex items-center gap-2.5 rounded-[22px] border border-border/25 bg-muted/30 px-3 py-3 transition-colors hover:bg-muted/45 sm:gap-3 sm:px-3.5"
+            className="flex items-center gap-2.5 rounded-lg border border-border/25 bg-muted/30 px-3 py-3 transition-colors hover:bg-muted/45 sm:gap-3 sm:px-3.5"
           >
             {!compact ? (
               <span className="w-5 shrink-0 text-center text-[12px] tabular-nums text-muted-foreground/50">

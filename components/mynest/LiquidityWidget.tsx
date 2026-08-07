@@ -157,7 +157,7 @@ export function LiquidityWidget() {
   }, [pools]);
 
   const topPools = useMemo(
-    () => [...pools].sort((a, b) => b.tvl - a.tvl).slice(0, 8),
+    () => [...pools].sort((a, b) => b.tvl - a.tvl).slice(0, 10),
     [pools]
   );
 
@@ -175,23 +175,20 @@ export function LiquidityWidget() {
 
   return (
     <>
-      <div className="flex h-full min-h-0 flex-col gap-2.5">
-        {/* Stats */}
-        <div className="grid grid-cols-3 gap-1.5">
+      <div className="flex h-full min-h-0 flex-col gap-2">
+        {/* Stat band — hairline cells, terminal instrumentation style */}
+        <div className="grid grid-cols-3 divide-x divide-border rounded-sm border border-border">
           {[
             { label: "TVL", value: formatUsdCompactCents(stats.tvl) },
-            { label: "1D vol", value: formatUsdCompactCents(stats.volume24h) },
+            { label: "1D Vol", value: formatUsdCompactCents(stats.volume24h) },
             { label: "Pools", value: String(stats.poolCount || "—") },
           ].map((item) => (
-            <div
-              key={item.label}
-              className="rounded-xl border border-border/50 bg-muted/25 px-2 py-1.5"
-            >
-              <div className="text-[13px] font-semibold tabular-nums leading-none">
-                {loading ? "…" : item.value}
-              </div>
-              <div className="mt-0.5 text-[10px] text-muted-foreground">
+            <div key={item.label} className="px-2 py-1">
+              <div className="font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
                 {item.label}
+              </div>
+              <div className="font-mono text-xs font-medium tabular-nums text-foreground">
+                {loading ? "—" : item.value}
               </div>
             </div>
           ))}
@@ -200,7 +197,7 @@ export function LiquidityWidget() {
         {/* Tabs + actions */}
         <div className="flex items-center justify-between gap-2">
           <div
-            className="flex items-center gap-0.5 rounded-full bg-muted/35 p-0.5 rgl-no-drag"
+            className="rgl-no-drag flex items-center gap-1"
             role="tablist"
             aria-label="Liquidity"
           >
@@ -216,10 +213,10 @@ export function LiquidityWidget() {
                 role="tab"
                 aria-selected={tab === t.id}
                 onClick={() => setTab(t.id)}
-                className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                className={`rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-widest transition-colors ${
                   tab === t.id
-                    ? "bg-background text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground"
+                    ? "border-primary/50 bg-primary/5 text-primary"
+                    : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
                 }`}
               >
                 {t.label}
@@ -229,18 +226,18 @@ export function LiquidityWidget() {
               </button>
             ))}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex shrink-0 items-center gap-1.5">
             <Link
               href="/defi"
-              className="rgl-no-drag text-[11px] font-medium text-primary hover:text-primary/80"
+              className="rgl-no-drag rounded-sm border border-primary/40 px-2 py-0.5 font-mono text-[10px] uppercase tracking-widest text-primary transition-colors hover:bg-primary/10"
             >
-              Open →
+              + New
             </Link>
             <Link
               href="/defi"
-              className="rgl-no-drag rounded-full bg-foreground px-2.5 py-1 text-[11px] font-semibold text-background hover:opacity-90"
+              className="rgl-no-drag font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:text-primary"
             >
-              + New
+              Open →
             </Link>
           </div>
         </div>
@@ -256,7 +253,7 @@ export function LiquidityWidget() {
                 <button
                   type="button"
                   onClick={() => setWalletOpen(true)}
-                  className="rgl-no-drag rounded-full bg-primary px-3.5 py-1.5 text-[11px] font-semibold text-primary-foreground"
+                  className="rgl-no-drag rounded-md bg-primary px-3.5 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-widest text-primary-foreground hover:bg-primary/90"
                 >
                   Connect wallet
                 </button>
@@ -269,13 +266,13 @@ export function LiquidityWidget() {
                 <button
                   type="button"
                   onClick={() => setTab("pools")}
-                  className="rgl-no-drag rounded-full bg-muted/60 px-3.5 py-1.5 text-[11px] font-semibold hover:bg-muted"
+                  className="rgl-no-drag rounded-md border border-border px-3.5 py-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
                 >
                   Explore pools
                 </button>
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <div className="flex h-full min-h-0 flex-col">
                 {openPositions.map((pos) => {
                   const pool = poolForPosition(pos);
                   return (
@@ -283,25 +280,22 @@ export function LiquidityWidget() {
                       key={String(pos.tokenId)}
                       type="button"
                       onClick={() => pool && setActive(pool)}
-                      className="rgl-no-drag flex w-full items-center gap-2.5 rounded-xl border border-border/30 bg-muted/25 px-2.5 py-2 text-left transition-colors hover:bg-muted/40"
+                      className="rgl-no-drag flex min-h-[24px] w-full flex-1 items-center gap-2 border-b border-border/40 px-1 text-left font-mono text-[11px] transition-colors last:border-0 hover:bg-primary/5"
                     >
                       {pool ? (
-                        <PairIcons pool={pool} />
+                        <PairIcons pool={pool} size={16} />
                       ) : (
-                        <div className="h-6 w-6 rounded-full bg-muted" />
+                        <div className="h-4 w-4 rounded-full bg-muted" />
                       )}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[12px] font-semibold">
-                          {pool
-                            ? pairLabel(pool)
-                            : `Position #${pos.tokenId.toString()}`}
-                        </div>
-                        <div className="text-[10px] text-muted-foreground">
-                          v3 · {formatFeePercent(pos.fee)} · #
-                          {pos.tokenId.toString()}
-                        </div>
-                      </div>
-                      <span className="shrink-0 text-[10px] font-medium text-muted-foreground">
+                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                        {pool
+                          ? pairLabel(pool)
+                          : `Position #${pos.tokenId.toString()}`}
+                      </span>
+                      <span className="hidden shrink-0 text-[10px] text-muted-foreground sm:inline">
+                        v3 · {formatFeePercent(pos.fee)} · #{pos.tokenId.toString()}
+                      </span>
+                      <span className="shrink-0 rounded-sm border border-border px-1.5 py-0.5 text-[9px] uppercase tracking-widest text-muted-foreground transition-colors group-hover:text-foreground">
                         Manage
                       </span>
                     </button>
@@ -310,53 +304,51 @@ export function LiquidityWidget() {
               </div>
             )
           ) : loading ? (
-            <div className="space-y-1.5">
-              {Array.from({ length: 5 }).map((_, i) => (
+            <div>
+              {Array.from({ length: 6 }).map((_, i) => (
                 <div
                   key={i}
-                  className="h-12 animate-pulse rounded-xl bg-muted/25"
+                  className="mb-1 h-6 animate-pulse rounded-sm bg-muted/25"
                 />
               ))}
             </div>
           ) : topPools.length === 0 ? (
-            <div className="flex h-full items-center justify-center px-2 text-center text-[12px] text-muted-foreground">
-              No pools indexed yet.
+            <div className="flex h-full items-center justify-center px-2 text-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+              No pools indexed
             </div>
           ) : (
-            <div className="space-y-1.5">
+            <div className="flex h-full min-h-0 flex-col">
               {topPools.map((pool, idx) => (
                 <div
                   key={pool.poolHash}
-                  className="flex items-center gap-2 rounded-xl border border-border/25 bg-muted/25 px-2 py-1.5"
+                  className="flex min-h-[24px] flex-1 items-center gap-2 border-b border-border/40 px-1 font-mono text-[11px] last:border-0"
                 >
-                  <span className="w-4 shrink-0 text-center text-[10px] tabular-nums text-muted-foreground/50">
+                  <span className="w-3.5 shrink-0 text-right tabular-nums text-muted-foreground/50">
                     {idx + 1}
                   </span>
                   <Link
                     href={`/pair/${encodePoolNameForUrl(pool.poolHash)}`}
-                    className="rgl-no-drag flex min-w-0 flex-1 items-center gap-2 hover:opacity-80"
+                    className="rgl-no-drag flex min-w-0 flex-1 items-center gap-2"
                   >
-                    <PairIcons pool={pool} />
-                    <div className="min-w-0">
-                      <div className="truncate text-[12px] font-semibold">
-                        {pairLabel(pool)}
-                      </div>
-                      <div className="text-[10px] text-muted-foreground">
-                        {pool.version} · {formatFeePercent(pool.fee)} ·{" "}
-                        {formatUsdCompactCents(pool.tvl)}
-                      </div>
-                    </div>
+                    <PairIcons pool={pool} size={16} />
+                    <span className="truncate font-medium text-foreground transition-colors hover:text-primary">
+                      {pairLabel(pool)}
+                    </span>
+                    <span className="hidden shrink-0 text-[10px] text-muted-foreground sm:inline">
+                      {pool.version} · {formatFeePercent(pool.fee)} ·{" "}
+                      {formatUsdCompactCents(pool.tvl)}
+                    </span>
                   </Link>
-                  <div className="hidden shrink-0 text-right sm:block">
-                    <div className="text-[11px] font-semibold tabular-nums">
-                      {formatAprPercent(pool.apr)}
-                    </div>
-                    <div className="text-[9px] text-muted-foreground">APR</div>
-                  </div>
+                  <span
+                    className="shrink-0 tabular-nums text-[hsl(var(--success))]"
+                    title="APR"
+                  >
+                    {formatAprPercent(pool.apr)}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setActive(pool)}
-                    className="rgl-no-drag shrink-0 rounded-full bg-foreground px-2.5 py-1 text-[11px] font-semibold text-background hover:opacity-90"
+                    className="rgl-no-drag shrink-0 rounded-sm border border-primary/40 px-1.5 py-0.5 text-[9px] uppercase tracking-widest text-primary transition-colors hover:bg-primary/10"
                   >
                     Add
                   </button>

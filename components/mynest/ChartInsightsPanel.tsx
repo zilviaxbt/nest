@@ -5,8 +5,9 @@ import { formatTimeAgo, toFiniteNumber } from "@/lib/format";
 import { formatNumber } from "@/lib/utils";
 import { formatUsd, shortenAddress } from "@/lib/maps/format";
 import type { Trade } from "@/lib/types";
+import { EXPLORER_BASE } from "@/lib/explorer/links";
 
-const explorerBase = process.env.NEXT_PUBLIC_EXPLORER_URL?.replace(/\/$/, "") || "";
+const explorerBase = EXPLORER_BASE;
 
 type InsightTab = "overview" | "holders" | "whales" | "safety" | "links";
 

@@ -72,10 +72,11 @@ function onVisibility() {
   }
 }
 
-function hydrateFromPools(pools: Pool[]): void {
-  hydrateTokenImagesFromPools(pools);
+function hydrateFromPools(pools: Pool[], notifyListeners = true): void {
+  hydrateTokenImagesFromPools(pools, { notifyListeners });
   hydratePriceChangesFromPools(
     pools as Array<Pool & { price_change_24h?: number | null }>,
+    { notifyListeners },
   );
 }
 
@@ -85,9 +86,16 @@ function hydrateFromPools(pools: Pool[]): void {
  */
 export function seedPoolsData(pools: Pool[], opts?: { notifyListeners?: boolean }): void {
   if (!Array.isArray(pools) || pools.length === 0) return;
+  // Never seed during SSR: the server-rendered HTML must be deterministic
+  // (the shell banner always renders its placeholder branch), and a module
+  // cache on the server would leak between requests. The client re-seeds
+  // pre-paint via SeedPoolsData's useLayoutEffect.
+  if (typeof window === "undefined") return;
   const shouldNotify = opts?.notifyListeners !== false;
-  // Always hydrate enrichment caches from the latest Nest payload.
-  hydrateFromPools(pools);
+  // Always hydrate enrichment caches from the latest Nest payload — silently
+  // when seeding from a component render (notifying would setState other
+  // components mid-render).
+  hydrateFromPools(pools, shouldNotify);
   // Don't overwrite a fresher client refresh — still notify so late subscribers update.
   if (cachedPools && Date.now() - cacheTimestamp < CACHE_TTL_MS) {
     if (shouldNotify) notify();

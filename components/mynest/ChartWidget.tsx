@@ -77,24 +77,23 @@ export function ChartWidget({
 
   return (
     <section
-      className="relative flex h-full w-full flex-col overflow-hidden rounded-[26px] border border-border/70 bg-card p-3 shadow-xl sm:p-4"
+      className="relative flex h-full w-full flex-col overflow-hidden rounded-lg border border-border bg-card/75"
     >
-      <div className="mb-3 flex shrink-0 items-center justify-between gap-3">
+      <div className="flex h-9 shrink-0 items-center justify-between gap-3 border-b border-border px-2.5">
         <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-foreground">Chart</h2>
-          <p className="truncate text-[11px] text-muted-foreground/70">
-            {view === "multi" ? "Multi-lane chart desk" : "Token & pool overview"}
-          </p>
+          <h2 className="truncate font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+            {view === "multi" ? "Chart — Multi-lane desk" : "Chart — Token & pool"}
+          </h2>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {/* Single / Multi view toggle */}
-          <div className="flex items-center rounded-full border border-border bg-muted/40 p-0.5">
+          <div className="flex items-center rounded-md border border-border bg-muted/40 p-0.5">
             {(["single", "multi"] as ViewMode[]).map((m) => (
               <button
                 key={m}
                 type="button"
                 onClick={() => setView(m)}
-                className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                className={`rounded-sm px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                   view === m
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground"
@@ -109,7 +108,7 @@ export function ChartWidget({
           {view === "single" && resolved ? (
             <Link
               href={`/pair/${resolved.poolAddress}`}
-              className="hidden items-center gap-1.5 rounded-full border border-border bg-muted/40 px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-muted hover:text-primary sm:inline-flex"
+              className="hidden items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-muted hover:text-primary sm:inline-flex"
             >
               View full chart
               <svg
@@ -142,7 +141,7 @@ export function ChartWidget({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-hidden">
+      <div className="min-h-0 flex-1 overflow-hidden p-3 sm:p-4">
           {view === "multi" ? (
             <MultiChartGrid pools={pools} defaults={multiDefaults} />
           ) : loading && !resolved ? (

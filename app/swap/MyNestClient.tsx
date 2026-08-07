@@ -2,12 +2,18 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Users } from "lucide-react";
+import {
+  WidgetManager,
+  type WidgetCatalogEntry,
+} from "@/components/mynest/WidgetManager";
 import { NestfolioHoldingsWidget } from "@/components/mynest/NestfolioHoldingsWidget";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
 import { LiquidityWidget } from "@/components/mynest/LiquidityWidget";
 import { NestChatPanel } from "@/components/chat/NestChatPanel";
 import { NewsWidget } from "@/components/mynest/NewsWidget";
+import { LiveFeedWidget } from "@/components/mynest/LiveFeedWidget";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
 import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
 
@@ -19,8 +25,8 @@ const MyNestGrid = dynamic(
       <div className="space-y-3">
         <div className="h-8 w-48 animate-pulse rounded bg-muted/30" />
         <div className="grid grid-cols-12 gap-3">
-          <div className="col-span-8 h-[420px] animate-pulse rounded-2xl bg-muted/20" />
-          <div className="col-span-4 h-[420px] animate-pulse rounded-2xl bg-muted/20" />
+          <div className="col-span-8 h-[420px] animate-pulse rounded-lg bg-muted/20" />
+          <div className="col-span-4 h-[420px] animate-pulse rounded-lg bg-muted/20" />
         </div>
       </div>
     ),
@@ -31,7 +37,7 @@ const ChartWidget = dynamic(
   () => import("@/components/mynest/ChartWidget").then((m) => m.ChartWidget),
   {
     ssr: false,
-    loading: () => <div className="h-full min-h-[280px] animate-pulse rounded-2xl bg-muted/20" />,
+    loading: () => <div className="h-full min-h-[280px] animate-pulse rounded-lg bg-muted/20" />,
   },
 );
 
@@ -67,6 +73,30 @@ const PairList = dynamic(
 const DEFAULT_CHART_ASSET_ID = "0x8e62f281f282686fca6dcb39288069a93fc23f1c";
 const DEFAULT_CHART_SYMBOL = "HOODRAT";
 
+/** Persisted add/remove state for dashboard widgets. */
+const WIDGETS_STORAGE_KEY = "mynest-widgets-v1";
+const MAX_EXTRA_CHARTS = 3;
+
+/** Live Feed rows preference → exact-fit grid height (rows × ~26px + chrome). */
+export type LiveFeedRows = 10 | 20 | 30;
+const LIVE_FEED_ROW_OPTIONS: readonly LiveFeedRows[] = [10, 20, 30];
+const LIVE_FEED_H: Record<LiveFeedRows, number> = { 10: 8, 20: 13, 30: 19 };
+
+/** Every built-in widget the manager can show/hide. */
+const WIDGET_CATALOG: WidgetCatalogEntry[] = [
+  { id: "news", label: "News" },
+  { id: "chart", label: "Chart" },
+  { id: "swap", label: "Swap" },
+  { id: "nestfolio", label: "Nestfolio" },
+  { id: "nest-tier", label: "Nest Tier" },
+  { id: "live-feed", label: "Live Feed" },
+  { id: "hottest-pairs", label: "Hottest Pairs" },
+  { id: "liquidity", label: "Liquidity" },
+  { id: "guild", label: "Guild & Friends" },
+  { id: "chat", label: "Chat" },
+  { id: "live-dex-tokens", label: "Live DEX Tokens" },
+];
+
 /** Default 12-column tiling layout for the dashboard widgets. */
 const DEFAULT_LAYOUT: WidgetLayout[] = [
   { i: "news", x: 0, y: 0, w: 12, h: 1, minW: 4, minH: 1, maxH: 1 },
@@ -74,8 +104,11 @@ const DEFAULT_LAYOUT: WidgetLayout[] = [
   { i: "swap", x: 8, y: 3, w: 4, h: 11, minW: 3, minH: 8 },
   { i: "nestfolio", x: 8, y: 14, w: 4, h: 9, minW: 3, minH: 6 },
   { i: "nest-tier", x: 8, y: 23, w: 4, h: 6, minW: 3, minH: 4, maxH: 8 },
+  // "live-feed" is appended dynamically — its height derives from the rows pref.
   { i: "hottest-pairs", x: 0, y: 19, w: 8, h: 5, minW: 3, minH: 4, maxH: 6 },
-  { i: "liquidity", x: 0, y: 24, w: 8, h: 15, minW: 4, minH: 10 },
+  // min/maxH pin the widget to its content (top-10 list) and migrate any
+  // saved height outside the band back to default (see reconcile()).
+  { i: "liquidity", x: 0, y: 24, w: 8, h: 10, minW: 4, minH: 8, maxH: 10 },
   { i: "guild", x: 0, y: 39, w: 4, h: 12, minW: 3, minH: 8 },
   { i: "chat", x: 4, y: 39, w: 4, h: 12, minW: 3, minH: 8 },
   { i: "live-dex-tokens", x: 0, y: 51, w: 8, h: 13, minW: 3, minH: 6 },
@@ -95,7 +128,78 @@ export function MyNestClient({
   initialTokenIn?: { chainId: number; address: string };
   initialTokenOut?: { chainId: number; address: string };
 }) {
-  const widgets: GridWidget[] = [
+  const [hidden, setHidden] = useState<string[]>([]);
+  const [extraCharts, setExtraCharts] = useState<string[]>([]);
+  const [liveFeedRows, setLiveFeedRows] = useState<LiveFeedRows>(10);
+  const [prefsReady, setPrefsReady] = useState(false);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(WIDGETS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          hidden?: unknown;
+          extraCharts?: unknown;
+          liveFeedRows?: unknown;
+        };
+        if (
+          LIVE_FEED_ROW_OPTIONS.includes(parsed.liveFeedRows as LiveFeedRows)
+        ) {
+          setLiveFeedRows(parsed.liveFeedRows as LiveFeedRows);
+        }
+        if (Array.isArray(parsed.hidden)) {
+          setHidden(
+            parsed.hidden.filter((x): x is string => typeof x === "string"),
+          );
+        }
+        if (Array.isArray(parsed.extraCharts)) {
+          setExtraCharts(
+            parsed.extraCharts
+              .filter((x): x is string => typeof x === "string")
+              .slice(0, MAX_EXTRA_CHARTS),
+          );
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    setPrefsReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (!prefsReady) return;
+    try {
+      window.localStorage.setItem(
+        WIDGETS_STORAGE_KEY,
+        JSON.stringify({ hidden, extraCharts, liveFeedRows }),
+      );
+    } catch {
+      /* ignore */
+    }
+  }, [hidden, extraCharts, liveFeedRows, prefsReady]);
+
+  const toggleWidget = useCallback((id: string) => {
+    setHidden((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }, []);
+
+  const addChart = useCallback(() => {
+    setExtraCharts((prev) => {
+      if (prev.length >= MAX_EXTRA_CHARTS) return prev;
+      for (let n = 2; n <= MAX_EXTRA_CHARTS + 2; n++) {
+        const id = `chart-${n}`;
+        if (!prev.includes(id)) return [...prev, id];
+      }
+      return prev;
+    });
+  }, []);
+
+  const removeChart = useCallback((id: string) => {
+    setExtraCharts((prev) => prev.filter((x) => x !== id));
+  }, []);
+
+  const allWidgets: GridWidget[] = useMemo(() => [
     { id: "news", node: <NewsWidget /> },
     {
       id: "chart",
@@ -159,6 +263,14 @@ export function MyNestClient({
       ),
     },
     {
+      id: "live-feed",
+      node: (
+        <WidgetFrame title="Live Feed" flush>
+          <LiveFeedWidget rows={liveFeedRows} onRowsChange={setLiveFeedRows} />
+        </WidgetFrame>
+      ),
+    },
+    {
       id: "hottest-pairs",
       node: (
         <WidgetFrame title="Hottest Pairs">
@@ -182,14 +294,75 @@ export function MyNestClient({
         </WidgetFrame>
       ),
     },
-  ];
+    ...extraCharts.map((id) => ({
+      id,
+      node: (
+        <ChartWidget
+          defaultAssetId={DEFAULT_CHART_ASSET_ID}
+          defaultSymbol={DEFAULT_CHART_SYMBOL}
+          compact
+        />
+      ),
+    })),
+  ], [extraCharts, initialTokenIn, initialTokenOut, liveFeedRows]);
+
+  const widgets = useMemo(
+    () => allWidgets.filter((w) => !hidden.includes(w.id)),
+    [allWidgets, hidden],
+  );
+
+  // Hidden widgets must not appear here either — the grid's reconciler only
+  // places ids that exist, and a defaultLayout entry for a missing widget
+  // makes react-grid-layout fight the layout on every sync.
+  const defaultLayout = useMemo<WidgetLayout[]>(() => {
+    const feedH = LIVE_FEED_H[liveFeedRows];
+    return [
+      ...DEFAULT_LAYOUT,
+      // Exact-fit: min = max = h, so the grid always renders the feed at the
+      // height its row count needs (reconcile snaps stale saved heights).
+      { i: "live-feed", x: 8, y: 29, w: 4, h: feedH, minW: 3, minH: feedH, maxH: feedH },
+      ...extraCharts.map((id, i) => ({
+        i: id,
+        x: 0,
+        y: 64 + i * 12,
+        w: 6,
+        h: 12,
+        minW: 4,
+        minH: 8,
+      })),
+    ].filter((d) => !hidden.includes(d.i));
+  }, [extraCharts, hidden, liveFeedRows]);
+
+  if (!prefsReady) {
+    return (
+      <div className="space-y-3">
+        <div className="h-8 w-48 animate-pulse rounded bg-muted/30" />
+        <div className="grid grid-cols-12 gap-3">
+          <div className="col-span-8 h-[420px] animate-pulse rounded-lg bg-muted/20" />
+          <div className="col-span-4 h-[420px] animate-pulse rounded-lg bg-muted/20" />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <MyNestGrid
       widgets={widgets}
-      defaultLayout={DEFAULT_LAYOUT}
+      defaultLayout={defaultLayout}
+      layoutRevision={liveFeedRows}
       title="My Nest"
       subtitle="Your dashboard · swap and track Robinhood Chain tokens"
+      toolbar={
+        <WidgetManager
+          catalog={WIDGET_CATALOG}
+          hidden={hidden}
+          extraCharts={extraCharts}
+          maxExtraCharts={MAX_EXTRA_CHARTS}
+          onToggle={toggleWidget}
+          onAddChart={addChart}
+          onRemoveChart={removeChart}
+        />
+      }
     />
   );
 }

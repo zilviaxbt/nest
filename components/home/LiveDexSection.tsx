@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { PairList } from "@/components/pairs/PairList";
 import { DexStatsWidget } from "@/components/home/DexStatsWidget";
 import { seedPoolsData, usePoolsData } from "@/lib/hooks/usePoolsData";
@@ -26,10 +26,19 @@ export function LiveDexSection({
   }
 
   const { pools, loading, error } = usePoolsData(limit);
-  const displayPools = useMemo(
-    () => (pools.length > 0 ? pools : initialPools ?? []),
-    [pools, initialPools]
-  );
+
+  // This section streams in AFTER the shell hydrates, and the shell's own
+  // pools subscribers may refresh the shared cache with newer market data
+  // in the meantime. Hydration must render exactly the SSR snapshot
+  // (initialPools) — switching to the live cache only after mount — or the
+  // TVL/volume text mismatches and React regenerates the whole section.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+
+  const displayPools = useMemo(() => {
+    if (!mounted && initialPools?.length) return initialPools;
+    return pools.length > 0 ? pools : initialPools ?? [];
+  }, [mounted, pools, initialPools]);
 
   const stats = useMemo(() => {
     let tvl = 0;

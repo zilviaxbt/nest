@@ -21,7 +21,7 @@ export function SwapPrimaryButton({
       onClick={onClick}
       disabled={disabled || loading}
       className={cn(
-        "flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-4 text-base font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring/60",
+        "flex w-full items-center justify-center gap-2 rounded-md px-4 py-3.5 font-mono text-[12px] font-bold uppercase tracking-widest transition-colors focus:outline-none focus:ring-2 focus:ring-ring/60",
         disabled || loading
           ? "cursor-not-allowed bg-muted text-muted-foreground"
           : "bg-primary text-primary-foreground hover:bg-primary/90"

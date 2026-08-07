@@ -27,7 +27,7 @@ export function NestExploreStats({
       {items.map((item) => (
         <div
           key={item.label}
-          className="rounded-[22px] border border-border/40 bg-muted/20 px-4 py-3.5"
+          className="rounded-lg border border-border/40 bg-muted/20 px-4 py-3.5"
         >
           <div className="text-[22px] sm:text-[26px] font-semibold tracking-tight tabular-nums leading-none mb-1.5">
             {item.value}

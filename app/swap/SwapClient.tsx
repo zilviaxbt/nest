@@ -107,7 +107,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
 
   const { feeTier } = useNestFeeTier(address);
   const { getBalance: getPortfolioBalance, getPriceUsd, refresh: refreshPortfolio } =
-    useWalletBalances(address);
+    useWalletBalances(address, { includeEthereum: true });
   const { getBalance: getLiveBalance, refresh: refreshLiveBalances } = useLiveSwapBalances(
     address,
     tokenIn,
@@ -279,7 +279,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
 
   if (config && !config.enabled) {
     return (
-      <div className="mx-auto w-full max-w-[480px] rounded-3xl border border-border bg-card p-8 text-center text-sm text-muted-foreground">
+      <div className="mx-auto w-full max-w-[480px] rounded-lg border border-border bg-card/75 p-8 text-center font-mono text-[12px] text-muted-foreground">
         Swapping is currently disabled.
       </div>
     );
@@ -287,7 +287,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
 
   return (
     <>
-      <div className="mx-auto w-full max-w-[480px] rounded-[26px] border border-border/70 bg-card p-4 shadow-xl sm:p-5">
+      <div className="mx-auto w-full max-w-[480px] overflow-hidden rounded-lg border border-border bg-card/75">
         <SwapHeader
           slippageBps={slippageBps ?? config?.defaultSlippageBps ?? 50}
           defaultBps={config?.defaultSlippageBps ?? 50}
@@ -297,88 +297,90 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
           onToggleMinimize={() => setMinimized((m) => !m)}
         />
 
-        {minimized ? null : executing ? (
-          <SwapProgressTracker state={execution.state} quote={quote} onReset={handleReset} />
-        ) : (
-          <>
-            <div className="space-y-1">
-              <SwapAssetPanel
-                label="You pay"
-                token={tokenIn}
-                chainId={inChainId}
-                amount={amount}
-                onAmountChange={setAmount}
-                usdValue={usdIn}
-                balance={balanceIn}
-                showMax={balanceIn !== undefined && balanceIn > 0}
-                onMax={onMax}
-                onSelectToken={() => setModalSide("in")}
-              />
-
-              <SwapDirectionButton onClick={flip} />
-
-              <SwapAssetPanel
-                label="You receive"
-                token={tokenOut}
-                chainId={outChainId}
-                amount={quote ? quote.formattedAmountOut : ""}
-                readOnly
-                loading={loading && Boolean(amountBase)}
-                usdValue={usdOut}
-                balance={balanceOut}
-                onSelectToken={() => setModalSide("out")}
-              />
-            </div>
-
-            {tokenOutError ? (
-              <p className="mt-2 text-[12px] text-destructive">{tokenOutError}</p>
-            ) : null}
-            {error ? <p className="mt-2 text-[12px] text-destructive">{error}</p> : null}
-
-            {(quote && crossChain) || (crossChain && amountBase) ? (
-              <div className="mt-2">
-                <CrossChainRouteSummary
-                  sourceChainId={inChainId}
-                  destinationChainId={outChainId}
-                  estimatedDurationSeconds={quote?.estimatedDurationSeconds}
-                />
-              </div>
-            ) : null}
-
-            {isConnected && feeTier?.discountEnabled ? (
-              <div className="mt-2">
-                <FeeTierNotice feeTier={feeTier} />
-              </div>
-            ) : null}
-
-            {quote ? (
-              <div className="mt-2 space-y-2">
-                <QuoteSummary quote={quote} />
-                <SwapWarningPanel
-                  warnings={quote.warnings}
-                  acknowledged={acknowledged}
-                  onAcknowledge={(code, value) =>
-                    setAcknowledged((a) => ({ ...a, [code]: value }))
-                  }
-                />
-              </div>
-            ) : null}
-
-            <div className="mt-3">
-              <SwapPrimaryButton
-                label={primary.label}
-                disabled={primary.disabled}
-                loading={loading && Boolean(amountBase) && primary.intent !== "connect"}
-                onClick={onPrimary}
-              />
-            </div>
-          </>
-        )}
-
         {minimized ? null : (
-          <p className="mt-4 text-center text-[12px] text-muted-foreground/70">
-            Thank you for swapping with Nest
-          </p>
+          <div className="p-3 sm:p-4">
+            {executing ? (
+              <SwapProgressTracker state={execution.state} quote={quote} onReset={handleReset} />
+            ) : (
+              <>
+                <SwapAssetPanel
+                  label="You pay"
+                  token={tokenIn}
+                  chainId={inChainId}
+                  amount={amount}
+                  onAmountChange={setAmount}
+                  usdValue={usdIn}
+                  balance={balanceIn}
+                  showMax={balanceIn !== undefined && balanceIn > 0}
+                  onMax={onMax}
+                  onSelectToken={() => setModalSide("in")}
+                />
+
+                <SwapDirectionButton onClick={flip} />
+
+                <SwapAssetPanel
+                  label="You receive"
+                  token={tokenOut}
+                  chainId={outChainId}
+                  amount={quote ? quote.formattedAmountOut : ""}
+                  readOnly
+                  loading={loading && Boolean(amountBase)}
+                  usdValue={usdOut}
+                  balance={balanceOut}
+                  onSelectToken={() => setModalSide("out")}
+                />
+
+                {tokenOutError ? (
+                  <p className="mt-2 font-mono text-[11px] text-destructive">{tokenOutError}</p>
+                ) : null}
+                {error ? (
+                  <p className="mt-2 font-mono text-[11px] text-destructive">{error}</p>
+                ) : null}
+
+                {(quote && crossChain) || (crossChain && amountBase) ? (
+                  <div className="mt-2">
+                    <CrossChainRouteSummary
+                      sourceChainId={inChainId}
+                      destinationChainId={outChainId}
+                      estimatedDurationSeconds={quote?.estimatedDurationSeconds}
+                    />
+                  </div>
+                ) : null}
+
+                {isConnected && feeTier?.discountEnabled ? (
+                  <div className="mt-2">
+                    <FeeTierNotice feeTier={feeTier} />
+                  </div>
+                ) : null}
+
+                {quote ? (
+                  <div className="mt-2.5 space-y-2">
+                    <QuoteSummary quote={quote} />
+                    <SwapWarningPanel
+                      warnings={quote.warnings}
+                      acknowledged={acknowledged}
+                      onAcknowledge={(code, value) =>
+                        setAcknowledged((a) => ({ ...a, [code]: value }))
+                      }
+                    />
+                  </div>
+                ) : null}
+
+                <div className="mt-3">
+                  <SwapPrimaryButton
+                    label={primary.label}
+                    disabled={primary.disabled}
+                    loading={loading && Boolean(amountBase) && primary.intent !== "connect"}
+                    onClick={onPrimary}
+                  />
+                </div>
+              </>
+            )}
+
+            <p className="mt-3.5 text-center font-mono text-[9px] uppercase tracking-widest text-muted-foreground/70">
+              Thank you for swapping with Nest
+            </p>
+          </div>
         )}
       </div>
 

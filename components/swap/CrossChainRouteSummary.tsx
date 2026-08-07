@@ -22,7 +22,7 @@ export function CrossChainRouteSummary({
       : null;
 
   return (
-    <div className="flex items-center justify-between rounded-2xl bg-muted/40 px-3.5 py-2.5">
+    <div className="flex items-center justify-between rounded-md border border-border bg-muted/40 px-3 py-2">
       <div className="flex items-center gap-2 text-[13px] font-medium text-foreground">
         <ChainIcon chainId={sourceChainId} size={16} />
         <span>{networkName(sourceChainId)}</span>

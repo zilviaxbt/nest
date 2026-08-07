@@ -94,5 +94,3 @@ export const DEFAULT_SETTINGS = {
   clusterUnknown: true,
 } as const;
 
-export const EXPLORER_BASE =
-  process.env.NEXT_PUBLIC_EXPLORER_URL ?? "https://explorer.robinhood.com/address";

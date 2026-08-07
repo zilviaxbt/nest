@@ -22,17 +22,12 @@ const TopGainersSection = dynamic(
   { ssr: false, loading: () => <CardStripFallback cards={6} width={110} /> },
 );
 
-const TopPairsSection = dynamic(
-  () => import("@/components/home/TopPairsSection").then((m) => m.TopPairsSection),
-  { ssr: false, loading: () => <CardStripFallback /> },
-);
-
 const LazySwapClient = dynamic(
   () => import("@/components/home/LazySwapClient").then((m) => m.LazySwapClient),
   { ssr: false, loading: () => <SwapPanelFallback /> },
 );
 
-/** Launches / hot pairs / gainers / top pairs / swap — code-split and viewport-gated. */
+/** Launches / hot pairs / gainers / swap — code-split and viewport-gated. */
 export function ScreenerDeferredStrips() {
   return (
     <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
@@ -48,11 +43,6 @@ export function ScreenerDeferredStrips() {
           rootMargin="280px 0px"
         >
           <TopGainersSection />
-        </WhenVisible>
-        {/* Compact top-10 by market cap — reuses the shared pools cache, so this
-            strip costs no extra /api/pools request. */}
-        <WhenVisible fallback={<CardStripFallback />} rootMargin="280px 0px">
-          <TopPairsSection />
         </WhenVisible>
       </div>
       <div className="w-full xl:w-[420px] xl:shrink-0">

@@ -60,6 +60,35 @@
     --graph-edge: 215 14% 45%;
   }
 
+  /* ── Midnight Emerald: near-black navy bg, emerald green accent ── */
+  [data-theme="midnight-emerald"] {
+    --background: 225 30% 5%;
+    --foreground: 210 20% 92%;
+    --card: 225 25% 7%;
+    --card-foreground: 210 20% 92%;
+    --popover: 225 25% 7%;
+    --popover-foreground: 210 20% 92%;
+    --primary: 70 95% 48%;
+    --primary-foreground: 0 0% 2%;
+    --secondary: 225 20% 12%;
+    --secondary-foreground: 210 20% 92%;
+    --muted: 225 18% 10%;
+    --muted-foreground: 215 14% 50%;
+    --accent: 225 20% 12%;
+    --accent-foreground: 210 20% 92%;
+    --destructive: 0 84% 55%;
+    --success: 142 71% 45%;
+    --border: 225 16% 14%;
+    --input: 225 18% 12%;
+    --ring: 70 95% 48%;
+    --sidebar: 225 28% 6%;
+
+    --gold: var(--primary);
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 215 14% 45%;
+  }
+
   /* ── Neon Orchid: deep violet bg, vivid magenta/orchid accent ── */
   [data-theme="neon-orchid"] {
     --background: 265 40% 6%;
@@ -233,6 +262,230 @@
     --negative: var(--destructive);
     --graph-edge: 250 100% 66%;    /* #6A4DFF violet */
   }
+
+  /* ── Phosphor: pure-black CRT, classic green-phosphor text ──
+     Unlike every other theme, the FOREGROUND itself is green — text glows
+     like a P1 phosphor tube, muted copy is low-intensity phosphor, borders
+     are faint green hairlines. Red stays reserved for down-moves/alerts. */
+  [data-theme="phosphor"] {
+    --background: 120 25% 2%;
+    --foreground: 120 85% 62%;
+    --card: 120 20% 3.5%;
+    --card-foreground: 120 85% 62%;
+    --popover: 120 20% 3.5%;
+    --popover-foreground: 120 85% 62%;
+    --primary: 120 100% 55%;
+    --primary-foreground: 120 100% 4%;
+    --secondary: 120 18% 8%;
+    --secondary-foreground: 120 85% 62%;
+    --muted: 120 16% 6.5%;
+    --muted-foreground: 120 35% 40%;
+    --accent: 120 18% 8%;
+    --accent-foreground: 120 85% 62%;
+    --destructive: 0 90% 58%;
+    --success: 120 90% 50%;
+    --border: 120 30% 11%;
+    --input: 120 25% 9%;
+    --ring: 120 100% 55%;
+    --sidebar: 120 22% 2.5%;
+
+    --gold: var(--primary);
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 120 30% 38%;
+  }
+
+  /* ── Test 1: near-black slate base (#0B0F14), cool surfaces (#131A22 /
+     #1A2330), teal main accent (#2DD4BF). Amber (#F59E0B) is kept separate
+     from --primary for featured numbers; success green (#22C55E) and red
+     (#EF4444) handle up/down. ── */
+  [data-theme="test-1"] {
+    --background: 213 29% 6%;      /* #0B0F14 */
+    --foreground: 212 43% 93%;     /* #E6EDF5 */
+    --card: 212 28% 10%;           /* #131A22 */
+    --card-foreground: 212 43% 93%;
+    --popover: 212 28% 10%;
+    --popover-foreground: 212 43% 93%;
+    --primary: 172 66% 50%;        /* #2DD4BF teal */
+    --primary-foreground: 173 80% 5%;
+    --secondary: 215 30% 15%;      /* #1A2330 */
+    --secondary-foreground: 212 43% 93%;
+    --muted: 214 29% 12%;
+    --muted-foreground: 216 20% 60%;
+    --accent: 215 30% 15%;
+    --accent-foreground: 212 43% 93%;
+    --destructive: 0 84% 60%;      /* #EF4444 */
+    --success: 142 71% 45%;        /* #22C55E */
+    --border: 217 31% 20%;
+    --input: 215 30% 14%;
+    --ring: 172 66% 50%;
+    --sidebar: 213 29% 7%;
+
+    --gold: 38 92% 50%;            /* #F59E0B — quiet nest-egg highlight */
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 234 89% 74%;     /* #818CF8 soft indigo (chart secondary) */
+  }
+
+  /* ── Kingfisher: the bird itself — petrol-blue back, burnt-orange breast,
+     electric-cyan wing streak, cream throat. Four hues doing four jobs:
+     orange = actions (buttons, row cursor, backdrop glow), cyan = focus
+     rings + bubble-map edges, warm cream = text on the cool canvas,
+     true gold = featured numbers. Hover surfaces (--accent) lean cyan so
+     dropdowns/menus feel different from static panels (--secondary). ── */
+  [data-theme="kingfisher"] {
+    --background: 201 45% 5.5%;    /* deep petrol */
+    --foreground: 40 18% 91%;      /* warm cream text on the cool canvas */
+    --card: 201 40% 8%;
+    --card-foreground: 40 18% 91%;
+    --popover: 202 42% 9%;
+    --popover-foreground: 40 18% 91%;
+    --primary: 24 94% 55%;         /* burnt orange — the breast */
+    --primary-foreground: 20 85% 6%;
+    --secondary: 199 35% 13%;
+    --secondary-foreground: 40 18% 91%;
+    --muted: 200 33% 10.5%;
+    --muted-foreground: 196 22% 56%;
+    --accent: 192 48% 13%;         /* hovers pull toward cyan */
+    --accent-foreground: 40 18% 91%;
+    --destructive: 353 82% 58%;
+    --success: 158 84% 42%;        /* sea green */
+    --border: 196 40% 15%;         /* cyan-tinted hairlines + backdrop grid */
+    --input: 198 36% 13%;
+    --ring: 187 92% 48%;           /* electric cyan — the wing streak */
+    --sidebar: 202 45% 6.5%;
+
+    --gold: 42 95% 55%;
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 187 70% 45%;     /* cyan edges in the bubble maps */
+  }
+
+  /* ── Outrun: synthwave night drive — violet-black asphalt, hot-pink
+     primary, cyan counter-color on rings/graph edges, chrome-gold numbers.
+     Destructive shifts to orange-red so it never reads as the pink accent;
+     hover surfaces (--accent) are grape-purple, panels stay violet-gray. ── */
+  [data-theme="outrun"] {
+    --background: 260 38% 6.5%;
+    --foreground: 268 22% 93%;
+    --card: 258 33% 8.5%;
+    --card-foreground: 268 22% 93%;
+    --popover: 258 33% 9.5%;
+    --popover-foreground: 268 22% 93%;
+    --primary: 326 97% 60%;        /* hot pink */
+    --primary-foreground: 325 85% 7%;
+    --secondary: 258 27% 14%;
+    --secondary-foreground: 268 22% 93%;
+    --muted: 258 25% 12%;
+    --muted-foreground: 264 18% 60%;
+    --accent: 282 32% 15%;         /* grape hover, distinct from panels */
+    --accent-foreground: 268 22% 93%;
+    --destructive: 8 90% 58%;      /* orange-red — can't be mistaken for pink */
+    --success: 162 85% 44%;        /* spearmint */
+    --border: 262 30% 17%;
+    --input: 258 27% 14%;
+    --ring: 188 95% 55%;           /* cyan focus — the counter-color */
+    --sidebar: 261 38% 7.5%;
+
+    --gold: 45 100% 58%;           /* chrome gold */
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 188 85% 50%;     /* cyan wireframe edges */
+  }
+
+  /* ── Vault: private-bank trading desk — deep emerald felt, gold actions,
+     cream ledger text, mint gains, oxblood losses. The whole canvas is
+     green so the gold reads as metal on felt, not yellow on black. ── */
+  [data-theme="vault"] {
+    --background: 168 32% 4.5%;    /* emerald felt, near-black */
+    --foreground: 42 28% 90%;      /* cream ledger text */
+    --card: 166 26% 6.5%;
+    --card-foreground: 42 28% 90%;
+    --popover: 166 26% 7.5%;
+    --popover-foreground: 42 28% 90%;
+    --primary: 43 90% 54%;         /* gold leaf */
+    --primary-foreground: 42 80% 6%;
+    --secondary: 164 20% 11.5%;
+    --secondary-foreground: 42 28% 90%;
+    --muted: 165 20% 9.5%;
+    --muted-foreground: 150 10% 55%;
+    --accent: 158 26% 12.5%;       /* hovers deepen the felt */
+    --accent-foreground: 42 28% 90%;
+    --destructive: 356 68% 52%;    /* oxblood, not alarm-red */
+    --success: 150 85% 40%;        /* mint */
+    --border: 162 22% 13.5%;
+    --input: 164 20% 12%;
+    --ring: 43 90% 54%;
+    --sidebar: 169 32% 5.5%;
+
+    --gold: var(--primary);
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 150 25% 45%;
+  }
+
+  /* ── Falcon: temperature inversion of every other theme — warm basalt/
+     stone canvas with a cold sky-blue accent and copper highlights. Text
+     is warm bone, borders are sandstone, hovers pull cool toward the
+     accent. Desert bird, open sky. ── */
+  [data-theme="falcon"] {
+    --background: 30 10% 5%;       /* warm basalt */
+    --foreground: 36 16% 90%;      /* bone */
+    --card: 30 9% 7%;
+    --card-foreground: 36 16% 90%;
+    --popover: 30 9% 8%;
+    --popover-foreground: 36 16% 90%;
+    --primary: 205 92% 55%;        /* falcon-dive sky blue */
+    --primary-foreground: 210 85% 6%;
+    --secondary: 30 8% 12.5%;
+    --secondary-foreground: 36 16% 90%;
+    --muted: 30 8% 10.5%;
+    --muted-foreground: 33 10% 55%;
+    --accent: 213 18% 13%;         /* hovers go cool — sky through stone */
+    --accent-foreground: 36 16% 90%;
+    --destructive: 2 78% 56%;
+    --success: 145 70% 44%;
+    --border: 32 12% 14%;          /* sandstone hairlines */
+    --input: 30 9% 12%;
+    --ring: 205 92% 55%;
+    --sidebar: 30 10% 6%;
+
+    --gold: 28 85% 55%;            /* copper — talon and dusk */
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 205 55% 48%;     /* sky-tinted edges over warm ground */
+  }
+
+  /* ── Obsidian: pure neutral graphite with a near-white accent — no hue at
+     all in the chrome, so the only color on screen is the data itself
+     (green/red moves, chart series). ── */
+  [data-theme="obsidian"] {
+    --background: 0 0% 3.5%;
+    --foreground: 0 0% 93%;
+    --card: 0 0% 6%;
+    --card-foreground: 0 0% 93%;
+    --popover: 0 0% 6%;
+    --popover-foreground: 0 0% 93%;
+    --primary: 0 0% 93%;           /* near-white accent */
+    --primary-foreground: 0 0% 7%;
+    --secondary: 0 0% 12%;
+    --secondary-foreground: 0 0% 93%;
+    --muted: 0 0% 10%;
+    --muted-foreground: 0 0% 55%;
+    --accent: 0 0% 12%;
+    --accent-foreground: 0 0% 93%;
+    --destructive: 0 84% 60%;
+    --success: 142 71% 45%;
+    --border: 0 0% 14%;
+    --input: 0 0% 12%;
+    --ring: 0 0% 93%;
+    --sidebar: 0 0% 4%;
+
+    --gold: var(--primary);
+    --positive: var(--success);
+    --negative: var(--destructive);
+    --graph-edge: 0 0% 45%;
+  }
 }
 
 @layer base {
@@ -245,7 +498,49 @@
   }
 }
 
-/* Scrollbar */
+/* ── Nest Terminal (app-wide skin) ──
+   The dApp shares the landing page's command-deck language: a faint grid
+   behind everything, translucent hard-edged panels, mono uppercase labels. */
+
+/* Fixed behind all content (negative z-index paints above the body
+   background but below every in-flow element — no z-index churn needed). */
+.app-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(
+      640px circle at 14% 10%,
+      hsl(var(--primary) / 0.045),
+      transparent 65%
+    ),
+    linear-gradient(hsl(var(--border) / 0.22) 1px, transparent 1px),
+    linear-gradient(90deg, hsl(var(--border) / 0.22) 1px, transparent 1px);
+  /* 96×48 cells — landscape rectangles, twice as wide as tall. */
+  background-size:
+    auto,
+    96px 48px,
+    96px 48px;
+}
+
+/* Panel chrome — translucent so the grid shows through. */
+.terminal-panel {
+  border: 1px solid hsl(var(--border));
+  background: hsl(var(--card) / 0.72);
+  border-radius: var(--radius);
+}
+
+/* Mono micro-label used for panel titles and section furniture. */
+.terminal-title {
+  font-family: var(--font-geist-mono), ui-monospace, "SFMono-Regular", monospace;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: hsl(var(--muted-foreground));
+}
+
+/* Scrollbar — square, terminal-style */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -255,7 +550,6 @@
 }
 ::-webkit-scrollbar-thumb {
   background: hsl(var(--border));
-  border-radius: 3px;
 }
 
 /* Hide scrollbar for nav strip (arrows used instead) */
@@ -287,8 +581,9 @@
   border-bottom: 1px solid hsl(var(--border));
 }
 .screener-table tbody tr:hover {
-  background-color: hsl(var(--primary) / 0.08);
-  box-shadow: 0 0 18px hsl(var(--primary) / 0.25), 0 0 40px hsl(var(--primary) / 0.08);
+  background-color: hsl(var(--primary) / 0.06);
+  /* Terminal cursor-line accent instead of the old glow */
+  box-shadow: inset 2px 0 0 hsl(var(--primary));
 }
 .screener-table tbody tr:hover .pair-label {
   color: hsl(var(--primary));
@@ -388,7 +683,7 @@
 .react-flow__minimap {
   background-color: hsl(var(--background)) !important;
   border: 1px solid hsl(var(--border)) !important;
-  border-radius: 8px !important;
+  border-radius: var(--radius) !important;
 }
 
 /* Nest Maps — calm point-to-point transfer edges */
@@ -491,13 +786,19 @@
 .mynest-grid .react-grid-placeholder {
   background: hsl(var(--primary) / 0.18) !important;
   border: 2px dashed hsl(var(--primary) / 0.55);
-  border-radius: 26px;
+  border-radius: var(--radius);
   opacity: 1;
 }
 /* Never leave arrange-mode chrome visible once the layout is locked
    (RGL can orphan a placeholder or dragging/resizing class if lock
    happens mid-gesture). */
 .mynest-grid:not(.mynest-grid--editing) .react-grid-placeholder {
+  display: none !important;
+}
+/* Orphaned placeholder neutralized after a gesture — hidden, never removed
+   (React owns the node). RGL re-renders className on the next gesture,
+   which drops this class and shows the placeholder again. */
+.mynest-grid .react-grid-placeholder.rgl-ghost {
   display: none !important;
 }
 .mynest-grid:not(.mynest-grid--editing) .react-grid-item {
@@ -525,7 +826,7 @@
   cursor: grab;
   outline: 2px solid hsl(var(--primary) / 0.45);
   outline-offset: 3px;
-  border-radius: 26px;
+  border-radius: var(--radius);
 }
 .mynest-grid--editing .react-grid-item:hover {
   outline-color: hsl(var(--primary) / 0.85);
@@ -567,11 +868,13 @@
 
 /* ── Marketing landing ── */
 .landing-gradient-text {
+  /* Solid-primary fallback for browsers without color-mix — stays theme-correct. */
+  background: hsl(var(--primary));
   background: linear-gradient(
     105deg,
     hsl(var(--primary)) 0%,
-    hsl(45 96% 68%) 45%,
-    hsl(38 90% 55%) 100%
+    color-mix(in oklab, hsl(var(--primary)) 72%, white) 60%,
+    hsl(var(--primary)) 100%
   );
   -webkit-background-clip: text;
   background-clip: text;
@@ -579,10 +882,11 @@
 }
 
 .landing-cta-primary {
+  background: hsl(var(--primary));
   background: linear-gradient(
     105deg,
     hsl(var(--primary)) 0%,
-    hsl(42 96% 58%) 100%
+    color-mix(in oklab, hsl(var(--primary)) 80%, white) 100%
   );
   box-shadow:
     0 0 0 1px hsl(var(--primary) / 0.35),
@@ -612,53 +916,506 @@
   }
 }
 
-.landing-hero-copy {
-  animation: landing-fade-up 0.7s ease-out both;
-}
-
-.landing-hero-mock {
-  animation: landing-fade-up 0.85s ease-out 0.12s both;
-}
-
-.landing-feature {
-  animation: landing-fade-up 0.6s ease-out both;
-}
-
-.landing-feature:nth-child(2) {
-  animation-delay: 0.08s;
-}
-
-.landing-feature:nth-child(3) {
-  animation-delay: 0.16s;
-}
-
-@keyframes landing-slide-progress {
-  from {
-    width: 0%;
-  }
+/* Command-deck motion — every use is gated behind Tailwind's motion-safe:. */
+@keyframes deck-marquee {
   to {
-    width: 100%;
+    transform: translateX(-50%);
   }
 }
 
-.landing-slide-progress {
-  width: 0%;
-  animation: landing-slide-progress 3.5s linear forwards;
+@keyframes deck-breathe {
+  50% {
+    transform: scale(1.08);
+  }
+}
+
+/* dasharray is '4 4' → period 8, so a -8 offset loops seamlessly. */
+@keyframes deck-route {
+  to {
+    stroke-dashoffset: -8;
+  }
+}
+
+@keyframes landing-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* Squiggle underline: fully drawn by default (no-JS, reduced-motion, old
+   browsers); scroll-scrubbed draw only where animation-timeline exists. */
+.landing-squiggle path {
+  stroke-dasharray: 130;
+}
+
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .landing-squiggle path {
+      stroke-dashoffset: 130;
+      animation: landing-draw 1s linear both;
+      animation-timeline: view();
+      animation-range: entry 70% cover 45%;
+    }
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .landing-hero-copy,
-  .landing-hero-mock,
-  .landing-feature {
-    animation: none;
-  }
-
-  .landing-slide-progress {
-    animation: none;
-    width: 100%;
-  }
-
   .landing-cta-primary:hover {
     transform: none;
   }
+}
+
+/* ── My Nest deck demo (landing hero panel) ─────────────────────────────
+   A looping, CSS-only re-enactment of the real /my-nest arrange mode on a
+   four-chart desk: a ghost cursor drags the HENS chart up its column (the
+   NST chart reflows down), pulls the WRH chart's SE handle to grow it (the
+   OVO chart is pushed below the fold), then clicks Reset view. The class
+   names are position slots, not content: drag / riser / grow / shift.
+   Every element animates on the SAME 11s clock — the percent marks below
+   are one shared timeline:
+
+     0–7    cursor glides to the drag widget's header
+     7–8.5  press: lift + placeholder in the vacated slot
+     8.5–19 drag up (linear so cursor and widget stay locked);
+            13–15 riser reflows down, 14 placeholder snaps to the top slot
+     19–20  release: widget snaps to grid, placeholder fades
+     29–36  cursor to the grow widget's SE handle, press
+     36–50  drag: grow's height tracks the cursor;
+            43 placeholder snaps to final size, 44–46 shift reflows down
+     50–51  release: grow snaps to grid
+     58–64  cursor to RESET VIEW, click (chip flashes)
+     64.5–67.5  the whole board eases back to layout A
+     67.5–100   cursor drifts home; long calm hold
+
+   Widget geometry lives inline on the elements (that is the reduced-motion
+   static pose); these keyframes repeat those numbers, so move both together.
+   Layout A (board %): grow 0,0 60×55 · riser 62,0 38×32 · drag 62,34 38×64
+   · shift 0,57 60×41. Cursor coords are in panel-body space, mapped as
+   body_y ≈ 9 + 0.91 × board_y (toolbar eats the top ~9%).
+
+   SHARED CLOCK: the Maps panel demo below (deck-maps-*) runs on the same
+   11s timeline with a DISJOINT active window — nest animates 0–73 and its
+   cursor fades out by 75.5; maps retracts quietly at 53–56 (inside nest's
+   settled-C hold) and animates 75–96. Keep the windows disjoint when
+   retiming either demo: one visible cursor, one moving panel at a time.
+   The Swap panel demo (deck-swap-*) shares the clock too but is
+   deliberately CURSOR-LESS ambient motion (self-running route sim, active
+   17–37), so it is allowed to overlap the cursor windows. */
+
+.deck-nest-w {
+  outline: 2px solid hsl(var(--primary) / 0.45); /* arrange-mode chrome */
+  outline-offset: 2px;
+}
+
+/* No `paint` containment here: the arrange-mode outlines render 4px
+   OUTSIDE each widget (2px offset + 2px width), and edge widgets sit on
+   the board's edges — paint containment visibly amputates their gold. */
+.deck-nest-board {
+  contain: layout style;
+}
+
+/* Cursor + placeholder only exist while the loop runs. */
+.deck-nest-cursor,
+.deck-nest-ph {
+  opacity: 0;
+}
+
+.deck-nest-ph {
+  background: hsl(var(--primary) / 0.18);
+  border: 2px dashed hsl(var(--primary) / 0.55);
+}
+
+@keyframes deck-nest-cursor {
+  0% { left: 50%; top: 90%; transform: scale(1); opacity: 0; }
+  2.5% { opacity: 1; }
+  7% { left: 81%; top: 42%; transform: scale(1); }
+  8% { transform: scale(0.82); }
+  8.5% { left: 81%; top: 42%; transform: scale(0.9); animation-timing-function: linear; }
+  19% { left: 81%; top: 13%; transform: scale(0.9); }
+  20.5% { transform: scale(1); }
+  28.5% { left: 81%; top: 13%; }
+  34% { left: 59%; top: 58%; transform: scale(1); }
+  35.5% { transform: scale(0.82); }
+  36% { left: 59%; top: 58%; transform: scale(0.9); animation-timing-function: linear; }
+  50% { left: 59%; top: 75%; transform: scale(0.9); }
+  51.5% { transform: scale(1); }
+  57.5% { left: 59%; top: 75%; }
+  62.5% { left: calc(100% - 150px); top: 8px; transform: scale(1); }
+  63.5% { transform: scale(0.82); }
+  64.5% { left: calc(100% - 150px); top: 8px; transform: scale(1); }
+  73% { left: 50%; top: 90%; }
+  75.5% { opacity: 0; }
+  100% { left: 50%; top: 90%; opacity: 0; }
+}
+
+/* The dragged widget (right-bottom slot → top of its column). */
+@keyframes deck-nest-drag {
+  0%, 7% { top: 34%; box-shadow: none; outline-color: hsl(var(--primary) / 0.45); z-index: 10; }
+  8.5% {
+    top: 34%;
+    box-shadow: 0 10px 28px -6px hsl(0 0% 0% / 0.55);
+    outline-color: hsl(var(--primary) / 0.85);
+    z-index: 40;
+    animation-timing-function: linear;
+  }
+  19% { top: 2.2%; box-shadow: 0 10px 28px -6px hsl(0 0% 0% / 0.55); animation-timing-function: ease-out; }
+  20% { top: 0%; outline-color: hsl(var(--primary) / 0.85); z-index: 40; }
+  20.5% { box-shadow: none; outline-color: hsl(var(--primary) / 0.45); z-index: 10; }
+  64.5% { top: 0%; z-index: 10; }
+  67.5% { top: 34%; }
+  100% { top: 34%; box-shadow: none; outline-color: hsl(var(--primary) / 0.45); z-index: 10; }
+}
+
+/* Riser — reflows down mid-drag, rides above drag on the reset crossing. */
+@keyframes deck-nest-riser {
+  0%, 13% { top: 0%; }
+  15% { top: 66%; }
+  64.5% { top: 66%; }
+  67.5% { top: 0%; }
+  100% { top: 0%; }
+}
+
+/* Grow — stretches under the SE handle, snaps to grid on release. */
+@keyframes deck-nest-grow {
+  0%, 36% { height: 55%; outline-color: hsl(var(--primary) / 0.45); z-index: 10; }
+  36.1% { outline-color: hsl(var(--primary) / 0.85); z-index: 30; animation-timing-function: linear; }
+  50% { height: 73%; outline-color: hsl(var(--primary) / 0.85); z-index: 30; }
+  51% { height: 75%; }
+  51.5% { outline-color: hsl(var(--primary) / 0.45); z-index: 10; }
+  64.5% { height: 75%; }
+  67.5% { height: 55%; }
+  100% { height: 55%; outline-color: hsl(var(--primary) / 0.45); z-index: 10; }
+}
+
+/* Shift — pushed below the fold while grow is tall. */
+@keyframes deck-nest-shift {
+  0%, 44% { top: 57%; }
+  46% { top: 79%; }
+  64.5% { top: 79%; }
+  67.5% { top: 57%; }
+  100% { top: 57%; }
+}
+
+/* Drop placeholder — teleports between slots while invisible. */
+@keyframes deck-nest-ph {
+  0%, 7% { left: 62%; top: 34%; width: 38%; height: 64%; opacity: 0; }
+  8.5% { opacity: 1; }
+  13.9% { top: 34%; }
+  14.2% { top: 0%; }
+  19.5% { opacity: 1; }
+  20.5% { left: 62%; top: 0%; width: 38%; height: 64%; opacity: 0; }
+  29% { left: 0%; top: 0%; width: 60%; height: 55%; opacity: 0; }
+  36% { opacity: 1; }
+  42.9% { height: 55%; }
+  43.2% { height: 75%; }
+  50.5% { left: 0%; top: 0%; width: 60%; height: 75%; opacity: 1; }
+  51.5% { opacity: 0; }
+  60% { left: 62%; top: 34%; width: 38%; height: 64%; opacity: 0; }
+  100% { left: 62%; top: 34%; width: 38%; height: 64%; opacity: 0; }
+}
+
+/* RESET VIEW chip acknowledges the click. */
+@keyframes deck-nest-reset {
+  0%, 63% { background: transparent; border-color: hsl(var(--border)); }
+  64% { background: hsl(var(--primary) / 0.15); border-color: hsl(var(--primary) / 0.5); }
+  66.5% { background: transparent; border-color: hsl(var(--border)); }
+  100% { background: transparent; border-color: hsl(var(--border)); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .deck-nest-cursor { animation: deck-nest-cursor 11s ease-in-out infinite; }
+  .deck-nest-ph { animation: deck-nest-ph 11s ease-in-out infinite; }
+  .deck-nest-drag { animation: deck-nest-drag 11s ease-in-out infinite; }
+  .deck-nest-riser { animation: deck-nest-riser 11s ease-in-out infinite; }
+  .deck-nest-grow { animation: deck-nest-grow 11s ease-in-out infinite; }
+  .deck-nest-shift { animation: deck-nest-shift 11s ease-in-out infinite; }
+  .deck-nest-reset { animation: deck-nest-reset 11s linear infinite; }
+}
+
+/* ── Nest Maps deck demo (landing hero panel) ───────────────────────────
+   Re-enacts the real /nestmaps flow: select the deployer → NodeDetails
+   card pops → click Expand → four linked wallets bloom out of the
+   deployer along drawing edges. Runs on the SAME 11s clock as deck-nest-*
+   (see the shared-clock note above). Timeline:
+
+     0–53   EXPANDED HOLD (loop rest pose: ring + card + wallets visible;
+            this is also the reduced-motion static pose)
+     53–56  quiet retract — wallets shrink into the deployer, edges
+            undraw, ring + card fade (inside nest's settled-C hold)
+     75.5–79  cursor fades in bottom-right, glides to the deployer
+     79.5–80.5  click → selection ring pops
+     81–82.5  NodeDetails card pops in
+     82.5–85  cursor to the card's Expand button
+     85.5–86.5  click → button flashes
+     86.5–92  edges draw, wallets bloom staggered (n1…n4)
+     88–95.5  cursor drifts off and fades
+     96–100  expanded hold into the wrap
+
+   Expansion nodes carry --dx/--dy (offset from the deployer) and edges
+   carry --len (their own length) as inline CSS vars; the keyframes below
+   read them so one rule serves every node/edge. */
+
+.deck-maps-cursor {
+  opacity: 0;
+}
+
+.deck-maps-ring,
+.deck-maps-node {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@keyframes deck-maps-cursor {
+  0%, 74% { left: 72%; top: 84%; opacity: 0; transform: scale(1); }
+  75.5% { left: 72%; top: 84%; opacity: 1; }
+  79% { left: 50%; top: 52%; }
+  79.5% { transform: scale(0.82); }
+  80.5% { transform: scale(1); }
+  82.5% { left: 50%; top: 52%; }
+  85% { left: 75%; top: 33%; }
+  85.5% { transform: scale(0.82); }
+  86.5% { transform: scale(1); }
+  88% { left: 75%; top: 33%; }
+  93% { left: 60%; top: 75%; opacity: 1; }
+  95.5% { opacity: 0; }
+  100% { left: 60%; top: 75%; opacity: 0; }
+}
+
+@keyframes deck-maps-ring {
+  0% { opacity: 0.9; transform: scale(1); }
+  53% { opacity: 0.9; }
+  55.5% { opacity: 0; transform: scale(1); }
+  80.5% { opacity: 0; transform: scale(1.25); }
+  82% { opacity: 0.9; transform: scale(1); }
+  100% { opacity: 0.9; transform: scale(1); }
+}
+
+@keyframes deck-maps-card {
+  0% { opacity: 1; transform: translateY(0); }
+  53% { opacity: 1; transform: translateY(0); }
+  55% { opacity: 0; transform: translateY(3px); }
+  81% { opacity: 0; transform: translateY(3px); }
+  82.5% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes deck-maps-expand {
+  0%, 85.5% { background: hsl(var(--background) / 0.6); border-color: hsl(var(--border)); }
+  86.2% { background: hsl(var(--primary) / 0.2); border-color: hsl(var(--primary) / 0.6); }
+  88.5% { background: hsl(var(--background) / 0.6); border-color: hsl(var(--border)); }
+  100% { background: hsl(var(--background) / 0.6); border-color: hsl(var(--border)); }
+}
+
+@keyframes deck-maps-edge {
+  0% { stroke-dashoffset: 0; }
+  53% { stroke-dashoffset: 0; }
+  56% { stroke-dashoffset: var(--len); }
+  86.5% { stroke-dashoffset: var(--len); }
+  90.5% { stroke-dashoffset: 0; }
+  100% { stroke-dashoffset: 0; }
+}
+
+@keyframes deck-maps-n1 {
+  0%, 53% { transform: none; opacity: 1; }
+  56% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; }
+  87% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; animation-timing-function: cubic-bezier(0.34, 1.3, 0.64, 1); }
+  89% { transform: none; opacity: 1; }
+  100% { transform: none; opacity: 1; }
+}
+
+@keyframes deck-maps-n2 {
+  0%, 53% { transform: none; opacity: 1; }
+  56% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; }
+  88% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; animation-timing-function: cubic-bezier(0.34, 1.3, 0.64, 1); }
+  90% { transform: none; opacity: 1; }
+  100% { transform: none; opacity: 1; }
+}
+
+@keyframes deck-maps-n3 {
+  0%, 53% { transform: none; opacity: 1; }
+  56% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; }
+  89% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; animation-timing-function: cubic-bezier(0.34, 1.3, 0.64, 1); }
+  91% { transform: none; opacity: 1; }
+  100% { transform: none; opacity: 1; }
+}
+
+@keyframes deck-maps-n4 {
+  0%, 53% { transform: none; opacity: 1; }
+  56% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; }
+  90% { transform: translate(var(--dx), var(--dy)) scale(0.15); opacity: 0; animation-timing-function: cubic-bezier(0.34, 1.3, 0.64, 1); }
+  92% { transform: none; opacity: 1; }
+  100% { transform: none; opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .deck-maps-cursor { animation: deck-maps-cursor 11s ease-in-out infinite; }
+  .deck-maps-ring { animation: deck-maps-ring 11s ease-in-out infinite; }
+  .deck-maps-card { animation: deck-maps-card 11s ease-in-out infinite; }
+  .deck-maps-expand { animation: deck-maps-expand 11s linear infinite; }
+  .deck-maps-edge { animation: deck-maps-edge 11s ease-in-out infinite; }
+  .deck-maps-n1 { animation: deck-maps-n1 11s ease-in-out infinite; }
+  .deck-maps-n2 { animation: deck-maps-n2 11s ease-in-out infinite; }
+  .deck-maps-n3 { animation: deck-maps-n3 11s ease-in-out infinite; }
+  .deck-maps-n4 { animation: deck-maps-n4 11s ease-in-out infinite; }
+}
+
+/* ── Swap deck demo (landing hero panel) ────────────────────────────────
+   The route sim re-quoting itself, cursor-less, on the shared 11s clock
+   (see the shared-clock note in the deck-nest section). Timeline:
+
+     0–17     HOLD fully simulated state (loop rest + reduced-motion pose)
+     17–19    clear — receive/routes/details fade, pay value backspaces
+     19.5–23.5  pay amount types out (7ch, steps(7), caret solid)
+     24–28.5  route quotes stagger in (r1 24 · r2 25.5 · r3 27), neutral
+     29–30.5  BEST lands on the NestSwap row (highlight + badge pop)
+     31–36.5  receive fills, details stagger in, the ✓ pops
+     37–100   hold into the wrap */
+
+.deck-swap-best-row {
+  box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+}
+
+.deck-swap-caret {
+  opacity: 0;
+}
+
+@keyframes deck-swap-pay-val {
+  0% { width: 7ch; }
+  17% { width: 7ch; animation-timing-function: steps(7); }
+  19% { width: 0ch; }
+  19.5% { width: 0ch; animation-timing-function: steps(7); }
+  23.5% { width: 7ch; }
+  100% { width: 7ch; }
+}
+
+@keyframes deck-swap-caret {
+  0%, 16.5% { opacity: 0; }
+  17% { opacity: 1; }
+  24% { opacity: 1; }
+  25% { opacity: 0; }
+  100% { opacity: 0; }
+}
+
+@keyframes deck-swap-recv-val {
+  0% { opacity: 1; }
+  17% { opacity: 1; }
+  19% { opacity: 0; }
+  31% { opacity: 0; }
+  32.5% { opacity: 1; }
+  100% { opacity: 1; }
+}
+
+@keyframes deck-swap-r1 {
+  0%, 17% { opacity: 1; transform: translateY(0); }
+  19% { opacity: 0; transform: translateY(2px); }
+  24% { opacity: 0; transform: translateY(2px); }
+  25.5% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes deck-swap-r2 {
+  0%, 17% { opacity: 1; transform: translateY(0); }
+  19% { opacity: 0; transform: translateY(2px); }
+  25.5% { opacity: 0; transform: translateY(2px); }
+  27% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes deck-swap-r3 {
+  0%, 17% { opacity: 1; transform: translateY(0); }
+  19% { opacity: 0; transform: translateY(2px); }
+  27% { opacity: 0; transform: translateY(2px); }
+  28.5% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+/* The winning row starts neutral and gets its gold on the BEST beat. */
+@keyframes deck-swap-best-row {
+  0%, 17% {
+    border-color: hsl(var(--primary) / 0.4);
+    background: hsl(var(--primary) / 0.05);
+    box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+  }
+  19% {
+    border-color: transparent;
+    background: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+  29% {
+    border-color: transparent;
+    background: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+  30.5% {
+    border-color: hsl(var(--primary) / 0.4);
+    background: hsl(var(--primary) / 0.05);
+    box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+  }
+  100% {
+    border-color: hsl(var(--primary) / 0.4);
+    background: hsl(var(--primary) / 0.05);
+    box-shadow: 0 0 0 1px hsl(var(--primary) / 0.3);
+  }
+}
+
+@keyframes deck-swap-best {
+  0%, 17% { opacity: 1; transform: scale(1); }
+  19% { opacity: 0; transform: scale(0.6); }
+  29.5% { opacity: 0; transform: scale(0.6); animation-timing-function: cubic-bezier(0.34, 1.4, 0.64, 1); }
+  30.5% { opacity: 1; transform: scale(1); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes deck-swap-d1 {
+  0%, 17% { opacity: 1; }
+  19% { opacity: 0; }
+  32.5% { opacity: 0; }
+  33.5% { opacity: 1; }
+  100% { opacity: 1; }
+}
+
+@keyframes deck-swap-d2 {
+  0%, 17% { opacity: 1; }
+  19% { opacity: 0; }
+  33.5% { opacity: 0; }
+  34.5% { opacity: 1; }
+  100% { opacity: 1; }
+}
+
+@keyframes deck-swap-d3 {
+  0%, 17% { opacity: 1; }
+  19% { opacity: 0; }
+  34.5% { opacity: 0; }
+  35.5% { opacity: 1; }
+  100% { opacity: 1; }
+}
+
+@keyframes deck-swap-check {
+  0%, 19% { transform: scale(1); }
+  20% { transform: scale(0.4); }
+  35% { transform: scale(0.4); animation-timing-function: cubic-bezier(0.34, 1.5, 0.64, 1); }
+  36.5% { transform: scale(1); }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .deck-swap-pay-val { animation: deck-swap-pay-val 11s linear infinite; }
+  .deck-swap-caret { animation: deck-swap-caret 11s linear infinite; }
+  .deck-swap-recv-val { animation: deck-swap-recv-val 11s ease-in-out infinite; }
+  .deck-swap-r1 { animation: deck-swap-r1 11s ease-in-out infinite; }
+  .deck-swap-r2 { animation: deck-swap-r2 11s ease-in-out infinite; }
+  .deck-swap-r3 { animation: deck-swap-r3 11s ease-in-out infinite; }
+  /* Row 1 carries BOTH classes; a lone `animation:` here would cancel its
+     deck-swap-r1 stagger (last declaration wins the shorthand), so this
+     rule composes the two — they drive disjoint properties. */
+  .deck-swap-best-row {
+    animation:
+      deck-swap-r1 11s ease-in-out infinite,
+      deck-swap-best-row 11s ease-in-out infinite;
+  }
+  .deck-swap-best { animation: deck-swap-best 11s ease-in-out infinite; }
+  .deck-swap-d1 { animation: deck-swap-d1 11s ease-in-out infinite; }
+  .deck-swap-d2 { animation: deck-swap-d2 11s ease-in-out infinite; }
+  .deck-swap-d3 { animation: deck-swap-d3 11s ease-in-out infinite; }
+  .deck-swap-check { animation: deck-swap-check 11s ease-in-out infinite; }
 }

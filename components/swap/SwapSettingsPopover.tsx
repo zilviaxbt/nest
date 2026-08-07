@@ -71,7 +71,7 @@ export function SwapSettingsPopover({
           id={panelId}
           role="dialog"
           aria-label="Transaction settings"
-          className="absolute right-0 top-full z-20 mt-2 w-64 rounded-2xl border border-border bg-card p-4 shadow-2xl"
+          className="absolute right-0 top-full z-20 mt-2 w-64 rounded-md border border-border bg-card p-4 shadow-2xl"
         >
           <p className="mb-2 text-[13px] font-semibold text-foreground">Max slippage</p>
           <div className="flex items-center gap-2">
