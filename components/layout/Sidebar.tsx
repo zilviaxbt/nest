@@ -272,31 +272,52 @@ function setSidebarWidthVar(pinned: boolean) {
 }
 
 /**
- * The Nest badge, pinned to the shell's top-left corner above the expand
+ * The Nest mark, pinned to the shell's top-left corner above the expand
  * control (owner placement, 2026-08-07). It rides the SAME row geometry as
  * every nav item — mx-2 + px-2 + a 16px icon slot — so the mark's center
- * lands on the rail's 24px axis in both rail and expanded modes; the badge
+ * lands on the rail's 24px axis in both rail and expanded modes; the mark
  * simply overflows that slot symmetrically. Rendered in the pre-mount shell
  * too (static markup, no state) so the corner never pops in.
+ *
+ * SIZE IS DELIBERATE (owner: as large as possible without widening the rail):
+ * 40px inside the 48px rail leaves a 4px breath either side, and the source
+ * PNG is pre-cropped to the glyph's own ink bounds so those 40px are all
+ * mark — no transparent canvas margin eating the space. NO rounding: this
+ * is a bare swirl, not a disc, and a radius would shave its outer strokes.
+ * The -ml-3 pulls the 40px mark back onto the rail's 24px icon axis, since
+ * the row's own padding would otherwise start it at 16px.
+ *
+ * The wordmark rides out with the panel: Satoshi (the UI sans — never Clash,
+ * which is leashed), in --primary so it re-inks with the theme, fading on the
+ * SAME opacity-only transition as every nav label so the rail's geometry
+ * never shifts mid-slide.
  */
-function RailBrand() {
+function RailBrand({ expanded }: { expanded: boolean }) {
   return (
     <Link
       href="/"
       title="Nest home"
       aria-label="Nest home"
-      className="mx-2 flex h-8 shrink-0 items-center rounded px-2 transition-opacity duration-150 hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      className="mx-2 flex h-10 shrink-0 items-center gap-2 rounded px-2 transition-opacity duration-150 hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
     >
-      <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+      <span className="-ml-3 flex h-10 w-10 shrink-0 items-center justify-center">
         {/* eslint-disable-next-line @next/next/no-img-element -- local static
-            badge; the optimizer buys nothing for a 28px chrome asset */}
+            mark; the optimizer buys nothing for a 40px chrome asset */}
         <img
-          src="/brand/nest-mark-64.png"
+          src="/brand/nest-glyph-128.png"
           alt="Nest"
-          width={28}
-          height={28}
-          className="h-7 w-7 max-w-none shrink-0 rounded-full"
+          width={40}
+          height={40}
+          className="h-10 w-10 max-w-none shrink-0"
         />
+      </span>
+      <span
+        aria-hidden
+        className={`font-sans text-[20px] font-semibold leading-none tracking-tight text-primary whitespace-nowrap transition-opacity duration-200 ${
+          expanded ? "opacity-100" : "opacity-0"
+        }`}
+      >
+        nest
       </span>
     </Link>
   );
@@ -405,7 +426,7 @@ export function Sidebar() {
   if (!mounted) {
     return (
       <aside className="fixed left-0 top-0 z-40 hidden md:flex h-screen w-12 flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 overflow-x-hidden overflow-y-auto scrollbar-none">
-        <RailBrand />
+        <RailBrand expanded={false} />
       </aside>
     );
   }
@@ -426,7 +447,7 @@ export function Sidebar() {
         expanded ? "w-52" : "w-12"
       }`}
     >
-      <RailBrand />
+      <RailBrand expanded={expanded} />
 
       <button
         type="button"

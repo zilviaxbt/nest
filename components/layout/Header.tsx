@@ -437,13 +437,13 @@ export function Header() {
             className="shrink-0 transition-opacity hover:opacity-85 md:hidden"
           >
             {/* eslint-disable-next-line @next/next/no-img-element -- local
-                static badge; avoids the optimizer for a 28px chrome asset */}
+                static mark; avoids the optimizer for a 28px chrome asset */}
             <img
-              src="/brand/nest-mark-64.png"
+              src="/brand/nest-glyph-128.png"
               alt="Nest"
               width={28}
               height={28}
-              className="h-7 w-7 rounded-full"
+              className="h-7 w-7"
             />
           </Link>
           {crumb ? (
