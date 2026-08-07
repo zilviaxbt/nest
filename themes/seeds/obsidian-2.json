@@ -1,0 +1,24 @@
+{
+  "id": "obsidian-2",
+  "label": "Obsidian 2",
+  "description": "Obsidian's machined grays, lifted a step and struck with signal orange. Owner palette: #FF9800 · #808080 · #464646 · #323232 · #1A1A1A.",
+  "seeds": {
+    "bg": "0 0% 10%",
+    "brand": "36 100% 50%",
+    "fg": "0 0% 90%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "heat": {
+      "value": "22 92% 54%",
+      "reason": "orange-brand theme: the guard would slide heat to 32° (4° from brand — indistinguishable). Pinned to the default ember instead — the pending-chip orange the owner asked for; 14° + S/L split from brand keeps them distinct"
+    }
+  },
+  "pair": null
+}

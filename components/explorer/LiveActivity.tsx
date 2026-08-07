@@ -59,9 +59,13 @@ export function LiveActivity({ initial, nativeSymbol = "ETH" }: { initial: TxSum
         lastFetchMs = Date.now();
         const items = data.items as TxSummary[];
         const fresh = items.filter((t) => !knownHashes.current.has(t.hash));
+        // A payload with ZERO overlap is a resync (lagging indexer, cursor
+        // jump), not fifteen new transactions — flashing the whole panel
+        // reads as an alarm. Only incremental arrivals spark.
+        const isResync = fresh.length === items.length && items.length > 1;
         knownHashes.current = new Set(items.map((t) => t.hash));
         setTxs(items);
-        if (fresh.length) {
+        if (fresh.length && !isResync) {
           setFlashing((prev) => {
             const next = new Set(prev);
             for (const t of fresh) next.add(t.hash);

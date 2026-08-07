@@ -137,6 +137,12 @@ export const THEMES: Theme[] = [
     pair: "midnight-amber",
     swatch: { bg: "#faf8f5", accent: "#be7a04" },
   },
+  {
+    id: "obsidian-2",
+    label: "Obsidian 2",
+    description: "Obsidian's machined grays, lifted a step and struck with signal orange. Owner palette: #FF9800 · #808080 · #464646 · #323232 · #1A1A1A.",
+    swatch: { bg: "#1a1a1a", accent: "#ff9900" },
+  },
 ];
 // @themes:registry:end
 
@@ -243,6 +249,7 @@ export const CORE_SHELF_IDS = [
   "outrun",
   "vault",
   "obsidian",
+  "obsidian-2",
 ] as const;
 
 export interface ThemeShelf {

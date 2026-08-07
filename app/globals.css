@@ -687,6 +687,46 @@
     --chart-6: 330 75% 60%;
   }
   /* @theme:daybreak:end */
+
+  /* @theme:obsidian-2:begin */
+  /* GENERATED from themes/seeds/obsidian-2.json — do not hand-edit. Regenerate: npm run themes */
+  [data-theme="obsidian-2"] {
+    --background: 0 0% 10%;
+    --foreground: 0 0% 90%;
+    --card: 44 0% 11.9%;
+    --card-foreground: 0 0% 90%;
+    --popover: 44 0% 13.6%;
+    --popover-foreground: 0 0% 90%;
+    --primary: 36 100% 50%;
+    --primary-foreground: 19 100% 1.8%;
+    --secondary: 44 0% 15.9%;
+    --secondary-foreground: 0 0% 90%;
+    --muted: 44 0% 14.2%;
+    --muted-foreground: 44 0% 56.6%;
+    --accent: 44 0% 15.9%;
+    --accent-foreground: 0 0% 90%;
+    --destructive: 356 84% 58%; /* negative family, own token */
+    --success: 142 71% 45%;
+    --border: 44 0% 18%;
+    --input: 44 0% 15.2%;
+    --ring: 36 100% 50%;
+    --sidebar: 44 0% 11%;
+    --gold: 36 100% 50%;
+    --graph-edge: 44 0% 43.5%;
+    --positive: 152 72% 46%;
+    --positive-text: 147 58% 56.8%;
+    --negative: 356 84% 58%;
+    --negative-text: 359 87.2% 65.4%;
+    --heat: 22 92% 54%; /* override: orange-brand theme: the guard would slide heat to 32° (4° from brand — indistinguishable). Pinned to the default ember instead — the pending-chip orange the owner asked for; 14° + S/L split from brand keeps them distinct */
+    --spark: 36 100% 50%;
+    --chart-1: var(--primary);
+    --chart-2: var(--graph-edge);
+    --chart-3: 199 80% 55%;
+    --chart-4: 280 65% 62%;
+    --chart-5: 75 90% 55%;
+    --chart-6: 330 75% 60%;
+  }
+  /* @theme:obsidian-2:end */
 }
 
 @layer base {
