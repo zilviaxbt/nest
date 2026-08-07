@@ -153,27 +153,28 @@ export function GraphCanvas() {
 
   return (
     <div className="relative h-full w-full nest-graph-canvas overflow-hidden">
+      {/* Canvas ground — derived from theme tokens so every theme re-reads it */}
       <div
         aria-hidden
         className="pointer-events-none absolute inset-0 z-0"
         style={{
           background:
-            "radial-gradient(ellipse 70% 55% at 50% 45%, hsl(210 40% 12% / 0.45) 0%, transparent 70%)," +
-            "linear-gradient(180deg, hsl(222 40% 4%) 0%, hsl(225 35% 6%) 100%)",
+            "radial-gradient(ellipse 70% 55% at 50% 45%, hsl(var(--muted) / 0.45) 0%, transparent 70%)," +
+            "linear-gradient(180deg, hsl(var(--background)) 0%, hsl(var(--card)) 100%)",
         }}
       />
 
       {loading && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center bg-[hsl(222_40%_4%/0.55)] backdrop-blur-sm">
+        <div className="absolute inset-0 z-10 flex items-center justify-center bg-background/55">
           <div className="flex flex-col items-center gap-3">
-            <div className="h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
-            <p className="text-xs text-white/50">Loading graph…</p>
+            <div className="h-8 w-8 motion-safe:animate-spin rounded-full border-2 border-primary border-t-transparent" />
+            <p className="text-xs text-muted-foreground">Loading graph…</p>
           </div>
         </div>
       )}
 
       {!loading && !graph && (
-        <div className="absolute inset-0 z-[5] flex items-center justify-center text-sm text-white/40">
+        <div className="absolute inset-0 z-[5] flex items-center justify-center text-sm text-muted-foreground">
           Search an address or contract to begin investigation
         </div>
       )}
@@ -203,24 +204,26 @@ export function GraphCanvas() {
             type: MarkerType.ArrowClosed,
             width: 14,
             height: 14,
-            color: "#64748b",
+            color: "hsl(var(--graph-edge))",
           },
         }}
       >
         <FitViewOnStructure structureKey={structureKey} fittedKeyRef={fittedKeyRef} />
-        <Background gap={28} size={1} color="hsl(215 20% 18% / 0.45)" />
+        <Background gap={28} size={1} color="hsl(var(--border) / 0.45)" />
+        {/* Container chrome only — button skins come from the react-flow
+            token overrides in globals.css. */}
         <Controls
           showInteractive={false}
           position="bottom-right"
-          className="!m-3 !overflow-hidden !rounded-xl !border !border-white/10 !bg-[hsl(222_28%_8%/0.9)] !shadow-xl [&>button]:!border-white/10 [&>button]:!bg-transparent [&>button]:!fill-white/60"
+          className="!m-3 !overflow-hidden !rounded-lg !border !border-border !bg-card !shadow-none"
         />
         <MiniMap
           nodeColor={(n) => (n.data as { color?: string }).color ?? NODE_COLORS.unknown}
-          maskColor="hsl(222 40% 4% / 0.88)"
+          maskColor="hsl(var(--background) / 0.88)"
           position="bottom-left"
           pannable
           zoomable
-          className="!m-3 !overflow-hidden !rounded-xl !border !border-white/10 !bg-[hsl(222_28%_8%/0.85)]"
+          className="!m-3 !overflow-hidden"
         />
       </ReactFlow>
 

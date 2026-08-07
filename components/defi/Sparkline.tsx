@@ -96,36 +96,46 @@ export function Sparkline({
   const pad = 2;
   const innerW = width - pad * 2;
   const innerH = height - pad * 2;
-  const d = points
-    .map((v, i) => {
-      const x = pad + (i / (points.length - 1)) * innerW;
-      const y = pad + (1 - (v - min) / span) * innerH;
-      return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
-    })
+  const xy = points.map((v, i) => ({
+    x: pad + (i / (points.length - 1)) * innerW,
+    y: pad + (1 - (v - min) / span) * innerH,
+  }));
+  const d = xy
+    .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
     .join(" ");
+  const last = xy[xy.length - 1];
 
-  const stroke =
+  // Data-viz rules: stroke color = direction of the visible window via the
+  // market tokens (never raw literals); 1.5px stroke; 3px terminal dot at
+  // the last point, no halo; no fill below 40px height.
+  const toneClass =
     positive == null
-      ? "currentColor"
+      ? "text-muted-foreground/50"
       : positive
-        ? "rgb(34 197 94)"
-        : "rgb(239 68 68)";
+        ? "text-positive"
+        : "text-negative";
 
   return (
     <svg
       width={width}
       height={height}
       viewBox={`0 0 ${width} ${height}`}
-      className={positive == null ? "text-muted-foreground/50" : undefined}
+      className={toneClass}
       aria-hidden
     >
       <path
         d={d}
         fill="none"
-        stroke={stroke}
-        strokeWidth="1.75"
+        stroke="currentColor"
+        strokeWidth="1.5"
         strokeLinecap="round"
         strokeLinejoin="round"
+      />
+      <circle
+        cx={last.x.toFixed(1)}
+        cy={last.y.toFixed(1)}
+        r="1.5"
+        fill="currentColor"
       />
     </svg>
   );

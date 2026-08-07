@@ -10,12 +10,20 @@ export default async function BlocksPage({ searchParams }: { searchParams: Promi
   const cursorNum = cursor ? Number(cursor) : undefined;
   const data = await explorerClient.listBlocks(25, Number.isFinite(cursorNum) ? cursorNum : undefined);
 
-  if (!data) return <ErrorState />;
+  if (!data) {
+    return (
+      <div className="page-enter">
+        <ErrorState />
+      </div>
+    );
+  }
 
   return (
-    <SectionCard title="Blocks">
-      <BlockTable blocks={data.items} nativeSymbol={NATIVE_SYMBOL} />
-      <CursorPager basePath="/explorer/blocks" nextCursor={data.cursor} />
-    </SectionCard>
+    <div className="page-enter">
+      <SectionCard title="Blocks">
+        <BlockTable blocks={data.items} nativeSymbol={NATIVE_SYMBOL} />
+        <CursorPager basePath="/explorer/blocks" nextCursor={data.cursor} />
+      </SectionCard>
+    </div>
   );
 }

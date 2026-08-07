@@ -16,10 +16,13 @@ export function TokenSymbolMenu({
   address,
   symbol,
   className,
+  mono = false,
 }: {
   address: string;
   symbol: string;
   className?: string;
+  /** True when `symbol` is a shortened address — addresses stay mono. */
+  mono?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -60,7 +63,10 @@ export function TokenSymbolMenu({
           setOpen((v) => !v);
         }}
         onMouseDown={(e) => e.stopPropagation()}
-        className="font-sans text-sm transition-colors hover:text-primary"
+        className={cn(
+          "transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+          mono ? "font-mono" : "font-sans",
+        )}
       >
         {symbol}
       </Link>
@@ -68,7 +74,7 @@ export function TokenSymbolMenu({
         <div
           id={menuId}
           role="menu"
-          className="absolute right-0 top-full z-50 mt-1 min-w-[148px] overflow-hidden rounded-lg border border-border bg-card p-1 shadow-xl"
+          className="animate-dropdown-in absolute right-0 top-full z-50 mt-1 min-w-[148px] overflow-hidden rounded border border-border bg-popover p-1"
           onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
@@ -79,7 +85,7 @@ export function TokenSymbolMenu({
               e.stopPropagation();
               setOpen(false);
             }}
-            className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-muted"
+            className="flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <Info className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             View info
@@ -91,7 +97,7 @@ export function TokenSymbolMenu({
               e.stopPropagation();
               setOpen(false);
             }}
-            className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-muted"
+            className="flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <BarChart2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             View chart
@@ -104,7 +110,7 @@ export function TokenSymbolMenu({
                 e.stopPropagation();
                 setOpen(false);
               }}
-              className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-muted"
+              className="flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               <Share2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               View Maps

@@ -5,6 +5,7 @@ import type { Trade } from "@/lib/types";
 import { tokenDisplayName } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
+import { MINUS } from "@/lib/market-format";
 
 export const FLOW_WINDOWS = [
   { ms: 10_000, label: "10S" },
@@ -31,7 +32,10 @@ function filterTradesByWindow(trades: Trade[], windowMs: FlowWindowMs): Trade[] 
 }
 
 /**
- * Buy/sell pressure bar over a selectable time window.
+ * Buy/sell pressure bar over a selectable time window (Aurora grammar:
+ * market voice in .num + positive/negative tokens; the bar itself is the
+ * depth convention — bid side in positive over a negative track. Data
+ * updates SNAP — width carries information, so it never eases).
  *
  * Used both on the Live Feed (all pools) and on the pair detail page scoped to a
  * single token's swaps. When `reversed` is provided, buy/sell classification
@@ -84,16 +88,15 @@ export function SwapFlowBar({
   const flowLabel = FLOW_WINDOWS.find((w) => w.ms === windowMs)?.label ?? "10S";
 
   return (
-    <div className={`rounded-lg border border-border/40 bg-card/40 px-4 py-3 ${className}`}>
+    <div className={`rounded border border-border bg-card px-4 py-3 ${className}`}>
       {/* Compact stats row */}
-      <div className="flex items-center justify-between mb-2">
+      <div className="mb-2 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground/50 uppercase tracking-wider font-medium">
-              {flowLabel} Flow
-            </span>
+            <span className="terminal-title">{flowLabel} flow</span>
+            {/* Control-level segmented control per the component grammar. */}
             <div
-              className="flex items-center gap-0.5 rounded-md bg-white/[0.03] border border-border/40 p-0.5"
+              className="inline-flex items-center rounded border border-border p-0.5"
               role="tablist"
               aria-label="Flow time window"
             >
@@ -106,10 +109,10 @@ export function SwapFlowBar({
                     role="tab"
                     aria-selected={active}
                     onClick={() => onWindowChange(w.ms)}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                    className={`num h-6 rounded px-1.5 text-[10px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                       active
-                        ? "bg-white/10 text-foreground"
-                        : "text-muted-foreground/50 hover:text-muted-foreground"
+                        ? "bg-secondary text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
                     }`}
                   >
                     {w.label}
@@ -119,32 +122,32 @@ export function SwapFlowBar({
             </div>
           </div>
           <span className="flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-green-400" />
-            <span className="text-xs font-semibold text-green-400 tabular-nums">{formatUsdCompactCents(stats.buyVol)}</span>
-            <span className="text-[9px] text-muted-foreground/40 tabular-nums">({stats.buys})</span>
+            <span className="h-1.5 w-1.5 rounded-full bg-positive" aria-hidden />
+            <span className="num text-xs font-semibold text-positive-text">{formatUsdCompactCents(stats.buyVol)}</span>
+            <span className="num text-[9px] text-muted-foreground/60">({stats.buys})</span>
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-red-400" />
-            <span className="text-xs font-semibold text-red-400 tabular-nums">{formatUsdCompactCents(stats.sellVol)}</span>
-            <span className="text-[9px] text-muted-foreground/40 tabular-nums">({stats.sells})</span>
+            <span className="h-1.5 w-1.5 rounded-full bg-negative" aria-hidden />
+            <span className="num text-xs font-semibold text-negative-text">{formatUsdCompactCents(stats.sellVol)}</span>
+            <span className="num text-[9px] text-muted-foreground/60">({stats.sells})</span>
           </span>
         </div>
-        <span className={`text-[10px] font-bold tabular-nums ${netFlow >= 0 ? "text-green-400" : "text-red-400"}`}>
-          Net: {netFlow >= 0 ? "+" : "-"}{formatUsdCompactCents(Math.abs(netFlow))}
+        <span className={`num text-[10px] font-semibold ${netFlow >= 0 ? "text-positive-text" : "text-negative-text"}`}>
+          Net {netFlow >= 0 ? "+" : MINUS}{formatUsdCompactCents(Math.abs(netFlow))}
         </span>
       </div>
 
-      {/* Pressure bar */}
-      <div className="relative h-2 rounded-full overflow-hidden bg-red-500/20">
+      {/* Pressure bar — depth convention: bid side positive over a negative track. */}
+      <div className="relative h-2 overflow-hidden rounded bg-negative/25">
         <div
-          className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-green-500 to-green-400 transition-all duration-700"
+          className="absolute inset-y-0 left-0 bg-positive/60"
           style={{ width: `${buyPct}%` }}
         />
       </div>
-      <div className="flex items-center justify-between mt-1">
-        <span className="text-[9px] text-green-400/50 tabular-nums">{buyPct.toFixed(0)}% buys</span>
-        <span className="text-[9px] text-muted-foreground/30 tabular-nums">{windowTrades.length} swaps</span>
-        <span className="text-[9px] text-red-400/50 tabular-nums">{(100 - buyPct).toFixed(0)}% sells</span>
+      <div className="mt-1 flex items-center justify-between">
+        <span className="num text-[9px] text-positive-text/70">{buyPct.toFixed(0)}% buys</span>
+        <span className="num text-[9px] text-muted-foreground/50">{windowTrades.length} swaps</span>
+        <span className="num text-[9px] text-negative-text/70">{(100 - buyPct).toFixed(0)}% sells</span>
       </div>
     </div>
   );

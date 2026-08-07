@@ -46,8 +46,8 @@ function Endpoint({
   kind?: "address" | "contract";
 }) {
   return (
-    <div className="flex shrink-0 items-center gap-2 rounded-lg border border-border/60 bg-background/40 px-3 py-2">
-      <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{label}</span>
+    <div className="flex shrink-0 items-center gap-2 rounded border border-border/60 bg-background/40 px-3 py-2">
+      <span className="terminal-title">{label}</span>
       <AddressChip address={address} name={name} kind={kind} showCopy={false} />
     </div>
   );
@@ -56,8 +56,8 @@ function Endpoint({
 function Metric({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="text-right">
-      <dt className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{label}</dt>
-      <dd className="mt-0.5 text-xs font-medium tabular-nums text-foreground">{children}</dd>
+      <dt className="terminal-title">{label}</dt>
+      <dd className="num mt-0.5 text-[12px] font-medium text-foreground">{children}</dd>
     </div>
   );
 }
@@ -84,7 +84,7 @@ export function TxSummary(props: TxSummaryProps) {
   const arrowLabel = isDeploy ? "deploys" : props.methodName ? `${props.methodName}()` : legs.length > 0 ? "transfer" : "calls";
 
   return (
-    <section className="rounded-xl border border-border bg-card/50 p-4 sm:p-5">
+    <section className="rounded border border-border bg-card p-4 sm:p-5">
       <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <div className="min-w-0 flex-1 basis-64">
           <StatusBadge status={props.status} />
@@ -116,15 +116,17 @@ export function TxSummary(props: TxSummaryProps) {
         <div className="flex min-w-0 flex-1 flex-col items-stretch justify-center gap-1 px-1">
           {(legs.length > 0 || otherTransferCount > 0) && (
             <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {/* Direction chips speak the market ladder's chip step — sign
+                  always present, -text tier for the small type. */}
               {legs.map((leg) => (
                 <span
                   key={`${leg.direction}-${leg.token ?? "native"}`}
                   title={leg.direction === "out" ? `Sender sent ${leg.amountText} ${leg.symbol}` : `Sender received ${leg.amountText} ${leg.symbol}`}
                   className={cn(
-                    "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ring-1",
+                    "num inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px]",
                     leg.direction === "out"
-                      ? "bg-red-500/10 text-red-400 ring-red-500/20"
-                      : "bg-green-500/10 text-green-400 ring-green-500/20",
+                      ? "border-negative/25 bg-negative/[0.12] text-negative-text"
+                      : "border-positive/25 bg-positive/[0.12] text-positive-text",
                   )}
                 >
                   {leg.direction === "out" ? "−" : "+"}
@@ -133,7 +135,7 @@ export function TxSummary(props: TxSummaryProps) {
               ))}
               {otherTransferCount > 0 && (
                 <span
-                  className="rounded-full bg-muted px-2 py-0.5 text-[11px] tabular-nums text-muted-foreground"
+                  className="num inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 text-[11px] text-muted-foreground"
                   title="Transfers in this transaction that do not involve the sender — see the visual flow below"
                 >
                   +{otherTransferCount} more transfer{otherTransferCount === 1 ? "" : "s"}
@@ -143,13 +145,8 @@ export function TxSummary(props: TxSummaryProps) {
           )}
           <div className="flex w-full items-center" aria-hidden>
             <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", failed ? "bg-destructive/50" : "bg-border")} />
-            <span
-              className={cn(
-                "h-px min-w-8 flex-1",
-                failed ? "bg-destructive/40" : "bg-gradient-to-r from-border via-border to-primary/50",
-              )}
-            />
-            <ArrowRight className={cn("-ml-1.5 h-4 w-4 shrink-0", failed ? "text-destructive/60" : "text-primary/70")} />
+            <span className={cn("h-px min-w-8 flex-1", failed ? "bg-destructive/40" : "bg-border")} />
+            <ArrowRight className={cn("-ml-1.5 h-4 w-4 shrink-0", failed ? "text-destructive/60" : "text-muted-foreground")} />
           </div>
           <span className="text-center font-mono text-[10px] text-muted-foreground">{arrowLabel}</span>
         </div>
@@ -181,19 +178,19 @@ export function CollapsibleCard({
   children: ReactNode;
 }) {
   return (
-    <details open={defaultOpen} className="group overflow-hidden rounded-xl border border-border bg-card/50">
-      <summary className="flex cursor-pointer list-none select-none items-center justify-between gap-2 px-4 py-3 transition-colors hover:bg-accent/40 [&::-webkit-details-marker]:hidden">
-        <span className="flex items-center gap-2 text-sm font-semibold text-foreground">
-          {title}
+    <details open={defaultOpen} className="group overflow-hidden rounded border border-border bg-card">
+      <summary className="flex min-h-9 cursor-pointer list-none select-none items-center justify-between gap-3 px-3 py-1.5 transition-colors duration-150 hover:bg-accent/50 [&::-webkit-details-marker]:hidden">
+        <span className="flex items-center gap-2">
+          <span className="terminal-title">{title}</span>
           {count != null && (
-            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal tabular-nums text-muted-foreground">
+            <span className="num rounded border border-border bg-card/60 px-1 text-[10px] text-muted-foreground">
               {count}
             </span>
           )}
         </span>
-        <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
+        <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
       </summary>
-      <div className="border-t border-border p-4">{children}</div>
+      <div className="border-t border-border p-3">{children}</div>
     </details>
   );
 }

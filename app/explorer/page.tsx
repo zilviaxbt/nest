@@ -21,7 +21,7 @@ export default async function ExplorerHomePage() {
 
   if (!overview) {
     return (
-      <div className="space-y-6">
+      <div className="page-enter space-y-6">
         <ErrorState title="Explorer backend unavailable" description="Could not reach the Nest indexer. Confirm the backend is running and EXPLORER_ENABLED / EXPLORER_CORE_INDEXER_ENABLED are set." />
       </div>
     );
@@ -31,7 +31,7 @@ export default async function ExplorerHomePage() {
   const sym = network.nativeSymbol || "ETH";
 
   return (
-    <div className="space-y-6">
+    <div className="page-enter space-y-6">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
         <StatCard label="Latest block" value={network.latestBlock != null ? `#${network.latestBlock.toLocaleString()}` : "—"} accent="primary" />
         <StatCard label="Avg block time" value={network.avgBlockTime != null ? `${network.avgBlockTime.toFixed(1)}s` : "—"} />
@@ -51,14 +51,14 @@ export default async function ExplorerHomePage() {
         <div className="lg:col-span-2 space-y-6">
           <SectionCard
             title="Latest blocks"
-            action={<Link href="/explorer/blocks" className="text-xs text-primary hover:underline">View all →</Link>}
+            action={<Link href="/explorer/blocks" className="text-[12px] text-primary transition-colors hover:underline">View all →</Link>}
           >
             <BlockTable blocks={latestBlocks} nativeSymbol={sym} />
           </SectionCard>
 
           <SectionCard
             title="Latest transactions"
-            action={<Link href="/explorer/transactions" className="text-xs text-primary hover:underline">View all →</Link>}
+            action={<Link href="/explorer/transactions" className="text-[12px] text-primary transition-colors hover:underline">View all →</Link>}
           >
             <TransactionTable transactions={latestTransactions} nativeSymbol={sym} />
           </SectionCard>

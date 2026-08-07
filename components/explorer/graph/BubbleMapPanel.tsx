@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Maximize2, RefreshCw } from "lucide-react";
 import type { ExplorerGraphResponse } from "@/lib/explorer/types";
 import { shortenAddress } from "@/lib/explorer/format";
+import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { MiniGraph } from "./MiniGraph";
 import { OpenInNestMapsButton } from "../OpenInNestMapsButton";
 
@@ -92,7 +93,7 @@ export function BubbleMapPanel({ address, initialGraph, height = 460 }: BubbleMa
             <span className="font-medium text-foreground">{relEdgeCount}</span> inter-holder links
           </span>
           {relEdgeCount === 0 && (
-            <span className="text-amber-400">
+            <span className="text-[hsl(var(--heat))]">
               Links still aggregating — check back shortly, then Refresh.
             </span>
           )}
@@ -123,9 +124,14 @@ export function BubbleMapPanel({ address, initialGraph, height = 460 }: BubbleMa
             <p className="truncate font-medium text-foreground">
               {selectedNode.label ?? selectedNode.name ?? shortenAddress(selectedNode.address, 6)}
             </p>
-            <p className="font-mono text-xs text-muted-foreground">{selectedNode.address}</p>
+            <p className="flex items-center gap-1 font-mono text-xs text-muted-foreground">
+              <span title={selectedNode.address}>
+                {shortenAddress(selectedNode.address, 8)}
+              </span>
+              <CopyButton value={selectedNode.address} label="Copy address" />
+            </p>
             {selectedNode.metrics?.holderPercentage != null && (
-              <p className="text-xs text-muted-foreground">
+              <p className="num text-xs text-muted-foreground">
                 {selectedNode.metrics.holderPercentage.toFixed(2)}% of top-holder balance
               </p>
             )}

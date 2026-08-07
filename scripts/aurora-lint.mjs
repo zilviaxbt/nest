@@ -33,19 +33,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RAW_COLOR_ALLOW = new Set([
   "components/palette/palette-data.test.ts", // SANCTIONED: test fixture mirroring lib/themes.ts swatches — the registry stores hex BY SPEC (generator §4 "swatch = {bg: hex(bg)…}"); nothing renders it as component color
   "components/swap/TokenLogoWithChainBadge.tsx", // SANCTIONED (Wave 3 ruling): chain BRAND glyph fills (Ethereum blue, Robinhood green) are market objects like token logos, not themeable chrome
-  "components/explorer/graph/MiniGraph.tsx", // Wave 4 — explorer long tail
-  "components/explorer/graph/TxFlowEdge.tsx", // Wave 4 — explorer long tail
-  "components/explorer/graph/TxFlowGraph.tsx", // Wave 4 — explorer long tail
-  "components/maps/FilterPanel.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/GraphCanvas.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/InspectorPanel.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/Legend.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/NestMapsLayout.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/SearchBar.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/TimelinePanel.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/Toolbar.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/edges/TransferEdge.tsx", // Wave 4 — nestmaps re-read tokens
-  "components/maps/nodes/BaseMapNode.tsx", // Wave 4 — nestmaps re-read tokens
+  "components/maps/edges/TransferEdge.tsx", // SANCTIONED (Wave 4 ruling): graph EDGE mechanics — per-category flow colors are the map's data voice, kept verbatim per "maps keep all graph mechanics"
+  "components/maps/nodes/BaseMapNode.tsx", // SANCTIONED (Wave 4 ruling): graph NODE mechanics — entity-category palette (NODE_COLORS) is data-viz identity, not themeable chrome
   "components/home/LatestTradeWidget.tsx", // Wave 6 — landing/home close
   "components/home/NewLaunchesSection.tsx", // Wave 6 — landing/home close
 ]);
@@ -54,16 +43,6 @@ const RAW_COLOR_ALLOW = new Set([
 // itself is removed when each surface migrates: skeletons → two-step opacity,
 // numbers → em-dash, status dots → egg instruments).
 const PULSE_ALLOW = new Set([
-  "app/bridge-monitor/BridgeMonitorClient.tsx", // Wave 4 — intel long tail
-  "app/defi/DefiClient.tsx", // Wave 4 — intel long tail
-  "app/live-feed/LiveFeedClient.tsx", // Wave 4 — intel long tail
-  "app/nestmaps/NestMapsClient.tsx", // Wave 4 — intel long tail
-  "app/sniper/page.tsx", // Wave 4 — intel long tail
-  "components/defi/lp-shared.tsx", // Wave 4 — intel long tail
-  "components/explorer/LiveActivity.tsx", // Wave 4 — explorer long tail
-  "components/explorer/ui/IndexerStatusBanner.tsx", // Wave 4 — explorer long tail
-  "components/explorer/ui/badges.tsx", // Wave 4 — explorer long tail
-  "components/explorer/ui/primitives.tsx", // Wave 4 — explorer long tail
   "app/airdrop/AirdropPhases.tsx", // Wave 5 — earn surfaces
   "app/airdrop/page.tsx", // Wave 5 — earn surfaces
   "app/dex-boost/page.tsx", // Wave 5 — earn surfaces
@@ -84,25 +63,8 @@ const SHADOW_SANCTIONED = new Set([
 const SHADOW_ALLOW = new Set([
   "components/ui/card.tsx", // Wave 1 — primitive recipe rewrite
   "components/ui/dialog.tsx", // Wave 3 — modal L3 adoption
-  "app/defi/DefiClient.tsx", // Wave 4 — intel long tail
-  "app/sniper/page.tsx", // Wave 4 — intel long tail
-  "components/defi/LiquidityModal.tsx", // Wave 4 — intel long tail
-  "components/defi/NewPositionFlow.tsx", // Wave 4 — intel long tail
-  "components/defi/lp-shared.tsx", // Wave 4 — intel long tail
-  "components/explorer/ExplorerSearch.tsx", // Wave 4 — explorer long tail
-  "components/explorer/graph/TxFlowEdge.tsx", // Wave 4 — explorer long tail
-  "components/explorer/graph/TxFlowGraph.tsx", // Wave 4 — explorer long tail
-  "components/explorer/ui/AddressActionMenu.tsx", // Wave 4 — explorer long tail
-  "components/explorer/ui/TokenSymbolMenu.tsx", // Wave 4 — explorer long tail
-  "components/maps/DataSourceToggle.tsx", // Wave 4 — nestmaps
-  "components/maps/FilterPanel.tsx", // Wave 4 — nestmaps
-  "components/maps/GraphCanvas.tsx", // Wave 4 — nestmaps
-  "components/maps/Legend.tsx", // Wave 4 — nestmaps
-  "components/maps/SearchBar.tsx", // Wave 4 — nestmaps
-  "components/maps/TimelinePanel.tsx", // Wave 4 — nestmaps
-  "components/maps/Toolbar.tsx", // Wave 4 — nestmaps
-  "components/maps/edges/TransferEdge.tsx", // Wave 4 — nestmaps
-  "components/maps/nodes/BaseMapNode.tsx", // Wave 4 — nestmaps
+  "components/maps/edges/TransferEdge.tsx", // SANCTIONED (Wave 4 ruling): graph edge mechanics (hover glow underlay), kept per "maps keep all graph mechanics"
+  "components/maps/nodes/BaseMapNode.tsx", // SANCTIONED (Wave 4 ruling): graph node mechanics, kept per "maps keep all graph mechanics"
   "app/airdrop/page.tsx", // Wave 5 — earn surfaces
   "app/dex-boost/page.tsx", // Wave 5 — earn surfaces
   "app/staking/page.tsx", // Wave 5 — earn surfaces
@@ -126,6 +88,7 @@ const FONT_DISPLAY_ALLOW = new Set([
   "app/notifications/AlertsCenterClient.tsx", // Wave 3 — empty-state headline (20px, leash-permitted surface)
   "components/palette/CommandPalette.tsx", // Wave 3 — palette zero-result empty-state headline (20px, leash-permitted surface)
   "app/watchlist/WatchlistClient.tsx", // Wave 3 — watchlist bowl empty-state headline (20px, leash-permitted surface)
+  "components/explorer/ui/primitives.tsx", // Wave 4 — explorer bowl empty-state headline (20px, leash-permitted surface)
 ]);
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */

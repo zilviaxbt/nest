@@ -109,23 +109,26 @@ export function AddressBackfillBanner({ address, needsBackfill, initial }: Props
   if (!needsBackfill) return null;
   if (status?.status === "complete" && status.blocksDone === 0 && !status.error) {
     return (
-      <div className="rounded-xl border border-border/60 bg-muted/20 px-4 py-3 text-sm text-muted-foreground">
+      <div className="rounded border border-border/60 bg-muted/20 px-4 py-3 text-[13px] text-muted-foreground">
         No indexed history found for this address. It may have no on-chain activity, or the external
         index could not locate transactions.
       </div>
     );
   }
   if (status?.status === "unavailable") {
+    // Attention, not error — the ember voice (--heat), never a raw amber.
     return (
-      <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-sm text-amber-200/90">
-        Historical indexing is unavailable — set <code className="text-xs">EXPLORER_API_URL</code> on
-        the backend.
+      <div className="rounded border border-heat/30 bg-heat/[0.06] px-4 py-3 text-[13px]">
+        <span className="font-medium text-heat">Historical indexing is unavailable</span>
+        <span className="text-muted-foreground">
+          {" "}— set <code className="font-mono text-xs">EXPLORER_API_URL</code> on the backend.
+        </span>
       </div>
     );
   }
   if (status?.status === "failed") {
     return (
-      <div className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm">
+      <div className="rounded border border-destructive/30 bg-destructive/5 px-4 py-3 text-[13px]">
         <p className="font-medium text-destructive">Historical indexing failed</p>
         <p className="mt-0.5 text-xs text-muted-foreground">
           {message ?? status.error ?? "The backfill could not be completed. Reload the page to retry."}
@@ -139,7 +142,7 @@ export function AddressBackfillBanner({ address, needsBackfill, initial }: Props
   const done = status?.status === "complete";
   return (
     <div
-      className={`flex items-center gap-3 rounded-xl border px-4 py-3 text-sm text-foreground ${
+      className={`flex items-center gap-3 rounded border px-4 py-3 text-[13px] text-foreground ${
         done ? "border-success/30 bg-success/5" : "border-primary/30 bg-primary/5"
       }`}
     >

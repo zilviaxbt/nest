@@ -11,30 +11,31 @@ function LogRow({ log }: { log: StoredLogDto }) {
   const [open, setOpen] = useState(false);
   const topics = [log.topic0, log.topic1, log.topic2, log.topic3].filter(Boolean) as string[];
   return (
-    <div className="rounded-lg border border-border/60 bg-background/40">
+    <div className="rounded border border-border/60 bg-background/40">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left"
+        aria-expanded={open}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors duration-150 hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         {open ? <ChevronDown className="h-4 w-4 text-muted-foreground" /> : <ChevronRight className="h-4 w-4 text-muted-foreground" />}
-        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">#{log.logIndex}</span>
-        <span className="font-medium text-foreground">{log.eventName ?? "Unknown event"}</span>
-        <span className="ml-auto font-mono text-xs text-muted-foreground">{shortenAddress(log.address, 5)}</span>
+        <span className="num rounded border border-border bg-card/60 px-1.5 text-[10px] text-muted-foreground">#{log.logIndex}</span>
+        <span className="text-[13px] font-medium text-foreground">{log.eventName ?? "Unknown event"}</span>
+        <span className="ml-auto font-mono text-xs text-muted-foreground" title={log.address}>{shortenAddress(log.address, 5)}</span>
       </button>
       {open && (
         <div className="space-y-2 border-t border-border/60 px-3 py-2.5 text-xs">
           <div>
-            <p className="mb-1 font-medium uppercase tracking-wide text-muted-foreground">Emitter</p>
+            <p className="terminal-title mb-1">Emitter</p>
             <p className="font-mono break-all text-foreground">{log.address}</p>
           </div>
           {topics.length > 0 && (
             <div>
-              <p className="mb-1 font-medium uppercase tracking-wide text-muted-foreground">Topics</p>
+              <p className="terminal-title mb-1">Topics</p>
               <ol className="space-y-1">
                 {topics.map((t, i) => (
                   <li key={i} className="flex gap-2">
-                    <span className="shrink-0 text-muted-foreground">[{i}]</span>
+                    <span className="num shrink-0 text-muted-foreground">[{i}]</span>
                     <span className="font-mono break-all text-foreground">{t}</span>
                   </li>
                 ))}
@@ -43,13 +44,13 @@ function LogRow({ log }: { log: StoredLogDto }) {
           )}
           {log.decoded != null && (
             <div>
-              <p className="mb-1 font-medium uppercase tracking-wide text-muted-foreground">Decoded {log.decoder ? `(${log.decoder})` : ""}</p>
+              <p className="terminal-title mb-1">Decoded {log.decoder ? `(${log.decoder})` : ""}</p>
               <pre className="overflow-x-auto rounded bg-muted/40 p-2 font-mono text-[11px] text-foreground">{JSON.stringify(log.decoded, null, 2)}</pre>
             </div>
           )}
           {log.data && log.data !== "0x" && (
             <div>
-              <p className="mb-1 font-medium uppercase tracking-wide text-muted-foreground">Data</p>
+              <p className="terminal-title mb-1">Data</p>
               <p className="font-mono break-all text-muted-foreground">{log.data}</p>
             </div>
           )}
@@ -70,7 +71,7 @@ export function EventLogViewer({ logs }: { logs: StoredLogDto[] }) {
         <button
           type="button"
           onClick={() => setShowRaw((s) => !s)}
-          className={cn("text-xs text-primary hover:underline")}
+          className={cn("text-xs text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50")}
         >
           {showRaw ? `Show decoded only (${decoded.length})` : `Show all logs (${logs.length})`}
         </button>

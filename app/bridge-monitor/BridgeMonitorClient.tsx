@@ -1,18 +1,33 @@
 "use client";
 
+/**
+ * Bridge Monitor — Aurora Wave 4 INTEL surface (docs/AURORA.md → Rollout
+ * waves). Skin-only migration: the 15s poll cadence, filters, and flow math
+ * are untouched. The table inherits the Wave-1 organism grammar; every
+ * address/hash renders mono middle-ellipsis with a copy ack; liveness is the
+ * header data-age tick (module stamp at the fetch site), never a pulse.
+ */
+
 import { useEffect, useState, useCallback, useRef, useMemo } from "react";
+import type { CSSProperties } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import type { BridgeTx } from "@/lib/types";
 import { usePoll } from "@/lib/hooks/usePoll";
 import { knownTokenLogo } from "@/lib/known-token-logos";
 import {
+  EM_DASH,
   formatTimeAgo,
   formatUsdCompactCents,
-  tokenAvatarHue,
+  tokenAccentTriple,
   tokenAvatarLetter,
 } from "@/lib/format";
+import { MINUS } from "@/lib/market-format";
 import { PremiumGate } from "@/components/PremiumGate";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { DensityToggle } from "@/components/layout/DensityToggle";
+import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import {
   ETHEREUM_CHAIN_ID,
   NATIVE_TOKEN_ADDRESS,
@@ -36,10 +51,21 @@ const SINCE_OPTIONS = [
 
 type SinceOpt = (typeof SINCE_OPTIONS)[number];
 
+/** Poll is 15s; 3 missed rounds reads as stale (trust chrome budget). */
+const FEED_BUDGET_MS = 45_000;
+
+/** Epoch ms of the last successful /api/bridge-transactions payload — the
+ * module stamp read by the header data-age tick via getter. */
+let bridgeTxLastFetchMs: number | null = null;
+
+export function getBridgeTxLastFetch(): number | null {
+  return bridgeTxLastFetchMs;
+}
+
 // ── Helpers ────────────────────────────────────────────────────────────
 
 function formatQty(n: number): string {
-  if (!Number.isFinite(n)) return "—";
+  if (!Number.isFinite(n)) return EM_DASH;
   if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
   if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
   if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
@@ -48,8 +74,9 @@ function formatQty(n: number): string {
   return n.toExponential(2);
 }
 
+/** Mono middle-ellipsis per the typography law (0x1234…abcd). */
 function shortAddr(addr: string): string {
-  if (!addr) return "—";
+  if (!addr) return EM_DASH;
   if (addr.length <= 12) return addr;
   return addr.slice(0, 6) + "…" + addr.slice(-4);
 }
@@ -88,7 +115,6 @@ function TokenImg({
   const [err, setErr] = useState(false);
   const logo = knownTokenLogo(l2 || address, symbol);
   const letter = tokenAvatarLetter(symbol);
-  const hue = tokenAvatarHue(symbol);
   if (logo && !err) {
     return (
       <Image
@@ -102,13 +128,12 @@ function TokenImg({
       />
     );
   }
+  // Letter fallback rides the clamped per-token identity var (PairTable's
+  // pattern) — round market object, token-tinted, zero raw color literals.
   return (
     <span
-      className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full text-[8px] font-bold shrink-0"
-      style={{
-        backgroundColor: `hsl(${hue} 35% 22%)`,
-        color: `hsl(${hue} 50% 75%)`,
-      }}
+      className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full bg-token-accent/20 text-token-accent text-[8px] font-bold shrink-0"
+      style={{ "--token-accent": tokenAccentTriple(symbol) } as CSSProperties}
     >
       {letter}
     </span>
@@ -155,6 +180,10 @@ function SizeIcon({ usd }: { usd: number | null }) {
   );
 }
 
+/** Secondary sm button per the component grammar — sentence case, never uppercase. */
+const controlBtn =
+  "inline-flex h-8 items-center rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
+
 // ── Flow bar ───────────────────────────────────────────────────────────
 
 function BridgeFlowBar({
@@ -175,65 +204,57 @@ function BridgeFlowBar({
   const net = inUsd - outUsd;
 
   return (
-    <div className="rounded-lg border border-border/40 bg-card/40 px-4 py-3">
-      <div className="flex items-center justify-between mb-2.5 flex-wrap gap-2">
-        <div className="flex items-center gap-2">
-          <span className="text-[10px] text-blue-400 font-bold tracking-wide">
-            ETH
-          </span>
-          <span className="text-[10px] text-muted-foreground/40">⇄</span>
-          <span className="text-[10px] text-primary font-bold tracking-wide">
-            ROBINHOOD
-          </span>
-          <span className="text-[9px] text-muted-foreground/40 ml-1 uppercase tracking-wider">
-            {windowLabel} canonical orbit
-          </span>
-        </div>
+    <div className="rounded border border-border bg-card px-4 py-3">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <span className="terminal-title">
+          ETH ⇄ Robinhood · {windowLabel} canonical orbit
+        </span>
         <span
-          className={`text-[10px] font-bold tabular-nums ${
-            net >= 0 ? "text-green-400" : "text-red-400"
+          className={`num text-[10px] font-semibold ${
+            net >= 0 ? "text-positive-text" : "text-negative-text"
           }`}
         >
-          Net {net >= 0 ? "+" : "−"}
+          Net {net >= 0 ? "+" : MINUS}
           {formatUsdCompactCents(Math.abs(net))}
         </span>
       </div>
 
-      <div className="flex items-center gap-3 mb-2">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="h-1.5 w-1.5 rounded-full bg-green-400 shrink-0" />
-          <span className="text-xs font-semibold text-green-400 tabular-nums">
+      <div className="mb-2 flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-positive" aria-hidden />
+          <span className="num text-xs font-semibold text-positive-text">
             {formatUsdCompactCents(inUsd)}
           </span>
-          <span className="text-[9px] text-muted-foreground/40 tabular-nums">
-            IN ({inCount})
+          <span className="num text-[9px] text-muted-foreground/60">
+            in ({inCount})
           </span>
         </div>
-        <div className="flex items-center gap-1.5 min-w-0 ml-auto">
-          <span className="text-[9px] text-muted-foreground/40 tabular-nums">
-            OUT ({outCount})
+        <div className="ml-auto flex min-w-0 items-center gap-1.5">
+          <span className="num text-[9px] text-muted-foreground/60">
+            out ({outCount})
           </span>
-          <span className="text-xs font-semibold text-red-400 tabular-nums">
+          <span className="num text-xs font-semibold text-negative-text">
             {formatUsdCompactCents(outUsd)}
           </span>
-          <span className="h-1.5 w-1.5 rounded-full bg-red-400 shrink-0" />
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-negative" aria-hidden />
         </div>
       </div>
 
-      <div className="relative h-2 rounded-full overflow-hidden bg-red-500/20">
+      {/* Depth convention: in-flow positive over a negative track; snaps. */}
+      <div className="relative h-2 overflow-hidden rounded bg-negative/25">
         <div
-          className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-green-500 to-green-400 transition-all duration-700"
+          className="absolute inset-y-0 left-0 bg-positive/60"
           style={{ width: `${inPct}%` }}
         />
       </div>
-      <div className="flex items-center justify-between mt-1">
-        <span className="text-[9px] text-green-400/50 tabular-nums">
+      <div className="mt-1 flex items-center justify-between">
+        <span className="num text-[9px] text-positive-text/70">
           {inPct.toFixed(0)}% in
         </span>
-        <span className="text-[9px] text-muted-foreground/30 tabular-nums">
+        <span className="num text-[9px] text-muted-foreground/50">
           {inCount + outCount} bridges
         </span>
-        <span className="text-[9px] text-red-400/50 tabular-nums">
+        <span className="num text-[9px] text-negative-text/70">
           {(100 - inPct).toFixed(0)}% out
         </span>
       </div>
@@ -272,6 +293,7 @@ export function BridgeMonitorClient() {
         return;
       }
       setError(null);
+      bridgeTxLastFetchMs = Date.now();
 
       if (!isFirstLoad.current) {
         const newFlash = new Set<string>();
@@ -387,201 +409,163 @@ export function BridgeMonitorClient() {
       .slice(0, 8);
   }, [txs]);
 
+  const statCards = [
+    { label: "In", value: formatUsdCompactCents(stats.inUsd), sub: `${stats.inCount} txs`, tone: "text-positive-text" },
+    { label: "Out", value: formatUsdCompactCents(stats.outUsd), sub: `${stats.outCount} txs`, tone: "text-negative-text" },
+    {
+      label: "Net",
+      value: `${stats.net >= 0 ? "+" : MINUS}${formatUsdCompactCents(Math.abs(stats.net))}`,
+      sub: since.label,
+      tone: stats.net >= 0 ? "text-positive-text" : "text-negative-text",
+    },
+    { label: "Bridges", value: String(stats.total), sub: "transfers", tone: "text-foreground" },
+    { label: "Tokens", value: String(stats.uniqueTokens), sub: "unique", tone: "text-foreground" },
+    {
+      label: "Largest",
+      value: formatUsdCompactCents(stats.largest?.usdVolume),
+      sub: stats.largest ? stats.largest.assetSymbol : EM_DASH,
+      tone: "text-foreground",
+    },
+  ];
+
   return (
-    <div>
+    <div className="space-y-4">
       <PremiumGate
         featureName="Bridge Monitor"
         description="Bridge Monitor is a premium tool for live canonical Orbit bridge flows between Ethereum and Robinhood Chain."
       />
 
-      {/* Header */}
-      <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <svg
-              className="h-5 w-5 text-violet-400"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M8 3H5a2 2 0 0 0-2 2v3" />
-              <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
-              <path d="M3 16v3a2 2 0 0 0 2 2h3" />
-              <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
-              <path d="M7 12h10" />
-              <path d="m12 7 5 5-5 5" />
-            </svg>
-            <h1 className="text-lg font-bold text-foreground">Bridge Monitor</h1>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="relative flex h-2 w-2">
-              <span
-                className={`motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                  autoRefresh ? "bg-green-400" : "bg-muted-foreground"
+      {/* Page-header grammar: mono breadcrumb, page controls right, title below. */}
+      <PageHeader breadcrumb={["Intel", "Bridge Monitor"]} title="Bridge Monitor">
+        <WidgetDataAge
+          getLastUpdated={getBridgeTxLastFetch}
+          budgetMs={FEED_BUDGET_MS}
+          label="bridge feed"
+        />
+        {!autoRefresh && (
+          <span className="num text-[10px] text-muted-foreground" title="Auto-refresh is paused">
+            paused
+          </span>
+        )}
+        {/* Lookback window — control-level segmented control. */}
+        <div
+          className="inline-flex items-center rounded border border-border p-0.5"
+          role="tablist"
+          aria-label="Lookback window"
+        >
+          {SINCE_OPTIONS.map((opt) => {
+            const active = opt.since === since.since;
+            return (
+              <button
+                key={opt.since}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSince(opt)}
+                className={`num h-7 rounded px-2.5 text-[11px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                  active
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
                 }`}
-              />
-              <span
-                className={`relative inline-flex rounded-full h-2 w-2 ${
-                  autoRefresh ? "bg-green-500" : "bg-muted-foreground"
-                }`}
-              />
-            </span>
-            <span className="text-[10px] text-muted-foreground">
-              {autoRefresh ? "Online" : "Paused"}
-            </span>
-          </div>
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
-        <div className="flex items-center gap-2">
-          <Link
-            href={BRIDGE_ETH_HREF}
-            className="text-[10px] px-2.5 py-1 rounded border border-primary/40 text-primary bg-primary/10 hover:bg-primary/20 transition-colors font-semibold"
-          >
-            Bridge ETH → RH
-          </Link>
-          <div
-            className="flex items-center gap-0.5 rounded-md bg-white/[0.03] border border-border/40 p-0.5"
-            role="tablist"
-            aria-label="Lookback window"
-          >
-            {SINCE_OPTIONS.map((opt) => {
-              const active = opt.since === since.since;
-              return (
-                <button
-                  key={opt.since}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setSince(opt)}
-                  className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${
-                    active
-                      ? "bg-white/10 text-foreground"
-                      : "text-muted-foreground/50 hover:text-muted-foreground"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-          <button
-            onClick={() => setAutoRefresh(!autoRefresh)}
-            className={`text-[10px] px-2 py-1 rounded border transition-colors ${
-              autoRefresh
-                ? "border-green-500/40 text-green-400 bg-green-500/10 hover:bg-green-500/20"
-                : "border-border text-muted-foreground hover:text-foreground hover:border-border"
-            }`}
-          >
-            {autoRefresh ? "Pause" : "Resume"}
-          </button>
-          <button
-            onClick={fetchBridgeTxs}
-            className="text-[10px] px-2 py-1 rounded border border-border text-muted-foreground hover:text-foreground hover:border-primary/40 transition-colors"
-          >
-            Refresh
-          </button>
-        </div>
-      </div>
+        <DensityToggle />
+        <button type="button" onClick={() => setAutoRefresh(!autoRefresh)} className={controlBtn}>
+          {autoRefresh ? "Pause" : "Resume"}
+        </button>
+        <button type="button" onClick={fetchBridgeTxs} className={controlBtn}>
+          Refresh
+        </button>
+        <Link
+          href={BRIDGE_ETH_HREF}
+          className="inline-flex h-8 items-center rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          Bridge ETH → RH
+        </Link>
+      </PageHeader>
 
-      <p className="text-xs text-muted-foreground mb-4">
+      <p className="text-[12px] text-muted-foreground">
         Live canonical Orbit bridge activity between Ethereum and Robinhood
         Chain — native ETH and any ERC-20 routed through L1/L2 gateways.
         Auto-refreshes every 15s.{" "}
         <Link
           href={BRIDGE_ETH_HREF}
-          className="text-primary/80 hover:text-primary underline-offset-2 hover:underline"
+          className="text-primary/80 underline-offset-2 hover:text-primary hover:underline"
         >
           Bridge ETH via Nest Swap
         </Link>{" "}
         (fast Across route — separate from the canonical Orbit rails below).
       </p>
 
-      {/* Stats strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mb-4">
-        {[
-          { label: "In", value: formatUsdCompactCents(stats.inUsd), sub: `${stats.inCount} txs`, tone: "text-green-400" },
-          { label: "Out", value: formatUsdCompactCents(stats.outUsd), sub: `${stats.outCount} txs`, tone: "text-red-400" },
-          {
-            label: "Net",
-            value: `${stats.net >= 0 ? "+" : "−"}${formatUsdCompactCents(Math.abs(stats.net))}`,
-            sub: since.label,
-            tone: stats.net >= 0 ? "text-green-400" : "text-red-400",
-          },
-          { label: "Bridges", value: String(stats.total), sub: "transfers", tone: "text-foreground" },
-          { label: "Tokens", value: String(stats.uniqueTokens), sub: "unique", tone: "text-foreground" },
-          {
-            label: "Largest",
-            value: formatUsdCompactCents(stats.largest?.usdVolume),
-            sub: stats.largest ? stats.largest.assetSymbol : "—",
-            tone: "text-violet-300",
-          },
-        ].map((s) => (
+      {/* Stats strip — solid cards, terminal-title labels, mono values. */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        {statCards.map((s) => (
           <div
             key={s.label}
-            className="rounded-lg border border-border/40 bg-card/30 px-3 py-2"
+            className="rounded border border-border bg-card px-3 py-2"
           >
-            <div className="text-[9px] uppercase tracking-wider text-muted-foreground/50 mb-0.5">
-              {s.label}
+            <div className="terminal-title mb-0.5">{s.label}</div>
+            <div className={`num text-sm font-semibold ${s.tone}`}>
+              {loading && txs.length === 0 ? (
+                <span className="text-muted-foreground/50">{EM_DASH}</span>
+              ) : (
+                s.value
+              )}
             </div>
-            <div className={`text-sm font-bold tabular-nums ${s.tone}`}>
-              {loading && txs.length === 0 ? "…" : s.value}
-            </div>
-            <div className="text-[9px] text-muted-foreground/40 tabular-nums">
+            <div className="num text-[9px] text-muted-foreground/60">
               {s.sub}
             </div>
           </div>
         ))}
       </div>
 
-      <div className="mb-4">
-        <BridgeFlowBar
-          inUsd={stats.inUsd}
-          outUsd={stats.outUsd}
-          inCount={stats.inCount}
-          outCount={stats.outCount}
-          windowLabel={since.label}
-        />
-      </div>
+      <BridgeFlowBar
+        inUsd={stats.inUsd}
+        outUsd={stats.outUsd}
+        inCount={stats.inCount}
+        outCount={stats.outCount}
+        windowLabel={since.label}
+      />
 
       {/* Token breakdown */}
       {tokenBreakdown.length > 0 && (
-        <div className="rounded-lg border border-border/40 bg-card/30 px-3 py-3 mb-4">
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground/50 mb-2">
-            Token breakdown
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+        <div className="rounded border border-border bg-card px-3 py-3">
+          <div className="terminal-title mb-2">Token breakdown</div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
             {tokenBreakdown.map((t) => {
               const total = t.inUsd + t.outUsd;
               const inPct = total > 0 ? (t.inUsd / total) * 100 : 50;
               return (
                 <div
                   key={t.symbol}
-                  className="rounded-md border border-border/30 bg-background/40 px-2.5 py-2"
+                  className="rounded border border-border/60 bg-background/40 px-2.5 py-2"
                 >
-                  <div className="flex items-center gap-1.5 mb-1.5">
+                  <div className="mb-1.5 flex items-center gap-1.5">
                     <TokenImg
                       symbol={t.symbol}
                       address={t.address}
                       l2={t.l2}
                     />
                     <span className="text-[11px] font-semibold">{t.symbol}</span>
-                    <span className="text-[9px] text-muted-foreground/40 ml-auto tabular-nums">
+                    <span className="num ml-auto text-[9px] text-muted-foreground/60">
                       {t.count} txs
                     </span>
                   </div>
-                  <div className="relative h-1 rounded-full overflow-hidden bg-red-500/15 mb-1">
+                  <div className="relative mb-1 h-1 overflow-hidden rounded bg-negative/20">
                     <div
-                      className="absolute inset-y-0 left-0 bg-green-500/60"
+                      className="absolute inset-y-0 left-0 bg-positive/60"
                       style={{ width: `${inPct}%` }}
                     />
                   </div>
-                  <div className="flex justify-between text-[9px] tabular-nums">
-                    <span className="text-green-400/70">
+                  <div className="flex justify-between">
+                    <span className="num text-[9px] text-positive-text/80">
                       {formatUsdCompactCents(t.inUsd)}
                     </span>
-                    <span className="text-red-400/70">
+                    <span className="num text-[9px] text-negative-text/80">
                       {formatUsdCompactCents(t.outUsd)}
                     </span>
                   </div>
@@ -592,31 +576,41 @@ export function BridgeMonitorClient() {
         </div>
       )}
 
-      {/* Filters */}
-      <div className="flex items-center gap-2 mb-3 flex-wrap">
-        {(["all", "in", "out"] as const).map((f) => (
-          <button
-            key={f}
-            onClick={() => setFilter(f)}
-            className={`text-[10px] px-2.5 py-1 rounded border transition-colors uppercase tracking-wide ${
-              filter === f
-                ? f === "in"
-                  ? "border-green-500/40 text-green-400 bg-green-500/10"
-                  : f === "out"
-                    ? "border-red-500/40 text-red-400 bg-red-500/10"
-                    : "border-primary/40 text-primary bg-primary/10"
-                : "border-border text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            {f === "all" ? "All" : f === "in" ? "Bridge In" : "Bridge Out"}
-          </button>
-        ))}
+      {/* Filters — direction segmented control + grammar inputs. */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div
+          className="inline-flex items-center rounded border border-border p-0.5"
+          role="group"
+          aria-label="Filter by direction"
+        >
+          {(
+            [
+              { id: "all", label: "All" },
+              { id: "in", label: "Bridge in" },
+              { id: "out", label: "Bridge out" },
+            ] as const
+          ).map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              aria-pressed={filter === f.id}
+              onClick={() => setFilter(f.id)}
+              className={`h-7 rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                filter === f.id
+                  ? "bg-secondary text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
         <input
           type="text"
           value={tokenQuery}
           onChange={(e) => setTokenQuery(e.target.value)}
           placeholder="Filter token…"
-          className="text-[10px] px-2 py-1 rounded border border-border bg-background/60 text-foreground placeholder:text-muted-foreground/40 w-32 focus:outline-none focus:border-primary/40"
+          className="h-8 w-32 rounded border border-border bg-input px-2 text-[12px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
         />
         <input
           type="number"
@@ -624,45 +618,45 @@ export function BridgeMonitorClient() {
           value={minUsd}
           onChange={(e) => setMinUsd(e.target.value)}
           placeholder="Min USD"
-          className="text-[10px] px-2 py-1 rounded border border-border bg-background/60 text-foreground placeholder:text-muted-foreground/40 w-24 focus:outline-none focus:border-primary/40"
+          className="num h-8 w-24 rounded border border-border bg-input px-2 text-[12px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
         />
-        <span className="text-[9px] text-muted-foreground/40 ml-auto tabular-nums">
+        <span className="num ml-auto text-[9px] text-muted-foreground/60">
           showing {filtered.length}/{txs.length}
         </span>
       </div>
 
       {error && (
-        <div className="mb-3 text-[11px] text-red-400/80 border border-red-500/30 rounded px-3 py-2 bg-red-500/5">
+        <div className="rounded border border-destructive/60 bg-destructive/10 px-3 py-2 font-mono text-[11px] text-destructive">
           {error}
         </div>
       )}
 
-      {/* Table */}
-      <div className="overflow-x-auto rounded-lg border border-border/40">
-        <table className="screener-table w-full text-left">
+      {/* Table — the Wave-1 organism grammar */}
+      <div className="overflow-x-auto rounded border border-border bg-card">
+        <table className="screener-table w-full text-[length:var(--table-fs)]">
           <thead>
-            <tr className="text-[10px] uppercase tracking-wider text-muted-foreground/50 border-b border-border/40">
-              <th className="px-3 py-2 font-medium">Age</th>
-              <th className="px-3 py-2 font-medium">Dir</th>
-              <th className="px-3 py-2 font-medium">Token</th>
-              <th className="px-3 py-2 font-medium text-right">Amount</th>
-              <th className="px-3 py-2 font-medium text-right">USD</th>
-              <th className="px-3 py-2 font-medium">From</th>
-              <th className="px-3 py-2 font-medium">To</th>
-              <th className="px-3 py-2 font-medium">Gateway</th>
-              <th className="px-3 py-2 font-medium">Tx</th>
+            <tr className="border-b border-border">
+              <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Age</th>
+              <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Dir</th>
+              <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Token</th>
+              <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Amount</th>
+              <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">USD</th>
+              <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">From</th>
+              <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">To</th>
+              <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Gateway</th>
+              <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Tx</th>
             </tr>
           </thead>
           <tbody>
             {loading && txs.length === 0 && (
-              <tr>
-                <td
-                  colSpan={9}
-                  className="px-3 py-8 text-center text-xs text-muted-foreground"
-                >
-                  Scanning Ethereum + Robinhood bridge contracts…
-                </td>
-              </tr>
+              // Geometry-only skeleton rows — no shimmer, no pulse.
+              Array.from({ length: 8 }).map((_, i) => (
+                <tr key={i} className="h-[var(--row-h)]">
+                  <td colSpan={9} className="px-2 py-1">
+                    <div className="skeleton h-4 rounded" />
+                  </td>
+                </tr>
+              ))
             )}
             {!loading && filtered.length === 0 && (
               <tr>
@@ -681,25 +675,24 @@ export function BridgeMonitorClient() {
               return (
                 <tr
                   key={tx.id}
-                  className={`border-b border-border/20 text-[11px] ${
-                    flash ? "animate-trade-flash" : ""
-                  }`}
+                  className={`h-[var(--row-h)] ${flash ? "animate-trade-flash" : ""}`}
                 >
-                  <td className="px-3 py-1.5 text-muted-foreground/70 tabular-nums whitespace-nowrap">
+                  <td className="num px-2 py-0 text-muted-foreground whitespace-nowrap">
                     {formatTimeAgo(tx.createdAt)}
                   </td>
-                  <td className="px-3 py-1.5">
+                  <td className="px-2 py-0 whitespace-nowrap">
+                    {/* Direction double-encoded: word + market chip tokens. */}
                     <span
-                      className={`text-[9px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded ${
+                      className={`num rounded border px-1 py-px text-[9px] font-semibold ${
                         isIn
-                          ? "bg-green-500/15 text-green-400"
-                          : "bg-red-500/15 text-red-400"
+                          ? "bg-positive/[0.12] border-positive/[0.25] text-positive-text"
+                          : "bg-negative/[0.12] border-negative/[0.25] text-negative-text"
                       }`}
                     >
-                      {isIn ? "IN" : "OUT"}
+                      {isIn ? "in" : "out"}
                     </span>
                   </td>
-                  <td className="px-3 py-1.5">
+                  <td className="px-2 py-0 whitespace-nowrap">
                     <div className="flex items-center gap-1.5">
                       <TokenImg
                         symbol={tx.assetSymbol}
@@ -709,56 +702,68 @@ export function BridgeMonitorClient() {
                       <span className="font-semibold">{tx.assetSymbol}</span>
                     </div>
                   </td>
-                  <td className="px-3 py-1.5 text-right tabular-nums font-medium">
+                  <td className="num px-2 py-0 text-right font-medium whitespace-nowrap">
                     {formatQty(tx.amount)}
                   </td>
-                  <td className="px-3 py-1.5 text-right tabular-nums whitespace-nowrap">
+                  <td className="num px-2 py-0 text-right whitespace-nowrap">
                     {formatUsdCompactCents(tx.usdVolume)}
                     <SizeIcon usd={tx.usdVolume} />
                   </td>
-                  <td className="px-3 py-1.5 font-mono text-[10px] text-muted-foreground/80">
-                    <a
-                      href={
-                        tx.observedOn === "l1"
-                          ? `${ethExplorer}/address/${tx.from}`
-                          : `${rhExplorer}/address/${tx.from}`
-                      }
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-foreground"
-                    >
-                      {shortAddr(tx.from)}
-                    </a>
+                  <td className="px-2 py-0 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-0.5">
+                      <a
+                        href={
+                          tx.observedOn === "l1"
+                            ? `${ethExplorer}/address/${tx.from}`
+                            : `${rhExplorer}/address/${tx.from}`
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                        title={tx.from}
+                      >
+                        {shortAddr(tx.from)}
+                      </a>
+                      <CopyAckButton value={tx.from} label="Copy sender address" />
+                    </span>
                   </td>
-                  <td className="px-3 py-1.5 font-mono text-[10px] text-muted-foreground/80">
-                    <a
-                      href={
-                        tx.direction === "in"
-                          ? `${rhExplorer}/address/${tx.to}`
-                          : `${ethExplorer}/address/${tx.to}`
-                      }
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-foreground"
-                    >
-                      {shortAddr(tx.to)}
-                    </a>
+                  <td className="px-2 py-0 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-0.5">
+                      <a
+                        href={
+                          tx.direction === "in"
+                            ? `${rhExplorer}/address/${tx.to}`
+                            : `${ethExplorer}/address/${tx.to}`
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                        title={tx.to}
+                      >
+                        {shortAddr(tx.to)}
+                      </a>
+                      <CopyAckButton value={tx.to} label="Copy recipient address" />
+                    </span>
                   </td>
-                  <td className="px-3 py-1.5 text-[10px] text-muted-foreground/70">
+                  <td className="px-2 py-0 text-[10px] text-muted-foreground whitespace-nowrap">
                     {gatewayLabel(tx.gateway)}
-                    <span className="text-muted-foreground/30 ml-1 uppercase">
+                    <span className="num ml-1 text-[9px] text-muted-foreground/50">
                       {tx.observedOn}
                     </span>
                   </td>
-                  <td className="px-3 py-1.5 font-mono text-[10px]">
-                    <a
-                      href={txExplorerUrl(tx)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-primary/80 hover:text-primary"
-                    >
-                      {shortAddr(tx.txHash)}
-                    </a>
+                  <td className="px-2 py-0 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-0.5">
+                      <a
+                        href={txExplorerUrl(tx)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-[10px] text-primary/80 transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                        title={tx.txHash}
+                      >
+                        {shortAddr(tx.txHash)}
+                      </a>
+                      <CopyAckButton value={tx.txHash} label="Copy transaction hash" />
+                    </span>
                   </td>
                 </tr>
               );

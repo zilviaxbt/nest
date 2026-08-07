@@ -4,7 +4,7 @@ import Link from "next/link";
 import { FileCode } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { NATIVE_SYMBOL } from "@/lib/explorer/format";
+import { NATIVE_SYMBOL, shortenHash } from "@/lib/explorer/format";
 import { holdingsTotalUsd } from "@/lib/explorer/holdings";
 import { addressPageTitle } from "@/lib/explorer/profile-display";
 import { SectionCard, ErrorState, DetailRow } from "@/components/explorer/ui/primitives";
@@ -52,17 +52,28 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
   const overview = (
     <div className="space-y-6">
       {!contract.verified && (
-        <div className="rounded-lg border border-yellow-500/30 bg-yellow-500/5 px-4 py-3 text-sm text-yellow-300">
-          No verified source is available for this contract. Decoded read/write interaction is limited to indexed events and known selectors.
+        // Attention voice — the ember (--heat), never raw amber.
+        <div className="rounded border border-heat/30 bg-heat/[0.06] px-4 py-3 text-[13px]">
+          <span className="font-medium text-heat">Unverified contract.</span>{" "}
+          <span className="text-muted-foreground">No verified source is available. Decoded read/write interaction is limited to indexed events and known selectors.</span>
         </div>
       )}
       <SectionCard title="Contract details">
         <dl>
           <DetailRow label="Type"><EntityBadge type={contract.entityType} /></DetailRow>
           <DetailRow label="Creator">{contract.creator ? <AddressChip address={contract.creator} /> : "—"}</DetailRow>
-          <DetailRow label="Creation tx">{contract.creationTx ? <Link href={`/explorer/tx/${contract.creationTx}`} className="font-mono text-primary hover:underline">{contract.creationTx.slice(0, 12)}…</Link> : "—"}</DetailRow>
-          <DetailRow label="Creation block">{contract.creationBlock != null ? <Link href={`/explorer/block/${contract.creationBlock}`} className="text-primary hover:underline">{contract.creationBlock.toLocaleString()}</Link> : "—"}</DetailRow>
-          <DetailRow label="Bytecode hash"><span className="font-mono break-all text-xs">{contract.bytecodeHash ?? "—"}</span></DetailRow>
+          <DetailRow label="Creation tx">{contract.creationTx ? <Link href={`/explorer/tx/${contract.creationTx}`} title={contract.creationTx} className="font-mono text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{shortenHash(contract.creationTx, 8)}</Link> : "—"}</DetailRow>
+          <DetailRow label="Creation block">{contract.creationBlock != null ? <Link href={`/explorer/block/${contract.creationBlock}`} className="num text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{contract.creationBlock.toLocaleString()}</Link> : "—"}</DetailRow>
+          <DetailRow label="Bytecode hash">
+            {contract.bytecodeHash ? (
+              <span className="inline-flex items-center gap-1">
+                <span className="font-mono text-xs" title={contract.bytecodeHash}>{shortenHash(contract.bytecodeHash, 12)}</span>
+                <CopyButton value={contract.bytecodeHash} label="Copy bytecode hash" />
+              </span>
+            ) : (
+              "—"
+            )}
+          </DetailRow>
           <DetailRow label="Proxy">{contract.isProxy ? "Yes" : "No"}</DetailRow>
           <DetailRow label="Implementation">{contract.implementation ? <AddressChip address={contract.implementation} kind="contract" /> : "—"}</DetailRow>
           <DetailRow label="Token standard">{contract.tokenStandard ?? "—"}</DetailRow>
@@ -75,13 +86,14 @@ export default async function ContractPage({ params }: { params: Promise<{ addre
   const sym = addr?.nativeSymbol || NATIVE_SYMBOL;
 
   return (
-    <div className="space-y-6">
+    <div className="page-enter space-y-6">
+      {/* Masthead — detail register: 20px title, mono identifier + copy-ack. */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400"><FileCode className="h-5 w-5" /></span>
-          <div>
-            <h1 className="text-lg font-bold text-foreground">{addr?.displayName ?? "Contract"}</h1>
-            <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground"><span className="break-all">{contract.address}</span><CopyButton value={contract.address} /></p>
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded border border-border bg-primary/10 text-primary"><FileCode className="h-5 w-5" /></span>
+          <div className="min-w-0">
+            <h1 className="text-[20px] font-semibold leading-tight text-foreground">{addr?.displayName ?? "Contract"}</h1>
+            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground"><span className="break-all">{contract.address}</span><CopyButton value={contract.address} /></p>
           </div>
         </div>
         <OpenInNestMapsButton address={address} mode="wallet" />

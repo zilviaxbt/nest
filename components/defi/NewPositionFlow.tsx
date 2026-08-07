@@ -219,12 +219,12 @@ export function NewPositionFlow({
     <button
       type="button"
       onClick={() => setPickSide(side)}
-      className={`flex-1 flex items-center justify-center gap-2.5 rounded-lg px-4 py-4 min-w-0 transition-colors border ${
+      className={`flex-1 flex items-center justify-center gap-2.5 rounded px-4 py-4 min-w-0 border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
         token
-          ? "bg-muted/40 hover:bg-muted/55 border-border/40"
+          ? "border-border bg-secondary/50 hover:bg-secondary"
           : emphasizeEmpty
-            ? "bg-foreground text-background hover:opacity-90 border-transparent"
-            : "bg-muted/40 hover:bg-muted/55 border-border/40"
+            ? "border-transparent bg-primary text-primary-foreground hover:bg-primary/90"
+            : "border-border bg-secondary/50 hover:bg-secondary"
       }`}
     >
       {token ? (
@@ -259,29 +259,29 @@ export function NewPositionFlow({
   return (
     <>
       <div className="max-w-5xl mx-auto">
-        {/* Breadcrumb */}
-        <nav className="flex items-center gap-2 text-[13px] text-muted-foreground mb-4">
+        {/* Breadcrumb — mono micro-label voice (page-header grammar) */}
+        <nav className="terminal-title mb-4 flex items-center gap-2" aria-label="Breadcrumb">
           <button
             type="button"
             onClick={onClose}
-            className="hover:text-foreground transition-colors"
+            className="terminal-title transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
-            Your positions
+            Intel / Liquidity Pools
           </button>
-          <span className="opacity-50">›</span>
-          <span className="text-foreground font-medium">New position</span>
+          <span className="opacity-50">/</span>
+          <span className="text-foreground">New position</span>
         </nav>
 
         {/* Title row */}
         <div className="flex items-center justify-between gap-3 mb-6 flex-wrap">
-          <h1 className="text-[28px] font-semibold tracking-tight">
+          <h1 className="text-xl font-semibold leading-tight">
             New position
           </h1>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={reset}
-              className="flex items-center gap-1.5 rounded-full bg-muted/40 hover:bg-muted/60 px-3.5 py-2 text-[13px] font-semibold text-muted-foreground hover:text-foreground transition-colors"
+              className="flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               <svg
                 className="h-3.5 w-3.5"
@@ -295,23 +295,23 @@ export function NewPositionFlow({
               Reset
             </button>
             {pool ? (
-              <span className="rounded-full bg-muted/50 border border-border/40 px-3 py-2 text-[13px] font-semibold">
+              <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px]">
                 {pool.version} position
               </span>
             ) : (
-              <span className="rounded-full bg-muted/40 border border-border/30 px-3 py-2 text-[13px] font-semibold text-muted-foreground">
+              <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">
                 Select pool
               </span>
             )}
           </div>
         </div>
 
-        {/* Mobile step strip */}
-        <div className="lg:hidden mb-4 flex items-center gap-2 rounded-lg border border-border/40 bg-muted/25 px-4 py-3">
+        {/* Mobile step strip — round step markers are progress instruments */}
+        <div className="lg:hidden mb-4 flex items-center gap-2 rounded border border-border bg-card px-4 py-3">
           <span
             className={`flex h-7 w-7 items-center justify-center rounded-full text-[12px] font-bold ${
               step === 1
-                ? "bg-foreground text-background"
+                ? "bg-primary text-primary-foreground"
                 : "bg-muted text-muted-foreground"
             }`}
           >
@@ -320,27 +320,27 @@ export function NewPositionFlow({
           <span className="text-[13px] font-medium flex-1 truncate">
             {step === 1 ? "Select pair and fees" : "Deposit amounts"}
           </span>
-          <span className="text-[12px] text-muted-foreground tabular-nums">
+          <span className="num text-[12px] text-muted-foreground">
             {step} / 2
           </span>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-5 items-start">
-          {/* Left stepper */}
-          <aside className="hidden lg:block rounded-lg border border-border/40 bg-muted/25 p-5">
+          {/* Left stepper — round step markers are progress instruments */}
+          <aside className="hidden lg:block rounded border border-border bg-card p-5">
             <ol className="relative space-y-0">
               <li className="relative pb-8 pl-10">
                 <div
                   className={`absolute left-[13px] top-8 bottom-0 w-px ${
-                    step >= 2 ? "bg-foreground/30" : "bg-border/60"
+                    step >= 2 ? "bg-primary/40" : "bg-border/60"
                   }`}
                 />
                 <span
                   className={`absolute left-0 top-0 flex h-7 w-7 items-center justify-center rounded-full text-[12px] font-bold ${
                     step === 1
-                      ? "bg-foreground text-background"
+                      ? "bg-primary text-primary-foreground"
                       : step > 1
-                        ? "bg-foreground/15 text-foreground ring-1 ring-foreground/20"
+                        ? "bg-primary/15 text-foreground ring-1 ring-primary/25"
                         : "bg-muted text-muted-foreground"
                   }`}
                 >
@@ -364,7 +364,7 @@ export function NewPositionFlow({
                 <span
                   className={`absolute left-0 top-0 flex h-7 w-7 items-center justify-center rounded-full text-[12px] font-bold ${
                     step === 2
-                      ? "bg-foreground text-background"
+                      ? "bg-primary text-primary-foreground"
                       : "bg-muted text-muted-foreground"
                   }`}
                 >
@@ -384,8 +384,8 @@ export function NewPositionFlow({
             </ol>
           </aside>
 
-          {/* Main panel */}
-          <div className="rounded-lg border border-border/40 bg-card shadow-sm overflow-hidden">
+          {/* Main panel — L1 card, hairline border, no shadow (elevation spec) */}
+          <div className="rounded border border-border bg-card overflow-hidden">
             {step === 1 ? (
               <div className="p-5 sm:p-6 space-y-6">
                 <div>
@@ -403,7 +403,7 @@ export function NewPositionFlow({
                   <button
                     type="button"
                     onClick={swapTokens}
-                    className="h-auto w-10 rounded-full bg-muted/40 hover:bg-muted flex items-center justify-center text-muted-foreground shrink-0 self-center"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded border border-border bg-card text-muted-foreground transition-colors duration-150 hover:border-primary/40 hover:text-primary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                     title="Switch tokens"
                   >
                     <svg
@@ -431,7 +431,7 @@ export function NewPositionFlow({
                   </p>
 
                   {!tokenA || !tokenB ? (
-                    <div className="rounded-2xl border border-border/40 bg-muted/25 px-4 py-4 flex items-center justify-between gap-3">
+                    <div className="rounded border border-border bg-muted/25 px-4 py-4 flex items-center justify-between gap-3">
                       <div>
                         <div className="text-[14px] font-semibold text-muted-foreground">
                           — fee tier
@@ -442,7 +442,7 @@ export function NewPositionFlow({
                       </div>
                     </div>
                   ) : pairPools.length === 0 ? (
-                    <div className="rounded-2xl border border-border/40 bg-muted/25 px-4 py-5 text-center">
+                    <div className="rounded border border-border bg-muted/25 px-4 py-5 text-center">
                       <div className="text-[14px] font-semibold mb-1">
                         No Nest pool for this pair
                       </div>
@@ -458,19 +458,20 @@ export function NewPositionFlow({
                           <button
                             key={p.poolHash}
                             type="button"
+                            aria-pressed={active}
                             onClick={() => setSelectedPool(p)}
-                            className={`w-full rounded-2xl border px-4 py-3.5 text-left transition-colors ${
+                            className={`w-full rounded border px-4 py-3.5 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                               active
-                                ? "border-foreground/25 bg-muted/50"
-                                : "border-border/40 bg-muted/25 hover:bg-muted/40"
+                                ? "border-primary/40 bg-primary/[0.10] heat-edge-primary"
+                                : "border-border bg-muted/25 hover:border-foreground/25 hover:bg-primary/[0.06]"
                             }`}
                           >
                             <div className="flex items-center justify-between gap-3">
                               <div>
-                                <div className="text-[14px] font-semibold">
+                                <div className="num text-[14px] font-semibold">
                                   {formatFeePercent(p.fee)} · {p.version}
                                 </div>
-                                <div className="text-[12px] text-muted-foreground">
+                                <div className="num text-[12px] text-muted-foreground">
                                   TVL{" "}
                                   {p.tvl >= 1e6
                                     ? `$${(p.tvl / 1e6).toFixed(2)}M`
@@ -483,9 +484,9 @@ export function NewPositionFlow({
                                 </div>
                               </div>
                               {active ? (
-                                <span className="h-5 w-5 rounded-full bg-foreground flex items-center justify-center shrink-0">
+                                <span className="h-5 w-5 rounded-full bg-primary flex items-center justify-center shrink-0">
                                   <svg
-                                    className="h-3 w-3 text-background"
+                                    className="h-3 w-3 text-primary-foreground"
                                     viewBox="0 0 24 24"
                                     fill="none"
                                     stroke="currentColor"
@@ -509,7 +510,7 @@ export function NewPositionFlow({
                   type="button"
                   disabled={!canContinue}
                   onClick={() => setStep(2)}
-                  className="w-full rounded-full bg-foreground text-background text-[16px] font-semibold py-3.5 disabled:opacity-35 hover:opacity-90 transition-opacity"
+                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   Continue
                 </button>
@@ -533,7 +534,7 @@ export function NewPositionFlow({
                   <button
                     type="button"
                     onClick={() => setStep(1)}
-                    className="rounded-full bg-muted/50 hover:bg-muted px-3 py-1.5 text-[12px] font-semibold text-muted-foreground hover:text-foreground transition-colors shrink-0"
+                    className="inline-flex h-8 shrink-0 items-center rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   >
                     Edit pair
                   </button>
@@ -583,7 +584,7 @@ export function NewPositionFlow({
                     (!!isConnected && (!amount0 || !amount1))
                   }
                   onClick={handleAdd}
-                  className="w-full rounded-full bg-primary text-primary-foreground text-[16px] font-semibold py-3.5 disabled:opacity-35 hover:brightness-110 transition-all"
+                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {!isConnected
                     ? "Connect wallet"
@@ -595,12 +596,13 @@ export function NewPositionFlow({
                 </button>
 
                 {status && (
-                  <p className="text-[13px] text-center text-green-400/90">
+                  <p className="text-center text-[13px] text-success">
                     {status}
                   </p>
                 )}
                 {error && (
-                  <p className="text-[13px] text-center text-red-400/90 break-words">
+                  // Inline mono error per the input grammar — never a toast.
+                  <p className="break-words text-center font-mono text-[11px] text-destructive">
                     {error}
                   </p>
                 )}

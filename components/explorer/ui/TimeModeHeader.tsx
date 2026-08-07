@@ -33,8 +33,10 @@ export function TimeModeHeader({
           ? "Showing relative age — click to show local date & time"
           : "Showing local date & time — click to show relative age"
       }
+      // Column-header furniture: rides the host Th's .terminal-title voice —
+      // same 0.1em tracking so the toggle blends with sibling headers.
       className={cn(
-        "inline-flex cursor-pointer items-center gap-1 font-medium uppercase tracking-wide text-muted-foreground transition-colors hover:text-foreground",
+        "inline-flex cursor-pointer items-center gap-1 font-medium uppercase tracking-[0.1em] text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         className,
       )}
     >

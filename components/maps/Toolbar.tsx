@@ -1,9 +1,14 @@
 "use client";
 
+import { useCallback } from "react";
+import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { TIME_RANGE_OPTIONS } from "@/lib/maps/constants";
 import { useNestMaps } from "@/lib/maps/hooks/useNestMapsStore";
 import { cn } from "@/lib/utils";
 import { SearchBar } from "./SearchBar";
+
+/** Graph snapshots are pulled on demand; past this age the tick reads "stale". */
+const GRAPH_FRESHNESS_BUDGET_MS = 5 * 60_000;
 
 export function Toolbar() {
   const {
@@ -49,27 +54,25 @@ export function Toolbar() {
     }
   };
 
-  const freshness =
-    graph?.generatedAt != null
-      ? relativeAge(graph.generatedAt)
-      : null;
+  const generatedAt = graph?.generatedAt ?? null;
+  const getGraphAge = useCallback(() => generatedAt, [generatedAt]);
 
   return (
     <>
       {/* Left floating cluster — mode, search, filters */}
       <div className="pointer-events-none absolute left-3 top-3 z-20 flex max-w-[min(640px,calc(100%-10rem))] flex-col gap-2">
-        <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-white/10 bg-[hsl(222_28%_8%/0.82)] px-2 py-1.5 shadow-2xl shadow-black/40 backdrop-blur-xl">
-          <div className="flex items-center gap-0.5 rounded-xl bg-black/30 p-0.5">
+        <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-border bg-card px-2 py-1.5">
+          <div className="flex items-center gap-0.5 rounded border border-border p-0.5">
             {(["wallet", "token"] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
                 onClick={() => dispatch({ type: "SET_VIEW_MODE", mode })}
                 className={cn(
-                  "rounded-lg px-3 py-1.5 text-[11px] font-semibold tracking-wide transition-all",
+                  "h-7 rounded px-3 text-[12px] font-medium transition-colors duration-150",
                   viewMode === mode
-                    ? "bg-cyan-400/20 text-cyan-300 shadow-sm"
-                    : "text-white/45 hover:text-white/80",
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 {mode === "wallet" ? "Address" : "Contract"}
@@ -93,7 +96,7 @@ export function Toolbar() {
 
           <label
             title={`Time range: ${settings.timeRange}`}
-            className="relative flex h-9 items-center gap-1 rounded-xl border border-white/8 bg-white/5 px-2 text-white/55 transition-colors hover:bg-cyan-400/10 hover:text-cyan-300"
+            className="relative flex h-8 items-center gap-1 rounded border border-border bg-card px-2 text-muted-foreground transition-colors duration-150 hover:bg-primary/[0.06] hover:text-foreground"
           >
             <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <rect x="3" y="4" width="18" height="18" rx="2" />
@@ -107,11 +110,11 @@ export function Toolbar() {
                   settings: { timeRange: e.target.value as typeof settings.timeRange },
                 })
               }
-              className="max-w-[4.5rem] cursor-pointer appearance-none bg-transparent text-[10px] font-semibold text-inherit focus:outline-none"
+              className="max-w-[4.5rem] cursor-pointer appearance-none bg-transparent font-mono text-[10px] font-medium text-inherit focus:outline-none"
               aria-label="Time range"
             >
               {TIME_RANGE_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value} className="bg-[hsl(222_28%_10%)] text-white">
+                <option key={o.value} value={o.value} className="bg-popover text-foreground">
                   {o.label}
                 </option>
               ))}
@@ -120,13 +123,16 @@ export function Toolbar() {
         </div>
       </div>
 
-      {/* Right floating cluster — freshness, refresh, tools */}
+      {/* Right floating cluster — graph data-age, refresh, tools */}
       <div className="pointer-events-none absolute right-3 top-3 z-20 flex items-center gap-2">
-        <div className="pointer-events-auto flex items-center gap-1.5 rounded-2xl border border-white/10 bg-[hsl(222_28%_8%/0.82)] px-2 py-1.5 shadow-2xl shadow-black/40 backdrop-blur-xl">
-          {freshness && (
-            <span className="flex items-center gap-1.5 px-2 text-[10px] font-medium text-white/55">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" />
-              {freshness}
+        <div className="pointer-events-auto flex items-center gap-1.5 rounded-lg border border-border bg-card px-2 py-1.5">
+          {generatedAt != null && (
+            <span className="flex items-center px-2">
+              <WidgetDataAge
+                getLastUpdated={getGraphAge}
+                budgetMs={GRAPH_FRESHNESS_BUDGET_MS}
+                label="graph snapshot"
+              />
             </span>
           )}
 
@@ -187,14 +193,6 @@ export function Toolbar() {
   );
 }
 
-function relativeAge(ts: number): string {
-  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (sec < 60) return "just now";
-  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
-  return `${Math.floor(sec / 86400)}d ago`;
-}
-
 function ToolbarButton({
   children,
   onClick,
@@ -215,8 +213,8 @@ function ToolbarButton({
       onClick={onClick}
       disabled={disabled}
       className={cn(
-        "relative flex h-9 w-9 items-center justify-center rounded-xl border border-white/8 bg-white/5 text-white/55 transition-colors hover:bg-cyan-400/10 hover:text-cyan-300 disabled:opacity-40",
-        active && "border-cyan-400/35 bg-cyan-400/15 text-cyan-300",
+        "relative flex h-8 w-8 items-center justify-center rounded border border-border bg-card text-muted-foreground transition-colors duration-150 hover:bg-primary/[0.06] hover:text-foreground disabled:pointer-events-none disabled:opacity-40",
+        active && "heat-edge-primary bg-primary/[0.10] text-foreground",
       )}
     >
       {children}

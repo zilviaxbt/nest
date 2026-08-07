@@ -17,7 +17,12 @@ export interface AddressChipProps {
   noLink?: boolean;
 }
 
-/** Address chip: monospace short address (or label) + copy control + link. */
+/**
+ * Address chip: mono middle-ellipsis address (or sans label) + copy-ack +
+ * link. Typography law (docs/AURORA.md): addresses/hashes are always mono
+ * with middle-ellipsis; names are Nest's sans voice. Font size inherits from
+ * context so table cells (var(--table-fs)) and detail rows share one chip.
+ */
 export function AddressChip({
   address,
   name,
@@ -27,7 +32,7 @@ export function AddressChip({
   className,
   noLink = false,
 }: AddressChipProps) {
-  if (!address) return <span className="text-muted-foreground">—</span>;
+  if (!address) return <span className="text-muted-foreground/50">—</span>;
 
   const display = name || shortenAddress(address, size);
 
@@ -36,7 +41,7 @@ export function AddressChip({
   if (kind === "token" && !noLink) {
     return (
       <span className={cn("inline-flex items-center gap-1 text-foreground", className)}>
-        <TokenSymbolMenu address={address} symbol={display} />
+        <TokenSymbolMenu address={address} symbol={display} mono={!name} />
         {showCopy && <CopyButton value={address} label="Copy address" />}
       </span>
     );
@@ -45,14 +50,14 @@ export function AddressChip({
   const href = `/explorer/${kind}/${address}`;
 
   const inner = (
-    <span className={cn("font-mono text-sm text-foreground transition-colors hover:text-primary", name && "font-sans")}>
+    <span className={cn("font-mono text-foreground transition-colors hover:text-primary", name && "font-sans")}>
       {display}
     </span>
   );
 
   return (
     <span className={cn("inline-flex items-center gap-1", className)}>
-      {noLink ? inner : <Link href={href} title={address}>{inner}</Link>}
+      {noLink ? inner : <Link href={href} title={address} className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{inner}</Link>}
       {showCopy && <CopyButton value={address} label="Copy address" />}
     </span>
   );

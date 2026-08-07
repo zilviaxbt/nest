@@ -55,10 +55,12 @@ export function OpenInNestMapsButton({
     <Link
       href={`/nestmaps?${params.toString()}`}
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors",
+        // Button grammar: primary = masthead-level CTA (h-9), ghost = the
+        // sm secondary voice for panel toolbars (h-8).
+        "inline-flex items-center gap-1.5 rounded transition-colors duration-150 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         variant === "primary"
-          ? "bg-primary text-primary-foreground hover:bg-primary/90"
-          : "border border-border text-foreground hover:bg-accent",
+          ? "h-9 bg-primary px-4 text-[13px] font-semibold text-primary-foreground hover:bg-primary/90"
+          : "h-8 border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground hover:bg-secondary",
         className,
       )}
     >

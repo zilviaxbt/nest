@@ -1,19 +1,18 @@
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
-import { Coins, Images } from "lucide-react";
+import { Images } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { formatAmount, formatNumber, shortenHash } from "@/lib/explorer/format";
-import { formatTokenId } from "@/lib/explorer/nft-display";
+import { formatAmount, formatNumber, shortenAddress, shortenHash } from "@/lib/explorer/format";
 import type { NftCollectionDetail, NftTransferDto, Paginated, TokenDetail } from "@/lib/explorer/types";
-import { SectionCard, ErrorState, StatCard, CursorPager } from "@/components/explorer/ui/primitives";
+import { SectionCard, ErrorState, StatCard, CursorPager, DetailRow } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
 import { EntityBadge, LabelChip } from "@/components/explorer/ui/badges";
 import { BlockAge } from "@/components/explorer/ui/BlockAge";
-import { TimeModeHeader } from "@/components/explorer/ui/TimeModeHeader";
 import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { Tabs } from "@/components/explorer/ui/Tabs";
+import { NftTransferTable, TransferTable } from "@/components/explorer/tables";
 import { TokenHolders } from "@/components/explorer/TokenHolders";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
 import { BubbleMapPanel } from "@/components/explorer/graph/BubbleMapPanel";
@@ -64,29 +63,8 @@ export default async function TokenPage({
   if (!token) return <ErrorState title="Token not found" description="This token contract is not indexed yet, or the address is invalid." />;
 
   const transfersTable = (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
-            <th className="pb-2 font-medium">Txn</th>
-            <th className="pb-2 font-medium">From</th>
-            <th className="pb-2 font-medium">To</th>
-            <th className="pb-2 text-right font-medium">Amount</th>
-            <th className="pb-2 font-medium"><TimeModeHeader /></th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/50">
-          {(transfers?.items ?? []).map((t) => (
-            <tr key={`${t.txHash}-${t.logIndex}`} className="transition-colors hover:bg-accent/30">
-              <td className="py-2.5"><Link href={`/explorer/tx/${t.txHash}`} className="font-mono text-primary hover:underline">{t.txHash.slice(0, 10)}…</Link></td>
-              <td className="py-2.5"><AddressChip address={t.from} showCopy={false} /></td>
-              <td className="py-2.5"><AddressChip address={t.to} showCopy={false} /></td>
-              <td className="py-2.5 text-right tabular-nums">{formatAmount(t.amount, t.decimals ?? token.decimals)}</td>
-              <td className="py-2.5 text-muted-foreground"><BlockAge ts={t.ts} /></td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div>
+      <TransferTable transfers={transfers?.items ?? []} lead="tx" fallbackDecimals={token.decimals} />
       {/* Prefer the composite nextCursor: the bare block cursor skips a
           block's remainder when one block holds more transfers than a page. */}
       <CursorPager
@@ -97,21 +75,26 @@ export default async function TokenPage({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="page-enter space-y-6">
+      {/* Masthead — the pair-masthead voice at the detail register: round
+          market-object avatar, 20px title, mono symbol, chip row, mono
+          identifier + copy-ack. */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
+        <div className="flex min-w-0 items-start gap-3">
           {token.logoUrl ? (
-            <Image src={token.logoUrl} alt={token.symbol} width={44} height={44} className="h-11 w-11 rounded-full" unoptimized />
+            <Image src={token.logoUrl} alt={token.symbol} width={40} height={40} className="h-10 w-10 shrink-0 rounded-full object-cover" unoptimized />
           ) : (
-            <span className="flex h-11 w-11 items-center justify-center rounded-full bg-purple-500/10 text-purple-400"><Coins className="h-5 w-5" /></span>
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-muted text-sm font-bold text-muted-foreground">
+              {(token.symbol || "?").slice(0, 1).toUpperCase()}
+            </span>
           )}
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-bold text-foreground">{token.name || token.symbol}</h1>
-              <span className="text-sm text-muted-foreground">{token.symbol}</span>
+              <h1 className="text-[20px] font-semibold leading-tight text-foreground">{token.name || token.symbol}</h1>
+              <span className="font-mono text-[13px] text-muted-foreground">{token.symbol}</span>
               <EntityBadge type="TOKEN" />
             </div>
-            <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
+            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
               <span className="break-all">{token.address}</span>
               <CopyButton value={token.address} />
             </p>
@@ -119,7 +102,12 @@ export default async function TokenPage({
           </div>
         </div>
         <div className="flex gap-2">
-          <Link href={`/token/${token.address}`} className="inline-flex items-center rounded-lg border border-border px-3 py-1.5 text-sm text-foreground hover:bg-accent">Token analytics</Link>
+          <Link
+            href={`/token/${token.address}`}
+            className="inline-flex h-9 items-center rounded border border-border bg-secondary/50 px-4 text-[13px] font-medium text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            Token analytics
+          </Link>
           <OpenInNestMapsButton address={address} mode="token" />
         </div>
       </div>
@@ -151,14 +139,14 @@ export default async function TokenPage({
                   {holders ? <TokenHolders data={holders} /> : <ErrorState />}
                 </SectionCard>
                 <SectionCard title="Details">
-                  <dl className="text-sm">
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Contract</dt><dd><AddressChip address={token.address} kind="contract" /></dd></div>
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Token standard</dt><dd>ERC-20</dd></div>
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Total supply</dt><dd className="tabular-nums">{token.totalSupply !== "0" ? `${formatAmount(token.totalSupply, token.decimals, 0)} ${token.symbol}` : "—"}</dd></div>
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployer</dt><dd>{token.deployer ? <AddressChip address={token.deployer} /> : "—"}</dd></div>
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployment tx</dt><dd>{token.deploymentTx ? <Link href={`/explorer/tx/${token.deploymentTx}`} className="font-mono text-primary hover:underline">{token.deploymentTx.slice(0, 10)}…</Link> : "—"}</dd></div>
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Creation block</dt><dd className="tabular-nums">{token.creationBlock != null ? <Link href={`/explorer/block/${token.creationBlock}`} className="text-primary hover:underline">{token.creationBlock.toLocaleString()}</Link> : "—"}</dd></div>
-                    <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">First seen block</dt><dd className="tabular-nums"><Link href={`/explorer/block/${token.firstSeenBlock}`} className="text-primary hover:underline">{token.firstSeenBlock.toLocaleString()}</Link></dd></div>
+                  <dl>
+                    <DetailRow label="Contract"><AddressChip address={token.address} kind="contract" /></DetailRow>
+                    <DetailRow label="Token standard">ERC-20</DetailRow>
+                    <DetailRow label="Total supply"><span className="num">{token.totalSupply !== "0" ? `${formatAmount(token.totalSupply, token.decimals, 0)} ${token.symbol}` : "—"}</span></DetailRow>
+                    <DetailRow label="Deployer">{token.deployer ? <AddressChip address={token.deployer} /> : "—"}</DetailRow>
+                    <DetailRow label="Deployment tx">{token.deploymentTx ? <Link href={`/explorer/tx/${token.deploymentTx}`} title={token.deploymentTx} className="font-mono text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{shortenHash(token.deploymentTx, 6)}</Link> : "—"}</DetailRow>
+                    <DetailRow label="Creation block">{token.creationBlock != null ? <Link href={`/explorer/block/${token.creationBlock}`} className="num text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{token.creationBlock.toLocaleString()}</Link> : "—"}</DetailRow>
+                    <DetailRow label="First seen block"><Link href={`/explorer/block/${token.firstSeenBlock}`} className="num text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{token.firstSeenBlock.toLocaleString()}</Link></DetailRow>
                   </dl>
                 </SectionCard>
               </div>
@@ -173,9 +161,12 @@ export default async function TokenPage({
             content: token.pools.length ? (
               <ul className="space-y-2">
                 {token.pools.map((p) => (
-                  <li key={p.address} className="flex items-center justify-between rounded-lg border border-border bg-background/40 px-3 py-2 text-sm">
+                  <li key={p.address} className="flex items-center justify-between gap-3 rounded border border-border bg-background/40 px-3 py-2 text-[13px]">
                     <AddressChip address={p.address} kind="pool" />
-                    <span className="text-xs text-muted-foreground">{p.version} · {p.factory ? `factory ${p.factory.slice(0, 8)}…` : ""}</span>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {p.version}
+                      {p.factory ? <> · factory <span title={p.factory}>{shortenAddress(p.factory, 4)}</span></> : null}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -220,39 +211,8 @@ function NftCollectionView({
   const standardLabel = collection.standard === "erc1155" ? "ERC-1155" : "ERC-721";
 
   const transfersTable = transfers?.items.length || paged ? (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
-            <th className="pb-2 font-medium">Txn</th>
-            <th className="pb-2 font-medium">Token ID</th>
-            <th className="pb-2 font-medium">From</th>
-            <th className="pb-2 font-medium">To</th>
-            <th className="pb-2 font-medium">Type</th>
-            <th className="pb-2 font-medium"><TimeModeHeader /></th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/50">
-          {(transfers?.items ?? []).map((t) => (
-            <tr key={`${t.txHash}-${t.logIndex}`} className="transition-colors hover:bg-accent/30">
-              <td className="py-2.5"><Link href={`/explorer/tx/${t.txHash}`} className="font-mono text-primary hover:underline">{shortenHash(t.txHash, 4)}</Link></td>
-              <td className="py-2.5 font-mono tabular-nums" title={`Token ID ${t.tokenId}`}>#{formatTokenId(t.tokenId, 12)}</td>
-              <td className="py-2.5"><AddressChip address={t.from} showCopy={false} /></td>
-              <td className="py-2.5"><AddressChip address={t.to} showCopy={false} /></td>
-              <td className="py-2.5">
-                {t.isMint ? (
-                  <span className="inline-flex items-center rounded-full bg-success/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-success ring-1 ring-success/30">Mint</span>
-                ) : t.isBurn ? (
-                  <span className="inline-flex items-center rounded-full bg-destructive/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-destructive ring-1 ring-destructive/30">Burn</span>
-                ) : (
-                  <span className="text-xs text-muted-foreground">Transfer</span>
-                )}
-              </td>
-              <td className="py-2.5 text-muted-foreground"><BlockAge ts={t.ts} /></td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div>
+      <NftTransferTable transfers={transfers?.items ?? []} />
       {/* Prefer the composite nextCursor: the bare block cursor skips a
           block's remainder when one block holds more transfers than a page
           (exactly the mint-burst case NFT collections hit). */}
@@ -273,24 +233,26 @@ function NftCollectionView({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="page-enter space-y-6">
+      {/* Masthead — detail register; the collection logo is a market object
+          (round), the standard rides a neutral chip. */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
+        <div className="flex min-w-0 items-start gap-3">
           {token?.logoUrl ? (
-            <Image src={token.logoUrl} alt={symbol ?? name} width={44} height={44} className="h-11 w-11 rounded-xl object-cover" unoptimized />
+            <Image src={token.logoUrl} alt={symbol ?? name} width={40} height={40} className="h-10 w-10 shrink-0 rounded-full object-cover" unoptimized />
           ) : (
-            <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-purple-500/10 text-purple-400"><Images className="h-5 w-5" /></span>
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"><Images className="h-5 w-5" /></span>
           )}
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-bold text-foreground">{name}</h1>
-              {symbol && <span className="text-sm text-muted-foreground">{symbol}</span>}
+              <h1 className="text-[20px] font-semibold leading-tight text-foreground">{name}</h1>
+              {symbol && <span className="font-mono text-[13px] text-muted-foreground">{symbol}</span>}
               <EntityBadge type="TOKEN" />
-              <span className="rounded-full bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-purple-400 ring-1 ring-purple-500/30">
+              <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">
                 {standardLabel}
               </span>
             </div>
-            <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
+            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
               <span className="break-all">{collection.contract}</span>
               <CopyButton value={collection.contract} />
             </p>
@@ -319,12 +281,12 @@ function NftCollectionView({
             label: "Details",
             content: (
               <SectionCard title="Details">
-                <dl className="text-sm">
-                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Contract</dt><dd><AddressChip address={collection.contract} kind="contract" /></dd></div>
-                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Token standard</dt><dd>{standardLabel}</dd></div>
-                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployer</dt><dd>{token?.deployer ? <AddressChip address={token.deployer} /> : "—"}</dd></div>
-                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Deployment tx</dt><dd>{token?.deploymentTx ? <Link href={`/explorer/tx/${token.deploymentTx}`} className="font-mono text-primary hover:underline">{shortenHash(token.deploymentTx, 4)}</Link> : "—"}</dd></div>
-                  <div className="flex justify-between border-b border-border/50 py-2"><dt className="text-muted-foreground">Creation block</dt><dd className="tabular-nums">{token?.creationBlock != null ? <Link href={`/explorer/block/${token.creationBlock}`} className="text-primary hover:underline">{token.creationBlock.toLocaleString()}</Link> : "—"}</dd></div>
+                <dl>
+                  <DetailRow label="Contract"><AddressChip address={collection.contract} kind="contract" /></DetailRow>
+                  <DetailRow label="Token standard">{standardLabel}</DetailRow>
+                  <DetailRow label="Deployer">{token?.deployer ? <AddressChip address={token.deployer} /> : "—"}</DetailRow>
+                  <DetailRow label="Deployment tx">{token?.deploymentTx ? <Link href={`/explorer/tx/${token.deploymentTx}`} title={token.deploymentTx} className="font-mono text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{shortenHash(token.deploymentTx, 6)}</Link> : "—"}</DetailRow>
+                  <DetailRow label="Creation block">{token?.creationBlock != null ? <Link href={`/explorer/block/${token.creationBlock}`} className="num text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{token.creationBlock.toLocaleString()}</Link> : "—"}</DetailRow>
                 </dl>
               </SectionCard>
             ),

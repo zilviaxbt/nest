@@ -68,7 +68,7 @@ export function AddressActionMenu({
     <div
       id={menuId}
       role="menu"
-      className="min-w-[148px] overflow-hidden rounded-lg border border-border bg-card p-1 shadow-xl"
+      className="animate-dropdown-in min-w-[148px] overflow-hidden rounded border border-border bg-popover p-1"
     >
       <Link
         href={infoHref}
@@ -77,7 +77,7 @@ export function AddressActionMenu({
           e.stopPropagation();
           setOpen(false);
         }}
-        className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-muted"
+        className="flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         <Info className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         View info
@@ -90,7 +90,7 @@ export function AddressActionMenu({
             e.stopPropagation();
             setOpen(false);
           }}
-          className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground transition-colors hover:bg-muted"
+          className="flex items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground transition-colors duration-150 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           <Share2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           View Maps
@@ -117,7 +117,10 @@ export function AddressActionMenu({
           e.preventDefault();
           setOpen(!open);
         }}
-        className="font-sans text-sm transition-colors hover:text-primary"
+        className={cn(
+          "transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+          label ? "font-sans" : "font-mono",
+        )}
       >
         {label ?? address}
       </Link>

@@ -6,12 +6,14 @@ import { formatUsdPrice } from "@/lib/format";
 import { holdingValueUsd, holdingsTotalUsd, sortHoldings } from "@/lib/explorer/holdings";
 import { CopyButton } from "./ui/CopyButton";
 import { EmptyState } from "./ui/primitives";
+import { Th } from "./tables";
 
 /**
- * ERC-20 holdings table for address/contract explorer pages. Server-rendered;
- * token cells link to the explorer token page. The USD columns only render
- * when the DEX prices at least one held token, so wallets full of unpriced
- * tokens don't get a dead column of dashes.
+ * ERC-20 holdings table for address/contract explorer pages — inherits the
+ * Wave-1 table organism. Server-rendered; token cells link to the explorer
+ * token page. The USD columns only render when the DEX prices at least one
+ * held token, so wallets full of unpriced tokens don't get a dead column of
+ * dashes.
  */
 export function AddressHoldings({ data }: { data: AddressTokensResponse }) {
   if (!data.tokens.length) {
@@ -30,57 +32,60 @@ export function AddressHoldings({ data }: { data: AddressTokensResponse }) {
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>
+        <span className="num">
           {tokens.length.toLocaleString()} token{tokens.length === 1 ? "" : "s"}
         </span>
         {anyPriced && (
           <span>
             Est. value{" "}
-            <span className="font-medium tabular-nums text-foreground">{formatUsd(totalUsd)}</span>{" "}
+            <span className="num font-medium text-foreground">{formatUsd(totalUsd)}</span>{" "}
             <span className="text-muted-foreground/70">(priced holdings only)</span>
           </span>
         )}
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full text-sm">
+        <table className="screener-table w-full text-[length:var(--table-fs)]">
           <thead>
-            <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
-              <th className="pb-2 font-medium">#</th>
-              <th className="pb-2 font-medium">Token</th>
-              <th className="pb-2 text-right font-medium">Amount</th>
-              {anyPriced && <th className="pb-2 text-right font-medium">Price</th>}
-              {anyPriced && <th className="pb-2 text-right font-medium">Value</th>}
+            <tr className="border-b border-border">
+              <Th align="right">#</Th>
+              <Th>Token</Th>
+              <Th align="right">Amount</Th>
+              {anyPriced && <Th align="right">Price</Th>}
+              {anyPriced && <Th align="right">Value</Th>}
             </tr>
           </thead>
-          <tbody className="divide-y divide-border/50">
+          <tbody>
             {tokens.map((t, i) => {
               const value = holdingValueUsd(t);
               return (
-                <tr key={t.tokenAddress} className="transition-colors hover:bg-accent/30">
-                  <td className="py-2.5 tabular-nums text-muted-foreground">{i + 1}</td>
-                  <td className="py-2.5">
+                <tr key={t.tokenAddress} className="h-[var(--row-h)]">
+                  <td className="num px-2 py-0 text-right text-muted-foreground whitespace-nowrap">{i + 1}</td>
+                  <td className="px-2 py-0 whitespace-nowrap">
                     <span className="inline-flex items-center gap-2">
                       {t.image ? (
                         <Image src={t.image} alt="" width={20} height={20} className="h-5 w-5 rounded-full" unoptimized />
                       ) : (
-                        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-purple-500/10 text-[10px] font-semibold text-purple-400">
+                        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-muted text-[10px] font-semibold text-muted-foreground">
                           {t.symbol.slice(0, 1).toUpperCase()}
                         </span>
                       )}
-                      <Link href={`/explorer/token/${t.tokenAddress}`} className="font-medium text-foreground hover:text-primary">
+                      <Link
+                        href={`/explorer/token/${t.tokenAddress}`}
+                        className="font-medium text-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      >
                         {t.symbol}
                       </Link>
-                      <span className="max-w-[14rem] truncate text-xs text-muted-foreground">{t.name}</span>
+                      <span className="max-w-[14rem] truncate text-muted-foreground">{t.name}</span>
                       <CopyButton value={t.tokenAddress} label="Copy token address" />
                     </span>
                   </td>
-                  <td className="py-2.5 text-right tabular-nums">{formatAmount(t.balance, t.decimals)}</td>
+                  <td className="num px-2 py-0 text-right whitespace-nowrap">{formatAmount(t.balance, t.decimals)}</td>
                   {anyPriced && (
-                    <td className="py-2.5 text-right tabular-nums text-muted-foreground">{formatUsdPrice(t.priceUsd)}</td>
+                    <td className="num px-2 py-0 text-right text-muted-foreground whitespace-nowrap">{formatUsdPrice(t.priceUsd)}</td>
                   )}
                   {anyPriced && (
-                    <td className="py-2.5 text-right tabular-nums">{value != null ? formatUsd(value) : "—"}</td>
+                    <td className="num px-2 py-0 text-right whitespace-nowrap">{value != null ? formatUsd(value) : "—"}</td>
                   )}
                 </tr>
               );

@@ -5,18 +5,13 @@ import { notFound } from "next/navigation";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
 import { ExplorerSearch } from "@/components/explorer/ExplorerSearch";
+import { ExplorerNavTabs } from "@/components/explorer/ui/ExplorerNavTabs";
 import { IndexerStatusBanner } from "@/components/explorer/ui/IndexerStatusBanner";
 
 export const metadata: Metadata = {
   title: "Nest Explorer — Robinhood Chain",
   description: "Visual, interactive block explorer for Robinhood Chain. Inspect blocks, transactions, wallets, tokens, contracts, and on-chain relationships.",
 };
-
-const TABS = [
-  { href: "/explorer", label: "Overview" },
-  { href: "/explorer/blocks", label: "Blocks" },
-  { href: "/explorer/transactions", label: "Transactions" },
-];
 
 /**
  * Streams in after first paint so the explorer shell never blocks on the
@@ -33,16 +28,30 @@ async function ExplorerIndexerStatus() {
   );
 }
 
+/**
+ * Explorer shell — Aurora Wave 4. INTEL routes are SOLID surfaces
+ * (docs/AURORA.md → Shape & elevation, DECISION D1): the wrapper declares
+ * data-surface="solid" for every explorer route. The header strip speaks the
+ * page-header grammar (mono breadcrumb voice, page-level tab bar); it is
+ * solid ground — the only sanctioned blur is the L3 backdrop.
+ */
 export default function ExplorerLayout({ children }: { children: ReactNode }) {
   if (!explorerFlags.enabled) notFound();
 
   return (
-    <div className="mx-auto w-full max-w-7xl">
-      <div className="sticky top-0 z-30 -mx-4 border-b border-border bg-background/80 px-4 py-3 backdrop-blur">
+    <div data-surface="solid" className="mx-auto w-full max-w-7xl">
+      <div className="sticky top-0 z-30 -mx-4 border-b border-border bg-background px-4 pt-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
-          <Link href="/explorer" className="flex shrink-0 items-center gap-2">
-            <span className="text-base font-bold tracking-tight text-foreground">Nest Explorer</span>
-            <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-primary">RHC · {explorerFlags.chainId}</span>
+          <Link
+            href="/explorer"
+            className="flex shrink-0 items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <span className="terminal-title transition-colors duration-150 hover:text-foreground">
+              Intel / Explorer
+            </span>
+            <span className="rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary">
+              RHC · {explorerFlags.chainId}
+            </span>
           </Link>
           <div className="flex-1 lg:max-w-2xl">
             <ExplorerSearch />
@@ -53,13 +62,9 @@ export default function ExplorerLayout({ children }: { children: ReactNode }) {
             </Suspense>
           </div>
         </div>
-        <nav className="mt-3 flex items-center gap-1 text-sm">
-          {TABS.map((t) => (
-            <Link key={t.href} href={t.href} className="rounded-md px-3 py-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
-              {t.label}
-            </Link>
-          ))}
-        </nav>
+        <div className="mt-1">
+          <ExplorerNavTabs />
+        </div>
       </div>
       <div className="py-5">{children}</div>
     </div>

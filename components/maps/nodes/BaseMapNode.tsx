@@ -117,7 +117,10 @@ function BaseMapNode({ data }: NodeProps) {
       <div
         className={cn(
           "relative flex items-center justify-center rounded-full transition-all duration-300",
-          (isSelected || inBundleHighlight) && "ring-2 ring-cyan-300/70 ring-offset-2 ring-offset-[hsl(222_40%_4%)]",
+          // Ring offset fakes the canvas behind the node — it must follow the
+          // canvas ground, which Wave 4 re-derived from tokens (GraphCanvas
+          // starts its gradient at --background).
+          (isSelected || inBundleHighlight) && "ring-2 ring-cyan-300/70 ring-offset-2 ring-offset-background",
         )}
         style={{
           width: size,
@@ -135,7 +138,7 @@ function BaseMapNode({ data }: NodeProps) {
       >
         <NodeIcon category={node.category} />
         {isBundled && (
-          <span className="absolute -top-0.5 -right-0.5 h-3 w-3 rounded-full bg-amber-400 ring-2 ring-[hsl(222_40%_4%)] shadow-[0_0_8px_rgba(251,191,36,0.8)]" />
+          <span className="absolute -top-0.5 -right-0.5 h-3 w-3 rounded-full bg-amber-400 ring-2 ring-background shadow-[0_0_8px_rgba(251,191,36,0.8)]" />
         )}
       </div>
       {showLabel && (

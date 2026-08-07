@@ -13,8 +13,10 @@ const NestMapsShell = dynamic(
   {
     ssr: false,
     loading: () => (
+      // Geometry-only loading furniture — nothing pulses (motion law); the
+      // mono micro-label is the terminal voice.
       <div className="flex h-[calc(100vh-3rem)] items-center justify-center gap-2 font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
-        <span className="h-1.5 w-1.5 rounded-full bg-primary motion-safe:animate-pulse" />
+        <span className="h-1.5 w-1.5 rounded-full border border-primary" />
         Loading map engine
       </div>
     ),

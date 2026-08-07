@@ -76,15 +76,15 @@ export function NftGrid({ address, initial }: { address: string; initial: Addres
             type="button"
             onClick={loadMore}
             disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-accent/40 disabled:opacity-60"
+            className="inline-flex h-8 items-center gap-2 rounded border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground transition-colors duration-150 hover:bg-secondary disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
-            {loading && <Loader2 className="h-4 w-4 motion-safe:animate-spin" />}
+            {loading && <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" />}
             Load more
-            <span className="text-xs tabular-nums text-muted-foreground">
+            <span className="num text-[11px] text-muted-foreground">
               {items.length.toLocaleString("en-US")} / {total.toLocaleString("en-US")}
             </span>
           </button>
-          {error && <p className="text-xs text-destructive">{error}</p>}
+          {error && <p className="font-mono text-[11px] text-destructive">{error}</p>}
         </div>
       )}
     </div>
@@ -108,7 +108,8 @@ function NftTile({ item }: { item: NftItem }) {
     <Link
       href={`/explorer/token/${item.contract}`}
       title={nftDisplayName(item)}
-      className="group overflow-hidden rounded-xl border border-border bg-card/50 transition-all hover:border-primary/40 hover:ring-2 hover:ring-primary/20"
+      // Interaction law: borders sharpen on hover, nothing zooms or glows.
+      className="overflow-hidden rounded border border-border bg-card transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
     >
       <div className="relative aspect-square w-full overflow-hidden bg-background/40">
         {url ? (
@@ -118,7 +119,7 @@ function NftTile({ item }: { item: NftItem }) {
               alt={nftDisplayName(item)}
               fill
               sizes="(max-width: 640px) 50vw, (max-width: 768px) 33vw, (max-width: 1280px) 25vw, 200px"
-              className="object-cover transition-transform duration-300 group-hover:scale-105"
+              className="object-cover"
               onError={() => setBroken(true)}
             />
           ) : (
@@ -130,7 +131,7 @@ function NftTile({ item }: { item: NftItem }) {
               alt={nftDisplayName(item)}
               loading="lazy"
               onError={() => setBroken(true)}
-              className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+              className="absolute inset-0 h-full w-full object-cover"
             />
           )
         ) : (
@@ -147,7 +148,7 @@ function NftTile({ item }: { item: NftItem }) {
         {amountChip && (
           <span
             title={`Quantity: ${amountChip}`}
-            className="absolute right-1.5 top-1.5 rounded-full bg-background/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-foreground ring-1 ring-border backdrop-blur-sm"
+            className="num absolute right-1.5 top-1.5 rounded border border-border bg-background/90 px-1.5 py-0.5 text-[10px] font-semibold text-foreground"
           >
             ×{formatAmountChip(amountChip)}
           </span>
@@ -155,7 +156,7 @@ function NftTile({ item }: { item: NftItem }) {
       </div>
       <div className="flex items-baseline justify-between gap-1.5 px-2.5 py-2">
         <span className="truncate text-xs font-medium text-foreground">{label}</span>
-        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground" title={`Token ID ${item.tokenId}`}>
+        <span className="num shrink-0 text-[10px] text-muted-foreground" title={`Token ID ${item.tokenId}`}>
           #{formatTokenId(item.tokenId, 8)}
         </span>
       </div>

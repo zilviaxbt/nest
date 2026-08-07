@@ -49,12 +49,16 @@ export interface AddressHeroProps {
   profile?: PublicProfile | null;
 }
 
+/** Neutral fact chip — same voice as the badge primitives' furniture tier. */
+const FACT_CHIP =
+  "inline-flex h-6 items-center gap-1.5 whitespace-nowrap rounded border px-2 font-mono text-[11px]";
+
 /**
- * Etherscan-style overview hero for address/contract pages. Three cards under
- * the page title: the native balance (the number visitors come for — biggest
- * on the page, raw wei one click away), activity stats, and the consolidated
- * identity/provenance facts. Purely a re-hierarchization: everything shown
- * here also survives in the tabs below.
+ * Etherscan-style overview hero for address/contract pages — Aurora Wave 4.
+ * Three solid L1 cards under the masthead: the native balance (the number
+ * visitors come for — biggest on the page, raw wei one click away), activity
+ * stats, and the consolidated identity/provenance facts. Purely a
+ * re-hierarchization: everything shown here also survives in the tabs below.
  */
 export function AddressHero(props: AddressHeroProps) {
   const c = props.contract;
@@ -63,9 +67,9 @@ export function AddressHero(props: AddressHeroProps) {
       <BalanceCard {...props} />
 
       <HeroCard label="Activity">
-        <p className="text-xl font-semibold tabular-nums text-foreground">
+        <p className="num text-xl font-medium text-foreground">
           {props.transactionCount != null ? props.transactionCount.toLocaleString("en-US") : "—"}
-          <span className="ml-1.5 text-xs font-normal text-muted-foreground">transactions</span>
+          <span className="ml-1.5 font-sans text-xs font-normal text-muted-foreground">transactions</span>
         </p>
         <dl className="mt-2.5 space-y-1.5">
           <HeroRow label="Counterparties">
@@ -104,17 +108,15 @@ export function AddressHero(props: AddressHeroProps) {
           <EntityBadge type={props.entityType} />
           {props.riskLevel && <RiskBadge level={props.riskLevel} />}
           {c?.isProxy && (
-            <span className="rounded-full bg-fuchsia-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-fuchsia-400 ring-1 ring-fuchsia-500/30">
-              Proxy
-            </span>
+            <span className={cn(FACT_CHIP, "border-border bg-card/60 text-muted-foreground")}>Proxy</span>
           )}
           {c && (
             <span
               className={cn(
-                "rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ring-1",
+                FACT_CHIP,
                 c.verified
-                  ? "bg-success/10 text-success ring-success/30"
-                  : "bg-yellow-500/10 text-yellow-400 ring-yellow-500/30",
+                  ? "border-success/30 bg-success/10 text-success"
+                  : "border-heat/30 bg-heat/[0.12] text-heat",
               )}
               title={c.verified ? "Verified source code" : "No verified source code for this contract"}
             >
@@ -122,9 +124,7 @@ export function AddressHero(props: AddressHeroProps) {
             </span>
           )}
           {c?.tokenStandard && (
-            <span className="rounded-full bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-purple-400 ring-1 ring-purple-500/30">
-              {c.tokenStandard}
-            </span>
+            <span className={cn(FACT_CHIP, "border-border bg-card/60 text-muted-foreground")}>{c.tokenStandard}</span>
           )}
         </div>
         {props.labels.length > 0 && (
@@ -141,7 +141,11 @@ export function AddressHero(props: AddressHeroProps) {
             </HeroRow>
             <HeroRow label="Creation tx">
               {c.creationTx ? (
-                <Link href={`/explorer/tx/${c.creationTx}`} className="font-mono text-primary hover:underline">
+                <Link
+                  href={`/explorer/tx/${c.creationTx}`}
+                  title={c.creationTx}
+                  className="font-mono text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
                   {shortenHash(c.creationTx)}
                 </Link>
               ) : (
@@ -162,7 +166,7 @@ export function AddressHero(props: AddressHeroProps) {
               {(props.entityType === "WALLET" || props.entityType === "UNKNOWN") && (
                 <p className="mt-2.5 text-xs text-muted-foreground">
                   Is this your wallet?{" "}
-                  <Link href="/social" className="text-primary hover:underline">
+                  <Link href="/social" className="text-primary transition-colors hover:underline">
                     Claim your profile in Social
                   </Link>
                 </p>
@@ -193,9 +197,9 @@ function BalanceCard({
           onClick={() => setShowWei((v) => !v)}
           aria-expanded={showWei}
           title={showWei ? "Hide raw wei balance" : "Show raw wei balance"}
-          className="group -mx-1.5 -my-1 flex items-baseline gap-1.5 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-accent/40"
+          className="group -mx-1.5 -my-1 flex items-baseline gap-1.5 rounded px-1.5 py-1 text-left transition-colors duration-150 hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
-          <span className="break-all text-3xl font-bold leading-tight tabular-nums text-foreground">
+          <span className="num break-all text-2xl font-medium leading-tight text-foreground">
             {formatBalanceEth(nativeBalance)}
           </span>
           <span className="text-sm font-semibold text-muted-foreground">{nativeSymbol}</span>
@@ -207,15 +211,15 @@ function BalanceCard({
           />
         </button>
       ) : (
-        <p className="text-3xl font-bold leading-tight text-muted-foreground">—</p>
+        <p className="num text-2xl font-medium leading-tight text-muted-foreground/50">—</p>
       )}
-      <p className="mt-0.5 text-sm tabular-nums text-muted-foreground" title="USD value at the current native price">
+      <p className="num mt-0.5 text-sm text-muted-foreground" title="USD value at the current native price">
         {formatBalanceUsd(nativeUsd)}
       </p>
       {showWei && nativeBalance != null && (
-        <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/40 px-2 py-1.5">
-          <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Wei</span>
-          <span className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">{nativeBalance}</span>
+        <div className="mt-2 flex items-center gap-1.5 rounded border border-border/60 bg-background/40 px-2 py-1.5">
+          <span className="terminal-title shrink-0">Wei</span>
+          <span className="num min-w-0 flex-1 break-all text-xs text-foreground">{nativeBalance}</span>
           <CopyButton value={nativeBalance} label="Copy wei balance" />
         </div>
       )}
@@ -223,21 +227,21 @@ function BalanceCard({
         type="button"
         onClick={() => jumpToTab(tabsId, "holdings")}
         title="View token holdings"
-        className="group mt-3 flex w-full items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/40 px-2.5 py-2 text-left text-sm transition-colors hover:border-primary/40 hover:bg-accent/40"
+        className="mt-3 flex w-full items-center justify-between gap-2 rounded border border-border/60 bg-background/40 px-2.5 py-2 text-left text-sm transition-colors duration-150 hover:border-foreground/25 hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         <span className="text-muted-foreground">
           Token holdings:{" "}
-          <span className="font-medium tabular-nums text-foreground">
+          <span className="num font-medium text-foreground">
             {holdingsCount.toLocaleString("en-US")} token{holdingsCount === 1 ? "" : "s"}
           </span>
           {holdingsUsd != null && (
             <>
               {" · "}
-              <span className="font-medium tabular-nums text-foreground">~{formatBalanceUsd(holdingsUsd)}</span>
+              <span className="num font-medium text-foreground">~{formatBalanceUsd(holdingsUsd)}</span>
             </>
           )}
         </span>
-        <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
+        <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
       </button>
     </HeroCard>
   );
@@ -258,10 +262,11 @@ function jumpToTab(tabsId: string, tabId: string) {
   host.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+/** L1 solid card with a .terminal-title header — the hero's panel voice. */
 function HeroCard({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="rounded-xl border border-border bg-card/50 p-4">
-      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
+    <div className="rounded border border-border bg-card p-3">
+      <p className="terminal-title">{label}</p>
       <div className="mt-2">{children}</div>
     </div>
   );
@@ -271,7 +276,7 @@ function HeroRow({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-3">
       <dt className="shrink-0 text-xs text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 text-right text-sm tabular-nums text-foreground">{children}</dd>
+      <dd className="num min-w-0 text-right text-[12px] text-foreground">{children}</dd>
     </div>
   );
 }

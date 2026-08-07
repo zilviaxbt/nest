@@ -3,23 +3,19 @@ import { notFound } from "next/navigation";
 import { Wallet, FileCode } from "lucide-react";
 import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
-import { formatAmount } from "@/lib/explorer/format";
 import { holdingsTotalUsd } from "@/lib/explorer/holdings";
 import { addressPageTitle } from "@/lib/explorer/profile-display";
 import { getProfile } from "@/lib/profile/store";
 import type { PublicProfile } from "@/lib/profile/types";
 import { SectionCard, ErrorState } from "@/components/explorer/ui/primitives";
 import { CopyButton } from "@/components/explorer/ui/CopyButton";
-import { BlockAge } from "@/components/explorer/ui/BlockAge";
-import { TimeModeHeader } from "@/components/explorer/ui/TimeModeHeader";
 import { Tabs } from "@/components/explorer/ui/Tabs";
-import { TransactionTable } from "@/components/explorer/tables";
+import { TransactionTable, TransferTable } from "@/components/explorer/tables";
 import { CounterpartyTable } from "@/components/explorer/CounterpartyTable";
 import { AddressHoldings } from "@/components/explorer/AddressHoldings";
 import { ActivityTimeline } from "@/components/explorer/ActivityTimeline";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
 import { RelationshipGraphPanel } from "@/components/explorer/graph/RelationshipGraphPanel";
-import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { AddressBackfillBanner } from "@/components/explorer/AddressBackfillBanner";
 import { AddressHero } from "@/components/explorer/AddressHero";
 import { NftGrid, NFT_PAGE_SIZE } from "@/components/explorer/NftGrid";
@@ -79,15 +75,18 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
   );
 
   return (
-    <div className="space-y-6">
+    <div className="page-enter space-y-6">
+      {/* Masthead — the pair-page voice at the detail register: 20px Satoshi
+          600 title, the mono identifier with copy-ack beneath, chip rows in
+          the hero. Square icon tile: chrome is machined, not a market object. */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary/10 text-primary"><Icon className="h-5 w-5" /></span>
-          <div>
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded border border-border bg-primary/10 text-primary"><Icon className="h-5 w-5" /></span>
+          <div className="min-w-0">
             {/* The claimed profile name wins the page heading — it is what the
                 browser tab shows too (generateMetadata above). */}
-            <h1 className="text-lg font-bold text-foreground">{profile?.displayName ?? detail.displayName ?? (detail.isContract ? "Contract" : "Wallet")}</h1>
-            <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
+            <h1 className="text-[20px] font-semibold leading-tight text-foreground">{profile?.displayName ?? detail.displayName ?? (detail.isContract ? "Contract" : "Wallet")}</h1>
+            <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
               <span className="break-all">{detail.address}</span>
               <CopyButton value={detail.address} />
             </p>
@@ -131,32 +130,7 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
             id: "transfers",
             label: "Token Transfers",
             count: transfers?.items.length,
-            content: (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
-                      <th className="pb-2 font-medium">Token</th>
-                      <th className="pb-2 font-medium">From</th>
-                      <th className="pb-2 font-medium">To</th>
-                      <th className="pb-2 text-right font-medium">Amount</th>
-                      <th className="pb-2 font-medium"><TimeModeHeader /></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/50">
-                    {(transfers?.items ?? []).map((t) => (
-                      <tr key={`${t.txHash}-${t.logIndex}`} className="transition-colors hover:bg-accent/30">
-                        <td className="py-2.5"><AddressChip address={t.token} name={t.symbol ?? undefined} kind="token" showCopy={false} /></td>
-                        <td className="py-2.5"><AddressChip address={t.from} showCopy={false} /></td>
-                        <td className="py-2.5"><AddressChip address={t.to} showCopy={false} /></td>
-                        <td className="py-2.5 text-right tabular-nums">{formatAmount(t.amount, t.decimals)}</td>
-                        <td className="py-2.5 text-muted-foreground"><BlockAge ts={t.ts} /></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ),
+            content: <TransferTable transfers={transfers?.items ?? []} lead="token" />,
           },
           {
             id: "holdings",

@@ -61,7 +61,7 @@ export function SearchBar({ compact = false }: { compact?: boolean }) {
     <form onSubmit={handleSubmit} className={cn("relative", compact ? "w-full min-w-[180px]" : "max-w-xl flex-1")}>
       <div className="relative">
         <svg
-          className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/40"
+          className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -86,38 +86,39 @@ export function SearchBar({ compact = false }: { compact?: boolean }) {
           }}
           placeholder={compact ? "Search address or token…" : "Search wallet, token, symbol, or label…"}
           className={cn(
-            "h-9 w-full rounded-xl border border-white/10 bg-black/25 pl-9 pr-3 text-xs text-white/90 placeholder:text-white/35 focus:border-cyan-400/40 focus:outline-none focus:ring-1 focus:ring-cyan-400/25",
+            "h-8 w-full rounded border border-border bg-input pl-9 pr-3 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30",
             compact && "min-w-0",
           )}
         />
         {loading && (
-          <div className="absolute right-3 top-1/2 h-3 w-3 -translate-y-1/2 motion-safe:animate-spin rounded-full border border-cyan-400 border-t-transparent" />
+          <div className="absolute right-3 top-1/2 h-3 w-3 -translate-y-1/2 motion-safe:animate-spin rounded-full border border-primary border-t-transparent" />
         )}
       </div>
 
       {open && suggestions.length > 0 && (
-        <ul className="absolute left-0 right-0 top-full z-50 mt-1 overflow-hidden rounded-xl border border-white/10 bg-[hsl(222_28%_10%)] shadow-2xl">
+        // L2 popover surface — solid bg-popover + hairline, no shadow.
+        <ul className="absolute left-0 right-0 top-full z-50 mt-1 overflow-hidden rounded border border-border bg-popover">
           {suggestions.map((s, i) => (
             <li key={`${s.display}-${i}`}>
               <button
                 type="button"
                 onMouseDown={() => handleSelect(s)}
-                className="flex w-full items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-cyan-400/10"
+                className="flex w-full items-center gap-3 px-3 py-2 text-left transition-colors duration-150 hover:bg-primary/[0.06]"
               >
                 <span
                   className={cn(
-                    "rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase",
-                    s.type === "wallet" && "bg-blue-500/15 text-blue-400",
-                    s.type === "token" && "bg-cyan-500/15 text-cyan-300",
-                    s.type === "label" && "bg-amber-500/15 text-amber-400",
+                    "rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-[0.1em]",
+                    s.type === "wallet" && "bg-muted/60 text-muted-foreground",
+                    s.type === "token" && "bg-primary/10 text-primary",
+                    s.type === "label" && "bg-[hsl(var(--heat)/0.12)] text-[hsl(var(--heat))]",
                   )}
                 >
                   {s.type}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-xs font-medium text-white/90">{s.display}</p>
+                  <p className="truncate text-xs font-medium text-foreground">{s.display}</p>
                   {s.subtitle && (
-                    <p className="truncate font-mono text-[10px] text-white/40">{s.subtitle}</p>
+                    <p className="truncate font-mono text-[10px] text-muted-foreground">{s.subtitle}</p>
                   )}
                 </div>
               </button>

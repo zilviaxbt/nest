@@ -18,9 +18,10 @@ export function DataSourceToggle() {
   };
 
   return (
-    <div className="flex shrink-0 items-center justify-between gap-4 border-b border-amber-500/25 bg-amber-500/5 px-4 py-2.5">
+    <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[hsl(var(--heat)/0.25)] bg-[hsl(var(--heat)/0.05)] px-4 py-2.5">
       <div className="flex items-center gap-2">
-        <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-400">
+        {/* Risk-tier micro-label chip (furniture, not a button) */}
+        <span className="rounded bg-[hsl(var(--heat)/0.12)] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[hsl(var(--heat))]">
           Dev only
         </span>
         <p className="text-xs text-muted-foreground">
@@ -28,11 +29,12 @@ export function DataSourceToggle() {
         </p>
       </div>
 
-      <div className="flex items-center gap-1 rounded-xl border border-border bg-background/80 p-1 shadow-inner">
+      {/* Control-level segmented control (Component grammar → TABS) */}
+      <div className="flex items-center gap-0.5 rounded border border-border p-0.5">
         {(
           [
-            { id: "mock" as const, label: "Mock Mode", desc: "Sample graph data" },
-            { id: "indexer" as const, label: "Live Mode", desc: "Indexed explorer data" },
+            { id: "mock" as const, label: "Mock mode", desc: "Sample graph data" },
+            { id: "indexer" as const, label: "Live mode", desc: "Indexed explorer data" },
           ] as const
         ).map(({ id, label, desc }) => (
           <button
@@ -42,17 +44,14 @@ export function DataSourceToggle() {
             onClick={() => setSource(id)}
             title={desc}
             className={cn(
-              "relative rounded-lg px-5 py-2 text-left transition-all duration-200",
+              "h-7 rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
               dataSource === id
-                ? id === "mock"
-                  ? "bg-violet-500/20 text-violet-300 ring-1 ring-violet-500/40 shadow-[0_0_20px_rgba(139,92,246,0.15)]"
-                  : "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40 shadow-[0_0_20px_rgba(16,185,129,0.15)]"
-                : "text-muted-foreground hover:bg-muted/40 hover:text-foreground",
+                ? "bg-secondary text-foreground"
+                : "text-muted-foreground hover:text-foreground",
               loading && "opacity-60",
             )}
           >
-            <span className="block text-xs font-bold tracking-wide">{label}</span>
-            <span className="block text-[10px] opacity-70">{desc}</span>
+            {label}
           </button>
         ))}
       </div>

@@ -54,7 +54,7 @@ export function RelationshipGraphPanel({ address, mode, initialGraph, height = 4
 
   if (!initialGraph && !graph) {
     return (
-      <div className="flex h-64 items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">
+      <div className="flex h-64 items-center justify-center rounded border border-border bg-card/60 px-6 text-center text-[13px] text-muted-foreground">
         Relationship graph unavailable — the indexer has no aggregated relationships for this {mode}.
       </div>
     );
@@ -66,15 +66,17 @@ export function RelationshipGraphPanel({ address, mode, initialGraph, height = 4
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         {mode === "wallet" && (
-          <div className="inline-flex rounded-lg border border-border p-0.5">
+          // Control-level segmented control (Component grammar → TABS):
+          // active = bg-secondary, snap — no slide.
+          <div className="inline-flex rounded border border-border p-0.5">
             {(["all", "in", "out"] as Direction[]).map((d) => (
               <button
                 key={d}
                 type="button"
                 onClick={() => setDirection(d)}
                 className={cn(
-                  "rounded-md px-3 py-1 text-xs font-medium transition-colors",
-                  direction === d ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
+                  "inline-flex h-7 items-center rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                  direction === d ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 {d === "all" ? "All" : d === "in" ? "Incoming" : "Outgoing"}
@@ -83,7 +85,7 @@ export function RelationshipGraphPanel({ address, mode, initialGraph, height = 4
           </div>
         )}
         <div className="flex items-center gap-2">
-          {loading && <span className="text-xs text-muted-foreground">Loading…</span>}
+          {loading && <span className="font-mono text-[11px] text-muted-foreground">Loading…</span>}
           <OpenInNestMapsButton address={address} mode={mode} variant="ghost" label="Full Nest Maps" />
         </div>
       </div>
@@ -93,14 +95,14 @@ export function RelationshipGraphPanel({ address, mode, initialGraph, height = 4
       </div>
 
       {selectedNode && (
-        <div className="flex items-center justify-between rounded-lg border border-border bg-card/60 px-3 py-2 text-sm">
+        <div className="heat-edge-primary flex items-center justify-between gap-3 rounded border border-border bg-card px-3 py-2 text-sm">
           <div className="min-w-0">
-            <p className="truncate font-medium text-foreground">{selectedNode.label ?? selectedNode.name ?? shortenAddress(selectedNode.address, 6)}</p>
-            <p className="font-mono text-xs text-muted-foreground">{selectedNode.address}</p>
+            <p className="truncate text-[13px] font-medium text-foreground">{selectedNode.label ?? selectedNode.name ?? shortenAddress(selectedNode.address, 6)}</p>
+            <p className="truncate font-mono text-xs text-muted-foreground" title={selectedNode.address}>{shortenAddress(selectedNode.address, 10)}</p>
           </div>
           <Link
             href={`/explorer/address/${selectedNode.address}`}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-foreground hover:bg-accent"
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <Maximize2 className="h-3 w-3" /> Open
           </Link>

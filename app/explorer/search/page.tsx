@@ -25,26 +25,36 @@ export default async function SearchPage({ searchParams }: { searchParams: Promi
   const results = data?.results ?? [];
 
   return (
-    <SectionCard title={query ? `Results for “${query}”` : "Search"}>
-      {failed ? (
-        <ErrorState title="Search unavailable" description="The explorer backend didn’t respond. Try again in a moment." />
-      ) : results.length === 0 ? (
-        <EmptyState title={query ? "No indexed results" : "Enter a query"} description="Search by address, transaction hash, block number, token, contract, or label." />
-      ) : (
-        <ul className="divide-y divide-border/50">
-          {results.map((r, i) => (
-            <li key={`${r.type}-${i}`}>
-              <Link href={routeFor(r)} className="flex items-center justify-between gap-3 px-2 py-3 transition-colors hover:bg-accent/30">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold uppercase text-muted-foreground">{r.type}</span>
-                  <span className="truncate text-sm text-foreground">{r.displayName || r.name || r.symbol || (r.type === "block" ? `Block #${r.number}` : shortenAddress(r.address ?? r.hash, 8))}</span>
-                </span>
-                {(r.address || r.hash) && <span className="shrink-0 font-mono text-xs text-muted-foreground">{shortenAddress(r.address ?? r.hash, 6)}</span>}
-              </Link>
-            </li>
-          ))}
-        </ul>
-      )}
-    </SectionCard>
+    <div className="page-enter">
+      <SectionCard title={query ? `Results for “${query}”` : "Search"}>
+        {failed ? (
+          <ErrorState title="Search unavailable" description="The explorer backend didn’t respond. Try again in a moment." />
+        ) : results.length === 0 ? (
+          <EmptyState title={query ? "No indexed results" : "Enter a query"} description="Search by address, transaction hash, block number, token, contract, or label." />
+        ) : (
+          <ul className="divide-y divide-border/50">
+            {results.map((r, i) => (
+              <li key={`${r.type}-${i}`}>
+                <Link
+                  href={routeFor(r)}
+                  className="flex items-center justify-between gap-3 px-2 py-3 transition-colors duration-150 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    {/* Type chip — the neutral furniture voice (mono 11px). */}
+                    <span className="inline-flex h-6 shrink-0 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">{r.type}</span>
+                    <span className="truncate text-[13px] text-foreground">{r.displayName || r.name || r.symbol || (r.type === "block" ? `Block #${r.number}` : shortenAddress(r.address ?? r.hash, 8))}</span>
+                  </span>
+                  {(r.address || r.hash) && (
+                    <span className="shrink-0 font-mono text-xs text-muted-foreground" title={r.address ?? r.hash ?? undefined}>
+                      {shortenAddress(r.address ?? r.hash, 6)}
+                    </span>
+                  )}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
+      </SectionCard>
+    </div>
   );
 }

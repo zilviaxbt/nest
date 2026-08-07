@@ -14,7 +14,10 @@ export function NestMapsLayout() {
   const { width, onMouseDown, dragging } = usePanelResize(380);
 
   return (
-    <div className="relative flex h-[calc(100vh-3rem)] flex-col overflow-hidden bg-[hsl(222_40%_4%)]">
+    <div
+      data-surface="solid"
+      className="relative flex h-[calc(100vh-3rem)] flex-col overflow-hidden bg-background"
+    >
       <DataSourceToggle />
 
       <div className="relative flex min-h-0 flex-1">
@@ -29,8 +32,8 @@ export function NestMapsLayout() {
           aria-orientation="vertical"
           onMouseDown={onMouseDown}
           className={cn(
-            "w-1 shrink-0 cursor-col-resize bg-white/5 transition-colors hover:bg-cyan-400/40",
-            dragging && "bg-cyan-400/60",
+            "w-1 shrink-0 cursor-col-resize bg-border/40 transition-colors hover:bg-primary/40",
+            dragging && "bg-primary/60",
           )}
         />
 

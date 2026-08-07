@@ -87,11 +87,18 @@ function buildFlowEdges(model: TxFlowGraphModel, focus: string | null): Edge[] {
       data,
       interactionWidth: 28,
       zIndex: highlighted ? 5 : isCall ? 1 : 2,
+      // Token-driven arrowheads (matched to TxFlowEdge's directionStyle):
+      // calls ride the --chart-4 categorical slot, transfers the --graph-edge
+      // voice; emphasis is the house primary.
       markerEnd: {
         type: MarkerType.ArrowClosed,
         width: 14,
         height: 14,
-        color: highlighted ? (isCall ? "#a78bfa" : "#22d3ee") : isCall ? "#7c6a9e" : "#6b7c93",
+        color: highlighted
+          ? "hsl(var(--primary))"
+          : isCall
+            ? "hsl(var(--chart-4) / 0.55)"
+            : "hsl(var(--graph-edge))",
       },
     };
   });
@@ -201,11 +208,11 @@ function TxFlowCanvas({
 
   return (
     <div
-      className="nest-graph-canvas relative w-full overflow-visible rounded-lg border border-border bg-background/60"
+      className="nest-graph-canvas relative w-full overflow-visible rounded border border-border bg-background/60"
       style={{ height }}
     >
       <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2">
-        <span className="rounded-full bg-accent px-2.5 py-0.5 text-[10px] font-medium text-accent-foreground shadow-sm ring-1 ring-border/60">
+        <span className="rounded border border-border bg-popover px-2.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
           {model.methodLabel}
         </span>
       </div>
@@ -236,14 +243,14 @@ function TxFlowCanvas({
           interactionWidth: 28,
         }}
       >
-        <Background color="#1f2937" gap={20} />
-        <Controls showInteractive={false} className="!bg-card !border-border" />
+        <Background color="hsl(var(--border) / 0.45)" gap={20} />
+        <Controls showInteractive={false} className="!bg-card !border-border !shadow-none" />
         <Panel position="top-right" className="m-2">
           <button
             type="button"
             onClick={resetLayout}
             title="Reset layout"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card/95 px-2.5 py-1.5 text-[11px] font-medium text-foreground shadow-sm transition-colors hover:bg-muted"
+            className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-card px-3 text-[12px] font-medium text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Reset
@@ -285,7 +292,7 @@ export function TxFlowGraph({
   if (model.nodes.length === 0) {
     return (
       <div
-        className="flex items-center justify-center rounded-lg border border-border bg-background/60 text-sm text-muted-foreground"
+        className="flex items-center justify-center rounded border border-border bg-background/60 text-[13px] text-muted-foreground"
         style={{ height }}
       >
         No participants to visualize
@@ -300,7 +307,7 @@ export function TxFlowGraph({
       </ReactFlowProvider>
 
       {model.hiddenTransferCount > 0 && (
-        <p className="text-center text-[11px] text-muted-foreground">
+        <p className="num text-center text-[11px] text-muted-foreground">
           +{model.hiddenTransferCount} more transfers in Asset movements
         </p>
       )}

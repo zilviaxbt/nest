@@ -21,7 +21,7 @@ export function BundlingPanel() {
 
   if (!tokenDetails) {
     return (
-      <p className="rounded-lg border border-dashed border-white/10 px-3 py-6 text-center text-[11px] text-white/40">
+      <p className="rounded border border-dashed border-border px-3 py-6 text-center text-[11px] text-muted-foreground">
         Loading bundling analysis…
       </p>
     );
@@ -32,10 +32,8 @@ export function BundlingPanel() {
   if (bundles.length === 0) {
     return (
       <div className="space-y-2">
-        <h3 className="text-[11px] font-semibold uppercase tracking-wider text-white/45">
-          Launch Bundling
-        </h3>
-        <p className="rounded-lg border border-dashed border-white/10 px-3 py-6 text-center text-[11px] text-white/40">
+        <h3 className="terminal-title">Launch bundling</h3>
+        <p className="rounded border border-dashed border-border px-3 py-6 text-center text-[11px] text-muted-foreground">
           No funding or early-buy clusters detected among top holders for this contract.
         </p>
       </div>
@@ -45,13 +43,11 @@ export function BundlingPanel() {
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
-        <h3 className="text-[11px] font-semibold uppercase tracking-wider text-white/45">
-          Launch Bundling
-        </h3>
+        <h3 className="terminal-title">Launch bundling</h3>
         {highlightedBundleId && (
           <button
             type="button"
-            className="text-[10px] text-cyan-300/80 hover:text-cyan-300"
+            className="text-[10px] text-primary/80 transition-colors hover:text-primary"
             onClick={() => dispatch({ type: "HIGHLIGHT_BUNDLE", bundleId: null })}
           >
             Clear highlight
@@ -59,7 +55,7 @@ export function BundlingPanel() {
         )}
       </div>
 
-      <p className="text-[10px] leading-relaxed text-white/40">
+      <p className="text-[10px] leading-relaxed text-muted-foreground">
         Clusters of holders that bought early after launch and/or share a common funder before
         their first acquisition.
       </p>
@@ -98,29 +94,30 @@ function BundleCard({
   return (
     <div
       className={cn(
-        "rounded-xl border px-3 py-2.5 transition-colors",
+        "rounded border px-3 py-2.5 transition-colors duration-150",
+        // Risk/heat tier — bundling is a "hot" signal, never primary's voice.
         active
-          ? "border-amber-400/40 bg-amber-400/10"
-          : "border-white/8 bg-white/[0.03]",
+          ? "border-[hsl(var(--heat)/0.4)] bg-[hsl(var(--heat)/0.08)]"
+          : "border-border/60 bg-card/60",
       )}
     >
       <button type="button" onClick={onHighlight} className="w-full text-left">
         <div className="flex items-center justify-between gap-2">
-          <p className="text-[11px] font-semibold text-white/90">
+          <p className="text-[11px] font-semibold text-foreground">
             {bundle.label ?? `Cluster ${bundle.id.slice(0, 6)}`}
           </p>
-          <span className="rounded-md bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-medium text-amber-300">
+          <span className="rounded bg-[hsl(var(--heat)/0.12)] px-1.5 py-0.5 font-mono text-[9px] font-medium text-[hsl(var(--heat))]">
             {bundle.members.length} wallets
           </span>
         </div>
-        <p className="mt-1 text-[10px] text-white/45">{REASON_LABEL[bundle.reason]}</p>
+        <p className="mt-1 text-[10px] text-muted-foreground">{REASON_LABEL[bundle.reason]}</p>
         {bundle.sharedFunder && (
-          <p className="mt-0.5 font-mono text-[9px] text-white/35">
+          <p className="mt-0.5 font-mono text-[9px] text-muted-foreground">
             Funder {shortenAddress(bundle.sharedFunder, 6, 4)}
           </p>
         )}
         {bundle.windowStart != null && bundle.windowEnd != null && (
-          <p className="mt-0.5 text-[9px] text-white/35">
+          <p className="num mt-0.5 text-[9px] text-muted-foreground">
             {formatTimestamp(bundle.windowStart)} → {formatTimestamp(bundle.windowEnd)}
           </p>
         )}
@@ -132,13 +129,13 @@ function BundleCard({
             key={m}
             type="button"
             onClick={() => onSelectMember(m)}
-            className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300/80 hover:bg-cyan-400/15 hover:text-cyan-300"
+            className="rounded border border-border bg-card/60 px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground transition-colors duration-150 hover:border-foreground/25 hover:text-foreground"
           >
             {shortenAddress(m, 4, 3)}
           </button>
         ))}
         {bundle.members.length > 8 && (
-          <span className="px-1 text-[9px] text-white/35">+{bundle.members.length - 8}</span>
+          <span className="num px-1 text-[9px] text-muted-foreground">+{bundle.members.length - 8}</span>
         )}
       </div>
     </div>

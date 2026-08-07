@@ -14,21 +14,17 @@ const LEGEND_ITEMS = [
 
 export function Legend() {
   return (
-    <div className="pointer-events-none absolute bottom-3 left-[11.5rem] z-10 rounded-xl border border-white/10 bg-[hsl(222_28%_8%/0.82)] px-3 py-2 shadow-xl backdrop-blur-xl">
-      <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-white/40">
-        Entity Types
-      </p>
+    <div className="pointer-events-none absolute bottom-3 left-[11.5rem] z-10 rounded-lg border border-border bg-card px-3 py-2">
+      <p className="terminal-title mb-1.5">Entity types</p>
       <div className="flex flex-wrap gap-x-3 gap-y-1">
         {LEGEND_ITEMS.map(({ key, label }) => (
           <div key={key} className="flex items-center gap-1.5">
+            {/* Flat egg-dot in the node-category data color — never a glow */}
             <span
               className="h-2 w-2 rounded-full"
-              style={{
-                backgroundColor: NODE_COLORS[key],
-                boxShadow: `0 0 6px ${NODE_COLORS[key]}88`,
-              }}
+              style={{ backgroundColor: NODE_COLORS[key] }}
             />
-            <span className="text-[10px] text-white/65">{label}</span>
+            <span className="text-[10px] text-muted-foreground">{label}</span>
           </div>
         ))}
       </div>

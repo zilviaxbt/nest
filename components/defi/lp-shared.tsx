@@ -1,9 +1,10 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import type { CSSProperties } from "react";
 import Image from "next/image";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
-import { formatTokenBalance, tokenAvatarHue, tokenAvatarLetter } from "@/lib/format";
+import { formatTokenBalance, tokenAccentTriple, tokenAvatarLetter } from "@/lib/format";
 import { WETH_ADDRESS } from "@/lib/liquidity/constants";
 import { knownTokenLogo, ETH_LOGO } from "@/lib/known-token-logos";
 import type { WalletHolding } from "@/lib/swap/hooks/useWalletBalances";
@@ -46,7 +47,6 @@ export function TokenAvatar({
       ? ETH_LOGO
       : knownTokenLogo(address, symbol));
   const letter = tokenAvatarLetter(symbol);
-  const hue = tokenAvatarHue(symbol);
   if (logo && !err) {
     return (
       <Image
@@ -61,16 +61,19 @@ export function TokenAvatar({
       />
     );
   }
+  // Letter fallback rides the clamped per-token identity var — round market
+  // object, token-tinted, zero raw color literals (PairTable's pattern).
   return (
     <span
-      className="inline-flex items-center justify-center rounded-full font-bold shrink-0"
-      style={{
-        width: size,
-        height: size,
-        fontSize: size * 0.38,
-        backgroundColor: `hsl(${hue} 35% 22%)`,
-        color: `hsl(${hue} 50% 75%)`,
-      }}
+      className="inline-flex items-center justify-center rounded-full bg-token-accent/20 text-token-accent font-bold shrink-0"
+      style={
+        {
+          width: size,
+          height: size,
+          fontSize: size * 0.38,
+          "--token-accent": tokenAccentTriple(symbol),
+        } as CSSProperties
+      }
     >
       {letter}
     </span>
@@ -91,7 +94,9 @@ export function AmountBubble({
   onPickToken: () => void;
 }) {
   return (
-    <div className="rounded-3xl bg-muted/40 p-4 transition-colors focus-within:bg-muted/55">
+    // Amount panel per the swap grammar: bordered card, and a borderless
+    // right-aligned 24px mono tabular input inside it.
+    <div className="rounded border border-border bg-card p-4 transition-colors focus-within:border-primary/60">
       <div className="mb-2 text-[13px] font-medium text-muted-foreground">
         {label}
       </div>
@@ -103,12 +108,12 @@ export function AmountBubble({
           onChange={(e) => onChange(e.target.value)}
           placeholder="0"
           disabled={!token}
-          className="min-w-0 flex-1 bg-transparent text-[28px] font-semibold tabular-nums tracking-tight text-foreground placeholder:text-muted-foreground/30 focus:outline-none disabled:opacity-40"
+          className="num min-w-0 flex-1 border-0 bg-transparent p-0 text-left text-[24px] font-medium tracking-tight text-foreground outline-none placeholder:text-muted-foreground/30 focus:outline-none focus:ring-0 disabled:opacity-40"
         />
         <button
           type="button"
           onClick={onPickToken}
-          className="flex items-center gap-2 rounded-full bg-background/80 border border-border/50 hover:border-border pl-1.5 pr-2.5 py-1.5 shrink-0 transition-colors"
+          className="flex shrink-0 items-center gap-2 rounded-full border border-border bg-background/80 py-1.5 pl-1.5 pr-2.5 transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           {token ? (
             <>
@@ -252,7 +257,7 @@ export function TokenPickerSheet({
       key={`${norm(t.address)}-${t.symbol}`}
       type="button"
       onClick={() => onSelect(t)}
-      className="w-full flex items-center gap-3 rounded-2xl px-3 py-2.5 hover:bg-muted/45 transition-colors text-left"
+      className="flex w-full items-center gap-3 rounded px-3 py-2.5 text-left transition-colors duration-150 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
     >
       <TokenAvatar
         symbol={t.symbol}
@@ -262,14 +267,15 @@ export function TokenPickerSheet({
       />
       <div className="min-w-0 flex-1">
         <div className="text-[14px] font-semibold">{t.symbol}</div>
-        <div className="text-[11px] text-muted-foreground font-mono truncate">
+        {/* Mono middle-ellipsis per the typography law. */}
+        <div className="num truncate text-[11px] text-muted-foreground">
           {t.symbol.toUpperCase() === "ETH"
             ? "Native"
             : `${t.address.slice(0, 6)}…${t.address.slice(-4)}`}
         </div>
       </div>
       {bal != null && bal > 0 ? (
-        <div className="text-[13px] font-semibold tabular-nums shrink-0">
+        <div className="num shrink-0 text-[13px] font-semibold">
           {formatTokenBalance(bal)}
         </div>
       ) : null}
@@ -277,11 +283,13 @@ export function TokenPickerSheet({
   );
 
   const panel = (
+    // Overlay presentation is an L3 surface: solid popover ground, hairline
+    // border, and the system's one sanctioned drop shadow.
     <div
-      className={`flex flex-col rounded-lg bg-card border border-border/50 ${
+      className={`flex flex-col rounded border border-border ${
         presentation === "overlay"
-          ? "relative w-full max-w-[420px] max-h-[min(92vh,640px)] shadow-2xl overflow-hidden"
-          : "absolute inset-0 z-10"
+          ? "relative w-full max-w-[420px] max-h-[min(92vh,640px)] bg-popover shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] overflow-hidden"
+          : "absolute inset-0 z-10 bg-card"
       }`}
       onClick={(e) => e.stopPropagation()}
     >
@@ -290,7 +298,8 @@ export function TokenPickerSheet({
         <button
           type="button"
           onClick={onClose}
-          className="h-9 w-9 rounded-full bg-muted/50 hover:bg-muted flex items-center justify-center text-muted-foreground"
+          aria-label="Close"
+          className="flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           ×
         </button>
@@ -312,7 +321,7 @@ export function TokenPickerSheet({
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder="Search tokens"
-            className="w-full rounded-full bg-muted/40 border border-border/40 pl-10 pr-4 py-2.5 text-[14px] focus:outline-none focus:border-border"
+            className="h-9 w-full rounded border border-border bg-input pl-10 pr-3 text-[13px] placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
           />
         </div>
       </div>
@@ -322,7 +331,7 @@ export function TokenPickerSheet({
             key={t.address + t.symbol}
             type="button"
             onClick={() => onSelect(t)}
-            className="flex items-center gap-1.5 rounded-full bg-muted/40 hover:bg-muted/60 border border-border/30 px-2.5 py-1.5 text-[12px] font-semibold transition-colors"
+            className="flex items-center gap-1.5 rounded-full border border-border bg-card/60 px-2.5 py-1.5 text-[12px] font-semibold transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <TokenAvatar
               symbol={t.symbol}
@@ -337,16 +346,15 @@ export function TokenPickerSheet({
       <div className="flex-1 overflow-y-auto px-2 pb-4 min-h-0">
         {holdingsLoading && yours.length === 0 ? (
           <div className="px-3 pt-1 pb-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/60 mb-2">
-              Your tokens
-            </div>
+            <div className="terminal-title mb-2">Your tokens</div>
+            {/* Geometry-only .skeleton blocks — no shimmer, no pulse. */}
             <div className="space-y-1">
               {[0, 1, 2].map((i) => (
                 <div key={i} className="flex items-center gap-3 px-3 py-2.5">
-                  <div className="h-8 w-8 motion-safe:animate-pulse rounded-full bg-muted" />
+                  <div className="skeleton h-8 w-8 rounded-full" />
                   <div className="flex-1 space-y-1.5">
-                    <div className="h-3 w-16 motion-safe:animate-pulse rounded bg-muted" />
-                    <div className="h-2.5 w-24 motion-safe:animate-pulse rounded bg-muted/70" />
+                    <div className="skeleton h-3 w-16 rounded" />
+                    <div className="skeleton h-2.5 w-24 rounded" />
                   </div>
                 </div>
               ))}
@@ -361,7 +369,7 @@ export function TokenPickerSheet({
           <>
             {yours.length > 0 && (
               <>
-                <div className="px-3 pt-1 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/60">
+                <div className="terminal-title px-3 pt-1 pb-1.5">
                   Your tokens
                 </div>
                 {yours.map(({ token, balance }) => renderRow(token, balance))}
@@ -369,7 +377,7 @@ export function TokenPickerSheet({
             )}
             {rest.length > 0 && (
               <>
-                <div className="px-3 pt-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/60">
+                <div className="terminal-title px-3 pt-3 pb-1.5">
                   {yours.length > 0 || holdingsLoading
                     ? "Tokens by name"
                     : "Tokens"}
@@ -384,9 +392,10 @@ export function TokenPickerSheet({
   );
 
   if (presentation === "overlay") {
+    // L3 backdrop: bg-black/60 + the one sanctioned blur.
     return (
       <div
-        className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
+        className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-3"
         onClick={onClose}
       >
         {panel}

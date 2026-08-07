@@ -25,11 +25,12 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
   const movementCount = data.tokenTransfers.length + (tx.value !== "0" ? 1 : 0);
 
   return (
-    <div className="space-y-6">
+    <div className="page-enter space-y-6">
+      {/* Masthead — detail register: 20px title, mono identifier + copy-ack. */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-xl font-bold text-foreground">Transaction</h1>
-          <p className="mt-1 flex items-center gap-1 font-mono text-sm text-muted-foreground">
+          <h1 className="text-[20px] font-semibold leading-tight text-foreground">Transaction</h1>
+          <p className="mt-1 flex items-center gap-1 font-mono text-[13px] text-muted-foreground">
             <span className="break-all">{tx.hash}</span>
             <CopyButton value={tx.hash} />
           </p>
@@ -75,8 +76,8 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
         <dl>
           <DetailRow label="Status"><StatusBadge status={tx.status} /></DetailRow>
           {tx.error && <DetailRow label="Revert reason"><span className="font-mono text-destructive">{tx.error}</span></DetailRow>}
-          <DetailRow label="Block"><Link href={`/explorer/block/${tx.blockNumber}`} className="text-primary hover:underline">{tx.blockNumber.toLocaleString()}</Link></DetailRow>
-          <DetailRow label="Timestamp"><BlockAge ts={tx.ts} /> · {formatTimestamp(tx.ts)}</DetailRow>
+          <DetailRow label="Block"><Link href={`/explorer/block/${tx.blockNumber}`} className="num text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{tx.blockNumber.toLocaleString()}</Link></DetailRow>
+          <DetailRow label="Timestamp"><span className="num"><BlockAge ts={tx.ts} /> · {formatTimestamp(tx.ts)}</span></DetailRow>
           <DetailRow label="From">
             <span className="flex flex-wrap items-center gap-2">
               <AddressChip address={tx.from} name={tx.entityFrom.displayName} />
@@ -96,12 +97,12 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
             )}
           </DetailRow>
           <DetailRow label="Method"><MethodBadge method={tx.methodName} selector={tx.methodSelector} /></DetailRow>
-          <DetailRow label="Value">{formatNative(tx.value, NATIVE_SYMBOL, 6)}</DetailRow>
-          <DetailRow label="Transaction fee">{fee ? formatNative(fee, NATIVE_SYMBOL, 8) : "—"}</DetailRow>
-          <DetailRow label="Gas used">{tx.gasUsed ? formatNumber(Number(tx.gasUsed), 0) : "—"}</DetailRow>
-          <DetailRow label="Gas price">{tx.effectiveGasPrice ? `${formatNumber(Number(tx.effectiveGasPrice) / 1e9, 4)} Gwei` : "—"}</DetailRow>
-          <DetailRow label="Nonce">{tx.nonce ?? "—"}</DetailRow>
-          <DetailRow label="Txn type">{tx.txType ?? "—"}</DetailRow>
+          <DetailRow label="Value"><span className="num">{formatNative(tx.value, NATIVE_SYMBOL, 6)}</span></DetailRow>
+          <DetailRow label="Transaction fee"><span className="num">{fee ? formatNative(fee, NATIVE_SYMBOL, 8) : "—"}</span></DetailRow>
+          <DetailRow label="Gas used"><span className="num">{tx.gasUsed ? formatNumber(Number(tx.gasUsed), 0) : "—"}</span></DetailRow>
+          <DetailRow label="Gas price"><span className="num">{tx.effectiveGasPrice ? `${formatNumber(Number(tx.effectiveGasPrice) / 1e9, 4)} Gwei` : "—"}</span></DetailRow>
+          <DetailRow label="Nonce"><span className="num">{tx.nonce ?? "—"}</span></DetailRow>
+          <DetailRow label="Txn type"><span className="num">{tx.txType ?? "—"}</span></DetailRow>
         </dl>
       </CollapsibleCard>
 
@@ -112,14 +113,14 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
       <CollapsibleCard title="Input data">
         <div className="space-y-2 text-sm">
           <div className="flex items-center gap-2">
-            <span className="text-xs uppercase text-muted-foreground">Method selector</span>
-            <span className="font-mono">{tx.methodSelector ?? "—"}</span>
+            <span className="terminal-title">Method selector</span>
+            <span className="font-mono text-[13px]">{tx.methodSelector ?? "—"}</span>
           </div>
           <div>
-            <span className="text-xs uppercase text-muted-foreground">Raw calldata</span>
+            <span className="terminal-title">Raw calldata</span>
             <div className="mt-1 flex items-start gap-2">
               <pre className="max-h-40 flex-1 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11px] break-all text-muted-foreground">{tx.input || "0x"}</pre>
-              <CopyButton value={tx.input || "0x"} />
+              <CopyButton value={tx.input || "0x"} label="Copy calldata" />
             </div>
           </div>
         </div>
@@ -129,7 +130,7 @@ export default async function TxPage({ params }: { params: Promise<{ hash: strin
         <SectionCard title="Related entities">
           <div className="flex flex-wrap gap-2">
             {data.relatedEntities.map((e) => (
-              <span key={e.address} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background/40 px-2.5 py-1.5">
+              <span key={e.address} className="inline-flex items-center gap-2 rounded border border-border bg-background/40 px-2.5 py-1.5">
                 <AddressChip address={e.address} name={e.displayName} showCopy={false} />
                 <EntityBadge type={e.entityType} />
               </span>

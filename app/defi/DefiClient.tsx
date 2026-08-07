@@ -1,23 +1,38 @@
 "use client";
 
+/**
+ * Liquidity Pools — Aurora Wave 4 INTEL surface (docs/AURORA.md → Rollout
+ * waves). Skin-only migration: fetch sites, tab/sort/filter state and the
+ * LP flow logic are untouched. Pools/Tokens tables inherit the Wave-1
+ * organism grammar (var(--row-h), .terminal-title thead with the 8px ▼
+ * sort mark, .num numerics, the delta ladder via lib/market-format,
+ * em-dash loading); the header carries the density toggle and a data-age
+ * tick stamped at the /api/defi-pools fetch site.
+ */
+
 import { useEffect, useMemo, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import {
   formatAprPercent,
-  formatPercentPrecise,
   formatUsdCompactCents,
-  tokenAvatarHue,
+  tokenAccentTriple,
   tokenAvatarLetter,
 } from "@/lib/format";
+import { deltaCell } from "@/lib/market-format";
+import { useEffectiveTableDensity } from "@/lib/hooks/useDensity";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 import { formatFeePercent, WETH_ADDRESS } from "@/lib/liquidity/constants";
 import { LiquidityModal } from "@/components/defi/LiquidityModal";
 import { NewPositionFlow } from "@/components/defi/NewPositionFlow";
 import { NestExploreStats } from "@/components/defi/NestExploreStats";
 import { Sparkline } from "@/components/defi/Sparkline";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { DensityToggle } from "@/components/layout/DensityToggle";
+import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { useWallet } from "@/lib/wallet/context";
 import {
   fetchV3Positions,
@@ -31,6 +46,18 @@ import { ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
 
 type MainTab = "positions" | "pools" | "tokens";
 type SortKey = "tvl" | "volume" | "apr" | "change";
+
+/** One-shot page fetch; anything older than 2 minutes is honestly stale. */
+const FEED_BUDGET_MS = 120_000;
+
+/** Epoch ms of this page's last successful /api/defi-pools payload — the
+ * module stamp read by the header data-age tick via getter (same pattern as
+ * the My Nest LiquidityWidget's stamp for its own fetch site). */
+let defiPageLastFetchMs: number | null = null;
+
+export function getDefiPageLastFetch(): number | null {
+  return defiPageLastFetchMs;
+}
 
 type ExploreToken = {
   address: string;
@@ -58,7 +85,6 @@ function TokenAvatar({
   const [err, setErr] = useState(false);
   const logo = image || knownTokenLogo(address, symbol);
   const letter = tokenAvatarLetter(symbol);
-  const hue = tokenAvatarHue(symbol);
   if (logo && !err) {
     return (
       <Image
@@ -73,16 +99,19 @@ function TokenAvatar({
       />
     );
   }
+  // Letter fallback rides the clamped per-token identity var — round market
+  // object, token-tinted, zero raw color literals (PairTable's pattern).
   return (
     <span
-      className="inline-flex items-center justify-center rounded-full font-bold shrink-0 ring-2 ring-card"
-      style={{
-        width: size,
-        height: size,
-        fontSize: size * 0.38,
-        backgroundColor: `hsl(${hue} 35% 22%)`,
-        color: `hsl(${hue} 50% 75%)`,
-      }}
+      className="inline-flex items-center justify-center rounded-full bg-token-accent/20 text-token-accent font-bold shrink-0 ring-2 ring-card"
+      style={
+        {
+          width: size,
+          height: size,
+          fontSize: size * 0.38,
+          "--token-accent": tokenAccentTriple(symbol),
+        } as CSSProperties
+      }
     >
       {letter}
     </span>
@@ -108,7 +137,7 @@ function PairIcons({
     image: reversed ? pool.token0Image : pool.token1Image,
   };
   return (
-    <div className="flex items-center -space-x-2 shrink-0">
+    <div className="flex items-center -space-x-1.5 shrink-0">
       <TokenAvatar {...a} size={size} />
       <TokenAvatar {...b} size={size} />
     </div>
@@ -146,6 +175,68 @@ function poolSwapHref(pool: DefiPoolDto): string {
   return swapHref(prefer);
 }
 
+/* ── Component-grammar button recipes (sentence case, tokens only) ── */
+const primaryBtn =
+  "inline-flex items-center justify-center rounded bg-primary font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
+const secondaryBtn =
+  "inline-flex items-center justify-center rounded border border-border bg-secondary/50 font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
+
+/** Plain (non-sortable) header cell — .terminal-title furniture. */
+function Th({
+  children,
+  align = "left",
+  className = "",
+}: {
+  children?: ReactNode;
+  align?: "left" | "right";
+  className?: string;
+}) {
+  return (
+    <th
+      className={`terminal-title h-8 px-2 align-middle font-medium whitespace-nowrap ${
+        align === "right" ? "text-right" : "text-left"
+      } ${className}`}
+    >
+      {children}
+    </th>
+  );
+}
+
+/** Sortable header cell — same voice, plus the 8px ▼ in primary when active. */
+function SortTh({
+  label,
+  sortKey,
+  current,
+  onSort,
+}: {
+  label: string;
+  sortKey: SortKey;
+  current: SortKey;
+  onSort: (by: SortKey) => void;
+}) {
+  const active = current === sortKey;
+  return (
+    <th
+      className="terminal-title h-8 px-2 align-middle text-right font-medium whitespace-nowrap"
+      aria-sort={active ? "descending" : undefined}
+    >
+      <button
+        type="button"
+        onClick={() => onSort(sortKey)}
+        data-active={active || undefined}
+        className="inline-flex items-center gap-0.5 align-middle transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
+        {label}
+        {active && (
+          <span aria-hidden className="text-[8px] leading-none text-primary">
+            ▼
+          </span>
+        )}
+      </button>
+    </th>
+  );
+}
+
 export function DefiClient() {
   const { address, isConnected } = useWallet();
   const { holdings, loading: holdingsLoading } = useWalletBalances(address);
@@ -165,6 +256,9 @@ export function DefiClient() {
   );
   const [priceChanges, setPriceChanges] = useState<Record<string, number>>({});
 
+  // Delta ladder collapses to 3 steps in dense/pit (DECISION D5).
+  const density = useEffectiveTableDensity();
+
   const openNewPosition = () => setActive(null);
   const openPool = (pool: DefiPoolDto) => setActive(pool);
   const closeModal = () => setActive(undefined);
@@ -175,7 +269,10 @@ export function DefiClient() {
         const res = await fetch("/api/defi-pools");
         if (res.ok) {
           const data = await res.json();
-          if (Array.isArray(data)) setPools(data);
+          if (Array.isArray(data)) {
+            defiPageLastFetchMs = Date.now();
+            setPools(data);
+          }
         }
       } catch {
         /* ignore */
@@ -383,7 +480,17 @@ export function DefiClient() {
   }
 
   return (
-    <div className="max-w-6xl mx-auto">
+    <div className="max-w-6xl mx-auto space-y-4">
+      {/* Page-header grammar: mono breadcrumb, page controls right, title below. */}
+      <PageHeader breadcrumb={["Intel", "Liquidity Pools"]} title="Liquidity Pools">
+        <WidgetDataAge
+          getLastUpdated={getDefiPageLastFetch}
+          budgetMs={FEED_BUDGET_MS}
+          label="pools feed"
+        />
+        <DensityToggle />
+      </PageHeader>
+
       <NestExploreStats
         volume24h={stats.volume24h}
         tvl={stats.tvl}
@@ -392,13 +499,10 @@ export function DefiClient() {
         poolCount={stats.poolCount}
       />
 
-      {/* Tabs + actions */}
-      <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
-        <div
-          className="flex items-center gap-1 rounded-full bg-muted/35 p-1"
-          role="tablist"
-          aria-label="Liquidity explore"
-        >
+      {/* Page-level tabs (active = 2px bottom bar in primary — the heat edge
+          rotated) + the one primary action. */}
+      <div className="flex items-end justify-between gap-3 border-b border-border">
+        <div className="flex items-center" role="tablist" aria-label="Liquidity explore">
           {(
             [
               { id: "positions", label: "Positions" },
@@ -412,31 +516,34 @@ export function DefiClient() {
               role="tab"
               aria-selected={tab === t.id}
               onClick={() => setTab(t.id)}
-              className={`rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors ${
+              className={`relative h-9 px-3 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 tab === t.id
-                  ? "bg-background text-foreground shadow-sm"
+                  ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
               {t.label}
+              {tab === t.id && (
+                <span aria-hidden className="absolute inset-x-0 bottom-0 h-0.5 bg-primary" />
+              )}
             </button>
           ))}
         </div>
         <button
           type="button"
           onClick={openNewPosition}
-          className="rounded-full bg-foreground text-background hover:opacity-90 px-3.5 py-2 text-[13px] font-semibold transition-opacity"
+          className={`${primaryBtn} mb-1.5 h-9 px-4 text-[13px]`}
         >
-          + New position
+          New position
         </button>
       </div>
 
       {/* Search + filters (pools / tokens) */}
       {tab !== "positions" && (
-        <div className="flex items-center gap-2 mb-4 flex-wrap">
-          <div className="relative flex-1 min-w-[200px] max-w-md">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] max-w-md flex-1">
             <svg
-              className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground/60"
+              className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/60"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -452,12 +559,12 @@ export function DefiClient() {
               placeholder={
                 tab === "pools" ? "Search pools" : "Search tokens"
               }
-              className="w-full rounded-full bg-muted/40 border border-border/40 pl-10 pr-4 py-2.5 text-[14px] text-foreground placeholder:text-muted-foreground/50 focus:outline-none focus:border-border focus:bg-muted/55 transition-colors"
+              className="h-9 w-full rounded border border-border bg-input pl-9 pr-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
             />
           </div>
           {tab === "pools" && (
             <div
-              className="flex rounded-full bg-muted/40 p-0.5"
+              className="inline-flex items-center rounded border border-border p-0.5"
               role="group"
               aria-label="Filter by protocol"
             >
@@ -471,10 +578,11 @@ export function DefiClient() {
                 <button
                   key={opt.id}
                   type="button"
+                  aria-pressed={versionFilter === opt.id}
                   onClick={() => setVersionFilter(opt.id)}
-                  className={`rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                  className={`h-7 rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                     versionFilter === opt.id
-                      ? "bg-background text-foreground shadow-sm"
+                      ? "bg-secondary text-foreground"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
@@ -483,87 +591,60 @@ export function DefiClient() {
               ))}
             </div>
           )}
-          <div
-            className="flex rounded-full bg-muted/40 p-0.5"
-            role="group"
-            aria-label="Sort"
-          >
-            {(
-              [
-                { id: "volume", label: "1D vol" },
-                { id: "tvl", label: "TVL" },
-                { id: "apr", label: "APR" },
-                { id: "change", label: "1D %" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setSortBy(opt.id)}
-                className={`rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
-                  sortBy === opt.id
-                    ? "bg-background text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
         </div>
       )}
 
       {/* Positions */}
       {tab === "positions" && (
-        <section>
-          <p className="text-[13px] text-muted-foreground mb-4">
+        <section className="space-y-4">
+          <p className="text-[13px] text-muted-foreground">
             Your Nest liquidity on Robinhood Chain. Explore pools and tokens
             in-app — swap and add liquidity without leaving Nest.
           </p>
 
           {!isConnected ? (
-            <div className="rounded-lg border border-border/40 bg-muted/25 px-6 py-14 text-center">
-              <div className="text-[18px] font-semibold mb-1">No positions</div>
-              <p className="text-[14px] text-muted-foreground max-w-sm mx-auto mb-6">
+            <div className="rounded border border-border bg-card px-6 py-14 text-center">
+              <div className="mb-1 text-[18px] font-semibold">No positions</div>
+              <p className="mx-auto mb-6 max-w-sm text-[13px] text-muted-foreground">
                 Connect a wallet to see your liquidity, or browse Nest pools
                 to open a position.
               </p>
-              <div className="flex items-center justify-center gap-2 flex-wrap">
+              <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={() => setWalletOpen(true)}
-                  className="rounded-full bg-muted/60 hover:bg-muted px-5 py-2.5 text-[14px] font-semibold transition-colors"
+                  className={`${secondaryBtn} h-9 px-4 text-[13px]`}
                 >
                   Connect wallet
                 </button>
                 <button
                   type="button"
                   onClick={() => setTab("pools")}
-                  className="rounded-full bg-foreground text-background px-5 py-2.5 text-[14px] font-semibold hover:opacity-90 transition-opacity"
+                  className={`${primaryBtn} h-9 px-4 text-[13px]`}
                 >
                   Explore pools
                 </button>
               </div>
             </div>
           ) : openPositions.length === 0 ? (
-            <div className="rounded-lg border border-border/40 bg-muted/25 px-6 py-14 text-center">
-              <div className="text-[18px] font-semibold mb-1">No positions</div>
-              <p className="text-[14px] text-muted-foreground max-w-sm mx-auto mb-6">
+            <div className="rounded border border-border bg-card px-6 py-14 text-center">
+              <div className="mb-1 text-[18px] font-semibold">No positions</div>
+              <p className="mx-auto mb-6 max-w-sm text-[13px] text-muted-foreground">
                 Your open V3 NFT positions show up here. Browse Nest pools to
                 provide liquidity, or swap into a token first.
               </p>
-              <div className="flex items-center justify-center gap-2 flex-wrap">
+              <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={() => setTab("pools")}
-                  className="rounded-full bg-muted/60 hover:bg-muted px-5 py-2.5 text-[14px] font-semibold transition-colors"
+                  className={`${secondaryBtn} h-9 px-4 text-[13px]`}
                 >
                   Explore pools
                 </button>
                 <button
                   type="button"
                   onClick={openNewPosition}
-                  className="rounded-full bg-foreground text-background px-5 py-2.5 text-[14px] font-semibold hover:opacity-90 transition-opacity"
+                  className={`${primaryBtn} h-9 px-4 text-[13px]`}
                 >
                   New position
                 </button>
@@ -578,7 +659,7 @@ export function DefiClient() {
                     key={String(pos.tokenId)}
                     type="button"
                     onClick={() => pool && openPool(pool)}
-                    className="w-full rounded-lg bg-muted/30 hover:bg-muted/45 border border-border/30 px-4 py-4 flex items-center gap-3 text-left transition-colors"
+                    className="flex w-full items-center gap-3 rounded border border-border bg-card px-4 py-3 text-left transition-colors duration-150 hover:border-foreground/25 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   >
                     {pool ? (
                       <PairIcons pool={pool} size={32} />
@@ -586,20 +667,18 @@ export function DefiClient() {
                       <div className="h-8 w-8 rounded-full bg-muted" />
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="text-[15px] font-semibold truncate">
+                      <div className="truncate text-[14px] font-semibold">
                         {pool
                           ? pairLabel(pool)
                           : `Position #${pos.tokenId.toString()}`}
                       </div>
-                      <div className="text-[12px] text-muted-foreground">
+                      <div className="num text-[10px] text-muted-foreground">
                         v3 · {formatFeePercent(pos.fee)} · #
                         {pos.tokenId.toString()}
                       </div>
                     </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-[14px] font-semibold tabular-nums">
-                        In range
-                      </div>
+                    <div className="shrink-0 text-right">
+                      <div className="text-[13px] font-semibold">In range</div>
                       <div className="text-[12px] text-muted-foreground">
                         Manage
                       </div>
@@ -611,12 +690,10 @@ export function DefiClient() {
           )}
 
           {/* Top pools — fill the page when positions are empty (and still useful when not) */}
-          <div className="mt-8">
-            <div className="flex items-center justify-between gap-3 mb-3">
+          <div className="pt-4">
+            <div className="mb-3 flex items-center justify-between gap-3">
               <div>
-                <h2 className="text-[17px] font-semibold tracking-tight">
-                  Top pools
-                </h2>
+                <h2 className="text-base font-semibold">Top pools</h2>
                 <p className="text-[12px] text-muted-foreground">
                   Highest TVL on Nest — swap or add liquidity in one click
                 </p>
@@ -624,79 +701,69 @@ export function DefiClient() {
               <button
                 type="button"
                 onClick={() => setTab("pools")}
-                className="rounded-full bg-muted/50 hover:bg-muted px-3 py-1.5 text-[12px] font-semibold text-muted-foreground hover:text-foreground transition-colors shrink-0"
+                className={`${secondaryBtn} h-8 shrink-0 px-3 text-[12px]`}
               >
                 View all
               </button>
             </div>
 
             {loading ? (
+              // Geometry-only skeleton rows — no shimmer, no pulse.
               <div className="space-y-2">
                 {Array.from({ length: 5 }).map((_, i) => (
-                  <div
-                    key={i}
-                    className="h-[68px] rounded-lg bg-muted/25 motion-safe:animate-pulse"
-                  />
+                  <div key={i} className="skeleton h-14 rounded" />
                 ))}
               </div>
             ) : topPools.length === 0 ? (
-              <div className="rounded-lg border border-border/40 bg-muted/20 px-5 py-8 text-center text-[13px] text-muted-foreground">
+              <div className="rounded border border-border bg-card px-5 py-8 text-center text-[13px] text-muted-foreground">
                 No pools indexed yet.
               </div>
             ) : (
               <div className="space-y-2">
                 {topPools.map((pool, idx) => {
-                  const ch = changeForPool(pool);
-                  const up = ch == null ? null : ch >= 0;
+                  const delta = deltaCell(changeForPool(pool), { density });
                   return (
                     <div
                       key={pool.poolHash}
-                      className="rounded-lg bg-muted/30 border border-border/25 px-3.5 py-3 flex items-center gap-3"
+                      className="flex items-center gap-3 rounded border border-border bg-card px-3.5 py-2.5"
                     >
-                      <span className="w-5 text-[12px] text-muted-foreground/50 tabular-nums shrink-0 text-center">
+                      <span className="num w-5 shrink-0 text-center text-[12px] text-muted-foreground/50">
                         {idx + 1}
                       </span>
                       <Link
                         href={`/pair/${encodePoolNameForUrl(pool.poolHash)}`}
-                        className="flex items-center gap-2.5 min-w-0 flex-1 hover:opacity-80 transition-opacity"
+                        className="flex min-w-0 flex-1 items-center gap-2.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                       >
-                        <PairIcons pool={pool} size={30} />
+                        <PairIcons pool={pool} size={28} />
                         <div className="min-w-0">
-                          <div className="text-[14px] font-semibold truncate">
+                          <div className="truncate text-[13px] font-semibold">
                             {pairLabel(pool)}
                           </div>
-                          <div className="text-[11px] text-muted-foreground">
+                          <div className="num text-[10px] text-muted-foreground">
                             {pool.version} · {formatFeePercent(pool.fee)} · TVL{" "}
                             {formatUsdCompactCents(pool.tvl)}
                           </div>
                         </div>
                       </Link>
-                      <div className="text-right shrink-0 hidden sm:block mr-1">
-                        <div className="text-[13px] font-semibold tabular-nums">
+                      <div className="mr-1 hidden shrink-0 text-right sm:block">
+                        <div className="num text-[12px] font-semibold">
                           {formatAprPercent(pool.apr)} APR
                         </div>
-                        <div
-                          className={`text-[11px] tabular-nums ${
-                            up == null
-                              ? "text-muted-foreground"
-                              : up
-                                ? "text-green-500"
-                                : "text-red-500"
-                          }`}
-                        >
-                          {formatPercentPrecise(ch)} 1D
+                        <div className="num text-[11px]">
+                          <span className={delta.className}>{delta.text}</span>{" "}
+                          <span className="text-muted-foreground">1D</span>
                         </div>
                       </div>
                       <Link
                         href={poolSwapHref(pool)}
-                        className="rounded-full bg-muted/60 hover:bg-muted px-3 py-1.5 text-[12px] font-semibold transition-colors shrink-0"
+                        className={`${secondaryBtn} h-7 shrink-0 px-2.5 text-[12px]`}
                       >
                         Swap
                       </Link>
                       <button
                         type="button"
                         onClick={() => openPool(pool)}
-                        className="rounded-full bg-foreground text-background text-[12px] font-semibold px-3 py-1.5 hover:opacity-90 transition-opacity shrink-0"
+                        className={`${primaryBtn} h-7 shrink-0 px-2.5 text-[12px]`}
                       >
                         Add
                       </button>
@@ -709,246 +776,230 @@ export function DefiClient() {
         </section>
       )}
 
-      {/* Pools explore table */}
+      {/* Pools explore table — the Wave-1 organism grammar */}
       {tab === "pools" && (
-        <section className="rounded-lg border border-border/40 bg-muted/15 overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[720px] text-[13px]">
-              <thead>
-                <tr className="border-b border-border/40 text-muted-foreground">
-                  <th className="px-4 py-3 text-left font-medium w-10">#</th>
-                  <th className="px-2 py-3 text-left font-medium">Pool</th>
-                  <th className="px-2 py-3 text-right font-medium">TVL</th>
-                  <th className="px-2 py-3 text-right font-medium">1D vol</th>
-                  <th className="px-2 py-3 text-right font-medium">APR</th>
-                  <th className="px-2 py-3 text-right font-medium">1D</th>
-                  <th className="px-2 py-3 text-right font-medium">Chart</th>
-                  <th className="px-4 py-3 text-right font-medium">Trade</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  Array.from({ length: 8 }).map((_, i) => (
-                    <tr key={i} className="border-b border-border/25">
-                      <td colSpan={8} className="px-4 py-3">
-                        <div className="h-10 rounded-xl bg-muted/30 motion-safe:animate-pulse" />
-                      </td>
-                    </tr>
-                  ))
-                ) : sortedPools.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={8}
-                      className="px-4 py-12 text-center text-muted-foreground"
-                    >
-                      No pools found.
+        <section className="overflow-x-auto rounded border border-border bg-card">
+          <table className="screener-table w-full min-w-[720px] text-[length:var(--table-fs)]">
+            <thead>
+              <tr className="border-b border-border">
+                <Th className="w-8">#</Th>
+                <Th>Pool</Th>
+                <SortTh label="TVL" sortKey="tvl" current={sortBy} onSort={setSortBy} />
+                <SortTh label="Vol 24h" sortKey="volume" current={sortBy} onSort={setSortBy} />
+                <SortTh label="APR" sortKey="apr" current={sortBy} onSort={setSortBy} />
+                <SortTh label="%24H" sortKey="change" current={sortBy} onSort={setSortBy} />
+                <Th align="right">Chart</Th>
+                <Th align="right">Trade</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                Array.from({ length: 8 }).map((_, i) => (
+                  <tr key={i} className="h-[var(--row-h)]">
+                    <td colSpan={8} className="px-2 py-1">
+                      <div className="skeleton h-4 rounded" />
                     </td>
                   </tr>
-                ) : (
-                  sortedPools.map((pool, idx) => {
-                    const ch = changeForPool(pool);
-                    const up = ch == null ? null : ch >= 0;
-                    return (
-                      <tr
-                        key={pool.poolHash}
-                        className="border-b border-border/25 hover:bg-muted/25 transition-colors"
-                      >
-                        <td className="px-4 py-3 text-muted-foreground/60 tabular-nums">
-                          {idx + 1}
-                        </td>
-                        <td className="px-2 py-3">
-                          <Link
-                            href={`/pair/${encodePoolNameForUrl(pool.poolHash)}`}
-                            className="flex items-center gap-2.5 min-w-0 hover:opacity-80 transition-opacity"
-                          >
-                            <PairIcons pool={pool} size={28} />
-                            <div className="min-w-0">
-                              <div className="font-semibold truncate">
-                                {pairLabel(pool)}
-                              </div>
-                              <div className="text-[11px] text-muted-foreground">
-                                {pool.version} · {formatFeePercent(pool.fee)}
-                              </div>
-                            </div>
-                          </Link>
-                        </td>
-                        <td className="px-2 py-3 text-right tabular-nums font-medium">
-                          {formatUsdCompactCents(pool.tvl)}
-                        </td>
-                        <td className="px-2 py-3 text-right tabular-nums">
-                          {formatUsdCompactCents(pool.volume24h)}
-                        </td>
-                        <td className="px-2 py-3 text-right tabular-nums font-semibold">
-                          {formatAprPercent(pool.apr)}
-                        </td>
-                        <td
-                          className={`px-2 py-3 text-right tabular-nums font-medium ${
-                            up == null
-                              ? "text-muted-foreground"
-                              : up
-                                ? "text-green-500"
-                                : "text-red-500"
-                          }`}
+                ))
+              ) : sortedPools.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={8}
+                    className="px-4 py-12 text-center text-muted-foreground"
+                  >
+                    No pools found.
+                  </td>
+                </tr>
+              ) : (
+                sortedPools.map((pool, idx) => {
+                  const delta = deltaCell(changeForPool(pool), { density });
+                  return (
+                    <tr
+                      key={pool.poolHash}
+                      className={`h-[var(--row-h)] ${delta.rowEdgeClass}`}
+                    >
+                      <td className="num px-2 py-0 text-muted-foreground/50 whitespace-nowrap">
+                        {idx + 1}
+                      </td>
+                      <td className="px-2 py-0 whitespace-nowrap">
+                        <Link
+                          href={`/pair/${encodePoolNameForUrl(pool.poolHash)}`}
+                          className="flex min-w-0 items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                         >
-                          {formatPercentPrecise(ch)}
-                        </td>
-                        <td className="px-2 py-3">
-                          <div className="flex justify-end">
-                            <Sparkline
-                              poolId={pool.poolHash}
-                              positive={up}
-                              enabled={idx < 24}
-                            />
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <Link
-                              href={poolSwapHref(pool)}
-                              className="rounded-full bg-muted/60 hover:bg-muted px-3 py-1.5 text-[12px] font-semibold transition-colors"
-                            >
-                              Swap
-                            </Link>
-                            <button
-                              type="button"
-                              onClick={() => openPool(pool)}
-                              className="rounded-full bg-foreground text-background px-3 py-1.5 text-[12px] font-semibold hover:opacity-90 transition-opacity"
-                            >
-                              Add
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                          <PairIcons pool={pool} size={20} />
+                          <span className="pair-label font-semibold transition-colors">
+                            {pairLabel(pool)}
+                          </span>
+                          <span className="num text-[10px] text-muted-foreground">
+                            {pool.version} · {formatFeePercent(pool.fee)}
+                          </span>
+                        </Link>
+                      </td>
+                      <td className="num px-2 py-0 text-right font-medium whitespace-nowrap">
+                        {formatUsdCompactCents(pool.tvl)}
+                      </td>
+                      <td className="num px-2 py-0 text-right whitespace-nowrap">
+                        {formatUsdCompactCents(pool.volume24h)}
+                      </td>
+                      <td className="num px-2 py-0 text-right font-semibold whitespace-nowrap">
+                        {formatAprPercent(pool.apr)}
+                      </td>
+                      <td className="num px-2 py-0 text-right whitespace-nowrap">
+                        <span className={delta.className}>{delta.text}</span>
+                      </td>
+                      <td className="px-2 py-0">
+                        <div className="flex justify-end">
+                          <Sparkline
+                            poolId={pool.poolHash}
+                            positive={
+                              delta.direction === "flat" ? null : delta.direction === "up"
+                            }
+                            width={80}
+                            height={20}
+                            enabled={idx < 24}
+                          />
+                        </div>
+                      </td>
+                      <td className="px-2 py-0 whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Link
+                            href={poolSwapHref(pool)}
+                            className={`${secondaryBtn} h-6 px-2 text-[11px]`}
+                          >
+                            Swap
+                          </Link>
+                          <button
+                            type="button"
+                            onClick={() => openPool(pool)}
+                            className={`${primaryBtn} h-6 px-2 text-[11px]`}
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </section>
       )}
 
-      {/* Tokens explore table */}
+      {/* Tokens explore table — same organism */}
       {tab === "tokens" && (
-        <section className="rounded-lg border border-border/40 bg-muted/15 overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px] text-[13px]">
-              <thead>
-                <tr className="border-b border-border/40 text-muted-foreground">
-                  <th className="px-4 py-3 text-left font-medium w-10">#</th>
-                  <th className="px-2 py-3 text-left font-medium">Token</th>
-                  <th className="px-2 py-3 text-right font-medium">TVL</th>
-                  <th className="px-2 py-3 text-right font-medium">1D vol</th>
-                  <th className="px-2 py-3 text-right font-medium">1D</th>
-                  <th className="px-2 py-3 text-right font-medium">Chart</th>
-                  <th className="px-4 py-3 text-right font-medium">Trade</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  Array.from({ length: 8 }).map((_, i) => (
-                    <tr key={i} className="border-b border-border/25">
-                      <td colSpan={7} className="px-4 py-3">
-                        <div className="h-10 rounded-xl bg-muted/30 motion-safe:animate-pulse" />
-                      </td>
-                    </tr>
-                  ))
-                ) : sortedTokens.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={7}
-                      className="px-4 py-12 text-center text-muted-foreground"
-                    >
-                      No tokens found.
+        <section className="overflow-x-auto rounded border border-border bg-card">
+          <table className="screener-table w-full min-w-[680px] text-[length:var(--table-fs)]">
+            <thead>
+              <tr className="border-b border-border">
+                <Th className="w-8">#</Th>
+                <Th>Token</Th>
+                <SortTh label="TVL" sortKey="tvl" current={sortBy} onSort={setSortBy} />
+                <SortTh label="Vol 24h" sortKey="volume" current={sortBy} onSort={setSortBy} />
+                <SortTh label="%24H" sortKey="change" current={sortBy} onSort={setSortBy} />
+                <Th align="right">Chart</Th>
+                <Th align="right">Trade</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                Array.from({ length: 8 }).map((_, i) => (
+                  <tr key={i} className="h-[var(--row-h)]">
+                    <td colSpan={7} className="px-2 py-1">
+                      <div className="skeleton h-4 rounded" />
                     </td>
                   </tr>
-                ) : (
-                  sortedTokens.map((token, idx) => {
-                    const ch = priceChanges[token.address.toLowerCase()] ?? null;
-                    const up = ch == null ? null : ch >= 0;
-                    return (
-                      <tr
-                        key={token.address}
-                        className="border-b border-border/25 hover:bg-muted/25 transition-colors"
-                      >
-                        <td className="px-4 py-3 text-muted-foreground/60 tabular-nums">
-                          {idx + 1}
-                        </td>
-                        <td className="px-2 py-3">
-                          <Link
-                            href={`/token/${encodeURIComponent(token.address)}`}
-                            className="flex items-center gap-2.5 min-w-0 hover:opacity-80 transition-opacity"
-                          >
-                            <TokenAvatar
-                              symbol={token.symbol}
-                              address={token.address}
-                              image={token.image}
-                              size={28}
-                            />
-                            <div className="min-w-0">
-                              <div className="font-semibold truncate">
-                                {token.symbol}
-                              </div>
-                              <div className="text-[11px] text-muted-foreground font-mono truncate">
-                                {token.address.slice(0, 6)}…
-                                {token.address.slice(-4)}
-                                <span className="mx-1 opacity-40">·</span>
-                                {token.poolCount} pool
-                                {token.poolCount === 1 ? "" : "s"}
-                              </div>
-                            </div>
-                          </Link>
-                        </td>
-                        <td className="px-2 py-3 text-right tabular-nums font-medium">
-                          {formatUsdCompactCents(token.tvl)}
-                        </td>
-                        <td className="px-2 py-3 text-right tabular-nums">
-                          {formatUsdCompactCents(token.volume24h)}
-                        </td>
-                        <td
-                          className={`px-2 py-3 text-right tabular-nums font-medium ${
-                            up == null
-                              ? "text-muted-foreground"
-                              : up
-                                ? "text-green-500"
-                                : "text-red-500"
-                          }`}
+                ))
+              ) : sortedTokens.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={7}
+                    className="px-4 py-12 text-center text-muted-foreground"
+                  >
+                    No tokens found.
+                  </td>
+                </tr>
+              ) : (
+                sortedTokens.map((token, idx) => {
+                  const delta = deltaCell(
+                    priceChanges[token.address.toLowerCase()] ?? null,
+                    { density }
+                  );
+                  return (
+                    <tr
+                      key={token.address}
+                      className={`h-[var(--row-h)] ${delta.rowEdgeClass}`}
+                    >
+                      <td className="num px-2 py-0 text-muted-foreground/50 whitespace-nowrap">
+                        {idx + 1}
+                      </td>
+                      <td className="px-2 py-0 whitespace-nowrap">
+                        <Link
+                          href={`/token/${encodeURIComponent(token.address)}`}
+                          className="flex min-w-0 items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                         >
-                          {formatPercentPrecise(ch)}
-                        </td>
-                        <td className="px-2 py-3">
-                          <div className="flex justify-end">
-                            <Sparkline
-                              poolId={token.sparkPoolId}
-                              positive={up}
-                              enabled={idx < 24}
-                            />
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <Link
-                              href={swapHref(token.address)}
-                              className="rounded-full bg-primary text-primary-foreground px-3 py-1.5 text-[12px] font-semibold hover:brightness-110 transition-all"
-                            >
-                              Swap
-                            </Link>
-                            <button
-                              type="button"
-                              onClick={() => openPool(token.bestPool)}
-                              className="rounded-full bg-muted/60 hover:bg-muted px-3 py-1.5 text-[12px] font-semibold transition-colors"
-                            >
-                              Add
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                          <TokenAvatar
+                            symbol={token.symbol}
+                            address={token.address}
+                            image={token.image}
+                            size={20}
+                          />
+                          <span className="pair-label font-semibold transition-colors">
+                            {token.symbol}
+                          </span>
+                          <span className="num text-[10px] text-muted-foreground">
+                            {token.address.slice(0, 6)}…{token.address.slice(-4)}
+                            <span className="mx-1 opacity-40">·</span>
+                            {token.poolCount} pool
+                            {token.poolCount === 1 ? "" : "s"}
+                          </span>
+                        </Link>
+                      </td>
+                      <td className="num px-2 py-0 text-right font-medium whitespace-nowrap">
+                        {formatUsdCompactCents(token.tvl)}
+                      </td>
+                      <td className="num px-2 py-0 text-right whitespace-nowrap">
+                        {formatUsdCompactCents(token.volume24h)}
+                      </td>
+                      <td className="num px-2 py-0 text-right whitespace-nowrap">
+                        <span className={delta.className}>{delta.text}</span>
+                      </td>
+                      <td className="px-2 py-0">
+                        <div className="flex justify-end">
+                          <Sparkline
+                            poolId={token.sparkPoolId}
+                            positive={
+                              delta.direction === "flat" ? null : delta.direction === "up"
+                            }
+                            width={80}
+                            height={20}
+                            enabled={idx < 24}
+                          />
+                        </div>
+                      </td>
+                      <td className="px-2 py-0 whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Link
+                            href={swapHref(token.address)}
+                            className={`${primaryBtn} h-6 px-2 text-[11px]`}
+                          >
+                            Swap
+                          </Link>
+                          <button
+                            type="button"
+                            onClick={() => openPool(token.bestPool)}
+                            className={`${secondaryBtn} h-6 px-2 text-[11px]`}
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </section>
       )}
 

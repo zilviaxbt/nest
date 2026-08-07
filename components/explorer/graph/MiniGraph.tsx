@@ -72,8 +72,10 @@ export function MiniGraph({ graph, height = 380, onSelect }: MiniGraphProps) {
         source: e.source,
         target: e.target,
         animated: highlighted,
+        // Token-driven strokes (Wave 4 acceptance: React Flow surfaces
+        // re-read tokens): --graph-edge is THE edge voice; emphasis = primary.
         style: {
-          stroke: highlighted ? "#eab308" : "#4b5563",
+          stroke: highlighted ? "hsl(var(--primary))" : "hsl(var(--graph-edge) / 0.6)",
           strokeWidth: highlighted ? 2.5 : 1.5,
         },
       };
@@ -101,12 +103,12 @@ export function MiniGraph({ graph, height = 380, onSelect }: MiniGraphProps) {
           onNodeMouseEnter={(_e, node) => setHovered(node.id)}
           onNodeMouseLeave={() => setHovered(null)}
         >
-          <Background color="#1f2937" gap={20} />
-          <Controls showInteractive={false} className="!bg-card !border-border" />
+          <Background color="hsl(var(--border) / 0.45)" gap={20} />
+          <Controls showInteractive={false} className="!bg-card !border-border !shadow-none" />
         </ReactFlow>
       </ReactFlowProvider>
       {graph.truncated && (
-        <div className="absolute bottom-2 left-2 rounded bg-background/90 px-2 py-1 text-[10px] text-amber-400 ring-1 ring-amber-500/30">
+        <div className="absolute bottom-2 left-2 rounded border border-heat/30 bg-background/90 px-2 py-1 font-mono text-[10px] text-heat">
           Graph truncated — open in Nest Maps for the full network
         </div>
       )}

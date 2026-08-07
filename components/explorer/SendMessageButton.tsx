@@ -38,7 +38,7 @@ export function SendMessageButton({
           type="button"
           onClick={() => setWalletModalOpen(true)}
           disabled={isConnecting}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
+          className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground transition-colors duration-150 hover:bg-secondary disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           <MessageCircle className="h-3.5 w-3.5" />
           {isConnecting ? "Connecting…" : "Connect to message"}
@@ -57,7 +57,7 @@ export function SendMessageButton({
           type="button"
           disabled
           title="You can't message yourself"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-[11px] font-medium text-muted-foreground opacity-60"
+          className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground opacity-40"
         >
           <MessageCircle className="h-3.5 w-3.5" />
           Send message
@@ -75,7 +75,7 @@ export function SendMessageButton({
           openDmWith(profileAddress);
           openChatWidget();
         }}
-        className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-[11px] font-semibold text-primary-foreground transition-opacity hover:opacity-90"
+        className="inline-flex h-8 items-center gap-1.5 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         <MessageCircle className="h-3.5 w-3.5" />
         Send message

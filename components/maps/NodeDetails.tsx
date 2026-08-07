@@ -1,10 +1,13 @@
 "use client";
 
+import { useRef, useState } from "react";
+import { Check, Copy } from "lucide-react";
 import { LABEL_DISPLAY, NODE_COLORS } from "@/lib/maps/constants";
 import { explorerAddressUrl } from "@/lib/explorer/links";
 import { formatTimestamp, formatUsd, shortenAddress } from "@/lib/maps/format";
 import { useNestMaps } from "@/lib/maps/hooks/useNestMapsStore";
 import type { NestNode } from "@/lib/maps/types";
+import { EM_DASH } from "@/lib/format";
 
 export function NodeDetails({
   node,
@@ -14,16 +17,28 @@ export function NodeDetails({
   address: string;
 }) {
   const { expandNode, expanding, loadGraph, viewMode } = useNestMaps();
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
 
+  // Copy-ack: the icon swaps to a check for 1.5s — no toast for micro-copies.
   const copyAddress = () => {
-    navigator.clipboard.writeText(address).catch(() => {});
+    navigator.clipboard
+      .writeText(address)
+      .then(() => {
+        setCopied(true);
+        if (copyTimer.current) window.clearTimeout(copyTimer.current);
+        copyTimer.current = window.setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => {});
   };
 
   const labels = node?.labels ?? (node?.label ? [node.label] : []);
 
   return (
-    <div className="mb-4 rounded-xl border border-border/60 bg-background/40 p-3">
+    <div className="mb-4 rounded-lg border border-border bg-background/40 p-3">
       <div className="flex items-start gap-3">
+        {/* Node identity disc — market object (round); colored by the graph's
+            entity-category palette, the same data voice the canvas speaks. */}
         <div
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border"
           style={{
@@ -41,8 +56,17 @@ export function NodeDetails({
           <p className="truncate text-sm font-semibold text-foreground">
             {node?.nickname ?? shortenAddress(address)}
           </p>
-          <p className="truncate font-mono text-[10px] text-muted-foreground" title={address}>
-            {address}
+          <p className="flex items-center gap-1 font-mono text-[10px] text-muted-foreground">
+            <span title={address}>{shortenAddress(address, 8, 6)}</span>
+            <button
+              type="button"
+              aria-label="Copy address"
+              title="Copy address"
+              onClick={copyAddress}
+              className="inline-flex items-center justify-center rounded p-0.5 text-muted-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              {copied ? <Check className="h-3 w-3 text-success" /> : <Copy className="h-3 w-3" />}
+            </button>
           </p>
           {labels.length > 0 && (
             <div className="mt-1.5 flex flex-wrap gap-1">
@@ -61,11 +85,14 @@ export function NodeDetails({
 
       <div className="mt-3 grid grid-cols-2 gap-2 text-[10px]">
         <Stat label="Balance" value={formatUsd(node?.balanceUsd)} />
-        <Stat label="Tx Count" value={node?.txCount?.toLocaleString() ?? "—"} />
-        <Stat label="First Seen" value={formatTimestamp(node?.firstSeen ?? 0)} />
-        <Stat label="Last Seen" value={formatTimestamp(node?.lastSeen ?? 0)} />
-        <Stat label="Risk Score" value="—" />
-        <Stat label="Share" value={node?.holderShare ? `${(node.holderShare * 100).toFixed(2)}%` : "—"} />
+        <Stat label="Tx count" value={node?.txCount?.toLocaleString() ?? EM_DASH} />
+        <Stat label="First seen" value={formatTimestamp(node?.firstSeen ?? 0)} />
+        <Stat label="Last seen" value={formatTimestamp(node?.lastSeen ?? 0)} />
+        <Stat label="Risk score" value={EM_DASH} />
+        <Stat
+          label="Share"
+          value={node?.holderShare ? `${(node.holderShare * 100).toFixed(2)}%` : EM_DASH}
+        />
       </div>
 
       <div className="mt-3 flex flex-wrap gap-1.5">
@@ -74,9 +101,6 @@ export function NodeDetails({
           onClick={() => expandNode(address)}
           disabled={expanding}
         />
-        <ActionButton label="View Transactions" onClick={() => {}} disabled />
-        <ActionButton label="Holdings" onClick={() => {}} disabled />
-        <ActionButton label="Copy" onClick={copyAddress} />
         <ActionButton
           label="Explorer"
           onClick={() => window.open(explorerAddressUrl(address), "_blank")}
@@ -92,9 +116,9 @@ export function NodeDetails({
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg bg-muted/30 px-2 py-1.5">
+    <div className="rounded bg-muted/30 px-2 py-1.5">
       <p className="text-muted-foreground">{label}</p>
-      <p className="font-medium text-foreground">{value}</p>
+      <p className="num font-medium text-foreground">{value}</p>
     </div>
   );
 }
@@ -113,7 +137,7 @@ function ActionButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="rounded-md border border-border bg-background/60 px-2 py-1 text-[10px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 disabled:opacity-40"
+      className="rounded border border-border bg-background/60 px-2 py-1 text-[10px] font-medium text-foreground transition-colors duration-150 hover:border-primary/40 hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-40"
     >
       {label}
     </button>

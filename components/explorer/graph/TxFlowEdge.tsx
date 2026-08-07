@@ -46,6 +46,13 @@ function bubbleCenter(node: {
   };
 }
 
+/**
+ * Token-driven edge voices (Wave 4 acceptance: React Flow surfaces re-read
+ * tokens in every theme). Direction is market vocabulary — in/out ride
+ * --positive/--negative (double-encoded by the arrowheads); contract calls are
+ * categorical (--chart-4, never semantic); emphasis is the house --primary;
+ * everything else is the --graph-edge voice.
+ */
 function directionStyle(
   kind: TxFlowEdgeData["kind"],
   direction: NestEdge["direction"] | undefined,
@@ -53,19 +60,19 @@ function directionStyle(
 ) {
   if (kind === "call") {
     return highlighted
-      ? { stroke: "#a78bfa", glow: "rgba(167, 139, 250, 0.4)" }
-      : { stroke: "#7c6a9e", glow: "rgba(124, 106, 158, 0.3)" };
+      ? { stroke: "hsl(var(--chart-4))", glow: "hsl(var(--chart-4) / 0.4)" }
+      : { stroke: "hsl(var(--chart-4) / 0.7)", glow: "hsl(var(--chart-4) / 0.3)" };
   }
   if (highlighted) {
-    return { stroke: "#22d3ee", glow: "rgba(34, 211, 238, 0.45)" };
+    return { stroke: "hsl(var(--primary))", glow: "hsl(var(--primary) / 0.45)" };
   }
   if (direction === "in") {
-    return { stroke: "#3ecf8e", glow: "rgba(62, 207, 142, 0.4)" };
+    return { stroke: "hsl(var(--positive))", glow: "hsl(var(--positive) / 0.4)" };
   }
   if (direction === "out") {
-    return { stroke: "#f0754a", glow: "rgba(240, 117, 74, 0.4)" };
+    return { stroke: "hsl(var(--negative))", glow: "hsl(var(--negative) / 0.4)" };
   }
-  return { stroke: "#6b7c93", glow: "rgba(107, 124, 147, 0.3)" };
+  return { stroke: "hsl(var(--graph-edge))", glow: "hsl(var(--graph-edge) / 0.3)" };
 }
 
 function TxFlowEdgeComponent({
@@ -257,14 +264,15 @@ function TxFlowEdgeComponent({
             onMouseEnter={() => setHovered(true)}
             title="Drag to reshape · double-click to reset curve"
           >
+            {/* Chrome control, not data: neutral popover chip at rest, the
+                primary voice once a custom bend is set. Paired-ink law on the
+                primary fill; no drop shadow — hairline border only. */}
             <span
               className={cn(
-                "flex h-5 w-5 cursor-grab items-center justify-center rounded-full border shadow-md active:cursor-grabbing",
+                "flex h-5 w-5 cursor-grab items-center justify-center rounded-full border active:cursor-grabbing",
                 bend
-                  ? "border-cyan-300/90 bg-cyan-400 text-[hsl(222_40%_8%)]"
-                  : isCall
-                    ? "border-violet-300/50 bg-violet-400/80 text-[hsl(222_40%_8%)]"
-                    : "border-white/50 bg-white/85 text-slate-700",
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-popover text-muted-foreground",
               )}
             >
               <GripVertical className="h-3 w-3" />
@@ -279,10 +287,10 @@ function TxFlowEdgeComponent({
               zIndex: 20,
             }}
             className={cn(
-              "absolute rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 backdrop-blur-sm",
+              "absolute rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium",
               highlighted
-                ? "bg-violet-400/15 text-violet-200 ring-violet-400/30"
-                : "bg-[hsl(222_28%_8%/0.92)] text-violet-200/70 ring-violet-400/15",
+                ? "border-chart-4/40 bg-popover text-foreground"
+                : "border-chart-4/20 bg-popover/95 text-muted-foreground",
             )}
             title="Contract call — not a token transfer"
           >
@@ -296,11 +304,13 @@ function TxFlowEdgeComponent({
                 pointerEvents: "all",
                 zIndex: 20,
               }}
+              // L2 readout chip (chart-chrome rule: mono values on a popover
+              // surface — solid ground, the only blur in the system is L3).
               className={cn(
-                "nodrag nopan absolute flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 backdrop-blur-sm",
+                "nodrag nopan absolute flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums",
                 highlighted
-                  ? "bg-cyan-400/15 text-cyan-200 ring-cyan-400/30"
-                  : "bg-[hsl(222_28%_8%/0.92)] text-white/80 ring-white/10",
+                  ? "border-primary/40 bg-popover text-foreground"
+                  : "border-border bg-popover/95 text-foreground/80",
               )}
               onMouseEnter={() => setHovered(true)}
               onMouseLeave={() => {
@@ -309,15 +319,11 @@ function TxFlowEdgeComponent({
               onClick={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
             >
-              {amountText ? <span className="tabular-nums">{amountText}</span> : null}
+              {amountText ? <span>{amountText}</span> : null}
               {tokenAddress ? (
-                <TokenSymbolMenu
-                  address={tokenAddress}
-                  symbol={tokenSymbol}
-                  className={highlighted ? "text-cyan-300" : "text-amber-300/90"}
-                />
+                <TokenSymbolMenu address={tokenAddress} symbol={tokenSymbol} className="text-primary" />
               ) : (
-                <span className={highlighted ? "text-cyan-300" : "text-amber-300/90"}>{tokenSymbol}</span>
+                <span className="text-primary">{tokenSymbol}</span>
               )}
             </div>
           )

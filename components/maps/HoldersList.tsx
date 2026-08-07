@@ -18,7 +18,7 @@ export function HoldersList() {
 
   if (!tokenDetails) {
     return (
-      <p className="rounded-lg border border-dashed border-white/10 px-3 py-6 text-center text-[11px] text-white/40">
+      <p className="rounded border border-dashed border-border px-3 py-6 text-center text-[11px] text-muted-foreground">
         Loading holders…
       </p>
     );
@@ -38,12 +38,10 @@ export function HoldersList() {
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
-        <h3 className="text-[11px] font-semibold uppercase tracking-wider text-white/45">
-          Wallets List
-        </h3>
+        <h3 className="terminal-title">Wallets list</h3>
         <button
           type="button"
-          className="text-[10px] text-cyan-300/80 hover:text-cyan-300"
+          className="text-[10px] text-primary/80 transition-colors hover:text-primary"
           onClick={() => dispatch({ type: "SET_HIDDEN_NODES", addresses: [] })}
         >
           Show all
@@ -55,7 +53,7 @@ export function HoldersList() {
         placeholder="Filter wallets…"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
-        className="mb-2 h-8 w-full rounded-lg border border-white/10 bg-black/25 px-2.5 text-[11px] text-white/80 placeholder:text-white/30 focus:border-cyan-400/35 focus:outline-none"
+        className="mb-2 h-8 w-full rounded border border-border bg-input px-2.5 text-[11px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
       />
 
       <div className="space-y-1">
@@ -67,10 +65,10 @@ export function HoldersList() {
             <div
               key={h.address}
               className={cn(
-                "flex items-center gap-2 rounded-lg border px-2.5 py-2 transition-colors",
+                "flex items-center gap-2 rounded border px-2.5 py-2 transition-colors duration-150",
                 isSelected
-                  ? "border-cyan-400/35 bg-cyan-400/10"
-                  : "border-white/8 bg-white/[0.03] hover:bg-white/[0.06]",
+                  ? "heat-edge-primary border-primary/25 bg-primary/[0.10]"
+                  : "border-border/60 bg-card/60 hover:bg-primary/[0.06]",
                 isHidden && "opacity-45",
               )}
             >
@@ -80,21 +78,23 @@ export function HoldersList() {
                 onClick={() => selectNode(h.address)}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-medium text-white/40">#{rank}</span>
-                  <span className="text-[11px] font-semibold text-cyan-300">
+                  <span className="num text-[10px] font-medium text-muted-foreground">#{rank}</span>
+                  <span className="num text-[11px] font-semibold text-foreground">
                     {formatShare(h.share)}
                   </span>
                 </div>
-                <p className="truncate text-[11px] font-medium text-white/85">
+                <p className="truncate text-[11px] font-medium text-foreground">
                   {h.nickname ?? shortenAddress(h.address)}
                 </p>
-                <p className="truncate font-mono text-[9px] text-white/35">{h.address}</p>
+                <p className="font-mono text-[9px] text-muted-foreground" title={h.address}>
+                  {shortenAddress(h.address, 10, 8)}
+                </p>
                 {h.labels && h.labels.length > 0 && (
                   <div className="mt-1 flex flex-wrap gap-1">
                     {h.labels.map((l) => (
                       <span
                         key={l}
-                        className="rounded bg-white/8 px-1 text-[9px] text-white/45"
+                        className="rounded bg-muted/60 px-1 text-[9px] text-muted-foreground"
                       >
                         {LABEL_DISPLAY[l] ?? l}
                       </span>
@@ -108,8 +108,8 @@ export function HoldersList() {
                 title={isHidden ? "Show on map" : "Hide on map"}
                 onClick={() => dispatch({ type: "TOGGLE_HIDE_NODE", address: h.address })}
                 className={cn(
-                  "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 text-white/45 transition-colors hover:text-cyan-300",
-                  isHidden && "text-white/25",
+                  "flex h-8 w-8 shrink-0 items-center justify-center rounded border border-border text-muted-foreground transition-colors duration-150 hover:text-primary",
+                  isHidden && "text-muted-foreground/50",
                 )}
               >
                 {isHidden ? (

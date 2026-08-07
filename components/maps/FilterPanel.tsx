@@ -18,12 +18,11 @@ export function FilterPanel() {
   if (!showFilters && !showSettings) return null;
 
   return (
-    <div className="absolute right-3 top-[4.25rem] z-30 w-72 rounded-2xl border border-white/10 bg-[hsl(222_28%_9%/0.95)] p-4 shadow-2xl backdrop-blur-xl">
+    // L2 popover surface — solid bg-popover + hairline, no shadow, no blur.
+    <div className="absolute right-3 top-[4.25rem] z-30 w-72 rounded-lg border border-border bg-popover p-4">
       {showFilters && (
         <div className="space-y-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            Filters
-          </h3>
+          <h3 className="terminal-title">Filters</h3>
 
           <FilterRow label="Min balance (USD)">
             <input
@@ -137,17 +136,15 @@ export function FilterPanel() {
 
       {showSettings && (
         <div className={showFilters ? "mt-4 border-t border-border pt-4" : ""}>
-          <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            Display
-          </h3>
+          <h3 className="terminal-title mb-3">Display</h3>
           <div className="space-y-2">
             <ToggleFilter
-              label="Show Cluster Labels"
+              label="Show cluster labels"
               checked={settings.showLabels}
               onChange={(v) => dispatch({ type: "SET_SETTINGS", settings: { showLabels: v } })}
             />
             <ToggleFilter
-              label="Show Transfer Labels"
+              label="Show transfer labels"
               checked={settings.showTransferLabels}
               onChange={(v) =>
                 dispatch({ type: "SET_SETTINGS", settings: { showTransferLabels: v } })
@@ -196,10 +193,10 @@ function ToggleFilter({
         role="switch"
         aria-checked={checked}
         onClick={() => onChange(!checked)}
-        className={`relative h-5 w-9 rounded-full transition-colors ${checked ? "bg-primary" : "bg-muted"}`}
+        className={`relative h-5 w-9 rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${checked ? "bg-primary" : "bg-muted"}`}
       >
         <span
-          className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-transform ${checked ? "left-4" : "left-0.5"}`}
+          className={`absolute top-0.5 h-4 w-4 rounded-full transition-transform ${checked ? "left-4 bg-primary-foreground" : "left-0.5 bg-foreground/60"}`}
         />
       </button>
     </label>

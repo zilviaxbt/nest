@@ -66,7 +66,7 @@ export function LiquidityDisclosure({
 }) {
   if (rows.length === 0) return null;
   return (
-    <div className="rounded-2xl bg-muted/30 px-3.5 py-3">
+    <div className="rounded border border-border/60 bg-muted/25 px-3.5 py-3">
       <div className="space-y-1.5">
         {rows.map((r) => (
           <div
@@ -79,15 +79,16 @@ export function LiquidityDisclosure({
                 href={`${explorer}/address/${r.address}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-w-0 text-right text-foreground hover:underline"
+                className="min-w-0 text-right text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               >
-                {r.value}{" "}
+                <span className="num">{r.value}</span>{" "}
+                {/* Mono middle-ellipsis per the typography law. */}
                 <span className="font-mono text-muted-foreground">
                   {r.address.slice(0, 6)}…{r.address.slice(-4)}
                 </span>
               </a>
             ) : (
-              <span className="min-w-0 text-right text-foreground">{r.value}</span>
+              <span className="num min-w-0 text-right text-foreground">{r.value}</span>
             )}
           </div>
         ))}
@@ -400,12 +401,14 @@ export function LiquidityModal({
 
   return (
     <>
+      {/* L3 surface: bg-black/60 + the one sanctioned blur; solid popover
+          panel with the system's only drop shadow. */}
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3"
         onClick={onClose}
       >
         <div
-          className="relative w-full max-w-[420px] max-h-[92vh] rounded-lg border border-border/50 bg-card shadow-2xl overflow-hidden flex flex-col"
+          className="relative w-full max-w-[420px] max-h-[92vh] rounded border border-border bg-popover shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] overflow-hidden flex flex-col"
           onClick={(e) => e.stopPropagation()}
         >
           {pickSide && (
@@ -424,7 +427,7 @@ export function LiquidityModal({
               <div className="text-[17px] font-semibold tracking-tight truncate">
                 {title}
               </div>
-              <div className="text-[12px] text-muted-foreground">
+              <div className="num text-[12px] text-muted-foreground">
                 {pool
                   ? `${pool.version} · ${formatFeePercent(fee)}${
                       pool.version === "v3" ? " · full range" : ""
@@ -437,7 +440,7 @@ export function LiquidityModal({
             <button
               type="button"
               onClick={onClose}
-              className="h-9 w-9 rounded-full bg-muted/50 hover:bg-muted flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors shrink-0"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               aria-label="Close"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -454,7 +457,7 @@ export function LiquidityModal({
               <button
                 type="button"
                 onClick={() => setPickSide("a")}
-                className="flex-1 flex items-center justify-center gap-2 rounded-full bg-muted/40 hover:bg-muted/60 border border-border/40 px-3 py-2.5 transition-colors min-w-0"
+                className="flex-1 flex items-center justify-center gap-2 rounded border border-border bg-secondary/50 px-3 py-2.5 transition-colors duration-150 hover:bg-secondary min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               >
                 {tokenA ? (
                   <>
@@ -478,7 +481,7 @@ export function LiquidityModal({
               <button
                 type="button"
                 onClick={swapTokens}
-                className="h-9 w-9 rounded-full bg-muted/40 hover:bg-muted flex items-center justify-center text-muted-foreground shrink-0"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-border bg-card text-muted-foreground transition-colors duration-150 hover:border-primary/40 hover:text-primary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 title="Switch tokens"
               >
                 <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -488,7 +491,7 @@ export function LiquidityModal({
               <button
                 type="button"
                 onClick={() => setPickSide("b")}
-                className="flex-1 flex items-center justify-center gap-2 rounded-full bg-muted/40 hover:bg-muted/60 border border-border/40 px-3 py-2.5 transition-colors min-w-0"
+                className="flex-1 flex items-center justify-center gap-2 rounded border border-border bg-secondary/50 px-3 py-2.5 transition-colors duration-150 hover:bg-secondary min-w-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               >
                 {tokenB ? (
                   <>
@@ -519,11 +522,12 @@ export function LiquidityModal({
                     <button
                       key={p.poolHash}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => setSelectedPool(p)}
-                      className={`rounded-full px-3 py-1.5 text-[12px] font-semibold border transition-colors ${
+                      className={`inline-flex h-6 items-center rounded border px-2 font-mono text-[11px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                         active
-                          ? "border-primary/40 bg-primary/15 text-foreground"
-                          : "border-border/40 bg-muted/30 text-muted-foreground hover:text-foreground"
+                          ? "border-primary/40 bg-primary/[0.10] text-foreground heat-edge-primary"
+                          : "border-border bg-card/60 text-muted-foreground hover:border-foreground/25 hover:text-foreground"
                       }`}
                     >
                       {p.version} {formatFeePercent(p.fee)}
@@ -535,15 +539,17 @@ export function LiquidityModal({
           </div>
 
           <div className="px-5 mb-3">
-            <div className="flex rounded-full bg-muted/40 p-1">
+            {/* Control-level segmented control per the component grammar. */}
+            <div className="flex rounded border border-border p-0.5">
               {(["add", "remove"] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
+                  aria-pressed={tab === t}
                   onClick={() => setTab(t)}
-                  className={`flex-1 rounded-full py-2 text-[13px] font-semibold transition-colors ${
+                  className={`h-8 flex-1 rounded text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                     tab === t
-                      ? "bg-background text-foreground shadow-sm"
+                      ? "bg-secondary text-foreground"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
@@ -584,7 +590,8 @@ export function LiquidityModal({
                   onUnlimitedChange={setUnlimitedApproval}
                 />
                 {unroutable && (
-                  <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                  // Risk register: heat tokens, never raw amber.
+                  <p className="rounded border border-heat/25 bg-heat/[0.12] px-3 py-2 text-[11px] text-heat">
                     {UNSUPPORTED_DEX_MESSAGE}
                   </p>
                 )}
@@ -597,7 +604,7 @@ export function LiquidityModal({
                     (!!isConnected && (!amount0 || !amount1))
                   }
                   onClick={handleAdd}
-                  className="w-full rounded-full bg-primary text-primary-foreground text-[16px] font-semibold py-3.5 disabled:opacity-35 hover:brightness-110 transition-all"
+                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {!isConnected
                     ? "Connect wallet"
@@ -611,14 +618,14 @@ export function LiquidityModal({
                 </button>
               </>
             ) : !pool ? (
-              <div className="rounded-3xl bg-muted/30 px-5 py-10 text-center text-[13px] text-muted-foreground">
+              <div className="rounded border border-border/60 bg-muted/25 px-5 py-10 text-center text-[13px] text-muted-foreground">
                 Select a token pair with an existing pool to manage positions.
               </div>
             ) : (
               <>
                 {pool.version === "v3" ? (
                   matchingPositions.length === 0 ? (
-                    <div className="rounded-3xl bg-muted/30 px-5 py-10 text-center">
+                    <div className="rounded border border-border/60 bg-muted/25 px-5 py-10 text-center">
                       <div className="text-[15px] font-semibold mb-1">
                         No positions
                       </div>
@@ -634,18 +641,19 @@ export function LiquidityModal({
                           <button
                             key={String(p.tokenId)}
                             type="button"
+                            aria-pressed={active}
                             onClick={() => setSelectedPos(p.tokenId)}
-                            className={`w-full text-left rounded-3xl px-4 py-3.5 transition-colors border ${
+                            className={`w-full text-left rounded px-4 py-3.5 border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                               active
-                                ? "border-primary/40 bg-primary/10"
-                                : "border-transparent bg-muted/35 hover:bg-muted/50"
+                                ? "border-primary/40 bg-primary/[0.10] heat-edge-primary"
+                                : "border-border bg-muted/25 hover:border-foreground/25 hover:bg-primary/[0.06]"
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-[14px] font-semibold">
+                              <span className="num text-[14px] font-semibold">
                                 Position #{p.tokenId.toString()}
                               </span>
-                              <span className="text-[12px] text-muted-foreground">
+                              <span className="num text-[12px] text-muted-foreground">
                                 {formatFeePercent(p.fee)}
                               </span>
                             </div>
@@ -655,22 +663,22 @@ export function LiquidityModal({
                     </div>
                   )
                 ) : (
-                  <div className="rounded-3xl bg-muted/35 px-4 py-4">
+                  <div className="rounded border border-border/60 bg-muted/25 px-4 py-4">
                     <div className="text-[13px] text-muted-foreground mb-1">
                       LP token balance
                     </div>
-                    <div className="text-[22px] font-semibold tabular-nums">
+                    <div className="num text-[22px] font-semibold">
                       {formatRaw(v2Lp, 18)}
                     </div>
                   </div>
                 )}
 
-                <div className="rounded-3xl bg-muted/35 px-4 py-4">
+                <div className="rounded border border-border/60 bg-muted/25 px-4 py-4">
                   <div className="flex items-center justify-between mb-3">
                     <span className="text-[13px] text-muted-foreground">
                       Withdraw
                     </span>
-                    <span className="text-[15px] font-semibold tabular-nums">
+                    <span className="num text-[15px] font-semibold">
                       {removePct}%
                     </span>
                   </div>
@@ -687,11 +695,12 @@ export function LiquidityModal({
                       <button
                         key={n}
                         type="button"
+                        aria-pressed={removePct === n}
                         onClick={() => setRemovePct(n)}
-                        className={`flex-1 rounded-full py-1.5 text-[12px] font-semibold transition-colors ${
+                        className={`num h-7 flex-1 rounded border text-[12px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                           removePct === n
-                            ? "bg-background text-foreground shadow-sm"
-                            : "bg-muted/50 text-muted-foreground hover:text-foreground"
+                            ? "border-border bg-secondary text-foreground"
+                            : "border-border bg-secondary/30 text-muted-foreground hover:text-foreground"
                         }`}
                       >
                         {n}%
@@ -710,7 +719,8 @@ export function LiquidityModal({
                 />
 
                 {unroutable && (
-                  <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-300">
+                  // Risk register: heat tokens, never raw amber.
+                  <p className="rounded border border-heat/25 bg-heat/[0.12] px-3 py-2 text-[11px] text-heat">
                     {UNSUPPORTED_DEX_MESSAGE}
                   </p>
                 )}
@@ -724,7 +734,7 @@ export function LiquidityModal({
                       : v2Lp <= 0n)
                   }
                   onClick={handleRemove}
-                  className="w-full rounded-full bg-foreground text-background text-[16px] font-semibold py-3.5 disabled:opacity-35 hover:opacity-90 transition-opacity"
+                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {!isConnected
                     ? "Connect wallet"
@@ -738,10 +748,11 @@ export function LiquidityModal({
             )}
 
             {status && (
-              <p className="text-[13px] text-center text-green-400/90">{status}</p>
+              <p className="text-center text-[13px] text-success">{status}</p>
             )}
             {error && (
-              <p className="text-[13px] text-center text-red-400/90 break-words">
+              // Inline mono error per the input grammar — never a toast.
+              <p className="break-words text-center font-mono text-[11px] text-destructive">
                 {error}
               </p>
             )}

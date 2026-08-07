@@ -39,7 +39,7 @@ export function AddFriendButton({
           type="button"
           onClick={() => setWalletModalOpen(true)}
           disabled={isConnecting}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
+          className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground transition-colors duration-150 hover:bg-secondary disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           <UserPlus className="h-3.5 w-3.5" />
           {isConnecting ? "Connecting…" : "Connect to add friend"}
@@ -60,7 +60,7 @@ export function AddFriendButton({
           type="button"
           disabled
           title="You can't send yourself a friend request"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-[11px] font-medium text-muted-foreground opacity-60"
+          className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground opacity-40"
         >
           <UserPlus className="h-3.5 w-3.5" />
           Add friend
@@ -99,13 +99,14 @@ export function AddFriendButton({
         <span className="inline-flex flex-wrap items-center gap-2">
           <span
             title="You and this wallet are friends on Nest"
-            className="inline-flex items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-success ring-1 ring-success/30"
+            className="inline-flex h-6 items-center gap-1 rounded border border-success/30 bg-success/10 px-2 font-mono text-[11px] text-success"
           >
             <Check className="h-3 w-3" />
             Friends
           </span>
-          {/* Two-step remove: first click arms the confirm, second executes.
-              Arming resets on completion either way (refresh reconciles). */}
+          {/* Two-step remove: first click ARMS, second executes — the house
+              two-stage destructive grammar (solid red never rests). Arming
+              resets on blur; refresh reconciles either way. */}
           <button
             type="button"
             disabled={busy}
@@ -120,21 +121,21 @@ export function AddFriendButton({
               });
             }}
             onBlur={() => setConfirmRemove(false)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+            className={`inline-flex h-8 items-center gap-1.5 rounded px-3 text-[12px] font-semibold transition-colors duration-150 disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
               confirmRemove
-                ? "border-destructive/50 bg-destructive/10 text-destructive hover:bg-destructive/20"
-                : "border-border/60 bg-background/40 text-muted-foreground hover:border-destructive/40 hover:text-destructive"
+                ? "bg-destructive text-white"
+                : "border border-destructive/40 text-destructive hover:bg-destructive/10"
             }`}
           >
             {busy ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" /> : <UserMinus className="h-3 w-3" />}
-            {confirmRemove ? "Confirm remove?" : "Remove friend"}
+            {confirmRemove ? "Confirm remove" : "Remove friend"}
           </button>
         </span>
       ) : state.kind === "request-sent" ? (
         <button
           type="button"
           disabled
-          className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-[11px] font-medium text-muted-foreground opacity-70"
+          className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground opacity-40"
         >
           <Check className="h-3.5 w-3.5" />
           Request sent
@@ -152,13 +153,13 @@ export function AddFriendButton({
               }
             })
           }
-          className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-[11px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+          className="inline-flex h-8 items-center gap-1.5 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           {busy ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : <UserPlus className="h-3.5 w-3.5" />}
           {state.kind === "request-received" ? "Accept request" : "Add friend"}
         </button>
       )}
-      {inlineError && <p className="mt-1.5 text-[11px] text-red-400">{inlineError}</p>}
+      {inlineError && <p className="mt-1.5 font-mono text-[11px] text-destructive">{inlineError}</p>}
     </div>
   );
 }

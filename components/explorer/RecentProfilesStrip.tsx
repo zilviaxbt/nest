@@ -19,17 +19,16 @@ export function RecentProfilesStrip({ profiles }: { profiles: PublicProfile[] })
   if (profiles.length === 0) return null;
 
   return (
-    <section className="rounded-xl border border-border bg-card/50 px-4 py-3">
+    <section className="rounded border border-border bg-card px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
-        <p className="mr-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-          Recently claimed
-        </p>
+        <p className="terminal-title mr-1">Recently claimed</p>
+        {/* Identity chips stay rounded-full — avatars are market objects. */}
         {profiles.map((profile) => (
           <Link
             key={profile.address}
             href={`/explorer/address/${profile.address}`}
             title={profile.address}
-            className="flex max-w-[12rem] items-center gap-1.5 rounded-full border border-border bg-muted/20 py-1 pl-1 pr-2.5 transition-colors hover:border-primary/40 hover:bg-muted/40"
+            className="flex max-w-[12rem] items-center gap-1.5 rounded-full border border-border bg-muted/20 py-1 pl-1 pr-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           >
             <ProfileAvatarThumb profile={profile} size={20} />
             <span className="truncate text-xs font-medium text-foreground">
@@ -37,7 +36,7 @@ export function RecentProfilesStrip({ profiles }: { profiles: PublicProfile[] })
             </span>
           </Link>
         ))}
-        <Link href="/social" className="text-[11px] text-primary hover:underline">
+        <Link href="/social" className="text-[11px] text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
           View community →
         </Link>
       </div>

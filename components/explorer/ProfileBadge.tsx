@@ -36,12 +36,12 @@ export function ProfileBadge({ profile, className }: { profile: PublicProfile; c
   );
 }
 
-/** "Verified owner" pill — the title explains what verified means here. */
+/** "Verified owner" chip — UI-state success voice; the title explains what verified means here. */
 export function VerifiedOwnerBadge() {
   return (
     <span
       title="Verified owner: this profile was claimed with a message cryptographically signed by this wallet's private key."
-      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 text-[10px] font-semibold uppercase text-success ring-1 ring-success/30"
+      className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-success/30 bg-success/10 px-1.5 font-mono text-[10px] text-success"
     >
       <BadgeCheck className="h-3 w-3" />
       Verified owner

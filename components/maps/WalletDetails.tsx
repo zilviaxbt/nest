@@ -27,13 +27,13 @@ export function WalletDetailsPanel({ tab }: { tab: InspectorTab }) {
       return (
         <Section title="Overview">
           {isStale && <Placeholder text="Loading details for selected address…" />}
-          <Row label="ENS" value={walletDetails.ens ?? "—"} />
-          <Row label="Net Worth" value={formatUsd(walletDetails.netWorthUsd)} />
+          <Row label="ENS" value={walletDetails.ens ?? "—"} mono={false} />
+          <Row label="Net worth" value={formatUsd(walletDetails.netWorthUsd)} />
           <Row label="Balance" value={formatUsd(walletDetails.balanceUsd)} />
           <Row label="Transactions" value={walletDetails.txCount.toLocaleString()} />
-          <Row label="First Seen" value={formatTimestamp(walletDetails.firstSeen)} />
-          <Row label="Last Seen" value={formatTimestamp(walletDetails.lastSeen)} />
-          <Row label="Tags" value={walletDetails.tags.join(", ") || "—"} />
+          <Row label="First seen" value={formatTimestamp(walletDetails.firstSeen)} />
+          <Row label="Last seen" value={formatTimestamp(walletDetails.lastSeen)} />
+          <Row label="Tags" value={walletDetails.tags.join(", ") || "—"} mono={false} />
         </Section>
       );
 
@@ -52,22 +52,22 @@ export function WalletDetailsPanel({ tab }: { tab: InspectorTab }) {
       }
 
       return (
-        <Section title="Token Holdings">
+        <Section title="Token holdings">
           {tokens.map((t) => (
             <div
               key={t.tokenAddress}
-              className="flex items-center justify-between rounded-lg border border-border/50 px-3 py-2"
+              className="flex items-center justify-between rounded border border-border/50 px-3 py-2"
             >
               <div>
                 <p className="text-xs font-medium text-foreground">{t.symbol}</p>
                 <p className="text-[10px] text-muted-foreground">{t.name}</p>
               </div>
               <div className="text-right">
-                <p className="text-xs font-medium text-foreground">
+                <p className="num text-xs font-medium text-foreground">
                   {formatBalanceDisplay(t.balance, t.balanceUsd)}
                 </p>
                 {t.balanceUsd == null && parseFloat(t.balance) > 0 && (
-                  <p className="text-[10px] text-muted-foreground">
+                  <p className="num text-[10px] text-muted-foreground">
                     {formatNumber(parseFloat(t.balance))} {t.symbol}
                   </p>
                 )}
@@ -80,20 +80,20 @@ export function WalletDetailsPanel({ tab }: { tab: InspectorTab }) {
 
     case "transfers":
       return (
-        <Section title="Recent Transfers">
+        <Section title="Recent transfers">
           {walletDetails.recentTransfers.length === 0 ? (
             <Placeholder text="No recent transfers found" />
           ) : (
             walletDetails.recentTransfers.map((tx) => (
-              <div key={tx.id} className="rounded-lg border border-border/50 px-3 py-2 text-[10px]">
+              <div key={tx.id} className="rounded border border-border/50 px-3 py-2 text-[10px]">
                 <div className="flex justify-between text-muted-foreground">
                   <span>{tx.tokenSymbol ?? "—"}</span>
-                  <span>{formatTimestamp(tx.timestamp)}</span>
+                  <span className="num">{formatTimestamp(tx.timestamp)}</span>
                 </div>
                 <p className="mt-1 font-mono text-foreground">
                   {shortenAddress(tx.from, 4, 4)} → {shortenAddress(tx.to, 4, 4)}
                 </p>
-                <p className="mt-0.5 text-primary">{formatUsd(tx.valueUsd)}</p>
+                <p className="num mt-0.5 text-foreground">{formatUsd(tx.valueUsd)}</p>
               </div>
             ))
           )}
@@ -107,12 +107,14 @@ export function WalletDetailsPanel({ tab }: { tab: InspectorTab }) {
             <Placeholder text="No counterparties found" />
           ) : (
             walletDetails.counterparties.map((cp) => (
-              <div key={cp.address} className="rounded-lg border border-border/50 px-3 py-2">
+              <div key={cp.address} className="rounded border border-border/50 px-3 py-2">
                 <p className="text-xs font-medium text-foreground">
                   {cp.nickname ?? shortenAddress(cp.address)}
                 </p>
-                <p className="font-mono text-[10px] text-muted-foreground">{cp.address}</p>
-                <div className="mt-1 flex gap-3 text-[10px] text-muted-foreground">
+                <p className="font-mono text-[10px] text-muted-foreground" title={cp.address}>
+                  {shortenAddress(cp.address, 10, 8)}
+                </p>
+                <div className="num mt-1 flex gap-3 text-[10px] text-muted-foreground">
                   <span>{cp.txCount} txs</span>
                   <span>{formatUsd(cp.totalVolumeUsd)}</span>
                   <span>↓{cp.inbound} ↑{cp.outbound}</span>
@@ -146,11 +148,11 @@ export function WalletDetailsPanel({ tab }: { tab: InspectorTab }) {
       return (
         <Section title="Activity">
           {events.map((tx) => (
-            <div key={tx.id} className="relative rounded-lg border border-border/50 px-3 py-2 pl-5 text-[10px]">
+            <div key={tx.id} className="relative rounded border border-border/50 px-3 py-2 pl-5 text-[10px]">
               <span className="absolute left-2 top-3 h-1.5 w-1.5 rounded-full bg-primary" />
               <div className="flex justify-between text-muted-foreground">
                 <span>{tx.tokenSymbol ?? "Transfer"}</span>
-                <span>{formatTimestamp(tx.timestamp)}</span>
+                <span className="num">{formatTimestamp(tx.timestamp)}</span>
               </div>
               <p className="mt-1 font-mono text-foreground">
                 {shortenAddress(tx.from, 4, 4)} → {shortenAddress(tx.to, 4, 4)}
@@ -172,26 +174,26 @@ export function WalletDetailsPanel({ tab }: { tab: InspectorTab }) {
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="space-y-2">
-      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-        {title}
-      </h3>
+      <h3 className="terminal-title">{title}</h3>
       <div className="space-y-2">{children}</div>
     </div>
   );
 }
 
-function Row({ label, value }: { label: string; value: string }) {
+function Row({ label, value, mono = true }: { label: string; value: string; mono?: boolean }) {
   return (
     <div className="flex justify-between border-b border-border/30 py-1.5 text-[11px]">
       <span className="text-muted-foreground">{label}</span>
-      <span className="font-medium text-foreground">{value}</span>
+      <span className={mono ? "num font-medium text-foreground" : "font-medium text-foreground"}>
+        {value}
+      </span>
     </div>
   );
 }
 
 function Placeholder({ text }: { text: string }) {
   return (
-    <p className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-[11px] text-muted-foreground">
+    <p className="rounded border border-dashed border-border px-3 py-6 text-center text-[11px] text-muted-foreground">
       {text}
     </p>
   );
