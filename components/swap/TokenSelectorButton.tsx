@@ -6,9 +6,11 @@ import { cn } from "@/lib/utils";
 import { TokenLogoWithChainBadge } from "./TokenLogoWithChainBadge";
 
 /**
- * Prominent rounded token-selector pill. Shows the token logo (with a subtle
- * chain badge), symbol, and a chevron. Clicking opens the token modal, where
- * network + token are chosen together.
+ * Token-selector control. Selected: a chip-voiced control carrying the round
+ * token avatar (market object) + mono symbol. Unselected: a small primary
+ * button reading "Select token" — sentence case, sans (uppercase never on
+ * buttons). Clicking opens the token modal, where network + token are chosen
+ * together.
  */
 export function TokenSelectorButton({
   token,
@@ -27,10 +29,10 @@ export function TokenSelectorButton({
       onClick={onClick}
       aria-haspopup="dialog"
       className={cn(
-        "group flex shrink-0 items-center gap-1.5 rounded-md py-1 pl-1 pr-2 font-mono text-xs font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring/50",
+        "group flex h-8 shrink-0 items-center gap-1.5 rounded transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         selected
-          ? "border border-border bg-muted/40 text-foreground hover:border-primary/40 hover:bg-muted"
-          : "border border-primary bg-primary px-2.5 py-1.5 text-[10px] uppercase tracking-widest text-primary-foreground hover:bg-primary/90"
+          ? "border border-border bg-muted/40 py-1 pl-1 pr-2 font-mono text-xs font-semibold text-foreground hover:border-primary/40 hover:bg-muted"
+          : "bg-primary px-3 font-sans text-[12px] font-semibold text-primary-foreground hover:bg-primary/90"
       )}
     >
       {selected && token ? (

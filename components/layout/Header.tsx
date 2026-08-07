@@ -1,12 +1,20 @@
 "use client";
 
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertsBell } from "@/components/alerts/AlertsBell";
 import { AppSettingsPanel } from "@/components/layout/AppSettingsPanel";
-import { SearchBox } from "@/components/layout/SearchBox";
+import { PaletteTrigger } from "@/components/palette/PaletteTrigger";
 import { WatchlistPanel } from "@/components/layout/WatchlistPanel";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import { useWallet } from "@/lib/wallet/context";
+
+// Receipts view (Aurora Wave 3) — loaded only when opened from the menu.
+const ActivityPanel = dynamic(
+  () => import("@/components/swap/ActivityPanel").then((m) => m.ActivityPanel),
+  { ssr: false }
+);
 
 function HeaderIconLink({
   href,
@@ -33,6 +41,7 @@ function AccountMenu() {
   const { address, connectedWallet, disconnect } = useWallet();
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -140,6 +149,22 @@ function AccountMenu() {
             </svg>
           </button>
 
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              setActivityOpen(true);
+            }}
+            className="mt-1 flex w-full items-center justify-between rounded-xl border border-border px-3.5 py-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted/50"
+          >
+            <span>Activity</span>
+            <svg className="h-3.5 w-3.5 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 3h16v18l-2.5-1.5L15 21l-2.5-1.5L10 21l-2.5-1.5L5 21l-1-.6V3z" />
+              <path d="M8 8h8M8 12h8" />
+            </svg>
+          </button>
+
           <Link
             href="/wallet"
             role="menuitem"
@@ -162,6 +187,10 @@ function AccountMenu() {
             Disconnect
           </button>
         </div>
+      ) : null}
+
+      {activityOpen ? (
+        <ActivityPanel open={activityOpen} onClose={() => setActivityOpen(false)} />
       ) : null}
     </div>
   );
@@ -224,7 +253,8 @@ export function Header() {
     <>
       <header className="sticky top-0 z-30 grid h-12 grid-cols-[1fr_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3">
         <div />
-        <SearchBox />
+        {/* Command Palette trigger — the front door (Aurora Wave 3). */}
+        <PaletteTrigger />
         <div className="flex items-center justify-end gap-0.5 sm:gap-1">
           <HeaderIconLink href="/my-nest" title="My Nest">
             <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
@@ -258,6 +288,9 @@ export function Header() {
             </button>
             {watchlistOpen ? <WatchlistPanel onClose={() => setWatchlistOpen(false)} /> : null}
           </div>
+
+          {/* Alerts bell — mono unread count, never a dot (Wave 3). */}
+          <AlertsBell />
 
           <div ref={settingsRef} className="relative shrink-0">
             <button

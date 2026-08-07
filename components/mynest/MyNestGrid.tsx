@@ -17,6 +17,10 @@ import {
   type ResponsiveLayouts,
 } from "react-grid-layout/legacy";
 import { Lock, LockOpen, RotateCcw } from "lucide-react";
+import {
+  GRID_LOCK_TOGGLE_EVENT,
+  GRID_RESET_VIEW_EVENT,
+} from "@/components/palette/palette-data";
 import "react-grid-layout/css/styles.css";
 import "react-resizable/css/styles.css";
 
@@ -323,6 +327,25 @@ export function MyNestGrid({
     persist({ layouts: fresh, locked });
   };
 
+  // Command Palette bridge (docs/AURORA.md → "New features" P1): the "> "
+  // actions drive this board's lock/reset through window events so the grid
+  // stays the only owner of layout state. Refs keep the one-time listeners on
+  // the latest closures.
+  const toggleLockRef = useRef(toggleLock);
+  toggleLockRef.current = toggleLock;
+  const resetViewRef = useRef(resetView);
+  resetViewRef.current = resetView;
+  useEffect(() => {
+    const onLockToggle = () => toggleLockRef.current();
+    const onResetView = () => resetViewRef.current();
+    window.addEventListener(GRID_LOCK_TOGGLE_EVENT, onLockToggle);
+    window.addEventListener(GRID_RESET_VIEW_EVENT, onResetView);
+    return () => {
+      window.removeEventListener(GRID_LOCK_TOGGLE_EVENT, onLockToggle);
+      window.removeEventListener(GRID_RESET_VIEW_EVENT, onResetView);
+    };
+  }, []);
+
   // Nudge charts / canvases to re-measure after a resize or move settles.
   const notifyResize = useCallback(() => {
     window.dispatchEvent(new Event("resize"));
@@ -348,12 +371,17 @@ export function MyNestGrid({
 
   return (
     <div className="flex flex-col gap-2">
+      {/* Board chrome — component grammar: 20px Satoshi 600 title, mono
+          micro-label status line (furniture), sm secondary buttons (sans,
+          never uppercase), focus rings everywhere. */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           {title ? (
-            <h1 className="truncate text-lg font-bold leading-tight text-foreground">{title}</h1>
+            <h1 className="truncate text-xl font-semibold leading-tight text-foreground">
+              {title}
+            </h1>
           ) : null}
-          <p className="truncate font-mono text-[10px] uppercase leading-tight tracking-widest text-muted-foreground">
+          <p className="terminal-title truncate leading-tight">
             {editing
               ? "Arrange mode — drag to move · drag an edge to resize"
               : subtitle ?? ""}
@@ -364,7 +392,7 @@ export function MyNestGrid({
           <button
             type="button"
             onClick={resetView}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+            className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
             title="Reset widgets to their default positions and sizes"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -373,10 +401,10 @@ export function MyNestGrid({
           <button
             type="button"
             onClick={toggleLock}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-[10px] uppercase tracking-widest transition-colors ${
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded border px-3 text-[12px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px ${
               editing
-                ? "border-primary/50 bg-primary/10 text-primary hover:bg-primary/15"
-                : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                ? "border-primary/50 bg-primary/[0.10] text-primary hover:bg-primary/[0.12]"
+                : "border-border bg-secondary/50 text-foreground hover:bg-secondary"
             }`}
             title={editing ? "Lock layout" : "Unlock to rearrange and resize widgets"}
             aria-pressed={editing}

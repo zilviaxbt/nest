@@ -31,7 +31,9 @@ export function CrossChainRouteSummary({
         <span>{networkName(destinationChainId)}</span>
       </div>
       {arrival ? (
-        <span className="text-[12px] text-muted-foreground">Arrival {arrival}</span>
+        <span className="text-[12px] text-muted-foreground">
+          Arrival <span className="num">{arrival}</span>
+        </span>
       ) : null}
     </div>
   );

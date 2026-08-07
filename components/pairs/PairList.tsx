@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useRef, useState, useMemo } from "react";
 import { PairTable } from "./PairTable";
+import { markPairListFetched } from "./pair-list-feed";
 import { sortPools, type PoolSortBy } from "@/lib/sort-pools";
 import type { Pool } from "@/lib/types";
 
@@ -25,6 +26,12 @@ type PairListProps = {
   externalError?: string | null;
   /** When set with externalPools, view toggle is hidden and view stays locked. */
   lockView?: ViewMode;
+  /**
+   * Silent background re-fetch cadence (ms) for the internal /api/pools feed —
+   * no skeleton, rows snap in place. Used by the My Nest Live DEX Tokens
+   * widget so its data-age tick counts a live feed. Ignored with externalPools.
+   */
+  refreshMs?: number;
 };
 
 const SORT_OPTIONS: { key: PoolSortBy; label: string }[] = [
@@ -49,13 +56,21 @@ export function PairList({
   externalLoading,
   externalError,
   lockView,
+  refreshMs,
 }: PairListProps) {
   const [pools, setPools] = useState<Pool[]>(externalPools ?? []);
   const [loading, setLoading] = useState(externalPools == null);
   const [error, setError] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<PoolSortBy>("mcap");
   const [viewMode, setViewMode] = useState<ViewMode>(lockView ?? defaultView);
+  // Bumped by the silent-refresh interval; data updates SNAP (motion table) —
+  // no skeleton, no row animation.
+  const [refreshTick, setRefreshTick] = useState(0);
   const useExternal = externalPools != null;
+  // Tracks whether the CURRENT query params already delivered rows, so a
+  // background refresh never flashes the skeleton over live data.
+  const paramsKey = `${limit}|${token0 ?? ""}|${token1 ?? ""}|${viewMode}`;
+  const deliveredKey = useRef<string | null>(null);
 
   useEffect(() => {
     if (useExternal) {
@@ -64,7 +79,8 @@ export function PairList({
       setError(externalError ?? null);
       return;
     }
-    setLoading(true);
+    const silent = deliveredKey.current === paramsKey;
+    if (!silent) setLoading(true);
     setError(null);
     const params = new URLSearchParams();
     params.set("limit", String(limit));
@@ -79,10 +95,30 @@ export function PairList({
         }
         return Array.isArray(data) ? data : [];
       })
-      .then(setPools)
-      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load"))
-      .finally(() => setLoading(false));
-  }, [limit, token0, token1, viewMode, useExternal, externalPools, externalLoading, externalError]);
+      .then((rows) => {
+        markPairListFetched();
+        deliveredKey.current = paramsKey;
+        setPools(rows);
+      })
+      .catch((e) => {
+        // A background refresh hiccup must not flip a populated list into an
+        // error state — the data-age tick already reports the growing age.
+        if (!silent) setError(e instanceof Error ? e.message : "Failed to load");
+      })
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paramsKey, refreshTick, useExternal, externalPools, externalLoading, externalError]);
+
+  useEffect(() => {
+    if (!refreshMs || useExternal) return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      setRefreshTick((n) => n + 1);
+    }, refreshMs);
+    return () => window.clearInterval(id);
+  }, [refreshMs, useExternal]);
 
   const sortedPools = useMemo(() => {
     const sorted = sortPools(pools, sortBy);

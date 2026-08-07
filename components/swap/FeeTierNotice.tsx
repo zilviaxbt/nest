@@ -23,9 +23,8 @@ export function FeeTierNotice({ feeTier }: { feeTier: NestFeeTier | null }) {
     <div
       className={cn(
         "flex items-start gap-2 rounded-md border border-border px-3 py-2 text-[12px]",
-        atTop
-          ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-          : "bg-muted/40 text-muted-foreground"
+        // Tokens only: --success is the UI-state confirmation voice.
+        atTop ? "bg-success/10 text-success" : "bg-muted/40 text-muted-foreground"
       )}
     >
       {atTop ? (

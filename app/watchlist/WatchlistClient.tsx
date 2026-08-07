@@ -6,6 +6,8 @@ import {
   WatchlistBubbleList,
   WatchlistSortPills,
 } from "@/components/watchlist/WatchlistBubbleList";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { ScreenerDataAge } from "@/components/home/ScreenerDataAge";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import { sortPools, type PoolSortBy } from "@/lib/sort-pools";
@@ -21,55 +23,49 @@ export function WatchlistClient() {
   }, [pools, favorites, sortBy]);
 
   return (
-    <div className="space-y-5">
-      <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-md border border-amber-500/25 bg-amber-500/10">
+    <div className="page-enter space-y-4">
+      {/* Page-header grammar (docs/AURORA.md → Navigation shell). Watchlist
+          is a DESK surface — panels stay translucent over the grid. */}
+      <PageHeader breadcrumb={["Desk", "Watchlist"]} title="Watchlist">
+        {/* Trust chrome (docs/AURORA.md → data-age ticks): the list below IS
+            the shared pools feed, so the screener's tick is truthful here. */}
+        <ScreenerDataAge />
+        <span className="num text-[11px] text-muted-foreground">
+          {watchlistPools.length} pair{watchlistPools.length !== 1 ? "s" : ""}
+        </span>
+      </PageHeader>
+      <p className="text-[12px] text-muted-foreground">
+        Your starred pairs from the screener — all in one place.
+      </p>
+
+      {favorites.size === 0 && !loading ? (
+        /* The bowl appears only in absence (docs/AURORA.md → EMPTY STATES). */
+        <div className="flex flex-col items-center gap-3 rounded-lg border border-border/60 bg-card/60 px-6 py-16 text-center">
           <svg
-            className="h-5 w-5 text-amber-400"
-            viewBox="0 0 24 24"
-            fill="currentColor"
+            aria-hidden
+            viewBox="0 0 48 48"
+            className="h-12 w-12 text-border"
+            fill="none"
             stroke="currentColor"
             strokeWidth="1.5"
             strokeLinecap="round"
-            strokeLinejoin="round"
           >
-            <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />
+            <path d="M7 19a17 17 0 0 0 34 0" />
+            <path d="M7 19h34" />
           </svg>
-        </div>
-        <div className="min-w-0 flex-1">
-          <h1 className="text-lg font-bold text-foreground">Watchlist</h1>
-          <p className="text-[11px] text-muted-foreground">
-            Your starred pairs from the screener — all in one place.
+          <p className="font-display text-[20px] font-medium leading-tight text-foreground">
+            Nothing roosting here yet
           </p>
-        </div>
-        <span className="rounded-full bg-muted/40 px-2.5 py-1 text-[10px] font-medium text-muted-foreground">
-          {watchlistPools.length} pair{watchlistPools.length !== 1 ? "s" : ""}
-        </span>
-      </div>
-
-      {favorites.size === 0 && !loading ? (
-        <div className="rounded-lg border border-border/40 bg-muted/20 px-6 py-16 text-center">
-          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-muted/30">
-            <svg
-              className="h-7 w-7 text-muted-foreground/40"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />
-            </svg>
-          </div>
-          <h2 className="text-sm font-bold text-foreground">No favorites yet</h2>
-          <p className="mx-auto mt-1.5 max-w-xs text-xs leading-relaxed text-muted-foreground">
-            Star any pair on the{" "}
-            <Link href="/screener" className="text-primary hover:underline">
-              Screener
-            </Link>{" "}
-            page and it will show up here with full stats.
+          <p className="mx-auto max-w-xs text-[12px] leading-relaxed text-muted-foreground">
+            Star any pair on the screener and it will show up here with full
+            stats.
           </p>
+          <Link
+            href="/screener"
+            className="mt-1 flex h-9 items-center rounded border border-border bg-secondary/50 px-4 text-[13px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          >
+            Browse the screener
+          </Link>
         </div>
       ) : (
         <div className="space-y-3">

@@ -5,6 +5,8 @@ import type { ReactNode } from "react";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
 import { TrendingBanner } from "@/components/layout/TrendingBanner";
+import { AlertsEngine } from "@/components/alerts/AlertsEngine";
+import { Toaster } from "@/components/ui/Toaster";
 
 /**
  * Product chrome (sidebar, header, trending banner) for all dApp routes.
@@ -27,6 +29,11 @@ export function AppShell({ children }: { children: ReactNode }) {
         <TrendingBanner />
         <main className="flex-1 px-4 py-3">{children}</main>
       </div>
+      {/* Alerts Center v1 (Wave 3): the evaluation loop rides the shared
+          pools cache; the Toaster is its delivery surface (and anyone
+          else's — one mount for the whole shell). */}
+      <AlertsEngine />
+      <Toaster />
     </>
   );
 }

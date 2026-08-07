@@ -1,9 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, type CSSProperties } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
+import { tokenAccentTriple } from "@/lib/format";
+import { guardedTokenAccent } from "@/lib/token-accent";
+import { WidgetFrame } from "./WidgetFrame";
 import { WidgetTokenPicker, type WidgetTokenOption } from "./WidgetTokenPicker";
 import { DEFAULT_MULTICHART_TOKENS, type DefaultChartToken } from "./MultiChartGrid";
 import { useResolvedPool } from "./useResolvedPool";
@@ -15,8 +18,8 @@ const PairDetailClient = dynamic(
     ssr: false,
     loading: () => (
       <div className="space-y-3">
-        <div className="h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/30" />
-        <div className="h-24 motion-safe:animate-pulse rounded-lg bg-muted/20" />
+        <div className="skeleton h-[280px] rounded-lg" />
+        <div className="skeleton h-24 rounded-lg" />
       </div>
     ),
   },
@@ -29,7 +32,7 @@ const MultiChartGrid = dynamic(
     loading: () => (
       <div className="grid h-full grid-cols-2 gap-2">
         {Array.from({ length: 4 }).map((_, i) => (
-          <div key={i} className="motion-safe:animate-pulse rounded-lg bg-muted/30" />
+          <div key={i} className="skeleton rounded-lg" />
         ))}
       </div>
     ),
@@ -44,8 +47,11 @@ type ViewMode = "single" | "multi";
  * (same component used on token pages, so behaviour stays in parity). In multi
  * view it shows a 2×2 grid of independently selectable charts.
  *
- * The widget fills its grid cell; sizing is owned by the surrounding tiling grid
- * (drag an edge in arrange mode to resize).
+ * WidgetFrame v2 chrome: the title bar carries the widget's ONE context chip —
+ * the charted token's identity (16px round avatar + mono symbol in the
+ * governed --token-accent) — plus the view toggle, open link, picker, and
+ * maximize. The trades data-age tick lives inside the embedded pair organism,
+ * next to the feed it measures.
  */
 export function ChartWidget({
   defaultAssetId,
@@ -75,27 +81,58 @@ export function ChartWidget({
   const currentSymbol = resolved?.token.asset_type ?? picked?.symbol ?? defaultSymbol;
   const currentImage = resolved?.token.asset_image ?? picked?.image ?? null;
 
+  // Per-token identity, accentGuard-governed (lib/token-accent): hue-collides
+  // with the theme's market colors → falls back to var(--primary).
+  const tokenAccent = guardedTokenAccent(tokenAccentTriple(currentSymbol));
+
   return (
-    <section
-      className="relative flex h-full w-full flex-col overflow-hidden rounded-lg border border-border bg-card/75"
-    >
-      <div className="flex h-9 shrink-0 items-center justify-between gap-3 border-b border-border px-2.5">
-        <div className="min-w-0">
-          <h2 className="truncate font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-            {view === "multi" ? "Chart — Multi-lane desk" : "Chart — Token & pool"}
-          </h2>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {/* Single / Multi view toggle */}
-          <div className="flex items-center rounded-md border border-border bg-muted/40 p-0.5">
+    <WidgetFrame
+      title={view === "multi" ? "Chart — Multi-lane desk" : "Chart — Token & pool"}
+      contextChip={
+        view === "single" ? (
+          <span
+            className="flex min-w-0 shrink-0 items-center gap-1.5"
+            style={{ "--token-accent": tokenAccent } as CSSProperties}
+            title={`${currentSymbol} — charted token`}
+          >
+            {currentImage ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={currentImage}
+                alt=""
+                width={16}
+                height={16}
+                className="rounded-full"
+              />
+            ) : (
+              <span className="flex h-4 w-4 items-center justify-center rounded-full bg-muted text-[8px] font-bold text-muted-foreground">
+                {currentSymbol.slice(0, 1)}
+              </span>
+            )}
+            <span className="num truncate text-[10px] text-token-accent">
+              {currentSymbol}
+            </span>
+          </span>
+        ) : undefined
+      }
+      actions={
+        <>
+          {/* Single / Multi view toggle — control-level segmented, compacted
+              for the h-7 title bar. */}
+          <div
+            className="flex items-center rounded border border-border p-0.5"
+            role="group"
+            aria-label="Chart view"
+          >
             {(["single", "multi"] as ViewMode[]).map((m) => (
               <button
                 key={m}
                 type="button"
                 onClick={() => setView(m)}
-                className={`rounded-sm px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                aria-pressed={view === m}
+                className={`rgl-no-drag h-[18px] rounded-sm px-2 text-[10px] font-medium leading-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                   view === m
-                    ? "bg-primary text-primary-foreground"
+                    ? "bg-secondary text-foreground"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
                 title={m === "single" ? "Single chart" : "4-chart grid"}
@@ -108,26 +145,16 @@ export function ChartWidget({
           {view === "single" && resolved ? (
             <Link
               href={`/pair/${resolved.poolAddress}`}
-              className="hidden items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-muted hover:text-primary sm:inline-flex"
+              className="rgl-no-drag hidden rounded-sm px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:inline"
+              title="View full chart"
             >
-              View full chart
-              <svg
-                className="h-3 w-3"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M7 17L17 7" />
-                <path d="M8 7h9v9" />
-              </svg>
+              Open ↗
             </Link>
           ) : null}
 
           {view === "single" ? (
             <WidgetTokenPicker
+              compact
               pools={pools}
               value={assetId}
               currentSymbol={currentSymbol}
@@ -138,42 +165,40 @@ export function ChartWidget({
               }}
             />
           ) : null}
+        </>
+      }
+    >
+      {view === "multi" ? (
+        <MultiChartGrid pools={pools} defaults={multiDefaults} />
+      ) : loading && !resolved ? (
+        <div className="space-y-3">
+          <div className="skeleton h-[280px] rounded-lg" />
+          <div className="skeleton h-24 rounded-lg" />
         </div>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-hidden p-3 sm:p-4">
-          {view === "multi" ? (
-            <MultiChartGrid pools={pools} defaults={multiDefaults} />
-          ) : loading && !resolved ? (
-            <div className="space-y-3">
-              <div className="h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/30" />
-              <div className="h-24 motion-safe:animate-pulse rounded-lg bg-muted/20" />
-            </div>
-          ) : resolved ? (
-            <PairDetailClient
-              key={resolved.poolAddress}
-              pool={resolved.pool}
-              poolAddress={resolved.poolAddress}
-              embedded
-              compact={compact}
-              showInsights={compact}
-              holdersTokenAddress={resolved.token.asset_id}
-              baseTokenInfo={{
-                assetId: resolved.token.asset_address ?? resolved.token.asset_id,
-                supply: resolved.token.supply ?? null,
-                decimals: 18,
-                holders: null,
-              }}
-            />
-          ) : (
-            <div className="flex h-[280px] flex-col items-center justify-center gap-2 text-center">
-              <p className="text-sm font-medium text-foreground">{error ?? "Nothing to show"}</p>
-              <p className="text-[12px] text-muted-foreground/70">
-                Pick a different token from the selector above.
-              </p>
-            </div>
-          )}
+      ) : resolved ? (
+        <PairDetailClient
+          key={resolved.poolAddress}
+          pool={resolved.pool}
+          poolAddress={resolved.poolAddress}
+          embedded
+          compact={compact}
+          showInsights={compact}
+          holdersTokenAddress={resolved.token.asset_id}
+          baseTokenInfo={{
+            assetId: resolved.token.asset_address ?? resolved.token.asset_id,
+            supply: resolved.token.supply ?? null,
+            decimals: 18,
+            holders: null,
+          }}
+        />
+      ) : (
+        <div className="flex h-[280px] flex-col items-center justify-center gap-2 text-center">
+          <p className="text-sm font-medium text-foreground">{error ?? "Nothing to show"}</p>
+          <p className="text-[12px] text-muted-foreground/70">
+            Pick a different token from the selector above.
+          </p>
         </div>
-    </section>
+      )}
+    </WidgetFrame>
   );
 }

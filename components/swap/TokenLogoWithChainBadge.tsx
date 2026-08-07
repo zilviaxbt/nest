@@ -48,7 +48,13 @@ export function TokenLogo({
   );
 }
 
-/** Bare chain glyph (no positioning), sized to fill its container. */
+/**
+ * Bare chain glyph (no positioning), sized to fill its container.
+ *
+ * The raw fills below are CHAIN BRAND MARKS (Ethereum blue, Robinhood green)
+ * — market objects like token logos, not themeable chrome, so they stay
+ * literal by design (aurora-lint raw-color allowlist documents the ruling).
+ */
 export function ChainIcon({ chainId, size = 16 }: { chainId: number; size?: number }) {
   const label = networkName(chainId);
   const glyph =

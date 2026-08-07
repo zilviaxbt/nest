@@ -891,6 +891,24 @@ tr.row-edge-negative > td:first-child {
   box-shadow: inset 2px 0 0 hsl(var(--negative));
 }
 
+/* THE ONE GLOW as an element class for organisms that aren't table rows
+   (winning swap route, selected token-list rows, palette selection): the
+   same machined inset line — never a blur. Lives here as CSS because
+   shadow-* utilities outside the elevation spec are a lint error. */
+.heat-edge-primary {
+  box-shadow: inset 2px 0 0 hsl(var(--primary));
+}
+/* Toast severity (Component grammar → TOASTS): the LEFT heat edge is the
+   toast's only color voice — primary info / positive confirm / destructive
+   error. Same machined line, UI-state tier where due (--destructive, not
+   --negative: toasts are chrome speaking, not the market). */
+.heat-edge-positive {
+  box-shadow: inset 2px 0 0 hsl(var(--positive));
+}
+.heat-edge-destructive {
+  box-shadow: inset 2px 0 0 hsl(var(--destructive));
+}
+
 /* Whole-row link: the pair link is the tab stop; keyboard focus reads at row
    scope as an inset ring (the link's own outline is suppressed in JSX). */
 .pair-table tbody tr:has(.row-link:focus-visible) {
@@ -1023,6 +1041,148 @@ tr.row-edge-negative > td:first-child {
   }
   .animate-trade-flash {
     animation: trade-flash 1.2s ease-out;
+  }
+}
+
+/* WidgetFrame v2 spark, reduced-motion fallback (motion table → "Spark flash"):
+   a 2px heat-edge tick that appears and clears with no transition. Composes
+   with any tailwind shadow on the frame (the maximized L3 shadow) via the
+   --tw-shadow var so neither declaration clobbers the other. */
+.widget-spark-edge {
+  box-shadow:
+    inset 2px 0 0 hsl(var(--spark)),
+    var(--tw-shadow, 0 0 rgb(0 0 0 / 0));
+}
+
+/* Toasts (motion table → "Toast in / out", "Toast lifetime bar"):
+   in = translateY(8px)+fade 200ms nest-out; out = fade 120ms ease-in;
+   lifetime bar = width 6s linear (information — it times the auto-dismiss;
+   components/ui/Toaster.tsx pauses bar AND timer together on hover).
+   Reduced motion: opacity-only enter, instant exit (no keyframe — the
+   removal timeout does the work), static full bar + the mono timestamp. */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes toast-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  .animate-toast-in {
+    animation: toast-in 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes toast-out {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+  .animate-toast-out {
+    animation: toast-out 120ms ease-in forwards;
+  }
+  @keyframes toast-life {
+    from {
+      width: 100%;
+    }
+    to {
+      width: 0%;
+    }
+  }
+  .toast-life {
+    animation: toast-life var(--toast-life-ms, 6000ms) linear forwards;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes toast-in-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  .animate-toast-in {
+    animation: toast-in-fade 200ms ease-out;
+  }
+}
+
+/* Dropdown / popover enter (motion table): opacity + translateY 4px, 120ms
+   nest-out; reduced motion runs the opacity fade only. */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes dropdown-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  .animate-dropdown-in {
+    animation: dropdown-in 120ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes dropdown-in-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  .animate-dropdown-in {
+    animation: dropdown-in-fade 120ms ease-out;
+  }
+}
+
+/* Command palette / modal L3 surface (motion table → "Modal / palette"):
+   in = opacity + scale 0.98→1, 200ms nest-out; out = opacity, 120ms ease-in.
+   Reduced motion enters with the fade only and exits instantly — the palette
+   skips its unmount delay entirely, so no reduce-side exit rule exists. */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes palette-in {
+    from {
+      opacity: 0;
+      transform: scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  .animate-palette-in {
+    animation: palette-in 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes palette-out {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+  .animate-palette-out {
+    animation: palette-out 120ms ease-in forwards;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes palette-in-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  .animate-palette-in {
+    animation: palette-in-fade 200ms ease-out;
   }
 }
 
@@ -1171,6 +1331,16 @@ tr.row-edge-negative > td:first-child {
 }
 
 /* ── My Nest tiling dashboard (react-grid-layout) ── */
+/* WidgetFrame v2 drag grip (Widget chrome → LEFT AFFORDANCE): present only in
+   arrange mode — the locked board stays clean. The whole tile drags (shipped
+   contract); the grip is the affordance, so it shares the tile's grab cursor. */
+.widget-grip {
+  display: none;
+}
+.mynest-grid--editing .widget-grip {
+  display: inline-flex;
+  cursor: grab;
+}
 .mynest-grid .react-grid-item {
   transition: transform 200ms ease, width 200ms ease, height 200ms ease;
 }

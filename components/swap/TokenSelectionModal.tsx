@@ -282,9 +282,7 @@ export function TokenSelectionModal({
   return (
     <Dialog open={open} onOpenChange={(o) => (!o ? onClose() : undefined)}>
       <DialogContent className="gap-3">
-        <DialogTitle className="font-mono text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
-          Select token
-        </DialogTitle>
+        <DialogTitle className="terminal-title font-normal">Select token</DialogTitle>
 
         <TokenSearchInput value={query} onChange={setQuery} autoFocus />
 
@@ -302,7 +300,7 @@ export function TokenSelectionModal({
                 key={tokenChoiceKey(t)}
                 type="button"
                 onClick={() => handleSelect(t)}
-                className="flex items-center gap-1.5 rounded-md border border-border bg-muted/40 py-1 pl-1 pr-2.5 font-mono text-[12px] font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-muted"
+                className="flex items-center gap-1.5 rounded border border-border bg-card/60 py-1 pl-1 pr-2.5 font-mono text-[11px] font-medium text-foreground transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               >
                 <TokenLogo logoUrl={t.logoUrl} symbol={t.symbol} size={20} />
                 {t.symbol}

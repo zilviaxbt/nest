@@ -10,11 +10,17 @@ import {
 } from "@/components/mynest/WidgetManager";
 import { NestfolioHoldingsWidget } from "@/components/mynest/NestfolioHoldingsWidget";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
-import { LiquidityWidget } from "@/components/mynest/LiquidityWidget";
+import {
+  LiquidityWidget,
+  getDefiPoolsLastFetch,
+} from "@/components/mynest/LiquidityWidget";
 import { NestChatPanel } from "@/components/chat/NestChatPanel";
 import { NewsWidget } from "@/components/mynest/NewsWidget";
 import { LiveFeedWidget } from "@/components/mynest/LiveFeedWidget";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
+import { getPairListLastFetch } from "@/components/pairs/pair-list-feed";
+import { getLiveTradesLastFetch } from "@/lib/hooks/useLiveTrades";
+import { getPoolsLastUpdated } from "@/lib/hooks/usePoolsData";
 import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
 
 const MyNestGrid = dynamic(
@@ -23,10 +29,10 @@ const MyNestGrid = dynamic(
     ssr: false,
     loading: () => (
       <div className="space-y-3">
-        <div className="h-8 w-48 motion-safe:animate-pulse rounded bg-muted/30" />
+        <div className="skeleton h-8 w-48 rounded" />
         <div className="grid grid-cols-12 gap-3">
-          <div className="col-span-8 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
-          <div className="col-span-4 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
+          <div className="skeleton col-span-8 h-[420px] rounded-lg" />
+          <div className="skeleton col-span-4 h-[420px] rounded-lg" />
         </div>
       </div>
     ),
@@ -37,7 +43,7 @@ const ChartWidget = dynamic(
   () => import("@/components/mynest/ChartWidget").then((m) => m.ChartWidget),
   {
     ssr: false,
-    loading: () => <div className="h-full min-h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="skeleton h-full min-h-[280px] rounded-lg" />,
   },
 );
 
@@ -45,7 +51,7 @@ const SwapClient = dynamic(
   () => import("./SwapClient").then((m) => m.SwapClient),
   {
     ssr: false,
-    loading: () => <div className="h-full min-h-[280px] motion-safe:animate-pulse rounded-lg bg-muted/20" />,
+    loading: () => <div className="skeleton h-full min-h-[280px] rounded-lg" />,
   },
 );
 
@@ -62,7 +68,7 @@ const PairList = dynamic(
     loading: () => (
       <div className="space-y-1">
         {Array.from({ length: 6 }).map((_, i) => (
-          <div key={i} className="h-7 motion-safe:animate-pulse rounded bg-muted/30" />
+          <div key={i} className="skeleton h-7 rounded" />
         ))}
       </div>
     ),
@@ -76,6 +82,20 @@ const DEFAULT_CHART_SYMBOL = "HOODRAT";
 /** Persisted add/remove state for dashboard widgets. */
 const WIDGETS_STORAGE_KEY = "mynest-widgets-v1";
 const MAX_EXTRA_CHARTS = 3;
+
+/* Per-widget freshness budgets (docs/AURORA.md → Widget chrome: each widget
+ * declares a freshnessBudgetMs; past it the tick reads "stale"). Widgets with
+ * no real feed get NO tick — real or absent. */
+/** Live trades poll every 15s (useLiveTrades) — four missed windows, same as
+ * the Tape's telemetry chip. */
+const LIVE_FEED_BUDGET_MS = 60_000;
+/** Pools cache TTL 30s (usePoolsData) — 1.5×, same as the screener header. */
+const HOT_PAIRS_BUDGET_MS = 45_000;
+/** PairList silent refresh cadence and its budget (two missed + slack). */
+const LIVE_DEX_REFRESH_MS = 30_000;
+const LIVE_DEX_BUDGET_MS = 90_000;
+/** Defi pools silent refresh is 60s (LiquidityWidget) — three windows. */
+const LIQUIDITY_BUDGET_MS = 180_000;
 
 /** Live Feed rows preference → exact-fit grid height (rows × ~26px + chrome). */
 export type LiveFeedRows = 10 | 20 | 30;
@@ -246,7 +266,7 @@ export function MyNestClient({
             </p>
             <Link
               href="/social"
-              className="rounded-2xl bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground"
+              className="inline-flex h-8 items-center rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
             >
               Open Social
             </Link>
@@ -265,7 +285,15 @@ export function MyNestClient({
     {
       id: "live-feed",
       node: (
-        <WidgetFrame title="Live Feed" flush>
+        <WidgetFrame
+          title="Live Feed"
+          flush
+          feed={{
+            getLastUpdated: getLiveTradesLastFetch,
+            budgetMs: LIVE_FEED_BUDGET_MS,
+            label: "trades feed",
+          }}
+        >
           <LiveFeedWidget rows={liveFeedRows} onRowsChange={setLiveFeedRows} />
         </WidgetFrame>
       ),
@@ -273,7 +301,14 @@ export function MyNestClient({
     {
       id: "hottest-pairs",
       node: (
-        <WidgetFrame title="Hottest Pairs">
+        <WidgetFrame
+          title="Hottest Pairs"
+          feed={{
+            getLastUpdated: getPoolsLastUpdated,
+            budgetMs: HOT_PAIRS_BUDGET_MS,
+            label: "pools feed",
+          }}
+        >
           <HotPairsSection hideHeader />
         </WidgetFrame>
       ),
@@ -281,15 +316,29 @@ export function MyNestClient({
     {
       id: "live-dex-tokens",
       node: (
-        <WidgetFrame title="Live DEX Tokens">
-          <PairList limit={100} showSort />
+        <WidgetFrame
+          title="Live DEX Tokens"
+          feed={{
+            getLastUpdated: getPairListLastFetch,
+            budgetMs: LIVE_DEX_BUDGET_MS,
+            label: "pairs feed",
+          }}
+        >
+          <PairList limit={100} showSort refreshMs={LIVE_DEX_REFRESH_MS} />
         </WidgetFrame>
       ),
     },
     {
       id: "liquidity",
       node: (
-        <WidgetFrame title="Liquidity">
+        <WidgetFrame
+          title="Liquidity"
+          feed={{
+            getLastUpdated: getDefiPoolsLastFetch,
+            budgetMs: LIQUIDITY_BUDGET_MS,
+            label: "pools feed",
+          }}
+        >
           <LiquidityWidget />
         </WidgetFrame>
       ),
@@ -336,10 +385,10 @@ export function MyNestClient({
   if (!prefsReady) {
     return (
       <div className="space-y-3">
-        <div className="h-8 w-48 motion-safe:animate-pulse rounded bg-muted/30" />
+        <div className="skeleton h-8 w-48 rounded" />
         <div className="grid grid-cols-12 gap-3">
-          <div className="col-span-8 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
-          <div className="col-span-4 h-[420px] motion-safe:animate-pulse rounded-lg bg-muted/20" />
+          <div className="skeleton col-span-8 h-[420px] rounded-lg" />
+          <div className="skeleton col-span-4 h-[420px] rounded-lg" />
         </div>
       </div>
     );

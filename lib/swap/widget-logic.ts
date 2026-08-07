@@ -33,10 +33,12 @@ export interface PrimaryButtonState {
 /**
  * Resolve the primary action button's label + enabled state from the current
  * widget state. This mirrors the familiar Uniswap/CoW button progression.
+ * Labels are sentence case — uppercase (and Title Case) never on buttons
+ * (docs/AURORA.md → Typography).
  */
 export function resolvePrimaryButton(input: PrimaryButtonInput): PrimaryButtonState {
   if (!input.isConnected) {
-    return { label: "Connect Wallet", disabled: false, intent: "connect" };
+    return { label: "Connect wallet", disabled: false, intent: "connect" };
   }
   if (!input.hasTokenOut) {
     return { label: "Select a token", disabled: true, intent: "disabled" };
@@ -57,7 +59,7 @@ export function resolvePrimaryButton(input: PrimaryButtonInput): PrimaryButtonSt
     return { label: "Acknowledge warnings", disabled: true, intent: "disabled" };
   }
   return {
-    label: input.crossChain ? "Review Cross-Chain Swap" : "Review Swap",
+    label: input.crossChain ? "Review cross-chain swap" : "Review swap",
     disabled: false,
     intent: "review",
   };

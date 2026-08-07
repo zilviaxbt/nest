@@ -4,13 +4,13 @@ import Image from "next/image";
 import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
 import {
-  formatPercentCompact,
   formatUsdCompact,
   formatUsdPriceShort,
   toFiniteNumber,
   tokenAvatarHue,
   tokenAvatarLetter,
 } from "@/lib/format";
+import { deltaCell } from "@/lib/market-format";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import type { PoolSortBy } from "@/lib/sort-pools";
@@ -88,7 +88,7 @@ function StarButton({ active, onClick }: { active: boolean; onClick: () => void 
       }}
       title={active ? "Remove from favorites" : "Add to favorites"}
       aria-label={active ? "Remove from favorites" : "Add to favorites"}
-      className="inline-flex h-8 w-8 items-center justify-center rounded-full text-amber-400 transition-colors hover:bg-amber-500/10"
+      className="inline-flex h-8 w-8 items-center justify-center rounded-full text-gold transition-colors duration-150 hover:bg-gold/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
     >
       <svg
         className="h-4 w-4"
@@ -112,19 +112,26 @@ export function WatchlistSortPills({
   sortBy: PoolSortBy;
   onSortChange: (key: PoolSortBy) => void;
 }) {
+  /* Control-level segmented control (docs/AURORA.md → Component grammar →
+     TABS): bordered container, h-7 segments, active = bg-secondary. */
   return (
-    <div className="flex flex-wrap items-center gap-1">
+    <div
+      role="group"
+      aria-label="Sort watchlist"
+      className="inline-flex flex-wrap items-center rounded border border-border p-0.5"
+    >
       {SORT_OPTIONS.map(({ key, label }) => {
         const active = sortBy === key;
         return (
           <button
             key={key}
             type="button"
+            aria-pressed={active}
             onClick={() => onSortChange(key)}
-            className={`rounded-full px-3 py-1.5 text-[11px] font-semibold transition-colors ${
+            className={`h-7 rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
               active
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                ? "bg-secondary text-foreground"
+                : "text-muted-foreground hover:text-foreground"
             }`}
           >
             {label}
@@ -160,10 +167,12 @@ export function WatchlistBubbleList({
   const tokenInfo = useTokenImages(assetIds);
 
   if (loading) {
+    /* Geometry-matched .skeleton blocks — the single sanctioned two-step
+       opacity breathe; no shimmer, no pulse (docs/AURORA.md → SKELETONS). */
     return (
       <div className="space-y-2">
         {Array.from({ length: compact ? 3 : 5 }).map((_, i) => (
-          <div key={i} className="h-[68px] motion-safe:animate-pulse rounded-lg bg-muted/25" />
+          <div key={i} className="skeleton h-[68px] rounded-lg" />
         ))}
       </div>
     );
@@ -212,7 +221,9 @@ export function WatchlistBubbleList({
           poolExt.price_change_24h != null && Number.isFinite(Number(poolExt.price_change_24h))
             ? Number(poolExt.price_change_24h)
             : null;
-        const up = change24h == null ? null : change24h >= 0;
+        // THE delta formatter + intensity ladder (lib/market-format) — signed,
+        // true minus, em-dash when missing; never a hand-rolled percent.
+        const delta = deltaCell(change24h);
         const pairHref = `/pair/${encodePoolNameForUrl(pool.pool_name)}`;
         const favKey = pool.pool_name;
         const iconSize = compact ? 26 : 30;
@@ -220,10 +231,10 @@ export function WatchlistBubbleList({
         return (
           <div
             key={favKey}
-            className="flex items-center gap-2.5 rounded-lg border border-border/25 bg-muted/30 px-3 py-3 transition-colors hover:bg-muted/45 sm:gap-3 sm:px-3.5"
+            className="flex items-center gap-2.5 rounded-lg border border-border/40 bg-card/60 px-3 py-3 transition-colors duration-150 hover:bg-primary/[0.06] sm:gap-3 sm:px-3.5"
           >
             {!compact ? (
-              <span className="w-5 shrink-0 text-center text-[12px] tabular-nums text-muted-foreground/50">
+              <span className="num w-5 shrink-0 text-center text-[12px] text-muted-foreground/50">
                 {idx + 1}
               </span>
             ) : null}
@@ -242,7 +253,7 @@ export function WatchlistBubbleList({
                 <div className={`truncate font-semibold ${compact ? "text-[13px]" : "text-[14px]"}`}>
                   {symbol0} / {symbol1}
                 </div>
-                <div className="truncate text-[11px] text-muted-foreground">
+                <div className="num truncate text-[11px] text-muted-foreground">
                   {compact
                     ? `TVL ${formatUsdCompact(tvl)}`
                     : `Vol ${formatUsdCompact(volume24h)} · TVL ${formatUsdCompact(tvl)}${
@@ -253,15 +264,11 @@ export function WatchlistBubbleList({
             </Link>
 
             <div className="shrink-0 text-right">
-              <div className={`font-semibold tabular-nums ${compact ? "text-[12px]" : "text-[13px]"}`}>
+              <div className={`num font-semibold ${compact ? "text-[12px]" : "text-[13px]"}`}>
                 {formatUsdPriceShort(price)}
               </div>
-              <div
-                className={`text-[11px] tabular-nums ${
-                  up == null ? "text-muted-foreground" : up ? "text-green-500" : "text-red-500"
-                }`}
-              >
-                {formatPercentCompact(change24h)}
+              <div className={`num text-[11px] ${delta.className}`}>
+                {delta.text}
               </div>
             </div>
 
@@ -272,7 +279,7 @@ export function WatchlistBubbleList({
                     ? `/swap?tokenOut=${encodeURIComponent(id0)}`
                     : "/swap"
                 }
-                className="hidden shrink-0 rounded-full bg-foreground px-3 py-1.5 text-[12px] font-semibold text-background transition-opacity hover:opacity-90 sm:inline-flex"
+                className="hidden h-8 shrink-0 items-center rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px sm:inline-flex"
               >
                 Swap
               </Link>

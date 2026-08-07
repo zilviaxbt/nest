@@ -31,9 +31,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // outside this gate's scope) and the BUY/SELL ink constants (Wave 2, not yet
 // built). Everything below is pre-Aurora debt.
 const RAW_COLOR_ALLOW = new Set([
-  "components/mynest/NestfolioHoldingsWidget.tsx", // Wave 3 — WidgetFrame v2 pass
-  "components/swap/FeatherDropAnimation.tsx", // Wave 3 — swap grammar pass
-  "components/swap/TokenLogoWithChainBadge.tsx", // Wave 3 — swap grammar pass
+  "components/palette/palette-data.test.ts", // SANCTIONED: test fixture mirroring lib/themes.ts swatches — the registry stores hex BY SPEC (generator §4 "swatch = {bg: hex(bg)…}"); nothing renders it as component color
+  "components/swap/TokenLogoWithChainBadge.tsx", // SANCTIONED (Wave 3 ruling): chain BRAND glyph fills (Ethereum blue, Robinhood green) are market objects like token logos, not themeable chrome
   "components/explorer/graph/MiniGraph.tsx", // Wave 4 — explorer long tail
   "components/explorer/graph/TxFlowEdge.tsx", // Wave 4 — explorer long tail
   "components/explorer/graph/TxFlowGraph.tsx", // Wave 4 — explorer long tail
@@ -55,17 +54,6 @@ const RAW_COLOR_ALLOW = new Set([
 // itself is removed when each surface migrates: skeletons → two-step opacity,
 // numbers → em-dash, status dots → egg instruments).
 const PULSE_ALLOW = new Set([
-  "app/notifications/page.tsx", // Wave 3 — Alerts Center rebuild
-  "app/swap/MyNestClient.tsx", // Wave 3 — desk
-  "app/wallet/WalletClient.tsx", // Wave 3 — desk
-  "components/mynest/ChartInsightsPanel.tsx", // Wave 3 — desk widgets
-  "components/mynest/ChartWidget.tsx", // Wave 3 — desk widgets
-  "components/mynest/LiquidityWidget.tsx", // Wave 3 — desk widgets
-  "components/mynest/NestfolioHoldingsWidget.tsx", // Wave 3 — desk widgets
-  "components/mynest/NewsWidget.tsx", // Wave 3 — desk widgets
-  "components/swap/SwapAmountInput.tsx", // Wave 3 — swap grammar
-  "components/swap/TokenList.tsx", // Wave 3 — swap grammar
-  "components/watchlist/WatchlistBubbleList.tsx", // Wave 3 — desk
   "app/bridge-monitor/BridgeMonitorClient.tsx", // Wave 4 — intel long tail
   "app/defi/DefiClient.tsx", // Wave 4 — intel long tail
   "app/live-feed/LiveFeedClient.tsx", // Wave 4 — intel long tail
@@ -95,10 +83,6 @@ const SHADOW_SANCTIONED = new Set([
 ]);
 const SHADOW_ALLOW = new Set([
   "components/ui/card.tsx", // Wave 1 — primitive recipe rewrite
-  "app/notifications/page.tsx", // Wave 3 — Alerts Center rebuild
-  "app/wallet/WalletClient.tsx", // Wave 3 — desk
-  "components/mynest/WidgetTokenPicker.tsx", // Wave 3 — desk widgets
-  "components/swap/SwapSettingsPopover.tsx", // Wave 3 — swap grammar
   "components/ui/dialog.tsx", // Wave 3 — modal L3 adoption
   "app/defi/DefiClient.tsx", // Wave 4 — intel long tail
   "app/sniper/page.tsx", // Wave 4 — intel long tail
@@ -134,10 +118,15 @@ const SHADOW_ALLOW = new Set([
   "components/landing/TabGraveyard.tsx", // Wave 6 — landing close
 ]);
 
-// Gate 5 — font-display (Clash leash). No surface is sanctioned until the
-// enumerated ones ship: Roost ranks (Wave 5), landing hero (Wave 6),
-// mastheads + empty states (their route's wave). Seed stays empty.
-const FONT_DISPLAY_ALLOW = new Set([]);
+// Gate 5 — font-display (Clash leash). Only the leash's enumerated surfaces
+// may register here as they ship: Roost ranks (Wave 5), landing hero
+// (Wave 6), mastheads + EMPTY-STATE HEADLINES (their route's wave).
+const FONT_DISPLAY_ALLOW = new Set([
+  "components/swap/ActivityPanel.tsx", // Wave 3 — empty-state headline (20px, leash-permitted surface)
+  "app/notifications/AlertsCenterClient.tsx", // Wave 3 — empty-state headline (20px, leash-permitted surface)
+  "components/palette/CommandPalette.tsx", // Wave 3 — palette zero-result empty-state headline (20px, leash-permitted surface)
+  "app/watchlist/WatchlistClient.tsx", // Wave 3 — watchlist bowl empty-state headline (20px, leash-permitted surface)
+]);
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */
 

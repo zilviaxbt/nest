@@ -6,9 +6,10 @@ import { SwapAmountInput } from "./SwapAmountInput";
 import { TokenSelectorButton } from "./TokenSelectorButton";
 
 /**
- * One asset pill ("YOU PAY" / "YOU RECEIVE") in the landing route-sim
- * language: mono uppercase label with balance/MAX on the top row, amount
- * input + token selector on the main row, USD readout below.
+ * One asset panel ("You pay" / "You receive") in the swap grammar: mono
+ * micro-label with balance/Max on the top row (furniture), token selector
+ * left and the 24px right-aligned mono amount on the main row (numbers sit
+ * right, per the deck's route-sim language), USD readout under the amount.
  */
 export function SwapAssetPanel({
   label,
@@ -45,7 +46,7 @@ export function SwapAssetPanel({
           {label}
         </span>
         {hasBalance ? (
-          <span className="flex items-center gap-1 font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
+          <span className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
             <span className="tabular-nums normal-case">
               Bal {formatBalanceDisplay(balance)}
               {token ? ` ${token.symbol}` : ""}
@@ -54,9 +55,9 @@ export function SwapAssetPanel({
               <button
                 type="button"
                 onClick={onMax}
-                className="rounded px-1 py-0.5 font-semibold text-primary transition-colors hover:bg-primary/10"
+                className="flex h-6 items-center rounded border border-border bg-card/60 px-1.5 font-mono text-[10px] font-medium normal-case tracking-normal text-primary transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               >
-                MAX
+                Max
               </button>
             ) : null}
           </span>
@@ -64,6 +65,7 @@ export function SwapAssetPanel({
       </div>
 
       <div className="mt-1.5 flex items-center gap-3">
+        <TokenSelectorButton token={token} chainId={chainId} onClick={onSelectToken} />
         <div className="min-w-0 flex-1">
           <SwapAmountInput
             value={amount}
@@ -73,11 +75,10 @@ export function SwapAssetPanel({
             ariaLabel={`${label} amount`}
           />
         </div>
-        <TokenSelectorButton token={token} chainId={chainId} onClick={onSelectToken} />
       </div>
 
-      <div className="mt-1 h-[14px] font-mono text-[10px] tabular-nums text-muted-foreground">
-        {usdValue ?? " "}
+      <div className="num mt-1 h-[14px] text-right text-[10px] text-muted-foreground">
+        {usdValue ?? " "}
       </div>
     </div>
   );

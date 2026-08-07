@@ -9,6 +9,9 @@ export type WidgetCatalogEntry = { id: string; label: string };
  * Toolbar dropdown for adding/removing My Nest widgets: toggle any built-in
  * widget's visibility, and add/remove extra chart instances. State is owned
  * by MyNestClient; this is presentation + interaction only.
+ *
+ * Component grammar: sm secondary trigger (sans, never uppercase), L2 popover
+ * (solid bg-popover, hairline, no shadow) entering per the motion table.
  */
 export function WidgetManager({
   catalog,
@@ -53,10 +56,10 @@ export function WidgetManager({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="true"
         aria-expanded={open}
-        className={`rgl-no-drag inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-[10px] uppercase tracking-widest transition-colors ${
+        className={`rgl-no-drag inline-flex h-8 items-center gap-1.5 rounded border px-3 text-[12px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px ${
           open
-            ? "border-primary/50 text-primary"
-            : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+            ? "border-primary/50 bg-primary/[0.06] text-foreground"
+            : "border-border bg-secondary/50 text-foreground hover:bg-secondary"
         }`}
         title="Add or remove dashboard widgets"
       >
@@ -65,8 +68,8 @@ export function WidgetManager({
       </button>
 
       {open ? (
-        <div className="absolute right-0 z-[70] mt-2 w-64 overflow-hidden rounded-md border border-border bg-card">
-          <p className="border-b border-border px-3 py-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
+        <div className="animate-dropdown-in absolute right-0 z-[70] mt-2 w-64 overflow-hidden rounded border border-border bg-popover">
+          <p className="terminal-title border-b border-border px-3 py-2">
             Dashboard widgets
           </p>
 
@@ -79,12 +82,12 @@ export function WidgetManager({
                     type="button"
                     onClick={() => onToggle(w.id)}
                     aria-pressed={shown}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-foreground/90 transition-colors hover:bg-muted/50"
+                    className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[12px] text-foreground/90 transition-colors duration-150 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
                   >
                     {w.label}
                     <span
                       aria-hidden
-                      className={`flex h-3.5 w-3.5 items-center justify-center rounded-sm border transition-colors ${
+                      className={`flex h-3.5 w-3.5 items-center justify-center rounded-sm border transition-colors duration-150 ${
                         shown
                           ? "border-primary bg-primary/15 text-primary"
                           : "border-border text-transparent"
@@ -102,14 +105,14 @@ export function WidgetManager({
             {extraCharts.map((id, i) => (
               <div
                 key={id}
-                className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs text-foreground/90"
+                className="flex items-center justify-between gap-2 px-3 py-1.5 text-[12px] text-foreground/90"
               >
                 Chart {i + 2}
                 <button
                   type="button"
                   onClick={() => onRemoveChart(id)}
                   aria-label={`Remove chart ${i + 2}`}
-                  className="rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-[hsl(var(--destructive))]"
+                  className="rounded-sm p-0.5 text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -119,7 +122,7 @@ export function WidgetManager({
               type="button"
               onClick={onAddChart}
               disabled={extraCharts.length >= maxExtraCharts}
-              className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left font-mono text-[10px] uppercase tracking-widest text-primary transition-colors hover:bg-muted/50 disabled:cursor-default disabled:text-muted-foreground/50 disabled:hover:bg-transparent"
+              className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[12px] font-medium text-primary transition-colors duration-150 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-40"
             >
               <Plus className="h-3 w-3" />
               Add chart

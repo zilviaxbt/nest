@@ -26,7 +26,7 @@ describe("resolvePrimaryButton", () => {
   it("asks to connect first", () => {
     const r = resolvePrimaryButton({ ...base, isConnected: false });
     expect(r.intent).toBe("connect");
-    expect(r.label).toBe("Connect Wallet");
+    expect(r.label).toBe("Connect wallet");
     expect(r.disabled).toBe(false);
   });
 
@@ -49,9 +49,9 @@ describe("resolvePrimaryButton", () => {
     expect(r.label).toBe("Acknowledge warnings");
   });
 
-  it("labels review vs cross-chain review", () => {
-    expect(resolvePrimaryButton(base).label).toBe("Review Swap");
-    expect(resolvePrimaryButton({ ...base, crossChain: true }).label).toBe("Review Cross-Chain Swap");
+  it("labels review vs cross-chain review (sentence case — button law)", () => {
+    expect(resolvePrimaryButton(base).label).toBe("Review swap");
+    expect(resolvePrimaryButton({ ...base, crossChain: true }).label).toBe("Review cross-chain swap");
   });
 });
 

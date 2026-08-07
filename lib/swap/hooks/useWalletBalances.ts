@@ -53,6 +53,19 @@ let balancesCache: {
 
 const CACHE_TTL_MS = 60_000;
 
+/**
+ * Epoch ms of the last successful balances payload for `address`, or null
+ * when no fetch has landed (or the cache belongs to another wallet). Drives
+ * the Nestfolio widget's data-age tick (docs/AURORA.md → trust chrome) — the
+ * stamp is per-feed truth, so a stale/foreign cache reports nothing rather
+ * than a borrowed timestamp.
+ */
+export function getWalletBalancesLastFetch(address: string | null | undefined): number | null {
+  if (!address || !balancesCache) return null;
+  if (balancesCache.address !== address.toLowerCase()) return null;
+  return balancesCache.at;
+}
+
 function cachedFor(
   address: string | null,
   chains: number[]

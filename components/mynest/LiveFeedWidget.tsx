@@ -7,6 +7,7 @@ import { useLiveTrades } from "@/lib/hooks/useLiveTrades";
 import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
 import { formatTimeAgo, formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
 import { tokenDisplayName } from "@/lib/utils";
+import { useWidgetSpark } from "./WidgetFrame";
 import type { Trade } from "@/lib/types";
 import type { LiveFeedRows } from "@/app/swap/MyNestClient";
 
@@ -21,7 +22,7 @@ const VIEW_PREFS_KEY = "mynest-livefeed-v1";
 const ROW_OPTIONS: readonly LiveFeedRows[] = [10, 20, 30];
 
 const MIN_USD_OPTIONS = [
-  { value: 0, label: "ALL" },
+  { value: 0, label: "All" },
   { value: 100, label: "$100+" },
   { value: 1_000, label: "$1K+" },
   { value: 10_000, label: "$10K+" },
@@ -111,6 +112,11 @@ export function LiveFeedWidget({
 
   const seenRef = useRef<Set<string>>(new Set());
   const [, forceTick] = useState(0);
+  const spark = useWidgetSpark();
+  // View-settings signature: rows revealed by a filter/sort/rows change are
+  // not market ticks — they must never fire the frame spark.
+  const settingsKey = `${minUsd}|${sort}|${rows}|${paused}`;
+  const lastSettingsKey = useRef(settingsKey);
 
   // Re-render every 10s so the age column stays honest between polls.
   // Skips hidden tabs — no wasted renders while the dashboard is backgrounded.
@@ -129,10 +135,21 @@ export function LiveFeedWidget({
     return seenRef.current.size > 0; // first batch renders without flashing
   };
   useEffect(() => {
-    for (const t of trades) seenRef.current.add(tradeRowKey(t));
+    const firstBatch = seenRef.current.size === 0;
+    const settingsChanged = lastSettingsKey.current !== settingsKey;
+    lastSettingsKey.current = settingsKey;
+    let newPrints = false;
+    for (const t of trades) {
+      const key = tradeRowKey(t);
+      if (!seenRef.current.has(key)) newPrints = true;
+      seenRef.current.add(key);
+    }
     if (seenRef.current.size > SEEN_CAP) {
       seenRef.current = new Set(trades.map(tradeRowKey));
     }
+    // Live emphasis (Widget chrome): a genuine trade print fires the frame's
+    // one-shot spark — never the first paint, a settings change, or a pause.
+    if (newPrints && !firstBatch && !settingsChanged && !paused) spark();
   });
 
   const cycleMinUsd = () => {
@@ -140,12 +157,13 @@ export function LiveFeedWidget({
     setMinUsd(MIN_USD_OPTIONS[(i + 1) % MIN_USD_OPTIONS.length]!.value);
   };
   const minLabel =
-    MIN_USD_OPTIONS.find((o) => o.value === minUsd)?.label ?? "ALL";
+    MIN_USD_OPTIONS.find((o) => o.value === minUsd)?.label ?? "All";
 
   return (
     <div className="flex h-full flex-col">
-      {/* Controls: rows / min-size / sort */}
-      <div className="flex h-6 shrink-0 items-center gap-2 border-b border-border px-2 font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
+      {/* Controls: rows / min-size / sort. Buttons speak sans, never uppercase
+          (component grammar); the numerics stay mono. */}
+      <div className="flex h-6 shrink-0 items-center gap-2 border-b border-border px-2 text-[10px] font-medium text-muted-foreground">
         <span className="flex items-center gap-1" role="group" aria-label="Visible rows">
           {ROW_OPTIONS.map((n) => (
             <button
@@ -153,7 +171,7 @@ export function LiveFeedWidget({
               type="button"
               onClick={() => onRowsChange(n)}
               aria-pressed={rows === n}
-              className={`rgl-no-drag rounded-sm px-1 py-px tabular-nums transition-colors ${
+              className={`rgl-no-drag num rounded-sm px-1 py-px transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 rows === n
                   ? "bg-primary/10 text-primary"
                   : "hover:text-foreground"
@@ -167,18 +185,18 @@ export function LiveFeedWidget({
         <button
           type="button"
           onClick={cycleMinUsd}
-          className={`rgl-no-drag rounded-sm px-1 py-px transition-colors ${
+          className={`rgl-no-drag rounded-sm px-1 py-px transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
             minUsd > 0 ? "bg-primary/10 text-primary" : "hover:text-foreground"
           }`}
           title="Only show trades at or above this size"
         >
-          Min {minLabel}
+          Min <span className="num">{minLabel}</span>
         </button>
         <span aria-hidden className="text-border">|</span>
         <button
           type="button"
           onClick={() => setSort((s) => (s === "new" ? "top" : "new"))}
-          className="rgl-no-drag rounded-sm px-1 py-px transition-colors hover:text-foreground"
+          className="rgl-no-drag rounded-sm px-1 py-px transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 hover:text-foreground"
           title="Sort by newest or largest"
         >
           Sort <span className="text-foreground">{sort === "new" ? "Newest" : "Largest"}</span>
@@ -227,7 +245,7 @@ export function LiveFeedWidget({
           type="button"
           onClick={() => setPaused((p) => !p)}
           aria-pressed={paused}
-          className={`rgl-no-drag flex items-center gap-1.5 border-r border-border px-2.5 font-mono text-[10px] uppercase tracking-widest transition-colors ${
+          className={`rgl-no-drag flex items-center gap-1.5 border-r border-border px-2.5 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 ${
             paused
               ? "text-primary"
               : "text-muted-foreground hover:text-foreground"
@@ -239,7 +257,7 @@ export function LiveFeedWidget({
         </button>
         <Link
           href="/live-feed"
-          className="rgl-no-drag flex flex-1 items-center justify-between px-2.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:text-primary"
+          className="rgl-no-drag flex flex-1 items-center justify-between px-2.5 text-[11px] font-medium text-muted-foreground transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 hover:text-foreground"
         >
           <span>Open full feed</span>
           <span aria-hidden>→</span>

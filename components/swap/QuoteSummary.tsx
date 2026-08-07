@@ -32,9 +32,11 @@ function DetailRow({
 }
 
 /**
- * The quote rendered in the landing route-sim language: the winning route as
- * a gold BEST row, then a flat mono breakdown ending in the simulated check.
- * Only rendered when a quote exists, so the empty state stays clean.
+ * The quote rendered in the landing route-sim language: the winning route
+ * carries the inset heat edge (the platform's one emphasis gesture — the
+ * deck demo's BEST ring became the real grammar), then a flat mono breakdown
+ * ending in the simulated check. Only rendered when a quote exists, so the
+ * empty state stays clean.
  */
 export function QuoteSummary({ quote }: { quote: NestSwapQuote }) {
   const rate =
@@ -52,7 +54,7 @@ export function QuoteSummary({ quote }: { quote: NestSwapQuote }) {
 
   return (
     <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2 rounded border border-primary/40 bg-primary/5 px-2 py-[5px] font-mono text-[10px] text-foreground ring-1 ring-primary/30">
+      <div className="heat-edge-primary flex items-center justify-between gap-2 rounded border border-border bg-primary/[0.06] px-2 py-[5px] font-mono text-[10px] text-foreground">
         <span className="truncate">{routeLabel || provider || "Direct route"}</span>
         <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
           {quote.formattedAmountOut} {quote.tokenOut.symbol}
@@ -81,7 +83,7 @@ export function QuoteSummary({ quote }: { quote: NestSwapQuote }) {
         <DetailRow
           label="Route simulated"
           value="✓"
-          valueClassName="text-[hsl(var(--success))]"
+          valueClassName="text-success"
         />
       </div>
     </div>

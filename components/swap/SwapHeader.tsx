@@ -14,8 +14,10 @@ const TABS: Tab[] = [
 
 /**
  * Terminal chrome for the swap card, matching the landing deck panels: a
- * flush mono title bar ("SWAP — ROUTE SIM" + status dot, settings gear,
- * minimize) with the mode tabs on a second row.
+ * flush mono title bar ("SWAP — ROUTE SIM", settings gear, minimize) with
+ * the mode tabs on a second row. The tabs are mono micro-label FURNITURE
+ * (sanctioned — they are the panel's mode dial, not action buttons). No
+ * status dot: liveness is never claimed by decoration (docs/AURORA.md).
  */
 export function SwapHeader({
   activeTab = "swap",
@@ -40,10 +42,6 @@ export function SwapHeader({
       <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border pl-3 pr-1.5">
         <span className="flex min-w-0 items-center gap-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
           <span className="truncate">Swap — Route Sim</span>
-          <span
-            aria-hidden
-            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[hsl(var(--success)/0.9)]"
-          />
         </span>
         <div className="flex shrink-0 items-center gap-0.5">
           <SwapSettingsPopover
@@ -56,7 +54,7 @@ export function SwapHeader({
             <button
               type="button"
               onClick={onToggleMinimize}
-              className="rounded-md p-1.5 text-muted-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
+              className="rounded-md p-1.5 text-muted-foreground/70 transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               title={minimized ? "Expand" : "Minimize"}
               aria-label={minimized ? "Expand swap widget" : "Minimize swap widget"}
             >

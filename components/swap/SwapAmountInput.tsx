@@ -1,11 +1,15 @@
 "use client";
 
+import { EM_DASH } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /**
- * Large, borderless numeric amount input. Transparent background, no visible
- * border — the panel provides the surface. Rejects invalid characters while
- * preserving decimal entry; base-unit conversion happens upstream.
+ * Large, borderless numeric amount input per the swap grammar
+ * (docs/AURORA.md → Component grammar, INPUTS): text-right text-[24px]
+ * font-mono tabular-nums, borderless inside its panel. Rejects invalid
+ * characters while preserving decimal entry; base-unit conversion happens
+ * upstream. While a quote is loading the read-only side renders the muted
+ * em dash — numbers never skeleton.
  */
 export function SwapAmountInput({
   value,
@@ -24,7 +28,12 @@ export function SwapAmountInput({
 }) {
   if (readOnly && loading) {
     return (
-      <div className="h-[30px] w-full max-w-[60%] motion-safe:animate-pulse self-center rounded-md bg-muted/70" aria-label={`${ariaLabel} loading`} />
+      <div
+        aria-label={`${ariaLabel} loading`}
+        className="num w-full text-right text-[24px] font-medium leading-[30px] tracking-tight text-muted-foreground/50"
+      >
+        {EM_DASH}
+      </div>
     );
   }
   return (
@@ -48,7 +57,7 @@ export function SwapAmountInput({
           : undefined
       }
       className={cn(
-        "w-full min-w-0 border-0 bg-transparent p-0 font-mono text-[24px] font-medium leading-[30px] tabular-nums tracking-tight text-foreground outline-none placeholder:text-muted-foreground/50 focus:outline-none focus:ring-0",
+        "w-full min-w-0 border-0 bg-transparent p-0 text-right font-mono text-[24px] font-medium leading-[30px] tabular-nums tracking-tight text-foreground outline-none placeholder:text-muted-foreground/50 focus:outline-none focus:ring-0",
         readOnly && "cursor-default"
       )}
     />

@@ -4,9 +4,12 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { formatSignedAmount, formatTimeAgo, formatUsdCompactMicro } from "@/lib/format";
+import { formatDelta } from "@/lib/market-format";
 import { useWallet } from "@/lib/wallet/context";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { DensityToggle } from "@/components/layout/DensityToggle";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
 
 const premiumSymbol =
@@ -20,7 +23,7 @@ const nativeSymbol =
 
 const WalletSvg = ({ className }: { className?: string }) => (
   <svg
-    className={className ?? "h-10 w-10 text-violet-400 drop-shadow-[0_0_8px_rgba(139,92,246,0.5)]"}
+    className={className ?? "h-10 w-10 text-primary"}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
@@ -56,11 +59,11 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       onClick={handleCopy}
-      className="ml-2 shrink-0 rounded p-1 text-muted-foreground/40 transition-colors hover:text-violet-400 hover:bg-violet-500/10"
+      className="ml-2 shrink-0 rounded p-1 text-muted-foreground/40 transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px"
       title="Copy to clipboard"
     >
       {copied ? (
-        <svg className="h-3.5 w-3.5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+        <svg className="h-3.5 w-3.5 text-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
           <polyline points="20 6 9 17 4 12" />
         </svg>
       ) : (
@@ -75,17 +78,15 @@ function CopyButton({ text }: { text: string }) {
 
 /* --- Chart colors --- */
 
+/* Allocation series ride the themeable --chart-1…6 registers (docs/AURORA.md
+   → Data-viz rules — series colors are never semantic). */
 const CHART_COLORS = [
-  "#8b5cf6", // violet
-  "#f59e0b", // amber
-  "#3b82f6", // blue
-  "#10b981", // emerald
-  "#ef4444", // red
-  "#ec4899", // pink
-  "#06b6d4", // cyan
-  "#84cc16", // lime
-  "#f97316", // orange
-  "#a78bfa", // light violet
+  "hsl(var(--chart-1))",
+  "hsl(var(--chart-2))",
+  "hsl(var(--chart-3))",
+  "hsl(var(--chart-4))",
+  "hsl(var(--chart-5))",
+  "hsl(var(--chart-6))",
 ];
 
 /* ===============================================================
@@ -211,7 +212,7 @@ function DonutChart({
           cy={cy}
           r={(rOuter + rInner) / 2}
           fill="none"
-          stroke="rgba(255,255,255,0.04)"
+          stroke="hsl(var(--border) / 0.35)"
           strokeWidth={rOuter - rInner}
         />
         {slices.map((seg) => (
@@ -225,10 +226,8 @@ function DonutChart({
         ))}
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-        <span className="text-[9px] uppercase tracking-widest text-muted-foreground/45">
-          Total
-        </span>
-        <span className="text-[15px] font-bold text-foreground tabular-nums leading-tight">
+        <span className="terminal-title text-[9px]">Total</span>
+        <span className="num text-[15px] font-bold text-foreground leading-tight">
           {totalLabel}
         </span>
       </div>
@@ -351,9 +350,13 @@ function PortfolioValueChart({
       const firstVal = chartData[0]?.value ?? 0;
       const lastVal = chartData[chartData.length - 1]?.value ?? 0;
       const isUp = lastVal >= firstVal;
-      const lineColor = isUp ? "#34d399" : "#f87171";
-      const topFill = isUp ? "rgba(52, 211, 153, 0.18)" : "rgba(248, 113, 113, 0.18)";
-      const bottomFill = isUp ? "rgba(52, 211, 153, 0.02)" : "rgba(248, 113, 113, 0.02)";
+      // Direction fills use the raw market registers (--positive/--negative),
+      // resolved to hex for lightweight-charts; alpha rides 8-digit hex.
+      const lineColor = isUp
+        ? resolveVar("--positive", "#34d399")
+        : resolveVar("--negative", "#f87171");
+      const topFill = `${lineColor}2e`; // ≈ 0.18
+      const bottomFill = `${lineColor}05`; // ≈ 0.02
 
       const chart = createChart(el, {
         width: el.clientWidth,
@@ -395,7 +398,7 @@ function PortfolioValueChart({
         bottomColor: bottomFill,
         crosshairMarkerRadius: 4,
         crosshairMarkerBorderColor: lineColor,
-        crosshairMarkerBackgroundColor: "#1a1a2e",
+        crosshairMarkerBackgroundColor: resolveVar("--popover", "#1a1a2e"),
         priceFormat: { type: "price", precision: 2, minMove: 0.01 },
       });
 
@@ -438,32 +441,29 @@ function PortfolioValueChart({
     firstVal > 0 ? ((lastVal - firstVal) / firstVal) * 100 : null;
 
   return (
-    <div className="rounded-xl border border-border/50 bg-card/50 overflow-hidden">
+    <div className="rounded-lg border border-border bg-card/72 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 pb-1">
         <div className="flex items-center gap-2.5 min-w-0">
-          <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest">
-            Wallet value
-          </h2>
+          <h2 className="terminal-title">Wallet value</h2>
           <span
-            className={`text-sm font-bold tabular-nums ${
-              isUp ? "text-emerald-400" : "text-red-400"
+            className={`num text-sm font-bold ${
+              isUp ? "text-positive" : "text-negative"
             }`}
           >
             {formatUsdCompactMicro(lastVal)}
           </span>
           {changePct != null && Number.isFinite(changePct) && chartData.length >= 2 && (
             <span
-              className={`text-[10px] font-medium tabular-nums ${
-                isUp ? "text-emerald-400/80" : "text-red-400/80"
+              className={`num text-[10px] font-medium ${
+                isUp ? "text-positive" : "text-negative"
               }`}
             >
-              {isUp ? "+" : ""}
-              {changePct.toFixed(1)}%
+              {formatDelta(changePct)}
             </span>
           )}
         </div>
         <div
-          className="flex items-center gap-0.5 rounded-lg bg-white/[0.03] p-0.5"
+          className="flex items-center rounded border border-border p-0.5"
           role="tablist"
           aria-label="Wallet value timeframe"
         >
@@ -476,10 +476,10 @@ function PortfolioValueChart({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setRange(r.id)}
-                className={`px-2 py-1 rounded-md text-[10px] font-semibold tracking-wide transition-colors ${
+                className={`h-7 rounded px-2.5 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                   active
-                    ? "bg-white/10 text-foreground"
-                    : "text-muted-foreground/50 hover:text-muted-foreground/80"
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
                 }`}
               >
                 {r.label}
@@ -546,9 +546,10 @@ function PortfolioChartStandalone({ address }: { address: string }) {
   }, [address]);
 
   if (loading) {
+    /* Geometry-matched .skeleton — no pulse, no shimmer (house skeleton). */
     return (
-      <div className="mt-4 rounded-xl border border-border/50 bg-card/50 p-4">
-        <div className="h-[180px] motion-safe:animate-pulse bg-muted/20 rounded" />
+      <div className="mt-4 rounded-lg border border-border bg-card/72 p-4">
+        <div className="skeleton h-[280px] rounded" />
       </div>
     );
   }
@@ -596,19 +597,19 @@ function RecentActivity({ address }: { address: string }) {
   function txLabel(tx: RawTx): { label: string; icon: string; color: string } {
     const direction = tx.raw?.direction;
     if (direction === "in")
-      return { label: "Received", icon: "↓", color: "text-emerald-400" };
+      return { label: "Received", icon: "↓", color: "text-positive" };
     if (direction === "out")
-      return { label: "Sent", icon: "↑", color: "text-red-400" };
+      return { label: "Sent", icon: "↑", color: "text-negative" };
 
     const type = (tx.type ?? tx.tx_type ?? "").toLowerCase();
     if (type.includes("swap"))
-      return { label: "Swap", icon: "↔", color: "text-blue-400" };
+      return { label: "Swap", icon: "↔", color: "text-primary" };
     if (type.includes("transfer"))
-      return { label: "Transfer", icon: "→", color: "text-violet-400" };
+      return { label: "Transfer", icon: "→", color: "text-muted-foreground" };
     if (type.includes("buy"))
-      return { label: "Buy", icon: "↓", color: "text-emerald-400" };
+      return { label: "Buy", icon: "↓", color: "text-positive" };
     if (type.includes("sell"))
-      return { label: "Sell", icon: "↑", color: "text-red-400" };
+      return { label: "Sell", icon: "↑", color: "text-negative" };
     return { label: type || "Tx", icon: "•", color: "text-muted-foreground" };
   }
 
@@ -623,40 +624,35 @@ function RecentActivity({ address }: { address: string }) {
   }
 
   if (loading) {
+    /* Geometry-matched .skeleton rows — never a spinner panel. */
     return (
-      <div className="rounded-xl border border-border/50 bg-card/50 p-6">
-        <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
-          <svg className="h-4 w-4 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
-            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-          </svg>
-          Loading activity...
-        </div>
+      <div className="space-y-2 rounded-lg border border-border bg-card/72 p-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="skeleton h-10 rounded" />
+        ))}
       </div>
     );
   }
 
   if (txs.length === 0) {
     return (
-      <div className="rounded-xl border border-border/50 bg-card/50 p-6 text-center">
+      <div className="rounded-lg border border-border bg-card/72 p-6 text-center">
         <p className="text-xs text-muted-foreground/60">No recent activity found</p>
       </div>
     );
   }
 
   return (
-    <div className="rounded-xl border border-border/50 bg-card/50 overflow-hidden">
-      <div className="px-4 py-3 border-b border-border/40 flex items-center justify-between">
-        <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest">
-          Recent Activity
-        </h2>
+    <div className="rounded-lg border border-border bg-card/72 overflow-hidden">
+      <div className="px-4 py-3 border-b border-border/60 flex items-center justify-between">
+        <h2 className="terminal-title">Recent Activity</h2>
         {txCount > 0 && (
-          <span className="text-[10px] text-muted-foreground/40 tabular-nums">
+          <span className="num text-[10px] text-muted-foreground/60">
             {txCount} recent
           </span>
         )}
       </div>
-      <div className="divide-y divide-white/[0.03]">
+      <div className="divide-y divide-border/40">
         {txs.map((tx, i) => {
           const { label, icon, color } = txLabel(tx);
           const volume = Number(tx.usdVolume ?? tx.usd_volume) || 0;
@@ -667,7 +663,7 @@ function RecentActivity({ address }: { address: string }) {
           const inner = (
             <>
               <div
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] text-sm font-bold ${color}`}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted/50 text-sm font-bold ${color}`}
               >
                 {icon}
               </div>
@@ -690,12 +686,12 @@ function RecentActivity({ address }: { address: string }) {
               </div>
               <div className="text-right shrink-0">
                 {qty > 0 && (
-                  <div className="text-[11px] tabular-nums text-foreground/80">
+                  <div className="num text-[11px] text-foreground/80">
                     {formatSignedAmount(qty)}
                   </div>
                 )}
                 {volume > 0 && (
-                  <div className="text-[10px] tabular-nums text-muted-foreground/50">
+                  <div className="num text-[10px] text-muted-foreground/50">
                     {formatUsdCompactMicro(volume)}
                   </div>
                 )}
@@ -703,7 +699,7 @@ function RecentActivity({ address }: { address: string }) {
             </>
           );
           const className =
-            "flex items-center gap-3 px-4 py-3 hover:bg-white/[0.02] transition-colors";
+            "flex items-center gap-3 px-4 py-3 transition-colors duration-150 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50";
           const rowKey = `${hash ?? "tx"}-${tx.assetId ?? tx.asset_id ?? i}`;
           if (hash && explorerBase) {
             return (
@@ -739,7 +735,7 @@ function PnlBadge({ value, className = "" }: { value: number; className?: string
   }
   const isPositive = value > 0;
   return (
-    <span className={`${isPositive ? "text-emerald-400" : "text-red-400"} ${className}`}>
+    <span className={`${isPositive ? "text-positive" : "text-negative"} ${className}`}>
       {isPositive ? "+" : ""}
       {formatUsdCompactMicro(value)}
     </span>
@@ -748,22 +744,14 @@ function PnlBadge({ value, className = "" }: { value: number; className?: string
 
 function PnlPctBadge({ pct }: { pct: number }) {
   if (!Number.isFinite(pct) || Math.abs(pct) < 0.05)
-    return <span className="text-muted-foreground/40 text-[10px]">0%</span>;
+    return <span className="num text-muted-foreground/40 text-[10px]">0%</span>;
   const isPositive = pct > 0;
+  // ≥1000% engages the ×-multiplier moonshot register — gold's only data role.
+  const color =
+    pct >= 1000 ? "text-gold" : isPositive ? "text-positive" : "text-negative";
   return (
-    <span
-      className={`inline-flex items-center gap-0.5 text-[10px] font-medium ${
-        isPositive ? "text-emerald-400" : "text-red-400"
-      }`}
-    >
-      <svg
-        className={`h-2.5 w-2.5 ${isPositive ? "" : "rotate-180"}`}
-        viewBox="0 0 24 24"
-        fill="currentColor"
-      >
-        <path d="M12 4l8 8H4z" />
-      </svg>
-      {Math.abs(pct).toFixed(1)}%
+    <span className={`num text-[10px] font-medium ${color}`}>
+      {formatDelta(pct)}
     </span>
   );
 }
@@ -895,7 +883,7 @@ function PortfolioSection({ address }: { address: string }) {
     if (restPct > 0.05) {
       segs.push({
         pct: restPct,
-        color: "#64748b",
+        color: "hsl(var(--muted-foreground))",
         label: "Other",
         valueUsd: restValue,
       });
@@ -951,33 +939,23 @@ function PortfolioSection({ address }: { address: string }) {
   );
 
   if (loading) {
+    /* Geometry-matched .skeleton blocks (no pulse, no shimmer, no spinner
+       panels); numeric slots render em-dashes once real chrome mounts. */
     return (
       <div className="mt-6 space-y-4">
-        {/* Skeleton cards */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {[...Array(4)].map((_, i) => (
-            <div key={i} className="rounded-xl border border-border/50 bg-card/50 p-4 motion-safe:animate-pulse">
-              <div className="h-2 w-12 rounded bg-white/[0.06] mb-3" />
-              <div className="h-5 w-20 rounded bg-white/[0.06]" />
-            </div>
+            <div key={i} className="skeleton h-[76px] rounded-lg" />
           ))}
         </div>
-        <div className="rounded-xl border border-border/50 bg-card/50 p-8">
-          <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
-            <svg className="h-4 w-4 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-            </svg>
-            Loading balances...
-          </div>
-        </div>
+        <div className="skeleton h-64 rounded-lg" />
       </div>
     );
   }
 
   if (balances.length === 0) {
     return (
-      <div className="mt-6 rounded-xl border border-border/50 bg-card/50 p-8 text-center">
+      <div className="mt-6 rounded-lg border border-border bg-card/72 p-8 text-center">
         <WalletSvg className="h-8 w-8 text-muted-foreground/20 mx-auto mb-3" />
         <p className="text-sm text-muted-foreground/70">No token balances found</p>
         <p className="mt-1 text-[10px] text-muted-foreground/40">
@@ -1019,10 +997,8 @@ function PortfolioSection({ address }: { address: string }) {
 
       {/* Allocation */}
       {totalValue > 0 && chartSegments.length > 0 && (
-        <div className="rounded-xl border border-border/50 bg-card/50 px-4 py-4 sm:px-5">
-          <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest mb-3">
-            Allocation
-          </h2>
+        <div className="rounded-lg border border-border bg-card/72 px-4 py-4 sm:px-5">
+          <h2 className="terminal-title mb-3 block">Allocation</h2>
           <div className="flex flex-col sm:flex-row sm:items-center gap-5 sm:gap-8">
             <div className="flex justify-center sm:justify-start shrink-0">
               <DonutChart
@@ -1042,14 +1018,14 @@ function PortfolioSection({ address }: { address: string }) {
                     <span className="text-[12px] font-medium text-foreground/90 truncate">
                       {seg.label}
                     </span>
-                    <span className="text-[11px] tabular-nums text-muted-foreground/45 shrink-0">
+                    <span className="num text-[11px] text-muted-foreground/60 shrink-0">
                       {formatUsdCompactMicro(seg.valueUsd)}
                     </span>
                   </div>
-                  <span className="text-[11px] font-semibold tabular-nums text-foreground/80 text-right w-12">
+                  <span className="num text-[11px] font-semibold text-foreground/80 text-right w-12">
                     {seg.pct.toFixed(1)}%
                   </span>
-                  <div className="col-span-2 h-1 rounded-full bg-white/[0.04] overflow-hidden">
+                  <div className="col-span-2 h-1 rounded-full bg-muted/40 overflow-hidden">
                     <div
                       className="h-full rounded-full transition-all duration-500"
                       style={{
@@ -1066,14 +1042,14 @@ function PortfolioSection({ address }: { address: string }) {
         </div>
       )}
 
-      {/* Holdings + PnL (single table) */}
-      <div className="rounded-xl border border-border/50 bg-card/50 overflow-hidden">
-        <div className="px-4 py-3 border-b border-border/40 flex flex-wrap items-center justify-between gap-2">
+      {/* Holdings + PnL (single table). Tables always sit on SOLID ground
+          (docs/AURORA.md → Shape & elevation, DECISION D1) — the one opaque
+          surface on this Desk route. */}
+      <div className="rounded-lg border border-border bg-card overflow-hidden">
+        <div className="px-4 py-3 border-b border-border/60 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest">
-              Holdings
-            </h2>
-            <span className="text-[10px] tabular-nums text-muted-foreground/40">
+            <h2 className="terminal-title">Holdings</h2>
+            <span className="num text-[10px] text-muted-foreground/60">
               {visibleHoldings.length}
               {!showUnderFive && underFiveCount > 0
                 ? ` of ${enriched.length}`
@@ -1082,7 +1058,7 @@ function PortfolioSection({ address }: { address: string }) {
           </div>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
             {totalLocked > 0 && (
-              <span className="text-[10px] text-amber-400/50 tabular-nums">
+              <span className="num text-[10px] text-gold/70">
                 {formatSignedAmount(totalLocked)} tokens locked
               </span>
             )}
@@ -1091,18 +1067,18 @@ function PortfolioSection({ address }: { address: string }) {
               role="switch"
               aria-checked={hidePnl}
               onClick={() => setHidePnl((v) => !v)}
-              className="flex items-center gap-2 cursor-pointer select-none group"
+              className="flex items-center gap-2 cursor-pointer select-none group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded"
             >
               <span
                 className={`relative h-4 w-7 shrink-0 rounded-full transition-colors ${
                   hidePnl
-                    ? "bg-violet-500"
-                    : "bg-white/10 group-hover:bg-white/15"
+                    ? "bg-primary"
+                    : "bg-muted group-hover:bg-muted/80"
                 }`}
               >
                 <span
-                  className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform ${
-                    hidePnl ? "translate-x-3" : "translate-x-0"
+                  className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full transition-transform ${
+                    hidePnl ? "translate-x-3 bg-primary-foreground" : "translate-x-0 bg-foreground/80"
                   }`}
                 />
               </span>
@@ -1115,18 +1091,18 @@ function PortfolioSection({ address }: { address: string }) {
               role="switch"
               aria-checked={showUnderFive}
               onClick={() => setShowUnderFive((v) => !v)}
-              className="flex items-center gap-2 cursor-pointer select-none group"
+              className="flex items-center gap-2 cursor-pointer select-none group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded"
             >
               <span
                 className={`relative h-4 w-7 shrink-0 rounded-full transition-colors ${
                   showUnderFive
-                    ? "bg-violet-500"
-                    : "bg-white/10 group-hover:bg-white/15"
+                    ? "bg-primary"
+                    : "bg-muted group-hover:bg-muted/80"
                 }`}
               >
                 <span
-                  className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform ${
-                    showUnderFive ? "translate-x-3" : "translate-x-0"
+                  className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full transition-transform ${
+                    showUnderFive ? "translate-x-3 bg-primary-foreground" : "translate-x-0 bg-foreground/80"
                   }`}
                 />
               </span>
@@ -1143,36 +1119,39 @@ function PortfolioSection({ address }: { address: string }) {
           </div>
         </div>
         {!hidePnl && (
-          <p className="px-4 py-2 text-[10px] text-amber-400/70 border-b border-border/30 bg-amber-500/[0.04]">
+          <p className="px-4 py-2 text-[10px] text-gold border-b border-border/60 bg-gold/[0.05]">
             PnL calculations are in beta and may not be fully accurate.
           </p>
         )}
-        <table className="w-full text-[11px]">
+        {/* Wave-1 table organism (.screener-table): sticky solid-card thead,
+            .terminal-title headers, var(--table-fs) cells, var(--row-h) rows,
+            hover = bg-primary/[0.06] + the machined inset heat edge. */}
+        <table className="screener-table w-full text-[length:var(--table-fs)]">
           <thead>
-            <tr className="border-b border-white/[0.04] bg-white/[0.01]">
-              <th className="px-4 py-2 text-left text-[9px] font-medium text-muted-foreground/50 uppercase tracking-widest">
+            <tr>
+              <th className="terminal-title h-8 px-4 text-left align-middle font-medium whitespace-nowrap">
                 Token
               </th>
-              <th className="px-4 py-2 text-right text-[9px] font-medium text-muted-foreground/50 uppercase tracking-widest">
+              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
                 Balance
               </th>
-              <th className="px-4 py-2 text-right text-[9px] font-medium text-muted-foreground/50 uppercase tracking-widest hidden sm:table-cell">
+              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap hidden sm:table-cell">
                 Price
               </th>
-              <th className="px-4 py-2 text-right text-[9px] font-medium text-muted-foreground/50 uppercase tracking-widest">
+              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
                 Value
               </th>
               {!hidePnl && (
-                <th className="px-4 py-2 text-right text-[9px] font-medium text-muted-foreground/50 uppercase tracking-widest">
+                <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
                   PnL
                 </th>
               )}
-              <th className="px-4 py-2 text-right text-[9px] font-medium text-muted-foreground/50 uppercase tracking-widest w-14 hidden md:table-cell">
+              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap w-14 hidden md:table-cell">
                 %
               </th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-white/[0.03]">
+          <tbody>
             {visibleHoldings.map((b) => {
               const chartHref = holdingChartHref(b.assetId);
               return (
@@ -1193,11 +1172,11 @@ function PortfolioSection({ address }: { address: string }) {
                 }}
                 className={
                   chartHref
-                    ? "hover:bg-violet-500/[0.06] cursor-pointer transition-colors group"
-                    : "hover:bg-white/[0.02] transition-colors"
+                    ? "h-[var(--row-h)] cursor-pointer group focus-visible:outline-none"
+                    : "h-[var(--row-h)]"
                 }
               >
-                <td className="px-4 py-2.5">
+                <td className="px-4 py-1">
                   <div className="flex items-center gap-2">
                     <div className="relative shrink-0">
                       {b.img ? (
@@ -1228,11 +1207,11 @@ function PortfolioSection({ address }: { address: string }) {
                       />
                     </div>
                     <div className="min-w-0">
-                      <span className="font-semibold text-foreground text-[11px] group-hover:text-violet-300 transition-colors">
+                      <span className="pair-label font-semibold text-foreground text-[11px] transition-colors">
                         {b.symbol}
                       </span>
                       {!hidePnl && b.pnl && b.pnl.tradeCount > 0 && (
-                        <div className="text-[9px] text-muted-foreground/40">
+                        <div className="num text-[9px] text-muted-foreground/50">
                           {b.pnl.tradeCount} trade
                           {b.pnl.tradeCount !== 1 ? "s" : ""}
                           {b.pnl.avgCostPerToken > 0
@@ -1243,35 +1222,35 @@ function PortfolioSection({ address }: { address: string }) {
                     </div>
                   </div>
                 </td>
-                <td className="px-4 py-2.5 text-right tabular-nums text-foreground/80">
+                <td className="num px-4 py-1 text-right text-foreground/80">
                   <div>{formatSignedAmount(b.balance)}</div>
                   {b.locked > 0 && (
                     <div
-                      className="text-[9px] text-amber-400/60"
+                      className="text-[9px] text-gold/70"
                       title="Locked in active swaps or holds"
                     >
                       {formatSignedAmount(b.locked)} locked
                     </div>
                   )}
                 </td>
-                <td className="px-4 py-2.5 text-right tabular-nums text-muted-foreground hidden sm:table-cell">
+                <td className="num px-4 py-1 text-right text-muted-foreground hidden sm:table-cell">
                   {b.priceUsd != null && b.priceUsd > 0
                     ? formatUsdCompactMicro(b.priceUsd)
                     : "—"}
                 </td>
-                <td className="px-4 py-2.5 text-right tabular-nums font-medium text-foreground">
+                <td className="num px-4 py-1 text-right font-medium text-foreground">
                   {b.valueUsd != null && b.valueUsd > 0
                     ? formatUsdCompactMicro(b.valueUsd)
                     : "—"}
                 </td>
                 {!hidePnl && (
-                  <td className="px-4 py-2.5 text-right">
+                  <td className="px-4 py-1 text-right">
                     {b.totalPnl != null &&
                     (b.totalPnl !== 0 || (b.pnl && b.pnl.tradeCount > 0)) ? (
                       <div>
                         <PnlBadge
                           value={b.totalPnl}
-                          className="text-[11px] font-semibold tabular-nums"
+                          className="num text-[11px] font-semibold"
                         />
                         {b.pnlPct != null && Number.isFinite(b.pnlPct) && (
                           <div className="mt-0.5 flex justify-end">
@@ -1280,11 +1259,11 @@ function PortfolioSection({ address }: { address: string }) {
                         )}
                       </div>
                     ) : (
-                      <span className="text-muted-foreground/40">—</span>
+                      <span className="num text-muted-foreground/40">—</span>
                     )}
                   </td>
                 )}
-                <td className="px-4 py-2.5 text-right tabular-nums text-muted-foreground/60 w-14 hidden md:table-cell">
+                <td className="num px-4 py-1 text-right text-muted-foreground/60 w-14 hidden md:table-cell">
                   {b.pct > 0 ? `${b.pct.toFixed(1)}%` : "—"}
                 </td>
               </tr>
@@ -1302,7 +1281,7 @@ function PortfolioSection({ address }: { address: string }) {
                       <button
                         type="button"
                         onClick={() => setShowUnderFive(true)}
-                        className="text-violet-400 hover:text-violet-300 underline-offset-2 hover:underline"
+                        className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded"
                       >
                         Show them
                       </button>
@@ -1400,25 +1379,21 @@ function DexSwapsSection({ address }: { address: string }) {
   };
 
   return (
-    <div className="rounded-xl border border-border/50 bg-card/50 overflow-hidden">
-      <div className="px-4 py-3 border-b border-border/40 flex items-center justify-between">
-        <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest">
-          DEX Swaps
-        </h2>
+    <div className="rounded-lg border border-border bg-card/72 overflow-hidden">
+      <div className="px-4 py-3 border-b border-border/60 flex items-center justify-between">
+        <h2 className="terminal-title">DEX Swaps</h2>
         {trades.length > 0 && (
-          <span className="text-[10px] text-muted-foreground/40 tabular-nums">
+          <span className="num text-[10px] text-muted-foreground/60">
             {trades.length}
             {hasMore ? "+" : ""} trades
           </span>
         )}
       </div>
       {loading ? (
-        <div className="p-6 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-          <svg className="h-4 w-4 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
-            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-          </svg>
-          Loading DEX history...
+        <div className="space-y-2 p-4">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div key={i} className="skeleton h-10 rounded" />
+          ))}
         </div>
       ) : trades.length === 0 ? (
         <div className="p-6 text-center">
@@ -1426,16 +1401,16 @@ function DexSwapsSection({ address }: { address: string }) {
         </div>
       ) : (
         <>
-          <div className="divide-y divide-white/[0.03]">
+          <div className="divide-y divide-border/40">
             {trades.map((t, i) => {
               const side = (t.tx_type ?? "").toLowerCase();
               const isBuy = side.includes("buy");
               const isSell = side.includes("sell");
               const color = isBuy
-                ? "text-emerald-400"
+                ? "text-positive"
                 : isSell
-                  ? "text-red-400"
-                  : "text-blue-400";
+                  ? "text-negative"
+                  : "text-primary";
               const label = isBuy ? "Buy" : isSell ? "Sell" : "Swap";
               const vol = Number(t.usd_volume) || 0;
               const t0 = t.swap_token_0_name || t.swap_token_0_asset_id?.slice(0, 6) || "?";
@@ -1444,7 +1419,7 @@ function DexSwapsSection({ address }: { address: string }) {
               const inner = (
                 <>
                   <div
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] text-sm font-bold ${color}`}
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted/50 text-sm font-bold ${color}`}
                   >
                     {isBuy ? "↓" : isSell ? "↑" : "↔"}
                   </div>
@@ -1461,7 +1436,7 @@ function DexSwapsSection({ address }: { address: string }) {
                   </div>
                   <div className="text-right shrink-0">
                     {vol > 0 && (
-                      <div className="text-[11px] tabular-nums text-foreground/80">
+                      <div className="num text-[11px] text-foreground/80">
                         {formatUsdCompactMicro(vol)}
                       </div>
                     )}
@@ -1469,7 +1444,7 @@ function DexSwapsSection({ address }: { address: string }) {
                 </>
               );
               const className =
-                "flex items-center gap-3 px-4 py-3 hover:bg-white/[0.02] transition-colors";
+                "flex items-center gap-3 px-4 py-3 transition-colors duration-150 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50";
               if (hash && explorerBase) {
                 return (
                   <a
@@ -1491,12 +1466,12 @@ function DexSwapsSection({ address }: { address: string }) {
             })}
           </div>
           {hasMore && (
-            <div className="px-4 py-3 border-t border-border/40">
+            <div className="px-4 py-3 border-t border-border/60">
               <button
                 type="button"
                 onClick={loadMore}
                 disabled={loadingMore}
-                className="w-full rounded-lg border border-border/50 bg-white/[0.02] px-3 py-2 text-[11px] font-medium text-muted-foreground hover:text-foreground hover:border-violet-500/30 disabled:opacity-50"
+                className="flex h-8 w-full items-center justify-center rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
               >
                 {loadingMore ? "Loading…" : "Load older swaps"}
               </button>
@@ -1522,19 +1497,17 @@ function StatCard({
   accent?: boolean;
 }) {
   return (
-    <div className="rounded-xl border border-border/50 bg-card/50 p-4">
-      <p className="text-[9px] uppercase tracking-widest text-muted-foreground/50 mb-1">
-        {label}
-      </p>
+    <div className="rounded-lg border border-border bg-card/72 p-4">
+      <p className="terminal-title mb-1">{label}</p>
       <p
-        className={`text-lg font-extrabold tabular-nums leading-tight ${
-          accent ? "text-transparent bg-clip-text bg-gradient-to-r from-violet-400 to-purple-400" : "text-foreground"
+        className={`num text-lg font-bold leading-tight ${
+          accent ? "text-primary" : "text-foreground"
         }`}
       >
         {value}
       </p>
       {sub && (
-        <p className="text-[10px] text-muted-foreground/50 mt-0.5 tabular-nums">
+        <p className="num text-[10px] text-muted-foreground/60 mt-0.5">
           {sub}
         </p>
       )}
@@ -1595,16 +1568,16 @@ function WalletButton({
     <button
       onClick={() => onConnect(wallet.uuid)}
       disabled={isConnecting}
-      className="group flex w-full items-center gap-3 rounded-xl border border-border/60 bg-card/80 px-4 py-3 text-left transition-all hover:border-violet-500/30 hover:bg-violet-500/[0.04] hover:shadow-[0_0_24px_rgba(139,92,246,0.06)] disabled:opacity-50 disabled:pointer-events-none"
+      className="group flex w-full items-center gap-3 rounded-lg border border-border bg-card/72 px-4 py-3 text-left transition-colors duration-150 hover:border-foreground/25 hover:bg-primary/[0.04] disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
     >
       <WalletIcon src={wallet.icon} name={wallet.name} size={36} />
       <div className="min-w-0 flex-1">
-        <p className="text-sm font-bold text-foreground group-hover:text-violet-300 transition-colors truncate">
+        <p className="text-sm font-bold text-foreground transition-colors truncate">
           {wallet.name}
         </p>
       </div>
       <svg
-        className="h-4 w-4 text-muted-foreground/30 group-hover:text-violet-400 transition-colors shrink-0"
+        className="h-4 w-4 text-muted-foreground/30 group-hover:text-foreground transition-colors shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
@@ -1626,16 +1599,16 @@ function GetPremiumBanner() {
   const { isPremium, premiumLoading, isConnected } = useWallet();
 
   return (
-    <div className={`rounded-xl border p-5 ${isPremium ? "border-emerald-500/20 bg-emerald-500/[0.03]" : "border-amber-500/20 bg-amber-500/[0.03]"}`}>
+    <div className={`rounded-lg border p-5 ${isPremium ? "border-success/20 bg-success/[0.03]" : "border-gold/20 bg-gold/[0.03]"}`}>
       <div className="flex items-start gap-4">
-        <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${isPremium ? "bg-emerald-500/10 ring-1 ring-emerald-500/25" : "bg-amber-500/10 ring-1 ring-amber-500/25"}`}>
+        <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full border ${isPremium ? "bg-success/10 border-success/25" : "bg-gold/10 border-gold/25"}`}>
           {isPremium ? (
-            <svg className="h-5 w-5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg className="h-5 w-5 text-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
               <polyline points="22 4 12 14.01 9 11.01" />
             </svg>
           ) : (
-            <svg className="h-5 w-5 text-amber-400" viewBox="0 0 24 24" fill="currentColor">
+            <svg className="h-5 w-5 text-gold" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 23c-4.97 0-9-3.58-9-8 0-3.07 2.1-6.13 4.5-8.25.34-.3.87-.05.87.41 0 1.58.89 3.07 2.13 3.84.2.12.45-.05.4-.28-.27-1.12-.2-2.36.3-3.72C12.07 4.63 14.2 2.44 16 1c.3-.24.74-.02.72.36-.1 1.88.42 3.72 1.53 5.14C19.88 8.56 21 10.86 21 13.5c0 5.28-4.03 9.5-9 9.5z" />
             </svg>
           )}
@@ -1644,12 +1617,12 @@ function GetPremiumBanner() {
           <div className="flex items-center gap-2.5">
             <h3 className="text-sm font-bold text-foreground">{isPremium ? "Premium Active" : "Get Premium"}</h3>
             {!isPremium && (
-              <span className="inline-flex items-center rounded-full bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-400 uppercase tracking-wide">
+              <span className="inline-flex h-6 items-center rounded border border-gold/25 bg-gold/10 px-2 font-mono text-[10px] text-gold">
                 Monthly
               </span>
             )}
             {isPremium && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-400 uppercase tracking-wide">
+              <span className="inline-flex h-6 items-center gap-1 rounded border border-success/25 bg-success/10 px-2 font-mono text-[10px] text-success">
                 Active
               </span>
             )}
@@ -1668,20 +1641,20 @@ function GetPremiumBanner() {
             <>
               <p className="mt-1 text-[11px] text-muted-foreground leading-relaxed">
                 Unlock all premium features for <span className="text-foreground/80">30 days</span> by sending{" "}
-                <span className="font-bold text-amber-300">4,000 ${premiumSymbol}</span> tokens
+                <span className="num font-bold text-gold">4,000 ${premiumSymbol}</span> tokens
                 from your connected wallet to the address below.
                 Renew each month to keep access. Premium status is checked automatically.
                 Please refresh the webpage 5 minutes after completion. Clear web cache and restart browser if needed.
                 A portion of ${premiumSymbol} received is permanently burned, and the rest is redistributed as staking rewards to the community.
               </p>
-              <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-white/[0.03] border border-white/[0.06] px-3 py-2">
-                <span className="text-[10px] text-muted-foreground/60 shrink-0 uppercase tracking-wider font-medium">Send to</span>
-                <code className="text-[11px] text-amber-300/90 font-mono truncate select-all">
+              <div className="mt-2.5 flex items-center gap-2 rounded bg-muted/40 border border-border/60 px-3 py-2">
+                <span className="terminal-title text-[9px] shrink-0">Send to</span>
+                <code className="text-[11px] text-gold font-mono truncate select-all">
                   Configure PREMIUM_RECIPIENT in .env
                 </code>
                 <button
                   type="button"
-                  className="shrink-0 rounded p-1 text-muted-foreground/50 hover:text-foreground hover:bg-white/[0.06] transition-colors"
+                  className="shrink-0 rounded p-1 text-muted-foreground/50 hover:text-foreground hover:bg-muted/50 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px"
                   title="Copy address"
                   onClick={() => {
                     navigator.clipboard.writeText("Configure PREMIUM_RECIPIENT in .env");
@@ -1697,27 +1670,27 @@ function GetPremiumBanner() {
           )}
           <div className="mt-3 flex flex-wrap items-center gap-2">
             {[
-              { label: "Live Feed", icon: <><circle cx="12" cy="12" r="10" /><path d="M2 12h20" /><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" /></>, color: "text-primary" },
-              { label: "Bridge Flows", icon: <><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></>, color: "text-violet-400" },
-              { label: "Nest Maps", icon: <><circle cx="12" cy="12" r="3" /><circle cx="6" cy="8" r="2" /><circle cx="18" cy="8" r="2" /><circle cx="8" cy="17" r="2" /><circle cx="16" cy="17" r="2" /></>, color: "text-cyan-400" },
-              { label: "Multi Chart", icon: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></>, color: "text-blue-400" },
-              { label: "Staking Bonus", icon: <><polyline points="22 7 13.5 15.5 8.5 10.5 2 17" /><polyline points="16 7 22 7 22 13" /></>, color: "text-emerald-400" },
-              { label: "Premium Airdrops", icon: <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />, color: "text-amber-400" },
-            ].map(({ label, icon, color }) => (
+              { label: "Live Feed", icon: <><circle cx="12" cy="12" r="10" /><path d="M2 12h20" /><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" /></> },
+              { label: "Bridge Flows", icon: <><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></> },
+              { label: "Nest Maps", icon: <><circle cx="12" cy="12" r="3" /><circle cx="6" cy="8" r="2" /><circle cx="18" cy="8" r="2" /><circle cx="8" cy="17" r="2" /><circle cx="16" cy="17" r="2" /></> },
+              { label: "Multi Chart", icon: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></> },
+              { label: "Staking Bonus", icon: <><polyline points="22 7 13.5 15.5 8.5 10.5 2 17" /><polyline points="16 7 22 7 22 13" /></> },
+              { label: "Premium Airdrops", icon: <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" /> },
+            ].map(({ label, icon }) => (
               <span
                 key={label}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] ${
+                className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[10px] ${
                   isPremium
-                    ? "bg-emerald-500/[0.06] border border-emerald-500/15 text-emerald-300/80"
-                    : "bg-white/[0.04] border border-white/[0.06] text-muted-foreground"
+                    ? "bg-success/[0.06] border-success/15 text-success"
+                    : "bg-card/60 border-border text-muted-foreground"
                 }`}
               >
                 {isPremium ? (
-                  <svg className="h-3 w-3 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <svg className="h-3 w-3 text-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                     <polyline points="20 6 9 17 4 12" />
                   </svg>
                 ) : (
-                  <svg className={`h-3 w-3 ${color}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <svg className="h-3 w-3 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     {icon}
                   </svg>
                 )}
@@ -1775,34 +1748,37 @@ export default function WalletClient() {
   /* --- Connected state --- */
   if (isConnected && address) {
     return (
-      <div className="mx-auto max-w-6xl px-4 py-8">
-        {/* -- Get Premium banner (always at top) -- */}
-        <div className="mb-6">
-          <GetPremiumBanner />
-        </div>
+      <div className="page-enter mx-auto max-w-6xl px-4 py-4">
+        {/* Page-header grammar (docs/AURORA.md → Navigation shell). Nestfolio
+            is a DESK surface — panels stay translucent; only the Holdings
+            table below sits on solid card. */}
+        <PageHeader breadcrumb={["Desk", "Nestfolio"]}>
+          <DensityToggle />
+        </PageHeader>
 
         {/* -- Top bar: wallet badge + disconnect -- */}
-        <div className="flex items-center justify-between">
+        <div className="mt-2 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-violet-500/10 ring-1 ring-violet-500/20">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border bg-card/72">
               {connectedWallet ? (
                 <WalletIcon src={connectedWallet.icon} name={connectedWallet.name} size={24} />
               ) : (
-                <WalletSvg className="h-5 w-5 text-violet-400" />
+                <WalletSvg className="h-5 w-5 text-primary" />
               )}
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-extrabold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-violet-400 to-purple-400">
+                <h1 className="text-xl font-semibold leading-tight text-foreground">
                   Nestfolio
                 </h1>
-                <span className="text-[8px] font-bold uppercase tracking-wider text-violet-400/70 border border-violet-500/30 bg-violet-500/10 rounded px-1.5 py-0.5">Beta</span>
+                <span className="inline-flex h-5 items-center rounded border border-border bg-card/60 px-1.5 font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground">
+                  Beta
+                </span>
               </div>
               <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="relative flex h-1.5 w-1.5">
-                  <span className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                  <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500" />
-                </span>
+                {/* Static egg-dot — nothing pulses; liveness is proven by
+                    data, never by decoration (docs/AURORA.md → Motion laws). */}
+                <span className="inline-flex h-1.5 w-1.5 rounded-full bg-success" />
                 <span className="text-[11px] text-muted-foreground">
                   {connectedWallet?.name ?? "Wallet"} connected
                 </span>
@@ -1811,18 +1787,21 @@ export default function WalletClient() {
           </div>
           <button
             onClick={disconnect}
-            className="rounded-lg border border-border/40 px-3 py-1.5 text-[11px] text-muted-foreground/60 transition-colors hover:text-red-400 hover:border-red-500/30 hover:bg-red-500/[0.04]"
+            className="h-8 rounded border border-destructive/40 px-3 text-[12px] font-semibold text-destructive transition-colors duration-150 hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
           >
             Disconnect
           </button>
         </div>
 
+        {/* -- Get Premium banner -- */}
+        <div className="mt-4">
+          <GetPremiumBanner />
+        </div>
+
         {/* -- Address bar -- */}
-        <div className="mt-4 rounded-xl border border-border/50 bg-card/50 px-4 py-2.5 flex items-center gap-2">
-          <span className="text-[9px] uppercase tracking-widest text-muted-foreground/50 shrink-0">
-            Address
-          </span>
-          <span className="text-[11px] font-mono font-semibold text-violet-300 truncate select-all">
+        <div className="mt-4 rounded-lg border border-border bg-card/72 px-4 py-2.5 flex items-center gap-2">
+          <span className="terminal-title text-[9px] shrink-0">Address</span>
+          <span className="text-[11px] font-mono font-semibold text-foreground truncate select-all">
             {address}
           </span>
           <CopyButton text={address} />
@@ -1833,26 +1812,22 @@ export default function WalletClient() {
 
         {/* -- Nest Tier (fees & rewards from $NEST holdings) -- */}
         <div className="mt-4">
-          <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest mb-3">
-            Nest Tier
-          </h2>
+          <h2 className="terminal-title mb-3 block">Nest Tier</h2>
           <NestTierWidget />
         </div>
 
         {/* -- Guild & Friends pointer — the management UI moved to /social,
               but a card stays in the old spot so users aren't stranded. -- */}
         <div className="mt-4">
-          <h2 className="text-[10px] font-semibold text-muted-foreground/60 uppercase tracking-widest mb-3">
-            Guild & Friends
-          </h2>
-          <div className="rounded-2xl border border-border bg-card/50 p-4 flex items-center justify-between gap-3">
+          <h2 className="terminal-title mb-3 block">Guild & Friends</h2>
+          <div className="rounded-lg border border-border bg-card/72 p-4 flex items-center justify-between gap-3">
             <p className="text-[11px] text-muted-foreground">
               Friends &amp; guilds moved to{" "}
               <span className="font-semibold text-foreground">Social</span>.
             </p>
             <Link
               href="/social"
-              className="shrink-0 rounded-lg bg-primary px-3 py-1.5 text-[11px] font-semibold text-primary-foreground"
+              className="inline-flex h-8 shrink-0 items-center rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
             >
               Open Social
             </Link>
@@ -1868,27 +1843,33 @@ export default function WalletClient() {
 
   /* --- Disconnected state --- */
   return (
-    <div className="mx-auto max-w-5xl px-4 py-8">
+    <div className="page-enter mx-auto max-w-5xl px-4 py-4">
+      {/* Page-header grammar — no density toggle here: no tables render
+          disconnected ("every control is real or absent"). */}
+      <PageHeader breadcrumb={["Desk", "Nestfolio"]} />
+
       {/* -- Get Premium banner -- */}
-      <div className="mb-6">
+      <div className="mt-2 mb-6">
         <GetPremiumBanner />
       </div>
 
       {/* -- Main hero card -- */}
-      <div className="rounded-2xl border border-violet-500/15 bg-gradient-to-b from-violet-500/[0.04] to-transparent overflow-hidden">
+      <div className="rounded-lg border border-border bg-card/60 overflow-hidden">
         <div className="grid grid-cols-1 lg:grid-cols-5">
           {/* -- Left column: Hero + features -- */}
           <div className="lg:col-span-3 p-8 lg:pr-0 flex flex-col">
             <div className="flex items-center gap-3 mb-4">
-              <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-violet-500/10 ring-1 ring-violet-500/25 shadow-[0_0_30px_rgba(139,92,246,0.08)]">
-                <WalletSvg className="h-6 w-6 text-violet-400 drop-shadow-[0_0_6px_rgba(139,92,246,0.5)]" />
+              <div className="flex h-12 w-12 items-center justify-center rounded-lg border border-primary/25 bg-primary/10">
+                <WalletSvg className="h-6 w-6 text-primary" />
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <h1 className="text-2xl font-extrabold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-violet-400 to-purple-400">
+                  <h1 className="text-xl font-semibold leading-tight text-foreground">
                     Nestfolio
                   </h1>
-                  <span className="text-[8px] font-bold uppercase tracking-wider text-violet-400/70 border border-violet-500/30 bg-violet-500/10 rounded px-1.5 py-0.5">Beta</span>
+                  <span className="inline-flex h-5 items-center rounded border border-border bg-card/60 px-1.5 font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground">
+                    Beta
+                  </span>
                 </div>
                 <p className="text-[11px] text-muted-foreground/60">Robinhood Chain Nestfolio Tracker</p>
               </div>
@@ -1904,9 +1885,9 @@ export default function WalletClient() {
               {FEATURES.map((f) => (
                 <div
                   key={f.title}
-                  className="group rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 text-left transition-colors hover:border-violet-500/20 hover:bg-violet-500/[0.03]"
+                  className="group rounded-lg border border-border/60 bg-card/40 p-4 text-left transition-colors duration-150 hover:border-foreground/25 hover:bg-primary/[0.03]"
                 >
-                  <div className="mb-2.5 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-violet-500/10 text-violet-400 group-hover:bg-violet-500/15 transition-colors">
+                  <div className="mb-2.5 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-primary/10 text-primary transition-colors">
                     {f.icon}
                   </div>
                   <h3 className="text-[12px] font-bold text-foreground">{f.title}</h3>
@@ -1918,7 +1899,7 @@ export default function WalletClient() {
             </div>
 
             {/* Fine print */}
-            <div className="mt-5 flex items-start gap-2 rounded-lg bg-white/[0.02] border border-white/[0.04] px-3 py-2.5">
+            <div className="mt-5 flex items-start gap-2 rounded bg-muted/30 border border-border/60 px-3 py-2.5">
               <svg className="h-3.5 w-3.5 shrink-0 text-muted-foreground/40 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
               </svg>
@@ -1929,10 +1910,8 @@ export default function WalletClient() {
           </div>
 
           {/* -- Right column: Connect panel -- */}
-          <div className="lg:col-span-2 p-6 lg:p-8 lg:border-l border-t lg:border-t-0 border-white/[0.06] flex flex-col">
-            <p className="text-[10px] uppercase tracking-widest text-muted-foreground/50 font-semibold mb-4">
-              Connect Wallet
-            </p>
+          <div className="lg:col-span-2 p-6 lg:p-8 lg:border-l border-t lg:border-t-0 border-border/60 flex flex-col">
+            <p className="terminal-title mb-4">Connect Wallet</p>
 
             {/* Wallet list or empty state */}
             <div className="flex-1">
@@ -1953,9 +1932,9 @@ export default function WalletClient() {
                   </div>
                 </>
               ) : (
-                <div className="rounded-xl border border-dashed border-violet-500/20 bg-violet-500/[0.03] p-5 text-center">
-                  <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-violet-500/10 ring-1 ring-violet-500/20">
-                    <svg className="h-5 w-5 text-violet-400/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <div className="rounded-lg border border-dashed border-border p-5 text-center">
+                  <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-primary/20 bg-primary/10">
+                    <svg className="h-5 w-5 text-primary/70" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M20 21v-2a4 4 0 0 0-3-3.87" />
                       <path d="M4 21v-2a4 4 0 0 1 3-3.87" />
                       <circle cx="12" cy="7" r="4" />
@@ -1973,7 +1952,7 @@ export default function WalletClient() {
 
             {/* Connecting spinner */}
             {isConnecting && (
-              <div className="mt-4 flex items-center justify-center gap-2 text-[11px] text-violet-300 rounded-lg bg-violet-500/[0.06] border border-violet-500/20 px-3 py-2.5">
+              <div className="mt-4 flex items-center justify-center gap-2 text-[11px] text-foreground rounded border border-primary/25 bg-primary/[0.06] px-3 py-2.5">
                 <svg className="h-3.5 w-3.5 motion-safe:animate-spin" viewBox="0 0 24 24" fill="none">
                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
@@ -1984,16 +1963,14 @@ export default function WalletClient() {
 
             {/* Error */}
             {error && (
-              <div className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-[11px] text-red-300">
+              <div className="mt-4 rounded border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-[11px] text-destructive">
                 {error}
               </div>
             )}
 
             {/* Supported wallets */}
-            <div className="mt-4 pt-4 border-t border-white/[0.06]">
-              <p className="text-[9px] uppercase tracking-widest text-muted-foreground/40 font-medium mb-2.5">
-                Supported Wallets
-              </p>
+            <div className="mt-4 pt-4 border-t border-border/60">
+              <p className="terminal-title text-[9px] mb-2.5">Supported Wallets</p>
               <div className="flex flex-wrap gap-1.5">
                 {[
                   { name: "MetaMask", href: "https://metamask.io" },
@@ -2008,7 +1985,7 @@ export default function WalletClient() {
                     href={w.href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="rounded-md border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 text-[10px] text-muted-foreground/60 transition-colors hover:text-violet-300 hover:border-violet-500/25 hover:bg-violet-500/[0.04]"
+                    className="rounded border border-border/60 bg-card/40 px-2.5 py-1.5 text-[10px] text-muted-foreground/60 transition-colors duration-150 hover:text-foreground hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   >
                     {w.name}
                   </a>

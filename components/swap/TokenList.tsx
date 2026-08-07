@@ -19,6 +19,12 @@ export function tokenChoiceKey(t: TokenChoice): string {
   return `${t.chainId}:${t.address.toLowerCase()}`;
 }
 
+/**
+ * One selectable row on the list grammar (docs/AURORA.md → Component
+ * grammar): hover = bg-primary/[0.06]; the selected row = bg-primary/[0.10]
+ * + the inset heat edge; balances are right-aligned mono (.num). Symbol is
+ * Satoshi 600, the pair meta muted.
+ */
 function TokenRow({
   token,
   balance,
@@ -38,8 +44,8 @@ function TokenRow({
       type="button"
       onClick={() => onSelect(token)}
       className={cn(
-        "flex w-full items-center gap-3 rounded-md px-2 py-2.5 text-left transition-colors hover:bg-muted focus:outline-none focus:ring-2 focus:ring-ring/40",
-        selected && "bg-muted"
+        "flex w-full items-center gap-3 rounded px-2 py-2.5 text-left transition-colors duration-150 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50",
+        selected && "heat-edge-primary bg-primary/[0.10]"
       )}
     >
       <TokenLogoWithChainBadge
@@ -57,11 +63,11 @@ function TokenRow({
       </span>
       {balance !== undefined && balance > 0 ? (
         <span className="flex shrink-0 flex-col items-end">
-          <span className="text-[13px] font-medium tabular-nums text-foreground">
+          <span className="num text-right text-[12px] font-medium text-foreground">
             {formatBalanceDisplay(balance)}
           </span>
           {usd ? (
-            <span className="text-[11px] tabular-nums text-muted-foreground">{usd}</span>
+            <span className="num text-right text-[11px] text-muted-foreground">{usd}</span>
           ) : null}
         </span>
       ) : null}
@@ -87,14 +93,17 @@ export function TokenList({
   loading?: boolean;
 }) {
   if (loading) {
+    // Geometry-matched skeleton rows (identity slots only — numeric slots
+    // would get em-dashes, but these rows carry none). The .skeleton class
+    // is the single sanctioned two-step breathe; no shimmer, no pulse.
     return (
       <div className="space-y-1 py-1">
         {[0, 1, 2, 3, 4].map((i) => (
           <div key={i} className="flex items-center gap-3 px-2 py-2.5">
-            <div className="h-9 w-9 motion-safe:animate-pulse rounded-full bg-muted" />
+            <div className="skeleton h-9 w-9 rounded-full" />
             <div className="flex-1 space-y-1.5">
-              <div className="h-3 w-20 motion-safe:animate-pulse rounded bg-muted" />
-              <div className="h-2.5 w-32 motion-safe:animate-pulse rounded bg-muted/70" />
+              <div className="skeleton h-3 w-20 rounded" />
+              <div className="skeleton h-2.5 w-32 rounded" />
             </div>
           </div>
         ))}

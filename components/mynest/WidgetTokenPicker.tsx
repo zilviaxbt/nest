@@ -48,12 +48,15 @@ export function WidgetTokenPicker({
   currentSymbol,
   currentImage,
   onSelect,
+  compact = false,
 }: {
   pools: Pool[];
   value: string;
   currentSymbol: string;
   currentImage?: string | null;
   onSelect: (token: WidgetTokenOption) => void;
+  /** Slim trigger that fits the h-7 WidgetFrame title bar. */
+  compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -142,10 +145,13 @@ export function WidgetTokenPicker({
   const menu =
     open && mounted && pos
       ? createPortal(
+          // L2 popover grammar: SOLID bg-popover, 1px hairline, no shadow —
+          // light comes from lightness. Enter per the motion table (120ms
+          // nest-out, opacity-only under reduce).
           <div
             ref={menuRef}
             role="listbox"
-            className="fixed z-[200] w-72 overflow-hidden rounded-xl border border-border/60 bg-card shadow-2xl shadow-black/40"
+            className="animate-dropdown-in fixed z-[200] w-72 overflow-hidden rounded border border-border bg-popover"
             style={{ top: pos.top, left: pos.left, maxHeight: pos.maxHeight }}
           >
             <div className="border-b border-border/40 p-2.5">
@@ -154,7 +160,7 @@ export function WidgetTokenPicker({
                 placeholder="Search name or paste address"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="w-full rounded-lg border border-border bg-background/60 px-3 py-2 text-xs placeholder:text-muted-foreground/50 focus:border-primary/50 focus:outline-none"
+                className="w-full rounded border border-border bg-input px-3 py-2 text-xs placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
                 autoFocus
               />
             </div>
@@ -179,15 +185,15 @@ export function WidgetTokenPicker({
                         setOpen(false);
                         setSearch("");
                       }}
-                      className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-muted ${
-                        selected ? "bg-muted" : ""
+                      className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors duration-150 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 ${
+                        selected ? "bg-primary/[0.10]" : ""
                       }`}
                     >
                       {img ? (
                         // eslint-disable-next-line @next/next/no-img-element
                         <img src={img} alt={t.symbol} width={26} height={26} className="rounded-full" />
                       ) : (
-                        <span className="flex h-[26px] w-[26px] items-center justify-center rounded-full bg-white/10 text-[9px] font-bold text-muted-foreground">
+                        <span className="flex h-[26px] w-[26px] items-center justify-center rounded-full bg-muted text-[9px] font-bold text-muted-foreground">
                           {t.symbol.slice(0, 2)}
                         </span>
                       )}
@@ -208,20 +214,34 @@ export function WidgetTokenPicker({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="rgl-no-drag flex items-center gap-2 rounded-full border border-border bg-muted/40 py-1 pl-1 pr-2.5 text-sm font-semibold text-foreground transition-colors hover:border-primary/40 hover:bg-muted"
+        className={`rgl-no-drag flex items-center font-semibold text-foreground transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+          compact
+            ? "gap-1.5 rounded-full border border-border bg-muted/40 py-0.5 pl-0.5 pr-2 text-[11px] hover:border-foreground/25 hover:bg-muted"
+            : "gap-2 rounded-full border border-border bg-muted/40 py-1 pl-1 pr-2.5 text-sm hover:border-foreground/25 hover:bg-muted"
+        }`}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
         {currentImage ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={currentImage} alt={currentSymbol} width={24} height={24} className="rounded-full" />
+          <img
+            src={currentImage}
+            alt={currentSymbol}
+            width={compact ? 16 : 24}
+            height={compact ? 16 : 24}
+            className="rounded-full"
+          />
         ) : (
-          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/10 text-[9px] font-bold text-muted-foreground">
+          <span
+            className={`flex items-center justify-center rounded-full bg-muted font-bold text-muted-foreground ${
+              compact ? "h-4 w-4 text-[8px]" : "h-6 w-6 text-[9px]"
+            }`}
+          >
             {currentSymbol.slice(0, 2)}
           </span>
         )}
         <span className="max-w-[120px] truncate">{currentSymbol}</span>
-        <ChevronDown className="h-4 w-4 text-muted-foreground" />
+        <ChevronDown className={compact ? "h-3 w-3 text-muted-foreground" : "h-4 w-4 text-muted-foreground"} />
       </button>
       {menu}
     </>

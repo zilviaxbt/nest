@@ -23,6 +23,18 @@ import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 
 type Tab = "positions" | "pools";
 
+/** Silent background refresh cadence for the /api/defi-pools feed. */
+const POOLS_REFRESH_MS = 60_000;
+
+/** Epoch ms of the widget's last successful /api/defi-pools payload (module
+ * stamp — docs/AURORA.md → trust chrome). Read by the WidgetFrame data-age
+ * tick via getter, so the stamp survives remounts and needs no re-render. */
+let defiPoolsLastFetchMs: number | null = null;
+
+export function getDefiPoolsLastFetch(): number | null {
+  return defiPoolsLastFetchMs;
+}
+
 function pairLabel(pool: DefiPoolDto): string {
   const reversed = shouldReversePair(pool.token0, pool.token1);
   const a = reversed ? pool.token1 : pool.token0;
@@ -111,20 +123,31 @@ export function LiquidityWidget() {
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    const load = async () => {
       try {
         const res = await fetch("/api/defi-pools");
         if (res.ok) {
           const data = await res.json();
-          if (!cancelled && Array.isArray(data)) setPools(data);
+          if (Array.isArray(data)) {
+            defiPoolsLastFetchMs = Date.now();
+            if (!cancelled) setPools(data);
+          }
         }
       } catch {
-        /* ignore */
+        /* keep showing the last payload; the data-age tick reports the gap */
       }
       if (!cancelled) setLoading(false);
-    })();
+    };
+    void load();
+    // Silent background refresh so the feed (and its data-age tick) stays
+    // live; rows snap in place — no skeleton after first paint.
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void load();
+    }, POOLS_REFRESH_MS);
     return () => {
       cancelled = true;
+      window.clearInterval(id);
     };
   }, []);
 
@@ -213,29 +236,29 @@ export function LiquidityWidget() {
                 role="tab"
                 aria-selected={tab === t.id}
                 onClick={() => setTab(t.id)}
-                className={`rounded-sm border px-2 py-0.5 font-mono text-[10px] uppercase tracking-widest transition-colors ${
+                className={`rounded-sm border px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                   tab === t.id
-                    ? "border-primary/50 bg-primary/5 text-primary"
-                    : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                    ? "border-primary/50 bg-primary/[0.06] text-primary"
+                    : "border-border text-muted-foreground hover:border-foreground/25 hover:text-foreground"
                 }`}
               >
                 {t.label}
-                {t.id === "positions" && openPositions.length > 0
-                  ? ` ${openPositions.length}`
-                  : ""}
+                {t.id === "positions" && openPositions.length > 0 ? (
+                  <span className="num"> {openPositions.length}</span>
+                ) : null}
               </button>
             ))}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <Link
               href="/defi"
-              className="rgl-no-drag rounded-sm border border-primary/40 px-2 py-0.5 font-mono text-[10px] uppercase tracking-widest text-primary transition-colors hover:bg-primary/10"
+              className="rgl-no-drag rounded-sm border border-primary/40 px-2 py-0.5 text-[11px] font-medium text-primary transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 hover:bg-primary/10"
             >
               + New
             </Link>
             <Link
               href="/defi"
-              className="rgl-no-drag font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:text-primary"
+              className="rgl-no-drag text-[11px] font-medium text-muted-foreground transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 hover:text-foreground"
             >
               Open →
             </Link>
@@ -253,7 +276,7 @@ export function LiquidityWidget() {
                 <button
                   type="button"
                   onClick={() => setWalletOpen(true)}
-                  className="rgl-no-drag rounded-md bg-primary px-3.5 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-widest text-primary-foreground hover:bg-primary/90"
+                  className="rgl-no-drag inline-flex h-8 items-center rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
                 >
                   Connect wallet
                 </button>
@@ -266,7 +289,7 @@ export function LiquidityWidget() {
                 <button
                   type="button"
                   onClick={() => setTab("pools")}
-                  className="rgl-no-drag rounded-md border border-border px-3.5 py-1.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                  className="rgl-no-drag inline-flex h-8 items-center rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
                 >
                   Explore pools
                 </button>
@@ -295,7 +318,7 @@ export function LiquidityWidget() {
                       <span className="hidden shrink-0 text-[10px] text-muted-foreground sm:inline">
                         v3 · {formatFeePercent(pos.fee)} · #{pos.tokenId.toString()}
                       </span>
-                      <span className="shrink-0 rounded-sm border border-border px-1.5 py-0.5 text-[9px] uppercase tracking-widest text-muted-foreground transition-colors group-hover:text-foreground">
+                      <span className="shrink-0 rounded-sm border border-border px-1.5 py-0.5 font-sans text-[10px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
                         Manage
                       </span>
                     </button>
@@ -306,10 +329,7 @@ export function LiquidityWidget() {
           ) : loading ? (
             <div>
               {Array.from({ length: 6 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="mb-1 h-6 motion-safe:animate-pulse rounded-sm bg-muted/25"
-                />
+                <div key={i} className="skeleton mb-1 h-6 rounded-sm" />
               ))}
             </div>
           ) : topPools.length === 0 ? (
@@ -348,7 +368,7 @@ export function LiquidityWidget() {
                   <button
                     type="button"
                     onClick={() => setActive(pool)}
-                    className="rgl-no-drag shrink-0 rounded-sm border border-primary/40 px-1.5 py-0.5 text-[9px] uppercase tracking-widest text-primary transition-colors hover:bg-primary/10"
+                    className="rgl-no-drag shrink-0 rounded-sm border border-primary/40 px-1.5 py-0.5 font-sans text-[10px] font-medium text-primary transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 hover:bg-primary/10"
                   >
                     Add
                   </button>

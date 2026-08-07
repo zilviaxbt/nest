@@ -1,9 +1,13 @@
 "use client";
 
 import { Loader2 } from "lucide-react";
-import { cn } from "@/lib/utils";
 
-/** Full-width primary action button with prominent, high-contrast styling. */
+/**
+ * Full-width primary action per the button grammar (docs/AURORA.md →
+ * Component grammar): lg size (h-11, 14px Satoshi 600), sentence case —
+ * uppercase never on buttons. Loading keeps the label with a 14px spinner in
+ * the icon slot; width stays locked (w-full).
+ */
 export function SwapPrimaryButton({
   label,
   disabled,
@@ -20,14 +24,11 @@ export function SwapPrimaryButton({
       type="button"
       onClick={onClick}
       disabled={disabled || loading}
-      className={cn(
-        "flex w-full items-center justify-center gap-2 rounded-md px-4 py-3.5 font-mono text-[12px] font-bold uppercase tracking-widest transition-colors focus:outline-none focus:ring-2 focus:ring-ring/60",
-        disabled || loading
-          ? "cursor-not-allowed bg-muted text-muted-foreground"
-          : "bg-primary text-primary-foreground hover:bg-primary/90"
-      )}
+      className="flex h-11 w-full items-center justify-center gap-2 rounded bg-primary px-6 font-sans text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
     >
-      {loading ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : null}
+      {loading ? (
+        <Loader2 aria-hidden className="h-3.5 w-3.5 motion-safe:animate-spin" />
+      ) : null}
       {label}
     </button>
   );

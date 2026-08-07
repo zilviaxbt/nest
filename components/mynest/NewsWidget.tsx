@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, Newspaper } from "lucide-react";
 import { formatTimeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { WidgetDataAge } from "./WidgetDataAge";
+import { WidgetGrip } from "./WidgetFrame";
 
 interface NewsItem {
   id: string;
@@ -17,20 +19,32 @@ interface NewsItem {
 
 const ROTATE_MS = 6000;
 const REFRESH_MS = 5 * 60_000;
+/** Two missed 5m refreshes (plus slack) read as stale. */
+const NEWS_FRESH_BUDGET_MS = 12 * 60_000;
 
-/** Per-category chip tint. Falls back to a neutral style for unknowns. */
+/** Epoch ms of the last successful /api/news payload (module stamp — the
+ * widget's data-age tick reads it via getter; docs/AURORA.md → trust chrome). */
+let newsLastFetchMs: number | null = null;
+
+export function getNewsLastFetch(): number | null {
+  return newsLastFetchMs;
+}
+
+/** Per-category chip tint on the non-semantic chart ramp (tokens-only law —
+ * categories are identity, not direction, so the series palette is the
+ * sanctioned source; themes re-tint them automatically). */
 function categoryClass(category: string): string {
   switch (category) {
     case "Crypto":
       return "bg-primary/10 text-primary border-primary/25";
     case "Web3":
-      return "bg-purple-500/10 text-purple-300 border-purple-500/25";
+      return "bg-chart-4/10 text-chart-4 border-chart-4/25";
     case "DeFi":
-      return "bg-emerald-500/10 text-emerald-300 border-emerald-500/25";
+      return "bg-chart-2/10 text-chart-2 border-chart-2/25";
     case "Bitcoin":
-      return "bg-orange-500/10 text-orange-300 border-orange-500/25";
+      return "bg-chart-5/10 text-chart-5 border-chart-5/25";
     case "X":
-      return "bg-sky-500/10 text-sky-300 border-sky-500/25";
+      return "bg-chart-3/10 text-chart-3 border-chart-3/25";
     default:
       return "bg-muted/50 text-muted-foreground border-border/60";
   }
@@ -52,6 +66,7 @@ export function NewsWidget() {
       }
       const data = (await res.json()) as unknown;
       if (Array.isArray(data)) {
+        newsLastFetchMs = Date.now();
         setItems(data as NewsItem[]);
         setFailed(data.length === 0);
       }
@@ -87,16 +102,21 @@ export function NewsWidget() {
 
   return (
     <section
-      className="flex h-full w-full items-center gap-3 overflow-hidden rounded-lg border border-border bg-card/75 px-3 sm:px-4"
+      className="flex h-full w-full items-center gap-3 overflow-hidden rounded-lg border border-border bg-card/72 px-3 sm:px-4"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
     >
-      {/* Live label */}
+      {/* Widget chrome: grip (arrange mode only) + mono title + data-age tick.
+          The strip IS this widget's title bar — it keeps its one-row frame. */}
       <div className="flex shrink-0 items-center gap-2 pr-3">
+        <WidgetGrip />
         <Newspaper className="h-4 w-4 text-primary" />
-        <span className="hidden font-mono text-[10px] uppercase tracking-widest text-muted-foreground sm:inline">
-          News
-        </span>
+        <span className="terminal-title hidden sm:inline">News</span>
+        <WidgetDataAge
+          getLastUpdated={getNewsLastFetch}
+          budgetMs={NEWS_FRESH_BUDGET_MS}
+          label="news feed"
+        />
       </div>
 
       <div className="h-6 w-px shrink-0 bg-border/60" />
@@ -105,8 +125,8 @@ export function NewsWidget() {
       <div className="min-w-0 flex-1">
         {loading ? (
           <div className="flex items-center gap-2">
-            <span className="h-4 w-16 motion-safe:animate-pulse rounded bg-muted/60" />
-            <span className="h-4 w-2/3 motion-safe:animate-pulse rounded bg-muted/40" />
+            <span className="skeleton h-4 w-16 rounded" />
+            <span className="skeleton h-4 w-2/3 rounded" />
           </div>
         ) : current ? (
           <a
