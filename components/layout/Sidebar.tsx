@@ -271,6 +271,37 @@ function setSidebarWidthVar(pinned: boolean) {
   );
 }
 
+/**
+ * The Nest badge, pinned to the shell's top-left corner above the expand
+ * control (owner placement, 2026-08-07). It rides the SAME row geometry as
+ * every nav item — mx-2 + px-2 + a 16px icon slot — so the mark's center
+ * lands on the rail's 24px axis in both rail and expanded modes; the badge
+ * simply overflows that slot symmetrically. Rendered in the pre-mount shell
+ * too (static markup, no state) so the corner never pops in.
+ */
+function RailBrand() {
+  return (
+    <Link
+      href="/"
+      title="Nest home"
+      aria-label="Nest home"
+      className="mx-2 flex h-8 shrink-0 items-center rounded px-2 transition-opacity duration-150 hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+    >
+      <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+        {/* eslint-disable-next-line @next/next/no-img-element -- local static
+            badge; the optimizer buys nothing for a 28px chrome asset */}
+        <img
+          src="/brand/nest-mark-64.png"
+          alt="Nest"
+          width={28}
+          height={28}
+          className="h-7 w-7 max-w-none shrink-0 rounded-full"
+        />
+      </span>
+    </Link>
+  );
+}
+
 function ChevronsIcon({ direction }: { direction: "left" | "right" }) {
   return (
     <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -373,7 +404,9 @@ export function Sidebar() {
   // Avoid hydration mismatch — render a static shell on the server
   if (!mounted) {
     return (
-      <aside className="fixed left-0 top-0 z-40 hidden md:flex h-screen w-12 flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 overflow-x-hidden overflow-y-auto scrollbar-none" />
+      <aside className="fixed left-0 top-0 z-40 hidden md:flex h-screen w-12 flex-col border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-3 gap-1 overflow-x-hidden overflow-y-auto scrollbar-none">
+        <RailBrand />
+      </aside>
     );
   }
 
@@ -393,6 +426,8 @@ export function Sidebar() {
         expanded ? "w-52" : "w-12"
       }`}
     >
+      <RailBrand />
+
       <button
         type="button"
         onClick={() => setPinned((value) => !value)}

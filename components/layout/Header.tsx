@@ -421,15 +421,20 @@ export function Header() {
 
   return (
     <>
-      <header className="sticky top-0 z-30 grid h-12 grid-cols-[1fr_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3">
-        {/* Temporary Nest badge (owner asset, 2026-08-07) leading the zone
-            breadcrumb. The bowl-only-in-absence law governs the bowl GLYPH;
-            this is the owner's logo, sanctioned header chrome. */}
+      {/* Below md the first track is `auto`, not `1fr`: an fr track collapses
+          to 0 under pressure and the badge would overflow it into the palette
+          trigger. ≥md the badge is gone and the original 1fr balance returns. */}
+      <header className="sticky top-0 z-30 grid h-12 grid-cols-[auto_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3 md:grid-cols-[1fr_minmax(0,28rem)_1fr]">
+        {/* Temporary Nest badge (owner asset, 2026-08-07). The corner mark
+            lives at the top of the rail (Sidebar → RailBrand); the rail is
+            hidden below md, so the header carries the badge there — one mark
+            on screen at every width, always in the top-left corner. The
+            bowl-only-in-absence law governs the bowl GLYPH, not this logo. */}
         <div className="flex min-w-0 items-center gap-2.5">
           <Link
             href="/"
             aria-label="Nest home"
-            className="shrink-0 transition-opacity hover:opacity-85"
+            className="shrink-0 transition-opacity hover:opacity-85 md:hidden"
           >
             {/* eslint-disable-next-line @next/next/no-img-element -- local
                 static badge; avoids the optimizer for a 28px chrome asset */}
