@@ -75,7 +75,7 @@ export function ProfileDirectory({
             // anchors sit above that overlay (relative z-10) so both work.
             <div
               key={profile.address}
-              className="relative flex flex-col rounded-xl border border-border bg-muted/20 p-3 transition-colors hover:border-primary/40 hover:bg-muted/40"
+              className="relative flex flex-col rounded border border-border bg-card/60 p-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-primary/[0.06]"
             >
               <Link
                 href={`/explorer/address/${profile.address}`}
@@ -108,14 +108,14 @@ export function ProfileDirectory({
         })}
       </div>
 
-      {error ? <p className="text-center text-[11px] text-red-400">{error}</p> : null}
+      {error ? <p className="text-center text-[11px] text-destructive">{error}</p> : null}
 
       {items.length < total ? (
         <button
           type="button"
           onClick={() => void showMore()}
           disabled={loadingMore}
-          className="mx-auto flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-[11px] font-semibold text-foreground transition-colors hover:bg-muted/50 disabled:opacity-50"
+          className="mx-auto flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
         >
           {loadingMore ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : null}
           Show more

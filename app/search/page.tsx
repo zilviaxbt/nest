@@ -4,6 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import { PageHeader } from "@/components/layout/PageHeader";
 import { PairTable } from "@/components/pairs/PairTable";
 import { tokenAvatarHue, tokenAvatarLetter } from "@/lib/format";
 import { sortPools, type PoolSortBy } from "@/lib/sort-pools";
@@ -15,10 +16,11 @@ import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
    Helpers
    ═══════════════════════════════════════════════════════ */
 
+/** Mono middle-ellipsis truncation (docs/AURORA.md → Typography). */
 function shortAddr(addr: string | null | undefined, head = 6, tail = 4): string {
   if (!addr) return "";
-  if (addr.length <= head + tail + 3) return addr;
-  return `${addr.slice(0, head)}...${addr.slice(-tail)}`;
+  if (addr.length <= head + tail + 1) return addr;
+  return `${addr.slice(0, head)}…${addr.slice(-tail)}`;
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -202,40 +204,40 @@ function TokenResultRow({
       href={href}
       className="block group"
     >
-      <div className="flex items-center gap-3 px-3 py-2.5 rounded-lg transition-all duration-150 hover:bg-primary/[0.04]">
+      <div className="flex items-center gap-3 rounded px-3 py-2.5 transition-colors duration-150 hover:bg-primary/[0.06]">
         <TokenAvatar name={name} image={tokenImage} size={32} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <span className="font-semibold text-sm text-foreground group-hover:text-primary transition-colors">
+            <span className="text-sm font-semibold text-foreground">
               {name}
             </span>
             {ticker && (
-              <span className="text-[10px] px-1.5 py-[1px] rounded bg-white/[0.06] text-muted-foreground/60 shrink-0 uppercase">
+              <span className="shrink-0 rounded border border-border bg-card/60 px-1.5 py-[1px] font-mono text-[10px] text-muted-foreground">
                 ${ticker}
               </span>
             )}
             {bestPair && (
-              <span className="text-[10px] px-1.5 py-[1px] rounded bg-primary/10 text-primary/70 shrink-0 hidden sm:inline">
+              <span className="hidden shrink-0 rounded border border-primary/25 bg-primary/10 px-1.5 py-[1px] font-mono text-[10px] text-primary sm:inline">
                 {pairSymbol0} / {pairSymbol1}
               </span>
             )}
           </div>
           {token.asset_address && (
-            <p className="text-[10px] font-mono text-muted-foreground/35 mt-0.5">
+            <p className="mt-0.5 font-mono text-[10px] text-muted-foreground/70">
               {shortAddr(token.asset_address, 8, 6)}
             </p>
           )}
         </div>
 
         {token.holders != null && (
-          <div className="text-right shrink-0 hidden sm:block">
-            <p className="text-[9px] text-muted-foreground/35 uppercase tracking-wider">Holders</p>
-            <p className="text-[11px] font-medium tabular-nums">{token.holders.toLocaleString()}</p>
+          <div className="hidden shrink-0 text-right sm:block">
+            <p className="terminal-title text-[9px]">Holders</p>
+            <p className="num text-[11px] font-medium">{token.holders.toLocaleString()}</p>
           </div>
         )}
 
         <svg
-          className="h-3.5 w-3.5 text-muted-foreground/15 group-hover:text-primary/40 transition-colors shrink-0"
+          className="h-3.5 w-3.5 shrink-0 text-muted-foreground/25 transition-colors group-hover:text-primary/40"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -309,23 +311,21 @@ function SearchResults() {
   }, [tokens, pools]);
   const tokenImageInfo = useTokenImages(allImageAssetIds);
 
-  /* ─── Empty state ─── */
+  /* ─── Empty state (no query yet) ─── */
   if (!q.trim()) {
     return (
-      <div className="flex flex-col items-center justify-center py-20 space-y-4">
-        <div className="h-14 w-14 rounded-full bg-primary/10 flex items-center justify-center">
-          <svg className="h-6 w-6 text-primary/50" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-            <circle cx="11" cy="11" r="8" />
-            <path d="M21 21l-4.35-4.35" />
-          </svg>
-        </div>
-        <div className="text-center space-y-1">
+      <div className="flex flex-col items-center justify-center space-y-3 py-20 text-center">
+        <svg className="h-6 w-6 text-muted-foreground/50" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
+          <circle cx="11" cy="11" r="8" />
+          <path d="M21 21l-4.35-4.35" />
+        </svg>
+        <div className="space-y-1">
           <p className="text-sm text-muted-foreground">
             Search for tokens and pools on Robinhood Chain
           </p>
-          <p className="text-xs text-muted-foreground/40">
+          <p className="text-xs text-muted-foreground/70">
             Try a ticker like{" "}
-            <span className="text-primary/60 font-medium">$NEST</span>, a token
+            <span className="font-mono font-medium text-primary">$NEST</span>, a token
             name, or a contract address
           </p>
         </div>
@@ -333,12 +333,12 @@ function SearchResults() {
     );
   }
 
-  /* ─── Loading ─── */
+  /* ─── Loading — geometry-matched skeletons, no pulse (Motion table) ─── */
   if (loading) {
     return (
       <div className="space-y-1">
         {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className="h-7 motion-safe:animate-pulse rounded bg-muted/30" />
+          <div key={i} className="skeleton h-7 rounded" />
         ))}
       </div>
     );
@@ -353,8 +353,8 @@ function SearchResults() {
     <div className="space-y-6">
       {/* Result count */}
       {!noResults && (
-        <p className="text-[11px] text-muted-foreground/50">
-          {totalResults} result{totalResults !== 1 ? "s" : ""} for &ldquo;
+        <p className="text-[11px] text-muted-foreground">
+          <span className="num">{totalResults}</span> result{totalResults !== 1 ? "s" : ""} for &ldquo;
           <span className="text-foreground/70">{q}</span>&rdquo;
         </p>
       )}
@@ -362,11 +362,9 @@ function SearchResults() {
       {/* ─── Tokens ─── */}
       {hasTokens && (
         <section>
-          <div className="flex items-center gap-2 mb-1.5">
-            <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
-              Tokens
-            </h2>
-            <span className="text-[10px] text-muted-foreground/40">
+          <div className="mb-1.5 flex items-center gap-2">
+            <h2 className="terminal-title">Tokens</h2>
+            <span className="num text-[10px] text-muted-foreground/70">
               {tokens.length}
             </span>
           </div>
@@ -389,26 +387,24 @@ function SearchResults() {
         <section>
           <div className="space-y-2">
             <div className="flex items-center gap-2">
-              <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">
-                Pools
-              </h2>
-              <div className="flex items-center gap-1 ml-2">
+              <h2 className="terminal-title">Pools</h2>
+              <div className="ml-2 flex items-center gap-0.5 rounded border border-border p-0.5">
                 {SORT_OPTIONS.map(({ key, label }) => (
                   <button
                     key={key}
                     type="button"
                     onClick={() => setSortBy(key)}
-                    className={`rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    className={`h-6 rounded px-2 text-[10px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                       sortBy === key
-                        ? "bg-primary/15 text-primary"
-                        : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                        ? "bg-secondary text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
                     }`}
                   >
                     {label}
                   </button>
                 ))}
               </div>
-              <span className="ml-auto text-[10px] text-muted-foreground/40">
+              <span className="num ml-auto text-[10px] text-muted-foreground/70">
                 {pools.length} pair{pools.length !== 1 ? "s" : ""}
               </span>
             </div>
@@ -421,31 +417,30 @@ function SearchResults() {
         </section>
       )}
 
-      {/* ─── No results ─── */}
+      {/* ─── No results — the bowl appears only in absence (docs/AURORA.md →
+             EMPTY STATES: zero-result searches are a sanctioned bowl surface,
+             and its headline is a leash-permitted font-display use). ─── */}
       {noResults && (
-        <div className="flex flex-col items-center justify-center py-16 space-y-3">
-          <div className="h-12 w-12 rounded-full bg-muted/20 flex items-center justify-center">
-            <svg
-              className="h-5 w-5 text-muted-foreground/25"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-            >
-              <circle cx="11" cy="11" r="8" />
-              <path d="M21 21l-4.35-4.35" />
-              <path d="M8 11h6" />
-            </svg>
-          </div>
-          <div className="text-center space-y-1">
-            <p className="text-sm text-muted-foreground">
-              No results for &ldquo;
-              <span className="text-foreground/70">{q}</span>&rdquo;
-            </p>
-            <p className="text-xs text-muted-foreground/40">
-              Try a different ticker, token name, or contract address
-            </p>
-          </div>
+        <div className="flex flex-col items-center gap-3 py-16 text-center">
+          <svg
+            aria-hidden
+            viewBox="0 0 48 48"
+            className="h-12 w-12 text-border"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+          >
+            <path d="M7 19a17 17 0 0 0 34 0" />
+            <path d="M7 19h34" />
+          </svg>
+          <p className="font-display text-[20px] font-medium leading-tight text-foreground">
+            Nothing roosting here yet
+          </p>
+          <p className="text-xs text-muted-foreground">
+            No results for &ldquo;<span className="text-foreground/70">{q}</span>&rdquo; — try a
+            different ticker, token name, or contract address.
+          </p>
         </div>
       )}
     </div>
@@ -456,22 +451,25 @@ function SearchResults() {
    Page
    ═══════════════════════════════════════════════════════ */
 
+/**
+ * /search — palette-era fallback surface (docs/AURORA.md → Command Palette is
+ * the front door; this page keeps deep-linked ?q= results working). Aurora
+ * Wave 5 grammar: page-header strip, solid data surface, .page-enter,
+ * skeleton (not pulse) loading.
+ */
 function SearchPageInner() {
   const searchParams = useSearchParams();
   const q = searchParams.get("q") ?? "";
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-2">
-        <h1 className="text-xs font-semibold text-foreground uppercase tracking-wider shrink-0">
-          Search Results
-        </h1>
-        {q && (
-          <span className="text-xs text-muted-foreground/50 truncate">
-            &mdash; {q}
+    <div data-surface="solid" className="page-enter space-y-4">
+      <PageHeader breadcrumb={["Search"]} title="Search results">
+        {q ? (
+          <span className="max-w-[16rem] truncate font-mono text-[11px] text-muted-foreground">
+            {q}
           </span>
-        )}
-      </div>
+        ) : null}
+      </PageHeader>
       <SearchResults />
     </div>
   );
@@ -482,13 +480,10 @@ export default function SearchPage() {
     <Suspense
       fallback={
         <div className="space-y-4">
-          <div className="h-4 w-40 rounded bg-muted/30 motion-safe:animate-pulse" />
+          <div className="skeleton h-4 w-40 rounded" />
           <div className="space-y-1">
             {Array.from({ length: 6 }).map((_, i) => (
-              <div
-                key={i}
-                className="h-7 rounded bg-muted/20 motion-safe:animate-pulse"
-              />
+              <div key={i} className="skeleton h-7 rounded" />
             ))}
           </div>
         </div>

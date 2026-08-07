@@ -295,7 +295,7 @@ export function TokenChatPanel({
                     <p className="mt-1 whitespace-pre-wrap break-words text-xs text-foreground">
                       {message.body}
                     </p>
-                    <p className="mt-1 text-[10px] text-muted-foreground">
+                    <p className="mt-1 font-mono text-[10px] text-muted-foreground">
                       {timeAgo(message.createdAt)}
                     </p>
                   </div>
@@ -306,7 +306,7 @@ export function TokenChatPanel({
         </div>
 
         {error ? (
-          <p className="border-t border-border px-3 py-1.5 text-[11px] text-red-400">{error}</p>
+          <p className="border-t border-border px-3 py-1.5 text-[11px] text-destructive">{error}</p>
         ) : null}
 
         <div className="border-t border-border p-3">
@@ -331,12 +331,12 @@ export function TokenChatPanel({
                   onChange={(e) => setDraft(e.target.value.slice(0, MAX_BODY_LENGTH))}
                   placeholder="Write a message…"
                   disabled={sending}
-                  className="min-w-0 flex-1 rounded-2xl border border-border bg-background px-4 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+                  className="h-8 min-w-0 flex-1 rounded border border-border bg-input px-3 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30 disabled:opacity-60"
                 />
                 <button
                   type="submit"
                   disabled={sending || !draft.trim()}
-                  className="rounded-2xl bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="h-8 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
                 >
                   {sending ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : "Send"}
                 </button>
@@ -353,7 +353,7 @@ export function TokenChatPanel({
                 type="button"
                 onClick={() => setWalletModalOpen(true)}
                 disabled={isConnecting}
-                className="w-full rounded-2xl bg-primary px-4 py-2.5 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="h-9 w-full rounded bg-primary px-4 text-[13px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
               >
                 {isConnecting ? "Connecting…" : "Connect wallet"}
               </button>
@@ -365,7 +365,7 @@ export function TokenChatPanel({
                 type="button"
                 onClick={() => setWalletModalOpen(true)}
                 disabled={isConnecting}
-                className="w-full rounded-2xl border border-border px-4 py-2.5 text-xs font-semibold text-foreground transition-colors hover:bg-muted/50 disabled:opacity-50"
+                className="h-9 w-full rounded border border-border bg-secondary/50 px-4 text-[13px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
               >
                 {isConnecting ? "Connecting…" : "Connect wallet (team only)"}
               </button>

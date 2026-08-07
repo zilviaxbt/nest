@@ -18,6 +18,7 @@
  */
 
 import { toFiniteNumber } from "@/lib/format";
+import { NAV_ZONES, SYSTEM_ZONE, type NavZoneTitle } from "@/lib/nav-zones";
 import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
 import type { Pool, Token } from "@/lib/types";
 
@@ -27,6 +28,9 @@ import type { Pool, Token } from "@/lib/types";
 export const GRID_LOCK_TOGGLE_EVENT = "nest:grid-lock-toggle";
 /** Resets the mounted MyNestGrid to its default layout. */
 export const GRID_RESET_VIEW_EVENT = "nest:grid-reset-view";
+/** Opens the Command Palette from anywhere in the shell (the mobile tab
+ * bar's More tab); PaletteTrigger owns the palette and listens. */
+export const PALETTE_OPEN_EVENT = "nest:palette-open";
 
 /** Routes that mount a MyNestGrid — the only places the board actions are real. */
 export const GRID_ROUTES = ["/my-nest", "/multichart"] as const;
@@ -121,10 +125,16 @@ export function fuzzyScore(query: string, target: string): number {
   return 20;
 }
 
-/* ── Route jump list (shell zones, existing routes only) ─────────────── */
+/* ── Route jump list (shell zones, shared registry) ──────────────────── */
 
-export const PALETTE_ZONES = ["Markets", "Desk", "Intel", "Earn"] as const;
-export type PaletteZone = (typeof PALETTE_ZONES)[number];
+export const PALETTE_ZONES: readonly NavZoneTitle[] = [
+  "Markets",
+  "Desk",
+  "Intel",
+  "Earn",
+  "System",
+] as const;
+export type PaletteZone = NavZoneTitle;
 
 export interface PaletteRoute {
   href: string;
@@ -135,31 +145,20 @@ export interface PaletteRoute {
 }
 
 /**
- * Mirrors docs/AURORA.md → "Navigation shell" zones, restricted to routes
- * that exist today — a jump list entry for an unshipped route would be a
- * dead control. (The Roost joins in Wave 5.)
+ * Derived from the shell's zone registry (lib/nav-zones) — Sidebar, AppShell
+ * Tape scoping, and this jump list share one source of truth, so a nav entry
+ * can never exist in one and not the other (a jump list entry for an
+ * unshipped route would be a dead control).
  */
-export const PALETTE_ROUTES: PaletteRoute[] = [
-  { href: "/screener", label: "Screener", zone: "Markets", keywords: "nest screener pairs table markets" },
-  { href: "/launches", label: "New Pairs", zone: "Markets", keywords: "launches listings fresh tokens" },
-  { href: "/trending", label: "Trending", zone: "Markets", keywords: "trending hot movers" },
-  { href: "/gainers-losers", label: "Gainers & Losers", zone: "Markets", keywords: "gainers losers winners top movers" },
-  { href: "/my-nest", label: "My Nest", zone: "Desk", keywords: "dashboard board widgets desk home" },
-  { href: "/swap", label: "Swap", zone: "Desk", keywords: "swap trade exchange convert" },
-  { href: "/multichart", label: "Multi Charts", zone: "Desk", keywords: "multichart charts grid compare" },
-  { href: "/watchlist", label: "Favorites", zone: "Desk", keywords: "watchlist favorites starred saved" },
-  { href: "/wallet", label: "Nestfolio", zone: "Desk", keywords: "wallet portfolio holdings balances nestfolio" },
-  { href: "/notifications", label: "Alerts", zone: "Desk", keywords: "alerts notifications inbox bell" },
-  { href: "/explorer", label: "Explorer", zone: "Intel", keywords: "explorer blocks transactions chain scan" },
-  { href: "/nestmaps", label: "Nest Maps", zone: "Intel", keywords: "maps graph wallets flows bubble" },
-  { href: "/live-feed", label: "Live Feed", zone: "Intel", keywords: "live feed trades tape prints" },
-  { href: "/bridge-monitor", label: "Bridge Monitor", zone: "Intel", keywords: "bridge monitor cross-chain transfers" },
-  { href: "/defi", label: "Liquidity Pools", zone: "Intel", keywords: "defi liquidity pools lp earn apr" },
-  { href: "/social", label: "Social", zone: "Intel", keywords: "social friends guilds chat profiles" },
-  { href: "/staking", label: "Staking", zone: "Earn", keywords: "staking stake earn yield" },
-  { href: "/airdrop", label: "Airdrop", zone: "Earn", keywords: "airdrop drop claim phases" },
-  { href: "/dex-boost", label: "DEX Boost", zone: "Earn", keywords: "dex boost promote listing" },
-];
+export const PALETTE_ROUTES: PaletteRoute[] = [...NAV_ZONES, SYSTEM_ZONE].flatMap(
+  (zone) =>
+    zone.items.map((item) => ({
+      href: item.href,
+      label: item.label,
+      zone: zone.title,
+      keywords: item.keywords,
+    }))
+);
 
 /** Ranked route hits for a query; empty query returns the list as-is. */
 export function rankRoutes(query: string, limit = PALETTE_ROUTES.length): PaletteRoute[] {

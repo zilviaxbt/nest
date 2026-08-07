@@ -325,7 +325,7 @@ export function ProfileEditor() {
   if (loadError) {
     return (
       <div className="space-y-2 py-4 text-center">
-        <p className="text-xs text-red-400">{loadError}</p>
+        <p className="text-xs text-destructive">{loadError}</p>
         <button
           type="button"
           onClick={() => void loadProfile(address)}
@@ -354,7 +354,7 @@ export function ProfileEditor() {
   return (
     <div className="space-y-4">
       {!claimed ? (
-        <p className="rounded-xl border border-primary/20 bg-primary/5 p-3 text-[11px] leading-relaxed text-muted-foreground">
+        <p className="heat-edge-primary rounded border border-border bg-primary/[0.06] p-3 text-[11px] leading-relaxed text-muted-foreground">
           Claim your profile with one wallet signature — like logging into any
           dapp. Your name, bio and NFT avatar then show up wherever this wallet
           appears on the explorer.
@@ -363,16 +363,14 @@ export function ProfileEditor() {
 
       {/* Preview: exactly what strangers see on the explorer. */}
       <div>
-        <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
-          How strangers see you
-        </p>
-        <div className="flex items-start gap-3 rounded-2xl border border-border bg-muted/20 p-3">
+        <p className="terminal-title mb-1.5">How strangers see you</p>
+        <div className="flex items-start gap-3 rounded border border-border bg-card/60 p-3">
           <AvatarImage avatar={draftAvatar} size={44} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <p className="truncate text-sm font-bold text-foreground">{previewName}</p>
               <span
-                className="inline-flex items-center gap-0.5 rounded-full bg-primary/10 px-1.5 py-0.5 text-[9px] font-semibold text-primary"
+                className="inline-flex items-center gap-0.5 rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[9px] font-semibold text-primary"
                 title="Wallet-signature verified profile"
               >
                 <BadgeCheck className="h-3 w-3" /> Verified
@@ -407,10 +405,7 @@ export function ProfileEditor() {
       {/* Editor */}
       <div className="space-y-3">
         <div>
-          <label
-            htmlFor="profile-display-name"
-            className="mb-1 block text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60"
-          >
+          <label htmlFor="profile-display-name" className="terminal-title mb-1 block">
             Display name
           </label>
           <input
@@ -421,19 +416,16 @@ export function ProfileEditor() {
             placeholder="e.g. Moon Walker"
             disabled={saving}
             maxLength={PROFILE_DISPLAY_NAME_MAX_LENGTH}
-            className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+            className="h-9 w-full rounded border border-border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30 disabled:opacity-60"
           />
         </div>
 
         <div>
           <div className="mb-1 flex items-center justify-between">
-            <label
-              htmlFor="profile-bio"
-              className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60"
-            >
+            <label htmlFor="profile-bio" className="terminal-title">
               Bio
             </label>
-            <span className="text-[10px] text-muted-foreground/50">
+            <span className="num text-[10px] text-muted-foreground/50">
               {draftBio.length}/{PROFILE_BIO_MAX_LENGTH}
             </span>
           </div>
@@ -445,17 +437,14 @@ export function ProfileEditor() {
             disabled={saving}
             rows={3}
             maxLength={PROFILE_BIO_MAX_LENGTH}
-            className="w-full resize-none rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+            className="w-full resize-none rounded border border-border bg-input px-3 py-2 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30 disabled:opacity-60"
           />
         </div>
 
         <div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label
-                htmlFor="profile-link-x"
-                className="mb-1 block text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60"
-              >
+              <label htmlFor="profile-link-x" className="terminal-title mb-1 block">
                 X (Twitter)
               </label>
               <input
@@ -470,15 +459,12 @@ export function ProfileEditor() {
                 placeholder="@handle or profile URL"
                 disabled={saving}
                 maxLength={120}
-                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+                className="h-9 w-full rounded border border-border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30 disabled:opacity-60"
               />
-              {xError ? <p className="mt-1 text-[10px] text-red-400">{xError}</p> : null}
+              {xError ? <p className="mt-1 text-[10px] text-destructive">{xError}</p> : null}
             </div>
             <div>
-              <label
-                htmlFor="profile-link-telegram"
-                className="mb-1 block text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60"
-              >
+              <label htmlFor="profile-link-telegram" className="terminal-title mb-1 block">
                 Telegram
               </label>
               <input
@@ -500,10 +486,10 @@ export function ProfileEditor() {
                 placeholder="@handle or profile URL"
                 disabled={saving}
                 maxLength={120}
-                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+                className="h-9 w-full rounded border border-border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30 disabled:opacity-60"
               />
               {telegramError ? (
-                <p className="mt-1 text-[10px] text-red-400">{telegramError}</p>
+                <p className="mt-1 text-[10px] text-destructive">{telegramError}</p>
               ) : null}
             </div>
           </div>
@@ -514,15 +500,13 @@ export function ProfileEditor() {
         </div>
 
         <div>
-          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
-            Avatar — an NFT you own
-          </p>
+          <p className="terminal-title mb-1.5">Avatar — an NFT you own</p>
           {nfts === null ? (
             <div className="flex items-center gap-2 py-3 text-[11px] text-muted-foreground">
               <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> Loading your NFTs…
             </div>
           ) : nfts.length === 0 ? (
-            <p className="rounded-xl border border-border/60 bg-muted/20 p-3 text-[11px] text-muted-foreground">
+            <p className="rounded border border-border bg-card/60 p-3 text-[11px] text-muted-foreground">
               {nftsError ?? "No NFTs in this wallet yet — avatars come from NFTs you own."}
             </p>
           ) : (
@@ -532,10 +516,10 @@ export function ProfileEditor() {
                 onClick={() => setDraftAvatar(null)}
                 disabled={saving}
                 title="No avatar"
-                className={`flex aspect-square flex-col items-center justify-center gap-1 rounded-xl border text-[9px] text-muted-foreground transition-colors ${
+                className={`flex aspect-square flex-col items-center justify-center gap-1 rounded border text-[9px] text-muted-foreground transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                   draftAvatar === null
-                    ? "border-primary bg-primary/10"
-                    : "border-border bg-muted/20 hover:bg-muted/40"
+                    ? "border-primary bg-primary/[0.10]"
+                    : "border-border bg-card/60 hover:border-foreground/25"
                 }`}
               >
                 <ImageOff className="h-4 w-4" />
@@ -556,10 +540,10 @@ export function ProfileEditor() {
                     }
                     disabled={saving}
                     title={`${nft.name ?? nft.symbol ?? "NFT"} #${nft.tokenId}`}
-                    className={`relative aspect-square overflow-hidden rounded-xl border transition-colors ${
+                    className={`relative aspect-square overflow-hidden rounded border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                       selected
-                        ? "border-primary ring-2 ring-primary/40"
-                        : "border-border hover:border-primary/40"
+                        ? "border-primary"
+                        : "border-border hover:border-foreground/25"
                     }`}
                   >
                     {nft.imageUrl ? (
@@ -589,7 +573,7 @@ export function ProfileEditor() {
           type="button"
           onClick={() => void handleSave()}
           disabled={saving || !draftName.trim() || (claimed && !dirty)}
-          className="w-full rounded-xl bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+          className="h-9 w-full rounded bg-primary px-4 text-[13px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
         >
           {saving ? (
             <Loader2 className="mx-auto h-4 w-4 motion-safe:animate-spin" />
@@ -599,8 +583,8 @@ export function ProfileEditor() {
             "Sign & claim profile"
           )}
         </button>
-        {saveError ? <p className="text-[11px] text-red-400">{saveError}</p> : null}
-        {savedAt ? <p className="text-[11px] text-emerald-400">Profile saved.</p> : null}
+        {saveError ? <p className="text-[11px] text-destructive">{saveError}</p> : null}
+        {savedAt ? <p className="text-[11px] text-success">Profile saved.</p> : null}
         {!claimed ? (
           <p className="text-[10px] leading-relaxed text-muted-foreground/60">
             Claiming asks your wallet for a signature — it proves you control

@@ -2,15 +2,23 @@
 
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
-import { Sidebar } from "@/components/layout/Sidebar";
+import { MobileTabBar, Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
 import { TrendingBanner } from "@/components/layout/TrendingBanner";
 import { AlertsEngine } from "@/components/alerts/AlertsEngine";
 import { Toaster } from "@/components/ui/Toaster";
+import { isTapeRoute } from "@/lib/nav-zones";
 
 /**
- * Product chrome (sidebar, header, trending banner) for all dApp routes.
- * The marketing landing at `/` renders children full-bleed with no shell.
+ * Product chrome for all dApp routes (docs/AURORA.md → "Navigation shell"):
+ * zoned sidebar (≥md), the Tape, header, and the <sm bottom tab bar. The
+ * marketing landing at `/` renders children full-bleed with no shell.
+ *
+ * Tape scoping (Wave 5, deferred Wave-1 finding): the Tape rides the h-8
+ * rail ABOVE the header on MARKETS + INTEL routes only — the DESK and the
+ * EARN/SYSTEM surfaces stay calm. Route → zone comes from lib/nav-zones,
+ * the same registry the Sidebar and Command Palette read. (The Tape also
+ * hides itself on mobile portrait via CSS.)
  */
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -24,11 +32,16 @@ export function AppShell({ children }: { children: ReactNode }) {
     <>
       <div aria-hidden className="app-backdrop" />
       <Sidebar />
-      <div className="ml-0 md:ml-[var(--app-sidebar-width,3.5rem)] flex min-h-screen flex-col transition-[margin] duration-200 ease-in-out">
+      <div className="ml-0 md:ml-[var(--app-sidebar-width,3rem)] flex min-h-screen flex-col transition-[margin] duration-200 ease-in-out">
+        {isTapeRoute(pathname) ? <TrendingBanner /> : null}
         <Header />
-        <TrendingBanner />
-        <main className="flex-1 px-4 py-3">{children}</main>
+        {/* Bottom padding <sm clears the fixed tab bar + device safe area. */}
+        {/* Bar covers <md (the sidebar's hidden range) — no nav dead zone. */}
+        <main className="flex-1 px-4 py-3 max-md:pb-[calc(3.5rem_+_env(safe-area-inset-bottom))]">
+          {children}
+        </main>
       </div>
+      <MobileTabBar />
       {/* Alerts Center v1 (Wave 3): the evaluation loop rides the shared
           pools cache; the Toaster is its delivery surface (and anyone
           else's — one mount for the whole shell). */}

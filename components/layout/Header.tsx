@@ -2,13 +2,17 @@
 
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { usePathname } from "next/navigation";
+import { useEffect, useRef, useState } from "react";
 import { AlertsBell } from "@/components/alerts/AlertsBell";
 import { AppSettingsPanel } from "@/components/layout/AppSettingsPanel";
 import { PaletteTrigger } from "@/components/palette/PaletteTrigger";
 import { WatchlistPanel } from "@/components/layout/WatchlistPanel";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
+import { crumbForPathname } from "@/lib/nav-zones";
+import { getLiveTradesLastFetch, useLiveTrades } from "@/lib/hooks/useLiveTrades";
 import { useWallet } from "@/lib/wallet/context";
+import type { HealthResponse } from "@/lib/explorer/types";
 
 // Receipts view (Aurora Wave 3) — loaded only when opened from the menu.
 const ActivityPanel = dynamic(
@@ -16,23 +20,183 @@ const ActivityPanel = dynamic(
   { ssr: false }
 );
 
-function HeaderIconLink({
-  href,
-  title,
-  children,
-}: {
-  href: string;
-  title: string;
-  children: ReactNode;
-}) {
+/* ── Header eggs (docs/AURORA.md → "Navigation shell" HEADER, Wave 5) ──
+   Three egg-dot health instruments — CHAIN / INDEXER / FEED — linking to
+   /status. States: filled primary = healthy · hollow ring = degraded ·
+   hollow destructive ring = down (--destructive, the UI-state tier — a
+   service being down is chrome speaking, never the market). NOTHING pulses:
+   liveness is proven by real readings, and every value below comes from a
+   real source (the explorer health endpoint via its BFF proxy, and the
+   shared live-trades poll's last-success timestamp). */
+
+type EggState = "healthy" | "degraded" | "down" | "unknown";
+
+/** Health poll cadence — the proxy caches 5s; 30s is plenty for chrome. */
+const HEALTH_POLL_MS = 30_000;
+/** Re-derive ages this often (state buckets — 1s precision not needed). */
+const EGG_TICK_MS = 5_000;
+/** A reading older than ~3 missed polls can't claim anything is healthy. */
+const HEALTH_READING_STALE_MS = 90_000;
+/** Indexer freshness budgets over lastIndexedTs (SECONDS on the wire). */
+const INDEXER_DEGRADED_S = 60;
+const INDEXER_DOWN_S = 300;
+/** Block-lag budget — generous because this chain has sub-second blocks. */
+const INDEXER_LAG_DEGRADED = 600;
+/** Feed budgets — 60s mirrors TapeTelemetry's FEED_STALE_MS. */
+const FEED_DEGRADED_MS = 60_000;
+const FEED_DOWN_MS = 180_000;
+
+function eggDotClass(state: EggState): string {
+  switch (state) {
+    case "healthy":
+      return "bg-primary";
+    case "degraded":
+      return "border border-muted-foreground bg-transparent";
+    case "down":
+      return "border border-destructive bg-transparent";
+    default:
+      // Pre-data: hollow at border strength — never a fake "live" fill.
+      return "border border-border bg-transparent";
+  }
+}
+
+function HeaderEggs() {
+  // Subscribing keeps the shared live-trades poll alive on every shell
+  // route, so the FEED egg always measures a real, running pipe.
+  useLiveTrades();
+
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [healthAt, setHealthAt] = useState<number | null>(null);
+  const [failing, setFailing] = useState(false);
+  // null on the server and first client render — eggs hydrate as "unknown"
+  // hollow dots, then real readings land via effects (the shell's standard
+  // hydration-safety contract).
+  const [nowMs, setNowMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const poll = async () => {
+      if (document.visibilityState === "hidden") return;
+      try {
+        const res = await fetch("/api/explorer/health");
+        if (!res.ok) throw new Error(String(res.status));
+        const data = (await res.json()) as HealthResponse;
+        if (cancelled) return;
+        setHealth(data);
+        setHealthAt(Date.now());
+        setFailing(false);
+      } catch {
+        if (!cancelled) setFailing(true);
+      }
+    };
+
+    const tick = () => setNowMs(Date.now());
+    tick();
+    void poll();
+    const tickTimer = window.setInterval(tick, EGG_TICK_MS);
+    const pollTimer = window.setInterval(() => void poll(), HEALTH_POLL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        tick();
+        void poll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(tickTimer);
+      window.clearInterval(pollTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  // ── Derive the three instruments from the real readings ──
+  let chain: EggState = "unknown";
+  let indexer: EggState = "unknown";
+  let chainDetail = "checking";
+  let indexerDetail = "checking";
+
+  if (nowMs != null && health == null && failing) {
+    chain = "down";
+    indexer = "down";
+    chainDetail = "health endpoint unreachable";
+    indexerDetail = "health endpoint unreachable";
+  } else if (nowMs != null && health != null) {
+    const readingAgeMs = healthAt != null ? nowMs - healthAt : Number.POSITIVE_INFINITY;
+    const staleReading = readingAgeMs > HEALTH_READING_STALE_MS;
+
+    // CHAIN — can the backend see the chain head right now?
+    if (health.chainHead == null) {
+      chain = "down";
+      chainDetail = "no chain head";
+    } else if (staleReading) {
+      chain = "degraded";
+      chainDetail = `reading ${Math.round(readingAgeMs / 1000)}s old`;
+    } else {
+      chain = "healthy";
+      chainDetail = `head ${health.chainHead.toLocaleString("en-US")}`;
+    }
+
+    // INDEXER — is it writing fresh blocks, close to the head?
+    if (health.indexedBlock == null || health.lastIndexedTs == null) {
+      indexer = "down";
+      indexerDetail = "no indexed blocks";
+    } else {
+      const behindS = Math.max(0, Math.round(nowMs / 1000 - health.lastIndexedTs));
+      if (behindS > INDEXER_DOWN_S) {
+        indexer = "down";
+        indexerDetail = `last block ${Math.round(behindS / 60)}m ago`;
+      } else if (
+        staleReading ||
+        behindS > INDEXER_DEGRADED_S ||
+        (health.lag != null && health.lag > INDEXER_LAG_DEGRADED)
+      ) {
+        indexer = "degraded";
+        indexerDetail =
+          health.lag != null && health.lag > INDEXER_LAG_DEGRADED
+            ? `${health.lag.toLocaleString("en-US")} blocks behind`
+            : `last block ${behindS}s ago`;
+      } else {
+        indexer = "healthy";
+        indexerDetail = `block ${health.indexedBlock.toLocaleString("en-US")}`;
+      }
+    }
+  }
+
+  // FEED — the live-trades poll's last SUCCESS (module clock, re-read every
+  // tick; it advances even when payloads are unchanged).
+  const feedFetchMs = getLiveTradesLastFetch();
+  let feed: EggState = "unknown";
+  let feedDetail = "waiting for first poll";
+  if (nowMs != null && feedFetchMs != null) {
+    const ageMs = Math.max(0, nowMs - feedFetchMs);
+    feed = ageMs <= FEED_DEGRADED_MS ? "healthy" : ageMs <= FEED_DOWN_MS ? "degraded" : "down";
+    feedDetail = `last poll ${Math.round(ageMs / 1000)}s ago`;
+  }
+
+  const eggs: Array<{ label: string; state: EggState; detail: string }> = [
+    { label: "CHAIN", state: chain, detail: chainDetail },
+    { label: "INDEXER", state: indexer, detail: indexerDetail },
+    { label: "FEED", state: feed, detail: feedDetail },
+  ];
+
   return (
     <Link
-      href={href}
-      title={title}
-      aria-label={title}
-      className="inline-flex h-8 w-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+      href="/status"
+      aria-label={`System status: chain ${chain}, indexer ${indexer}, feed ${feed}`}
+      className="hidden h-8 shrink-0 items-center gap-1 rounded px-1.5 transition-colors duration-150 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:flex"
     >
-      {children}
+      {eggs.map((egg) => (
+        <span
+          key={egg.label}
+          aria-hidden
+          title={`${egg.label} — ${egg.state} · ${egg.detail}`}
+          className="flex h-4 w-4 items-center justify-center"
+        >
+          <span className={`h-1.5 w-1.5 rounded-full ${eggDotClass(egg.state)}`} />
+        </span>
+      ))}
     </Link>
   );
 }
@@ -78,7 +242,7 @@ function AccountMenu() {
         aria-haspopup="menu"
         aria-expanded={open}
         title={address}
-        className={`inline-flex h-8 items-center gap-2 rounded-xl border px-2.5 text-[11px] font-medium transition-colors ${
+        className={`inline-flex h-8 items-center gap-2 rounded border px-2.5 text-[11px] font-medium transition-colors ${
           open
             ? "border-foreground/40 bg-muted/40 text-foreground"
             : "border-border bg-background text-foreground hover:border-foreground/30 hover:bg-muted/30"
@@ -102,11 +266,13 @@ function AccountMenu() {
       </button>
 
       {open ? (
+        // L2 surface: solid popover, hairline border, no shadow (elevation
+        // spec — light comes from lightness; only L3 casts).
         <div
           role="menu"
-          className="absolute right-0 z-[100] mt-2 w-56 overflow-hidden rounded-3xl border border-border bg-card p-2 shadow-2xl"
+          className="animate-dropdown-in absolute right-0 z-[100] mt-2 w-56 overflow-hidden rounded border border-border bg-popover p-2"
         >
-          <div className="flex items-center gap-2.5 rounded-2xl px-2.5 py-2.5">
+          <div className="flex items-center gap-2.5 rounded px-2.5 py-2.5">
             {connectedWallet?.icon ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
@@ -140,7 +306,7 @@ function AccountMenu() {
                 /* ignore */
               }
             }}
-            className="flex w-full items-center justify-between rounded-xl border border-border px-3.5 py-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted/50"
+            className="flex w-full items-center justify-between rounded border border-border px-3.5 py-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted/50"
           >
             <span>{copied ? "Copied" : "Copy address"}</span>
             <svg className="h-3.5 w-3.5 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -156,7 +322,7 @@ function AccountMenu() {
               setOpen(false);
               setActivityOpen(true);
             }}
-            className="mt-1 flex w-full items-center justify-between rounded-xl border border-border px-3.5 py-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted/50"
+            className="mt-1 flex w-full items-center justify-between rounded border border-border px-3.5 py-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted/50"
           >
             <span>Activity</span>
             <svg className="h-3.5 w-3.5 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -169,7 +335,7 @@ function AccountMenu() {
             href="/wallet"
             role="menuitem"
             onClick={() => setOpen(false)}
-            className="mt-1.5 flex w-full items-center justify-between rounded-xl bg-primary px-3.5 py-2 text-[11px] font-semibold text-primary-foreground transition-opacity hover:opacity-90"
+            className="mt-1.5 flex w-full items-center justify-between rounded bg-primary px-3.5 py-2 text-[11px] font-semibold text-primary-foreground transition-opacity hover:opacity-90"
           >
             <span>View Nestfolio</span>
             <span aria-hidden>→</span>
@@ -182,7 +348,7 @@ function AccountMenu() {
               setOpen(false);
               disconnect();
             }}
-            className="mt-1 flex w-full items-center justify-center rounded-xl px-3.5 py-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+            className="mt-1 flex w-full items-center justify-center rounded px-3.5 py-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
           >
             Disconnect
           </button>
@@ -204,7 +370,7 @@ function ConnectButton({ onClick }: { onClick: () => void }) {
       type="button"
       onClick={onClick}
       disabled={isConnecting}
-      className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+      className="inline-flex h-8 items-center gap-1.5 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
     >
       <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
         <path d="M19 7V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" />
@@ -217,12 +383,15 @@ function ConnectButton({ onClick }: { onClick: () => void }) {
 }
 
 export function Header() {
+  const pathname = usePathname();
   const { isConnected } = useWallet();
   const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(false);
   const settingsRef = useRef<HTMLDivElement>(null);
   const watchlistRef = useRef<HTMLDivElement>(null);
+
+  const crumb = crumbForPathname(pathname);
 
   useEffect(() => {
     if (!settingsOpen && !watchlistOpen) return;
@@ -252,18 +421,23 @@ export function Header() {
   return (
     <>
       <header className="sticky top-0 z-30 grid h-12 grid-cols-[1fr_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3">
-        <div />
+        {/* Zone breadcrumb — mono micro-label furniture (no bowl-mark here:
+            the brand mark appears only in absence). */}
+        <div className="flex min-w-0 items-center">
+          {crumb ? (
+            <span className="terminal-title hidden truncate md:block">
+              {crumb.zone} / {crumb.label}
+            </span>
+          ) : null}
+        </div>
         {/* Command Palette trigger — the front door (Aurora Wave 3). */}
         <PaletteTrigger />
         <div className="flex items-center justify-end gap-0.5 sm:gap-1">
-          <HeaderIconLink href="/my-nest" title="My Nest">
-            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="3" width="7" height="9" rx="1" />
-              <rect x="14" y="3" width="7" height="5" rx="1" />
-              <rect x="14" y="12" width="7" height="9" rx="1" />
-              <rect x="3" y="16" width="7" height="5" rx="1" />
-            </svg>
-          </HeaderIconLink>
+          {/* Egg-dot health instruments → /status (Wave 5). */}
+          <HeaderEggs />
+
+          {/* Alerts bell — mono unread count, never a dot (Wave 3). */}
+          <AlertsBell />
 
           <div ref={watchlistRef} className="relative shrink-0">
             <button
@@ -276,7 +450,7 @@ export function Header() {
                 setWatchlistOpen((v) => !v);
                 setSettingsOpen(false);
               }}
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-xl transition-colors ${
+              className={`inline-flex h-8 w-8 items-center justify-center rounded transition-colors ${
                 watchlistOpen
                   ? "bg-muted/60 text-foreground"
                   : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
@@ -289,9 +463,6 @@ export function Header() {
             {watchlistOpen ? <WatchlistPanel onClose={() => setWatchlistOpen(false)} /> : null}
           </div>
 
-          {/* Alerts bell — mono unread count, never a dot (Wave 3). */}
-          <AlertsBell />
-
           <div ref={settingsRef} className="relative shrink-0">
             <button
               type="button"
@@ -303,7 +474,7 @@ export function Header() {
                 setSettingsOpen((v) => !v);
                 setWatchlistOpen(false);
               }}
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-xl transition-colors ${
+              className={`inline-flex h-8 w-8 items-center justify-center rounded transition-colors ${
                 settingsOpen
                   ? "bg-muted/60 text-foreground"
                   : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"

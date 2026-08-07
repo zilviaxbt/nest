@@ -135,7 +135,7 @@ export function ChatNicknameControls({
       </div>
 
       {open ? (
-        <div className="space-y-1.5 rounded-xl border border-border bg-muted/20 p-2">
+        <div className="space-y-1.5 rounded border border-border bg-card/60 p-2">
           <p className="text-[10px] text-muted-foreground">
             Unique nicknames require a wallet signature to verify ownership. Staff/impersonation
             words (dev, support, team, …) are blocked for everyone except the Nest team wallet.
@@ -148,13 +148,13 @@ export function ChatNicknameControls({
               placeholder="e.g. moonwalker"
               disabled={saving}
               maxLength={CHAT_NICKNAME_MAX_LENGTH}
-              className="min-w-0 flex-1 rounded-xl border border-border bg-background px-3 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-60"
+              className="h-8 min-w-0 flex-1 rounded border border-border bg-input px-3 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30 disabled:opacity-60"
             />
             <button
               type="button"
               onClick={() => void handleClaim()}
               disabled={saving || !draft.trim()}
-              className="rounded-xl bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="h-8 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
             >
               {saving ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : "Sign & claim"}
             </button>
@@ -162,7 +162,7 @@ export function ChatNicknameControls({
         </div>
       ) : null}
 
-      {error ? <p className="text-[11px] text-red-400">{error}</p> : null}
+      {error ? <p className="text-[11px] text-destructive">{error}</p> : null}
     </div>
   );
 }

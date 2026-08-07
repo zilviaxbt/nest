@@ -892,21 +892,46 @@ tr.row-edge-negative > td:first-child {
 }
 
 /* THE ONE GLOW as an element class for organisms that aren't table rows
-   (winning swap route, selected token-list rows, palette selection): the
-   same machined inset line — never a blur. Lives here as CSS because
-   shadow-* utilities outside the elevation spec are a lint error. */
+   (winning swap route, selected token-list rows, palette selection, active
+   sidebar items): the same machined inset line — never a blur. Lives here as
+   CSS because shadow-* utilities outside the elevation spec are a lint
+   error. Composes with Tailwind's ring/shadow vars (the widget-spark-edge
+   pattern) so a focus-visible ring stays visible on an edge-carrying
+   element — the edge must never eat the focus ring. */
 .heat-edge-primary {
-  box-shadow: inset 2px 0 0 hsl(var(--primary));
+  box-shadow:
+    inset 2px 0 0 hsl(var(--primary)),
+    var(--tw-ring-offset-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-ring-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-shadow, 0 0 rgb(0 0 0 / 0));
 }
 /* Toast severity (Component grammar → TOASTS): the LEFT heat edge is the
    toast's only color voice — primary info / positive confirm / destructive
    error. Same machined line, UI-state tier where due (--destructive, not
    --negative: toasts are chrome speaking, not the market). */
 .heat-edge-positive {
-  box-shadow: inset 2px 0 0 hsl(var(--positive));
+  box-shadow:
+    inset 2px 0 0 hsl(var(--positive)),
+    var(--tw-ring-offset-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-ring-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-shadow, 0 0 rgb(0 0 0 / 0));
 }
 .heat-edge-destructive {
-  box-shadow: inset 2px 0 0 hsl(var(--destructive));
+  box-shadow:
+    inset 2px 0 0 hsl(var(--destructive)),
+    var(--tw-ring-offset-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-ring-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-shadow, 0 0 rgb(0 0 0 / 0));
+}
+/* The heat edge rotated for horizontal nav (mobile bottom tab bar): the
+   active tab carries the 2px machined line on its TOP edge — same gesture,
+   same single glow budget. */
+.heat-edge-top {
+  box-shadow:
+    inset 0 2px 0 hsl(var(--primary)),
+    var(--tw-ring-offset-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-ring-shadow, 0 0 rgb(0 0 0 / 0)),
+    var(--tw-shadow, 0 0 rgb(0 0 0 / 0));
 }
 
 /* Whole-row link: the pair link is the tab stop; keyboard focus reads at row
@@ -1998,4 +2023,28 @@ tr.row-edge-negative > td:first-child {
   .deck-swap-d2 { animation: deck-swap-d2 11s ease-in-out infinite; }
   .deck-swap-d3 { animation: deck-swap-d3 11s ease-in-out infinite; }
   .deck-swap-check { animation: deck-swap-check 11s ease-in-out infinite; }
+}
+
+/* ── Wave 5: First Flight egg-crack payoff (docs/AURORA.md → New features
+   P1 First Flight) — the one-time hatch: a SINGLE-STROKE SVG draw-in (the
+   path carries pathLength="1"), one-shot, never looping, no confetti or
+   particles. The base class rests at dash offset 0, so under reduced
+   motion (where the keyframe below is never registered) the stroke
+   renders as its static final frame. */
+.egg-crack-stroke {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes egg-crack-draw {
+    from {
+      stroke-dashoffset: 1;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  .egg-crack-stroke {
+    animation: egg-crack-draw 1.4s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
 }

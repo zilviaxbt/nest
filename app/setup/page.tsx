@@ -1,5 +1,7 @@
+import type { ReactNode } from "react";
 import { Metadata } from "next";
 import Link from "next/link";
+import { PageHeader } from "@/components/layout/PageHeader";
 import { SetupClient } from "./SetupClient";
 
 export const metadata: Metadata = {
@@ -7,51 +9,88 @@ export const metadata: Metadata = {
   description: "Set up Nest and connect to the Robinhood Chain data source",
 };
 
+/** Env/config identifiers speak mono — the data voice. */
+function Code({ children }: { children: ReactNode }) {
+  return (
+    <code className="rounded bg-muted px-1 font-mono text-[11px] text-foreground">
+      {children}
+    </code>
+  );
+}
+
+/**
+ * /setup — operator-facing data-source configuration. Aurora Wave 5 grammar
+ * pass (docs/AURORA.md → "Rollout waves" WAVE 5): page-header strip,
+ * page-enter, mono for everything the machine says — content unchanged.
+ */
 export default function SetupPage() {
   return (
-    <div className="max-w-2xl mx-auto space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold">Getting started with Nest</h1>
-        <p className="text-muted-foreground mt-2">
-          Nest shows pairs and tokens from the active chain DEX. Configure{" "}
-          <code className="bg-muted px-1 rounded">ACTIVE_CHAIN</code> and{" "}
-          <code className="bg-muted px-1 rounded">RPC_URL</code> (plus optional{" "}
-          <code className="bg-muted px-1 rounded">INDEXER_URL</code>) in{" "}
-          <code className="bg-muted px-1 rounded">.env.local</code>, then follow the steps below.
-        </p>
-      </div>
+    <div className="page-enter mx-auto max-w-2xl space-y-4">
+      <PageHeader breadcrumb={["System", "Setup"]} title="Getting started" />
 
-      <ol className="list-decimal list-inside space-y-4 text-sm">
+      <p className="text-[13px] leading-relaxed text-muted-foreground">
+        Nest shows pairs and tokens from the active chain DEX. Configure{" "}
+        <Code>ACTIVE_CHAIN</Code> and <Code>RPC_URL</Code> (plus optional{" "}
+        <Code>INDEXER_URL</Code>) in <Code>.env.local</Code>, then follow the
+        steps below. New to Nest itself? Take the{" "}
+        <Link
+          href="/first-time"
+          className="font-medium text-primary underline-offset-2 hover:underline"
+        >
+          First Flight
+        </Link>{" "}
+        instead.
+      </p>
+
+      <ol className="list-inside list-decimal space-y-4 text-[13px] leading-relaxed text-foreground">
         <li>
-          <strong>Make sure the app is running.</strong>
-          <p className="text-muted-foreground mt-1 ml-6">
-            In a terminal, run <code className="bg-muted px-1 rounded">npm run dev</code> in the
-            Nest folder. You should see “Ready” and a local URL (e.g. http://localhost:3000).
+          <strong className="font-semibold">Make sure the app is running.</strong>
+          <p className="ml-6 mt-1 text-muted-foreground">
+            In a terminal, run <Code>npm run dev</Code> in the Nest folder. You
+            should see &ldquo;Ready&rdquo; and a local URL (e.g.{" "}
+            <span className="font-mono text-[12px]">http://localhost:3000</span>).
           </p>
         </li>
         <li>
-          <strong>Test the data connection.</strong>
-          <p className="text-muted-foreground mt-1 ml-6">
-            Click the button below. If it says “Connected”, the app can reach the
-            configured data source and data should appear on the home page. If it says
-            “Not connected”, see step 3.
+          <strong className="font-semibold">Test the data connection.</strong>
+          <p className="ml-6 mt-1 text-muted-foreground">
+            Use the check below. If it reports connected, the app can reach the
+            configured data source and data should appear on the screener. If
+            not, see step 3.
           </p>
         </li>
         <li>
-          <strong>If “Not connected”:</strong>
-          <ul className="list-disc list-inside mt-2 ml-6 text-muted-foreground space-y-1">
-            <li>Set <code className="bg-muted px-1 rounded">ACTIVE_CHAIN</code> (e.g. <code className="bg-muted px-1 rounded">robinhood</code>, <code className="bg-muted px-1 rounded">ethereum</code>, or <code className="bg-muted px-1 rounded">base</code>).</li>
-            <li>Set <code className="bg-muted px-1 rounded">RPC_URL</code> to a working RPC endpoint for that chain.</li>
-            <li>Optionally set <code className="bg-muted px-1 rounded">INDEXER_URL</code> if you have an indexer/analytics API.</li>
-            <li>Create or edit <code className="bg-muted px-1 rounded">.env.local</code> in the project root, then restart the dev server.</li>
+          <strong className="font-semibold">If not connected:</strong>
+          <ul className="ml-6 mt-2 list-inside list-disc space-y-1 text-muted-foreground">
+            <li>
+              Set <Code>ACTIVE_CHAIN</Code> (e.g. <Code>robinhood</Code>,{" "}
+              <Code>ethereum</Code>, or <Code>base</Code>).
+            </li>
+            <li>
+              Set <Code>RPC_URL</Code> to a working RPC endpoint for that chain.
+            </li>
+            <li>
+              Optionally set <Code>INDEXER_URL</Code> if you have an
+              indexer/analytics API.
+            </li>
+            <li>
+              Create or edit <Code>.env.local</Code> in the project root, then
+              restart the dev server.
+            </li>
           </ul>
         </li>
         <li>
-          <strong>Open the home page.</strong>
-          <p className="text-muted-foreground mt-1 ml-6">
-            Go to <Link href="/" className="text-primary underline">Home</Link>. If the
-            connection is OK, you’ll see pairs and launches (or “No pairs” if the
-            database is empty).
+          <strong className="font-semibold">Open the screener.</strong>
+          <p className="ml-6 mt-1 text-muted-foreground">
+            Go to the{" "}
+            <Link
+              href="/screener"
+              className="font-medium text-primary underline-offset-2 hover:underline"
+            >
+              screener
+            </Link>
+            . If the connection is OK, you&rsquo;ll see pairs and launches (or
+            &ldquo;No pairs&rdquo; if the database is empty).
           </p>
         </li>
       </ol>

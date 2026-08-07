@@ -5,6 +5,13 @@ import { useEffect, useState } from "react";
 import { MultiChannelChatPanel } from "@/components/chat/MultiChannelChatPanel";
 import { useChat } from "@/lib/chat/context";
 
+/**
+ * Floating chat launcher + popup. Aurora chrome (docs/AURORA.md → Shape &
+ * elevation): the machine is square — the launcher is a flat 4px-radius
+ * primary tile, no glow, no hover scale. The popup is an L3 overlay: solid
+ * bg-popover, hairline border, the system's one sanctioned drop shadow.
+ * Title is a .terminal-title micro-label. All chat wiring unchanged.
+ */
 export function GlobalChatWidget() {
   const [open, setOpen] = useState(false);
   const { widgetOpenRequestId } = useChat();
@@ -20,7 +27,7 @@ export function GlobalChatWidget() {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-lg shadow-primary/25 transition-all hover:scale-105 hover:shadow-primary/40"
+        className="fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded bg-primary text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
         title="Chat"
         aria-expanded={open}
         aria-label={open ? "Close chat" : "Open chat"}
@@ -37,18 +44,18 @@ export function GlobalChatWidget() {
       </button>
 
       {open ? (
-        <div className="fixed bottom-20 right-5 z-50 w-80 overflow-hidden rounded-3xl border border-border bg-card shadow-2xl">
-          <div className="flex items-center justify-between border-b border-border bg-[hsl(var(--sidebar))] px-4 py-3.5">
+        <div className="fixed bottom-20 right-5 z-50 w-80 overflow-hidden rounded border border-border bg-popover shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)]">
+          <div className="flex h-9 items-center justify-between border-b border-border bg-[hsl(var(--sidebar))] px-3">
             <div className="flex items-center gap-2">
-              <svg className="h-4 w-4 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg className="h-3.5 w-3.5 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
               </svg>
-              <span className="text-sm font-bold text-foreground">Chat</span>
+              <span className="terminal-title">Chat</span>
             </div>
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className="text-muted-foreground transition-colors hover:text-foreground"
+              className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               aria-label="Close chat"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">

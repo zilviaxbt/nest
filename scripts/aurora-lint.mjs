@@ -43,13 +43,6 @@ const RAW_COLOR_ALLOW = new Set([
 // itself is removed when each surface migrates: skeletons → two-step opacity,
 // numbers → em-dash, status dots → egg instruments).
 const PULSE_ALLOW = new Set([
-  "app/airdrop/AirdropPhases.tsx", // Wave 5 — earn surfaces
-  "app/airdrop/page.tsx", // Wave 5 — earn surfaces
-  "app/dex-boost/page.tsx", // Wave 5 — earn surfaces
-  "app/search/page.tsx", // Wave 5 — system surfaces
-  "app/staking/page.tsx", // Wave 5 — earn surfaces
-  "components/layout/RouteLoading.tsx", // Wave 5 — shell restructure
-  "components/layout/SearchBox.tsx", // Wave 5 — replaced by ⌘K trigger
   "components/landing/CommandDeckHero.tsx", // Wave 6 — landing close
 ]);
 
@@ -65,16 +58,6 @@ const SHADOW_ALLOW = new Set([
   "components/ui/dialog.tsx", // Wave 3 — modal L3 adoption
   "components/maps/edges/TransferEdge.tsx", // SANCTIONED (Wave 4 ruling): graph edge mechanics (hover glow underlay), kept per "maps keep all graph mechanics"
   "components/maps/nodes/BaseMapNode.tsx", // SANCTIONED (Wave 4 ruling): graph node mechanics, kept per "maps keep all graph mechanics"
-  "app/airdrop/page.tsx", // Wave 5 — earn surfaces
-  "app/dex-boost/page.tsx", // Wave 5 — earn surfaces
-  "app/staking/page.tsx", // Wave 5 — earn surfaces
-  "components/PremiumGate.tsx", // Wave 5 — account surfaces
-  "components/chat/GlobalChatWidget.tsx", // Wave 5 — social surfaces
-  "components/layout/AppSettingsPanel.tsx", // Wave 5 — shell restructure
-  "components/layout/Header.tsx", // Wave 5 — shell restructure
-  "components/layout/SearchBox.tsx", // Wave 5 — replaced by ⌘K trigger
-  "components/layout/WatchlistPanel.tsx", // Wave 5 — shell restructure
-  "components/legal/WelcomeTermsModal.tsx", // Wave 5 — system surfaces
   "components/home/LatestTradeWidget.tsx", // Wave 6 — landing/home close
   "components/landing/CommandDeckHero.tsx", // Wave 6 — landing close
   "components/landing/TabGraveyard.tsx", // Wave 6 — landing close
@@ -89,6 +72,8 @@ const FONT_DISPLAY_ALLOW = new Set([
   "components/palette/CommandPalette.tsx", // Wave 3 — palette zero-result empty-state headline (20px, leash-permitted surface)
   "app/watchlist/WatchlistClient.tsx", // Wave 3 — watchlist bowl empty-state headline (20px, leash-permitted surface)
   "components/explorer/ui/primitives.tsx", // Wave 4 — explorer bowl empty-state headline (20px, leash-permitted surface)
+  "app/search/page.tsx", // Wave 5 — zero-result-search bowl empty-state headline (20px, leash-permitted surface)
+  "app/leaderboards/RoostClient.tsx", // SANCTIONED (Wave 5): Roost rank numerals — the leash's enumerated leaderboard-rank surface (Clash at 22px, ≥20px floor)
 ]);
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */

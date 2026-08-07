@@ -46,10 +46,10 @@ function ChannelButton({
       type="button"
       onClick={onClick}
       title={title}
-      className={`max-w-[9rem] truncate rounded-2xl px-3 py-1.5 text-[11px] font-semibold transition-colors ${
+      className={`h-7 max-w-[9rem] truncate rounded px-2.5 text-[11px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
         active
-          ? "bg-primary text-primary-foreground"
-          : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+          ? "heat-edge-primary bg-primary/[0.10] text-foreground"
+          : "text-muted-foreground hover:bg-primary/[0.06] hover:text-foreground"
       }`}
     >
       {children}
@@ -120,18 +120,14 @@ function DmPeerPicker({
   return (
     <div className={`flex flex-col ${embedded ? "min-h-[220px] flex-1" : "h-96"}`}>
       <div className="border-b border-border px-3 py-2">
-        <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-          Private messages
-        </p>
+        <p className="terminal-title">Private messages</p>
       </div>
       <div className="flex-1 overflow-y-auto p-3 space-y-1">
         {requests.length > 0 && (
           <>
             <div className="flex items-center justify-between px-1 pb-1">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-                Message requests
-              </p>
-              <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-primary">
+              <p className="terminal-title">Message requests</p>
+              <span className="num rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
                 {requests.length}
               </span>
             </div>
@@ -141,7 +137,7 @@ function DmPeerPicker({
                 type="button"
                 onClick={() => onSelectRequest(request.peerAddress)}
                 title={request.peerAddress}
-                className="w-full rounded-2xl border border-primary/30 bg-primary/5 px-2.5 py-2 text-left transition-colors hover:bg-primary/10"
+                className="heat-edge-primary w-full rounded border border-border bg-primary/[0.06] px-2.5 py-2 text-left transition-colors duration-150 hover:bg-primary/[0.10] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
               >
                 {identityFor(request.peerAddress)}
                 {request.lastMessage ? (
@@ -152,9 +148,7 @@ function DmPeerPicker({
               </button>
             ))}
             {peers.length > 0 && (
-              <p className="px-1 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-                Chats
-              </p>
+              <p className="terminal-title px-1 pb-1 pt-2">Chats</p>
             )}
           </>
         )}
@@ -177,10 +171,10 @@ function DmPeerPicker({
               type="button"
               onClick={() => onSelect(peer)}
               title={peer}
-              className={`w-full rounded-2xl border px-2.5 py-2 text-left transition-colors ${
+              className={`w-full rounded border px-2.5 py-2 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 selectedPeer?.toLowerCase() === peer.toLowerCase()
-                  ? "border-primary bg-primary/10 text-primary"
-                  : "border-border bg-muted/20 hover:bg-muted/40"
+                  ? "heat-edge-primary border-border bg-primary/[0.10] text-foreground"
+                  : "border-border bg-card/60 hover:bg-primary/[0.06]"
               }`}
             >
               {identityFor(peer)}
@@ -399,7 +393,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
               : "Your friends list is private to your wallet. Authorize once with an off-chain signature — not a transaction — to unlock DMs for 24h."}
           </p>
           {authorizeError && (
-            <p className="max-w-xs text-[11px] text-red-300">{authorizeError}</p>
+            <p className="max-w-xs text-[11px] text-destructive">{authorizeError}</p>
           )}
           <button
             type="button"
@@ -414,7 +408,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
                 )
                 .finally(() => setAuthorizing(false));
             }}
-            className="rounded-lg bg-primary px-3 py-2 text-[11px] font-semibold text-primary-foreground disabled:opacity-50"
+            className="h-8 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
           >
             {authorizing ? "Authorizing…" : "Authorize"}
           </button>
@@ -434,9 +428,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
                 >
                   {dmRequestPeerProfile ? dmRequestPeerProfile.displayName : dmRequestPeer}
                 </p>
-                <p className="text-[9px] uppercase tracking-wider text-muted-foreground/70">
-                  Message request
-                </p>
+                <p className="terminal-title text-[9px]">Message request</p>
               </span>
             </span>
             <span className="flex shrink-0 items-center gap-1.5">
@@ -444,7 +436,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
                 type="button"
                 disabled={dmRequestBusy}
                 onClick={() => respondToRequest(dmRequestPeer, true)}
-                className="rounded-lg bg-primary px-2.5 py-1 text-[10px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="h-7 rounded bg-primary px-2.5 text-[10px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
               >
                 Accept
               </button>
@@ -452,7 +444,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
                 type="button"
                 disabled={dmRequestBusy}
                 onClick={() => respondToRequest(dmRequestPeer, false)}
-                className="rounded-lg border border-border px-2.5 py-1 text-[10px] font-medium text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive disabled:opacity-50"
+                className="h-7 rounded border border-border px-2.5 text-[10px] font-medium text-muted-foreground transition-colors duration-150 hover:border-destructive/40 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-40"
               >
                 Decline
               </button>
@@ -466,7 +458,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
             </span>
           </div>
           {dmRequestError && (
-            <p className="border-b border-border px-3 py-1.5 text-[11px] text-red-400">
+            <p className="border-b border-border px-3 py-1.5 text-[11px] text-destructive">
               {dmRequestError}
             </p>
           )}

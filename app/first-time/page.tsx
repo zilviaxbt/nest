@@ -1,20 +1,23 @@
+import { PageHeader } from "@/components/layout/PageHeader";
+import { FirstFlightClient } from "./FirstFlightClient";
+
+export const metadata = {
+  title: "First Flight | Nest",
+  description:
+    "A one-minute setup: connect a wallet (optional), pick a theme and density, and star your first tokens.",
+};
+
+/**
+ * /first-time — rebuilt as First Flight (Aurora Wave 5, docs/AURORA.md →
+ * "New features" P1 / "Rollout waves" WAVE 5). Server shell only: page-header
+ * grammar + page-enter; the 3-step flow, the done-flag guard, and the
+ * one-time egg-crack payoff live in FirstFlightClient.
+ */
 export default function FirstTimePage() {
   return (
-    <div className="flex flex-col items-center justify-center py-32 gap-4">
-      <div className="rounded-full bg-primary/10 p-5">
-        <svg className="h-12 w-12 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="12" r="10" />
-          <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
-          <path d="M12 17h.01" />
-        </svg>
-      </div>
-      <h1 className="text-lg font-bold text-foreground">Welcome to Nest</h1>
-      <p className="text-sm text-muted-foreground text-center max-w-md">
-        New to Robinhood Chain DeFi? This guide will walk you through everything you need to know to get started.
-      </p>
-      <span className="text-xs text-primary border border-primary/30 rounded-full px-3 py-1 font-medium">
-        Coming Soon
-      </span>
+    <div className="page-enter mx-auto max-w-2xl space-y-4">
+      <PageHeader breadcrumb={["System", "First Flight"]} title="First Flight" />
+      <FirstFlightClient />
     </div>
   );
 }

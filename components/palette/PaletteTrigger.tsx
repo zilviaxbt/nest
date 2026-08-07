@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CommandPalette } from "./CommandPalette";
+import { PALETTE_OPEN_EVENT } from "./palette-data";
 
 /**
  * The header's Command Palette trigger (docs/AURORA.md → "Navigation shell"
@@ -71,6 +72,16 @@ export function PaletteTrigger() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [openPalette, closePalette]);
+
+  // Shell-wide open bridge — the mobile tab bar's More tab dispatches this
+  // (it cannot reach the trigger's local state from the bottom bar).
+  useEffect(() => {
+    const onOpen = () => {
+      if (!openRef.current) openPalette("");
+    };
+    window.addEventListener(PALETTE_OPEN_EVENT, onOpen);
+    return () => window.removeEventListener(PALETTE_OPEN_EVENT, onOpen);
+  }, [openPalette]);
 
   return (
     <div className="flex w-full items-center">

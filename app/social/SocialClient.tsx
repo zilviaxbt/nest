@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Users } from "lucide-react";
 
+import { PageHeader } from "@/components/layout/PageHeader";
 import { FriendsPanel } from "@/components/social/FriendsPanel";
 import { GuildWidget } from "@/components/guild/GuildWidget";
 import { ProfileDirectory } from "@/components/social/ProfileDirectory";
@@ -15,6 +16,11 @@ import { useWallet } from "@/lib/wallet/context";
  * /social — the home for friends and guild management, moved out of the
  * My Nest dashboard and the Nestfolio (wallet) page so both features have a
  * dedicated surface instead of living inside a small dashboard widget.
+ *
+ * Aurora Wave 5 (docs/AURORA.md → Rollout waves): page-header grammar with
+ * the Intel zone breadcrumb. Social is one of the enumerated DESK-like
+ * surfaces (Shape & elevation, DECISION D1) — panels stay translucent
+ * bg-card/72 over the backdrop grid, so no data-surface="solid" here.
  *
  * Composition, not rewrite: FriendsPanel and GuildWidget are the exact
  * components that used to render inside those pages — all /api/friends/* and
@@ -35,19 +41,11 @@ export function SocialClient({
   const [walletModalOpen, setWalletModalOpen] = useState(false);
 
   return (
-    <div className="space-y-5">
-      {/* Page header — same icon-tile idiom as the Watchlist page. */}
-      <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-md border border-primary/25 bg-primary/10">
-          <Users className="h-5 w-5 text-primary" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <h1 className="text-lg font-bold text-foreground">Social</h1>
-          <p className="text-[11px] text-muted-foreground">
-            Friends, message privacy, and guilds — all in one place.
-          </p>
-        </div>
-      </div>
+    <div className="page-enter space-y-4">
+      <PageHeader breadcrumb={["Intel", "Social"]} title="Social" />
+      <p className="text-[12px] text-muted-foreground">
+        Friends, message privacy, and guilds — all in one place.
+      </p>
 
       {!isConnected || !address ? (
         /*
@@ -58,12 +56,12 @@ export function SocialClient({
          * plus the shared wallet modal.
          */
         <>
-          <div className="rounded-lg border border-border/40 bg-muted/20 px-6 py-16 text-center">
-            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-muted/30">
-              <Users className="h-7 w-7 text-muted-foreground/40" />
-            </div>
-            <h2 className="text-sm font-bold text-foreground">Connect your wallet</h2>
-            <p className="mx-auto mt-1.5 max-w-xs text-xs leading-relaxed text-muted-foreground">
+          <div className="flex flex-col items-center gap-3 rounded-lg border border-border bg-card/72 px-6 py-16 text-center">
+            <span className="flex h-9 w-9 items-center justify-center rounded bg-primary/10 text-primary">
+              <Users className="h-5 w-5" />
+            </span>
+            <h2 className="text-[16px] font-semibold text-foreground">Connect your wallet</h2>
+            <p className="mx-auto max-w-xs text-[12px] leading-relaxed text-muted-foreground">
               Your friends list, DM privacy, and guild are tied to your wallet.
               Connect to manage them.
             </p>
@@ -71,7 +69,7 @@ export function SocialClient({
               type="button"
               onClick={() => setWalletModalOpen(true)}
               disabled={isConnecting}
-              className="mt-5 rounded-2xl bg-primary px-5 py-2.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+              className="mt-1 h-9 rounded bg-primary px-4 text-[13px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
             >
               {isConnecting ? "Connecting…" : "Connect wallet"}
             </button>
@@ -79,34 +77,28 @@ export function SocialClient({
           <WalletConnectModal open={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
         </>
       ) : (
-        /* Two-column card layout in the Nestfolio section idiom (label above a
-           bg-card/50 card). items-start keeps the shorter card from stretching. */
+        /* Two-column panel layout: mono micro-label above a translucent Desk
+           panel. items-start keeps the shorter card from stretching. */
         <div className="grid items-start gap-4 lg:grid-cols-2">
           {/* Verified explorer identity: claim once, edit anytime. Full width —
               it is the page's headline feature and the picker wants room. */}
           <section className="lg:col-span-2">
-            <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
-              My profile
-            </h2>
-            <div className="rounded-2xl border border-border bg-card/50 p-4">
+            <h2 className="terminal-title mb-2">My profile</h2>
+            <div className="rounded-lg border border-border bg-card/72 p-4">
               <ProfileEditor />
             </div>
           </section>
 
           <section>
-            <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
-              Friends
-            </h2>
-            <div className="rounded-2xl border border-border bg-card/50 p-4">
+            <h2 className="terminal-title mb-2">Friends</h2>
+            <div className="rounded-lg border border-border bg-card/72 p-4">
               <FriendsPanel />
             </div>
           </section>
 
           <section>
-            <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
-              Guild
-            </h2>
-            <div className="rounded-2xl border border-border bg-card/50 p-4">
+            <h2 className="terminal-title mb-2">Guild</h2>
+            <div className="rounded-lg border border-border bg-card/72 p-4">
               <GuildWidget />
             </div>
           </section>
@@ -116,10 +108,8 @@ export function SocialClient({
       {/* Public discovery — deliberately OUTSIDE the wallet gate: the
           community exists whether or not this visitor has connected. */}
       <section>
-        <h2 className="mb-3 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/60">
-          Community
-        </h2>
-        <div className="rounded-2xl border border-border bg-card/50 p-4">
+        <h2 className="terminal-title mb-2">Community</h2>
+        <div className="rounded-lg border border-border bg-card/72 p-4">
           <ProfileDirectory initialItems={directoryItems} initialTotal={directoryTotal} />
         </div>
       </section>

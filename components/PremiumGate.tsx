@@ -18,10 +18,13 @@ export function PremiumGate({ featureName, description }: PremiumGateProps) {
   if (isPremiumBypassEnabled() || isPremium) return null;
 
   return (
-    <div className="fixed inset-0 md:left-14 z-20 flex items-center justify-center bg-black/40 backdrop-blur-sm">
-      <div className="relative flex flex-col items-center gap-5 rounded-2xl border border-primary/20 bg-card/80 backdrop-blur-md px-10 py-10 shadow-2xl shadow-primary/10 max-w-sm mx-4">
-        <div className="flex h-16 w-16 items-center justify-center rounded-full bg-primary/10 ring-1 ring-primary/30 shadow-[0_0_30px_rgba(234,179,8,0.1)]">
-          <svg className="h-8 w-8 text-primary drop-shadow-[0_0_6px_rgba(234,179,8,0.4)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    // L3 overlay (elevation spec): the one sanctioned backdrop + the one
+    // sanctioned drop shadow; glow shadows removed (Wave 5 burn-down). Left
+    // offset tracks the live sidebar width var, not a hardcoded rail.
+    <div className="fixed inset-0 md:left-[var(--app-sidebar-width,3rem)] z-20 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+      <div className="relative flex flex-col items-center gap-5 rounded border border-border bg-popover px-10 py-10 shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] max-w-sm mx-4">
+        <div className="flex h-16 w-16 items-center justify-center rounded-full bg-primary/10 ring-1 ring-primary/30">
+          <svg className="h-8 w-8 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
             <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
             <path d="M7 11V7a5 5 0 0 1 10 0v4" />
             <circle cx="12" cy="16" r="1" fill="currentColor" />

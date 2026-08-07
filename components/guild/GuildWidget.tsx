@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Loader2, Shield, Users } from "lucide-react";
 
+import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { ModerationPanel } from "@/components/moderation/ModerationPanel";
 import { FriendsPanel } from "@/components/social/FriendsPanel";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
@@ -13,6 +14,16 @@ import { useGuild } from "@/lib/guild/hooks/useGuild";
 import type { GuildPublicSummary } from "@/lib/guild/types";
 import { shortenAddress } from "@/lib/explorer/format";
 import { useWallet } from "@/lib/wallet/context";
+
+/* Aurora grammar recipes (docs/AURORA.md → Component grammar) — sentence-case
+   buttons, .terminal-title micro-labels, --destructive for errors, mono
+   middle-ellipsis addresses with a copy ack. All guild wiring unchanged. */
+const BTN_PRIMARY =
+  "rounded bg-primary font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40";
+const BTN_SECONDARY =
+  "rounded border border-border bg-secondary/50 text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40";
+const INPUT =
+  "rounded border border-border bg-input text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30";
 
 export function GuildWidget() {
   const { address, isConnected, isConnecting } = useWallet();
@@ -68,7 +79,7 @@ export function GuildWidget() {
             type="button"
             onClick={() => setWalletModalOpen(true)}
             disabled={isConnecting}
-            className="w-full rounded-2xl bg-primary px-4 py-2.5 text-xs font-semibold text-primary-foreground disabled:opacity-50"
+            className={`${BTN_PRIMARY} h-9 w-full px-4 text-[13px]`}
           >
             {isConnecting ? "Connecting…" : "Connect wallet"}
           </button>
@@ -88,35 +99,28 @@ export function GuildWidget() {
 
   const guildView = status?.guild;
 
+  /* Control-level segmented tabs (Component grammar → TABS): bordered
+     container, h-7 segments, active = bg-secondary text-foreground. */
+  const segment = (active: boolean) =>
+    `h-7 flex-1 rounded px-3 text-[12px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+      active ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground"
+    }`;
+
   return (
     <div className="space-y-4 px-1 py-2 text-xs">
-      <div className="flex gap-1 rounded-2xl border border-border bg-muted/20 p-1">
-        <button
-          type="button"
-          onClick={() => setTab("guild")}
-          className={`flex-1 rounded-xl px-2 py-1.5 text-[11px] font-semibold transition-colors ${
-            tab === "guild" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-          }`}
-        >
+      <div className="flex gap-0.5 rounded border border-border p-0.5">
+        <button type="button" onClick={() => setTab("guild")} className={segment(tab === "guild")}>
           Guild
         </button>
         <button
           type="button"
           onClick={() => setTab("friends")}
-          className={`flex-1 rounded-xl px-2 py-1.5 text-[11px] font-semibold transition-colors ${
-            tab === "friends" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-          }`}
+          className={segment(tab === "friends")}
         >
           Friends
         </button>
         {canModerate ? (
-          <button
-            type="button"
-            onClick={() => setTab("mod")}
-            className={`flex-1 rounded-xl px-2 py-1.5 text-[11px] font-semibold transition-colors ${
-              tab === "mod" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
+          <button type="button" onClick={() => setTab("mod")} className={segment(tab === "mod")}>
             Mod
           </button>
         ) : null}
@@ -129,24 +133,24 @@ export function GuildWidget() {
       ) : (
         <>
       {(error || actionError) && (
-        <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-[11px] text-red-300">
+        <p className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive">
           {actionError ?? error}
         </p>
       )}
 
       {guildView ? (
         <>
-          <div className="rounded-xl border border-primary/20 bg-primary/5 p-3">
+          <div className="heat-edge-primary rounded border border-border bg-primary/[0.06] p-3">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <p className="text-sm font-bold text-foreground">{guildView.guild.name}</p>
                 <p className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground">
                   <Users className="h-3.5 w-3.5" />
-                  {guildView.guild.members.length} member{guildView.guild.members.length === 1 ? "" : "s"}
+                  <span className="num">{guildView.guild.members.length}</span> member{guildView.guild.members.length === 1 ? "" : "s"}
                 </p>
               </div>
               {guildView.isFounder ? (
-                <span className="rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                <span className="inline-flex h-6 items-center rounded border border-primary/25 bg-primary/10 px-2 font-mono text-[10px] font-semibold text-primary">
                   Founder
                 </span>
               ) : null}
@@ -157,14 +161,17 @@ export function GuildWidget() {
           </div>
 
           <div>
-            <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-              Members
-            </p>
-            <div className="max-h-24 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted/20 p-2">
+            <p className="terminal-title mb-2">Members</p>
+            <div className="max-h-24 space-y-1 overflow-y-auto rounded border border-border bg-card/60 p-2">
               {guildView.guild.members.map((member) => (
-                <p key={member} className="font-mono text-[10px] text-foreground" title={member}>
-                  {member}
+                <p
+                  key={member}
+                  className="flex items-center gap-0.5 font-mono text-[10px] text-foreground"
+                  title={member}
+                >
+                  {shortenAddress(member, 8)}
                   {member.toLowerCase() === guildView.guild.createdBy.toLowerCase() ? " · founder" : ""}
+                  <CopyAckButton value={member} label="Copy member address" />
                 </p>
               ))}
             </div>
@@ -181,20 +188,18 @@ export function GuildWidget() {
                 });
               }}
             >
-              <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-                Invite wallet
-              </label>
+              <label className="terminal-title">Invite wallet</label>
               <div className="flex gap-2">
                 <input
                   value={inviteAddress}
                   onChange={(e) => setInviteAddress(e.target.value)}
                   placeholder="0x…"
-                  className="min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 py-2 font-mono text-[11px]"
+                  className={`${INPUT} h-8 min-w-0 flex-1 px-2.5 font-mono text-[11px]`}
                 />
                 <button
                   type="submit"
                   disabled={busy || !inviteAddress.trim()}
-                  className="rounded-lg bg-primary px-3 py-2 text-[11px] font-semibold text-primary-foreground disabled:opacity-50"
+                  className={`${BTN_PRIMARY} h-8 px-3 text-[12px]`}
                 >
                   Invite
                 </button>
@@ -204,15 +209,15 @@ export function GuildWidget() {
 
           {guildView.isFounder && status?.pendingJoinRequests.length ? (
             <div className="space-y-2">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-                Join requests
-              </p>
+              <p className="terminal-title">Join requests</p>
               {status.pendingJoinRequests.map((request) => (
                 <div
                   key={request.id}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-2"
+                  className="flex items-center justify-between gap-2 rounded border border-border bg-card/60 px-2.5 py-2"
                 >
-                  <span className="font-mono text-[10px]">{shortenAddress(request.fromAddress, 5)}</span>
+                  <span className="font-mono text-[10px]" title={request.fromAddress}>
+                    {shortenAddress(request.fromAddress, 5)}
+                  </span>
                   <div className="flex gap-1">
                     <button
                       type="button"
@@ -222,7 +227,7 @@ export function GuildWidget() {
                           await respondToJoinRequest(request.id, true);
                         })
                       }
-                      className="rounded-md bg-primary px-2 py-1 text-[10px] font-semibold text-primary-foreground"
+                      className={`${BTN_PRIMARY} h-7 px-2 text-[10px]`}
                     >
                       Accept
                     </button>
@@ -234,7 +239,7 @@ export function GuildWidget() {
                           await respondToJoinRequest(request.id, false);
                         })
                       }
-                      className="rounded-md border border-border px-2 py-1 text-[10px]"
+                      className={`${BTN_SECONDARY} h-7 px-2 text-[10px]`}
                     >
                       Decline
                     </button>
@@ -248,7 +253,7 @@ export function GuildWidget() {
             type="button"
             disabled={busy}
             onClick={() => void run(() => leaveGuild())}
-            className="w-full rounded-lg border border-border px-3 py-2 text-[11px] font-semibold text-foreground hover:bg-muted/40 disabled:opacity-50"
+            className={`${BTN_SECONDARY} h-8 w-full px-3 text-[12px] font-semibold`}
           >
             Leave guild
           </button>
@@ -257,13 +262,11 @@ export function GuildWidget() {
         <>
           {status?.pendingInvites.length ? (
             <div className="space-y-2">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-                Invites
-              </p>
+              <p className="terminal-title">Invites</p>
               {status.pendingInvites.map((invite) => (
                 <div
                   key={invite.id}
-                  className="rounded-lg border border-primary/20 bg-primary/5 px-2.5 py-2"
+                  className="heat-edge-primary rounded border border-border bg-primary/[0.06] px-2.5 py-2"
                 >
                   <p className="text-[11px] text-foreground">
                     Invited to <span className="font-semibold">{invite.guildName}</span>
@@ -277,7 +280,7 @@ export function GuildWidget() {
                           await respondToInvite(invite.id, true);
                         })
                       }
-                      className="rounded-md bg-primary px-2.5 py-1 text-[10px] font-semibold text-primary-foreground"
+                      className={`${BTN_PRIMARY} h-7 px-2.5 text-[10px]`}
                     >
                       Accept
                     </button>
@@ -289,7 +292,7 @@ export function GuildWidget() {
                           await respondToInvite(invite.id, false);
                         })
                       }
-                      className="rounded-md border border-border px-2.5 py-1 text-[10px]"
+                      className={`${BTN_SECONDARY} h-7 px-2.5 text-[10px]`}
                     >
                       Decline
                     </button>
@@ -301,7 +304,7 @@ export function GuildWidget() {
 
           {status?.eligibleToCreate ? (
             <form
-              className="space-y-2 rounded-xl border border-violet-500/20 bg-violet-500/5 p-3"
+              className="heat-edge-primary space-y-2 rounded border border-border bg-primary/[0.06] p-3"
               onSubmit={(e) => {
                 e.preventDefault();
                 void run(async () => {
@@ -310,45 +313,45 @@ export function GuildWidget() {
                 });
               }}
             >
-              <div className="flex items-center gap-2 text-violet-300">
+              <div className="flex items-center gap-2 text-primary">
                 <Shield className="h-4 w-4" />
                 <p className="text-[11px] font-semibold">Create a guild</p>
               </div>
               <p className="text-[10px] text-muted-foreground">
-                You qualify with {formatUsdWhole(status.holdingUsd)} in $NEST
+                You qualify with <span className="num">{formatUsdWhole(status.holdingUsd)}</span> in $NEST
                 {status.devBypass ? " (dev bypass)" : ""}.
               </p>
               <input
                 value={guildName}
                 onChange={(e) => setGuildName(e.target.value.slice(0, 32))}
                 placeholder="Guild name"
-                className="w-full rounded-lg border border-border bg-background px-2.5 py-2 text-[11px]"
+                className={`${INPUT} h-8 w-full px-2.5 text-[11px]`}
               />
               <button
                 type="submit"
                 disabled={busy || !guildName.trim()}
-                className="w-full rounded-lg bg-primary px-3 py-2 text-[11px] font-semibold text-primary-foreground disabled:opacity-50"
+                className={`${BTN_PRIMARY} h-8 w-full px-3 text-[12px]`}
               >
                 Create guild
               </button>
             </form>
           ) : (
-            <p className="rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-[11px] text-muted-foreground">
-              Hold at least ${GUILD_MIN_NEST_USD.toLocaleString()} in $NEST to create a guild
-              {status?.holdingUsd != null ? ` (you have ${formatUsdWhole(status.holdingUsd)})` : ""}.
+            <p className="rounded border border-border bg-card/60 px-2.5 py-2 text-[11px] text-muted-foreground">
+              Hold at least <span className="num">${GUILD_MIN_NEST_USD.toLocaleString()}</span> in $NEST to create a guild
+              {status?.holdingUsd != null ? (
+                <> (you have <span className="num">{formatUsdWhole(status.holdingUsd)}</span>)</>
+              ) : null}.
             </p>
           )}
 
           <div className="space-y-2">
-            <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-              Request to join
-            </p>
+            <p className="terminal-title">Request to join</p>
             <div className="flex gap-2">
               <input
                 value={joinQuery}
                 onChange={(e) => setJoinQuery(e.target.value)}
                 placeholder="Search guild name"
-                className="min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 py-2 text-[11px]"
+                className={`${INPUT} h-8 min-w-0 flex-1 px-2.5 text-[11px]`}
               />
               <button
                 type="button"
@@ -363,7 +366,7 @@ export function GuildWidget() {
                     }
                   })()
                 }
-                className="rounded-lg border border-border px-3 py-2 text-[11px] font-semibold"
+                className={`${BTN_SECONDARY} h-8 px-3 text-[12px] font-semibold`}
               >
                 Search
               </button>
@@ -373,11 +376,13 @@ export function GuildWidget() {
                 {searchResults.map((guild) => (
                   <div
                     key={guild.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-2.5 py-2"
+                    className="flex items-center justify-between gap-2 rounded border border-border bg-card/60 px-2.5 py-2"
                   >
                     <div>
                       <p className="text-[11px] font-semibold text-foreground">{guild.name}</p>
-                      <p className="text-[10px] text-muted-foreground">{guild.memberCount} members</p>
+                      <p className="text-[10px] text-muted-foreground">
+                        <span className="num">{guild.memberCount}</span> members
+                      </p>
                     </div>
                     <button
                       type="button"
@@ -387,7 +392,7 @@ export function GuildWidget() {
                           await requestJoinGuild(guild.id);
                         })
                       }
-                      className="rounded-md bg-primary px-2 py-1 text-[10px] font-semibold text-primary-foreground"
+                      className={`${BTN_PRIMARY} h-7 px-2 text-[10px]`}
                     >
                       Request
                     </button>

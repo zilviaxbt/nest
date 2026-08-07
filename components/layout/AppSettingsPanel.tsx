@@ -9,7 +9,7 @@ export function AppSettingsPanel({ onClose }: { onClose: () => void }) {
     <div
       role="dialog"
       aria-label="App settings"
-      className="absolute right-0 z-[100] mt-2 w-[min(100vw-1.5rem,20rem)] overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+      className="absolute right-0 z-[100] mt-2 w-[min(100vw-1.5rem,20rem)] overflow-hidden rounded border border-border bg-popover"
     >
       <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5">
         <div>
