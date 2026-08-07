@@ -149,6 +149,18 @@ export const THEMES: Theme[] = [
     description: "Obsidian's exact graphite, struck in signal orange #FF9800 — buttons, values, highlights burn; everything else untouched.",
     swatch: { bg: "#090909", accent: "#ff9900" },
   },
+  {
+    id: "satoshi-2",
+    label: "Satoshi 2",
+    description: "Satoshi with button labels resting white inside their orange borders — the wording ignites to orange under the pointer.",
+    swatch: { bg: "#090909", accent: "#ff9900" },
+  },
+  {
+    id: "satoshi-3",
+    label: "Satoshi 3",
+    description: "Satoshi 2 with button labels resting mid-gray #808080 instead of white — quieter wording inside the same orange borders, igniting on approach.",
+    swatch: { bg: "#090909", accent: "#ff9900" },
+  },
 ];
 // @themes:registry:end
 
@@ -257,6 +269,8 @@ export const CORE_SHELF_IDS = [
   "obsidian",
   "obsidian-2",
   "obsidian-3",
+  "satoshi-2",
+  "satoshi-3",
 ] as const;
 
 export interface ThemeShelf {

@@ -75,7 +75,7 @@ export function SendMessageButton({
           openDmWith(profileAddress);
           openChatWidget();
         }}
-        className="inline-flex h-8 items-center gap-1.5 rounded border border-primary/50 bg-transparent px-3 text-[12px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        className="inline-flex h-8 items-center gap-1.5 rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         <MessageCircle className="h-3.5 w-3.5" />
         Send message

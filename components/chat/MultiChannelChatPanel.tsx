@@ -408,7 +408,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
                 )
                 .finally(() => setAuthorizing(false));
             }}
-            className="h-8 rounded border border-primary/50 bg-transparent px-3 text-[12px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+            className="h-8 rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
           >
             {authorizing ? "Authorizing…" : "Authorize"}
           </button>
@@ -436,7 +436,7 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
                 type="button"
                 disabled={dmRequestBusy}
                 onClick={() => respondToRequest(dmRequestPeer, true)}
-                className="h-7 rounded border border-primary/50 bg-transparent px-2.5 text-[10px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+                className="h-7 rounded border border-btn/50 bg-transparent px-2.5 text-[10px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
               >
                 Accept
               </button>

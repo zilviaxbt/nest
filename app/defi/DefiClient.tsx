@@ -177,7 +177,7 @@ function poolSwapHref(pool: DefiPoolDto): string {
 
 /* ── Component-grammar button recipes (sentence case, tokens only) ── */
 const primaryBtn =
-  "inline-flex items-center justify-center rounded border border-primary/50 bg-transparent font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
+  "inline-flex items-center justify-center rounded border border-btn/50 bg-transparent font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
 const secondaryBtn =
   "inline-flex items-center justify-center rounded border border-border bg-secondary/50 font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
 

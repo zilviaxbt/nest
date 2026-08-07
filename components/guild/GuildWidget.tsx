@@ -19,7 +19,7 @@ import { useWallet } from "@/lib/wallet/context";
    buttons, .terminal-title micro-labels, --destructive for errors, mono
    middle-ellipsis addresses with a copy ack. All guild wiring unchanged. */
 const BTN_PRIMARY =
-  "rounded border border-primary/50 bg-transparent font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40";
+  "rounded border border-btn/50 bg-transparent font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40";
 const BTN_SECONDARY =
   "rounded border border-border bg-secondary/50 text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40";
 const INPUT =

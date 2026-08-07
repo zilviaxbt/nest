@@ -24,7 +24,7 @@ export function SwapPrimaryButton({
       type="button"
       onClick={onClick}
       disabled={disabled || loading}
-      className="flex h-11 w-full items-center justify-center gap-2 rounded border border-primary/50 bg-transparent px-6 font-sans text-[14px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+      className="flex h-11 w-full items-center justify-center gap-2 rounded border border-btn/50 bg-transparent px-6 font-sans text-[14px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
     >
       {loading ? (
         <Loader2 aria-hidden className="h-3.5 w-3.5 motion-safe:animate-spin" />

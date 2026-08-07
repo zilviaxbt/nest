@@ -1,0 +1,28 @@
+{
+  "id": "satoshi-3",
+  "label": "Satoshi 3",
+  "description": "Satoshi 2 with button labels resting mid-gray #808080 instead of white — quieter wording inside the same orange borders, igniting on approach.",
+  "seeds": {
+    "bg": "0 0% 3.5%",
+    "brand": "36 100% 50%",
+    "fg": "0 0% 93%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "heat": {
+      "value": "22 92% 54%",
+      "reason": "owner ruling: obsidian-exact — the pending-chip ember must not move. The guard would slide heat to 32° (4° from the orange brand — indistinguishable); pinned to obsidian's emitted heat instead, 14° + S/L split from brand keeps them distinct. Same ruling as obsidian-2/obsidian-3"
+    },
+    "btn-ink": {
+      "value": "0 0% 50%",
+      "reason": "owner swatch #808080 (the Obsidian 2 palette's second gray): button labels rest mid-gray inside the orange borders and ignite to orange on hover/selection — 5.0:1 on the graphite canvas, so the quiet rest still reads"
+    }
+  },
+  "pair": null
+}

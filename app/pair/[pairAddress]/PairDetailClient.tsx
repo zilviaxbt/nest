@@ -1042,7 +1042,7 @@ export function PairDetailClient({
                     onClick={toggleOverview}
                     className={
                       stacked
-                        ? "rgl-no-drag ml-1 inline-flex h-6 items-center gap-1 rounded-xl border border-primary/50 bg-transparent px-2.5 text-[10px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/10"
+                        ? "rgl-no-drag ml-1 inline-flex h-6 items-center gap-1 rounded-xl border border-btn/50 bg-transparent px-2.5 text-[10px] font-semibold text-btn-ink transition-colors hover:border-primary hover:bg-primary/10 hover:text-primary"
                         : `rgl-no-drag ml-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                             overviewHidden
                               ? "text-muted-foreground/70 hover:bg-muted hover:text-foreground"

@@ -38,6 +38,11 @@ export default {
         "popover-foreground": "hsl(var(--popover-foreground) / <alpha-value>)",
         primary: "hsl(var(--primary) / <alpha-value>)",
         "primary-foreground": "hsl(var(--primary-foreground) / <alpha-value>)",
+        // Outline-button rest voice — border (btn) and label (btn-ink), both
+        // var(--primary) in every theme unless the seed pins a quieter rest
+        // (docs/AURORA.md → BUTTONS).
+        btn: "hsl(var(--btn) / <alpha-value>)",
+        "btn-ink": "hsl(var(--btn-ink) / <alpha-value>)",
         secondary: "hsl(var(--secondary) / <alpha-value>)",
         "secondary-foreground": "hsl(var(--secondary-foreground) / <alpha-value>)",
         muted: "hsl(var(--muted) / <alpha-value>)",

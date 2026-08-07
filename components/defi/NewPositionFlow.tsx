@@ -510,7 +510,7 @@ export function NewPositionFlow({
                   type="button"
                   disabled={!canContinue}
                   onClick={() => setStep(2)}
-                  className="h-11 w-full rounded border border-primary/50 bg-transparent text-[14px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="h-11 w-full rounded border border-btn/50 bg-transparent text-[14px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   Continue
                 </button>
@@ -584,7 +584,7 @@ export function NewPositionFlow({
                     (!!isConnected && (!amount0 || !amount1))
                   }
                   onClick={handleAdd}
-                  className="h-11 w-full rounded border border-primary/50 bg-transparent text-[14px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="h-11 w-full rounded border border-btn/50 bg-transparent text-[14px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {!isConnected
                     ? "Connect wallet"

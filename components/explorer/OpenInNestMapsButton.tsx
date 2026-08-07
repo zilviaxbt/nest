@@ -59,7 +59,7 @@ export function OpenInNestMapsButton({
         // sm secondary voice for panel toolbars (h-8).
         "inline-flex items-center gap-1.5 rounded transition-colors duration-150 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         variant === "primary"
-          ? "h-9 border border-primary/50 bg-transparent px-4 text-[13px] font-semibold text-primary hover:border-primary hover:bg-primary/10"
+          ? "h-9 border border-btn/50 bg-transparent px-4 text-[13px] font-semibold text-btn-ink hover:border-primary hover:bg-primary/10 hover:text-primary"
           : "h-8 border border-border bg-secondary/50 px-3 text-[12px] font-medium text-foreground hover:bg-secondary",
         className,
       )}

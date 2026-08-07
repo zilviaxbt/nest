@@ -52,7 +52,7 @@ const STAR_TARGET = 3;
 /* Button recipes — Component grammar → BUTTONS (sentence case, no uppercase). */
 const BTN_BASE =
   "inline-flex items-center justify-center rounded font-semibold transition-colors duration-150 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background";
-const BTN_PRIMARY = `${BTN_BASE} h-9 px-4 text-[13px] border border-primary/50 bg-transparent text-primary hover:border-primary hover:bg-primary/10`;
+const BTN_PRIMARY = `${BTN_BASE} h-9 px-4 text-[13px] border border-btn/50 bg-transparent text-btn-ink hover:border-primary hover:bg-primary/10 hover:text-primary`;
 const BTN_SECONDARY = `${BTN_BASE} h-9 px-4 text-[13px] border border-border bg-secondary/50 text-foreground hover:bg-secondary`;
 const BTN_GHOST = `${BTN_BASE} h-9 px-4 text-[13px] text-muted-foreground hover:bg-muted/50 hover:text-foreground`;
 const BTN_GHOST_SM = `${BTN_BASE} h-8 px-3 text-[12px] text-muted-foreground hover:bg-muted/50 hover:text-foreground`;

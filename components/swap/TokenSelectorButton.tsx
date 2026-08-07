@@ -32,7 +32,7 @@ export function TokenSelectorButton({
         "group flex h-8 shrink-0 items-center gap-1.5 rounded transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
         selected
           ? "border border-border bg-muted/40 py-1 pl-1 pr-2 font-mono text-xs font-semibold text-foreground hover:border-primary/40 hover:bg-muted"
-          : "border border-primary/50 bg-transparent px-3 font-sans text-[12px] font-semibold text-primary hover:border-primary hover:bg-primary/10"
+          : "border border-btn/50 bg-transparent px-3 font-sans text-[12px] font-semibold text-btn-ink hover:border-primary hover:bg-primary/10 hover:text-primary"
       )}
     >
       {selected && token ? (

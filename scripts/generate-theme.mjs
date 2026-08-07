@@ -297,6 +297,8 @@ export const TOKEN_ORDER = [
   "border",
   "input",
   "ring",
+  "btn",
+  "btn-ink",
   "sidebar",
   "gold",
   "graph-edge",
@@ -497,6 +499,23 @@ export function deriveTheme(seed) {
     tok("primary-foreground", ink);
   }
   tok("ring", options.focus === "accent" && accent ? accent : brand);
+  // Outline-button REST voice (Wave 7 addendum), two slots: --btn is the
+  // BORDER at rest, --btn-ink the LABEL at rest. Both default to the primary
+  // accent by reference (--btn-ink chains through --btn so a pinned border
+  // carries its label unless the label is pinned separately — Satoshi 2 rests
+  // white labels on orange borders; Satoshi 3 rests #808080). Overrides move
+  // ONLY the rest state — the recipe's hover classes always escalate to
+  // primary, so approach stays loud.
+  if (overrides["btn"]) {
+    tok("btn", null);
+  } else {
+    tokVar("btn", "var(--primary)", "outline-button border rest = primary unless pinned");
+  }
+  if (overrides["btn-ink"]) {
+    tok("btn-ink", null);
+  } else {
+    tokVar("btn-ink", "var(--btn)", "outline-button label rest follows the border unless pinned");
+  }
   {
     const goldRgb =
       circularHueDist(brandHue, 45) <= 35
@@ -670,6 +689,21 @@ export function deriveTheme(seed) {
       `border vs bg OK-ΔL is ${dL.toFixed(3)} (outside [0.02, 0.16])`,
       "override --border or adjust the bg/fg seeds",
     );
+  }
+  {
+    // Pinned button-rest LABEL color (warn only): a quiet rest state is a
+    // sanctioned owner choice BECAUSE hover/focus escalate to primary — but
+    // record what it costs so the decision is never invisible. The label is
+    // the text surface; a pinned border (--btn) alone is non-text, 3:1 land.
+    const inkRgb = tokens.get("btn-ink")?.rgb ?? tokens.get("btn")?.rgb;
+    if (inkRgb) {
+      const c = contrastRatio(inkRgb, bgFinal);
+      if (c < 4.5) {
+        warnings.push(
+          `--btn-ink rest label on bg is ${c.toFixed(2)}:1 (< 4.5:1) — accepted: pinned rest voice, hover/focus escalate to primary`,
+        );
+      }
+    }
   }
   {
     // Deuteranopia (warn): direction is always double-encoded by sign (house law).

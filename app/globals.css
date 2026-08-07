@@ -61,6 +61,8 @@
     --border: 223 12.4% 13.3%;
     --input: 224 15.5% 10.4%;
     --ring: 45 96% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 225 25.6% 6%;
     --gold: 45 96% 50%;
     --graph-edge: 219 4.3% 40.8%;
@@ -109,6 +111,8 @@
     --border: 223 12.4% 13.3%;
     --input: 224 15.5% 10.4%;
     --ring: 70 95% 48%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 225 25.6% 6%;
     --gold: 70 95% 48%;
     --graph-edge: 219 4.3% 40.8%;
@@ -149,6 +153,8 @@
     --border: 264 17.1% 14.5%;
     --input: 264 21.3% 11.6%;
     --ring: 300 84% 62%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 265 34.5% 7%;
     --gold: 42 90% 55%;
     --graph-edge: 275 14% 48%; /* override: fidelity: hand-tuned violet-gray edges (ΔEok 0.053 from formula) */
@@ -189,6 +195,8 @@
     --border: 248 15.7% 15.4%;
     --input: 249 19.3% 12.5%;
     --ring: 88 90% 55%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 250 29.9% 8%;
     --gold: 42 90% 55%;
     --graph-edge: 250 12% 50%; /* override: fidelity: hand-tuned indigo-gray edges (ΔEok 0.051 from formula) */
@@ -229,6 +237,8 @@
     --border: 38 9.5% 13%;
     --input: 37 11.3% 10.2%;
     --ring: 66 72% 54%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 36 17.3% 5.9%;
     --gold: 66 72% 54%;
     --graph-edge: 42 12% 48%; /* override: fidelity: hand-tuned warm edges (ΔEok 0.095 from formula) */
@@ -269,6 +279,8 @@
     --border: 148 4.4% 10.4%;
     --input: 149 5.8% 7.6%;
     --ring: 96 82% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 150 11% 3.3%;
     --gold: 42 90% 55%;
     --graph-edge: 140 8% 46%; /* override: fidelity: hand-tuned ghost-green edges (ΔEok 0.086 from formula) */
@@ -309,6 +321,8 @@
     --border: 45 0.4% 12.3%;
     --input: 45 0.4% 9.4%;
     --ring: 43 88% 52%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 45 0.1% 5%;
     --gold: 43 88% 52%;
     --graph-edge: 45 0.6% 40%;
@@ -349,6 +363,8 @@
     --border: 223 9.9% 14.2%;
     --input: 223 12% 14%; /* override: fidelity: hand ladder step between muted and secondary */
     --ring: 186 100% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 223 19.1% 7%;
     --gold: 42 90% 55%;
     --graph-edge: 250 100% 66%; /* override: fidelity: #6A4DFF violet chart secondary is the theme's identity (ΔEok 0.089) */
@@ -389,6 +405,8 @@
     --border: 120 30% 11%; /* override: hot hairlines */
     --input: 119 42% 5.6%;
     --ring: 120 100% 55%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 119 30.7% 2.6%;
     --gold: 42 90% 55%;
     --graph-edge: 120 30% 38%; /* override: fidelity: hand-tuned low-intensity phosphor edges (ΔEok 0.088) */
@@ -429,6 +447,8 @@
     --border: 217 31% 20%; /* override: fidelity: hand hairlines sit brighter than the formula (ΔEok 0.053) */
     --input: 213 16.5% 11.5%;
     --ring: 172 66% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 213 25.3% 7%;
     --gold: 38 92% 50%; /* override: quiet nest-egg amber, kept from the hand block */
     --graph-edge: 234 89% 74%; /* override: fidelity: #818CF8 soft indigo chart secondary (ΔEok 0.196 from the S/L-clamped formula) */
@@ -469,6 +489,8 @@
     --border: 196 26.4% 17.9%;
     --input: 196 30.7% 15.7%;
     --ring: 187 92% 48%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 201 38.4% 6.5%;
     --gold: 42 95% 55%; /* override: true gold for featured numbers — brand orange is too close to read as gold */
     --graph-edge: 187 73.6% 48%;
@@ -509,6 +531,8 @@
     --border: 259 17.1% 15%;
     --input: 259 21.1% 12%;
     --ring: 188 95% 55%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 260 33.1% 7.5%;
     --gold: 45 100% 58%; /* override: chrome gold */
     --graph-edge: 188 76% 55%;
@@ -549,6 +573,8 @@
     --border: 159 10.2% 12.9%;
     --input: 162 13.7% 10%;
     --ring: 43 90% 54%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 167 26.6% 5.5%;
     --gold: 43 90% 54%;
     --graph-edge: 150 25% 45%; /* override: fidelity: felt-green edges (formula's bg→fg mix goes muddy warm, ΔEok 0.111) */
@@ -589,6 +615,8 @@
     --border: 31 4.8% 13.1%;
     --input: 31 5.7% 10.3%;
     --ring: 205 92% 55%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 30 8.7% 6%;
     --gold: 28 85% 55%; /* override: copper — talon and dusk */
     --graph-edge: 205 55% 48%; /* override: sky-tinted edges over warm ground */
@@ -629,6 +657,8 @@
     --border: 44 0% 11.9%;
     --input: 44 0% 9%;
     --ring: 0 0% 93%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 44 0% 4.5%;
     --gold: 42 90% 55%;
     --graph-edge: 44 0% 40%;
@@ -669,6 +699,8 @@
     --border: 36 7.6% 83.8%;
     --input: 39 15.6% 93.2%;
     --ring: 38 96% 31%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 39 17.8% 94.1%;
     --gold: 38 96% 31%;
     --graph-edge: 31 3.8% 55.1%;
@@ -710,6 +742,8 @@
     --border: 44 0% 18%;
     --input: 44 0% 15.2%;
     --ring: 36 100% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 44 0% 11%;
     --gold: 36 100% 50%;
     --graph-edge: 44 0% 43.5%;
@@ -750,6 +784,8 @@
     --border: 44 0% 11.9%;
     --input: 44 0% 9%;
     --ring: 36 100% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: var(--btn); /* outline-button label rest follows the border unless pinned */
     --sidebar: 44 0% 4.5%;
     --gold: 36 100% 50%;
     --graph-edge: 44 0% 40%;
@@ -767,6 +803,90 @@
     --chart-6: 330 75% 60%;
   }
   /* @theme:obsidian-3:end */
+
+  /* @theme:satoshi-2:begin */
+  /* GENERATED from themes/seeds/satoshi-2.json — do not hand-edit. Regenerate: npm run themes */
+  [data-theme="satoshi-2"] {
+    --background: 0 0% 3.5%;
+    --foreground: 0 0% 93%;
+    --card: 44 0% 5.5%;
+    --card-foreground: 0 0% 93%;
+    --popover: 44 0% 7.2%;
+    --popover-foreground: 0 0% 93%;
+    --primary: 36 100% 50%;
+    --primary-foreground: 19 100% 1.8%;
+    --secondary: 44 0% 9.7%;
+    --secondary-foreground: 0 0% 93%;
+    --muted: 44 0% 7.9%;
+    --muted-foreground: 44 0% 54.9%;
+    --accent: 44 0% 9.7%;
+    --accent-foreground: 0 0% 93%;
+    --destructive: 356 84% 58%; /* negative family, own token */
+    --success: 142 71% 45%;
+    --border: 44 0% 11.9%;
+    --input: 44 0% 9%;
+    --ring: 36 100% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: 0 0% 93%; /* override: owner ruling: button borders stay orange but the label rests in the theme's white (fg) and ignites to orange on hover/selection — the recipe's hover classes carry the escalation */
+    --sidebar: 44 0% 4.5%;
+    --gold: 36 100% 50%;
+    --graph-edge: 44 0% 40%;
+    --positive: 152 72% 46%;
+    --positive-text: 147 58% 56.8%;
+    --negative: 356 84% 58%;
+    --negative-text: 359 87.2% 65.4%;
+    --heat: 22 92% 54%; /* override: owner ruling: obsidian-exact — the pending-chip ember must not move. The guard would slide heat to 32° (4° from the orange brand — indistinguishable); pinned to obsidian's emitted heat instead, 14° + S/L split from brand keeps them distinct. Same ruling as obsidian-2/obsidian-3 */
+    --spark: 36 100% 50%;
+    --chart-1: var(--primary);
+    --chart-2: var(--graph-edge);
+    --chart-3: 199 80% 55%;
+    --chart-4: 280 65% 62%;
+    --chart-5: 75 90% 55%;
+    --chart-6: 330 75% 60%;
+  }
+  /* @theme:satoshi-2:end */
+
+  /* @theme:satoshi-3:begin */
+  /* GENERATED from themes/seeds/satoshi-3.json — do not hand-edit. Regenerate: npm run themes */
+  [data-theme="satoshi-3"] {
+    --background: 0 0% 3.5%;
+    --foreground: 0 0% 93%;
+    --card: 44 0% 5.5%;
+    --card-foreground: 0 0% 93%;
+    --popover: 44 0% 7.2%;
+    --popover-foreground: 0 0% 93%;
+    --primary: 36 100% 50%;
+    --primary-foreground: 19 100% 1.8%;
+    --secondary: 44 0% 9.7%;
+    --secondary-foreground: 0 0% 93%;
+    --muted: 44 0% 7.9%;
+    --muted-foreground: 44 0% 54.9%;
+    --accent: 44 0% 9.7%;
+    --accent-foreground: 0 0% 93%;
+    --destructive: 356 84% 58%; /* negative family, own token */
+    --success: 142 71% 45%;
+    --border: 44 0% 11.9%;
+    --input: 44 0% 9%;
+    --ring: 36 100% 50%;
+    --btn: var(--primary); /* outline-button border rest = primary unless pinned */
+    --btn-ink: 0 0% 50%; /* override: owner swatch #808080 (the Obsidian 2 palette's second gray): button labels rest mid-gray inside the orange borders and ignite to orange on hover/selection — 5.0:1 on the graphite canvas, so the quiet rest still reads */
+    --sidebar: 44 0% 4.5%;
+    --gold: 36 100% 50%;
+    --graph-edge: 44 0% 40%;
+    --positive: 152 72% 46%;
+    --positive-text: 147 58% 56.8%;
+    --negative: 356 84% 58%;
+    --negative-text: 359 87.2% 65.4%;
+    --heat: 22 92% 54%; /* override: owner ruling: obsidian-exact — the pending-chip ember must not move. The guard would slide heat to 32° (4° from the orange brand — indistinguishable); pinned to obsidian's emitted heat instead, 14° + S/L split from brand keeps them distinct. Same ruling as obsidian-2/obsidian-3 */
+    --spark: 36 100% 50%;
+    --chart-1: var(--primary);
+    --chart-2: var(--graph-edge);
+    --chart-3: 199 80% 55%;
+    --chart-4: 280 65% 62%;
+    --chart-5: 75 90% 55%;
+    --chart-6: 330 75% 60%;
+  }
+  /* @theme:satoshi-3:end */
 }
 
 @layer base {

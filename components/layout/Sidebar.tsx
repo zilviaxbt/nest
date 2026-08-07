@@ -494,7 +494,7 @@ export function MobileTabBar() {
           className="flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
         >
           {/* The one round BUTTON in the system (Shape & elevation). */}
-          <span className="flex h-11 w-11 items-center justify-center rounded-full border border-primary/50 bg-transparent text-primary">
+          <span className="flex h-11 w-11 items-center justify-center rounded-full border border-btn/50 bg-transparent text-btn-ink">
             <NavIcon icon="swap" />
           </span>
         </Link>

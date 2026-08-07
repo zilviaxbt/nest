@@ -459,7 +459,7 @@ export function ShareCardDialog({
               type="button"
               onClick={onCopy}
               disabled={busy != null}
-              className="inline-flex h-9 items-center gap-1.5 rounded border border-primary/50 bg-transparent px-4 text-[13px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+              className="inline-flex h-9 items-center gap-1.5 rounded border border-btn/50 bg-transparent px-4 text-[13px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
             >
               {busy === "copy" ? spinner : null}
               {copyMode === "image" ? "Copy image" : "Copy as text"}

@@ -336,7 +336,7 @@ export function TokenChatPanel({
                 <button
                   type="submit"
                   disabled={sending || !draft.trim()}
-                  className="h-8 rounded border border-primary/50 bg-transparent px-3 text-[12px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+                  className="h-8 rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
                 >
                   {sending ? <Loader2 className="h-4 w-4 motion-safe:animate-spin" /> : "Send"}
                 </button>
@@ -353,7 +353,7 @@ export function TokenChatPanel({
                 type="button"
                 onClick={() => setWalletModalOpen(true)}
                 disabled={isConnecting}
-                className="h-9 w-full rounded border border-primary/50 bg-transparent px-4 text-[13px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+                className="h-9 w-full rounded border border-btn/50 bg-transparent px-4 text-[13px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
               >
                 {isConnecting ? "Connecting…" : "Connect wallet"}
               </button>
