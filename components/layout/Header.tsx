@@ -422,9 +422,25 @@ export function Header() {
   return (
     <>
       <header className="sticky top-0 z-30 grid h-12 grid-cols-[1fr_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3">
-        {/* Zone breadcrumb — mono micro-label furniture (no bowl-mark here:
-            the brand mark appears only in absence). */}
-        <div className="flex min-w-0 items-center">
+        {/* Temporary Nest badge (owner asset, 2026-08-07) leading the zone
+            breadcrumb. The bowl-only-in-absence law governs the bowl GLYPH;
+            this is the owner's logo, sanctioned header chrome. */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Link
+            href="/"
+            aria-label="Nest home"
+            className="shrink-0 transition-opacity hover:opacity-85"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element -- local
+                static badge; avoids the optimizer for a 28px chrome asset */}
+            <img
+              src="/brand/nest-mark-64.png"
+              alt="Nest"
+              width={28}
+              height={28}
+              className="h-7 w-7 rounded-full"
+            />
+          </Link>
           {crumb ? (
             <span className="terminal-title hidden truncate md:block">
               {crumb.zone} / {crumb.label}
