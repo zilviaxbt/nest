@@ -1,13 +1,21 @@
 "use client";
 
-import { ArrowUpDown } from "lucide-react";
+import { ArrowDown, ArrowUpDown } from "lucide-react";
 
 /**
- * The route seam between "You pay" and "You receive": the deck panel's
- * dashed gold line with the direction-flip button in the middle. The line is
- * STATIC here — the landing demo's marching dashes are showroom-only; in the
- * live ticket an infinite animation carrying no data is banned motion
- * (docs/AURORA.md → Motion table).
+ * The seam between "You pay" and "You receive" (owner ruling 2026-08-07):
+ * the flip control notched INTO the 4px gap between the panels — the shape
+ * every trader already knows. The 4px ring is the card surface, so the
+ * button reads as punched through the seam instead of floating on it, and
+ * the row itself is only 4px tall: the button overflows it symmetrically,
+ * overlapping both panels without pushing them apart.
+ *
+ * The deck's dashed gold line is retired from the live ticket; it stays a
+ * showroom device on the landing demo (components/landing/SwapDeckDemo).
+ *
+ * Rest shows the flow (↓); hover reveals the reversal (↕) — the control
+ * says what it does only when you approach it. Centering is flex, NOT a
+ * translate: a centering transform would be clobbered by active:translate-y.
  */
 export function SwapDirectionButton({
   onClick,
@@ -16,32 +24,18 @@ export function SwapDirectionButton({
   onClick: () => void;
   disabled?: boolean;
 }) {
-  const dash = (
-    <svg aria-hidden className="h-2 min-w-0 flex-1">
-      <line
-        x1="0"
-        y1="50%"
-        x2="100%"
-        y2="50%"
-        stroke="hsl(var(--primary))"
-        strokeWidth="1.5"
-        strokeDasharray="4 4"
-      />
-    </svg>
-  );
   return (
-    <div className="flex items-center gap-2 px-1 py-0.5">
-      {dash}
+    <div className="relative z-10 flex h-1 items-center justify-center">
       <button
         type="button"
         onClick={onClick}
         disabled={disabled}
         aria-label="Switch direction"
-        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors duration-150 hover:border-primary/40 hover:text-primary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-40"
+        className="group flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border-4 border-card bg-secondary text-foreground transition-colors duration-150 hover:bg-muted hover:text-primary active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-40"
       >
-        <ArrowUpDown className="h-3.5 w-3.5" />
+        <ArrowDown className="h-4 w-4 group-hover:hidden" />
+        <ArrowUpDown className="hidden h-4 w-4 group-hover:block" />
       </button>
-      {dash}
     </div>
   );
 }

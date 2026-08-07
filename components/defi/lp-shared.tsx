@@ -95,7 +95,9 @@ export function AmountBubble({
 }) {
   return (
     // Amount panel per the swap grammar: bordered card, and a borderless
-    // right-aligned 24px mono tabular input inside it.
+    // left-aligned 24px mono tabular input with the token picker trailing it.
+    // This panel already read amount-first; the swap ticket was the outlier
+    // until the 2026-08-07 ruling brought it here.
     <div className="rounded border border-border bg-card p-4 transition-colors focus-within:border-primary/60">
       <div className="mb-2 text-[13px] font-medium text-muted-foreground">
         {label}
