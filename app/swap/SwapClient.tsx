@@ -28,7 +28,8 @@ import { CrossChainRouteSummary } from "@/components/swap/CrossChainRouteSummary
 import { SwapWarningPanel } from "@/components/swap/SwapWarningPanel";
 import { SwapProgressTracker } from "@/components/swap/SwapProgressTracker";
 import { TokenSelectionModal } from "@/components/swap/TokenSelectionModal";
-import { ETH_LOGO } from "@/lib/known-token-logos";
+import { ETH_LOGO, knownTokenLogo } from "@/lib/known-token-logos";
+import { useTokenImages } from "@/lib/token-image-cache";
 import { tokenChoiceKey } from "@/components/swap/TokenList";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 
@@ -109,6 +110,36 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
 
   const { token: tokenIn } = useTokenRef(inChainId, inAddress);
   const { token: tokenOut, error: tokenOutError } = useTokenRef(outChainId, outAddress);
+
+  // Token ART is not token METADATA: the resolver reads symbol/name/decimals
+  // off the ERC-20 contract, which has no image, so a picked token arrived at
+  // the ticket as a letter tile even though the picker had just shown its
+  // logo. Robinhood art lives in the shared image cache — the same one the
+  // picker reads — so the ticket asks it directly. Keyed on the token rather
+  // than on the pick, this also covers deep links, flips and restored state.
+  const artIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const t of [tokenIn, tokenOut]) {
+      if (!t || t.logoUrl) continue;
+      if (t.chainId !== ROBINHOOD_CHAIN_ID) continue;
+      if (t.address.toLowerCase() === NATIVE_TOKEN_ADDRESS) continue;
+      ids.push(t.address);
+    }
+    return ids;
+  }, [tokenIn, tokenOut]);
+  const tokenArt = useTokenImages(artIds);
+  const withArt = useCallback(
+    (t: TokenRef | null): TokenRef | null => {
+      if (!t || t.logoUrl) return t;
+      const url = tokenArt[t.address]?.image ?? knownTokenLogo(t.address, t.symbol);
+      return url ? { ...t, logoUrl: url } : t;
+    },
+    [tokenArt]
+  );
+  // Display-only clones: the panels get the art, while every hook keyed on
+  // token identity keeps the original references and does not re-run.
+  const tokenInDisplay = useMemo(() => withArt(tokenIn), [withArt, tokenIn]);
+  const tokenOutDisplay = useMemo(() => withArt(tokenOut), [withArt, tokenOut]);
 
   const { feeTier } = useNestFeeTier(address);
   const { getBalance: getPortfolioBalance, getPriceUsd, refresh: refreshPortfolio } =
@@ -310,7 +341,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
               <>
                 <SwapAssetPanel
                   label="You pay"
-                  token={tokenIn}
+                  token={tokenInDisplay}
                   chainId={inChainId}
                   amount={amount}
                   onAmountChange={setAmount}
@@ -325,7 +356,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
 
                 <SwapAssetPanel
                   label="You receive"
-                  token={tokenOut}
+                  token={tokenOutDisplay}
                   chainId={outChainId}
                   amount={quote ? quote.formattedAmountOut : ""}
                   readOnly
