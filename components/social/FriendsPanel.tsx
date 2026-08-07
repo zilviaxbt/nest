@@ -89,7 +89,7 @@ export function FriendsPanel() {
           type="button"
           disabled={busy}
           onClick={() => void run(authorize)}
-          className="h-8 w-full rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+          className="h-8 w-full rounded border border-primary/50 bg-transparent px-3 text-[12px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
         >
           {busy ? "Authorizing…" : "Authorize"}
         </button>
@@ -158,7 +158,7 @@ export function FriendsPanel() {
           <button
             type="submit"
             disabled={busy || !friendAddress.trim()}
-            className="inline-flex h-8 items-center gap-1 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+            className="inline-flex h-8 items-center gap-1 rounded border border-primary/50 bg-transparent px-3 text-[12px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
           >
             <UserPlus className="h-3.5 w-3.5" />
             Add
@@ -198,7 +198,7 @@ export function FriendsPanel() {
                       await respondToFriendRequest(request.id, true);
                     })
                   }
-                  className="h-7 rounded bg-primary px-2 text-[10px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+                  className="h-7 rounded border border-primary/50 bg-transparent px-2 text-[10px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
                 >
                   Accept
                 </button>

@@ -135,7 +135,7 @@ export const THEMES: Theme[] = [
     label: "Daybreak",
     description: "Warm paper-white with amber actions — the light sibling of Midnight Amber.",
     pair: "midnight-amber",
-    swatch: { bg: "#faf8f5", accent: "#be7a04" },
+    swatch: { bg: "#faf8f5", accent: "#9b6303" },
   },
   {
     id: "obsidian-2",

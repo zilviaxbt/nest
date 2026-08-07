@@ -65,7 +65,7 @@ export function WatchlistPanel({ onClose }: { onClose: () => void }) {
         <Link
           href="/watchlist"
           onClick={onClose}
-          className="flex w-full items-center justify-between rounded-xl bg-primary px-3.5 py-2.5 text-[12px] font-semibold text-primary-foreground transition-opacity hover:opacity-90"
+          className="flex w-full items-center justify-between rounded-xl border border-primary/50 bg-transparent px-3.5 py-2.5 text-[12px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/10"
         >
           <span>Open full watchlist</span>
           <span aria-hidden>→</span>

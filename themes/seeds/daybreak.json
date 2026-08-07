@@ -4,7 +4,7 @@
   "description": "Warm paper-white with amber actions — the light sibling of Midnight Amber.",
   "seeds": {
     "bg": "40 33% 97%",
-    "brand": "38 96% 38%",
+    "brand": "38 96% 31%",
     "fg": "28 16% 13%",
     "accent": null,
     "tint": null
@@ -15,6 +15,10 @@
     "tintScope": "hover"
   },
   "overrides": {
+    "primary-foreground": {
+      "value": "40 33% 97%",
+      "reason": "Wave 7 (outline buttons): brand deepened 38%→31% L so primary passes 4.5:1 AS TEXT on paper; on the deeper amber fill the auto light ink (10% brand mix) lands at 4.39 — pinned to the theme's own paper bg instead, 4.8:1"
+    },
     "negative-text": {
       "value": "4 74% 30%",
       "reason": "deuteranopia separation (validation 9): the light-polarity formula tiers collapse to ΔL(ok) 0.018 under Brettel simulation; pinning L 36.7→30 restores ΔL 0.083 (≥ 0.06) at 9.68:1 on card — hue+sat keep Aviary's red identity"

@@ -61,7 +61,7 @@ export function BuildYourNestBanner() {
         </div>
         <Link
           href="/my-nest"
-          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded bg-primary px-4 text-[13px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded border border-primary/50 bg-transparent px-4 text-[13px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
         >
           Go to My Nest
           <ArrowRight className="h-4 w-4" />

@@ -246,7 +246,7 @@ export function WidgetManager({
                 />
                 <button
                   type="submit"
-                  className="h-7 shrink-0 rounded bg-primary px-2.5 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+                  className="h-7 shrink-0 rounded border border-primary/50 bg-transparent px-2.5 text-[12px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
                   disabled={!name.trim()}
                 >
                   Save

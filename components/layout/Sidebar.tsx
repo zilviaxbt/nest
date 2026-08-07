@@ -468,7 +468,7 @@ function MobileTab({
 
 /**
  * <sm fixed bottom bar: Screener · My Nest · Swap (center — the system's one
- * round CTA, 44px rounded-full bg-primary) · Explorer · More (opens the
+ * round CTA, 44px rounded-full border-primary/50 outline) · Explorer · More (opens the
  * Command Palette). Solid ground, safe-area padding, every hit area ≥44px
  * (each cell is ~20vw × 56px). Active tab = the heat edge rotated to the top
  * edge + text-foreground. Hidden ≥sm — the sidebar owns navigation there.
@@ -494,7 +494,7 @@ export function MobileTabBar() {
           className="flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
         >
           {/* The one round BUTTON in the system (Shape & elevation). */}
-          <span className="flex h-11 w-11 items-center justify-center rounded-full bg-primary text-primary-foreground">
+          <span className="flex h-11 w-11 items-center justify-center rounded-full border border-primary/50 bg-transparent text-primary">
             <NavIcon icon="swap" />
           </span>
         </Link>

@@ -573,7 +573,7 @@ export function ProfileEditor() {
           type="button"
           onClick={() => void handleSave()}
           disabled={saving || !draftName.trim() || (claimed && !dirty)}
-          className="h-9 w-full rounded bg-primary px-4 text-[13px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+          className="h-9 w-full rounded border border-primary/50 bg-transparent px-4 text-[13px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
         >
           {saving ? (
             <Loader2 className="mx-auto h-4 w-4 motion-safe:animate-spin" />

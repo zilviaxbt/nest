@@ -276,7 +276,7 @@ export function LiquidityWidget() {
                 <button
                   type="button"
                   onClick={() => setWalletOpen(true)}
-                  className="rgl-no-drag inline-flex h-8 items-center rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
+                  className="rgl-no-drag inline-flex h-8 items-center rounded border border-primary/50 bg-transparent px-3 text-[12px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
                 >
                   Connect wallet
                 </button>

@@ -336,7 +336,7 @@ function AccountMenu() {
             href="/wallet"
             role="menuitem"
             onClick={() => setOpen(false)}
-            className="mt-1.5 flex w-full items-center justify-between rounded bg-primary px-3.5 py-2 text-[11px] font-semibold text-primary-foreground transition-opacity hover:opacity-90"
+            className="mt-1.5 flex w-full items-center justify-between rounded border border-primary/50 bg-transparent px-3.5 py-2 text-[11px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/10"
           >
             <span>View Nestfolio</span>
             <span aria-hidden>→</span>
@@ -371,7 +371,7 @@ function ConnectButton({ onClick }: { onClick: () => void }) {
       type="button"
       onClick={onClick}
       disabled={isConnecting}
-      className="inline-flex h-8 items-center gap-1.5 rounded bg-primary px-3 text-[12px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+      className="inline-flex h-8 items-center gap-1.5 rounded border border-primary/50 bg-transparent px-3 text-[12px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/10 disabled:opacity-50"
     >
       <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
         <path d="M19 7V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" />

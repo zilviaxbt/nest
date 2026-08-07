@@ -223,7 +223,7 @@ export function NewPositionFlow({
         token
           ? "border-border bg-secondary/50 hover:bg-secondary"
           : emphasizeEmpty
-            ? "border-transparent bg-primary text-primary-foreground hover:bg-primary/90"
+            ? "border-primary/50 bg-primary/10 text-primary"
             : "border-border bg-secondary/50 hover:bg-secondary"
       }`}
     >
@@ -510,7 +510,7 @@ export function NewPositionFlow({
                   type="button"
                   disabled={!canContinue}
                   onClick={() => setStep(2)}
-                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="h-11 w-full rounded border border-primary/50 bg-transparent text-[14px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   Continue
                 </button>
@@ -584,7 +584,7 @@ export function NewPositionFlow({
                     (!!isConnected && (!amount0 || !amount1))
                   }
                   onClick={handleAdd}
-                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="h-11 w-full rounded border border-primary/50 bg-transparent text-[14px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {!isConnected
                     ? "Connect wallet"

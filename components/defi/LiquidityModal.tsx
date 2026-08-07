@@ -604,7 +604,7 @@ export function LiquidityModal({
                     (!!isConnected && (!amount0 || !amount1))
                   }
                   onClick={handleAdd}
-                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="h-11 w-full rounded border border-primary/50 bg-transparent text-[14px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {!isConnected
                     ? "Connect wallet"
@@ -734,7 +734,7 @@ export function LiquidityModal({
                       : v2Lp <= 0n)
                   }
                   onClick={handleRemove}
-                  className="h-11 w-full rounded bg-primary text-[14px] font-semibold text-primary-foreground transition-colors duration-150 hover:bg-primary/90 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="h-11 w-full rounded border border-primary/50 bg-transparent text-[14px] font-semibold text-primary transition-colors duration-150 hover:border-primary hover:bg-primary/10 active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 >
                   {!isConnected
                     ? "Connect wallet"

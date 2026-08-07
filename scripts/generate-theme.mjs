@@ -472,7 +472,21 @@ export function deriveTheme(seed) {
   );
 
   /* ── Primary / ring / gold / graph-edge ── */
-  const primary = tok("primary", brand);
+  // Primary is a TEXT color, not just a fill: outline-voice buttons set their
+  // label in it (Wave 7 button ruling), so it must clear the 4.5:1 AA text
+  // floor on every ground it sits on — not merely the 3:1 non-text floor.
+  // Identity for every seed that already passes; nudges toward fg otherwise.
+  const primaryTextOk = (c) =>
+    contrastRatio(c, bg) >= 4.5 &&
+    contrastRatio(c, card) >= 4.5 &&
+    contrastRatio(c, popover) >= 4.5;
+  // Skip the nudge entirely when the seed already passes: nudge() round-trips
+  // through OK-space even at identity, which rewrites achromatic hues
+  // (obsidian's "0 0% 93%" → "44 0% 93%" — invisible, but churn).
+  const primary = tok(
+    "primary",
+    primaryTextOk(brand) ? brand : nudge(brand, primaryTextOk, dir, "primary", violations),
+  );
   {
     const darkInk = mixOk(brand, BLACK, 86);
     const lightInk = mixOk(brand, WHITE, 90);
@@ -637,6 +651,16 @@ export function deriveTheme(seed) {
   ]) {
     const c = contrastRatio(rgb, bgFinal);
     require(c >= 3, `${name}-vs-bg`, `${name} vs bg is ${c.toFixed(2)}:1 (< 3:1 WCAG 1.4.11)`, "brighten the brand/accent seed");
+  }
+  // Wave 7 button ruling: primary is the outline-button LABEL color — AA text
+  // floor on every ground it sits on, not just the non-text floor above.
+  for (const [surf, srgb] of [
+    ["bg", bgFinal],
+    ["card", cardFinal],
+    ["popover", popoverFinal],
+  ]) {
+    const c = contrastRatio(primaryFinal, srgb);
+    require(c >= 4.5, `primary-text-on-${surf}`, `primary as text on ${surf} is ${c.toFixed(2)}:1 (< 4.5:1)`, "the auto-nudge was exhausted — adjust the brand or canvas seed");
   }
   {
     const dL = Math.abs(okL(borderFinal) - okL(bgFinal));
@@ -905,6 +929,9 @@ function contrastReport(results) {
     row("negative-text / bg", "negative-text", "background", 4.5);
     row("primary / bg (non-text)", "primary", "background", 3);
     row("ring / bg (non-text)", "ring", "background", 3);
+    row("primary as text / bg", "primary", "background", 4.5);
+    row("primary as text / card", "primary", "card", 4.5);
+    row("primary as text / popover", "primary", "popover", 4.5);
     const dHue = circularHueDist(hslHueOf(g("positive")), hslHueOf(g("negative")));
     console.log(`  ${"pos/neg hue distance".padEnd(28)} ${dHue.toFixed(0).padStart(6)}°   (floor 90)   ${dHue >= 90 ? "PASS" : "FAIL"}`);
     const dBorder = Math.abs(okL(g("border")) - okL(g("background")));

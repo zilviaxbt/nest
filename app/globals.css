@@ -656,8 +656,8 @@
     --card-foreground: 28 16% 13%;
     --popover: 0 0% 100%;
     --popover-foreground: 28 16% 13%;
-    --primary: 38 96% 38%;
-    --primary-foreground: 22 99.5% 0.9%;
+    --primary: 38 96% 31%;
+    --primary-foreground: 40 33% 97%; /* override: Wave 7 (outline buttons): brand deepened 38%→31% L so primary passes 4.5:1 AS TEXT on paper; on the deeper amber fill the auto light ink (10% brand mix) lands at 4.39 — pinned to the theme's own paper bg instead, 4.8:1 */
     --secondary: 38 11.5% 90.4%;
     --secondary-foreground: 28 16% 13%;
     --muted: 39 15.6% 93.2%;
@@ -668,16 +668,16 @@
     --success: 142 71% 45%;
     --border: 36 7.6% 83.8%;
     --input: 39 15.6% 93.2%;
-    --ring: 38 96% 38%;
+    --ring: 38 96% 31%;
     --sidebar: 39 17.8% 94.1%;
-    --gold: 38 96% 38%;
+    --gold: 38 96% 31%;
     --graph-edge: 31 3.8% 55.1%;
     --positive: 152 65% 33%;
     --positive-text: 152 66.9% 27.3%;
     --negative: 4 74% 44%;
     --negative-text: 4 74% 30%; /* override: deuteranopia separation (validation 9): the light-polarity formula tiers collapse to ΔL(ok) 0.018 under Brettel simulation; pinning L 36.7→30 restores ΔL 0.083 (≥ 0.06) at 9.68:1 on card — hue+sat keep Aviary's red identity */
     --heat: 32 92% 54%;
-    --spark: 38 96% 38%;
+    --spark: 38 96% 31%;
     --shadow-color: 28 16.2% 12.9%;
     --chart-1: var(--primary);
     --chart-2: var(--graph-edge);

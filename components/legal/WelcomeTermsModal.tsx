@@ -109,7 +109,7 @@ export function WelcomeTermsModal() {
           type="button"
           onClick={handleContinue}
           disabled={!accepted}
-          className="mt-1 w-full rounded-full bg-gradient-to-r from-primary/60 via-primary to-primary py-3.5 text-base font-bold text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+          className="mt-1 w-full rounded-full border border-primary/50 bg-transparent py-3.5 text-base font-bold text-primary transition-colors hover:border-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
         >
           Continue
         </button>
