@@ -727,6 +727,46 @@
     --chart-6: 330 75% 60%;
   }
   /* @theme:obsidian-2:end */
+
+  /* @theme:obsidian-3:begin */
+  /* GENERATED from themes/seeds/obsidian-3.json — do not hand-edit. Regenerate: npm run themes */
+  [data-theme="obsidian-3"] {
+    --background: 0 0% 3.5%;
+    --foreground: 0 0% 93%;
+    --card: 44 0% 5.5%;
+    --card-foreground: 0 0% 93%;
+    --popover: 44 0% 7.2%;
+    --popover-foreground: 0 0% 93%;
+    --primary: 36 100% 50%;
+    --primary-foreground: 19 100% 1.8%;
+    --secondary: 44 0% 9.7%;
+    --secondary-foreground: 0 0% 93%;
+    --muted: 44 0% 7.9%;
+    --muted-foreground: 44 0% 54.9%;
+    --accent: 44 0% 9.7%;
+    --accent-foreground: 0 0% 93%;
+    --destructive: 356 84% 58%; /* negative family, own token */
+    --success: 142 71% 45%;
+    --border: 44 0% 11.9%;
+    --input: 44 0% 9%;
+    --ring: 36 100% 50%;
+    --sidebar: 44 0% 4.5%;
+    --gold: 36 100% 50%;
+    --graph-edge: 44 0% 40%;
+    --positive: 152 72% 46%;
+    --positive-text: 147 58% 56.8%;
+    --negative: 356 84% 58%;
+    --negative-text: 359 87.2% 65.4%;
+    --heat: 22 92% 54%; /* override: owner ruling: obsidian-exact — the pending-chip ember must not move. The guard would slide heat to 32° (4° from the orange brand — indistinguishable); pinned to obsidian's emitted heat instead, 14° + S/L split from brand keeps them distinct. Same ruling as obsidian-2 */
+    --spark: 36 100% 50%;
+    --chart-1: var(--primary);
+    --chart-2: var(--graph-edge);
+    --chart-3: 199 80% 55%;
+    --chart-4: 280 65% 62%;
+    --chart-5: 75 90% 55%;
+    --chart-6: 330 75% 60%;
+  }
+  /* @theme:obsidian-3:end */
 }
 
 @layer base {

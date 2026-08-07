@@ -143,6 +143,12 @@ export const THEMES: Theme[] = [
     description: "Obsidian's machined grays, lifted a step and struck with signal orange. Owner palette: #FF9800 · #808080 · #464646 · #323232 · #1A1A1A.",
     swatch: { bg: "#1a1a1a", accent: "#ff9900" },
   },
+  {
+    id: "obsidian-3",
+    label: "Obsidian 3",
+    description: "Obsidian, exactly — same graphite, same data colors — with the near-white accent swapped for signal orange #FF9800. Buttons, values, highlights burn; everything else is untouched.",
+    swatch: { bg: "#090909", accent: "#ff9900" },
+  },
 ];
 // @themes:registry:end
 
@@ -250,6 +256,7 @@ export const CORE_SHELF_IDS = [
   "vault",
   "obsidian",
   "obsidian-2",
+  "obsidian-3",
 ] as const;
 
 export interface ThemeShelf {

@@ -1,0 +1,24 @@
+{
+  "id": "obsidian-3",
+  "label": "Obsidian 3",
+  "description": "Obsidian, exactly — same graphite, same data colors — with the near-white accent swapped for signal orange #FF9800. Buttons, values, highlights burn; everything else is untouched.",
+  "seeds": {
+    "bg": "0 0% 3.5%",
+    "brand": "36 100% 50%",
+    "fg": "0 0% 93%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "heat": {
+      "value": "22 92% 54%",
+      "reason": "owner ruling: obsidian-exact — the pending-chip ember must not move. The guard would slide heat to 32° (4° from the orange brand — indistinguishable); pinned to obsidian's emitted heat instead, 14° + S/L split from brand keeps them distinct. Same ruling as obsidian-2"
+    }
+  },
+  "pair": null
+}
