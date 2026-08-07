@@ -145,8 +145,8 @@ export const THEMES: Theme[] = [
   },
   {
     id: "obsidian-3",
-    label: "Obsidian 3",
-    description: "Obsidian, exactly — same graphite, same data colors — with the near-white accent swapped for signal orange #FF9800. Buttons, values, highlights burn; everything else is untouched.",
+    label: "Satoshi",
+    description: "Obsidian's exact graphite, struck in signal orange #FF9800 — buttons, values, highlights burn; everything else untouched.",
     swatch: { bg: "#090909", accent: "#ff9900" },
   },
 ];
