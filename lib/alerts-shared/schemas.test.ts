@@ -4,10 +4,12 @@ import {
   ALERT_CONDITIONS,
   ALERT_CONDITION_TARGET_TYPE,
   ALERT_COOLDOWN_MAX_SEC,
+  ALERT_LABEL_MAX_LEN,
   alertInboxReadSchema,
   alertRuleCreateSchema,
   alertRulePatchSchema,
   isChecksumAddress,
+  scrubAlertLabel,
   validateAlertParams,
   validateAlertTarget,
 } from "./schemas";
@@ -18,19 +20,65 @@ const CHECKSUM = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984";
 const OWNER = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
 
 describe("condition registry", () => {
-  it("is the v1 three, and every one of them declares a target type", () => {
+  it("carries the shipped conditions, and every one of them declares a target type", () => {
     expect([...ALERT_CONDITIONS]).toEqual([
       "WALLET_ANY_TX",
       "TOKEN_WHALE_TRADE",
       "TOKEN_PRICE_CROSS",
+      // The Alerts Center's other two condition types, server-side: level tests
+      // over the token_listings rollup rather than the swap stream.
+      "TOKEN_PCT_MOVE",
+      "TOKEN_VOLUME",
     ]);
     for (const condition of ALERT_CONDITIONS) {
       expect(ALERT_CONDITION_TARGET_TYPE[condition]).toMatch(/^(WALLET|TOKEN)$/);
     }
-    // The wallet condition watches a wallet; both token conditions watch tokens.
+    // The wallet condition watches a wallet; every token condition watches tokens.
     expect(ALERT_CONDITION_TARGET_TYPE.WALLET_ANY_TX).toBe("WALLET");
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_WHALE_TRADE).toBe("TOKEN");
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_PRICE_CROSS).toBe("TOKEN");
+    expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_PCT_MOVE).toBe("TOKEN");
+    expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_VOLUME).toBe("TOKEN");
+  });
+});
+
+describe("snapshot condition params", () => {
+  it("TOKEN_PCT_MOVE: one positive percent, nothing else", () => {
+    expect(validateAlertParams("TOKEN_PCT_MOVE", { percent: 25 })).toEqual({
+      ok: true,
+      params: { percent: 25 },
+    });
+    for (const percent of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, "25", null, undefined]) {
+      expect(validateAlertParams("TOKEN_PCT_MOVE", { percent }).ok).toBe(false);
+    }
+    // No direction knob: the condition matches |Δ24h|, both ways.
+    expect(validateAlertParams("TOKEN_PCT_MOVE", { percent: 25, direction: "above" }).ok).toBe(
+      false,
+    );
+  });
+
+  it("TOKEN_VOLUME: one positive minUsd, nothing else", () => {
+    expect(validateAlertParams("TOKEN_VOLUME", { minUsd: 50_000 })).toEqual({
+      ok: true,
+      params: { minUsd: 50_000 },
+    });
+    for (const minUsd of [0, -1, Number.NaN, "50000", null, undefined]) {
+      expect(validateAlertParams("TOKEN_VOLUME", { minUsd }).ok).toBe(false);
+    }
+    expect(validateAlertParams("TOKEN_VOLUME", { minUsd: 1, side: "buy" }).ok).toBe(false);
+  });
+
+  it("both watch a token address", () => {
+    expect(validateAlertTarget("TOKEN_PCT_MOVE", CHECKSUM)).toEqual({
+      ok: true,
+      targetType: "TOKEN",
+      target: LOWER,
+    });
+    expect(validateAlertTarget("TOKEN_VOLUME", LOWER)).toEqual({
+      ok: true,
+      targetType: "TOKEN",
+      target: LOWER,
+    });
   });
 });
 
@@ -247,6 +295,22 @@ describe("alertRuleCreateSchema", () => {
     expect(alertRuleCreateSchema.safeParse({ ...base, cooldownSec: 30.5 }).success).toBe(false);
   });
 
+  it("carries the picker's display name, scrubbed — it is what keeps a row off hex", () => {
+    // PARITY FIXTURE with backend/src/alerts/params.ts (validateAlertLabel).
+    const parsed = alertRuleCreateSchema.safeParse({ ...base, label: "  CASHCAT / WETH  " });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.label).toBe("CASHCAT / WETH");
+    // Absent stays absent (the BFF omits the field rather than sending null).
+    const bare = alertRuleCreateSchema.safeParse(base);
+    expect(bare.success && bare.data.label).toBeUndefined();
+    // Explicit null is "no name", not an error.
+    const nulled = alertRuleCreateSchema.safeParse({ ...base, label: null });
+    expect(nulled.success).toBe(true);
+    if (nulled.success) expect(nulled.data.label).toBeNull();
+    // A non-string is a refusal — a number is not a name.
+    expect(alertRuleCreateSchema.safeParse({ ...base, label: 42 }).success).toBe(false);
+  });
+
   it("requires a non-empty target string but leaves its meaning to the registry", () => {
     expect(alertRuleCreateSchema.safeParse({ ...base, target: "" }).success).toBe(false);
     expect(alertRuleCreateSchema.safeParse({ ...base, target: "x".repeat(65) }).success).toBe(false);
@@ -254,6 +318,54 @@ describe("alertRuleCreateSchema", () => {
     expect(alertRuleCreateSchema.safeParse({ ...base, target: "not-an-address" }).success).toBe(
       true,
     );
+  });
+});
+
+/**
+ * PARITY FIXTURES for the label scrub. The backend re-scrubs every stored
+ * label with its own copy (backend/src/alerts/params.ts) and params.test.ts
+ * pins these same inputs to these same outputs — display text crosses the wire
+ * twice and must mean exactly one thing.
+ */
+describe("scrubAlertLabel", () => {
+  // Built from code points so the fixture text stays plain ASCII in source.
+  const CONTROLS = String.fromCharCode(0x00, 0x07, 0x1b, 0x7f);
+  const RTL_OVERRIDE = String.fromCharCode(0x202e);
+  const ZERO_WIDTH = String.fromCharCode(0x200b);
+
+  it("keeps an ordinary pair name untouched", () => {
+    expect(scrubAlertLabel("CASHCAT / WETH")).toBe("CASHCAT / WETH");
+  });
+
+  it("strips controls, zero-width padding and bidi overrides", () => {
+    expect(scrubAlertLabel(`CASH${CONTROLS}CAT`)).toBe("CASHCAT");
+    expect(scrubAlertLabel(`${ZERO_WIDTH}${ZERO_WIDTH}WETH`)).toBe("WETH");
+    // The one that rewrites a whole row of a list around it.
+    expect(scrubAlertLabel(`${RTL_OVERRIDE}CASHCAT`)).toBe("CASHCAT");
+  });
+
+  it("collapses whitespace runs (newlines included) and trims", () => {
+    expect(scrubAlertLabel("  CASHCAT \n\t  / WETH  ")).toBe("CASHCAT / WETH");
+  });
+
+  it("caps at ALERT_LABEL_MAX_LEN instead of refusing a long name", () => {
+    const long = "A".repeat(ALERT_LABEL_MAX_LEN + 40);
+    expect(scrubAlertLabel(long)).toHaveLength(ALERT_LABEL_MAX_LEN);
+  });
+
+  it("counts code points, so an emoji is never cut in half", () => {
+    // 40 astral characters: a UTF-16 slice would leave a lone surrogate.
+    const emoji = String.fromCodePoint(0x1f680).repeat(40);
+    const out = scrubAlertLabel(emoji) ?? "";
+    expect([...out]).toHaveLength(40);
+    // No unpaired surrogate anywhere in the result.
+    expect([...out].every((ch) => ch.codePointAt(0) === 0x1f680)).toBe(true);
+  });
+
+  it("returns null when nothing readable survives — an empty name is no name", () => {
+    expect(scrubAlertLabel("")).toBeNull();
+    expect(scrubAlertLabel("   ")).toBeNull();
+    expect(scrubAlertLabel(`${CONTROLS}${ZERO_WIDTH}`)).toBeNull();
   });
 });
 

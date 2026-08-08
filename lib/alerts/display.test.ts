@@ -1,0 +1,287 @@
+/**
+ * The Alerts Center's vocabulary over server DTOs.
+ *
+ * Two things are load-bearing enough to pin: the kind ⇄ condition translation
+ * (a wrong params key is a 400 from a .strict() schema, and a wrong direction on
+ * a snapshot condition is the same), and the fired-row reading of a payload the
+ * evaluator wrote — including the one place where absolute and signed values
+ * diverge, TOKEN_PCT_MOVE.
+ */
+
+import { describe, expect, it } from "vitest";
+
+import {
+  ALERT_KIND_LABELS,
+  CONDITION_BY_KIND,
+  alertKindOf,
+  alertParamsFor,
+  alertTargetName,
+  alertValueText,
+  currentValueText,
+  describeAlertCondition,
+  poolMetrics,
+  toFiredView,
+  toRuleView,
+} from "./display";
+import type { AlertNotificationDto, AlertRuleDto } from "@/lib/alerts-shared/types";
+import type { Pool } from "@/lib/types";
+
+const TOKEN = "0x020bfc65b39a3d0b1e1a1b1c1d1e1f2021222324";
+
+function makeRule(overrides: Partial<AlertRuleDto> = {}): AlertRuleDto {
+  return {
+    id: 1,
+    owner: "0xAbC0000000000000000000000000000000000001",
+    targetType: "TOKEN",
+    target: TOKEN,
+    condition: "TOKEN_PRICE_CROSS",
+    params: { threshold: 0.005, direction: "above" },
+    // Server-stored display name; null here so the fixtures keep exercising the
+    // address fallbacks. See toRuleView for the read order.
+    label: null,
+    channels: ["INBOX"],
+    enabled: true,
+    oneShot: true,
+    cooldownSec: 0,
+    createdAt: 1_700_000_000,
+    updatedAt: 1_700_000_000,
+    createdBlock: 100,
+    lastFiredAt: null,
+    fireCount: 0,
+    ...overrides,
+  };
+}
+
+function makeNotification(overrides: Partial<AlertNotificationDto> = {}): AlertNotificationDto {
+  return {
+    id: 9,
+    ruleId: 1,
+    owner: "0xAbC0000000000000000000000000000000000001",
+    condition: "TOKEN_PRICE_CROSS",
+    firedAt: 1_700_000_500,
+    blockNumber: 200,
+    payload: {
+      stream: "swaps",
+      token: TOKEN.toUpperCase(),
+      crossedTo: "above",
+      threshold: 0.005,
+      priceUsd: 0.0052,
+    },
+    read: false,
+    ...overrides,
+  };
+}
+
+describe("kind ⇄ condition", () => {
+  it("maps each segmented-control id onto its backend condition and back", () => {
+    for (const kind of ["price-cross", "pct-move", "volume-spike"] as const) {
+      expect(alertKindOf(CONDITION_BY_KIND[kind])).toBe(kind);
+      expect(ALERT_KIND_LABELS[kind]).toBeTruthy();
+    }
+  });
+
+  it("has no words for a condition armed elsewhere", () => {
+    expect(alertKindOf("WALLET_ANY_TX")).toBeNull();
+  });
+
+  it("sends direction ONLY with the price cross — the others are .strict()", () => {
+    expect(alertParamsFor("price-cross", 0.005, "below")).toEqual({
+      threshold: 0.005,
+      direction: "below",
+    });
+    expect(alertParamsFor("pct-move", 25, "above")).toEqual({ percent: 25 });
+    expect(alertParamsFor("volume-spike", 1_000, "above")).toEqual({ minUsd: 1_000 });
+  });
+});
+
+describe("toRuleView", () => {
+  it("reads a live rule: unix seconds become ms, the target lowercases", () => {
+    const view = toRuleView(makeRule({ target: TOKEN.toUpperCase() }));
+    expect(view.target).toBe(TOKEN);
+    expect(view.createdAt).toBe(1_700_000_000_000);
+    expect(view.threshold).toBe(0.005);
+    expect(view.direction).toBe("above");
+    expect(view.muted).toBe(false);
+    expect(view.spent).toBe(false);
+  });
+
+  it("calls a disabled-and-never-fired rule muted, not spent", () => {
+    const view = toRuleView(makeRule({ enabled: false }));
+    expect(view.muted).toBe(true);
+    expect(view.spent).toBe(false);
+  });
+
+  it("calls a fired one-shot spent — it lives in Fired as its notification", () => {
+    const view = toRuleView(makeRule({ enabled: false, lastFiredAt: 1_700_000_500 }));
+    expect(view.spent).toBe(true);
+    expect(view.muted).toBe(false);
+  });
+
+  it("a muted REPEATING rule stays mute-able: firing never retires it", () => {
+    const view = toRuleView(
+      makeRule({ enabled: false, oneShot: false, lastFiredAt: 1_700_000_500 }),
+    );
+    expect(view.spent).toBe(false);
+    expect(view.muted).toBe(true);
+  });
+
+  it("keeps a foreign condition's threshold null rather than guessing", () => {
+    const view = toRuleView(makeRule({ condition: "WALLET_ANY_TX", params: {} }));
+    expect(view.kind).toBeNull();
+    expect(view.threshold).toBeNull();
+    expect(describeAlertCondition(view)).toBe("WALLET_ANY_TX");
+  });
+});
+
+describe("toFiredView", () => {
+  it("reads the swap-stream price cross", () => {
+    const view = toFiredView(makeNotification());
+    expect(view.kind).toBe("price-cross");
+    expect(view.target).toBe(TOKEN);
+    expect(view.firedAt).toBe(1_700_000_500_000);
+    expect(view.value).toBe(0.0052);
+    expect(view.direction).toBe("above");
+  });
+
+  it("prefers the SIGNED changePct over the absolute value a pct move matched", () => {
+    const view = toFiredView(
+      makeNotification({
+        condition: "TOKEN_PCT_MOVE",
+        payload: {
+          stream: "token_listings",
+          token: TOKEN,
+          metric: "pct_move_24h",
+          value: 40,
+          threshold: 25,
+          changePct: -40,
+        },
+      }),
+    );
+    expect(view.value).toBe(-40);
+    expect(alertValueText("pct-move", view.value as number)).toContain("40");
+  });
+
+  it("falls back to the matched value when changePct is absent", () => {
+    const view = toFiredView(
+      makeNotification({
+        condition: "TOKEN_PCT_MOVE",
+        payload: { stream: "token_listings", token: TOKEN, value: 40, threshold: 25 },
+      }),
+    );
+    expect(view.value).toBe(40);
+  });
+
+  it("reads the volume snapshot", () => {
+    const view = toFiredView(
+      makeNotification({
+        condition: "TOKEN_VOLUME",
+        payload: {
+          stream: "token_listings",
+          token: TOKEN,
+          metric: "volume_24h_usd",
+          value: 1_240_000,
+          threshold: 1_000_000,
+        },
+      }),
+    );
+    expect(view.kind).toBe("volume-spike");
+    expect(view.value).toBe(1_240_000);
+    expect(describeAlertCondition(view)).toBe("24h volume ≥ $1.00M");
+  });
+
+  it("leaves an absent token null instead of inventing one", () => {
+    const view = toFiredView(makeNotification({ payload: {} }));
+    expect(view.target).toBeNull();
+    expect(view.value).toBeNull();
+  });
+});
+
+/**
+ * The name a row shows. The server's label is the ONLY one that survives a
+ * rotated pools cache, a second device, and — for a fired row — the deletion of
+ * the rule it came from, so it is read first and never invented.
+ */
+describe("names", () => {
+  it("carries the rule's stored label through, and null when it has none", () => {
+    expect(toRuleView(makeRule({ label: "CASHCAT / WETH" })).label).toBe("CASHCAT / WETH");
+    expect(toRuleView(makeRule()).label).toBeNull();
+  });
+
+  it("reads the fire's OWN copy of the label — the inbox has no rule join", () => {
+    const labelled = toFiredView(
+      makeNotification({ payload: { token: TOKEN, label: "CASHCAT / WETH" } }),
+    );
+    expect(labelled.label).toBe("CASHCAT / WETH");
+
+    // An unlabelled rule omits the key entirely; anything non-string is not a name.
+    expect(toFiredView(makeNotification({ payload: { token: TOKEN } })).label).toBeNull();
+    expect(toFiredView(makeNotification({ payload: { token: TOKEN, label: 12 } })).label).toBeNull();
+    expect(toFiredView(makeNotification({ payload: { token: TOKEN, label: "" } })).label).toBeNull();
+  });
+
+  it("falls back label → address → em dash, and never past it", () => {
+    expect(alertTargetName("CASHCAT / WETH", TOKEN)).toBe("CASHCAT / WETH");
+    expect(alertTargetName(null, TOKEN)).toMatch(/^0x020bfc/);
+    expect(alertTargetName(null, null)).toBe("—");
+  });
+});
+
+describe("sentences", () => {
+  it("describes conditions in each kind's unit", () => {
+    expect(describeAlertCondition(toRuleView(makeRule()))).toBe("Price ≥ $0.005000");
+    expect(
+      describeAlertCondition(
+        toRuleView(makeRule({ params: { threshold: 1.5, direction: "below" } })),
+      ),
+    ).toBe("Price ≤ $1.50");
+    expect(
+      describeAlertCondition(
+        toRuleView(makeRule({ condition: "TOKEN_PCT_MOVE", params: { percent: 7.5 } })),
+      ),
+    ).toBe("24h move ≥ 7.5%");
+    expect(
+      describeAlertCondition(
+        toRuleView(makeRule({ condition: "TOKEN_PCT_MOVE", params: { percent: 25 } })),
+      ),
+    ).toBe("24h move ≥ 25%");
+    expect(
+      describeAlertCondition(
+        toRuleView(makeRule({ condition: "TOKEN_VOLUME", params: { minUsd: 1_240_000 } })),
+      ),
+    ).toBe("24h volume ≥ $1.24M");
+  });
+
+  it("formats observed values in the alert's own unit", () => {
+    expect(alertValueText("price-cross", 0.0052)).toBe("$0.005200");
+    expect(alertValueText("pct-move", -15)).toBe("−15%");
+    expect(alertValueText("volume-spike", 500_000)).toBe("$500.0K");
+  });
+
+  it("reads the live 'now' value from the shared pools cache", () => {
+    const pool = {
+      pool_name: TOKEN,
+      price_usd: "0.0061",
+      price_change_24h: 12.5,
+      volume_24h_usd: 900_000,
+    } as unknown as Pool;
+    const metrics = poolMetrics(pool);
+    expect(currentValueText(toRuleView(makeRule()), metrics)).toBe("$0.006100");
+    expect(
+      currentValueText(
+        toRuleView(makeRule({ condition: "TOKEN_VOLUME", params: { minUsd: 1_000 } })),
+        metrics,
+      ),
+    ).toBe("$900.0K");
+  });
+
+  it("shows no 'now' value for a pool this browser can't price, or a foreign condition", () => {
+    expect(currentValueText(toRuleView(makeRule()), null)).toBeNull();
+    expect(
+      currentValueText(toRuleView(makeRule({ condition: "WALLET_ANY_TX", params: {} })), {
+        price: 1,
+        pct24h: 1,
+        vol24h: 1,
+      }),
+    ).toBeNull();
+  });
+});

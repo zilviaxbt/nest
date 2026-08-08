@@ -16,6 +16,7 @@ import {
 import {
   ALERT_COOLDOWN_MAX_SEC,
   normalizeOwner,
+  validateAlertLabel,
   validateAlertParams,
   validateAlertTarget,
 } from "../alerts/params";
@@ -126,6 +127,12 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
     if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
       return res.status(400).json({ error: "enabled: must be a boolean" });
     }
+    // Display text from the create picker ("CASHCAT / WETH"). Optional by
+    // design — a rule is identified by its address and renders by address when
+    // no name was offered — and scrubbed here because it is user-supplied text
+    // that other views will print.
+    const label = validateAlertLabel(body.label);
+    if (!label.ok) return res.status(400).json({ error: label.error });
 
     const rule: NewAlertRule = {
       owner,
@@ -133,9 +140,10 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
       target: target.target,
       condition,
       params: params.params,
-      enabled: body.enabled as boolean | undefined,
-      oneShot: body.oneShot as boolean | undefined,
-      cooldownSec: cooldownSec as number | undefined,
+      label: label.label,
+      enabled: body.enabled,
+      oneShot: body.oneShot,
+      cooldownSec: cooldownSec,
       createdAt: Math.floor(Date.now() / 1000),
       createdBlock: await currentBlock(),
     };
@@ -196,15 +204,18 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
 
     const updated = await repos.rules.patch(id, owner, {
       params,
-      enabled: body.enabled as boolean | undefined,
-      oneShot: body.oneShot as boolean | undefined,
-      cooldownSec: body.cooldownSec as number | undefined,
+      enabled: body.enabled,
+      oneShot: body.oneShot,
+      cooldownSec: body.cooldownSec,
       updatedAt: Math.floor(Date.now() / 1000),
     });
     if (!updated) return res.status(404).json({ error: "rule not found" });
     return res.json({ rule: updated });
   }));
 
+  // Deletes ANY of the owner's rules, spent one-shots included — that is how a
+  // wallet frees a slot against the cap (spec §10.11). Notifications, crossing
+  // state and dedup rows cascade with it.
   r.delete("/rules/:id", wrap(async (req, res) => {
     const id = intOf(req.params.id);
     if (!id) return res.status(400).json({ error: "invalid rule id" });
@@ -249,6 +260,33 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
       ids.push(raw);
     }
     return res.json({ updated: await repos.notifications.markRead(owner, ids) });
+  }));
+
+  // Clearing fired history is a RULE operation as much as an inbox one. A
+  // one-shot rule disables itself when it fires, so it vanishes from the rules
+  // table's live list while still counting against the 30-per-wallet cap: after
+  // 30 fires the wallet could create nothing at all. Dismissing the fired row is
+  // therefore what deletes the spent rule (v1's semantics, where the alert and
+  // its notification were one object) — per row here, in bulk below.
+  r.delete("/inbox/:id", wrap(async (req, res) => {
+    const id = intOf(req.params.id);
+    if (!id) return res.status(400).json({ error: "invalid notification id" });
+    const owner = requireOwner(req.query.owner, res);
+    if (!owner) return;
+    const result = await repos.notifications.deleteForOwner(owner, id);
+    if (!result.deleted) return res.status(404).json({ error: "notification not found" });
+    return res.json(result);
+  }));
+
+  r.post("/inbox/clear", json, wrap(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const owner = requireOwner(body.owner, res);
+    if (!owner) return;
+    // Owner comes from the body the BFF stamps with the SESSION wallet; the
+    // repository scopes both deletes to it, so this can only ever clear the
+    // caller's own history and free the caller's own slots.
+    const { notifications, rules } = await repos.notifications.clearForOwner(owner);
+    return res.json({ deletedNotifications: notifications, deletedRules: rules });
   }));
 
   r.get("/unread-count", wrap(async (req, res) => {

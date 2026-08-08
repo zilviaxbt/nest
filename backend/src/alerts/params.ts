@@ -18,12 +18,15 @@ import {
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_WALLET_ANY_TX,
 } from "./AlertsEvaluator";
+import { CONDITION_TOKEN_PCT_MOVE, CONDITION_TOKEN_VOLUME } from "./SnapshotWatcher";
 
 /** v1 condition keys, in build order (spec §5). */
 export const ALERT_CONDITIONS = [
   CONDITION_WALLET_ANY_TX,
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_TOKEN_PRICE_CROSS,
+  CONDITION_TOKEN_PCT_MOVE,
+  CONDITION_TOKEN_VOLUME,
 ] as const;
 
 /** What each condition watches — drives target validation. */
@@ -31,10 +34,71 @@ const CONDITION_TARGET_TYPE: Record<string, AlertTargetType> = {
   [CONDITION_WALLET_ANY_TX]: "WALLET",
   [CONDITION_TOKEN_WHALE_TRADE]: "TOKEN",
   [CONDITION_TOKEN_PRICE_CROSS]: "TOKEN",
+  [CONDITION_TOKEN_PCT_MOVE]: "TOKEN",
+  [CONDITION_TOKEN_VOLUME]: "TOKEN",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The repository clamps the FLOOR. */
 export const ALERT_COOLDOWN_MAX_SEC = 7 * 24 * 60 * 60;
+
+/**
+ * Ceiling for a rule's display label. "CASHCAT / WETH" is the shape this holds;
+ * 64 characters is generous for a pair name and far too short to be prose.
+ */
+export const ALERT_LABEL_MAX_LEN = 64;
+
+/**
+ * Characters stripped from a label before storage: C0/C1 controls, zero-width
+ * and bidirectional-override marks. It is display text supplied by whoever
+ * created the rule and rendered back into a list of other rules, so it must not
+ * be able to carry line breaks, invisible padding, or an RTL override that
+ * rewrites the row around it.
+ */
+const LABEL_STRIP_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0x00, 0x1f], // C0 controls — newlines, tabs, NUL
+  [0x7f, 0x9f], // DEL and the C1 controls
+  [0x200b, 0x200f], // zero-width space/joiners + LTR/RTL marks
+  [0x202a, 0x202e], // bidi embeddings and OVERRIDES
+  [0x2060, 0x2064], // word joiner + invisible operators
+  [0x2066, 0x2069], // bidi isolates
+  [0xfeff, 0xfeff], // BOM / zero-width no-break space
+];
+
+/** True for a code point a label may not carry (see LABEL_STRIP_RANGES). */
+function isStrippedLabelChar(code: number): boolean {
+  return LABEL_STRIP_RANGES.some(([lo, hi]) => code >= lo && code <= hi);
+}
+
+/**
+ * Normalize a user-supplied label: drop the characters above, collapse runs of
+ * whitespace, trim, and cut to {@link ALERT_LABEL_MAX_LEN}. Empty (or
+ * absent/null) means NO label — the reader shows the address rather than an
+ * empty string pretending to be a name.
+ *
+ * MIRROR of scrubAlertLabel in lib/alerts-shared/schemas.ts; the parity
+ * fixtures in both test files pin the identical result for every input.
+ */
+export function scrubAlertLabel(value: string): string | null {
+  // Spread iterates CODE POINTS, so an emoji or any astral character survives
+  // whole instead of losing half a surrogate pair to the filter.
+  const kept = [...value].filter((ch) => !isStrippedLabelChar(ch.codePointAt(0) ?? 0));
+  const cleaned = kept.join("").replace(/\s+/g, " ").trim();
+  const capped = [...cleaned].slice(0, ALERT_LABEL_MAX_LEN).join("").trim();
+  return capped.length > 0 ? capped : null;
+}
+
+export type AlertLabelResult = { ok: true; label: string | null } | { ok: false; error: string };
+
+/**
+ * Validate an optional label off a request body. Absent and null both mean "no
+ * label"; anything that is not a string is a refusal rather than a coercion —
+ * a number stringified into a name is a guess.
+ */
+export function validateAlertLabel(raw: unknown): AlertLabelResult {
+  if (raw === undefined || raw === null) return { ok: true, label: null };
+  if (typeof raw !== "string") return { ok: false, error: "label: must be a string" };
+  return { ok: true, label: scrubAlertLabel(raw) };
+}
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
@@ -136,6 +200,26 @@ export function validateAlertParams(condition: string, raw: unknown): AlertParam
         return invalid("params.direction: must be above or below");
       }
       return { ok: true, params: { threshold, direction } };
+    }
+    case CONDITION_TOKEN_PCT_MOVE: {
+      const unknown = rejectUnknownKeys(params, ["percent"]);
+      if (unknown) return invalid(unknown);
+      const percent = params.percent;
+      // Percentage POINTS (25 = 25%), matched against |24h change|, so there is
+      // no direction to configure — a dump is a move.
+      if (typeof percent !== "number" || !Number.isFinite(percent) || percent <= 0) {
+        return invalid("params.percent: must be a positive number");
+      }
+      return { ok: true, params: { percent } };
+    }
+    case CONDITION_TOKEN_VOLUME: {
+      const unknown = rejectUnknownKeys(params, ["minUsd"]);
+      if (unknown) return invalid(unknown);
+      const minUsd = params.minUsd;
+      if (typeof minUsd !== "number" || !Number.isFinite(minUsd) || minUsd <= 0) {
+        return invalid("params.minUsd: must be a positive number");
+      }
+      return { ok: true, params: { minUsd } };
     }
     default:
       return invalid(`unknown condition: ${condition}`);

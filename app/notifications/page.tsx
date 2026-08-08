@@ -6,14 +6,19 @@ import { AlertsCenterClient } from "./AlertsCenterClient";
 export const metadata = {
   title: "Alerts | Nest",
   description:
-    "Price-cross, 24h-move and volume alerts on any tracked pair — evaluated live in your browser, delivered as toasts and an inbox.",
+    "Price-cross, 24h-move and volume alerts on any tracked pair — watched on Nest's servers, so they fire with this tab closed, and delivered to your wallet's inbox.",
 };
 
 /**
- * Alerts Center (docs/AURORA.md → "New features" P1 alerts).
+ * Alerts Center (docs/AURORA.md → "New features" P1 alerts;
+ * docs/nest-alerts-architecture.md).
  * A DESK route, but its lists are dense data — DECISION D1 puts them on
- * solid ground via data-surface="solid". The data-age tick in the header
- * strip is the same pools feed the alert engine evaluates against.
+ * solid ground via data-surface="solid".
+ *
+ * Evaluation is SERVER-side (the backend evaluator + SnapshotWatcher), so an
+ * alert fires whether or not this page is open. The data-age tick in the header
+ * strip belongs to the pools feed the create form prices its picker from — the
+ * same rollup the backend compares against, not a second engine.
  *
  * (The breadcrumb prop is gone from PageHeader — the zone crumb lives in the
  * app header now; the tick is the part this page owns.)

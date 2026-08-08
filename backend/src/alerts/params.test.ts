@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  ALERT_LABEL_MAX_LEN,
   isChecksumAddress,
   normalizeOwner,
+  scrubAlertLabel,
+  validateAlertLabel,
   validateAlertParams,
   validateAlertTarget,
 } from "./params";
@@ -107,10 +110,89 @@ describe("validateAlertParams", () => {
     ).toBe(false);
   });
 
+  it("TOKEN_PCT_MOVE: one positive percent, nothing else", () => {
+    // PARITY FIXTURE for tokenPctMoveParamsSchema. No `direction` key exists:
+    // the condition matches |24h change|, so a dump and a pump are one alert.
+    expect(validateAlertParams("TOKEN_PCT_MOVE", { percent: 25 })).toEqual({
+      ok: true,
+      params: { percent: 25 },
+    });
+    for (const percent of [0, -5, NaN, Infinity, "25", null, undefined]) {
+      expect(validateAlertParams("TOKEN_PCT_MOVE", { percent }).ok).toBe(false);
+    }
+    expect(validateAlertParams("TOKEN_PCT_MOVE", { percent: 25, direction: "above" }).ok).toBe(
+      false,
+    );
+  });
+
+  it("TOKEN_VOLUME: one positive minUsd, nothing else", () => {
+    // PARITY FIXTURE for tokenVolumeParamsSchema. Same key name as
+    // TOKEN_WHALE_TRADE's minUsd but no `side` — a 24h rollup has no direction.
+    expect(validateAlertParams("TOKEN_VOLUME", { minUsd: 50_000 })).toEqual({
+      ok: true,
+      params: { minUsd: 50_000 },
+    });
+    for (const minUsd of [0, -1, NaN, "50000", null, undefined]) {
+      expect(validateAlertParams("TOKEN_VOLUME", { minUsd }).ok).toBe(false);
+    }
+    expect(validateAlertParams("TOKEN_VOLUME", { minUsd: 1, side: "buy" }).ok).toBe(false);
+  });
+
   it("rejects unknown conditions and non-object params", () => {
     expect(validateAlertParams("TOKEN_MCAP_CROSS", {}).ok).toBe(false);
     expect(validateAlertParams("WALLET_ANY_TX", [] as unknown).ok).toBe(false);
-    expect(validateAlertParams("WALLET_ANY_TX", "{}" as unknown).ok).toBe(false);
+    expect(validateAlertParams("WALLET_ANY_TX", "{}").ok).toBe(false);
+  });
+});
+
+/**
+ * PARITY FIXTURES for the label scrub — the same inputs and outputs as
+ * lib/alerts-shared/schemas.test.ts. A label is user-supplied display text
+ * validated on both sides of the wire; if either copy drifts, one of these two
+ * files fails.
+ */
+describe("scrubAlertLabel / validateAlertLabel", () => {
+  // Built from code points so the fixture text stays plain ASCII in source.
+  const CONTROLS = String.fromCharCode(0x00, 0x07, 0x1b, 0x7f);
+  const RTL_OVERRIDE = String.fromCharCode(0x202e);
+  const ZERO_WIDTH = String.fromCharCode(0x200b);
+
+  it("keeps an ordinary pair name untouched", () => {
+    expect(scrubAlertLabel("CASHCAT / WETH")).toBe("CASHCAT / WETH");
+  });
+
+  it("strips controls, zero-width padding and bidi overrides", () => {
+    expect(scrubAlertLabel(`CASH${CONTROLS}CAT`)).toBe("CASHCAT");
+    expect(scrubAlertLabel(`${ZERO_WIDTH}${ZERO_WIDTH}WETH`)).toBe("WETH");
+    expect(scrubAlertLabel(`${RTL_OVERRIDE}CASHCAT`)).toBe("CASHCAT");
+  });
+
+  it("collapses whitespace runs (newlines included) and trims", () => {
+    expect(scrubAlertLabel("  CASHCAT \n\t  / WETH  ")).toBe("CASHCAT / WETH");
+  });
+
+  it("caps at ALERT_LABEL_MAX_LEN instead of refusing a long name", () => {
+    expect(scrubAlertLabel("A".repeat(ALERT_LABEL_MAX_LEN + 40))).toHaveLength(ALERT_LABEL_MAX_LEN);
+  });
+
+  it("counts code points, so an emoji is never cut in half", () => {
+    const out = scrubAlertLabel(String.fromCodePoint(0x1f680).repeat(40)) ?? "";
+    expect([...out]).toHaveLength(40);
+    expect([...out].every((ch) => ch.codePointAt(0) === 0x1f680)).toBe(true);
+  });
+
+  it("returns null when nothing readable survives — an empty name is no name", () => {
+    expect(scrubAlertLabel("")).toBeNull();
+    expect(scrubAlertLabel("   ")).toBeNull();
+    expect(scrubAlertLabel(`${CONTROLS}${ZERO_WIDTH}`)).toBeNull();
+  });
+
+  it("treats absent and null alike, and refuses a non-string rather than coercing", () => {
+    expect(validateAlertLabel(undefined)).toEqual({ ok: true, label: null });
+    expect(validateAlertLabel(null)).toEqual({ ok: true, label: null });
+    expect(validateAlertLabel("  CASHCAT / WETH ")).toEqual({ ok: true, label: "CASHCAT / WETH" });
+    expect(validateAlertLabel(42).ok).toBe(false);
+    expect(validateAlertLabel({ name: "CASHCAT" }).ok).toBe(false);
   });
 });
 
@@ -127,6 +209,18 @@ describe("validateAlertTarget", () => {
       target: LOWER,
     });
     expect(validateAlertTarget("TOKEN_PRICE_CROSS", LOWER)).toEqual({
+      ok: true,
+      targetType: "TOKEN",
+      target: LOWER,
+    });
+    // The snapshot conditions key off the token address too — token_listings is
+    // keyed by it, so the UI's pair picker supplies the target unchanged.
+    expect(validateAlertTarget("TOKEN_PCT_MOVE", LOWER)).toEqual({
+      ok: true,
+      targetType: "TOKEN",
+      target: LOWER,
+    });
+    expect(validateAlertTarget("TOKEN_VOLUME", CHECKSUMMED)).toEqual({
       ok: true,
       targetType: "TOKEN",
       target: LOWER,

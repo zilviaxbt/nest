@@ -792,6 +792,7 @@ export class Application {
         alertsRepos,
         this.repositories.swaps,
         this.repositories.pairs,
+        this.repositories.tokenListings,
         this.repositories.meta,
         explorerRepos.tokenTransfers,
         explorerRepos.nativeTransfers,

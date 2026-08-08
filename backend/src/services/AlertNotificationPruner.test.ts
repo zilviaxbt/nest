@@ -5,9 +5,10 @@ import { NoopLogger } from "../test/kit";
 import { AlertNotificationPruner } from "./AlertNotificationPruner";
 
 /**
- * Retention must drain every shape — age cap, dedup age cap, per-owner cap —
- * in bounded chunks (CandlePruner/SwapPruner pattern), and each knob at 0 must
- * disable exactly its own shape.
+ * Retention must drain every shape — age cap, dedup age cap, per-owner cap, and
+ * the spent-one-shot rules those deletes strand — in bounded chunks
+ * (CandlePruner/SwapPruner pattern), and each knob at 0 must disable exactly its
+ * own shape.
  */
 
 /** Access the private prune/running without starting the real timers. */
@@ -15,23 +16,45 @@ function runnable(pruner: AlertNotificationPruner) {
   return pruner as unknown as { running: boolean; prune(): Promise<void> };
 }
 
-function fakeNotifications(results: { age: number[]; dedup: number[]; cap: number[] }) {
-  const calls = { age: 0, dedup: 0, cap: 0, cutoffs: [] as number[], caps: [] as number[] };
+function fakeNotifications(results: {
+  age: number[];
+  dedup: number[];
+  cap: number[];
+  spent?: number[];
+}) {
+  const spentResults = results.spent ?? [];
+  const calls = {
+    age: 0,
+    dedup: 0,
+    cap: 0,
+    spent: 0,
+    order: [] as string[],
+    cutoffs: [] as number[],
+    caps: [] as number[],
+  };
   const repo = {
     pruneByAgeChunk: async (cutoffTs: number, _chunk: number) => {
       calls.age += 1;
+      calls.order.push("age");
       calls.cutoffs.push(cutoffTs);
       return results.age.shift() ?? 0;
     },
     pruneDedupByAgeChunk: async (cutoffTs: number, _chunk: number) => {
       calls.dedup += 1;
+      calls.order.push("dedup");
       calls.cutoffs.push(cutoffTs);
       return results.dedup.shift() ?? 0;
     },
     pruneByOwnerCapChunk: async (cap: number, _chunk: number) => {
       calls.cap += 1;
+      calls.order.push("cap");
       calls.caps.push(cap);
       return results.cap.shift() ?? 0;
+    },
+    pruneSpentOneShotRulesChunk: async (_chunk: number) => {
+      calls.spent += 1;
+      calls.order.push("spent");
+      return spentResults.shift() ?? 0;
     },
   } as unknown as IAlertNotificationRepository;
   return { repo, calls };
@@ -49,6 +72,7 @@ describe("AlertNotificationPruner", () => {
         age: [5_000, 5_000, 3],
         dedup: [5_000, 0],
         cap: [4],
+        spent: [2],
       });
       const pruner = new AlertNotificationPruner(repo, 30, 500, new NoopLogger());
       runnable(pruner).running = true;
@@ -57,6 +81,10 @@ describe("AlertNotificationPruner", () => {
       expect(calls.age).toBe(3);
       expect(calls.dedup).toBe(2);
       expect(calls.cap).toBe(1);
+      expect(calls.spent).toBe(1);
+      // The rule sweep runs LAST: a notification deleted by either cap in this
+      // same pass strands its one-shot rule, and the sweep must see that.
+      expect(calls.order.at(-1)).toBe("spent");
       // Both age shapes share ONE cutoff: now − retentionDays.
       const expectedCutoff = 3_000_000 - 30 * 86_400;
       expect(calls.cutoffs.every((c) => c === expectedCutoff)).toBe(true);
@@ -74,6 +102,9 @@ describe("AlertNotificationPruner", () => {
     expect(a.calls.age).toBe(0);
     expect(a.calls.dedup).toBe(0);
     expect(a.calls.cap).toBe(1);
+    // The stranded-rule sweep is nobody's knob: it repairs whatever the enabled
+    // shapes just deleted, so it runs on every pass.
+    expect(a.calls.spent).toBe(1);
 
     const b = fakeNotifications({ age: [0], dedup: [0], cap: [0] });
     const noCap = new AlertNotificationPruner(b.repo, 30, 0, new NoopLogger());
@@ -82,6 +113,22 @@ describe("AlertNotificationPruner", () => {
     expect(b.calls.age).toBe(1);
     expect(b.calls.dedup).toBe(1);
     expect(b.calls.cap).toBe(0);
+    expect(b.calls.spent).toBe(1);
+  });
+
+  it("drains the spent-rule sweep in chunks until a short chunk, like every shape", async () => {
+    const { repo, calls } = fakeNotifications({
+      age: [0],
+      dedup: [0],
+      cap: [0],
+      // chunkSize is 5_000: one full chunk, then a short one.
+      spent: [5_000, 9],
+    });
+    const pruner = new AlertNotificationPruner(repo, 30, 500, new NoopLogger());
+    runnable(pruner).running = true;
+    await runnable(pruner).prune();
+
+    expect(calls.spent).toBe(2);
   });
 
   it("does nothing when both retention knobs are 0", async () => {
@@ -90,6 +137,7 @@ describe("AlertNotificationPruner", () => {
     await pruner.start(); // disabled — never flips `running`
     await runnable(pruner).prune();
 
-    expect(calls.age + calls.dedup + calls.cap).toBe(0);
+    // Including the rule sweep: a pruner that never runs never deletes a rule.
+    expect(calls.age + calls.dedup + calls.cap + calls.spent).toBe(0);
   });
 });

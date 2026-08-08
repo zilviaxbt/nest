@@ -314,18 +314,23 @@ export function loadConfig(): LoadConfigResult {
       databaseUrl: process.env.EXPLORER_DATABASE_URL?.trim() || undefined,
     },
     alerts: {
-      // DORMANT BY DEFAULT (2026-08-08 owner call): the Alerts Center went back
-      // to the browser-local engine, so nothing consumes the server-side
-      // evaluator today and it should not poll Postgres forever for no reader.
-      // The whole subsystem stays built and tested — flip ALERTS_ENABLED=true
-      // when email/SMS delivery brings server-side alerting back, since that
-      // genuinely cannot work from a browser tab.
-      enabled: parseBoolean("ALERTS_ENABLED", false),
+      // ON BY DEFAULT: the subsystem has a consumer again. The Alerts Center
+      // keeps its browser-local UI, but its three condition types now map onto
+      // server-side rules (TOKEN_PRICE_CROSS / TOKEN_PCT_MOVE / TOKEN_VOLUME),
+      // so alerts fire with the tab closed — which is the entire point and the
+      // one thing a browser engine can never do. Still inert without
+      // EXPLORER_DB_BACKEND=postgres: the alerts tables ride the explorer store,
+      // and Application warns and stays off when it is absent.
+      enabled: parseBoolean("ALERTS_ENABLED", true),
       maxRulesPerOwner: Math.max(1, parseInteger("ALERTS_MAX_RULES_PER_OWNER", 30)),
       // Min-clamped: the evaluator tails watermarks with zero RPC, but each tick
       // still scans indexed rows — never let it spin tighter than 1s.
       pollIntervalMs: Math.max(1000, parseInteger("ALERTS_POLL_MS", 4000)),
       batchBlocks: Math.max(1, parseInteger("ALERTS_BATCH_BLOCKS", 600)),
+      // Snapshot conditions read the token_listings rollup, rebuilt every
+      // TOKEN_LISTING_REFRESH_MS (30s default) — polling it at the block cadence
+      // would be pure load for identical numbers. Min-clamped to 5s.
+      snapshotPollMs: Math.max(5000, parseInteger("ALERTS_SNAPSHOT_POLL_MS", 30000)),
       cooldownFloorSec: Math.max(0, parseInteger("ALERTS_COOLDOWN_FLOOR_SEC", 10)),
       ownerFiresPerMin: Math.max(1, parseInteger("ALERTS_OWNER_FIRES_PER_MIN", 10)),
       retentionPerOwner: Math.max(0, parseInteger("ALERTS_RETENTION_PER_OWNER", 500)),

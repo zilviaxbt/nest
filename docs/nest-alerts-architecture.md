@@ -8,9 +8,11 @@ credential-drop-ins once a provider exists, **web push is deferred entirely**.
 
 ## 1. Shape
 
-Backend-owned subsystem replacing the client-only Alerts Center v1 (localStorage +
-AlertsEngine over the pools cache). Clean cut, no migration — v1 shipped days ago and is
-not wallet-scoped; it is retired at UI cutover (§8).
+Backend-owned subsystem replacing the client-only alert ENGINE of Alerts Center v1
+(localStorage + AlertsEngine over the pools cache). Clean cut, no migration — v1's book
+shipped days ago and is not wallet-scoped; the store and the engine are retired at UI
+cutover and the orphaned key purged. **v1's Center itself stays**: its screenshot is the
+UI spec, and the server engine goes in behind it (§8).
 
 ```
 indexed tables (swaps, swap_archive, token_transfers, native_transfers, logs,
@@ -28,7 +30,7 @@ backend Express /api/alerts/* (x-nest-api-token, mounted like explorerRoutes)
         ▼
 Next BFF app/api/alerts/*  (requireWalletSession + enforceRateLimit + zod)
         ▼
-browser: /notifications rebuilt, header bell, watch entry points
+browser: /notifications (v1 Center, server-backed), header bell, watch entry points
 ```
 
 ## 2. Placement (recon-resolved)
@@ -60,12 +62,25 @@ Tables per the external doc §2 with these changes:
   `ALERTS_MAX_RULES_PER_OWNER` default 30.
 - `alert_notifications`: cascade-delete with the rule (owner call: accepted). Retention via
   `AlertNotificationPruner` (SwapPruner pattern: interval + chunked deletes): newest 500 per
-  owner + 30d age cap, both config knobs.
+  owner + 30d age cap, both config knobs. The same pruner then sweeps the rules those deletes
+  strand — `one_shot AND NOT enabled AND last_fired_at IS NOT NULL` with no notification left.
+  A spent one-shot is reachable ONLY through its inbox row (§7), so once retention takes that
+  row the rule is undeletable by anyone while still holding a slot under the 30-rule cap.
+  `last_fired_at IS NOT NULL` is what keeps a MUTED, never-fired one-shot — a live rule the
+  owner paused — out of the sweep.
 - Event-fire dedup: UNIQUE index on `(rule_id, tx_hash, log_index)` in a side table
   `alert_fires_dedup` (or directly on notifications where tx-backed) with
   `ON CONFLICT DO NOTHING` — a re-visited window can never double-fire.
 - `alert_rule_state` (rule_id PK, last_value NUMERIC, last_side TEXT, aux JSONB) — crossing
-  memory. First observation arms silently, never fires.
+  memory. A CROSSING's first observation arms silently, never fires; a LEVEL condition's
+  first observation fires when it already satisfies the threshold (§5, arm-and-fire).
+- `alert_rules.label TEXT` (nullable) — the display name the create picker showed
+  ("CASHCAT / WETH"), so a rule reads as itself on another device and after the browser's
+  pools cache rotates. User-supplied text: scrubbed of control/bidi characters and capped at
+  64 chars at the API edge (shared `scrubAlertLabel`, mirrored backend-side); NULL means the
+  reader falls back to the address. Copied into each fire's payload as `payload.label` — the
+  inbox is served without a rule join, and a spent one-shot rule can be deleted out from
+  under its own history.
 - NEW (not in external doc): `alert_contacts` (owner, channel EMAIL|SMS, destination TEXT,
   verified BOOLEAN DEFAULT FALSE, created_at) — schema lands in v1 so provider wiring later
   is additive; no UI until a provider exists ("every control is real or absent").
@@ -112,6 +127,29 @@ v1 vertical slice, in build order:
    lib/trade-display.ts tiers — extract named threshold exports rather than copying)
 3. `TOKEN_PRICE_CROSS` (transition; swap-stream price_usd vs threshold — replaces external
    doc's TOKEN_MCAP_CROSS as the first state condition; mcap variant follows)
+4. `TOKEN_PCT_MOVE` (SNAPSHOT level, params `{percent}`; fires when |24h change %| ≥ percent)
+5. `TOKEN_VOLUME` (SNAPSHOT level, params `{minUsd}`; fires when 24h volume USD ≥ minUsd)
+
+4–5 are the Alerts Center's other two condition types ("24h move", "Volume"), server-side.
+Their metrics are ROLLUP columns (`token_listings.price_change_24h` / `.volume_24h_usd`),
+not stream events, so they run in `SnapshotWatcher` — its own pass, its own cadence
+(`ALERTS_SNAPSHOT_POLL_MS`, default 30s ≈ TOKEN_LISTING_REFRESH_MS), its own try/catch, and
+it never reads or writes a stream watermark. `token_listings.address` IS the token address,
+which is exactly what a TOKEN rule's `target` holds — the UI's picker supplies it unchanged.
+Level semantics with RE-ARM (§4.5 applied to a non-crossing metric): every ENTRY into
+satisfied fires, satisfied→satisfied never re-fires, and the rule only re-arms when the
+metric drops back out (leaving the satisfied state is not itself an alert). Missing row /
+NULL metric keeps the prior state — a delisted token must not re-arm a rule and hand its
+owner a duplicate on return.
+
+**A satisfied FIRST observation fires (arm-and-fire).** This is the default case, not an
+edge: the user is looking at a token showing "$1.2M vol" when they ask for "volume over
+$50k", and v1 answered on the next payload. Arming silently there would make the feature
+read as broken — and for a 24h rollup the metric might not fall out and return for days, or
+ever. The stored side still does its whole job: it is what makes satisfied→satisfied silent.
+**TOKEN_PRICE_CROSS is deliberately the opposite** — its first observation arms silently,
+because a level already passed is not a crossing; the price must genuinely cross before the
+rule speaks. A level asks "is it big", a crossing asks "did it move".
 
 The external doc's full catalog (§3 there) is the reserved roadmap — one params zod schema
 per condition in `lib/alerts-shared/` (imported by BFF; backend re-validates — mirror how
@@ -137,6 +175,15 @@ when API_AUTH_TOKEN unset — routes must still treat `owner` as data, never as 
 `POST/GET/PATCH/DELETE /api/alerts/rules`, `GET /api/alerts/inbox?owner&cursor`,
 `POST /api/alerts/inbox/read`, `GET /api/alerts/health` (watermarks + lag for ops).
 
+Fired history is deletable, and deleting it deletes the SPENT ONE-SHOT RULE behind it:
+`DELETE /api/alerts/inbox/:id?owner` → `{deleted, ruleDeleted}` (per row) and
+`POST /api/alerts/inbox/clear {owner}` → `{deletedNotifications, deletedRules}` (bulk).
+Without that, a fired one-shot sits disabled and invisible forever while still counting
+against the 30-rule cap (§10.11) — 30 fires and the wallet can create nothing. `DELETE
+/api/alerts/rules/:id` likewise carries no `enabled` filter, so a spent rule is deletable
+from the rules table too. Live rules — enabled, or recurring — are never touched by either
+inbox path.
+
 BFF (`app/api/alerts/*`): zod → `enforceRateLimit` (mutations: per-address second limiter,
 `fail-closed`, profile-write idiom) → `requireWalletSession(request)` → owner MUST equal
 session.address (403) → backend call via `fetchUpstream` + `nestApiHeaders()` → no-store.
@@ -144,18 +191,51 @@ Reads are owner-only too (unlike public profile reads). Session rides the `x-nes
 header (localStorage token, chat/social mechanism) — so alerts UI is client-fetched; no RSC
 auth. Rule caps re-checked backend-side; the client is never believed.
 
-## 8. Frontend
+## 8. Frontend — as SHIPPED
 
-- `/notifications` rebuilt: Inbox tab (cursor-paginated, mark-read, deep links) +
-  My Alerts tab (rules table: enable/mute, delete, fire count, last fired). Grammar per
-  docs/AURORA.md (outline buttons, mono numerics, em-dash loading, two-stage destructive).
-- Bell: unread count via a shared-cache singleton poll (useLiveTrades pattern, ~20s),
-  session-authed; logged-out shows the bell linking to the page's connect state.
-- Create flow: RuleCreateModal with target picker (token/pair/wallet search reusing
-  existing search), condition, params, honest preview line. Entry points prefill it:
-  pair masthead (exists today as ?create=), explorer AddressHero, Maps node inspector.
-- Retire: lib/alerts/*, components/alerts/AlertsEngine.tsx, old AlertsCenterClient.
-  Blast radius is exactly 3 importers (AppShell, Header, notifications page) — recon.
+The tabbed Inbox / My Alerts rebuild and the RuleCreateModal below were **rejected by the
+owner**: the v1 Alerts Center's screenshot is the UI spec, and the server engine went in
+BEHIND it. What ships is v1's layout, unchanged in rhythm, reading server rows.
+
+- `/notifications` keeps the v1 two-column Center — left, the create form (pair picker over
+  the shared pools cache → Condition → Price level → a compact one-row Repeat toggle →
+  Create alert); right, the book: **Active** (the wallet's rules, mute/delete per row, each
+  with its live "now …" reading) and **Fired** (the server inbox; opening the page marks it
+  read, which zeroes the bell). No tabs, no modal.
+- **Identity is asked LATE.** The picker and the form render for everyone; the wallet
+  connect and the single off-chain signature happen inside the Create click that needs
+  them. There is no gate, no redirect, and no session read that decides what renders.
+- **Absent data is `EM_DASH`, never 0**, and every control is real: the counts read `—`
+  without a session rather than `0`, and a failed load renders its own error state with a
+  retry — never the empty-nest bowl, which is a CLAIM that the wallet has no alerts. This
+  also governs the one-frame case: the stored session can only be read in an effect, so the
+  "connect, then sign" copy waits on a `sessionChecked` flag rather than telling a returning
+  wallet it has no session for a paint.
+- **The counts say what they measure.** Active's chip is the SERVER's `count/cap` from
+  `GET /api/alerts/rules` — every rule the wallet holds, spent one-shots and muted rules
+  included — because that is the number the 409 refusal is about; the LIST stays filtered, so
+  it and the chip legitimately differ. Fired's chip is one inbox page: it takes a `+` when
+  the response carries a `nextCursor`, never passing a page size off as a total.
+- **Deleting a fired row is a server delete** (§7), because a spent one-shot still holds a
+  cap slot: the row's trash and the two-stage armed "Clear history" call
+  `DELETE /api/alerts/inbox/:id` and `POST /api/alerts/inbox/clear`, and refetch the rules
+  list whenever the answer says a rule went with it. There is no client-side hide.
+- **Names come from the server.** The create call sends the picker's display name as
+  `label`; rows read `rule.label` → the browser's pools cache → a shortened address. A
+  fired row reads its own `payload.label` copy, since the inbox carries no rule join and
+  the rule may already be deleted.
+- **Live delivery**: the bell's singleton poll (~20s, session-authed, shared cache) is also
+  the fire signal — a RISE in the unread count toasts the new rows in v1's toast shape and
+  refreshes the Center if it is open. The first count read for a wallet is a baseline, never
+  an event, so a page load never toasts history. A pair outside the cached top-100 feed
+  shows a "no live price" chip: it means this browser cannot price the row, NOT that
+  evaluation paused — the server evaluates regardless of any browser's cache.
+- Retired: the client engine and its store (`lib/alerts/store.ts`, `lib/alerts/evaluate.ts`,
+  `components/alerts/AlertsEngine.tsx`); what survives under `lib/alerts/` is display
+  vocabulary, the BFF client, the bell singleton, and a one-time purge of v1's orphaned
+  `nest-alerts-v1` localStorage key.
+- Entry points prefill the form by pool (`?create=` from the pair masthead, live today);
+  explorer AddressHero and Maps node inspector follow when WALLET_ANY_TX gets its UI.
 - The unshipped Aurora P1 "watched-wallet activity" promise is fulfilled by WALLET_ANY_TX.
 
 ## 9. Ops
@@ -199,7 +279,10 @@ auth. Rule caps re-checked backend-side; the client is never believed.
    ~864k blocks/day reality.
 4. TOKEN_PRICE_CROSS (transition machinery + alert_rule_state).
 5. Backend router + BFF routes + caps.
-6. /notifications rebuild + bell + entry points; retire client v1.
+6. /notifications re-pointed at the server book + bell + entry points; retire the client
+   ENGINE (not the Center). The v1 Alerts Center's layout stays — owner's screenshot is the
+   spec — with late identity, server-backed rules, real fired-history deletes, and toasts
+   driven by the bell's unread rise (§8 as shipped).
 7. Email/SMS channel stubs + alert_contacts (schema in step 2, classes here).
 8. Remaining conditions incrementally, each with tests: matching lookup, transitions,
    cooldown/dedup, backfill exclusion, per-rule floor.

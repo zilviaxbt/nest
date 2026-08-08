@@ -12,9 +12,11 @@ import type {
   IMetaRepository,
   IPairRepository,
   ISwapRepository,
+  ITokenListingRepository,
 } from "../interfaces";
 import type { AlertRule, AppConfig, Pair, Swap } from "../types";
 import type { ChannelDispatcher } from "./channels";
+import { META_ALERTS_SNAPSHOT_TS, SnapshotWatcher } from "./SnapshotWatcher";
 
 /**
  * Nest Alerts evaluator (docs/nest-alerts-architecture.md §4–§6, §9).
@@ -39,6 +41,12 @@ import type { ChannelDispatcher } from "./channels";
  *    per-row SQL (§4.8).
  *  - Per-rule floor, cooldown, one-shot, tx dedup and the per-owner fire cap
  *    live in {@link FirePipeline} + the atomic repository `fire()`.
+ *
+ * SNAPSHOT conditions (TOKEN_PCT_MOVE / TOKEN_VOLUME) are NOT streams — their
+ * metrics are rollups in `token_listings`, not events in a block range — so
+ * they run in {@link SnapshotWatcher} on their own cadence
+ * (ALERTS_SNAPSHOT_POLL_MS), in their own try/catch, and never read or write a
+ * stream watermark (§4.5).
  *
  * Watermarks/heartbeat live in the Postgres explorer `meta` (PgExplorerMeta);
  * the DEX live watermark is read from the SQLite MetaRepository (the DEX role's
@@ -121,8 +129,15 @@ export class FirePipeline {
     }
 
     const dropped = this.ownerDropped.get(owner) ?? 0;
-    const payload =
-      dropped > 0 ? { ...event.payload, rateLimitDropped: dropped } : event.payload;
+    // The rule's display name is COPIED onto the row, not joined at read time:
+    // the inbox is served without a rule join, and a spent one-shot rule can be
+    // deleted out from under its own history. Absent when the rule has none —
+    // the reader must fall back to the address, never to an invented name.
+    const payload = {
+      ...event.payload,
+      ...(rule.label ? { label: rule.label } : {}),
+      ...(dropped > 0 ? { rateLimitDropped: dropped } : {}),
+    };
     const notification = {
       ruleId: rule.id,
       owner,
@@ -169,6 +184,10 @@ export class FirePipeline {
 export class AlertsEvaluator implements ILifecycle {
   private readonly logger: ILogger;
   private readonly pipeline: FirePipeline;
+  /** Snapshot conditions — own cadence, own failure domain (see class doc). */
+  private readonly snapshot: SnapshotWatcher;
+  /** Wall-clock ms of the last SUCCESSFUL snapshot pass (0 = never; run now). */
+  private lastSnapshotAt = 0;
   /** Pricing base (lowercased) — mirrors SwapIndexer's base-token orientation. */
   private readonly wnative: string;
   private running = false;
@@ -185,6 +204,8 @@ export class AlertsEvaluator implements ILifecycle {
     private readonly alerts: IAlertsRepositories,
     private readonly swaps: ISwapRepository,
     private readonly pairs: IPairRepository,
+    /** Screener rollup keyed by TOKEN address — the snapshot conditions' metric source. */
+    tokenListings: ITokenListingRepository,
     /** DEX live watermark (`lastProcessedBlock`) — sync SQLite meta, read-only here. */
     private readonly dexMeta: IMetaRepository,
     private readonly tokenTransfers: ITokenTransferRepository,
@@ -202,6 +223,7 @@ export class AlertsEvaluator implements ILifecycle {
       config.alerts.ownerFiresPerMin,
       this.logger,
     );
+    this.snapshot = new SnapshotWatcher(alerts, tokenListings, this.pipeline, this.logger);
     this.wnative = config.dex.wrappedNative.toLowerCase();
   }
 
@@ -210,6 +232,7 @@ export class AlertsEvaluator implements ILifecycle {
     this.stopped = false;
     this.logger.info("started", {
       pollIntervalMs: this.config.alerts.pollIntervalMs,
+      snapshotPollMs: this.config.alerts.snapshotPollMs,
       batchBlocks: this.config.alerts.batchBlocks,
       maxRulesPerOwner: this.config.alerts.maxRulesPerOwner,
     });
@@ -278,6 +301,12 @@ export class AlertsEvaluator implements ILifecycle {
     );
     if (this.stopped) return;
 
+    // Snapshot conditions, on their own cadence and in their own failure
+    // domain — deliberately AFTER the streams so their watermarks are already
+    // committed: a token_listings outage can never hold a stream back.
+    await this.trySnapshot(dexLive ?? 0);
+    if (this.stopped) return;
+
     // Ops surface (spec §9): heartbeat + per-stream lag for the War Room. A
     // failed stream's lag is unknown (undefined) — its stale meta value stands
     // rather than writing a guess.
@@ -295,6 +324,31 @@ export class AlertsEvaluator implements ILifecycle {
     }
 
     this.pipeline.sweep();
+  }
+
+  /**
+   * Run the snapshot pass if its own interval has elapsed. `token_listings` is
+   * rebuilt every TOKEN_LISTING_REFRESH_MS (~30s), so re-reading it at the
+   * block-stream cadence would be load for identical numbers —
+   * ALERTS_SNAPSHOT_POLL_MS paces it separately.
+   *
+   * `lastSnapshotAt` advances only on SUCCESS, so a failed pass retries on the
+   * next tick instead of waiting out a whole interval. The catch is what keeps
+   * the streams intact: they have already advanced by the time this runs, and
+   * nothing in here touches their watermarks.
+   */
+  private async trySnapshot(headBlock: number): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastSnapshotAt < this.config.alerts.snapshotPollMs) return;
+    try {
+      await this.snapshot.runOnce(headBlock);
+      this.lastSnapshotAt = now;
+      await this.explorerMeta.setNumber(META_ALERTS_SNAPSHOT_TS, Math.floor(now / 1000));
+    } catch (err) {
+      this.logger.warn("Alerts snapshot pass failed; will retry", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**

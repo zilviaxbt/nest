@@ -13,6 +13,13 @@ import type { ILifecycle, ILogger } from "../interfaces";
  * watermark write) — minutes old at most, never anywhere near the retention
  * horizon.
  *
+ * It also sweeps the rules its own deletes strand. A SPENT one-shot (fired ⇒
+ * self-disabled) is invisible in the Active list and reachable ONLY through its
+ * inbox row, so once retention takes that row the rule can never be deleted by
+ * anyone — while still counting against the 30-per-wallet cap. The pruner made
+ * that orphan, so the pruner clears it, in the same pass and last, after the
+ * deletes that create them.
+ *
  * SwapPruner pattern: rolling interval, chunked deletes that yield the event
  * loop between bounded transactions, staggered first run, unref'd timers,
  * `stop()` flips the running flag mid-drain.
@@ -84,11 +91,18 @@ export class AlertNotificationPruner implements ILifecycle {
           this.notifications.pruneByOwnerCapChunk(this.retentionPerOwner, chunk),
         );
       }
-      if (byAge + dedup + byCap > 0) {
+      // Last, and unconditional: a spent one-shot whose last notification just
+      // went above is unreachable from this instant on, whichever knob took it.
+      // Owner-agnostic — a global sweep, not per-wallet housekeeping.
+      const spentRules = await this.drain((chunk) =>
+        this.notifications.pruneSpentOneShotRulesChunk(chunk),
+      );
+      if (byAge + dedup + byCap + spentRules > 0) {
         this.logger.info("Pruned alert retention overflow", {
           byAge,
           byOwnerCap: byCap,
           dedup,
+          spentRules,
           retentionDays: this.retentionDays,
           retentionPerOwner: this.retentionPerOwner,
         });

@@ -12,6 +12,12 @@ export {
 } from "./AlertsEvaluator";
 export type { FireEvent } from "./AlertsEvaluator";
 export {
+  CONDITION_TOKEN_PCT_MOVE,
+  CONDITION_TOKEN_VOLUME,
+  META_ALERTS_SNAPSHOT_TS,
+  SnapshotWatcher,
+} from "./SnapshotWatcher";
+export {
   ChannelDispatcher,
   EmailChannel,
   InboxChannel,

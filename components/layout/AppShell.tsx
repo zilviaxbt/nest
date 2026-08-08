@@ -5,7 +5,6 @@ import type { ReactNode } from "react";
 import { MobileTabBar, Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
 import { TrendingBanner } from "@/components/layout/TrendingBanner";
-import { AlertsEngine } from "@/components/alerts/AlertsEngine";
 import { Toaster } from "@/components/ui/Toaster";
 import { isTapeRoute } from "@/lib/nav-zones";
 
@@ -42,10 +41,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         </main>
       </div>
       <MobileTabBar />
-      {/* Alerts Center v1 (Wave 3): the evaluation loop rides the shared
-          pools cache; the Toaster is its delivery surface (and anyone
-          else's — one mount for the whole shell). */}
-      <AlertsEngine />
+      {/* Alerts evaluate on the BACKEND now (they must fire with the tab
+          closed), so nothing loops here — the header bell polls the count and
+          the Alerts Center reads the book. One Toaster for the whole shell. */}
       <Toaster />
     </>
   );

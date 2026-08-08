@@ -76,10 +76,24 @@ export interface IAlertRuleRepository {
    * cooldownSec is clamped to the repository's configured floor.
    */
   patch(id: number, owner: string, patch: AlertRulePatch): Promise<AlertRule | null>;
-  /** Owner-scoped delete (notifications/state/dedup rows cascade with the rule). */
+  /**
+   * Owner-scoped delete (notifications/state/dedup rows cascade with the rule).
+   * Deliberately carries NO `enabled` predicate: a SPENT one-shot rule is
+   * disabled, and deleting it is exactly how its owner frees a slot against the
+   * per-owner cap — a rule that cannot be deleted once fired would brick the
+   * wallet at 30 fires.
+   */
   delete(id: number, owner: string): Promise<boolean>;
   /** Enabled rules watching any of `targets` (lowercased) with any of `conditions`. */
   findEnabledByTargets(targets: string[], conditions: string[]): Promise<AlertRule[]>;
+  /**
+   * Enabled rules with any of `conditions`, whatever their target — the INVERSE
+   * probe the snapshot watcher needs. Stream windows start from rows and ask
+   * which rules watch those addresses; a snapshot pass has no rows, so it starts
+   * from the rules and reads the metric table for their targets. Ordered by id
+   * and capped at `limit` so one pass can never become an unbounded scan.
+   */
+  findEnabledByConditions(conditions: string[], limit: number): Promise<AlertRule[]>;
   /** Enabled GLOBAL rules with any of `conditions`. */
   findEnabledGlobal(conditions: string[]): Promise<AlertRule[]>;
 }
@@ -103,12 +117,43 @@ export interface IAlertNotificationRepository {
   /** Mark every unread notification of the owner read; returns rows changed. */
   markAllRead(owner: string): Promise<number>;
   unreadCount(owner: string): Promise<number>;
+  /**
+   * Owner-scoped delete of ONE inbox row. When the row belongs to a SPENT
+   * one-shot rule (fired ⇒ self-disabled, and therefore invisible in the rules
+   * table forever) the RULE is deleted instead and the notification goes with
+   * it by cascade — that is what frees a slot against the per-owner cap.
+   * `ruleDeleted` tells the caller which of the two happened.
+   */
+  deleteForOwner(owner: string, id: number): Promise<{ deleted: boolean; ruleDeleted: boolean }>;
+  /**
+   * Clear an owner's whole fired history: every inbox row, plus the spent
+   * one-shot rules behind them (the bulk form of {@link deleteForOwner}).
+   * Live rules — enabled, or recurring — are never touched.
+   */
+  clearForOwner(owner: string): Promise<{ notifications: number; rules: number }>;
   /** Delete up to `chunkSize` rows older than `cutoffTs`; returns rows deleted. */
   pruneByAgeChunk(cutoffTs: number, chunkSize: number): Promise<number>;
   /** Delete up to `chunkSize` rows beyond the newest `cap` per owner; returns rows deleted. */
   pruneByOwnerCapChunk(cap: number, chunkSize: number): Promise<number>;
   /** Delete up to `chunkSize` alert_fires_dedup rows created before `cutoffTs`. */
   pruneDedupByAgeChunk(cutoffTs: number, chunkSize: number): Promise<number>;
+  /**
+   * Delete up to `chunkSize` SPENT one-shot rules that have no notification left
+   * — the cap-slot repair retention would otherwise leak.
+   *
+   * A fired one-shot disables itself and is invisible in the Active list; its
+   * inbox row is the ONLY handle the owner has on it ({@link deleteForOwner}).
+   * When retention prunes that row the rule becomes unreachable AND unkillable,
+   * holding a slot under the 30-per-wallet cap forever. Global sweep: it is not
+   * one owner's housekeeping but the pruner's own mess to clean.
+   *
+   * `last_fired_at IS NOT NULL` is load-bearing. `one_shot AND NOT enabled`
+   * alone also matches a MUTED one-shot that has never fired — a live rule the
+   * owner paused, sitting in the Active list — and deleting that would be data
+   * loss. Spent is fired-then-disabled, which is exactly the UI's own
+   * definition (lib/alerts/display.ts → `spent`).
+   */
+  pruneSpentOneShotRulesChunk(chunkSize: number): Promise<number>;
 }
 
 export interface IAlertContactsRepository {
@@ -133,6 +178,7 @@ interface RuleRow {
   target: string;
   condition: string;
   params: Record<string, unknown>;
+  label: string | null;
   channels: string[];
   enabled: boolean;
   one_shot: boolean;
@@ -151,6 +197,9 @@ function toRule(r: RuleRow): AlertRule {
     target: r.target,
     condition: r.condition,
     params: r.params ?? {},
+    // `?? null` covers a row read before the column existed (older snapshot in
+    // a test double) as well as SQL NULL.
+    label: r.label ?? null,
     channels: (r.channels ?? []) as AlertChannel[],
     enabled: r.enabled,
     oneShot: r.one_shot,
@@ -247,9 +296,9 @@ class PgAlertRuleRepository implements IAlertRuleRepository {
       if (Number(countRows[0]?.c ?? 0) >= cap) return null;
       const { rows } = await exec.query<RuleRow>(
         `INSERT INTO alert_rules
-           (owner, target_type, target, condition, params, channels, enabled, one_shot,
+           (owner, target_type, target, condition, params, label, channels, enabled, one_shot,
             cooldown_sec, created_at, updated_at, created_block)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,$12)
          RETURNING *`,
         [
           rule.owner,
@@ -257,6 +306,9 @@ class PgAlertRuleRepository implements IAlertRuleRepository {
           (rule.target ?? "").toLowerCase(),
           rule.condition,
           rule.params,
+          // Display text only — stored as given (already scrubbed at the API
+          // edge), NULL when the creator offered none.
+          rule.label ?? null,
           rule.channels ?? ["INBOX"],
           rule.enabled ?? true,
           rule.oneShot ?? false,
@@ -331,6 +383,18 @@ class PgAlertRuleRepository implements IAlertRuleRepository {
     const { rows } = await this.exec.query<RuleRow>(
       `SELECT * FROM alert_rules WHERE enabled AND target = ANY($1) AND condition = ANY($2)`,
       [unique, conditions],
+    );
+    return rows.map(toRule);
+  }
+
+  public async findEnabledByConditions(conditions: string[], limit: number): Promise<AlertRule[]> {
+    if (!conditions.length || limit <= 0) return [];
+    // idx_alert_rules_condition (partial, enabled-only). ORDER BY id makes the
+    // cap deterministic — the same rules are examined every pass rather than an
+    // arbitrary slice rotating in and out of evaluation.
+    const { rows } = await this.exec.query<RuleRow>(
+      `SELECT * FROM alert_rules WHERE enabled AND condition = ANY($1) ORDER BY id ASC LIMIT $2`,
+      [conditions, limit],
     );
     return rows.map(toRule);
   }
@@ -463,6 +527,54 @@ class PgAlertNotificationRepository implements IAlertNotificationRepository {
     return Number(rows[0]?.c ?? 0);
   }
 
+  public async deleteForOwner(
+    owner: string,
+    id: number,
+  ): Promise<{ deleted: boolean; ruleDeleted: boolean }> {
+    return this.batch(async (exec) => {
+      // A fired one-shot rule is disabled forever and has no row in the rules
+      // table the owner can see — the inbox row IS the only handle on it. So
+      // dismissing that row deletes the RULE (freeing a cap slot); the
+      // notification, state and dedup rows follow by cascade. Owner-scoped on
+      // BOTH tables: an id that is not this wallet's simply matches nothing.
+      const spent = await exec.query<{ id: number }>(
+        `DELETE FROM alert_rules
+          WHERE owner=$1 AND one_shot AND NOT enabled
+            AND id = (SELECT rule_id FROM alert_notifications WHERE id=$2 AND owner=$1)
+          RETURNING id`,
+        [owner, id],
+      );
+      if (spent.rows.length) return { deleted: true, ruleDeleted: true };
+      // Otherwise the rule is still live (recurring, or a one-shot not yet
+      // spent): only the inbox row goes, and the rule keeps watching.
+      const { rowCount } = await exec.query(
+        `DELETE FROM alert_notifications WHERE id=$1 AND owner=$2`,
+        [id, owner],
+      );
+      return { deleted: (rowCount ?? 0) > 0, ruleDeleted: false };
+    });
+  }
+
+  public async clearForOwner(owner: string): Promise<{ notifications: number; rules: number }> {
+    return this.batch(async (exec) => {
+      // Notifications first so the count is the owner's whole history; the
+      // spent one-shot rules that follow would have cascaded these same rows
+      // away and made the number a lie about what the owner just cleared.
+      const cleared = await exec.query(`DELETE FROM alert_notifications WHERE owner=$1`, [owner]);
+      // `last_fired_at IS NOT NULL` is load-bearing here for the same reason it
+      // is in the pruner's sweep: `one_shot AND NOT enabled` ALSO matches a
+      // one-shot the owner MUTED before it ever fired — a live rule sitting in
+      // the Active list. Without this guard, "Clear history" silently destroys
+      // it, which is data loss from a control that promises to clear HISTORY.
+      const rules = await exec.query(
+        `DELETE FROM alert_rules
+          WHERE owner=$1 AND one_shot AND NOT enabled AND last_fired_at IS NOT NULL`,
+        [owner],
+      );
+      return { notifications: cleared.rowCount ?? 0, rules: rules.rowCount ?? 0 };
+    });
+  }
+
   public async pruneByAgeChunk(cutoffTs: number, chunkSize: number): Promise<number> {
     // Postgres DELETE has no LIMIT — bound each pass via an id subquery
     // (idx_alert_notifications_fired_at) so the pruner drains a backlog in
@@ -508,6 +620,29 @@ class PgAlertNotificationRepository implements IAlertNotificationRepository {
          WHERE created_at < $1 LIMIT $2
        )`,
       [cutoffTs, chunkSize],
+    );
+    return rowCount ?? 0;
+  }
+
+  public async pruneSpentOneShotRulesChunk(chunkSize: number): Promise<number> {
+    // The rule shape the prunes above strand: a one-shot that FIRED (so it
+    // disabled itself and left the Active list) whose last inbox row retention
+    // has since deleted. Nothing in the product can reach it again, and it goes
+    // on holding a slot under the owner cap — see the interface note for why
+    // `last_fired_at IS NOT NULL` may not be dropped from this predicate.
+    //
+    // Anti-join over two retention-bounded tables, chunk-bounded by an id
+    // subquery like every prune here. idx_alert_notifications_rule_id serves
+    // both the NOT EXISTS and the ON DELETE CASCADE check the delete fires per
+    // row; without it each deleted rule would seq-scan the whole inbox.
+    const { rowCount } = await this.exec.query(
+      `DELETE FROM alert_rules WHERE id IN (
+         SELECT r.id FROM alert_rules r
+          WHERE r.one_shot AND NOT r.enabled AND r.last_fired_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM alert_notifications n WHERE n.rule_id = r.id)
+          LIMIT $1
+       )`,
+      [chunkSize],
     );
     return rowCount ?? 0;
   }

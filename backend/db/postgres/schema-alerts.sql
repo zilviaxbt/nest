@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS alert_rules (
   target         TEXT NOT NULL DEFAULT '',
   condition      TEXT NOT NULL,
   params         JSONB NOT NULL DEFAULT '{}',
+  -- Optional display name captured from the create picker ("CASHCAT / WETH").
+  -- User-supplied text: scrubbed of control characters and length-capped by the
+  -- API before it lands here. NULL means "no name was offered" — readers show
+  -- the address, never a guess.
+  label          TEXT,
   channels       TEXT[] NOT NULL DEFAULT '{INBOX}',
   enabled        BOOLEAN NOT NULL DEFAULT TRUE,
   one_shot       BOOLEAN NOT NULL DEFAULT FALSE,
@@ -37,16 +42,29 @@ CREATE TABLE IF NOT EXISTS alert_rules (
   last_fired_at  BIGINT,
   fire_count     BIGINT NOT NULL DEFAULT 0
 );
+-- Idempotent upgrade for databases created before the display label landed
+-- (pre-existing rows keep NULL and render by address, exactly as they do now).
+ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS label TEXT;
 -- The evaluator's batched lookup: ONE `target = ANY($1)` probe per condition
 -- family per window, over enabled rules only (correctness core §4.8).
 CREATE INDEX IF NOT EXISTS idx_alert_rules_target_condition
   ON alert_rules(target, condition) WHERE enabled;
 CREATE INDEX IF NOT EXISTS idx_alert_rules_owner_created
   ON alert_rules(owner, created_at DESC);
+-- The SNAPSHOT watcher's inverse probe: it has no rows to start from, so it
+-- pulls every enabled rule of the snapshot conditions (TOKEN_PCT_MOVE /
+-- TOKEN_VOLUME) and then reads token_listings for their targets. The
+-- target-leading index above cannot serve a condition-only predicate.
+CREATE INDEX IF NOT EXISTS idx_alert_rules_condition
+  ON alert_rules(condition) WHERE enabled;
 
 -- Crossing memory for transition conditions (TOKEN_PRICE_CROSS, …): compare
--- stored last_side to current, fire on change only. First observation arms
--- silently (row insert), never fires. Cascades away with its rule.
+-- stored last_side to current, fire on change only. A CROSSING's first
+-- observation arms silently (row insert) and never fires — a level already
+-- passed is not a crossing. The LEVEL conditions (TOKEN_PCT_MOVE /
+-- TOKEN_VOLUME) instead arm AND fire when the first observation already
+-- satisfies them; the row is what stops them repeating. Cascades away with
+-- its rule.
 CREATE TABLE IF NOT EXISTS alert_rule_state (
   rule_id     BIGINT PRIMARY KEY REFERENCES alert_rules(id) ON DELETE CASCADE,
   last_value  NUMERIC,
@@ -79,6 +97,13 @@ CREATE INDEX IF NOT EXISTS idx_alert_notifications_owner_unread
 -- Age-cap pruning walks oldest-first.
 CREATE INDEX IF NOT EXISTS idx_alert_notifications_fired_at
   ON alert_notifications(fired_at);
+-- The FK's own column. Two readers need it: the pruner's spent-one-shot sweep
+-- (NOT EXISTS anti-join — a rule whose last inbox row aged out is unreachable
+-- and must go, or it holds a cap slot forever), and the ON DELETE CASCADE check
+-- Postgres runs per deleted rule, which without an index here is a full inbox
+-- scan on every rule delete.
+CREATE INDEX IF NOT EXISTS idx_alert_notifications_rule_id
+  ON alert_notifications(rule_id);
 
 -- Event-fire dedup: a re-visited window can never double-fire a tx-backed rule.
 -- The fire transaction inserts here with ON CONFLICT DO NOTHING and skips the

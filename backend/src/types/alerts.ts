@@ -27,6 +27,14 @@ export interface AlertRule {
   condition: string;
   /** Condition-specific parameters (validated by the per-condition zod schema). */
   params: Record<string, unknown>;
+  /**
+   * Optional display name for the target, captured from the picker at creation
+   * ("CASHCAT / WETH"). USER-SUPPLIED TEXT — scrubbed and length-capped on
+   * write; null when the creator supplied none. It exists so a rule reads as
+   * itself on a second device and after any client cache rotates: the address
+   * is the identity, this is only how it is spelled to a human.
+   */
+  label: string | null;
   channels: AlertChannel[];
   enabled: boolean;
   /** One-shot rules disable themselves inside the fire transaction. */
@@ -53,6 +61,8 @@ export interface NewAlertRule {
   target: string;
   condition: string;
   params: Record<string, unknown>;
+  /** Display name from the picker; already scrubbed/capped by the caller. */
+  label?: string | null;
   /** Defaults to ["INBOX"]. */
   channels?: AlertChannel[];
   /** Defaults to true. */
@@ -81,9 +91,15 @@ export interface AlertRulePatch {
 }
 
 /**
- * Crossing memory for transition conditions: compare stored `lastSide` to the
- * current side and fire on change only. A missing row means "unarmed" — the
- * first observation writes state silently and never fires.
+ * Side memory: compare stored `lastSide` to the current side and fire on change
+ * only. A missing row means "unarmed".
+ *
+ * What the first observation does differs by condition kind, deliberately:
+ * a CROSSING (TOKEN_PRICE_CROSS) writes state silently and never fires — a
+ * level already passed is not a crossing — while a LEVEL condition
+ * (TOKEN_PCT_MOVE / TOKEN_VOLUME, SnapshotWatcher) fires when that first
+ * observation already satisfies the threshold, which is the normal case for a
+ * rule made against a token the user is looking at.
  */
 export interface AlertRuleState {
   ruleId: number;

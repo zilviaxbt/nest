@@ -21,6 +21,8 @@ export const ALERT_CONDITIONS = [
   "WALLET_ANY_TX",
   "TOKEN_WHALE_TRADE",
   "TOKEN_PRICE_CROSS",
+  "TOKEN_PCT_MOVE",
+  "TOKEN_VOLUME",
 ] as const;
 
 export type AlertConditionKey = (typeof ALERT_CONDITIONS)[number];
@@ -30,10 +32,68 @@ export const ALERT_CONDITION_TARGET_TYPE: Record<AlertConditionKey, "WALLET" | "
   WALLET_ANY_TX: "WALLET",
   TOKEN_WHALE_TRADE: "TOKEN",
   TOKEN_PRICE_CROSS: "TOKEN",
+  TOKEN_PCT_MOVE: "TOKEN",
+  TOKEN_VOLUME: "TOKEN",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The backend clamps the FLOOR. */
 export const ALERT_COOLDOWN_MAX_SEC = 7 * 24 * 60 * 60;
+
+// -------------------------------- display label ------------------------------
+
+/**
+ * Ceiling for a rule's display label. "CASHCAT / WETH" is the shape it holds;
+ * 64 characters is generous for a pair name and far too short to be prose.
+ */
+export const ALERT_LABEL_MAX_LEN = 64;
+
+/**
+ * Code-point ranges a label may not carry: C0/C1 controls, zero-width marks and
+ * the bidi overrides. It is text one user typed (or a picker captured) and
+ * every other view renders it back, so it must not smuggle line breaks,
+ * invisible padding, or an RTL override that rewrites the row around it.
+ */
+const LABEL_STRIP_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0x00, 0x1f],
+  [0x7f, 0x9f],
+  [0x200b, 0x200f],
+  [0x202a, 0x202e],
+  [0x2060, 0x2064],
+  [0x2066, 0x2069],
+  [0xfeff, 0xfeff],
+];
+
+/**
+ * Normalize a user-supplied label: drop the characters above, collapse runs of
+ * whitespace, trim, cut to {@link ALERT_LABEL_MAX_LEN}. Null means NO label —
+ * a reader shows the address rather than an empty string posing as a name.
+ *
+ * MIRRORED by scrubAlertLabel in backend/src/alerts/params.ts (the backend
+ * re-scrubs what it stores); the parity fixtures in both test files pin the
+ * identical result for every input.
+ */
+export function scrubAlertLabel(value: string): string | null {
+  // Spread iterates CODE POINTS, so astral characters survive whole rather than
+  // losing half a surrogate pair to the filter.
+  const kept = [...value].filter((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return !LABEL_STRIP_RANGES.some(([lo, hi]) => code >= lo && code <= hi);
+  });
+  const cleaned = kept.join("").replace(/\s+/g, " ").trim();
+  const capped = [...cleaned].slice(0, ALERT_LABEL_MAX_LEN).join("").trim();
+  return capped.length > 0 ? capped : null;
+}
+
+/**
+ * A rule's optional display name. Accepts a string or an explicit null and
+ * always yields the stored form (scrubbed, or null when nothing survives) —
+ * never a rejection, because a name is decoration: a label a user cannot spell
+ * must not cost them the alert.
+ */
+export const alertLabelSchema = z
+  .string()
+  .nullable()
+  .transform((value) => (value === null ? null : scrubAlertLabel(value)));
 
 // ------------------------------ address checks -------------------------------
 
@@ -88,13 +148,37 @@ export const tokenPriceCrossParamsSchema = z
   })
   .strict();
 
+/**
+ * SNAPSHOT conditions — level tests against the token_listings rollup, not the
+ * swap stream. Both are one-directional (no `direction`): the backend fires on
+ * the transition INTO the satisfied state and re-arms when the metric falls
+ * back out, so "24h move ≥ 25%" is a single number and nothing else.
+ */
+export const tokenPctMoveParamsSchema = z
+  .object({
+    /** Percentage POINTS matched against |24h change| — a −40% dump is a 40% move. */
+    percent: z.number().finite().positive(),
+  })
+  .strict();
+
+export const tokenVolumeParamsSchema = z
+  .object({
+    /** 24h volume floor in USD. */
+    minUsd: z.number().finite().positive(),
+  })
+  .strict();
+
 export type TokenWhaleTradeParams = z.infer<typeof tokenWhaleTradeParamsSchema>;
 export type TokenPriceCrossParams = z.infer<typeof tokenPriceCrossParamsSchema>;
+export type TokenPctMoveParams = z.infer<typeof tokenPctMoveParamsSchema>;
+export type TokenVolumeParams = z.infer<typeof tokenVolumeParamsSchema>;
 
 const PARAMS_SCHEMA_BY_CONDITION: Record<AlertConditionKey, z.ZodTypeAny> = {
   WALLET_ANY_TX: walletAnyTxParamsSchema,
   TOKEN_WHALE_TRADE: tokenWhaleTradeParamsSchema,
   TOKEN_PRICE_CROSS: tokenPriceCrossParamsSchema,
+  TOKEN_PCT_MOVE: tokenPctMoveParamsSchema,
+  TOKEN_VOLUME: tokenVolumeParamsSchema,
 };
 
 export type AlertParamsResult =
@@ -151,6 +235,13 @@ export const alertRuleCreateSchema = z
     condition: z.enum(ALERT_CONDITIONS),
     target: z.string().min(1).max(64),
     params: z.record(z.unknown()).default({}),
+    /**
+     * What the picker showed when the rule was made ("CASHCAT / WETH"). Sent
+     * once at creation and stored on the rule, so the name survives a second
+     * device and a rotated client cache — without it a row falls back to a hex
+     * address the moment the pool leaves the browser's top-100 list.
+     */
+    label: alertLabelSchema.optional(),
     cooldownSec: z.number().int().min(0).max(ALERT_COOLDOWN_MAX_SEC).optional(),
     oneShot: z.boolean().optional(),
     enabled: z.boolean().optional(),

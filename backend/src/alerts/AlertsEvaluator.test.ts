@@ -7,7 +7,7 @@ import type {
 } from "../database/repositories/PgAlertsRepositories";
 import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core";
-import type { ILogger } from "../interfaces";
+import type { ILogger, TokenListingRow } from "../interfaces";
 import type {
   AlertNotification,
   AlertRule,
@@ -32,6 +32,11 @@ import {
   META_ALERTS_TRANSFERS_BLOCK,
 } from "./AlertsEvaluator";
 import { ChannelDispatcher } from "./channels";
+import {
+  CONDITION_TOKEN_PCT_MOVE,
+  CONDITION_TOKEN_VOLUME,
+  META_ALERTS_SNAPSHOT_TS,
+} from "./SnapshotWatcher";
 
 /**
  * The alerts correctness core (docs/nest-alerts-architecture.md §4), pinned
@@ -71,6 +76,7 @@ function rule(over: Partial<AlertRule> = {}): AlertRule {
     target: SENDER.toLowerCase(),
     condition: CONDITION_WALLET_ANY_TX,
     params: {},
+    label: null,
     channels: ["INBOX"],
     enabled: true,
     oneShot: false,
@@ -161,6 +167,26 @@ function nativeTransfer(
   };
 }
 
+/**
+ * One token_listings row — the SNAPSHOT conditions' whole world. Note the key:
+ * `address` IS the token address, the same string a TOKEN rule's target holds.
+ */
+function listing(over: Partial<TokenListingRow> & { address: string }): TokenListingRow {
+  return {
+    primaryPool: PAIR,
+    volume24hUsd: 0,
+    volume24hNative: 0,
+    txns24h: 0,
+    priceChange24h: 0,
+    liquidityUsd: 0,
+    pairCount: 1,
+    lastTs: 1_000,
+    updatedAt: 1_000,
+    ...over,
+    address: over.address.toLowerCase(),
+  };
+}
+
 function noopLogger(): ILogger {
   const leaf = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
   return { ...leaf, child: () => leaf } as never;
@@ -189,6 +215,11 @@ function fakeAlerts(rules: AlertRule[]) {
           (r) => r.enabled && targetSet.has(r.target) && conditions.includes(r.condition),
         );
       },
+      findEnabledByConditions: async (conditions: string[], limit: number) =>
+        [...ruleById.values()]
+          .filter((r) => r.enabled && conditions.includes(r.condition))
+          .sort((a, b) => a.id - b.id)
+          .slice(0, limit),
       findEnabledGlobal: async () => [],
     },
     ruleState: {
@@ -236,9 +267,11 @@ interface HarnessOptions {
   pairs?: Pair[];
   tokenTransfers?: StoredTokenTransfer[];
   nativeTransfers?: StoredNativeTransfer[];
+  listings?: TokenListingRow[];
   dexLive?: number;
   explorerLive?: number;
   batchBlocks?: number;
+  snapshotPollMs?: number;
 }
 
 function harness(opts: HarnessOptions = {}) {
@@ -248,7 +281,12 @@ function harness(opts: HarnessOptions = {}) {
   const swaps = [...(opts.swaps ?? [])];
   const live = { dex: opts.dexLive, explorer: opts.explorerLive };
   const pairsByAddr = new Map((opts.pairs ?? []).map((p) => [p.address.toLowerCase(), p]));
+  const listings = new Map(
+    (opts.listings ?? []).map((l) => [l.address.toLowerCase(), l] as const),
+  );
+  const listingReads: string[][] = [];
   let failNextSwapRead = false;
+  let failNextListingRead = false;
   let onSwapRead: (() => void) | undefined;
 
   const evaluator = new AlertsEvaluator(
@@ -272,6 +310,21 @@ function harness(opts: HarnessOptions = {}) {
         for (const address of addresses) {
           const p = pairsByAddr.get(address.toLowerCase());
           if (p) out.set(address, p);
+        }
+        return out;
+      },
+    } as never,
+    {
+      getMany: async (addresses: string[]) => {
+        if (failNextListingRead) {
+          failNextListingRead = false;
+          throw new Error("token_listings unavailable");
+        }
+        listingReads.push([...addresses]);
+        const out = new Map<string, TokenListingRow>();
+        for (const address of addresses) {
+          const row = listings.get(address.toLowerCase());
+          if (row) out.set(row.address, row);
         }
         return out;
       },
@@ -303,6 +356,9 @@ function harness(opts: HarnessOptions = {}) {
         maxRulesPerOwner: 30,
         pollIntervalMs: 4_000,
         batchBlocks: opts.batchBlocks ?? 600,
+        // 0 by default: every runOnce() drives a snapshot pass, so the level
+        // tests step the metric explicitly instead of fighting a clock.
+        snapshotPollMs: opts.snapshotPollMs ?? 0,
         cooldownFloorSec: 10,
         ownerFiresPerMin: 10,
         retentionPerOwner: 500,
@@ -324,11 +380,24 @@ function harness(opts: HarnessOptions = {}) {
     meta,
     swaps,
     swapReads,
+    listingReads,
     setDexLive: (block: number) => {
       live.dex = block;
     },
+    /** Rewrite one token's snapshot row between passes (undefined = delisted). */
+    setListing: (address: string, row: Partial<TokenListingRow> | undefined) => {
+      const key = address.toLowerCase();
+      if (row === undefined) {
+        listings.delete(key);
+        return;
+      }
+      listings.set(key, { ...listing({ address: key }), ...row, address: key });
+    },
     failNextSwapRead: () => {
       failNextSwapRead = true;
+    },
+    failNextListingRead: () => {
+      failNextListingRead = true;
     },
     onSwapRead: (fn: () => void) => {
       onSwapRead = fn;
@@ -930,5 +999,311 @@ describe("TOKEN_WHALE_TRADE matching (§5)", () => {
     await h.run();
 
     expect(h.notifications).toEqual([]);
+  });
+});
+
+describe("snapshot conditions — level with re-arm (§4.5)", () => {
+  const pctRule = (over: Partial<AlertRule> = {}) =>
+    rule({
+      targetType: "TOKEN",
+      target: TOKEN,
+      condition: CONDITION_TOKEN_PCT_MOVE,
+      params: { percent: 25 },
+      ...over,
+    });
+  const volRule = (over: Partial<AlertRule> = {}) =>
+    rule({
+      targetType: "TOKEN",
+      target: TOKEN,
+      condition: CONDITION_TOKEN_VOLUME,
+      params: { minUsd: 50_000 },
+      ...over,
+    });
+
+  it("ARMS AND FIRES when the first observation already satisfies the threshold", async () => {
+    // THE DEFAULT CASE, not an edge: a user watching a token that shows "+90%"
+    // asks to hear about a 25% move, and v1 answered on the next payload.
+    // Waiting for the metric to fall out and come back reads as a broken
+    // feature — on a 24h rollup that could be days away, or never.
+    const r = pctRule();
+    const h = harness({
+      rules: [r],
+      listings: [listing({ address: TOKEN, priceChange24h: 90 })],
+    });
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({
+      metric: "pct_move_24h",
+      value: 90,
+      threshold: 25,
+    });
+    expect(h.states.get(r.id)?.lastSide).toBe("satisfied");
+  });
+
+  it("volume does the same — the picked token is usually already over the number", async () => {
+    const h = harness({
+      rules: [volRule()],
+      listings: [listing({ address: TOKEN, volume24hUsd: 1_200_000 })],
+    });
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({
+      metric: "volume_24h_usd",
+      value: 1_200_000,
+      threshold: 50_000,
+    });
+  });
+
+  it("having fired on arming, it does NOT re-fire while the metric merely stays satisfied", async () => {
+    // The stored side is what makes arm-and-fire safe: without it this would
+    // deliver a notification every snapshot pass (~30s) for as long as the
+    // token stayed over its threshold.
+    const r = volRule();
+    const h = harness({
+      rules: [r],
+      listings: [listing({ address: TOKEN, volume24hUsd: 1_200_000 })],
+    });
+    await h.run();
+    await h.run();
+    h.setListing(TOKEN, { volume24hUsd: 3_000_000 }); // higher, still satisfied
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.states.get(r.id)?.lastValue).toBe(3_000_000);
+
+    // It re-arms on the way out (silently) and fires again on re-entry.
+    h.setListing(TOKEN, { volume24hUsd: 100 });
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+    h.setListing(TOKEN, { volume24hUsd: 80_000 });
+    await h.run();
+    expect(h.notifications).toHaveLength(2);
+  });
+
+  it("an UNSATISFIED first observation still arms silently", async () => {
+    const r = pctRule();
+    const h = harness({
+      rules: [r],
+      listings: [listing({ address: TOKEN, priceChange24h: 4 })],
+    });
+    await h.run();
+
+    expect(h.notifications).toEqual([]);
+    expect(h.states.get(r.id)?.lastSide).toBe("unsatisfied");
+  });
+
+  it("fires on the transition INTO satisfied and never repeats while it stays there", async () => {
+    const r = pctRule();
+    const h = harness({
+      rules: [r],
+      listings: [listing({ address: TOKEN, priceChange24h: 4 })],
+    });
+    await h.run(); // arm: unsatisfied
+    expect(h.notifications).toEqual([]);
+
+    h.setListing(TOKEN, { priceChange24h: 31 });
+    await h.run(); // crosses in — the one fire
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({
+      stream: "token_listings",
+      token: TOKEN,
+      metric: "pct_move_24h",
+      value: 31,
+      changePct: 31,
+      threshold: 25,
+    });
+
+    // Still satisfied — identical value, then a HIGHER value. Neither re-fires;
+    // this is the whole reason the side is stored.
+    await h.run();
+    h.setListing(TOKEN, { priceChange24h: 88 });
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+    expect(h.states.get(r.id)?.lastValue).toBe(88);
+  });
+
+  it("re-arms once the metric leaves the satisfied state, and fires again on re-entry", async () => {
+    const h = harness({
+      rules: [volRule()],
+      listings: [listing({ address: TOKEN, volume24hUsd: 10_000 })],
+    });
+    await h.run(); // arm: unsatisfied
+
+    h.setListing(TOKEN, { volume24hUsd: 120_000 });
+    await h.run(); // fire 1
+    h.setListing(TOKEN, { volume24hUsd: 9_000 });
+    await h.run(); // falls out — re-arms, does NOT fire on the way down
+    expect(h.notifications).toHaveLength(1);
+
+    h.setListing(TOKEN, { volume24hUsd: 60_000 });
+    await h.run(); // fire 2
+    expect(h.notifications).toHaveLength(2);
+    expect(h.notifications[1].payload).toMatchObject({
+      metric: "volume_24h_usd",
+      value: 60_000,
+      threshold: 50_000,
+    });
+  });
+
+  it("treats the threshold as inclusive — exactly at the level is satisfied", async () => {
+    const h = harness({
+      rules: [volRule()],
+      listings: [listing({ address: TOKEN, volume24hUsd: 49_999.99 })],
+    });
+    await h.run(); // arm just under
+
+    h.setListing(TOKEN, { volume24hUsd: 50_000 });
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({ value: 50_000 });
+  });
+
+  it("matches the ABSOLUTE 24h move — a dump is a move", async () => {
+    const h = harness({
+      rules: [pctRule()],
+      listings: [listing({ address: TOKEN, priceChange24h: -2 })],
+    });
+    await h.run(); // arm: |-2| < 25
+
+    h.setListing(TOKEN, { priceChange24h: -40 });
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+    // `value` is what matched (the absolute move); `changePct` keeps the sign.
+    expect(h.notifications[0].payload).toMatchObject({ value: 40, changePct: -40 });
+  });
+
+  it("a NULL metric or a missing row keeps the prior state and never fires", async () => {
+    const r = pctRule();
+    const h = harness({
+      rules: [r],
+      listings: [listing({ address: TOKEN, priceChange24h: 1 })],
+    });
+    await h.run(); // arm: unsatisfied
+
+    // price_change_24h is nullable (a token with no 24h-ago price).
+    h.setListing(TOKEN, { priceChange24h: null });
+    await h.run();
+    expect(h.notifications).toEqual([]);
+    expect(h.states.get(r.id)?.lastSide).toBe("unsatisfied");
+    expect(h.states.get(r.id)?.lastValue).toBe(1); // untouched, not zeroed
+
+    h.setListing(TOKEN, { priceChange24h: 30 });
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+
+    // Now the sharp one: a gap while SATISFIED must not re-arm the rule, or
+    // the token coming back would hand the owner a duplicate fire.
+    h.setListing(TOKEN, undefined); // delisted — no row at all
+    await h.run();
+    h.setListing(TOKEN, { priceChange24h: 35 });
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+  });
+
+  it("skips a rule whose stored threshold is unusable instead of guessing", async () => {
+    // A 0/absent threshold read as 0 would make every token permanently satisfied.
+    const h = harness({
+      rules: [pctRule({ params: {} }), volRule({ params: { minUsd: "50000" } })],
+      listings: [listing({ address: TOKEN, priceChange24h: 90, volume24hUsd: 9e9 })],
+    });
+    await h.run();
+    await h.run();
+
+    expect(h.notifications).toEqual([]);
+    expect(h.states.size).toBe(0);
+  });
+
+  it("reads the metric table ONCE per pass, keyed by the rules' token addresses", async () => {
+    const h = harness({
+      rules: [pctRule(), volRule(), pctRule({ target: TOKEN2 })],
+      listings: [listing({ address: TOKEN }), listing({ address: TOKEN2 })],
+    });
+    await h.run();
+
+    expect(h.listingReads).toHaveLength(1);
+    expect([...new Set(h.listingReads[0])].sort()).toEqual([TOKEN, TOKEN2].sort());
+  });
+
+  it("does not disturb the event streams: their watermarks advance on their own cadence and through its failures", async () => {
+    const h = harness({
+      rules: [rule(), volRule()],
+      swaps: [swap({ block: 105 })],
+      tokenTransfers: [tokenTransfer({ blockNumber: 106 })],
+      nativeTransfers: [nativeTransfer({ blockNumber: 107 })],
+      listings: [listing({ address: TOKEN, volume24hUsd: 120_000 })],
+      dexLive: 110,
+      explorerLive: 110,
+      // A real interval: the snapshot pass is NOT tied to the stream cadence.
+      snapshotPollMs: 60_000,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    h.meta.set(META_ALERTS_TRANSFERS_BLOCK, 100);
+    h.meta.set(META_ALERTS_NATIVE_BLOCK, 100);
+
+    // Pass 1: token_listings is down. The streams must not notice.
+    h.failNextListingRead();
+    await h.run();
+    expect(h.listingReads).toEqual([]);
+    expect(h.meta.get(META_ALERTS_SNAPSHOT_TS)).toBeUndefined();
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(110);
+    expect(h.meta.get(META_ALERTS_TRANSFERS_BLOCK)).toBe(110);
+    expect(h.meta.get(META_ALERTS_NATIVE_BLOCK)).toBe(110);
+    expect(h.meta.get(META_ALERTS_HEARTBEAT)).toBeGreaterThan(0);
+    // All three wallet fires landed regardless.
+    expect(h.notifications).toHaveLength(3);
+
+    // Pass 2: the failure did not consume the interval — it retries at once
+    // (lastSnapshotAt advances only on success), and the rule arms AND fires,
+    // its token already being over the threshold.
+    h.setDexLive(120);
+    await h.run();
+    expect(h.listingReads).toHaveLength(1);
+    expect(h.notifications).toHaveLength(4);
+    expect(h.meta.get(META_ALERTS_SNAPSHOT_TS)).toBeGreaterThan(0);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(120);
+
+    // Pass 3: inside the snapshot interval now, so no second read — while the
+    // streams keep advancing at their own, much tighter, cadence.
+    h.setDexLive(130);
+    await h.run();
+    expect(h.listingReads).toHaveLength(1);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(130);
+  });
+
+  it("copies the rule's display name onto the fire, so the inbox never falls back to hex", async () => {
+    // The inbox is read WITHOUT a rule join, and a spent one-shot rule can be
+    // deleted out from under its own history — so the name is copied, not
+    // looked up. A rule with no label carries no key at all: readers show the
+    // address rather than an empty string posing as a name.
+    const named = volRule({ label: "CASHCAT / WETH" });
+    const anonymous = volRule({ target: TOKEN2 });
+    const h = harness({
+      rules: [named, anonymous],
+      listings: [
+        listing({ address: TOKEN, volume24hUsd: 120_000 }),
+        listing({ address: TOKEN2, volume24hUsd: 120_000 }),
+      ],
+    });
+    await h.run();
+
+    const byRule = new Map(h.notifications.map((n) => [n.ruleId, n.payload]));
+    expect(byRule.get(named.id)).toMatchObject({ label: "CASHCAT / WETH", token: TOKEN });
+    expect(byRule.get(anonymous.id)).not.toHaveProperty("label");
+  });
+
+  it("stamps snapshot fires with the current head, so the per-rule floor holds", async () => {
+    const h = harness({
+      rules: [volRule({ createdBlock: 500 })],
+      listings: [listing({ address: TOKEN, volume24hUsd: 1_000 })],
+      dexLive: 900,
+    });
+    await h.run(); // arm
+
+    h.setListing(TOKEN, { volume24hUsd: 90_000 });
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].blockNumber).toBe(900);
   });
 });
