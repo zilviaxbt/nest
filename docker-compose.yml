@@ -59,13 +59,53 @@ services:
     # does not know about.
     #
     # Before using this compose in production: set synchronous_commit=on (or
-    # `local`), and revisit shared_buffers/max_connections for the real host.
+    # `local`). max_connections and the memory settings below are now sized for
+    # this host — re-check them on the real one.
+    #
+    # SIZING (2026-08-08). The defaults here were a 512MB shared_buffers left
+    # over from when this file held a small explorer dataset. The database is
+    # now 374 GB, and at 512MB of cache every query — including the indexer's
+    # own INSERTs — sat in DataFileRead waiting on disk. Observed: a single
+    # explorer tick's INSERT stuck for 347s, API requests failing en masse with
+    # "canceling statement due to statement timeout", and live ingestion frozen.
+    #
+    # Values target the container's ~45 GiB allocation:
+    #   shared_buffers 8GB          ~18% of the container; PG's own page cache.
+    #   effective_cache_size 24GB   planner hint for OS cache — NOT an allocation.
+    #   work_mem 24MB               per sort/hash node; ~32 live connections here.
+    #   maintenance_work_mem 2GB    index builds / manual VACUUM on 100GB+ tables.
+    #   autovacuum_work_mem 1GB     bounds the 3 autovacuum workers separately.
+    #   random_page_cost 1.1        NVMe, not the 4.0 spinning-disk default —
+    #                               at 4.0 the planner avoids index scans that
+    #                               are in fact far cheaper than a seq scan here.
+    #   effective_io_concurrency 200  SSD can service many concurrent reads.
+    #   max_wal_size 8GB            1GB forced constant checkpoints under ingest.
+    #   autovacuum_vacuum_cost_limit 2000  default throttle cannot keep pace
+    #                               with this write volume; dead tuples accrued.
     command:
       - "postgres"
       - "-c"
       - "max_connections=100"
       - "-c"
-      - "shared_buffers=512MB"
+      - "shared_buffers=8GB"
+      - "-c"
+      - "effective_cache_size=24GB"
+      - "-c"
+      - "work_mem=24MB"
+      - "-c"
+      - "maintenance_work_mem=2GB"
+      - "-c"
+      - "autovacuum_work_mem=1GB"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "effective_io_concurrency=200"
+      - "-c"
+      - "max_wal_size=8GB"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
+      - "-c"
+      - "autovacuum_vacuum_cost_limit=2000"
       - "-c"
       - "synchronous_commit=off"
     healthcheck:
