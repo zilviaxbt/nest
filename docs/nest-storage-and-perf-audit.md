@@ -71,8 +71,31 @@ rows, so its `reltuples` *is* the count — one catalog row instead of a gigabyt
 
 ## Storage: the real numbers
 
-**~62 KB of Postgres per indexed block.** At the chain's ~864k blocks/day that
-is **~50 GiB/day saturated**. `logs` alone is half of it.
+### MEASURED, 2026-08-08 — supersedes every estimate below
+
+A 2.28-hour sample taken *after* the Postgres fix, with the explorer indexing
+at **10.79 blk/s against a chain running 9.99 blk/s** — i.e. essentially at
+steady state, not a stall and not a catch-up burst:
+
+| | measured |
+|---|---|
+| DB growth | **+7.32 GB over 2.28 h = 77 GB/day** |
+| cost per indexed block | **82.6 KB** |
+| projection at 864k blocks/day | **~71 GB/day** |
+| **runway on 569 GiB free** | **≈ 9 days** |
+
+This is worse than the 62 KB/block estimate derived from lifetime averages,
+and *far* worse than the 3.1 GB/day figure measured earlier the same day —
+that one was taken while the indexer was frozen and is meaningless.
+
+**Treat ~71–77 GB/day and ~9 days as the planning numbers.** They are close to
+steady state already: the explorer is tracking chain rate, so the archive node
+will clear the remaining backlog faster but will not change the ongoing rate.
+Backfilling the 9.4 M skipped blocks would add ~583 GiB on top of this.
+
+### Composition (from lifetime averages — the shape, not the rate)
+
+**~62 KB of Postgres per indexed block** by this method. `logs` alone is half.
 
 | table | size | rows/block | KB/block |
 |---|---|---|---|
@@ -83,13 +106,13 @@ is **~50 GiB/day saturated**. `logs` alone is half of it.
 | `blocks` | 2.8 GiB | 1.0 | 0.5 |
 
 Free space is **569 GiB** (not 425 GB — that earlier figure was the Windows
-volume, not the container's). At the saturated rate that is **~11 days**, but
-the clock does not start until the archive node lands: today the indexer is
-rate-limited and cannot reach that rate.
+volume, not the container's).
 
-**Two rates were quoted during the audit and both are wrong as planning
-numbers.** "54 GB/day" is the saturated projection; "9.3 GB/day" was measured
-during an ingestion stall. Use ~50 GiB/day *post-node* for capacity planning.
+**Several rates were quoted during this work; only the measured one counts.**
+"54 GB/day" and "50 GiB/day" were projections from lifetime averages;
+"9.3 GB/day" and "3.1 GB/day" were sampled while ingestion was stalled and are
+meaningless. The 2.28-hour post-fix measurement above — **77 GB/day observed,
+~71 GB/day projected, ~9 days of runway** — is the one to plan against.
 
 ### The explorer has holes
 
@@ -104,10 +127,13 @@ than the free disk.
 
 ## Owner decisions — needed before the archive node lands
 
-1. **Retention window.** At ~50 GiB/day: 7 days ≈ 350 GiB (fits, tight);
-   14 days ≈ 700 GiB (**does not fit**); 30 days ≈ 1.5 TiB (needs a bigger
-   volume than the current 1007 GiB). Options: shorter window, more disk, or
-   the cold Parquet tier sketched in `docs/nest-olap-seam.md`.
+1. **Retention window — now the urgent one (~9 days of runway, measured).**
+   At the measured ~71 GB/day: 7 days ≈ 500 GB steady state (fits in 611 GB,
+   tight); 14 days ≈ 1 TB (**does not fit**); 30 days ≈ 2.1 TB (needs a volume
+   more than twice the current 1007 GiB). Options: a ~7-day window, more disk,
+   or the cold Parquet tier sketched in `docs/nest-olap-seam.md`. Doing nothing
+   fills the disk in about nine days, and a full disk stops Postgres writing —
+   which stops ingestion and the product with it.
 2. **Should `logs` get its own, much shorter window?** It is 50 % of growth,
    and after the NFT backfill completes its only user-visible consumer is the
    "Event logs" card on the tx page — a primary-key lookup. Half the savings
