@@ -474,6 +474,21 @@ export class Application {
           )
         : undefined;
 
+    // Nest Alerts storage — Postgres-only by design (schema-alerts.sql rides
+    // the explorer store), shared by BOTH consumers: the /api/alerts router
+    // (api role) and the evaluator + pruner (explorer role, below). Without
+    // EXPLORER_DB_BACKEND=postgres the whole subsystem stays off.
+    const alertsRepos =
+      config.alerts.enabled && this.pgDatabase
+        ? createPgAlertsRepositories(this.pgDatabase, config.alerts.cooldownFloorSec)
+        : undefined;
+    if (config.alerts.enabled && !this.pgDatabase) {
+      this.logger.warn(
+        "ALERTS_ENABLED but EXPLORER_DB_BACKEND is not postgres — alerts disabled " +
+          "(the alerts tables live in the Postgres explorer store)",
+      );
+    }
+
     this.apiServer = new ApiServer(
       config,
       analytics,
@@ -484,6 +499,14 @@ export class Application {
       trafficOps,
       explorerService,
       this.addressBackfiller,
+      runApi && alertsRepos
+        ? {
+            repos: alertsRepos,
+            explorerMeta: explorerRepos.meta,
+            dexMeta: this.repositories.meta,
+            config: config.alerts,
+          }
+        : undefined,
     );
 
     // 8b. Monitoring dashboard on a separate, loopback-only port.
@@ -756,46 +779,35 @@ export class Application {
     // the always-SQLite meta (same process, read-only).
     let alertsEvaluator: AlertsEvaluator | undefined;
     let alertsPruner: AlertNotificationPruner | undefined;
-    if (runExplorer && config.alerts.enabled) {
-      if (this.pgDatabase) {
-        const alertsRepos = createPgAlertsRepositories(
-          this.pgDatabase,
-          config.alerts.cooldownFloorSec,
-        );
-        const alertsDispatcher = new ChannelDispatcher(
-          [
-            new InboxChannel(),
-            new EmailChannel(config.alerts, this.logger),
-            new SmsChannel(config.alerts, this.logger),
-          ],
-          this.logger,
-        );
-        alertsEvaluator = new AlertsEvaluator(
-          alertsRepos,
-          this.repositories.swaps,
-          this.repositories.pairs,
-          this.repositories.meta,
-          explorerRepos.tokenTransfers,
-          explorerRepos.nativeTransfers,
-          explorerRepos.meta,
-          alertsDispatcher,
-          config,
-          this.logger,
-        );
-        // Retention beside the evaluator (same gating): inbox age + per-owner
-        // caps and the dedup-table age cap, in chunked deletes (spec §3).
-        alertsPruner = new AlertNotificationPruner(
-          alertsRepos.notifications,
-          config.alerts.retentionDays,
-          config.alerts.retentionPerOwner,
-          this.logger,
-        );
-      } else {
-        this.logger.warn(
-          "ALERTS_ENABLED but EXPLORER_DB_BACKEND is not postgres — alerts evaluator disabled " +
-            "(the alerts tables live in the Postgres explorer store)",
-        );
-      }
+    if (runExplorer && alertsRepos) {
+      const alertsDispatcher = new ChannelDispatcher(
+        [
+          new InboxChannel(),
+          new EmailChannel(config.alerts, this.logger),
+          new SmsChannel(config.alerts, this.logger),
+        ],
+        this.logger,
+      );
+      alertsEvaluator = new AlertsEvaluator(
+        alertsRepos,
+        this.repositories.swaps,
+        this.repositories.pairs,
+        this.repositories.meta,
+        explorerRepos.tokenTransfers,
+        explorerRepos.nativeTransfers,
+        explorerRepos.meta,
+        alertsDispatcher,
+        config,
+        this.logger,
+      );
+      // Retention beside the evaluator (same gating): inbox age + per-owner
+      // caps and the dedup-table age cap, in chunked deletes (spec §3).
+      alertsPruner = new AlertNotificationPruner(
+        alertsRepos.notifications,
+        config.alerts.retentionDays,
+        config.alerts.retentionPerOwner,
+        this.logger,
+      );
     }
 
     // Full-block explorer ingestion — its own process (or part of "all") so it

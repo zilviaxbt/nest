@@ -11,6 +11,7 @@ import type { TrafficOpsCollector } from "../monitoring/TrafficOpsCollector";
 import { truncateIp } from "../monitoring/TrafficOpsCollector";
 import type { ExplorerService } from "../services/ExplorerService";
 import type { AddressBackfiller } from "../indexers/core/AddressBackfiller";
+import { createAlertsRouter, type AlertsApiDeps } from "./alertsRoutes";
 import { createExplorerRouter } from "./explorerRoutes";
 
 /**
@@ -69,6 +70,7 @@ export class ApiServer implements ILifecycle {
     private readonly trafficOps?: TrafficOpsCollector,
     private readonly explorer?: ExplorerService,
     private readonly addressBackfiller?: AddressBackfiller,
+    private readonly alertsApi?: AlertsApiDeps,
   ) {
     this.logger = logger.child("api");
     this.corsPolicy = readCorsPolicy();
@@ -528,6 +530,13 @@ export class ApiServer implements ILifecycle {
     if (this.explorer) {
       this.app.use("/api/explorer", createExplorerRouter(this.explorer, this.logger, this.addressBackfiller));
       this.logger.info("Explorer API mounted", { base: "/api/explorer" });
+    }
+
+    // Nest Alerts rules/inbox API (mounted only when the alerts subsystem has
+    // its Postgres store — same gating as the evaluator, spec §7).
+    if (this.alertsApi) {
+      this.app.use("/api/alerts", createAlertsRouter(this.alertsApi, this.logger));
+      this.logger.info("Alerts API mounted", { base: "/api/alerts" });
     }
 
     // Central error handler.
