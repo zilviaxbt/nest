@@ -813,13 +813,21 @@ export function PairDetailClient({
         </svg>
         <span>Reverse</span>
       </button>
-      {/* Alerts Center entry point (Wave 3): PairTable has no hover-action
-          slot, so inline creation lives here on the masthead chips — the
-          Alerts Center picker prefills from ?create=<pool>. */}
+      {/* Alerts Center entry point: PairTable has no hover-action slot, so
+          inline creation lives here on the masthead chips. Alerts watch a
+          TOKEN or a WALLET address (docs/nest-alerts-architecture.md §5), so
+          the prefill carries this pair's project-token address — the old
+          ?create=<pool_name> shape (a symbol triple) can't be a target. When
+          the token address is unknown the chip still opens the Alerts Center,
+          with no claim about what it prefilled. */}
       <Link
-        href={`/notifications?create=${encodeURIComponent(pool.pool_name)}`}
+        href={
+          holdersTokenAddress && /^0x[0-9a-fA-F]{40}$/.test(holdersTokenAddress)
+            ? `/notifications?create=${encodeURIComponent(holdersTokenAddress)}`
+            : "/notifications"
+        }
         className="inline-flex h-6 items-center gap-1 rounded border border-border bg-card/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-foreground/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-        title={`Create a price, move, or volume alert for ${symbol0} / ${symbol1}`}
+        title={`Create a whale-trade or price-cross alert for ${symbol0}`}
       >
         <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />

@@ -1,101 +1,87 @@
 "use client";
 
 /**
- * Alerts Center — /notifications rebuilt as real alerting (docs/AURORA.md →
- * "New features" P1; Wave 3 DESK scope).
+ * Alerts Center — /notifications on the backend-owned alerts subsystem
+ * (docs/nest-alerts-architecture.md §7 API, §8 frontend).
  *
- * Left: the create form — pair picker riding the SHARED pools cache
- * (usePoolsData; the same feed the engine evaluates against, so what you
- * can pick is exactly what can fire), grammar segmented controls for kind
- * and side, a mono threshold input with unit chip, validation as an 11px
- * mono message (never a toast).
+ * Two tabs, one wallet:
+ *   Inbox     — the fired rows the evaluator wrote (GET /api/alerts/inbox),
+ *               cursor-paginated newest first, read state server-side.
+ *   My Alerts — the rule book (GET/POST/PATCH/DELETE /api/alerts/rules) plus
+ *               the create form, under the 30-rule owner law.
  *
- * Right: the live book — Active (with each alert's current observed value,
- * per-alert mute/delete) and Fired (the inbox: fired-at stamp + observed
- * value; opening this page marks it read, which zeroes the header bell).
+ * v1 delivery is inbox-only, so there is no channel picker: every control on
+ * this page is real. Nothing here evaluates anything — the backend evaluator
+ * fires, this page reads.
  *
- * Evaluation itself lives in components/alerts/AlertsEngine.tsx (mounted in
- * the app shell) — this page is the book, not the loop.
+ * Identity: every request carries the wallet session token in x-nest-session
+ * and the server derives the owner from it. A poll never pops a signature; the
+ * one "Authorize" button below is where that cost is paid, explicitly.
  */
 
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
+  type ReactNode,
 } from "react";
-import { useSearchParams } from "next/navigation";
+import { getAddress } from "viem";
+
+import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import {
-  addAlert,
-  clearFiredAlerts,
-  deleteAlert,
-  getAlertsSnapshot,
-  getServerAlertsSnapshot,
-  markFiredAlertsSeen,
-  setAlertMuted,
-  subscribeAlerts,
-  type AlertKind,
-  type AlertRecord,
-  type PriceCrossDirection,
-} from "@/lib/alerts/store";
+  AlertsRequestError,
+  createAlertRule,
+  deleteAlertRule,
+  fetchAlertInbox,
+  fetchAlertRules,
+  markAlertsRead,
+  patchAlertRule,
+} from "@/lib/alerts/client";
 import {
-  ALERT_KIND_LABELS,
-  alertValueText,
-  describeAlertCondition,
-  metricsByPoolName,
-  poolMetrics,
-  type PoolMetrics,
-} from "@/lib/alerts/evaluate";
-import { usePoolsData } from "@/lib/hooks/usePoolsData";
-import { deltaCell } from "@/lib/market-format";
+  createRuleBlockedReason,
+  formatRuleCount,
+  truncateRejectedTarget,
+} from "@/lib/alerts/create-form";
 import {
-  EM_DASH,
-  formatTimeAgo,
-  formatUsdCompact,
-  formatUsdPriceShort,
-} from "@/lib/format";
-import { tokenDisplayName } from "@/lib/utils";
-import { shouldReversePair } from "@/lib/pair-reverse";
-import type { Pool } from "@/lib/types";
+  conditionLabel,
+  describeNotification,
+  describeRule,
+  numParam,
+  strParam,
+} from "@/lib/alerts/describe";
+import { refreshAlertsUnread, useAlertsUnread } from "@/lib/alerts/unread";
+import {
+  ALERT_CONDITION_TARGET_TYPE,
+  isChecksumAddress,
+  validateAlertParams,
+  validateAlertTarget,
+  type AlertConditionKey,
+} from "@/lib/alerts-shared/schemas";
+import type { AlertNotificationDto, AlertRuleDto } from "@/lib/alerts-shared/types";
+import { clearChatSession, readChatSession } from "@/lib/chat/session-client";
+import { shortenAddress, shortenHash } from "@/lib/explorer/format";
+import {
+  explorerAddressUrl,
+  explorerTokenUrl,
+  explorerTxUrl,
+} from "@/lib/explorer/links";
+import { EM_DASH, formatTimeAgo } from "@/lib/format";
+import { ensureWalletSession, isSessionRejected } from "@/lib/social/client";
+import { useWallet } from "@/lib/wallet/context";
 
-/* ── Pair helpers ────────────────────────────────────────────────────── */
+/* ── Vocabulary ──────────────────────────────────────────────────────── */
 
-interface PickerPair {
-  poolName: string;
-  /** Rollup rows also carry their primary pool — a second match key for
-   * the pair-page prefill (?create= passes that page's pool_name). */
-  primaryPool: string | null;
-  baseSymbol: string;
-  quoteSymbol: string;
-  metrics: PoolMetrics;
-}
+const CONDITION_OPTIONS: { id: AlertConditionKey; label: string }[] = [
+  { id: "WALLET_ANY_TX", label: "Wallet activity" },
+  { id: "TOKEN_WHALE_TRADE", label: "Whale trade" },
+  { id: "TOKEN_PRICE_CROSS", label: "Price cross" },
+];
 
-/** Display-ordered pair rows from the shared cache (screener order kept). */
-function toPickerPairs(pools: Pool[]): PickerPair[] {
-  return pools.map((pool) => {
-    const ext = pool as Pool & { primary_pool?: string | null };
-    const s0 = tokenDisplayName(pool.token0);
-    const s1 = tokenDisplayName(pool.token1);
-    const reversed = shouldReversePair(s0, s1);
-    return {
-      poolName: pool.pool_name,
-      primaryPool: typeof ext.primary_pool === "string" ? ext.primary_pool : null,
-      baseSymbol: reversed ? s1 : s0,
-      quoteSymbol: reversed ? s0 : s1,
-      metrics: poolMetrics(pool),
-    };
-  });
-}
-
-/** "now $0.0042 · +4.2% · $1.2M vol" — the honesty line under the form. */
-function metricsSummary(m: PoolMetrics): string {
-  const price = m.price != null ? formatUsdPriceShort(m.price) : EM_DASH;
-  const delta = deltaCell(m.pct24h).text;
-  const vol = m.vol24h != null ? `${formatUsdCompact(m.vol24h)} vol` : `${EM_DASH} vol`;
-  return `now ${price} · ${delta} · ${vol}`;
-}
+const INBOX_PAGE_SIZE = 25;
 
 /* ── Grammar atoms ───────────────────────────────────────────────────── */
 
@@ -111,7 +97,11 @@ function Segmented<T extends string>({
   ariaLabel: string;
 }) {
   return (
-    <div role="group" aria-label={ariaLabel} className="inline-flex items-center rounded border border-border p-0.5">
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      className="inline-flex items-center rounded border border-border p-0.5"
+    >
       {options.map((opt) => {
         const active = opt.id === value;
         return (
@@ -133,16 +123,20 @@ function Segmented<T extends string>({
 }
 
 /**
- * Two-stage armed destructive button (Component grammar, Obsidian graft) —
- * the same recipe as the Activity panel's clear: rest = outlined
- * destructive; first click arms (solid fill, "Confirm — 3s", 1px countdown
- * line); an unclicked 3s reverts. Guards irreversibly clearing the inbox.
+ * Two-stage armed destructive button (Component grammar, Obsidian graft):
+ * rest = outlined destructive; first click arms (solid fill, "Confirm — 3s",
+ * 1px countdown line); an unclicked 3s reverts. Deleting a rule is the only
+ * irreversible act on this page.
  */
 function TwoStageDestructiveButton({
   label,
+  armedLabel = "Confirm — 3s",
+  disabled = false,
   onConfirm,
 }: {
   label: string;
+  armedLabel?: string;
+  disabled?: boolean;
   onConfirm: () => void;
 }) {
   const [armed, setArmed] = useState(false);
@@ -180,15 +174,16 @@ function TwoStageDestructiveButton({
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onClick}
       onBlur={armed ? disarm : undefined}
-      className={`relative h-8 overflow-hidden rounded px-3 text-[12px] font-semibold transition-colors duration-150 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
+      className={`relative h-7 overflow-hidden rounded px-2.5 text-[11px] font-semibold transition-colors duration-150 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-40 ${
         armed
           ? "bg-destructive text-white"
           : "border border-destructive/40 text-destructive hover:bg-destructive/10"
       }`}
     >
-      {armed ? "Confirm — 3s" : label}
+      {armed ? armedLabel : label}
       {armed ? (
         <span
           aria-hidden
@@ -200,592 +195,1025 @@ function TwoStageDestructiveButton({
   );
 }
 
-/** Ghost icon button for row actions (≥32px hit area via h-8 w-8). */
-function RowIconButton({
-  title,
-  pressed,
-  destructive = false,
-  onClick,
+/** Outline button — the one button shape docs/AURORA.md sanctions. */
+function OutlineButton({
   children,
+  onClick,
+  type = "button",
+  disabled = false,
+  className = "",
 }: {
-  title: string;
-  pressed?: boolean;
-  destructive?: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
+  children: ReactNode;
+  onClick?: () => void;
+  type?: "button" | "submit";
+  disabled?: boolean;
+  className?: string;
 }) {
   return (
     <button
-      type="button"
-      title={title}
-      aria-label={title}
-      aria-pressed={pressed}
+      type={type}
       onClick={onClick}
-      className={`flex h-8 w-8 items-center justify-center rounded transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
-        destructive
-          ? "text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-          : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-      }`}
+      disabled={disabled}
+      className={`h-8 rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background ${className}`}
     >
       {children}
     </button>
   );
 }
 
-const BellIcon = (
-  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
-    <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
-  </svg>
-);
+/** The bowl — brand mark restricted to absence (docs/AURORA.md → EMPTY STATES). */
+function BowlEmptyState({ headline, body }: { headline: string; body: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 px-8 py-16 text-center">
+      <svg
+        aria-hidden
+        viewBox="0 0 48 48"
+        className="h-12 w-12 text-border"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      >
+        <path d="M7 19a17 17 0 0 0 34 0" />
+        <path d="M7 19h34" />
+      </svg>
+      <p className="font-display text-[20px] font-medium leading-tight text-foreground">
+        {headline}
+      </p>
+      <p className="max-w-sm text-[12px] text-muted-foreground">{body}</p>
+    </div>
+  );
+}
 
-const BellOffIcon = (
-  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M8.7 3A6 6 0 0 1 18 8c0 4.5 1.3 7 2.2 8.3" />
-    <path d="M17 17H3s3-2 3-9c0-.7.1-1.4.3-2" />
-    <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
-    <path d="m2 2 20 20" />
-  </svg>
-);
+/** 11px mono, the page's only voice for refusals and validation. */
+function InlineNote({ tone = "muted", children }: { tone?: "muted" | "error"; children: ReactNode }) {
+  return (
+    <p
+      className={`font-mono text-[11px] leading-snug ${
+        tone === "error" ? "text-destructive" : "text-muted-foreground"
+      }`}
+    >
+      {children}
+    </p>
+  );
+}
 
-const TrashIcon = (
-  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M3 6h18" />
-    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
-    <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-  </svg>
-);
+/** Small mono deep link — explorer routes only (lib/explorer/links). */
+function DeepLink({ href, children }: { href: string; children: ReactNode }) {
+  return (
+    <Link
+      href={href}
+      className="num rounded text-[10px] text-muted-foreground underline-offset-2 transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+    >
+      {children}
+    </Link>
+  );
+}
+
+/* ── Inbox ───────────────────────────────────────────────────────────── */
+
+function NotificationLinks({ payload }: { payload: Record<string, unknown> }) {
+  const txHash = strParam(payload, "txHash");
+  const wallet = strParam(payload, "wallet");
+  const token = strParam(payload, "token");
+  const pair = strParam(payload, "pair");
+
+  const links: ReactNode[] = [];
+  if (txHash) links.push(<DeepLink key="tx" href={explorerTxUrl(txHash)}>tx {shortenHash(txHash)}</DeepLink>);
+  if (wallet) {
+    links.push(
+      <DeepLink key="wallet" href={explorerAddressUrl(wallet)}>
+        wallet {shortenAddress(wallet)}
+      </DeepLink>,
+    );
+  }
+  if (token) {
+    links.push(
+      <DeepLink key="token" href={explorerTokenUrl(token)}>
+        token {shortenAddress(token)}
+      </DeepLink>,
+    );
+  }
+  if (pair) {
+    links.push(
+      <DeepLink key="pair" href={`/pair/${pair}`}>
+        pair {shortenAddress(pair)}
+      </DeepLink>,
+    );
+  }
+  if (links.length === 0) return null;
+
+  return <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">{links}</div>;
+}
+
+function NotificationRow({
+  notification,
+  busy,
+  onMarkRead,
+}: {
+  notification: AlertNotificationDto;
+  busy: boolean;
+  onMarkRead: (id: number) => void;
+}) {
+  const unread = !notification.read;
+  const firedMs = notification.firedAt * 1000;
+  const dropped = numParam(notification.payload ?? {}, "rateLimitDropped");
+
+  return (
+    <li
+      className={`flex items-start gap-3 border-b border-border/60 px-3 py-2.5 last:border-b-0 ${
+        unread ? "heat-edge-primary bg-primary/[0.06]" : ""
+      }`}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span
+            className={`text-[13px] ${
+              unread ? "font-semibold text-foreground" : "font-medium text-muted-foreground"
+            }`}
+          >
+            {conditionLabel(notification.condition)}
+          </span>
+          <span className="num text-[10px] text-muted-foreground/70">
+            block {notification.blockNumber}
+          </span>
+        </div>
+        <p className="num mt-0.5 text-[12px] text-foreground/90">
+          {describeNotification(notification)}
+        </p>
+        {dropped != null && dropped > 0 ? (
+          <InlineNote>
+            {dropped} more fire{dropped === 1 ? "" : "s"} were dropped by the per-wallet rate cap
+            before this one.
+          </InlineNote>
+        ) : null}
+        <NotificationLinks payload={notification.payload ?? {}} />
+      </div>
+      <div className="flex shrink-0 flex-col items-end gap-1">
+        <span
+          className="num text-[10px] text-muted-foreground/70"
+          title={new Date(firedMs).toLocaleString()}
+        >
+          {formatTimeAgo(firedMs, { suffix: false })}
+        </span>
+        {unread ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onMarkRead(notification.id)}
+            className="rounded px-1 font-mono text-[10px] text-muted-foreground transition-colors hover:text-primary disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            mark read
+          </button>
+        ) : null}
+      </div>
+    </li>
+  );
+}
+
+function InboxTab({
+  owner,
+  sessionToken,
+  onSessionRejected,
+}: {
+  owner: string;
+  sessionToken: string;
+  onSessionRejected: () => void;
+}) {
+  const [items, setItems] = useState<AlertNotificationDto[]>([]);
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleError = useCallback(
+    (err: unknown, fallback: string) => {
+      if (isSessionRejected(err)) {
+        onSessionRejected();
+        return;
+      }
+      setError(err instanceof Error ? err.message : fallback);
+    },
+    [onSessionRejected],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoading(true);
+    fetchAlertInbox(sessionToken, { limit: INBOX_PAGE_SIZE, signal: controller.signal })
+      .then((page) => {
+        if (cancelled) return;
+        setItems(page.notifications);
+        setCursor(page.nextCursor);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled || controller.signal.aborted) return;
+        handleError(err, "Failed to load the inbox");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [sessionToken, handleError]);
+
+  const loadMore = useCallback(async () => {
+    if (cursor == null || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await fetchAlertInbox(sessionToken, { limit: INBOX_PAGE_SIZE, cursor });
+      setItems((prev) => [...prev, ...page.notifications]);
+      setCursor(page.nextCursor);
+      setError(null);
+    } catch (err) {
+      handleError(err, "Failed to load more");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [cursor, loadingMore, sessionToken, handleError]);
+
+  const markOne = useCallback(
+    async (id: number) => {
+      setBusy(true);
+      try {
+        await markAlertsRead(sessionToken, { ids: [id] });
+        setItems((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+        refreshAlertsUnread();
+        setError(null);
+      } catch (err) {
+        handleError(err, "Failed to mark that read");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [sessionToken, handleError],
+  );
+
+  const markAll = useCallback(async () => {
+    setBusy(true);
+    try {
+      await markAlertsRead(sessionToken, { all: true });
+      setItems((prev) => prev.map((n) => (n.read ? n : { ...n, read: true })));
+      refreshAlertsUnread();
+      setError(null);
+    } catch (err) {
+      handleError(err, "Failed to mark everything read");
+    } finally {
+      setBusy(false);
+    }
+  }, [sessionToken, handleError]);
+
+  // The SERVER's unread count, not this page's slice of it: "mark all read"
+  // acts on the whole inbox, so gating it on the loaded page would let the
+  // header claim "all read" while older pages stay unread — and disagree with
+  // the bell, which reads this same number, on the same screen.
+  const unreadTotal = useAlertsUnread(owner);
+
+  return (
+    <section className="rounded-lg border border-border bg-card">
+      <div className="flex h-9 items-center justify-between border-b border-border px-3">
+        <h2 className="terminal-title">Inbox</h2>
+        <div className="flex items-center gap-3">
+          <span className="num text-[10px] text-muted-foreground">
+            {unreadTotal > 0 ? `${unreadTotal} unread` : "all read"}
+          </span>
+          <button
+            type="button"
+            disabled={busy || unreadTotal === 0}
+            onClick={() => void markAll()}
+            className="flex h-8 items-center rounded px-2 text-[12px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+          >
+            Mark all read
+          </button>
+        </div>
+      </div>
+
+      {error ? (
+        <div className="border-b border-border px-3 py-2">
+          <InlineNote tone="error">{error}</InlineNote>
+        </div>
+      ) : null}
+
+      {loading ? (
+        <p className="px-3 py-4 font-mono text-[11px] text-muted-foreground">Loading inbox…</p>
+      ) : items.length === 0 ? (
+        <BowlEmptyState
+          headline="Nothing roosting here yet"
+          body="Fired alerts land here. Arm a rule in My Alerts — a wallet you want to watch, a whale-size trade, or a price level — and the evaluator files each hit into this list."
+        />
+      ) : (
+        <>
+          <ul>
+            {items.map((notification) => (
+              <NotificationRow
+                key={notification.id}
+                notification={notification}
+                busy={busy}
+                onMarkRead={(id) => void markOne(id)}
+              />
+            ))}
+          </ul>
+          <div className="flex items-center justify-center border-t border-border px-3 py-2">
+            {cursor == null ? (
+              <InlineNote>End of the inbox.</InlineNote>
+            ) : (
+              <OutlineButton disabled={loadingMore} onClick={() => void loadMore()}>
+                {loadingMore ? "Loading…" : "Load older"}
+              </OutlineButton>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
 
 /* ── Create form ─────────────────────────────────────────────────────── */
 
-const KIND_OPTIONS: { id: AlertKind; label: string }[] = [
-  { id: "price-cross", label: ALERT_KIND_LABELS["price-cross"] },
-  { id: "pct-move", label: ALERT_KIND_LABELS["pct-move"] },
-  { id: "volume-spike", label: ALERT_KIND_LABELS["volume-spike"] },
+type SideOption = "buy" | "sell" | "both";
+type DirectionOption = "above" | "below";
+
+const SIDE_OPTIONS: { id: SideOption; label: string }[] = [
+  { id: "both", label: "Both" },
+  { id: "buy", label: "Buys" },
+  { id: "sell", label: "Sells" },
 ];
 
-const DIRECTION_OPTIONS: { id: PriceCrossDirection; label: string }[] = [
+const DIRECTION_OPTIONS: { id: DirectionOption; label: string }[] = [
   { id: "above", label: "Above" },
   { id: "below", label: "Below" },
 ];
 
-/** Compact editable default from a live price: plain decimal (never
- * scientific notation, which micro-cap prices would otherwise hit), 4
- * significant digits below $1, cents above. */
-function priceDefault(price: number | null): string {
-  if (price == null || !(price > 0)) return "";
-  if (price >= 1) return String(Number(price.toFixed(2)));
-  const fixed = price.toFixed(12);
-  const m = fixed.match(/^0\.(0*)(\d{1,4})/);
-  if (!m) return "";
-  const trimmed = `0.${m[1]}${m[2]}`.replace(/0+$/, "").replace(/\.$/, "");
-  return trimmed === "0" ? "" : trimmed;
+interface CreateFormProps {
+  owner: string;
+  sessionToken: string;
+  count: number | null;
+  cap: number | null;
+  prefillTarget: string | null;
+  prefillRejected: string | null;
+  onCreated: () => void;
+  onSessionRejected: () => void;
 }
 
-function CreateAlertForm({
-  pairs,
-  poolsLoading,
-  poolsError,
-  prefillPoolName,
-}: {
-  pairs: PickerPair[];
-  poolsLoading: boolean;
-  poolsError: string | null;
-  prefillPoolName: string | null;
-}) {
-  const [query, setQuery] = useState("");
-  const [selectedPoolName, setSelectedPoolName] = useState<string | null>(null);
-  const [kind, setKind] = useState<AlertKind>("price-cross");
-  const [direction, setDirection] = useState<PriceCrossDirection>("above");
+function CreateRuleForm({
+  owner,
+  sessionToken,
+  count,
+  cap,
+  prefillTarget,
+  prefillRejected,
+  onCreated,
+  onSessionRejected,
+}: CreateFormProps) {
+  const [condition, setCondition] = useState<AlertConditionKey>(
+    prefillTarget ? "TOKEN_WHALE_TRADE" : "WALLET_ANY_TX",
+  );
+  const [target, setTarget] = useState(prefillTarget ?? "");
+  const [minUsd, setMinUsd] = useState("10000");
+  const [side, setSide] = useState<SideOption>("both");
   const [threshold, setThreshold] = useState("");
-  const [prefillMiss, setPrefillMiss] = useState<string | null>(null);
-  const prefillDone = useRef(false);
+  const [direction, setDirection] = useState<DirectionOption>("above");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const selected = useMemo(
-    () => pairs.find((p) => p.poolName === selectedPoolName) ?? null,
-    [pairs, selectedPoolName]
+  const targetType = ALERT_CONDITION_TARGET_TYPE[condition];
+  const trimmedTarget = target.trim();
+
+  // Semantic validation is the SAME registry the BFF and backend run, so what
+  // this form accepts is exactly what the server accepts.
+  const targetCheck = useMemo(
+    () => (trimmedTarget === "" ? null : validateAlertTarget(condition, trimmedTarget)),
+    [condition, trimmedTarget],
   );
 
-  // Seed the threshold with the live value when a pair lands on price-cross.
-  const seedThreshold = useCallback((pair: PickerPair | null, forKind: AlertKind) => {
-    if (!pair) return;
-    if (forKind === "price-cross") setThreshold(priceDefault(pair.metrics.price));
-    else if (forKind === "pct-move") setThreshold("10");
-    else setThreshold("");
-  }, []);
+  /** Checksummed display of a valid target — lowercase in, EIP-55 out. */
+  const checksummed = useMemo(() => {
+    if (!trimmedTarget || !isChecksumAddress(trimmedTarget)) return null;
+    try {
+      return getAddress(trimmedTarget.toLowerCase() as `0x${string}`);
+    } catch {
+      return null;
+    }
+  }, [trimmedTarget]);
 
-  const selectPair = useCallback(
-    (pair: PickerPair) => {
-      setSelectedPoolName(pair.poolName);
-      seedThreshold(pair, kind);
-    },
-    [kind, seedThreshold]
+  const paramsCheck = useMemo(() => {
+    if (condition === "WALLET_ANY_TX") return validateAlertParams(condition, {});
+    if (condition === "TOKEN_WHALE_TRADE") {
+      const value = Number(minUsd.trim());
+      if (minUsd.trim() === "" || !Number.isFinite(value)) {
+        return { ok: false as const, error: "min size: enter a number greater than zero" };
+      }
+      return validateAlertParams(condition, { minUsd: value, side });
+    }
+    const value = Number(threshold.trim());
+    if (threshold.trim() === "" || !Number.isFinite(value)) {
+      return { ok: false as const, error: "price level: enter a number greater than zero" };
+    }
+    return validateAlertParams(condition, { threshold: value, direction });
+  }, [condition, minUsd, side, threshold, direction]);
+
+  /**
+   * The honest 11px mono reason the submit button is dead. An unknown count
+   * (the rules fetch still in flight) blocks submission rather than guessing
+   * there is room — the same law that makes the readout an em-dash.
+   */
+  const blockedReason = useMemo(
+    () =>
+      createRuleBlockedReason({
+        count,
+        cap,
+        targetType,
+        target: trimmedTarget,
+        targetCheck,
+        paramsCheck,
+      }),
+    [count, cap, trimmedTarget, targetType, targetCheck, paramsCheck],
   );
 
-  // ?create=<pool_name> from the pair-page masthead chip — apply once when
-  // the cache can answer. A miss renders an honest mono note, not a guess.
-  useEffect(() => {
-    if (prefillDone.current || !prefillPoolName || pairs.length === 0) return;
-    prefillDone.current = true;
-    const hit = pairs.find(
-      (p) => p.poolName === prefillPoolName || p.primaryPool === prefillPoolName
-    );
-    if (hit) selectPair(hit);
-    else setPrefillMiss(prefillPoolName);
-  }, [prefillPoolName, pairs, selectPair]);
+  const canSubmit = !blockedReason && !submitting;
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const base = q
-      ? pairs.filter((p) =>
-          `${p.baseSymbol}/${p.quoteSymbol}`.toLowerCase().includes(q)
-        )
-      : pairs;
-    return base.slice(0, 30);
-  }, [pairs, query]);
-
-  const thresholdNum = Number(threshold.trim());
-  const thresholdValid = threshold.trim() !== "" && Number.isFinite(thresholdNum) && thresholdNum > 0;
-  const thresholdError = threshold.trim() !== "" && !thresholdValid;
-  const canSubmit = selected != null && thresholdValid;
-
-  // Honesty hint: an above/below level the price already satisfies only
-  // fires on a genuine RE-cross — say so before the user finds out later.
-  const alreadyPast =
-    kind === "price-cross" &&
-    selected?.metrics.price != null &&
-    thresholdValid &&
-    (direction === "above"
-      ? selected.metrics.price >= thresholdNum
-      : selected.metrics.price <= thresholdNum);
-
-  const submit = () => {
-    if (!canSubmit || !selected) return;
-    addAlert({
-      kind,
-      poolName: selected.poolName,
-      baseSymbol: selected.baseSymbol,
-      quoteSymbol: selected.quoteSymbol,
-      threshold: thresholdNum,
-      direction: kind === "price-cross" ? direction : undefined,
-      baselineValue:
-        kind === "price-cross" && selected.metrics.price != null
-          ? selected.metrics.price
-          : undefined,
-    });
-    // The new alert appears in Active beside the form — no toast needed.
-    seedThreshold(selected, kind);
+  const submit = async () => {
+    if (!canSubmit || !targetCheck?.ok || !paramsCheck.ok) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      await createAlertRule(sessionToken, {
+        owner,
+        condition,
+        target: targetCheck.target,
+        params: paramsCheck.params,
+      });
+      setTarget("");
+      onCreated();
+    } catch (err) {
+      if (isSessionRejected(err)) {
+        onSessionRejected();
+        return;
+      }
+      // The cap refusal is a sentence the server wrote — render it verbatim.
+      setSubmitError(err instanceof AlertsRequestError ? err.message : "Failed to create the rule");
+    } finally {
+      setSubmitting(false);
+    }
   };
-
-  const unit = kind === "pct-move" ? "%" : "USD";
 
   return (
     <section className="rounded-lg border border-border bg-card">
-      <div className="flex items-center justify-between border-b border-border px-3 py-1.5">
+      <div className="flex h-9 items-center justify-between border-b border-border px-3">
         <h2 className="terminal-title">Create alert</h2>
+        <span className="num text-[10px] text-muted-foreground">
+          {formatRuleCount(count, cap)}
+        </span>
       </div>
       <form
         className="space-y-4 p-3"
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          void submit();
         }}
       >
-        {/* Pair picker — the tracked feed is the pickable universe. */}
-        <div className="space-y-1.5">
-          <label htmlFor="alert-pair-filter" className="terminal-title block">
-            Pair
-          </label>
-          <input
-            id="alert-pair-filter"
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search pairs…"
-            autoComplete="off"
-            className="h-9 w-full rounded border border-border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
-          />
-          {prefillMiss ? (
-            <p className="font-mono text-[11px] leading-snug text-destructive">
-              That pair isn&apos;t in the tracked market feed (top pools), so it
-              can&apos;t be evaluated — pick a tracked pair below.
-            </p>
-          ) : null}
-          <div
-            role="listbox"
-            aria-label="Tracked pairs"
-            className="max-h-56 overflow-y-auto rounded border border-border"
-          >
-            {poolsLoading ? (
-              <div className="space-y-px p-1">
-                <div className="skeleton h-8 rounded" />
-                <div className="skeleton h-8 rounded" />
-                <div className="skeleton h-8 rounded" />
-              </div>
-            ) : poolsError && pairs.length === 0 ? (
-              <p className="p-3 font-mono text-[11px] text-destructive">
-                Market feed unavailable — alerts can&apos;t be created until it
-                answers. It retries automatically.
-              </p>
-            ) : filtered.length === 0 ? (
-              <p className="p-3 text-[12px] text-muted-foreground">
-                No tracked pair matches &ldquo;{query.trim()}&rdquo;.
-              </p>
-            ) : (
-              filtered.map((pair) => {
-                const active = pair.poolName === selectedPoolName;
-                const delta = deltaCell(pair.metrics.pct24h, { density: "pit" });
-                return (
-                  <button
-                    key={pair.poolName}
-                    type="button"
-                    role="option"
-                    aria-selected={active}
-                    onClick={() => selectPair(pair)}
-                    className={`flex h-8 w-full items-center justify-between gap-2 border-b border-border/60 px-2.5 text-left transition-colors duration-150 last:border-b-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 ${
-                      active
-                        ? "heat-edge-primary bg-primary/[0.10]"
-                        : "hover:bg-primary/[0.06]"
-                    }`}
-                  >
-                    <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">
-                      {pair.baseSymbol}
-                      <span className="text-muted-foreground/60"> / {pair.quoteSymbol}</span>
-                    </span>
-                    <span className="num flex shrink-0 items-center gap-2 text-[11px]">
-                      <span className="text-foreground">
-                        {pair.metrics.price != null ? (
-                          formatUsdPriceShort(pair.metrics.price)
-                        ) : (
-                          <span className="text-muted-foreground/50">{EM_DASH}</span>
-                        )}
-                      </span>
-                      <span className={delta.className}>{delta.text}</span>
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* Kind + side — control-level segmented grammar. */}
         <div className="space-y-1.5">
           <span className="terminal-title block">Condition</span>
-          <div className="flex flex-wrap items-center gap-2">
-            <Segmented
-              value={kind}
-              options={KIND_OPTIONS}
-              onChange={(next) => {
-                setKind(next);
-                seedThreshold(selected, next);
-              }}
-              ariaLabel="Alert type"
-            />
-            {kind === "price-cross" ? (
+          <Segmented
+            value={condition}
+            options={CONDITION_OPTIONS}
+            onChange={setCondition}
+            ariaLabel="Alert condition"
+          />
+          <InlineNote>
+            {condition === "WALLET_ANY_TX"
+              ? "Fires on every swap, token transfer and native transfer that touches the watched wallet."
+              : condition === "TOKEN_WHALE_TRADE"
+                ? "Fires when a single trade in the watched token clears your size floor."
+                : "Fires when the watched token's traded price crosses your level — the first observation only arms it, it never fires."}
+          </InlineNote>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="alert-target" className="terminal-title block">
+            {targetType === "WALLET" ? "Wallet address" : "Token address"}
+          </label>
+          <input
+            id="alert-target"
+            type="text"
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+            placeholder="0x…"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={targetCheck != null && !targetCheck.ok ? true : undefined}
+            className={`num h-9 w-full rounded border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none ${
+              targetCheck != null && !targetCheck.ok
+                ? "border-destructive/60 focus:border-destructive/60 focus:ring-1 focus:ring-destructive/30"
+                : "border-border focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
+            }`}
+          />
+          {targetCheck != null && !targetCheck.ok ? (
+            <InlineNote tone="error">{targetCheck.error}</InlineNote>
+          ) : checksummed ? (
+            <InlineNote>watching {checksummed}</InlineNote>
+          ) : null}
+          {prefillRejected ? (
+            <InlineNote tone="error">
+              {/* Clamped + mono: an arbitrary ?create= value is untrusted text,
+                  and sentence-shaped input must never read as our own copy. */}
+              The link sent{" "}
+              <span className="font-mono">{truncateRejectedTarget(prefillRejected)}</span>, which
+              is not an address — paste the{" "}
+              {targetType === "WALLET" ? "wallet" : "token"} address you want to watch.
+            </InlineNote>
+          ) : null}
+        </div>
+
+        {condition === "TOKEN_WHALE_TRADE" ? (
+          <>
+            <div className="space-y-1.5">
+              <label htmlFor="alert-min-usd" className="terminal-title block">
+                Minimum trade size
+              </label>
+              <div className="relative">
+                <input
+                  id="alert-min-usd"
+                  type="text"
+                  inputMode="decimal"
+                  value={minUsd}
+                  onChange={(e) => setMinUsd(e.target.value)}
+                  placeholder="10000"
+                  autoComplete="off"
+                  className="num h-9 w-full rounded border border-border bg-input px-3 pr-14 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
+                />
+                <span
+                  aria-hidden
+                  className="num absolute right-1.5 top-1/2 flex h-6 -translate-y-1/2 items-center rounded border border-border bg-card/60 px-1.5 text-[11px] text-muted-foreground"
+                >
+                  USD
+                </span>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <span className="terminal-title block">Side</span>
+              <Segmented
+                value={side}
+                options={SIDE_OPTIONS}
+                onChange={setSide}
+                ariaLabel="Trade side"
+              />
+            </div>
+          </>
+        ) : null}
+
+        {condition === "TOKEN_PRICE_CROSS" ? (
+          <>
+            <div className="space-y-1.5">
+              <label htmlFor="alert-threshold" className="terminal-title block">
+                Price level
+              </label>
+              <div className="relative">
+                <input
+                  id="alert-threshold"
+                  type="text"
+                  inputMode="decimal"
+                  value={threshold}
+                  onChange={(e) => setThreshold(e.target.value)}
+                  placeholder="0.00"
+                  autoComplete="off"
+                  className="num h-9 w-full rounded border border-border bg-input px-3 pr-14 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none focus:ring-1 focus:ring-primary/30"
+                />
+                <span
+                  aria-hidden
+                  className="num absolute right-1.5 top-1/2 flex h-6 -translate-y-1/2 items-center rounded border border-border bg-card/60 px-1.5 text-[11px] text-muted-foreground"
+                >
+                  USD
+                </span>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <span className="terminal-title block">Direction</span>
               <Segmented
                 value={direction}
                 options={DIRECTION_OPTIONS}
                 onChange={setDirection}
                 ariaLabel="Cross direction"
               />
-            ) : null}
-          </div>
-        </div>
+            </div>
+          </>
+        ) : null}
 
-        {/* Threshold — mono numeric input with the unit chip in the suffix
-            slot; errors are 11px mono below, never a toast. */}
+        {submitError ? <InlineNote tone="error">{submitError}</InlineNote> : null}
+
         <div className="space-y-1.5">
-          <label htmlFor="alert-threshold" className="terminal-title block">
-            {kind === "price-cross"
-              ? "Price level"
-              : kind === "pct-move"
-                ? "Move size"
-                : "Volume floor"}
-          </label>
-          <div className="relative">
-            <input
-              id="alert-threshold"
-              type="text"
-              inputMode="decimal"
-              value={threshold}
-              onChange={(e) => setThreshold(e.target.value)}
-              placeholder={kind === "pct-move" ? "10" : "0.00"}
-              autoComplete="off"
-              aria-invalid={thresholdError || undefined}
-              className={`num h-9 w-full rounded border bg-input px-3 pr-14 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none ${
-                thresholdError
-                  ? "border-destructive/60 focus:border-destructive/60 focus:ring-1 focus:ring-destructive/30"
-                  : "border-border focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
-              }`}
-            />
-            <span
-              aria-hidden
-              className="num absolute right-1.5 top-1/2 flex h-6 -translate-y-1/2 items-center rounded border border-border bg-card/60 px-1.5 text-[11px] text-muted-foreground"
-            >
-              {unit}
-            </span>
-          </div>
-          {thresholdError ? (
-            <p className="font-mono text-[11px] text-destructive">
-              Enter a number greater than zero.
-            </p>
-          ) : null}
-          {selected ? (
-            <p className="num text-[11px] text-muted-foreground">
-              {metricsSummary(selected.metrics)}
-            </p>
-          ) : null}
-          {alreadyPast ? (
-            <p className="num text-[11px] text-muted-foreground">
-              Already {direction === "above" ? "≥" : "≤"} this level — fires when
-              price crosses it again.
-            </p>
-          ) : null}
+          <OutlineButton type="submit" disabled={!canSubmit} className="h-9 w-full text-[13px]">
+            {submitting ? "Creating…" : "Create alert"}
+          </OutlineButton>
+          {blockedReason ? <InlineNote>{blockedReason}</InlineNote> : null}
         </div>
-
-        <button
-          type="submit"
-          disabled={!canSubmit}
-          className="h-9 w-full rounded border border-btn/50 bg-transparent px-4 text-[13px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-        >
-          Create alert
-        </button>
       </form>
     </section>
   );
 }
 
-/* ── Lists ───────────────────────────────────────────────────────────── */
+/* ── Rules ───────────────────────────────────────────────────────────── */
 
-/** Mono chip for a pool that fell out of the tracked feed. */
-function UntrackedChip() {
-  return (
-    <span
-      className="num rounded border border-border bg-muted/40 px-1 py-px text-[9px] text-muted-foreground"
-      title="This pair is no longer in the tracked market feed (top pools) — evaluation is paused until it returns."
-    >
-      untracked
-    </span>
-  );
-}
-
-function ActiveAlertRow({
-  alert,
-  metrics,
+function RuleRow({
+  rule,
+  busy,
+  onToggle,
+  onDelete,
 }: {
-  alert: AlertRecord;
-  metrics: PoolMetrics | null;
+  rule: AlertRuleDto;
+  busy: boolean;
+  onToggle: (rule: AlertRuleDto) => void;
+  onDelete: (rule: AlertRuleDto) => void;
 }) {
-  const currentValue = (() => {
-    if (!metrics) return null;
-    const v =
-      alert.kind === "price-cross"
-        ? metrics.price
-        : alert.kind === "pct-move"
-          ? metrics.pct24h
-          : metrics.vol24h;
-    return v == null ? null : alertValueText(alert, v);
-  })();
+  const lastFiredMs = rule.lastFiredAt == null ? null : rule.lastFiredAt * 1000;
+  const targetType = ALERT_CONDITION_TARGET_TYPE[rule.condition as AlertConditionKey];
+  const targetHref =
+    rule.target === ""
+      ? null
+      : targetType === "WALLET"
+        ? explorerAddressUrl(rule.target)
+        : explorerTokenUrl(rule.target);
 
   return (
     <li
-      className={`flex items-center gap-2 border-b border-border/60 px-3 py-2 last:border-b-0 ${
-        alert.muted ? "opacity-60" : ""
+      className={`flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border/60 px-3 py-2.5 last:border-b-0 ${
+        rule.enabled ? "" : "opacity-60"
       }`}
     >
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className="truncate text-[13px] font-semibold text-foreground">
-            {alert.baseSymbol}
-            <span className="text-muted-foreground/60"> / {alert.quoteSymbol}</span>
+          <span className="text-[13px] font-semibold text-foreground">
+            {conditionLabel(rule.condition)}
           </span>
-          {!metrics ? <UntrackedChip /> : null}
-          {alert.muted ? (
+          {targetHref ? (
+            <DeepLink href={targetHref}>{shortenAddress(rule.target)}</DeepLink>
+          ) : (
+            <span className="num text-[10px] text-muted-foreground/70">{EM_DASH}</span>
+          )}
+          {rule.enabled ? null : (
             <span className="num rounded border border-border bg-muted/40 px-1 py-px text-[9px] text-muted-foreground">
-              muted
+              paused
+            </span>
+          )}
+          {rule.oneShot ? (
+            <span className="num rounded border border-border bg-muted/40 px-1 py-px text-[9px] text-muted-foreground">
+              one-shot
             </span>
           ) : null}
         </div>
-        <p className="num mt-0.5 text-[11px] text-muted-foreground">
-          {describeAlertCondition(alert)}
-          {currentValue ? <span className="text-muted-foreground/70"> · now {currentValue}</span> : null}
-        </p>
+        <p className="num mt-0.5 text-[11px] text-muted-foreground">{describeRule(rule)}</p>
       </div>
-      <span
-        className="num shrink-0 text-[10px] text-muted-foreground/70"
-        title={new Date(alert.createdAt).toLocaleString()}
-      >
-        {formatTimeAgo(alert.createdAt, { suffix: false })}
-      </span>
-      <div className="flex shrink-0 items-center">
-        <RowIconButton
-          title={alert.muted ? "Unmute alert" : "Mute alert"}
-          pressed={alert.muted}
-          onClick={() => setAlertMuted(alert.id, !alert.muted)}
+
+      <div className="num flex shrink-0 items-center gap-3 text-[10px] text-muted-foreground/80">
+        <span title="Times this rule has fired">
+          {rule.fireCount} fire{rule.fireCount === 1 ? "" : "s"}
+        </span>
+        <span title={lastFiredMs == null ? "Never fired" : new Date(lastFiredMs).toLocaleString()}>
+          {lastFiredMs == null ? EM_DASH : formatTimeAgo(lastFiredMs, { suffix: false })}
+        </span>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={rule.enabled}
+          aria-label={rule.enabled ? "Pause this alert" : "Resume this alert"}
+          disabled={busy}
+          onClick={() => onToggle(rule)}
+          className={`h-7 rounded border px-2.5 text-[11px] font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+            rule.enabled
+              ? "border-border text-muted-foreground hover:border-foreground/25 hover:text-foreground"
+              : "border-btn/50 text-btn-ink hover:border-primary hover:bg-primary/10 hover:text-primary"
+          }`}
         >
-          {alert.muted ? BellOffIcon : BellIcon}
-        </RowIconButton>
-        <RowIconButton title="Delete alert" destructive onClick={() => deleteAlert(alert.id)}>
-          {TrashIcon}
-        </RowIconButton>
+          {rule.enabled ? "Pause" : "Resume"}
+        </button>
+        <TwoStageDestructiveButton
+          label="Delete"
+          disabled={busy}
+          onConfirm={() => onDelete(rule)}
+        />
       </div>
     </li>
   );
 }
 
-function FiredAlertRow({ alert }: { alert: AlertRecord }) {
+function RulesTab({
+  owner,
+  sessionToken,
+  prefillTarget,
+  prefillRejected,
+  onSessionRejected,
+}: {
+  owner: string;
+  sessionToken: string;
+  prefillTarget: string | null;
+  prefillRejected: string | null;
+  onSessionRejected: () => void;
+}) {
+  const [rules, setRules] = useState<AlertRuleDto[]>([]);
+  const [cap, setCap] = useState<number | null>(null);
+  const [count, setCount] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const handleError = useCallback(
+    (err: unknown, fallback: string) => {
+      if (isSessionRejected(err)) {
+        onSessionRejected();
+        return;
+      }
+      setError(err instanceof Error ? err.message : fallback);
+    },
+    [onSessionRejected],
+  );
+
+  const applyList = useCallback((data: { rules: AlertRuleDto[]; count: number; cap: number }) => {
+    setRules(data.rules);
+    setCount(data.count);
+    setCap(data.cap);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      applyList(await fetchAlertRules(sessionToken));
+      setError(null);
+    } catch (err) {
+      handleError(err, "Failed to load your alerts");
+    }
+  }, [sessionToken, applyList, handleError]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoading(true);
+    fetchAlertRules(sessionToken, controller.signal)
+      .then((data) => {
+        if (cancelled) return;
+        applyList(data);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled || controller.signal.aborted) return;
+        handleError(err, "Failed to load your alerts");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [sessionToken, applyList, handleError]);
+
+  const toggle = useCallback(
+    async (rule: AlertRuleDto) => {
+      setBusy(true);
+      setNotice(null);
+      try {
+        const { rule: updated } = await patchAlertRule(sessionToken, rule.id, {
+          owner,
+          enabled: !rule.enabled,
+        });
+        setRules((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        setError(null);
+      } catch (err) {
+        if (err instanceof AlertsRequestError && err.status === 404) {
+          // 404 is also what a foreign id answers — treat it as "gone" and
+          // re-read rather than implying an ownership problem.
+          setNotice("That alert is gone — the list has been refreshed.");
+          await refresh();
+        } else {
+          handleError(err, "Failed to update that alert");
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [owner, sessionToken, refresh, handleError],
+  );
+
+  const remove = useCallback(
+    async (rule: AlertRuleDto) => {
+      setBusy(true);
+      setNotice(null);
+      try {
+        await deleteAlertRule(sessionToken, rule.id);
+        await refresh();
+        setError(null);
+      } catch (err) {
+        if (err instanceof AlertsRequestError && err.status === 404) {
+          setNotice("That alert was already gone — the list has been refreshed.");
+          await refresh();
+        } else {
+          handleError(err, "Failed to delete that alert");
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [sessionToken, refresh, handleError],
+  );
+
   return (
-    <li className="flex items-center gap-2 border-b border-border/60 px-3 py-2 last:border-b-0">
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className="truncate text-[13px] font-semibold text-foreground">
-            {alert.baseSymbol}
-            <span className="text-muted-foreground/60"> / {alert.quoteSymbol}</span>
-          </span>
-          <span className="font-mono text-[9px] uppercase tracking-widest text-primary">
-            Fired
+    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)]">
+      <CreateRuleForm
+        owner={owner}
+        sessionToken={sessionToken}
+        count={count}
+        cap={cap}
+        prefillTarget={prefillTarget}
+        prefillRejected={prefillRejected}
+        onCreated={() => void refresh()}
+        onSessionRejected={onSessionRejected}
+      />
+
+      <section className="min-w-0 rounded-lg border border-border bg-card">
+        <div className="flex h-9 items-center justify-between border-b border-border px-3">
+          <h2 className="terminal-title">My alerts</h2>
+          <span className="num text-[10px] text-muted-foreground" title="Rules per wallet">
+            {formatRuleCount(count, cap)}
           </span>
         </div>
-        <p className="num mt-0.5 text-[11px] text-muted-foreground">
-          {describeAlertCondition(alert)}
-          {alert.firedValue != null ? (
-            <span className="text-muted-foreground/70">
-              {" "}
-              · at {alertValueText(alert, alert.firedValue)}
-            </span>
-          ) : null}
-        </p>
-      </div>
-      <span
-        className="num shrink-0 text-[10px] text-muted-foreground/70"
-        title={alert.firedAt != null ? new Date(alert.firedAt).toLocaleString() : undefined}
-      >
-        {alert.firedAt != null ? formatTimeAgo(alert.firedAt, { suffix: false }) : EM_DASH}
-      </span>
-      <div className="flex shrink-0 items-center">
-        <RowIconButton title="Delete from history" destructive onClick={() => deleteAlert(alert.id)}>
-          {TrashIcon}
-        </RowIconButton>
-      </div>
-    </li>
+
+        {error ? (
+          <div className="border-b border-border px-3 py-2">
+            <InlineNote tone="error">{error}</InlineNote>
+          </div>
+        ) : null}
+        {notice ? (
+          <div className="border-b border-border px-3 py-2">
+            <InlineNote>{notice}</InlineNote>
+          </div>
+        ) : null}
+
+        {loading ? (
+          <p className="px-3 py-4 font-mono text-[11px] text-muted-foreground">Loading alerts…</p>
+        ) : rules.length === 0 ? (
+          <p className="px-3 py-6 text-[12px] text-muted-foreground">
+            No alerts armed yet. Pick a condition on the left, paste the address to watch, and
+            create one — up to {cap} per wallet.
+          </p>
+        ) : (
+          <ul>
+            {rules.map((rule) => (
+              <RuleRow
+                key={rule.id}
+                rule={rule}
+                busy={busy}
+                onToggle={(r) => void toggle(r)}
+                onDelete={(r) => void remove(r)}
+              />
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
   );
 }
 
 /* ── Page body ───────────────────────────────────────────────────────── */
 
-function useAlerts(): AlertRecord[] {
-  return useSyncExternalStore(subscribeAlerts, getAlertsSnapshot, getServerAlertsSnapshot);
-}
+type TabId = "inbox" | "rules";
 
 export function AlertsCenterClient() {
+  const { address, isConnected, isConnecting, signMessage } = useWallet();
   const searchParams = useSearchParams();
-  const prefillPoolName = searchParams.get("create");
-  const { pools, loading: poolsLoading, error: poolsError } = usePoolsData(100);
-  const alerts = useAlerts();
+  const createParam = searchParams.get("create");
 
-  const pairs = useMemo(() => toPickerPairs(pools), [pools]);
-  const metricsMap = useMemo(() => metricsByPoolName(pools), [pools]);
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [authorizing, setAuthorizing] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  // ?create=<address> from the pair masthead: prefill when it is an address,
+  // say so plainly when it is not. Alerts watch tokens and wallets, so a
+  // symbol-triple pool name (the v1 link shape) cannot be honoured.
+  const prefillTarget = createParam && isChecksumAddress(createParam) ? createParam : null;
+  const prefillRejected = createParam && !prefillTarget ? createParam : null;
+  const [tab, setTab] = useState<TabId>(createParam ? "rules" : "inbox");
 
-  const active = useMemo(() => alerts.filter((a) => a.firedAt == null), [alerts]);
-  const fired = useMemo(() => {
-    return alerts
-      .filter((a) => a.firedAt != null)
-      .sort((a, b) => (b.firedAt ?? 0) - (a.firedAt ?? 0));
-  }, [alerts]);
-
-  // Being here IS reading the inbox: zero the bell whenever unseen fires
-  // exist (including one landing while the page is open).
+  // A stored session is read, never minted, on mount — signatures cost a modal.
   useEffect(() => {
-    if (alerts.some((a) => a.firedAt != null && a.seen !== true)) {
-      markFiredAlertsSeen();
+    if (!address) {
+      setSessionToken(null);
+      return;
     }
-  }, [alerts]);
+    setSessionToken(readChatSession(address)?.token ?? null);
+  }, [address]);
 
-  const empty = alerts.length === 0;
+  const authorize = useCallback(async () => {
+    if (!address) return;
+    setAuthorizing(true);
+    setAuthError(null);
+    try {
+      setSessionToken(await ensureWalletSession(address, signMessage));
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Failed to authorize");
+    } finally {
+      setAuthorizing(false);
+    }
+  }, [address, signMessage]);
+
+  const onSessionRejected = useCallback(() => {
+    if (address) clearChatSession(address);
+    setSessionToken(null);
+    setAuthError("Wallet authorization expired. Authorize again to continue.");
+  }, [address]);
+
+  if (!isConnected || !address) {
+    return (
+      <>
+        <div className="flex flex-col items-center gap-3 rounded-lg border border-border bg-card px-6 py-16 text-center">
+          <h2 className="text-[16px] font-semibold text-foreground">Connect your wallet</h2>
+          <p className="mx-auto max-w-sm text-[12px] leading-relaxed text-muted-foreground">
+            Alerts are armed by a wallet and delivered to that wallet&apos;s inbox. Connect to see
+            yours — there is nothing to show until then.
+          </p>
+          <OutlineButton
+            disabled={isConnecting}
+            onClick={() => setWalletModalOpen(true)}
+            className="mt-1 h-9 px-4 text-[13px]"
+          >
+            {isConnecting ? "Connecting…" : "Connect wallet"}
+          </OutlineButton>
+        </div>
+        <WalletConnectModal open={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
+      </>
+    );
+  }
+
+  if (!sessionToken) {
+    return (
+      <div className="flex flex-col items-center gap-3 rounded-lg border border-border bg-card px-6 py-16 text-center">
+        <h2 className="text-[16px] font-semibold text-foreground">Authorize this wallet</h2>
+        <p className="mx-auto max-w-sm text-[12px] leading-relaxed text-muted-foreground">
+          Your alert rules and inbox are private to your wallet. Authorize once with an off-chain
+          signature (not a transaction) to unlock them for 24h.
+        </p>
+        {authError ? <InlineNote tone="error">{authError}</InlineNote> : null}
+        <OutlineButton
+          disabled={authorizing}
+          onClick={() => void authorize()}
+          className="mt-1 h-9 px-4 text-[13px]"
+        >
+          {authorizing ? "Authorizing…" : "Authorize"}
+        </OutlineButton>
+      </div>
+    );
+  }
 
   return (
-    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,360px)_minmax(0,1fr)]">
-      <CreateAlertForm
-        pairs={pairs}
-        poolsLoading={poolsLoading}
-        poolsError={poolsError}
-        prefillPoolName={prefillPoolName}
-      />
-
-      {empty ? (
-        <section className="rounded-lg border border-border bg-card">
-          {/* The bowl appears only in absence (docs/AURORA.md → EMPTY STATES). */}
-          <div className="flex flex-col items-center justify-center gap-3 px-8 py-16 text-center">
-            <svg
-              aria-hidden
-              viewBox="0 0 48 48"
-              className="h-12 w-12 text-border"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
+    <div className="space-y-4">
+      {/* Page-level tabs — active = 2px bottom bar in primary; snap, no slide. */}
+      <div className="border-b border-border">
+        <div className="flex items-center" role="tablist" aria-label="Alerts">
+          {(
+            [
+              { id: "inbox", label: "Inbox" },
+              { id: "rules", label: "My alerts" },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === t.id}
+              onClick={() => setTab(t.id)}
+              className={`relative h-9 px-3 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                tab === t.id ? "text-foreground" : "text-muted-foreground hover:text-foreground"
+              }`}
             >
-              <path d="M7 19a17 17 0 0 0 34 0" />
-              <path d="M7 19h34" />
-            </svg>
-            <p className="font-display text-[20px] font-medium leading-tight text-foreground">
-              Nothing roosting here yet
-            </p>
-            <p className="max-w-sm text-[12px] text-muted-foreground">
-              Set a price cross, a 24h move, or a volume floor on any tracked
-              pair. Alerts evaluate against the live market feed while Nest is
-              open and land here — plus a toast the moment they fire.
-            </p>
-          </div>
-        </section>
-      ) : (
-        <div className="min-w-0 space-y-4">
-          <section className="rounded-lg border border-border bg-card">
-            <div className="flex h-9 items-center justify-between border-b border-border px-3">
-              <h2 className="terminal-title">Active</h2>
-              <span className="num text-[10px] text-muted-foreground">{active.length}</span>
-            </div>
-            {active.length === 0 ? (
-              <p className="px-3 py-4 text-[12px] text-muted-foreground">
-                No active alerts — everything has fired or been cleared.
-              </p>
-            ) : (
-              <ul>
-                {active.map((alert) => (
-                  <ActiveAlertRow
-                    key={alert.id}
-                    alert={alert}
-                    metrics={metricsMap.get(alert.poolName) ?? null}
-                  />
-                ))}
-              </ul>
-            )}
-          </section>
-
-          <section className="rounded-lg border border-border bg-card">
-            <div className="flex h-9 items-center justify-between border-b border-border px-3">
-              <h2 className="terminal-title">Fired</h2>
-              <div className="flex items-center gap-2">
-                <span className="num text-[10px] text-muted-foreground">{fired.length}</span>
-                {fired.length > 0 ? (
-                  <TwoStageDestructiveButton label="Clear history" onConfirm={clearFiredAlerts} />
-                ) : null}
-              </div>
-            </div>
-            {fired.length === 0 ? (
-              <p className="px-3 py-4 text-[12px] text-muted-foreground">
-                Nothing has fired yet.
-              </p>
-            ) : (
-              <ul>
-                {fired.map((alert) => (
-                  <FiredAlertRow key={alert.id} alert={alert} />
-                ))}
-              </ul>
-            )}
-          </section>
+              {t.label}
+              {tab === t.id ? (
+                <span aria-hidden className="absolute inset-x-0 bottom-0 h-0.5 bg-primary" />
+              ) : null}
+            </button>
+          ))}
         </div>
+      </div>
+
+      {tab === "inbox" ? (
+        <InboxTab
+          owner={address}
+          sessionToken={sessionToken}
+          onSessionRejected={onSessionRejected}
+        />
+      ) : (
+        <RulesTab
+          owner={address}
+          sessionToken={sessionToken}
+          prefillTarget={prefillTarget}
+          prefillRejected={prefillRejected}
+          onSessionRejected={onSessionRejected}
+        />
       )}
     </div>
   );

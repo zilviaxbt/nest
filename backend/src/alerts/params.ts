@@ -114,7 +114,11 @@ export function validateAlertParams(condition: string, raw: unknown): AlertParam
       if (typeof minUsd !== "number" || !Number.isFinite(minUsd) || minUsd <= 0) {
         return invalid("params.minUsd: must be a positive number");
       }
-      const side = params.side ?? "both";
+      // `=== undefined`, not `??`: zod's .default() fires on undefined ONLY, so
+      // `side: null` is a refusal on the shared side. A `??` here would have
+      // quietly accepted it and stored "both" — the mirror must be exactly as
+      // strict, never more forgiving. Pinned by the `side: null` parity fixture.
+      const side = params.side === undefined ? "both" : params.side;
       if (side !== "buy" && side !== "sell" && side !== "both") {
         return invalid("params.side: must be buy, sell or both");
       }

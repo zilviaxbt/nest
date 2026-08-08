@@ -69,7 +69,12 @@ export const tokenWhaleTradeParamsSchema = z
   .object({
     /** USD size floor a trade must clear. */
     minUsd: z.number().finite().positive(),
-    /** Trade side relative to the watched token. */
+    /**
+     * Trade side relative to the watched token. `.default()` fires on undefined
+     * ONLY — an explicit `side: null` is a refusal, and the backend mirror
+     * checks `=== undefined` for exactly that reason (parity fixture in both
+     * test files).
+     */
     side: z.enum(["buy", "sell", "both"]).default("both"),
   })
   .strict();

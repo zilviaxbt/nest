@@ -70,7 +70,28 @@ describe("validateAlertParams", () => {
       ok: true,
       params: { minUsd: 1, side: "both" },
     });
+    expect(validateAlertParams("TOKEN_WHALE_TRADE", { minUsd: 1, side: undefined })).toEqual({
+      ok: true,
+      params: { minUsd: 1, side: "both" },
+    });
     expect(validateAlertParams("TOKEN_WHALE_TRADE", { minUsd: 1, side: "short" }).ok).toBe(false);
+  });
+
+  it("TOKEN_WHALE_TRADE: an explicit null side is a refusal, not the default", () => {
+    // PARITY FIXTURE. The shared zod uses .enum().default("both"), and .default()
+    // fires on undefined ONLY — so null is rejected there. A `??` default here
+    // would have stored "both" for a body the BFF turns away.
+    const result = validateAlertParams("TOKEN_WHALE_TRADE", { minUsd: 1, side: null });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toMatch(/^params\.side: /);
+  });
+
+  it("params itself: null and undefined both mean 'no params' on both sides", () => {
+    // PARITY FIXTURE for the one remaining ?? default — the shared lib does the
+    // same `params ?? {}` before it hands the object to zod.
+    expect(validateAlertParams("WALLET_ANY_TX", null)).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("TOKEN_WHALE_TRADE", null).ok).toBe(false);
+    expect(validateAlertParams("TOKEN_WHALE_TRADE", undefined).ok).toBe(false);
   });
 
   it("TOKEN_PRICE_CROSS: requires positive threshold and above/below direction", () => {
