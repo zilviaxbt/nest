@@ -114,8 +114,28 @@ const MIN_CHUNK = 10n;
 type CacheEntry = { at: number; txs: BridgeTx[]; sinceHours: number };
 
 let cache: CacheEntry | null = null;
+
+/**
+ * Immutable-per-token lookups (ERC-20 metadata, L1→L2 address mapping), so
+ * these never expire — but "never expires" and "never released" are different
+ * things. Bounded here because the map is keyed by token and this chain has
+ * 120k+ of them; without a cap a long-lived server accumulates every token it
+ * has ever bridged. Oldest-inserted is evicted first, which is the right
+ * eviction for a bridge feed dominated by recently-active tokens.
+ */
+const TOKEN_CACHE_MAX = 5000;
 const tokenMetaCache = new Map<string, { symbol: string; decimals: number }>();
 const l2TokenCache = new Map<string, Address | null>();
+
+/** Trim a keyed cache back to `max`, dropping oldest-inserted entries. */
+function trimCache(map: Map<string, unknown>, max: number): void {
+  if (map.size <= max) return;
+  let excess = map.size - max;
+  for (const k of map.keys()) {
+    if (excess-- <= 0) break;
+    map.delete(k);
+  }
+}
 
 export type OrbitBridgeIndexerConfig = {
   ethereumRpcUrl: string;
@@ -309,10 +329,12 @@ async function readTokenMeta(
       decimals: Number(decimals),
     };
     tokenMetaCache.set(key, meta);
+    trimCache(tokenMetaCache, TOKEN_CACHE_MAX);
     return meta;
   } catch {
     const fallback = { symbol: "TOKEN", decimals: 18 };
     tokenMetaCache.set(key, fallback);
+    trimCache(tokenMetaCache, TOKEN_CACHE_MAX);
     return fallback;
   }
 }
@@ -336,12 +358,15 @@ async function resolveL2Token(
     const zero = NATIVE_ETH.toLowerCase();
     if (!addr || addr.toLowerCase() === zero) {
       l2TokenCache.set(key, null);
+      trimCache(l2TokenCache, TOKEN_CACHE_MAX);
       return undefined;
     }
     l2TokenCache.set(key, addr);
+    trimCache(l2TokenCache, TOKEN_CACHE_MAX);
     return addr;
   } catch {
     l2TokenCache.set(key, null);
+    trimCache(l2TokenCache, TOKEN_CACHE_MAX);
     return undefined;
   }
 }

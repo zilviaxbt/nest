@@ -17,6 +17,15 @@ import { swapLogger } from "../observability/logger";
 
 const CACHE_TTL_MS = 60_000;
 
+/**
+ * Cap on remembered accounts. Entries expire by timestamp but expiry alone
+ * never frees memory — a stale entry is skipped on read and then sits there
+ * forever, so this map gained one entry per unique wallet for the lifetime of
+ * the process. Every quote calls through here, so on a busy server that is a
+ * slow leak on the money path. Same two-stage eviction the quote store uses.
+ */
+const MAX_ENTRIES = 5000;
+
 interface CacheEntry {
   value: boolean;
   expiresAt: number;
@@ -26,6 +35,19 @@ const cache = new Map<string, CacheEntry>();
 
 function key(chainId: number, address: string): string {
   return `${chainId}:${address.toLowerCase()}`;
+}
+
+/** Drop expired entries; if still over the cap, drop oldest-inserted first. */
+function evict(now: number): void {
+  for (const [k, entry] of cache) {
+    if (entry.expiresAt <= now) cache.delete(k);
+  }
+  if (cache.size <= MAX_ENTRIES) return;
+  let excess = cache.size - MAX_ENTRIES;
+  for (const k of cache.keys()) {
+    if (excess-- <= 0) break;
+    cache.delete(k);
+  }
 }
 
 export async function isSmartAccount(
@@ -49,7 +71,9 @@ export async function isSmartAccount(
     // getBytecode returns `undefined` for EOAs and a non-empty hex string for
     // contracts / EIP-7702 delegated accounts (whose code begins with 0xef0100).
     const value = typeof code === "string" && code.length > 2;
-    cache.set(cacheKey, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+    const now = Date.now();
+    cache.set(cacheKey, { value, expiresAt: now + CACHE_TTL_MS });
+    if (cache.size > MAX_ENTRIES) evict(now);
     return value;
   } catch (e) {
     swapLogger.warn("account_type.detect_failed", {
