@@ -126,6 +126,7 @@ export function createSqliteExplorerAdapter(
       byToken: async (t, limit, before, beforeLog) =>
         sync.tokenTransfers.byToken(t, limit, before, beforeLog),
       byAddress: async (a, limit, before) => sync.tokenTransfers.byAddress(a, limit, before),
+      byBlockRange: async (from, to) => sync.tokenTransfers.byBlockRange(from, to),
       countByToken: async (t) => sync.tokenTransfers.countByToken(t),
       count: async () => sync.tokenTransfers.count(),
       topHolders: async (t, limit) => sync.tokenTransfers.topHolders(t, limit),
@@ -170,6 +171,7 @@ export function createSqliteExplorerAdapter(
       count: async () => sync.nativeTransfers.count(),
       byTx: async (h) => sync.nativeTransfers.byTx(h),
       byAddress: async (a, limit, before) => sync.nativeTransfers.byAddress(a, limit, before),
+      byBlockRange: async (from, to) => sync.nativeTransfers.byBlockRange(from, to),
     },
     contractCreations: {
       count: async () => sync.contractCreations.count(),

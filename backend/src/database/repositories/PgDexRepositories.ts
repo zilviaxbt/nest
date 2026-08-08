@@ -468,6 +468,15 @@ class PgSwapRepository {
     );
     return rows.map(toSwap);
   }
+  async listByBlockRange(fromBlock: number, toBlock: number): Promise<Swap[]> {
+    // The alerts evaluator's stream tail: one bounded window per tick, oldest
+    // first so transition conditions see swaps in chain order (idx_swaps_block).
+    const { rows } = await this.exec.query<SwapRow>(
+      `SELECT * FROM swaps WHERE block BETWEEN $1 AND $2 ORDER BY block ASC, log_index ASC`,
+      [fromBlock, toBlock],
+    );
+    return rows.map(toSwap);
+  }
   async candles(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]> {
     const interval = Math.max(1, Math.floor(intervalSec));
     const { rows } = await this.exec.query<{

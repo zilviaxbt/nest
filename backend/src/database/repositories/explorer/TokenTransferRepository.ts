@@ -49,6 +49,7 @@ export class TokenTransferRepository {
   private readonly byTxStmt: Statement;
   private readonly byTokenStmt: Statement;
   private readonly byAddressStmt: Statement;
+  private readonly byBlockRangeStmt: Statement;
   private readonly countByTokenStmt: Statement;
   private readonly countStmt: Statement;
   private readonly balanceUpsertStmt: Statement;
@@ -87,6 +88,13 @@ export class TokenTransferRepository {
       SELECT * FROM token_transfers
       WHERE (from_addr = @a OR to_addr = @a) AND block_number < @before
       ORDER BY block_number DESC, log_index DESC LIMIT @limit
+    `);
+    // The alerts evaluator's stream tail: one bounded window per tick, oldest
+    // first so event order is chain order.
+    this.byBlockRangeStmt = db.prepare(`
+      SELECT * FROM token_transfers
+      WHERE block_number BETWEEN @from AND @to
+      ORDER BY block_number ASC, log_index ASC
     `);
     this.countByTokenStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers WHERE token = ?`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers`);
@@ -213,6 +221,13 @@ export class TokenTransferRepository {
     return (
       this.byAddressStmt.all({ a: address.toLowerCase(), before: beforeBlock, limit }) as TransferRow[]
     ).map(toTransfer);
+  }
+
+  /** Transfers in the inclusive [fromBlock, toBlock] window, chain order. */
+  public byBlockRange(fromBlock: number, toBlock: number): StoredTokenTransfer[] {
+    return (this.byBlockRangeStmt.all({ from: fromBlock, to: toBlock }) as TransferRow[]).map(
+      toTransfer,
+    );
   }
 
   public countByToken(token: string): number {

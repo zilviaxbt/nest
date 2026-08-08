@@ -62,6 +62,13 @@ export interface PgDatabaseOptions {
    * Defaults to `schema-explorer.sql`; the DEX store passes `schema-dex.sql`.
    */
   readonly schemaFile?: string;
+  /**
+   * Additional schema files (same directory, same idempotent style) applied
+   * after `schemaFile` on init when `migrate`. The explorer role passes
+   * `["schema-alerts.sql"]` so the alerts tables ride the same boot DDL; the
+   * api role skips migration entirely and stays DDL-free.
+   */
+  readonly extraSchemaFiles?: readonly string[];
 }
 
 /**
@@ -80,12 +87,12 @@ export class PgDatabase {
   public readonly exec: PgExecutor;
   private readonly logger: ILogger;
   private readonly migrateOnInit: boolean;
-  private readonly schemaFile: string;
+  private readonly schemaFiles: readonly string[];
 
   constructor(connectionString: string, logger: ILogger, options: PgDatabaseOptions = {}) {
     this.logger = logger.child("pg");
     this.migrateOnInit = options.migrate ?? true;
-    this.schemaFile = options.schemaFile ?? "schema-explorer.sql";
+    this.schemaFiles = [options.schemaFile ?? "schema-explorer.sql", ...(options.extraSchemaFiles ?? [])];
     this.pool = new Pool({
       connectionString,
       max: options.maxConnections ?? 10,
@@ -116,11 +123,13 @@ export class PgDatabase {
     if (this.migrateOnInit) {
       // Schema files live at backend/db/postgres/ relative to this module
       // (backend/src/database in dev, backend/dist/database when compiled — both
-      // resolve to backend/ via ../..).
-      const schemaPath = join(__dirname, "..", "..", "db", "postgres", this.schemaFile);
-      const sql = readFileSync(schemaPath, "utf8");
-      await this.pool.query(sql);
-      this.logger.info("Postgres schema applied", { schema: this.schemaFile });
+      // resolve to backend/ via ../..). Applied in order; all idempotent DDL.
+      for (const schemaFile of this.schemaFiles) {
+        const schemaPath = join(__dirname, "..", "..", "db", "postgres", schemaFile);
+        const sql = readFileSync(schemaPath, "utf8");
+        await this.pool.query(sql);
+        this.logger.info("Postgres schema applied", { schema: schemaFile });
+      }
     }
     this.logger.info("Postgres ready", { migrated: this.migrateOnInit });
   }

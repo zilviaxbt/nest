@@ -67,6 +67,8 @@ CREATE INDEX IF NOT EXISTS idx_swaps_pair_ts ON swaps(pair, ts);
 CREATE INDEX IF NOT EXISTS idx_swaps_ts ON swaps(ts);
 CREATE INDEX IF NOT EXISTS idx_swaps_recipient_ts ON swaps(recipient, ts);
 CREATE INDEX IF NOT EXISTS idx_swaps_sender_ts ON swaps(sender, ts);
+-- Alerts evaluator stream tail (listByBlockRange) — block-window scans.
+CREATE INDEX IF NOT EXISTS idx_swaps_block ON swaps(block);
 
 CREATE TABLE IF NOT EXISTS launches (
   token               TEXT PRIMARY KEY,

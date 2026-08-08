@@ -1,8 +1,16 @@
+import {
+  AlertsEvaluator,
+  ChannelDispatcher,
+  EmailChannel,
+  InboxChannel,
+  SmsChannel,
+} from "./alerts";
 import { AnalyticsService, ApiServer } from "./api";
 import { Contracts } from "./chain";
 import { loadConfig } from "./config";
 import { Database, createPgDexRepositories, createSqliteDexAdapter } from "./database";
 import { PgDatabase } from "./database/PgDatabase";
+import { createPgAlertsRepositories } from "./database/repositories/PgAlertsRepositories";
 import {
   createPgExplorerRepositories,
   createSqliteExplorerAdapter,
@@ -63,6 +71,7 @@ import {
   DexscreenerLogoService,
   LogoBackfiller,
   LogoEnrichmentService,
+  AlertNotificationPruner,
   GapReplayer,
   PairHourlyBackfiller,
   PairHourlyPruner,
@@ -190,6 +199,10 @@ export class Application {
         config.role === "explorer" ? 20 : config.role === "api" ? 8 : 12;
       this.pgDatabase = new PgDatabase(config.explorer.databaseUrl, this.logger, {
         migrate: runExplorer,
+        // The alerts tables (rules/state/inbox/dedup/contacts) live beside the
+        // explorer schema in the same database; the explorer role owns both
+        // DDL files on boot, the api role stays DDL-free (migrate=false above).
+        extraSchemaFiles: ["schema-alerts.sql"],
         maxConnections: explorerMax,
         statementTimeoutMs: runApi && !runExplorer ? 8_000 : undefined,
       });
@@ -735,6 +748,56 @@ export class Application {
           )
         : undefined;
 
+    // Nest Alerts evaluator — runs in the explorer role (it owns most source
+    // tables and adds zero RPC — spec §2). Storage is Postgres-only by design:
+    // the rules/inbox tables ride schema-alerts.sql on the explorer store, so
+    // without EXPLORER_DB_BACKEND=postgres the subsystem stays off. Watermarks
+    // live in the Postgres explorer meta; the DEX live watermark is read from
+    // the always-SQLite meta (same process, read-only).
+    let alertsEvaluator: AlertsEvaluator | undefined;
+    let alertsPruner: AlertNotificationPruner | undefined;
+    if (runExplorer && config.alerts.enabled) {
+      if (this.pgDatabase) {
+        const alertsRepos = createPgAlertsRepositories(
+          this.pgDatabase,
+          config.alerts.cooldownFloorSec,
+        );
+        const alertsDispatcher = new ChannelDispatcher(
+          [
+            new InboxChannel(),
+            new EmailChannel(config.alerts, this.logger),
+            new SmsChannel(config.alerts, this.logger),
+          ],
+          this.logger,
+        );
+        alertsEvaluator = new AlertsEvaluator(
+          alertsRepos,
+          this.repositories.swaps,
+          this.repositories.pairs,
+          this.repositories.meta,
+          explorerRepos.tokenTransfers,
+          explorerRepos.nativeTransfers,
+          explorerRepos.meta,
+          alertsDispatcher,
+          config,
+          this.logger,
+        );
+        // Retention beside the evaluator (same gating): inbox age + per-owner
+        // caps and the dedup-table age cap, in chunked deletes (spec §3).
+        alertsPruner = new AlertNotificationPruner(
+          alertsRepos.notifications,
+          config.alerts.retentionDays,
+          config.alerts.retentionPerOwner,
+          this.logger,
+        );
+      } else {
+        this.logger.warn(
+          "ALERTS_ENABLED but EXPLORER_DB_BACKEND is not postgres — alerts evaluator disabled " +
+            "(the alerts tables live in the Postgres explorer store)",
+        );
+      }
+    }
+
     // Full-block explorer ingestion — its own process (or part of "all") so it
     // can track the sub-second block head without competing with the DEX poller.
     const explorerStartables: ILifecycle[] = runExplorer
@@ -744,6 +807,8 @@ export class Application {
           ...(this.receiptEnricher ? [this.receiptEnricher] : []),
           ...(this.addressBackfiller && this.coreIndexer ? [this.addressBackfiller] : []),
           ...(nftBackfiller ? [nftBackfiller] : []),
+          ...(alertsEvaluator ? [alertsEvaluator] : []),
+          ...(alertsPruner ? [alertsPruner] : []),
         ]
       : [];
 

@@ -120,6 +120,12 @@ export interface ISwapRepository {
   recent(limit: number, sinceTs?: number): Promise<Swap[]>;
   /** Most recent swaps involving a wallet as sender or recipient. */
   recentByWallet(wallet: string, limit: number): Promise<Swap[]>;
+  /**
+   * All swaps with block in the inclusive [fromBlock, toBlock] window, ordered
+   * block ASC, log_index ASC (the alerts evaluator's stream tail — bounded by
+   * ALERTS_BATCH_BLOCKS, served by idx_swaps_block).
+   */
+  listByBlockRange(fromBlock: number, toBlock: number): Promise<Swap[]>;
   /** OHLC candles for a pair at an interval (seconds), within [from,to]. */
   candles(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]>;
   /** Rolling-window stats per pair since a given timestamp. */

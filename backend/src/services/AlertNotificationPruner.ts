@@ -1,0 +1,121 @@
+import type { IAlertNotificationRepository } from "../database/repositories/PgAlertsRepositories";
+import type { ILifecycle, ILogger } from "../interfaces";
+
+/**
+ * Enforces alert-inbox retention (docs/nest-alerts-architecture.md §3): a hard
+ * age cap (`ALERTS_RETENTION_DAYS`) plus a newest-N-per-owner cap
+ * (`ALERTS_RETENTION_PER_OWNER`) on alert_notifications, and the same age cap
+ * on alert_fires_dedup — the dedup table grows with every tx-backed fire
+ * attempt and nothing else ever deletes its rows (rule deletion aside).
+ *
+ * Dropping an old dedup row is safe: the evaluator is forward-only, so the only
+ * window it can ever re-visit is the current in-flight one (crash before the
+ * watermark write) — minutes old at most, never anywhere near the retention
+ * horizon.
+ *
+ * SwapPruner pattern: rolling interval, chunked deletes that yield the event
+ * loop between bounded transactions, staggered first run, unref'd timers,
+ * `stop()` flips the running flag mid-drain.
+ */
+export class AlertNotificationPruner implements ILifecycle {
+  private readonly logger: ILogger;
+  private readonly intervalMs = 15 * 60_000; // every 15 minutes
+  // Rows deleted per bounded transaction. The inbox is orders of magnitude
+  // smaller than the swap table, so a modest chunk keeps each delete short
+  // while still draining any backlog across a few passes.
+  private readonly chunkSize = 5_000;
+  private running = false;
+  private pruning = false;
+  private timer: NodeJS.Timeout | undefined;
+
+  constructor(
+    private readonly notifications: IAlertNotificationRepository,
+    private readonly retentionDays: number,
+    private readonly retentionPerOwner: number,
+    logger: ILogger,
+  ) {
+    this.logger = logger.child("alert-pruner");
+  }
+
+  public async start(): Promise<void> {
+    if (this.retentionDays <= 0 && this.retentionPerOwner <= 0) {
+      this.logger.info("disabled (ALERTS_RETENTION_DAYS=0 and ALERTS_RETENTION_PER_OWNER=0)");
+      return;
+    }
+    this.running = true;
+    this.logger.info("started", {
+      retentionDays: this.retentionDays,
+      retentionPerOwner: this.retentionPerOwner,
+    });
+    this.timer = setInterval(() => void this.prune(), this.intervalMs);
+    this.timer.unref?.();
+    // Delay the first prune so it never competes with startup warm-up.
+    const first = setTimeout(() => void this.prune(), 5 * 60_000);
+    first.unref?.();
+  }
+
+  public async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private async prune(): Promise<void> {
+    if (!this.running || this.pruning) return;
+    this.pruning = true;
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      let byAge = 0;
+      let dedup = 0;
+      let byCap = 0;
+      if (this.retentionDays > 0) {
+        const cutoff = nowSec - this.retentionDays * 86_400;
+        byAge = await this.drain((chunk) => this.notifications.pruneByAgeChunk(cutoff, chunk));
+        // Dedup rows age out on the same horizon — see the class comment for
+        // why an old dedup row can never be needed again.
+        dedup = await this.drain((chunk) =>
+          this.notifications.pruneDedupByAgeChunk(cutoff, chunk),
+        );
+      }
+      if (this.retentionPerOwner > 0) {
+        byCap = await this.drain((chunk) =>
+          this.notifications.pruneByOwnerCapChunk(this.retentionPerOwner, chunk),
+        );
+      }
+      if (byAge + dedup + byCap > 0) {
+        this.logger.info("Pruned alert retention overflow", {
+          byAge,
+          byOwnerCap: byCap,
+          dedup,
+          retentionDays: this.retentionDays,
+          retentionPerOwner: this.retentionPerOwner,
+        });
+      }
+    } catch (err) {
+      this.logger.warn("Alert prune failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.pruning = false;
+    }
+  }
+
+  /**
+   * Drain one delete shape in bounded chunks, yielding the event loop between
+   * transactions so a backlog can never stall live work (SwapPruner pattern).
+   */
+  private async drain(deleteChunk: (chunkSize: number) => Promise<number>): Promise<number> {
+    let removed = 0;
+    for (;;) {
+      if (!this.running) break;
+      const n = await deleteChunk(this.chunkSize);
+      removed += n;
+      if (n < this.chunkSize) break;
+      // Release the write lock and let the event loop run other work.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return removed;
+  }
+}

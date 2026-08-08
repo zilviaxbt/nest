@@ -689,6 +689,15 @@ class PgTokenTransferRepository {
     );
     return rows.map(toTransfer);
   }
+  public async byBlockRange(fromBlock: number, toBlock: number): Promise<StoredTokenTransfer[]> {
+    // The alerts evaluator's stream tail: one bounded window per tick, oldest
+    // first so event order is chain order (idx_tt_block).
+    const { rows } = await this.exec.query<TransferRow>(
+      `SELECT * FROM token_transfers WHERE block_number BETWEEN $1 AND $2 ORDER BY block_number ASC, log_index ASC`,
+      [fromBlock, toBlock],
+    );
+    return rows.map(toTransfer);
+  }
   public async countByToken(token: string): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(
       `SELECT COUNT(*) AS c FROM token_transfers WHERE token=$1`,
@@ -1223,6 +1232,15 @@ class PgNativeTransferRepository {
          (SELECT * FROM native_transfers WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC LIMIT $3)
        ) u ORDER BY block_number DESC LIMIT $3`,
       [a, before, limit],
+    );
+    return rows.map(toNt);
+  }
+  public async byBlockRange(fromBlock: number, toBlock: number): Promise<StoredNativeTransfer[]> {
+    // The alerts evaluator's stream tail: one bounded window per tick, oldest
+    // first so event order is chain order (idx_nt_block).
+    const { rows } = await this.exec.query<NtRow>(
+      `SELECT * FROM native_transfers WHERE block_number BETWEEN $1 AND $2 ORDER BY block_number ASC`,
+      [fromBlock, toBlock],
     );
     return rows.map(toNt);
   }

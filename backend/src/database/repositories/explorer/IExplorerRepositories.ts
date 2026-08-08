@@ -121,6 +121,12 @@ export interface ITokenTransferRepository {
     beforeLogIndex?: number,
   ): Promise<StoredTokenTransfer[]>;
   byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredTokenTransfer[]>;
+  /**
+   * All transfers with block_number in the inclusive [fromBlock, toBlock]
+   * window, ordered block ASC, log_index ASC (the alerts evaluator's stream
+   * tail — bounded by ALERTS_BATCH_BLOCKS, served by idx_tt_block).
+   */
+  byBlockRange(fromBlock: number, toBlock: number): Promise<StoredTokenTransfer[]>;
   countByToken(token: string): Promise<number>;
   count(): Promise<number>;
   topHolders(token: string, limit: number): Promise<HolderBalance[]>;
@@ -219,6 +225,12 @@ export interface INativeTransferRepository {
   count(): Promise<number>;
   byTx(hash: string): Promise<StoredNativeTransfer | undefined>;
   byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredNativeTransfer[]>;
+  /**
+   * All transfers with block_number in the inclusive [fromBlock, toBlock]
+   * window, ordered block ASC (the alerts evaluator's stream tail — bounded by
+   * ALERTS_BATCH_BLOCKS, served by idx_nt_block).
+   */
+  byBlockRange(fromBlock: number, toBlock: number): Promise<StoredNativeTransfer[]>;
 }
 
 export interface IContractCreationRepository {

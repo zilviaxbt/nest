@@ -91,6 +91,11 @@ Tables per the external doc §2 with these changes:
    STREAM (each new swap carries price_usd), not snapshot diffs — token_listings has no
    price/mcap column (recon), and stream-driven crossing is tighter anyway. Mcap =
    price × tokens.total_supply (SupplyBackfiller feeds it) where needed.
+   Known edge — multi-pool interleaving: a token priced by several pools feeds ONE merged
+   swap stream, so when two pools sit on opposite sides of the threshold, interleaved
+   swaps can ping-pong the side and each transition legitimately fires. Accepted v1
+   behavior (no per-pool crossing state); the cooldown floor
+   (`ALERTS_COOLDOWN_FLOOR_SEC`) bounds the fire rate it can produce.
 6. **Cooldown** (`cooldown_sec`, default 60, floor config-driven) + **one-shot** rules
    disable themselves inside the fire transaction.
 7. **Owner rate cap.** Max fires per owner per minute (config; overflow drops with a
@@ -181,6 +186,9 @@ auth. Rule caps re-checked backend-side; the client is never believed.
 8. Digest folding deferred with push; inbox rows are always individual.
 9. `GET /api/alerts/preview` (would-have-fired) deferred past v1 slice.
 10. Timestamp convention resolved: unix seconds BIGINT everywhere.
+11. Rule cap semantics: `ALERTS_MAX_RULES_PER_OWNER` counts ALL of an owner's rules —
+    muted/disabled included. Muting never mints capacity (the create transaction's
+    COUNT(*) carries no `enabled` filter); freeing a slot means deleting a rule.
 
 ## 11. Build order
 

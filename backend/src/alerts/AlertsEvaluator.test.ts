@@ -1,0 +1,934 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  AlertFireOptions,
+  AlertFireResult,
+  IAlertsRepositories,
+} from "../database/repositories/PgAlertsRepositories";
+import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
+import { META_EXPLORER_LAST_BLOCK } from "../indexers/core";
+import type { ILogger } from "../interfaces";
+import type {
+  AlertNotification,
+  AlertRule,
+  AlertRuleState,
+  AppConfig,
+  NewAlertNotification,
+  Pair,
+  StoredNativeTransfer,
+  StoredTokenTransfer,
+  Swap,
+} from "../types";
+import {
+  AlertsEvaluator,
+  CONDITION_TOKEN_PRICE_CROSS,
+  CONDITION_TOKEN_WHALE_TRADE,
+  CONDITION_WALLET_ANY_TX,
+  FirePipeline,
+  META_ALERTS_HEARTBEAT,
+  META_ALERTS_LAG_PREFIX,
+  META_ALERTS_NATIVE_BLOCK,
+  META_ALERTS_SWAPS_BLOCK,
+  META_ALERTS_TRANSFERS_BLOCK,
+} from "./AlertsEvaluator";
+import { ChannelDispatcher } from "./channels";
+
+/**
+ * The alerts correctness core (docs/nest-alerts-architecture.md §4), pinned
+ * against in-memory fakes — no Postgres, no timers, `runOnce()` driven
+ * directly. The fake IAlertsRepositories reproduces the storage contract the
+ * Pg tests characterize (tx dedup, cooldown guard, one-shot self-disable), so
+ * these tests exercise the evaluator/pipeline BEHAVIOR on top of it:
+ *
+ *  §4.1 forward-only watermarks, clamped to the source meta watermark — never
+ *       table-max (AddressBackfiller writes ahead-of-watermark rows);
+ *  §4.3 per-rule created_block floor;
+ *  §4.2 (rule, tx_hash, log_index) dedup makes window re-evaluation idempotent;
+ *  §4.6 cooldown skips + one-shot disables inside the fire;
+ *  §4.5 crossings are transitions: arm silently, fire on side change only,
+ *       NULL metric keeps state;
+ *  §4.7 owner fires/min cap with the drop counter riding the next kept row;
+ *  §5   WALLET_ANY_TX / TOKEN_WHALE_TRADE matching (side + minUsd boundary).
+ */
+
+const OWNER = "0xOwner0000000000000000000000000000000001";
+const SENDER = "0xAaAa000000000000000000000000000000000002";
+const RECIPIENT = "0xBbBb000000000000000000000000000000000003";
+const WNATIVE = "0xWEth000000000000000000000000000000000009";
+const TOKEN = "0xt0ken0000000000000000000000000000000000a";
+const TOKEN2 = "0xt0ken0000000000000000000000000000000000c";
+const PAIR = "0xpair00000000000000000000000000000000000b";
+const PAIR2 = "0xpair00000000000000000000000000000000000d";
+
+// -------------------------------- builders ----------------------------------
+
+let ruleSeq = 0;
+function rule(over: Partial<AlertRule> = {}): AlertRule {
+  return {
+    id: ++ruleSeq,
+    owner: OWNER,
+    targetType: "WALLET",
+    target: SENDER.toLowerCase(),
+    condition: CONDITION_WALLET_ANY_TX,
+    params: {},
+    channels: ["INBOX"],
+    enabled: true,
+    oneShot: false,
+    // 0 isolates each pin from cooldown suppression; the cooldown tests set it.
+    cooldownSec: 0,
+    createdAt: 0,
+    updatedAt: 0,
+    createdBlock: 0,
+    lastFiredAt: null,
+    fireCount: 0,
+    ...over,
+  };
+}
+
+let txSeq = 0;
+function swap(over: Partial<Swap> & { block: number }): Swap {
+  const txHash = over.txHash ?? `0xtx${String(++txSeq).padStart(4, "0")}`;
+  return {
+    id: `${over.block}-${over.logIndex ?? 0}`,
+    pair: PAIR,
+    ts: 1_000,
+    logIndex: 0,
+    sender: SENDER,
+    recipient: RECIPIENT,
+    amount0In: "0",
+    amount1In: "0",
+    amount0Out: "0",
+    amount1Out: "0",
+    price: null,
+    priceUsd: null,
+    amountNative: null,
+    amountUsd: null,
+    ...over,
+    txHash,
+  };
+}
+
+function pairRow(over: Partial<Pair> = {}): Pair {
+  return {
+    address: PAIR,
+    token0: TOKEN,
+    token1: WNATIVE,
+    factory: "0xfactory",
+    createdBlock: 0,
+    reserve0: "0",
+    reserve1: "0",
+    version: "v2",
+    sqrtPriceX96: null,
+    feeTier: 3000,
+    lastBlock: 0,
+    lastTs: 0,
+    ...over,
+  };
+}
+
+function tokenTransfer(
+  over: Partial<StoredTokenTransfer> & { blockNumber: number },
+): StoredTokenTransfer {
+  return {
+    chainId: 1,
+    txHash: `0xtt${String(++txSeq).padStart(4, "0")}`,
+    logIndex: 0,
+    ts: 1_000,
+    token: TOKEN,
+    from: SENDER,
+    to: RECIPIENT,
+    amount: "1000",
+    decimals: 18,
+    symbol: "TOK",
+    name: "Token",
+    isMint: 0,
+    isBurn: 0,
+    ...over,
+  };
+}
+
+function nativeTransfer(
+  over: Partial<StoredNativeTransfer> & { blockNumber: number },
+): StoredNativeTransfer {
+  return {
+    txHash: `0xnt${String(++txSeq).padStart(4, "0")}`,
+    ts: 1_000,
+    from: SENDER,
+    to: RECIPIENT,
+    value: "1000000000000000000",
+    isInternal: 0,
+    ...over,
+  };
+}
+
+function noopLogger(): ILogger {
+  const leaf = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+  return { ...leaf, child: () => leaf } as never;
+}
+
+// --------------------------------- fakes ------------------------------------
+
+/**
+ * In-memory IAlertsRepositories honoring the fire() contract the Pg tests pin:
+ * dedup row first (consumed even when the fire is then suppressed), enabled +
+ * cooldown guard (`last_fired_at + cooldown_sec <= firedAt`), one-shot
+ * self-disable, and fire bookkeeping bumped only on an actual fire.
+ */
+function fakeAlerts(rules: AlertRule[]) {
+  const ruleById = new Map(rules.map((r) => [r.id, r]));
+  const notifications: AlertNotification[] = [];
+  const dedupKeys = new Set<string>();
+  const states = new Map<number, AlertRuleState>();
+  let nextNotificationId = 0;
+
+  const repos = {
+    rules: {
+      findEnabledByTargets: async (targets: string[], conditions: string[]) => {
+        const targetSet = new Set(targets.map((t) => t.toLowerCase()));
+        return [...ruleById.values()].filter(
+          (r) => r.enabled && targetSet.has(r.target) && conditions.includes(r.condition),
+        );
+      },
+      findEnabledGlobal: async () => [],
+    },
+    ruleState: {
+      get: async (ruleId: number) => states.get(ruleId),
+      upsert: async (state: AlertRuleState) => {
+        states.set(state.ruleId, { ...state });
+      },
+    },
+    notifications: {
+      fire: async (
+        ruleId: number,
+        notification: NewAlertNotification,
+        opts?: AlertFireOptions,
+      ): Promise<AlertFireResult> => {
+        if (opts?.txHash !== undefined) {
+          const key = `${ruleId}:${opts.txHash.toLowerCase()}:${opts.logIndex ?? 0}`;
+          if (dedupKeys.has(key)) return { fired: false, reason: "duplicate" };
+          dedupKeys.add(key);
+        }
+        const r = ruleById.get(ruleId);
+        if (
+          !r ||
+          !r.enabled ||
+          (r.lastFiredAt !== null && r.lastFiredAt + r.cooldownSec > notification.firedAt)
+        ) {
+          return { fired: false, reason: "suppressed" };
+        }
+        r.fireCount += 1;
+        r.lastFiredAt = notification.firedAt;
+        if (r.oneShot) r.enabled = false;
+        const id = ++nextNotificationId;
+        notifications.push({ ...notification, payload: { ...notification.payload }, id, read: false });
+        return { fired: true, notificationId: id };
+      },
+    },
+    contacts: {},
+  } as unknown as IAlertsRepositories;
+
+  return { repos, notifications, ruleById, states };
+}
+
+interface HarnessOptions {
+  rules?: AlertRule[];
+  swaps?: Swap[];
+  pairs?: Pair[];
+  tokenTransfers?: StoredTokenTransfer[];
+  nativeTransfers?: StoredNativeTransfer[];
+  dexLive?: number;
+  explorerLive?: number;
+  batchBlocks?: number;
+}
+
+function harness(opts: HarnessOptions = {}) {
+  const fakes = fakeAlerts(opts.rules ?? []);
+  const meta = new Map<string, number>();
+  const swapReads: Array<[number, number]> = [];
+  const swaps = [...(opts.swaps ?? [])];
+  const live = { dex: opts.dexLive, explorer: opts.explorerLive };
+  const pairsByAddr = new Map((opts.pairs ?? []).map((p) => [p.address.toLowerCase(), p]));
+  let failNextSwapRead = false;
+  let onSwapRead: (() => void) | undefined;
+
+  const evaluator = new AlertsEvaluator(
+    fakes.repos,
+    {
+      listByBlockRange: async (fromBlock: number, toBlock: number) => {
+        if (failNextSwapRead) {
+          failNextSwapRead = false;
+          throw new Error("swaps store unavailable");
+        }
+        onSwapRead?.();
+        swapReads.push([fromBlock, toBlock]);
+        return swaps
+          .filter((s) => s.block >= fromBlock && s.block <= toBlock)
+          .sort((a, b) => a.block - b.block || a.logIndex - b.logIndex);
+      },
+    } as never,
+    {
+      getMany: async (addresses: string[]) => {
+        const out = new Map<string, Pair>();
+        for (const address of addresses) {
+          const p = pairsByAddr.get(address.toLowerCase());
+          if (p) out.set(address, p);
+        }
+        return out;
+      },
+    } as never,
+    { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? live.dex : undefined) } as never,
+    {
+      byBlockRange: async (fromBlock: number, toBlock: number) =>
+        (opts.tokenTransfers ?? []).filter(
+          (t) => t.blockNumber >= fromBlock && t.blockNumber <= toBlock,
+        ),
+    } as never,
+    {
+      byBlockRange: async (fromBlock: number, toBlock: number) =>
+        (opts.nativeTransfers ?? []).filter(
+          (t) => t.blockNumber >= fromBlock && t.blockNumber <= toBlock,
+        ),
+    } as never,
+    {
+      getNumber: async (key: string) =>
+        key === META_EXPLORER_LAST_BLOCK ? live.explorer : meta.get(key),
+      setNumber: async (key: string, value: number) => {
+        meta.set(key, value);
+      },
+    } as never,
+    new ChannelDispatcher([], noopLogger()),
+    {
+      alerts: {
+        enabled: true,
+        maxRulesPerOwner: 30,
+        pollIntervalMs: 4_000,
+        batchBlocks: opts.batchBlocks ?? 600,
+        cooldownFloorSec: 10,
+        ownerFiresPerMin: 10,
+        retentionPerOwner: 500,
+        retentionDays: 30,
+        emailEnabled: false,
+        emailProviderUrl: undefined,
+        emailProviderKey: undefined,
+        smsEnabled: false,
+        smsProviderUrl: undefined,
+        smsProviderKey: undefined,
+      },
+      dex: { wrappedNative: WNATIVE },
+    } as AppConfig,
+    noopLogger(),
+  );
+
+  return {
+    ...fakes,
+    meta,
+    swaps,
+    swapReads,
+    setDexLive: (block: number) => {
+      live.dex = block;
+    },
+    failNextSwapRead: () => {
+      failNextSwapRead = true;
+    },
+    onSwapRead: (fn: () => void) => {
+      onSwapRead = fn;
+    },
+    stop: () => evaluator.stop(),
+    run: () => evaluator.runOnce(),
+  };
+}
+
+// ---------------------------------- tests -----------------------------------
+
+describe("AlertsEvaluator watermarks — forward-only (§4.1)", () => {
+  it("arms each stream at the source's CURRENT watermark on first sight, evaluating nothing", async () => {
+    // Rows exist behind (50) and AHEAD of (150) the live watermark — the
+    // AddressBackfiller shape. Neither may fire on the arming pass.
+    const h = harness({
+      rules: [rule()],
+      swaps: [swap({ block: 50 }), swap({ block: 150 })],
+      dexLive: 100,
+      explorerLive: 200,
+    });
+    await h.run();
+
+    expect(h.swapReads).toEqual([]);
+    expect(h.notifications).toEqual([]);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(100);
+    expect(h.meta.get(META_ALERTS_TRANSFERS_BLOCK)).toBe(200);
+    expect(h.meta.get(META_ALERTS_NATIVE_BLOCK)).toBe(200);
+  });
+
+  it("clamps the window ceiling to the source meta watermark, never table-max", async () => {
+    // Table-max is 150 (ahead-of-watermark backfill row) but the source
+    // watermark says 100 — there is nothing to evaluate yet.
+    const h = harness({ rules: [rule()], swaps: [swap({ block: 150 })], dexLive: 100 });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.swapReads).toEqual([]);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(100);
+
+    // The watermark passes 104: the window is [101, 104] — the row at 150
+    // stays unevaluated until the SOURCE says so.
+    h.setDexLive(104);
+    await h.run();
+
+    expect(h.swapReads).toEqual([[101, 104]]);
+    expect(h.notifications).toEqual([]);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(104);
+  });
+
+  it("advances at most batchBlocks per pass, moving the watermark only after the window evaluates", async () => {
+    const h = harness({
+      rules: [rule()],
+      swaps: [swap({ block: 105 }), swap({ block: 128 })],
+      dexLive: 135,
+      batchBlocks: 10,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+
+    await h.run();
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(110);
+    await h.run();
+    await h.run();
+    await h.run();
+    await h.run(); // fully caught up — no further read
+
+    expect(h.swapReads).toEqual([
+      [101, 110],
+      [111, 120],
+      [121, 130],
+      [131, 135],
+    ]);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(135);
+    expect(h.notifications.map((n) => n.blockNumber)).toEqual([105, 128]);
+  });
+
+  it("a failed stream leaves its watermark untouched and starves neither the other streams nor the heartbeat", async () => {
+    const h = harness({
+      rules: [rule()],
+      swaps: [swap({ block: 105 })],
+      tokenTransfers: [tokenTransfer({ blockNumber: 105 })],
+      dexLive: 110,
+      explorerLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    h.meta.set(META_ALERTS_TRANSFERS_BLOCK, 100);
+    h.meta.set(META_ALERTS_NATIVE_BLOCK, 100);
+
+    h.failNextSwapRead();
+    await h.run(); // resolves — the failure is contained to the swaps stream
+
+    // Swaps: watermark held for a clean retry, nothing fired, lag not guessed.
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(100);
+    expect(h.meta.get(`${META_ALERTS_LAG_PREFIX}swaps`)).toBeUndefined();
+    // The transfer streams still evaluated and the heartbeat still landed.
+    expect(h.notifications.map((n) => n.payload.stream)).toEqual(["token_transfers"]);
+    expect(h.meta.get(META_ALERTS_TRANSFERS_BLOCK)).toBe(110);
+    expect(h.meta.get(META_ALERTS_NATIVE_BLOCK)).toBe(110);
+    expect(h.meta.get(META_ALERTS_HEARTBEAT)).toBeDefined();
+
+    await h.run(); // retry evaluates the SAME swaps window
+    expect(h.swapReads).toEqual([[101, 110]]);
+    expect(h.notifications).toHaveLength(2);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(110);
+    expect(h.meta.get(`${META_ALERTS_LAG_PREFIX}swaps`)).toBe(0);
+  });
+
+  it("stop() mid-pass halts before the remaining streams and the heartbeat", async () => {
+    const h = harness({
+      rules: [rule()],
+      swaps: [swap({ block: 105 })],
+      tokenTransfers: [tokenTransfer({ blockNumber: 105 })],
+      dexLive: 110,
+      explorerLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    h.meta.set(META_ALERTS_TRANSFERS_BLOCK, 100);
+    h.onSwapRead(() => void h.stop()); // stop lands while the swaps window evaluates
+
+    await h.run();
+
+    // The in-flight swaps window completes (watermark ordering is untouched),
+    // but no further stream starts and the pass writes no heartbeat.
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(110);
+    expect(h.meta.get(META_ALERTS_TRANSFERS_BLOCK)).toBe(100);
+    expect(h.meta.get(META_ALERTS_HEARTBEAT)).toBeUndefined();
+  });
+
+  it("re-anchors down to a source watermark that regressed below ours instead of stalling", async () => {
+    // Wiped/re-pointed source store: forward-only RELATIVE TO THE SOURCE.
+    const h = harness({ rules: [rule()], swaps: [swap({ block: 105 })], dexLive: 40 });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.swapReads).toEqual([]);
+    expect(h.notifications).toEqual([]);
+    expect(h.meta.get(META_ALERTS_SWAPS_BLOCK)).toBe(40);
+  });
+});
+
+describe("per-rule created_block floor (§4.3)", () => {
+  it("never fires on a block before the rule existed", async () => {
+    const r = rule({ createdBlock: 105 });
+    const h = harness({
+      rules: [r],
+      swaps: [swap({ block: 103 }), swap({ block: 107 })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications.map((n) => n.blockNumber)).toEqual([107]);
+    expect(r.fireCount).toBe(1);
+  });
+
+  it("is enforced in the pipeline itself, at the exact boundary", async () => {
+    const r = rule({ createdBlock: 105 });
+    const fakes = fakeAlerts([r]);
+    const pipeline = new FirePipeline(
+      fakes.repos,
+      new ChannelDispatcher([], noopLogger()),
+      10,
+      noopLogger(),
+    );
+
+    expect(await pipeline.fire(r, { block: 104, firedAt: 1_000, payload: {} })).toBe(false);
+    expect(await pipeline.fire(r, { block: 105, firedAt: 1_000, payload: {} })).toBe(true);
+    expect(fakes.notifications).toHaveLength(1);
+  });
+});
+
+describe("(rule, tx, log) dedup (§4.2)", () => {
+  it("re-evaluating a window after a crash-before-advance cannot double-fire", async () => {
+    const r = rule();
+    const h = harness({
+      rules: [r],
+      // One tx, two swap logs — distinct events by design (per-log dedup keys).
+      swaps: [
+        swap({ block: 105, txHash: "0xsame", logIndex: 1 }),
+        swap({ block: 105, txHash: "0xsame", logIndex: 2 }),
+      ],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+    expect(h.notifications).toHaveLength(2);
+    expect(r.fireCount).toBe(2);
+
+    // Simulate the failure mode the watermark ordering allows: fires committed,
+    // watermark write lost. The replayed window must be fully absorbed.
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(2);
+    expect(r.fireCount).toBe(2);
+  });
+});
+
+describe("cooldown and one-shot (§4.6)", () => {
+  it("skips fires inside the cooldown and fires again at exactly the boundary", async () => {
+    const r = rule({ cooldownSec: 60 });
+    const h = harness({
+      rules: [r],
+      swaps: [
+        swap({ block: 101, ts: 1_000 }),
+        swap({ block: 102, ts: 1_030 }), // 1_000 + 60 > 1_030 — suppressed
+        swap({ block: 103, ts: 1_060 }), // 1_000 + 60 <= 1_060 — fires
+      ],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications.map((n) => n.firedAt)).toEqual([1_000, 1_060]);
+    expect(r.fireCount).toBe(2);
+  });
+
+  it("a one-shot rule disables itself with its first fire", async () => {
+    const r = rule({ oneShot: true });
+    const h = harness({
+      rules: [r],
+      swaps: [swap({ block: 101 }), swap({ block: 102 })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(r.enabled).toBe(false);
+    expect(r.fireCount).toBe(1);
+  });
+});
+
+describe("TOKEN_PRICE_CROSS transitions (§4.5)", () => {
+  const crossRule = (over: Partial<AlertRule> = {}) =>
+    rule({
+      targetType: "TOKEN",
+      target: TOKEN,
+      condition: CONDITION_TOKEN_PRICE_CROSS,
+      params: { threshold: 10 },
+      ...over,
+    });
+
+  it("arms silently on the first observation — state written, nothing fired", async () => {
+    const r = crossRule();
+    const h = harness({
+      rules: [r],
+      pairs: [pairRow()],
+      swaps: [swap({ block: 101, priceUsd: 15 })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toEqual([]);
+    expect(h.states.get(r.id)).toMatchObject({ lastSide: "above", lastValue: 15 });
+  });
+
+  it("fires on side changes only, tracking every transition within a window", async () => {
+    const r = crossRule();
+    const h = harness({
+      rules: [r],
+      pairs: [pairRow()],
+      swaps: [
+        swap({ block: 101, priceUsd: 15 }), // arms above
+        swap({ block: 102, priceUsd: 14 }), // same side — silent
+        swap({ block: 103, priceUsd: 8 }), // above→below — fires
+        swap({ block: 104, priceUsd: 9 }), // same side — silent
+        swap({ block: 105, priceUsd: 12 }), // below→above — fires
+      ],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications.map((n) => n.payload.crossedTo)).toEqual(["below", "above"]);
+    expect(h.states.get(r.id)).toMatchObject({ lastSide: "above", lastValue: 12 });
+  });
+
+  it("carries armed state across windows", async () => {
+    const r = crossRule();
+    const h = harness({
+      rules: [r],
+      pairs: [pairRow()],
+      swaps: [swap({ block: 105, priceUsd: 15 })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run(); // arms above, no fire
+    expect(h.notifications).toEqual([]);
+
+    h.swaps.push(swap({ block: 115, priceUsd: 8 }));
+    h.setDexLive(120);
+    await h.run();
+
+    expect(h.notifications.map((n) => n.payload.crossedTo)).toEqual(["below"]);
+  });
+
+  it("a NULL price keeps prior state — no fire, no state rewrite", async () => {
+    const r = crossRule();
+    const h = harness({
+      rules: [r],
+      pairs: [pairRow()],
+      swaps: [swap({ block: 105, priceUsd: null })],
+      dexLive: 110,
+    });
+    h.states.set(r.id, { ruleId: r.id, lastValue: 15, lastSide: "above", aux: null, updatedAt: 7 });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toEqual([]);
+    // updatedAt untouched proves the state row was not rewritten.
+    expect(h.states.get(r.id)).toEqual({
+      ruleId: r.id,
+      lastValue: 15,
+      lastSide: "above",
+      aux: null,
+      updatedAt: 7,
+    });
+  });
+
+  it("direction filters the fire but state still tracks the unreported cross", async () => {
+    const r = crossRule({ params: { threshold: 10, direction: "above" } });
+    const h = harness({
+      rules: [r],
+      pairs: [pairRow()],
+      swaps: [swap({ block: 105, priceUsd: 8 })],
+      dexLive: 110,
+    });
+    h.states.set(r.id, { ruleId: r.id, lastValue: 15, lastSide: "above", aux: null, updatedAt: 0 });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run(); // above→below: filtered by direction, but state must follow
+
+    expect(h.notifications).toEqual([]);
+    expect(h.states.get(r.id)).toMatchObject({ lastSide: "below" });
+
+    h.swaps.push(swap({ block: 115, priceUsd: 12 }));
+    h.setDexLive(120);
+    await h.run(); // below→above: matches the direction — fires
+
+    expect(h.notifications.map((n) => n.payload.crossedTo)).toEqual(["above"]);
+  });
+
+  it("prices the pair's BASE token only — watching the quote (wrapped native) sees nothing", async () => {
+    // PAIR2 has token0 = wrapped native, so its base is token1 (TOKEN2).
+    const quoteRule = crossRule({ target: WNATIVE.toLowerCase() });
+    const baseRule = crossRule({ target: TOKEN2 });
+    const h = harness({
+      rules: [quoteRule, baseRule],
+      pairs: [pairRow({ address: PAIR2, token0: WNATIVE, token1: TOKEN2 })],
+      swaps: [
+        swap({ block: 101, pair: PAIR2, priceUsd: 5 }),
+        swap({ block: 102, pair: PAIR2, priceUsd: 15 }),
+      ],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications.map((n) => n.ruleId)).toEqual([baseRule.id]);
+    expect(h.notifications[0].payload).toMatchObject({ token: TOKEN2, crossedTo: "above" });
+    expect(h.states.get(quoteRule.id)).toBeUndefined(); // never armed — swap price is not its price
+  });
+
+  it("the created_block floor gates ARMING too", async () => {
+    const r = crossRule({ createdBlock: 106 });
+    const h = harness({
+      rules: [r],
+      pairs: [pairRow()],
+      swaps: [swap({ block: 103, priceUsd: 15 }), swap({ block: 107, priceUsd: 8 })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    // Block 103 predates the rule: it must not arm, so 107 arms silently
+    // instead of reading as an above→below crossing.
+    expect(h.notifications).toEqual([]);
+    expect(h.states.get(r.id)).toMatchObject({ lastSide: "below", lastValue: 8 });
+  });
+});
+
+describe("owner fire cap (§4.7)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("caps fires per rolling minute; the drop count rides the next kept row's payload", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const r = rule();
+    const fakes = fakeAlerts([r]);
+    const pipeline = new FirePipeline(
+      fakes.repos,
+      new ChannelDispatcher([], noopLogger()),
+      2,
+      noopLogger(),
+    );
+    const fire = (tx: string, firedAt: number) =>
+      pipeline.fire(r, { block: 200, firedAt, txHash: tx, logIndex: 0, payload: { tx } });
+
+    expect(await fire("0xa", 1_000)).toBe(true);
+    expect(await fire("0xb", 1_001)).toBe(true);
+    expect(await fire("0xc", 1_002)).toBe(false); // capped — dropped, counted
+    expect(await fire("0xd", 1_003)).toBe(false);
+    expect(fakes.notifications).toHaveLength(2);
+    expect(fakes.notifications[1].payload.rateLimitDropped).toBeUndefined();
+
+    // The rolling window expires: the next kept row carries the drop count…
+    vi.setSystemTime(1_000_000 + 61_000);
+    expect(await fire("0xe", 1_070)).toBe(true);
+    expect(fakes.notifications[2].payload).toMatchObject({ tx: "0xe", rateLimitDropped: 2 });
+
+    // …exactly once.
+    expect(await fire("0xf", 1_071)).toBe(true);
+    expect(fakes.notifications[3].payload.rateLimitDropped).toBeUndefined();
+  });
+
+  it("sweep() clears an expired window's pending drop count with it (bounded memory)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const r = rule();
+    const fakes = fakeAlerts([r]);
+    const pipeline = new FirePipeline(
+      fakes.repos,
+      new ChannelDispatcher([], noopLogger()),
+      1,
+      noopLogger(),
+    );
+    const fire = (tx: string, firedAt: number) =>
+      pipeline.fire(r, { block: 200, firedAt, txHash: tx, logIndex: 0, payload: {} });
+
+    expect(await fire("0xa", 1_000)).toBe(true);
+    expect(await fire("0xb", 1_001)).toBe(false); // capped — dropped, counted
+
+    // The window expires and a sweep runs before any kept row could carry the
+    // count: the drop is forgotten alongside the window, never leaked.
+    vi.setSystemTime(1_000_000 + 61_000);
+    pipeline.sweep();
+    expect(await fire("0xc", 1_070)).toBe(true);
+    expect(fakes.notifications[1].payload.rateLimitDropped).toBeUndefined();
+  });
+});
+
+describe("WALLET_ANY_TX matching (§5)", () => {
+  it("matches sender AND recipient on the swaps stream, case-insensitively", async () => {
+    const senderRule = rule();
+    const recipientRule = rule({ target: RECIPIENT.toLowerCase() });
+    const h = harness({
+      rules: [senderRule, recipientRule],
+      swaps: [swap({ block: 105 })], // row addresses stay checksummed
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(2);
+    const byRule = new Map(h.notifications.map((n) => [n.ruleId, n.payload]));
+    expect(byRule.get(senderRule.id)).toMatchObject({
+      stream: "swaps",
+      wallet: SENDER.toLowerCase(),
+      direction: "sender",
+    });
+    expect(byRule.get(recipientRule.id)).toMatchObject({
+      wallet: RECIPIENT.toLowerCase(),
+      direction: "recipient",
+    });
+  });
+
+  it("a self-transfer (sender == recipient) fires once, not twice", async () => {
+    const h = harness({
+      rules: [rule()],
+      swaps: [swap({ block: 105, recipient: SENDER })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+  });
+
+  it("matches token_transfers with in/out direction", async () => {
+    const outRule = rule();
+    const inRule = rule({ target: RECIPIENT.toLowerCase() });
+    const h = harness({
+      rules: [outRule, inRule],
+      tokenTransfers: [tokenTransfer({ blockNumber: 105 })],
+      explorerLive: 110,
+    });
+    h.meta.set(META_ALERTS_TRANSFERS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(2);
+    const byRule = new Map(h.notifications.map((n) => [n.ruleId, n.payload]));
+    expect(byRule.get(outRule.id)).toMatchObject({
+      stream: "token_transfers",
+      direction: "out",
+      token: TOKEN,
+    });
+    expect(byRule.get(inRule.id)).toMatchObject({ direction: "in" });
+    expect(h.meta.get(META_ALERTS_TRANSFERS_BLOCK)).toBe(110);
+  });
+
+  it("matches native_transfers, deduped by tx alone (log_index defaults to 0)", async () => {
+    const r = rule();
+    const h = harness({
+      rules: [r],
+      nativeTransfers: [nativeTransfer({ blockNumber: 105 })],
+      explorerLive: 110,
+    });
+    h.meta.set(META_ALERTS_NATIVE_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({
+      stream: "native_transfers",
+      direction: "out",
+    });
+
+    // Replay the window: the whole-tx dedup key absorbs it.
+    h.meta.set(META_ALERTS_NATIVE_BLOCK, 100);
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+  });
+});
+
+describe("TOKEN_WHALE_TRADE matching (§5)", () => {
+  const whaleRule = (over: Partial<AlertRule> = {}) =>
+    rule({
+      targetType: "TOKEN",
+      target: TOKEN,
+      condition: CONDITION_TOKEN_WHALE_TRADE,
+      params: { minUsd: 1_000 },
+      ...over,
+    });
+  // TOKEN is token0, so token0 leaving the pool is a buy of the watched token.
+  const buySwap = (over: Partial<Swap> & { block: number }) =>
+    swap({ amount0Out: "5", amount1In: "1", ...over });
+
+  it("fires at exactly minUsd and stays silent below it or on a NULL amount", async () => {
+    const h = harness({
+      rules: [whaleRule()],
+      pairs: [pairRow()],
+      swaps: [
+        buySwap({ block: 101, amountUsd: 999.99 }),
+        buySwap({ block: 102, amountUsd: 1_000 }), // boundary is inclusive
+        buySwap({ block: 103, amountUsd: null }),
+      ],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({
+      stream: "swaps",
+      token: TOKEN,
+      side: "buy",
+      amountUsd: 1_000,
+    });
+  });
+
+  it("side is relative to the watched token — one swap is a buy of one side and a sell of the other", async () => {
+    const buyRule = whaleRule({ params: { minUsd: 1_000, side: "buy" } });
+    const sellRule = whaleRule({ params: { minUsd: 1_000, side: "sell" } });
+    // Watching the OTHER side of the same pair: token0 out means token1 flowed
+    // INTO the pool, i.e. a sell of token1.
+    const quoteSellRule = whaleRule({
+      target: WNATIVE.toLowerCase(),
+      params: { minUsd: 1_000, side: "sell" },
+    });
+    const h = harness({
+      rules: [buyRule, sellRule, quoteSellRule],
+      pairs: [pairRow()],
+      swaps: [buySwap({ block: 105, amountUsd: 5_000 })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    const byRule = new Map(h.notifications.map((n) => [n.ruleId, n.payload]));
+    expect(byRule.has(sellRule.id)).toBe(false); // buy of token0 ≠ its sell filter
+    expect(byRule.get(buyRule.id)).toMatchObject({ token: TOKEN, side: "buy" });
+    expect(byRule.get(quoteSellRule.id)).toMatchObject({
+      token: WNATIVE.toLowerCase(),
+      side: "sell",
+    });
+  });
+
+  it("skips a rule with malformed minUsd instead of guessing a threshold", async () => {
+    // Number(undefined) is NaN — a guessed 0 would fire on every swap.
+    const h = harness({
+      rules: [whaleRule({ params: {} })],
+      pairs: [pairRow()],
+      swaps: [buySwap({ block: 105, amountUsd: 1_000_000_000 })],
+      dexLive: 110,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toEqual([]);
+  });
+});

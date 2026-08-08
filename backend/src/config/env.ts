@@ -253,6 +253,7 @@ export function loadConfig(): LoadConfigResult {
       stablecoins: parseAddressList("STABLECOIN_ADDRESSES"),
       minLiquidityNative: Math.max(0, parseFloatEnv("MIN_LIQUIDITY_NATIVE", 0.001)),
       minMarketCapLiquidityUsd: Math.max(0, parseFloatEnv("MIN_MARKET_CAP_LIQUIDITY_USD", 1000)),
+      maxMarketCapUsd: Math.max(0, parseFloatEnv("MAX_MARKET_CAP_USD", 1e15)),
       // Default to WETH-only listings; if a whitelist is provided use it, else
       // fall back to the wrapped native token.
       listedQuotes: (() => {
@@ -312,6 +313,24 @@ export function loadConfig(): LoadConfigResult {
       dbBackend: parseExplorerBackend(),
       databaseUrl: process.env.EXPLORER_DATABASE_URL?.trim() || undefined,
     },
+    alerts: {
+      enabled: parseBoolean("ALERTS_ENABLED", true),
+      maxRulesPerOwner: Math.max(1, parseInteger("ALERTS_MAX_RULES_PER_OWNER", 30)),
+      // Min-clamped: the evaluator tails watermarks with zero RPC, but each tick
+      // still scans indexed rows — never let it spin tighter than 1s.
+      pollIntervalMs: Math.max(1000, parseInteger("ALERTS_POLL_MS", 4000)),
+      batchBlocks: Math.max(1, parseInteger("ALERTS_BATCH_BLOCKS", 600)),
+      cooldownFloorSec: Math.max(0, parseInteger("ALERTS_COOLDOWN_FLOOR_SEC", 10)),
+      ownerFiresPerMin: Math.max(1, parseInteger("ALERTS_OWNER_FIRES_PER_MIN", 10)),
+      retentionPerOwner: Math.max(0, parseInteger("ALERTS_RETENTION_PER_OWNER", 500)),
+      retentionDays: Math.max(0, parseInteger("ALERTS_RETENTION_DAYS", 30)),
+      emailEnabled: parseBoolean("ALERTS_EMAIL_ENABLED", false),
+      emailProviderUrl: optionalString("ALERTS_EMAIL_PROVIDER_URL"),
+      emailProviderKey: optionalString("ALERTS_EMAIL_PROVIDER_KEY"),
+      smsEnabled: parseBoolean("ALERTS_SMS_ENABLED", false),
+      smsProviderUrl: optionalString("ALERTS_SMS_PROVIDER_URL"),
+      smsProviderKey: optionalString("ALERTS_SMS_PROVIDER_KEY"),
+    },
   };
 
   if (config.monitor.enabled && config.monitor.port === config.port) {
@@ -326,6 +345,22 @@ export function loadConfig(): LoadConfigResult {
     warnings.push(
       `MONITOR_HOST is "${config.monitor.host}" (not loopback) but MONITOR_INGEST_TOKEN is unset — ` +
         "the swap-events ingest endpoint would accept unauthenticated writes. Set a token.",
+    );
+  }
+
+  // A channel switched on without credentials cannot deliver; the dispatcher
+  // treats it as disabled rather than guessing (the no-treasury⇒NO_FEE pattern),
+  // so surface the misconfiguration at boot instead of silently dropping sends.
+  if (config.alerts.emailEnabled && (!config.alerts.emailProviderUrl || !config.alerts.emailProviderKey)) {
+    warnings.push(
+      "ALERTS_EMAIL_ENABLED is set but ALERTS_EMAIL_PROVIDER_URL/ALERTS_EMAIL_PROVIDER_KEY are not — " +
+        "the email channel will report disabled and deliver nothing.",
+    );
+  }
+  if (config.alerts.smsEnabled && (!config.alerts.smsProviderUrl || !config.alerts.smsProviderKey)) {
+    warnings.push(
+      "ALERTS_SMS_ENABLED is set but ALERTS_SMS_PROVIDER_URL/ALERTS_SMS_PROVIDER_KEY are not — " +
+        "the SMS channel will report disabled and deliver nothing.",
     );
   }
 

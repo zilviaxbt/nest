@@ -181,6 +181,18 @@ export interface DexConfig {
    */
   readonly minMarketCapLiquidityUsd: number;
   /**
+   * Ceiling above which a reported market cap is treated as unrepresentable and
+   * suppressed. The liquidity floor above catches empty pools, but not a token
+   * that honestly declares an absurd supply: ETHZILLA has `decimals() = 0` and
+   * `totalSupply() = 6.9e76` (~60% of max uint256), which against a real, funded
+   * pool yields an arithmetically-correct FDV of ~$3.8e50. Left alone it sorts
+   * above every genuine token on the screener's default market-cap ordering.
+   * The default of 1e15 sits far above any real asset — total global wealth is
+   * on the order of $500 trillion — so nothing legitimate is suppressed. Set to
+   * 0 to disable the ceiling.
+   */
+  readonly maxMarketCapUsd: number;
+  /**
    * Quote tokens allowed to appear in screener listings (lowercased). Defaults
    * to just the wrapped native token, so only TOKEN/WETH markets are listed.
    * Pricing still routes through any pool regardless of this whitelist.
@@ -283,6 +295,40 @@ export interface ExplorerConfig {
   readonly databaseUrl: string | undefined;
 }
 
+/**
+ * Backend alerts subsystem (rules + evaluator + inbox). The evaluator runs in
+ * the explorer role; every knob is env-tunable so the owner can retune cadence,
+ * caps and retention without code changes. Email/SMS are config-gated stubs
+ * until a provider exists — absent credentials mean the channel reports
+ * disabled and the dispatcher skips it without error.
+ */
+export interface AlertsConfig {
+  /** Master kill switch for the evaluator + fire pipeline. */
+  readonly enabled: boolean;
+  /** Max alert rules per owner wallet — enforced in the create transaction. */
+  readonly maxRulesPerOwner: number;
+  /** Evaluator poll cadence (ms) for tailing the indexed-table watermarks. */
+  readonly pollIntervalMs: number;
+  /** Max blocks evaluated per stream per tick (bounds one window's row scan). */
+  readonly batchBlocks: number;
+  /** Floor for alert_rules.cooldown_sec — user values below this are clamped. */
+  readonly cooldownFloorSec: number;
+  /** Max fires per owner per minute; overflow drops with a counter in the payload. */
+  readonly ownerFiresPerMin: number;
+  /** Newest notifications kept per owner by the pruner. 0 disables the cap. */
+  readonly retentionPerOwner: number;
+  /** Days of notifications kept regardless of owner cap. 0 disables the age cap. */
+  readonly retentionDays: number;
+  /** Email channel switch — requires provider URL + key to actually deliver. */
+  readonly emailEnabled: boolean;
+  readonly emailProviderUrl: string | undefined;
+  readonly emailProviderKey: string | undefined;
+  /** SMS channel switch — requires provider URL + key to actually deliver. */
+  readonly smsEnabled: boolean;
+  readonly smsProviderUrl: string | undefined;
+  readonly smsProviderKey: string | undefined;
+}
+
 export interface AppConfig {
   /** Which subsystems this process runs (indexer / api / all). See `NestRole`. */
   readonly role: NestRole;
@@ -336,4 +382,6 @@ export interface AppConfig {
   readonly reconnect: ReconnectConfig;
   /** Nest Explorer + shared normalized-data pipeline. */
   readonly explorer: ExplorerConfig;
+  /** Backend alerts subsystem (rules + evaluator + inbox + channel stubs). */
+  readonly alerts: AlertsConfig;
 }

@@ -50,6 +50,7 @@ export class SwapRepository {
   private readonly recentStmt: Statement;
   private readonly recentSinceStmt: Statement;
   private readonly recentByWalletStmt: Statement;
+  private readonly byBlockRangeStmt: Statement;
   private readonly candlesStmt: Statement;
   private readonly windowStmt: Statement;
   private readonly countStmt: Statement;
@@ -95,6 +96,11 @@ export class SwapRepository {
       ORDER BY ts DESC, log_index DESC
       LIMIT ?
     `);
+    // The alerts evaluator's stream tail: one bounded window per tick, oldest
+    // first so transition conditions see swaps in chain order (idx_swaps_block).
+    this.byBlockRangeStmt = db.prepare(
+      `SELECT * FROM swaps WHERE block BETWEEN ? AND ? ORDER BY block ASC, log_index ASC`,
+    );
 
     // Integer bucket: bound @interval is REAL in SQLite, so (ts/@interval)*@interval
     // does not floor — each swap gets its own bucket. Use modulo instead.
@@ -282,6 +288,11 @@ export class SwapRepository {
     const w = wallet.toLowerCase();
     const lim = Math.max(1, Math.min(limit, 1000));
     return (this.recentByWalletStmt.all(w, lim, w, lim, lim) as SwapRow[]).map(toSwap);
+  }
+
+  /** Swaps in the inclusive [fromBlock, toBlock] window, chain order. */
+  public listByBlockRange(fromBlock: number, toBlock: number): Swap[] {
+    return (this.byBlockRangeStmt.all(fromBlock, toBlock) as SwapRow[]).map(toSwap);
   }
 
   public candles(pair: string, intervalSec: number, from: number, to: number): Candle[] {

@@ -29,6 +29,7 @@ export class NativeTransferRepository {
   private readonly insertStmt: Statement;
   private readonly byTxStmt: Statement;
   private readonly byAddressStmt: Statement;
+  private readonly byBlockRangeStmt: Statement;
   private readonly countStmt: Statement;
   private readonly insertManyTx: (rows: StoredNativeTransfer[]) => void;
 
@@ -44,6 +45,13 @@ export class NativeTransferRepository {
       SELECT * FROM native_transfers
       WHERE (from_addr = @a OR to_addr = @a) AND block_number < @before
       ORDER BY block_number DESC LIMIT @limit
+    `);
+    // The alerts evaluator's stream tail: one bounded window per tick, oldest
+    // first so event order is chain order.
+    this.byBlockRangeStmt = db.prepare(`
+      SELECT * FROM native_transfers
+      WHERE block_number BETWEEN @from AND @to
+      ORDER BY block_number ASC
     `);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM native_transfers`);
     this.insertManyTx = db.transaction((rows: StoredNativeTransfer[]) => {
@@ -68,5 +76,10 @@ export class NativeTransferRepository {
     return (
       this.byAddressStmt.all({ a: address.toLowerCase(), before: beforeBlock, limit }) as NtRow[]
     ).map(toNt);
+  }
+
+  /** Transfers in the inclusive [fromBlock, toBlock] window, chain order. */
+  public byBlockRange(fromBlock: number, toBlock: number): StoredNativeTransfer[] {
+    return (this.byBlockRangeStmt.all({ from: fromBlock, to: toBlock }) as NtRow[]).map(toNt);
   }
 }
