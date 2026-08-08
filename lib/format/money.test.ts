@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { NUMERIC_CASES, type NumericCaseLabel } from "./cases";
+import { COMPACT_CEILING } from "./number";
 import {
   formatUsdCents,
   formatUsdCentsFloor,
@@ -344,6 +345,42 @@ characterize("formatUsdCentsFloor", formatUsdCentsFloor, {
   numericString: "$1,234.57",
   emptyString: "—",
   garbageString: "—",
+});
+
+/**
+ * Magnitude guard. `toFixed` switches to exponential notation at 1e21, so a
+ * value of ~1e50 rendered as the literal string "$3.79e+41B" — real screener
+ * output for ETHZILLA, whose `totalSupply` is 6.9e76 at 0 decimals. No compact
+ * formatter may emit an exponent, at any magnitude.
+ */
+describe("compact USD at extreme magnitude", () => {
+  const compact = [
+    ["formatUsdCompact", formatUsdCompact],
+    ["formatUsdCompactCents", formatUsdCompactCents],
+    ["formatUsdCompactMicro", formatUsdCompactMicro],
+    ["formatUsdCompactPlain", formatUsdCompactPlain],
+  ] as const;
+
+  it("compacts trillions", () => {
+    expect(formatUsdCompact(1.5e12)).toBe("$1.50T");
+    expect(formatUsdCompact(9.9999e14)).toBe("$999.99T");
+    expect(formatUsdCompact(-1.5e12)).toBe("-$1.50T");
+  });
+
+  it("clamps at the ceiling rather than compacting", () => {
+    expect(formatUsdCompact(COMPACT_CEILING)).toBe(">$999T");
+    // ETHZILLA's FDV as the backend actually reported it.
+    expect(formatUsdCompact(3.7934247385377504e50)).toBe(">$999T");
+    expect(formatUsdCompact(-3.79e50)).toBe("<-$999T");
+  });
+
+  it("never emits an exponent", () => {
+    for (const [name, fn] of compact) {
+      for (const v of [1e15, 1e21, 3.79e50, -3.79e50, Number.MAX_VALUE]) {
+        expect(fn(v), `${name}(${v})`).not.toMatch(/e[+-]/i);
+      }
+    }
+  });
 });
 
 describe("locale is pinned", () => {

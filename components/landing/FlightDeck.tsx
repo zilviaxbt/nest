@@ -74,7 +74,7 @@ export function FlightDeck() {
     <section className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
       <SectionKicker num="03" title="STATIONS" />
       <h2 className="mt-3 max-w-2xl text-3xl font-bold tracking-tight text-foreground sm:text-4xl">
-        Six instruments. One panel.
+        Endless Instruments. One tab.
       </h2>
 
       <div className="mt-10 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">

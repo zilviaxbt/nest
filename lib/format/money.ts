@@ -19,7 +19,7 @@
  *    could.
  */
 
-import { EM_DASH, toFiniteNumber } from "./number";
+import { COMPACT_CEILING, EM_DASH, compactCeilingLabel, toFiniteNumber } from "./number";
 
 const LOCALE = "en-US";
 
@@ -32,8 +32,9 @@ export type UsdCompactOptions = {
 type UsdTail = (abs: number) => string;
 
 /**
- * Shared B/M/K compaction. Negatives are signed ("-$1.5K"); the tail decides how
- * the sub-1000 remainder reads.
+ * Shared T/B/M/K compaction. Negatives are signed ("-$1.5K"); the tail decides
+ * how the sub-1000 remainder reads. Anything past `COMPACT_CEILING` clamps to
+ * ">$999T" rather than compacting — see that constant for why.
  */
 function compactUsd(
   value: string | number | null | undefined,
@@ -46,6 +47,8 @@ function compactUsd(
   if (n === 0) return zeroIsEmpty ? empty : tail(0);
   const sign = n < 0 ? "-" : "";
   const abs = Math.abs(n);
+  if (abs >= COMPACT_CEILING) return compactCeilingLabel(n < 0, true);
+  if (abs >= 1e12) return `${sign}$${(abs / 1e12).toFixed(2)}T`;
   if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
   if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
   if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;

@@ -4,10 +4,11 @@ import { DENSITIES, setDensity } from "@/lib/density";
 import { useDensity } from "@/lib/hooks/useDensity";
 
 /**
- * Page-header density control (docs/AURORA.md → Navigation shell / Component
- * grammar): a control-level segmented control wired to lib/density.ts.
- * Switching stamps `<html data-density>` + persists to localStorage; tables
- * re-skin live through the `--row-h`/`--table-fs` CSS vars.
+ * Table-density segmented control wired to lib/density.ts, hosted in the
+ * header's App settings panel (AppSettingsPanel) and on detail surfaces
+ * that render their own strip. Switching stamps `<html data-density>` +
+ * persists to localStorage; tables re-skin live through the
+ * `--row-h`/`--table-fs` CSS vars.
  *
  * Hidden below `sm` — mobile forces Dense (the globals.css media override),
  * so the control would be a fake affordance there ("every control is real

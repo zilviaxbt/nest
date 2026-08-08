@@ -17,6 +17,8 @@ type PairListProps = {
   displayLimit?: number;
   /** Denser table for embedded previews — see PairTable's `compact`. */
   compact?: boolean;
+  /** Adds the Chart + Trade columns — see PairTable's `showActions`. */
+  showActions?: boolean;
   /** Default screener view — rollup shows one row per token. */
   defaultView?: ViewMode;
   /** Hide the tokens/pools toggle (e.g. on dedicated pairs page). */
@@ -59,6 +61,7 @@ export function PairList({
   showSort = false,
   displayLimit,
   compact = false,
+  showActions = false,
   defaultView = "rollup",
   showViewToggle = true,
   externalPools,
@@ -233,6 +236,7 @@ export function PairList({
         onSortChange={setSortBy}
         compact={compact}
         rollupMode={rollupMode}
+        showActions={showActions}
       />
     </div>
   );

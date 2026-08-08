@@ -7,8 +7,6 @@ import Image from "next/image";
 import Link from "next/link";
 import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
 import { ShareCardDialog } from "@/components/pair/ShareCardDialog";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 import {
   formatDeltaAmount,
   formatTimeAgo,
@@ -864,17 +862,6 @@ export function PairDetailClient({
       data-surface={!embedded && !compact ? "solid" : undefined}
       style={{ "--token-accent": tokenAccent } as CSSProperties}
     >
-      {!embedded && (
-        /* Page-header grammar: mono breadcrumb, page-scoped controls right.
-           The pair action chips live on the masthead's wrapping title row
-           instead — the 40px strip never has to wrap. Embedded token pages
-           render their own strip (MARKETS / SYMBOL), so this one is
-           standalone-only. */
-        <PageHeader breadcrumb={["Markets", `${symbol0} / ${symbol1}`]}>
-          <DensityToggle />
-        </PageHeader>
-      )}
-
       {(!embedded || showPairControls) && (
         <>
           {/* Masthead — identity left (avatars, underlined base symbol, mono

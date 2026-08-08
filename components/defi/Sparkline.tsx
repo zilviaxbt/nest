@@ -7,6 +7,53 @@ const cache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<number[]>>();
 const TTL_MS = 60_000;
 
+/**
+ * Cap on simultaneous candle requests.
+ *
+ * A table of sparklines mounts every row at once — /defi enables 24 — and
+ * `/api/candles` is rate limited per IP per minute. Firing the whole table in
+ * one burst spent most of that budget on a single paint, so a reload or a tab
+ * switch pushed the rest into 429s and the column went blank. Queueing here
+ * costs a little latency on the last rows and keeps the page inside its budget.
+ */
+const MAX_CONCURRENT = 4;
+let active = 0;
+const waiting: Array<() => void> = [];
+
+function acquireSlot(): Promise<void> {
+  if (active < MAX_CONCURRENT) {
+    active += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    waiting.push(() => {
+      active += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseSlot(): void {
+  active -= 1;
+  waiting.shift()?.();
+}
+
+function pointsFrom(data: unknown): number[] {
+  const rows = Array.isArray(data)
+    ? data
+    : Array.isArray((data as { candles?: unknown })?.candles)
+      ? (data as { candles: unknown[] }).candles
+      : [];
+  const points: number[] = [];
+  for (const c of rows) {
+    const close = Number(
+      (c as { close?: number; c?: number }).close ?? (c as { c?: number }).c
+    );
+    if (Number.isFinite(close) && close > 0) points.push(close);
+  }
+  return points;
+}
+
 async function fetchSparkPoints(poolId: string): Promise<number[]> {
   const key = poolId.toLowerCase();
   const hit = cache.get(key);
@@ -14,32 +61,26 @@ async function fetchSparkPoints(poolId: string): Promise<number[]> {
   const existing = inflight.get(key);
   if (existing) return existing;
 
-  const p = fetch(
-    `/api/candles?pool=${encodeURIComponent(poolId)}&interval=1h&limit=24`
-  )
-    .then((r) => (r.ok ? r.json() : []))
-    .then((data: unknown) => {
-      const rows = Array.isArray(data)
-        ? data
-        : Array.isArray((data as { candles?: unknown })?.candles)
-          ? (data as { candles: unknown[] }).candles
-          : [];
-      const points: number[] = [];
-      for (const c of rows) {
-        const close = Number(
-          (c as { close?: number; c?: number }).close ??
-            (c as { c?: number }).c
-        );
-        if (Number.isFinite(close) && close > 0) points.push(close);
-      }
+  const p = (async (): Promise<number[]> => {
+    await acquireSlot();
+    try {
+      const r = await fetch(
+        `/api/candles?pool=${encodeURIComponent(poolId)}&interval=1h&limit=24`
+      );
+      // Only a real answer is worth remembering. Caching a 429 or a network
+      // blip used to pin the empty placeholder in place for the full TTL, long
+      // after the endpoint would have served the data.
+      if (!r.ok) return [];
+      const points = pointsFrom(await r.json());
       cache.set(key, { at: Date.now(), points });
       return points;
-    })
-    .catch(() => {
-      cache.set(key, { at: Date.now(), points: [] });
-      return [] as number[];
-    })
-    .finally(() => inflight.delete(key));
+    } catch {
+      return [];
+    } finally {
+      releaseSlot();
+      inflight.delete(key);
+    }
+  })();
 
   inflight.set(key, p);
   return p;

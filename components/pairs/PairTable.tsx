@@ -51,6 +51,11 @@ import { shouldReversePair } from "@/lib/pair-reverse";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { useLiveTrades, liveTradeKey } from "@/lib/hooks/useLiveTrades";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
+import { Sparkline } from "@/components/defi/Sparkline";
+import { WhenVisible } from "@/components/home/WhenVisible";
+import { btnRowAdd, btnSecondary } from "@/components/ui/button-recipes";
+import { WETH_ADDRESS } from "@/lib/liquidity/constants";
+import { ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
 
 const explorerBase =
   EXPLORER_BASE;
@@ -86,6 +91,13 @@ export function poolFavoriteKey(pool: Pool, rollupMode: boolean): string {
 /** Numbers never skeleton — a muted em dash holds the cell until data lands. */
 function Dash() {
   return <span className="text-muted-foreground/50">{EM_DASH}</span>;
+}
+
+/** Holds a chart cell's geometry until the row scrolls in — matches Sparkline's
+ *  own empty state exactly, so nothing shifts when the line arrives. Shared with
+ *  the DeFi pools table so both chart columns idle identically. */
+export function SparkPlaceholder() {
+  return <div className="rounded bg-muted/30" style={{ width: 80, height: 20 }} aria-hidden />;
 }
 
 function TokenIcon({
@@ -190,7 +202,24 @@ type PairTableProps = {
   compact?: boolean;
   /** One row per token — links go to /token, pool column shows pool count. */
   rollupMode?: boolean;
+  /**
+   * Adds the Chart + Trade columns that the DeFi pools table carries — a 1D
+   * sparkline and the Swap/Add row actions. Opt-in because the narrow consumers
+   * (search results, the My Nest board, compact strips) have no room for them.
+   * Ignored when `compact`.
+   */
+  showActions?: boolean;
 };
+
+/** Swap deep link — mirrors DefiClient.swapHref so both tables land alike. */
+function swapHref(tokenAddress: string): string {
+  const isWeth = tokenAddress.toLowerCase() === WETH_ADDRESS.toLowerCase();
+  const q = new URLSearchParams({
+    chainId: String(ROBINHOOD_CHAIN_ID),
+    tokenOut: isWeth ? "0x0000000000000000000000000000000000000000" : tokenAddress,
+  });
+  return `/swap?${q.toString()}`;
+}
 
 /** Plain (non-sortable) header cell — .terminal-title furniture. */
 function Th({
@@ -314,7 +343,9 @@ export function PairTable({
   onSortChange,
   compact = false,
   rollupMode = false,
+  showActions = false,
 }: PairTableProps) {
+  const withActions = showActions && !compact;
   const router = useRouter();
   const [launchpadStatus, setLaunchpadStatus] = useState<Record<string, string>>({});
   const { favorites, toggleFavorite } = useFavorites();
@@ -456,6 +487,12 @@ export function PairTable({
             {!compact && (
               <ColHeader label="TVL" sortKey="tvl" current={sortBy} onSort={onSortChange} compact={compact} />
             )}
+            {withActions && (
+              <>
+                <Th align="right">Chart</Th>
+                <Th align="right">Trade</Th>
+              </>
+            )}
           </tr>
         </thead>
         <tbody className="divide-y divide-border">
@@ -539,6 +576,14 @@ export function PairTable({
             const onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
 
             const flashing = flashPools.has(pool.pool_name);
+
+            // Row actions (Chart/Trade). A rollup row's chart and liquidity
+            // target is its deepest pool; a pool row is already one.
+            const actionPool = (isRollup ? poolExt.primary_pool : null) ?? meta.address;
+            const sparkPoolId = actionPool ?? pool.pool_name;
+            const swapTarget = /^0x[a-fA-F0-9]{40}$/.test(tokenAddress)
+              ? tokenAddress
+              : null;
 
             // Whole-row navigation; inner links/buttons keep their own
             // behavior (star, explorer address) — clicks on them bail here.
@@ -683,6 +728,52 @@ export function PairTable({
                     ) : (
                       <Dash />
                     )}
+                  </td>
+                )}
+                {/* Chart — 1D sparkline, same organism as the DeFi pools table.
+                    Gated on visibility: a 100-row screener would otherwise
+                    either blank every row past an arbitrary cut-off or fire 100
+                    candle requests at once (the endpoint is per-minute
+                    budgeted; see components/defi/Sparkline.tsx). */}
+                {withActions && (
+                  <td className="px-2 py-0">
+                    <div className="flex justify-end">
+                      <WhenVisible fallback={<SparkPlaceholder />} minHeight={20}>
+                        <Sparkline
+                          poolId={sparkPoolId}
+                          positive={
+                            delta.direction === "flat" ? null : delta.direction === "up"
+                          }
+                          width={80}
+                          height={20}
+                        />
+                      </WhenVisible>
+                    </div>
+                  </td>
+                )}
+                {/* Trade — row actions. Both are links, so the row's own
+                    click handler stands down (it bails inside a,button). */}
+                {withActions && (
+                  <td className="px-2 py-0 whitespace-nowrap">
+                    <div className="flex items-center justify-end gap-1.5">
+                      {swapTarget ? (
+                        <Link
+                          href={swapHref(swapTarget)}
+                          className={`${btnSecondary} h-6 px-2 text-[11px]`}
+                        >
+                          Swap
+                        </Link>
+                      ) : null}
+                      {actionPool ? (
+                        <Link
+                          href={`/defi?pool=${encodeURIComponent(actionPool)}`}
+                          className={`${btnRowAdd} h-6 px-2 text-[11px]`}
+                          title="Add liquidity to this pool"
+                        >
+                          Add
+                        </Link>
+                      ) : null}
+                    </div>
                   </td>
                 )}
               </tr>

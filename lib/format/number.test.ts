@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NUMERIC_CASES, type NumericCaseLabel } from "./cases";
 import {
+  COMPACT_CEILING,
   formatAprPercent,
   formatDeltaAmount,
   formatPercentCompact,
@@ -251,12 +252,51 @@ characterize("formatTokenBalance", formatTokenBalance, {
   thousands: "1.23K",
   million: "1.00M",
   millionAndAHalf: "1.50M",
-  billion: "1000.00M",
-  billions: "1230.00M",
+  // Was "1000.00M" / "1230.00M" before this formatter gained a B tier.
+  billion: "1.00B",
+  billions: "1.23B",
   infinity: "0",
   negInfinity: "0",
   nan: "0",
   numericString: "1.23K",
   emptyString: "0",
   garbageString: "0",
+});
+
+/**
+ * Magnitude guard. `toFixed` switches to exponential notation at 1e21, so a
+ * token whose `totalSupply` sits near uint256 max (6.9e76, decimals 0) drove
+ * real screener output of "$3.79e+41B". No compact formatter may emit an
+ * exponent or an unbounded-width number, at any magnitude.
+ */
+describe("amount formatters at extreme magnitude", () => {
+  const compact = [
+    ["formatSignedAmount", formatSignedAmount],
+    ["formatDeltaAmount", formatDeltaAmount],
+    ["formatTokenBalance", formatTokenBalance],
+  ] as const;
+
+  it("compacts trillions", () => {
+    expect(formatSignedAmount(1.5e12)).toBe("1.50T");
+    expect(formatDeltaAmount(1.5e12)).toBe("+1.50T");
+    expect(formatTokenBalance(1.5e12)).toBe("1.50T");
+    expect(formatSignedAmount(9.9999e14)).toBe("999.99T");
+  });
+
+  it("clamps at the ceiling rather than compacting", () => {
+    expect(formatSignedAmount(COMPACT_CEILING)).toBe(">999T");
+    expect(formatSignedAmount(3.79e50)).toBe(">999T");
+    expect(formatSignedAmount(-3.79e50)).toBe("<-999T");
+    expect(formatDeltaAmount(3.79e50)).toBe(">999T");
+    // The ZILLA/WETH pool's base reserve — the value that exposed this.
+    expect(formatTokenBalance(6.19e29)).toBe(">999T");
+  });
+
+  it("never emits an exponent", () => {
+    for (const [name, fn] of compact) {
+      for (const v of [1e15, 1e21, 6.19e29, 3.79e50, -3.79e50, Number.MAX_VALUE]) {
+        expect(fn(v), `${name}(${v})`).not.toMatch(/e[+-]/i);
+      }
+    }
+  });
 });

@@ -890,6 +890,26 @@
 }
 
 @layer base {
+  /*
+   * Per-theme control overrides
+   * ---------------------------
+   * Hand-written, deliberately OUTSIDE the generated blocks above: these tune a
+   * single control in a single theme, which is not something a seed can express.
+   * A seed override edits a palette token, and every token here is read by many
+   * controls at once — pinning --btn-ink to quiet one button restyles every
+   * outline button in the app (swap CTA, profile, guild, friends, setup…).
+   *
+   * Satoshi 2: the "Add liquidity" row action rests mid-gray (#808080, the same
+   * swatch Satoshi 3 uses for ALL its button labels) while every other outline
+   * button keeps this theme's white. Hover is untouched — the recipe's
+   * hover:text-primary still ignites it to orange on approach.
+   */
+  [data-theme="satoshi-2"] {
+    --row-add-ink: 0 0% 50%;
+  }
+}
+
+@layer base {
   * {
     @apply border-border;
   }
@@ -1805,28 +1825,8 @@ tr.row-edge-negative > td:first-child {
     }
   }
 
-  @keyframes landing-draw {
-    to {
-      stroke-dashoffset: 0;
-    }
-  }
-}
-
-/* Squiggle underline: fully drawn by default (no-JS, reduced-motion, old
-   browsers); scroll-scrubbed draw only where animation-timeline exists. */
-.landing-squiggle path {
-  stroke-dasharray: 130;
-}
-
-@supports (animation-timeline: view()) {
-  @media (prefers-reduced-motion: no-preference) {
-    .landing-squiggle path {
-      stroke-dashoffset: 130;
-      animation: landing-draw 1s linear both;
-      animation-timeline: view();
-      animation-range: entry 70% cover 45%;
-    }
-  }
+  /* landing-draw scrubbed the proverb's squiggle underline; that underline was
+     removed at the owner's call, and it was the keyframe's only consumer. */
 }
 
 @media (prefers-reduced-motion: reduce) {

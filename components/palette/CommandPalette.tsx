@@ -55,6 +55,11 @@ import {
   type SearchToken,
 } from "./palette-data";
 import { usePaletteSearch } from "./usePaletteSearch";
+import {
+  pushRecentSearch,
+  readRecentSearches,
+  type RecentSearch,
+} from "./recent-searches";
 
 /**
  * Command Palette — the platform's front door (docs/AURORA.md → "Navigation
@@ -89,7 +94,33 @@ type Row =
   | { key: string; kind: "token"; token: SearchToken; href: string }
   | { key: string; kind: "pool"; pool: Pool }
   | { key: string; kind: "cache-token"; hit: PoolTokenHit }
-  | { key: string; kind: "search-all"; query: string };
+  | { key: string; kind: "search-all"; query: string }
+  | { key: string; kind: "recent"; entry: RecentSearch };
+
+/**
+ * The route hint every row carries at its right edge.
+ *
+ * Market rows used to show only a price/Mcap readout, so a contract-address
+ * search offered "Open address in Explorer → /explorer/address" beside a bare
+ * token row with no hint of where it led. Both destinations are legitimate and
+ * the user has to be able to tell them apart at a glance, so the hint is now
+ * universal: /pair and /token read as the chart, /explorer/* as the explorer.
+ */
+function RouteHint({ href }: { href: string }) {
+  const segs = href.split("?")[0].split("/").filter(Boolean);
+  const [head, next] = segs;
+  const label =
+    head === "pair" || head === "token"
+      ? `/${head} · chart`
+      : // Explorer keeps its second segment so a recent entry reads exactly the
+        // same as the live row it came from (/explorer/address, /explorer/tx).
+        head === "explorer" && next
+        ? `/${head}/${next}`
+        : `/${head ?? ""}`;
+  return (
+    <span className="num shrink-0 text-[10px] text-muted-foreground/70">{label}</span>
+  );
+}
 
 interface Group {
   title: string | null;
@@ -230,6 +261,14 @@ export function CommandPalette({
   const [closing, setClosing] = useState(false);
   const closingRef = useRef(false);
 
+  // Recents are read once, on open. localStorage is not reactive and the
+  // palette is short-lived, so a mount-time read is the whole lifecycle; it
+  // also keeps the first render deterministic for hydration.
+  const [recents, setRecents] = useState<RecentSearch[]>([]);
+  useEffect(() => {
+    setRecents(readRecentSearches());
+  }, []);
+
   // Chart-focus targets the mounted board registered (0 = no board/charts) —
   // drives the "> focus chart N" rows, real or absent.
   const focusableCharts = useSyncExternalStore(
@@ -302,6 +341,17 @@ export function CommandPalette({
           rows: [{ key: "search-all", kind: "search-all", query: parsed.body }],
         });
       } else {
+        // Empty palette: what you opened last, above the full page list.
+        if (recents.length) {
+          g.push({
+            title: "Recent",
+            rows: recents.map((entry) => ({
+              key: `recent:${entry.key}`,
+              kind: "recent" as const,
+              entry,
+            })),
+          });
+        }
         for (const zone of PALETTE_ZONES) {
           g.push({
             title: zone,
@@ -402,7 +452,7 @@ export function CommandPalette({
       }
     }
     return g;
-  }, [parsed, apiTokens, apiPools, cachedPools, themes, preference, systemPair, density, pathname, focusableCharts]);
+  }, [parsed, apiTokens, apiPools, cachedPools, themes, preference, systemPair, density, pathname, focusableCharts, recents]);
 
   const flat = useMemo(() => groups.flatMap((group) => group.rows), [groups]);
   const indexByKey = useMemo(
@@ -484,37 +534,100 @@ export function CommandPalette({
     [setTheme, requestClose, navigate]
   );
 
+  /**
+   * Remember a result the user opened. Route and action rows are skipped on
+   * purpose — the empty palette already lists every page and command, so
+   * recording them would echo the list back at itself.
+   */
+  const remember = useCallback((row: Row, href: string) => {
+    const entry = ((): RecentSearch | null => {
+      switch (row.kind) {
+        case "token": {
+          const { name, symbol } = resolveTokenName(row.token);
+          return {
+            key: `token:${row.token.asset_id || row.token.asset_address}`,
+            label: symbol || name,
+            sub: shortHex(row.token.asset_address || row.token.asset_id, 8, 6),
+            href,
+          };
+        }
+        case "pool":
+          return {
+            key: `pool:${row.pool.pool_name}`,
+            label: `${tokenDisplayName(row.pool.token0)}/${tokenDisplayName(row.pool.token1)}`,
+            sub: shortHex(row.pool.pool_hash ?? row.pool.pool_name, 8, 6),
+            href,
+          };
+        case "cache-token":
+          return {
+            key: `token:${row.hit.symbol}`,
+            label: row.hit.symbol,
+            sub: row.hit.pairLabel,
+            href,
+          };
+        case "hex":
+          return {
+            key: `hex:${row.hex.value}`,
+            label: row.hex.kind === "tx" ? "Transaction" : "Address",
+            sub: shortHex(row.hex.value, 10, 8),
+            href,
+          };
+        case "wallet":
+          return {
+            key: `wallet:${row.address}`,
+            label: "Wallet",
+            sub: shortHex(row.address, 10, 8),
+            href,
+          };
+        case "search-all":
+          return { key: `search:${row.query}`, label: row.query, sub: "Search everything", href };
+        case "recent":
+          return row.entry;
+        default:
+          return null;
+      }
+    })();
+    if (entry) setRecents(pushRecentSearch(entry));
+  }, []);
+
   const runRow = useCallback(
     (row: Row | undefined) => {
       if (!row) return;
+      const go = (href: string) => {
+        remember(row, href);
+        navigate(href);
+      };
       switch (row.kind) {
         case "hex":
-          navigate(row.hex.href);
+          go(row.hex.href);
           return;
         case "wallet":
-          navigate(`/explorer/address/${row.address}`);
+          go(`/explorer/address/${row.address}`);
           return;
         case "route":
           navigate(row.route.href);
           return;
         case "token":
-          navigate(row.href);
+          go(row.href);
           return;
         case "pool":
-          navigate(`/pair/${encodePoolNameForUrl(row.pool.pool_name)}`);
+          go(`/pair/${encodePoolNameForUrl(row.pool.pool_name)}`);
           return;
         case "cache-token":
-          navigate(`/pair/${encodePoolNameForUrl(row.hit.pool.pool_name)}`);
+          go(`/pair/${encodePoolNameForUrl(row.hit.pool.pool_name)}`);
           return;
         case "search-all":
-          navigate(`/search?q=${encodeURIComponent(row.query)}`);
+          go(`/search?q=${encodeURIComponent(row.query)}`);
+          return;
+        case "recent":
+          go(row.entry.href);
           return;
         case "action":
           runAction(row.action);
           return;
       }
     },
-    [navigate, runAction]
+    [navigate, runAction, remember]
   );
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -611,6 +724,7 @@ export function CommandPalette({
                 {formatUsdCompact(row.token.market_cap_usd)}
               </span>
             </span>
+            <RouteHint href={row.href} />
           </>
         );
       }
@@ -637,6 +751,7 @@ export function CommandPalette({
                 {formatUsdCompact(row.pool.tvl_usd)}
               </span>
             </span>
+            <RouteHint href="/pair" />
           </>
         );
       }
@@ -659,9 +774,42 @@ export function CommandPalette({
               </span>
               <span className={`num text-[11px] ${dc.className}`}>{dc.text}</span>
             </span>
+            <RouteHint href="/pair" />
           </>
         );
       }
+      case "recent":
+        return (
+          <>
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center text-muted-foreground/60">
+              <svg
+                aria-hidden
+                viewBox="0 0 24 24"
+                className="h-3.5 w-3.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M3 3v5h5" />
+                <path d="M3.05 13A9 9 0 1 0 6 5.3L3 8" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[13px] font-semibold text-foreground">
+                {row.entry.label}
+              </span>
+              {row.entry.sub ? (
+                <span className="num block truncate text-[10px] text-muted-foreground/60">
+                  {row.entry.sub}
+                </span>
+              ) : null}
+            </span>
+            <RouteHint href={row.entry.hint ?? row.entry.href} />
+          </>
+        );
       case "hex":
         return (
           <>
@@ -806,7 +954,7 @@ export function CommandPalette({
               ref={inputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search pairs, wallets, txs…"
+              placeholder="Search anything, tokens, wallets, txs…"
               spellCheck={false}
               autoComplete="off"
               autoCorrect="off"

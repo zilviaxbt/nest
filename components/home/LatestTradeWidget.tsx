@@ -141,7 +141,10 @@ export function LatestTradeWidget() {
               </span>
             )}
             {age && (
-              <span className="text-muted-foreground/30 text-[9px] tabular-nums">{age}</span>
+              // Full muted token, not /30: at 30% the age blended almost into
+              // the card on dark themes. Matches every other timestamp in the
+              // app (LiveFeedWidget, ChartInsightsPanel, ActivityPanel).
+              <span className="text-muted-foreground text-[9px] tabular-nums">{age}</span>
             )}
           </div>
         );

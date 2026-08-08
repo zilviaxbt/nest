@@ -85,8 +85,29 @@ export function formatAprPercent(value: string | number | null | undefined): str
   return `${n.toFixed(2)}%`;
 }
 
-/** Suffix a magnitude with B/M/K, or null when it is below 1000. */
+/**
+ * Magnitude at which compaction stops and clamps instead.
+ *
+ * `Number.prototype.toFixed` silently switches to exponential notation at 1e21,
+ * so a big enough value used to render as the literal string "$3.79e+41B" — real
+ * screener output for a token whose `totalSupply` sits near uint256 max. Every
+ * compact formatter clamps here so no exponent can reach a screen, and so a
+ * single junk token cannot stretch a table column arbitrarily wide.
+ */
+export const COMPACT_CEILING = 1e15;
+
+/**
+ * The clamp marker for a value past `COMPACT_CEILING`. Negatives read "<-999T"
+ * ("less than minus 999 trillion") so the bound still points the right way.
+ */
+export function compactCeilingLabel(negative: boolean, currency = false): string {
+  const money = currency ? "$" : "";
+  return negative ? `<-${money}999T` : `>${money}999T`;
+}
+
+/** Suffix a magnitude with T/B/M/K, or null when it is below 1000. */
 function suffixed(abs: number): string | null {
+  if (abs >= 1e12) return `${(abs / 1e12).toFixed(2)}T`;
   if (abs >= 1e9) return `${(abs / 1e9).toFixed(2)}B`;
   if (abs >= 1e6) return `${(abs / 1e6).toFixed(2)}M`;
   if (abs >= 1e3) return `${(abs / 1e3).toFixed(1)}K`;
@@ -110,6 +131,7 @@ export function formatSignedAmount(value: string | number | null | undefined): s
   if (n == null) return EM_DASH;
   if (n === 0) return "0";
   const abs = Math.abs(n);
+  if (abs >= COMPACT_CEILING) return compactCeilingLabel(n < 0);
   const tail = abs >= 1 ? abs.toFixed(2) : abs >= 0.0001 ? abs.toFixed(4) : abs.toFixed(6);
   return `${n < 0 ? "-" : ""}${suffixed(abs) ?? tail}`;
 }
@@ -127,6 +149,7 @@ export function formatDeltaAmount(value: string | number | null | undefined): st
   const n = toFiniteNumber(value);
   if (n == null || n === 0) return EM_DASH;
   const abs = Math.abs(n);
+  if (abs >= COMPACT_CEILING) return compactCeilingLabel(n < 0);
   const tail = abs >= 1 ? abs.toFixed(2) : abs.toFixed(6);
   return `${n > 0 ? "+" : "-"}${suffixed(abs) ?? tail}`;
 }
@@ -136,11 +159,17 @@ export function formatDeltaAmount(value: string | number | null | undefined): st
  * blank. Thousands carry 2 decimals here (not 1) and sub-unit balances keep 4
  * significant digits, so dust stays visible in a token picker.
  *
- * Reproduces: lp-shared:19 (`formatBal`), PoolLiquidityChart:23 (`formatAmt`).
+ * Reproduces: lp-shared:19 (`formatBal`), PoolLiquidityChart:23 (`formatAmt`) —
+ * except that both stopped at "M", so a billion read "1000.00M" and a pool
+ * holding a max-supply meme token ran off the end of the column (and past 1e21,
+ * out of `toFixed` entirely). B and T tiers and the shared ceiling are new.
  */
 export function formatTokenBalance(value: string | number | null | undefined): string {
   const n = toFiniteNumber(value);
   if (n == null || n <= 0) return "0";
+  if (n >= COMPACT_CEILING) return compactCeilingLabel(false);
+  if (n >= 1e12) return `${(n / 1e12).toFixed(2)}T`;
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(2)}K`;
   if (n >= 1) return n.toFixed(4);

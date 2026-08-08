@@ -3,8 +3,6 @@
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import Image from "next/image";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 import { PairCard } from "@/components/pairs/PairCard";
 import type { Pool, Token } from "@/lib/types";
 
@@ -79,12 +77,6 @@ export function TokenDetailClient({
 
   return (
     <div className="page-enter space-y-4" data-surface="solid">
-      {/* Page-header grammar: mono breadcrumb (MARKETS / SYMBOL), page-scoped
-          density control for the trades/holders tables below. */}
-      <PageHeader breadcrumb={["Markets", symbol]}>
-        <DensityToggle />
-      </PageHeader>
-
       {primaryPool && primaryPoolAddress ? (
         mountDetail ? (
           <PairDetailClient

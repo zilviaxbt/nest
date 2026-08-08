@@ -132,7 +132,7 @@ export const THEMES: Theme[] = [
   },
   {
     id: "daybreak",
-    label: "Daybreak",
+    label: "Flashbang",
     description: "Warm paper-white with amber actions — the light sibling of Midnight Amber.",
     pair: "midnight-amber",
     swatch: { bg: "#faf8f5", accent: "#9b6303" },

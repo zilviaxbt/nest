@@ -66,7 +66,7 @@ function listing(
   };
 }
 
-function makeService(repos: IRepositories): AnalyticsService {
+function makeService(repos: IRepositories, dexOver: Partial<DexConfig> = {}): AnalyticsService {
   const price = {
     getNativeUsd: async () => 2_000,
     spotPriceNativeFromPair: async () => 0.001,
@@ -80,9 +80,11 @@ function makeService(repos: IRepositories): AnalyticsService {
     stablecoins: [],
     minLiquidityNative: 0,
     minMarketCapLiquidityUsd: 0,
+    maxMarketCapUsd: 1e15,
     listedQuotes: [],
     excludeStableBases: false,
     minListingLiquidityUsd: 0,
+    ...dexOver,
   };
   const launch: LaunchConfig = {
     factories: [],
@@ -135,6 +137,38 @@ describe("AnalyticsService.tokens (rollup-backed)", () => {
     expect(tka.marketCapUsd).toBeCloseTo(2_000);
     // The whole point: no pairs.listByToken × pairLiquidity walk per token.
     expect(listByToken).not.toHaveBeenCalled();
+  });
+
+  /**
+   * ETHZILLA (0x9e04…5a29b) declares `decimals() = 0` and `totalSupply() = 6.9e76`
+   * — ~60% of max uint256 — against a genuinely funded pool, so the liquidity
+   * floor lets it through. FDV lands at ~$1e77: arithmetically correct, and it
+   * sorted above every real token on the screener's default market-cap ordering.
+   */
+  it("suppresses a market cap past the plausibility ceiling", async () => {
+    const { repos } = makeEnv();
+    // "69" followed by 75 zeros, at 0 decimals.
+    await repos.tokens.upsert({ ...token(TKA, "ZILLA", "69".padEnd(77, "0")), decimals: 0 });
+    await repos.pairs.upsert(pair(POOL_A, TKA));
+    await repos.tokenListings.replaceAll([listing(TKA, POOL_A, { liquidityUsd: 6_800 })]);
+
+    const [row] = await makeService(repos).tokens(10);
+
+    expect(row.symbol).toBe("ZILLA");
+    // The price is real and still reported — only the derived cap is withheld.
+    expect(row.priceUsd).toBeCloseTo(2);
+    expect(row.marketCapUsd).toBeNull();
+  });
+
+  it("reports the same cap when the ceiling is disabled", async () => {
+    const { repos } = makeEnv();
+    await repos.tokens.upsert({ ...token(TKA, "ZILLA", "69".padEnd(77, "0")), decimals: 0 });
+    await repos.pairs.upsert(pair(POOL_A, TKA));
+    await repos.tokenListings.replaceAll([listing(TKA, POOL_A, { liquidityUsd: 6_800 })]);
+
+    const [row] = await makeService(repos, { maxMarketCapUsd: 0 }).tokens(10);
+
+    expect(row.marketCapUsd).toBeGreaterThan(1e70);
   });
 
   it("clips a poisoned 24h change instead of forwarding it", async () => {

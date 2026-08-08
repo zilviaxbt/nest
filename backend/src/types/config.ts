@@ -311,6 +311,12 @@ export interface AlertsConfig {
   readonly pollIntervalMs: number;
   /** Max blocks evaluated per stream per tick (bounds one window's row scan). */
   readonly batchBlocks: number;
+  /**
+   * Cadence (ms) for the SNAPSHOT pass (TOKEN_PCT_MOVE / TOKEN_VOLUME). Those
+   * metrics come from the token_listings rollup, not a block stream, so they
+   * are paced separately from {@link pollIntervalMs}.
+   */
+  readonly snapshotPollMs: number;
   /** Floor for alert_rules.cooldown_sec — user values below this are clamped. */
   readonly cooldownFloorSec: number;
   /** Max fires per owner per minute; overflow drops with a counter in the payload. */

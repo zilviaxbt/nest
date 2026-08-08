@@ -1,6 +1,4 @@
 import { Suspense, cache } from "react";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 import { ScreenerDataAge } from "@/components/home/ScreenerDataAge";
 import { LatestTradeWidget } from "@/components/home/LatestTradeWidget";
 import { LiveDexSection } from "@/components/home/LiveDexSection";
@@ -57,18 +55,12 @@ export default function ScreenerPage() {
         <EarlyPoolSeed />
       </Suspense>
 
-      {/* Page-header grammar (docs/AURORA.md → Navigation shell): mono
-          breadcrumb, data-age tick + density toggle right, title below. */}
-      <PageHeader breadcrumb={["Markets", "Screener"]} title="Screener">
-        <ScreenerDataAge />
-        <DensityToggle />
-      </PageHeader>
-
       <BuildYourNestBanner />
 
       <div className="flex items-center gap-3">
         <h2 className="terminal-title shrink-0">Latest Swaps</h2>
         <LatestTradeWidget />
+        <ScreenerDataAge />
       </div>
 
       <ScreenerDeferredStrips />

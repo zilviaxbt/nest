@@ -73,6 +73,7 @@ export function LiveDexSection({
       <PairList
         limit={limit}
         showSort
+        showActions
         externalPools={displayPools}
         externalLoading={loading && displayPools.length === 0}
         externalError={error}

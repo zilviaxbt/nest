@@ -43,6 +43,10 @@ export default {
         // (docs/AURORA.md → BUTTONS).
         btn: "hsl(var(--btn) / <alpha-value>)",
         "btn-ink": "hsl(var(--btn-ink) / <alpha-value>)",
+        // The "Add liquidity" row action's label alone. Falls back to btn-ink,
+        // so it is the outline rest voice until a theme quiets just this one
+        // control (see the [data-theme] overrides in globals.css).
+        "row-add-ink": "hsl(var(--row-add-ink, var(--btn-ink)) / <alpha-value>)",
         secondary: "hsl(var(--secondary) / <alpha-value>)",
         "secondary-foreground": "hsl(var(--secondary-foreground) / <alpha-value>)",
         muted: "hsl(var(--muted) / <alpha-value>)",

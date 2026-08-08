@@ -119,7 +119,7 @@ function HeadlinePanel() {
         <p className="flex items-center gap-2 font-mono text-[11px] tracking-[0.18em] text-primary">
           <EggGlyph className="h-3 w-2.5 shrink-0" />
           <span className="min-w-0">
-            SOMETIMES YOU SHOULD KEEP ALL YOUR EGGS IN ONE BASKET
+            BECAUSE SOMETIMES YOU SHOULD KEEP ALL YOUR EGGS IN ONE BASKET
           </span>
         </p>
         {/* The landing hero headline — a leash-enumerated Clash Display
@@ -186,7 +186,7 @@ export function CommandDeckHero() {
         <HeadlinePanel />
 
         <DataPanel
-          title="NEST MAPS — TOKEN: HENS"
+          title="NEST MAPS — CONTRACT ADDRESS"
           href="/nestmaps"
           ariaLabel="Open Nest Maps — wallet relationship bubblemaps"
           delayMs={120}

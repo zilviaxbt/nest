@@ -11,7 +11,7 @@ export function OneThread() {
     <section className="mx-auto max-w-6xl px-5 py-20 sm:px-8">
       <SectionKicker num="02" title="ONE THREAD" />
       <h2 className="mt-3 max-w-2xl text-3xl font-bold tracking-tight text-foreground sm:text-4xl">
-        Follow one token through four instruments.
+        Follow one token through multiple instruments.
       </h2>
       <p className="mt-3 max-w-2xl text-muted-foreground">
         Every module shares one data spine. What you notice and what you do

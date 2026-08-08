@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { LandingTape } from "@/components/landing/LandingTape";
-import { NestMark } from "@/components/landing/NestMark";
 
 const NAV_LINKS = [
   { label: "Screener", href: "/screener" },
@@ -22,14 +21,24 @@ export function StatusRail() {
     <header className="relative z-20">
       <div className="h-14 border-b border-border bg-background">
         <div className="flex h-full items-center justify-between px-5 lg:px-8">
-          <Link href="/" className="flex items-center gap-2.5">
-            <span
-              aria-hidden
-              className="flex h-7 w-7 items-center justify-center rounded-full bg-primary/15 ring-1 ring-primary/40"
-            >
-              <NestMark className="h-4 w-4 text-primary" />
-            </span>
-            <span className="text-base font-bold tracking-tight text-foreground">
+          <Link href="/" className="flex items-center gap-2">
+            {/* The same static mark the app shell's sidebar carries, so the
+                landing and the product open with one logo.
+                eslint-disable-next-line @next/next/no-img-element -- local
+                static mark; the optimizer buys nothing for a 36px chrome asset */}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src="/brand/nest-glyph-128.png"
+              alt=""
+              width={32}
+              height={32}
+              className="h-8 w-8 max-w-none shrink-0"
+            />
+            {/* Matches the app sidebar's brand pair verbatim (Sidebar
+                RailBrand): 32px mark, 24px semibold wordmark in the brand
+                colour. The landing and the product open with one lockup —
+                change both together. */}
+            <span className="font-sans text-[24px] font-semibold leading-none tracking-tight text-primary">
               Nest
             </span>
             <span className="hidden rounded border border-border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground sm:inline-flex">

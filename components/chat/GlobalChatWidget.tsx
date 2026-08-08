@@ -27,7 +27,10 @@ export function GlobalChatWidget() {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded border border-btn/50 bg-card text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
+        // Floats over scrolling content, so the hover tint must stay opaque:
+        // the ghost-button hover (bg-primary/10) would let the page bleed
+        // through — mix the tint over the card color instead.
+        className="fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded border border-btn/50 bg-card text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-[color-mix(in_srgb,hsl(var(--primary))_10%,hsl(var(--card)))] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
         title="Chat"
         aria-expanded={open}
         aria-label={open ? "Close chat" : "Open chat"}

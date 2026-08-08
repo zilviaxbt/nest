@@ -120,7 +120,7 @@ export function PaletteTrigger() {
         <kbd className="shrink-0 rounded border border-border bg-card/60 px-1 font-mono text-[10px] leading-4 text-muted-foreground/80">
           /
         </kbd>
-        <span className="truncate">Search pairs, wallets, txs…</span>
+        <span className="truncate">Search anything, tokens, wallets, txs…</span>
         <kbd className="ml-auto shrink-0 rounded border border-border bg-card/60 px-1.5 font-mono text-[10px] leading-4 text-muted-foreground/80">
           {modKeyLabel}
         </kbd>

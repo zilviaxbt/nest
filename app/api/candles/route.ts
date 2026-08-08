@@ -15,7 +15,11 @@ const querySchema = z.object({
 
 export async function GET(request: NextRequest) {
   try {
-    const limited = await enforceRateLimit(request, "candles", 60);
+    // A single sparkline table is 24 series (/defi Pools, then 24 more on
+    // Tokens), so one honest page view used to spend 40% of a 60/min budget and
+    // a reload pushed the rest into 429s — the DeFi chart column rendered
+    // blank. Reads are cheap: 30s server cache plus a public CDN cache below.
+    const limited = await enforceRateLimit(request, "candles", 240);
     if (limited) return limited;
 
     const { searchParams } = request.nextUrl;

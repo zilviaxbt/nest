@@ -285,6 +285,7 @@ const INTERVALS: Record<string, number> = {
 export class AnalyticsService {
   private readonly wnative: string;
   private readonly minMcapLiquidityUsd: number;
+  private readonly maxMcapUsd: number;
   private readonly listedQuotes: Set<string>;
   private readonly excludeStableBases: boolean;
   private readonly minListingLiquidityUsd: number;
@@ -330,6 +331,7 @@ export class AnalyticsService {
   ) {
     this.wnative = dex.wrappedNative.toLowerCase();
     this.minMcapLiquidityUsd = dex.minMarketCapLiquidityUsd;
+    this.maxMcapUsd = dex.maxMarketCapUsd;
     this.listedQuotes = new Set(dex.listedQuotes.map((q) => q.toLowerCase()));
     this.excludeStableBases = dex.excludeStableBases;
     this.minListingLiquidityUsd = dex.minListingLiquidityUsd;
@@ -448,7 +450,19 @@ export class AnalyticsService {
     if (this.minMcapLiquidityUsd > 0 && await this.deepestPoolLiquidityUsd(address) < this.minMcapLiquidityUsd) {
       return null;
     }
-    return priceUsd * supply;
+    return this.plausibleMarketCap(priceUsd * supply);
+  }
+
+  /**
+   * Suppress a market cap past the configured ceiling. A token can declare an
+   * absurd supply on-chain (see `DexConfig.maxMarketCapUsd`), and the resulting
+   * FDV is arithmetically correct but economically meaningless — reporting null
+   * keeps it out of market-cap sorts instead of parking it at rank 1.
+   */
+  private plausibleMarketCap(value: number): number | null {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    if (this.maxMcapUsd > 0 && value > this.maxMcapUsd) return null;
+    return value;
   }
 
   /** USD liquidity of the token's single deepest pool (0 if none/unpriced). */
@@ -758,7 +772,7 @@ export class AnalyticsService {
     if (!token.totalSupply || token.totalSupply === "0") return null;
     const supply = rawToNumber(token.totalSupply, token.decimals);
     if (!Number.isFinite(supply) || supply <= 0) return null;
-    return priceUsd * supply;
+    return this.plausibleMarketCap(priceUsd * supply);
   }
 
   /** Legacy path when token_listings has not been populated yet (retained for fallback/tests). */

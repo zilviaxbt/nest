@@ -300,24 +300,28 @@ function RailBrand({ expanded }: { expanded: boolean }) {
       aria-label="Nest home"
       className="mx-2 flex h-10 shrink-0 items-center gap-2 rounded px-2 transition-opacity duration-150 hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
     >
+      {/* The 40px slot is fixed even though the mark inside is 36px: the rail
+          collapses by animating width, and a fixed slot is what keeps the glyph
+          from shifting mid-slide. Mark and wordmark are sized as a pair here and
+          in the landing rail (StatusRail) — change both together. */}
       <span className="-ml-3 flex h-10 w-10 shrink-0 items-center justify-center">
         {/* eslint-disable-next-line @next/next/no-img-element -- local static
-            mark; the optimizer buys nothing for a 40px chrome asset */}
+            mark; the optimizer buys nothing for a 32px chrome asset */}
         <img
           src="/brand/nest-glyph-128.png"
           alt="Nest"
-          width={40}
-          height={40}
-          className="h-10 w-10 max-w-none shrink-0"
+          width={32}
+          height={32}
+          className="h-8 w-8 max-w-none shrink-0"
         />
       </span>
       <span
         aria-hidden
-        className={`font-sans text-[20px] font-semibold leading-none tracking-tight text-primary whitespace-nowrap transition-opacity duration-200 ${
+        className={`font-sans text-[24px] font-semibold leading-none tracking-tight text-primary whitespace-nowrap transition-opacity duration-200 ${
           expanded ? "opacity-100" : "opacity-0"
         }`}
       >
-        nest
+        Nest
       </span>
     </Link>
   );
@@ -377,7 +381,11 @@ function SidebarLink({
       className={`mx-2 flex h-8 shrink-0 items-center gap-2.5 rounded px-2 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
         active
           ? "heat-edge-primary bg-primary/[0.08] text-foreground"
-          : "text-muted-foreground hover:bg-primary/[0.06] hover:text-foreground"
+          : // Hover lifts the label to the SAME colour the selected row uses, so
+            // approaching a row previews exactly what landing on it looks like.
+            // Deliberately not the brand — orange on hover would compete with
+            // the active row's own signal.
+            "text-muted-foreground hover:bg-primary/[0.06] hover:text-foreground"
       }`}
     >
       <span className="flex h-4 w-4 shrink-0 items-center justify-center">

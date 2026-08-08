@@ -1,5 +1,6 @@
 "use client";
 
+import { DensityToggle } from "@/components/layout/DensityToggle";
 import { useTheme } from "@/components/theme/ThemeProvider";
 import { SYSTEM_THEME_ID, getTheme, getThemeShelves, type Theme } from "@/lib/themes";
 
@@ -113,11 +114,16 @@ export function AppSettingsPanel({ onClose }: { onClose: () => void }) {
         </button>
       </div>
 
-      <div
-        className="max-h-[min(70vh,26rem)] overflow-y-auto px-4 py-3"
-        role="radiogroup"
-        aria-label="Theme"
-      >
+      <div className="max-h-[min(70vh,26rem)] overflow-y-auto px-4 py-3">
+        {/* Table density — hidden below `sm` like the control it replaced:
+            mobile forces Dense (globals.css), so showing it there would be
+            a fake affordance. */}
+        <div className="mb-3 hidden sm:block">
+          <p className="terminal-title mb-2">Table density</p>
+          <DensityToggle />
+        </div>
+
+        <div role="radiogroup" aria-label="Theme">
         {systemPair && pairLight && pairDark ? (
           <div className="mb-3">
             <p className="terminal-title mb-2">Appearance</p>
@@ -157,6 +163,7 @@ export function AppSettingsPanel({ onClose }: { onClose: () => void }) {
             </div>
           </div>
         ))}
+        </div>
       </div>
     </div>
   );

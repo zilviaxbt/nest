@@ -83,7 +83,9 @@ export function SwapHeader({
                 className={cn(
                   "rounded-md border px-2.5 py-1 font-mono text-[10px] uppercase tracking-widest transition-colors",
                   active
-                    ? "border-primary/50 bg-primary/10 text-primary"
+                    ? // Border and tint stay brand; the label itself rests in
+                      // the theme's foreground so the active mode reads white.
+                      "border-primary/50 bg-primary/10 text-foreground"
                     : tab.disabled
                       ? "cursor-not-allowed border-transparent text-muted-foreground/40"
                       : "border-transparent text-muted-foreground hover:text-foreground"

@@ -1,6 +1,4 @@
 import { MyNestClient } from "@/app/swap/MyNestClient";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 
 export const metadata = {
   title: "My Nest | Nest",
@@ -36,14 +34,9 @@ export default async function MyNestPage({ searchParams }: MyNestPageProps) {
 
   return (
     <div className="page-enter space-y-2 px-3 py-2">
-      {/* Page-header grammar (docs/AURORA.md → Navigation shell): mono
-          breadcrumb strip; the board's own 20px title row sits below. My Nest
-          is a DESK surface — panels stay translucent over the grid (no
-          data-surface="solid"). The density toggle is real here: the Live DEX
-          Tokens / Hottest Pairs widgets ride var(--row-h). */}
-      <PageHeader breadcrumb={["Desk", "My Nest"]}>
-        <DensityToggle />
-      </PageHeader>
+      {/* My Nest is a DESK surface — panels stay translucent over the grid
+          (no data-surface="solid"). The zone crumb lives in the app Header;
+          density now lives in the header's App settings panel. */}
       <MyNestClient
         initialTokenIn={initialTokenIn}
         initialTokenOut={initialTokenOut}
