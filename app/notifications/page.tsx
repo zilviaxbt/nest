@@ -1,25 +1,29 @@
 import { Suspense } from "react";
 import { PageHeader } from "@/components/layout/PageHeader";
+import { ScreenerDataAge } from "@/components/home/ScreenerDataAge";
 import { AlertsCenterClient } from "./AlertsCenterClient";
 
 export const metadata = {
   title: "Alerts | Nest",
   description:
-    "Wallet-activity, whale-trade and price-cross alerts, evaluated by the Nest indexer and delivered to your wallet's inbox.",
+    "Price-cross, 24h-move and volume alerts on any tracked pair — evaluated live in your browser, delivered as toasts and an inbox.",
 };
 
 /**
- * Alerts Center (docs/nest-alerts-architecture.md §8). A DESK route, but its
- * lists are dense data — DECISION D1 puts them on solid ground via
- * data-surface="solid". Everything below the header is client-fetched against
- * the alerts BFF with the wallet session token, so nothing here renders from
- * RSC and there is no data-age tick to show: the evaluator's own heartbeat is
- * an ops surface (spec §9), not a page ornament.
+ * Alerts Center (docs/AURORA.md → "New features" P1 alerts).
+ * A DESK route, but its lists are dense data — DECISION D1 puts them on
+ * solid ground via data-surface="solid". The data-age tick in the header
+ * strip is the same pools feed the alert engine evaluates against.
+ *
+ * (The breadcrumb prop is gone from PageHeader — the zone crumb lives in the
+ * app header now; the tick is the part this page owns.)
  */
 export default function NotificationsPage() {
   return (
     <div className="page-enter mx-auto max-w-6xl space-y-4" data-surface="solid">
-      <PageHeader title="Alerts" />
+      <PageHeader title="Alerts">
+        <ScreenerDataAge />
+      </PageHeader>
       {/* Suspense: the client reads ?create=… (useSearchParams) for the
           pair-page "Create alert" entry point. */}
       <Suspense fallback={null}>

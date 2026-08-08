@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { MobileTabBar, Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
 import { TrendingBanner } from "@/components/layout/TrendingBanner";
+import { AlertsEngine } from "@/components/alerts/AlertsEngine";
 import { Toaster } from "@/components/ui/Toaster";
 import { isTapeRoute } from "@/lib/nav-zones";
 
@@ -41,9 +42,10 @@ export function AppShell({ children }: { children: ReactNode }) {
         </main>
       </div>
       <MobileTabBar />
-      {/* Alerts are evaluated by the backend now (docs/nest-alerts-architecture.md)
-          and delivered to the wallet's inbox — no client-side engine mounts here.
-          The Toaster stays: one mount for the whole shell. */}
+      {/* Alerts Center v1 (Wave 3): the evaluation loop rides the shared
+          pools cache; the Toaster is its delivery surface (and anyone
+          else's — one mount for the whole shell). */}
+      <AlertsEngine />
       <Toaster />
     </>
   );

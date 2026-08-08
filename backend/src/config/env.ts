@@ -314,7 +314,13 @@ export function loadConfig(): LoadConfigResult {
       databaseUrl: process.env.EXPLORER_DATABASE_URL?.trim() || undefined,
     },
     alerts: {
-      enabled: parseBoolean("ALERTS_ENABLED", true),
+      // DORMANT BY DEFAULT (2026-08-08 owner call): the Alerts Center went back
+      // to the browser-local engine, so nothing consumes the server-side
+      // evaluator today and it should not poll Postgres forever for no reader.
+      // The whole subsystem stays built and tested — flip ALERTS_ENABLED=true
+      // when email/SMS delivery brings server-side alerting back, since that
+      // genuinely cannot work from a browser tab.
+      enabled: parseBoolean("ALERTS_ENABLED", false),
       maxRulesPerOwner: Math.max(1, parseInteger("ALERTS_MAX_RULES_PER_OWNER", 30)),
       // Min-clamped: the evaluator tails watermarks with zero RPC, but each tick
       // still scans indexed rows — never let it spin tighter than 1s.
