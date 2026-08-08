@@ -43,6 +43,12 @@ export class TokenListingService {
       tokenAddrs.add(pair.token1);
     }
     const tokens = await this.repos.tokens.getMany([...tokenAddrs]);
+    // The isListable filter below reaches PriceService.isStablecoin, which keeps
+    // its OWN memo and on a miss issues one SELECT per token — so this refresh
+    // used to batch-load every token and then pay for them a second time, one
+    // row at a time. This runs on the indexer role every 30s against the same
+    // Postgres it is writing to. Hand the batch over instead.
+    this.price.primeTokens(tokens.values());
 
     const byBase = new Map<
       string,

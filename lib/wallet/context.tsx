@@ -120,9 +120,20 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     }
     setPremiumLoading(true);
     fetch(`/api/premium-check?address=${encodeURIComponent(addr)}`)
-      .then((r) => r.json())
-      .then((data) => setIsPremium(Boolean(data?.isPremium)))
-      .catch(() => setIsPremium(false))
+      .then(async (r) => {
+        // A failed request is NOT an answer. Parsing a 429 body yielded
+        // `isPremium: undefined` -> false, so a rate limit silently revoked a
+        // paying user's premium for the rest of the session. Same for a network
+        // blip via .catch. Leave the previous verdict standing instead; the
+        // server re-checks premium on every gated call, so holding the old
+        // value cannot grant access the backend would refuse.
+        if (!r.ok) throw new Error(`premium-check ${r.status}`);
+        const data = await r.json();
+        setIsPremium(Boolean(data?.isPremium));
+      })
+      .catch(() => {
+        /* keep whatever we last knew */
+      })
       .finally(() => setPremiumLoading(false));
   }, []);
 

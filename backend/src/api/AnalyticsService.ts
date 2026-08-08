@@ -356,13 +356,27 @@ export class AnalyticsService {
   private async listablePairs(): Promise<Pair[]> {
     const quotes = this.listedQuotes.size > 0 ? [...this.listedQuotes] : [this.wnative];
     const seen = new Set<string>();
-    const out: Pair[] = [];
+    const candidates: Pair[] = [];
     for (const quote of quotes) {
       for (const pair of await this.repos.pairs.listByQuote(quote)) {
         if (seen.has(pair.address)) continue;
         seen.add(pair.address);
-        if (await this.isListable(pair)) out.push(pair);
+        candidates.push(pair);
       }
+    }
+
+    // Batch-load every base token BEFORE filtering. isListable -> isStablecoin
+    // -> PriceService.tokenMeta falls back to a single-row SELECT per token on a
+    // memo miss; filtering inline meant ~88k sequential round trips and was the
+    // entirety of the 49s cold /api/pairs rebuild. One getMany replaces them.
+    if (this.excludeStableBases && candidates.length > 0) {
+      const bases = new Set(candidates.map((p) => this.baseToken(p)));
+      this.price.primeTokens((await this.repos.tokens.getMany([...bases])).values());
+    }
+
+    const out: Pair[] = [];
+    for (const pair of candidates) {
+      if (await this.isListable(pair)) out.push(pair);
     }
     return out;
   }

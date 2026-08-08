@@ -1,0 +1,12 @@
+import Database from 'better-sqlite3';
+const db = new Database('C:/Users/zil/Desktop/MoonScreener/backend/data/nest.db', { readonly: true, fileMustExist: true });
+const q=(s)=>{try{return JSON.stringify(db.prepare(s).get())}catch(e){return 'ERR '+e.message}};
+console.log('swaps       ', q("SELECT COUNT(*) n, MIN(block) mn, MAX(block) mx FROM swaps"));
+console.log('swap_archive', q("SELECT COUNT(*) n, MIN(block) mn, MAX(block) mx FROM swap_archive"));
+console.log('blocks      ', q("SELECT COUNT(*) n, MIN(number) mn, MAX(number) mx FROM blocks"));
+console.log('transactions', q("SELECT COUNT(*) n FROM transactions"));
+console.log('candles     ', q("SELECT COUNT(*) n, MAX(ts) mx FROM candles"));
+console.log('pairs       ', q("SELECT COUNT(*) n FROM pairs"));
+console.log('tokens      ', q("SELECT COUNT(*) n FROM tokens"));
+console.log('meta lastProcessedBlock', q("SELECT value FROM meta WHERE key='lastProcessedBlock'"));
+db.close();

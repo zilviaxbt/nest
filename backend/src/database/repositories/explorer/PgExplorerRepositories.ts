@@ -516,11 +516,32 @@ class PgTransactionRepository {
     );
     return rows[0].c;
   }
+  /**
+   * Pending-receipt backlog, ESTIMATED.
+   *
+   * The exact form is `COUNT(*) FROM transactions WHERE gas_used IS NULL`, an
+   * index-only scan of idx_tx_unenriched — currently ~1 GiB — and MetricsService
+   * calls this on the dashboard poll cadence, so it repeated forever for a
+   * number nobody acts on to the row. That is the same failure approxPgCount
+   * was written for (see pgCount.ts), which cannot be used here because it is
+   * table-level and this needs a WHERE.
+   *
+   * idx_tx_unenriched is `ON transactions(block_number DESC) WHERE gas_used IS
+   * NULL` — a PARTIAL index whose entries are exactly the pending rows, so its
+   * reltuples IS this count. One catalog row instead of a gigabyte. Falls back
+   * to the exact count when the index has never been analyzed (reltuples < 0),
+   * which is cheap precisely when it is true.
+   */
   public async countMissingReceipts(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(
+    const { rows } = await this.exec.query<{ c: string | number | null }>(
+      `SELECT reltuples::bigint AS c FROM pg_class WHERE oid = to_regclass('public.idx_tx_unenriched')`,
+    );
+    const estimate = rows[0]?.c == null ? -1 : Number(rows[0].c);
+    if (estimate >= 0) return estimate;
+    const exact = await this.exec.query<{ c: number }>(
       `SELECT COUNT(*) AS c FROM transactions WHERE gas_used IS NULL`,
     );
-    return rows[0].c;
+    return exact.rows[0].c;
   }
   public async blocksMissingReceipts(limit: number): Promise<number[]> {
     const { rows } = await this.exec.query<{ block_number: number }>(

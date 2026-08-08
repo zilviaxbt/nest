@@ -1,5 +1,5 @@
 import type { IPairRepository, ITokenRepository } from "../interfaces";
-import type { DexConfig, Pair } from "../types";
+import type { DexConfig, Pair, Token } from "../types";
 import { rawToNumber } from "../utils";
 
 /** Symbols we treat as ~$1 stablecoins when auto-detecting a USD reference. */
@@ -52,8 +52,15 @@ const MAX_PLAUSIBLE_PRICE_NATIVE = 1e6;
  */
 const V3_PRICE_RESERVE_SLACK = 1e6;
 
-/** Hard cap on memoized token rows — oldest (insertion-order) evicted past this. */
-const TOKEN_MEMO_MAX = 50_000;
+/**
+ * Hard cap on memoized token rows — oldest (insertion-order) evicted past this.
+ *
+ * Must stay ABOVE the indexed token count or the memo thrashes by construction:
+ * at 50k against ~121k tokens, a full pass over the token set evicted entries
+ * before they could ever be reused, so every caller paid a fresh single-row
+ * SELECT. Each entry is two scalars, so headroom here is measured in megabytes.
+ */
+const TOKEN_MEMO_MAX = 400_000;
 
 export interface SwapValuation {
   price: number | null;
@@ -111,6 +118,39 @@ export class PriceService {
     this.minLiquidityNative = dex.minLiquidityNative;
   }
 
+  /**
+   * Seed the token memo from rows a caller has ALREADY batch-loaded.
+   *
+   * Callers that filter a large pair set (listablePairs, TokenListingService)
+   * otherwise fall through to `tokenMeta`'s one-row-per-token SELECT, which is
+   * ~88k sequential round trips on this dataset and was the whole of the 49s
+   * cold /api/pairs rebuild. This is metadata a caller usually holds already.
+   *
+   * Only rows that EXIST are seeded. A token absent from `tokens` is
+   * deliberately not memoized (see tokenMeta) — caching that negative would
+   * pin it as "unknown" past the point where the indexer discovers it.
+   */
+  public primeTokens(rows: Iterable<Token>): void {
+    for (const token of rows) {
+      if (!token?.address || this.tokenMemo.has(token.address)) continue;
+      const sym = token.symbol?.toUpperCase();
+      this.tokenMemo.set(token.address, {
+        decimals: token.decimals,
+        stable: sym ? STABLE_SYMBOLS.has(sym) : false,
+      });
+    }
+    this.evictTokenMemo();
+  }
+
+  /** FIFO trim to TOKEN_MEMO_MAX. */
+  private evictTokenMemo(): void {
+    while (this.tokenMemo.size > TOKEN_MEMO_MAX) {
+      const oldest = this.tokenMemo.keys().next().value;
+      if (oldest === undefined) break;
+      this.tokenMemo.delete(oldest);
+    }
+  }
+
   /** Immutable metadata for an indexed token, memoized forever; miss = not indexed. */
   private async tokenMeta(address: string): Promise<{ decimals: number; stable: boolean } | undefined> {
     const hit = this.tokenMemo.get(address);
@@ -122,10 +162,7 @@ export class PriceService {
     const sym = token.symbol?.toUpperCase();
     const meta = { decimals: token.decimals, stable: sym ? STABLE_SYMBOLS.has(sym) : false };
     this.tokenMemo.set(address, meta);
-    if (this.tokenMemo.size > TOKEN_MEMO_MAX) {
-      const oldest = this.tokenMemo.keys().next().value;
-      if (oldest !== undefined) this.tokenMemo.delete(oldest);
-    }
+    this.evictTokenMemo();
     return meta;
   }
 
