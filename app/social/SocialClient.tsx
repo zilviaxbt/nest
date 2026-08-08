@@ -3,7 +3,6 @@
 import { useState } from "react";
 import { Users } from "lucide-react";
 
-import { PageHeader } from "@/components/layout/PageHeader";
 import { FriendsPanel } from "@/components/social/FriendsPanel";
 import { GuildWidget } from "@/components/guild/GuildWidget";
 import { ProfileDirectory } from "@/components/social/ProfileDirectory";
@@ -42,7 +41,9 @@ export function SocialClient({
 
   return (
     <div className="page-enter space-y-4">
-      <PageHeader breadcrumb={["Intel", "Social"]} title="Social" />
+      {/* No page title: the app header's breadcrumb already says DESK /
+          SOCIAL. This page carries no header controls, so the description
+          stands on its own. */}
       <p className="text-[12px] text-muted-foreground">
         Friends, message privacy, and guilds — all in one place.
       </p>

@@ -10,8 +10,8 @@ export const metadata = {
  * /leaderboards — THE ROOST (docs/AURORA.md → "New features" P1): the one
  * loud brand room. Loud data on solid calm chrome (MARKETS/INTEL loudness
  * classification), so the route wrapper pins data-surface="solid". All state
- * and fetching live in RoostClient, which also renders the PageHeader so the
- * active tab can drive the data-age tick.
+ * and fetching live in RoostClient, which also renders the tab row's data-age
+ * tick so the active tab can drive it.
  */
 export default function LeaderboardsPage() {
   return (

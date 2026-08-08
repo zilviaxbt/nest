@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import { Metadata } from "next";
 import Link from "next/link";
-import { PageHeader } from "@/components/layout/PageHeader";
 import { SetupClient } from "./SetupClient";
 
 export const metadata: Metadata = {
@@ -26,8 +25,8 @@ function Code({ children }: { children: ReactNode }) {
 export default function SetupPage() {
   return (
     <div className="page-enter mx-auto max-w-2xl space-y-4">
-      <PageHeader breadcrumb={["System", "Setup"]} title="Getting started" />
-
+      {/* No page title: the app header's breadcrumb already says SYSTEM /
+          SETUP, so the description stands alone. */}
       <p className="text-[13px] leading-relaxed text-muted-foreground">
         Nest shows pairs and tokens from the active chain DEX. Configure{" "}
         <Code>ACTIVE_CHAIN</Code> and <Code>RPC_URL</Code> (plus optional{" "}

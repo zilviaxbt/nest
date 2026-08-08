@@ -1,5 +1,4 @@
 import { Metadata } from "next";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { PairList } from "@/components/pairs/PairList";
 
@@ -14,7 +13,7 @@ export default function PairsPage() {
   // Full-bleed table route: page-header strip only, no 20px title (grammar).
   return (
     <div data-surface="solid" className="page-enter space-y-3">
-      <PageHeader breadcrumb={["Markets", "All Pairs"]}>
+      <PageHeader>
         {dexUrl ? (
           <a
             href={dexUrl}
@@ -25,7 +24,6 @@ export default function PairsPage() {
             Open DEX ↗
           </a>
         ) : null}
-        <DensityToggle />
       </PageHeader>
       <PairList limit={100} showSort defaultView="pools" />
     </div>

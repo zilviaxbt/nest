@@ -30,8 +30,9 @@ import { LiquidityModal } from "@/components/defi/LiquidityModal";
 import { NewPositionFlow } from "@/components/defi/NewPositionFlow";
 import { NestExploreStats } from "@/components/defi/NestExploreStats";
 import { Sparkline } from "@/components/defi/Sparkline";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
+import { WhenVisible } from "@/components/home/WhenVisible";
+import { SparkPlaceholder } from "@/components/pairs/PairTable";
+import { btnPrimaryOutline, btnRowAdd, btnSecondary } from "@/components/ui/button-recipes";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { useWallet } from "@/lib/wallet/context";
 import {
@@ -175,11 +176,9 @@ function poolSwapHref(pool: DefiPoolDto): string {
   return swapHref(prefer);
 }
 
-/* ── Component-grammar button recipes (sentence case, tokens only) ── */
-const primaryBtn =
-  "inline-flex items-center justify-center rounded border border-btn/50 bg-transparent font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
-const secondaryBtn =
-  "inline-flex items-center justify-center rounded border border-border bg-secondary/50 font-semibold text-foreground transition-colors duration-150 hover:bg-secondary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50";
+/* ── Component-grammar button recipes — shared with the screener table. ── */
+const primaryBtn = btnPrimaryOutline;
+const secondaryBtn = btnSecondary;
 
 /** Plain (non-sortable) header cell — .terminal-title furniture. */
 function Th({
@@ -280,6 +279,24 @@ export function DefiClient() {
       setLoading(false);
     })();
   }, []);
+
+  // Deep link: /defi?pool=0x… opens that pool's liquidity modal once the list
+  // lands. The screener's "Add" row action lands here, so the button commits to
+  // a real pool instead of dropping the user on an unfiltered page. Runs once
+  // per pool id — reopening after a manual close would be a trap.
+  const [handledPoolParam, setHandledPoolParam] = useState<string | null>(null);
+  useEffect(() => {
+    if (pools.length === 0) return;
+    const wanted = new URLSearchParams(window.location.search).get("pool");
+    if (!wanted || handledPoolParam === wanted) return;
+    setHandledPoolParam(wanted);
+    const match = pools.find(
+      (p) => p.poolHash.toLowerCase() === wanted.toLowerCase(),
+    );
+    if (!match) return;
+    setTab("pools");
+    setActive(match);
+  }, [pools, handledPoolParam]);
 
   useEffect(() => {
     if (!address || !isConnected) {
@@ -481,16 +498,9 @@ export function DefiClient() {
 
   return (
     <div className="max-w-6xl mx-auto space-y-4">
-      {/* Page-header grammar: mono breadcrumb, page controls right, title below. */}
-      <PageHeader breadcrumb={["Intel", "Liquidity Pools"]} title="Liquidity Pools">
-        <WidgetDataAge
-          getLastUpdated={getDefiPageLastFetch}
-          budgetMs={FEED_BUDGET_MS}
-          label="pools feed"
-        />
-        <DensityToggle />
-      </PageHeader>
-
+      {/* No page title: the app header's breadcrumb already says INTEL /
+          LIQUIDITY POOLS. This page has no description line, so its data-age
+          tick rides the tab row below, beside the primary action. */}
       <NestExploreStats
         volume24h={stats.volume24h}
         tvl={stats.tvl}
@@ -529,13 +539,20 @@ export function DefiClient() {
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          onClick={openNewPosition}
-          className={`${primaryBtn} mb-1.5 h-9 px-4 text-[13px]`}
-        >
-          New position
-        </button>
+        <div className="mb-1.5 flex shrink-0 items-center gap-3">
+          <WidgetDataAge
+            getLastUpdated={getDefiPageLastFetch}
+            budgetMs={FEED_BUDGET_MS}
+            label="pools feed"
+          />
+          <button
+            type="button"
+            onClick={openNewPosition}
+            className={`${primaryBtn} h-9 px-4 text-[13px]`}
+          >
+            New position
+          </button>
+        </div>
       </div>
 
       {/* Search + filters (pools / tokens) */}
@@ -763,7 +780,7 @@ export function DefiClient() {
                       <button
                         type="button"
                         onClick={() => openPool(pool)}
-                        className={`${primaryBtn} h-7 shrink-0 px-2.5 text-[12px]`}
+                        className={`${btnRowAdd} h-7 shrink-0 px-2.5 text-[12px]`}
                       >
                         Add
                       </button>
@@ -849,15 +866,18 @@ export function DefiClient() {
                       </td>
                       <td className="px-2 py-0">
                         <div className="flex justify-end">
-                          <Sparkline
-                            poolId={pool.poolHash}
-                            positive={
-                              delta.direction === "flat" ? null : delta.direction === "up"
-                            }
-                            width={80}
-                            height={20}
-                            enabled={idx < 24}
-                          />
+                          {/* Visibility-gated rather than capped at a row index,
+                              so rows below the fold fill in as you scroll. */}
+                          <WhenVisible fallback={<SparkPlaceholder />} minHeight={20}>
+                            <Sparkline
+                              poolId={pool.poolHash}
+                              positive={
+                                delta.direction === "flat" ? null : delta.direction === "up"
+                              }
+                              width={80}
+                              height={20}
+                            />
+                          </WhenVisible>
                         </div>
                       </td>
                       <td className="px-2 py-0 whitespace-nowrap">
@@ -871,7 +891,7 @@ export function DefiClient() {
                           <button
                             type="button"
                             onClick={() => openPool(pool)}
-                            className={`${primaryBtn} h-6 px-2 text-[11px]`}
+                            className={`${btnRowAdd} h-6 px-2 text-[11px]`}
                           >
                             Add
                           </button>
@@ -966,15 +986,16 @@ export function DefiClient() {
                       </td>
                       <td className="px-2 py-0">
                         <div className="flex justify-end">
-                          <Sparkline
-                            poolId={token.sparkPoolId}
-                            positive={
-                              delta.direction === "flat" ? null : delta.direction === "up"
-                            }
-                            width={80}
-                            height={20}
-                            enabled={idx < 24}
-                          />
+                          <WhenVisible fallback={<SparkPlaceholder />} minHeight={20}>
+                            <Sparkline
+                              poolId={token.sparkPoolId}
+                              positive={
+                                delta.direction === "flat" ? null : delta.direction === "up"
+                              }
+                              width={80}
+                              height={20}
+                            />
+                          </WhenVisible>
                         </div>
                       </td>
                       <td className="px-2 py-0 whitespace-nowrap">

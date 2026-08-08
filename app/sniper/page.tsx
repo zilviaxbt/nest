@@ -1,5 +1,3 @@
-import { PageHeader } from "@/components/layout/PageHeader";
-
 export const metadata = {
   title: "Sniper | Nest",
   description: "Snipe new Robinhood Chain token pools the instant they go live.",
@@ -17,17 +15,21 @@ const premiumSymbol =
 export default function SniperPage() {
   return (
     <div data-surface="solid" className="page-enter mx-auto max-w-2xl space-y-4">
-      <PageHeader breadcrumb={["Intel", "Sniper"]} title="Sniper">
-        <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">
-          Coming soon
-        </span>
-      </PageHeader>
-
-      <p className="max-w-md text-[13px] leading-relaxed text-muted-foreground">
-        Be the first to know. Sniper automatically detects new liquidity pools
-        the instant they appear on Robinhood Chain DEX and runs safety checks so
-        you can trade with confidence.
-      </p>
+      {/* No page title: the app header's breadcrumb already says INTEL /
+          SNIPER. The status chip rides the description line — the copy is
+          long, so the row stacks below sm. */}
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+        <p className="min-w-0 max-w-md text-[13px] leading-relaxed text-muted-foreground">
+          Be the first to know. Sniper automatically detects new liquidity pools
+          the instant they appear on Robinhood Chain DEX and runs safety checks so
+          you can trade with confidence.
+        </p>
+        <div className="flex shrink-0 flex-wrap items-center gap-3">
+          <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">
+            Coming soon
+          </span>
+        </div>
+      </div>
 
       {/* Feature cards — L1 panels, hairline borders, primary-tinted icon tiles */}
       <div className="grid gap-3 sm:grid-cols-2">

@@ -463,7 +463,12 @@ function SearchPageInner() {
 
   return (
     <div data-surface="solid" className="page-enter space-y-4">
-      <PageHeader breadcrumb={["Search"]} title="Search results">
+      {/* No page title: the app header's breadcrumb already says SYSTEM /
+          SEARCH, and the query is restated below by SearchResults (both the
+          "N results for …" line and the empty-state copy), so the title was
+          not carrying it. The strip stays only to hold the query chip, and
+          renders nothing at all when there is no ?q=. */}
+      <PageHeader>
         {q ? (
           <span className="max-w-[16rem] truncate font-mono text-[11px] text-muted-foreground">
             {q}

@@ -9,7 +9,6 @@ import { useWallet } from "@/lib/wallet/context";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
 import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
@@ -1742,10 +1741,9 @@ export default function WalletClient() {
   if (isConnected && address) {
     return (
       <div className="page-enter mx-auto max-w-6xl px-4 py-4">
-        {/* Page-header grammar (docs/AURORA.md → Navigation shell). Nestfolio
-            is a DESK surface — panels stay translucent; only the Holdings
-            table below sits on solid card. */}
-        <PageHeader breadcrumb={["Desk", "Nestfolio"]}>
+        {/* Nestfolio is a DESK surface — panels stay translucent; only the
+            Holdings table below sits on solid card. */}
+        <PageHeader>
           {/* Data-age tick off this page's own /api/wallet-balances stamp —
               one-shot fetch, so the tick honestly counts up from page load
               (trust chrome: the counting tick IS the liveness proof). */}
@@ -1754,7 +1752,6 @@ export default function WalletClient() {
             budgetMs={BALANCES_BUDGET_MS}
             label="balances feed"
           />
-          <DensityToggle />
         </PageHeader>
 
         {/* -- Top bar: wallet badge + disconnect -- */}
@@ -1852,10 +1849,6 @@ export default function WalletClient() {
   /* --- Disconnected state --- */
   return (
     <div className="page-enter mx-auto max-w-5xl px-4 py-4">
-      {/* Page-header grammar — no density toggle here: no tables render
-          disconnected ("every control is real or absent"). */}
-      <PageHeader breadcrumb={["Desk", "Nestfolio"]} />
-
       {/* -- Get Premium banner -- */}
       <div className="mt-2 mb-6">
         <GetPremiumBanner />

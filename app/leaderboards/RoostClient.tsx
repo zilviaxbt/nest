@@ -35,7 +35,6 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { PageHeader } from "@/components/layout/PageHeader";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { EmptyState, ErrorState } from "@/components/explorer/ui/primitives";
 import { Sparkline } from "@/components/defi/Sparkline";
@@ -288,42 +287,47 @@ export function RoostClient() {
 
   return (
     <div className="space-y-4">
-      <PageHeader breadcrumb={["Earn", "The Roost"]} title="The Roost">
-        <WidgetDataAge
-          getLastUpdated={tick.get}
-          budgetMs={tick.budget}
-          label={tick.label}
-        />
-      </PageHeader>
+      {/* No page title: the app header's breadcrumb already says EARN / THE
+          ROOST. This page has no description line, so its data-age tick rides
+          the tab row below. */}
 
       {/* Page-level tabs — active = 2px bottom bar in primary; snap, no slide. */}
       <div className="border-b border-border">
-        <div className="flex items-center" role="tablist" aria-label="Roost boards">
-          {(
-            [
-              { id: "movers", label: "Movers" },
-              { id: "whales", label: "Whale wallets" },
-              { id: "pools", label: "Top pools" },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === t.id}
-              onClick={() => setTab(t.id)}
-              className={`relative h-9 px-3 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
-                tab === t.id
-                  ? "text-foreground"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {t.label}
-              {tab === t.id && (
-                <span aria-hidden className="absolute inset-x-0 bottom-0 h-0.5 bg-primary" />
-              )}
-            </button>
-          ))}
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center" role="tablist" aria-label="Roost boards">
+            {(
+              [
+                { id: "movers", label: "Movers" },
+                { id: "whales", label: "Whale wallets" },
+                { id: "pools", label: "Top pools" },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === t.id}
+                onClick={() => setTab(t.id)}
+                className={`relative h-9 px-3 text-[13px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                  tab === t.id
+                    ? "text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {t.label}
+                {tab === t.id && (
+                  <span aria-hidden className="absolute inset-x-0 bottom-0 h-0.5 bg-primary" />
+                )}
+              </button>
+            ))}
+          </div>
+          <div className="flex shrink-0 items-center gap-3">
+            <WidgetDataAge
+              getLastUpdated={tick.get}
+              budgetMs={tick.budget}
+              label={tick.label}
+            />
+          </div>
         </div>
       </div>
 

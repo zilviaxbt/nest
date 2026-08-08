@@ -1,4 +1,3 @@
-import { PageHeader } from "@/components/layout/PageHeader";
 import { FirstFlightClient } from "./FirstFlightClient";
 
 export const metadata = {
@@ -16,7 +15,8 @@ export const metadata = {
 export default function FirstTimePage() {
   return (
     <div className="page-enter mx-auto max-w-2xl space-y-4">
-      <PageHeader breadcrumb={["System", "First Flight"]} title="First Flight" />
+      {/* No page title: the app header's breadcrumb already says SYSTEM /
+          FIRST FLIGHT, so the flow leads the page. */}
       <FirstFlightClient />
     </div>
   );

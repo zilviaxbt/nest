@@ -26,7 +26,11 @@ export const metadata = {
 export default function NotificationsPage() {
   return (
     <div className="page-enter mx-auto max-w-6xl space-y-4" data-surface="solid">
-      <PageHeader title="Alerts">
+      {/* No page title: the app header's breadcrumb already says DESK /
+          ALERTS. The strip stays only to carry the tick — this page has no
+          description line and the book below is a two-column grid with no
+          toolbar row to hang it on. */}
+      <PageHeader>
         <ScreenerDataAge />
       </PageHeader>
       {/* Suspense: the client reads ?create=… (useSearchParams) for the

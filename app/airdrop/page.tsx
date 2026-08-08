@@ -1,4 +1,3 @@
-import { PageHeader } from "@/components/layout/PageHeader";
 import { AirdropPhases } from "./AirdropPhases";
 
 export const metadata = {
@@ -14,16 +13,19 @@ export const metadata = {
 export default function AirdropPage() {
   return (
     <div data-surface="solid" className="page-enter mx-auto max-w-4xl space-y-4">
-      <PageHeader breadcrumb={["Earn", "Airdrop"]} title="Air Drop">
-        <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">
-          Coming soon
-        </span>
-      </PageHeader>
-
-      <p className="max-w-xl text-[13px] leading-relaxed text-muted-foreground">
-        Discover and track active and upcoming airdrops across the Robinhood Chain
-        ecosystem. Never miss free tokens again.
-      </p>
+      {/* No page title: the app header's breadcrumb already says EARN /
+          AIRDROP. The status chip rides the description line instead. */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <p className="min-w-0 max-w-xl text-[13px] leading-relaxed text-muted-foreground">
+          Discover and track active and upcoming airdrops across the Robinhood Chain
+          ecosystem. Never miss free tokens again.
+        </p>
+        <div className="flex shrink-0 items-center gap-3">
+          <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">
+            Coming soon
+          </span>
+        </div>
+      </div>
 
       {/* Feature cards — L1 panels, hairline borders, primary-tinted icon tiles */}
       <div className="grid gap-3 sm:grid-cols-3">

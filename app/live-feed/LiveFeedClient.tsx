@@ -32,8 +32,6 @@ import {
 } from "@/lib/format";
 import { MINUS } from "@/lib/market-format";
 import { PremiumGate } from "@/components/PremiumGate";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import {
@@ -192,30 +190,32 @@ export function LiveFeedClient() {
         description="Live Feed is a premium tool for real-time trade monitoring across all Robinhood Chain DEX pools."
       />
 
-      {/* Page-header grammar: mono breadcrumb, page controls right, title below. */}
-      <PageHeader breadcrumb={["Intel", "Live Feed"]} title="Live Feed">
-        <WidgetDataAge
-          getLastUpdated={getLiveFeedLastFetch}
-          budgetMs={FEED_BUDGET_MS}
-          label="trades feed"
-        />
-        {!autoRefresh && (
-          <span className="num text-[10px] text-muted-foreground" title="Auto-refresh is paused">
-            paused
-          </span>
-        )}
-        <DensityToggle />
-        <button type="button" onClick={() => setAutoRefresh(!autoRefresh)} className={controlBtn}>
-          {autoRefresh ? "Pause" : "Resume"}
-        </button>
-        <button type="button" onClick={fetchTrades} className={controlBtn}>
-          Refresh
-        </button>
-      </PageHeader>
-
-      <p className="text-[12px] text-muted-foreground">
-        Most recent {TABLE_LIMIT} swaps across every Robinhood Chain DEX pool. Flow covers up to 24 hours. Auto-refreshes every 10 seconds.
-      </p>
+      {/* No page title: the app header's breadcrumb already says INTEL / LIVE
+          FEED, so a second "Live Feed" heading was only spending vertical
+          space. The controls ride the description line instead. */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <p className="min-w-0 text-[12px] text-muted-foreground">
+          Most recent {TABLE_LIMIT} swaps across every Robinhood Chain DEX pool. Flow covers up to 24 hours. Auto-refreshes every 10 seconds.
+        </p>
+        <div className="flex shrink-0 items-center gap-3">
+          <WidgetDataAge
+            getLastUpdated={getLiveFeedLastFetch}
+            budgetMs={FEED_BUDGET_MS}
+            label="trades feed"
+          />
+          {!autoRefresh && (
+            <span className="num text-[10px] text-muted-foreground" title="Auto-refresh is paused">
+              paused
+            </span>
+          )}
+          <button type="button" onClick={() => setAutoRefresh(!autoRefresh)} className={controlBtn}>
+            {autoRefresh ? "Pause" : "Resume"}
+          </button>
+          <button type="button" onClick={fetchTrades} className={controlBtn}>
+            Refresh
+          </button>
+        </div>
+      </div>
 
       {/* Swap Flow Visualizer */}
       <SwapFlowBar trades={trades} windowMs={flowWindowMs} onWindowChange={setFlowWindowMs} />

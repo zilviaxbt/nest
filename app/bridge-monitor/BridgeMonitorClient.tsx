@@ -24,8 +24,6 @@ import {
 } from "@/lib/format";
 import { MINUS } from "@/lib/market-format";
 import { PremiumGate } from "@/components/PremiumGate";
-import { PageHeader } from "@/components/layout/PageHeader";
-import { DensityToggle } from "@/components/layout/DensityToggle";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import {
@@ -435,8 +433,25 @@ export function BridgeMonitorClient() {
         description="Bridge Monitor is a premium tool for live canonical Orbit bridge flows between Ethereum and Robinhood Chain."
       />
 
-      {/* Page-header grammar: mono breadcrumb, page controls right, title below. */}
-      <PageHeader breadcrumb={["Intel", "Bridge Monitor"]} title="Bridge Monitor">
+      {/* No page title: the app header's breadcrumb already says INTEL /
+          BRIDGE MONITOR. The controls ride the description line — the copy
+          here is long, so it wraps beside them rather than under them, and
+          the whole row stacks below sm. */}
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+        <p className="min-w-0 text-[12px] text-muted-foreground">
+          Live canonical Orbit bridge activity between Ethereum and Robinhood
+          Chain — native ETH and any ERC-20 routed through L1/L2 gateways.
+          Auto-refreshes every 15s.{" "}
+          <Link
+            href={BRIDGE_ETH_HREF}
+            className="text-primary/80 underline-offset-2 hover:text-primary hover:underline"
+          >
+            Bridge ETH via Nest Swap
+          </Link>{" "}
+          (fast Across route — separate from the canonical Orbit rails below).
+        </p>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-3">
         <WidgetDataAge
           getLastUpdated={getBridgeTxLastFetch}
           budgetMs={FEED_BUDGET_MS}
@@ -473,7 +488,6 @@ export function BridgeMonitorClient() {
             );
           })}
         </div>
-        <DensityToggle />
         <button type="button" onClick={() => setAutoRefresh(!autoRefresh)} className={controlBtn}>
           {autoRefresh ? "Pause" : "Resume"}
         </button>
@@ -486,20 +500,8 @@ export function BridgeMonitorClient() {
         >
           Bridge ETH → RH
         </Link>
-      </PageHeader>
-
-      <p className="text-[12px] text-muted-foreground">
-        Live canonical Orbit bridge activity between Ethereum and Robinhood
-        Chain — native ETH and any ERC-20 routed through L1/L2 gateways.
-        Auto-refreshes every 15s.{" "}
-        <Link
-          href={BRIDGE_ETH_HREF}
-          className="text-primary/80 underline-offset-2 hover:text-primary hover:underline"
-        >
-          Bridge ETH via Nest Swap
-        </Link>{" "}
-        (fast Across route — separate from the canonical Orbit rails below).
-      </p>
+        </div>
+      </div>
 
       {/* Stats strip — solid cards, terminal-title labels, mono values. */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">

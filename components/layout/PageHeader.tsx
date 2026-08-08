@@ -1,38 +1,33 @@
 import type { ReactNode } from "react";
 
 type PageHeaderProps = {
-  /** Zone / route trail, e.g. ["Markets", "Screener"]. Rendered as one mono micro-label. */
-  breadcrumb: string[];
   /**
-   * Page title (20px Satoshi 600) below the strip — omit on full-bleed
-   * table pages per the grammar.
+   * Page title (20px Satoshi 600) — omit on full-bleed table pages per the
+   * grammar.
    */
   title?: string;
-  /** Page-scoped controls for the strip's right cluster (density toggle, timeframe, data-age tick). */
+  /** Page-scoped controls for the strip's right cluster (timeframe, data-age tick). */
   children?: ReactNode;
 };
 
 /**
- * Aurora page-header grammar (docs/AURORA.md → Navigation shell):
- * every route opens with the same 40px strip — mono breadcrumb left,
- * page-scoped controls right — with the page title below it.
+ * Aurora page-header grammar (docs/AURORA.md → Navigation shell): a single
+ * strip — page title left, page-scoped controls right. The zone breadcrumb
+ * lives in the sticky app Header (crumbForPathname), so pages never repeat
+ * it here; renders nothing when a page has neither title nor controls.
  * Server component; interactive controls arrive via `children`.
  */
-export function PageHeader({ breadcrumb, title, children }: PageHeaderProps) {
+export function PageHeader({ title, children }: PageHeaderProps) {
+  if (!title && !children) return null;
   return (
-    <header>
-      <div className="flex h-10 items-center gap-3">
-        <nav aria-label="Breadcrumb" className="terminal-title shrink-0">
-          {breadcrumb.join(" / ")}
-        </nav>
-        {children ? (
-          <div className="ml-auto flex items-center gap-3">{children}</div>
-        ) : null}
-      </div>
+    <header className="flex min-h-10 items-center gap-3">
       {title ? (
         <h1 className="text-xl font-semibold leading-tight text-foreground">
           {title}
         </h1>
+      ) : null}
+      {children ? (
+        <div className="ml-auto flex items-center gap-3">{children}</div>
       ) : null}
     </header>
   );

@@ -1,4 +1,3 @@
-import { PageHeader } from "@/components/layout/PageHeader";
 import { StatusClient } from "./StatusClient";
 
 export const metadata = {
@@ -20,7 +19,8 @@ export const metadata = {
 export default function StatusPage() {
   return (
     <div data-surface="solid" className="page-enter mx-auto w-full max-w-3xl space-y-4">
-      <PageHeader breadcrumb={["System", "Status"]} title="Status" />
+      {/* No page title: the app header's breadcrumb already says SYSTEM /
+          STATUS, so the service rows lead the page. */}
       <StatusClient />
     </div>
   );

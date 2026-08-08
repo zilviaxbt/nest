@@ -17,7 +17,7 @@ const premiumSymbol =
 export default function StakingPage() {
   return (
     <div data-surface="solid" className="page-enter mx-auto max-w-4xl space-y-4">
-      <PageHeader breadcrumb={["Earn", "Staking"]} title={`$${premiumSymbol} Staking`}>
+      <PageHeader title={`$${premiumSymbol} Staking`}>
         <span className="inline-flex h-6 items-center rounded border border-border bg-card/60 px-2 font-mono text-[11px] text-muted-foreground">
           Coming soon
         </span>

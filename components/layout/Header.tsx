@@ -447,7 +447,16 @@ export function Header() {
             />
           </Link>
           {crumb ? (
-            <span className="terminal-title hidden truncate md:block">
+            // Since pages dropped their own <h1> titles (the crumb already said
+            // it), this IS the document's page heading — so it carries heading
+            // semantics, and below md it goes SR-ONLY rather than `hidden`.
+            // `hidden` is display:none, which would have left those routes with
+            // no heading in the accessibility tree at all on small screens.
+            <span
+              role="heading"
+              aria-level={1}
+              className="terminal-title sr-only truncate md:not-sr-only md:block"
+            >
               {crumb.zone} / {crumb.label}
             </span>
           ) : null}

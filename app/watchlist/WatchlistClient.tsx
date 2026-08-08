@@ -6,7 +6,6 @@ import {
   WatchlistBubbleList,
   WatchlistSortPills,
 } from "@/components/watchlist/WatchlistBubbleList";
-import { PageHeader } from "@/components/layout/PageHeader";
 import { ScreenerDataAge } from "@/components/home/ScreenerDataAge";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
@@ -24,19 +23,23 @@ export function WatchlistClient() {
 
   return (
     <div className="page-enter space-y-4">
-      {/* Page-header grammar (docs/AURORA.md → Navigation shell). Watchlist
-          is a DESK surface — panels stay translucent over the grid. */}
-      <PageHeader breadcrumb={["Desk", "Watchlist"]} title="Watchlist">
-        {/* Trust chrome (docs/AURORA.md → data-age ticks): the list below IS
-            the shared pools feed, so the screener's tick is truthful here. */}
-        <ScreenerDataAge />
-        <span className="num text-[11px] text-muted-foreground">
-          {watchlistPools.length} pair{watchlistPools.length !== 1 ? "s" : ""}
-        </span>
-      </PageHeader>
-      <p className="text-[12px] text-muted-foreground">
-        Your starred pairs from the screener — all in one place.
-      </p>
+      {/* Watchlist is a DESK surface — panels stay translucent over the grid.
+          No page title: the app header's breadcrumb already says DESK /
+          FAVORITES. The trust chrome and the count ride the description
+          line instead. */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <p className="min-w-0 text-[12px] text-muted-foreground">
+          Your starred pairs from the screener — all in one place.
+        </p>
+        <div className="flex shrink-0 items-center gap-3">
+          {/* Trust chrome (docs/AURORA.md → data-age ticks): the list below IS
+              the shared pools feed, so the screener's tick is truthful here. */}
+          <ScreenerDataAge />
+          <span className="num text-[11px] text-muted-foreground">
+            {watchlistPools.length} pair{watchlistPools.length !== 1 ? "s" : ""}
+          </span>
+        </div>
+      </div>
 
       {favorites.size === 0 && !loading ? (
         /* The bowl appears only in absence (docs/AURORA.md → EMPTY STATES). */

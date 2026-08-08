@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import { PageHeader } from "@/components/layout/PageHeader";
 
 export const metadata = {
   title: "Contact | Nest",
@@ -74,7 +73,8 @@ const CHANNELS: Channel[] = [
 export default function ContactUsPage() {
   return (
     <div data-surface="solid" className="page-enter mx-auto w-full max-w-2xl space-y-4">
-      <PageHeader breadcrumb={["System", "Contact"]} title="Contact us" />
+      {/* No page title: the app header's breadcrumb already says SYSTEM /
+          CONTACT US, so the description stands alone. */}
       <p className="text-sm text-muted-foreground">
         Where Nest will answer once the channels open. Nothing below links out
         until it&apos;s real.

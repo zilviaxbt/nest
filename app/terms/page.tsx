@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { PageHeader } from "@/components/layout/PageHeader";
 
 export const metadata = {
   title: "Terms of Service | Nest",
@@ -20,8 +19,8 @@ const SECTION_H = "mb-2 text-base font-semibold text-foreground";
 export default function TermsPage() {
   return (
     <div data-surface="solid" className="page-enter mx-auto w-full max-w-3xl space-y-4">
-      <PageHeader breadcrumb={["System", "Terms"]} title="Terms of service" />
-
+      {/* No page title: the app header's breadcrumb already says SYSTEM /
+          TERMS, so the timestamp row leads the page. */}
       <div className="flex items-center justify-between gap-4">
         <p className="font-mono text-[11px] text-muted-foreground">
           Last updated: February 16, 2026
