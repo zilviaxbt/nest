@@ -6,7 +6,7 @@ import { getOrSet } from "@/lib/indexer/cache";
 
 export async function GET(request: NextRequest) {
   try {
-    const limited = await enforceRateLimit(request, "defi-pools", 30);
+    const limited = await enforceRateLimit(request, "defi-pools", 120);
     if (limited) return limited;
 
     const pools = await getOrSet(

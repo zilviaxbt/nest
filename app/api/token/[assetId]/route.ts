@@ -10,7 +10,7 @@ export async function GET(
   context: { params: Promise<{ assetId: string }> }
 ) {
   try {
-    const limited = await enforceRateLimit(request, "token-detail", 60);
+    const limited = await enforceRateLimit(request, "token-detail", 240);
     if (limited) return limited;
 
     const { assetId } = await context.params;

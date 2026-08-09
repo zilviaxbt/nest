@@ -5,7 +5,7 @@ import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 
 export async function GET(request: NextRequest) {
   try {
-    const limited = await enforceRateLimit(request, "launchpad-status", 30);
+    const limited = await enforceRateLimit(request, "launchpad-status", 120);
     if (limited) return limited;
 
     const status = await getServices().launches.fetchLaunchpadStatus();

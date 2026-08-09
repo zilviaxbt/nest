@@ -12,7 +12,7 @@ export async function GET(
   context: { params: Promise<{ poolName: string }> },
 ) {
   try {
-    const limited = await enforceRateLimit(request, "pair-activity", 60);
+    const limited = await enforceRateLimit(request, "pair-activity", 240);
     if (limited) return limited;
 
     const { poolName } = await context.params;
