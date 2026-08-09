@@ -91,7 +91,6 @@ CREATE TABLE IF NOT EXISTS logs (
   decoder       TEXT,
   PRIMARY KEY (tx_hash, log_index)
 );
-CREATE INDEX IF NOT EXISTS idx_logs_address_block ON logs(address, block_number DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_topic0_block ON logs(topic0, block_number DESC);
 
 CREATE TABLE IF NOT EXISTS token_transfers (

@@ -114,8 +114,7 @@ export function createSqliteExplorerAdapter(
       upsertMany: async (rows) => {
         sync.logs.upsertMany(rows);
       },
-      byTx: async (h) => sync.logs.byTx(h),
-      byAddress: async (a, limit, before) => sync.logs.byAddress(a, limit, before),
+      byTx: async (h) => sync.logs.byTx(h),
     },
     tokenTransfers: {
       upsertMany: async (rows) => {

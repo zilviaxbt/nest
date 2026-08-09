@@ -96,7 +96,12 @@ export interface ITransactionRepository {
 export interface ILogRepository {
   upsertMany(logs: StoredLog[]): Promise<void>;
   byTx(hash: string): Promise<StoredLog[]>;
-  byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredLog[]>;
+  // NOTE: there is deliberately no byAddress here. It existed with zero
+  // callers, and its index (idx_logs_address_block, 12 GB) cost write
+  // amplification on the hottest insert path in the system for nothing.
+  // Address-scoped history is served from transactions / token_transfers /
+  // native_transfers, which all have their own byAddress. If a real need for
+  // logs-by-address appears, the index has to come back with it.
 }
 
 export interface FirstInboundTransfer {

@@ -40,7 +40,6 @@ function toLog(r: LogRow): StoredLog {
 export class LogRepository {
   private readonly insertStmt: Statement;
   private readonly byTxStmt: Statement;
-  private readonly byAddressStmt: Statement;
   private readonly insertManyTx: (rows: StoredLog[]) => void;
 
   constructor(db: SqliteDatabase) {
@@ -53,9 +52,6 @@ export class LogRepository {
          @data, @eventName, @decoded, @decoder)
     `);
     this.byTxStmt = db.prepare(`SELECT * FROM logs WHERE tx_hash = ? ORDER BY log_index ASC`);
-    this.byAddressStmt = db.prepare(
-      `SELECT * FROM logs WHERE address = ? AND block_number < ? ORDER BY block_number DESC, log_index DESC LIMIT ?`,
-    );
     this.insertManyTx = db.transaction((rows: StoredLog[]) => {
       for (const r of rows) this.insertStmt.run(r);
     });
@@ -67,9 +63,5 @@ export class LogRepository {
 
   public byTx(hash: string): StoredLog[] {
     return (this.byTxStmt.all(hash.toLowerCase()) as LogRow[]).map(toLog);
-  }
-
-  public byAddress(address: string, limit: number, beforeBlock = Number.MAX_SAFE_INTEGER): StoredLog[] {
-    return (this.byAddressStmt.all(address.toLowerCase(), beforeBlock, limit) as LogRow[]).map(toLog);
   }
 }

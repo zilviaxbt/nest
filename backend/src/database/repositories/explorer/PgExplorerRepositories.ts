@@ -604,13 +604,6 @@ class PgLogRepository {
     );
     return rows.map(toLog);
   }
-  public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredLog[]> {
-    const { rows } = await this.exec.query<LogRow>(
-      `SELECT * FROM logs WHERE address=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3`,
-      [address.toLowerCase(), before, limit],
-    );
-    return rows.map(toLog);
-  }
 }
 
 class PgTokenTransferRepository {
