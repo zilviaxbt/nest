@@ -935,6 +935,22 @@ export class Application {
       // transfers correct in the meantime.
       try {
         const t0 = Date.now();
+        // Announce BEFORE the await. This seed blocks the core indexer for its
+        // whole duration — the explorer's watermark simply stops moving, which
+        // is indistinguishable from a hang unless something says otherwise.
+        // (It cost a live debugging session: a frozen watermark, an idle
+        // Postgres and no log line between "Postgres ready" and silence.)
+        //
+        // Deliberately still blocking rather than backgrounded: the seed does
+        // DELETE-then-INSERT over the whole table, and the core indexer's
+        // incremental balance upserts write to that same table. Letting them
+        // run concurrently would race the authoritative seed against deltas
+        // derived from it — reintroducing exactly the drift the NUMERIC column
+        // was changed to eliminate. It is one-time and meta-gated, so paying it
+        // once at startup is the cheap, correct trade.
+        this.logger.info("Seeding token_balances — explorer indexing is paused until this completes", {
+          key: TOKEN_BALANCES_BACKFILLED,
+        });
         const rows = await this.explorerRepos.tokenTransfers.backfillBalances();
         await this.explorerRepos.meta.set(TOKEN_BALANCES_BACKFILLED, "1");
         this.logger.info("Backfilled token_balances", { rows, ms: Date.now() - t0 });

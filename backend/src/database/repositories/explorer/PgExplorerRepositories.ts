@@ -668,6 +668,16 @@ class PgTokenTransferRepository {
   }
   public async backfillBalances(): Promise<number> {
     return this.batch(async (exec) => {
+      // This one statement aggregates ~2x token_transfers (220M+ rows) into a
+      // HashAggregate. The server-wide work_mem is deliberately small (24MB) so
+      // that ordinary concurrent queries cannot exhaust memory — but at that
+      // size this GROUP BY spills gigabytes to temp files and takes many
+      // minutes, during which the explorer cannot index (see initExplorerStore).
+      //
+      // SET LOCAL scopes the increase to THIS transaction only: it reverts on
+      // COMMIT/ROLLBACK, so no other query and no later use of this pooled
+      // connection inherits it. One seed, one big allocation, then back to 24MB.
+      await exec.query(`SET LOCAL work_mem = '1GB'`);
       await exec.query(`DELETE FROM token_balances`);
       // NUMERIC, not DOUBLE PRECISION: raw uint256 amounts overflow a double's
       // ~15 significant digits, and this seed is the authority the incremental
