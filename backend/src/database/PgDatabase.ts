@@ -99,11 +99,26 @@ export class PgDatabase {
     });
     this.exec = wrapExecutor(this.pool);
     const statementTimeoutMs = options.statementTimeoutMs;
-    if (statementTimeoutMs != null && statementTimeoutMs > 0) {
-      this.pool.on("connect", (client) => {
+    this.pool.on("connect", (client) => {
+      if (statementTimeoutMs != null && statementTimeoutMs > 0) {
         void client.query(`SET statement_timeout = ${Math.floor(statementTimeoutMs)}`);
+      }
+      // Per-CLIENT error listener, and it is load-bearing: pool.on("error")
+      // below only covers IDLE clients. A client that is CHECKED OUT when the
+      // server dies (e.g. mid-withTransaction during a Postgres crash-recovery
+      // cycle, or a WireGuard tunnel flap once the RPC moves onto it) emits
+      // 'error' on itself — and an unhandled 'error' event kills the whole
+      // Node process. That is exactly how the explorer role died silently on
+      // 2026-08-10 (17 backend crashes that day; each one took the role down
+      // with "Error: Connection terminated unexpectedly" from node:events).
+      // The in-flight query still rejects and callers handle that rejection;
+      // this listener only stops the EVENT from being fatal.
+      client.on("error", (err) => {
+        this.logger.error("pg client error (connection dropped)", {
+          error: err instanceof Error ? err.message : String(err),
+        });
       });
-    }
+    });
     // A pool-level error (e.g. an idle client dropped by the server) must not crash
     // the process; pg emits it here so it isn't an unhandled 'error' event.
     this.pool.on("error", (err) => {
