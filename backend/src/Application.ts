@@ -918,7 +918,12 @@ export class Application {
     }
 
     const runExplorer = this.config.role === "all" || this.config.role === "explorer";
-    const TOKEN_BALANCES_BACKFILLED = "explorer:token_balances_backfilled";
+    // Key is VERSIONED: the pre-NUMERIC seed accumulated raw uint256 amounts in
+    // DOUBLE PRECISION, so every stored balance carries rounding drift (live
+    // wallets showed ULP-scale phantom dust, and negative drift hid real
+    // holdings behind `balance > 0`). Bumping the key re-seeds once, exactly,
+    // from the untouched token_transfers amounts.
+    const TOKEN_BALANCES_BACKFILLED = "explorer:token_balances_backfilled_numeric_v2";
     if (
       runExplorer &&
       this.config.explorer.coreIndexerEnabled &&

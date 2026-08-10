@@ -630,24 +630,38 @@ class PgTokenTransferRepository {
       if (!inserted.length) return;
       // Aggregate per (token,address) so the additive balance upsert never hits the
       // same conflict target twice within one statement.
-      const deltas = new Map<string, { token: string; address: string; delta: number }>();
-      const add = (token: string, address: string, delta: number) => {
-        if (!Number.isFinite(delta) || delta === 0) return;
+      //
+      // BigInt, not number: `amount` is a raw uint256 (18 decimals ⇒ ~19 digits),
+      // which a double cannot hold. Summing these as numbers rounded every step
+      // and left ULP-scale residue behind — the phantom/vanishing holdings bug.
+      // The delta is carried to Postgres as a decimal STRING into a NUMERIC
+      // column, so the arithmetic is exact end to end.
+      const deltas = new Map<string, { token: string; address: string; delta: bigint }>();
+      const add = (token: string, address: string, delta: bigint) => {
+        if (delta === 0n) return;
         const k = `${token}|${address}`;
         const cur = deltas.get(k);
         if (cur) cur.delta += delta;
         else deltas.set(k, { token, address, delta });
       };
       for (const r of inserted) {
-        const amt = Number(r.amount);
+        let amt: bigint;
+        try {
+          // Amounts are integer strings; tolerate a stray decimal point rather
+          // than throwing the whole batch away.
+          amt = BigInt(String(r.amount ?? "0").split(".")[0] || "0");
+        } catch {
+          continue;
+        }
         add(r.token as string, r.to_addr as string, amt);
         add(r.token as string, r.from_addr as string, -amt);
       }
+      if (deltas.size === 0) return;
       await bulkInsert(
         exec,
         "token_balances",
         ["token", "address", "balance"],
-        [...deltas.values()].map((d) => [d.token, d.address, d.delta]),
+        [...deltas.values()].map((d) => [d.token, d.address, d.delta.toString()]),
         `ON CONFLICT(token, address) DO UPDATE SET balance = token_balances.balance + excluded.balance`,
       );
     });
@@ -655,14 +669,21 @@ class PgTokenTransferRepository {
   public async backfillBalances(): Promise<number> {
     return this.batch(async (exec) => {
       await exec.query(`DELETE FROM token_balances`);
+      // NUMERIC, not DOUBLE PRECISION: raw uint256 amounts overflow a double's
+      // ~15 significant digits, and this seed is the authority the incremental
+      // upsert builds on — seeding it lossily would re-create the drift the
+      // NUMERIC column exists to prevent. amount is exact TEXT, so the cast is
+      // lossless. Zero rows are dropped: a settled balance of exactly 0 is not
+      // a holding, and keeping it would only be read back out by `balance > 0`.
       await exec.query(`
         INSERT INTO token_balances (token, address, balance)
         SELECT token, addr, SUM(delta) AS balance FROM (
-          SELECT token, to_addr AS addr, CAST(amount AS DOUBLE PRECISION) AS delta FROM token_transfers
+          SELECT token, to_addr AS addr, CAST(amount AS NUMERIC) AS delta FROM token_transfers
           UNION ALL
-          SELECT token, from_addr AS addr, -CAST(amount AS DOUBLE PRECISION) AS delta FROM token_transfers
+          SELECT token, from_addr AS addr, -CAST(amount AS NUMERIC) AS delta FROM token_transfers
         ) s
         GROUP BY token, addr
+        HAVING SUM(delta) <> 0
       `);
       const { rows } = await exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM token_balances`);
       return rows[0].c;
@@ -757,11 +778,17 @@ class PgTokenTransferRepository {
     return rows[0].c;
   }
   public async walletTokens(address: string, limit: number): Promise<HolderBalance[]> {
-    const { rows } = await this.exec.query<{ token: string; balance: number }>(
-      `SELECT token, balance FROM token_balances WHERE address=$1 AND balance > 0 ORDER BY balance DESC LIMIT $2`,
+    // node-pg hands NUMERIC back as a STRING precisely so big values survive —
+    // so this passes it through untouched. It used to Math.round() a double,
+    // which both rounded away real precision and could not have recovered it
+    // anyway (the stored value was already snapped). Balance is a raw uint256
+    // string; callers scale it by the token's decimals.
+    const { rows } = await this.exec.query<{ token: string; balance: string }>(
+      `SELECT token, balance::text AS balance FROM token_balances
+        WHERE address=$1 AND balance > 0 ORDER BY balance DESC LIMIT $2`,
       [address.toLowerCase(), limit],
     );
-    return rows.map((r) => ({ address: r.token, balance: String(Math.round(r.balance)) }));
+    return rows.map((r) => ({ address: r.token, balance: String(r.balance).split(".")[0] || "0" }));
   }
 }
 

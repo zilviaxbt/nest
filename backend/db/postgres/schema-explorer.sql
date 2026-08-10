@@ -115,12 +115,25 @@ CREATE INDEX IF NOT EXISTS idx_tt_from_block ON token_transfers(from_addr, block
 CREATE INDEX IF NOT EXISTS idx_tt_to_block ON token_transfers(to_addr, block_number DESC);
 CREATE INDEX IF NOT EXISTS idx_tt_ts ON token_transfers(ts DESC);
 
+-- balance is NUMERIC, never DOUBLE PRECISION. It is a running total of raw
+-- uint256 transfer amounts (token_transfers.amount is exact TEXT), and an
+-- 18-decimal raw amount carries ~19 significant digits — beyond a double's ~15.
+-- Under DOUBLE PRECISION every += / -= snapped to the nearest representable
+-- value, so a wallet that fully exited a token kept a residue at the ULP scale
+-- (observed live: exact powers of two, 2^23/2^24/2^25 raw units). Two user-
+-- visible bugs fell out of that: phantom holdings when the residue landed
+-- positive (13 of one wallet's 19 rows), and VANISHED holdings when it landed
+-- negative, because every read filters on `balance > 0`. NUMERIC is exact.
 CREATE TABLE IF NOT EXISTS token_balances (
   token    TEXT NOT NULL,
   address  TEXT NOT NULL,
-  balance  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  balance  NUMERIC NOT NULL DEFAULT 0,
   PRIMARY KEY (token, address)
 );
+-- Upgrade in place for stores created before the NUMERIC fix. The cast keeps
+-- whatever drifted value is there; the one-time re-seed in Application
+-- (explorer:token_balances_backfilled_numeric_v2) recomputes it exactly.
+ALTER TABLE token_balances ALTER COLUMN balance TYPE NUMERIC USING balance::numeric;
 CREATE INDEX IF NOT EXISTS idx_token_balances_rank ON token_balances(token, balance DESC);
 CREATE INDEX IF NOT EXISTS idx_token_balances_wallet ON token_balances(address, balance DESC);
 

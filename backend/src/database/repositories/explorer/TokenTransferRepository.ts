@@ -100,6 +100,16 @@ export class TokenTransferRepository {
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers`);
     // Incrementally maintained per-holder balance (mirrors the legacy sum(in)-sum(out)
     // REAL derivation). Applied per newly-inserted transfer inside insertManyTx.
+    //
+    // KNOWN LIMITATION, SQLite only: `balance` is REAL here, and raw uint256
+    // amounts (18 decimals ⇒ ~19 digits) exceed a float's ~15 significant
+    // digits, so this accumulation drifts — positive residue invents phantom
+    // holdings, negative residue hides real ones behind `balance > 0`. The
+    // Postgres path (the deployed backend, EXPLORER_DB_BACKEND=postgres) was
+    // moved to exact NUMERIC + BigInt deltas; SQLite has no arbitrary-precision
+    // numeric, so fixing it properly means TEXT bigint arithmetic in every
+    // read. Left as-is deliberately rather than half-fixed: this path is dev/
+    // legacy only. Do not promote it to production without closing this.
     this.balanceUpsertStmt = db.prepare(`
       INSERT INTO token_balances (token, address, balance)
       VALUES (@token, @address, @delta)
