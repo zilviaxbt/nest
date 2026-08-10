@@ -130,3 +130,60 @@ Full runbook with the post-cutover data tasks: `docs/production-deploy.md`
 | Disk filling | Archive growth — alert at 80%, expand NVMe |
 
 Monitor L1 provider quota during initial sync; it is request-heavy.
+
+## Cutover night runbook (WireGuard topology, 2026-08-10)
+
+`<WG>` = the node's WireGuard tunnel IP. The complete Nest-side change set is
+**three URLs** (backend RPC_URL, web RPC_URL, web ROBINHOOD_RPC_URL) plus the
+tuning knobs in `nest-cutover.env`. Everything else — `NEXT_PUBLIC_RPC_URL`
+(user wallets!), `ETHEREUM_RPC_URL` (Alchemy), all Blockscout/GeckoTerminal/
+DexScreener URLs — is untouched.
+
+### Phase 0 — gates (Nest host)
+- [ ] token_balances seed finished (`explorer:token_balances_backfilled_numeric_v2` in meta; no "Seeding token_balances" in the current boot log)
+- [ ] Explorer watermark advancing (don't cut over on top of a stalled explorer)
+- [ ] `wg show` — latest-handshake < 2 min; `ping <WG>` works
+- [ ] Nest-side WG peer has `PersistentKeepalive = 25` (a blackholed peer sends no RST; requests would hang minutes, silently)
+
+### Phase 1 — node host
+- [ ] `infra/robinhood-nitro/.env`: `NITRO_HTTP_BIND=<WG>` (default is loopback — without this everything is connection-refused), then `docker compose up -d`
+- [ ] Firewall/AllowedIPs: 8547 reachable from the Nest host's tunnel IP only
+- [ ] Boot order decided: docker after wg-quick (`systemctl edit docker` → `After=wg-quick@wg0.service`), or bind 0.0.0.0 + strict firewall
+
+### Phase 2 — preflight (Nest host; ALL must pass)
+```bash
+npm run nitro:verify-sync    -- --rpc http://<WG>:8547
+npm run nitro:verify-archive -- --rpc http://<WG>:8547
+```
+verify-archive gates: archive state at block 1 and ~30 days back,
+eth_getBlockReceipts, 20k-block getLogs, hash match vs public at head-100,
+tunnel p95 < 150ms. (The PUBLIC endpoint fails the archive gates — that's the
+point of the node.)
+
+### Phase 3 — flip
+```bash
+npm run nitro:cutover -- --rpc http://<WG>:8547            # dry-run, review
+npm run nitro:cutover -- --rpc http://<WG>:8547 --write    # backs up backend/.env, writes
+```
+Then:
+- [ ] Web `.env.local` (only if web host is on WG): `RPC_URL` + `ROBINHOOD_RPC_URL` → `http://<WG>:8547`. **Never `NEXT_PUBLIC_RPC_URL`.**
+- [ ] Restart the three roles + web app
+- [ ] **Ops dashboard (:9090): flip receipt-backfill toggle ON** — the persisted toggle overrides env; without this the ~60M-receipt drain never starts
+
+### Phase 4 — verify (first 30 min)
+- [ ] Dashboard rpcHost = `<WG>:8547`; budget bar reads uncapped
+- [ ] Both watermarks advancing; explorer lag trending down
+- [ ] Fresh tx page shows gas/status immediately (live receipts working)
+- [ ] receiptsMissing decreasing (starts once explorer ≤5000 behind head)
+- [ ] Zero 429s in logs (any 429 = something still on Dwellir)
+
+### Rollback (<5 min)
+`cp backend/.env.bak-<ts> backend/.env` (the cutover script wrote it), restore
+the two web URLs, dashboard receipt toggle OFF, restart roles + web. Keep the
+Dwellir key alive 1–2 weeks before revoking.
+
+### First-24h watch
+- **Silent-WG-drop signature: RPC calls/min ≈ 0 with ZERO errors + frozen watermarks.** Check `wg show` handshake age; bounce tunnel; restart roles if calls don't resume in 2 min. (App-side request timeout is a known gap — HttpChainClient can hang ~minutes per call on a blackholed peer.)
+- Node CPU >85% or IO-saturated → drop RPC_MAX_CONCURRENCY 128→96; comfortable → step 128→200→400, one change at a time
+- Receipt drain ≈ non-HOT UPDATE storm: watch Postgres WAL/checkpoints + disk (est. 30–125 GB WAL over the drain)
+- Disk on the DB host: alert < 350 GB free, stop the drain < 250 GB. Baseline burn ~71 GB/day post-node — the 8TB move is the real fix

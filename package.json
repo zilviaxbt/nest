@@ -16,7 +16,9 @@
     "load:smoke": "k6 run -e BASE_URL=http://localhost:3000 scripts/load/smoke.js",
     "nitro:check-host": "node infra/robinhood-nitro/scripts/check-host.mjs",
     "nitro:verify-l1": "node infra/robinhood-nitro/scripts/verify-l1.mjs",
-    "nitro:verify-sync": "node infra/robinhood-nitro/scripts/verify-sync.mjs"
+    "nitro:verify-sync": "node infra/robinhood-nitro/scripts/verify-sync.mjs",
+    "nitro:verify-archive": "node infra/robinhood-nitro/scripts/verify-archive.mjs",
+    "nitro:cutover": "node infra/robinhood-nitro/scripts/apply-cutover.mjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

@@ -30,6 +30,9 @@ async function rpc(url, method, params = []) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    // A blackholed WireGuard peer sends no RST — without a timeout this
+    // script hangs forever instead of reporting the tunnel is down.
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} talking to ${url}`);
   const body = await res.json();

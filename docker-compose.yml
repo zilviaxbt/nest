@@ -107,12 +107,16 @@ services:
       - "-c"
       - "autovacuum_vacuum_cost_limit=2000"
       - "-c"
-      # pglz is Postgres's 1990s default. lz4 compresses and decompresses
-      # several times faster at a similar-or-better ratio, and the columns that
-      # get TOASTed here (logs.data, logs.decoded, transactions.input) are hex
-      # blobs — close to the best case for it. Applies to newly written values;
-      # existing rows keep whatever they were written with.
-      - "default_toast_compression=lz4"
+      # lz4 toast compression was enabled here on 2026-08-08 and REVERTED on
+      # 2026-08-10 as a stability bisect: Postgres backends began dying with
+      # silent exit-code-2 crashes (17 crash-recovery cycles in one day) with
+      # no OOM, no signal, and ample free memory — and lz4-on-the-hot-insert-
+      # path was the most recent kernel-adjacent change. Correlation, not
+      # proof: if crashes continue with pglz, the next bisect step is
+      # shared_buffers 8GB -> 4GB. Rows already written as lz4 remain readable
+      # (decompression support is compile-time). Re-try lz4 on the production
+      # Linux host — the crash may be Docker-Desktop/WSL2-specific.
+      - "default_toast_compression=pglz"
       - "-c"
       - "synchronous_commit=off"
     healthcheck:

@@ -304,15 +304,3 @@ CREATE TABLE IF NOT EXISTS address_entities (
   updated_at     BIGINT NOT NULL DEFAULT 0
 );
 
--- Hex blobs compress well; lz4 is much faster than the pglz default and is set
--- as the database-wide default too (docker-compose.yml). Idempotent: re-running
--- these is a no-op once the column already uses lz4.
-DO $$ BEGIN
-  IF to_regclass('public.logs') IS NOT NULL THEN
-    EXECUTE 'ALTER TABLE logs ALTER COLUMN data SET COMPRESSION lz4';
-    EXECUTE 'ALTER TABLE logs ALTER COLUMN decoded SET COMPRESSION lz4';
-  END IF;
-  IF to_regclass('public.transactions') IS NOT NULL THEN
-    EXECUTE 'ALTER TABLE transactions ALTER COLUMN input SET COMPRESSION lz4';
-  END IF;
-END $$;
