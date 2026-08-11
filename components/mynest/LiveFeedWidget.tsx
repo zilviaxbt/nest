@@ -7,6 +7,9 @@ import { useLiveTrades } from "@/lib/hooks/useLiveTrades";
 import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
 import { formatTimeAgo, formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
 import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
+import { shortenAddress } from "@/lib/explorer/format";
+import { explorerAddressUrl } from "@/lib/explorer/links";
+import { useProfiles } from "@/lib/profile/use-profiles";
 import { useWidgetSpark } from "./WidgetFrame";
 import type { Trade } from "@/lib/types";
 import type { LiveFeedRows } from "@/app/swap/MyNestClient";
@@ -49,6 +52,19 @@ function pairLabel(t: Trade): string {
   if (a && b) return `${a}/${b}`;
   const poolName = (t as Record<string, unknown>)._pool_name;
   return typeof poolName === "string" && poolName ? poolName : "—";
+}
+
+/**
+ * The wallet behind a trade: recipient first, sender as fallback. A routed
+ * swap names the router as sender, so the recipient is the human — the same
+ * rule ChartInsightsPanel applies.
+ */
+function traderOf(t: Trade): string | null {
+  const ext = t as Record<string, unknown>;
+  const recipient = typeof ext.recipient === "string" ? ext.recipient : "";
+  if (recipient) return recipient;
+  const sender = typeof ext.sender === "string" ? ext.sender : "";
+  return sender || null;
 }
 
 /**
@@ -126,6 +142,14 @@ export function LiveFeedWidget({
     }
     return out.slice(0, rows);
   }, [source, minUsd, sort, rows]);
+
+  // Who traded. `recipient ?? sender` is the house rule (ChartInsightsPanel
+  // uses the same): on a routed swap the sender is usually the router
+  // contract, and the recipient is the human. Only the rows on screen are
+  // resolved, and the shared profile cache batches + dedupes the lookup, so
+  // this adds one request per new wallet set rather than one per row.
+  const traders = useMemo(() => trades.map(traderOf), [trades]);
+  const { profileFor } = useProfiles(traders);
 
   const seenRef = useRef<Set<string>>(new Set());
   const [, forceTick] = useState(0);
@@ -233,6 +257,16 @@ export function LiveFeedWidget({
             const tier = tradeSizeTier(usd);
             const pair = pairLabel(t);
             const href = pairHref(t);
+            const trader = traderOf(t);
+            // A claimed profile names the wallet; otherwise the truncated
+            // address stands. Never a fabricated handle, and never blank when
+            // the address is known — undefined (still loading) and null
+            // (confirmed unclaimed) both fall through to the address, so no
+            // "loading" state ever flashes in a row that updates every 10s.
+            const traderProfile = trader ? profileFor(trader) : undefined;
+            const traderLabel = trader
+              ? (traderProfile?.displayName ?? shortenAddress(trader, 4))
+              : null;
             return (
               <div
                 key={key}
@@ -262,6 +296,23 @@ export function LiveFeedWidget({
                   )}
                   {tier && usd != null && usd >= WHALE_USD ? ` ${tier.emoji}` : ""}
                 </span>
+                {traderLabel && trader ? (
+                  <Link
+                    href={explorerAddressUrl(trader)}
+                    title={
+                      traderProfile
+                        ? `${traderProfile.displayName} — ${trader}`
+                        : trader
+                    }
+                    className={`rgl-no-drag hidden max-w-[9rem] shrink-0 truncate rounded-sm transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:block ${
+                      traderProfile
+                        ? "font-sans font-semibold text-foreground/80"
+                        : "text-muted-foreground/70"
+                    }`}
+                  >
+                    {traderLabel}
+                  </Link>
+                ) : null}
                 <span className="shrink-0 text-muted-foreground">
                   {formatTimeAgo(t.created_at, { suffix: false })}
                 </span>
