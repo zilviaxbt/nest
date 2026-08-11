@@ -87,7 +87,17 @@ services:
       - "-c"
       - "max_connections=100"
       - "-c"
-      - "shared_buffers=8GB"
+      # BISECT STEP 2 (2026-08-11): 8GB -> 4GB. The silent exit-code-2 backend
+      # crashes (~hourly, spread across all 24h) continued on pglz, ruling out
+      # lz4; the token_balances seed is also ruled out (crashes occur while it
+      # is not running). No OOM-killer entries, no signal, 37 GB free in the
+      # WSL2 VM — consistent with a Docker-Desktop/WSL2 shared-memory or
+      # pagefault quirk rather than genuine memory pressure, which is why the
+      # next variable is the size of the shared segment itself. Baseline to
+      # beat: ~17 crashes/day. If crashes persist at 4GB, step 3 is
+      # huge_pages=off / a WSL2 .wslconfig pass; restore 8GB once the culprit
+      # is found — this size costs cache hit-rate on a 374 GB dataset.
+      - "shared_buffers=4GB"
       - "-c"
       - "effective_cache_size=24GB"
       - "-c"
