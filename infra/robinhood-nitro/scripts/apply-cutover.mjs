@@ -23,7 +23,18 @@
  *   RPC_MAX_CONCURRENCY=128  the README's starting band for a WG link; raise
  *                            deliberately (128 -> 200 -> 400) while watching
  *                            node CPU/IO, don't start at the ceiling
- *   LOG_CHUNK_SIZE=20000     the node has no per-call weight limits
+ *   LOG_CHUNK_SIZE=2000      NOT raised, despite the node having no per-call
+ *                            weight limits. Measured against the live node
+ *                            2026-08-11: this chain emits ~56 logs/block, so a
+ *                            20000-block getLogs returns >512 MB of JSON and
+ *                            dies in the CLIENT with "Cannot create a string
+ *                            longer than 0x1fffffe8" (V8's max string) — the
+ *                            node answered fine. Throughput is also flat across
+ *                            sizes (375 blk/s at 2000 vs 495 at 10000), while
+ *                            per-request JSON grows 65 MB -> 268 MB and is
+ *                            multiplied by RPC_MAX_CONCURRENCY. 2000 already
+ *                            sustains ~32M blocks/day against a chain that
+ *                            produces ~864k/day, so there is nothing to buy.
  *   EXPLORER_MAX_LAG_BLOCKS=0  disable the fast-forward gap valve — with an
  *                            unthrottled node a stall should back up, not
  *                            silently skip blocks (the 9.4M-gap lesson)
@@ -68,11 +79,20 @@ try {
   process.exit(1);
 }
 
+// Pass-through acknowledgements for the two "node is still working on it"
+// states. Both are deliberately opt-in: they let the operator cut over onto a
+// node that is still catching up / still building its state-history index,
+// which is safe for Nest (all its state reads are at `latest`) but must never
+// happen by accident.
+const passThrough = [];
+if (args.includes("--allow-syncing")) passThrough.push("--allow-syncing");
+if (args.includes("--allow-pending-state")) passThrough.push("--allow-pending-state");
+
 if (!force) {
   for (const script of ["verify-sync.mjs", "verify-archive.mjs"]) {
     const verify = spawnSync(
       process.execPath,
-      [path.join(__dirname, script), "--rpc", targetRpc],
+      [path.join(__dirname, script), "--rpc", targetRpc, ...passThrough],
       { stdio: "inherit" },
     );
     if (verify.status !== 0) {
@@ -100,14 +120,21 @@ function upsertLine(src, key, value) {
   return `${src.trimEnd()}\n${line}\n`;
 }
 
+// The RPC swap and the receipt drain are two different risks wearing one
+// change. Swapping the RPC only moves load OFF a metered endpoint; the drain
+// pushes ~60M rows of new writes INTO Postgres. --defer-receipt-drain lets the
+// RPC cut over on its own so the two can be de-risked separately (use it when
+// the database is not currently healthy enough to absorb the drain).
+const deferDrain = args.includes("--defer-receipt-drain");
+
 const PLAN = [
   ["RPC_MONTHLY_CAP", "0"],
   ["RPC_MAX_RPS", "0"],
   ["RPC_MAX_CONCURRENCY", "128"],
-  ["LOG_CHUNK_SIZE", "20000"],
+  ["LOG_CHUNK_SIZE", "2000"],
   ["EXPLORER_MAX_LAG_BLOCKS", "0"],
   ["EXPLORER_LIVE_RECEIPTS", "true"],
-  ["EXPLORER_RECEIPT_BACKFILL_ENABLED", "true"],
+  ["EXPLORER_RECEIPT_BACKFILL_ENABLED", deferDrain ? "false" : "true"],
   ["EXPLORER_RECEIPT_BACKFILL_CONCURRENCY", "16"],
   ["EXPLORER_RECEIPT_BACKFILL_BATCH", "48"],
 ];
@@ -116,7 +143,7 @@ let next = text;
 if (prevRpc && prevRpc !== targetRpc && !text.includes(`# FALLBACK_RPC_URL=${prevRpc}`)) {
   next = next.replace(
     /^\s*RPC_URL=.*$/m,
-    `# FALLBACK_RPC_URL=${prevRpc}\n# (emergency rollback: swap FALLBACK back into RPC_URL, restore RPC_MAX_RPS=98\n#  RPC_MAX_CONCURRENCY=180 LOG_CHUNK_SIZE=2000 EXPLORER_MAX_LAG_BLOCKS=100000,\n#  drop EXPLORER_LIVE_RECEIPTS, and turn the dashboard receipt toggle OFF)\nRPC_URL=${targetRpc}`,
+    `# FALLBACK_RPC_URL=${prevRpc}\n# (emergency rollback: swap FALLBACK back into RPC_URL, restore RPC_MAX_RPS=98\n#  RPC_MAX_CONCURRENCY=180 EXPLORER_MAX_LAG_BLOCKS=100000, drop\n#  EXPLORER_LIVE_RECEIPTS, and turn the dashboard receipt toggle OFF.\n#  LOG_CHUNK_SIZE stays 2000 either way — it is a client memory limit, not a\n#  provider limit.)\nRPC_URL=${targetRpc}`,
   );
 } else {
   next = upsertLine(next, "RPC_URL", targetRpc);
@@ -142,8 +169,14 @@ console.log(`Wrote ${backendEnv}`);
 console.log(`
 Next steps (in order):
   1. Restart the Nest roles (indexer / explorer / api).
-  2. Flip the ops-dashboard receipt-backfill toggle ON (:9090) — the persisted
-     toggle overrides env; without this the 60M-receipt drain never starts.
+  2. ${
+    deferDrain
+      ? `Receipt drain DEFERRED (--defer-receipt-drain). Leave the ops-dashboard
+     toggle OFF. When the database is healthy enough, set
+     EXPLORER_RECEIPT_BACKFILL_ENABLED=true AND flip the toggle ON at :9090.`
+      : `Flip the ops-dashboard receipt-backfill toggle ON (:9090) — the persisted
+     toggle overrides env; without this the 60M-receipt drain never starts.`
+  }
   3. Web .env.local (ONLY if the web host is on the WG network):
        RPC_URL and ROBINHOOD_RPC_URL -> ${targetRpc}
      NEVER change NEXT_PUBLIC_RPC_URL — it is handed to user wallets.

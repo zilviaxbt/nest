@@ -10,9 +10,12 @@
  *   - eth_getBlockReceipts("latest"): EXPLORER_LIVE_RECEIPTS=true switches the
  *     hot ingest loop onto this call; HttpChainClient probes it lazily and
  *     falls back silently, so a node without it would quietly halve ingest.
- *   - a LOG_CHUNK_SIZE-sized eth_getLogs range (20000 blocks): the cutover
- *     config raises the chunk 10x; prove the node serves it before relying on
- *     it.
+ *   - a LOG_CHUNK_SIZE-sized eth_getLogs range: prove the configured chunk is
+ *     actually servable end-to-end. This gate earned its keep on 2026-08-11 —
+ *     the cutover config wanted to raise the chunk to 20000 and this check
+ *     caught that the response exceeds V8's max string length (~512 MB) and
+ *     dies in the CLIENT, not the node. LogPoller's bisect-on-rejection does
+ *     not cover that, because the node never rejects anything.
  *   - fork check: our node's block hash at head-100 must equal the public
  *     RPC's hash for the same number. A silently-forked archive would index
  *     garbage with every other check green.
@@ -39,17 +42,25 @@ const publicRpc = flag("--public", "https://rpc.mainnet.chain.robinhood.com");
 const TIMEOUT_MS = 10_000;
 /** ~10 blk/s chain: one day ≈ 864k blocks, 30 days ≈ 25.9M. */
 const BLOCKS_30D = 25_920_000;
-const LOG_RANGE = 20_000;
+/**
+ * Must mirror LOG_CHUNK_SIZE in backend/.env — the point of the check is to
+ * exercise the range the indexer will really ask for. Override with --log-range
+ * when trialling a different chunk size.
+ */
+const LOG_RANGE = Number.parseInt(flag("--log-range", "2000"), 10);
+/** A full chunk of this chain is ~65 MB of JSON and takes ~5s; 10s is too tight. */
+const LOG_TIMEOUT_MS = 45_000;
 const LATENCY_SAMPLES = 20;
 const P95_BUDGET_MS = 150;
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 let id = 0;
-async function rpc(url, method, params = []) {
+async function rpc(url, method, params = [], timeoutMs = TIMEOUT_MS) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
   const body = await res.json();
@@ -79,19 +90,60 @@ try {
   process.exit(1);
 }
 
-// 1. Archive depth
+// 1. Archive depth.
+//
+// Two distinct failures wear the same error text, and they are NOT equally bad:
+//
+//   a) state fails even at HEAD  -> the node is broken or pruning aggressively.
+//      Always fatal; Nest reads live state constantly.
+//   b) state works at head but not deeper -> Nitro is still building its state
+//      history index ("state histories haven't been fully indexed yet"). This
+//      is a capability gap, not a correctness risk for Nest TODAY: every state
+//      read in the backend is at `latest` (IChainClient.getBalance/getCode take
+//      no block argument, and Contracts.ts calls client.call(addr, data) with
+//      no block tag). Historical access is all logs/blocks/receipts, which a
+//      still-indexing node serves fine.
+//
+// (b) therefore blocks only historical-state FEATURES, not the cutover — but it
+// stays a FAIL by default so nobody flips the RPC while assuming they bought
+// archive depth they don't yet have. Pass --allow-pending-state to acknowledge
+// it and downgrade to WARN.
+const allowPendingState = args.includes("--allow-pending-state");
+const PENDING_STATE_RE = /state histories haven't been fully indexed|missing trie node|state.*not available/i;
+
+let headStateOk = false;
+try {
+  await rpc(rpcUrl, "eth_getBalance", [ZERO_ADDRESS, "latest"]);
+  ok("live state at head (this is what Nest actually reads)");
+  headStateOk = true;
+} catch (err) {
+  fail(`live state at head: ${err.message} — node cannot serve the reads Nest makes on every block`);
+}
+
 for (const [label, block] of [
   ["block 0x1 (genesis-adjacent)", 1],
   [`~30 days back (head-${BLOCKS_30D})`, Math.max(1, head - BLOCKS_30D)],
 ]) {
   try {
-    await rpc(rpcUrl, "eth_getBalance", [
-      "0x0000000000000000000000000000000000000000",
-      hex(block),
-    ]);
+    await rpc(rpcUrl, "eth_getBalance", [ZERO_ADDRESS, hex(block)]);
     ok(`archive state at ${label}`);
   } catch (err) {
-    fail(`archive state at ${label}: ${err.message} — node is NOT archive-grade or still syncing state`);
+    const pending = headStateOk && PENDING_STATE_RE.test(err.message);
+    if (pending && allowPendingState) {
+      console.warn(
+        `WARN archive state at ${label} unavailable — node is still indexing state history. ` +
+          `Acknowledged via --allow-pending-state: Nest reads only \`latest\` state, so ingest is ` +
+          `unaffected, but historical-state features stay unavailable until indexing finishes.`,
+      );
+    } else if (pending) {
+      fail(
+        `archive state at ${label}: still indexing state history. Nest's own reads are all at ` +
+          `\`latest\`, so this does NOT break ingest — re-run with --allow-pending-state to cut ` +
+          `over deliberately without archive depth.`,
+      );
+    } else {
+      fail(`archive state at ${label}: ${err.message} — node is NOT archive-grade`);
+    }
   }
 }
 
@@ -108,15 +160,29 @@ try {
 try {
   const from = Math.max(1, head - LOG_RANGE);
   const t0 = Date.now();
-  const logs = await rpc(rpcUrl, "eth_getLogs", [
-    { fromBlock: hex(from), toBlock: hex(head) },
-  ]);
-  ok(`eth_getLogs over ${LOG_RANGE} blocks (${logs.length} logs, ${Date.now() - t0}ms)`);
+  const logs = await rpc(
+    rpcUrl,
+    "eth_getLogs",
+    [{ fromBlock: hex(from), toBlock: hex(head) }],
+    LOG_TIMEOUT_MS,
+  );
+  const ms = Date.now() - t0;
+  ok(
+    `eth_getLogs over ${LOG_RANGE} blocks (${logs.length} logs, ${ms}ms, ` +
+      `${Math.round(LOG_RANGE / (ms / 1000))} blk/s vs ~10 blk/s chain)`,
+  );
 } catch (err) {
-  // A RESULT-SET cap ("matched logs exceeds limit") is survivable: LogPoller
-  // bisects the range on rejection, so ingest degrades to smaller windows
-  // instead of failing. A RANGE rejection or timeout is the fatal kind.
-  if (/exceeds limit|query returned more than|response size/i.test(err.message)) {
+  // The client, not the node, is the usual failure here: a chunk big enough to
+  // return >512 MB of JSON blows V8's max string length while the node happily
+  // serves it. Nothing downstream recovers from that — LogPoller only bisects
+  // when the NODE rejects — so it is always fatal and always means "smaller
+  // LOG_CHUNK_SIZE", never "raise a node limit".
+  if (/Cannot create a string longer than|Invalid string length/i.test(err.message)) {
+    fail(
+      `eth_getLogs over ${LOG_RANGE} blocks exceeded V8's max string length — the NODE is fine, ` +
+        `the client cannot parse the response. Lower LOG_CHUNK_SIZE (2000 is the measured-safe value).`,
+    );
+  } else if (/exceeds limit|query returned more than|response size/i.test(err.message)) {
     console.warn(
       `WARN eth_getLogs over ${LOG_RANGE} blocks hit a matched-logs cap (${err.message.slice(0, 90)}) — LogPoller bisects, but consider raising the node's --rpc log limits or lowering LOG_CHUNK_SIZE`,
     );
