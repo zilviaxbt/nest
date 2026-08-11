@@ -2,13 +2,13 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pause, Play } from "lucide-react";
+import { Info, Pause, Play } from "lucide-react";
 import { useLiveTrades } from "@/lib/hooks/useLiveTrades";
 import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
 import { formatTimeAgo, formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
 import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
-import { shortenAddress } from "@/lib/explorer/format";
-import { explorerAddressUrl } from "@/lib/explorer/links";
+import { shortenAddress, shortenHash } from "@/lib/explorer/format";
+import { explorerAddressUrl, explorerTxUrl } from "@/lib/explorer/links";
 import { useProfiles } from "@/lib/profile/use-profiles";
 import { useWidgetSpark } from "./WidgetFrame";
 import type { Trade } from "@/lib/types";
@@ -65,6 +65,70 @@ function traderOf(t: Trade): string | null {
   if (recipient) return recipient;
   const sender = typeof ext.sender === "string" ? ext.sender : "";
   return sender || null;
+}
+
+/** The transaction hash for a row, when the payload carries one. */
+function txHashOf(t: Trade): string | null {
+  const hash = typeof t.tx_number === "string" ? t.tx_number : "";
+  return /^0x[0-9a-fA-F]{64}$/.test(hash) ? hash : null;
+}
+
+/** A non-human counterparty guess, with the reason it was made. */
+type TraderFlag = { label: string; why: string };
+
+/**
+ * Classify counterparties from the feed itself — no extra requests, no
+ * hardcoded address list that would rot.
+ *
+ * Two signals, both read off the live window:
+ *  - Acts as SENDER on other trades. On this chain the router is the sender of
+ *    every routed swap (observed: one address senders essentially all of them),
+ *    so a wallet seen sending for others is routing, not trading. High signal.
+ *  - Receives across many DISTINCT pairs. A person trades a handful of tokens;
+ *    something touching several pairs in one short window is aggregating or
+ *    botting. Weaker, hence "Potential" and a threshold above what a busy human
+ *    plausibly hits.
+ *
+ * Deliberately hedged: these are inferences from a minutes-long window, not
+ * facts, and the copy says so. Nothing is hidden or filtered on this basis —
+ * the row still shows, it is only annotated.
+ */
+const AGGREGATOR_MIN_PAIRS = 3;
+
+function classifyTraders(source: readonly Trade[]): Map<string, TraderFlag> {
+  const senders = new Set<string>();
+  const pairsByTrader = new Map<string, Set<string>>();
+
+  for (const t of source) {
+    const ext = t as Record<string, unknown>;
+    const sender = typeof ext.sender === "string" ? ext.sender.toLowerCase() : "";
+    if (sender) senders.add(sender);
+
+    const trader = traderOf(t)?.toLowerCase();
+    if (!trader) continue;
+    const pair = pairLabel(t);
+    const set = pairsByTrader.get(trader) ?? new Set<string>();
+    set.add(pair);
+    pairsByTrader.set(trader, set);
+  }
+
+  const out = new Map<string, TraderFlag>();
+  for (const [trader, pairs] of pairsByTrader) {
+    if (senders.has(trader)) {
+      out.set(trader, {
+        label: "Router",
+        why: "This address sends swaps on behalf of other wallets in this feed, which is what a router or aggregator contract does — it is probably not the person who placed the trade.",
+      });
+      continue;
+    }
+    if (pairs.size >= AGGREGATOR_MIN_PAIRS) {
+      out.set(trader, {
+        label: "Potential aggregator",
+        why: `Received swap output across ${pairs.size} different pairs in this short window — more like an aggregator or bot than one person trading. A guess from the visible feed, not a verified label.`,
+      });
+    }
+  }
+  return out;
 }
 
 /**
@@ -150,6 +214,10 @@ export function LiveFeedWidget({
   // this adds one request per new wallet set rather than one per row.
   const traders = useMemo(() => trades.map(traderOf), [trades]);
   const { profileFor } = useProfiles(traders);
+  // Classified over the WHOLE window, not the visible slice: a 10-row view
+  // sorted by size would otherwise never see the repetition that gives an
+  // aggregator away.
+  const traderFlags = useMemo(() => classifyTraders(source), [source]);
 
   const seenRef = useRef<Set<string>>(new Set());
   const [, forceTick] = useState(0);
@@ -267,6 +335,8 @@ export function LiveFeedWidget({
             const traderLabel = trader
               ? (traderProfile?.displayName ?? shortenAddress(trader, 4))
               : null;
+            const flag = trader ? traderFlags.get(trader.toLowerCase()) : undefined;
+            const txHash = txHashOf(t);
             return (
               <div
                 key={key}
@@ -297,20 +367,45 @@ export function LiveFeedWidget({
                   {tier && usd != null && usd >= WHALE_USD ? ` ${tier.emoji}` : ""}
                 </span>
                 {traderLabel && trader ? (
+                  <span className="hidden shrink-0 items-center gap-1 sm:flex">
+                    <Link
+                      href={explorerAddressUrl(trader)}
+                      title={
+                        traderProfile
+                          ? `${traderProfile.displayName} — ${trader}`
+                          : trader
+                      }
+                      className={`rgl-no-drag max-w-[9rem] truncate rounded-sm transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                        traderProfile
+                          ? "font-sans font-semibold text-foreground/80"
+                          : "text-muted-foreground/70"
+                      }`}
+                    >
+                      {traderLabel}
+                    </Link>
+                    {flag ? (
+                      // The label is an inference, so it ships with its reason
+                      // attached rather than as a bare verdict. aria-label
+                      // carries the same text the pointer gets.
+                      <span
+                        role="img"
+                        tabIndex={0}
+                        aria-label={`${flag.label}. ${flag.why}`}
+                        title={`${flag.label} — ${flag.why}`}
+                        className="rgl-no-drag inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-muted-foreground/60 transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      >
+                        <Info className="h-3 w-3" aria-hidden />
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
+                {txHash ? (
                   <Link
-                    href={explorerAddressUrl(trader)}
-                    title={
-                      traderProfile
-                        ? `${traderProfile.displayName} — ${trader}`
-                        : trader
-                    }
-                    className={`rgl-no-drag hidden max-w-[9rem] shrink-0 truncate rounded-sm transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:block ${
-                      traderProfile
-                        ? "font-sans font-semibold text-foreground/80"
-                        : "text-muted-foreground/70"
-                    }`}
+                    href={explorerTxUrl(txHash)}
+                    title={`Transaction ${txHash}`}
+                    className="rgl-no-drag hidden shrink-0 rounded-sm text-muted-foreground/50 transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:block"
                   >
-                    {traderLabel}
+                    {shortenHash(txHash, 4)}
                   </Link>
                 ) : null}
                 <span className="shrink-0 text-muted-foreground">
