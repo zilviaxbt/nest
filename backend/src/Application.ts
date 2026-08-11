@@ -236,6 +236,7 @@ export class Application {
         maxRps: config.indexer.rpcMaxRps,
         maxBurst: config.indexer.rpcMaxBurst,
         batchMaxCount: config.indexer.rpcBatchMaxCount,
+        requestTimeoutMs: config.indexer.rpcRequestTimeoutMs,
       },
       this.logger,
       metrics,

@@ -44,6 +44,16 @@ export interface HttpChainClientOptions {
   readonly batchMaxCount?: number;
   /** Extra backoff applied when the endpoint returns HTTP 429. */
   readonly rateLimitDelayMs?: number;
+  /**
+   * Per-request HTTP timeout (ms). ethers' FetchRequest defaults to 300_000 —
+   * five minutes — which is calibrated for flaky public gateways, not for a
+   * node one WireGuard hop away. A blackholed WG peer sends no RST, so without
+   * a real timeout every in-flight request (up to maxConcurrency of them)
+   * silently hangs for the full five minutes before the retry layer even
+   * learns anything went wrong. 30s is generous for an endpoint whose p95 is
+   * ~62ms and whose slowest legitimate call (a full getLogs chunk) is ~5s.
+   */
+  readonly requestTimeoutMs?: number;
 }
 
 /**
@@ -139,6 +149,9 @@ export class HttpChainClient implements IChainClient {
       : new HttpAgent({ keepAlive: true, maxSockets: maxConcurrency });
     const connection = new FetchRequest(options.url);
     connection.getUrlFunc = FetchRequest.createGetUrlFunc({ agent });
+    // See the option doc: ethers' 300s default turns a dead WireGuard tunnel
+    // into a 5-minute full-pipeline stall. Fail fast; withRetry handles the rest.
+    connection.timeout = Math.max(1_000, options.requestTimeoutMs ?? 30_000);
 
     // Providing a static network avoids an extra round-trip per call and prevents
     // ethers from auto-detecting on every request.

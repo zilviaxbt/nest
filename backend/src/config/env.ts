@@ -219,6 +219,10 @@ export function loadConfig(): LoadConfigResult {
       // Developer = 25M responses/mo; set 0 (or RPC_MONTHLY_CAP=0) when on a
       // self-hosted node to hide the budget bar.
       rpcMonthlyCap: Math.max(0, parseInteger("RPC_MONTHLY_CAP", 25_000_000)),
+      // 30s covers the slowest legitimate call (a full getLogs chunk ≈ 5s)
+      // with 6x headroom while keeping a dead tunnel a 30s event, not a 300s
+      // one (ethers' default). Floor of 1s guards against foot-gun values.
+      rpcRequestTimeoutMs: Math.max(1_000, parseInteger("RPC_REQUEST_TIMEOUT_MS", 30_000)),
       swapRetentionHours: Math.max(0, parseInteger("SWAP_RETENTION_HOURS", 36)),
       candleRetentionDays: Math.max(0, parseInteger("CANDLE_RETENTION_DAYS", 90)),
       candleFineRetentionDays: Math.max(0, parseInteger("CANDLE_FINE_RETENTION_DAYS", 30)),

@@ -78,6 +78,12 @@ export interface IndexerConfig {
    */
   readonly rpcMonthlyCap: number;
   /**
+   * Per-request HTTP timeout (ms) for RPC calls. Replaces ethers' 300s default,
+   * which turns a silently-dead WireGuard tunnel into a 5-minute stall of every
+   * in-flight request. See HttpChainClientOptions.requestTimeoutMs.
+   */
+  readonly rpcRequestTimeoutMs: number;
+  /**
    * How many hours of swaps to retain. On a fast chain (sub-second blocks) raw
    * swap volume is enormous, so older rows are pruned to keep the DB bounded
    * while still covering rolling stat windows (24h volume, etc.). 0 disables.
