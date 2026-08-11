@@ -6,7 +6,7 @@ import { Pause, Play } from "lucide-react";
 import { useLiveTrades } from "@/lib/hooks/useLiveTrades";
 import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
 import { formatTimeAgo, formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
-import { tokenDisplayName } from "@/lib/utils";
+import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
 import { useWidgetSpark } from "./WidgetFrame";
 import type { Trade } from "@/lib/types";
 import type { LiveFeedRows } from "@/app/swap/MyNestClient";
@@ -52,6 +52,20 @@ function pairLabel(t: Trade): string {
 }
 
 /**
+ * The trade's chart, or null when the row carries no pool to point at — the
+ * same resolution order the Live Feed page uses (pool_name first, then the
+ * pool address). Null means the label renders as plain text rather than a
+ * link that would 404: a dead link is worse than no link.
+ */
+function pairHref(t: Trade): string | null {
+  const ext = t as Record<string, unknown>;
+  const poolName = typeof ext._pool_name === "string" ? ext._pool_name : "";
+  if (poolName) return `/pair/${encodePoolNameForUrl(poolName)}`;
+  const poolAddr = typeof ext._pool_address === "string" ? ext._pool_address : "";
+  return poolAddr ? `/pair/${encodeURIComponent(poolAddr)}` : null;
+}
+
+/**
  * My Nest live-feed widget on the real trade stream. Row count is a lifted
  * pref (it drives the widget's grid height); min-size filter and sort are
  * local. Rows stretch to fill the panel so no height shows dead space.
@@ -66,7 +80,10 @@ export function LiveFeedWidget({
   const liveTrades = useLiveTrades();
   const [paused, setPaused] = useState(false);
   const [minUsd, setMinUsd] = useState<number>(0);
-  const [sort, setSort] = useState<SortMode>("new");
+  // Largest by default (owner call): the point of a glanceable feed is the
+  // trades worth noticing, and newest-first buries a whale under dust seconds
+  // later. A stored preference still wins — this is only the first-run default.
+  const [sort, setSort] = useState<SortMode>("top");
   const frozenRef = useRef<Trade[]>([]);
   if (!paused) frozenRef.current = liveTrades;
   const source = paused ? frozenRef.current : liveTrades;
@@ -214,6 +231,8 @@ export function LiveFeedWidget({
             const tag = tagFor(t);
             const usd = toFiniteNumber(t.usd_volume);
             const tier = tradeSizeTier(usd);
+            const pair = pairLabel(t);
+            const href = pairHref(t);
             return (
               <div
                 key={key}
@@ -228,7 +247,19 @@ export function LiveFeedWidget({
                 </span>
                 <span className="min-w-0 flex-1 truncate text-foreground/75">
                   {usd != null ? formatUsdCompactCents(usd) : "—"} ·{" "}
-                  {pairLabel(t)}
+                  {href ? (
+                    // rgl-no-drag: the widget grid owns pointer-drag, and without
+                    // it a click on the link is swallowed as a drag start.
+                    <Link
+                      href={href}
+                      className="rgl-no-drag rounded-sm text-foreground transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      title={`Open ${pair} chart`}
+                    >
+                      {pair}
+                    </Link>
+                  ) : (
+                    pair
+                  )}
                   {tier && usd != null && usd >= WHALE_USD ? ` ${tier.emoji}` : ""}
                 </span>
                 <span className="shrink-0 text-muted-foreground">
