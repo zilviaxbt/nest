@@ -891,12 +891,17 @@ export class Application {
 
     // Start the API before indexers in single-process mode (see note above).
     // The RPC usage reporter runs in every role so all processes' calls count.
+    // Reporters FIRST: they are trivial to start, and the failover reporter in
+    // particular must be flushing before the heavy explorer startables run —
+    // the 2026-08-12 cutover restart had the explorer role invisible on the
+    // dashboard for ~5 minutes because its reporter was queued behind a
+    // schema apply that was crawling under boot-time DB contention.
     this.startables = [
+      rpcUsageReporter,
+      ...(this.failoverReporter ? [this.failoverReporter] : []),
       ...apiStartables,
       ...indexerStartables,
       ...explorerStartables,
-      rpcUsageReporter,
-      ...(this.failoverReporter ? [this.failoverReporter] : []),
     ];
   }
 

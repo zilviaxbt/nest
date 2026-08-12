@@ -90,6 +90,15 @@ function flag(name, fallback) {
 const write = args.includes("--write");
 const force = args.includes("--force");
 const targetRpc = flag("--rpc", process.env.NITRO_RPC_URL || "http://127.0.0.1:8547");
+// Ramp knob (HostDudes release 2026-08-12: "ramp, don't flood" — the node
+// measurably falls behind under disk competition, so start the in-flight
+// ceiling low and raise it deliberately while watching the head gap).
+// 128 remains the full-cutover default from the README's starting band.
+const concurrency = Number.parseInt(flag("--concurrency", "128"), 10);
+if (!Number.isFinite(concurrency) || concurrency < 1) {
+  console.error(`Invalid --concurrency "${flag("--concurrency", "128")}" — must be a positive integer.`);
+  process.exit(1);
+}
 
 try {
   const u = new URL(targetRpc);
@@ -156,7 +165,7 @@ const deferDrain = args.includes("--defer-receipt-drain");
 const PLAN = [
   ["RPC_MONTHLY_CAP", "0"],
   ["RPC_MAX_RPS", "0"],
-  ["RPC_MAX_CONCURRENCY", "128"],
+  ["RPC_MAX_CONCURRENCY", String(concurrency)],
   ["LOG_CHUNK_SIZE", "2000"],
   ["EXPLORER_MAX_LAG_BLOCKS", "0"],
   ["EXPLORER_LIVE_RECEIPTS", "true"],
