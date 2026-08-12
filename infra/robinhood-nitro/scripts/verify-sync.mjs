@@ -12,6 +12,22 @@
  *   node scripts/verify-sync.mjs --allow-syncing
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// HostDudes production hold (2026-08-12): while ../HOLD exists, this script is
+// FORBIDDEN traffic — its capability probe calls eth_getLogs, which is not on
+// the hold's permitted-methods list. Delete the HOLD file only upon their
+// separate written release.
+const holdFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "HOLD");
+if (fs.existsSync(holdFile)) {
+  console.error("BLOCKED: HostDudes production HOLD is in effect.");
+  console.error(`Read the terms: ${holdFile}`);
+  console.error("This script's eth_getLogs probe is traffic the hold forbids.");
+  process.exit(1);
+}
+
 const args = process.argv.slice(2);
 function flag(name, fallback) {
   const i = args.indexOf(name);

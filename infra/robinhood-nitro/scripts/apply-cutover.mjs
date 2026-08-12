@@ -60,6 +60,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "../../..");
 const backendEnv = path.join(root, "backend", ".env");
 
+// HostDudes production hold (2026-08-12): while ../HOLD exists, the cutover is
+// blocked outright — production traffic must stay on the paid RPC, and even the
+// verify gates this script spawns are forbidden traffic under the hold. Delete
+// the HOLD file only upon HostDudes' separate written release. Deliberately NOT
+// bypassable via --force: --force skips OUR gates, not THEIR hold.
+const holdMarker = path.join(__dirname, "..", "HOLD");
+if (fs.existsSync(holdMarker)) {
+  console.error("BLOCKED: HostDudes production HOLD is in effect.");
+  console.error(`Read the terms: ${holdMarker}`);
+  process.exit(1);
+}
+
 const args = process.argv.slice(2);
 function flag(name, fallback) {
   const i = args.indexOf(name);
