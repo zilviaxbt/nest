@@ -4,12 +4,12 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Info, Pause, Play } from "lucide-react";
 import { useLiveTrades } from "@/lib/hooks/useLiveTrades";
-import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
+import { dedupeTrades, traderWallet, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
 import { formatTimeAgo, formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
 import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
 import { shortenAddress, shortenHash } from "@/lib/explorer/format";
 import { explorerAddressUrl, explorerTxUrl } from "@/lib/explorer/links";
-import { useProfiles } from "@/lib/profile/use-profiles";
+import { useTraderProfiles } from "@/lib/profile/use-trader-profiles";
 import { useWidgetSpark } from "./WidgetFrame";
 import type { Trade } from "@/lib/types";
 import type { LiveFeedRows } from "@/app/swap/MyNestClient";
@@ -55,16 +55,13 @@ function pairLabel(t: Trade): string {
 }
 
 /**
- * The wallet behind a trade: recipient first, sender as fallback. A routed
- * swap names the router as sender, so the recipient is the human — the same
- * rule ChartInsightsPanel applies.
+ * The wallet behind a trade — lib/trade-display's traderWallet, which already
+ * knows the KNOWN_ROUTERS allowlist and falls back through creator. (An
+ * earlier version of this widget rolled its own recipient-first version; that
+ * duplicated this and knew less.) Returns "" when the row names nobody.
  */
 function traderOf(t: Trade): string | null {
-  const ext = t as Record<string, unknown>;
-  const recipient = typeof ext.recipient === "string" ? ext.recipient : "";
-  if (recipient) return recipient;
-  const sender = typeof ext.sender === "string" ? ext.sender : "";
-  return sender || null;
+  return traderWallet(t) || null;
 }
 
 /** The transaction hash for a row, when the payload carries one. */
@@ -164,19 +161,32 @@ export function LiveFeedWidget({
   // trades worth noticing, and newest-first buries a whale under dust seconds
   // later. A stored preference still wins — this is only the first-run default.
   const [sort, setSort] = useState<SortMode>("top");
+  // Community filter: only trades whose wallet has claimed a /social profile.
+  const [claimedOnly, setClaimedOnly] = useState(false);
   const frozenRef = useRef<Trade[]>([]);
   if (!paused) frozenRef.current = liveTrades;
   const source = paused ? frozenRef.current : liveTrades;
+
+  // Resolved over the WHOLE window (not the visible slice) so the claimed
+  // filter can look past what happens to be on screen. Must sit above the
+  // row build below, which calls claimedTrades().
+  const {
+    profileFor,
+    claimedOnly: claimedTrades,
+    resolving: profilesResolving,
+    claimedWallets,
+  } = useTraderProfiles(source);
 
   useEffect(() => {
     try {
       const raw = window.localStorage.getItem(VIEW_PREFS_KEY);
       if (!raw) return;
-      const p = JSON.parse(raw) as { minUsd?: unknown; sort?: unknown };
+      const p = JSON.parse(raw) as { minUsd?: unknown; sort?: unknown; claimedOnly?: unknown };
       if (MIN_USD_OPTIONS.some((o) => o.value === p.minUsd)) {
         setMinUsd(p.minUsd as number);
       }
       if (p.sort === "new" || p.sort === "top") setSort(p.sort);
+      if (typeof p.claimedOnly === "boolean") setClaimedOnly(p.claimedOnly);
     } catch {
       /* ignore */
     }
@@ -184,13 +194,13 @@ export function LiveFeedWidget({
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(VIEW_PREFS_KEY, JSON.stringify({ minUsd, sort }));
+      window.localStorage.setItem(VIEW_PREFS_KEY, JSON.stringify({ minUsd, sort, claimedOnly }));
     } catch {
       /* ignore */
     }
-  }, [minUsd, sort]);
+  }, [minUsd, sort, claimedOnly]);
 
-  const trades = useMemo(() => {
+  const trades = (() => {
     let out = dedupeTrades(source);
     if (minUsd > 0) {
       out = out.filter((t) => {
@@ -198,6 +208,11 @@ export function LiveFeedWidget({
         return usd != null && usd >= minUsd;
       });
     }
+    // Community filter runs BEFORE the row slice, so "top 10 claimed" means
+    // the ten largest claimed trades — not "claimed ones among the top ten".
+    // Not memoized: it reads the profile cache, which mutates under a
+    // subscription rather than changing identity, so a memo would go stale.
+    if (claimedOnly) out = claimedTrades(out);
     if (sort === "top") {
       out = [...out].sort(
         (a, b) =>
@@ -205,18 +220,10 @@ export function LiveFeedWidget({
       );
     }
     return out.slice(0, rows);
-  }, [source, minUsd, sort, rows]);
+  })();
 
-  // Who traded. `recipient ?? sender` is the house rule (ChartInsightsPanel
-  // uses the same): on a routed swap the sender is usually the router
-  // contract, and the recipient is the human. Only the rows on screen are
-  // resolved, and the shared profile cache batches + dedupes the lookup, so
-  // this adds one request per new wallet set rather than one per row.
-  const traders = useMemo(() => trades.map(traderOf), [trades]);
-  const { profileFor } = useProfiles(traders);
-  // Classified over the WHOLE window, not the visible slice: a 10-row view
-  // sorted by size would otherwise never see the repetition that gives an
-  // aggregator away.
+  // Classified over the WHOLE window: a 10-row view sorted by size would never
+  // see the repetition that gives an aggregator away.
   const traderFlags = useMemo(() => classifyTraders(source), [source]);
 
   const seenRef = useRef<Set<string>>(new Set());
@@ -224,7 +231,7 @@ export function LiveFeedWidget({
   const spark = useWidgetSpark();
   // View-settings signature: rows revealed by a filter/sort/rows change are
   // not market ticks — they must never fire the frame spark.
-  const settingsKey = `${minUsd}|${sort}|${rows}|${paused}`;
+  const settingsKey = `${minUsd}|${sort}|${rows}|${paused}|${claimedOnly}`;
   const lastSettingsKey = useRef(settingsKey);
 
   // Re-render every 10s so the age column stays honest between polls.
@@ -310,12 +317,35 @@ export function LiveFeedWidget({
         >
           Sort <span className="text-foreground">{sort === "new" ? "Newest" : "Largest"}</span>
         </button>
+        <span aria-hidden className="text-border">|</span>
+        <button
+          type="button"
+          onClick={() => setClaimedOnly((v) => !v)}
+          aria-pressed={claimedOnly}
+          className={`rgl-no-drag rounded-sm px-1 py-px transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+            claimedOnly ? "bg-primary/10 text-primary" : "hover:text-foreground"
+          }`}
+          title="Only show trades by wallets that have claimed a profile on Social"
+        >
+          Claimed
+        </button>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-1.5 py-1">
         {trades.length === 0 ? (
-          <div className="flex flex-1 items-center justify-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
-            {minUsd > 0 ? `No trades ≥ ${minLabel}` : "Syncing — live index"}
+          <div className="flex flex-1 items-center justify-center px-3 text-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+            {/* Order matters: "still asking" must never be reported as "none
+                found", and the claimed filter's own empty state names itself
+                so it never looks like the feed died. */}
+            {claimedOnly && profilesResolving
+              ? "Checking claimed wallets…"
+              : claimedOnly
+                ? `No trades from claimed wallets in this window${
+                    claimedWallets > 0 ? "" : " — none of these traders have claimed a profile yet"
+                  }`
+                : minUsd > 0
+                  ? `No trades ≥ ${minLabel}`
+                  : "Syncing — live index"}
           </div>
         ) : (
           trades.map((t) => {

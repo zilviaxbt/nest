@@ -19,7 +19,7 @@ import { tokenDisplayName, formatNumber, encodePoolNameForUrl } from "@/lib/util
 import { useTokenImages } from "@/lib/token-image-cache";
 import { isPoolTrending, isTokenNameTrending } from "@/lib/trending";
 import { shouldReversePair } from "@/lib/pair-reverse";
-import { dedupeTrades, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
+import { dedupeTrades, traderWallet, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
 import { flowFetchLimit } from "@/lib/live-feed-flow";
 import { usePoll } from "@/lib/hooks/usePoll";
 import {
@@ -39,7 +39,9 @@ import {
   DEFAULT_FLOW_WINDOW_MS,
   type FlowWindowMs,
 } from "@/components/live-feed/SwapFlowBar";
-import { EXPLORER_BASE } from "@/lib/explorer/links";
+import { EXPLORER_BASE, explorerAddressUrl } from "@/lib/explorer/links";
+import { shortenAddress } from "@/lib/explorer/format";
+import { useTraderProfiles } from "@/lib/profile/use-trader-profiles";
 
 const explorerBase =
   EXPLORER_BASE;
@@ -120,7 +122,23 @@ export function LiveFeedClient() {
   const knownKeysRef = useRef<Set<string>>(new Set());
   const isFirstLoad = useRef(true);
 
-  const tableTrades = useMemo(() => trades.slice(0, TABLE_LIMIT), [trades]);
+  // Community filter: only swaps whose wallet has claimed a /social profile.
+  const [claimedOnly, setClaimedOnly] = useState(false);
+  // Profiles resolve over the WHOLE fetched window, not the table slice, so
+  // filtering can reach past the newest TABLE_LIMIT rows.
+  const {
+    profileFor,
+    claimedOnly: claimedTrades,
+    resolving: profilesResolving,
+  } = useTraderProfiles(trades);
+
+  // Filter BEFORE the slice: "100 claimed swaps", not "claimed ones among the
+  // newest 100". Not memoized — it reads the profile cache, which mutates
+  // under a subscription rather than changing identity, so a memo goes stale.
+  const tableTrades = (claimedOnly ? claimedTrades(trades) : trades).slice(
+    0,
+    TABLE_LIMIT,
+  );
 
   const fetchTrades = useCallback(async () => {
     try {
@@ -208,6 +226,19 @@ export function LiveFeedClient() {
               paused
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setClaimedOnly((v) => !v)}
+            aria-pressed={claimedOnly}
+            title="Only show swaps by wallets that have claimed a profile on Social"
+            className={
+              claimedOnly
+                ? "inline-flex h-8 items-center rounded border border-primary/50 bg-primary/10 px-3 text-[12px] font-semibold text-primary transition-colors duration-150 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                : controlBtn
+            }
+          >
+            Claimed only
+          </button>
           <button type="button" onClick={() => setAutoRefresh(!autoRefresh)} className={controlBtn}>
             {autoRefresh ? "Pause" : "Resume"}
           </button>
@@ -230,7 +261,16 @@ export function LiveFeedClient() {
             ))}
           </div>
         ) : tableTrades.length === 0 ? (
-          <p className="p-8 text-center text-sm text-muted-foreground">No trades found.</p>
+          <p className="p-8 text-center text-sm text-muted-foreground">
+            {/* "Still asking" must never be reported as "none found", and the
+                claimed filter names itself so an empty table never reads as a
+                dead feed. */}
+            {claimedOnly && profilesResolving
+              ? "Checking which wallets have claimed a profile…"
+              : claimedOnly
+                ? "No swaps from claimed wallets in this window. Turn off “Claimed only” to see every trade."
+                : "No trades found."}
+          </p>
         ) : (
           <table className="screener-table w-full text-[length:var(--table-fs)]">
             <thead>
@@ -241,6 +281,7 @@ export function LiveFeedClient() {
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Amount 0</th>
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Amount 1</th>
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">USD</th>
+                <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Trader</th>
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Tx</th>
               </tr>
             </thead>
@@ -262,6 +303,8 @@ export function LiveFeedClient() {
                 const txUrl = explorerBase && txHash
                   ? `${explorerBase}/tx/${encodeURIComponent(txHash)}`
                   : null;
+                const trader = traderWallet(t) || null;
+                const traderProfile = trader ? profileFor(trader) : undefined;
 
                 // ── Pair reversal for display ──
                 const reversed = shouldReversePair(rawSym0, rawSym1);
@@ -358,6 +401,31 @@ export function LiveFeedClient() {
                     <td className="num px-2 py-0 text-right font-medium text-foreground whitespace-nowrap">
                       {usd != null ? formatUsdCompactCents(usd) : <Dash />}
                       <TradeSizeIcon usd={usd} />
+                    </td>
+                    {/* Claimed profiles read as names; everyone else keeps the
+                        truncated address. Both unknown-yet and confirmed-
+                        unclaimed fall through to the address, so the column
+                        never flashes a loading state between 10s polls. */}
+                    <td className="px-2 py-0 whitespace-nowrap">
+                      {trader ? (
+                        <Link
+                          href={explorerAddressUrl(trader)}
+                          title={
+                            traderProfile
+                              ? `${traderProfile.displayName} — ${trader}`
+                              : trader
+                          }
+                          className={`transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                            traderProfile
+                              ? "font-semibold text-foreground"
+                              : "font-mono text-muted-foreground"
+                          }`}
+                        >
+                          {traderProfile?.displayName ?? shortenAddress(trader, 4)}
+                        </Link>
+                      ) : (
+                        <Dash />
+                      )}
                     </td>
                     <td className="px-2 py-0 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-0.5 justify-end">
