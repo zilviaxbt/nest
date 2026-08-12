@@ -35,6 +35,11 @@ import {
   RPC_USAGE_KEY_PREFIX,
   type RpcUsageRecord,
 } from "./RpcUsageReporter";
+import {
+  RPC_FAILOVER_KEY_PREFIX,
+  RPC_FAILOVER_STALE_MS,
+  type RpcFailoverRecord,
+} from "./RpcFailoverReporter";
 import type { SwapOpsCollector } from "./SwapOpsCollector";
 import { TRAFFIC_THRESHOLDS, type TrafficOpsCollector } from "./TrafficOpsCollector";
 import type { TreasuryTracker } from "./TreasuryTracker";
@@ -55,6 +60,8 @@ import type {
   HealthSummary,
   IndexerMetrics,
   MetricsSnapshot,
+  RpcFailoverMetrics,
+  RpcFailoverRoleStat,
   RpcUsageMetrics,
   RpcUsageRoleStat,
   SwapOpsMetrics,
@@ -206,7 +213,14 @@ export class MetricsService {
     const swapOps = this.swapOps.snapshot();
     const trafficOps = this.trafficOps.snapshot();
     const treasury = this.treasury.snapshot();
-    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps);
+    const rpcFailover =
+      this.lastSnapshot?.rpcFailover ??
+      ({
+        configured: this.config.rpcFallback.url !== undefined,
+        fallbackActive: false,
+        roles: [],
+      } satisfies RpcFailoverMetrics);
+    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover);
     health.alerts = [
       {
         level: "info",
@@ -249,6 +263,7 @@ export class MetricsService {
       explorer,
       rpc,
       rpcUsage,
+      rpcFailover,
       api,
       swapOps,
       trafficOps,
@@ -359,8 +374,9 @@ export class MetricsService {
     const indexer = this.indexerMetrics(chainHead, ingestion.blocksPerMin);
     const rpc = this.metrics.rpcSnapshot();
     const api = this.metrics.apiSnapshot();
-    const [rpcUsage, swapCoverage24hPercent, nativeUsd, explorer] = await Promise.all([
+    const [rpcUsage, rpcFailover, swapCoverage24hPercent, nativeUsd, explorer] = await Promise.all([
       this.rpcUsage(),
+      this.rpcFailover(),
       this.swapCoverage24hPercent(),
       withTimeout(this.price.getNativeUsd(), COUNT_TIMEOUT_MS, this.lastSnapshot?.market.nativeUsd ?? null),
       this.explorerMetrics(chainHead),
@@ -377,7 +393,7 @@ export class MetricsService {
     const swapOps = this.swapOps.snapshot();
     const trafficOps = this.trafficOps.snapshot();
     const treasury = this.treasury.snapshot();
-    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps);
+    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover);
     const backfill = this.backfillMetrics(indexer, database, explorer);
 
     return {
@@ -397,6 +413,7 @@ export class MetricsService {
       explorer,
       rpc,
       rpcUsage,
+      rpcFailover,
       api,
       swapOps,
       trafficOps,
@@ -987,9 +1004,26 @@ export class MetricsService {
     process: MetricsSnapshot["process"],
     swapOps: SwapOpsMetrics,
     trafficOps: TrafficOpsMetrics,
+    rpcFailover: RpcFailoverMetrics,
   ): HealthSummary {
     const alerts: Alert[] = [];
     let score = 100;
+
+    // Failover is the loudest RPC signal: the primary endpoint is down but the
+    // product is still up on the secondary. Warn (not critical) — service is
+    // degraded-by-redundancy, and `critical` is reserved for user-visible loss.
+    if (rpcFailover.fallbackActive) {
+      const affected = rpcFailover.roles
+        .filter((r) => r.mode === "fallback" && !r.stale)
+        .map((r) => r.role)
+        .join(", ");
+      alerts.push({
+        level: "warn",
+        component: "rpc",
+        message: `RPC FALLBACK MODE — ${affected} serving from the secondary endpoint (primary unhealthy)`,
+      });
+      score -= 25;
+    }
 
     if (indexer.synced === false) {
       const behind = indexer.blocksBehind ?? 0;
@@ -1358,6 +1392,59 @@ export class MetricsService {
    * reflects only processes that are actually running, while their persisted
    * totals still count toward the cumulative figure.
    */
+  /**
+   * Aggregate each role's RPC failover breaker state from the shared meta
+   * store (mirrors {@link rpcUsage} — each process runs its own breaker, and
+   * the dashboard lives in only one of them). Stale reports still render (so
+   * an operator sees the last known state of a dead process) but are excluded
+   * from `fallbackActive`, which drives the alert.
+   */
+  private async rpcFailover(): Promise<RpcFailoverMetrics> {
+    const configured = this.config.rpcFallback.url !== undefined;
+    const empty: RpcFailoverMetrics = { configured, fallbackActive: false, roles: [] };
+
+    const repos = this.explorerRepos;
+    if (!repos) return empty;
+
+    const now = Date.now();
+    const roles: RpcFailoverRoleStat[] = [];
+    for (const role of RPC_USAGE_ROLES) {
+      let raw: string | undefined;
+      try {
+        raw = await repos.meta.get(`${RPC_FAILOVER_KEY_PREFIX}${role}`);
+      } catch {
+        continue;
+      }
+      if (!raw) continue;
+      let rec: RpcFailoverRecord;
+      try {
+        rec = JSON.parse(raw) as RpcFailoverRecord;
+      } catch {
+        continue;
+      }
+      if (rec.mode !== "primary" && rec.mode !== "fallback") continue;
+      roles.push({
+        role,
+        mode: rec.mode,
+        since: rec.since,
+        failoverCount: rec.failoverCount,
+        lastFailoverAt: rec.lastFailoverAt ?? null,
+        lastFailoverReason: rec.lastFailoverReason ?? null,
+        lastRecoveryAt: rec.lastRecoveryAt ?? null,
+        updatedAt: rec.updatedAt,
+        stale: now - rec.updatedAt > RPC_FAILOVER_STALE_MS,
+      });
+    }
+
+    // Fallback-mode roles first so the dashboard's eye lands on the problem.
+    roles.sort((a, b) => Number(b.mode === "fallback") - Number(a.mode === "fallback"));
+    return {
+      configured,
+      fallbackActive: roles.some((r) => r.mode === "fallback" && !r.stale),
+      roles,
+    };
+  }
+
   private async rpcUsage(): Promise<RpcUsageMetrics> {
     const monthlyCap = this.config.indexer.rpcMonthlyCap;
     const empty: RpcUsageMetrics = {

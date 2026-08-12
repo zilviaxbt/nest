@@ -38,7 +38,7 @@ import {
   createFeatureIndexers,
   type FeatureIndexer,
 } from "./indexers";
-import type { ILifecycle, ILogger, IRepositories } from "./interfaces";
+import type { IChainClient, ILifecycle, ILogger, IMetrics, IRepositories } from "./interfaces";
 import {
   BackfillTracker,
   Metrics,
@@ -56,13 +56,14 @@ import {
   type RpcUsageControl,
   type RpcUsageRecord,
   RpcUsageReporter,
+  RpcFailoverReporter,
   SwapOpsCollector,
   SystemProbe,
   TrafficOpsCollector,
   TreasuryTracker,
 } from "./monitoring";
 import { PriceService } from "./pricing";
-import { HttpChainClient } from "./rpc";
+import { FailoverChainClient, HttpChainClient } from "./rpc";
 import {
   PairService,
   CandleBackfiller,
@@ -110,7 +111,11 @@ export class Application {
   /** The explorer repository set, backed by SQLite or Postgres per config. */
   private readonly explorerRepos: IExplorerRepositories;
   private readonly repositories: IRepositories;
-  private readonly client: HttpChainClient;
+  private readonly client: IChainClient;
+  /** Set only when RPC_FALLBACK_URL is configured (then `client` === this). */
+  private readonly failoverClient: FailoverChainClient | undefined;
+  /** Flushes the failover breaker state to shared meta for the ops dashboard. */
+  private readonly failoverReporter: RpcFailoverReporter | undefined;
   private readonly featureIndexers: FeatureIndexer[];
   private readonly poller: LogPoller;
   private readonly coreIndexer: CoreIndexer | undefined;
@@ -227,8 +232,11 @@ export class Application {
     const trafficOps = new TrafficOpsCollector();
     this.systemProbe = new SystemProbe(this.logger);
 
-    // 3. Chain access (HTTP polling client + typed contract readers).
-    this.client = new HttpChainClient(
+    // 3. Chain access (HTTP polling client + typed contract readers). With
+    // RPC_FALLBACK_URL set, the primary is wrapped in a failover breaker that
+    // reroutes to the secondary endpoint while the primary is unhealthy and
+    // probes its way back automatically (see FailoverChainClient).
+    const primaryClient = new HttpChainClient(
       {
         url: config.rpcUrl,
         chainId: config.chainId,
@@ -237,10 +245,58 @@ export class Application {
         maxBurst: config.indexer.rpcMaxBurst,
         batchMaxCount: config.indexer.rpcBatchMaxCount,
         requestTimeoutMs: config.indexer.rpcRequestTimeoutMs,
+        // With a second endpoint waiting, failing over fast beats retrying
+        // long: the standalone 8-retry envelope would turn a dead primary
+        // into minutes of stall per call before the breaker could react.
+        ...(config.rpcFallback.url ? { maxRetries: config.rpcFallback.primaryMaxRetries } : {}),
       },
       this.logger,
       metrics,
     );
+    if (config.rpcFallback.url) {
+      // Prefixed ops keep fallback traffic (which burns hosted-provider quota)
+      // separate from primary traffic on the dashboard's per-op table.
+      const fallbackMetrics: IMetrics = {
+        recordRpc: (op, ok, ms) => metrics.recordRpc(`fallback:${op}`, ok, ms),
+        recordRpcRateLimit: (op) => metrics.recordRpcRateLimit(`fallback:${op}`),
+        recordApiRequest: (route, status, ms) => metrics.recordApiRequest(route, status, ms),
+      };
+      const fallbackHttpClient = new HttpChainClient(
+        {
+          url: config.rpcFallback.url,
+          chainId: config.chainId,
+          maxConcurrency: config.rpcFallback.maxConcurrency,
+          maxRps: config.rpcFallback.maxRps,
+          maxBurst: config.rpcFallback.maxBurst,
+          requestTimeoutMs: config.indexer.rpcRequestTimeoutMs,
+        },
+        this.logger.child("fallback"),
+        fallbackMetrics,
+      );
+      this.failoverClient = new FailoverChainClient(
+        primaryClient,
+        fallbackHttpClient,
+        {
+          failureThreshold: config.rpcFallback.failureThreshold,
+          probeIntervalMs: config.rpcFallback.probeIntervalMs,
+          recoveryProbes: config.rpcFallback.recoveryProbes,
+          maxHeadLagBlocks: config.rpcFallback.maxHeadLagBlocks,
+          // The reporter is constructed further down (it needs the meta repo);
+          // read the field at call time so trips flush to the dashboard
+          // immediately instead of waiting out the 15s cadence.
+          onModeChange: () => this.failoverReporter?.flushNow(),
+        },
+        this.logger,
+      );
+      this.client = this.failoverClient;
+      this.logger.info("RPC failover armed: secondary endpoint configured", {
+        failureThreshold: config.rpcFallback.failureThreshold,
+        probeIntervalMs: config.rpcFallback.probeIntervalMs,
+      });
+    } else {
+      this.failoverClient = undefined;
+      this.client = primaryClient;
+    }
     const contracts = new Contracts(this.client);
     const dexscreenerLogos = new DexscreenerLogoService(
       config.dexscreenerChainId,
@@ -724,6 +780,13 @@ export class Application {
     // sum usage across processes and project it against the monthly provider
     // cap. One reporter per process (keyed by role) → no double counting.
     const rpcUsageReporter = new RpcUsageReporter(config.role, metrics, explorerRepos.meta, this.logger);
+    // Failover breaker state rides the same per-role meta channel, so the
+    // dashboard (indexer process) raises "RPC FALLBACK MODE" no matter which
+    // role's breaker tripped. Absent entirely when no fallback is configured.
+    const failoverClient = this.failoverClient;
+    this.failoverReporter = failoverClient
+      ? new RpcFailoverReporter(config.role, () => failoverClient.getStatus(), explorerRepos.meta, this.logger)
+      : undefined;
 
     const apiStartables: ILifecycle[] = runApi ? [this.apiServer] : [];
     const indexerStartables: ILifecycle[] = runIndexer
@@ -828,7 +891,13 @@ export class Application {
 
     // Start the API before indexers in single-process mode (see note above).
     // The RPC usage reporter runs in every role so all processes' calls count.
-    this.startables = [...apiStartables, ...indexerStartables, ...explorerStartables, rpcUsageReporter];
+    this.startables = [
+      ...apiStartables,
+      ...indexerStartables,
+      ...explorerStartables,
+      rpcUsageReporter,
+      ...(this.failoverReporter ? [this.failoverReporter] : []),
+    ];
   }
 
   public async start(): Promise<void> {
@@ -891,6 +960,9 @@ export class Application {
         });
       }
     }
+
+    // Not a startable (it has no start step) — just halt its recovery probe.
+    this.failoverClient?.stop();
 
     for (const pool of [this.pgDatabase, this.pgDexDatabase]) {
       if (!pool) continue;

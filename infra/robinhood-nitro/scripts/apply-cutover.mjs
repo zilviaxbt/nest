@@ -40,6 +40,14 @@
  *                            silently skip blocks (the 9.4M-gap lesson)
  *   EXPLORER_LIVE_RECEIPTS=true      per-block receipts in the live path
  *   EXPLORER_RECEIPT_BACKFILL_ENABLED=true  plus concurrency/batch for drain
+ *   RPC_FALLBACK_URL=<previous paid endpoint>  arms automatic failover: the
+ *                            backend's FailoverChainClient reroutes to the paid
+ *                            endpoint while the node is unhealthy (and probes
+ *                            its way back), and the ops dashboard raises an
+ *                            "RPC FALLBACK MODE" health alert while it lasts.
+ *                            The paid endpoint's old RPS/concurrency move to
+ *                            RPC_FALLBACK_MAX_RPS / RPC_FALLBACK_MAX_CONCURRENCY
+ *                            so failover traffic still respects its rate limits.
  *
  * NOT handled here (deliberately):
  *   - The ops-dashboard receipt-backfill toggle: it persists in the meta table
@@ -124,6 +132,12 @@ if (!fs.existsSync(backendEnv)) {
 const text = fs.readFileSync(backendEnv, "utf8");
 const rpcMatch = text.match(/^\s*RPC_URL=(.*)$/m);
 const prevRpc = rpcMatch?.[1]?.trim();
+// The paid endpoint's budget follows it into the fallback slot: on failover
+// EVERY role's traffic lands on it at once, so the same pacing that protected
+// it as the primary must keep protecting it as the fallback. Unset or 0 means
+// "let env.ts defaults (25 rps / 3 concurrent) apply" — safe, not fast.
+const prevRps = text.match(/^\s*RPC_MAX_RPS=(.*)$/m)?.[1]?.trim();
+const prevConcurrency = text.match(/^\s*RPC_MAX_CONCURRENCY=(.*)$/m)?.[1]?.trim();
 
 function upsertLine(src, key, value) {
   const re = new RegExp(`^\\s*${key}=.*$`, "m");
@@ -151,21 +165,36 @@ const PLAN = [
   ["EXPLORER_RECEIPT_BACKFILL_BATCH", "48"],
 ];
 
+// Arm automatic failover only on the actual swap run (when RPC_URL still points
+// at the paid endpoint). On re-runs prevRpc === targetRpc, so an already-armed
+// RPC_FALLBACK_URL is left untouched.
+const fallbackPlan = [];
+if (prevRpc && prevRpc !== targetRpc) {
+  fallbackPlan.push(["RPC_FALLBACK_URL", prevRpc]);
+  if (prevRps && Number(prevRps) > 0) fallbackPlan.push(["RPC_FALLBACK_MAX_RPS", prevRps]);
+  if (prevConcurrency && Number(prevConcurrency) > 0) {
+    fallbackPlan.push(["RPC_FALLBACK_MAX_CONCURRENCY", prevConcurrency]);
+  }
+}
+
 let next = text;
-if (prevRpc && prevRpc !== targetRpc && !text.includes(`# FALLBACK_RPC_URL=${prevRpc}`)) {
+if (prevRpc && prevRpc !== targetRpc && !text.includes("# Automatic failover:")) {
   next = next.replace(
     /^\s*RPC_URL=.*$/m,
-    `# FALLBACK_RPC_URL=${prevRpc}\n# (emergency rollback: swap FALLBACK back into RPC_URL, restore RPC_MAX_RPS=98\n#  RPC_MAX_CONCURRENCY=180 EXPLORER_MAX_LAG_BLOCKS=100000, drop\n#  EXPLORER_LIVE_RECEIPTS, and turn the dashboard receipt toggle OFF.\n#  LOG_CHUNK_SIZE stays 2000 either way — it is a client memory limit, not a\n#  provider limit.)\nRPC_URL=${targetRpc}`,
+    `# Automatic failover: RPC_FALLBACK_URL keeps the paid endpoint on retainer —\n# the backend reroutes to it while the node is unhealthy and the ops dashboard\n# raises "RPC FALLBACK MODE" (health alert, component rpc) until it recovers.\n# Manual FULL rollback (if the node is gone for good): swap RPC_FALLBACK_URL\n# back into RPC_URL, restore RPC_MAX_RPS=${prevRps || "98"}\n# RPC_MAX_CONCURRENCY=${prevConcurrency || "180"} EXPLORER_MAX_LAG_BLOCKS=100000, drop\n# EXPLORER_LIVE_RECEIPTS, and turn the dashboard receipt toggle OFF.\n# LOG_CHUNK_SIZE stays 2000 either way — it is a client memory limit, not a\n# provider limit.\nRPC_URL=${targetRpc}`,
   );
 } else {
   next = upsertLine(next, "RPC_URL", targetRpc);
 }
-for (const [k, v] of PLAN) next = upsertLine(next, k, v);
+for (const [k, v] of [...PLAN, ...fallbackPlan]) next = upsertLine(next, k, v);
 
 console.log("--- planned backend/.env changes ---");
 console.log(`RPC_URL -> ${targetRpc}`);
-if (prevRpc && prevRpc !== targetRpc) console.log(`fallback kept: ${prevRpc}`);
 for (const [k, v] of PLAN) console.log(`${k} -> ${v}`);
+if (fallbackPlan.length > 0) {
+  console.log("--- automatic failover (paid endpoint stays on retainer) ---");
+  for (const [k, v] of fallbackPlan) console.log(`${k} -> ${v}`);
+}
 
 if (!write) {
   console.log("\nDry-run only. Re-run with --write to apply.");
@@ -193,5 +222,8 @@ Next steps (in order):
        RPC_URL and ROBINHOOD_RPC_URL -> ${targetRpc}
      NEVER change NEXT_PUBLIC_RPC_URL — it is handed to user wallets.
   4. Watch: dashboard rpcHost shows the node; watermarks advancing; zero 429s;
-     fresh tx pages show gas/status immediately.`);
+     fresh tx pages show gas/status immediately; and NO "RPC FALLBACK MODE"
+     alert on :9090 — if that alert is up, traffic is back on the paid
+     endpoint and the node needs attention (the breaker recovers on its own
+     once the node answers again).`);
 process.exit(0);

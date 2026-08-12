@@ -109,6 +109,43 @@ export interface IndexerConfig {
   readonly tokenListingRefreshMs: number;
 }
 
+/**
+ * Secondary RPC endpoint + failover breaker tuning. When `url` is unset the
+ * whole subsystem is inert and the process behaves exactly as before (single
+ * client, no breaker, no probes). Intended shape for the archive-node cutover:
+ * primary = the self-hosted node (unpaced), fallback = the hosted provider we
+ * keep on retainer (paced with its own budget, since it still rate-limits).
+ */
+export interface RpcFallbackConfig {
+  /** Secondary endpoint. Unset = failover disabled. */
+  readonly url: string | undefined;
+  /** Fallback endpoint's TOTAL rps budget (role-share-split like the primary's). */
+  readonly maxRps: number;
+  /** Fallback endpoint's TOTAL concurrency budget (role-share-split). */
+  readonly maxConcurrency: number;
+  /** Burst ceiling for the fallback's pacer (endpoint property, not split). */
+  readonly maxBurst: number;
+  /** Consecutive primary failures that trip the breaker into fallback mode. */
+  readonly failureThreshold: number;
+  /** Cadence of primary-recovery probes while in fallback mode (ms). */
+  readonly probeIntervalMs: number;
+  /** Consecutive healthy probes required before traffic returns to primary. */
+  readonly recoveryProbes: number;
+  /**
+   * A probe only counts as healthy when the primary's head is within this many
+   * blocks of the fallback's (a reachable-but-stalled node must not win traffic
+   * back). 0 disables the head comparison.
+   */
+  readonly maxHeadLagBlocks: number;
+  /**
+   * Retry budget for the PRIMARY client when a fallback exists. The standalone
+   * default (8 retries, exponential backoff) makes a dead primary a minutes-long
+   * stall per call before the wrapper can even try the fallback; with a second
+   * endpoint waiting, failing over fast beats retrying long.
+   */
+  readonly primaryMaxRetries: number;
+}
+
 /** Launchpad (e.g. NOXA Fun) indexing configuration. */
 export interface LaunchConfig {
   /** Launch factories that emit `TokenLaunched` (lowercased). Empty disables launches. */
@@ -346,6 +383,8 @@ export interface AppConfig {
   readonly role: NestRole;
   /** RPC endpoint (http(s):// for polling, ws(s):// for live subscription). */
   readonly rpcUrl: string;
+  /** Secondary RPC endpoint + automatic failover tuning. */
+  readonly rpcFallback: RpcFallbackConfig;
   /** Optional expected chain id for a sanity check on connect. */
   readonly chainId: number | undefined;
   /** Port for the REST API / health server. */

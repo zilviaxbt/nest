@@ -446,8 +446,13 @@ function isRateLimit(err: unknown): boolean {
 /**
  * Detect a deterministic contract revert (as opposed to a transient network/RPC
  * failure). These never succeed on retry, so we should give up immediately.
+ *
+ * Exported for the failover wrapper: a revert would fail identically on the
+ * fallback endpoint, so it must be rethrown — not treated as primary ill-health.
+ * Works on errors already wrapped by {@link HttpChainClient}'s retry loop
+ * because the wrapping preserves the original message (the regex path).
  */
-function isDeterministicRevert(err: unknown): boolean {
+export function isDeterministicRevert(err: unknown): boolean {
   let current: unknown = err;
   for (let depth = 0; depth < 4 && current; depth++) {
     const e = current as {

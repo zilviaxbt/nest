@@ -97,9 +97,13 @@ function parseRole(): NestRole {
  * passes through unclamped and role shares don't apply to it (a share of "off"
  * is still "off"). Concurrency keeps its share split either way.
  */
-function resolveRpcBudget(role: NestRole): { maxRps: number; maxConcurrency: number } {
-  const totalRps = Math.max(0, parseInteger("RPC_MAX_RPS", 25));
-  const totalConcurrency = Math.max(1, parseInteger("RPC_MAX_CONCURRENCY", 3));
+function resolveRpcBudget(
+  role: NestRole,
+  rpsVar = "RPC_MAX_RPS",
+  concurrencyVar = "RPC_MAX_CONCURRENCY",
+): { maxRps: number; maxConcurrency: number } {
+  const totalRps = Math.max(0, parseInteger(rpsVar, 25));
+  const totalConcurrency = Math.max(1, parseInteger(concurrencyVar, 3));
   const rawShare =
     role === "explorer"
       ? parseFloatEnv("RPC_BUDGET_SHARE_EXPLORER", 0.7)
@@ -189,9 +193,39 @@ export function loadConfig(): LoadConfigResult {
   // cross-process 429 storm). In "all" mode this is the full budget.
   const rpcBudget = resolveRpcBudget(role);
 
+  // Secondary endpoint for automatic failover (unset = subsystem inert). Its
+  // budget is share-split exactly like the primary's: on failover ALL roles'
+  // traffic lands on it at once, so the same aggregate-limit math applies.
+  const rpcFallbackUrl = optionalString("RPC_FALLBACK_URL");
+  if (rpcFallbackUrl && !/^(wss?|https?):\/\//i.test(rpcFallbackUrl)) {
+    warnings.push(`RPC_FALLBACK_URL "${rpcFallbackUrl}" is not an http(s) or ws(s) URL.`);
+  }
+  if (rpcFallbackUrl && rpcFallbackUrl === rpcUrl) {
+    warnings.push(
+      "RPC_FALLBACK_URL is identical to RPC_URL — failover would just retry the same " +
+        "endpoint. Point it at a different provider or leave it unset.",
+    );
+  }
+  const rpcFallbackBudget = resolveRpcBudget(
+    role,
+    "RPC_FALLBACK_MAX_RPS",
+    "RPC_FALLBACK_MAX_CONCURRENCY",
+  );
+
   const config: AppConfig = {
     role,
     rpcUrl,
+    rpcFallback: {
+      url: rpcFallbackUrl,
+      maxRps: rpcFallbackBudget.maxRps,
+      maxConcurrency: rpcFallbackBudget.maxConcurrency,
+      maxBurst: Math.max(1, parseInteger("RPC_FALLBACK_MAX_BURST", 24)),
+      failureThreshold: Math.max(1, parseInteger("RPC_FAILOVER_THRESHOLD", 3)),
+      probeIntervalMs: Math.max(1_000, parseInteger("RPC_FAILOVER_PROBE_INTERVAL_MS", 15_000)),
+      recoveryProbes: Math.max(1, parseInteger("RPC_FAILOVER_RECOVERY_PROBES", 3)),
+      maxHeadLagBlocks: Math.max(0, parseInteger("RPC_FAILOVER_MAX_HEAD_LAG", 1_000)),
+      primaryMaxRetries: Math.max(0, parseInteger("RPC_FAILOVER_PRIMARY_RETRIES", 2)),
+    },
     chainId: Number.isNaN(chainId) ? undefined : chainId,
     port: parseInteger("PORT", 4000),
     apiWorkers: Math.max(1, parseInteger("API_WORKERS", 1)),

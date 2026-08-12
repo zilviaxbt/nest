@@ -163,6 +163,7 @@ function makeSnapshot(mutate?: (s: MetricsSnapshot) => void): MetricsSnapshot {
       aligned: false,
       roles: [],
     },
+    rpcFailover: { configured: false, fallbackActive: false, roles: [] },
     api: { totalRequests: 0, totalErrors: 0, requestsPerMin: 0, avgLatencyMs: 0, byRoute: [] },
     swapOps: {
       connected: false,

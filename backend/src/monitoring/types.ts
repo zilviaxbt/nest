@@ -74,6 +74,41 @@ export interface RpcUsageMetrics {
   roles: RpcUsageRoleStat[];
 }
 
+/** One process/role's RPC failover breaker state. */
+export interface RpcFailoverRoleStat {
+  /** Process role that owns this breaker ("indexer" | "explorer" | "api" | "all"). */
+  role: string;
+  /** Which endpoint the role is currently serving from. */
+  mode: "primary" | "fallback";
+  /** Epoch ms when the current mode was entered. */
+  since: number;
+  /** Breaker trips over the process lifetime. */
+  failoverCount: number;
+  lastFailoverAt: number | null;
+  /** Op + error that tripped the breaker (endpoint URLs never appear here). */
+  lastFailoverReason: string | null;
+  lastRecoveryAt: number | null;
+  /** When this role last flushed its state (unix ms). */
+  updatedAt: number;
+  /** True when the role hasn't reported recently (process likely down). */
+  stale: boolean;
+}
+
+/**
+ * RPC failover state aggregated across every backend process via the shared
+ * meta store (each role runs its own breaker). Drives the "RPC FALLBACK MODE"
+ * ops alert; empty roles + configured=false means no fallback endpoint is set
+ * and the subsystem is inert.
+ */
+export interface RpcFailoverMetrics {
+  /** Whether a fallback endpoint is configured in THIS (dashboard) process. */
+  configured: boolean;
+  /** True when any non-stale role is currently serving from the fallback. */
+  fallbackActive: boolean;
+  /** Per-role breaker state, fallback-mode roles first. */
+  roles: RpcFailoverRoleStat[];
+}
+
 export interface ApiMetrics {
   totalRequests: number;
   totalErrors: number;
@@ -734,6 +769,8 @@ export interface MetricsSnapshot {
   rpc: RpcMetrics;
   /** Self-tracked upstream RPC usage vs the monthly provider cap. */
   rpcUsage: RpcUsageMetrics;
+  /** Cross-process RPC failover breaker state ("RPC FALLBACK MODE" alert). */
+  rpcFailover: RpcFailoverMetrics;
   api: ApiMetrics;
   /** Swap-widget operations pushed from the public web app. */
   swapOps: SwapOpsMetrics;

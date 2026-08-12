@@ -1,6 +1,7 @@
 export * from "./types";
 export * from "./Metrics";
 export * from "./RpcUsageReporter";
+export * from "./RpcFailoverReporter";
 export * from "./SwapOpsCollector";
 export * from "./TrafficOpsCollector";
 export * from "./TreasuryTracker";
