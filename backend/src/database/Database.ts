@@ -351,8 +351,13 @@ export class Database {
         PRIMARY KEY (tx_hash, log_index)
       );
       CREATE INDEX IF NOT EXISTS idx_logs_topic0_block ON logs(topic0, block_number DESC);
-      -- Prune-only index (ExplorerPruner retention deletes seek old rows by ts).
-      CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
+      -- Deliberately NO idx_logs_ts here, unlike the Postgres schema: the SQLite
+      -- copy of these explorer tables is a legacy artifact on deployments that
+      -- moved to EXPLORER_DB_BACKEND=postgres (a 55 GB nest.db exists in prod),
+      -- and CREATE INDEX runs synchronously inside this constructor — it froze
+      -- the indexer role's boot for the whole build (2026-08-13). On a genuine
+      -- sqlite-backend deployment the pruner's chunked deletes fall back to a
+      -- ts scan, which is acceptable at sqlite-scale table sizes.
 
       CREATE TABLE IF NOT EXISTS token_transfers (
         chain_id      INTEGER NOT NULL DEFAULT 0,
@@ -485,8 +490,7 @@ export class Database {
       );
       CREATE INDEX IF NOT EXISTS idx_nt_from_block ON native_transfers(from_addr, block_number DESC);
       CREATE INDEX IF NOT EXISTS idx_nt_to_block ON native_transfers(to_addr, block_number DESC);
-      -- Prune-only index (ExplorerPruner retention deletes seek old rows by ts).
-      CREATE INDEX IF NOT EXISTS idx_nt_ts ON native_transfers(ts DESC);
+      -- No idx_nt_ts — same boot-freeze rationale as the logs table above.
 
       CREATE TABLE IF NOT EXISTS contract_creations (
         address        TEXT PRIMARY KEY,
