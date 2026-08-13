@@ -1,0 +1,164 @@
+import { describe, expect, it } from "vitest";
+
+import { makeEnv } from "../../../test/kit";
+import type {
+  StoredLog,
+  StoredNativeTransfer,
+  StoredTokenTransfer,
+  StoredTransaction,
+} from "../../../types";
+
+/**
+ * Contract tests over the real SQLite backend (in-memory, through the same
+ * async adapter production uses) for the ExplorerPruner's bounded deletes:
+ * every pruneOlderThanChunk must delete at most `limit` rows per call, only
+ * rows strictly older than the cutoff, and leave the incrementally-maintained
+ * token_balances untouched when transfer history goes.
+ */
+
+const TOKEN = "0x7000000000000000000000000000000000000000";
+const FROM = "0xf000000000000000000000000000000000000000";
+const TO = "0xa000000000000000000000000000000000000000";
+
+function storedLog(txHash: string, ts: number): StoredLog {
+  return {
+    txHash,
+    logIndex: 0,
+    blockNumber: ts,
+    ts,
+    address: TOKEN,
+    topic0: null,
+    topic1: null,
+    topic2: null,
+    topic3: null,
+    data: "0x",
+    eventName: null,
+    decoded: null,
+    decoder: null,
+  };
+}
+
+function storedTransfer(txHash: string, ts: number): StoredTokenTransfer {
+  return {
+    chainId: 0,
+    txHash,
+    logIndex: 0,
+    blockNumber: ts,
+    ts,
+    token: TOKEN,
+    from: FROM,
+    to: TO,
+    amount: "5",
+    decimals: null,
+    symbol: null,
+    name: null,
+    isMint: 0,
+    isBurn: 0,
+  };
+}
+
+function storedNative(txHash: string, ts: number): StoredNativeTransfer {
+  return { txHash, blockNumber: ts, ts, from: FROM, to: TO, value: "1", isInternal: 0 };
+}
+
+function storedTx(hash: string, ts: number): StoredTransaction {
+  return {
+    hash,
+    blockNumber: ts,
+    blockHash: null,
+    ts,
+    txIndex: 0,
+    from: FROM,
+    to: TO,
+    createdContract: null,
+    nonce: null,
+    value: "0",
+    gas: null,
+    gasPrice: null,
+    maxFee: null,
+    maxPriorityFee: null,
+    txType: null,
+    input: "0x",
+    methodSelector: null,
+    methodName: null,
+    status: 1,
+    gasUsed: null,
+    effectiveGasPrice: null,
+    fee: null,
+    logCount: 0,
+    tokenTransferCount: 0,
+    category: null,
+    error: null,
+  };
+}
+
+describe("logs.pruneOlderThanChunk (SQLite)", () => {
+  it("deletes at most `limit` old rows per call and drains to a short chunk", async () => {
+    const { explorer } = makeEnv();
+    await explorer.logs.upsertMany([
+      ...[10, 20, 30, 40, 50].map((ts) => storedLog(`0xold${ts}`, ts)),
+      storedLog("0xnew", 500),
+    ]);
+
+    // Chunked drain: full chunk, then the remainder, then done.
+    expect(await explorer.logs.pruneOlderThanChunk(100, 3)).toBe(3);
+    expect(await explorer.logs.pruneOlderThanChunk(100, 3)).toBe(2);
+    expect(await explorer.logs.pruneOlderThanChunk(100, 3)).toBe(0);
+    // The in-window row survives.
+    expect(await explorer.logs.byTx("0xnew")).toHaveLength(1);
+  });
+});
+
+describe("tokenTransfers.pruneOlderThanChunk (SQLite)", () => {
+  it("drops old transfer rows but never the balances they already fed", async () => {
+    const { explorer } = makeEnv();
+    await explorer.tokenTransfers.upsertMany([
+      ...[10, 20, 30].map((ts) => storedTransfer(`0xold${ts}`, ts)),
+      storedTransfer("0xnew", 500),
+    ]);
+    // 4 transfers of 5 each landed on TO's incrementally-maintained balance.
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
+      { address: TO, balance: "20" },
+    ]);
+
+    expect(await explorer.tokenTransfers.pruneOlderThanChunk(100, 10)).toBe(3);
+    expect(await explorer.tokenTransfers.count()).toBe(1);
+    // Pruning HISTORY moved no balance — the delta was applied at insert time.
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
+      { address: TO, balance: "20" },
+    ]);
+  });
+});
+
+describe("nativeTransfers.pruneOlderThanChunk (SQLite)", () => {
+  it("deletes at most `limit` old rows per call, keeping in-window rows", async () => {
+    const { explorer } = makeEnv();
+    await explorer.nativeTransfers.upsertMany([
+      ...[10, 20, 30].map((ts) => storedNative(`0xold${ts}`, ts)),
+      storedNative("0xnew", 500),
+    ]);
+
+    expect(await explorer.nativeTransfers.pruneOlderThanChunk(100, 2)).toBe(2);
+    expect(await explorer.nativeTransfers.pruneOlderThanChunk(100, 2)).toBe(1);
+    expect(await explorer.nativeTransfers.pruneOlderThanChunk(100, 2)).toBe(0);
+    expect(await explorer.nativeTransfers.count()).toBe(1);
+    expect(await explorer.nativeTransfers.byTx("0xnew")).toBeDefined();
+  });
+});
+
+describe("transactions.pruneOlderThanChunk (SQLite)", () => {
+  it("respects the cutoff exactly: strictly-older rows go, the rest stay", async () => {
+    const { explorer } = makeEnv();
+    await explorer.transactions.upsertMany([
+      storedTx("0xold", 99),
+      storedTx("0xedge", 100), // ts == cutoff is INSIDE the window (ts < cutoff prunes)
+      storedTx("0xnew", 500),
+    ]);
+
+    expect(await explorer.transactions.pruneOlderThanChunk(100, 10)).toBe(1);
+    expect(await explorer.transactions.count()).toBe(2);
+    expect(await explorer.transactions.get("0xold")).toBeUndefined();
+    expect(await explorer.transactions.get("0xedge")).toBeDefined();
+    expect(await explorer.transactions.get("0xnew")).toBeDefined();
+  });
+});

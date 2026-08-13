@@ -16,6 +16,7 @@ export * from "./DexscreenerLogoService";
 export * from "./LogoResolver";
 export * from "./SwapPruner";
 export * from "./AlertNotificationPruner";
+export * from "./ExplorerPruner";
 export * from "./V3StateRefresher";
 export * from "./CandleRollupService";
 export * from "./CandleBackfiller";

@@ -52,6 +52,7 @@ export class TokenTransferRepository {
   private readonly byBlockRangeStmt: Statement;
   private readonly countByTokenStmt: Statement;
   private readonly countStmt: Statement;
+  private readonly pruneChunkStmt: Statement;
   private readonly balanceUpsertStmt: Statement;
   private readonly holdersStmt: Statement;
   private readonly walletTokensStmt: Statement;
@@ -98,6 +99,13 @@ export class TokenTransferRepository {
     `);
     this.countByTokenStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers WHERE token = ?`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers`);
+    // Bounded prune: delete at most `limit` old rows per call so a huge backlog
+    // doesn't block the thread in one transaction. The subquery seeks via
+    // idx_tt_ts; the delete hits rowids (the PK is composite). token_balances
+    // stay untouched: they absorbed each transfer's delta at insert time.
+    this.pruneChunkStmt = db.prepare(
+      `DELETE FROM token_transfers WHERE rowid IN (SELECT rowid FROM token_transfers WHERE ts < ? LIMIT ?)`,
+    );
     // Incrementally maintained per-holder balance (mirrors the legacy sum(in)-sum(out)
     // REAL derivation). Applied per newly-inserted transfer inside insertManyTx.
     //
@@ -290,5 +298,10 @@ export class TokenTransferRepository {
       ts: r.ts,
       blockNumber: r.block_number,
     }));
+  }
+
+  /** Delete up to `limit` transfers older than `ts` in one bounded transaction. */
+  public pruneOlderThanChunk(ts: number, limit: number): number {
+    return this.pruneChunkStmt.run(ts, limit).changes;
   }
 }

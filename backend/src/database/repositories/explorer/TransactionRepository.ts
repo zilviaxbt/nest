@@ -88,6 +88,7 @@ export class TransactionRepository {
   private readonly countMissingReceiptsStmt: Statement;
   private readonly blocksMissingReceiptsStmt: Statement;
   private readonly setReceiptStmt: Statement;
+  private readonly pruneChunkStmt: Statement;
   private readonly upsertManyTx: (rows: StoredTransaction[]) => void;
   private readonly setReceiptManyTx: (rows: TxReceiptData[]) => void;
 
@@ -149,6 +150,12 @@ export class TransactionRepository {
     );
     this.setReceiptStmt = db.prepare(
       `UPDATE transactions SET status=@status, gas_used=@gasUsed, effective_gas_price=@effectiveGasPrice, fee=@fee WHERE hash=@hash`,
+    );
+    // Bounded prune: delete at most `limit` old rows per call so a huge backlog
+    // doesn't block the thread in one transaction. The subquery seeks via
+    // idx_tx_ts; the delete hits rowids.
+    this.pruneChunkStmt = db.prepare(
+      `DELETE FROM transactions WHERE rowid IN (SELECT rowid FROM transactions WHERE ts < ? LIMIT ?)`,
     );
     this.upsertManyTx = db.transaction((rows: StoredTransaction[]) => {
       for (const r of rows) this.upsertStmt.run(r);
@@ -219,5 +226,10 @@ export class TransactionRepository {
   /** Backfill receipt-derived fields for a batch of transactions (idempotent). */
   public setReceiptData(rows: TxReceiptData[]): void {
     if (rows.length) this.setReceiptManyTx(rows);
+  }
+
+  /** Delete up to `limit` transactions older than `ts` in one bounded transaction. */
+  public pruneOlderThanChunk(ts: number, limit: number): number {
+    return this.pruneChunkStmt.run(ts, limit).changes;
   }
 }

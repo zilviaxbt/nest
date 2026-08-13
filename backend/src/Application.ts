@@ -73,6 +73,7 @@ import {
   LogoBackfiller,
   LogoEnrichmentService,
   AlertNotificationPruner,
+  ExplorerPruner,
   GapReplayer,
   PairHourlyBackfiller,
   PairHourlyPruner,
@@ -875,6 +876,21 @@ export class Application {
       );
     }
 
+    // Bounds explorer-table growth (logs / transfers / transactions — the four
+    // tables nothing else prunes) once EXPLORER_RETENTION_DAYS > 0. Runs in the
+    // explorer role because that process owns the explorer store's writes;
+    // default-off, so the wiring is inert until a window is set.
+    const explorerPruner = runExplorer
+      ? new ExplorerPruner(
+          explorerRepos,
+          config.explorer.retentionDays,
+          config.explorer.txRetentionMultiplier,
+          config.explorer.pruneBatchRows,
+          config.explorer.pruneIntervalMs,
+          this.logger,
+        )
+      : undefined;
+
     // Full-block explorer ingestion — its own process (or part of "all") so it
     // can track the sub-second block head without competing with the DEX poller.
     const explorerStartables: ILifecycle[] = runExplorer
@@ -886,6 +902,7 @@ export class Application {
           ...(nftBackfiller ? [nftBackfiller] : []),
           ...(alertsEvaluator ? [alertsEvaluator] : []),
           ...(alertsPruner ? [alertsPruner] : []),
+          ...(explorerPruner ? [explorerPruner] : []),
         ]
       : [];
 

@@ -350,6 +350,14 @@ export function loadConfig(): LoadConfigResult {
       addressBackfillConcurrency: Math.max(1, parseInteger("EXPLORER_ADDRESS_BACKFILL_CONCURRENCY", 3)),
       dbBackend: parseExplorerBackend(),
       databaseUrl: process.env.EXPLORER_DATABASE_URL?.trim() || undefined,
+      // OFF by default (0): retention is an operational decision — the pruner
+      // is wired everywhere but deletes nothing until a window is set.
+      retentionDays: Math.max(0, parseInteger("EXPLORER_RETENTION_DAYS", 0)),
+      txRetentionMultiplier: Math.max(1, parseFloatEnv("EXPLORER_TX_RETENTION_MULTIPLIER", 2)),
+      pruneBatchRows: Math.max(1000, parseInteger("EXPLORER_PRUNE_BATCH_ROWS", 50000)),
+      // Min-clamped: each pass drains the backlog anyway, so a tighter timer
+      // only adds no-op wakeups against the write path.
+      pruneIntervalMs: Math.max(5000, parseInteger("EXPLORER_PRUNE_INTERVAL_MS", 30000)),
     },
     alerts: {
       // ON BY DEFAULT: the subsystem has a consumer again. The Alerts Center

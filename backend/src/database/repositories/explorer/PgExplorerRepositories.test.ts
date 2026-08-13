@@ -227,3 +227,31 @@ describe("PgLabelRepository.forAddresses", () => {
     expect(statements).toHaveLength(0);
   });
 });
+
+describe("explorer retention prunes (Pg)", () => {
+  it("bounds every table's delete via a ctid subselect with the ts cutoff and LIMIT", async () => {
+    // The ExplorerPruner's chunk unit: each call must be ONE bounded DELETE
+    // whose subquery seeks the table's ts index — never an unbounded
+    // full-table DELETE that would hold locks against live ingest.
+    const { statements, results, repos } = fakeRepos();
+    results.push([{}, {}, {}]); // rowCount 3 — the drain loop's progress signal
+    expect(await repos.logs.pruneOlderThanChunk(1_000, 50_000)).toBe(3);
+    await repos.tokenTransfers.pruneOlderThanChunk(1_000, 50_000);
+    await repos.nativeTransfers.pruneOlderThanChunk(1_000, 50_000);
+    // Transactions get their own (longer) cutoff from the retention multiplier.
+    await repos.transactions.pruneOlderThanChunk(2_000, 50_000);
+
+    expect(statements).toHaveLength(4);
+    for (const [i, table] of ["logs", "token_transfers", "native_transfers", "transactions"].entries()) {
+      expect(statements[i].text).toContain(
+        `DELETE FROM ${table} WHERE ctid IN (SELECT ctid FROM ${table} WHERE ts < $1 LIMIT $2)`,
+      );
+    }
+    expect(statements.map((s) => s.params)).toEqual([
+      [1_000, 50_000],
+      [1_000, 50_000],
+      [1_000, 50_000],
+      [2_000, 50_000],
+    ]);
+  });
+});

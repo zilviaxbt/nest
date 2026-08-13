@@ -550,6 +550,17 @@ class PgTransactionRepository {
     );
     return rows.map((r) => r.block_number);
   }
+  public async pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number> {
+    // Bounded prune (the swaps ctid-loop pattern): the subquery seeks old rows
+    // via idx_tx_ts and the outer DELETE hits at most `limit` of them, so a
+    // huge backlog is drained across short transactions instead of one
+    // unbounded full-scan DELETE holding locks for minutes.
+    const res = await this.exec.query(
+      `DELETE FROM transactions WHERE ctid IN (SELECT ctid FROM transactions WHERE ts < $1 LIMIT $2)`,
+      [cutoffTs, limit],
+    );
+    return res.rowCount ?? 0;
+  }
   public async setReceiptData(rows: TxReceiptData[]): Promise<void> {
     if (!rows.length) return;
     // Batched UPDATE ... FROM (VALUES ...) so a whole pass is one round trip.
@@ -603,6 +614,16 @@ class PgLogRepository {
       [hash.toLowerCase()],
     );
     return rows.map(toLog);
+  }
+  public async pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number> {
+    // Bounded ctid prune (see transactions) seeking via idx_logs_ts. Without
+    // that index the final short chunk of every pass would be a full scan of
+    // the largest table in the database.
+    const res = await this.exec.query(
+      `DELETE FROM logs WHERE ctid IN (SELECT ctid FROM logs WHERE ts < $1 LIMIT $2)`,
+      [cutoffTs, limit],
+    );
+    return res.rowCount ?? 0;
   }
 }
 
@@ -799,6 +820,16 @@ class PgTokenTransferRepository {
       [address.toLowerCase(), limit],
     );
     return rows.map((r) => ({ address: r.token, balance: String(r.balance).split(".")[0] || "0" }));
+  }
+  public async pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number> {
+    // Bounded ctid prune (see transactions) seeking via idx_tt_ts. Only the
+    // transfer rows go — token_balances already absorbed their deltas at
+    // insert time, so current holdings never move.
+    const res = await this.exec.query(
+      `DELETE FROM token_transfers WHERE ctid IN (SELECT ctid FROM token_transfers WHERE ts < $1 LIMIT $2)`,
+      [cutoffTs, limit],
+    );
+    return res.rowCount ?? 0;
   }
 }
 
@@ -1294,6 +1325,14 @@ class PgNativeTransferRepository {
       [fromBlock, toBlock],
     );
     return rows.map(toNt);
+  }
+  public async pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number> {
+    // Bounded ctid prune (see transactions) seeking via idx_nt_ts.
+    const res = await this.exec.query(
+      `DELETE FROM native_transfers WHERE ctid IN (SELECT ctid FROM native_transfers WHERE ts < $1 LIMIT $2)`,
+      [cutoffTs, limit],
+    );
+    return res.rowCount ?? 0;
   }
 }
 

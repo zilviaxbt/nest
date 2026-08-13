@@ -336,6 +336,25 @@ export interface ExplorerConfig {
    * `dbBackend === "postgres"`). e.g. postgres://nest:nest@localhost:5432/nest.
    */
   readonly databaseUrl: string | undefined;
+  /**
+   * Retention window (days) for the explorer's append-only history tables:
+   * logs, token_transfers and native_transfers keep this many days;
+   * transactions keep {@link txRetentionMultiplier}x it. 0 (the default)
+   * disables the pruner entirely — today's grow-forever behavior. Everything
+   * pruned is re-derivable from the self-hosted archive node (full history to
+   * genesis), so this is a disk knob, not a data-loss decision.
+   */
+  readonly retentionDays: number;
+  /**
+   * Transactions keep `retentionDays` x this (min 1). They are the most
+   * user-visible rows (address history, tx pages), so they outlive the
+   * logs/transfers derived from them by default.
+   */
+  readonly txRetentionMultiplier: number;
+  /** Rows deleted per bounded prune statement (chunk of the drain loop). */
+  readonly pruneBatchRows: number;
+  /** Prune pass cadence (ms). Each pass drains to done in chunks, then sleeps. */
+  readonly pruneIntervalMs: number;
 }
 
 /**

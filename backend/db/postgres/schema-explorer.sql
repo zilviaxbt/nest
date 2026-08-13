@@ -92,6 +92,18 @@ CREATE TABLE IF NOT EXISTS logs (
   PRIMARY KEY (tx_hash, log_index)
 );
 CREATE INDEX IF NOT EXISTS idx_logs_topic0_block ON logs(topic0, block_number DESC);
+-- Prune-only index: the ExplorerPruner's bounded deletes seek old rows by ts,
+-- and without it every final short chunk is a full scan of the largest table
+-- in the database. A single monotonically-increasing BIGINT is the cheapest
+-- index shape there is (appends to the btree's right edge), which is why it is
+-- tolerated on this hottest insert path when idx_logs_address_block was not.
+-- FIRST-DEPLOY WARNING: on an already-grown store this CREATE INDEX runs
+-- inside the boot-time schema apply (one implicit transaction — CONCURRENTLY
+-- is impossible here) and blocks logs writes for the whole build. Against a
+-- multi-hundred-GB logs table, pre-build it by hand first:
+--   CREATE INDEX CONCURRENTLY idx_logs_ts ON logs(ts DESC);
+-- after which this statement no-ops.
+CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
 
 CREATE TABLE IF NOT EXISTS token_transfers (
   chain_id      INTEGER NOT NULL DEFAULT 0,
@@ -231,6 +243,8 @@ CREATE TABLE IF NOT EXISTS native_transfers (
 );
 CREATE INDEX IF NOT EXISTS idx_nt_from_block ON native_transfers(from_addr, block_number DESC);
 CREATE INDEX IF NOT EXISTS idx_nt_to_block ON native_transfers(to_addr, block_number DESC);
+-- Prune-only index (see idx_logs_ts, same first-deploy warning at scale).
+CREATE INDEX IF NOT EXISTS idx_nt_ts ON native_transfers(ts DESC);
 
 CREATE TABLE IF NOT EXISTS contract_creations (
   address        TEXT PRIMARY KEY,

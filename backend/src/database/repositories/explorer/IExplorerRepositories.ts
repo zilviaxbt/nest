@@ -91,6 +91,12 @@ export interface ITransactionRepository {
   countMissingReceipts(): Promise<number>;
   blocksMissingReceipts(limit: number): Promise<number[]>;
   setReceiptData(rows: TxReceiptData[]): Promise<void>;
+  /**
+   * Delete up to `limit` transactions older than `cutoffTs` in one bounded
+   * transaction (same backlog-draining contract as swaps.pruneOlderThanChunk;
+   * the ExplorerPruner's chunked-drain unit, served by idx_tx_ts).
+   */
+  pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
 
 export interface ILogRepository {
@@ -102,6 +108,12 @@ export interface ILogRepository {
   // Address-scoped history is served from transactions / token_transfers /
   // native_transfers, which all have their own byAddress. If a real need for
   // logs-by-address appears, the index has to come back with it.
+  /**
+   * Delete up to `limit` logs older than `cutoffTs` in one bounded transaction
+   * (the ExplorerPruner's chunked-drain unit, served by idx_logs_ts — a
+   * single-BIGINT index cheap enough to justify on this hottest insert path).
+   */
+  pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
 
 export interface FirstInboundTransfer {
@@ -140,6 +152,13 @@ export interface ITokenTransferRepository {
   walletTokens(address: string, limit: number): Promise<HolderBalance[]>;
   /** Earliest inbound transfer of `token` per recipient (for bundling analysis). */
   firstInboundByToken(token: string, limit: number): Promise<FirstInboundTransfer[]>;
+  /**
+   * Delete up to `limit` transfers older than `cutoffTs` in one bounded
+   * transaction (the ExplorerPruner's chunked-drain unit, served by idx_tt_ts).
+   * Deliberately leaves token_balances alone: balances are maintained
+   * incrementally at insert time, so dropping transfer HISTORY never moves them.
+   */
+  pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
 
 /**
@@ -236,6 +255,11 @@ export interface INativeTransferRepository {
    * ALERTS_BATCH_BLOCKS, served by idx_nt_block).
    */
   byBlockRange(fromBlock: number, toBlock: number): Promise<StoredNativeTransfer[]>;
+  /**
+   * Delete up to `limit` transfers older than `cutoffTs` in one bounded
+   * transaction (the ExplorerPruner's chunked-drain unit, served by idx_nt_ts).
+   */
+  pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
 
 export interface IContractCreationRepository {

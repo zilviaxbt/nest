@@ -109,12 +109,14 @@ export function createSqliteExplorerAdapter(
       setReceiptData: async (rows) => {
         sync.transactions.setReceiptData(rows);
       },
+      pruneOlderThanChunk: async (ts, limit) => sync.transactions.pruneOlderThanChunk(ts, limit),
     },
     logs: {
       upsertMany: async (rows) => {
         sync.logs.upsertMany(rows);
       },
-      byTx: async (h) => sync.logs.byTx(h),
+      byTx: async (h) => sync.logs.byTx(h),
+      pruneOlderThanChunk: async (ts, limit) => sync.logs.pruneOlderThanChunk(ts, limit),
     },
     tokenTransfers: {
       upsertMany: async (rows) => {
@@ -132,6 +134,7 @@ export function createSqliteExplorerAdapter(
       holderCount: async (t) => sync.tokenTransfers.holderCount(t),
       walletTokens: async (a, limit) => sync.tokenTransfers.walletTokens(a, limit),
       firstInboundByToken: async (t, limit) => sync.tokenTransfers.firstInboundByToken(t, limit),
+      pruneOlderThanChunk: async (ts, limit) => sync.tokenTransfers.pruneOlderThanChunk(ts, limit),
     },
     nft: {
       upsertTransfers: async (rows) => {
@@ -171,6 +174,7 @@ export function createSqliteExplorerAdapter(
       byTx: async (h) => sync.nativeTransfers.byTx(h),
       byAddress: async (a, limit, before) => sync.nativeTransfers.byAddress(a, limit, before),
       byBlockRange: async (from, to) => sync.nativeTransfers.byBlockRange(from, to),
+      pruneOlderThanChunk: async (ts, limit) => sync.nativeTransfers.pruneOlderThanChunk(ts, limit),
     },
     contractCreations: {
       count: async () => sync.contractCreations.count(),

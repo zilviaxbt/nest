@@ -31,6 +31,7 @@ export class NativeTransferRepository {
   private readonly byAddressStmt: Statement;
   private readonly byBlockRangeStmt: Statement;
   private readonly countStmt: Statement;
+  private readonly pruneChunkStmt: Statement;
   private readonly insertManyTx: (rows: StoredNativeTransfer[]) => void;
 
   constructor(db: SqliteDatabase) {
@@ -54,6 +55,12 @@ export class NativeTransferRepository {
       ORDER BY block_number ASC
     `);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM native_transfers`);
+    // Bounded prune: delete at most `limit` old rows per call so a huge backlog
+    // doesn't block the thread in one transaction. The subquery seeks via
+    // idx_nt_ts; the delete hits rowids.
+    this.pruneChunkStmt = db.prepare(
+      `DELETE FROM native_transfers WHERE rowid IN (SELECT rowid FROM native_transfers WHERE ts < ? LIMIT ?)`,
+    );
     this.insertManyTx = db.transaction((rows: StoredNativeTransfer[]) => {
       for (const r of rows) this.insertStmt.run(r);
     });
@@ -81,5 +88,10 @@ export class NativeTransferRepository {
   /** Transfers in the inclusive [fromBlock, toBlock] window, chain order. */
   public byBlockRange(fromBlock: number, toBlock: number): StoredNativeTransfer[] {
     return (this.byBlockRangeStmt.all({ from: fromBlock, to: toBlock }) as NtRow[]).map(toNt);
+  }
+
+  /** Delete up to `limit` transfers older than `ts` in one bounded transaction. */
+  public pruneOlderThanChunk(ts: number, limit: number): number {
+    return this.pruneChunkStmt.run(ts, limit).changes;
   }
 }

@@ -19,6 +19,10 @@ const TOUCHED = [
   "RPC_BUDGET_SHARE_INDEXER",
   "RPC_BUDGET_SHARE_API",
   "EXPLORER_LIVE_RECEIPTS",
+  "EXPLORER_RETENTION_DAYS",
+  "EXPLORER_TX_RETENTION_MULTIPLIER",
+  "EXPLORER_PRUNE_BATCH_ROWS",
+  "EXPLORER_PRUNE_INTERVAL_MS",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -43,6 +47,10 @@ function setEnv(overrides: Record<string, string> = {}): void {
     RPC_BUDGET_SHARE_INDEXER: "",
     RPC_BUDGET_SHARE_API: "",
     EXPLORER_LIVE_RECEIPTS: "",
+    EXPLORER_RETENTION_DAYS: "",
+    EXPLORER_TX_RETENTION_MULTIPLIER: "",
+    EXPLORER_PRUNE_BATCH_ROWS: "",
+    EXPLORER_PRUNE_INTERVAL_MS: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -108,5 +116,46 @@ describe("EXPLORER_LIVE_RECEIPTS (loadConfig)", () => {
     setEnv({ EXPLORER_LIVE_RECEIPTS: "true" });
     const { config } = loadConfig();
     expect(config.explorer.liveReceipts).toBe(true);
+  });
+});
+
+describe("EXPLORER retention knobs (loadConfig)", () => {
+  it("defaults to a DISABLED pruner with the documented knob values", () => {
+    setEnv();
+    const { config } = loadConfig();
+    expect(config.explorer.retentionDays).toBe(0);
+    expect(config.explorer.txRetentionMultiplier).toBe(2);
+    expect(config.explorer.pruneBatchRows).toBe(50000);
+    expect(config.explorer.pruneIntervalMs).toBe(30000);
+  });
+
+  it("floors each knob: multiplier >= 1, batch >= 1000, interval >= 5000", () => {
+    setEnv({
+      EXPLORER_RETENTION_DAYS: "-3",
+      EXPLORER_TX_RETENTION_MULTIPLIER: "0.5",
+      EXPLORER_PRUNE_BATCH_ROWS: "10",
+      EXPLORER_PRUNE_INTERVAL_MS: "50",
+    });
+    const { config } = loadConfig();
+    // Negative days clamp to 0 (disabled), never to a tiny live window.
+    expect(config.explorer.retentionDays).toBe(0);
+    // A sub-1 multiplier would make transactions OUTLIVED by their own logs.
+    expect(config.explorer.txRetentionMultiplier).toBe(1);
+    expect(config.explorer.pruneBatchRows).toBe(1000);
+    expect(config.explorer.pruneIntervalMs).toBe(5000);
+  });
+
+  it("plumbs explicit values through", () => {
+    setEnv({
+      EXPLORER_RETENTION_DAYS: "7",
+      EXPLORER_TX_RETENTION_MULTIPLIER: "3",
+      EXPLORER_PRUNE_BATCH_ROWS: "20000",
+      EXPLORER_PRUNE_INTERVAL_MS: "60000",
+    });
+    const { config } = loadConfig();
+    expect(config.explorer.retentionDays).toBe(7);
+    expect(config.explorer.txRetentionMultiplier).toBe(3);
+    expect(config.explorer.pruneBatchRows).toBe(20000);
+    expect(config.explorer.pruneIntervalMs).toBe(60000);
   });
 });

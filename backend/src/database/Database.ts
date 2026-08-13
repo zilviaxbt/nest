@@ -351,6 +351,8 @@ export class Database {
         PRIMARY KEY (tx_hash, log_index)
       );
       CREATE INDEX IF NOT EXISTS idx_logs_topic0_block ON logs(topic0, block_number DESC);
+      -- Prune-only index (ExplorerPruner retention deletes seek old rows by ts).
+      CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
 
       CREATE TABLE IF NOT EXISTS token_transfers (
         chain_id      INTEGER NOT NULL DEFAULT 0,
@@ -483,6 +485,8 @@ export class Database {
       );
       CREATE INDEX IF NOT EXISTS idx_nt_from_block ON native_transfers(from_addr, block_number DESC);
       CREATE INDEX IF NOT EXISTS idx_nt_to_block ON native_transfers(to_addr, block_number DESC);
+      -- Prune-only index (ExplorerPruner retention deletes seek old rows by ts).
+      CREATE INDEX IF NOT EXISTS idx_nt_ts ON native_transfers(ts DESC);
 
       CREATE TABLE IF NOT EXISTS contract_creations (
         address        TEXT PRIMARY KEY,

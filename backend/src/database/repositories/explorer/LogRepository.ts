@@ -40,6 +40,7 @@ function toLog(r: LogRow): StoredLog {
 export class LogRepository {
   private readonly insertStmt: Statement;
   private readonly byTxStmt: Statement;
+  private readonly pruneChunkStmt: Statement;
   private readonly insertManyTx: (rows: StoredLog[]) => void;
 
   constructor(db: SqliteDatabase) {
@@ -52,6 +53,12 @@ export class LogRepository {
          @data, @eventName, @decoded, @decoder)
     `);
     this.byTxStmt = db.prepare(`SELECT * FROM logs WHERE tx_hash = ? ORDER BY log_index ASC`);
+    // Bounded prune: delete at most `limit` old rows per call so a huge backlog
+    // doesn't block the thread in one transaction. The subquery seeks via
+    // idx_logs_ts; the delete hits rowids (the PK is composite).
+    this.pruneChunkStmt = db.prepare(
+      `DELETE FROM logs WHERE rowid IN (SELECT rowid FROM logs WHERE ts < ? LIMIT ?)`,
+    );
     this.insertManyTx = db.transaction((rows: StoredLog[]) => {
       for (const r of rows) this.insertStmt.run(r);
     });
@@ -63,5 +70,10 @@ export class LogRepository {
 
   public byTx(hash: string): StoredLog[] {
     return (this.byTxStmt.all(hash.toLowerCase()) as LogRow[]).map(toLog);
+  }
+
+  /** Delete up to `limit` logs older than `ts` in one bounded transaction. */
+  public pruneOlderThanChunk(ts: number, limit: number): number {
+    return this.pruneChunkStmt.run(ts, limit).changes;
   }
 }
