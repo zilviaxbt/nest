@@ -32,6 +32,7 @@ import type {
   TxDirection,
   TxReceiptData,
 } from "./IExplorerRepositories";
+import { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
 import { aggregate1155Deltas, coalesceNftOwnership, NFT_BURN_ADDRESSES } from "./NftRepository";
 
 const MAX_HI = Number.MAX_SAFE_INTEGER;
@@ -379,6 +380,16 @@ class PgBlockRepository {
     const { rows } = await this.exec.query<{ n: number | null }>(`SELECT MIN(number) AS n FROM blocks`);
     return rows[0]?.n ?? null;
   }
+  public async minNumberSince(since: number): Promise<number | null> {
+    // Ordered LIMIT 1 seek on idx_blocks_ts, not MIN() over the match set —
+    // block numbers are monotone in ts, so the first row at/after the cutoff
+    // IS the minimum, without aggregating millions of retained rows.
+    const { rows } = await this.exec.query<{ n: number }>(
+      `SELECT number AS n FROM blocks WHERE ts >= $1 ORDER BY ts ASC LIMIT 1`,
+      [since],
+    );
+    return rows[0] != null ? Number(rows[0].n) : null;
+  }
   public async countInRange(from: number, to: number): Promise<number> {
     if (from > to) return 0;
     const { rows } = await this.exec.query<{ c: number }>(
@@ -646,9 +657,20 @@ class PgTokenTransferRepository {
           t.decimals, t.symbol, t.name, t.isMint, t.isBurn,
         ]),
         `ON CONFLICT(tx_hash, log_index) DO NOTHING`,
-        "token, from_addr, to_addr, amount",
+        "token, from_addr, to_addr, amount, ts",
       );
       if (!inserted.length) return;
+      // PK novelty is only trustworthy where the PK rows still exist. The
+      // pruner deletes transfer rows past retention, so a backfill re-ingesting
+      // an old block "inserts" rows whose deltas the balances absorbed long
+      // ago — applying them again corrupts holdings. Below the pruner's
+      // coverage watermark the transfer row stays (display data) but its
+      // delta is dropped. Read inside the batch so it shares the transaction.
+      const { rows: coveredRows } = await exec.query<{ value: string }>(
+        `SELECT value FROM meta WHERE key=$1`,
+        [META_BALANCES_COVERED_FROM],
+      );
+      const coveredFrom = coveredRows[0] ? Number(coveredRows[0].value) : undefined;
       // Aggregate per (token,address) so the additive balance upsert never hits the
       // same conflict target twice within one statement.
       //
@@ -666,6 +688,7 @@ class PgTokenTransferRepository {
         else deltas.set(k, { token, address, delta });
       };
       for (const r of inserted) {
+        if (coveredFrom !== undefined && Number(r.ts) < coveredFrom) continue;
         let amt: bigint;
         try {
           // Amounts are integer strings; tolerate a stray decimal point rather
@@ -795,11 +818,16 @@ class PgTokenTransferRepository {
   }
 
   public async topHolders(token: string, limit: number): Promise<HolderBalance[]> {
-    const { rows } = await this.exec.query<{ address: string; balance: number }>(
-      `SELECT address, balance FROM token_balances WHERE token=$1 AND balance > 0 ORDER BY balance DESC LIMIT $2`,
+    // Same NUMERIC string passthrough as walletTokens below: node-pg hands
+    // NUMERIC back as a STRING so raw-uint256 balances survive; Math.round on
+    // a double both rounded real precision away and couldn't have recovered
+    // it. Balance is a raw amount string; callers scale by token decimals.
+    const { rows } = await this.exec.query<{ address: string; balance: string }>(
+      `SELECT address, balance::text AS balance FROM token_balances
+        WHERE token=$1 AND balance > 0 ORDER BY balance DESC LIMIT $2`,
       [token.toLowerCase(), limit],
     );
-    return rows.map((r) => ({ address: r.address, balance: String(Math.round(r.balance)) }));
+    return rows.map((r) => ({ address: r.address, balance: String(r.balance).split(".")[0] || "0" }));
   }
   public async holderCount(token: string): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(

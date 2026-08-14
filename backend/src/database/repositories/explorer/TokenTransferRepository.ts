@@ -1,6 +1,7 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
 import type { StoredTokenTransfer } from "../../../types";
+import { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
 
 interface TransferRow {
   chain_id: number;
@@ -64,6 +65,7 @@ export class TokenTransferRepository {
   private readonly balanceSeedForTokenStmt: Statement;
   private readonly seedTokenTx: (token: string) => void;
   private readonly insertManyTx: (rows: StoredTokenTransfer[]) => void;
+  private readonly coveredFromStmt: Statement;
 
   constructor(db: SqliteDatabase) {
     this.insertStmt = db.prepare(`
@@ -166,12 +168,24 @@ export class TokenTransferRepository {
       this.deleteBalancesForTokenStmt.run({ token });
       this.balanceSeedForTokenStmt.run({ token });
     });
+    // The pruner's coverage watermark lives in the shared `meta` table on this
+    // same db handle (the SQLite explorer rides the DEX file).
+    this.coveredFromStmt = db.prepare(`SELECT value FROM meta WHERE key = ?`);
     this.insertManyTx = db.transaction((rows: StoredTokenTransfer[]) => {
+      // Mirrors the Postgres path: PK novelty is only trustworthy where the PK
+      // rows still exist, and the pruner deletes them past retention — so rows
+      // older than the coverage watermark insert (display data) but never
+      // re-apply the delta their pruned original already contributed.
+      const coveredRaw = (this.coveredFromStmt.get(META_BALANCES_COVERED_FROM) as
+        | { value: string }
+        | undefined)?.value;
+      const coveredFrom = coveredRaw === undefined ? undefined : Number(coveredRaw);
       for (const r of rows) {
         // Only adjust balances for rows that were actually inserted; INSERT OR IGNORE
         // returns changes=0 for duplicates (re-ingest), so this stays idempotent.
         const inserted = this.insertStmt.run(r).changes > 0;
         if (!inserted) continue;
+        if (coveredFrom !== undefined && r.ts < coveredFrom) continue;
         const amt = Number(r.amount);
         if (!Number.isFinite(amt) || amt === 0) continue;
         this.balanceUpsertStmt.run({ token: r.token, address: r.to, delta: amt });

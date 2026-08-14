@@ -228,6 +228,106 @@ describe("PgLabelRepository.forAddresses", () => {
   });
 });
 
+describe("PgTokenTransferRepository.upsertMany balance-coverage gate", () => {
+  const transfer = (txHash: string, ts: number) => ({
+    chainId: 0,
+    txHash,
+    logIndex: 0,
+    blockNumber: ts,
+    ts,
+    token: "0xtok",
+    from: "0xf",
+    to: "0xt",
+    amount: "5",
+    decimals: null,
+    symbol: null,
+    name: null,
+    isMint: 0,
+    isBurn: 0,
+  });
+
+  it("skips balance deltas for fresh rows older than balances:covered_from", async () => {
+    // The pruner deleted the original PK rows below the watermark, so a
+    // re-ingested old transfer LOOKS new — its delta was already absorbed and
+    // must not apply twice. The transfer row itself still inserts (display).
+    const { statements, results, repos } = fakeRepos();
+    // INSERT ... RETURNING: both rows reported fresh, one on each side of the watermark.
+    results.push([
+      { token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "5", ts: 50 },
+      { token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "7", ts: 500 },
+    ]);
+    // The coverage watermark read.
+    results.push([{ value: "100" }]);
+
+    await repos.tokenTransfers.upsertMany([transfer("0xa", 50), transfer("0xb", 500)]);
+
+    expect(statements[0].text).toContain("INSERT INTO token_transfers");
+    // ts must ride the RETURNING so freshness can be judged against the watermark.
+    expect(statements[0].text).toContain("RETURNING token, from_addr, to_addr, amount, ts");
+    expect(statements[1].text).toContain("FROM meta WHERE key=$1");
+    expect(statements[1].params).toEqual(["balances:covered_from"]);
+    // Only the in-coverage row's delta reached token_balances.
+    expect(statements).toHaveLength(3);
+    expect(statements[2].text).toContain("INSERT INTO token_balances");
+    expect(statements[2].params).toEqual(["0xtok", "0xt", "7", "0xtok", "0xf", "-7"]);
+  });
+
+  it("applies no delta at all when every fresh row predates coverage", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "5", ts: 50 }]);
+    results.push([{ value: "100" }]);
+
+    await repos.tokenTransfers.upsertMany([transfer("0xa", 50)]);
+
+    // Insert + watermark read only — no token_balances statement issued.
+    expect(statements).toHaveLength(2);
+  });
+
+  it("applies every delta when no watermark exists (pruner never ran)", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "5", ts: 50 }]);
+    results.push([]); // meta row absent
+
+    await repos.tokenTransfers.upsertMany([transfer("0xa", 50)]);
+
+    expect(statements).toHaveLength(3);
+    expect(statements[2].text).toContain("INSERT INTO token_balances");
+    expect(statements[2].params).toEqual(["0xtok", "0xt", "5", "0xtok", "0xf", "-5"]);
+  });
+});
+
+describe("PgBlockRepository.minNumberSince", () => {
+  it("is an ordered LIMIT 1 seek on blocks.ts, not a MIN() aggregate", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ n: "123" }]);
+
+    expect(await repos.blocks.minNumberSince(999)).toBe(123);
+    expect(statements[0].text).toContain("FROM blocks WHERE ts >= $1 ORDER BY ts ASC LIMIT 1");
+    expect(statements[0].text).not.toContain("MIN(");
+    expect(statements[0].params).toEqual([999]);
+  });
+
+  it("returns null when nothing is at or after the cutoff", async () => {
+    const { repos } = fakeRepos();
+    expect(await repos.blocks.minNumberSince(999)).toBeNull();
+  });
+});
+
+describe("PgTokenTransferRepository.topHolders", () => {
+  it("passes NUMERIC balances through as strings — no float round-trip", async () => {
+    // walletTokens' idiom: node-pg hands NUMERIC back as a string; a raw
+    // uint256 balance (~19+ digits) does not survive Number()/Math.round().
+    const big = "123456789012345678901234567890";
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ address: "0xwhale", balance: big }]);
+
+    const out = await repos.tokenTransfers.topHolders("0xTOK", 10);
+
+    expect(statements[0].text).toContain("balance::text AS balance");
+    expect(out).toEqual([{ address: "0xwhale", balance: big }]);
+  });
+});
+
 describe("explorer retention prunes (Pg)", () => {
   it("bounds every table's delete via a ctid subselect with the ts cutoff and LIMIT", async () => {
     // The ExplorerPruner's chunk unit: each call must be ONE bounded DELETE

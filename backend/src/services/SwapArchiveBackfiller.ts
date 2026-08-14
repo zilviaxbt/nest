@@ -1,5 +1,6 @@
 import type {
   ArchivedSwap,
+  ArchivedSwapKey,
   IBackfillTracker,
   IChainClient,
   ILifecycle,
@@ -21,6 +22,14 @@ import { TraderRollupService } from "./TraderRollupService";
 
 export const META_SWAP_ARCHIVE_BACKFILLED = "swapArchiveBackfilled";
 export const META_SWAP_ARCHIVE_FLOOR = "swapArchiveBackfillFloor";
+/**
+ * Phase A checkpoint: the hot `swaps` rows have been archived + rolled up once.
+ * Without it every restart re-walked up to 5000 hot swaps per pair — harmless
+ * for the archive (PK dedupe) but pure waste, and it kept the completion flag
+ * unreachable: the flag needed BOTH phases to finish inside one process
+ * lifetime, which a genesis-to-head Phase B walk almost never managed.
+ */
+export const META_SWAP_ARCHIVE_HOT_DONE = "swapArchiveHotPhaseDone";
 
 const V2_SWAP_TOPIC =
   "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822";
@@ -34,6 +43,14 @@ const V3_SWAP_TOPIC =
  *
  * Phase B waits until DEX LogPoller history has reached its floor, and yields
  * whenever live lag is high so it never races the live tail for RPC.
+ *
+ * Both phases feed the ADDITIVE pair_trader_stats rollup only the rows the
+ * archive insert reported as genuinely new (the SwapIndexer idiom): the hot
+ * window overlaps what the live indexer already rolled up, and every restart
+ * re-walks it — feeding unfiltered rows inflated trader volume on each boot.
+ * Progress is checkpointed per phase (hot-done flag + Phase B floor), so a
+ * restart resumes where it died and the completion flag is reachable across
+ * process lifetimes instead of demanding one flawless genesis-to-head run.
  */
 export class SwapArchiveBackfiller implements ILifecycle {
   private readonly logger: ILogger;
@@ -83,40 +100,54 @@ export class SwapArchiveBackfiller implements ILifecycle {
   /** One full backfill pass (both phases). Public so tests can drive it directly. */
   public async run(): Promise<void> {
     try {
-      // Wait for ingest after a store cutover instead of archiving nothing.
-      let pairAddrs = await this.swaps.distinctPairs();
-      while (this.running && pairAddrs.length === 0) {
-        this.logger.info("Waiting for swaps before swap-archive backfill");
-        this.tracker?.update("swap-archive", { status: "pending", detail: "Waiting for swaps" });
-        await new Promise((r) => setTimeout(r, 30_000));
-        pairAddrs = await this.swaps.distinctPairs();
-      }
-      if (!this.running) return;
-
-      this.tracker?.start(
-        "swap-archive",
-        Math.max(1, pairAddrs.length),
-        `hot swaps · ${pairAddrs.length} pairs`,
-      );
-
       let archived = 0;
-      for (let i = 0; i < pairAddrs.length; i++) {
+      if (this.meta.get(META_SWAP_ARCHIVE_HOT_DONE) === "1") {
+        // Checkpointed on an earlier boot — go straight to the log walk.
+        this.tracker?.start("swap-archive", 1, "hot swaps already applied");
+        this.logger.info("Skipping hot-swap phase — already applied");
+      } else {
+        // Wait for ingest after a store cutover instead of archiving nothing.
+        let pairAddrs = await this.swaps.distinctPairs();
+        while (this.running && pairAddrs.length === 0) {
+          this.logger.info("Waiting for swaps before swap-archive backfill");
+          this.tracker?.update("swap-archive", { status: "pending", detail: "Waiting for swaps" });
+          await new Promise((r) => setTimeout(r, 30_000));
+          pairAddrs = await this.swaps.distinctPairs();
+        }
         if (!this.running) return;
-        const pair = pairAddrs[i];
-        const pairRow = await this.pairs.get(pair);
-        const rows = await this.swaps.recentByPair(pair, 5000);
-        const mapped = rows
-          .map((s) => this.toArchived(s, pairRow))
-          .filter((r): r is ArchivedSwap => r != null);
-        await this.archive.insertMany(mapped);
-        await this.traderRollup.applyMany(rows);
-        archived += mapped.length;
-        this.tracker?.update("swap-archive", {
-          current: i + 1,
-          progressPercent: ((i + 1) / Math.max(1, pairAddrs.length)) * 40,
-          detail: `hot · ${archived.toLocaleString()} archived`,
-        });
-        await new Promise((r) => setImmediate(r));
+
+        this.tracker?.start(
+          "swap-archive",
+          Math.max(1, pairAddrs.length),
+          `hot swaps · ${pairAddrs.length} pairs`,
+        );
+
+        for (let i = 0; i < pairAddrs.length; i++) {
+          if (!this.running) return;
+          const pair = pairAddrs[i];
+          const pairRow = await this.pairs.get(pair);
+          const rows = await this.swaps.recentByPair(pair, 5000);
+          const mapped = rows
+            .map((s) => this.toArchived(s, pairRow))
+            .filter((r): r is ArchivedSwap => r != null);
+          // Only rows the archive did not already hold feed the rollup: the
+          // hot window is exactly what the live SwapIndexer rolled up as it
+          // ingested, so on every boot but the very first, most of `rows` is
+          // already counted — re-applying them inflated pair_trader_stats a
+          // little more on every restart.
+          const fresh = this.freshKeySet(await this.archive.insertMany(mapped));
+          await this.traderRollup.applyMany(
+            rows.filter((s) => fresh.has(`${s.txHash}:${s.logIndex}`)),
+          );
+          archived += fresh.size;
+          this.tracker?.update("swap-archive", {
+            current: i + 1,
+            progressPercent: ((i + 1) / Math.max(1, pairAddrs.length)) * 40,
+            detail: `hot · ${archived.toLocaleString()} archived`,
+          });
+          await new Promise((r) => setImmediate(r));
+        }
+        this.meta.set(META_SWAP_ARCHIVE_HOT_DONE, "1");
       }
 
       // Phase B: eth_getLogs for history beyond the hot window. Wait until the
@@ -255,9 +286,14 @@ export class SwapArchiveBackfiller implements ILifecycle {
         }
 
         if (batch.length > 0) {
-          await this.archive.insertMany(batch);
-          await this.traderRollup.applyMany(swaps);
-          archived += batch.length;
+          // Same fresh-only gating as Phase A: the walk overlaps the hot window
+          // (and any earlier partial walk), and only genuinely-new archive rows
+          // may feed the additive rollup.
+          const fresh = this.freshKeySet(await this.archive.insertMany(batch));
+          await this.traderRollup.applyMany(
+            swaps.filter((s) => fresh.has(`${s.txHash}:${s.logIndex}`)),
+          );
+          archived += fresh.size;
         }
 
         floor = to + 1;
@@ -271,6 +307,10 @@ export class SwapArchiveBackfiller implements ILifecycle {
         await new Promise((r) => setImmediate(r));
       }
 
+      // A stop() mid-walk exits the loop with the floor short of head; the
+      // per-phase checkpoints above mean the next boot resumes right there, so
+      // completion must not be claimed for it.
+      if (!this.running) return;
       this.meta.set(META_SWAP_ARCHIVE_BACKFILLED, "1");
       this.tracker?.complete("swap-archive", `${archived.toLocaleString()} archived swaps`);
       this.logger.info("Swap archive backfill complete", { archived, head });
@@ -280,6 +320,11 @@ export class SwapArchiveBackfiller implements ILifecycle {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  /** Composite `${txHash}:${logIndex}` lookup from insertMany's new-row report. */
+  private freshKeySet(keys: ArchivedSwapKey[]): Set<string> {
+    return new Set(keys.map((k) => `${k.txHash}:${k.logIndex}`));
   }
 
   /** Archive row for a swap, or null when its pool/trader is unknown. */

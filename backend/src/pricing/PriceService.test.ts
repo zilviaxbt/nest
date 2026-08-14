@@ -191,3 +191,74 @@ describe("PriceService artifact-price guards", () => {
     expect(price!).toBeCloseTo(0.0005, 6);
   });
 });
+
+/**
+ * Non-WETH pair execution-price orientation.
+ *
+ * valueSwap documents its non-native "price" as token0 priced in token1 — the
+ * same quote-per-base shape the WETH branch produces (WETH per token). The
+ * implementation had it inverted (t0Adj / t1Adj = token1 priced in token0),
+ * flipping the price direction of every non-WETH pair's candles. This pins the
+ * documented orientation with an asymmetric trade so the reciprocal cannot pass.
+ */
+describe("PriceService.valueSwap non-WETH price orientation", () => {
+  const TOK_A = "0x6666000000000000000000000000000000000000"; // token0
+  const TOK_B = "0x7777000000000000000000000000000000000000"; // token1
+
+  function nonWethPair(): Pair {
+    return {
+      address: "0xabpair00000000000000000000000000000000000",
+      token0: TOK_A,
+      token1: TOK_B,
+      factory: "0xfac0000000000000000000000000000000000000",
+      createdBlock: 1,
+      reserve0: "0",
+      reserve1: "0",
+      version: "v2",
+      sqrtPriceX96: null,
+      feeTier: 3000,
+      lastBlock: 1,
+      lastTs: 1_700_000_000,
+    };
+  }
+
+  it("prices token0 IN token1: 100 A in, 200 B out ⇒ price 2, not 0.5", async () => {
+    // Empty pair graph: neither side routes to WETH, so only the execution
+    // ratio is produced — exactly the branch under test.
+    const { service } = harness([token(TOK_A, "AAA", 18), token(TOK_B, "BBB", 18)]);
+
+    const v = await service.valueSwap(
+      nonWethPair(),
+      (100n * 10n ** 18n).toString(), // amount0In: 100 A entered the pool
+      "0",
+      "0",
+      (200n * 10n ** 18n).toString(), // amount1Out: 200 B left the pool
+    );
+
+    // One token0 fetched two token1 — quote volume over base volume.
+    expect(v.price).toBeCloseTo(2, 9);
+    // No native route exists, so no USD/native valuation is invented.
+    expect(v.priceUsd).toBeNull();
+    expect(v.amountNative).toBeNull();
+  });
+
+  it("respects decimals: the ratio is over human-adjusted amounts", async () => {
+    const { service } = harness([token(TOK_A, "AAA", 6), token(TOK_B, "BBB", 18)]);
+
+    const v = await service.valueSwap(
+      nonWethPair(),
+      (100n * 10n ** 6n).toString(), // 100 A at 6 decimals
+      "0",
+      "0",
+      (50n * 10n ** 18n).toString(), // 50 B at 18 decimals
+    );
+
+    expect(v.price).toBeCloseTo(0.5, 9);
+  });
+
+  it("yields null when no token0 volume moved (nothing to price)", async () => {
+    const { service } = harness([token(TOK_A, "AAA", 18), token(TOK_B, "BBB", 18)]);
+    const v = await service.valueSwap(nonWethPair(), "0", "0", "0", "0");
+    expect(v.price).toBeNull();
+  });
+});

@@ -924,6 +924,26 @@ export class Application {
 
   public async start(): Promise<void> {
     this.logger.info("Starting Nest backend", { role: this.config.role, port: this.config.port });
+    // Effective config, once, at boot: the values that decide ingest behavior
+    // and RPC spend. A mangled .env (or a default nobody realised changed) is
+    // otherwise invisible until the symptoms show up hours later on a chart.
+    // Deliberately no secrets and no URLs — this line lands in shipped logs.
+    this.logger.info("Effective config", {
+      role: this.config.role,
+      rpcMaxRps: this.config.indexer.rpcMaxRps,
+      rpcMaxConcurrency: this.config.indexer.rpcMaxConcurrency,
+      rpcMaxBurst: this.config.indexer.rpcMaxBurst,
+      rpcRequestTimeoutMs: this.config.indexer.rpcRequestTimeoutMs,
+      logChunkSize: this.config.indexer.logChunkSize,
+      confirmations: this.config.indexer.confirmations,
+      backfillBlocks: this.config.indexer.backfillBlocks,
+      swapRetentionHours: this.config.indexer.swapRetentionHours,
+      candleRetentionDays: this.config.indexer.candleRetentionDays,
+      explorerRetentionDays: this.config.explorer.retentionDays,
+      explorerTxRetentionMultiplier: this.config.explorer.txRetentionMultiplier,
+      dexDbBackend: this.config.dexDbBackend,
+      explorerDbBackend: this.config.explorer.dbBackend,
+    });
 
     // Sanity-check the chain connection (non-fatal).
     try {

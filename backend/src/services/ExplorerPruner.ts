@@ -1,4 +1,5 @@
 import type { IExplorerRepositories } from "../database/repositories/explorer";
+import { META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
 import type { ILifecycle, ILogger } from "../interfaces";
 
 /**
@@ -24,6 +25,11 @@ import type { ILifecycle, ILogger } from "../interfaces";
  * is safe for balances — but any future full re-seed (backfillBalances
  * recomputes from the surviving transfer rows) would need an archive
  * re-backfill of transfers first, or it silently shrinks every balance.
+ * Pruning also breaks the PK-novelty gate the delta path relies on: a
+ * re-ingested old transfer whose row was pruned looks new again. So after a
+ * pass fully drains logs + token_transfers, the pruner records the cutoff as
+ * `balances:covered_from` — the delta path skips balance writes below it (and
+ * NftBackfiller stops deriving below it, where the logs are gone).
  *
  * SwapPruner pattern: rolling interval, chunked deletes that yield the event
  * loop between bounded transactions, staggered first run, unref'd timers,
@@ -104,18 +110,28 @@ export class ExplorerPruner implements ILifecycle {
       const tokenTransfers = await this.drain((chunk) =>
         this.explorer.tokenTransfers.pruneOlderThanChunk(baseCutoff, chunk),
       );
+      // Both delta-feeding tables fully drained to the cutoff (not cut short by
+      // stop()): everything below it is now unrecoverable through PK novelty,
+      // so advance the coverage watermark the balance path and NftBackfiller
+      // gate on. Monotonic max — a pass never moves coverage backwards.
+      if (this.running && logs.complete && tokenTransfers.complete) {
+        const prev = (await this.explorer.meta.getNumber(META_BALANCES_COVERED_FROM)) ?? 0;
+        if (baseCutoff > prev) {
+          await this.explorer.meta.setNumber(META_BALANCES_COVERED_FROM, baseCutoff);
+        }
+      }
       const nativeTransfers = await this.drain((chunk) =>
         this.explorer.nativeTransfers.pruneOlderThanChunk(baseCutoff, chunk),
       );
       const transactions = await this.drain((chunk) =>
         this.explorer.transactions.pruneOlderThanChunk(txCutoff, chunk),
       );
-      if (logs + tokenTransfers + nativeTransfers + transactions > 0) {
+      if (logs.removed + tokenTransfers.removed + nativeTransfers.removed + transactions.removed > 0) {
         this.logger.info("Pruned explorer history", {
-          logs,
-          tokenTransfers,
-          nativeTransfers,
-          transactions,
+          logs: logs.removed,
+          tokenTransfers: tokenTransfers.removed,
+          nativeTransfers: nativeTransfers.removed,
+          transactions: transactions.removed,
           olderThanDays: this.retentionDays,
           txOlderThanDays: this.retentionDays * this.txRetentionMultiplier,
         });
@@ -132,17 +148,21 @@ export class ExplorerPruner implements ILifecycle {
   /**
    * Drain one table in bounded chunks, yielding the event loop between
    * transactions so a backlog can never stall live ingest (SwapPruner pattern).
+   * `complete` distinguishes "table drained to the cutoff" (short final chunk)
+   * from "stop() cut the pass short" — only the former may advance the
+   * coverage watermark.
    */
-  private async drain(deleteChunk: (chunkSize: number) => Promise<number>): Promise<number> {
+  private async drain(
+    deleteChunk: (chunkSize: number) => Promise<number>,
+  ): Promise<{ removed: number; complete: boolean }> {
     let removed = 0;
     for (;;) {
-      if (!this.running) break;
+      if (!this.running) return { removed, complete: false };
       const n = await deleteChunk(this.batchRows);
       removed += n;
-      if (n < this.batchRows) break;
+      if (n < this.batchRows) return { removed, complete: true };
       // Release the write lock and let the event loop run other work.
       await new Promise((resolve) => setImmediate(resolve));
     }
-    return removed;
   }
 }

@@ -407,4 +407,55 @@ describe("PgIngestGapRepository", () => {
     expect(statements[1].text).toContain("DELETE FROM ingest_gaps");
     expect(statements[1].params).toEqual([150, 200]);
   });
+
+  it("park flips the status and list() serves only pending rows", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.ingestGaps.park(100, 200);
+    await repos.ingestGaps.list();
+
+    // Parked, not deleted: the range is still owed; it just leaves the drain loop.
+    expect(statements[0].text).toContain("UPDATE ingest_gaps SET status='parked'");
+    expect(statements[0].params).toEqual([100, 200]);
+    expect(statements[1].text).toContain("WHERE status='pending'");
+  });
+});
+
+describe("PgSwapArchiveRepository.insertMany", () => {
+  const archived = (txHash: string, logIndex: number) => ({
+    txHash,
+    logIndex,
+    pair: "0xPOOL",
+    trader: "0xT",
+    side: "buy",
+    amountUsd: 1,
+    amountNative: 1,
+    priceUsd: 1,
+    ts: 1,
+    block: 1,
+  });
+
+  it("asks Postgres to report the genuinely-inserted (tx_hash, log_index) keys", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swapArchive.insertMany([archived("0xa", 0)]);
+
+    expect(statements).toHaveLength(1);
+    // Same DO NOTHING + RETURNING mechanism as the swaps insert — the new-row
+    // report SwapArchiveBackfiller feeds the additive trader rollup from.
+    expect(statements[0].text).toContain(
+      "ON CONFLICT (tx_hash, log_index) DO NOTHING RETURNING tx_hash, log_index",
+    );
+  });
+
+  it("maps the RETURNING rows to typed keys", async () => {
+    // The pool dropped 0xa as a conflict and returned only 0xb.
+    const exec: PgExecutor = {
+      query: async <T>() => ({ rows: [{ tx_hash: "0xb", log_index: 3 }] as T[], rowCount: 1 }),
+    };
+    const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+
+    expect(await repos.swapArchive.insertMany([archived("0xa", 0), archived("0xb", 3)])).toEqual([
+      { txHash: "0xb", logIndex: 3 },
+    ]);
+  });
 });

@@ -145,7 +145,22 @@ CREATE TABLE IF NOT EXISTS token_balances (
 -- Upgrade in place for stores created before the NUMERIC fix. The cast keeps
 -- whatever drifted value is there; the one-time re-seed in Application
 -- (explorer:token_balances_backfilled_numeric_v2) recomputes it exactly.
-ALTER TABLE token_balances ALTER COLUMN balance TYPE NUMERIC USING balance::numeric;
+-- Guarded: a bare ALTER ... TYPE takes an AccessExclusive lock and rewrites
+-- the table on EVERY boot, even when the column is already NUMERIC — each
+-- restart stalled behind live balance writes for nothing. The DO block checks
+-- the catalog first and only migrates a store that actually predates the fix.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'token_balances'
+      AND column_name = 'balance'
+      AND data_type <> 'numeric'
+  ) THEN
+    ALTER TABLE token_balances ALTER COLUMN balance TYPE NUMERIC USING balance::numeric;
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_token_balances_rank ON token_balances(token, balance DESC);
 CREATE INDEX IF NOT EXISTS idx_token_balances_wallet ON token_balances(address, balance DESC);
 

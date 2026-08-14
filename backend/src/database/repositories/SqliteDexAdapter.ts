@@ -117,9 +117,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       count: async () => sync.traderStats.count(),
     },
     swapArchive: {
-      insertMany: async (rows) => {
-        sync.swapArchive.insertMany(rows);
-      },
+      insertMany: async (rows) => sync.swapArchive.insertMany(rows),
       byTrader: async (t, limit, before) => sync.swapArchive.byTrader(t, limit, before),
       byPair: async (p, limit, before) => sync.swapArchive.byPair(p, limit, before),
       count: async () => sync.swapArchive.count(),
@@ -135,6 +133,9 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       },
       delete: async (from, to) => {
         sync.ingestGaps.delete(from, to);
+      },
+      park: async (from, to) => {
+        sync.ingestGaps.park(from, to);
       },
       count: async () => sync.ingestGaps.count(),
     },

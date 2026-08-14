@@ -23,6 +23,9 @@ const TOUCHED = [
   "EXPLORER_TX_RETENTION_MULTIPLIER",
   "EXPLORER_PRUNE_BATCH_ROWS",
   "EXPLORER_PRUNE_INTERVAL_MS",
+  "LOG_CHUNK_SIZE",
+  "CONFIRMATIONS",
+  "MAX_MARKET_CAP_USD",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -51,6 +54,9 @@ function setEnv(overrides: Record<string, string> = {}): void {
     EXPLORER_TX_RETENTION_MULTIPLIER: "",
     EXPLORER_PRUNE_BATCH_ROWS: "",
     EXPLORER_PRUNE_INTERVAL_MS: "",
+    LOG_CHUNK_SIZE: "",
+    CONFIRMATIONS: "",
+    MAX_MARKET_CAP_USD: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -116,6 +122,48 @@ describe("EXPLORER_LIVE_RECEIPTS (loadConfig)", () => {
     setEnv({ EXPLORER_LIVE_RECEIPTS: "true" });
     const { config } = loadConfig();
     expect(config.explorer.liveReceipts).toBe(true);
+  });
+});
+
+describe("strict numeric env parsing (loadConfig)", () => {
+  it("rejects an integer with trailing garbage instead of silently truncating", () => {
+    // The real incident shape: a .env with a mangled line ending glues two
+    // lines into one value. Number.parseInt would read this as 3000 AND
+    // swallow the LOG_CHUNK_SIZE line entirely — half the config silently gone.
+    setEnv({ LOG_CHUNK_SIZE: "3000LOG_CHUNK_SIZE=2000" });
+    expect(() => loadConfig()).toThrow(/LOG_CHUNK_SIZE must be an integer/);
+  });
+
+  it("rejects a float with trailing garbage", () => {
+    setEnv({ EXPLORER_TX_RETENTION_MULTIPLIER: "1.5x" });
+    expect(() => loadConfig()).toThrow(/EXPLORER_TX_RETENTION_MULTIPLIER must be a number/);
+  });
+
+  it("still accepts plain integers, negatives, decimals and scientific notation", () => {
+    // 1e15 is a documented example (.env.example MAX_MARKET_CAP_USD).
+    setEnv({
+      LOG_CHUNK_SIZE: "2000",
+      EXPLORER_TX_RETENTION_MULTIPLIER: "1.5",
+      MAX_MARKET_CAP_USD: "1e15",
+    });
+    const { config } = loadConfig();
+    expect(config.indexer.logChunkSize).toBe(2000);
+    expect(config.explorer.txRetentionMultiplier).toBe(1.5);
+    expect(config.dex.maxMarketCapUsd).toBe(1e15);
+  });
+});
+
+describe("CONFIRMATIONS (loadConfig)", () => {
+  it("defaults to 40 — reorg protection on a ~10 blk/s chain, ~4s of latency", () => {
+    setEnv();
+    const { config } = loadConfig();
+    expect(config.indexer.confirmations).toBe(40);
+  });
+
+  it("plumbs an explicit override through", () => {
+    setEnv({ CONFIRMATIONS: "12" });
+    const { config } = loadConfig();
+    expect(config.indexer.confirmations).toBe(12);
   });
 });
 

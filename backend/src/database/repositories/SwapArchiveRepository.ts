@@ -1,6 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
-import type { ArchivedSwap } from "../../interfaces";
+import type { ArchivedSwap, ArchivedSwapKey } from "../../interfaces";
 
 interface ArchiveRow {
   tx_hash: string;
@@ -39,7 +39,7 @@ export class SwapArchiveRepository {
   private readonly byPairBeforeStmt: Statement;
   private readonly countStmt: Statement;
   private readonly minBlockStmt: Statement;
-  private readonly insertManyTx: (rows: ArchivedSwap[]) => void;
+  private readonly insertManyTx: (rows: ArchivedSwap[]) => ArchivedSwapKey[];
 
   constructor(db: SqliteDatabase) {
     this.insertStmt = db.prepare(`
@@ -63,9 +63,13 @@ export class SwapArchiveRepository {
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM swap_archive`);
     this.minBlockStmt = db.prepare(`SELECT MIN(block) AS b FROM swap_archive`);
 
+    // INSERT OR IGNORE reports changes=0 for a row the PK already holds, which
+    // is how the genuinely-new keys the interface promises are collected (the
+    // swaps insertMany idiom — SwapArchiveBackfiller's rollup-inflation guard).
     this.insertManyTx = db.transaction((rows: ArchivedSwap[]) => {
+      const inserted: ArchivedSwapKey[] = [];
       for (const r of rows) {
-        this.insertStmt.run({
+        const res = this.insertStmt.run({
           txHash: r.txHash,
           logIndex: r.logIndex,
           pair: r.pair.toLowerCase(),
@@ -77,12 +81,14 @@ export class SwapArchiveRepository {
           ts: r.ts,
           block: r.block,
         });
+        if (res.changes > 0) inserted.push({ txHash: r.txHash, logIndex: r.logIndex });
       }
+      return inserted;
     });
   }
 
-  public insertMany(rows: ArchivedSwap[]): void {
-    if (rows.length > 0) this.insertManyTx(rows);
+  public insertMany(rows: ArchivedSwap[]): ArchivedSwapKey[] {
+    return rows.length > 0 ? this.insertManyTx(rows) : [];
   }
 
   public byTrader(trader: string, limit: number, beforeTs?: number): ArchivedSwap[] {

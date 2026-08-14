@@ -110,20 +110,12 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       // per-event UPDATEs on a hot pool queued on one row lock and could land a
       // mid-block price last. Keep the chain-latest by (block, logIndex) and
       // write once per pool at flush.
-      const next: PendingSqrtPrice = {
+      this.keepLatestSqrtPrice(pair.address, {
         sqrtPriceX96: String(event.args.sqrtPriceX96),
         block: event.block,
         logIndex: event.logIndex,
         ts: event.ts,
-      };
-      const prev = this.pendingSqrtPrice.get(pair.address);
-      if (
-        !prev ||
-        next.block > prev.block ||
-        (next.block === prev.block && next.logIndex > prev.logIndex)
-      ) {
-        this.pendingSqrtPrice.set(pair.address, next);
-      }
+      });
     }
 
     const valuation = await this.priceService.valueSwap(
@@ -164,33 +156,72 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     if (this.pendingSqrtPrice.size > 0) {
       const prices = [...this.pendingSqrtPrice.entries()];
       this.pendingSqrtPrice.clear();
-      await mapWithConcurrency(prices, FLUSH_CONCURRENCY, ([address, p]) =>
-        this.pairs.updateSqrtPrice(address, p.sqrtPriceX96, p.block, p.ts),
-      );
+      try {
+        await mapWithConcurrency(prices, FLUSH_CONCURRENCY, ([address, p]) =>
+          this.pairs.updateSqrtPrice(address, p.sqrtPriceX96, p.block, p.ts),
+        );
+      } catch (err) {
+        // Put the batch back (latest-wins against anything buffered since) so
+        // the caller's retry still writes these pools' prices; rethrow so the
+        // watermark never advances over a failed flush.
+        for (const [address, p] of prices) this.keepLatestSqrtPrice(address, p);
+        throw err;
+      }
     }
 
     if (this.pending.length === 0) return;
-    const pending = this.pending;
+    // Collapse by PK first: a failed flush restores the batch AND the retry
+    // re-dispatches the same window, so the same swap can sit here twice. The
+    // insert would dedupe the row, but `fresh` below matches by id — a duplicate
+    // would ride through it into the additive rollups and double-count.
+    const byId = new Map<string, PendingSwap>();
+    for (const p of this.pending) {
+      if (!byId.has(p.swap.id)) byId.set(p.swap.id, p);
+    }
+    const pending = [...byId.values()];
     this.pending = [];
-    const batch = pending.map((p) => p.swap);
-    // The insert reports which rows were genuinely NEW (the swaps PK dedupes
-    // re-ingested rows), and only those feed the rollups: candle/hourly/trader
-    // rollups are additive upserts, so re-applying a swap that already exists —
-    // a GapReplayer range overlapping ingested blocks, or a crash-replayed live
-    // window — would double-count its volume forever. A swap already present
-    // has, by construction, already been rolled up. (The residual crash window
-    // flips direction: dying between insert and rollup now UNDER-counts that
-    // one batch on replay, where dying after the rollups used to DOUBLE-count
-    // it — the bounded, non-compounding failure of the two.)
-    const insertedIds = new Set(await this.swaps.insertMany(batch));
-    if (insertedIds.size === 0) return;
-    const fresh = pending.filter((p) => insertedIds.has(p.swap.id));
-    const freshSwaps = fresh.map((p) => p.swap);
-    await this.candleRollup.applyMany(freshSwaps);
-    await this.volumeRollup.applyMany(freshSwaps);
-    await this.traderRollup.applyMany(freshSwaps);
-    await this.swapArchive.insertMany(this.toArchive(fresh));
-    this.metrics?.recordSwapsIngested?.(freshSwaps.length);
+    try {
+      const batch = pending.map((p) => p.swap);
+      // The insert reports which rows were genuinely NEW (the swaps PK dedupes
+      // re-ingested rows), and only those feed the rollups: candle/hourly/trader
+      // rollups are additive upserts, so re-applying a swap that already exists —
+      // a GapReplayer range overlapping ingested blocks, or a crash-replayed live
+      // window — would double-count its volume forever. A swap already present
+      // has, by construction, already been rolled up. (The residual crash window
+      // flips direction: dying between insert and rollup now UNDER-counts that
+      // one batch on replay, where dying after the rollups used to DOUBLE-count
+      // it — the bounded, non-compounding failure of the two.)
+      const insertedIds = new Set(await this.swaps.insertMany(batch));
+      if (insertedIds.size === 0) return;
+      const fresh = pending.filter((p) => insertedIds.has(p.swap.id));
+      const freshSwaps = fresh.map((p) => p.swap);
+      await this.candleRollup.applyMany(freshSwaps);
+      await this.volumeRollup.applyMany(freshSwaps);
+      await this.traderRollup.applyMany(freshSwaps);
+      await this.swapArchive.insertMany(this.toArchive(fresh));
+      this.metrics?.recordSwapsIngested?.(freshSwaps.length);
+    } catch (err) {
+      // Restore the batch ahead of anything buffered mid-failure, so the
+      // caller's retry re-flushes it in order. Clearing before the insert used
+      // to DROP the whole batch on failure while the poller's watermark moved
+      // on — silent data loss. Re-flushing after a partial failure is safe:
+      // the insert dedupes on the swaps PK and only fresh rows feed the
+      // rollups (worst case is the documented bounded under-count).
+      this.pending = pending.concat(this.pending);
+      throw err;
+    }
+  }
+
+  /** Buffer a pool's sqrtPrice, keeping whichever is chain-latest by (block, logIndex). */
+  private keepLatestSqrtPrice(address: string, next: PendingSqrtPrice): void {
+    const prev = this.pendingSqrtPrice.get(address);
+    if (
+      !prev ||
+      next.block > prev.block ||
+      (next.block === prev.block && next.logIndex > prev.logIndex)
+    ) {
+      this.pendingSqrtPrice.set(address, next);
+    }
   }
 
   private toArchive(pending: PendingSwap[]): ArchivedSwap[] {

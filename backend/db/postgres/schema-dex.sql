@@ -174,12 +174,17 @@ CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DES
 -- Block ranges the live tail skipped over (LogPoller skip-ahead) awaiting
 -- replay by GapReplayer. Recorded BEFORE the watermark rewrite so a crash
 -- between the two re-records rather than silently losing the range; rows are
--- deleted once replayed (no flag — a drained gap carries no extra information).
--- GapReplayer shrinks from_block as chunks complete, so a restart resumes
--- mid-gap instead of re-scanning.
+-- deleted once replayed (no done-flag — a drained gap carries no extra
+-- information). GapReplayer shrinks from_block as chunks complete, so a
+-- restart resumes mid-gap instead of re-scanning. status='parked' sidelines a
+-- gap that failed past the replayer's attempt cap: still owed, but excluded
+-- from the drain loop until an operator re-queues it (status='pending').
 CREATE TABLE IF NOT EXISTS ingest_gaps (
   from_block  BIGINT NOT NULL,
   to_block    BIGINT NOT NULL,
   created_ts  BIGINT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'pending',
   PRIMARY KEY (from_block, to_block)
 );
+-- Upgrade in place for stores created before the parked status existed.
+ALTER TABLE ingest_gaps ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';

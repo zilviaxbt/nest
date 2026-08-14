@@ -4,6 +4,7 @@ import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
 import type {
   ArchivedSwap,
+  ArchivedSwapKey,
   CandleBucketDelta,
   IngestGap,
   IRepositories,
@@ -20,7 +21,9 @@ const PG_PARAM_LIMIT = 60000;
  * Bulk INSERT ordered value tuples, chunked under Postgres's parameter limit.
  * When `returning` names a column, its values are collected across chunks and
  * returned — with ON CONFLICT DO NOTHING, RETURNING emits only the rows that
- * were genuinely inserted, which is how insertMany reports new-row ids.
+ * were genuinely inserted, which is how insertMany reports new-row ids. Pass an
+ * array of columns for composite keys (swap_archive); each result is then the
+ * raw row object rather than a scalar.
  */
 async function bulkInsert(
   exec: PgExecutor,
@@ -28,12 +31,13 @@ async function bulkInsert(
   columns: string[],
   rows: unknown[][],
   conflict: string,
-  returning?: string,
+  returning?: string | string[],
 ): Promise<unknown[]> {
   const out: unknown[] = [];
   if (rows.length === 0) return out;
   const perRow = columns.length;
   const chunkSize = Math.max(1, Math.floor(PG_PARAM_LIMIT / perRow));
+  const returningSql = Array.isArray(returning) ? returning.join(", ") : returning;
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
     const params: unknown[] = [];
@@ -46,11 +50,13 @@ async function bulkInsert(
     });
     const res = await exec.query(
       `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${tuples.join(", ")} ${conflict}` +
-        (returning ? ` RETURNING ${returning}` : ""),
+        (returningSql ? ` RETURNING ${returningSql}` : ""),
       params,
     );
-    if (returning) {
+    if (typeof returning === "string") {
       for (const row of res.rows) out.push(row[returning]);
+    } else if (returning) {
+      for (const row of res.rows) out.push(row);
     }
   }
   return out;
@@ -1374,9 +1380,13 @@ class PgSwapArchiveRepository {
     private readonly pg: PgDatabase,
   ) {}
 
-  async insertMany(rows: ArchivedSwap[]): Promise<void> {
-    if (rows.length === 0) return;
-    await this.pg.withTransaction((exec) =>
+  async insertMany(rows: ArchivedSwap[]): Promise<ArchivedSwapKey[]> {
+    if (rows.length === 0) return [];
+    // RETURNING under DO NOTHING yields only genuinely-inserted keys — the
+    // same new-row report the swaps insert makes. SwapArchiveBackfiller feeds
+    // the additive trader rollup ONLY these, so re-archiving rows that already
+    // exist (every boot re-walks the hot window) cannot inflate it.
+    const inserted = await this.pg.withTransaction((exec) =>
       bulkInsert(
         exec,
         "swap_archive",
@@ -1405,8 +1415,13 @@ class PgSwapArchiveRepository {
           r.block,
         ]),
         "ON CONFLICT (tx_hash, log_index) DO NOTHING",
+        ["tx_hash", "log_index"],
       ),
     );
+    return (inserted as Array<{ tx_hash: string; log_index: number }>).map((r) => ({
+      txHash: r.tx_hash,
+      logIndex: Number(r.log_index),
+    }));
   }
   /** `params` must end with the LIMIT value; `where` uses the earlier placeholders. */
   private async query(where: string, params: unknown[]): Promise<ArchivedSwap[]> {
@@ -1486,7 +1501,7 @@ class PgIngestGapRepository {
       from_block: number;
       to_block: number;
       created_ts: number;
-    }>(`SELECT * FROM ingest_gaps ORDER BY from_block ASC, to_block ASC`);
+    }>(`SELECT * FROM ingest_gaps WHERE status='pending' ORDER BY from_block ASC, to_block ASC`);
     return rows.map((r) => ({ fromBlock: r.from_block, toBlock: r.to_block, createdTs: r.created_ts }));
   }
   async advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void> {
@@ -1497,6 +1512,12 @@ class PgIngestGapRepository {
   }
   async delete(fromBlock: number, toBlock: number): Promise<void> {
     await this.exec.query(`DELETE FROM ingest_gaps WHERE from_block=$1 AND to_block=$2`, [
+      fromBlock,
+      toBlock,
+    ]);
+  }
+  async park(fromBlock: number, toBlock: number): Promise<void> {
+    await this.exec.query(`UPDATE ingest_gaps SET status='parked' WHERE from_block=$1 AND to_block=$2`, [
       fromBlock,
       toBlock,
     ]);

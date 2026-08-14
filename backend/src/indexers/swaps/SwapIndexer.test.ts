@@ -456,3 +456,103 @@ describe("SwapIndexer flush double-count guard", () => {
     expect(h.ingestedCounts).toEqual([2]);
   });
 });
+
+/**
+ * Flush failure must retain the buffer, not drop it.
+ *
+ * The old flush cleared `pending` BEFORE the insert, so a failed insert threw
+ * the whole batch away while the poller's watermark (written only after a
+ * successful flush) moved past those blocks on the next healthy window — the
+ * swaps were gone for good, silently. These pin the fix: a failed flush
+ * restores the batch, a retry lands it exactly once, and a batch that is both
+ * restored AND re-dispatched (the poller retries the whole window) still feeds
+ * the additive rollups exactly once.
+ */
+describe("SwapIndexer flush failure retention", () => {
+  function failingHarness(failures: number) {
+    let remainingFailures = failures;
+    const inserted: string[][] = [];
+    const traderBatches: Swap[][] = [];
+    const noop = async () => {};
+    const indexer = new SwapIndexer(
+      { ensure: async () => pair(BASE, WNATIVE) } as never,
+      {
+        valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
+      } as never,
+      {
+        insertMany: async (rows: Swap[]) => {
+          if (remainingFailures > 0) {
+            remainingFailures--;
+            throw new Error("connection reset");
+          }
+          inserted.push(rows.map((r) => r.id));
+          return rows.map((r) => r.id);
+        },
+      } as never,
+      { updateSqrtPrice: noop } as never,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      { applyMany: async (b: Swap[]) => void traderBatches.push(b) } as never,
+      { insertMany: async () => [] } as never,
+      undefined,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+    );
+    return { indexer, inserted, traderBatches };
+  }
+
+  /** A V2 buy at a distinct log position (id is `${block}-${logIndex}`). */
+  function buyAt(block: number, logIndex: number): DecodedEvent {
+    return {
+      abi: "UniswapV2Pair",
+      contract: POOL,
+      block,
+      ts: 1_700_000_000,
+      txHash: "0xtx",
+      logIndex,
+      args: { amount0In: 0n, amount1In: 10n, amount0Out: 100n, amount1Out: 0n, to: TRADER },
+    } as unknown as DecodedEvent;
+  }
+
+  it("rethrows on insert failure and keeps the batch for the retry", async () => {
+    const h = failingHarness(1);
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await h.indexer.handleEvent(buyAt(100, 1));
+
+    await expect(h.indexer.flush()).rejects.toThrow("connection reset");
+    // Nothing landed, nothing rolled up — and nothing was dropped: the retry
+    // flushes the SAME batch successfully.
+    expect(h.inserted).toEqual([]);
+    expect(h.traderBatches).toEqual([]);
+
+    await h.indexer.flush();
+    expect(h.inserted).toEqual([["100-0", "100-1"]]);
+    expect(h.traderBatches).toHaveLength(1);
+    expect(h.traderBatches[0].map((s) => s.id)).toEqual(["100-0", "100-1"]);
+  });
+
+  it("collapses a restored batch that the poller ALSO re-dispatched — no rollup double-count", async () => {
+    const h = failingHarness(1);
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await expect(h.indexer.flush()).rejects.toThrow("connection reset");
+
+    // The poller's retry re-processes the window, re-delivering the same swap
+    // on top of the restored copy.
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await h.indexer.flush();
+
+    expect(h.inserted).toEqual([["100-0"]]);
+    expect(h.traderBatches).toHaveLength(1);
+    expect(h.traderBatches[0].map((s) => s.id)).toEqual(["100-0"]);
+  });
+
+  it("a flush that keeps failing keeps the batch through every retry", async () => {
+    const h = failingHarness(2);
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await expect(h.indexer.flush()).rejects.toThrow("connection reset");
+    await expect(h.indexer.flush()).rejects.toThrow("connection reset");
+
+    await h.indexer.flush();
+    expect(h.inserted).toEqual([["100-0"]]);
+  });
+});

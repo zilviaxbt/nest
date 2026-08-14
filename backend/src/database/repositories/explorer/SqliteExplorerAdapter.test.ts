@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { makeEnv } from "../../../test/kit";
+import { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
 import type {
   StoredLog,
   StoredNativeTransfer,
@@ -127,6 +128,70 @@ describe("tokenTransfers.pruneOlderThanChunk (SQLite)", () => {
     expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
       { address: TO, balance: "20" },
     ]);
+  });
+});
+
+describe("tokenTransfers balance-coverage gate (SQLite)", () => {
+  it("inserts a below-watermark transfer for display but never re-applies its delta", async () => {
+    // The pruned-then-re-ingested scenario: the pruner deleted the PK rows
+    // below its cutoff, so this old transfer LOOKS new to INSERT OR IGNORE —
+    // but its delta was absorbed at original ingest time and must not apply
+    // twice (mirrors the Postgres path).
+    const { explorer } = makeEnv();
+    await explorer.tokenTransfers.upsertMany([storedTransfer("0xlive", 500)]);
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
+      { address: TO, balance: "5" },
+    ]);
+
+    await explorer.meta.setNumber(META_BALANCES_COVERED_FROM, 100);
+    await explorer.tokenTransfers.upsertMany([
+      storedTransfer("0xreingested", 50), // below coverage — delta already absorbed once
+      storedTransfer("0xnew", 600), // in coverage — applies normally
+    ]);
+
+    // Both rows exist for display...
+    expect(await explorer.tokenTransfers.byTx("0xreingested")).toHaveLength(1);
+    expect(await explorer.tokenTransfers.count()).toBe(3);
+    // ...but only the in-coverage transfer moved the balance (5 + 5, not + 5 more).
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
+      { address: TO, balance: "10" },
+    ]);
+  });
+
+  it("applies deltas normally when the watermark was never written", async () => {
+    const { explorer } = makeEnv();
+    await explorer.tokenTransfers.upsertMany([storedTransfer("0xold", 50)]);
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
+      { address: TO, balance: "5" },
+    ]);
+  });
+});
+
+describe("blocks.minNumberSince (SQLite)", () => {
+  it("returns the first block at or after the ts cutoff, or null", async () => {
+    const { explorer } = makeEnv();
+    await explorer.blocks.upsertMany(
+      [10, 20, 30].map((n) => ({
+        number: n,
+        hash: `0xb${n}`,
+        parentHash: null,
+        ts: n * 100,
+        miner: null,
+        gasUsed: "0",
+        gasLimit: "0",
+        baseFee: null,
+        txCount: 0,
+        nativeValue: "0",
+        tokenTransferCount: 0,
+        contractDeployments: 0,
+        failedTxCount: 0,
+        indexedAt: 0,
+      })),
+    );
+
+    expect(await explorer.blocks.minNumberSince(1_500)).toBe(20);
+    expect(await explorer.blocks.minNumberSince(2_000)).toBe(20); // ts == cutoff is covered
+    expect(await explorer.blocks.minNumberSince(99_999)).toBeNull();
   });
 });
 

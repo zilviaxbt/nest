@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { IngestGap } from "../interfaces";
 import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
 import type { AppConfig } from "../types";
-import { GapReplayer } from "./GapReplayer";
+import { GapReplayer, MAX_CHUNK_ATTEMPTS } from "./GapReplayer";
 
 /**
  * GapReplayer is what makes LogPoller's skip-ahead lossless: it drains the
@@ -18,21 +18,29 @@ const CHUNK = 100;
 
 /** In-memory stand-in honoring the repository's (from_block, to_block) keying. */
 function gapStore(initial: IngestGap[]) {
-  const rows: IngestGap[] = initial.map((g) => ({ ...g }));
+  type Row = IngestGap & { status: "pending" | "parked" };
+  const rows: Row[] = initial.map((g) => ({ ...g, status: "pending" }));
   const advances: Array<[number, number, number]> = [];
   const deletes: Array<[number, number]> = [];
+  const parks: Array<[number, number]> = [];
   return {
     rows,
     advances,
     deletes,
+    parks,
     repo: {
       record: async (gap: IngestGap) => {
         if (!rows.some((r) => r.fromBlock === gap.fromBlock && r.toBlock === gap.toBlock)) {
-          rows.push({ ...gap });
+          rows.push({ ...gap, status: "pending" });
         }
       },
+      // Parked rows drop out of list() — the repository contract the drain
+      // loop relies on to move past a poisoned range.
       list: async () =>
-        [...rows].sort((a, b) => a.fromBlock - b.fromBlock || a.toBlock - b.toBlock),
+        rows
+          .filter((r) => r.status === "pending")
+          .map((r): IngestGap => ({ fromBlock: r.fromBlock, toBlock: r.toBlock, createdTs: r.createdTs }))
+          .sort((a, b) => a.fromBlock - b.fromBlock || a.toBlock - b.toBlock),
       advance: async (from: number, to: number, newFrom: number) => {
         advances.push([from, to, newFrom]);
         const row = rows.find((r) => r.fromBlock === from && r.toBlock === to);
@@ -43,6 +51,11 @@ function gapStore(initial: IngestGap[]) {
         const i = rows.findIndex((r) => r.fromBlock === from && r.toBlock === to);
         if (i >= 0) rows.splice(i, 1);
       },
+      park: async (from: number, to: number) => {
+        parks.push([from, to]);
+        const row = rows.find((r) => r.fromBlock === from && r.toBlock === to);
+        if (row) row.status = "parked";
+      },
       count: async () => rows.length,
     },
   };
@@ -52,6 +65,10 @@ function harness(opts: {
   gaps: IngestGap[];
   /** Chunk start blocks whose FIRST attempt should throw. */
   failOnce?: Set<number>;
+  /** Chunk start block → how many attempts should throw before succeeding. */
+  failTimes?: Map<number, number>;
+  /** Chunk start blocks that throw on EVERY attempt (the poison-range case). */
+  failAlways?: Set<number>;
   /** Live lag reported to the gate; drops to 0 after `lagClearsAfter` polls. */
   lag?: number;
   lagClearsAfter?: number;
@@ -59,12 +76,19 @@ function harness(opts: {
   const store = gapStore(opts.gaps);
   const ranges: Array<[number, number]> = [];
   const failed = new Set<number>();
+  const attemptsByFrom = new Map<number, number>();
   let headCalls = 0;
 
   const replayer = new GapReplayer(
     store.repo,
     {
       ingestRange: async (from: number, to: number) => {
+        const attempt = (attemptsByFrom.get(from) ?? 0) + 1;
+        attemptsByFrom.set(from, attempt);
+        if (opts.failAlways?.has(from)) throw new Error("node cannot serve this range");
+        if (opts.failTimes && attempt <= (opts.failTimes.get(from) ?? 0)) {
+          throw new Error("getLogs blew up");
+        }
         if (opts.failOnce?.has(from) && !failed.has(from)) {
           failed.add(from);
           throw new Error("getLogs blew up");
@@ -88,6 +112,7 @@ function harness(opts: {
   return {
     store,
     ranges,
+    attemptsByFrom,
     get headCalls() {
       return headCalls;
     },
@@ -189,5 +214,53 @@ describe("GapReplayer", () => {
 
     expect(h.ranges).toEqual([]);
     expect(h.headCalls).toBe(0);
+  });
+
+  it("parks a poison gap after the attempt cap and still drains the gap behind it", async () => {
+    // A range the node can never serve must not wedge the drain loop forever —
+    // before the cap, runOnce retried the same chunk until process death and
+    // every gap behind it silently stopped replaying.
+    const h = harness({
+      gaps: [gap(1_000, 1_099), gap(2_000, 2_049)],
+      failAlways: new Set([1_000]),
+    });
+    await h.run();
+
+    expect(h.attemptsByFrom.get(1_000)).toBe(MAX_CHUNK_ATTEMPTS);
+    expect(h.store.parks).toEqual([[1_000, 1_099]]);
+    // The row survives (the range is still owed — parking is a sideline, not a
+    // delete) but drops out of the pending drain.
+    expect(h.store.rows).toEqual([
+      { fromBlock: 1_000, toBlock: 1_099, createdTs: 1_700_000_000, status: "parked" },
+    ]);
+    // The next gap drained normally.
+    expect(h.ranges).toEqual([[2_000, 2_049]]);
+    expect(h.store.deletes).toEqual([[2_000, 2_049]]);
+  });
+
+  it("parks a mid-gap poison chunk under the row's ADVANCED key", async () => {
+    // advance() re-keys the row as chunks complete; parking must address the
+    // moved key or it updates nothing and the gap keeps draining forever.
+    const h = harness({ gaps: [gap(1_000, 1_199)], failAlways: new Set([1_100]) });
+    await h.run();
+
+    expect(h.ranges).toEqual([[1_000, 1_099]]);
+    expect(h.store.advances).toEqual([[1_000, 1_199, 1_100]]);
+    expect(h.store.parks).toEqual([[1_100, 1_199]]);
+    expect(h.store.rows).toEqual([
+      { fromBlock: 1_100, toBlock: 1_199, createdTs: 1_700_000_000, status: "parked" },
+    ]);
+  });
+
+  it("does not park a chunk that recovers just under the cap", async () => {
+    const h = harness({
+      gaps: [gap(1_000, 1_049)],
+      failTimes: new Map([[1_000, MAX_CHUNK_ATTEMPTS - 1]]),
+    });
+    await h.run();
+
+    expect(h.store.parks).toEqual([]);
+    expect(h.ranges).toEqual([[1_000, 1_049]]);
+    expect(h.store.rows).toEqual([]);
   });
 });

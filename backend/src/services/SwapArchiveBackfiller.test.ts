@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   META_SWAP_ARCHIVE_BACKFILLED,
   META_SWAP_ARCHIVE_FLOOR,
+  META_SWAP_ARCHIVE_HOT_DONE,
   SwapArchiveBackfiller,
 } from "./SwapArchiveBackfiller";
 import {
@@ -10,7 +11,7 @@ import {
   META_DEX_LAST_BLOCK,
 } from "../indexer/dexLivePriority";
 import type { ArchivedSwap } from "../interfaces";
-import type { Pair } from "../types";
+import type { Pair, Swap } from "../types";
 
 /**
  * Phase B walks genesis-to-head in 2000-block getLogs chunks, and used to await
@@ -59,6 +60,9 @@ interface Harness {
   tsCalls: number[];
   maxInFlight: number;
   meta: Map<string, string>;
+  /** Per-swap deltas that reached the trader-stats store (the additive rollup). */
+  rolled: Array<{ trader: string }>;
+  recentByPairCalls: number;
   run: () => Promise<void>;
 }
 
@@ -68,9 +72,15 @@ function harness(opts: {
   /** Blocks whose getBlockTimestamp rejects. */
   failing?: Set<number>;
   concurrency?: number;
+  /** (txHash, logIndex) keys pre-existing in the archive (live-indexed rows). */
+  seedArchive?: Array<[string, number]>;
+  /** Hot `swaps` rows served to Phase A. */
+  hotSwaps?: Swap[];
 }): Harness {
   const inserted: ArchivedSwap[] = [];
   const tsCalls: number[] = [];
+  const rolled: Array<{ trader: string }> = [];
+  let recentByPairCalls = 0;
   let inFlight = 0;
   let maxInFlight = 0;
   const noop = () => {};
@@ -86,6 +96,9 @@ function harness(opts: {
   const meta = new Map<string, string>();
   meta.set(META_DEX_LAST_BLOCK, String(HEAD));
   meta.set(META_DEX_BACKFILL_FLOOR, "0");
+
+  // Honors the real archive contract: PK-deduped, reporting only fresh keys.
+  const archiveKeys = new Set<string>((opts.seedArchive ?? []).map(([t, l]) => `${t}:${l}`));
 
   const backfiller = new SwapArchiveBackfiller(
     {
@@ -125,15 +138,24 @@ function harness(opts: {
     } as never,
     {
       distinctPairs: async () => [PAIR],
-      // No hot swaps: Phase A contributes nothing, so `inserted` is Phase B only.
-      recentByPair: async () => [],
+      recentByPair: async () => {
+        recentByPairCalls++;
+        return opts.hotSwaps ?? [];
+      },
     } as never,
     {
       insertMany: async (rows: ArchivedSwap[]) => {
-        inserted.push(...rows);
+        const fresh = rows.filter((r) => !archiveKeys.has(`${r.txHash}:${r.logIndex}`));
+        for (const r of fresh) archiveKeys.add(`${r.txHash}:${r.logIndex}`);
+        inserted.push(...fresh);
+        return fresh.map((r) => ({ txHash: r.txHash, logIndex: r.logIndex }));
       },
     } as never,
-    { applyMany: async () => {} } as never,
+    {
+      applyMany: async (deltas: Array<{ trader: string }>) => {
+        rolled.push(...deltas);
+      },
+    } as never,
     { get: async () => PAIR_ROW, list: async () => [PAIR_ROW] } as never,
     {
       get: (key: string) => meta.get(key),
@@ -161,6 +183,10 @@ function harness(opts: {
       return maxInFlight;
     },
     meta,
+    rolled,
+    get recentByPairCalls() {
+      return recentByPairCalls;
+    },
     run: () => backfiller.run(),
   };
 }
@@ -205,5 +231,94 @@ describe("SwapArchiveBackfiller", () => {
     expect(h.meta.get(META_SWAP_ARCHIVE_BACKFILLED)).toBeUndefined();
     const floor = h.meta.get(META_SWAP_ARCHIVE_FLOOR);
     expect(floor === undefined || Number(floor) <= 20).toBe(true);
+  });
+});
+
+/** A hot `swaps` row as Phase A reads it (already valued by the live indexer). */
+function hotSwap(txHash: string, logIndex: number): Swap {
+  return {
+    id: `${50}-${logIndex}`,
+    pair: PAIR,
+    block: 50,
+    ts: TS_BASE + 50,
+    txHash,
+    logIndex,
+    sender: TRADER,
+    recipient: TRADER,
+    amount0In: "0",
+    amount1In: "5",
+    amount0Out: "3",
+    amount1Out: "0",
+    price: 1,
+    priceUsd: 1,
+    amountNative: 1,
+    amountUsd: 1,
+  };
+}
+
+/**
+ * The rollup-inflation guard and the per-phase checkpoints.
+ *
+ * pair_trader_stats is ADDITIVE with no memory of which swaps it folded in.
+ * Phase A used to re-apply up to 5000 hot swaps per pair into it on EVERY boot
+ * — each restart inflated every trader's volume a little more. The archive's
+ * (tx_hash, log_index) PK already knew which rows were genuinely new; these pin
+ * that ONLY those feed the rollup, in both phases, and that the phases
+ * checkpoint so the completion flag is reachable across restarts.
+ */
+describe("SwapArchiveBackfiller fresh-only rollup + checkpoints", () => {
+  it("Phase A feeds the trader rollup only hot swaps the archive did not already hold", async () => {
+    const h = harness({
+      blocks: [],
+      hotSwaps: [hotSwap("0xhot0", 0), hotSwap("0xhot1", 1)],
+      // 0xhot0 was archived by the live indexer already — a restart re-reads it.
+      seedArchive: [["0xhot0", 0]],
+    });
+    await h.run();
+
+    // Only the genuinely-new row reached the additive rollup.
+    expect(h.rolled).toHaveLength(1);
+    expect(h.inserted.map((r) => r.txHash)).toEqual(["0xhot1"]);
+  });
+
+  it("Phase B feeds the trader rollup only log-derived rows the archive did not already hold", async () => {
+    // Log 0 (0xtx0) overlaps rows the hot phase / live indexer archived.
+    const h = harness({ blocks: [10, 20], seedArchive: [["0xtx0", 0]] });
+    await h.run();
+
+    expect(h.inserted.map((r) => r.txHash)).toEqual(["0xtx1"]);
+    expect(h.rolled).toHaveLength(1);
+  });
+
+  it("checkpoints the hot phase: a later run skips it entirely", async () => {
+    const h = harness({ blocks: [10], hotSwaps: [hotSwap("0xhot0", 0)] });
+    await h.run();
+    expect(h.meta.get(META_SWAP_ARCHIVE_HOT_DONE)).toBe("1");
+    expect(h.recentByPairCalls).toBe(1);
+
+    await h.run();
+    // Second run went straight to the log walk — no hot re-read at all.
+    expect(h.recentByPairCalls).toBe(1);
+  });
+
+  it("reaches the completion flag on a LATER run after a failed one (resume, not restart)", async () => {
+    // Run 1 dies mid-Phase-B (timestamp outage). The old code only set the
+    // flag after a zero-error genesis-to-head walk in ONE process lifetime, so
+    // any long deployment restarted forever without ever completing.
+    const failing = new Set([20]);
+    const h = harness({ blocks: [10, 20], failing });
+    await h.run();
+    expect(h.meta.get(META_SWAP_ARCHIVE_BACKFILLED)).toBeUndefined();
+    // The hot phase's checkpoint survived the Phase B failure.
+    expect(h.meta.get(META_SWAP_ARCHIVE_HOT_DONE)).toBe("1");
+
+    // The outage clears; the next boot resumes and completes.
+    failing.clear();
+    await h.run();
+    expect(h.meta.get(META_SWAP_ARCHIVE_BACKFILLED)).toBe("1");
+    // And the retried chunk did not double-feed the rollup: two swaps, two
+    // deltas, despite both runs walking the same logs.
+    expect(h.rolled).toHaveLength(2);
+    expect(h.inserted).toHaveLength(2);
   });
 });

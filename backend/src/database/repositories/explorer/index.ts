@@ -31,6 +31,7 @@ export type {
   NftTransferLogRow,
 } from "./NftRepository";
 export type { TxDirection, TxReceiptData } from "./TransactionRepository";
+export { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
 export type {
   IExplorerRepositories,
   IExplorerMeta,

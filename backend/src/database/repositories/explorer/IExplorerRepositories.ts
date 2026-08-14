@@ -45,6 +45,22 @@ export type { TxDirection, TxReceiptData } from "./TransactionRepository";
  * RelationshipAggregator, ExplorerService, LabelService, metrics) depend on
  * these interfaces, never on a concrete driver.
  */
+/**
+ * Meta key: unix ts (seconds) below which token_balances already cover every
+ * transfer. Written by ExplorerPruner after it fully drains a retention pass —
+ * the pruner is the one component that knows the cutoff it deleted to.
+ *
+ * WHY IT EXISTS: balance deltas are gated on token_transfers PK novelty
+ * ("apply only rows the insert reported new"). The pruner deletes those PK
+ * rows past retention, so a backfill re-ingesting an old block would look
+ * novel again and re-apply deltas the balances already absorbed — silently
+ * corrupting holdings. Below this watermark, transfer rows still insert (they
+ * serve display) but their balance deltas are skipped. NftBackfiller also
+ * bounds its stored-log derivation walk here: logs below the same cutoff are
+ * pruned, so walking past it derives nothing.
+ */
+export const META_BALANCES_COVERED_FROM = "balances:covered_from";
+
 /** Aggregated per-block counters over a trailing time window (overview "24h" stats). */
 export interface BlockWindowCounts {
   /** Blocks whose ts falls in the window. 0 means "no data", not "zero activity". */
@@ -63,6 +79,13 @@ export interface IBlockRepository {
   maxNumber(): Promise<number | null>;
   /** Lowest indexed block number, or null when the table is empty. */
   minNumber(): Promise<number | null>;
+  /**
+   * Lowest block number with ts >= since, or null when none. The ts→block
+   * conversion for time-based watermarks ({@link META_BALANCES_COVERED_FROM});
+   * one idx_blocks_ts seek — blocks are never pruned, so it stays answerable
+   * even when the history tables below the cutoff are gone.
+   */
+  minNumberSince(since: number): Promise<number | null>;
   /** Count of blocks with number in the inclusive range [from, to]. */
   countInRange(from: number, to: number): Promise<number>;
   /**
@@ -123,6 +146,12 @@ export interface FirstInboundTransfer {
 }
 
 export interface ITokenTransferRepository {
+  /**
+   * Insert transfers and apply balance deltas for the genuinely-new rows only
+   * (PK novelty). Rows older than {@link META_BALANCES_COVERED_FROM} still
+   * insert but NEVER touch balances: their originals were pruned, so novelty
+   * can no longer prove the delta wasn't already absorbed.
+   */
   upsertMany(transfers: StoredTokenTransfer[]): Promise<void>;
   backfillBalances(): Promise<number>;
   byTx(hash: string): Promise<StoredTokenTransfer[]>;

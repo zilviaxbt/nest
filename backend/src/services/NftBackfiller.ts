@@ -1,6 +1,7 @@
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
 import type { StoredNft1155Transfer, StoredNftTransfer } from "../types";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
+import { META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import {
   addressFromTopic,
@@ -102,7 +103,23 @@ export class NftBackfiller implements ILifecycle {
   public async run(): Promise<void> {
     if (!this.config.enabled) return;
 
-    const bottom = (await this.repos.blocks.minNumber()) ?? 0;
+    let bottom = (await this.repos.blocks.minNumber()) ?? 0;
+    // The walk derives purely from stored logs, and the ExplorerPruner deletes
+    // those below its coverage watermark — blocks under it hold nothing to
+    // derive, so chunking through them is pure wasted DB time that ends by
+    // stamping a "complete" floor the logs never backed. Blocks are never
+    // pruned, so minNumberSince converts the ts watermark to a block bound.
+    const coveredFrom = await this.repos.meta.getNumber(META_BALANCES_COVERED_FROM);
+    if (coveredFrom !== undefined) {
+      const coveredBlock = await this.repos.blocks.minNumberSince(coveredFrom);
+      if (coveredBlock !== null && coveredBlock > bottom) {
+        this.logger.info("NFT backfill floor bounded by pruned-log coverage", {
+          storedBottom: bottom,
+          coveredBlock,
+        });
+        bottom = coveredBlock;
+      }
+    }
     const floor = await this.repos.meta.getNumber(META_NFT_BACKFILL_FLOOR);
     if (floor !== undefined && floor <= bottom) {
       this.logger.debug("NFT backfill already complete", { floor, bottom });

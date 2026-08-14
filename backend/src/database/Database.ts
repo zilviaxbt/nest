@@ -223,11 +223,15 @@ export class Database {
       -- Block ranges the live tail skipped over (LogPoller skip-ahead) awaiting
       -- replay by GapReplayer. Recorded BEFORE the watermark rewrite so a crash
       -- between the two re-records rather than silently losing the range; rows
-      -- are deleted once replayed. Keep in sync with db/postgres/schema-dex.sql.
+      -- are deleted once replayed. status='parked' sidelines a gap that failed
+      -- past the replayer's attempt cap (still owed, but excluded from the
+      -- drain loop until an operator re-queues it). Keep in sync with
+      -- db/postgres/schema-dex.sql.
       CREATE TABLE IF NOT EXISTS ingest_gaps (
         from_block  INTEGER NOT NULL,
         to_block    INTEGER NOT NULL,
         created_ts  INTEGER NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'pending',
         PRIMARY KEY (from_block, to_block)
       );
 
@@ -586,6 +590,8 @@ export class Database {
     this.addColumnIfMissing("metrics_history", "treasury_total_usd", "REAL");
     this.addColumnIfMissing("metrics_history", "treasury_native_usd", "REAL");
     this.addColumnIfMissing("metrics_history", "treasury_nest_usd", "REAL");
+    // Existing gap rows predate the attempt cap; they are all still pending.
+    this.addColumnIfMissing("ingest_gaps", "status", "TEXT NOT NULL DEFAULT 'pending'");
   }
 
   /**

@@ -390,12 +390,24 @@ export interface ITraderStatsRepository {
   count(): Promise<number>;
 }
 
+/** The archive's (tx_hash, log_index) primary key, as reported by insertMany. */
+export interface ArchivedSwapKey {
+  txHash: string;
+  logIndex: number;
+}
+
 /**
  * Permanent compact swap archive (never pruned) for full per-address history.
  * One row per swap; `trader` is the effective swapper (recipient, else sender).
  */
 export interface ISwapArchiveRepository {
-  insertMany(rows: ArchivedSwap[]): Promise<void>;
+  /**
+   * Insert rows, reporting the keys that were genuinely NEW (the PK dedupes
+   * re-sent rows) — the same contract as swaps.insertMany. Callers that feed
+   * additive rollups from archived rows (SwapArchiveBackfiller) must use ONLY
+   * the returned keys, or every restart re-counts already-rolled-up volume.
+   */
+  insertMany(rows: ArchivedSwap[]): Promise<ArchivedSwapKey[]>;
   /** Full swap history for a wallet, newest first, paginated by `beforeTs`. */
   byTrader(trader: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]>;
   /** Full swap history for a pair, newest first, paginated by `beforeTs`. */
@@ -425,11 +437,17 @@ export interface IngestGap {
  * Ranges are keyed (from_block, to_block) so a crash between recording a gap
  * and rewriting the watermark — which re-records the same or an overlapping
  * range on restart — collapses or stays harmless (replay is idempotent).
+ *
+ * The one exception to delete-on-done: a gap whose chunk keeps failing past
+ * GapReplayer's attempt cap is `park`ed (status='parked') instead of deleted —
+ * the range is still owed, but it must not wedge the replay loop forever. A
+ * parked row is invisible to `list()` and needs an operator to re-queue it
+ * (UPDATE status back to 'pending') once the underlying fault is fixed.
  */
 export interface IIngestGapRepository {
   /** Record a skipped range (idempotent on (from_block, to_block)). */
   record(gap: IngestGap): Promise<void>;
-  /** All pending gaps, lowest range first. */
+  /** All pending (non-parked) gaps, lowest range first. */
   list(): Promise<IngestGap[]>;
   /**
    * Persist chunked replay progress by raising a gap's lower bound, so a
@@ -439,6 +457,8 @@ export interface IIngestGapRepository {
   advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void>;
   /** Remove a fully-replayed gap. */
   delete(fromBlock: number, toBlock: number): Promise<void>;
+  /** Sideline a persistently-failing gap (kept, but excluded from list()). */
+  park(fromBlock: number, toBlock: number): Promise<void>;
   count(): Promise<number>;
 }
 

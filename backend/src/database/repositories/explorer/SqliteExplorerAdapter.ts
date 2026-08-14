@@ -70,6 +70,11 @@ export function createSqliteExplorerAdapter(
            COALESCE(SUM(token_transfer_count), 0) AS tt
     FROM blocks WHERE ts >= @since
   `);
+  // ts→block conversion for the pruner's coverage watermark (idx_blocks_ts
+  // seek), mirroring the Pg implementation — prepared here for the same reason.
+  const blockMinNumberSinceStmt = db.prepare(
+    `SELECT number FROM blocks WHERE ts >= @since ORDER BY ts ASC LIMIT 1`,
+  );
 
   const adapter: IExplorerRepositories = {
     blocks: {
@@ -85,6 +90,10 @@ export function createSqliteExplorerAdapter(
       count: async () => sync.blocks.count(),
       maxNumber: async () => sync.blocks.maxNumber(),
       minNumber: async () => sync.blocks.minNumber(),
+      minNumberSince: async (since) => {
+        const row = blockMinNumberSinceStmt.get({ since }) as { number: number } | undefined;
+        return row?.number ?? null;
+      },
       countInRange: async (from, to) => sync.blocks.countInRange(from, to),
       countsSince: async (since) => {
         const r = blockCountsSinceStmt.get({ since }) as { blocks: number; tx: number; tt: number };

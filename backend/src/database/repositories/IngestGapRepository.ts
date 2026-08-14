@@ -17,13 +17,16 @@ function toGap(row: GapRow): IngestGap {
  * awaiting replay. Rows are deleted once GapReplayer drains them; `advance`
  * persists chunked progress so a restart resumes mid-gap. INSERT OR IGNORE on
  * the (from_block, to_block) key makes re-recording after a crash between
- * "record gap" and "rewrite watermark" collapse instead of piling up.
+ * "record gap" and "rewrite watermark" collapse instead of piling up. A gap
+ * that keeps failing past the replayer's attempt cap is `park`ed (kept but
+ * hidden from list()) so one poison range cannot wedge the whole drain loop.
  */
 export class IngestGapRepository {
   private readonly recordStmt: Statement;
   private readonly listStmt: Statement;
   private readonly advanceStmt: Statement;
   private readonly deleteStmt: Statement;
+  private readonly parkStmt: Statement;
   private readonly countStmt: Statement;
 
   constructor(db: SqliteDatabase) {
@@ -31,11 +34,16 @@ export class IngestGapRepository {
       INSERT OR IGNORE INTO ingest_gaps (from_block, to_block, created_ts)
       VALUES (@fromBlock, @toBlock, @createdTs)
     `);
-    this.listStmt = db.prepare(`SELECT * FROM ingest_gaps ORDER BY from_block ASC, to_block ASC`);
+    this.listStmt = db.prepare(
+      `SELECT * FROM ingest_gaps WHERE status = 'pending' ORDER BY from_block ASC, to_block ASC`,
+    );
     this.advanceStmt = db.prepare(
       `UPDATE ingest_gaps SET from_block = ? WHERE from_block = ? AND to_block = ?`,
     );
     this.deleteStmt = db.prepare(`DELETE FROM ingest_gaps WHERE from_block = ? AND to_block = ?`);
+    this.parkStmt = db.prepare(
+      `UPDATE ingest_gaps SET status = 'parked' WHERE from_block = ? AND to_block = ?`,
+    );
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM ingest_gaps`);
   }
 
@@ -53,6 +61,10 @@ export class IngestGapRepository {
 
   public delete(fromBlock: number, toBlock: number): void {
     this.deleteStmt.run(fromBlock, toBlock);
+  }
+
+  public park(fromBlock: number, toBlock: number): void {
+    this.parkStmt.run(fromBlock, toBlock);
   }
 
   public count(): number {

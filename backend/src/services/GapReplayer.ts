@@ -22,6 +22,14 @@ export interface IRangeIngester {
 const START_DELAY_MS = 40_000;
 /** Between drain passes — new gaps appear whenever the live tail skips ahead. */
 const IDLE_POLL_MS = 60_000;
+/**
+ * Consecutive failures of ONE chunk before the whole gap is parked. Reset by
+ * any successful chunk (a gap that is making progress is not poisoned — it just
+ * crossed an RPC hiccup). Without the cap, one range the node can never serve
+ * (e.g. beyond a provider's history horizon) wedges the drain loop forever and
+ * every gap behind it silently stops replaying. Exported for the parking test.
+ */
+export const MAX_CHUNK_ATTEMPTS = 10;
 
 /**
  * Replays the block ranges the live tail skipped over, making skip-ahead
@@ -103,7 +111,8 @@ export class GapReplayer implements ILifecycle {
   public async runOnce(): Promise<void> {
     while (this.running) {
       // Re-list each round: drain() re-keys its row as it advances, and new
-      // gaps recorded mid-pass should be picked up before going idle.
+      // gaps recorded mid-pass should be picked up before going idle. A parked
+      // gap drops out of list(), so the loop moves on to the next range.
       const gap = (await this.gaps.list())[0];
       if (!gap) return;
       await this.drain(gap);
@@ -121,8 +130,9 @@ export class GapReplayer implements ILifecycle {
 
     let from = gap.fromBlock;
     // The persisted row's current lower bound — advance() re-keys the row, so
-    // every advance/delete after the first must address the moved key.
+    // every advance/delete/park after the first must address the moved key.
     let rowFrom = gap.fromBlock;
+    let attempts = 0;
     while (this.running && from <= gap.toBlock) {
       // Once per CHUNK, not once per block: the gate calls getBlockNumber(), so
       // a finer check would spend an RPC round trip asking permission for every
@@ -141,14 +151,32 @@ export class GapReplayer implements ILifecycle {
       try {
         await this.ingester.ingestRange(from, to);
       } catch (err) {
+        attempts += 1;
+        if (attempts >= MAX_CHUNK_ATTEMPTS) {
+          // Sideline the WHOLE gap, keeping its row (the range is still owed —
+          // deleting would be the silent loss this ledger exists to prevent).
+          // Loud on purpose: parked means "an operator must look at this".
+          await this.gaps.park(rowFrom, gap.toBlock);
+          this.logger.error("Gap PARKED after repeated chunk failures — needs operator attention", {
+            gapFrom: gap.fromBlock,
+            gapTo: gap.toBlock,
+            failedChunkFrom: from,
+            failedChunkTo: to,
+            attempts,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
         this.logger.warn("Gap replay chunk failed; backing off", {
           from,
           to,
+          attempt: attempts,
           error: err instanceof Error ? err.message : String(err),
         });
         await this.sleep(this.config.indexer.pollIntervalMs);
         continue; // retry the same chunk — progress below only moves on success
       }
+      attempts = 0;
 
       if (to >= gap.toBlock) {
         // Fully drained — restarts owe nothing for this range.

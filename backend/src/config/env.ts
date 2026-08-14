@@ -27,21 +27,28 @@ function optionalString(name: string): string | undefined {
 function parseInteger(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (Number.isNaN(parsed)) {
+  const trimmed = raw.trim();
+  // Strict: the whole value must be an integer. Number.parseInt stops at the
+  // first bad character, so "3000LOG_CHUNK_SIZE=2000" — a .env with a mangled
+  // line ending gluing two lines together — silently parsed as 3000 AND
+  // swallowed the next variable. Failing loudly at boot beats running an
+  // indexer on half its configuration.
+  if (!/^-?\d+$/.test(trimmed)) {
     throw new Error(`Environment variable ${name} must be an integer, got "${raw}"`);
   }
-  return parsed;
+  return Number.parseInt(trimmed, 10);
 }
 
 function parseFloatEnv(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
-  const parsed = Number.parseFloat(raw);
-  if (Number.isNaN(parsed)) {
+  const trimmed = raw.trim();
+  // Strict for the same reason as parseInteger; scientific notation stays
+  // legal (.env.example documents MAX_MARKET_CAP_USD=1e15).
+  if (!/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
     throw new Error(`Environment variable ${name} must be a number, got "${raw}"`);
   }
-  return parsed;
+  return Number.parseFloat(trimmed);
 }
 
 function parseBoolean(name: string, fallback: boolean): boolean {
@@ -239,7 +246,11 @@ export function loadConfig(): LoadConfigResult {
       pollIntervalMs: Math.max(500, parseInteger("POLL_INTERVAL_MS", 3000)),
       logChunkSize: Math.max(100, parseInteger("LOG_CHUNK_SIZE", 4000)),
       backfillBlocks: Math.max(0, parseInteger("BACKFILL_BLOCKS", 50000)),
-      confirmations: Math.max(0, parseInteger("CONFIRMATIONS", 2)),
+      // 40 blocks ≈ 4s behind head on this ~10 blk/s chain — real reorg
+      // protection for the cost of barely-perceptible latency. The old default
+      // of 2 (~200ms) was tuned for slow chains and left every ingested row
+      // one shallow reorg away from being wrong.
+      confirmations: Math.max(0, parseInteger("CONFIRMATIONS", 40)),
       timestampConcurrency: Math.max(1, parseInteger("TIMESTAMP_CONCURRENCY", 8)),
       rpcMaxConcurrency: rpcBudget.maxConcurrency,
       rpcMaxRps: rpcBudget.maxRps,

@@ -471,8 +471,12 @@ export class PriceService {
     if (price1Native !== null) amountNative = t1Adj * price1Native;
     else if (price0Native !== null) amountNative = t0Adj * price0Native;
 
-    // "price" here is token0 priced in token1 (execution ratio).
-    const price = t1Adj > 0 ? t0Adj / t1Adj : null;
+    // "price" here is token0 priced in token1 (execution ratio): how much
+    // token1 one token0 fetched — token1 volume over token0 volume, matching
+    // the WETH branch above (quote volume / base volume). It was inverted
+    // (t0Adj / t1Adj = token1 priced in token0), which flipped every non-WETH
+    // pair's candles/price direction.
+    const price = t0Adj > 0 ? t1Adj / t0Adj : null;
     return {
       price,
       priceUsd: null,

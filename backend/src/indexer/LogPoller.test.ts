@@ -10,7 +10,11 @@ import type {
 import type { PairService } from "../services/PairService";
 import { NoopLogger } from "../test/kit";
 import type { AppConfig, Log } from "../types";
-import { DEX_LIVE_LAG_YIELD_BLOCKS, META_DEX_LAST_BLOCK } from "./dexLivePriority";
+import {
+  DEX_LIVE_LAG_YIELD_BLOCKS,
+  META_DEX_BACKFILL_FLOOR,
+  META_DEX_LAST_BLOCK,
+} from "./dexLivePriority";
 import { LIVE_WARMUP_BLOCKS, LogPoller, MAX_LIVE_CATCHUP_BLOCKS } from "./LogPoller";
 
 /** Private-method seam: the live pipeline hands prefetched fetches to processRange. */
@@ -38,7 +42,14 @@ function makeClient(
 
 function makePoller(
   client: IChainClient,
-  opts: { meta?: IMetaRepository; gaps?: IIngestGapRepository } = {},
+  opts: {
+    meta?: IMetaRepository;
+    gaps?: IIngestGapRepository;
+    /** Overrides the default null decoder (for tests that need dispatch to run). */
+    decode?: (log: Log) => unknown;
+    dispatcher?: { register: () => void; dispatch: (e: unknown) => Promise<void>; flush: () => Promise<void> };
+    pairService?: unknown;
+  } = {},
 ): LogPoller {
   const config = {
     indexer: {
@@ -53,9 +64,10 @@ function makePoller(
   } as AppConfig;
   return new LogPoller(
     client,
-    { decode: () => null }, // every log drops out before dispatch — RPC flow is under test
-    { register: () => {}, dispatch: async () => {}, flush: async () => {} },
-    {} as unknown as PairService, // never reached: zero decoded events short-circuits
+    // Default: every log drops out before dispatch — RPC flow is under test.
+    { decode: (log: Log) => (opts.decode ? opts.decode(log) : null) } as never,
+    opts.dispatcher ?? { register: () => {}, dispatch: async () => {}, flush: async () => {} },
+    (opts.pairService ?? {}) as PairService, // never reached with the null decoder
     opts.meta ??
       { get: () => undefined, set: () => {}, getNumber: () => undefined, setNumber: () => {} },
     // Gap ledger — only the skip-ahead tests below exercise it.
@@ -65,6 +77,7 @@ function makePoller(
         list: async () => [],
         advance: async () => {},
         delete: async () => {},
+        park: async () => {},
         count: async () => 0,
       },
     { register: () => {}, getByTopic: () => undefined, topicsForEvents: () => ["0xdeadbeef"], size: () => 1 },
@@ -104,6 +117,7 @@ function recordingGaps(
     list: async () => [...recorded],
     advance: async () => {},
     delete: async () => {},
+    park: async () => {},
     count: async () => recorded.length,
   };
   return { repo, recorded };
@@ -242,5 +256,87 @@ describe("LogPoller skip-ahead gap recording", () => {
     expect(gapAt).toBeGreaterThanOrEqual(0);
     expect(watermarkAt).toBeGreaterThanOrEqual(0);
     expect(gapAt).toBeLessThan(watermarkAt);
+  });
+});
+
+describe("LogPoller watermark vs flush failure", () => {
+  /**
+   * The dispatcher used to swallow flush errors, so a window whose batched
+   * writes never landed still advanced `lastProcessedBlock` — permanent silent
+   * data loss (nothing revisits blocks under the watermark). Now flush
+   * propagates: the live loop's catch backs off with the cursor unmoved and
+   * refetches the same window, and the watermark is only written after a fully
+   * successful dispatch+flush.
+   */
+  it("does not advance the watermark past a window whose flush failed; the retry lands it", async () => {
+    const events: string[] = [];
+    let watermarkResolve!: () => void;
+    const watermarkWritten = new Promise<void>((resolve) => {
+      watermarkResolve = resolve;
+    });
+    const meta: IMetaRepository = {
+      get: () => undefined,
+      set: () => {},
+      // Backfill floor already at target: keeps backfillLoop out of the test so
+      // every dispatch/flush observed below belongs to the LIVE window.
+      getNumber: (key) => (key === META_DEX_BACKFILL_FLOOR ? 0 : undefined),
+      setNumber: (key, value) => {
+        events.push(`meta:${key}=${value}`);
+        if (key === META_DEX_LAST_BLOCK) watermarkResolve();
+      },
+    };
+    let flushCalls = 0;
+    const dispatcher = {
+      register: () => {},
+      dispatch: async () => {},
+      flush: async () => {
+        flushCalls++;
+        if (flushCalls === 1) {
+          events.push("flush:fail");
+          throw new Error("batch insert failed");
+        }
+        events.push("flush:ok");
+      },
+    };
+    const log: Log = {
+      blockNumber: 5,
+      index: 0,
+      address: "0xpool",
+      topics: ["0xdeadbeef"],
+      data: "0x",
+      transactionHash: "0xtx",
+    } as unknown as Log;
+    // Head 102, confirmations 2: one live window [0, 99] with a single Swap.
+    const poller = makePoller(
+      makeClient(async () => [log], async () => 102),
+      {
+        meta,
+        decode: () => ({
+          event: "Swap",
+          contract: "0xpool",
+          block: 5,
+          txHash: "0xtx",
+          logIndex: 0,
+          abi: "UniswapV2Pair",
+          args: {},
+        }),
+        dispatcher,
+        pairService: { ensureMany: async () => {} },
+      },
+    );
+
+    await poller.start();
+    await watermarkWritten;
+    await poller.stop();
+
+    // The failed flush produced NO watermark write; the successful retry of the
+    // SAME window produced exactly one, and only after flush:ok.
+    const failAt = events.indexOf("flush:fail");
+    const okAt = events.indexOf("flush:ok");
+    const writes = events.filter((e) => e.startsWith(`meta:${META_DEX_LAST_BLOCK}=`));
+    expect(failAt).toBeGreaterThanOrEqual(0);
+    expect(okAt).toBeGreaterThan(failAt);
+    expect(writes).toEqual([`meta:${META_DEX_LAST_BLOCK}=99`]);
+    expect(events.indexOf(writes[0])).toBeGreaterThan(okAt);
   });
 });

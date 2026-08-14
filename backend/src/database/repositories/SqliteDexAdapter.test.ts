@@ -52,6 +52,42 @@ describe("swaps.insertMany new-row reporting (SQLite)", () => {
   });
 });
 
+describe("swapArchive.insertMany new-row reporting (SQLite)", () => {
+  const archived = (txHash: string, logIndex: number) => ({
+    txHash,
+    logIndex,
+    pair: "0xpool000000000000000000000000000000000000",
+    trader: "0xrecv000000000000000000000000000000000000",
+    side: "buy",
+    amountUsd: 1,
+    amountNative: 1,
+    priceUsd: 1,
+    ts: 1_700_000_000,
+    block: 1,
+  });
+
+  it("returns only the (txHash, logIndex) keys the PK did not already hold", async () => {
+    // Same contract as swaps.insertMany, keyed by the archive PK. It is what
+    // keeps SwapArchiveBackfiller's boot-time hot-window re-walk from feeding
+    // already-rolled-up rows into the additive trader rollup again.
+    const { repos } = makeEnv();
+
+    expect(await repos.swapArchive.insertMany([archived("0xa", 0), archived("0xa", 1)])).toEqual([
+      { txHash: "0xa", logIndex: 0 },
+      { txHash: "0xa", logIndex: 1 },
+    ]);
+    expect(await repos.swapArchive.insertMany([archived("0xa", 1), archived("0xb", 0)])).toEqual([
+      { txHash: "0xb", logIndex: 0 },
+    ]);
+    expect(await repos.swapArchive.count()).toBe(3);
+  });
+
+  it("returns an empty report for an empty batch", async () => {
+    const { repos } = makeEnv();
+    expect(await repos.swapArchive.insertMany([])).toEqual([]);
+  });
+});
+
 describe("candles.listRecent (SQLite)", () => {
   it("returns the newest N buckets in ascending order", async () => {
     const { repos } = makeEnv();
@@ -145,5 +181,18 @@ describe("ingestGaps (SQLite)", () => {
     // …and the new one removes the drained gap.
     await repos.ingestGaps.delete(200, 400);
     expect(await repos.ingestGaps.count()).toBe(0);
+  });
+
+  it("park hides a row from list() but keeps it counted (still owed)", async () => {
+    const { repos } = makeEnv();
+    await repos.ingestGaps.record({ fromBlock: 100, toBlock: 200, createdTs: 1 });
+    await repos.ingestGaps.record({ fromBlock: 300, toBlock: 400, createdTs: 2 });
+
+    await repos.ingestGaps.park(100, 200);
+
+    // The drain loop no longer sees the poisoned range…
+    expect(await repos.ingestGaps.list()).toEqual([{ fromBlock: 300, toBlock: 400, createdTs: 2 }]);
+    // …but the row itself survives for operator re-queue.
+    expect(await repos.ingestGaps.count()).toBe(2);
   });
 });
