@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { Log, RpcBlock, RpcReceipt } from "../../types";
+import type { Log, RpcBlock, RpcReceipt, Token } from "../../types";
 import { fakeClient, makeEnv, topic, uint } from "../../test/kit";
 import { CoreIndexer, META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { RelationshipAggregator } from "./RelationshipAggregator";
@@ -347,6 +347,224 @@ describe("CoreIndexer live receipts (EXPLORER_LIVE_RECEIPTS)", () => {
 
     expect(receiptCalls).toBe(0);
     expect(await env.explorer.transactions.count()).toBe(2);
+  });
+});
+
+describe("CoreIndexer token metadata batching", () => {
+  const TOKEN_2 = "0x5555555555555555555555555555555555555555";
+  const LATE_TOKEN = "0x6666666666666666666666666666666666666666";
+
+  const batchConfig = {
+    chainId: 4663,
+    confirmations: 2,
+    pollIntervalMs: 1000,
+    maxBlocksPerTick: 8,
+    backfillBlocks: 10,
+    historyBackfillBlocks: 0,
+    receiptConcurrency: 2,
+    blockConcurrency: 2,
+    maxLagBlocks: 0,
+    resolveBytecode: false,
+  };
+
+  function tokenRow(address: string, symbol: string): Token {
+    return {
+      address,
+      symbol,
+      name: `${symbol} Token`,
+      decimals: 18,
+      totalSupply: "0",
+      firstSeenBlock: 1,
+      logoUrl: "",
+    };
+  }
+
+  /** A block whose single tx emits one ERC-20 Transfer log per listed token. */
+  function transferBlock(number: number, tokenList: string[]) {
+    const txHash = `0xtxb${number}`;
+    const receiptLogs = tokenList.map((token, i) => ({
+      address: token,
+      topics: [TRANSFER_TOPIC, topic(WALLET_A), topic(WALLET_B)],
+      data: uint(500n),
+      index: i,
+    }));
+    const logs = receiptLogs.map(
+      (l) => ({ ...l, transactionHash: txHash, blockNumber: number }) as unknown as Log,
+    );
+    const block: RpcBlock = {
+      number,
+      hash: `0xb${number}`,
+      parentHash: `0xb${number - 1}`,
+      timestamp: 1_700_000_000 + number,
+      miner: "0x9999999999999999999999999999999999999999",
+      gasUsed: 21000n,
+      gasLimit: 30_000_000n,
+      baseFeePerGas: 7n,
+      transactions: [
+        {
+          hash: txHash,
+          from: WALLET_A,
+          to: WALLET_B,
+          value: 0n,
+          nonce: number,
+          gasLimit: 60000n,
+          gasPrice: 10n,
+          maxFeePerGas: null,
+          maxPriorityFeePerGas: null,
+          type: 0,
+          data: "0x",
+          index: 0,
+        },
+      ],
+    };
+    const receipt: RpcReceipt = {
+      hash: txHash,
+      status: 1,
+      gasUsed: 21000n,
+      effectiveGasPrice: 10n,
+      contractAddress: null,
+      logs: receiptLogs,
+    };
+    return { block, logs, txHash, receipt };
+  }
+
+  /** Counting proxy over the real tokens repo — pins how often decode hits it. */
+  function countingTokens(env: ReturnType<typeof makeEnv>) {
+    const calls = { get: 0, getMany: 0 };
+    const tokens = {
+      ...env.repos.tokens,
+      get: async (a: string) => {
+        calls.get++;
+        return env.repos.tokens.get(a);
+      },
+      getMany: async (addrs: string[]) => {
+        calls.getMany++;
+        return env.repos.tokens.getMany(addrs);
+      },
+    };
+    return { tokens, calls };
+  }
+
+  /** Window-path setup: synthesized receipts from range logs (the hosted-RPC hot path). */
+  function makeBatchEnv(blocks: Record<number, RpcBlock>, logs: Log[]) {
+    const env = makeEnv();
+    const { tokens, calls } = countingTokens(env);
+    const client = {
+      ...fakeClient({ head: 1000, blocks }),
+      getLogs: async (f: { fromBlock: number; toBlock: number }) =>
+        logs.filter((l) => l.blockNumber >= f.fromBlock && l.blockNumber <= f.toBlock),
+    };
+    const indexer = new CoreIndexer(client, env.explorer, tokens, batchConfig, env.logger);
+    const seam = indexer as unknown as WindowSeam;
+    seam.running = true;
+    return { env, indexer, seam, calls };
+  }
+
+  it("fetches token metadata once per window via getMany, regardless of log count", async () => {
+    const b100 = transferBlock(100, [TOKEN, TOKEN_2, TOKEN]);
+    const b101 = transferBlock(101, [TOKEN_2, TOKEN]);
+    const b102 = transferBlock(102, [TOKEN, TOKEN_2, TOKEN_2]);
+    const { env, seam, calls } = makeBatchEnv(
+      { 100: b100.block, 101: b101.block, 102: b102.block },
+      [...b100.logs, ...b101.logs, ...b102.logs],
+    );
+    await env.repos.tokens.upsert(tokenRow(TOKEN, "TKA"));
+    await env.repos.tokens.upsert(tokenRow(TOKEN_2, "TKB"));
+
+    const prepared = await seam.prepareWindow(100, 102, { advanceLiveWatermark: true });
+    expect(prepared).not.toBeNull();
+    await seam.commitWindow(prepared);
+
+    // 8 Transfer logs across 3 blocks -> ONE batched lookup, zero point-gets.
+    expect(calls.getMany).toBe(1);
+    expect(calls.get).toBe(0);
+    // The batched metadata still lands on the stored transfer rows.
+    const rows = await env.explorer.tokenTransfers.byTx(b100.txHash);
+    expect(rows).toHaveLength(3);
+    expect(rows.every((r) => r.symbol === "TKA" || r.symbol === "TKB")).toBe(true);
+    expect(rows.every((r) => r.decimals === 18)).toBe(true);
+  });
+
+  it("serves hot tokens from the LRU on later windows without touching the repo", async () => {
+    const b100 = transferBlock(100, [TOKEN]);
+    const b101 = transferBlock(101, [TOKEN]);
+    const { env, seam, calls } = makeBatchEnv(
+      { 100: b100.block, 101: b101.block },
+      [...b100.logs, ...b101.logs],
+    );
+    await env.repos.tokens.upsert(tokenRow(TOKEN, "TKA"));
+
+    await seam.commitWindow(await seam.prepareWindow(100, 100, { advanceLiveWatermark: true }));
+    expect(calls.getMany).toBe(1);
+
+    // Second window re-references the same token: LRU hit, no repo call at all.
+    await seam.commitWindow(await seam.prepareWindow(101, 101, { advanceLiveWatermark: true }));
+    expect(calls.getMany).toBe(1);
+    expect(calls.get).toBe(0);
+    const rows = await env.explorer.tokenTransfers.byTx(b101.txHash);
+    expect(rows[0]?.symbol).toBe("TKA");
+  });
+
+  it("re-checks unknown tokens next window so a later upsert is picked up (no stale miss)", async () => {
+    const b100 = transferBlock(100, [LATE_TOKEN]);
+    const b101 = transferBlock(101, [LATE_TOKEN]);
+    const { env, seam, calls } = makeBatchEnv(
+      { 100: b100.block, 101: b101.block },
+      [...b100.logs, ...b101.logs],
+    );
+
+    await seam.commitWindow(await seam.prepareWindow(100, 100, { advanceLiveWatermark: true }));
+    expect(calls.getMany).toBe(1);
+    const before = await env.explorer.tokenTransfers.byTx(b100.txHash);
+    expect(before[0]?.symbol ?? null).toBeNull();
+
+    // Metadata resolves out-of-band (TokenMetadataService) between windows. The
+    // miss must NOT have been cached: the next window's single batched call
+    // re-checks the address and picks up the fresh row.
+    await env.repos.tokens.upsert(tokenRow(LATE_TOKEN, "LATE"));
+    await seam.commitWindow(await seam.prepareWindow(101, 101, { advanceLiveWatermark: true }));
+    expect(calls.getMany).toBe(2);
+    const after = await env.explorer.tokenTransfers.byTx(b101.txHash);
+    expect(after[0]?.symbol).toBe("LATE");
+  });
+
+  it("keeps the one-off ingestBlock path to one batched lookup per block", async () => {
+    const env = makeEnv();
+    const { tokens, calls } = countingTokens(env);
+    const b = transferBlock(100, [TOKEN, TOKEN_2]);
+    const client = fakeClient({
+      head: 1000,
+      blocks: { 100: b.block },
+      receipts: { [b.txHash]: b.receipt },
+    });
+    const indexer = new CoreIndexer(client, env.explorer, tokens, batchConfig, env.logger);
+    await env.repos.tokens.upsert(tokenRow(TOKEN, "TKA"));
+
+    await indexer.ingestBlock(100);
+
+    expect(calls.getMany).toBe(1);
+    expect(calls.get).toBe(0);
+    const rows = await env.explorer.tokenTransfers.byTx(b.txHash);
+    expect(rows.find((r) => r.token === TOKEN)?.symbol).toBe("TKA");
+  });
+
+  it("bounds the cache at 5000 entries, evicting least-recently-used first", () => {
+    const { indexer } = makeIndexer();
+    interface CacheSeam {
+      tokenCachePut(addr: string, token: Token): void;
+      tokenCacheGet(addr: string): Token | undefined;
+      tokenMetaCache: Map<string, Token>;
+    }
+    const seam = indexer as unknown as CacheSeam;
+    for (let i = 0; i < 5000; i++) seam.tokenCachePut(`0x${i}`, tokenRow(`0x${i}`, "T"));
+    expect(seam.tokenMetaCache.size).toBe(5000);
+    // Touch the oldest entry so it becomes most-recent, then overflow by one.
+    expect(seam.tokenCacheGet("0x0")).toBeDefined();
+    seam.tokenCachePut("0xoverflow", tokenRow("0xoverflow", "T"));
+    expect(seam.tokenMetaCache.size).toBe(5000);
+    // "0x1" (the least-recently-used after the touch) was evicted; "0x0" survives.
+    expect(seam.tokenMetaCache.has("0x1")).toBe(false);
+    expect(seam.tokenCacheGet("0x0")).toBeDefined();
   });
 });
 

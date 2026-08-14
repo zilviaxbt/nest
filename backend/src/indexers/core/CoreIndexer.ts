@@ -10,6 +10,7 @@ import type {
   RpcReceipt,
   RpcReceiptLog,
   StoredBlock,
+  Token,
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
@@ -96,6 +97,9 @@ export interface CoreIndexerConfig {
 /** How many unresolved contracts the background enricher processes per pass. */
 const CONTRACT_ENRICH_BATCH = 50;
 
+/** Capacity of the per-process token-metadata LRU on the decode path. */
+const TOKEN_META_CACHE_MAX = 5000;
+
 /** Result of decoding one block into normalized records (exposed for tests). */
 export interface DecodedBlock {
   block: StoredBlock;
@@ -152,6 +156,17 @@ export class CoreIndexer implements ILifecycle {
   private timer: NodeJS.Timeout | undefined;
   private enrichTimer: NodeJS.Timeout | undefined;
   private historyTimer: NodeJS.Timeout | undefined;
+  /**
+   * Per-process LRU of token metadata (lowercase address → Token) fronting the
+   * per-window `tokens.getMany` batch on the decode path, so hot tokens skip
+   * the DB entirely across windows. Only DB hits are cached — the decode
+   * fields (symbol/name/decimals) are written once at token discovery and
+   * never change afterwards. A DB miss is deliberately NOT cached: metadata is
+   * resolved out-of-band (TokenMetadataService), so an unknown token must be
+   * re-checked next window — and that re-check rides the window's single
+   * batched call, costing no extra round trip.
+   */
+  private readonly tokenMetaCache = new Map<string, Token>();
 
   constructor(
     private readonly client: IChainClient,
@@ -546,13 +561,23 @@ export class CoreIndexer implements ILifecycle {
       : new Map<number, Log[]>();
     const logsMs = Date.now() - tLogs0;
 
-    const decoded: DecodedBlock[] = [];
-    for (let n = winFrom; n <= winTo && this.running; n++) {
+    // Materialize per-block receipts up front so token metadata for the WHOLE
+    // window resolves via one LRU pass + at most one tokens.getMany call,
+    // instead of one awaited tokens.get per Transfer log inside decode.
+    const perBlock: { block: RpcBlock; receipts: Map<string, RpcReceipt> }[] = [];
+    for (let n = winFrom; n <= winTo; n++) {
       const block = byNum.get(n)!;
-      const receipts =
-        realReceipts?.get(n) ?? this.synthesizeReceipts(block, logsByBlock.get(n) ?? []);
-      decoded.push(await this.decodeBlock(block, receipts));
-      if ((n - winFrom) % 16 === 15) {
+      perBlock.push({
+        block,
+        receipts: realReceipts?.get(n) ?? this.synthesizeReceipts(block, logsByBlock.get(n) ?? []),
+      });
+    }
+    const tokenMeta = await this.getTokenMetaForWindow(perBlock.map((b) => b.receipts));
+
+    const decoded: DecodedBlock[] = [];
+    for (let i = 0; i < perBlock.length && this.running; i++) {
+      decoded.push(await this.decodeBlock(perBlock[i].block, perBlock[i].receipts, tokenMeta));
+      if (i % 16 === 15) {
         await new Promise<void>((r) => setImmediate(r));
       }
     }
@@ -745,11 +770,78 @@ export class CoreIndexer implements ILifecycle {
     return receipts;
   }
 
-  /** Pure decoding of a block + receipts into normalized records (unit-testable). */
+  /**
+   * Token metadata for every distinct ERC-20 token referenced by the given
+   * receipt sets, in ONE `tokens.getMany` round trip for whatever the LRU
+   * doesn't already hold. Collection mirrors the ERC-20 branch of
+   * {@link decodeBlock}: Transfer topic with exactly 3 topics (4 topics is
+   * ERC-721, which needs no token metadata). Replaces the per-Transfer-log
+   * awaited `tokens.get` that dominated decode time on busy windows.
+   */
+  private async getTokenMetaForWindow(
+    receiptMaps: ReadonlyArray<ReadonlyMap<string, RpcReceipt>>,
+  ): Promise<Map<string, Token>> {
+    const needed = new Set<string>();
+    for (const receipts of receiptMaps) {
+      for (const receipt of receipts.values()) {
+        for (const log of receipt.logs) {
+          if (log.topics[0] === TRANSFER_TOPIC && log.topics.length === 3) {
+            needed.add(log.address.toLowerCase());
+          }
+        }
+      }
+    }
+
+    const out = new Map<string, Token>();
+    const misses: string[] = [];
+    for (const addr of needed) {
+      const cached = this.tokenCacheGet(addr);
+      if (cached) out.set(addr, cached);
+      else misses.push(addr);
+    }
+    if (misses.length > 0) {
+      for (const [addr, token] of await this.tokens.getMany(misses)) {
+        out.set(addr, token);
+        this.tokenCachePut(addr, token);
+      }
+    }
+    return out;
+  }
+
+  /** LRU read — a hit is re-inserted so Map iteration order tracks recency. */
+  private tokenCacheGet(addr: string): Token | undefined {
+    const hit = this.tokenMetaCache.get(addr);
+    if (hit !== undefined) {
+      this.tokenMetaCache.delete(addr);
+      this.tokenMetaCache.set(addr, hit);
+    }
+    return hit;
+  }
+
+  /** LRU write — inserts as most-recent and evicts the oldest past capacity. */
+  private tokenCachePut(addr: string, token: Token): void {
+    if (this.tokenMetaCache.has(addr)) this.tokenMetaCache.delete(addr);
+    this.tokenMetaCache.set(addr, token);
+    if (this.tokenMetaCache.size > TOKEN_META_CACHE_MAX) {
+      const oldest = this.tokenMetaCache.keys().next().value;
+      if (oldest !== undefined) this.tokenMetaCache.delete(oldest);
+    }
+  }
+
+  /**
+   * Pure decoding of a block + receipts into normalized records (unit-testable).
+   *
+   * `tokenMeta` is the window-scoped token-metadata map from
+   * {@link getTokenMetaForWindow}; the one-off paths (ingestBlock, tests) may
+   * omit it and get one batched lookup for just this block. Either way the
+   * per-log loop below never awaits the repository.
+   */
   public async decodeBlock(
     block: RpcBlock,
     receipts: Map<string, RpcReceipt>,
+    tokenMeta?: ReadonlyMap<string, Token>,
   ): Promise<DecodedBlock> {
+    const tokenMetaByAddr = tokenMeta ?? (await this.getTokenMetaForWindow([receipts]));
     const ts = block.timestamp;
     const transactions: StoredTransaction[] = [];
     const logs: StoredLog[] = [];
@@ -793,7 +885,7 @@ export class CoreIndexer implements ILifecycle {
               const amount = decodeUint(log.data);
               decodedJson = JSON.stringify({ from: tFrom, to: tTo, value: amount });
               const tokenAddr = log.address.toLowerCase();
-              const meta = await this.tokens.get(tokenAddr);
+              const meta = tokenMetaByAddr.get(tokenAddr);
               const isMint = tFrom === ZERO_ADDRESS ? 1 : 0;
               const isBurn = tTo === ZERO_ADDRESS || tTo === DEAD_ADDRESS ? 1 : 0;
               tokenTransfers.push({
