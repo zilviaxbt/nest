@@ -236,8 +236,8 @@ CREATE TABLE IF NOT EXISTS transactions (
   error                 TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_number DESC, tx_index DESC);
-CREATE INDEX IF NOT EXISTS idx_tx_from_block ON transactions(from_addr, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_tx_to_block ON transactions(to_addr, block_number DESC);
+-- idx_tx_from_block / idx_tx_to_block removed 2026-08-15: zero production scans
+-- (address pages read address_stats/relationships). See schema-explorer.sql.
 -- Partial index for the receipt enricher (rows still missing gas/fee/status).
 CREATE INDEX IF NOT EXISTS idx_tx_unenriched ON transactions(block_number DESC)
   WHERE gas_used IS NULL;
@@ -280,9 +280,8 @@ CREATE TABLE IF NOT EXISTS token_transfers (
   is_burn       SMALLINT NOT NULL DEFAULT 0,
   PRIMARY KEY (tx_hash, log_index)
 );
-CREATE INDEX IF NOT EXISTS idx_tt_token_block ON token_transfers(token, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_tt_from_block ON token_transfers(from_addr, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_tt_to_block ON token_transfers(to_addr, block_number DESC);
+-- idx_tt_token_block / idx_tt_from_block / idx_tt_to_block removed 2026-08-15:
+-- zero production scans. See schema-explorer.sql.
 CREATE INDEX IF NOT EXISTS idx_tt_ts ON token_transfers(ts DESC);
 
 -- Materialized per-holder balances (incrementally maintained + one-time backfill).

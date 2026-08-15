@@ -330,8 +330,8 @@ export class Database {
         error                 TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_number DESC, tx_index DESC);
-      CREATE INDEX IF NOT EXISTS idx_tx_from_block ON transactions(from_addr, block_number DESC);
-      CREATE INDEX IF NOT EXISTS idx_tx_to_block ON transactions(to_addr, block_number DESC);
+      -- from/to_block address indexes removed 2026-08-15 (zero production scans;
+      -- address pages read the aggregated tables). See schema-explorer.sql.
       -- Partial index so the receipt enricher can find transactions still missing
       -- gas/fee/status (written NULL by the fast log-based path) without a full scan.
       CREATE INDEX IF NOT EXISTS idx_tx_unenriched ON transactions(block_number DESC)
@@ -380,9 +380,7 @@ export class Database {
         is_burn       INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (tx_hash, log_index)
       );
-      CREATE INDEX IF NOT EXISTS idx_tt_token_block ON token_transfers(token, block_number DESC);
-      CREATE INDEX IF NOT EXISTS idx_tt_from_block ON token_transfers(from_addr, block_number DESC);
-      CREATE INDEX IF NOT EXISTS idx_tt_to_block ON token_transfers(to_addr, block_number DESC);
+      -- token/from/to_block indexes removed 2026-08-15 (zero production scans).
       CREATE INDEX IF NOT EXISTS idx_tt_ts ON token_transfers(ts DESC);
 
       -- Materialized per-holder balances (sum(in) - sum(out), REAL/approximate to

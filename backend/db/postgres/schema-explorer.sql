@@ -69,8 +69,11 @@ CREATE TABLE IF NOT EXISTS transactions (
   error                 TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_number DESC, tx_index DESC);
-CREATE INDEX IF NOT EXISTS idx_tx_from_block ON transactions(from_addr, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_tx_to_block ON transactions(to_addr, block_number DESC);
+-- idx_tx_from_block / idx_tx_to_block removed 2026-08-15: zero scans across days
+-- of full production traffic (address pages read address_stats/relationships,
+-- never raw per-address scans). They cost ~20 GB of per-insert index writes and
+-- vacuum work for no reads. Dropped live via DROP INDEX CONCURRENTLY; recreate
+-- CONCURRENTLY if a raw address-scan feature ever ships.
 CREATE INDEX IF NOT EXISTS idx_tx_unenriched ON transactions(block_number DESC)
   WHERE gas_used IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tx_ts ON transactions(ts DESC);
@@ -122,9 +125,9 @@ CREATE TABLE IF NOT EXISTS token_transfers (
   is_burn       SMALLINT NOT NULL DEFAULT 0,
   PRIMARY KEY (tx_hash, log_index)
 );
-CREATE INDEX IF NOT EXISTS idx_tt_token_block ON token_transfers(token, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_tt_from_block ON token_transfers(from_addr, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_tt_to_block ON token_transfers(to_addr, block_number DESC);
+-- idx_tt_token_block / idx_tt_from_block / idx_tt_to_block removed 2026-08-15:
+-- zero scans in production (see the transactions note above) — ~31 GB of pure
+-- insert/vacuum tax on the second-largest table. Recreate CONCURRENTLY if needed.
 CREATE INDEX IF NOT EXISTS idx_tt_ts ON token_transfers(ts DESC);
 
 -- balance is NUMERIC, never DOUBLE PRECISION. It is a running total of raw
