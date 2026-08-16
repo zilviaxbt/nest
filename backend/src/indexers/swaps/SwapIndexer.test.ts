@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
 
-import type { ArchivedSwap } from "../../interfaces";
+import type { ArchivedSwap, IRepositories } from "../../interfaces";
 import type { DecodedEvent, Pair, Swap } from "../../types";
 import { SwapIndexer } from "./SwapIndexer";
+
+/**
+ * Minimal IRepositories over the given parts. `transaction` hands the SAME set
+ * back as the tx-bound repos (the P1 flush runs everything through it) — the
+ * per-part fakes therefore see exactly the calls the real tx-bound repos would.
+ */
+function txRepos(parts: { swaps?: unknown; pairs?: unknown; swapArchive?: unknown }): IRepositories {
+  const repos = {
+    ...parts,
+    transaction: async <T>(fn: (tx: IRepositories) => Promise<T>): Promise<T> =>
+      fn(repos as unknown as IRepositories),
+  };
+  return repos as unknown as IRepositories;
+}
 
 /**
  * Regression cover for the archived swap `side`.
@@ -62,18 +76,20 @@ async function archive(opts: {
         amountUsd: 1,
       }),
     } as never,
-    // The swaps repo must report which ids were genuinely new — the flush feeds
-    // rollups/archive only those, so a void fake would silence the whole batch.
-    { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) } as never,
-    { updateSqrtPrice: noop } as never,
-    { applyMany: noop } as never,
-    { applyMany: noop } as never,
-    { applyMany: noop } as never,
-    {
-      insertMany: async (rows: ArchivedSwap[]) => {
-        written.push(...rows);
+    txRepos({
+      // The swaps repo must report which ids were genuinely new — the flush
+      // feeds rollups/archive only those; a void fake would silence the batch.
+      swaps: { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) },
+      pairs: { updateSqrtPrice: noop },
+      swapArchive: {
+        insertMany: async (rows: ArchivedSwap[]) => {
+          written.push(...rows);
+        },
       },
-    } as never,
+    }),
+    { applyMany: noop } as never,
+    { applyMany: noop } as never,
+    { applyMany: noop } as never,
     undefined,
     { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
     opts.wrappedNative ?? WNATIVE,
@@ -90,12 +106,14 @@ function startable(wrappedNative: string): Promise<void> {
   return new SwapIndexer(
     { ensure: async () => pair(BASE, WNATIVE) } as never,
     {} as never,
-    { insertMany: noop } as never,
-    { updateSqrtPrice: noop } as never,
+    txRepos({
+      swaps: { insertMany: noop },
+      pairs: { updateSqrtPrice: noop },
+      swapArchive: { insertMany: noop },
+    }),
     { applyMany: noop } as never,
     { applyMany: noop } as never,
     { applyMany: noop } as never,
-    { insertMany: noop } as never,
     undefined,
     { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
     wrappedNative,
@@ -279,16 +297,18 @@ describe("SwapIndexer V3 sqrtPrice coalescing", () => {
       {
         valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
       } as never,
-      { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) } as never,
-      {
-        updateSqrtPrice: async (address: string, sqrtPriceX96: string, block: number, ts: number) => {
-          writes.push({ address, sqrtPriceX96, block, ts });
+      txRepos({
+        swaps: { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) },
+        pairs: {
+          updateSqrtPrice: async (address: string, sqrtPriceX96: string, block: number, ts: number) => {
+            writes.push({ address, sqrtPriceX96, block, ts });
+          },
         },
-      } as never,
+        swapArchive: { insertMany: noop },
+      }),
       { applyMany: noop } as never,
       { applyMany: noop } as never,
       { applyMany: noop } as never,
-      { insertMany: noop } as never,
       undefined,
       { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
       WNATIVE,
@@ -384,21 +404,23 @@ describe("SwapIndexer flush double-count guard", () => {
       {
         valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
       } as never,
-      {
-        // Honors the real contract: only ids the PK did not already hold come
-        // back, and a re-sent id is silently dropped (INSERT OR IGNORE /
-        // ON CONFLICT DO NOTHING).
-        insertMany: async (rows: Swap[]) => {
-          const fresh = rows.filter((r) => !existing.has(r.id));
-          for (const r of fresh) existing.add(r.id);
-          return fresh.map((r) => r.id);
+      txRepos({
+        swaps: {
+          // Honors the real contract: only ids the PK did not already hold come
+          // back, and a re-sent id is silently dropped (INSERT OR IGNORE /
+          // ON CONFLICT DO NOTHING).
+          insertMany: async (rows: Swap[]) => {
+            const fresh = rows.filter((r) => !existing.has(r.id));
+            for (const r of fresh) existing.add(r.id);
+            return fresh.map((r) => r.id);
+          },
         },
-      } as never,
-      { updateSqrtPrice: noop } as never,
+        pairs: { updateSqrtPrice: noop },
+        swapArchive: { insertMany: async (rows: ArchivedSwap[]) => void archived.push(...rows) },
+      }),
       { applyMany: async (b: Swap[]) => void candleBatches.push(b) } as never,
       { applyMany: async (b: Swap[]) => void volumeBatches.push(b) } as never,
       { applyMany: async (b: Swap[]) => void traderBatches.push(b) } as never,
-      { insertMany: async (rows: ArchivedSwap[]) => void archived.push(...rows) } as never,
       { recordSwapsIngested: (n: number) => void ingestedCounts.push(n) } as never,
       { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
       WNATIVE,
@@ -479,21 +501,23 @@ describe("SwapIndexer flush failure retention", () => {
       {
         valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
       } as never,
-      {
-        insertMany: async (rows: Swap[]) => {
-          if (remainingFailures > 0) {
-            remainingFailures--;
-            throw new Error("connection reset");
-          }
-          inserted.push(rows.map((r) => r.id));
-          return rows.map((r) => r.id);
+      txRepos({
+        swaps: {
+          insertMany: async (rows: Swap[]) => {
+            if (remainingFailures > 0) {
+              remainingFailures--;
+              throw new Error("connection reset");
+            }
+            inserted.push(rows.map((r) => r.id));
+            return rows.map((r) => r.id);
+          },
         },
-      } as never,
-      { updateSqrtPrice: noop } as never,
+        pairs: { updateSqrtPrice: noop },
+        swapArchive: { insertMany: async () => [] },
+      }),
       { applyMany: noop } as never,
       { applyMany: noop } as never,
       { applyMany: async (b: Swap[]) => void traderBatches.push(b) } as never,
-      { insertMany: async () => [] } as never,
       undefined,
       { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
       WNATIVE,
@@ -554,5 +578,152 @@ describe("SwapIndexer flush failure retention", () => {
 
     await h.indexer.flush();
     expect(h.inserted).toEqual([["100-0"]]);
+  });
+});
+
+/**
+ * The P1 single-transaction flush: insert + candle/volume/trader rollups +
+ * archive commit as ONE unit. Before, each was its own transaction, so a crash
+ * (or plain write failure) between them left a swap inserted but only partially
+ * rolled up — an under-count nothing could see or repair. Now a rollup failure
+ * rolls the insert back with it and the restored batch replays WHOLE.
+ */
+describe("SwapIndexer single-transaction flush", () => {
+  /**
+   * A transactional repo fake: writes land in staging buffers and only COMMIT
+   * into the durable arrays when the transaction fn resolves — the same
+   * visibility rules the real BEGIN/COMMIT/ROLLBACK repos give the flush.
+   */
+  function atomicHarness(opts: { failTraderTimes?: number } = {}) {
+    let failTraderTimes = opts.failTraderTimes ?? 0;
+    const committedSwaps: string[] = [];
+    const committedArchive: ArchivedSwap[] = [];
+    const committedTrader: string[][] = [];
+    const events: string[] = [];
+    const noop = async () => {};
+
+    let stagedSwaps: string[] = [];
+    let stagedArchive: ArchivedSwap[] = [];
+    let stagedTrader: string[][] = [];
+
+    const repos = {
+      pairs: { updateSqrtPrice: noop },
+      swaps: {
+        // Real PK semantics against COMMITTED state only: a rolled-back insert
+        // leaves no trace, so the retry reports the same ids as new again.
+        insertMany: async (rows: Swap[]) => {
+          const fresh = rows.filter(
+            (r) => !committedSwaps.includes(r.id) && !stagedSwaps.includes(r.id),
+          );
+          stagedSwaps.push(...fresh.map((r) => r.id));
+          events.push(`insert:${fresh.map((r) => r.id).join(",")}`);
+          return fresh.map((r) => r.id);
+        },
+      },
+      swapArchive: {
+        insertMany: async (rows: ArchivedSwap[]) => {
+          stagedArchive.push(...rows);
+          return [];
+        },
+      },
+      transaction: async <T>(fn: (tx: IRepositories) => Promise<T>): Promise<T> => {
+        stagedSwaps = [];
+        stagedArchive = [];
+        stagedTrader = [];
+        events.push("begin");
+        try {
+          const out = await fn(repos as unknown as IRepositories);
+          committedSwaps.push(...stagedSwaps);
+          committedArchive.push(...stagedArchive);
+          committedTrader.push(...stagedTrader);
+          events.push("commit");
+          return out;
+        } catch (err) {
+          events.push("rollback");
+          throw err;
+        }
+      },
+    };
+
+    const traderRollup = {
+      applyMany: async (b: Swap[]) => {
+        if (failTraderTimes > 0) {
+          failTraderTimes--;
+          throw new Error("rollup write failed");
+        }
+        stagedTrader.push(b.map((s) => s.id));
+      },
+    };
+
+    const indexer = new SwapIndexer(
+      { ensure: async () => pair(BASE, WNATIVE) } as never,
+      {
+        valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
+      } as never,
+      repos as unknown as IRepositories,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      traderRollup as never,
+      undefined,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+    );
+    return { indexer, committedSwaps, committedArchive, committedTrader, events };
+  }
+
+  /** A V2 buy at a distinct log position (id is `${block}-${logIndex}`). */
+  function buyAt(block: number, logIndex: number): DecodedEvent {
+    return {
+      abi: "UniswapV2Pair",
+      contract: POOL,
+      block,
+      ts: 1_700_000_000,
+      txHash: "0xtx",
+      logIndex,
+      args: { amount0In: 0n, amount1In: 10n, amount0Out: 100n, amount1Out: 0n, to: TRADER },
+    } as unknown as DecodedEvent;
+  }
+
+  it("a rollup failure rolls back the swap insert — no partial flush survives", async () => {
+    const h = atomicHarness({ failTraderTimes: 1 });
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await h.indexer.handleEvent(buyAt(100, 1));
+
+    await expect(h.indexer.flush()).rejects.toThrow("rollup write failed");
+
+    // The insert DID run inside the transaction — and none of it is visible:
+    // the failed rollup took the swap rows down with it.
+    expect(h.events).toContain("insert:100-0,100-1");
+    expect(h.events).toContain("rollback");
+    expect(h.events).not.toContain("commit");
+    expect(h.committedSwaps).toEqual([]);
+    expect(h.committedArchive).toEqual([]);
+    expect(h.committedTrader).toEqual([]);
+  });
+
+  it("the retry after a rolled-back flush lands insert AND rollups exactly once", async () => {
+    const h = atomicHarness({ failTraderTimes: 1 });
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await expect(h.indexer.flush()).rejects.toThrow("rollup write failed");
+
+    await h.indexer.flush();
+
+    // Whole batch replayed — the rollback means the retry's insert reports the
+    // id as new again, so the rollups see it exactly once overall.
+    expect(h.committedSwaps).toEqual(["100-0"]);
+    expect(h.committedTrader).toEqual([["100-0"]]);
+    expect(h.events.filter((e) => e === "commit")).toHaveLength(1);
+  });
+
+  it("runs the whole flush in exactly one transaction on the happy path", async () => {
+    const h = atomicHarness();
+    await h.indexer.handleEvent(buyAt(100, 0));
+    await h.indexer.handleEvent(buyAt(100, 1));
+    await h.indexer.flush();
+
+    expect(h.events).toEqual(["begin", "insert:100-0,100-1", "commit"]);
+    expect(h.committedSwaps).toEqual(["100-0", "100-1"]);
+    // The archive write rode the same transaction.
+    expect(h.committedArchive.map((a) => a.logIndex)).toEqual([0, 1]);
   });
 });

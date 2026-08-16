@@ -4,9 +4,7 @@ import type {
   ILifecycle,
   ILogger,
   IMetrics,
-  IPairRepository,
-  ISwapArchiveRepository,
-  ISwapRepository,
+  IRepositories,
 } from "../../interfaces";
 import type { CandleRollupService } from "../../services/CandleRollupService";
 import type { TraderRollupService } from "../../services/TraderRollupService";
@@ -49,7 +47,10 @@ interface PendingSqrtPrice {
 
 /**
  * SwapIndexer — records every trade and its computed value, for both Uniswap V2
- * and V3 pools. Buffers swaps per log batch and flushes in one transaction.
+ * and V3 pools. Buffers swaps per log batch and flushes the insert plus all
+ * four derived writes (candles, hourly volume, trader stats, archive) as ONE
+ * transaction — a rollup failure rolls the swap insert back with it, so a
+ * flush either lands whole or leaves nothing behind.
  */
 export class SwapIndexer implements IEventHandler, ILifecycle {
   public readonly name = "SwapIndexer";
@@ -62,12 +63,15 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   constructor(
     private readonly pairService: PairService,
     private readonly priceService: PriceService,
-    private readonly swaps: ISwapRepository,
-    private readonly pairs: IPairRepository,
+    /**
+     * The full DEX repository set, not individual repos: flush needs the
+     * `transaction` seam so the swap insert and every rollup land on one
+     * connection/commit (mirrors CoreIndexer.commitWindow over the explorer set).
+     */
+    private readonly repos: IRepositories,
     private readonly candleRollup: CandleRollupService,
     private readonly volumeRollup: VolumeRollupService,
     private readonly traderRollup: TraderRollupService,
-    private readonly swapArchive: ISwapArchiveRepository,
     private readonly metrics: IMetrics | undefined,
     logger: ILogger,
     // Trails `logger` so existing wiring keeps compiling; without it every pool
@@ -158,7 +162,7 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       this.pendingSqrtPrice.clear();
       try {
         await mapWithConcurrency(prices, FLUSH_CONCURRENCY, ([address, p]) =>
-          this.pairs.updateSqrtPrice(address, p.sqrtPriceX96, p.block, p.ts),
+          this.repos.pairs.updateSqrtPrice(address, p.sqrtPriceX96, p.block, p.ts),
         );
       } catch (err) {
         // Put the batch back (latest-wins against anything buffered since) so
@@ -182,31 +186,40 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     this.pending = [];
     try {
       const batch = pending.map((p) => p.swap);
-      // The insert reports which rows were genuinely NEW (the swaps PK dedupes
-      // re-ingested rows), and only those feed the rollups: candle/hourly/trader
-      // rollups are additive upserts, so re-applying a swap that already exists —
-      // a GapReplayer range overlapping ingested blocks, or a crash-replayed live
+      // ONE transaction for the insert + all four derived writes. The insert
+      // reports which rows were genuinely NEW (the swaps PK dedupes re-ingested
+      // rows), and only those feed the rollups: candle/hourly/trader rollups
+      // are additive upserts, so re-applying a swap that already exists — a
+      // GapReplayer range overlapping ingested blocks, or a crash-replayed live
       // window — would double-count its volume forever. A swap already present
-      // has, by construction, already been rolled up. (The residual crash window
-      // flips direction: dying between insert and rollup now UNDER-counts that
-      // one batch on replay, where dying after the rollups used to DOUBLE-count
-      // it — the bounded, non-compounding failure of the two.)
-      const insertedIds = new Set(await this.swaps.insertMany(batch));
-      if (insertedIds.size === 0) return;
-      const fresh = pending.filter((p) => insertedIds.has(p.swap.id));
-      const freshSwaps = fresh.map((p) => p.swap);
-      await this.candleRollup.applyMany(freshSwaps);
-      await this.volumeRollup.applyMany(freshSwaps);
-      await this.traderRollup.applyMany(freshSwaps);
-      await this.swapArchive.insertMany(this.toArchive(fresh));
-      this.metrics?.recordSwapsIngested?.(freshSwaps.length);
+      // has, by construction, already been rolled up — which is exactly what
+      // the atomic commit guarantees: swap row and rollups exist together or
+      // not at all. (Pre-P1 these were five separate transactions; a crash
+      // between them left a swap inserted but under-rolled-up. That partial
+      // window is gone — a rollup failure now rolls the insert back too, and
+      // the restored batch replays whole.)
+      let freshCount = 0;
+      await this.repos.transaction(async (tx) => {
+        const insertedIds = new Set(await tx.swaps.insertMany(batch));
+        if (insertedIds.size === 0) return;
+        const fresh = pending.filter((p) => insertedIds.has(p.swap.id));
+        const freshSwaps = fresh.map((p) => p.swap);
+        await this.candleRollup.applyMany(freshSwaps, tx.candles);
+        await this.volumeRollup.applyMany(freshSwaps, tx.pairHourly);
+        await this.traderRollup.applyMany(freshSwaps, tx.traderStats);
+        await tx.swapArchive.insertMany(this.toArchive(fresh));
+        freshCount = freshSwaps.length;
+      });
+      if (freshCount > 0) this.metrics?.recordSwapsIngested?.(freshCount);
     } catch (err) {
       // Restore the batch ahead of anything buffered mid-failure, so the
       // caller's retry re-flushes it in order. Clearing before the insert used
       // to DROP the whole batch on failure while the poller's watermark moved
-      // on — silent data loss. Re-flushing after a partial failure is safe:
-      // the insert dedupes on the swaps PK and only fresh rows feed the
-      // rollups (worst case is the documented bounded under-count).
+      // on — silent data loss. Re-flushing is safe AND complete: the failed
+      // transaction rolled everything back (insert included), so the retry
+      // re-inserts and re-rolls-up the whole batch; against data that DID land
+      // earlier, the insert dedupes on the swaps PK and only fresh rows feed
+      // the rollups.
       this.pending = pending.concat(this.pending);
       throw err;
     }

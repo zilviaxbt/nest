@@ -89,6 +89,14 @@ CREATE TABLE IF NOT EXISTS meta (
   value  TEXT NOT NULL
 );
 
+-- DEX indexer bookkeeping (watermarks / backfill flags) — the durable home of
+-- the DEX `meta` keys once DEX_DB_BACKEND=postgres (see schema-dex.sql, the
+-- authoritative copy applied by the app on boot).
+CREATE TABLE IF NOT EXISTS dex_meta (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS candles (
   pair          TEXT NOT NULL,
   interval_sec  INTEGER NOT NULL,

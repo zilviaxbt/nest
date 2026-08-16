@@ -4,7 +4,11 @@ import type { CandleBucketDelta, PairHourlyDelta } from "../../interfaces";
 import { makeEnv } from "../../test/kit";
 import type { PgExecutor } from "../PgDatabase";
 import type { Swap } from "../../types";
-import { createPgDexRepositories } from "./PgDexRepositories";
+import {
+  createPgDexRepositories,
+  migrateDexMetaToPg,
+  DEX_META_MIGRATED_KEY,
+} from "./PgDexRepositories";
 
 /**
  * Characterization of the batched Postgres write paths. No Postgres runs here:
@@ -33,8 +37,8 @@ function fakeRepos() {
     exec,
     withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec),
   };
-  // A real in-memory SQLite database backs `meta` only; every Pg statement
-  // lands in `statements`.
+  // The in-memory SQLite database is the migration source / rollback target
+  // only; every Pg statement (meta included, post-P1) lands in `statements`.
   const repos = createPgDexRepositories(pg as never, makeEnv().db);
   return { statements, repos };
 }
@@ -457,5 +461,213 @@ describe("PgSwapArchiveRepository.insertMany", () => {
     expect(await repos.swapArchive.insertMany([archived("0xa", 0), archived("0xb", 3)])).toEqual([
       { txHash: "0xb", logIndex: 3 },
     ]);
+  });
+});
+
+describe("PgDexMetaRepository (dex_meta)", () => {
+  it("reads and upserts against dex_meta, never the explorer's meta table", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.meta.get("lastProcessedBlock");
+    await repos.meta.set("lastProcessedBlock", "123");
+
+    expect(statements[0].text).toContain("SELECT value FROM dex_meta WHERE key=$1");
+    expect(statements[0].params).toEqual(["lastProcessedBlock"]);
+    expect(statements[1].text).toContain("INSERT INTO dex_meta");
+    expect(statements[1].text).toContain("ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+    expect(statements[1].params).toEqual(["lastProcessedBlock", "123"]);
+    for (const s of statements) expect(s.text).not.toMatch(/FROM meta\b|INTO meta\b/);
+  });
+
+  it("getNumber parses the stored string and drops non-numeric junk", async () => {
+    const { repos } = fakeReposWithRows([{ value: "42" }]);
+    expect(await repos.meta.getNumber("lastProcessedBlock")).toBe(42);
+
+    const { repos: junk } = fakeReposWithRows([{ value: "not-a-number" }]);
+    expect(await junk.meta.getNumber("lastProcessedBlock")).toBeUndefined();
+  });
+
+  it("setNumber round-trips through set as a string", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.meta.setNumber("backfillFloorReached", 777);
+    expect(statements[0].params).toEqual(["backfillFloorReached", "777"]);
+  });
+});
+
+/**
+ * A fake Pg whose dex_meta actually stores rows, so the migration's marker
+ * check, bulk copy and idempotency can be exercised end to end without a
+ * server. Multi-row INSERTs (bulkInsert) carry params as [k1,v1,k2,v2,…].
+ */
+function fakePgWithMetaStore(existing: Record<string, string> = {}) {
+  const store = new Map(Object.entries(existing));
+  let inserts = 0;
+  let transactions = 0;
+  const exec: PgExecutor = {
+    query: async <T>(text: string, params?: readonly unknown[]) => {
+      const p = [...(params ?? [])];
+      if (text.includes("SELECT value FROM dex_meta")) {
+        const v = store.get(String(p[0]));
+        return {
+          rows: (v === undefined ? [] : [{ value: v }]) as T[],
+          rowCount: v === undefined ? 0 : 1,
+        };
+      }
+      if (text.includes("INSERT INTO dex_meta")) {
+        inserts++;
+        for (let i = 0; i + 1 < p.length; i += 2) store.set(String(p[i]), String(p[i + 1]));
+        return { rows: [] as T[], rowCount: p.length / 2 };
+      }
+      return { rows: [] as T[], rowCount: 0 };
+    },
+  };
+  const pg = {
+    exec,
+    query: async (text: string, params?: readonly unknown[]) => (await exec.query(text, params)).rows,
+    withTransaction: async (fn: (e: PgExecutor) => Promise<unknown>) => {
+      transactions++;
+      return fn(exec);
+    },
+  };
+  return {
+    pg,
+    store,
+    get inserts() {
+      return inserts;
+    },
+    get transactions() {
+      return transactions;
+    },
+  };
+}
+
+describe("migrateDexMetaToPg", () => {
+  it("copies every SQLite meta row into dex_meta and stamps the marker, in one transaction", async () => {
+    const env = makeEnv();
+    await env.repos.meta.set("lastProcessedBlock", "12345");
+    await env.repos.meta.set("candlesBackfilledFromSwapsV2", "1");
+    const fake = fakePgWithMetaStore();
+
+    const copied = await migrateDexMetaToPg(fake.pg as never, env.db, env.logger);
+
+    expect(copied).toBe(2);
+    expect(fake.store.get("lastProcessedBlock")).toBe("12345");
+    expect(fake.store.get("candlesBackfilledFromSwapsV2")).toBe("1");
+    // Marker written INSIDE the same transaction as the rows — all or nothing.
+    expect(fake.store.has(DEX_META_MIGRATED_KEY)).toBe(true);
+    expect(fake.transactions).toBe(1);
+  });
+
+  it("is idempotent: a second boot sees the marker and copies nothing", async () => {
+    const env = makeEnv();
+    await env.repos.meta.set("lastProcessedBlock", "12345");
+    const fake = fakePgWithMetaStore();
+
+    expect(await migrateDexMetaToPg(fake.pg as never, env.db, env.logger)).toBe(1);
+    const insertsAfterFirst = fake.inserts;
+
+    // The PG watermark has since advanced past the SQLite copy…
+    fake.store.set("lastProcessedBlock", "99999");
+    // …and the re-run must not clobber it back.
+    expect(await migrateDexMetaToPg(fake.pg as never, env.db, env.logger)).toBeNull();
+    expect(fake.inserts).toBe(insertsAfterFirst);
+    expect(fake.store.get("lastProcessedBlock")).toBe("99999");
+  });
+
+  it("skips (marker only) when the marker predates this boot entirely", async () => {
+    const env = makeEnv();
+    await env.repos.meta.set("lastProcessedBlock", "12345");
+    const fake = fakePgWithMetaStore({ [DEX_META_MIGRATED_KEY]: "2026-08-01T00:00:00.000Z" });
+
+    expect(await migrateDexMetaToPg(fake.pg as never, env.db, env.logger)).toBeNull();
+    expect(fake.inserts).toBe(0);
+    expect(fake.store.has("lastProcessedBlock")).toBe(false);
+  });
+
+  it("leaves the SQLite meta table untouched (the rollback story)", async () => {
+    const env = makeEnv();
+    await env.repos.meta.set("lastProcessedBlock", "12345");
+    const fake = fakePgWithMetaStore();
+
+    await migrateDexMetaToPg(fake.pg as never, env.db, env.logger);
+
+    // Still exactly the seeded row — the migration is read-only on SQLite, so
+    // flipping DEX_META_BACKEND back to "sqlite" resumes from this state.
+    expect(await env.repos.meta.get("lastProcessedBlock")).toBe("12345");
+    expect(await env.repos.meta.get(DEX_META_MIGRATED_KEY)).toBeUndefined();
+  });
+});
+
+describe("IRepositories.transaction (Pg)", () => {
+  /** Statement-capturing pg that counts how many real transactions open. */
+  function countingPg() {
+    const statements: string[] = [];
+    let transactions = 0;
+    const exec: PgExecutor = {
+      query: async <T>(text: string) => {
+        statements.push(text);
+        return { rows: [] as T[], rowCount: 0 };
+      },
+    };
+    const pg = {
+      exec,
+      withTransaction: async (fn: (e: PgExecutor) => Promise<unknown>) => {
+        transactions++;
+        return fn(exec);
+      },
+    };
+    return {
+      pg,
+      statements,
+      get transactions() {
+        return transactions;
+      },
+    };
+  }
+
+  it("runs the whole five-write flush shape on ONE transaction — no nested BEGIN", async () => {
+    const fake = countingPg();
+    const repos = createPgDexRepositories(fake.pg as never, makeEnv().db);
+
+    await repos.transaction(async (tx) => {
+      await tx.swaps.insertMany([swapRow("1-0")]);
+      await tx.candles.touchMany([
+        { pair: "0xp", intervalSec: 60, time: 0, open: 1, high: 1, low: 1, close: 1, volume: 1 },
+      ]);
+      await tx.pairHourly.touchMany([
+        { pair: "0xp", hour: 0, volumeUsd: 1, volumeNative: 1, txCount: 1, priceOpen: 1, priceClose: 1 },
+      ]);
+      await tx.traderStats.applyMany([delta({})]);
+      await tx.swapArchive.insertMany([
+        {
+          txHash: "0xa",
+          logIndex: 0,
+          pair: "0xp",
+          trader: "0xt",
+          side: "buy",
+          amountUsd: 1,
+          amountNative: 1,
+          priceUsd: 1,
+          ts: 1,
+          block: 1,
+        },
+      ]);
+      // The watermark CAN ride the same client too (the seam LogPoller would
+      // need if the watermark ever joins the flush transaction).
+      await tx.meta.setNumber("lastProcessedBlock", 1);
+    });
+
+    // Pre-P1 this shape opened FIVE transactions (each repo call its own).
+    expect(fake.transactions).toBe(1);
+    expect(fake.statements).toHaveLength(6);
+  });
+
+  it("standalone repo calls still open their own per-call transaction", async () => {
+    const fake = countingPg();
+    const repos = createPgDexRepositories(fake.pg as never, makeEnv().db);
+
+    await repos.swaps.insertMany([swapRow("1-0")]);
+    await repos.traderStats.applyMany([delta({})]);
+
+    expect(fake.transactions).toBe(2);
   });
 });

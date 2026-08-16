@@ -69,7 +69,12 @@ function makePoller(
     opts.dispatcher ?? { register: () => {}, dispatch: async () => {}, flush: async () => {} },
     (opts.pairService ?? {}) as PairService, // never reached with the null decoder
     opts.meta ??
-      { get: () => undefined, set: () => {}, getNumber: () => undefined, setNumber: () => {} },
+      {
+        get: async () => undefined,
+        set: async () => {},
+        getNumber: async () => undefined,
+        setNumber: async () => {},
+      },
     // Gap ledger — only the skip-ahead tests below exercise it.
     opts.gaps ??
       {
@@ -92,10 +97,10 @@ function makePoller(
 function recordingMeta(initial: Record<string, number>, events: string[]): IMetaRepository {
   const store = new Map(Object.entries(initial));
   return {
-    get: () => undefined,
-    set: () => {},
-    getNumber: (key) => store.get(key),
-    setNumber: (key, value) => {
+    get: async () => undefined,
+    set: async () => {},
+    getNumber: async (key) => store.get(key),
+    setNumber: async (key, value) => {
       store.set(key, value);
       events.push(`meta:${key}=${value}`);
     },
@@ -275,12 +280,12 @@ describe("LogPoller watermark vs flush failure", () => {
       watermarkResolve = resolve;
     });
     const meta: IMetaRepository = {
-      get: () => undefined,
-      set: () => {},
+      get: async () => undefined,
+      set: async () => {},
       // Backfill floor already at target: keeps backfillLoop out of the test so
       // every dispatch/flush observed below belongs to the LIVE window.
-      getNumber: (key) => (key === META_DEX_BACKFILL_FLOOR ? 0 : undefined),
-      setNumber: (key, value) => {
+      getNumber: async (key) => (key === META_DEX_BACKFILL_FLOOR ? 0 : undefined),
+      setNumber: async (key, value) => {
         events.push(`meta:${key}=${value}`);
         if (key === META_DEX_LAST_BLOCK) watermarkResolve();
       },
@@ -338,5 +343,84 @@ describe("LogPoller watermark vs flush failure", () => {
     expect(okAt).toBeGreaterThan(failAt);
     expect(writes).toEqual([`meta:${META_DEX_LAST_BLOCK}=99`]);
     expect(events.indexOf(writes[0])).toBeGreaterThan(okAt);
+  });
+
+  /**
+   * New failure mode with Postgres-backed meta: the watermark WRITE itself can
+   * fail after a successful flush. The cursor must stay put so the window is
+   * re-processed (the swaps PK + fresh-only rollup feed dedupe the replay) and
+   * the watermark lands on the retry — a crash here causes a replay, never a
+   * skip.
+   */
+  it("re-processes the window when the watermark write fails; the retry lands it", async () => {
+    const events: string[] = [];
+    let watermarkResolve!: () => void;
+    const watermarkWritten = new Promise<void>((resolve) => {
+      watermarkResolve = resolve;
+    });
+    let liveWrites = 0;
+    const meta: IMetaRepository = {
+      get: async () => undefined,
+      set: async () => {},
+      // Backfill floor already at target — same isolation as the test above.
+      getNumber: async (key) => (key === META_DEX_BACKFILL_FLOOR ? 0 : undefined),
+      setNumber: async (key, value) => {
+        if (key !== META_DEX_LAST_BLOCK) return;
+        liveWrites++;
+        if (liveWrites === 1) {
+          events.push("meta:fail");
+          throw new Error("pg connection lost");
+        }
+        events.push(`meta:${key}=${value}`);
+        watermarkResolve();
+      },
+    };
+    let flushes = 0;
+    const dispatcher = {
+      register: () => {},
+      dispatch: async () => {},
+      flush: async () => {
+        flushes++;
+        events.push("flush:ok");
+      },
+    };
+    const log: Log = {
+      blockNumber: 5,
+      index: 0,
+      address: "0xpool",
+      topics: ["0xdeadbeef"],
+      data: "0x",
+      transactionHash: "0xtx",
+    } as unknown as Log;
+    const poller = makePoller(
+      makeClient(async () => [log], async () => 102),
+      {
+        meta,
+        decode: () => ({
+          event: "Swap",
+          contract: "0xpool",
+          block: 5,
+          txHash: "0xtx",
+          logIndex: 0,
+          abi: "UniswapV2Pair",
+          args: {},
+        }),
+        dispatcher,
+        pairService: { ensureMany: async () => {} },
+      },
+    );
+
+    await poller.start();
+    await watermarkWritten;
+    await poller.stop();
+
+    // The window was flushed, the watermark write failed, and the SAME window
+    // was flushed again before the watermark finally landed at its end block.
+    const writes = events.filter((e) => e.startsWith(`meta:${META_DEX_LAST_BLOCK}=`));
+    expect(writes[0]).toBe(`meta:${META_DEX_LAST_BLOCK}=99`);
+    expect(flushes).toBeGreaterThanOrEqual(2);
+    const failAt = events.indexOf("meta:fail");
+    expect(failAt).toBeGreaterThan(events.indexOf("flush:ok"));
+    expect(events.indexOf(writes[0])).toBeGreaterThan(failAt);
   });
 });

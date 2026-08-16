@@ -32,7 +32,7 @@ export class TraderBackfiller implements ILifecycle {
   }
 
   public async start(): Promise<void> {
-    if (this.meta.get(META_TRADER_STATS_BACKFILLED) === "1") {
+    if ((await this.meta.get(META_TRADER_STATS_BACKFILLED)) === "1") {
       this.tracker?.markComplete("trader-stats");
       this.logger.info("Skipped — trader stats already backfilled from swaps");
       return;
@@ -133,7 +133,7 @@ export class TraderBackfiller implements ILifecycle {
         await new Promise((r) => setImmediate(r));
       }
 
-      this.meta.set(META_TRADER_STATS_BACKFILLED, "1");
+      await this.meta.set(META_TRADER_STATS_BACKFILLED, "1");
       this.tracker?.complete("trader-stats", `${deltas.toLocaleString()} trader rows`);
       this.logger.info("Trader stats backfill complete", { pairs: pairAddrs.length, deltas });
     } catch (err) {

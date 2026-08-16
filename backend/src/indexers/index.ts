@@ -74,12 +74,11 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
     new SwapIndexer(
       pairService,
       priceService,
-      repositories.swaps,
-      repositories.pairs,
+      // The whole set — flush runs insert + rollups through repositories.transaction.
+      repositories,
       candleRollup,
       volumeRollup,
       traderRollup,
-      repositories.swapArchive,
       metrics,
       logger,
       wrappedNative,

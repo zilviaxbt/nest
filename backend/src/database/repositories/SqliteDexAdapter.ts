@@ -8,12 +8,15 @@ import { createSyncDexRepositories, type SyncDexRepositories } from "./index";
  * and resolves — the DB work is still synchronous, so this adds no real latency;
  * it only lets the same consumers run against either SQLite or Postgres.
  *
- * This is the rollback-safe default (`DEX_DB_BACKEND=sqlite`). `meta` stays
- * synchronous (indexer watermarks / backfill flags on the hot path).
+ * This is the rollback-safe default (`DEX_DB_BACKEND=sqlite`). `meta` maps onto
+ * the shared SQLite `meta` table (async-shaped, sync underneath). `transaction`
+ * batches the adapter's writes under one BEGIN/COMMIT — same mechanics as the
+ * explorer's SQLite adapter.
  */
 export function createSqliteDexAdapter(database: Database): IRepositories {
   const sync: SyncDexRepositories = createSyncDexRepositories(database);
-  return {
+  const db = database.db;
+  const adapter: IRepositories = {
     tokens: {
       upsert: async (t) => {
         sync.tokens.upsert(t);
@@ -147,7 +150,27 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       list: async (limit) => sync.launches.list(limit),
       count: async () => sync.launches.count(),
     },
-    // Synchronous, shared with the explorer SQLite adapter.
+    // Shared SQLite `meta` table (also the explorer-on-SQLite watermark store).
     meta: sync.meta,
+    transaction: async <T>(fn: (tx: IRepositories) => Promise<T>): Promise<T> => {
+      // Manual BEGIN/COMMIT (not db.transaction, which requires a sync fn). The
+      // adapter's writes run synchronously during fn's microtask chain, so no
+      // other macrotask (e.g. the poller) interleaves before COMMIT. Nested
+      // per-repo db.transaction() calls (insertManyTx, touchManyTx, …) detect
+      // the open transaction and use a SAVEPOINT, so batching still collapses a
+      // flush into one write lock. The same adapter is handed back as `tx`: on
+      // one SQLite connection everything already shares the open transaction.
+      const alreadyOpen = db.inTransaction;
+      if (!alreadyOpen) db.exec("BEGIN");
+      try {
+        const out = await fn(adapter);
+        if (!alreadyOpen) db.exec("COMMIT");
+        return out;
+      } catch (err) {
+        if (!alreadyOpen && db.inTransaction) db.exec("ROLLBACK");
+        throw err;
+      }
+    },
   };
+  return adapter;
 }

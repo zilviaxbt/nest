@@ -9,9 +9,22 @@
 --
 -- Type mapping (SQLite -> Postgres): TEXT->TEXT, block/ts/count INTEGER->BIGINT,
 -- log_index/decimals/interval_sec INTEGER->INTEGER, REAL->DOUBLE PRECISION,
--- uint256 amounts->TEXT (parsed in app). The DEX `meta` watermarks stay on
--- SQLite (see IRepositories module doc), so there is no `meta` table here.
+-- uint256 amounts->TEXT (parsed in app). DEX watermarks/flags live in `dex_meta`
+-- below (named to avoid colliding with the explorer's `meta` when both schemas
+-- share one database).
 -- =============================================================================
+
+-- DEX indexer bookkeeping: LogPoller watermarks, backfill flags, archive floor.
+-- Moved here from the SQLite `meta` table so a watermark commits into the SAME
+-- WAL stream as the swap data it attests to: with synchronous_commit=off a
+-- crash can only lose a WAL *suffix*, so it can never keep a watermark whose
+-- data vanished (the durability inversion the SQLite split allowed). Seeded
+-- once from SQLite on indexer boot (see migrateDexMetaToPg; marker key
+-- `dex_meta:migrated`).
+CREATE TABLE IF NOT EXISTS dex_meta (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS tokens (
   address           TEXT PRIMARY KEY,

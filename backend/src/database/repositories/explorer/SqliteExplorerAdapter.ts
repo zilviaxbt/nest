@@ -10,9 +10,10 @@ import type { IExplorerMeta, IExplorerRepositories } from "./IExplorerRepositori
  * real latency; it only lets the same consumers run against either SQLite or
  * Postgres. This is the rollback-safe default (`EXPLORER_DB_BACKEND=sqlite`).
  *
- * Explorer watermarks stay in the shared SQLite `meta` table (via the DEX
- * {@link IMetaRepository}), so switching to this adapter preserves existing
- * indexer progress.
+ * Explorer watermarks stay in the shared SQLite `meta` table (the caller passes
+ * an {@link IMetaRepository} over it — a dedicated SQLite-backed one, NOT the
+ * DEX repo set's meta, which is Postgres-backed on DEX_DB_BACKEND=postgres), so
+ * switching to this adapter preserves existing indexer progress.
  */
 class SqliteExplorerMeta implements IExplorerMeta {
   constructor(private readonly meta: IMetaRepository) {}
@@ -20,13 +21,13 @@ class SqliteExplorerMeta implements IExplorerMeta {
     return this.meta.get(key);
   }
   public async set(key: string, value: string): Promise<void> {
-    this.meta.set(key, value);
+    await this.meta.set(key, value);
   }
   public async getNumber(key: string): Promise<number | undefined> {
     return this.meta.getNumber(key);
   }
   public async setNumber(key: string, value: number): Promise<void> {
-    this.meta.setNumber(key, value);
+    await this.meta.setNumber(key, value);
   }
 }
 

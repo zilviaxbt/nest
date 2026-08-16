@@ -21,7 +21,7 @@ export async function dexLiveLagBlocks(
   client: IChainClient,
   meta: IMetaRepository,
 ): Promise<number | null> {
-  const last = meta.getNumber(META_DEX_LAST_BLOCK);
+  const last = await meta.getNumber(META_DEX_LAST_BLOCK);
   if (last === undefined) return null;
   const head = await client.getBlockNumber();
   return Math.max(0, head - last);
@@ -61,12 +61,12 @@ export async function waitWhileDexLiveLagHigh(
 }
 
 /** True when LogPoller history has reached (or passed) the target floor. */
-export function isDexHistoryBackfillComplete(
+export async function isDexHistoryBackfillComplete(
   meta: IMetaRepository,
   head: number,
   backfillBlocks: number,
-): boolean {
-  const floor = meta.getNumber(META_DEX_BACKFILL_FLOOR);
+): Promise<boolean> {
+  const floor = await meta.getNumber(META_DEX_BACKFILL_FLOOR);
   if (floor === undefined) return false;
   const targetFloor = Math.max(0, head - backfillBlocks);
   return floor <= targetFloor;

@@ -32,8 +32,12 @@ export class CandleRollupService {
    * Open/close are therefore chosen by explicit (block, logIndex), never by
    * array position. The old per-row path trusted arrival order and let `close`
    * wobble on scrambled batches; the fold fixes that as a side effect.
+   *
+   * `target` lets SwapIndexer.flush point the write at a TRANSACTION-BOUND
+   * candles repo (tx.candles) so the rollup commits atomically with the swap
+   * insert; standalone callers omit it and get the service's own repo.
    */
-  public async applyMany(swaps: Swap[]): Promise<void> {
+  public async applyMany(swaps: Swap[], target: ICandleRepository = this.candles): Promise<void> {
     const folded = new Map<string, FoldedBucket>();
 
     for (const swap of swaps) {
@@ -80,6 +84,6 @@ export class CandleRollupService {
     }
 
     if (folded.size === 0) return;
-    await this.candles.touchMany([...folded.values()].map((f) => f.delta));
+    await target.touchMany([...folded.values()].map((f) => f.delta));
   }
 }

@@ -23,7 +23,7 @@ export class CandleBackfiller implements ILifecycle {
   }
 
   public async start(): Promise<void> {
-    if (this.meta.get(META_KEY) === "1") {
+    if ((await this.meta.get(META_KEY)) === "1") {
       this.tracker?.markComplete("candles");
       this.logger.info("Skipped — candles already backfilled from swaps");
       return;
@@ -69,7 +69,7 @@ export class CandleBackfiller implements ILifecycle {
         });
       }
 
-      this.meta.set(META_KEY, "1");
+      await this.meta.set(META_KEY, "1");
       this.tracker?.complete("candles", `${buckets.toLocaleString()} candle buckets`);
       this.logger.info("Candle backfill complete", { pairs: pairs.length, buckets });
     } catch (err) {

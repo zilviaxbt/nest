@@ -206,7 +206,7 @@ export class AlertsEvaluator implements ILifecycle {
     private readonly pairs: IPairRepository,
     /** Screener rollup keyed by TOKEN address — the snapshot conditions' metric source. */
     tokenListings: ITokenListingRepository,
-    /** DEX live watermark (`lastProcessedBlock`) — sync SQLite meta, read-only here. */
+    /** DEX live watermark (`lastProcessedBlock`) — the DEX meta store, read-only here. */
     private readonly dexMeta: IMetaRepository,
     private readonly tokenTransfers: ITokenTransferRepository,
     private readonly nativeTransfers: INativeTransferRepository,
@@ -279,8 +279,8 @@ export class AlertsEvaluator implements ILifecycle {
    */
   public async runOnce(): Promise<void> {
     if (this.stopped) return;
-    // DEX live watermark is the sync SQLite meta — same process, no RPC.
-    const dexLive = this.dexMeta.getNumber(META_DEX_LAST_BLOCK);
+    // DEX live watermark from the DEX meta store — a repo read, no RPC.
+    const dexLive = await this.dexMeta.getNumber(META_DEX_LAST_BLOCK);
     const swapsLag = await this.tryStream("swaps", META_ALERTS_SWAPS_BLOCK, dexLive, (f, t) =>
       this.evaluateSwapWindow(f, t),
     );

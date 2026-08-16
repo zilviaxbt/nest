@@ -23,7 +23,14 @@ export class TraderRollupService {
     await this.applyMany([swap]);
   }
 
-  public async applyMany(swaps: Swap[]): Promise<void> {
+  /**
+   * `target` lets SwapIndexer.flush point the write at a TRANSACTION-BOUND
+   * trader-stats repo (tx.traderStats) so the rollup commits atomically with
+   * the swap insert; standalone callers omit it and get the service's own repo.
+   * (The pair reads stay on the service's own pairs repo — read-only, so they
+   * do not need to ride the transaction.)
+   */
+  public async applyMany(swaps: Swap[], target: ITraderStatsRepository = this.traderStats): Promise<void> {
     if (swaps.length === 0) return;
 
     const pairCache = new Map<string, Awaited<ReturnType<IPairRepository["get"]>>>();
@@ -67,7 +74,7 @@ export class TraderRollupService {
       });
     }
 
-    await this.traderStats.applyMany(deltas);
+    await target.applyMany(deltas);
   }
 
   private baseIsToken0(token0: string, token1: string): boolean {

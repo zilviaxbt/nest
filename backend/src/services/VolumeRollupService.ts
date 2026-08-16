@@ -29,8 +29,12 @@ export class VolumeRollupService {
    * priceOpen/priceClose are chosen by explicit (block, logIndex) — the old
    * per-row path let price_close land on whichever swap happened to finish
    * valuation last; the fold fixes that as a side effect.
+   *
+   * `target` lets SwapIndexer.flush point the write at a TRANSACTION-BOUND
+   * pair_hourly repo (tx.pairHourly) so the rollup commits atomically with the
+   * swap insert; standalone callers omit it and get the service's own repo.
    */
-  public async applyMany(swaps: Swap[]): Promise<void> {
+  public async applyMany(swaps: Swap[], target: IPairHourlyRepository = this.pairHourly): Promise<void> {
     const folded = new Map<string, FoldedHour>();
 
     for (const swap of swaps) {
@@ -73,6 +77,6 @@ export class VolumeRollupService {
     }
 
     if (folded.size === 0) return;
-    await this.pairHourly.touchMany([...folded.values()].map((f) => f.delta));
+    await target.touchMany([...folded.values()].map((f) => f.delta));
   }
 }

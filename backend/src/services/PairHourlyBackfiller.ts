@@ -28,7 +28,7 @@ export class PairHourlyBackfiller implements ILifecycle {
   }
 
   public async start(): Promise<void> {
-    if (this.meta.get(META_KEY) === "1") {
+    if ((await this.meta.get(META_KEY)) === "1") {
       this.tracker?.markComplete("pair-hourly");
       this.logger.info("Skipped — pair hourly stats already backfilled from swaps");
       return;
@@ -76,7 +76,7 @@ export class PairHourlyBackfiller implements ILifecycle {
         });
       }
 
-      this.meta.set(META_KEY, "1");
+      await this.meta.set(META_KEY, "1");
       this.tracker?.complete("pair-hourly", `${buckets.toLocaleString()} hourly buckets`);
       this.logger.info("Pair hourly backfill complete", { buckets });
     } catch (err) {
