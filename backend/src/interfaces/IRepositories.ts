@@ -126,8 +126,30 @@ export interface ISwapRepository {
    * ALERTS_BATCH_BLOCKS, served by idx_swaps_block).
    */
   listByBlockRange(fromBlock: number, toBlock: number): Promise<Swap[]>;
-  /** OHLC candles for a pair at an interval (seconds), within [from,to]. */
-  candles(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]>;
+  /**
+   * OHLC candles for a pair at an interval (seconds), within [from,to],
+   * derived from retained raw swaps. Strictly USD-denominated: swaps without a
+   * USD valuation are excluded entirely (price AND volume) rather than
+   * substituted with native-ratio values, so a USD-pricing outage yields an
+   * honestly missing bucket instead of a candle whose low/high mix units.
+   * Each bucket also carries the chain position of the swaps that set its
+   * open/close, so a rebuild seeds the candles table's out-of-order guards.
+   */
+  candles(
+    pair: string,
+    intervalSec: number,
+    from: number,
+    to: number,
+  ): Promise<
+    Array<
+      Candle & {
+        openBlock: number;
+        openLogIndex: number;
+        closeBlock: number;
+        closeLogIndex: number;
+      }
+    >
+  >;
   /** Rolling-window stats per pair since a given timestamp. */
   windowStats(sinceTs: number): Promise<Map<string, PairWindowStats>>;
   count(): Promise<number>;
@@ -198,7 +220,11 @@ export interface ISwapRepository {
   }>;
   /** Min/max swap timestamps in the table. */
   swapTimeBounds(): Promise<{ minTs: number; maxTs: number } | null>;
-  /** Aggregate swaps into hourly buckets (for one-time backfill). */
+  /**
+   * Aggregate swaps into hourly buckets (for one-time backfill). Each bucket
+   * carries the chain position of the swap that set priceOpen/priceClose (null
+   * when that swap had no price), seeding pair_hourly's out-of-order guards.
+   */
   hourlyBuckets(
     from: number,
     to: number,
@@ -211,6 +237,10 @@ export interface ISwapRepository {
       txCount: number;
       priceOpen: number | null;
       priceClose: number | null;
+      openBlock: number | null;
+      openLogIndex: number | null;
+      closeBlock: number | null;
+      closeLogIndex: number | null;
     }>
   >;
 }
@@ -249,22 +279,52 @@ export interface CandleBucketDelta {
   intervalSec: number;
   /** Bucket start (unix seconds). */
   time: number;
-  /** Batch open — only kept when this write creates the bucket row. */
+  /** Batch open — the price of the chain-earliest swap folded in. */
   open: number;
   high: number;
   low: number;
   close: number;
   /** Summed volume of every swap folded into this delta. */
   volume: number;
+  /**
+   * Chain position (block, logIndex) of the swap supplying `open` / `close`.
+   * Deltas arrive OUT OF CHAIN ORDER across flushes (GapReplayer drains skipped
+   * ranges long after the live tail passed them; the history backfill walks
+   * BACKWARD), so the store compares these against the persisted guard columns:
+   * `open` wins only when chain-EARLIER than the recorded open position,
+   * `close` only when chain-LATER than the recorded close position.
+   */
+  openBlock: number;
+  openLogIndex: number;
+  closeBlock: number;
+  closeLogIndex: number;
+}
+
+/**
+ * Optional chain positions carried by a full-row candle upsert (the
+ * CandleBackfiller rebuild). When present they reset the row's guard columns to
+ * the rebuilt open/close positions; when absent the guards reset to NULL —
+ * "position unknown, the first position-carrying write claims it".
+ */
+export interface CandleSeedPositions {
+  openBlock?: number | null;
+  openLogIndex?: number | null;
+  closeBlock?: number | null;
+  closeLogIndex?: number | null;
 }
 
 /** Persistence for pre-aggregated OHLC candles (survives swap pruning). */
 export interface ICandleRepository {
   /**
    * Apply one flush's folded bucket deltas in a single batched write.
-   * On an existing bucket: widen high/low, take the delta's close, add volume —
-   * and leave `open` alone (a bucket's open is fixed by whichever write
-   * created the row).
+   * On an existing bucket: widen high/low, add volume, and settle open/close by
+   * CHAIN POSITION — `open` is replaced only when the delta's open position is
+   * earlier than the row's recorded one, `close` only when later. A row whose
+   * guard columns are NULL (written before the guards existed, or by a rebuild
+   * without positions) treats its position as unknown: the first
+   * position-carrying write claims it. This is what keeps a GapReplayer batch —
+   * replayed long after the live tail passed the same bucket — from
+   * overwriting the true close with a chain-older price.
    */
   touchMany(deltas: CandleBucketDelta[]): Promise<void>;
   list(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]>;
@@ -275,7 +335,14 @@ export interface ICandleRepository {
    * the pair outgrows the slice.
    */
   listRecent(pair: string, intervalSec: number, limit: number): Promise<Candle[]>;
-  upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void>;
+  /**
+   * Authoritative full-row replace (backfill rebuild). Overwrites OHLC *and*
+   * the chain-position guard columns: to the row's positions when carried
+   * (see {@link CandleSeedPositions}), to NULL ("unknown") otherwise.
+   */
+  upsertMany(
+    rows: Array<Candle & { pair: string; intervalSec: number } & CandleSeedPositions>,
+  ): Promise<void>;
   /**
    * Delete candles older than `cutoffTs`, optionally restricted to a set of
    * interval seconds (tiered retention: prune fine intervals, keep coarse ones).
@@ -302,9 +369,20 @@ export interface PairHourlyDelta {
   volumeNative: number;
   /** Number of swaps folded in — tx_count advances by this much. */
   txCount: number;
-  /** Batch open — only kept when this write creates the bucket row. */
+  /** Price (native-ratio terms) of the chain-earliest PRICED swap, if any. */
   priceOpen: number | null;
   priceClose: number | null;
+  /**
+   * Chain position of the priced swap supplying priceOpen / priceClose; null
+   * when the batch held no priced swap for that side. Same out-of-order guard
+   * as {@link CandleBucketDelta}: price_open updates only on a chain-earlier
+   * position, price_close only on a chain-later one, and a positionless delta
+   * can never claim either.
+   */
+  openBlock: number | null;
+  openLogIndex: number | null;
+  closeBlock: number | null;
+  closeLogIndex: number | null;
 }
 
 /** Hourly per-pair buckets for rolling 24h volume/price stats. */
@@ -312,7 +390,9 @@ export interface IPairHourlyRepository {
   /**
    * Apply one flush's folded hourly deltas in a single batched write.
    * On an existing bucket: add volumes, advance tx_count by the delta's
-   * txCount, take the delta's price_close — and leave price_open alone.
+   * txCount, and settle price_open/price_close by chain position (earlier
+   * claims open, later claims close; NULL recorded position = unknown, first
+   * position-carrying write claims it — see ICandleRepository.touchMany).
    */
   touchMany(deltas: PairHourlyDelta[]): Promise<void>;
   rolling24h(sinceTs: number): Promise<Map<string, PairWindowStats>>;
@@ -325,16 +405,23 @@ export interface IPairHourlyRepository {
   replaceMaterialized24h(stats: Iterable<PairWindowStats>): Promise<void>;
   /** Read the materialized 24h snapshot (empty map if none yet). */
   materialized24h(): Promise<Map<string, PairWindowStats>>;
+  /**
+   * Authoritative full-row replace (backfill rebuild). Overwrites the bucket
+   * *and* its chain-position guards: to the carried positions when present,
+   * to NULL ("unknown") otherwise.
+   */
   upsertMany(
-    rows: Array<{
-      pair: string;
-      hour: number;
-      volumeUsd: number;
-      volumeNative: number;
-      txCount: number;
-      priceOpen: number | null;
-      priceClose: number | null;
-    }>,
+    rows: Array<
+      {
+        pair: string;
+        hour: number;
+        volumeUsd: number;
+        volumeNative: number;
+        txCount: number;
+        priceOpen: number | null;
+        priceClose: number | null;
+      } & CandleSeedPositions
+    >,
   ): Promise<void>;
   pruneOlderThan(cutoffHour: number): Promise<number>;
   count(): Promise<number>;

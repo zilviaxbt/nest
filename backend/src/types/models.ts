@@ -101,7 +101,7 @@ export interface Launch {
   initialBuyAmount: string;
 }
 
-/** OHLC candle (computed from swaps). */
+/** OHLC candle (computed from swaps). USD-denominated throughout. */
 export interface Candle {
   /** Bucket start (unix seconds). */
   time: number;
@@ -109,6 +109,10 @@ export interface Candle {
   high: number;
   low: number;
   close: number;
-  /** Volume in USD (falls back to native when USD unavailable). */
+  /**
+   * Volume in USD. Swaps without a USD valuation contribute nothing — never
+   * substituted with native amounts — so the series stays single-unit even
+   * across a USD-pricing outage (the bucket simply under-reports or is absent).
+   */
   volume: number;
 }

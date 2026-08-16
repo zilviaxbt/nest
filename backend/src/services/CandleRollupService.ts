@@ -27,20 +27,37 @@ export class CandleRollupService {
    * = 3,000 round trips for a 500-swap flush) — the dominant serial cost behind
    * the live-tail lag.
    *
+   * Units: the candle series is USD-DENOMINATED, and there is no parallel
+   * native-denominated series. A swap without a USD valuation (priceUsd null —
+   * e.g. the native/USD reference feed was briefly down) is therefore SKIPPED
+   * entirely: contributing its native-ratio price instead would fold a value in
+   * a different unit into the same additive bucket, permanently poisoning that
+   * candle's low/high (a ~1e-x ratio next to ~1e2 USD prices). Its volume is
+   * skipped along with it — same reasoning for amountNative vs amountUsd. The
+   * honest cost is a gap: a bucket whose swaps all lacked USD pricing simply
+   * never appears, and one that partially lacked it under-reports volume.
+   * That is intended — a visible gap is recoverable (re-derivable from raw
+   * swaps once pricing returns), a silently mixed-unit candle is not.
+   *
    * Ordering: the batch arrives in COMPLETION order, not chain order (LogPoller
    * dispatches with mapWithConcurrency, so SwapIndexer.pending is scrambled).
    * Open/close are therefore chosen by explicit (block, logIndex), never by
-   * array position. The old per-row path trusted arrival order and let `close`
-   * wobble on scrambled batches; the fold fixes that as a side effect.
+   * array position. Each delta also CARRIES the chain position of its
+   * open/close swap so the repository can apply the same rule across flushes —
+   * batches legitimately arrive out of chain order between flushes too
+   * (GapReplayer, backward history backfill), and the store must not let a
+   * replayed old batch overwrite the true close. See ICandleRepository.
    */
   public async applyMany(swaps: Swap[]): Promise<void> {
     const folded = new Map<string, FoldedBucket>();
 
     for (const swap of swaps) {
-      const price = swap.priceUsd ?? swap.price;
+      // USD only — NEVER fall back to the native-ratio `price` (see above).
+      const price = swap.priceUsd;
       if (price == null || !Number.isFinite(price)) continue;
 
-      const volume = swap.amountUsd ?? swap.amountNative ?? 0;
+      // USD only — NEVER fall back to amountNative (unit mixing, see above).
+      const volume = swap.amountUsd ?? 0;
       const pair = swap.pair.toLowerCase();
 
       for (const intervalSec of PERSISTED_CANDLE_INTERVALS) {
@@ -58,6 +75,10 @@ export class CandleRollupService {
               low: price,
               close: price,
               volume,
+              openBlock: swap.block,
+              openLogIndex: swap.logIndex,
+              closeBlock: swap.block,
+              closeLogIndex: swap.logIndex,
             },
             openAt: swap,
             closeAt: swap,
@@ -70,10 +91,14 @@ export class CandleRollupService {
         d.volume += volume;
         if (chainBefore(swap, cur.openAt)) {
           d.open = price;
+          d.openBlock = swap.block;
+          d.openLogIndex = swap.logIndex;
           cur.openAt = swap;
         }
         if (chainBefore(cur.closeAt, swap)) {
           d.close = price;
+          d.closeBlock = swap.block;
+          d.closeLogIndex = swap.logIndex;
           cur.closeAt = swap;
         }
       }
