@@ -285,8 +285,23 @@ export interface ExplorerMetrics {
   lastIndexedTs: number | null;
   /** Decoder version stamped onto stored logs. */
   decoderVersion: number;
-  /** Derived explorer ingestion rate (blocks/min) between snapshots. */
+  /**
+   * WATERMARK-derived rate (blocks/min) between snapshots. This is a
+   * MECHANISM signal: the 2026-08-12 jump-loop kept it looking alive while
+   * zero rows landed. Kept for context; health rules must use the outcome
+   * fields below.
+   */
   blocksPerMin: number | null;
+  /**
+   * Cumulative live blocks actually COMMITTED by the core indexer (the
+   * explorer:ingest:blocks_flushed outcome counter, flushed inside the commit
+   * transaction), or null when the counter has never been written.
+   */
+  ingestBlocksFlushedTotal: number | null;
+  /** When the outcome counter was last flushed (unix ms), or null. */
+  ingestBlocksFlushedAt: number | null;
+  /** OUTCOME-derived ingestion rate (blocks/min) between snapshots, or null. */
+  ingestBlocksPerMin: number | null;
   /** 0–100 progress through the configured explorer backfill window. */
   backfillProgressPercent: number | null;
   /** Blocks remaining until the explorer catches up to the head. */

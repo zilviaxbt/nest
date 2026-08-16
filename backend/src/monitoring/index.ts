@@ -1,5 +1,6 @@
 export * from "./types";
 export * from "./lagPolicy";
+export * from "./ingestOutcome";
 export * from "./Metrics";
 export * from "./RpcUsageReporter";
 export * from "./RpcFailoverReporter";

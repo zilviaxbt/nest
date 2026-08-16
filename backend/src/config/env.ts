@@ -11,6 +11,18 @@ import type { AppConfig, LogLevel, NestRole } from "../types";
 
 const VALID_LOG_LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
 
+/**
+ * Minimum headroom (blocks) EXPLORER_MAX_LAG_BLOCKS must have over
+ * EXPLORER_BACKFILL_BLOCKS when the fast-forward valve is enabled. The jump
+ * parks the watermark backfillBlocks behind head, and the head keeps moving
+ * (~10 blk/s) while the first post-jump windows process — without real
+ * headroom the landing point re-trips the valve and the indexer jump-loops
+ * forever, ingesting nothing while looking healthy (2026-08-12 incident).
+ * ~2000 blocks ≈ 200s of chain: enough to absorb head advance + a slow first
+ * window with a wide margin.
+ */
+export const EXPLORER_LAG_SAFETY_MARGIN_BLOCKS = 2000;
+
 function requireString(name: string): string {
   const value = process.env[name];
   if (value === undefined || value.trim() === "") {
@@ -400,6 +412,32 @@ export function loadConfig(): LoadConfigResult {
       smsProviderKey: optionalString("ALERTS_SMS_PROVIDER_KEY"),
     },
   };
+
+  // TRIPWIRE (2026-08-12 incident): the fast-forward valve parks the watermark
+  // at head - EXPLORER_BACKFILL_BLOCKS. If that landing point still trips the
+  // valve (maxLagBlocks <= backfillBlocks, plus the head advancing during the
+  // poll), EVERY poll re-jumps: planLiveWindow never returns a window, zero
+  // rows land, and every health surface stays green because the watermark
+  // dutifully rides head - backfillBlocks. This exact configuration
+  // (EXPLORER_MAX_LAG_BLOCKS=5000, EXPLORER_BACKFILL_BLOCKS=5000) froze
+  // production explorer ingestion for ~a day. A process that cannot make
+  // forward progress must not start — so this is a THROW, not a warning.
+  if (
+    config.explorer.coreIndexerEnabled &&
+    config.explorer.maxLagBlocks > 0 &&
+    config.explorer.maxLagBlocks <=
+      config.explorer.backfillBlocks + EXPLORER_LAG_SAFETY_MARGIN_BLOCKS
+  ) {
+    throw new Error(
+      `EXPLORER_MAX_LAG_BLOCKS (${config.explorer.maxLagBlocks}) must be 0 (valve disabled) or ` +
+        `greater than EXPLORER_BACKFILL_BLOCKS (${config.explorer.backfillBlocks}) + ` +
+        `${EXPLORER_LAG_SAFETY_MARGIN_BLOCKS} (safety margin). The fast-forward jump lands the ` +
+        "watermark exactly backfillBlocks behind head; if that still exceeds maxLagBlocks the " +
+        "indexer re-jumps on every poll, ingests NOTHING, and looks healthy while doing it " +
+        "(the watermark keeps riding head - backfillBlocks). This jump-loop froze production " +
+        "on 2026-08-12 — refusing to start with a configuration that cannot make forward progress.",
+    );
+  }
 
   if (config.monitor.enabled && config.monitor.port === config.port) {
     warnings.push(

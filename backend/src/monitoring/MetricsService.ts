@@ -3,7 +3,9 @@ import type { IExplorerRepositories } from "../database/repositories/explorer";
 import {
   EXPLORER_DECODER_VERSION,
   META_EXPLORER_BACKFILL_FLOOR,
+  META_EXPLORER_INGEST_BLOCKS,
   META_EXPLORER_LAST_BLOCK,
+  type ExplorerIngestCounter,
 } from "../indexers/core/CoreIndexer";
 import { META_REL_BLOCK } from "../indexers/core/RelationshipAggregator";
 import { META_TRADER_STATS_BACKFILLED } from "../services/TraderBackfiller";
@@ -24,6 +26,11 @@ import type { PriceService } from "../pricing";
 import type { AppConfig } from "../types";
 import { MAX_LIVE_CATCHUP_BLOCKS } from "../indexer/LogPoller";
 import type { BackfillTracker } from "./BackfillTracker";
+import {
+  INGEST_STALL_MIN_GAP_BLOCKS,
+  INGEST_STALL_MS,
+  OutcomeStallTracker,
+} from "./ingestOutcome";
 import { explorerLagThresholds, indexerLagThresholds } from "./lagPolicy";
 import { TASK_DEFS } from "./BackfillTracker";
 import { suggestVcpu, VCPU_ELEVATED_THRESHOLD, VCPU_MODERATE_THRESHOLD } from "./capacity";
@@ -121,6 +128,17 @@ export class MetricsService {
   private readonly countJobs = new Map<string, CountJob>();
   /** Last observed explorer watermark, used to derive an ingestion rate. */
   private explorerRateState: { block: number | null; atMs: number } = { block: null, atMs: 0 };
+  /** Last observed OUTCOME counter, used to derive the committed-blocks rate. */
+  private explorerIngestRateState: { total: number | null; atMs: number } = {
+    total: null,
+    atMs: 0,
+  };
+  /**
+   * Ingestion-OUTCOME stall trackers (2026-08-12 incident: watermark motion is
+   * not ingestion). One per pipeline; see ingestOutcome.ts for the policy.
+   */
+  private readonly explorerIngestStall = new OutcomeStallTracker();
+  private readonly dexIngestStall = new OutcomeStallTracker();
 
   constructor(
     private readonly repositories: IRepositories,
@@ -287,6 +305,9 @@ export class MetricsService {
       lastIndexedTs: prev?.lastIndexedTs ?? null,
       decoderVersion: EXPLORER_DECODER_VERSION,
       blocksPerMin: prev?.blocksPerMin ?? null,
+      ingestBlocksFlushedTotal: prev?.ingestBlocksFlushedTotal ?? null,
+      ingestBlocksFlushedAt: prev?.ingestBlocksFlushedAt ?? null,
+      ingestBlocksPerMin: prev?.ingestBlocksPerMin ?? null,
       backfillProgressPercent: prev?.backfillProgressPercent ?? null,
       backfillBlocksRemaining: prev?.backfillBlocksRemaining ?? null,
       backfillComplete: prev?.backfillComplete ?? null,
@@ -578,6 +599,8 @@ export class MetricsService {
     }
 
     // Derive an ingestion rate from the movement of the watermark between polls.
+    // MECHANISM signal only (the 2026-08-12 jump-loop kept this alive while
+    // zero rows landed) — the outcome counter below is what health keys off.
     let blocksPerMin: number | null = null;
     const now = Date.now();
     const prev = this.explorerRateState;
@@ -591,6 +614,37 @@ export class MetricsService {
     // Refresh the rate baseline over a ~10s span so the derived rate is smooth.
     if (indexedBlock != null && (prev.block == null || now - prev.atMs >= 10000)) {
       this.explorerRateState = { block: indexedBlock, atMs: now };
+    }
+
+    // OUTCOME counter: blocks actually committed, flushed by the explorer
+    // process inside its commit transaction and read here across the process
+    // boundary the same way the rpc:usage:/rpc:failover: reports are.
+    let ingestBlocksFlushedTotal: number | null = null;
+    let ingestBlocksFlushedAt: number | null = null;
+    const rawIngest = await this.readExplorerMetaRaw(META_EXPLORER_INGEST_BLOCKS);
+    if (rawIngest) {
+      try {
+        const rec = JSON.parse(rawIngest) as ExplorerIngestCounter;
+        if (Number.isFinite(rec.total)) {
+          ingestBlocksFlushedTotal = rec.total;
+          ingestBlocksFlushedAt = Number.isFinite(rec.updatedAt) ? rec.updatedAt : null;
+        }
+      } catch {
+        // malformed record — treat as absent
+      }
+    }
+    let ingestBlocksPerMin: number | null = null;
+    const prevIngest = this.explorerIngestRateState;
+    if (ingestBlocksFlushedTotal != null && prevIngest.total != null && now > prevIngest.atMs) {
+      const dBlocks = ingestBlocksFlushedTotal - prevIngest.total;
+      const dMin = (now - prevIngest.atMs) / 60000;
+      if (dMin >= 0.05 && dBlocks >= 0) ingestBlocksPerMin = dBlocks / dMin;
+    }
+    if (
+      ingestBlocksFlushedTotal != null &&
+      (prevIngest.total == null || now - prevIngest.atMs >= 10000)
+    ) {
+      this.explorerIngestRateState = { total: ingestBlocksFlushedTotal, atMs: now };
     }
 
     let backfillProgressPercent: number | null = null;
@@ -643,6 +697,9 @@ export class MetricsService {
       lastIndexedTs,
       decoderVersion: EXPLORER_DECODER_VERSION,
       blocksPerMin,
+      ingestBlocksFlushedTotal,
+      ingestBlocksFlushedAt,
+      ingestBlocksPerMin,
       backfillProgressPercent,
       backfillBlocksRemaining,
       backfillComplete,
@@ -665,6 +722,16 @@ export class MetricsService {
       return (await this.repositories.meta.getNumber(key)) ?? null;
     } catch {
       return null;
+    }
+  }
+
+  /** Read a raw string from the explorer meta (or the local meta fallback). */
+  private async readExplorerMetaRaw(key: string): Promise<string | undefined> {
+    try {
+      if (this.explorerRepos) return await this.explorerRepos.meta.get(key);
+      return await this.repositories.meta.get(key);
+    } catch {
+      return undefined;
     }
   }
 
@@ -1086,6 +1153,51 @@ export class MetricsService {
         });
         score -= 10;
       }
+    }
+
+    // INGESTION-OUTCOME rules (2026-08-12 incident). Lag alerting above judges
+    // the WATERMARK, and the watermark can lie: the jump-loop rode head−5000
+    // for ~a day with zero rows landing and everything green. These rules
+    // require the outcome — blocks actually committed — and go critical when
+    // the outcome counter sits frozen while the head-gap says there is work.
+    const nowMs = Date.now();
+    const exStalledMs = this.explorerIngestStall.observeCounter(
+      explorer.coreIndexerEnabled ? explorer.ingestBlocksFlushedTotal : null,
+      nowMs,
+    );
+    if (
+      exStalledMs != null &&
+      exStalledMs >= INGEST_STALL_MS &&
+      explorer.blocksBehind != null &&
+      explorer.blocksBehind > INGEST_STALL_MIN_GAP_BLOCKS
+    ) {
+      alerts.push({
+        level: "critical",
+        component: "explorer",
+        message:
+          `Explorer ingestion stopped — no blocks committed in ${formatStallMinutes(exStalledMs)} ` +
+          `while ${explorer.blocksBehind.toLocaleString()} blocks behind head ` +
+          `(watermark motion is not ingestion)`,
+      });
+      score -= 35;
+    }
+    // Symmetric rule for the DEX pipeline: ingestion.blocksPerMin is already
+    // outcome-based (LogPoller records blocks it actually processed, in this
+    // process), but nothing alerted when it flatlined while lag grew.
+    const dexStalledMs = this.dexIngestStall.observeMovement(ingestion.blocksPerMin > 0, nowMs);
+    if (
+      dexStalledMs >= INGEST_STALL_MS &&
+      indexer.blocksBehind != null &&
+      indexer.blocksBehind > INGEST_STALL_MIN_GAP_BLOCKS
+    ) {
+      alerts.push({
+        level: "critical",
+        component: "indexer",
+        message:
+          `DEX ingestion stopped — 0 blocks/min for ${formatStallMinutes(dexStalledMs)} ` +
+          `while ${indexer.blocksBehind.toLocaleString()} blocks behind head`,
+      });
+      score -= 35;
     }
 
     if (indexer.backfillComplete === false) {
@@ -1662,6 +1774,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
 /** Rate for alert copy: whole numbers above 1/min, one decimal below. */
 function formatPerMin(n: number): string {
   return n >= 1 ? String(Math.round(n)) : n.toFixed(1);
+}
+
+/** Stall duration for alert copy, e.g. "4m". */
+function formatStallMinutes(ms: number): string {
+  return `${Math.max(1, Math.round(ms / 60000))}m`;
 }
 
 function formatBytes(n: number): string {

@@ -19,6 +19,9 @@ const TOUCHED = [
   "RPC_BUDGET_SHARE_INDEXER",
   "RPC_BUDGET_SHARE_API",
   "EXPLORER_LIVE_RECEIPTS",
+  "EXPLORER_CORE_INDEXER_ENABLED",
+  "EXPLORER_MAX_LAG_BLOCKS",
+  "EXPLORER_BACKFILL_BLOCKS",
   "EXPLORER_RETENTION_DAYS",
   "EXPLORER_TX_RETENTION_MULTIPLIER",
   "EXPLORER_PRUNE_BATCH_ROWS",
@@ -50,6 +53,9 @@ function setEnv(overrides: Record<string, string> = {}): void {
     RPC_BUDGET_SHARE_INDEXER: "",
     RPC_BUDGET_SHARE_API: "",
     EXPLORER_LIVE_RECEIPTS: "",
+    EXPLORER_CORE_INDEXER_ENABLED: "",
+    EXPLORER_MAX_LAG_BLOCKS: "",
+    EXPLORER_BACKFILL_BLOCKS: "",
     EXPLORER_RETENTION_DAYS: "",
     EXPLORER_TX_RETENTION_MULTIPLIER: "",
     EXPLORER_PRUNE_BATCH_ROWS: "",
@@ -150,6 +156,61 @@ describe("strict numeric env parsing (loadConfig)", () => {
     expect(config.indexer.logChunkSize).toBe(2000);
     expect(config.explorer.txRetentionMultiplier).toBe(1.5);
     expect(config.dex.maxMarketCapUsd).toBe(1e15);
+  });
+});
+
+describe("explorer fast-forward tripwire (loadConfig)", () => {
+  // 2026-08-12 incident: EXPLORER_MAX_LAG_BLOCKS=5000 with
+  // EXPLORER_BACKFILL_BLOCKS=5000 parked the watermark exactly on its own jump
+  // trigger — every poll re-jumped, zero rows landed for ~a day, and every
+  // health surface stayed green. Boot must refuse the configuration outright.
+  it("throws on the exact production-freeze combo (maxLag == backfill)", () => {
+    setEnv({
+      EXPLORER_CORE_INDEXER_ENABLED: "true",
+      EXPLORER_MAX_LAG_BLOCKS: "5000",
+      EXPLORER_BACKFILL_BLOCKS: "5000",
+    });
+    expect(() => loadConfig()).toThrow(/EXPLORER_MAX_LAG_BLOCKS/);
+    expect(() => loadConfig()).toThrow(/re-jumps/);
+  });
+
+  it("throws when maxLag exceeds backfill but sits inside the 2000-block safety margin", () => {
+    setEnv({
+      EXPLORER_CORE_INDEXER_ENABLED: "true",
+      EXPLORER_MAX_LAG_BLOCKS: "6500",
+      EXPLORER_BACKFILL_BLOCKS: "5000",
+    });
+    expect(() => loadConfig()).toThrow(/safety margin/);
+  });
+
+  it("accepts maxLag with real headroom over backfill + margin", () => {
+    setEnv({
+      EXPLORER_CORE_INDEXER_ENABLED: "true",
+      EXPLORER_MAX_LAG_BLOCKS: "12000",
+      EXPLORER_BACKFILL_BLOCKS: "5000",
+    });
+    const { config } = loadConfig();
+    expect(config.explorer.maxLagBlocks).toBe(12000);
+    expect(config.explorer.backfillBlocks).toBe(5000);
+  });
+
+  it("accepts a disabled valve (maxLag = 0) with any backfill window", () => {
+    setEnv({
+      EXPLORER_CORE_INDEXER_ENABLED: "true",
+      EXPLORER_MAX_LAG_BLOCKS: "0",
+      EXPLORER_BACKFILL_BLOCKS: "5000",
+    });
+    const { config } = loadConfig();
+    expect(config.explorer.maxLagBlocks).toBe(0);
+  });
+
+  it("stays quiet when the core indexer is disabled (the valve is inert)", () => {
+    setEnv({
+      EXPLORER_CORE_INDEXER_ENABLED: "false",
+      EXPLORER_MAX_LAG_BLOCKS: "5000",
+      EXPLORER_BACKFILL_BLOCKS: "5000",
+    });
+    expect(() => loadConfig()).not.toThrow();
   });
 });
 

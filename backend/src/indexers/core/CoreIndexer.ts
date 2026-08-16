@@ -41,6 +41,25 @@ import {
 export const META_EXPLORER_LAST_BLOCK = "explorerLastBlock";
 /** Lowest block the one-shot history backfill has reached (inclusive). */
 export const META_EXPLORER_BACKFILL_FLOOR = "explorerBackfillFloor";
+/**
+ * Cumulative OUTCOME counter: live-window blocks actually committed to the DB,
+ * flushed inside the same transaction as the rows themselves. This is the
+ * signal the 2026-08-12 incident was missing — the watermark rode head−5000
+ * all day (fast-forward jump-loop) while zero rows landed, and every health
+ * surface watched watermark-vs-head. The dashboard process (a different OS
+ * process in the role split) reads this key the same way it reads the
+ * rpc:usage:/rpc:failover: per-role reports, and alerts when the counter sits
+ * frozen while there is work to do. Payload: {@link ExplorerIngestCounter}.
+ */
+export const META_EXPLORER_INGEST_BLOCKS = "explorer:ingest:blocks_flushed";
+
+/** JSON payload stored under {@link META_EXPLORER_INGEST_BLOCKS}. */
+export interface ExplorerIngestCounter {
+  /** Cumulative live blocks committed (baseline persisted across restarts). */
+  total: number;
+  /** When this record was written (unix ms). */
+  updatedAt: number;
+}
 
 /** Decoder version stamped onto stored logs — bump on decode-logic changes. */
 export const EXPLORER_DECODER_VERSION = 1;
@@ -118,6 +137,15 @@ interface PreparedWindow {
   to: number;
   decoded: DecodedBlock[];
   advanceLiveWatermark: boolean;
+  /**
+   * {@link CoreIndexer.liveGeneration} at prepare time. A fast-forward jump
+   * bumps the generation, so a window that was in flight across a jump is
+   * recognizably stale: its DATA still commits (idempotent, deduped) but it
+   * must not write the watermark (2026-08-12 stale-watermark race: in-flight
+   * windows wrote their old end block back over the jumped watermark, and each
+   * re-jump shed another ~30k-block skip).
+   */
+  generation: number;
   fetchMs: number;
   logsMs: number;
 }
@@ -167,6 +195,26 @@ export class CoreIndexer implements ILifecycle {
    * batched call, costing no extra round trip.
    */
   private readonly tokenMetaCache = new Map<string, Token>();
+  /**
+   * Bumped by planLiveWindow's fast-forward jump. Windows prepared under an
+   * older generation are stale (see {@link PreparedWindow.generation}) and are
+   * barred from advancing the watermark in {@link commitWindow}.
+   */
+  private liveGeneration = 0;
+  /**
+   * The live loop's pipelined next-window fetch. An instance field (not a loop
+   * local) so the jump path can invalidate it directly: a prefetch created
+   * below a jump would otherwise be committed after the jump and chain further
+   * stale windows from its end block.
+   */
+  private livePrefetch: Promise<PreparedWindow | null> | null = null;
+  /**
+   * In-process cumulative outcome counter behind
+   * {@link META_EXPLORER_INGEST_BLOCKS}: persisted-baseline + this session's
+   * committed live blocks. Only updated after the commit transaction lands, so
+   * the counter can never claim rows that failed to persist.
+   */
+  private ingestCounterTotal = 0;
 
   constructor(
     private readonly client: IChainClient,
@@ -185,12 +233,14 @@ export class CoreIndexer implements ILifecycle {
       return;
     }
     this.running = true;
+    await this.seedIngestCounter();
     this.logger.info("Starting explorer core indexer", {
       maxBlocksPerTick: this.config.maxBlocksPerTick,
       blockConcurrency: this.config.blockConcurrency,
       backfillBlocks: this.config.backfillBlocks,
       historyBackfillBlocks: this.config.historyBackfillBlocks,
       maxLagBlocks: this.config.maxLagBlocks,
+      ingestCounterBaseline: this.ingestCounterTotal,
     });
     void this.loop();
     if (this.config.historyBackfillBlocks > 0) {
@@ -217,15 +267,38 @@ export class CoreIndexer implements ILifecycle {
     }
   }
 
+  /** Seed the persisted outcome-counter baseline so restarts don't reset it. */
+  private async seedIngestCounter(): Promise<void> {
+    try {
+      const raw = await this.repos.meta.get(META_EXPLORER_INGEST_BLOCKS);
+      if (raw) {
+        const prev = JSON.parse(raw) as ExplorerIngestCounter;
+        if (Number.isFinite(prev.total) && prev.total > this.ingestCounterTotal) {
+          this.ingestCounterTotal = prev.total;
+        }
+      }
+    } catch (err) {
+      this.logger.debug("Could not seed ingest outcome counter baseline", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async loop(): Promise<void> {
     await this.sleep(1000);
     // Prefetch the next window's RPC while the previous window persists to DB —
     // without this, persist gaps drop sustained RPS to a fraction of the budget.
-    let prefetch: Promise<PreparedWindow | null> | null = null;
+    // Held on the instance (livePrefetch) so planLiveWindow's fast-forward jump
+    // can invalidate it: a prefetch created below the jump would otherwise be
+    // committed AFTER the jump and chain further stale windows from its end.
+    this.livePrefetch = null;
 
     while (this.running) {
       try {
+        // A jump inside planLiveWindow clears livePrefetch; read it after.
         const planned = await this.planLiveWindow();
+        const prefetch = this.livePrefetch;
+        this.livePrefetch = null;
         if (!planned && !prefetch) {
           await this.sleep(this.config.pollIntervalMs);
           continue;
@@ -236,7 +309,6 @@ export class CoreIndexer implements ILifecycle {
           (planned
             ? await this.prepareWindow(planned.from, planned.to, { advanceLiveWatermark: true })
             : null);
-        prefetch = null;
 
         if (!prepared) {
           await this.sleep(this.config.pollIntervalMs);
@@ -249,7 +321,7 @@ export class CoreIndexer implements ILifecycle {
         const target = head - this.config.confirmations;
         if (nextFrom <= target) {
           const nextTo = Math.min(target, nextFrom + this.config.maxBlocksPerTick - 1);
-          prefetch = this.prepareWindow(nextFrom, nextTo, { advanceLiveWatermark: true });
+          this.livePrefetch = this.prepareWindow(nextFrom, nextTo, { advanceLiveWatermark: true });
         }
 
         const result = await this.commitWindow(prepared);
@@ -271,7 +343,7 @@ export class CoreIndexer implements ILifecycle {
         }
         await this.sleep(50);
       } catch (err) {
-        prefetch = null;
+        this.livePrefetch = null;
         this.logger.error("Core indexer cycle failed; backing off", {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -297,6 +369,12 @@ export class CoreIndexer implements ILifecycle {
         skipped: jumpTo - (last + 1),
         resumeFrom: jumpTo,
       });
+      // 2026-08-12 stale-watermark race: windows in flight across this jump
+      // must not chain or write their (now old) end block back over the jumped
+      // watermark. Bump the generation (commitWindow refuses stale watermark
+      // writes) and drop the pending prefetch so the loop replans from here.
+      this.liveGeneration++;
+      this.livePrefetch = null;
       await this.repos.meta.setNumber(META_EXPLORER_LAST_BLOCK, jumpTo - 1);
       return null;
     }
@@ -492,6 +570,9 @@ export class CoreIndexer implements ILifecycle {
     opts: { advanceLiveWatermark: boolean },
   ): Promise<PreparedWindow | null> {
     if (from > to || !this.running) return null;
+    // Captured at prepare time; a fast-forward jump during this window's flight
+    // bumps liveGeneration and marks the result stale (see PreparedWindow).
+    const generation = this.liveGeneration;
     const range: number[] = [];
     for (let n = from; n <= to; n++) range.push(n);
 
@@ -588,6 +669,7 @@ export class CoreIndexer implements ILifecycle {
       to: winTo,
       decoded,
       advanceLiveWatermark: opts.advanceLiveWatermark,
+      generation,
       fetchMs,
       logsMs,
     };
@@ -597,16 +679,56 @@ export class CoreIndexer implements ILifecycle {
     prepared: PreparedWindow,
   ): Promise<{ from: number; to: number; count: number }> {
     const tPersist0 = Date.now();
+    const count = prepared.decoded.length;
+    const live = prepared.advanceLiveWatermark;
+    const lastPersisted = prepared.decoded[prepared.decoded.length - 1]?.block.number;
+    // A window that was in flight across a fast-forward jump commits its DATA
+    // (idempotent, deduped — harmless) but must not touch the watermark: the
+    // 2026-08-12 race had such windows writing their old end block back over
+    // the jumped watermark, re-arming the jump seconds later (~30k skipped per
+    // extra jump).
+    const currentGeneration = prepared.generation === this.liveGeneration;
+    // Outcome counter: rows landing is the outcome; count it for every live
+    // commit (stale-generation ones included — their rows land too), inside
+    // the same transaction as the rows so the counter can never overclaim.
+    const nextIngestTotal = live ? this.ingestCounterTotal + count : this.ingestCounterTotal;
+    let staleSkip: "stale-generation" | "watermark-regression" | null = null;
     await this.repos.transaction(async (tx) => {
       await this.persistWindow(tx, prepared.decoded);
-      if (prepared.advanceLiveWatermark) {
-        const lastPersisted = prepared.decoded[prepared.decoded.length - 1]?.block.number;
-        if (lastPersisted !== undefined) {
-          await tx.meta.setNumber(META_EXPLORER_LAST_BLOCK, lastPersisted);
+      if (live) {
+        await tx.meta.set(
+          META_EXPLORER_INGEST_BLOCKS,
+          JSON.stringify({
+            total: nextIngestTotal,
+            updatedAt: Date.now(),
+          } satisfies ExplorerIngestCounter),
+        );
+        if (!currentGeneration) {
+          staleSkip = "stale-generation";
+        } else if (lastPersisted !== undefined) {
+          // Monotonic guard: read-modify-write with max() inside the commit
+          // transaction, so META_EXPLORER_LAST_BLOCK can NEVER move backward —
+          // not for a stale window, and not for any future caller either. An
+          // operator rewind (done with the process stopped, or by writing meta
+          // below the next window's end) still works: the next commit above
+          // the rewound cursor advances past it.
+          const current = await tx.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+          if (current === undefined || lastPersisted > current) {
+            await tx.meta.setNumber(META_EXPLORER_LAST_BLOCK, lastPersisted);
+          } else if (lastPersisted < current) {
+            staleSkip = "watermark-regression";
+          }
         }
       }
     });
-    const count = prepared.decoded.length;
+    this.ingestCounterTotal = nextIngestTotal;
+    if (staleSkip) {
+      this.logger.warn("Stale window committed data only — watermark left untouched", {
+        from: prepared.from,
+        to: prepared.to,
+        reason: staleSkip,
+      });
+    }
     this.logger.debug("ingestWindow", {
       from: prepared.from,
       to: prepared.to,
@@ -614,7 +736,7 @@ export class CoreIndexer implements ILifecycle {
       fetchMs: prepared.fetchMs,
       logsMs: prepared.logsMs,
       persistMs: Date.now() - tPersist0,
-      live: prepared.advanceLiveWatermark,
+      live,
     });
     return { from: prepared.from, to: prepared.to, count };
   }

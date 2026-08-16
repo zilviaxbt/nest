@@ -1778,8 +1778,13 @@ export const DASHBOARD_HTML = `<!doctype html>
         cls: !ex.coreIndexerEnabled ? "" : ex.synced ? "good" : ex.blocksBehind > exBadAt ? "bad" : ex.blocksBehind > exWarnAt ? "warn" : ""
       },
       {
-        lbl: "Explorer blocks / min", val: ex.blocksPerMin != null ? fmtNum(ex.blocksPerMin) : "—",
-        foot: "ingestion throughput"
+        // Prefer the OUTCOME rate (blocks actually committed) over the
+        // watermark-derived rate — the 2026-08-12 jump-loop kept the watermark
+        // rate looking alive while zero rows landed.
+        lbl: "Explorer blocks / min",
+        val: ex.ingestBlocksPerMin != null ? fmtNum(ex.ingestBlocksPerMin)
+          : ex.blocksPerMin != null ? fmtNum(ex.blocksPerMin) : "—",
+        foot: ex.ingestBlocksPerMin != null ? "committed blocks (outcome)" : "watermark-derived"
       },
       {
         lbl: "Last indexed", val: ex.lastIndexedTs ? fmtAgo(ex.lastIndexedTs * 1000) : "—",

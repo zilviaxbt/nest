@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import type { Log, RpcBlock, RpcReceipt, Token } from "../../types";
 import { fakeClient, makeEnv, topic, uint } from "../../test/kit";
-import { CoreIndexer, META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
+import {
+  CoreIndexer,
+  META_EXPLORER_INGEST_BLOCKS,
+  META_EXPLORER_LAST_BLOCK,
+  type ExplorerIngestCounter,
+} from "./CoreIndexer";
 import { RelationshipAggregator } from "./RelationshipAggregator";
 import { TRANSFER_TOPIC, ZERO_ADDRESS } from "./decode";
 
@@ -565,6 +570,166 @@ describe("CoreIndexer token metadata batching", () => {
     // "0x1" (the least-recently-used after the touch) was evicted; "0x0" survives.
     expect(seam.tokenMetaCache.has("0x1")).toBe(false);
     expect(seam.tokenCacheGet("0x0")).toBeDefined();
+  });
+});
+
+describe("CoreIndexer fast-forward guards (2026-08-12 incident)", () => {
+  /** Seam over the private members the live loop drives. */
+  interface JumpSeam extends WindowSeam {
+    liveGeneration: number;
+    livePrefetch: Promise<unknown> | null;
+    planLiveWindow(): Promise<{ from: number; to: number } | null>;
+    seedIngestCounter(): Promise<void>;
+  }
+
+  const jumpConfig = {
+    chainId: 4663,
+    confirmations: 2,
+    pollIntervalMs: 1000,
+    maxBlocksPerTick: 4,
+    backfillBlocks: 10,
+    historyBackfillBlocks: 0,
+    receiptConcurrency: 2,
+    blockConcurrency: 2,
+    maxLagBlocks: 50,
+    resolveBytecode: false,
+  };
+
+  /** Minimal empty block — these tests care about watermarks, not decoding. */
+  function emptyBlock(number: number): RpcBlock {
+    return {
+      number,
+      hash: `0xb${number}`,
+      parentHash: `0xb${number - 1}`,
+      timestamp: 1_700_000_000 + number,
+      miner: "0x9999999999999999999999999999999999999999",
+      gasUsed: 0n,
+      gasLimit: 30_000_000n,
+      baseFeePerGas: 7n,
+      transactions: [],
+    };
+  }
+
+  function makeJumpEnv(blockNumbers: number[], initialHead: number) {
+    const env = makeEnv();
+    const blocks: Record<number, RpcBlock> = {};
+    for (const n of blockNumbers) blocks[n] = emptyBlock(n);
+    const headBox = { head: initialHead };
+    const client = {
+      ...fakeClient({ blocks }),
+      getBlockNumber: async () => headBox.head,
+    };
+    const indexer = new CoreIndexer(client, env.explorer, env.repos.tokens, jumpConfig, env.logger);
+    const seam = indexer as unknown as JumpSeam;
+    seam.running = true;
+    return { env, seam, headBox };
+  }
+
+  async function ingestCounter(env: ReturnType<typeof makeEnv>): Promise<number | null> {
+    const raw = await env.explorer.meta.get(META_EXPLORER_INGEST_BLOCKS);
+    if (!raw) return null;
+    return (JSON.parse(raw) as ExplorerIngestCounter).total;
+  }
+
+  it("a stale in-flight window commits its data but cannot regress the jumped watermark", async () => {
+    const { env, seam, headBox } = makeJumpEnv([100, 101], 105);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+
+    // Window [100, 101] goes in flight under generation 0.
+    const inFlight = await seam.prepareWindow(100, 101, { advanceLiveWatermark: true });
+    expect(inFlight).not.toBeNull();
+
+    // Head explodes past the valve while the window is in flight → fast-forward:
+    // target = 9998, jumpTo = 9998 - backfillBlocks(10) = 9988, watermark 9987.
+    headBox.head = 10_000;
+    expect(await seam.planLiveWindow()).toBeNull();
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(9987);
+
+    // The incident race: the stale window's commit used to write its (old) end
+    // block back over the jumped watermark, re-arming the jump seconds later.
+    const result = await seam.commitWindow(inFlight);
+    expect(result.count).toBe(2);
+    // Data landed (harmless, deduped)...
+    expect(await env.explorer.blocks.count()).toBe(2);
+    // ...but the watermark did NOT move backward.
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(9987);
+  });
+
+  it("max() guard holds even for a current-generation window (no jump involved)", async () => {
+    const { env, seam } = makeJumpEnv([100, 101], 105);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+    const prepared = await seam.prepareWindow(100, 101, { advanceLiveWatermark: true });
+
+    // Watermark advanced past the window by some other means (restart artifact,
+    // operator action) — the commit must keep its data and leave it alone.
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 5000);
+    await seam.commitWindow(prepared);
+    expect(await env.explorer.blocks.count()).toBe(2);
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(5000);
+  });
+
+  it("a normal live commit still advances the watermark", async () => {
+    const { env, seam } = makeJumpEnv([100, 101], 105);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+    const prepared = await seam.prepareWindow(100, 101, { advanceLiveWatermark: true });
+    await seam.commitWindow(prepared);
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(101);
+  });
+
+  it("the jump invalidates the pending prefetch and bumps the live generation", async () => {
+    const { env, seam, headBox } = makeJumpEnv([100, 101], 105);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+
+    // The loop's pipelined next-window fetch is pending on the instance.
+    seam.livePrefetch = seam.prepareWindow(100, 101, { advanceLiveWatermark: true });
+    expect(seam.liveGeneration).toBe(0);
+
+    headBox.head = 10_000;
+    expect(await seam.planLiveWindow()).toBeNull();
+
+    // Jump path: prefetch dropped (the loop replans from the jumped watermark
+    // instead of committing a window below it) and the generation moved on.
+    expect(seam.livePrefetch).toBeNull();
+    expect(seam.liveGeneration).toBe(1);
+  });
+
+  it("flushes the cumulative outcome counter with live commits only", async () => {
+    const { env, seam } = makeJumpEnv([100, 101, 102, 103, 200, 201], 300);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+    expect(await ingestCounter(env)).toBeNull();
+
+    // Live commit of 2 blocks → counter 2; another → 4.
+    await seam.commitWindow(await seam.prepareWindow(100, 101, { advanceLiveWatermark: true }));
+    expect(await ingestCounter(env)).toBe(2);
+    await seam.commitWindow(await seam.prepareWindow(102, 103, { advanceLiveWatermark: true }));
+    expect(await ingestCounter(env)).toBe(4);
+
+    // History-backfill windows land rows but must NOT feed the LIVE outcome
+    // counter — a churning history walk would otherwise mask a frozen live tail.
+    await seam.commitWindow(await seam.prepareWindow(200, 201, { advanceLiveWatermark: false }));
+    expect(await ingestCounter(env)).toBe(4);
+  });
+
+  it("stale-generation commits still count toward the outcome counter (rows landed)", async () => {
+    const { env, seam, headBox } = makeJumpEnv([100, 101], 105);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+    const inFlight = await seam.prepareWindow(100, 101, { advanceLiveWatermark: true });
+    headBox.head = 10_000;
+    await seam.planLiveWindow(); // jump → generation 1
+    await seam.commitWindow(inFlight);
+    expect(await ingestCounter(env)).toBe(2);
+  });
+
+  it("seeds the persisted counter baseline so restarts keep accumulating", async () => {
+    const { env, seam } = makeJumpEnv([100, 101], 105);
+    await env.explorer.meta.set(
+      META_EXPLORER_INGEST_BLOCKS,
+      JSON.stringify({ total: 40, updatedAt: 1 } satisfies ExplorerIngestCounter),
+    );
+    await seam.seedIngestCounter();
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+    await seam.commitWindow(await seam.prepareWindow(100, 101, { advanceLiveWatermark: true }));
+    expect(await ingestCounter(env)).toBe(42);
   });
 });
 
