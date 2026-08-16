@@ -145,6 +145,36 @@ describe("candles.pruneOlderThanChunk (SQLite)", () => {
   });
 });
 
+describe("IRepositories.transaction (SQLite)", () => {
+  it("commits the whole flush shape as one unit", async () => {
+    const { repos } = makeEnv();
+
+    await repos.transaction(async (tx) => {
+      await tx.swaps.insertMany([swap("1-0"), swap("1-1")]);
+      await tx.meta.setNumber("lastProcessedBlock", 1);
+    });
+
+    expect(await repos.swaps.count()).toBe(2);
+    expect(await repos.meta.getNumber("lastProcessedBlock")).toBe(1);
+  });
+
+  it("rolls the swap insert back when a later write in the transaction fails", async () => {
+    const { repos } = makeEnv();
+
+    await expect(
+      repos.transaction(async (tx) => {
+        await tx.swaps.insertMany([swap("1-0")]);
+        throw new Error("rollup write failed");
+      }),
+    ).rejects.toThrow("rollup write failed");
+
+    // Nothing partial: the insert vanished with the failed transaction, so a
+    // retry re-inserts (and re-reports the id as new — no rollup under-count).
+    expect(await repos.swaps.count()).toBe(0);
+    expect(await repos.swaps.insertMany([swap("1-0")])).toEqual(["1-0"]);
+  });
+});
+
 describe("ingestGaps (SQLite)", () => {
   it("round-trips a recorded gap, lowest range first", async () => {
     const { repos } = makeEnv();

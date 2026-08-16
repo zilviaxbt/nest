@@ -198,7 +198,7 @@ export class MetricsService {
       traderStats: prevDb?.traderStats ?? 0,
       swapArchive: prevDb?.swapArchive ?? 0,
     };
-    const indexer = this.indexerMetrics(chainHead, ingestion.blocksPerMin);
+    const indexer = await this.indexerMetrics(chainHead, ingestion.blocksPerMin);
     const rpc = this.metrics.rpcSnapshot();
     const api = this.metrics.apiSnapshot();
     const ingestionMetrics = {
@@ -230,7 +230,7 @@ export class MetricsService {
       ...health.alerts,
     ];
     if (health.status === "healthy") health.status = "degraded";
-    const backfill = this.backfillMetrics(indexer, database, explorer);
+    const backfill = await this.backfillMetrics(indexer, database, explorer);
     const rpcUsage =
       this.lastSnapshot?.rpcUsage ??
       ({
@@ -371,7 +371,7 @@ export class MetricsService {
       traderStats,
       swapArchive,
     };
-    const indexer = this.indexerMetrics(chainHead, ingestion.blocksPerMin);
+    const indexer = await this.indexerMetrics(chainHead, ingestion.blocksPerMin);
     const rpc = this.metrics.rpcSnapshot();
     const api = this.metrics.apiSnapshot();
     const [rpcUsage, rpcFailover, swapCoverage24hPercent, nativeUsd, explorer] = await Promise.all([
@@ -394,7 +394,7 @@ export class MetricsService {
     const trafficOps = this.trafficOps.snapshot();
     const treasury = this.treasury.snapshot();
     const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover);
-    const backfill = this.backfillMetrics(indexer, database, explorer);
+    const backfill = await this.backfillMetrics(indexer, database, explorer);
 
     return {
       timestamp: Date.now(),
@@ -549,7 +549,7 @@ export class MetricsService {
 
     const indexedBlock = repos
       ? ((await repos.meta.getNumber(META_EXPLORER_LAST_BLOCK)) ?? null)
-      : (this.repositories.meta.getNumber(META_EXPLORER_LAST_BLOCK) ?? null);
+      : ((await this.repositories.meta.getNumber(META_EXPLORER_LAST_BLOCK)) ?? null);
     const historyFloor = await this.readExplorerMetaNumber(META_EXPLORER_BACKFILL_FLOOR);
     const relBlock = await this.readExplorerMetaNumber(META_REL_BLOCK);
     // Reflect the live operator toggle (shared meta), falling back to the env
@@ -660,7 +660,7 @@ export class MetricsService {
   private async readExplorerMetaNumber(key: string): Promise<number | null> {
     try {
       if (this.explorerRepos) return (await this.explorerRepos.meta.getNumber(key)) ?? null;
-      return this.repositories.meta.getNumber(key) ?? null;
+      return (await this.repositories.meta.getNumber(key)) ?? null;
     } catch {
       return null;
     }
@@ -798,12 +798,12 @@ export class MetricsService {
     };
   }
 
-  private backfillMetrics(
+  private async backfillMetrics(
     indexer: IndexerMetrics,
     database: DatabaseMetrics,
     explorer: ExplorerMetrics,
-  ): BackfillMetrics {
-    this.seedCompletedFromMeta(database);
+  ): Promise<BackfillMetrics> {
+    await this.seedCompletedFromMeta(database);
 
     const chainEta = this.chainIngestionEtaSec(indexer);
     const chainTask: BackfillTask = {
@@ -852,24 +852,25 @@ export class MetricsService {
   }
 
   /** Mark tasks complete when meta or data shows they finished before this process started. */
-  private seedCompletedFromMeta(database: DatabaseMetrics): void {
-    if (this.repositories.meta.get(META_CANDLES) === "1") {
+  private async seedCompletedFromMeta(database: DatabaseMetrics): Promise<void> {
+    const meta = this.repositories.meta;
+    if ((await meta.get(META_CANDLES)) === "1") {
       this.backfillTracker.markComplete("candles", `${database.candles.toLocaleString()} candle rows`);
     }
-    if (this.repositories.meta.get(META_PAIR_HOURLY) === "1") {
+    if ((await meta.get(META_PAIR_HOURLY)) === "1") {
       this.backfillTracker.markComplete(
         "pair-hourly",
         `${database.pairHourly.toLocaleString()} hourly buckets`,
       );
     }
-    if (this.repositories.meta.get(META_TRADER_STATS_BACKFILLED) === "1") {
+    if ((await meta.get(META_TRADER_STATS_BACKFILLED)) === "1") {
       this.backfillTracker.markComplete(
         "trader-stats",
         `${database.traderStats.toLocaleString()} trader rows`,
       );
     }
-    if (this.repositories.meta.get(META_SWAP_ARCHIVE_BACKFILLED) === "1") {
-      const floor = this.repositories.meta.getNumber(META_SWAP_ARCHIVE_FLOOR);
+    if ((await meta.get(META_SWAP_ARCHIVE_BACKFILLED)) === "1") {
+      const floor = await meta.getNumber(META_SWAP_ARCHIVE_FLOOR);
       this.backfillTracker.markComplete(
         "swap-archive",
         `${database.swapArchive.toLocaleString()} archived swaps` +
@@ -877,7 +878,7 @@ export class MetricsService {
       );
     }
     const launchKey = [...this.config.launch.factories].sort().join(",");
-    if (launchKey && this.repositories.meta.get(META_LAUNCH) === launchKey) {
+    if (launchKey && (await meta.get(META_LAUNCH)) === launchKey) {
       this.backfillTracker.markComplete("launches", `${database.launches} launches indexed`);
     } else if (this.config.launch.factories.length === 0) {
       this.backfillTracker.skip("launches", "Launch factory not configured");
@@ -1329,9 +1330,9 @@ export class MetricsService {
     return Math.min(100, (covered / 86400) * 100);
   }
 
-  private indexerMetrics(chainHead: number | null, blocksPerMin: number): IndexerMetrics {
-    const lastProcessedBlock = this.repositories.meta.getNumber(META_LAST_BLOCK) ?? null;
-    const backfillFloorReached = this.repositories.meta.getNumber(META_BACKFILL_FLOOR) ?? null;
+  private async indexerMetrics(chainHead: number | null, blocksPerMin: number): Promise<IndexerMetrics> {
+    const lastProcessedBlock = (await this.repositories.meta.getNumber(META_LAST_BLOCK)) ?? null;
+    const backfillFloorReached = (await this.repositories.meta.getNumber(META_BACKFILL_FLOOR)) ?? null;
     const backfillTargetFloor =
       chainHead !== null ? Math.max(0, chainHead - this.config.indexer.backfillBlocks) : null;
 

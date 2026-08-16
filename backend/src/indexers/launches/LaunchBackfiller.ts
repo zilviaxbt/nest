@@ -66,7 +66,7 @@ export class LaunchBackfiller implements ILifecycle {
       this.logger.warn("Skipped — TokenLaunched ABI not registered");
       return;
     }
-    if (this.meta.get(META_KEY) === this.backfillKey()) {
+    if ((await this.meta.get(META_KEY)) === this.backfillKey()) {
       this.tracker?.markComplete("launches");
       this.logger.info("Skipped — already backfilled (live poller keeps launches current)");
       return;
@@ -94,7 +94,7 @@ export class LaunchBackfiller implements ILifecycle {
       const newest = await this.findNewestLaunchBlock(head, floor);
       if (newest === null) {
         this.logger.info("No historical launches found in lookback window");
-        this.meta.set(META_KEY, this.backfillKey());
+        await this.meta.set(META_KEY, this.backfillKey());
         this.tracker?.complete("launches", "No launches in lookback window");
         return;
       }
@@ -131,7 +131,7 @@ export class LaunchBackfiller implements ILifecycle {
         });
       }
 
-      this.meta.set(META_KEY, this.backfillKey());
+      await this.meta.set(META_KEY, this.backfillKey());
       this.tracker?.complete("launches", `${selected.length} launches indexed`);
     } catch (err) {
       this.tracker?.fail("launches", err instanceof Error ? err.message : String(err));

@@ -8,7 +8,13 @@ import {
 import { AnalyticsService, ApiServer } from "./api";
 import { Contracts } from "./chain";
 import { loadConfig } from "./config";
-import { Database, createPgDexRepositories, createSqliteDexAdapter } from "./database";
+import {
+  Database,
+  MetaRepository,
+  createPgDexRepositories,
+  createSqliteDexAdapter,
+  migrateDexMetaToPg,
+} from "./database";
 import { PgDatabase } from "./database/PgDatabase";
 import { createPgAlertsRepositories } from "./database/repositories/PgAlertsRepositories";
 import {
@@ -165,9 +171,12 @@ export class Application {
     }
     // DEX product tables (tokens/pairs/swaps/candles/…) live on SQLite (via a
     // thin async adapter) or Postgres (its own write-optimized store), selected
-    // by DEX_DB_BACKEND. The `meta` watermarks always stay on SQLite. The pool is
-    // constructed here (sync); its async schema apply happens in start() via
-    // initDexStore(). Only writer roles migrate.
+    // by DEX_DB_BACKEND. On Postgres the `meta` watermarks ride the SAME store
+    // as the data (the dex_meta table — see PgDexRepositories for the
+    // durability rationale and the DEX_META_BACKEND rollback switch); they are
+    // seeded once from the SQLite meta table in start(). The pool is
+    // constructed here (sync); its async schema apply happens in start().
+    // Only writer roles migrate.
     if (config.dexDbBackend === "postgres") {
       if (!config.dexDatabaseUrl) {
         throw new Error(
@@ -215,7 +224,14 @@ export class Application {
       this.explorerRepos = createPgExplorerRepositories(this.pgDatabase);
       this.logger.info("Explorer tables backed by Postgres");
     } else {
-      this.explorerRepos = createSqliteExplorerAdapter(this.database, this.repositories.meta);
+      // Explorer-on-SQLite watermarks stay in the shared SQLite `meta` table
+      // regardless of where the DEX meta lives — a dedicated repo over the same
+      // table, NOT this.repositories.meta (which is Postgres-backed when
+      // DEX_DB_BACKEND=postgres and would silently move explorer watermarks).
+      this.explorerRepos = createSqliteExplorerAdapter(
+        this.database,
+        new MetaRepository(this.database.db),
+      );
     }
     const explorerRepos = this.explorerRepos;
     const explorerChainId = config.chainId ?? 4663;
@@ -841,7 +857,7 @@ export class Application {
     // the rules/inbox tables ride schema-alerts.sql on the explorer store, so
     // without EXPLORER_DB_BACKEND=postgres the subsystem stays off. Watermarks
     // live in the Postgres explorer meta; the DEX live watermark is read from
-    // the always-SQLite meta (same process, read-only).
+    // the DEX meta store (read-only).
     let alertsEvaluator: AlertsEvaluator | undefined;
     let alertsPruner: AlertNotificationPruner | undefined;
     if (runExplorer && alertsRepos) {
@@ -965,6 +981,16 @@ export class Application {
     // repository read/write. No-op on the SQLite default.
     if (this.pgDexDatabase) {
       await this.pgDexDatabase.init();
+      // One-time durability-inversion fix: seed dex_meta from the SQLite meta
+      // table BEFORE any startable can read or write a watermark. Indexer role
+      // only — it owns the schema and is the only writer of these keys; the
+      // launcher staggers explorer/api after it, so they read a seeded table.
+      // Idempotent (marker key dex_meta:migrated); SQLite is read-only here —
+      // rollback is flipping DEX_META_BACKEND in PgDexRepositories.ts.
+      const runIndexer = this.config.role === "all" || this.config.role === "indexer";
+      if (runIndexer) {
+        await migrateDexMetaToPg(this.pgDexDatabase, this.database, this.logger);
+      }
     }
 
     // Bring the explorer datastore online (Postgres connectivity + schema apply,

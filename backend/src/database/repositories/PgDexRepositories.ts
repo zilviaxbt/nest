@@ -6,6 +6,8 @@ import type {
   ArchivedSwap,
   ArchivedSwapKey,
   CandleBucketDelta,
+  ILogger,
+  IMetaRepository,
   IngestGap,
   IRepositories,
   PairHourlyDelta,
@@ -16,6 +18,31 @@ import type {
 import type { Candle, Launch, Pair, PairVersion, Swap, Token } from "../../types";
 
 const PG_PARAM_LIMIT = 60000;
+
+/**
+ * Runs `fn` in a transaction — a fresh client on the pool, or the CURRENT one
+ * when already inside {@link IRepositories.transaction} (no nested BEGIN). The
+ * same seam the explorer repositories use: it is what lets SwapIndexer.flush
+ * run the swap insert + all four rollups as one atomic commit while every
+ * standalone repo call keeps its own per-call transaction.
+ */
+type Batch = <T>(fn: (exec: PgExecutor) => Promise<T>) => Promise<T>;
+
+/**
+ * Which store backs `repos.meta` on the postgres backend.
+ *
+ * ROLLBACK SWITCH: flip to "sqlite" to re-bind DEX watermarks/flags to the
+ * shared SQLite `meta` table (the pre-P1 layout). Safe because the one-time
+ * migration only COPIES SQLite rows into `dex_meta` — it never writes back or
+ * clears them — so after a flip the indexer resumes from the (possibly stale)
+ * SQLite watermark, which at worst replays blocks; replay is deduped by the
+ * swaps PK and the fresh-only rollup feed. Note that "sqlite" also gives up
+ * the crash-ordering guarantee this migration exists for.
+ */
+export const DEX_META_BACKEND: "postgres" | "sqlite" = "postgres";
+
+/** Marker key in `dex_meta` proving the one-time SQLite copy already ran. */
+export const DEX_META_MIGRATED_KEY = "dex_meta:migrated";
 
 /**
  * Bulk INSERT ordered value tuples, chunked under Postgres's parameter limit.
@@ -378,7 +405,7 @@ class PgPairRepository {
 class PgSwapRepository {
   constructor(
     private readonly exec: PgExecutor,
-    private readonly pg: PgDatabase,
+    private readonly batch: Batch,
   ) {}
 
   private static readonly COLS = [
@@ -428,7 +455,7 @@ class PgSwapRepository {
     if (swaps.length === 0) return [];
     // RETURNING id under DO NOTHING yields only genuinely-inserted rows — the
     // new-row report the interface promises (rollup double-count guard).
-    const inserted = await this.pg.withTransaction((exec) =>
+    const inserted = await this.batch((exec) =>
       bulkInsert(
         exec,
         "swaps",
@@ -788,7 +815,7 @@ class PgSwapRepository {
 class PgCandleRepository {
   constructor(
     private readonly exec: PgExecutor,
-    private readonly pg: PgDatabase,
+    private readonly batch: Batch,
   ) {}
 
   /**
@@ -804,7 +831,7 @@ class PgCandleRepository {
    */
   async touchMany(deltas: CandleBucketDelta[]): Promise<void> {
     if (deltas.length === 0) return;
-    await this.pg.withTransaction((exec) =>
+    await this.batch((exec) =>
       bulkInsert(
         exec,
         "candles",
@@ -852,7 +879,7 @@ class PgCandleRepository {
     // behind. Backfiller rows are already bucketed, so this is nearly a no-op.
     const byKey = new Map<string, Candle & { pair: string; intervalSec: number }>();
     for (const r of rows) byKey.set(`${r.pair.toLowerCase()}|${r.intervalSec}|${r.time}`, r);
-    await this.pg.withTransaction((exec) =>
+    await this.batch((exec) =>
       bulkInsert(
         exec,
         "candles",
@@ -922,7 +949,7 @@ class PgCandleRepository {
 class PgPairHourlyRepository {
   constructor(
     private readonly exec: PgExecutor,
-    private readonly pg: PgDatabase,
+    private readonly batch: Batch,
   ) {}
 
   /**
@@ -936,7 +963,7 @@ class PgPairHourlyRepository {
    */
   async touchMany(deltas: PairHourlyDelta[]): Promise<void> {
     if (deltas.length === 0) return;
-    await this.pg.withTransaction((exec) =>
+    await this.batch((exec) =>
       bulkInsert(
         exec,
         "pair_hourly",
@@ -1030,7 +1057,7 @@ class PgPairHourlyRepository {
     // multi-row ON CONFLICT never sees the same (pair, hour) twice.
     const byKey = new Map<string, (typeof rows)[number]>();
     for (const r of rows) byKey.set(`${r.pair.toLowerCase()}|${r.hour}`, r);
-    await this.pg.withTransaction((exec) =>
+    await this.batch((exec) =>
       bulkInsert(
         exec,
         "pair_hourly",
@@ -1068,7 +1095,7 @@ class PgPairHourlyRepository {
   async replaceMaterialized24h(stats: Iterable<PairWindowStats>): Promise<void> {
     const rows = [...stats];
     const now = Math.floor(Date.now() / 1000);
-    await this.pg.withTransaction(async (exec) => {
+    await this.batch(async (exec) => {
       await this.ensurePairStats24h(exec);
       // DELETE (not TRUNCATE) so concurrent screener SELECTs aren't blocked.
       await exec.query(`DELETE FROM pair_stats_24h`);
@@ -1143,13 +1170,13 @@ class PgPairHourlyRepository {
 class PgTokenListingRepository {
   constructor(
     private readonly exec: PgExecutor,
-    private readonly pg: PgDatabase,
+    private readonly batch: Batch,
   ) {}
 
   async replaceAll(rows: TokenListingRow[]): Promise<void> {
     // Shadow table + rename: readers keep hitting the old table until commit,
     // and we avoid TRUNCATE's AccessExclusiveLock that stalled /listed-tokens.
-    await this.pg.withTransaction(async (exec) => {
+    await this.batch(async (exec) => {
       await exec.query(`DROP TABLE IF EXISTS token_listings_shadow`);
       await exec.query(`
         CREATE TABLE token_listings_shadow (
@@ -1246,7 +1273,7 @@ class PgTokenListingRepository {
 class PgTraderStatsRepository {
   constructor(
     private readonly exec: PgExecutor,
-    private readonly pg: PgDatabase,
+    private readonly batch: Batch,
   ) {}
 
   async applyMany(
@@ -1307,7 +1334,7 @@ class PgTraderStatsRepository {
     }
     // The merge above made every (pair, trader) unique, so the whole batch is
     // legal as one multi-row statement instead of one round trip per row.
-    await this.pg.withTransaction((exec) =>
+    await this.batch((exec) =>
       bulkInsert(
         exec,
         "pair_trader_stats",
@@ -1377,7 +1404,7 @@ class PgTraderStatsRepository {
 class PgSwapArchiveRepository {
   constructor(
     private readonly exec: PgExecutor,
-    private readonly pg: PgDatabase,
+    private readonly batch: Batch,
   ) {}
 
   async insertMany(rows: ArchivedSwap[]): Promise<ArchivedSwapKey[]> {
@@ -1386,7 +1413,7 @@ class PgSwapArchiveRepository {
     // same new-row report the swaps insert makes. SwapArchiveBackfiller feeds
     // the additive trader rollup ONLY these, so re-archiving rows that already
     // exist (every boot re-walks the hot window) cannot inflate it.
-    const inserted = await this.pg.withTransaction((exec) =>
+    const inserted = await this.batch((exec) =>
       bulkInsert(
         exec,
         "swap_archive",
@@ -1571,23 +1598,133 @@ class PgLaunchRepository {
 }
 
 /**
- * Postgres-backed DEX product repositories. `meta` stays synchronous and
- * SQLite-backed (indexer watermarks / backfill flags), so a SQLite {@link Database}
- * is required alongside the Postgres pool — mirroring the Explorer precedent.
+ * DEX indexer bookkeeping over the Postgres `dex_meta` table. Living in the
+ * same database (and therefore the same WAL stream) as the swap data means a
+ * `synchronous_commit=off` crash can only lose watermark AND data together —
+ * never keep a watermark whose data vanished. `dex_meta`, not `meta`: the DEX
+ * and explorer schemas may share one physical database, and the explorer
+ * already owns a `meta` table there.
+ */
+class PgDexMetaRepository implements IMetaRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  public async get(key: string): Promise<string | undefined> {
+    const { rows } = await this.exec.query<{ value: string }>(
+      `SELECT value FROM dex_meta WHERE key=$1`,
+      [key],
+    );
+    return rows[0]?.value;
+  }
+  public async set(key: string, value: string): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO dex_meta (key, value) VALUES ($1, $2)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [key, value],
+    );
+  }
+  public async getNumber(key: string): Promise<number | undefined> {
+    const v = await this.get(key);
+    if (v === undefined) return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  public async setNumber(key: string, value: number): Promise<void> {
+    await this.set(key, String(value));
+  }
+}
+
+/**
+ * Postgres-backed DEX product repositories, including `meta` (the `dex_meta`
+ * table — see {@link PgDexMetaRepository}). The SQLite {@link Database} is still
+ * required: it is the one-time meta migration's source and the rollback target
+ * (see {@link DEX_META_BACKEND}).
+ *
+ * Built on the same (exec, batch) seam as the explorer repositories:
+ * `transaction(fn)` hands `fn` a repository set bound to ONE pooled client
+ * inside BEGIN/COMMIT, and every internal per-repo batch reuses that client
+ * instead of opening a nested transaction.
  */
 export function createPgDexRepositories(pg: PgDatabase, sqliteDb: Database): IRepositories {
-  const exec = pg.exec;
-  return {
+  // Rollback path: the shared SQLite meta table (constructed once — prepared
+  // statements are per-connection, and the sqlite handle is a singleton).
+  const sqliteMeta: IMetaRepository | null =
+    DEX_META_BACKEND === "sqlite" ? new MetaRepository(sqliteDb.db) : null;
+
+  const make = (exec: PgExecutor, batch: Batch): IRepositories => ({
     tokens: new PgTokenRepository(exec),
     pairs: new PgPairRepository(exec),
-    swaps: new PgSwapRepository(exec, pg),
-    candles: new PgCandleRepository(exec, pg),
-    pairHourly: new PgPairHourlyRepository(exec, pg),
-    tokenListings: new PgTokenListingRepository(exec, pg),
-    traderStats: new PgTraderStatsRepository(exec, pg),
-    swapArchive: new PgSwapArchiveRepository(exec, pg),
+    swaps: new PgSwapRepository(exec, batch),
+    candles: new PgCandleRepository(exec, batch),
+    pairHourly: new PgPairHourlyRepository(exec, batch),
+    tokenListings: new PgTokenListingRepository(exec, batch),
+    traderStats: new PgTraderStatsRepository(exec, batch),
+    swapArchive: new PgSwapArchiveRepository(exec, batch),
     ingestGaps: new PgIngestGapRepository(exec),
     launches: new PgLaunchRepository(exec),
-    meta: new MetaRepository(sqliteDb.db),
-  };
+    meta: sqliteMeta ?? new PgDexMetaRepository(exec),
+    transaction: async <T>(fn: (tx: IRepositories) => Promise<T>): Promise<T> =>
+      batch(async (client) => {
+        // Inside the tx, every repo write must land on the same client, and any
+        // nested transaction() reuses it (no new BEGIN).
+        const txRepos = make(client, (f) => f(client));
+        return fn(txRepos);
+      }),
+  });
+
+  const poolBatch: Batch = (fn) => pg.withTransaction((client) => fn(client));
+  return make(pg.exec, poolBatch);
+}
+
+/**
+ * One-time copy of EVERY SQLite `meta` row into Postgres `dex_meta`, gated on
+ * the {@link DEX_META_MIGRATED_KEY} marker. Runs on indexer boot (the schema
+ * owner), after the Pg schema apply and BEFORE any startable can write a
+ * watermark — which is what makes re-running a mid-copy crash safe: no PG
+ * value can be newer than its SQLite source yet, so the re-copy in that window
+ * cannot regress anything. Copy + marker commit as ONE transaction, so the
+ * marker can never exist without the rows (and vice versa).
+ *
+ * The SQLite table is left completely untouched (read-only here) — that is the
+ * rollback story: flip {@link DEX_META_BACKEND} to "sqlite" and the indexer
+ * resumes from the old table (stale watermark ⇒ replay, which the pipeline
+ * dedupes).
+ *
+ * Returns the number of rows copied, or null when the marker was already set
+ * (or the meta backend is rolled back to sqlite).
+ */
+export async function migrateDexMetaToPg(
+  pg: PgDatabase,
+  sqliteDb: Database,
+  logger: ILogger,
+): Promise<number | null> {
+  if (DEX_META_BACKEND !== "postgres") return null;
+  const log = logger.child("dex-meta-migration");
+
+  const marker = await pg.query<{ value: string }>(`SELECT value FROM dex_meta WHERE key=$1`, [
+    DEX_META_MIGRATED_KEY,
+  ]);
+  if (marker.length > 0) {
+    log.info("Skipped — dex_meta already migrated", { migratedAt: marker[0].value });
+    return null;
+  }
+
+  const rows = new MetaRepository(sqliteDb.db).allRows();
+  await pg.withTransaction(async (exec) => {
+    // ON CONFLICT DO UPDATE (not DO NOTHING): a mid-copy crash re-runs the
+    // whole copy, and the SQLite source is still the newest state pre-ingest.
+    await bulkInsert(
+      exec,
+      "dex_meta",
+      ["key", "value"],
+      rows.map((r) => [r.key, r.value]),
+      `ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    );
+    await exec.query(
+      `INSERT INTO dex_meta (key, value) VALUES ($1, $2)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [DEX_META_MIGRATED_KEY, new Date().toISOString()],
+    );
+  });
+  log.info("Copied SQLite meta into Postgres dex_meta", { rows: rows.length });
+  return rows.length;
 }

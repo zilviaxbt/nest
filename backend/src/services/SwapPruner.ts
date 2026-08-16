@@ -46,14 +46,19 @@ export class SwapPruner implements ILifecycle {
     this.logger = logger.child("swap-pruner");
   }
 
-  /** True once covering aggregates + archive/trader rollups are confirmed current. */
-  private aggregatesReady(): boolean {
-    return (
-      this.meta.get(META_CANDLES_BACKFILLED) === "1" &&
-      this.meta.get(META_PAIR_HOURLY_BACKFILLED) === "1" &&
-      this.meta.get(META_TRADER_STATS_BACKFILLED) === "1" &&
-      this.meta.get(META_SWAP_ARCHIVE_BACKFILLED) === "1"
-    );
+  /** The four aggregate-backfill flags, read once per prune decision. */
+  private async backfillFlags(): Promise<{
+    candles: boolean;
+    pairHourly: boolean;
+    traderStats: boolean;
+    swapArchive: boolean;
+  }> {
+    return {
+      candles: (await this.meta.get(META_CANDLES_BACKFILLED)) === "1",
+      pairHourly: (await this.meta.get(META_PAIR_HOURLY_BACKFILLED)) === "1",
+      traderStats: (await this.meta.get(META_TRADER_STATS_BACKFILLED)) === "1",
+      swapArchive: (await this.meta.get(META_SWAP_ARCHIVE_BACKFILLED)) === "1",
+    };
   }
 
   public async start(): Promise<void> {
@@ -80,13 +85,9 @@ export class SwapPruner implements ILifecycle {
     if (!this.running || this.pruning) return;
 
     // Never drop the hot tier before the cold tiers cover it.
-    if (!this.aggregatesReady()) {
-      this.logger.info("Prune deferred — aggregate backfills not complete yet", {
-        candles: this.meta.get(META_CANDLES_BACKFILLED) === "1",
-        pairHourly: this.meta.get(META_PAIR_HOURLY_BACKFILLED) === "1",
-        traderStats: this.meta.get(META_TRADER_STATS_BACKFILLED) === "1",
-        swapArchive: this.meta.get(META_SWAP_ARCHIVE_BACKFILLED) === "1",
-      });
+    const flags = await this.backfillFlags();
+    if (!(flags.candles && flags.pairHourly && flags.traderStats && flags.swapArchive)) {
+      this.logger.info("Prune deferred — aggregate backfills not complete yet", { ...flags });
       return;
     }
 

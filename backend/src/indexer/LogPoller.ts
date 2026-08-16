@@ -149,7 +149,7 @@ export class LogPoller implements ILifecycle {
       return;
     }
 
-    const resumeFrom = this.meta.getNumber(META_LAST_BLOCK);
+    const resumeFrom = await this.meta.getNumber(META_LAST_BLOCK);
     let liveStart =
       resumeFrom !== undefined ? resumeFrom + 1 : Math.max(0, head - LIVE_WARMUP_BLOCKS);
 
@@ -172,8 +172,11 @@ export class LogPoller implements ILifecycle {
           skippedTo,
           gapRecorded: true,
         });
+        // Watermark write can fail now that meta is Postgres-backed; only move
+        // the local cursor once it landed, so a failure really does fall into
+        // the "start behind" path below with liveStart untouched.
+        await this.meta.setNumber(META_LAST_BLOCK, Math.max(0, skippedTo - 1));
         liveStart = skippedTo;
-        this.meta.setNumber(META_LAST_BLOCK, Math.max(0, liveStart - 1));
       } catch (err) {
         // Recording failed (DB hiccup): skipping anyway would lose the range,
         // so start behind instead — liveLoop's own skip-ahead branch retries
@@ -244,9 +247,10 @@ export class LogPoller implements ILifecycle {
         if (cursor <= target && target - cursor > MAX_LIVE_CATCHUP_BLOCKS) {
           const skippedTo = Math.max(cursor, target - LIVE_WARMUP_BLOCKS + 1);
           // Persist the skipped range BEFORE the watermark rewrite, so a crash
-          // (or DB error — a throw here lands in the catch below and retries
-          // with the cursor unmoved) between the two can never lose the range
-          // silently. GapReplayer drains it through this same pipeline later.
+          // (or DB error — a throw here OR from the watermark write lands in
+          // the catch below and retries with the cursor unmoved; the gap
+          // re-record collapses on its key) between the two can never lose the
+          // range silently. GapReplayer drains it through this same pipeline.
           await this.gaps.record({
             fromBlock: cursor,
             toBlock: skippedTo - 1,
@@ -259,8 +263,8 @@ export class LogPoller implements ILifecycle {
             skippedTo,
             gapRecorded: true,
           });
+          await this.meta.setNumber(META_LAST_BLOCK, Math.max(0, skippedTo - 1));
           cursor = skippedTo;
-          this.meta.setNumber(META_LAST_BLOCK, Math.max(0, cursor - 1));
           prefetch = undefined; // the prefetched window is now behind the cursor
         }
 
@@ -298,8 +302,16 @@ export class LogPoller implements ILifecycle {
           prefetch = { from: nextFrom, to: nextTo, logs };
         }
 
+        // Watermark strictly AFTER a fully successful dispatch+flush (the P0
+        // success-only rule), and OUTSIDE the flush transaction on purpose:
+        // both writes now live in the same Postgres WAL stream, so with
+        // synchronous_commit=off a crash can only lose a WAL suffix — it can
+        // drop the watermark while keeping the data (harmless: the window
+        // replays and dedupes on the swaps PK / fresh-only rollup feed), but
+        // never keep a watermark whose data vanished. Skip-ahead is the one
+        // deliberate exception, and it records the gap first.
         await this.processRange(cursor, to, { backfill: false, prefetchedLogs });
-        this.meta.setNumber(META_LAST_BLOCK, to);
+        await this.meta.setNumber(META_LAST_BLOCK, to);
         cursor = to + 1;
         windowsSinceHead++;
         if ((to & 0x3ff) < liveChunk) {
@@ -326,7 +338,7 @@ export class LogPoller implements ILifecycle {
    */
   private async backfillLoop(head: number): Promise<void> {
     const targetFloor = Math.max(0, head - this.config.indexer.backfillBlocks);
-    const resumeFloor = this.meta.getNumber(META_BACKFILL_FLOOR);
+    const resumeFloor = await this.meta.getNumber(META_BACKFILL_FLOOR);
 
     if (resumeFloor !== undefined && resumeFloor <= targetFloor) {
       this.logger.info("History backfill already complete", { targetFloor });
@@ -357,7 +369,7 @@ export class LogPoller implements ILifecycle {
       const from = Math.max(targetFloor, top - chunk + 1);
       try {
         await this.processRange(from, top, { backfill: true });
-        this.meta.setNumber(META_BACKFILL_FLOOR, from);
+        await this.meta.setNumber(META_BACKFILL_FLOOR, from);
         const remaining = from - targetFloor;
         if (remaining > 0 && (from % (chunk * 20) < chunk)) {
           this.logger.info("Backfilling history", { at: from, remaining });

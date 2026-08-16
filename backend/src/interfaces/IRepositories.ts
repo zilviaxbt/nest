@@ -3,15 +3,17 @@ import type { Candle, Launch, Pair, Swap, Token } from "../types";
 /**
  * DEX product persistence contract.
  *
- * The seven product repositories (tokens, pairs, swaps, candles, pairHourly,
- * tokenListings, launches) are **async** so the same consumers run against
- * either SQLite (via {@link createSqliteDexAdapter}) or Postgres (via
- * {@link createPgDexRepositories}), selected by `DEX_DB_BACKEND`.
+ * Every repository here (including `meta`) is **async** so the same consumers
+ * run against either SQLite (via {@link createSqliteDexAdapter}) or Postgres
+ * (via {@link createPgDexRepositories}), selected by `DEX_DB_BACKEND`.
  *
- * `meta` stays **synchronous** and SQLite-backed on purpose: indexer watermarks
- * and backfill flags are read/written on the hot path, and keeping them local
- * mirrors the Explorer precedent (its watermarks also stay in the shared SQLite
- * `meta` table even when its data tables move to Postgres).
+ * `meta` used to stay synchronous and SQLite-backed while the data tables moved
+ * to Postgres — a durability inversion: the swap data commits with
+ * `synchronous_commit=off`, so a crash could persist a SQLite watermark whose
+ * Postgres data vanished, and nothing ever replayed those blocks. It now rides
+ * the same store as the data (Postgres `dex_meta` on the postgres backend,
+ * following the explorer's async-meta shape), so a lost WAL suffix always takes
+ * the watermark down WITH the data — recovery replays instead of skipping.
  */
 
 /** Persistence for tokens. */
@@ -228,13 +230,16 @@ export interface ILaunchRepository {
 /**
  * Simple key/value store for indexer bookkeeping (e.g. last processed block).
  *
- * Intentionally **synchronous** and SQLite-backed — see the module doc above.
+ * Async like its peers (see the module doc above): on the postgres backend it
+ * is the `dex_meta` table — durable in the same WAL stream as the data the
+ * watermarks attest to; on the sqlite backend it is the shared `meta` table.
+ * Same shape as the explorer's IExplorerMeta.
  */
 export interface IMetaRepository {
-  get(key: string): string | undefined;
-  set(key: string, value: string): void;
-  getNumber(key: string): number | undefined;
-  setNumber(key: string, value: number): void;
+  get(key: string): Promise<string | undefined>;
+  set(key: string, value: string): Promise<void>;
+  getNumber(key: string): Promise<number | undefined>;
+  setNumber(key: string, value: number): Promise<void>;
 }
 
 /**
@@ -474,6 +479,19 @@ export interface IRepositories {
   readonly swapArchive: ISwapArchiveRepository;
   readonly ingestGaps: IIngestGapRepository;
   readonly launches: ILaunchRepository;
-  /** Synchronous, SQLite-backed indexer bookkeeping (see module doc). */
+  /** Indexer bookkeeping, same store as the data tables (see module doc). */
   readonly meta: IMetaRepository;
+  /**
+   * Run `fn` inside a single transaction, batching many per-repo writes into
+   * one commit — the DEX analogue of IExplorerRepositories.transaction.
+   * `fn` receives a transaction-bound repository set (`tx`) whose writes all
+   * land on the same connection/transaction; use `tx.swaps`, `tx.candles`,
+   * etc. inside, not the outer repos. SwapIndexer.flush leans on this to make
+   * the swap insert + all four rollups one atomic unit.
+   *
+   * IMPORTANT (SQLite backend): `fn` must only perform DB operations — do not
+   * `await` slow work (RPC/IO) inside it, because SQLite shares one connection
+   * and a long await would leave the write lock open across other work.
+   */
+  transaction<T>(fn: (tx: IRepositories) => Promise<T>): Promise<T>;
 }

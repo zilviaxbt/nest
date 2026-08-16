@@ -158,15 +158,15 @@ function harness(opts: {
     } as never,
     { get: async () => PAIR_ROW, list: async () => [PAIR_ROW] } as never,
     {
-      get: (key: string) => meta.get(key),
-      set: (key: string, value: string) => {
+      get: async (key: string) => meta.get(key),
+      set: async (key: string, value: string) => {
         meta.set(key, value);
       },
-      getNumber: (key: string) => {
+      getNumber: async (key: string) => {
         const value = meta.get(key);
         return value === undefined ? undefined : Number(value);
       },
-      setNumber: (key: string, value: number) => {
+      setNumber: async (key: string, value: number) => {
         meta.set(key, String(value));
       },
     },

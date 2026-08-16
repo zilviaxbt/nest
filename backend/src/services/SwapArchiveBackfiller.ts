@@ -84,7 +84,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
   }
 
   public async start(): Promise<void> {
-    if (this.meta.get(META_SWAP_ARCHIVE_BACKFILLED) === "1") {
+    if ((await this.meta.get(META_SWAP_ARCHIVE_BACKFILLED)) === "1") {
       this.tracker?.markComplete("swap-archive");
       this.logger.info("Skipped — swap archive already backfilled");
       return;
@@ -101,7 +101,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
   public async run(): Promise<void> {
     try {
       let archived = 0;
-      if (this.meta.get(META_SWAP_ARCHIVE_HOT_DONE) === "1") {
+      if ((await this.meta.get(META_SWAP_ARCHIVE_HOT_DONE)) === "1") {
         // Checkpointed on an earlier boot — go straight to the log walk.
         this.tracker?.start("swap-archive", 1, "hot swaps already applied");
         this.logger.info("Skipping hot-swap phase — already applied");
@@ -147,7 +147,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
           });
           await new Promise((r) => setImmediate(r));
         }
-        this.meta.set(META_SWAP_ARCHIVE_HOT_DONE, "1");
+        await this.meta.set(META_SWAP_ARCHIVE_HOT_DONE, "1");
       }
 
       // Phase B: eth_getLogs for history beyond the hot window. Wait until the
@@ -159,7 +159,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
       });
       while (this.running) {
         const headForGate = await this.client.getBlockNumber();
-        if (isDexHistoryBackfillComplete(this.meta, headForGate, this.backfillBlocks)) break;
+        if (await isDexHistoryBackfillComplete(this.meta, headForGate, this.backfillBlocks)) break;
         this.logger.info("Swap-archive Phase B waiting for DEX history backfill", {
           backfillBlocks: this.backfillBlocks,
         });
@@ -172,7 +172,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
       const addresses = allPairs.map((p) => p.address);
       // Kept in memory so each log's side can be oriented without a pair read.
       const pairByAddress = new Map(allPairs.map((p) => [p.address, p]));
-      let floor = this.meta.getNumber(META_SWAP_ARCHIVE_FLOOR) ?? 0;
+      let floor = (await this.meta.getNumber(META_SWAP_ARCHIVE_FLOOR)) ?? 0;
       const chunk = 2_000;
       const startFloor = floor;
       const span = Math.max(1, head - startFloor);
@@ -297,7 +297,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
         }
 
         floor = to + 1;
-        this.meta.setNumber(META_SWAP_ARCHIVE_FLOOR, floor);
+        await this.meta.setNumber(META_SWAP_ARCHIVE_FLOOR, floor);
         this.tracker?.update("swap-archive", {
           current: floor,
           total: head,
@@ -311,7 +311,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
       // per-phase checkpoints above mean the next boot resumes right there, so
       // completion must not be claimed for it.
       if (!this.running) return;
-      this.meta.set(META_SWAP_ARCHIVE_BACKFILLED, "1");
+      await this.meta.set(META_SWAP_ARCHIVE_BACKFILLED, "1");
       this.tracker?.complete("swap-archive", `${archived.toLocaleString()} archived swaps`);
       this.logger.info("Swap archive backfill complete", { archived, head });
     } catch (err) {

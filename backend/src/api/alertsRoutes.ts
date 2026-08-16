@@ -85,7 +85,7 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
    * floor (§4.3): the evaluator never fires a rule on blocks below this.
    */
   const currentBlock = async (): Promise<number> => {
-    const dexLive = deps.dexMeta.getNumber(META_DEX_LAST_BLOCK) ?? 0;
+    const dexLive = (await deps.dexMeta.getNumber(META_DEX_LAST_BLOCK)) ?? 0;
     const explorerLive = (await deps.explorerMeta.getNumber(META_EXPLORER_LAST_BLOCK)) ?? 0;
     return Math.max(dexLive, explorerLive);
   };
@@ -322,7 +322,7 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
         native: lagNative ?? null,
       },
       sources: {
-        dexLive: deps.dexMeta.getNumber(META_DEX_LAST_BLOCK) ?? null,
+        dexLive: (await deps.dexMeta.getNumber(META_DEX_LAST_BLOCK)) ?? null,
         explorerLive: explorerLive ?? null,
       },
     });

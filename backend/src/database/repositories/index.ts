@@ -26,7 +26,12 @@ export {
 };
 
 export { createSqliteDexAdapter } from "./SqliteDexAdapter";
-export { createPgDexRepositories } from "./PgDexRepositories";
+export {
+  createPgDexRepositories,
+  migrateDexMetaToPg,
+  DEX_META_BACKEND,
+  DEX_META_MIGRATED_KEY,
+} from "./PgDexRepositories";
 
 /**
  * The concrete synchronous (better-sqlite3) DEX repositories. This is the

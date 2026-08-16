@@ -581,7 +581,7 @@ export class AnalyticsService {
       tokens: await this.repos.tokens.count(),
       pairs: await this.repos.pairs.count(),
       swaps: await this.repos.swaps.count(),
-      lastProcessedBlock: this.repos.meta.getNumber("lastProcessedBlock") ?? null,
+      lastProcessedBlock: (await this.repos.meta.getNumber("lastProcessedBlock")) ?? null,
       nativeUsd: await this.price.getNativeUsd(),
     };
   }
@@ -1170,7 +1170,7 @@ export class AnalyticsService {
     // Aggregated in SQLite — no per-row JS materialization even for 100k+ swaps.
     const a = await this.repos.swaps.pairActivityStats(pair.address, since, baseIsToken0);
 
-    const headBlock = this.repos.meta.getNumber("lastProcessedBlock");
+    const headBlock = await this.repos.meta.getNumber("lastProcessedBlock");
     const poolAgeSec =
       headBlock !== undefined && headBlock > pair.createdBlock
         ? Math.round((headBlock - pair.createdBlock) * 0.1)
