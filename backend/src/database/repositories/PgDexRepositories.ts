@@ -6,6 +6,7 @@ import type {
   ArchivedSwap,
   ArchivedSwapKey,
   CandleBucketDelta,
+  CandleSeedPositions,
   ILogger,
   IMetaRepository,
   IngestGap,
@@ -510,8 +511,23 @@ class PgSwapRepository {
     );
     return rows.map(toSwap);
   }
-  async candles(pair: string, intervalSec: number, from: number, to: number): Promise<Candle[]> {
+  async candles(
+    pair: string,
+    intervalSec: number,
+    from: number,
+    to: number,
+  ): Promise<
+    Array<Candle & { openBlock: number; openLogIndex: number; closeBlock: number; closeLogIndex: number }>
+  > {
     const interval = Math.max(1, Math.floor(intervalSec));
+    // USD only — no COALESCE(price_usd, price) / amount_native fallback. The
+    // candle series is single-unit; a swap the pricer couldn't value in USD is
+    // excluded (price AND volume) rather than folded in as a native-ratio
+    // number, so a pricing outage yields an honestly missing/lighter bucket
+    // instead of a permanently unit-mixed one. Windows order by (block,
+    // log_index) — true chain order; ts ties across blocks in the same second —
+    // and each bucket carries its open/close positions to seed the candles
+    // table's out-of-order guards on rebuild.
     const { rows } = await this.exec.query<{
       time: number;
       open: number;
@@ -519,21 +535,30 @@ class PgSwapRepository {
       low: number;
       close: number;
       volume: number;
+      openBlock: number;
+      openLogIndex: number;
+      closeBlock: number;
+      closeLogIndex: number;
     }>(
       `WITH pts AS (
          SELECT (ts - ts % $2) AS bucket,
-                COALESCE(price_usd, price) AS p,
-                COALESCE(amount_usd, amount_native, 0) AS vol,
-                ROW_NUMBER() OVER (PARTITION BY (ts - ts % $2) ORDER BY ts ASC, log_index ASC) AS rn_first,
-                ROW_NUMBER() OVER (PARTITION BY (ts - ts % $2) ORDER BY ts DESC, log_index DESC) AS rn_last
+                price_usd AS p,
+                COALESCE(amount_usd, 0) AS vol,
+                block, log_index,
+                ROW_NUMBER() OVER (PARTITION BY (ts - ts % $2) ORDER BY block ASC, log_index ASC) AS rn_first,
+                ROW_NUMBER() OVER (PARTITION BY (ts - ts % $2) ORDER BY block DESC, log_index DESC) AS rn_last
          FROM swaps
-         WHERE pair=$1 AND ts BETWEEN $3 AND $4 AND COALESCE(price_usd, price) IS NOT NULL
+         WHERE pair=$1 AND ts BETWEEN $3 AND $4 AND price_usd IS NOT NULL
        )
        SELECT bucket AS "time",
               MAX(CASE WHEN rn_first = 1 THEN p END) AS "open",
               MAX(p) AS high, MIN(p) AS low,
               MAX(CASE WHEN rn_last = 1 THEN p END) AS close,
-              SUM(vol) AS volume
+              SUM(vol) AS volume,
+              MAX(CASE WHEN rn_first = 1 THEN block END) AS "openBlock",
+              MAX(CASE WHEN rn_first = 1 THEN log_index END) AS "openLogIndex",
+              MAX(CASE WHEN rn_last = 1 THEN block END) AS "closeBlock",
+              MAX(CASE WHEN rn_last = 1 THEN log_index END) AS "closeLogIndex"
        FROM pts GROUP BY bucket ORDER BY bucket ASC`,
       [pair.toLowerCase(), interval, from, to],
     );
@@ -544,6 +569,10 @@ class PgSwapRepository {
       low: r.low,
       close: r.close,
       volume: r.volume,
+      openBlock: r.openBlock,
+      openLogIndex: r.openLogIndex,
+      closeBlock: r.closeBlock,
+      closeLogIndex: r.closeLogIndex,
     }));
   }
   async windowStats(sinceTs: number): Promise<Map<string, PairWindowStats>> {
@@ -784,8 +813,16 @@ class PgSwapRepository {
       txCount: number;
       priceOpen: number | null;
       priceClose: number | null;
+      openBlock: number | null;
+      openLogIndex: number | null;
+      closeBlock: number | null;
+      closeLogIndex: number | null;
     }>
   > {
+    // Windows order by (block, log_index) — true chain order (ts ties across
+    // blocks within a second). Positions are emitted only when the selected
+    // swap actually HAS a price, so a null priceOpen/priceClose ships null
+    // positions and can never claim a guard slot downstream.
     const { rows } = await this.exec.query<{
       pair: string;
       hour: number;
@@ -794,17 +831,26 @@ class PgSwapRepository {
       txCount: number;
       priceOpen: number | null;
       priceClose: number | null;
+      openBlock: number | null;
+      openLogIndex: number | null;
+      closeBlock: number | null;
+      closeLogIndex: number | null;
     }>(
       `WITH pts AS (
          SELECT pair, (ts - ts % 3600) AS hour,
                 COALESCE(amount_usd,0) AS vusd, COALESCE(amount_native,0) AS vnat, price,
-                ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts ASC, log_index ASC) AS rn_first,
-                ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts DESC, log_index DESC) AS rn_last
+                block, log_index,
+                ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY block ASC, log_index ASC) AS rn_first,
+                ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY block DESC, log_index DESC) AS rn_last
          FROM swaps WHERE ts BETWEEN $1 AND $2
        )
        SELECT pair, hour, SUM(vusd) AS "volumeUsd", SUM(vnat) AS "volumeNative", COUNT(*) AS "txCount",
               MAX(CASE WHEN rn_first = 1 THEN price END) AS "priceOpen",
-              MAX(CASE WHEN rn_last = 1 THEN price END) AS "priceClose"
+              MAX(CASE WHEN rn_last = 1 THEN price END) AS "priceClose",
+              MAX(CASE WHEN rn_first = 1 AND price IS NOT NULL THEN block END) AS "openBlock",
+              MAX(CASE WHEN rn_first = 1 AND price IS NOT NULL THEN log_index END) AS "openLogIndex",
+              MAX(CASE WHEN rn_last = 1 AND price IS NOT NULL THEN block END) AS "closeBlock",
+              MAX(CASE WHEN rn_last = 1 AND price IS NOT NULL THEN log_index END) AS "closeLogIndex"
        FROM pts GROUP BY pair, hour ORDER BY pair ASC, hour ASC`,
       [from, to],
     );
@@ -825,17 +871,44 @@ class PgCandleRepository {
    * (pair, interval_sec, time); a statement whose conflict target is hit twice
    * would be rejected outright.
    *
-   * `open` is deliberately absent from the DO UPDATE list: a bucket's open is
-   * fixed by whichever write created the row, so the incoming batch open only
-   * seeds brand-new buckets.
+   * open/close settle by CHAIN POSITION, not write order: batches legitimately
+   * arrive out of chain order across flushes (GapReplayer drains skipped ranges
+   * after the live tail passed them; the history backfill walks backward), so
+   * `open` is taken only when the delta's open position is chain-EARLIER than
+   * the row's recorded (open_block, open_log_index), and `close` only when
+   * chain-LATER than (close_block, close_log_index). A NULL recorded position
+   * means "unknown" (row predates the guards or was rebuilt without positions)
+   * and is claimed by the first position-carrying write. The guard columns move
+   * with the value they guard, always in the same statement.
    */
   async touchMany(deltas: CandleBucketDelta[]): Promise<void> {
     if (deltas.length === 0) return;
+    const openEarlier = `(candles.open_block IS NULL
+             OR EXCLUDED.open_block < candles.open_block
+             OR (EXCLUDED.open_block = candles.open_block
+                 AND EXCLUDED.open_log_index < candles.open_log_index))`;
+    const closeLater = `(candles.close_block IS NULL
+             OR EXCLUDED.close_block > candles.close_block
+             OR (EXCLUDED.close_block = candles.close_block
+                 AND EXCLUDED.close_log_index > candles.close_log_index))`;
     await this.batch((exec) =>
       bulkInsert(
         exec,
         "candles",
-        ["pair", "interval_sec", "time", "open", "high", "low", "close", "volume"],
+        [
+          "pair",
+          "interval_sec",
+          "time",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume",
+          "open_block",
+          "open_log_index",
+          "close_block",
+          "close_log_index",
+        ],
         deltas.map((d) => [
           d.pair.toLowerCase(),
           d.intervalSec,
@@ -845,11 +918,20 @@ class PgCandleRepository {
           d.low,
           d.close,
           d.volume,
+          d.openBlock,
+          d.openLogIndex,
+          d.closeBlock,
+          d.closeLogIndex,
         ]),
         `ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
+           open = CASE WHEN ${openEarlier} THEN EXCLUDED.open ELSE candles.open END,
+           open_block = CASE WHEN ${openEarlier} THEN EXCLUDED.open_block ELSE candles.open_block END,
+           open_log_index = CASE WHEN ${openEarlier} THEN EXCLUDED.open_log_index ELSE candles.open_log_index END,
            high = GREATEST(candles.high, EXCLUDED.high),
            low = LEAST(candles.low, EXCLUDED.low),
-           close = EXCLUDED.close,
+           close = CASE WHEN ${closeLater} THEN EXCLUDED.close ELSE candles.close END,
+           close_block = CASE WHEN ${closeLater} THEN EXCLUDED.close_block ELSE candles.close_block END,
+           close_log_index = CASE WHEN ${closeLater} THEN EXCLUDED.close_log_index ELSE candles.close_log_index END,
            volume = candles.volume + EXCLUDED.volume`,
       ),
     );
@@ -872,18 +954,33 @@ class PgCandleRepository {
     );
     return rows.reverse();
   }
-  async upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): Promise<void> {
+  async upsertMany(
+    rows: Array<Candle & { pair: string; intervalSec: number } & CandleSeedPositions>,
+  ): Promise<void> {
     if (rows.length === 0) return;
     // A single INSERT with duplicate PKs can't ON CONFLICT twice, so dedupe by
     // PK first — last row wins, matching what the old row-by-row loop left
     // behind. Backfiller rows are already bucketed, so this is nearly a no-op.
-    const byKey = new Map<string, Candle & { pair: string; intervalSec: number }>();
+    const byKey = new Map<string, (typeof rows)[number]>();
     for (const r of rows) byKey.set(`${r.pair.toLowerCase()}|${r.intervalSec}|${r.time}`, r);
     await this.batch((exec) =>
       bulkInsert(
         exec,
         "candles",
-        ["pair", "interval_sec", "time", "open", "high", "low", "close", "volume"],
+        [
+          "pair",
+          "interval_sec",
+          "time",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume",
+          "open_block",
+          "open_log_index",
+          "close_block",
+          "close_log_index",
+        ],
         [...byKey.values()].map((r) => [
           r.pair.toLowerCase(),
           r.intervalSec,
@@ -893,10 +990,20 @@ class PgCandleRepository {
           r.low,
           r.close,
           r.volume ?? 0,
+          r.openBlock ?? null,
+          r.openLogIndex ?? null,
+          r.closeBlock ?? null,
+          r.closeLogIndex ?? null,
         ]),
+        // Authoritative rebuild: the guard columns are REPLACED along with the
+        // OHLC they describe (stale guards on rebuilt values would deadlock the
+        // out-of-order rule). Rows without positions reset the guards to NULL =
+        // unknown; the first position-carrying touch claims them.
         `ON CONFLICT (pair, interval_sec, time) DO UPDATE SET
            open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
-           close = EXCLUDED.close, volume = EXCLUDED.volume`,
+           close = EXCLUDED.close, volume = EXCLUDED.volume,
+           open_block = EXCLUDED.open_block, open_log_index = EXCLUDED.open_log_index,
+           close_block = EXCLUDED.close_block, close_log_index = EXCLUDED.close_log_index`,
       ),
     );
   }
@@ -958,31 +1065,66 @@ class PgPairHourlyRepository {
    * (VolumeRollupService) guarantees rows are unique by (pair, hour), and
    * tx_count advances by the delta's folded swap count instead of 1.
    *
-   * `price_open` is deliberately absent from the DO UPDATE list — same
-   * insert-only semantic as the candle open.
+   * price_open/price_close settle by CHAIN POSITION via the same guard columns
+   * as the candles table (see PgCandleRepository.touchMany): earlier claims
+   * open, later claims close, NULL recorded position = unknown/claimable. A
+   * delta whose position is NULL (its batch held no priced swap) can claim
+   * neither side, so an unpriced batch never clobbers a real price.
    */
   async touchMany(deltas: PairHourlyDelta[]): Promise<void> {
     if (deltas.length === 0) return;
+    const openEarlier = `(EXCLUDED.open_block IS NOT NULL
+             AND (pair_hourly.open_block IS NULL
+             OR EXCLUDED.open_block < pair_hourly.open_block
+             OR (EXCLUDED.open_block = pair_hourly.open_block
+                 AND EXCLUDED.open_log_index < pair_hourly.open_log_index)))`;
+    const closeLater = `(EXCLUDED.close_block IS NOT NULL
+             AND (pair_hourly.close_block IS NULL
+             OR EXCLUDED.close_block > pair_hourly.close_block
+             OR (EXCLUDED.close_block = pair_hourly.close_block
+                 AND EXCLUDED.close_log_index > pair_hourly.close_log_index)))`;
     await this.batch((exec) =>
       bulkInsert(
         exec,
         "pair_hourly",
-        ["pair", "hour", "volume_usd", "volume_native", "tx_count", "price_open", "price_close"],
+        [
+          "pair",
+          "hour",
+          "volume_usd",
+          "volume_native",
+          "tx_count",
+          "price_open",
+          "price_close",
+          "open_block",
+          "open_log_index",
+          "close_block",
+          "close_log_index",
+        ],
         deltas.map((d) => [
           d.pair.toLowerCase(),
           d.hour,
           d.volumeUsd,
           d.volumeNative,
           d.txCount,
-          // Null prices persist as 0, matching the old per-row touch.
+          // Null prices persist as 0, matching the old per-row touch — but with
+          // NULL guard positions, so any priced write later reclaims the side.
           d.priceOpen ?? 0,
           d.priceClose ?? 0,
+          d.openBlock,
+          d.openLogIndex,
+          d.closeBlock,
+          d.closeLogIndex,
         ]),
         `ON CONFLICT (pair, hour) DO UPDATE SET
            volume_usd = pair_hourly.volume_usd + EXCLUDED.volume_usd,
            volume_native = pair_hourly.volume_native + EXCLUDED.volume_native,
            tx_count = LEAST(pair_hourly.tx_count + EXCLUDED.tx_count, 1000000000),
-           price_close = EXCLUDED.price_close`,
+           price_open = CASE WHEN ${openEarlier} THEN EXCLUDED.price_open ELSE pair_hourly.price_open END,
+           open_block = CASE WHEN ${openEarlier} THEN EXCLUDED.open_block ELSE pair_hourly.open_block END,
+           open_log_index = CASE WHEN ${openEarlier} THEN EXCLUDED.open_log_index ELSE pair_hourly.open_log_index END,
+           price_close = CASE WHEN ${closeLater} THEN EXCLUDED.price_close ELSE pair_hourly.price_close END,
+           close_block = CASE WHEN ${closeLater} THEN EXCLUDED.close_block ELSE pair_hourly.close_block END,
+           close_log_index = CASE WHEN ${closeLater} THEN EXCLUDED.close_log_index ELSE pair_hourly.close_log_index END`,
       ),
     );
   }
@@ -1042,15 +1184,17 @@ class PgPairHourlyRepository {
     return out;
   }
   async upsertMany(
-    rows: Array<{
-      pair: string;
-      hour: number;
-      volumeUsd: number;
-      volumeNative: number;
-      txCount: number;
-      priceOpen: number | null;
-      priceClose: number | null;
-    }>,
+    rows: Array<
+      {
+        pair: string;
+        hour: number;
+        volumeUsd: number;
+        volumeNative: number;
+        txCount: number;
+        priceOpen: number | null;
+        priceClose: number | null;
+      } & CandleSeedPositions
+    >,
   ): Promise<void> {
     if (rows.length === 0) return;
     // Dedupe by PK (last row wins, matching the old row-by-row loop) so the
@@ -1061,16 +1205,44 @@ class PgPairHourlyRepository {
       bulkInsert(
         exec,
         "pair_hourly",
-        ["pair", "hour", "volume_usd", "volume_native", "tx_count", "price_open", "price_close"],
+        [
+          "pair",
+          "hour",
+          "volume_usd",
+          "volume_native",
+          "tx_count",
+          "price_open",
+          "price_close",
+          "open_block",
+          "open_log_index",
+          "close_block",
+          "close_log_index",
+        ],
         [...byKey.values()].map((r) => {
           const tx = Number(r.txCount);
           const txCount = Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0;
-          return [r.pair.toLowerCase(), r.hour, r.volumeUsd, r.volumeNative, txCount, r.priceOpen, r.priceClose];
+          return [
+            r.pair.toLowerCase(),
+            r.hour,
+            r.volumeUsd,
+            r.volumeNative,
+            txCount,
+            r.priceOpen,
+            r.priceClose,
+            r.openBlock ?? null,
+            r.openLogIndex ?? null,
+            r.closeBlock ?? null,
+            r.closeLogIndex ?? null,
+          ];
         }),
+        // Authoritative rebuild — guards are replaced with the values they
+        // describe (see PgCandleRepository.upsertMany).
         `ON CONFLICT (pair, hour) DO UPDATE SET
            volume_usd = EXCLUDED.volume_usd, volume_native = EXCLUDED.volume_native,
            tx_count = EXCLUDED.tx_count, price_open = EXCLUDED.price_open,
-           price_close = EXCLUDED.price_close`,
+           price_close = EXCLUDED.price_close,
+           open_block = EXCLUDED.open_block, open_log_index = EXCLUDED.open_log_index,
+           close_block = EXCLUDED.close_block, close_log_index = EXCLUDED.close_log_index`,
       ),
     );
   }

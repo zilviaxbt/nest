@@ -213,12 +213,26 @@ export class HttpChainClient implements IChainClient {
     // Cache the promise BEFORE it settles so concurrent misses for the same
     // block (e.g. adjacent log batches sharing a boundary block) share one
     // getBlock instead of each issuing their own.
-    const fetch = this.withRetry("getBlock", () => this.provider.getBlock(blockNumber)).then(
-      (block) => block?.timestamp ?? Math.floor(Date.now() / 1000),
-    );
+    //
+    // A null block (node briefly behind / mid-sync / pruned) is a FAILURE, not
+    // a timestamp: the null check sits INSIDE the retry op so it gets the same
+    // bounded backoff as a network error, and after the retry budget the
+    // promise REJECTS — callers already handle rejection (LogPoller's range
+    // retry loops, backfillers' catch-and-continue). It must never be papered
+    // over with Date.now(): that stamped historical blocks as "now" AND cached
+    // the fabrication, permanently folding a replayed range's volume into
+    // today's candle/hourly buckets.
+    const fetch = this.withRetry("getBlock", async () => {
+      const block = await this.provider.getBlock(blockNumber);
+      if (block == null) {
+        throw new Error(`block ${blockNumber} not found (node behind or pruned?)`);
+      }
+      return block.timestamp;
+    });
     this.timestampCache.set(blockNumber, fetch);
     fetch.catch(() => {
-      // Evict on rejection so a transient RPC failure isn't cached forever.
+      // Evict on rejection so neither a transient RPC failure nor a null block
+      // is cached — the next caller retries with a fresh fetch.
       if (this.timestampCache.get(blockNumber) === fetch) {
         this.timestampCache.delete(blockNumber);
       }

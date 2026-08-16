@@ -21,8 +21,10 @@ import {
  *      ON CONFLICT DO UPDATE rejects a statement that hits the same key twice.
  *
  * The conflict clauses are asserted as text where the semantic is invisible
- * otherwise: candle `open` / hourly `price_open` must stay OUT of the DO UPDATE
- * list so a bucket's open is fixed by whichever write created the row.
+ * otherwise: candle open/close (and hourly price_open/price_close) must be
+ * CHAIN-POSITION GUARDED in the DO UPDATE list — open replaced only by a
+ * chain-earlier position, close only by a chain-later one — so an out-of-order
+ * batch (GapReplayer, backward backfill) can never overwrite the true values.
  */
 
 function fakeRepos() {
@@ -117,10 +119,14 @@ describe("PgCandleRepository", () => {
     low: 1,
     close: 1,
     volume: 1,
+    openBlock: 100,
+    openLogIndex: 0,
+    closeBlock: 100,
+    closeLogIndex: 1,
     ...over,
   });
 
-  it("touchMany sends one statement whose DO UPDATE leaves open alone", async () => {
+  it("touchMany sends one statement whose DO UPDATE guards open/close by chain position", async () => {
     const { statements, repos } = fakeRepos();
     await repos.candles.touchMany([
       bucket({ time: 0, open: 1, high: 2, low: 0.5, close: 1.5, volume: 10 }),
@@ -128,15 +134,21 @@ describe("PgCandleRepository", () => {
     ]);
 
     const update = updateClause(statements);
-    // `open` is insert-only: a bucket's open belongs to the write that created
-    // the row. (`\bopen` cannot match the "open" inside a column like
-    // price_open because "_" is a word character.)
-    expect(update).not.toMatch(/\bopen\s*=/);
+    // open/close are NOT last-write-wins: each is replaced only when the
+    // incoming chain position wins (earlier for open, later for close), with a
+    // NULL recorded position claimable by the first position-carrying write.
+    expect(update).toMatch(/open = CASE WHEN \(candles\.open_block IS NULL/);
+    expect(update).toContain("EXCLUDED.open_block < candles.open_block");
+    expect(update).toMatch(/close = CASE WHEN \(candles\.close_block IS NULL/);
+    expect(update).toContain("EXCLUDED.close_block > candles.close_block");
+    // A bare last-write-wins close assignment must never come back.
+    expect(update).not.toMatch(/close = EXCLUDED\.close\b/);
     expect(update).toContain("volume = candles.volume + EXCLUDED.volume");
-    expect(update).toContain("close = EXCLUDED.close");
-    expect(statements[0].params).toHaveLength(16);
-    // Pair is lowercased on the way in.
+    // 2 tuples x 12 columns (OHLCV + 4 guard positions).
+    expect(statements[0].params).toHaveLength(24);
+    // Pair is lowercased on the way in; guards ride in the same tuple.
     expect(statements[0].params[0]).toBe("0xpair");
+    expect(statements[0].params.slice(8, 12)).toEqual([100, 0, 100, 1]);
   });
 
   it("upsertMany dedupes by PK with the last row winning, as the old loop did", async () => {
@@ -148,9 +160,26 @@ describe("PgCandleRepository", () => {
     ]);
 
     expect(statements).toHaveLength(1);
-    expect(statements[0].params).toHaveLength(16);
-    // Columns per tuple: pair, interval_sec, time, open, high, low, close, volume.
+    expect(statements[0].params).toHaveLength(24);
+    // Columns per tuple: pair, interval_sec, time, open, high, low, close,
+    // volume, open_block, open_log_index, close_block, close_log_index.
     expect(statements[0].params[6]).toBe(2);
+    // The rebuild REPLACES the guards along with the values they describe.
+    const update = updateClause(statements);
+    expect(update).toContain("open_block = EXCLUDED.open_block");
+    expect(update).toContain("close_log_index = EXCLUDED.close_log_index");
+  });
+
+  it("upsertMany resets guards to NULL for rows carrying no positions", async () => {
+    // A positionless seed (legacy caller) must write NULL = "unknown; first
+    // position-carrying write claims it" — never leave stale guards implied.
+    const { statements, repos } = fakeRepos();
+    await repos.candles.upsertMany([
+      { pair: "0xP", intervalSec: 60, time: 0, open: 1, high: 1, low: 1, close: 1, volume: 0 },
+    ]);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].params.slice(8, 12)).toEqual([null, null, null, null]);
   });
 });
 
@@ -163,20 +192,33 @@ describe("PgPairHourlyRepository", () => {
     txCount: 1,
     priceOpen: 4,
     priceClose: 5,
+    openBlock: 200,
+    openLogIndex: 2,
+    closeBlock: 201,
+    closeLogIndex: 3,
     ...over,
   });
 
   it("touchMany advances tx_count by the folded swap count in one statement", async () => {
     const { statements, repos } = fakeRepos();
-    await repos.pairHourly.touchMany([hourly({ txCount: 7, priceOpen: null })]);
+    await repos.pairHourly.touchMany([
+      hourly({ txCount: 7, priceOpen: null, openBlock: null, openLogIndex: null }),
+    ]);
 
     const update = updateClause(statements);
     expect(update).toContain("tx_count = LEAST(pair_hourly.tx_count + EXCLUDED.tx_count");
-    // price_open is insert-only, same semantic as the candle open.
-    expect(update).not.toMatch(/\bprice_open\s*=/);
+    // price_open/price_close are chain-position guarded (earlier claims open,
+    // later claims close) and a positionless delta can claim neither side.
+    expect(update).toMatch(/price_open = CASE WHEN \(EXCLUDED\.open_block IS NOT NULL/);
+    expect(update).toContain("EXCLUDED.open_block < pair_hourly.open_block");
+    expect(update).toMatch(/price_close = CASE WHEN \(EXCLUDED\.close_block IS NOT NULL/);
+    expect(update).toContain("EXCLUDED.close_block > pair_hourly.close_block");
+    expect(update).not.toMatch(/price_close = EXCLUDED\.price_close\b/);
     // Columns per tuple: pair, hour, volume_usd, volume_native, tx_count,
-    // price_open, price_close — null prices persist as 0 like the old touch.
-    expect(statements[0].params).toEqual(["0xpair", 3600, 10, 1, 7, 0, 5]);
+    // price_open, price_close, open_block, open_log_index, close_block,
+    // close_log_index — null prices persist as 0 like the old touch, but with
+    // NULL positions so they can never claim a guard slot.
+    expect(statements[0].params).toEqual(["0xpair", 3600, 10, 1, 7, 0, 5, null, null, 201, 3]);
   });
 
   it("upsertMany dedupes by (pair, hour) with the last row winning", async () => {
@@ -188,8 +230,13 @@ describe("PgPairHourlyRepository", () => {
     ]);
 
     expect(statements).toHaveLength(1);
-    expect(statements[0].params).toHaveLength(14);
+    // 2 unique keys x 11 columns (7 stats + 4 guard positions).
+    expect(statements[0].params).toHaveLength(22);
     expect(statements[0].params[4]).toBe(9);
+    // The rebuild replaces the guards along with the prices they describe.
+    const update = updateClause(statements);
+    expect(update).toContain("open_block = EXCLUDED.open_block");
+    expect(update).toContain("close_log_index = EXCLUDED.close_log_index");
   });
 });
 
@@ -630,11 +677,38 @@ describe("IRepositories.transaction (Pg)", () => {
 
     await repos.transaction(async (tx) => {
       await tx.swaps.insertMany([swapRow("1-0")]);
+      // Deltas carry the chain-position guards (see CandleBucketDelta) — the
+      // guarded upserts ride the same transaction as everything else.
       await tx.candles.touchMany([
-        { pair: "0xp", intervalSec: 60, time: 0, open: 1, high: 1, low: 1, close: 1, volume: 1 },
+        {
+          pair: "0xp",
+          intervalSec: 60,
+          time: 0,
+          open: 1,
+          high: 1,
+          low: 1,
+          close: 1,
+          volume: 1,
+          openBlock: 1,
+          openLogIndex: 0,
+          closeBlock: 1,
+          closeLogIndex: 0,
+        },
       ]);
       await tx.pairHourly.touchMany([
-        { pair: "0xp", hour: 0, volumeUsd: 1, volumeNative: 1, txCount: 1, priceOpen: 1, priceClose: 1 },
+        {
+          pair: "0xp",
+          hour: 0,
+          volumeUsd: 1,
+          volumeNative: 1,
+          txCount: 1,
+          priceOpen: 1,
+          priceClose: 1,
+          openBlock: 1,
+          openLogIndex: 0,
+          closeBlock: 1,
+          closeLogIndex: 0,
+        },
       ]);
       await tx.traderStats.applyMany([delta({})]);
       await tx.swapArchive.insertMany([

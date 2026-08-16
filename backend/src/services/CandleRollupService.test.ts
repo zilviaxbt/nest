@@ -9,13 +9,19 @@ import { CandleRollupService } from "./CandleRollupService";
 /**
  * Regression cover for the batched candle fold.
  *
- * The flush batch reaches applyMany in COMPLETION order, not chain order — the
- * LogPoller dispatches with mapWithConcurrency, so whichever swap finished
- * valuation last sits last in the array. The old per-row path issued one
- * INSERT..ON CONFLICT per swap per interval and let `close` land on the last
- * ARRIVAL, so a scrambled batch could close a candle on a mid-bucket price.
- * These cases pin the fold: open/close chosen by (block, logIndex), volumes
- * summed, and exactly one repository call per flush.
+ * Two ordering hazards and one unit hazard are pinned here:
+ *
+ *  - WITHIN a flush, the batch arrives in COMPLETION order (LogPoller
+ *    dispatches with mapWithConcurrency), so open/close must be chosen by
+ *    explicit (block, logIndex), never array position.
+ *  - ACROSS flushes, batches legitimately arrive out of CHAIN order
+ *    (GapReplayer drains skipped ranges after the live tail passed them; the
+ *    history backfill walks backward), so each delta carries the chain
+ *    position of its open/close swap and the store settles both by position —
+ *    a replayed old batch must never overwrite the true close.
+ *  - The candle series is USD-denominated and single-unit: a swap without a
+ *    USD valuation is SKIPPED (price and volume), never folded in as a
+ *    native-ratio number.
  */
 
 const PAIR = "0xPAIR000000000000000000000000000000000000";
@@ -78,6 +84,22 @@ describe("CandleRollupService fold", () => {
     expect(minute.volume).toBe(30);
   });
 
+  it("carries the chain position of the open/close swaps on every delta", async () => {
+    // The positions are what the store's out-of-order guard compares against —
+    // without them a replayed old batch is indistinguishable from fresh data.
+    const { calls, service } = capture();
+    await service.applyMany([
+      swap({ block: 102, logIndex: 7, priceUsd: 5 }),
+      swap({ block: 101, logIndex: 3, priceUsd: 3 }),
+    ]);
+
+    const [minute] = deltasFor(calls, 60);
+    expect(minute.openBlock).toBe(101);
+    expect(minute.openLogIndex).toBe(3);
+    expect(minute.closeBlock).toBe(102);
+    expect(minute.closeLogIndex).toBe(7);
+  });
+
   it("makes exactly one repository call per flush, not one per swap", async () => {
     const { calls, service } = capture();
     const batch = Array.from({ length: 50 }, (_, i) =>
@@ -122,10 +144,45 @@ describe("CandleRollupService fold", () => {
     expect(fiveMin[0].volume).toBe(30);
   });
 
-  it("prefers priceUsd over price, like the per-swap path did", async () => {
+  it("SKIPS a swap without USD pricing — no native-ratio price substitution", async () => {
+    // A USD-pricing outage must produce an honest gap, not a candle whose
+    // low/high mix a ~1e-x native ratio into a USD series forever. The swap
+    // has a perfectly good ratio price (5) — it must still be excluded.
     const { calls, service } = capture();
-    await service.applyMany([swap({ price: 5, priceUsd: 2 })]);
-    expect(deltasFor(calls, 60)[0].close).toBe(2);
+    await service.applyMany([
+      swap({ block: 100, price: 5, priceUsd: null, amountNative: 3, amountUsd: null }),
+    ]);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("skips the volume of an unpriced swap too — never amountNative", async () => {
+    // One priced swap + one USD-blind swap in the same bucket: the candle keeps
+    // the priced swap's shape, and the outage swap contributes NOTHING (its
+    // native amount must not leak into the USD volume sum).
+    const { calls, service } = capture();
+    await service.applyMany([
+      swap({ block: 100, priceUsd: 4, amountUsd: 25 }),
+      swap({
+        block: 101,
+        id: "101-0",
+        price: 0.000004,
+        priceUsd: null,
+        amountNative: 999,
+        amountUsd: null,
+      }),
+    ]);
+
+    const [minute] = deltasFor(calls, 60);
+    expect([minute.open, minute.high, minute.low, minute.close]).toEqual([4, 4, 4, 4]);
+    expect(minute.volume).toBe(25);
+    // The unpriced swap also cannot claim the close position.
+    expect(minute.closeBlock).toBe(100);
+  });
+
+  it("counts a USD-priced swap with missing amountUsd as zero volume, not native", async () => {
+    const { calls, service } = capture();
+    await service.applyMany([swap({ priceUsd: 4, amountUsd: null, amountNative: 7 })]);
+    expect(deltasFor(calls, 60)[0].volume).toBe(0);
   });
 
   it("skips unpriceable swaps and stays silent on an all-skipped batch", async () => {
@@ -140,14 +197,15 @@ describe("CandleRollupService fold", () => {
 });
 
 describe("CandleRollupService against the SQLite backend", () => {
-  it("keeps a bucket's open once written, while later flushes widen the rest", async () => {
+  it("settles open/close by chain position across flushes, not by write order", async () => {
     const { repos } = makeEnv();
     const service = new CandleRollupService(repos.candles);
 
-    // Flush 1 creates the bucket: its open is now fixed.
+    // Flush 1 creates the bucket at block 100.
     await service.applyMany([swap({ block: 100, priceUsd: 4, amountUsd: 10 })]);
-    // Flush 2 contains a chain-EARLIER swap (block 99) — its price must widen
-    // low but must NOT replace the open, which belongs to the creating write.
+    // Flush 2 contains a chain-EARLIER swap (block 99): under the position
+    // guard it CLAIMS the open (the bucket-creating write was not the chain
+    // first), while block 101 claims the close.
     await service.applyMany([
       swap({ block: 101, id: "101-0", priceUsd: 9, amountUsd: 20 }),
       swap({ block: 99, id: "99-0", priceUsd: 2, amountUsd: 5 }),
@@ -156,10 +214,70 @@ describe("CandleRollupService against the SQLite backend", () => {
     const bucket = TS - (TS % 60);
     const [candle] = await repos.candles.list(PAIR, 60, bucket, bucket);
     expect(candle).toBeDefined();
-    expect(candle.open).toBe(4);
-    expect(candle.close).toBe(9); // block 101 — chain-latest across flush 2
+    expect(candle.open).toBe(2); // block 99 — chain-earliest across all flushes
+    expect(candle.close).toBe(9); // block 101 — chain-latest across all flushes
     expect(candle.high).toBe(9);
     expect(candle.low).toBe(2);
     expect(candle.volume).toBe(35);
+  });
+
+  it("an out-of-order replayed batch cannot overwrite the true open/close", async () => {
+    // The GapReplayer scenario the guards exist for: the live tail already
+    // wrote the bucket from blocks 200-201, then a skipped older range
+    // (blocks 90-99) replays THROUGH THE SAME PATH afterwards. Before the
+    // guards, close was last-write-wins and the replay permanently rewrote the
+    // bucket's close to a chain-ancient price.
+    const { repos } = makeEnv();
+    const service = new CandleRollupService(repos.candles);
+
+    await service.applyMany([
+      swap({ block: 200, id: "200-0", priceUsd: 10, amountUsd: 10 }),
+      swap({ block: 201, id: "201-0", priceUsd: 12, amountUsd: 10 }),
+    ]);
+    // Replayed old batch: chain-earlier, so it may claim OPEN but never CLOSE.
+    await service.applyMany([
+      swap({ block: 99, id: "99-0", priceUsd: 2, amountUsd: 5 }),
+      swap({ block: 90, id: "90-0", priceUsd: 3, amountUsd: 5 }),
+    ]);
+
+    const bucket = TS - (TS % 60);
+    const [candle] = await repos.candles.list(PAIR, 60, bucket, bucket);
+    expect(candle.open).toBe(3); // block 90 — true chain open
+    expect(candle.close).toBe(12); // block 201 — the replay did NOT rewrite it
+    expect(candle.low).toBe(2); // additive widen still applies
+    expect(candle.high).toBe(12);
+    expect(candle.volume).toBe(30); // replay volume still accumulates
+
+    // And a genuinely newer flush still advances the close afterwards.
+    await service.applyMany([swap({ block: 300, id: "300-0", priceUsd: 7, amountUsd: 1 })]);
+    const [after] = await repos.candles.list(PAIR, 60, bucket, bucket);
+    expect(after.close).toBe(7);
+    expect(after.open).toBe(3);
+  });
+
+  it("claims NULL-guard rows (pre-guard/legacy) on the first position-carrying write", async () => {
+    // Rows written before the guard columns existed have NULL positions =
+    // "unknown". The first real write claims both sides; afterwards the
+    // normal earlier/later rules apply.
+    const { repos } = makeEnv();
+    const bucket = TS - (TS % 60);
+    // Legacy row: seeded without positions (as the pre-guard schema left it).
+    await repos.candles.upsertMany([
+      { pair: PAIR, intervalSec: 60, time: bucket, open: 4, high: 4, low: 4, close: 4, volume: 10 },
+    ]);
+
+    const service = new CandleRollupService(repos.candles);
+    await service.applyMany([swap({ block: 150, id: "150-0", priceUsd: 6, amountUsd: 5 })]);
+
+    let [candle] = await repos.candles.list(PAIR, 60, bucket, bucket);
+    expect(candle.open).toBe(6); // claimed — legacy position was unknown
+    expect(candle.close).toBe(6);
+    expect(candle.volume).toBe(15);
+
+    // Once claimed, an older replay can take open but not close.
+    await service.applyMany([swap({ block: 120, id: "120-0", priceUsd: 5, amountUsd: 5 })]);
+    [candle] = await repos.candles.list(PAIR, 60, bucket, bucket);
+    expect(candle.open).toBe(5);
+    expect(candle.close).toBe(6);
   });
 });

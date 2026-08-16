@@ -104,16 +104,25 @@ export class SwapRepository {
 
     // Integer bucket: bound @interval is REAL in SQLite, so (ts/@interval)*@interval
     // does not floor — each swap gets its own bucket. Use modulo instead.
+    // USD only — no COALESCE(price_usd, price) / amount_native fallback: the
+    // candle series is single-unit, so a swap the pricer couldn't value in USD
+    // is excluded (price AND volume) rather than folded in as a native-ratio
+    // number; a pricing outage yields an honestly missing/lighter bucket, not a
+    // permanently unit-mixed one. Windows order by (block, log_index) — true
+    // chain order (ts ties across blocks in the same second) — and each bucket
+    // carries its open/close positions to seed the candles table's out-of-order
+    // guards on rebuild. Mirrors PgSwapRepository.candles.
     this.candlesStmt = db.prepare(`
       WITH pts AS (
         SELECT
           (ts - ts % @interval) AS bucket,
-          COALESCE(price_usd, price) AS p,
-          COALESCE(amount_usd, amount_native, 0) AS vol,
-          ROW_NUMBER() OVER (PARTITION BY (ts - ts % @interval) ORDER BY ts ASC, log_index ASC) AS rn_first,
-          ROW_NUMBER() OVER (PARTITION BY (ts - ts % @interval) ORDER BY ts DESC, log_index DESC) AS rn_last
+          price_usd AS p,
+          COALESCE(amount_usd, 0) AS vol,
+          block, log_index,
+          ROW_NUMBER() OVER (PARTITION BY (ts - ts % @interval) ORDER BY block ASC, log_index ASC) AS rn_first,
+          ROW_NUMBER() OVER (PARTITION BY (ts - ts % @interval) ORDER BY block DESC, log_index DESC) AS rn_last
         FROM swaps
-        WHERE pair = @pair AND ts BETWEEN @from AND @to AND COALESCE(price_usd, price) IS NOT NULL
+        WHERE pair = @pair AND ts BETWEEN @from AND @to AND price_usd IS NOT NULL
       )
       SELECT
         bucket AS time,
@@ -121,7 +130,11 @@ export class SwapRepository {
         MAX(p) AS high,
         MIN(p) AS low,
         MAX(CASE WHEN rn_last = 1 THEN p END) AS close,
-        SUM(vol) AS volume
+        SUM(vol) AS volume,
+        MAX(CASE WHEN rn_first = 1 THEN block END) AS openBlock,
+        MAX(CASE WHEN rn_first = 1 THEN log_index END) AS openLogIndex,
+        MAX(CASE WHEN rn_last = 1 THEN block END) AS closeBlock,
+        MAX(CASE WHEN rn_last = 1 THEN log_index END) AS closeLogIndex
       FROM pts
       GROUP BY bucket
       ORDER BY bucket ASC
@@ -227,6 +240,10 @@ export class SwapRepository {
        ORDER BY ts DESC, log_index DESC LIMIT 1`,
     );
 
+    // Windows order by (block, log_index) — true chain order (ts ties across
+    // blocks within a second). Positions emit only when the selected swap HAS a
+    // price, so a null priceOpen/priceClose ships null positions and can never
+    // claim a pair_hourly guard slot. Mirrors PgSwapRepository.hourlyBuckets.
     this.hourlyStmt = db.prepare(`
       WITH pts AS (
         SELECT
@@ -235,8 +252,9 @@ export class SwapRepository {
           COALESCE(amount_usd, 0) AS vusd,
           COALESCE(amount_native, 0) AS vnat,
           price,
-          ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts ASC, log_index ASC) AS rn_first,
-          ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY ts DESC, log_index DESC) AS rn_last
+          block, log_index,
+          ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY block ASC, log_index ASC) AS rn_first,
+          ROW_NUMBER() OVER (PARTITION BY pair, (ts - ts % 3600) ORDER BY block DESC, log_index DESC) AS rn_last
         FROM swaps
         WHERE ts BETWEEN @from AND @to
       )
@@ -247,7 +265,11 @@ export class SwapRepository {
         SUM(vnat) AS volumeNative,
         COUNT(*) AS txCount,
         MAX(CASE WHEN rn_first = 1 THEN price END) AS priceOpen,
-        MAX(CASE WHEN rn_last = 1 THEN price END) AS priceClose
+        MAX(CASE WHEN rn_last = 1 THEN price END) AS priceClose,
+        MAX(CASE WHEN rn_first = 1 AND price IS NOT NULL THEN block END) AS openBlock,
+        MAX(CASE WHEN rn_first = 1 AND price IS NOT NULL THEN log_index END) AS openLogIndex,
+        MAX(CASE WHEN rn_last = 1 AND price IS NOT NULL THEN block END) AS closeBlock,
+        MAX(CASE WHEN rn_last = 1 AND price IS NOT NULL THEN log_index END) AS closeLogIndex
       FROM pts
       GROUP BY pair, hour
       ORDER BY pair ASC, hour ASC
@@ -295,7 +317,14 @@ export class SwapRepository {
     return (this.byBlockRangeStmt.all(fromBlock, toBlock) as SwapRow[]).map(toSwap);
   }
 
-  public candles(pair: string, intervalSec: number, from: number, to: number): Candle[] {
+  public candles(
+    pair: string,
+    intervalSec: number,
+    from: number,
+    to: number,
+  ): Array<
+    Candle & { openBlock: number; openLogIndex: number; closeBlock: number; closeLogIndex: number }
+  > {
     const interval = Math.max(1, Math.floor(intervalSec));
     const rows = this.candlesStmt.all({
       pair: pair.toLowerCase(),
@@ -309,6 +338,10 @@ export class SwapRepository {
       low: number;
       close: number;
       volume: number;
+      openBlock: number;
+      openLogIndex: number;
+      closeBlock: number;
+      closeLogIndex: number;
     }>;
     return rows.map((r) => ({
       time: r.time,
@@ -317,6 +350,10 @@ export class SwapRepository {
       low: r.low,
       close: r.close,
       volume: r.volume,
+      openBlock: r.openBlock,
+      openLogIndex: r.openLogIndex,
+      closeBlock: r.closeBlock,
+      closeLogIndex: r.closeLogIndex,
     }));
   }
 
@@ -504,6 +541,10 @@ export class SwapRepository {
     txCount: number;
     priceOpen: number | null;
     priceClose: number | null;
+    openBlock: number | null;
+    openLogIndex: number | null;
+    closeBlock: number | null;
+    closeLogIndex: number | null;
   }> {
     return this.hourlyStmt.all({ from, to }) as Array<{
       pair: string;
@@ -513,6 +554,10 @@ export class SwapRepository {
       txCount: number;
       priceOpen: number | null;
       priceClose: number | null;
+      openBlock: number | null;
+      openLogIndex: number | null;
+      closeBlock: number | null;
+      closeLogIndex: number | null;
     }>;
   }
 }

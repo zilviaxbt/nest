@@ -1,6 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
-import type { CandleBucketDelta } from "../../interfaces";
+import type { CandleBucketDelta, CandleSeedPositions } from "../../interfaces";
 import type { Candle } from "../../types";
 
 /**
@@ -27,33 +27,63 @@ export class CandleRepository {
   private readonly listRecentStmt: Statement;
   private readonly pruneStmt: Statement;
   private readonly countStmt: Statement;
-  private readonly insertManyTx: (rows: Array<Candle & { pair: string; intervalSec: number }>) => void;
+  private readonly insertManyTx: (
+    rows: Array<Candle & { pair: string; intervalSec: number } & CandleSeedPositions>,
+  ) => void;
   private readonly touchManyTx: (deltas: CandleBucketDelta[]) => void;
 
   constructor(db: SqliteDatabase) {
     // Distinct OHLC per column (a folded batch delta), unlike the old per-swap
-    // touch that seeded all four from one price. `open` is absent from the
-    // DO UPDATE list on purpose: a bucket's open is fixed by whichever write
-    // created the row.
+    // touch that seeded all four from one price. open/close settle by CHAIN
+    // POSITION, not write order: GapReplayer and the backward history backfill
+    // legitimately deliver batches out of chain order, so `open` is taken only
+    // when the delta's (open_block, open_log_index) is chain-EARLIER than the
+    // row's recorded one, `close` only when chain-LATER. NULL recorded position
+    // = unknown (pre-guard row or positionless rebuild); the first
+    // position-carrying write claims it. Mirrors PgCandleRepository.touchMany.
+    const openEarlier = `(candles.open_block IS NULL
+        OR excluded.open_block < candles.open_block
+        OR (excluded.open_block = candles.open_block
+            AND excluded.open_log_index < candles.open_log_index))`;
+    const closeLater = `(candles.close_block IS NULL
+        OR excluded.close_block > candles.close_block
+        OR (excluded.close_block = candles.close_block
+            AND excluded.close_log_index > candles.close_log_index))`;
     this.touchStmt = db.prepare(`
-      INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume)
-      VALUES (@pair, @intervalSec, @time, @open, @high, @low, @close, @volume)
+      INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume,
+                           open_block, open_log_index, close_block, close_log_index)
+      VALUES (@pair, @intervalSec, @time, @open, @high, @low, @close, @volume,
+              @openBlock, @openLogIndex, @closeBlock, @closeLogIndex)
       ON CONFLICT(pair, interval_sec, time) DO UPDATE SET
+        open = CASE WHEN ${openEarlier} THEN excluded.open ELSE candles.open END,
+        open_block = CASE WHEN ${openEarlier} THEN excluded.open_block ELSE candles.open_block END,
+        open_log_index = CASE WHEN ${openEarlier} THEN excluded.open_log_index ELSE candles.open_log_index END,
         high = MAX(candles.high, excluded.high),
         low = MIN(candles.low, excluded.low),
-        close = excluded.close,
+        close = CASE WHEN ${closeLater} THEN excluded.close ELSE candles.close END,
+        close_block = CASE WHEN ${closeLater} THEN excluded.close_block ELSE candles.close_block END,
+        close_log_index = CASE WHEN ${closeLater} THEN excluded.close_log_index ELSE candles.close_log_index END,
         volume = candles.volume + excluded.volume
     `);
 
+    // Authoritative full-row replace (backfill rebuild): guard columns are
+    // REPLACED with the OHLC they describe; rows without positions reset the
+    // guards to NULL = unknown. Mirrors PgCandleRepository.upsertMany.
     this.upsertStmt = db.prepare(`
-      INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume)
-      VALUES (@pair, @intervalSec, @time, @open, @high, @low, @close, @volume)
+      INSERT INTO candles (pair, interval_sec, time, open, high, low, close, volume,
+                           open_block, open_log_index, close_block, close_log_index)
+      VALUES (@pair, @intervalSec, @time, @open, @high, @low, @close, @volume,
+              @openBlock, @openLogIndex, @closeBlock, @closeLogIndex)
       ON CONFLICT(pair, interval_sec, time) DO UPDATE SET
         open = excluded.open,
         high = excluded.high,
         low = excluded.low,
         close = excluded.close,
-        volume = excluded.volume
+        volume = excluded.volume,
+        open_block = excluded.open_block,
+        open_log_index = excluded.open_log_index,
+        close_block = excluded.close_block,
+        close_log_index = excluded.close_log_index
     `);
 
     this.listStmt = db.prepare(`
@@ -78,7 +108,7 @@ export class CandleRepository {
     this.db = db;
 
     this.insertManyTx = db.transaction(
-      (rows: Array<Candle & { pair: string; intervalSec: number }>) => {
+      (rows: Array<Candle & { pair: string; intervalSec: number } & CandleSeedPositions>) => {
         for (const row of rows) {
           this.upsertStmt.run({
             pair: row.pair.toLowerCase(),
@@ -89,6 +119,10 @@ export class CandleRepository {
             low: row.low,
             close: row.close,
             volume: row.volume ?? 0,
+            openBlock: row.openBlock ?? null,
+            openLogIndex: row.openLogIndex ?? null,
+            closeBlock: row.closeBlock ?? null,
+            closeLogIndex: row.closeLogIndex ?? null,
           });
         }
       },
@@ -107,6 +141,10 @@ export class CandleRepository {
           low: d.low,
           close: d.close,
           volume: d.volume,
+          openBlock: d.openBlock,
+          openLogIndex: d.openLogIndex,
+          closeBlock: d.closeBlock,
+          closeLogIndex: d.closeLogIndex,
         });
       }
     });
@@ -136,7 +174,9 @@ export class CandleRepository {
     return rows.reverse();
   }
 
-  public upsertMany(rows: Array<Candle & { pair: string; intervalSec: number }>): void {
+  public upsertMany(
+    rows: Array<Candle & { pair: string; intervalSec: number } & CandleSeedPositions>,
+  ): void {
     if (rows.length > 0) this.insertManyTx(rows);
   }
 

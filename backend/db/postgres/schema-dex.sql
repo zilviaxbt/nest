@@ -96,17 +96,36 @@ CREATE TABLE IF NOT EXISTS launches (
 );
 CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts DESC);
 
+-- Chain-position guards (open_block/open_log_index/close_block/close_log_index):
+-- record which swap set `open` / `close` so the batched upsert can settle them
+-- by CHAIN ORDER instead of write order — GapReplayer and the backward history
+-- backfill legitimately deliver batches out of chain order, and last-write-wins
+-- let a replayed old batch permanently overwrite the true close. NULL guard =
+-- "position unknown" (row written before the guards existed, or rebuilt from a
+-- source without positions): the first position-carrying write claims that side.
 CREATE TABLE IF NOT EXISTS candles (
-  pair          TEXT NOT NULL,
-  interval_sec  INTEGER NOT NULL,
-  time          BIGINT NOT NULL,
-  open          DOUBLE PRECISION NOT NULL,
-  high          DOUBLE PRECISION NOT NULL,
-  low           DOUBLE PRECISION NOT NULL,
-  close         DOUBLE PRECISION NOT NULL,
-  volume        DOUBLE PRECISION NOT NULL DEFAULT 0,
+  pair             TEXT NOT NULL,
+  interval_sec     INTEGER NOT NULL,
+  time             BIGINT NOT NULL,
+  open             DOUBLE PRECISION NOT NULL,
+  high             DOUBLE PRECISION NOT NULL,
+  low              DOUBLE PRECISION NOT NULL,
+  close            DOUBLE PRECISION NOT NULL,
+  volume           DOUBLE PRECISION NOT NULL DEFAULT 0,
+  open_block       BIGINT,
+  open_log_index   INTEGER,
+  close_block      BIGINT,
+  close_log_index  INTEGER,
   PRIMARY KEY (pair, interval_sec, time)
 );
+-- Applied separately so an existing populated deployment picks the guards up on
+-- boot (the CREATE TABLE above only runs on a fresh database). Nullable with no
+-- default: a metadata-only ALTER — instant, no table rewrite. Existing rows
+-- start NULL = unknown position (see the guard comment above).
+ALTER TABLE candles ADD COLUMN IF NOT EXISTS open_block BIGINT;
+ALTER TABLE candles ADD COLUMN IF NOT EXISTS open_log_index INTEGER;
+ALTER TABLE candles ADD COLUMN IF NOT EXISTS close_block BIGINT;
+ALTER TABLE candles ADD COLUMN IF NOT EXISTS close_log_index INTEGER;
 -- idx_candles_pair_interval_time removed 2026-08-15: column-for-column duplicate
 -- of the PK (btree serves DESC by scanning backward) — 620 MB of write cost on
 -- the hottest DEX table for reads the PK already answers. Dropped CONCURRENTLY.
@@ -114,16 +133,27 @@ CREATE TABLE IF NOT EXISTS candles (
 -- remaining candle index leads with pair, which forced the prune to full-scan.
 CREATE INDEX IF NOT EXISTS idx_candles_interval_time ON candles(interval_sec, time);
 
+-- Same chain-position guards as candles, protecting price_open/price_close.
 CREATE TABLE IF NOT EXISTS pair_hourly (
-  pair           TEXT NOT NULL,
-  hour           BIGINT NOT NULL,
-  volume_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
-  volume_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
-  tx_count       BIGINT NOT NULL DEFAULT 0,
-  price_open     DOUBLE PRECISION,
-  price_close    DOUBLE PRECISION,
+  pair             TEXT NOT NULL,
+  hour             BIGINT NOT NULL,
+  volume_usd       DOUBLE PRECISION NOT NULL DEFAULT 0,
+  volume_native    DOUBLE PRECISION NOT NULL DEFAULT 0,
+  tx_count         BIGINT NOT NULL DEFAULT 0,
+  price_open       DOUBLE PRECISION,
+  price_close      DOUBLE PRECISION,
+  open_block       BIGINT,
+  open_log_index   INTEGER,
+  close_block      BIGINT,
+  close_log_index  INTEGER,
   PRIMARY KEY (pair, hour)
 );
+-- Boot-time upgrade for existing deployments — same instant nullable-ALTER
+-- rationale as the candles guards above; existing rows start NULL = unknown.
+ALTER TABLE pair_hourly ADD COLUMN IF NOT EXISTS open_block BIGINT;
+ALTER TABLE pair_hourly ADD COLUMN IF NOT EXISTS open_log_index INTEGER;
+ALTER TABLE pair_hourly ADD COLUMN IF NOT EXISTS close_block BIGINT;
+ALTER TABLE pair_hourly ADD COLUMN IF NOT EXISTS close_log_index INTEGER;
 CREATE INDEX IF NOT EXISTS idx_pair_hourly_hour ON pair_hourly(hour DESC);
 CREATE INDEX IF NOT EXISTS idx_pair_hourly_hour_pair ON pair_hourly(hour DESC, pair);
 

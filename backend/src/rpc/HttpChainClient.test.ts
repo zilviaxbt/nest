@@ -220,3 +220,65 @@ describe("HttpChainClient.getBlockTimestamp coalescing", () => {
     expect(calls).toBe(2);
   });
 });
+
+describe("HttpChainClient.getBlockTimestamp null blocks", () => {
+  it("rejects on a null block instead of fabricating Date.now(), and caches nothing", async () => {
+    // The old path stamped a null block with Math.floor(Date.now()/1000) AND
+    // cached it — a replayed historical range then folded its volume into
+    // TODAY'S candle/hourly buckets forever. A null block must surface as a
+    // retryable failure, never as a timestamp.
+    let calls = 0;
+    const client = makeClient({
+      getBlock: async () => {
+        calls++;
+        return calls === 1 ? null : { timestamp: 1_700_000_777 };
+      },
+    });
+
+    await expect(client.getBlockTimestamp(9)).rejects.toThrow(/not found/);
+    // The failure was NOT cached: the next call refetches and succeeds.
+    expect(await client.getBlockTimestamp(9)).toBe(1_700_000_777);
+    expect(calls).toBe(2);
+    // ...and the success IS cached.
+    expect(await client.getBlockTimestamp(9)).toBe(1_700_000_777);
+    expect(calls).toBe(2);
+  });
+
+  it("retries a null block inside one call, like any transient RPC failure", async () => {
+    // A node briefly behind the requested height returns null once and the
+    // real block a moment later — the retry loop must absorb that without the
+    // caller ever seeing a failure (or a fabricated timestamp).
+    let calls = 0;
+    const client = makeClient(
+      {
+        getBlock: async () => {
+          calls++;
+          return calls < 3 ? null : { timestamp: 1_700_000_555 };
+        },
+      },
+      { maxRetries: 4 },
+    );
+
+    expect(await client.getBlockTimestamp(11)).toBe(1_700_000_555);
+    expect(calls).toBe(3);
+  });
+
+  it("coalesces concurrent callers onto one null-block retry sequence", async () => {
+    let calls = 0;
+    const client = makeClient(
+      {
+        getBlock: async () => {
+          calls++;
+          return calls === 1 ? null : { timestamp: 1_700_000_333 };
+        },
+      },
+      { maxRetries: 2 },
+    );
+
+    const [a, b] = await Promise.all([client.getBlockTimestamp(13), client.getBlockTimestamp(13)]);
+    expect(a).toBe(1_700_000_333);
+    expect(b).toBe(1_700_000_333);
+    // Both callers shared one promise: one null miss + one successful retry.
+    expect(calls).toBe(2);
+  });
+});

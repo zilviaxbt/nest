@@ -130,15 +130,25 @@ export class Database {
         value  TEXT NOT NULL
       );
 
+      -- Chain-position guards (open_block/open_log_index/close_block/
+      -- close_log_index): which swap set open/close, so upserts settle both by
+      -- CHAIN ORDER instead of write order (GapReplayer / backward backfill
+      -- deliver batches out of chain order). NULL = position unknown; the first
+      -- position-carrying write claims that side. Keep in sync with
+      -- db/postgres/schema-dex.sql.
       CREATE TABLE IF NOT EXISTS candles (
-        pair          TEXT NOT NULL,
-        interval_sec  INTEGER NOT NULL,
-        time          INTEGER NOT NULL,
-        open          REAL NOT NULL,
-        high          REAL NOT NULL,
-        low           REAL NOT NULL,
-        close         REAL NOT NULL,
-        volume        REAL NOT NULL DEFAULT 0,
+        pair             TEXT NOT NULL,
+        interval_sec     INTEGER NOT NULL,
+        time             INTEGER NOT NULL,
+        open             REAL NOT NULL,
+        high             REAL NOT NULL,
+        low              REAL NOT NULL,
+        close            REAL NOT NULL,
+        volume           REAL NOT NULL DEFAULT 0,
+        open_block       INTEGER,
+        open_log_index   INTEGER,
+        close_block      INTEGER,
+        close_log_index  INTEGER,
         PRIMARY KEY (pair, interval_sec, time)
       );
       -- pair/interval/time-DESC index removed 2026-08-15: duplicate of the PK.
@@ -146,14 +156,19 @@ export class Database {
       -- Both other candle indexes lead with pair, which forced a full scan.
       CREATE INDEX IF NOT EXISTS idx_candles_interval_time ON candles(interval_sec, time);
 
+      -- Same chain-position guards as candles, protecting price_open/price_close.
       CREATE TABLE IF NOT EXISTS pair_hourly (
-        pair           TEXT NOT NULL,
-        hour           INTEGER NOT NULL,
-        volume_usd     REAL NOT NULL DEFAULT 0,
-        volume_native  REAL NOT NULL DEFAULT 0,
-        tx_count       INTEGER NOT NULL DEFAULT 0,
-        price_open     REAL,
-        price_close    REAL,
+        pair             TEXT NOT NULL,
+        hour             INTEGER NOT NULL,
+        volume_usd       REAL NOT NULL DEFAULT 0,
+        volume_native    REAL NOT NULL DEFAULT 0,
+        tx_count         INTEGER NOT NULL DEFAULT 0,
+        price_open       REAL,
+        price_close      REAL,
+        open_block       INTEGER,
+        open_log_index   INTEGER,
+        close_block      INTEGER,
+        close_log_index  INTEGER,
         PRIMARY KEY (pair, hour)
       );
       CREATE INDEX IF NOT EXISTS idx_pair_hourly_hour ON pair_hourly(hour DESC);
@@ -589,6 +604,19 @@ export class Database {
     this.addColumnIfMissing("metrics_history", "treasury_nest_usd", "REAL");
     // Existing gap rows predate the attempt cap; they are all still pending.
     this.addColumnIfMissing("ingest_gaps", "status", "TEXT NOT NULL DEFAULT 'pending'");
+    // Out-of-order guards on the OHLC/hourly rollups (see the candles DDL
+    // comment). Nullable, no default — an instant additive ALTER even on a
+    // populated table. Existing rows start NULL = "position unknown; the first
+    // position-carrying write claims that side" (the sqlite DEX tables are
+    // legacy on postgres deployments but stay schema-consistent).
+    this.addColumnIfMissing("candles", "open_block", "INTEGER");
+    this.addColumnIfMissing("candles", "open_log_index", "INTEGER");
+    this.addColumnIfMissing("candles", "close_block", "INTEGER");
+    this.addColumnIfMissing("candles", "close_log_index", "INTEGER");
+    this.addColumnIfMissing("pair_hourly", "open_block", "INTEGER");
+    this.addColumnIfMissing("pair_hourly", "open_log_index", "INTEGER");
+    this.addColumnIfMissing("pair_hourly", "close_block", "INTEGER");
+    this.addColumnIfMissing("pair_hourly", "close_log_index", "INTEGER");
   }
 
   /**

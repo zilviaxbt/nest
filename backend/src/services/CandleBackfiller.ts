@@ -59,6 +59,9 @@ export class CandleBackfiller implements ILifecycle {
         for (const intervalSec of PERSISTED_CANDLE_INTERVALS) {
           const rows = await this.swaps.candles(pair, intervalSec, bounds.minTs, bounds.maxTs);
           if (rows.length === 0) continue;
+          // The spread carries each bucket's open/close chain positions
+          // (openBlock/.../closeLogIndex) into the upsert, seeding the
+          // out-of-order guards so post-rebuild replays settle correctly.
           await this.candles.upsertMany(rows.map((c) => ({ ...c, pair, intervalSec })));
           buckets += rows.length;
         }

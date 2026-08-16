@@ -10,6 +10,11 @@ export interface HourlyBucket {
   txCount: number;
   priceOpen: number | null;
   priceClose: number | null;
+  /** Chain position of the priced swap behind priceOpen/priceClose (rebuild seeds). */
+  openBlock?: number | null;
+  openLogIndex?: number | null;
+  closeBlock?: number | null;
+  closeLogIndex?: number | null;
 }
 
 /** Hourly per-pair volume/price buckets — powers rolling 24h stats without scanning swaps. */
@@ -27,27 +32,55 @@ export class PairHourlyRepository {
 
   constructor(db: SqliteDatabase) {
     // Folded batch delta: tx_count advances by the delta's swap count, and
-    // price_open is absent from the DO UPDATE list — it's fixed by whichever
-    // write created the bucket row.
+    // price_open/price_close settle by CHAIN POSITION via the same guard
+    // columns as candles (earlier claims open, later claims close; NULL
+    // recorded position = unknown/claimable). A delta with NULL positions (no
+    // priced swap in its batch) can claim neither side. Mirrors
+    // PgPairHourlyRepository.touchMany.
+    const openEarlier = `(excluded.open_block IS NOT NULL
+        AND (pair_hourly.open_block IS NULL
+        OR excluded.open_block < pair_hourly.open_block
+        OR (excluded.open_block = pair_hourly.open_block
+            AND excluded.open_log_index < pair_hourly.open_log_index)))`;
+    const closeLater = `(excluded.close_block IS NOT NULL
+        AND (pair_hourly.close_block IS NULL
+        OR excluded.close_block > pair_hourly.close_block
+        OR (excluded.close_block = pair_hourly.close_block
+            AND excluded.close_log_index > pair_hourly.close_log_index)))`;
     this.touchStmt = db.prepare(`
-      INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close)
-      VALUES (@pair, @hour, @volumeUsd, @volumeNative, @txCount, @priceOpen, @priceClose)
+      INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close,
+                               open_block, open_log_index, close_block, close_log_index)
+      VALUES (@pair, @hour, @volumeUsd, @volumeNative, @txCount, @priceOpen, @priceClose,
+              @openBlock, @openLogIndex, @closeBlock, @closeLogIndex)
       ON CONFLICT(pair, hour) DO UPDATE SET
         volume_usd = pair_hourly.volume_usd + excluded.volume_usd,
         volume_native = pair_hourly.volume_native + excluded.volume_native,
         tx_count = MIN(pair_hourly.tx_count + excluded.tx_count, 1000000000),
-        price_close = excluded.price_close
+        price_open = CASE WHEN ${openEarlier} THEN excluded.price_open ELSE pair_hourly.price_open END,
+        open_block = CASE WHEN ${openEarlier} THEN excluded.open_block ELSE pair_hourly.open_block END,
+        open_log_index = CASE WHEN ${openEarlier} THEN excluded.open_log_index ELSE pair_hourly.open_log_index END,
+        price_close = CASE WHEN ${closeLater} THEN excluded.price_close ELSE pair_hourly.price_close END,
+        close_block = CASE WHEN ${closeLater} THEN excluded.close_block ELSE pair_hourly.close_block END,
+        close_log_index = CASE WHEN ${closeLater} THEN excluded.close_log_index ELSE pair_hourly.close_log_index END
     `);
 
+    // Authoritative full-row replace (backfill rebuild): guards move with the
+    // values they describe; positionless rows reset them to NULL = unknown.
     this.upsertStmt = db.prepare(`
-      INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close)
-      VALUES (@pair, @hour, @volumeUsd, @volumeNative, @txCount, @priceOpen, @priceClose)
+      INSERT INTO pair_hourly (pair, hour, volume_usd, volume_native, tx_count, price_open, price_close,
+                               open_block, open_log_index, close_block, close_log_index)
+      VALUES (@pair, @hour, @volumeUsd, @volumeNative, @txCount, @priceOpen, @priceClose,
+              @openBlock, @openLogIndex, @closeBlock, @closeLogIndex)
       ON CONFLICT(pair, hour) DO UPDATE SET
         volume_usd = excluded.volume_usd,
         volume_native = excluded.volume_native,
         tx_count = excluded.tx_count,
         price_open = excluded.price_open,
-        price_close = excluded.price_close
+        price_close = excluded.price_close,
+        open_block = excluded.open_block,
+        open_log_index = excluded.open_log_index,
+        close_block = excluded.close_block,
+        close_log_index = excluded.close_log_index
     `);
 
     this.rollingStmt = db.prepare(`
@@ -81,6 +114,10 @@ export class PairHourlyRepository {
           txCount: row.txCount,
           priceOpen: row.priceOpen,
           priceClose: row.priceClose,
+          openBlock: row.openBlock ?? null,
+          openLogIndex: row.openLogIndex ?? null,
+          closeBlock: row.closeBlock ?? null,
+          closeLogIndex: row.closeLogIndex ?? null,
         });
       }
     });
@@ -95,9 +132,14 @@ export class PairHourlyRepository {
           volumeUsd: d.volumeUsd,
           volumeNative: d.volumeNative,
           txCount: d.txCount,
-          // Null prices persist as 0, matching the old per-row touch.
+          // Null prices persist as 0, matching the old per-row touch — but with
+          // NULL guard positions, so any priced write later reclaims the side.
           priceOpen: d.priceOpen ?? 0,
           priceClose: d.priceClose ?? 0,
+          openBlock: d.openBlock,
+          openLogIndex: d.openLogIndex,
+          closeBlock: d.closeBlock,
+          closeLogIndex: d.closeLogIndex,
         });
       }
     });
