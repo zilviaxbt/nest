@@ -21,7 +21,11 @@ export interface OpStats {
 export interface RpcMetrics {
   totalCalls: number;
   totalErrors: number;
+  /** Failed RPC calls per minute over a rolling 60s window (drives the alert). */
+  errorsPerMin: number;
   rateLimitHits: number;
+  /** Rate-limit (429) hits per minute over a rolling 60s window (drives the alert). */
+  rateLimitHitsPerMin: number;
   /** Smoothed calls-per-minute over a rolling 60s window. */
   callsPerMin: number;
   /** Mean duration across all RPC calls, ms. */
@@ -112,6 +116,8 @@ export interface RpcFailoverMetrics {
 export interface ApiMetrics {
   totalRequests: number;
   totalErrors: number;
+  /** 5xx responses per minute over a rolling 60s window (drives the alert). */
+  errorsPerMin: number;
   /** Smoothed requests-per-minute over a rolling 60s window. */
   requestsPerMin: number;
   avgLatencyMs: number;
@@ -603,6 +609,16 @@ export interface ConfigSummary {
   dexDbBackend: "sqlite" | "postgres";
   launchIndexing: boolean;
   dexFactories: number;
+  /**
+   * LogPoller's live skip-ahead valve (MAX_LIVE_CATCHUP_BLOCKS): lag beyond
+   * this fast-forwards the live cursor (gap recorded for replay). Lag alerting
+   * is derived RELATIVE to this — see lagPolicy.ts.
+   */
+  indexerSkipAheadBlocks: number;
+  /** EXPLORER_MAX_LAG_BLOCKS — explorer fast-forward valve (0 = disabled). */
+  explorerMaxLagBlocks: number;
+  /** EXPLORER_BACKFILL_BLOCKS — explorer cold-start / post-fast-forward window. */
+  explorerBackfillBlocks: number;
 }
 
 /** On-chain pricing context for the analytics product. */

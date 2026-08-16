@@ -4,9 +4,14 @@
  * per-node health tints the page paints.
  *
  * Ported from the web app's lib/warroom (health.ts + dto.ts) when the map moved
- * to :9090 where internal tools live. Lag thresholds mirror MetricsService's own
- * alerting (warn past 100 blocks behind, critical past 5000) so the map never
- * disagrees with the ops dashboard about what "lagging" means.
+ * to :9090 where internal tools live. Lag tints are CONFIG-RELATIVE (see
+ * lagPolicy.ts) and share their formulas with MetricsService's alerting, so the
+ * map never disagrees with the ops dashboard about what "lagging" means.
+ *
+ * The schematic's node/edge/column lists live HERE ({@link WARROOM_NODES},
+ * {@link WARROOM_EDGES}, {@link WARROOM_COLUMNS}) and warroomPage.ts derives
+ * its layout from them — one definition, no hand-sync between the data's ids
+ * and the page's markup.
  *
  * SECURITY, ABSOLUTE: the snapshot's `config.rpcHost` normally carries just the
  * RPC host, but it falls back to the RAW (keyed) RPC URL when URL parsing fails
@@ -16,41 +21,149 @@
  * every secret-adjacent term. Teammates' browsers must never cache credentials.
  */
 
+import { explorerLagThresholds, indexerLagThresholds, type LagThresholds } from "./lagPolicy";
 import type { AlertLevel, BackfillStatus, MetricsSnapshot } from "./types";
+
+/* ------------------------- shared schematic definition ----------------------- */
+
+/**
+ * The single source of truth for the map's shape. warroomPage.ts merges these
+ * with its hand-tuned geometry (and throws at build time on any mismatch), and
+ * the payload builder emits statuses/edges keyed by the same ids.
+ */
+const NODE_DEFS = [
+  {
+    id: "rpc",
+    column: 0,
+    title: "Hosted RPC",
+    sub: "hosted fallback",
+    panelTitle: "Hosted RPC fallback",
+  },
+  {
+    // The self-hosted Nitro archive node. Primary since the 2026-08 cutover
+    // (RPC_URL points at it over the WireGuard tunnel); the hosted endpoint
+    // above is the armed fallback the failover breaker swings to.
+    id: "archive",
+    column: 0,
+    title: "Nitro archive",
+    sub: "self-hosted node",
+    panelTitle: "Nitro archive node",
+  },
+  {
+    id: "indexer",
+    column: 1,
+    title: "Indexer",
+    sub: "LogPoller → batched flush · :9090 monitor",
+    panelTitle: "Indexer role",
+  },
+  {
+    id: "explorer",
+    column: 1,
+    title: "Explorer",
+    sub: "CoreIndexer · relationships · NFTs",
+    panelTitle: "Explorer role",
+  },
+  {
+    id: "postgres",
+    column: 2,
+    title: "Postgres",
+    sub: "nest-pg · shared store",
+    panelTitle: "Postgres · nest-pg",
+  },
+  {
+    id: "sqlite",
+    column: 2,
+    title: "SQLite",
+    sub: "watermarks · meta",
+    panelTitle: "SQLite",
+  },
+  {
+    id: "api",
+    column: 3,
+    title: "REST API",
+    sub: ":4000 · Analytics + Explorer reads",
+    panelTitle: "REST API :4000",
+  },
+  {
+    id: "redis",
+    column: 3,
+    title: "Redis",
+    sub: "nest-redis · cache · rate limits · social",
+    panelTitle: "Redis · nest-redis",
+  },
+  {
+    id: "web",
+    column: 4,
+    title: "Web app",
+    sub: "Next.js :3000 · BFF · SSR · social stores",
+    panelTitle: "Web app",
+  },
+  {
+    id: "browser",
+    column: 5,
+    title: "Browser",
+    sub: "the audience",
+    panelTitle: "Browser",
+  },
+] as const;
+
+export type WarRoomNodeId = (typeof NODE_DEFS)[number]["id"];
+
+export interface WarRoomNodeDef {
+  readonly id: WarRoomNodeId;
+  /** 0-based schematic column (sources → audience); the page derives x from it. */
+  readonly column: number;
+  /** Card title. */
+  readonly title: string;
+  /** Default subtitle painted before the first payload arrives. */
+  readonly sub: string;
+  /** Detail-panel heading. */
+  readonly panelTitle: string;
+}
+
+export const WARROOM_NODES: readonly WarRoomNodeDef[] = NODE_DEFS;
+
+export const WARROOM_NODE_IDS: readonly WarRoomNodeId[] = WARROOM_NODES.map((n) => n.id);
+
+/** Column captions, indexed by {@link WarRoomNodeDef.column}. */
+export const WARROOM_COLUMNS: readonly string[] = [
+  "sources",
+  "ingest roles",
+  "stores",
+  "serving",
+  "product",
+  "audience",
+];
+
+const EDGE_DEFS = [
+  { id: "rpc-indexer", from: "rpc", to: "indexer" },
+  { id: "rpc-explorer", from: "rpc", to: "explorer" },
+  { id: "archive-indexer", from: "archive", to: "indexer" },
+  { id: "archive-explorer", from: "archive", to: "explorer" },
+  { id: "indexer-postgres", from: "indexer", to: "postgres" },
+  { id: "indexer-sqlite", from: "indexer", to: "sqlite" },
+  { id: "explorer-postgres", from: "explorer", to: "postgres" },
+  { id: "postgres-api", from: "postgres", to: "api" },
+  { id: "api-web", from: "api", to: "web" },
+  { id: "redis-web", from: "redis", to: "web" },
+  { id: "web-browser", from: "web", to: "browser" },
+] as const satisfies readonly { id: string; from: WarRoomNodeId; to: WarRoomNodeId }[];
+
+export type WarRoomEdgeId = (typeof EDGE_DEFS)[number]["id"];
+
+export interface WarRoomEdgeDef {
+  readonly id: WarRoomEdgeId;
+  readonly from: WarRoomNodeId;
+  readonly to: WarRoomNodeId;
+}
+
+export const WARROOM_EDGES: readonly WarRoomEdgeDef[] = EDGE_DEFS;
 
 /* --------------------------------- types ----------------------------------- */
 
 export type RpcProvider = "hosted" | "self-hosted-node";
 
 export type NodeStatus = "ok" | "warn" | "alert" | "down" | "standby";
-
-export type WarRoomNodeId =
-  | "rpc"
-  | "archive"
-  | "indexer"
-  | "explorer"
-  | "postgres"
-  | "sqlite"
-  | "redis"
-  | "api"
-  | "web"
-  | "browser";
-
-export const WARROOM_NODE_IDS: readonly WarRoomNodeId[] = [
-  "rpc",
-  "archive",
-  "indexer",
-  "explorer",
-  "postgres",
-  "sqlite",
-  "redis",
-  "api",
-  "web",
-  "browser",
-];
-
-export const LAG_WARN_BLOCKS = 100;
-export const LAG_ALERT_BLOCKS = 5000;
 
 /** RPC budget share (actual, %) that earns a warning tint. */
 export const RPC_BUDGET_WARN_PERCENT = 80;
@@ -83,11 +196,52 @@ export interface WarRoomTableCount {
   rows: number;
 }
 
+/** One process role's failover-breaker mode, for the source cards' chips. */
+export interface WarRoomSourceRole {
+  role: string;
+  mode: "primary" | "fallback";
+  /** True when the role stopped reporting (process likely down). */
+  stale: boolean;
+}
+
+/**
+ * The source rail's truth: which endpoint is the configured PRIMARY, and what
+ * the cross-process failover breaker says about who is serving right now.
+ * Derived from config + rpcFailover — never hardcoded prose.
+ */
+export interface WarRoomSources {
+  /** Where the backend's RPC_URL points — the configured primary. */
+  primary: RpcProvider;
+  /** A fallback endpoint is configured (the breaker is armed). */
+  fallbackConfigured: boolean;
+  /** Any non-stale role is currently serving from the fallback. */
+  fallbackActive: boolean;
+  /** Every non-stale reporting role is on the fallback (full failover). */
+  fullFallback: boolean;
+  /** Failover is partial: some roles on fallback, some still on primary. */
+  mixed: boolean;
+  /** Per-role breaker modes (indexer / explorer / api), for mixed-state chips. */
+  roles: WarRoomSourceRole[];
+  /** Breaker trips summed across reporting roles (process lifetimes). */
+  tripsTotal: number;
+  lastFailoverAt: number | null;
+  lastRecoveryAt: number | null;
+  /** Most recent trip's op + error (scrubbed), for the detail panel. */
+  lastFailoverReason: string | null;
+}
+
 /** The data half of the payload — numbers for the cards and the detail panel. */
 export interface WarRoomData {
   chainId: number | null;
   /** Derived label only — the RPC host/URL itself never leaves this module. */
   provider: RpcProvider;
+  /** Source-rail state (primary vs fallback), derived from config + breaker. */
+  sources: WarRoomSources;
+  /** Config-relative lag tint thresholds (shared with MetricsService alerts). */
+  thresholds: {
+    indexer: LagThresholds;
+    explorer: LagThresholds;
+  };
   health: { status: "healthy" | "degraded" | "unhealthy"; score: number };
   alerts: WarRoomAlert[];
   rpc: {
@@ -95,7 +249,11 @@ export interface WarRoomData {
     avgMs: number;
     totalCalls: number;
     totalErrors: number;
+    /** Rolling-window error rate — drives tints; totals are info context. */
+    errorsPerMin: number;
     rateLimitHits: number;
+    /** Rolling-window 429 rate — drives tints; totals are info context. */
+    rateLimitHitsPerMin: number;
     monthlyCapped: boolean;
     budgetUsedActualPercent: number | null;
     projected30dPercent: number | null;
@@ -142,12 +300,19 @@ export interface WarRoomData {
     dexTables: WarRoomTableCount[];
     explorerTables: WarRoomTableCount[];
     sqliteBytes: number;
+    /**
+     * What the SQLite file is still FOR, derived from the configured backends —
+     * shrinks on its own as tenants migrate to Postgres.
+     */
+    sqliteTenants: string;
   };
   api: {
     requestsPerMin: number;
     avgLatencyMs: number;
     totalRequests: number;
     totalErrors: number;
+    /** Rolling-window 5xx rate — drives tints; totals are info context. */
+    errorsPerMin: number;
     tokens: number;
     pairs: number;
     swaps: number;
@@ -214,15 +379,34 @@ export function scrubText(value: string, redactTerms: readonly string[], max: nu
 
 const SELF_HOSTED_HOSTS = ["127.0.0.1:8547", "localhost:8547", "[::1]:8547"];
 
+/** The Nitro node's RPC port — the marker that an endpoint is OUR archive node. */
+const NITRO_PORT = "8547";
+
+/** RFC1918 private IPv4 — covers the WireGuard tunnel + LAN addressing. */
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
 /**
  * Reduce the monitor's RPC endpoint to a provider label. The input may be a
  * bare host OR (URL-parse fallback path) a full keyed URL — either way only
- * the derived label leaves this function. The dormant archive slot flips live
- * the moment this reports the loopback Nitro node.
+ * the derived label leaves this function. Self-hosted means the Nitro archive
+ * node: loopback while it lived on-box, or a private-network address (the
+ * WireGuard tunnel) serving the Nitro port now that it runs off-site. The
+ * address itself is NEVER rendered anywhere.
  */
 export function deriveRpcProvider(rpcHostRaw: string): RpcProvider {
-  const host = rpcHostRaw.toLowerCase();
-  return SELF_HOSTED_HOSTS.some((h) => host.includes(h)) ? "self-hosted-node" : "hosted";
+  const schemeless = rpcHostRaw.toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const host = schemeless.split(/[/?#]/)[0] ?? "";
+  if (SELF_HOSTED_HOSTS.some((h) => host.includes(h))) return "self-hosted-node";
+  const m = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/.exec(host);
+  if (m && m[2] === NITRO_PORT && isPrivateIpv4(m[1])) return "self-hosted-node";
+  return "hosted";
 }
 
 /** Which map node each backend alert component belongs to. */
@@ -239,8 +423,22 @@ const ALERT_NODE: Record<string, WarRoomNodeId> = {
   explorer: "explorer",
 };
 
+/**
+ * The source node currently carrying the backend's RPC load — where alerts
+ * about "the RPC" belong. During failover that is the hosted card even when
+ * the self-hosted node is the configured primary.
+ */
+export function activeSourceNode(data: WarRoomData): WarRoomNodeId {
+  if (data.sources.fallbackActive) return "rpc";
+  return data.provider === "self-hosted-node" ? "archive" : "rpc";
+}
+
 export function alertsForNode(data: WarRoomData, nodeId: WarRoomNodeId): WarRoomAlert[] {
-  return data.alerts.filter((a) => (ALERT_NODE[a.component] ?? "indexer") === nodeId);
+  const active = activeSourceNode(data);
+  return data.alerts.filter((a) => {
+    const target = ALERT_NODE[a.component] ?? "indexer";
+    return (target === "rpc" ? active : target) === nodeId;
+  });
 }
 
 function worstLevel(alerts: WarRoomAlert[]): "critical" | "warn" | null {
@@ -249,10 +447,10 @@ function worstLevel(alerts: WarRoomAlert[]): "critical" | "warn" | null {
   return null;
 }
 
-function lagStatus(lag: number | null): NodeStatus {
+function lagStatus(lag: number | null, t: LagThresholds): NodeStatus {
   if (lag == null) return "ok";
-  if (lag > LAG_ALERT_BLOCKS) return "alert";
-  if (lag > LAG_WARN_BLOCKS) return "warn";
+  if (lag > t.alertBlocks) return "alert";
+  if (lag > t.warnBlocks) return "warn";
   return "ok";
 }
 
@@ -275,17 +473,21 @@ export function nodeStatus(data: WarRoomData, nodeId: WarRoomNodeId): NodeStatus
   switch (nodeId) {
     case "indexer":
       return merge(
-        lagStatus(data.indexer.blocksBehind),
+        lagStatus(data.indexer.blocksBehind, data.thresholds.indexer),
         fromAlerts(worstLevel(alertsForNode(data, "indexer"))),
       );
     case "explorer": {
       if (!data.explorer.enabled && !data.explorer.coreIndexerEnabled) return "down";
       return merge(
-        lagStatus(data.explorer.lag),
+        lagStatus(data.explorer.lag, data.thresholds.explorer),
         fromAlerts(worstLevel(alertsForNode(data, "explorer"))),
       );
     }
     case "rpc": {
+      // Serving when it is the configured primary, or when the breaker has
+      // swung any role onto it. Otherwise it sits armed on retainer.
+      const serving = data.provider === "hosted" || data.sources.fallbackActive;
+      if (!serving) return "standby";
       const budget = data.rpc.budgetUsedActualPercent;
       const budgetStatus: NodeStatus =
         budget != null && budget >= 100
@@ -293,11 +495,23 @@ export function nodeStatus(data: WarRoomData, nodeId: WarRoomNodeId): NodeStatus
           : budget != null && budget >= RPC_BUDGET_WARN_PERCENT
             ? "warn"
             : "ok";
-      const rateLimited: NodeStatus = data.rpc.rateLimitHits > 0 ? "warn" : "ok";
-      return merge(budgetStatus, rateLimited, fromAlerts(worstLevel(alertsForNode(data, "rpc"))));
+      const rateLimited: NodeStatus = data.rpc.rateLimitHitsPerMin > 0 ? "warn" : "ok";
+      // Failover itself is degraded-by-redundancy: the product is up, so warn —
+      // the loud treatment is the card's FAILOVER badge, not a false "critical".
+      const failedOver: NodeStatus = data.sources.fallbackActive ? "warn" : "ok";
+      return merge(
+        failedOver,
+        budgetStatus,
+        rateLimited,
+        fromAlerts(worstLevel(alertsForNode(data, "rpc"))),
+      );
     }
-    case "archive":
-      return data.provider === "self-hosted-node" ? "ok" : "standby";
+    case "archive": {
+      if (data.provider !== "self-hosted-node") return "standby";
+      if (data.sources.fullFallback) return "alert"; // primary lost — everything failed over
+      if (data.sources.mixed) return "warn"; // some roles failed over
+      return fromAlerts(worstLevel(alertsForNode(data, "archive")));
+    }
     case "api":
       return fromAlerts(worstLevel(alertsForNode(data, "api")));
     case "web": {
@@ -331,30 +545,55 @@ export function statusLabel(status: NodeStatus): string {
 }
 
 /**
+ * Status words for the two source cards — they describe ROLE (primary /
+ * fallback / failed over), which the generic labels cannot. Everything else
+ * keeps {@link statusLabel}.
+ */
+export function sourceStatusText(data: WarRoomData, nodeId: WarRoomNodeId, status: NodeStatus): string {
+  const src = data.sources;
+  if (nodeId === "archive" && data.provider === "self-hosted-node") {
+    if (src.fullFallback) return "failed over";
+    if (src.mixed) return "partial failover";
+    return status === "ok" ? "primary" : statusLabel(status);
+  }
+  if (nodeId === "rpc" && data.provider === "self-hosted-node") {
+    if (src.fallbackActive) return "failover active";
+    return src.fallbackConfigured ? "on retainer" : "not configured";
+  }
+  return statusLabel(status);
+}
+
+/**
  * Which schematic edges carry live flow right now. Active edges get the
- * directional dash-drift; dormant ones stay as static faint dashes. Edge ids
- * must match the `data-edge` attributes in warroomPage.ts.
+ * directional dash-drift; dormant ones stay as static faint dashes. Emitted
+ * from {@link WARROOM_EDGES}, so the ids can never drift from the page markup.
  */
 export function edgeActivity(data: WarRoomData): WarRoomEdgeFlag[] {
-  const hostedFeeding = data.provider === "hosted" && data.rpc.callsPerMin > 0;
-  const archiveFeeding = data.provider === "self-hosted-node";
+  const src = data.sources;
+  const selfPrimary = data.provider === "self-hosted-node";
+  // Who feeds the ingest roles: the primary, unless the breaker has swung load
+  // onto the hosted fallback. In a mixed state both feeds carry roles.
+  const hostedFeeding =
+    (!selfPrimary && data.rpc.callsPerMin > 0) || (selfPrimary && src.fallbackActive);
+  const archiveFeeding = selfPrimary && !src.fullFallback;
   const indexerWriting = data.indexer.blocksPerMin > 0 || data.indexer.swapsPerMin > 0;
   const explorerWriting = (data.explorer.blocksPerMin ?? 0) > 0;
   const apiServing = data.api.requestsPerMin > 0;
   const webServing = data.web.trafficPerMin > 0;
-  return [
-    { id: "rpc-indexer", active: hostedFeeding },
-    { id: "rpc-explorer", active: hostedFeeding },
-    { id: "archive-indexer", active: archiveFeeding },
-    { id: "archive-explorer", active: archiveFeeding },
-    { id: "indexer-postgres", active: indexerWriting },
-    { id: "indexer-sqlite", active: false },
-    { id: "explorer-postgres", active: explorerWriting },
-    { id: "postgres-api", active: apiServing },
-    { id: "api-web", active: apiServing },
-    { id: "redis-web", active: false },
-    { id: "web-browser", active: webServing },
-  ];
+  const activity: Record<WarRoomEdgeId, boolean> = {
+    "rpc-indexer": hostedFeeding,
+    "rpc-explorer": hostedFeeding,
+    "archive-indexer": archiveFeeding,
+    "archive-explorer": archiveFeeding,
+    "indexer-postgres": indexerWriting,
+    "indexer-sqlite": false,
+    "explorer-postgres": explorerWriting,
+    "postgres-api": apiServing,
+    "api-web": apiServing,
+    "redis-web": false,
+    "web-browser": webServing,
+  };
+  return WARROOM_EDGES.map((e) => ({ id: e.id, active: activity[e.id] }));
 }
 
 /* --------------------------------- builder ---------------------------------- */
@@ -362,6 +601,7 @@ export function edgeActivity(data: WarRoomData): WarRoomEdgeFlag[] {
 const MAX_OPS = 24;
 const MAX_TASKS = 40;
 const MAX_ALERTS = 20;
+const MAX_SOURCE_ROLES = 8;
 
 /** Fixed table lists — names are OURS; only the row counts come from the snapshot. */
 const DEX_TABLES = [
@@ -385,14 +625,79 @@ const EXPLORER_TABLES = [
   "relationships",
 ] as const;
 
+/**
+ * What the SQLite file is still for, from the configured backends. As tenants
+ * migrate to Postgres this label shrinks by itself — no prose to hand-edit.
+ */
+export function sqliteTenantsLabel(
+  dexBackend: "sqlite" | "postgres",
+  explorerBackend: "sqlite" | "postgres",
+): string {
+  const tenants: string[] = [];
+  if (dexBackend === "sqlite") tenants.push("DEX tables");
+  if (explorerBackend === "sqlite") tenants.push("explorer tables");
+  tenants.push("watermarks · meta");
+  return tenants.join(" · ");
+}
+
+function maxOrNull(values: Array<number | null>): number | null {
+  let max: number | null = null;
+  for (const v of values) {
+    if (v != null && (max == null || v > max)) max = v;
+  }
+  return max;
+}
+
+/** Source-rail truth from config + the cross-process failover breaker. */
+function deriveSources(
+  snap: MetricsSnapshot,
+  scrub: (s: string, max: number) => string,
+): WarRoomSources {
+  const primary = deriveRpcProvider(snap.config.rpcHost);
+  const fo = snap.rpcFailover;
+  const live = fo.roles.filter((r) => !r.stale);
+  const fallbackActive = fo.fallbackActive;
+  const fullFallback =
+    fallbackActive && live.length > 0 && live.every((r) => r.mode === "fallback");
+  const latestTrip = fo.roles
+    .filter((r) => r.lastFailoverAt != null && r.lastFailoverReason)
+    .sort((a, b) => (b.lastFailoverAt ?? 0) - (a.lastFailoverAt ?? 0))[0];
+  return {
+    primary,
+    fallbackConfigured: fo.configured,
+    fallbackActive,
+    fullFallback,
+    mixed: fallbackActive && !fullFallback,
+    roles: fo.roles.slice(0, MAX_SOURCE_ROLES).map((r) => ({
+      role: scrub(r.role, 16),
+      mode: r.mode,
+      stale: r.stale,
+    })),
+    tripsTotal: fo.roles.reduce((a, r) => a + r.failoverCount, 0),
+    lastFailoverAt: maxOrNull(fo.roles.map((r) => r.lastFailoverAt)),
+    lastRecoveryAt: maxOrNull(fo.roles.map((r) => r.lastRecoveryAt)),
+    lastFailoverReason:
+      latestTrip?.lastFailoverReason == null ? null : scrub(latestTrip.lastFailoverReason, 140),
+  };
+}
+
 /** Whitelist-construct the data half of the payload from the typed snapshot. */
 export function buildWarRoomData(snap: MetricsSnapshot): WarRoomData {
   const redact = redactTermsFor(snap.config.rpcHost);
   const scrub = (s: string, max: number): string => scrubText(s, redact, max);
+  const sources = deriveSources(snap, scrub);
 
   return {
     chainId: snap.config.chainId,
-    provider: deriveRpcProvider(snap.config.rpcHost),
+    provider: sources.primary,
+    sources,
+    thresholds: {
+      indexer: indexerLagThresholds(snap.config.indexerSkipAheadBlocks),
+      explorer: explorerLagThresholds(
+        snap.config.explorerMaxLagBlocks,
+        snap.config.explorerBackfillBlocks,
+      ),
+    },
     health: { status: snap.health.status, score: snap.health.score },
     alerts: snap.health.alerts.slice(0, MAX_ALERTS).map((a) => ({
       level: a.level,
@@ -404,7 +709,9 @@ export function buildWarRoomData(snap: MetricsSnapshot): WarRoomData {
       avgMs: snap.rpc.avgMs,
       totalCalls: snap.rpc.totalCalls,
       totalErrors: snap.rpc.totalErrors,
+      errorsPerMin: snap.rpc.errorsPerMin,
       rateLimitHits: snap.rpc.rateLimitHits,
+      rateLimitHitsPerMin: snap.rpc.rateLimitHitsPerMin,
       monthlyCapped: snap.rpcUsage.monthlyCap > 0,
       budgetUsedActualPercent: snap.rpcUsage.budgetUsedActualPercent,
       projected30dPercent: snap.rpcUsage.budgetUsedPercent,
@@ -467,12 +774,14 @@ export function buildWarRoomData(snap: MetricsSnapshot): WarRoomData {
         rows: snap.explorer.counts[table],
       })),
       sqliteBytes: snap.storage.databaseBytes,
+      sqliteTenants: sqliteTenantsLabel(snap.config.dexDbBackend, snap.explorer.dbBackend),
     },
     api: {
       requestsPerMin: snap.api.requestsPerMin,
       avgLatencyMs: snap.api.avgLatencyMs,
       totalRequests: snap.api.totalRequests,
       totalErrors: snap.api.totalErrors,
+      errorsPerMin: snap.api.errorsPerMin,
       tokens: snap.database.tokens,
       pairs: snap.database.pairs,
       swaps: snap.database.swaps,
@@ -498,7 +807,10 @@ export function buildWarRoomPayload(snap: MetricsSnapshot, now = Date.now()): Wa
     const status = nodeStatus(data, id);
     nodes[id] = {
       status,
-      statusText: statusLabel(status),
+      statusText:
+        id === "rpc" || id === "archive"
+          ? sourceStatusText(data, id, status)
+          : statusLabel(status),
       alerts: alertsForNode(data, id).map((a) => ({ level: a.level, message: a.message })),
     };
   }

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import type { MetricsSnapshot } from "./types";
+import type { MetricsSnapshot, RpcFailoverRoleStat } from "./types";
+import { explorerLagThresholds, indexerLagThresholds } from "./lagPolicy";
 import {
+  activeSourceNode,
   alertsForNode,
   buildWarRoomData,
   buildWarRoomPayload,
@@ -10,17 +12,26 @@ import {
   nodeStatus,
   redactTermsFor,
   scrubText,
+  sqliteTenantsLabel,
   statusLabel,
+  WARROOM_EDGES,
   WARROOM_NODE_IDS,
+  WARROOM_NODES,
   type WarRoomData,
 } from "./warroom";
+import { WARROOM_HTML } from "./warroomPage";
 
 /* --------------------------------- fixture ---------------------------------- */
+
+const T0 = 1_700_000_000_000;
+
+/** The archive node's WireGuard tunnel address (never rendered — label only). */
+const WG_HOST = "10.203.77.1:8547";
 
 /** A complete, quiet snapshot (no flow, no alerts); override per test. */
 function makeSnapshot(mutate?: (s: MetricsSnapshot) => void): MetricsSnapshot {
   const s: MetricsSnapshot = {
-    timestamp: 1_700_000_000_000,
+    timestamp: T0,
     health: { status: "healthy", score: 100, alerts: [] },
     config: {
       chainId: 4663,
@@ -39,6 +50,10 @@ function makeSnapshot(mutate?: (s: MetricsSnapshot) => void): MetricsSnapshot {
       dexDbBackend: "postgres",
       launchIndexing: true,
       dexFactories: 2,
+      // Self-healing valves the lag policy derives thresholds from.
+      indexerSkipAheadBlocks: 1_500,
+      explorerMaxLagBlocks: 5_000,
+      explorerBackfillBlocks: 2_000,
     },
     market: { nativeUsd: 3111.5 },
     capacity: {
@@ -150,7 +165,16 @@ function makeSnapshot(mutate?: (s: MetricsSnapshot) => void): MetricsSnapshot {
         relationships: 5000,
       },
     },
-    rpc: { totalCalls: 0, totalErrors: 0, rateLimitHits: 0, callsPerMin: 0, avgMs: 0, byOp: [] },
+    rpc: {
+      totalCalls: 0,
+      totalErrors: 0,
+      errorsPerMin: 0,
+      rateLimitHits: 0,
+      rateLimitHitsPerMin: 0,
+      callsPerMin: 0,
+      avgMs: 0,
+      byOp: [],
+    },
     rpcUsage: {
       trackingSince: 1,
       totalCalls: 0,
@@ -164,7 +188,14 @@ function makeSnapshot(mutate?: (s: MetricsSnapshot) => void): MetricsSnapshot {
       roles: [],
     },
     rpcFailover: { configured: false, fallbackActive: false, roles: [] },
-    api: { totalRequests: 0, totalErrors: 0, requestsPerMin: 0, avgLatencyMs: 0, byRoute: [] },
+    api: {
+      totalRequests: 0,
+      totalErrors: 0,
+      errorsPerMin: 0,
+      requestsPerMin: 0,
+      avgLatencyMs: 0,
+      byRoute: [],
+    },
     swapOps: {
       connected: false,
       lastEventAt: null,
@@ -248,16 +279,63 @@ function data(mutate?: (d: WarRoomData) => void): WarRoomData {
   return d;
 }
 
+/** One role's failover-breaker report. */
+function foRole(
+  role: string,
+  mode: "primary" | "fallback",
+  extra: Partial<RpcFailoverRoleStat> = {},
+): RpcFailoverRoleStat {
+  return {
+    role,
+    mode,
+    since: T0,
+    failoverCount: mode === "fallback" ? 1 : 0,
+    lastFailoverAt: mode === "fallback" ? T0 - 60_000 : null,
+    lastFailoverReason: mode === "fallback" ? "getLogs: connect ETIMEDOUT" : null,
+    lastRecoveryAt: null,
+    updatedAt: T0,
+    stale: false,
+    ...extra,
+  };
+}
+
+/** Today's production shape: self-hosted primary over the tunnel, breaker armed. */
+function primaryPayload(mutate?: (s: MetricsSnapshot) => void) {
+  return buildWarRoomPayload(
+    makeSnapshot((s) => {
+      s.config.rpcHost = WG_HOST;
+      s.rpcFailover = {
+        configured: true,
+        fallbackActive: false,
+        roles: [foRole("indexer", "primary"), foRole("explorer", "primary"), foRole("api", "primary")],
+      };
+      mutate?.(s);
+    }),
+  );
+}
+
+function activeEdges(p: { edges: Array<{ id: string; active: boolean }> }): Record<string, boolean> {
+  return Object.fromEntries(p.edges.map((e) => [e.id, e.active]));
+}
+
 /* ---------------------------------- tests ----------------------------------- */
 
 describe("deriveRpcProvider", () => {
-  it("labels the loopback Nitro node as self-hosted, everything else as hosted", () => {
+  it("labels loopback and tunnel Nitro endpoints as self-hosted, everything else as hosted", () => {
     expect(deriveRpcProvider("rpc.example-provider.com")).toBe("hosted");
     expect(deriveRpcProvider("https://rpc.example.com/sk-live-key")).toBe("hosted");
     expect(deriveRpcProvider("127.0.0.1:8547")).toBe("self-hosted-node");
     expect(deriveRpcProvider("http://localhost:8547")).toBe("self-hosted-node");
     expect(deriveRpcProvider("LOCALHOST:8547")).toBe("self-hosted-node");
     expect(deriveRpcProvider("[::1]:8547")).toBe("self-hosted-node");
+    // The node moved off-box: WireGuard tunnel / LAN addresses on the Nitro port.
+    expect(deriveRpcProvider(WG_HOST)).toBe("self-hosted-node");
+    expect(deriveRpcProvider(`http://${WG_HOST}`)).toBe("self-hosted-node");
+    expect(deriveRpcProvider("192.168.1.20:8547")).toBe("self-hosted-node");
+    expect(deriveRpcProvider("172.16.0.9:8547")).toBe("self-hosted-node");
+    // A PUBLIC address on 8547 is not ours; a private one off the Nitro port isn't the node.
+    expect(deriveRpcProvider("34.1.2.3:8547")).toBe("hosted");
+    expect(deriveRpcProvider("10.203.77.1:8545")).toBe("hosted");
     // A different local port is NOT the archive slot.
     expect(deriveRpcProvider("127.0.0.1:8545")).toBe("hosted");
     expect(deriveRpcProvider("")).toBe("hosted");
@@ -292,22 +370,60 @@ describe("scrubText / redactTermsFor", () => {
   });
 });
 
-describe("nodeStatus", () => {
-  it("mirrors the backend lag thresholds for the indexer (warn >100, alert >5000)", () => {
+describe("lagPolicy", () => {
+  it("derives indexer thresholds from the skip-ahead valve", () => {
+    expect(indexerLagThresholds(1_500)).toEqual({ warnBlocks: 3_000, alertBlocks: 15_000 });
+    expect(indexerLagThresholds(500)).toEqual({ warnBlocks: 1_000, alertBlocks: 5_000 });
+  });
+
+  it("derives explorer thresholds from the fast-forward band", () => {
+    // EXPLORER_MAX_LAG_BLOCKS=5000 + EXPLORER_BACKFILL_BLOCKS=2000 → band 7000.
+    expect(explorerLagThresholds(5_000, 2_000)).toEqual({ warnBlocks: 8_750, alertBlocks: 21_000 });
+  });
+
+  it("floors degenerate explorer configs so thresholds never go hair-trigger", () => {
+    expect(explorerLagThresholds(0, 0)).toEqual({ warnBlocks: 1_250, alertBlocks: 3_000 });
+  });
+});
+
+describe("nodeStatus — config-relative lag", () => {
+  it("keeps the indexer healthy inside the skip-ahead valve's band and through sawtooth peaks", () => {
     const at = (behind: number | null) => data((d) => (d.indexer.blocksBehind = behind));
     expect(nodeStatus(at(0), "indexer")).toBe("ok");
-    expect(nodeStatus(at(100), "indexer")).toBe("ok");
-    expect(nodeStatus(at(101), "indexer")).toBe("warn");
-    expect(nodeStatus(at(5000), "indexer")).toBe("warn");
-    expect(nodeStatus(at(5001), "indexer")).toBe("alert");
+    expect(nodeStatus(at(1_400), "indexer")).toBe("ok");
+    expect(nodeStatus(at(3_000), "indexer")).toBe("ok"); // warn only ABOVE 2× valve
+    expect(nodeStatus(at(3_001), "indexer")).toBe("warn");
+    // The observed load-spike sawtooth peak: the valve self-heals this in
+    // seconds — it must never read as critical.
+    expect(nodeStatus(at(7_246), "indexer")).toBe("warn");
+    expect(nodeStatus(at(15_000), "indexer")).toBe("warn");
+    expect(nodeStatus(at(15_001), "indexer")).toBe("alert"); // the valve is losing
     expect(nodeStatus(at(null), "indexer")).toBe("ok");
   });
 
-  it("applies the same lag thresholds to the explorer", () => {
+  it("treats the explorer's post-fast-forward band as healthy", () => {
     const at = (lag: number) => data((d) => (d.explorer.lag = lag));
-    expect(nodeStatus(at(50), "explorer")).toBe("ok");
-    expect(nodeStatus(at(101), "explorer")).toBe("warn");
-    expect(nodeStatus(at(9000), "explorer")).toBe("alert");
+    // The live-screenshot case: lag 5,048 with a 5000+2000 band is IN BAND.
+    expect(nodeStatus(at(5_048), "explorer")).toBe("ok");
+    expect(nodeStatus(at(7_000), "explorer")).toBe("ok");
+    expect(nodeStatus(at(8_750), "explorer")).toBe("ok"); // band × 1.25 margin
+    expect(nodeStatus(at(8_751), "explorer")).toBe("warn");
+    expect(nodeStatus(at(21_000), "explorer")).toBe("warn");
+    expect(nodeStatus(at(21_001), "explorer")).toBe("alert"); // 3× band
+  });
+
+  it("moves the thresholds when the config moves", () => {
+    const d = buildWarRoomData(
+      makeSnapshot((s) => {
+        s.config.indexerSkipAheadBlocks = 500;
+        s.config.explorerMaxLagBlocks = 0;
+        s.config.explorerBackfillBlocks = 4_000;
+      }),
+    );
+    expect(d.thresholds.indexer).toEqual({ warnBlocks: 1_000, alertBlocks: 5_000 });
+    expect(d.thresholds.explorer).toEqual({ warnBlocks: 5_000, alertBlocks: 12_000 });
+    d.indexer.blocksBehind = 1_200;
+    expect(nodeStatus(d, "indexer")).toBe("warn");
   });
 
   it("reports a switched-off explorer role honestly", () => {
@@ -317,15 +433,26 @@ describe("nodeStatus", () => {
     });
     expect(nodeStatus(off, "explorer")).toBe("down");
   });
+});
 
-  it("warns the RPC node on rate limiting and on budget pressure", () => {
-    expect(nodeStatus(data((d) => (d.rpc.rateLimitHits = 3)), "rpc")).toBe("warn");
+describe("nodeStatus — rpc and general", () => {
+  it("warns the serving RPC card on CURRENT rate limiting and budget pressure", () => {
+    expect(nodeStatus(data((d) => (d.rpc.rateLimitHitsPerMin = 2)), "rpc")).toBe("warn");
     expect(nodeStatus(data((d) => (d.rpc.budgetUsedActualPercent = 85)), "rpc")).toBe("warn");
     expect(nodeStatus(data((d) => (d.rpc.budgetUsedActualPercent = 104)), "rpc")).toBe("alert");
     expect(nodeStatus(data(), "rpc")).toBe("ok");
   });
 
-  it("keeps the archive node on standby until the endpoint reports loopback:8547", () => {
+  it("does NOT hold the card amber on cumulative since-boot counters alone", () => {
+    // 500 historic 429s but none in the rolling window: recovered = nominal.
+    const d = data((x) => {
+      x.rpc.rateLimitHits = 500;
+      x.rpc.totalErrors = 30;
+    });
+    expect(nodeStatus(d, "rpc")).toBe("ok");
+  });
+
+  it("keeps the archive node on standby until the endpoint reports the Nitro node", () => {
     expect(nodeStatus(data(), "archive")).toBe("standby");
     expect(nodeStatus(data((d) => (d.provider = "self-hosted-node")), "archive")).toBe("ok");
   });
@@ -372,6 +499,23 @@ describe("alertsForNode", () => {
     expect(alertsForNode(d, "explorer").map((a) => a.message)).toEqual(["receipts"]);
     expect(alertsForNode(d, "api")).toEqual([]);
   });
+
+  it("routes rpc-component alerts onto whichever source card is serving", () => {
+    const d = buildWarRoomData(
+      makeSnapshot((s) => {
+        s.config.rpcHost = WG_HOST;
+        s.health.alerts = [{ level: "warn", component: "rpc", message: "rpc errors" }];
+      }),
+    );
+    expect(activeSourceNode(d)).toBe("archive");
+    expect(alertsForNode(d, "archive").map((a) => a.message)).toEqual(["rpc errors"]);
+    expect(alertsForNode(d, "rpc")).toEqual([]);
+    // ...and back to the hosted card once the breaker swings load onto it.
+    d.sources.fallbackActive = true;
+    expect(activeSourceNode(d)).toBe("rpc");
+    expect(alertsForNode(d, "rpc").map((a) => a.message)).toEqual(["rpc errors"]);
+    expect(alertsForNode(d, "archive")).toEqual([]);
+  });
 });
 
 describe("statusLabel", () => {
@@ -381,6 +525,113 @@ describe("statusLabel", () => {
     expect(statusLabel("alert")).toBe("critical");
     expect(statusLabel("down")).toBe("unreachable");
     expect(statusLabel("standby")).toBe("standing by");
+  });
+});
+
+describe("source rail", () => {
+  it("primary mode: the archive node serves, the hosted endpoint sits on retainer", () => {
+    const p = primaryPayload();
+    expect(p.provider).toBe("self-hosted-node");
+    expect(p.sources.primary).toBe("self-hosted-node");
+    expect(p.sources.fallbackConfigured).toBe(true);
+    expect(p.sources.fallbackActive).toBe(false);
+    expect(p.nodes.archive.status).toBe("ok");
+    expect(p.nodes.archive.statusText).toBe("primary");
+    expect(p.nodes.rpc.status).toBe("standby");
+    expect(p.nodes.rpc.statusText).toBe("on retainer");
+    const e = activeEdges(p);
+    expect(e["archive-indexer"]).toBe(true);
+    expect(e["archive-explorer"]).toBe(true);
+    expect(e["rpc-indexer"]).toBe(false);
+    expect(e["rpc-explorer"]).toBe(false);
+  });
+
+  it("full failover: the hosted card is loudly active, the archive card reads failed over", () => {
+    const p = primaryPayload((s) => {
+      s.rpcFailover = {
+        configured: true,
+        fallbackActive: true,
+        roles: [
+          foRole("indexer", "fallback"),
+          foRole("explorer", "fallback"),
+          foRole("api", "fallback", { lastFailoverAt: T0 - 30_000 }),
+        ],
+      };
+      s.rpc.callsPerMin = 30;
+    });
+    expect(p.sources.fallbackActive).toBe(true);
+    expect(p.sources.fullFallback).toBe(true);
+    expect(p.sources.mixed).toBe(false);
+    // Degraded-by-redundancy: warn + the FAILOVER badge, never a false "critical"
+    // on the endpoint that is KEEPING the product up.
+    expect(p.nodes.rpc.status).toBe("warn");
+    expect(p.nodes.rpc.statusText).toBe("failover active");
+    expect(p.nodes.archive.status).toBe("alert");
+    expect(p.nodes.archive.statusText).toBe("failed over");
+    expect(p.sources.tripsTotal).toBe(3);
+    expect(p.sources.lastFailoverAt).toBe(T0 - 30_000);
+    const e = activeEdges(p);
+    expect(e["rpc-indexer"]).toBe(true);
+    expect(e["rpc-explorer"]).toBe(true);
+    expect(e["archive-indexer"]).toBe(false);
+    expect(e["archive-explorer"]).toBe(false);
+  });
+
+  it("mixed mode: both feeds carry load and per-role modes are exposed", () => {
+    const p = primaryPayload((s) => {
+      s.rpcFailover = {
+        configured: true,
+        fallbackActive: true,
+        roles: [
+          foRole("indexer", "fallback"),
+          foRole("explorer", "primary"),
+          foRole("api", "primary"),
+        ],
+      };
+    });
+    expect(p.sources.mixed).toBe(true);
+    expect(p.sources.fullFallback).toBe(false);
+    expect(p.nodes.archive.status).toBe("warn");
+    expect(p.nodes.archive.statusText).toBe("partial failover");
+    expect(p.nodes.rpc.status).toBe("warn");
+    expect(p.nodes.rpc.statusText).toBe("failover active");
+    expect(p.sources.roles.map((r) => `${r.role}:${r.mode}`)).toEqual([
+      "indexer:fallback",
+      "explorer:primary",
+      "api:primary",
+    ]);
+    const e = activeEdges(p);
+    expect(e["rpc-indexer"]).toBe(true);
+    expect(e["archive-indexer"]).toBe(true);
+  });
+
+  it("carries recovery context for the panel (relative-time source data)", () => {
+    const p = primaryPayload((s) => {
+      s.rpcFailover = {
+        configured: true,
+        fallbackActive: false,
+        roles: [
+          foRole("indexer", "primary", {
+            failoverCount: 2,
+            lastFailoverAt: T0 - 3_600_000,
+            lastRecoveryAt: T0 - 3_000_000,
+          }),
+          foRole("explorer", "primary"),
+        ],
+      };
+    });
+    expect(p.sources.lastFailoverAt).toBe(T0 - 3_600_000);
+    expect(p.sources.lastRecoveryAt).toBe(T0 - 3_000_000);
+    expect(p.sources.tripsTotal).toBe(2);
+    expect(p.nodes.archive.statusText).toBe("primary");
+  });
+
+  it("legacy hosted-primary deployments keep the old story", () => {
+    const p = buildWarRoomPayload(makeSnapshot());
+    expect(p.provider).toBe("hosted");
+    expect(p.nodes.rpc.statusText).toBe("nominal");
+    expect(p.nodes.archive.status).toBe("standby");
+    expect(p.nodes.archive.statusText).toBe("standing by");
   });
 });
 
@@ -400,7 +651,7 @@ describe("edgeActivity", () => {
     expect(active(d)).toEqual(["rpc-indexer", "rpc-explorer"]);
   });
 
-  it("hands the feeds to the archive node when it goes live", () => {
+  it("hands the feeds to the archive node when it is the primary", () => {
     const d = data((x) => {
       x.provider = "self-hosted-node";
       x.rpc.callsPerMin = 30;
@@ -429,16 +680,67 @@ describe("edgeActivity", () => {
   });
 });
 
+describe("shared schematic definition", () => {
+  it("page markup contains exactly the shared node and edge ids — no hand-sync", () => {
+    for (const n of WARROOM_NODES) {
+      expect(WARROOM_HTML).toContain(`data-node="${n.id}"`);
+    }
+    for (const e of WARROOM_EDGES) {
+      expect(WARROOM_HTML).toContain(`data-edge="${e.id}"`);
+    }
+    // Set equality (CSS selectors and client JS also mention the attributes,
+    // so match full values and dedupe rather than counting raw prefixes).
+    const nodeIds = new Set([...WARROOM_HTML.matchAll(/data-node="([\w-]+)"/g)].map((m) => m[1]));
+    expect([...nodeIds].sort()).toEqual([...WARROOM_NODE_IDS].sort());
+    const edgeIds = new Set([...WARROOM_HTML.matchAll(/data-edge="([\w-]+)"/g)].map((m) => m[1]));
+    expect([...edgeIds].sort()).toEqual(WARROOM_EDGES.map((e) => e.id).sort());
+  });
+
+  it("payload statuses and edge flags cover the shared definition exactly", () => {
+    const payload = buildWarRoomPayload(makeSnapshot());
+    expect(Object.keys(payload.nodes).sort()).toEqual([...WARROOM_NODE_IDS].sort());
+    expect(payload.edges.map((e) => e.id)).toEqual(WARROOM_EDGES.map((e) => e.id));
+  });
+
+  it("edges reference only defined nodes", () => {
+    const ids = new Set<string>(WARROOM_NODE_IDS);
+    for (const e of WARROOM_EDGES) {
+      expect(ids.has(e.from)).toBe(true);
+      expect(ids.has(e.to)).toBe(true);
+    }
+  });
+});
+
+describe("sqlite tenants", () => {
+  it("derives the card label from the configured backends", () => {
+    expect(sqliteTenantsLabel("postgres", "postgres")).toBe("watermarks · meta");
+    expect(sqliteTenantsLabel("sqlite", "postgres")).toBe("DEX tables · watermarks · meta");
+    expect(sqliteTenantsLabel("sqlite", "sqlite")).toBe(
+      "DEX tables · explorer tables · watermarks · meta",
+    );
+  });
+
+  it("ships the derived label in the payload", () => {
+    expect(buildWarRoomPayload(makeSnapshot()).stores.sqliteTenants).toBe("watermarks · meta");
+    const sqliteDex = buildWarRoomPayload(makeSnapshot((s) => (s.config.dexDbBackend = "sqlite")));
+    expect(sqliteDex.stores.sqliteTenants).toBe("DEX tables · watermarks · meta");
+  });
+});
+
 describe("buildWarRoomPayload", () => {
   it("covers every map node with a status, label, and routed alerts", () => {
     const payload = buildWarRoomPayload(makeSnapshot(), 123);
     expect(payload.generatedAt).toBe(123);
     for (const id of WARROOM_NODE_IDS) {
       expect(payload.nodes[id]).toBeDefined();
-      expect(payload.nodes[id].statusText).toBe(statusLabel(payload.nodes[id].status));
+      if (id !== "rpc" && id !== "archive") {
+        expect(payload.nodes[id].statusText).toBe(statusLabel(payload.nodes[id].status));
+      }
     }
     expect(payload.nodes.archive.status).toBe("standby");
     expect(payload.provider).toBe("hosted");
+    expect(payload.thresholds.indexer.warnBlocks).toBe(3_000);
+    expect(payload.thresholds.explorer.alertBlocks).toBe(21_000);
   });
 
   it("flips the archive slot live from the loopback endpoint", () => {
@@ -501,6 +803,16 @@ describe("buildWarRoomPayload", () => {
           },
         ];
         s.rpc.byOp = [{ label: keyedUrl, count: 5, errors: 0, avgMs: 10 }];
+        // The breaker's trip reason can quote the failing endpoint's error.
+        s.rpcFailover = {
+          configured: true,
+          fallbackActive: true,
+          roles: [
+            foRole("indexer", "fallback", {
+              lastFailoverReason: `getLogs failed via ${keyedUrl}`,
+            }),
+          ],
+        };
       }),
     );
     const json = JSON.stringify(payload);
@@ -511,5 +823,6 @@ describe("buildWarRoomPayload", () => {
     expect(payload.provider).toBe("hosted");
     expect(payload.nodes.rpc.alerts[0].message).toContain("[url]");
     expect(payload.indexer.backfillTasks[0].detail).toContain("[url]");
+    expect(payload.sources.lastFailoverReason).toContain("[url]");
   });
 });

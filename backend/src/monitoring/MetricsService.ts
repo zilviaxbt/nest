@@ -22,7 +22,9 @@ import {
 } from "../indexers/core/AddressBackfiller";
 import type { PriceService } from "../pricing";
 import type { AppConfig } from "../types";
+import { MAX_LIVE_CATCHUP_BLOCKS } from "../indexer/LogPoller";
 import type { BackfillTracker } from "./BackfillTracker";
+import { explorerLagThresholds, indexerLagThresholds } from "./lagPolicy";
 import { TASK_DEFS } from "./BackfillTracker";
 import { suggestVcpu, VCPU_ELEVATED_THRESHOLD, VCPU_MODERATE_THRESHOLD } from "./capacity";
 import type { Metrics } from "./Metrics";
@@ -220,7 +222,7 @@ export class MetricsService {
         fallbackActive: false,
         roles: [],
       } satisfies RpcFailoverMetrics);
-    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover);
+    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer);
     health.alerts = [
       {
         level: "info",
@@ -393,7 +395,7 @@ export class MetricsService {
     const swapOps = this.swapOps.snapshot();
     const trafficOps = this.trafficOps.snapshot();
     const treasury = this.treasury.snapshot();
-    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover);
+    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer);
     const backfill = this.backfillMetrics(indexer, database, explorer);
 
     return {
@@ -949,6 +951,9 @@ export class MetricsService {
       dexDbBackend: this.config.dexDbBackend,
       launchIndexing: this.config.launch.factories.length > 0,
       dexFactories: this.config.dex.factories.length + this.config.dex.v3Factories.length,
+      indexerSkipAheadBlocks: MAX_LIVE_CATCHUP_BLOCKS,
+      explorerMaxLagBlocks: this.config.explorer.maxLagBlocks,
+      explorerBackfillBlocks: this.config.explorer.backfillBlocks,
     };
   }
 
@@ -1005,6 +1010,7 @@ export class MetricsService {
     swapOps: SwapOpsMetrics,
     trafficOps: TrafficOpsMetrics,
     rpcFailover: RpcFailoverMetrics,
+    explorer: ExplorerMetrics,
   ): HealthSummary {
     const alerts: Alert[] = [];
     let score = 100;
@@ -1025,22 +1031,59 @@ export class MetricsService {
       score -= 25;
     }
 
+    // Lag alerting is CONFIG-RELATIVE (see lagPolicy.ts): lag inside the band
+    // the skip-ahead valve is designed to hold is healthy, warn means outside
+    // the band, and critical means the valve is demonstrably losing — not that
+    // one dense window peaked the sawtooth.
+    const ixLag = indexerLagThresholds(MAX_LIVE_CATCHUP_BLOCKS);
     if (indexer.synced === false) {
       const behind = indexer.blocksBehind ?? 0;
-      if (behind > 5000) {
+      if (behind > ixLag.alertBlocks) {
         alerts.push({
           level: "critical",
           component: "indexer",
-          message: `Indexer is ${behind.toLocaleString()} blocks behind chain head`,
+          message:
+            `Indexer is ${behind.toLocaleString()} blocks behind head — ` +
+            `far past the ${MAX_LIVE_CATCHUP_BLOCKS.toLocaleString()}-block skip-ahead valve (self-healing is losing)`,
         });
         score -= 35;
-      } else if (behind > 100) {
+      } else if (behind > ixLag.warnBlocks) {
         alerts.push({
           level: "warn",
           component: "indexer",
-          message: `Indexer catching up — ${behind.toLocaleString()} blocks behind`,
+          message:
+            `Indexer is ${behind.toLocaleString()} blocks behind head ` +
+            `(skip-ahead valve fires at ${MAX_LIVE_CATCHUP_BLOCKS.toLocaleString()})`,
         });
         score -= 15;
+      }
+    }
+
+    // Explorer lag, same philosophy: after a fast-forward the designed band is
+    // maxLagBlocks + backfillBlocks behind — sitting in it is healthy.
+    if (explorer.coreIndexerEnabled && explorer.synced === false && explorer.blocksBehind != null) {
+      const exLag = explorerLagThresholds(
+        this.config.explorer.maxLagBlocks,
+        this.config.explorer.backfillBlocks,
+      );
+      if (explorer.blocksBehind > exLag.alertBlocks) {
+        alerts.push({
+          level: "critical",
+          component: "explorer",
+          message:
+            `Explorer is ${explorer.blocksBehind.toLocaleString()} blocks behind head — ` +
+            `multiples past its fast-forward band (self-healing is losing)`,
+        });
+        score -= 25;
+      } else if (explorer.blocksBehind > exLag.warnBlocks) {
+        alerts.push({
+          level: "warn",
+          component: "explorer",
+          message:
+            `Explorer is ${explorer.blocksBehind.toLocaleString()} blocks behind head — ` +
+            `outside its designed catch-up band`,
+        });
+        score -= 10;
       }
     }
 
@@ -1053,31 +1096,52 @@ export class MetricsService {
       score -= 5;
     }
 
-    if (rpc.rateLimitHits > 0) {
+    // Error alerting is RATE-based: a recovered system must return to green
+    // without a restart. Cumulative since-boot totals stay visible as info
+    // context but never hold the daily glance amber on their own.
+    if (rpc.rateLimitHitsPerMin > 0) {
       alerts.push({
         level: "warn",
         component: "rpc",
-        message: `${rpc.rateLimitHits} RPC rate-limit (429) hits since startup`,
+        message: `RPC rate-limited — ${formatPerMin(rpc.rateLimitHitsPerMin)} 429s/min right now`,
       });
       score -= 20;
+    } else if (rpc.rateLimitHits > 0) {
+      alerts.push({
+        level: "info",
+        component: "rpc",
+        message: `${rpc.rateLimitHits} RPC rate-limit (429) hits since startup — none in the last minute`,
+      });
     }
 
-    if (rpc.totalErrors > 0) {
+    if (rpc.errorsPerMin > 0) {
       alerts.push({
         level: "warn",
         component: "rpc",
-        message: `${rpc.totalErrors} failed RPC calls since startup`,
+        message: `RPC calls failing — ${formatPerMin(rpc.errorsPerMin)}/min right now`,
       });
       score -= 10;
+    } else if (rpc.totalErrors > 0) {
+      alerts.push({
+        level: "info",
+        component: "rpc",
+        message: `${rpc.totalErrors} failed RPC calls since startup — none in the last minute`,
+      });
     }
 
-    if (api.totalErrors > 0) {
+    if (api.errorsPerMin > 0) {
       alerts.push({
         level: "warn",
         component: "api",
-        message: `${api.totalErrors} API server errors (5xx) since startup`,
+        message: `API serving 5xx — ${formatPerMin(api.errorsPerMin)}/min right now`,
       });
       score -= 15;
+    } else if (api.totalErrors > 0) {
+      alerts.push({
+        level: "info",
+        component: "api",
+        message: `${api.totalErrors} API server errors (5xx) since startup — none in the last minute`,
+      });
     }
 
     this.appendSwapOpsAlerts(swapOps, alerts, (delta) => {
@@ -1592,6 +1656,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
       },
     );
   });
+}
+
+/** Rate for alert copy: whole numbers above 1/min, one decimal below. */
+function formatPerMin(n: number): string {
+  return n >= 1 ? String(Math.round(n)) : n.toFixed(1);
 }
 
 function formatBytes(n: number): string {
