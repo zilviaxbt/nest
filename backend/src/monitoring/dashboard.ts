@@ -986,8 +986,10 @@ export const DASHBOARD_HTML = `<!doctype html>
       h.status === "degraded" ? "Degraded performance" : "Attention required";
     var pills = [];
     pills.push(pill(ix.synced ? "good" : "warn", ix.synced ? "Indexer synced" : "Indexer catching up"));
-    pills.push(pill(m.rpc.rateLimitHits > 0 ? "warn" : "good", "RPC " + (m.rpc.rateLimitHits ? "rate-limited" : "healthy")));
-    pills.push(pill(m.api.totalErrors > 0 ? "warn" : "good", "API " + (m.api.totalErrors ? "errors" : "healthy")));
+    var rpcTrouble = (m.rpc.rateLimitHitsPerMin || 0) > 0 || (m.rpc.errorsPerMin || 0) > 0;
+    pills.push(pill(rpcTrouble ? "warn" : "good",
+      "RPC " + ((m.rpc.rateLimitHitsPerMin || 0) > 0 ? "rate-limited" : rpcTrouble ? "errors" : "healthy")));
+    pills.push(pill((m.api.errorsPerMin || 0) > 0 ? "warn" : "good", "API " + ((m.api.errorsPerMin || 0) > 0 ? "errors" : "healthy")));
     if (m.trafficOps && m.trafficOps.connected) {
       var tp = m.trafficOps.pressure || "normal";
       pills.push(pill(
@@ -1705,7 +1707,9 @@ export const DASHBOARD_HTML = `<!doctype html>
     var eta = syncEta ? fmtEta(syncEta) : (ix.synced ? "Caught up" : "Estimating…");
     $("syncCard").innerHTML =
       '<div class="lbl">DEX chain sync <span style="color:var(--dim);font-weight:400">(swap/pair log ingestion — separate from the Explorer)</span></div>' +
-      '<div class="val sm">' + (ix.synced ? pill("good", "Synced") : pill("warn", fmtNum(ix.blocksBehind) + " behind")) + '</div>' +
+      '<div class="val sm">' + (ix.synced ? pill("good", "Synced")
+        : pill(ix.blocksBehind > ((m.config && m.config.indexerSkipAheadBlocks) || 1500) * 2 ? "warn" : "info",
+          fmtNum(ix.blocksBehind) + " behind")) + '</div>' +
       '<div class="foot">' + eta + ' · head ' + fmtNum(ix.chainHead) + ' · processed ' + fmtNum(ix.lastProcessedBlock) + '</div>' +
       '<div class="pipeline-viz">' +
       '<div class="node">Floor<div><strong>' + fmtNum(ix.backfillTargetFloor) + '</strong></div></div>' +
@@ -1750,11 +1754,17 @@ export const DASHBOARD_HTML = `<!doctype html>
       return;
     }
 
+    // Config-relative lag band (mirrors lagPolicy.ts): after a fast-forward the
+    // explorer legitimately sits up to maxLag+backfill behind — that is healthy.
+    var exBand = Math.max(1000, ((m.config && m.config.explorerMaxLagBlocks) || 0) + ((m.config && m.config.explorerBackfillBlocks) || 0));
+    var exWarnAt = Math.round(exBand * 1.25);
+    var exBadAt = exBand * 3;
+
     if (hint) {
       if (!ex.coreIndexerEnabled) hint.innerHTML = 'Read API on · ' + pill("warn", "Ingestion engine off");
       else if (ex.synced) hint.innerHTML = pill("good", "Live tail synced");
       else if (ex.indexedBlock == null) hint.innerHTML = pill("info", "Waiting for first block");
-      else hint.innerHTML = pill("warn", fmtNum(ex.blocksBehind) + " behind head");
+      else hint.innerHTML = pill(ex.blocksBehind > exWarnAt ? "warn" : "info", fmtNum(ex.blocksBehind) + " behind head");
     }
 
     var kpis = [
@@ -1765,7 +1775,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       {
         lbl: "Blocks behind", val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : "—",
         foot: !ex.coreIndexerEnabled ? "engine off" : ex.synced ? "synced" : "catching up",
-        cls: !ex.coreIndexerEnabled ? "" : ex.synced ? "good" : ex.blocksBehind > 5000 ? "bad" : ex.blocksBehind > 0 ? "warn" : ""
+        cls: !ex.coreIndexerEnabled ? "" : ex.synced ? "good" : ex.blocksBehind > exBadAt ? "bad" : ex.blocksBehind > exWarnAt ? "warn" : ""
       },
       {
         lbl: "Explorer blocks / min", val: ex.blocksPerMin != null ? fmtNum(ex.blocksPerMin) : "—",

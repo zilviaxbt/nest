@@ -68,21 +68,30 @@ export class Metrics implements IMetrics {
   private readonly apiRate = new RollingRate();
   private readonly swapRate = new RollingRate();
   private readonly blockRate = new RollingRate();
+  // Rolling error windows alongside the cumulative counters: alerting keys off
+  // "failing NOW" (window rate) while the totals remain as info-level context,
+  // so a recovered system returns to green without a process restart.
+  private readonly rpcErrorRate = new RollingRate();
+  private readonly rpcRateLimitRate = new RollingRate();
+  private readonly apiErrorRate = new RollingRate();
   private rpcRateLimitHits = 0;
 
   public recordRpc(op: string, ok: boolean, durationMs: number): void {
     this.bump(this.rpcOps, op, ok, durationMs);
     this.rpcRate.increment();
+    if (!ok) this.rpcErrorRate.increment();
   }
 
   public recordRpcRateLimit(_op: string): void {
     this.rpcRateLimitHits += 1;
+    this.rpcRateLimitRate.increment();
   }
 
   public recordApiRequest(route: string, statusCode: number, durationMs: number): void {
     // Treat only server errors (5xx) as failures; 4xx are client mistakes.
     this.bump(this.apiRoutes, route, statusCode < 500, durationMs);
     this.apiRate.increment();
+    if (statusCode >= 500) this.apiErrorRate.increment();
   }
 
   public recordSwapsIngested(count: number): void {
@@ -116,7 +125,9 @@ export class Metrics implements IMetrics {
     return {
       totalCalls,
       totalErrors,
+      errorsPerMin: this.rpcErrorRate.perMinute(),
       rateLimitHits: this.rpcRateLimitHits,
+      rateLimitHitsPerMin: this.rpcRateLimitRate.perMinute(),
       callsPerMin: this.rpcRate.perMinute(),
       avgMs: totalCalls > 0 ? totalMs / totalCalls : 0,
       byOp,
@@ -131,6 +142,7 @@ export class Metrics implements IMetrics {
     return {
       totalRequests,
       totalErrors,
+      errorsPerMin: this.apiErrorRate.perMinute(),
       requestsPerMin: this.apiRate.perMinute(),
       avgLatencyMs: totalRequests > 0 ? totalMs / totalRequests : 0,
       byRoute,

@@ -4,69 +4,84 @@
  * Self-contained HTML/CSS/JS in the same template-string idiom as dashboard.ts:
  * no build step, no npm deps, no framework. A hand-authored SVG schematic
  * (fixed layout, scales via viewBox) shows the whole pipeline end to end —
- * RPC source, the dormant Nitro archive slot, the indexer + explorer roles,
- * the stores, the REST API, the web app, and the audience. Node stats update
- * in place from GET /warroom.json every 5s (paused while the tab is hidden).
+ * the self-hosted Nitro archive node (the primary RPC source), the hosted
+ * fallback it fails over to, the indexer + explorer roles, the stores, the
+ * REST API, the web app, and the audience. Node stats update in place from
+ * GET /warroom.json every 5s (paused while the tab is hidden).
+ *
+ * The node/edge/column IDENTITY (ids, titles, columns) is imported from
+ * warroom.ts — the same definition the payload builder emits statuses for —
+ * so the page can never reference a node the data doesn't ship. Only the
+ * geometry (y, heights, stat slots, wire routing) is tuned here, and it is
+ * keyed by the shared id types so a mismatch is a compile error.
  *
  * Design constraints (owner's, non-negotiable): match the :9090 dashboard's
  * visual language — dark, dense, monospace-leaning, tabular numerals. Health is
  * a border/text tint shift on the same thresholds the backend alerts on. No
  * pulsing dots, no radar sweeps, no glow, no fake terminals, no animated
  * counters. The only motion is directional dash-drift on edges that are
- * actually flowing, and it respects prefers-reduced-motion.
+ * actually flowing, and it respects prefers-reduced-motion. The FAILOVER badge
+ * is loud by contrast and placement, not by animation.
  */
 
-/* ------------------------- fixed, hand-tuned layout ------------------------- */
+import {
+  WARROOM_COLUMNS,
+  WARROOM_EDGES,
+  WARROOM_NODES,
+  type WarRoomEdgeId,
+  type WarRoomNodeDef,
+  type WarRoomNodeId,
+} from "./warroom";
+
+/* ------------------------- fixed, hand-tuned geometry ------------------------ */
 
 interface StatSlot {
   key: string;
   label: string;
 }
 
-interface NodeDef {
-  id: string;
-  title: string;
-  sub: string;
-  x: number;
+/** Page-side geometry for one shared node — everything BUT identity. */
+interface NodeGeom {
   y: number;
   h: number;
   stats: StatSlot[];
+  /** Source cards get the failover badge + per-role chip slots. */
+  sourceCard?: boolean;
 }
 
 /** Card width — six columns of these fit the 1455-unit viewBox. */
 const W = 190;
 
-const NODES: NodeDef[] = [
-  {
-    id: "rpc",
-    title: "Hosted RPC",
-    sub: "hosted endpoint",
-    x: 20,
+/** Column pitch: 190-unit cards + a 55-unit wiring channel. */
+const COL_PITCH = 245;
+const COL_X0 = 20;
+
+/**
+ * Keyed by the shared node-id type: forgetting a node (or inventing one that
+ * the data doesn't ship) fails to compile — the old hand-sync hazard is gone.
+ */
+const NODE_GEOM: Record<WarRoomNodeId, NodeGeom> = {
+  archive: {
+    // Top of the sources column: the self-hosted primary since the cutover.
     y: 120,
-    h: 138,
+    h: 128,
+    sourceCard: true,
+    stats: [
+      { key: "arc-calls", label: "calls / min" },
+      { key: "arc-avg", label: "avg" },
+    ],
+  },
+  rpc: {
+    y: 340,
+    h: 150,
+    sourceCard: true,
     stats: [
       { key: "rpc-calls", label: "calls / min" },
       { key: "rpc-avg", label: "avg" },
       { key: "rpc-budget", label: "budget used" },
     ],
   },
-  {
-    // The emotional centerpiece: the slot the self-hosted Nitro archive node
-    // will occupy. Dormant (dashed) until the snapshot's RPC endpoint reports
-    // loopback:8547 — then it flips live and the hosted card reads "relieved".
-    id: "archive",
-    title: "Nitro archive",
-    sub: "standing by — syncing off-site",
-    x: 20,
-    y: 352,
-    h: 92,
-    stats: [],
-  },
-  {
-    id: "indexer",
-    title: "Indexer",
-    sub: "LogPoller → batched flush · :9090 monitor",
-    x: 265,
+  indexer: {
     y: 56,
     h: 154,
     stats: [
@@ -76,11 +91,7 @@ const NODES: NodeDef[] = [
       { key: "ix-bf", label: "backfills" },
     ],
   },
-  {
-    id: "explorer",
-    title: "Explorer",
-    sub: "CoreIndexer · relationships · NFTs",
-    x: 265,
+  explorer: {
     y: 320,
     h: 118,
     stats: [
@@ -89,11 +100,7 @@ const NODES: NodeDef[] = [
       { key: "ex-txs", label: "txs" },
     ],
   },
-  {
-    id: "postgres",
-    title: "Postgres",
-    sub: "nest-pg · shared store",
-    x: 510,
+  postgres: {
     y: 150,
     h: 118,
     stats: [
@@ -102,20 +109,12 @@ const NODES: NodeDef[] = [
       { key: "pg-blocks", label: "blocks" },
     ],
   },
-  {
-    id: "sqlite",
-    title: "SQLite",
-    sub: "watermarks · meta remnant",
-    x: 510,
+  sqlite: {
     y: 400,
     h: 86,
     stats: [{ key: "sq-disk", label: "on disk" }],
   },
-  {
-    id: "api",
-    title: "REST API",
-    sub: ":4000 · Analytics + Explorer reads",
-    x: 755,
+  api: {
     y: 180,
     h: 118,
     stats: [
@@ -124,20 +123,12 @@ const NODES: NodeDef[] = [
       { key: "api-err", label: "5xx errors" },
     ],
   },
-  {
-    id: "redis",
-    title: "Redis",
-    sub: "nest-redis · cache · rate limits · social",
-    x: 755,
+  redis: {
     y: 408,
     h: 78,
     stats: [],
   },
-  {
-    id: "web",
-    title: "Web app",
-    sub: "Next.js :3000 · BFF · SSR · social stores",
-    x: 1000,
+  web: {
     y: 222,
     h: 100,
     stats: [
@@ -145,72 +136,73 @@ const NODES: NodeDef[] = [
       { key: "web-pressure", label: "pressure" },
     ],
   },
-  {
-    id: "browser",
-    title: "Browser",
-    sub: "the audience",
-    x: 1245,
+  browser: {
     y: 252,
     h: 66,
     stats: [],
   },
-];
+};
+
+interface NodeLayout extends NodeGeom {
+  def: WarRoomNodeDef;
+  x: number;
+}
+
+const NODES: NodeLayout[] = WARROOM_NODES.map((def) => ({
+  def,
+  x: COL_X0 + def.column * COL_PITCH,
+  ...NODE_GEOM[def.id],
+}));
 
 /**
- * Wires. `so`/`to_` nudge the attachment points off a card's vertical center so
- * parallel edges never overlap; `ch` picks each wire's own x inside the 55-unit
- * channel between columns so crossings stay readable. Ids must match the edge
- * ids emitted by warroom.ts edgeActivity().
+ * Wire routing. `so`/`to_` nudge the attachment points off a card's vertical
+ * center so parallel edges never overlap; `ch` picks each wire's own x inside
+ * the 55-unit channel between columns so crossings stay readable. Keyed by the
+ * shared edge-id type — an id the data doesn't emit is a compile error.
  */
-interface EdgeDef {
-  id: string;
-  from: string;
-  to: string;
+interface EdgeGeom {
   so: number;
   to_: number;
   ch: number;
 }
 
-const EDGES: EdgeDef[] = [
-  { id: "rpc-indexer", from: "rpc", to: "indexer", so: -8, to_: -8, ch: 18 },
-  { id: "rpc-explorer", from: "rpc", to: "explorer", so: 8, to_: -8, ch: 30 },
-  { id: "archive-indexer", from: "archive", to: "indexer", so: -8, to_: 8, ch: 42 },
-  { id: "archive-explorer", from: "archive", to: "explorer", so: 8, to_: 8, ch: 18 },
-  { id: "indexer-postgres", from: "indexer", to: "postgres", so: -8, to_: -8, ch: 18 },
-  { id: "indexer-sqlite", from: "indexer", to: "sqlite", so: 8, to_: 0, ch: 30 },
-  { id: "explorer-postgres", from: "explorer", to: "postgres", so: 0, to_: 8, ch: 42 },
-  { id: "postgres-api", from: "postgres", to: "api", so: 0, to_: 0, ch: 24 },
-  { id: "api-web", from: "api", to: "web", so: 0, to_: -8, ch: 18 },
-  { id: "redis-web", from: "redis", to: "web", so: 0, to_: 8, ch: 30 },
-  { id: "web-browser", from: "web", to: "browser", so: 0, to_: 0, ch: 24 },
-];
+const EDGE_GEOM: Record<WarRoomEdgeId, EdgeGeom> = {
+  "archive-indexer": { so: -8, to_: -8, ch: 18 },
+  "archive-explorer": { so: 8, to_: -8, ch: 30 },
+  "rpc-indexer": { so: -8, to_: 8, ch: 42 },
+  "rpc-explorer": { so: 8, to_: 8, ch: 18 },
+  "indexer-postgres": { so: -8, to_: -8, ch: 18 },
+  "indexer-sqlite": { so: 8, to_: 0, ch: 30 },
+  "explorer-postgres": { so: 0, to_: 8, ch: 42 },
+  "postgres-api": { so: 0, to_: 0, ch: 24 },
+  "api-web": { so: 0, to_: -8, ch: 18 },
+  "redis-web": { so: 0, to_: 8, ch: 30 },
+  "web-browser": { so: 0, to_: 0, ch: 24 },
+};
 
-const COLUMN_LABELS = [
-  { x: 115, t: "sources" },
-  { x: 360, t: "ingest roles" },
-  { x: 605, t: "stores" },
-  { x: 850, t: "serving" },
-  { x: 1095, t: "product" },
-  { x: 1340, t: "audience" },
-];
+const COLUMN_LABELS = WARROOM_COLUMNS.map((t, i) => ({
+  x: COL_X0 + i * COL_PITCH + W / 2,
+  t,
+}));
 
-function byId(id: string): NodeDef {
-  const n = NODES.find((node) => node.id === id);
+function byId(id: WarRoomNodeId): NodeLayout {
+  const n = NODES.find((node) => node.def.id === id);
   if (!n) throw new Error(`warroom layout: unknown node "${id}"`);
   return n;
 }
 
 /** Rounded-elbow wire (schematic style); short hops become straight runs. */
-function edgePath(e: EdgeDef): string {
-  const from = byId(e.from);
-  const to = byId(e.to);
-  const sx = from.x + W;
-  const sy = Math.round(from.y + from.h / 2 + e.so);
-  const tx = to.x;
-  const ty = Math.round(to.y + to.h / 2 + e.to_);
+function edgePath(id: WarRoomEdgeId, from: WarRoomNodeId, to: WarRoomNodeId): string {
+  const g = EDGE_GEOM[id];
+  const f = byId(from);
+  const t = byId(to);
+  const sx = f.x + W;
+  const sy = Math.round(f.y + f.h / 2 + g.so);
+  const tx = t.x;
+  const ty = Math.round(t.y + t.h / 2 + g.to_);
   const dy = ty - sy;
   if (Math.abs(dy) <= 30) return `M ${sx} ${sy} L ${tx} ${ty}`;
-  const mx = sx + e.ch;
+  const mx = sx + g.ch;
   const r = 10;
   const dir = dy > 0 ? 1 : -1;
   return [
@@ -223,19 +215,24 @@ function edgePath(e: EdgeDef): string {
   ].join(" ");
 }
 
-function nodeSvg(n: NodeDef): string {
+function nodeSvg(n: NodeLayout): string {
   const stats = n.stats
     .map((s) => `<div class="nrow"><span>${s.label}</span><b id="v-${s.key}">—</b></div>`)
     .join("");
   const statsBlock = stats ? `<div class="nstats">${stats}</div>` : "";
+  // Source cards carry the failover badge + per-role chip slots (hidden until
+  // the payload says otherwise).
+  const sourceBlock = n.sourceCard
+    ? `<div class="nbadge" id="badge-${n.def.id}"></div><div class="nroles" id="roles-${n.def.id}"></div>`
+    : "";
   return `
-      <g class="node" data-node="${n.id}" tabindex="0" role="button" aria-label="${n.title} — details">
+      <g class="node" data-node="${n.def.id}" tabindex="0" role="button" aria-label="${n.def.title} — details">
         <foreignObject x="${n.x}" y="${n.y}" width="${W}" height="${n.h}">
           <div xmlns="http://www.w3.org/1999/xhtml" class="ncard">
-            <div class="nhead"><span class="ntitle">${n.title}</span><span class="nstatus" id="st-${n.id}">—</span></div>
-            <div class="nsub" id="sub-${n.id}">${n.sub}</div>
-            ${statsBlock}
-            <div class="nalert" id="al-${n.id}" hidden=""></div>
+            <div class="nhead"><span class="ntitle">${n.def.title}</span><span class="nstatus" id="st-${n.def.id}">—</span></div>
+            <div class="nsub" id="sub-${n.def.id}">${n.def.sub}</div>
+            ${statsBlock}${sourceBlock}
+            <div class="nalert" id="al-${n.def.id}" hidden=""></div>
           </div>
         </foreignObject>
       </g>`;
@@ -252,9 +249,14 @@ const MAP_SVG = `
         </marker>
       </defs>
 ${COLUMN_LABELS.map((c) => `      <text class="collbl" x="${c.x}" y="34" text-anchor="middle">${c.t}</text>`).join("\n")}
-${EDGES.map((e) => `      <path class="flow" data-edge="${e.id}" d="${edgePath(e)}" />`).join("\n")}
+${WARROOM_EDGES.map((e) => `      <path class="flow" data-edge="${e.id}" d="${edgePath(e.id, e.from, e.to)}" />`).join("\n")}
 ${NODES.map(nodeSvg).join("\n")}
     </svg>`;
+
+/** Panel headings, derived from the same shared definition as the cards. */
+const NODE_TITLES_JSON = JSON.stringify(
+  Object.fromEntries(WARROOM_NODES.map((n) => [n.id, n.panelTitle])),
+);
 
 /* ---------------------------------- page ------------------------------------ */
 
@@ -300,6 +302,10 @@ export const WARROOM_HTML = `<!doctype html>
   .topbar h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -.02em; white-space: nowrap; }
   .meta { color: var(--muted); font: 500 11px var(--mono); white-space: nowrap; }
   .meta.dim { color: var(--dim); }
+  .meta.failover {
+    color: #fca5a5; border: 1px solid rgba(239,68,68,.65); background: rgba(239,68,68,.12);
+    padding: 3px 9px; border-radius: 6px; font-weight: 700; letter-spacing: .06em;
+  }
   .navlink {
     font-size: 12px; font-weight: 500; padding: 4px 10px; border: 1px solid var(--border);
     border-radius: 7px; background: var(--surface); white-space: nowrap;
@@ -340,7 +346,7 @@ export const WARROOM_HTML = `<!doctype html>
   .node.alert .nstatus { color: #fca5a5; }
   .node.standby .nstatus, .node.down .nstatus { color: var(--dim); }
   .nsub { margin-top: 2px; font-size: 10px; line-height: 1.35; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .node[data-node="archive"] .nsub { white-space: normal; }
+  .node[data-node="archive"] .nsub, .node[data-node="rpc"] .nsub { white-space: normal; }
   .nstats { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
   .nrow { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 10px; color: var(--muted); }
   .nrow b { font: 500 11px var(--mono); color: var(--text); }
@@ -348,6 +354,21 @@ export const WARROOM_HTML = `<!doctype html>
   .nrow b.alert { color: #fca5a5; }
   .nalert { margin-top: 6px; font: 600 10px var(--mono); color: var(--warn); }
   .node.alert .nalert { color: #fca5a5; }
+
+  /* THE daily-glance alert: solid, high-contrast, no animation */
+  .nbadge {
+    display: none; margin-top: 7px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid rgba(239,68,68,.7); background: rgba(239,68,68,.16);
+    color: #fca5a5; font: 700 10px var(--mono); letter-spacing: .08em; text-transform: uppercase;
+  }
+  .nbadge.show { display: inline-block; }
+  .nroles { margin-top: 6px; display: none; flex-wrap: wrap; gap: 4px; }
+  .nroles.show { display: flex; }
+  .rchip {
+    font: 600 9px var(--mono); padding: 1px 6px; border-radius: 5px;
+    border: 1px solid var(--border2); color: var(--muted); white-space: nowrap;
+  }
+  .rchip.fb { border-color: rgba(239,68,68,.55); color: #fca5a5; }
 
   /* right-side detail panel */
   #panel {
@@ -412,6 +433,7 @@ export const WARROOM_HTML = `<!doctype html>
     <a class="navlink" href="/">← Ops dashboard</a>
     <h1>War Room</h1>
     <span class="meta" id="chainMeta">chain —</span>
+    <span class="meta failover" id="foMeta" hidden="">RPC FAILOVER</span>
   </div>
   <div class="tb">
     <span class="meta" id="updMeta">connecting…</span>
@@ -439,18 +461,7 @@ ${MAP_SVG}
 (function () {
   "use strict";
 
-  var NODE_TITLES = {
-    rpc: "Hosted RPC",
-    archive: "Nitro archive node",
-    indexer: "Indexer role",
-    explorer: "Explorer role",
-    postgres: "Postgres · nest-pg",
-    sqlite: "SQLite · DEX meta",
-    redis: "Redis · nest-redis",
-    api: "REST API :4000",
-    web: "Web app",
-    browser: "Browser"
-  };
+  var NODE_TITLES = ${NODE_TITLES_JSON};
   var STATUSES = ["ok", "warn", "alert", "down", "standby"];
 
   var payload = null;
@@ -488,6 +499,10 @@ ${MAP_SVG}
     if (h < 48) return h + "h " + (m % 60) + "m";
     return Math.floor(h / 24) + "d " + (h % 24) + "h";
   }
+  function fmtAgo(ts) {
+    if (ts == null || !isFinite(ts) || ts <= 0) return "never";
+    return fmtDur(Math.max(0, Math.round((Date.now() - ts) / 1000))) + " ago";
+  }
   function fmtUsd(n) {
     if (n == null || !isFinite(n)) return "—";
     return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -510,17 +525,66 @@ ${MAP_SVG}
     return null;
   }
   function nodeEl(id) { return document.querySelector('[data-node="' + id + '"]'); }
+  function lagTone(v, th) {
+    if (!th) return "";
+    return tone(v, th.warnBlocks + 1, th.alertBlocks + 1);
+  }
 
   /* ------------------------------ apply payload ----------------------------- */
 
   function apply(p) {
     payload = p;
-    var live = p.provider === "self-hosted-node";
+    var src = p.sources || {};
+    var selfPrimary = p.provider === "self-hosted-node";
+    var foActive = !!src.fallbackActive;
+    var th = p.thresholds || {};
+
     setText("chainMeta",
       (p.chainId != null ? "chain " + p.chainId : "chain —") +
       " · health " + Math.round(p.health.score) + " " + p.health.status);
-    setText("sub-rpc", live ? "hosted endpoint · relieved" : "hosted endpoint");
-    setText("sub-archive", live ? "loopback :8547 · serving the backend" : "standing by — syncing off-site");
+    var fo = $("foMeta");
+    if (fo) fo.hidden = !foActive;
+
+    // Source rail — derived, never hardcoded prose. The archive card is the
+    // configured primary since the cutover; the hosted card sits on retainer
+    // until the breaker swings load onto it.
+    if (selfPrimary) {
+      setText("sub-archive", src.fullFallback
+        ? "self-hosted primary — offline, load shifted to the hosted fallback"
+        : src.mixed
+          ? "self-hosted primary — some roles failed over"
+          : "self-hosted node · primary feed");
+      setText("sub-rpc", foActive
+        ? "hosted fallback · carrying the load"
+        : src.fallbackConfigured
+          ? "hosted fallback · armed, on retainer"
+          : "hosted fallback · not configured");
+    } else {
+      setText("sub-archive", "self-hosted node · standing by");
+      setText("sub-rpc", "hosted endpoint · primary");
+    }
+
+    var badge = $("badge-rpc");
+    if (badge) {
+      badge.classList.toggle("show", foActive);
+      badge.textContent = foActive
+        ? "FAILOVER" + (src.lastFailoverAt ? " · " + fmtAgo(src.lastFailoverAt) : "")
+        : "";
+    }
+    var chips = $("roles-rpc");
+    if (chips) {
+      chips.classList.toggle("show", !!src.mixed);
+      if (src.mixed) {
+        var html = "";
+        (src.roles || []).forEach(function (r) {
+          html += '<span class="rchip' + (r.mode === "fallback" ? " fb" : "") + '">' +
+            esc(r.role) + " · " + esc(r.mode) + (r.stale ? " · stale" : "") + "</span>";
+        });
+        chips.innerHTML = html;
+      } else {
+        chips.innerHTML = "";
+      }
+    }
 
     Object.keys(p.nodes).forEach(function (id) {
       var el = nodeEl(id);
@@ -529,12 +593,12 @@ ${MAP_SVG}
       STATUSES.forEach(function (s) { el.classList.remove(s); });
       el.classList.add(st.status);
       setText("st-" + id, st.statusText);
-      var badge = $("al-" + id);
-      if (badge) {
+      var alertBadge = $("al-" + id);
+      if (alertBadge) {
         var n = 0;
         st.alerts.forEach(function (a) { if (a.level !== "info") n++; });
-        badge.hidden = n === 0;
-        badge.textContent = n === 0 ? "" : n + (n === 1 ? " alert" : " alerts");
+        alertBadge.hidden = n === 0;
+        alertBadge.textContent = n === 0 ? "" : n + (n === 1 ? " alert" : " alerts");
       }
     });
 
@@ -543,23 +607,29 @@ ${MAP_SVG}
       if (el) el.classList.toggle("on", !!e.active);
     });
 
-    setText("v-rpc-calls", fmtRate(p.rpc.callsPerMin));
-    setText("v-rpc-avg", fmtMs(p.rpc.avgMs));
+    // The chain client's call stats belong to whichever endpoint is serving.
+    var hostedServing = !selfPrimary || foActive;
+    var archiveServing = selfPrimary && !src.fullFallback;
+    setText("v-arc-calls", archiveServing ? fmtRate(p.rpc.callsPerMin) : "—");
+    setText("v-arc-avg", archiveServing ? fmtMs(p.rpc.avgMs) : "—");
+    setText("v-rpc-calls", hostedServing ? fmtRate(p.rpc.callsPerMin) : "—");
+    setText("v-rpc-avg", hostedServing ? fmtMs(p.rpc.avgMs) : "—");
     setVal("v-rpc-budget", fmtPct(p.rpc.budgetUsedActualPercent), tone(p.rpc.budgetUsedActualPercent, 80, 100));
-    setVal("v-ix-behind", fmtInt(p.indexer.blocksBehind), tone(p.indexer.blocksBehind, 101, 5001));
+    setVal("v-ix-behind", fmtInt(p.indexer.blocksBehind), lagTone(p.indexer.blocksBehind, th.indexer));
     setText("v-ix-bpm", fmtRate(p.indexer.blocksPerMin));
     setText("v-ix-spm", fmtRate(p.indexer.swapsPerMin));
     setText("v-ix-bf", p.indexer.backfillActive == null ? "—" : p.indexer.backfillActive + " active");
-    setVal("v-ex-lag", fmtInt(p.explorer.lag), tone(p.explorer.lag, 101, 5001));
+    setVal("v-ex-lag", fmtInt(p.explorer.lag), lagTone(p.explorer.lag, th.explorer));
     setText("v-ex-blocks", fmtInt(p.explorer.counts.blocks));
     setText("v-ex-txs", fmtInt(p.explorer.counts.transactions));
     setText("v-pg-swaps", fmtInt(tableRows(p.stores.dexTables, "swaps")));
     setText("v-pg-txs", fmtInt(tableRows(p.stores.explorerTables, "transactions")));
     setText("v-pg-blocks", fmtInt(tableRows(p.stores.explorerTables, "blocks")));
     setText("v-sq-disk", fmtBytes(p.stores.sqliteBytes));
+    setText("sub-sqlite", p.stores.sqliteTenants || "watermarks · meta");
     setText("v-api-rpm", fmtRate(p.api.requestsPerMin));
     setText("v-api-avg", fmtMs(p.api.avgLatencyMs));
-    setVal("v-api-err", fmtInt(p.api.totalErrors), (p.api.totalErrors || 0) > 0 ? "warn" : "");
+    setVal("v-api-err", fmtInt(p.api.totalErrors), (p.api.errorsPerMin || 0) > 0 ? "warn" : "");
     setText("v-web-rpm", fmtRate(p.web.trafficPerMin));
     setVal("v-web-pressure", p.web.pressure || "—",
       p.web.pressure === "critical" ? "alert" : p.web.pressure === "high" ? "warn" : "");
@@ -615,33 +685,78 @@ ${MAP_SVG}
     tables.forEach(function (t) { html += row(t.table, fmtInt(t.rows)); });
     return html;
   }
+  function failoverSec(p) {
+    var src = p.sources || {};
+    if (!src.fallbackConfigured && !(src.roles && src.roles.length)) {
+      return sec("Failover breaker", note("No fallback endpoint configured — the breaker is inert."));
+    }
+    var rows =
+      row("Fallback", src.fallbackConfigured ? "configured · armed" : "not configured") +
+      row("Mode", src.fallbackActive
+        ? (src.fullFallback ? "FAILOVER — all roles" : "FAILOVER — mixed")
+        : "primary", src.fallbackActive ? "alert" : "");
+    (src.roles || []).forEach(function (r) {
+      rows += row("· " + r.role, r.mode + (r.stale ? " · stale" : ""),
+        r.mode === "fallback" && !r.stale ? "alert" : "");
+    });
+    rows +=
+      row("Trips (lifetime)", fmtInt(src.tripsTotal)) +
+      row("Last failover", fmtAgo(src.lastFailoverAt)) +
+      row("Last recovery", fmtAgo(src.lastRecoveryAt));
+    if (src.lastFailoverReason) rows += note("Last trip: " + src.lastFailoverReason);
+    return sec("Failover breaker", rows);
+  }
 
   var PANEL = {
     rpc: function (p) {
       var r = p.rpc;
+      var src = p.sources || {};
+      var selfPrimary = p.provider === "self-hosted-node";
+      var state = !selfPrimary
+        ? "serving — configured primary"
+        : src.fallbackActive
+          ? (src.fullFallback ? "serving — full failover" : "serving — partial failover")
+          : src.fallbackConfigured ? "armed · on retainer" : "not configured";
       return sec("Endpoint",
-          row("Provider", p.provider === "self-hosted-node" ? "self-hosted node" : "hosted endpoint") +
+          row("Role", selfPrimary ? "fallback (hosted)" : "primary (hosted)") +
+          row("State", state, selfPrimary && src.fallbackActive ? "alert" : "") +
           row("Monthly cap", r.monthlyCapped ? "capped" : "uncapped") +
           row("Budget used", fmtPct(r.budgetUsedActualPercent), tone(r.budgetUsedActualPercent, 80, 100)) +
           row("Projected 30d", fmtPct(r.projected30dPercent))) +
+        failoverSec(p) +
         sec("Calls",
           row("Calls / min", fmtRate(r.callsPerMin)) +
           row("Avg latency", fmtMs(r.avgMs)) +
           row("Total calls", fmtInt(r.totalCalls)) +
-          row("Errors", fmtInt(r.totalErrors), (r.totalErrors || 0) > 0 ? "warn" : "") +
-          row("Rate-limit hits", fmtInt(r.rateLimitHits), (r.rateLimitHits || 0) > 0 ? "warn" : "")) +
+          row("Errors / min", fmtRate(r.errorsPerMin), (r.errorsPerMin || 0) > 0 ? "warn" : "") +
+          row("Errors since start", fmtInt(r.totalErrors)) +
+          row("429s / min", fmtRate(r.rateLimitHitsPerMin), (r.rateLimitHitsPerMin || 0) > 0 ? "warn" : "") +
+          row("429s since start", fmtInt(r.rateLimitHits))) +
         sec("Per operation", opsTable(r.byOp)) +
         alertsHtml("rpc");
     },
     archive: function (p) {
-      var live = p.provider === "self-hosted-node";
+      var src = p.sources || {};
+      var selfPrimary = p.provider === "self-hosted-node";
+      var state = !selfPrimary
+        ? "standing by — not the configured primary"
+        : src.fullFallback
+          ? "offline — all roles failed over to the hosted fallback"
+          : src.mixed
+            ? "degraded — some roles failed over"
+            : "serving — primary feed for indexer + explorer";
       return sec("Status",
-          row("Endpoint", "loopback :8547") +
-          row("State", live ? "serving the backend" : "standing by") +
-          note("Self-hosted Nitro archive node, syncing off-site on another machine. This slot flips live the moment the backend's RPC config reports loopback:8547 — until then the hosted endpoint carries the load."));
+          row("Role", selfPrimary ? "primary (self-hosted)" : "standby (self-hosted)") +
+          row("State", state, src.fullFallback ? "alert" : src.mixed ? "warn" : "") +
+          note("Self-hosted Nitro archive node, reached over a private tunnel. " +
+            "The backend's RPC config decides the primary; the failover breaker " +
+            "swings roles onto the hosted fallback if this node stops answering.")) +
+        failoverSec(p) +
+        alertsHtml("archive");
     },
     indexer: function (p) {
       var ix = p.indexer;
+      var th = (p.thresholds || {}).indexer;
       var tasks = "";
       if (!ix.backfillTasks.length) {
         tasks = note("No campaigns reported.");
@@ -651,9 +766,11 @@ ${MAP_SVG}
       return sec("Live tail",
           row("Chain head", fmtInt(ix.chainHead)) +
           row("Processed", fmtInt(ix.lastProcessedBlock)) +
-          row("Blocks behind", fmtInt(ix.blocksBehind), tone(ix.blocksBehind, 101, 5001)) +
+          row("Blocks behind", fmtInt(ix.blocksBehind), lagTone(ix.blocksBehind, th)) +
           row("Blocks / min", fmtRate(ix.blocksPerMin)) +
-          row("Swaps / min", fmtRate(ix.swapsPerMin))) +
+          row("Swaps / min", fmtRate(ix.swapsPerMin)) +
+          (th ? note("Skip-ahead valve self-heals lag; degraded past " +
+            fmtInt(th.warnBlocks) + " behind, critical past " + fmtInt(th.alertBlocks) + ".") : "")) +
         sec("Process",
           row("Uptime", fmtDur(ix.uptimeSec)) +
           row("CPU", fmtPct(ix.cpuPercent)) +
@@ -663,6 +780,7 @@ ${MAP_SVG}
     },
     explorer: function (p) {
       var ex = p.explorer;
+      var th = (p.thresholds || {}).explorer;
       var off = !ex.enabled && !ex.coreIndexerEnabled
         ? note("Explorer role is switched off in this deployment.")
         : "";
@@ -670,8 +788,10 @@ ${MAP_SVG}
         sec("Core indexer",
           row("Chain head", fmtInt(ex.chainHead)) +
           row("Indexed", fmtInt(ex.indexedBlock)) +
-          row("Lag", fmtInt(ex.lag), tone(ex.lag, 101, 5001)) +
-          row("Blocks / min", fmtRate(ex.blocksPerMin))) +
+          row("Lag", fmtInt(ex.lag), lagTone(ex.lag, th)) +
+          row("Blocks / min", fmtRate(ex.blocksPerMin)) +
+          (th ? note("Post-fast-forward operating band is healthy; degraded past " +
+            fmtInt(th.warnBlocks) + " behind, critical past " + fmtInt(th.alertBlocks) + ".") : "")) +
         sec("Holdings",
           row("Blocks", fmtInt(ex.counts.blocks)) +
           row("Transactions", fmtInt(ex.counts.transactions)) +
@@ -693,9 +813,14 @@ ${MAP_SVG}
         sec("Explorer tables", countRows(p.stores.explorerTables));
     },
     sqlite: function (p) {
-      return sec("DEX meta remnant",
-          row("On disk", fmtBytes(p.stores.sqliteBytes)) +
-          note("Holds the indexer's watermarks and DEX meta — the last SQLite remnant while the row data lives in Postgres."));
+      var s = p.stores;
+      return sec("Remaining tenants",
+          row("Holds", s.sqliteTenants || "watermarks · meta") +
+          row("On disk", fmtBytes(s.sqliteBytes)) +
+          row("DEX rows live in", s.dexBackend || "—") +
+          row("Explorer rows live in", s.explorerBackend || "—") +
+          note("The tenant list is derived from the configured backends and " +
+            "shrinks as stores migrate to Postgres."));
     },
     redis: function () {
       return sec("Role",
@@ -707,7 +832,8 @@ ${MAP_SVG}
           row("Requests / min", fmtRate(a.requestsPerMin)) +
           row("Avg latency", fmtMs(a.avgLatencyMs)) +
           row("Total requests", fmtInt(a.totalRequests)) +
-          row("5xx errors", fmtInt(a.totalErrors), (a.totalErrors || 0) > 0 ? "warn" : "")) +
+          row("5xx / min", fmtRate(a.errorsPerMin), (a.errorsPerMin || 0) > 0 ? "warn" : "") +
+          row("5xx since start", fmtInt(a.totalErrors))) +
         sec("Serving",
           row("Tokens", fmtInt(a.tokens)) +
           row("Pairs", fmtInt(a.pairs)) +
