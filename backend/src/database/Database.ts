@@ -141,8 +141,7 @@ export class Database {
         volume        REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (pair, interval_sec, time)
       );
-      CREATE INDEX IF NOT EXISTS idx_candles_pair_interval_time
-        ON candles(pair, interval_sec, time DESC);
+      -- pair/interval/time-DESC index removed 2026-08-15: duplicate of the PK.
       -- Serves the fine-candle prune (interval_sec IN (...) AND time < cutoff).
       -- Both other candle indexes lead with pair, which forced a full scan.
       CREATE INDEX IF NOT EXISTS idx_candles_interval_time ON candles(interval_sec, time);
