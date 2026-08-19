@@ -732,10 +732,24 @@ class PgSwapRepository {
     });
     return { lastTs: agg.lastTs ?? 0, windows: await Promise.all(windows) };
   }
+  // First/last positive NATIVE-ratio price (`price`) in a window. These two
+  // values exist only to be divided into pairWindowStats' per-window
+  // priceChange, so both ends MUST be the same unit — the old
+  // COALESCE(price_usd, price) could hand back a USD open against a
+  // native-ratio close (USD pricer warm for one end, cold for the other),
+  // the same unit-mixing disease the candle fallback had. `price` over
+  // `price_usd` because (a) every sibling open/close source
+  // (windowStats, hourlyBuckets, pair_hourly.price_open/price_close) already
+  // stores `price`, so all windows in one PairStatsDTO agree; and (b)
+  // price_usd is derived from price (× native/USD rate), so `price` is
+  // non-null whenever price_usd is — dropping the COALESCE loses zero
+  // coverage. A window whose swaps carry no native price reports an honest
+  // null instead of a cross-unit number. Mirrored in SqliteDexAdapter's
+  // SwapRepository (firstPriceStmt/lastPriceStmt).
   private async firstPrice(pair: string, cut: number): Promise<number | null> {
     const { rows } = await this.exec.query<{ px: number }>(
-      `SELECT COALESCE(price_usd, price) AS px FROM swaps
-       WHERE pair=$1 AND ts >= $2 AND COALESCE(price_usd, price) > 0
+      `SELECT price AS px FROM swaps
+       WHERE pair=$1 AND ts >= $2 AND price > 0
        ORDER BY ts ASC, log_index ASC LIMIT 1`,
       [pair, cut],
     );
@@ -743,8 +757,8 @@ class PgSwapRepository {
   }
   private async lastPrice(pair: string, cut: number): Promise<number | null> {
     const { rows } = await this.exec.query<{ px: number }>(
-      `SELECT COALESCE(price_usd, price) AS px FROM swaps
-       WHERE pair=$1 AND ts >= $2 AND COALESCE(price_usd, price) > 0
+      `SELECT price AS px FROM swaps
+       WHERE pair=$1 AND ts >= $2 AND price > 0
        ORDER BY ts DESC, log_index DESC LIMIT 1`,
       [pair, cut],
     );
@@ -1247,9 +1261,14 @@ class PgPairHourlyRepository {
     );
   }
 
+  /** Fresh-DB guard already ran this process (see {@link ensurePairStats24h}). */
+  private ensured = false;
+
   // Only called inside replaceMaterialized24h's transaction: schema-dex.sql
   // creates the table on startup, but the writer can race a fresh DB whose
-  // schema apply hasn't finished — the read path must NOT pay this DDL per call.
+  // schema apply hasn't finished — the read path must NOT pay this DDL per
+  // call, and (via the `ensured` flag) neither does any refresh after the
+  // first successful one: steady state is pure DML.
   private async ensurePairStats24h(exec: PgExecutor): Promise<void> {
     await exec.query(`
       CREATE TABLE IF NOT EXISTS pair_stats_24h (
@@ -1264,14 +1283,28 @@ class PgPairHourlyRepository {
     `);
   }
 
+  /**
+   * In-place snapshot refresh: upsert the fresh stats, then delete the pairs
+   * that left the fresh set — one transaction, same shape as
+   * PgTokenListingRepository.replaceAll (audit finding #9). The old
+   * DELETE-all + reinsert turned over every row on every ~30s refresh
+   * (2 dead tuples per pair per cycle for a mostly-unchanged snapshot); the
+   * upsert touches survivors in place and the key-set diff deletes only real
+   * departures. Readers on READ COMMITTED see the old snapshot until COMMIT —
+   * never a half-refreshed mix.
+   */
   async replaceMaterialized24h(stats: Iterable<PairWindowStats>): Promise<void> {
-    const rows = [...stats];
+    // Dedupe by lowercased PK (last row wins): one INSERT may not touch the
+    // same conflict row twice, and chunking must not split duplicates apart.
+    const byPair = new Map<string, PairWindowStats>();
+    for (const s of stats) byPair.set(s.pair.toLowerCase(), s);
     const now = Math.floor(Date.now() / 1000);
     await this.batch(async (exec) => {
-      await this.ensurePairStats24h(exec);
-      // DELETE (not TRUNCATE) so concurrent screener SELECTs aren't blocked.
-      await exec.query(`DELETE FROM pair_stats_24h`);
-      if (rows.length === 0) return;
+      if (!this.ensured) await this.ensurePairStats24h(exec);
+      if (byPair.size === 0) {
+        await exec.query(`DELETE FROM pair_stats_24h`);
+        return;
+      }
       await bulkInsert(
         exec,
         "pair_stats_24h",
@@ -1284,10 +1317,10 @@ class PgPairHourlyRepository {
           "price_close",
           "updated_at",
         ],
-        rows.map((s) => {
+        [...byPair.entries()].map(([pair, s]) => {
           const tx = Number(s.txCount);
           return [
-            s.pair.toLowerCase(),
+            pair,
             s.volumeUsd,
             s.volumeNative,
             Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0,
@@ -1296,9 +1329,20 @@ class PgPairHourlyRepository {
             now,
           ];
         }),
-        "",
+        `ON CONFLICT (pair) DO UPDATE SET
+           volume_usd = EXCLUDED.volume_usd,
+           volume_native = EXCLUDED.volume_native,
+           tx_count = EXCLUDED.tx_count,
+           price_open = EXCLUDED.price_open,
+           price_close = EXCLUDED.price_close,
+           updated_at = EXCLUDED.updated_at`,
       );
+      await exec.query(`DELETE FROM pair_stats_24h WHERE NOT (pair = ANY($1))`, [
+        [...byPair.keys()],
+      ]);
     });
+    // Only after COMMIT — a rolled-back ensure must retry on the next refresh.
+    this.ensured = true;
   }
 
   async materialized24h(): Promise<Map<string, PairWindowStats>> {
@@ -1340,70 +1384,113 @@ class PgPairHourlyRepository {
 }
 
 class PgTokenListingRepository {
+  /** Fresh-DB guard already ran this process (see {@link ensureTokenListings}). */
+  private ensured = false;
+
   constructor(
     private readonly exec: PgExecutor,
     private readonly batch: Batch,
   ) {}
 
+  // schema-dex.sql owns the table + both indexes; this exists only for a fresh
+  // database whose boot-time schema apply hasn't landed when the first refresh
+  // fires (same rationale as ensurePairStats24h). Runs at most once per
+  // process — every steady-state refresh is pure DML.
+  private async ensureTokenListings(exec: PgExecutor): Promise<void> {
+    await exec.query(`
+      CREATE TABLE IF NOT EXISTS token_listings (
+        address            TEXT PRIMARY KEY,
+        primary_pool       TEXT NOT NULL,
+        volume_24h_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+        volume_24h_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
+        txns_24h           BIGINT NOT NULL DEFAULT 0,
+        price_change_24h   DOUBLE PRECISION,
+        liquidity_usd      DOUBLE PRECISION,
+        pair_count         BIGINT NOT NULL DEFAULT 0,
+        last_ts            BIGINT NOT NULL DEFAULT 0,
+        updated_at         BIGINT NOT NULL DEFAULT 0
+      )
+    `);
+    await exec.query(
+      `CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC)`,
+    );
+    await exec.query(
+      `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC)`,
+    );
+  }
+
+  /**
+   * In-place refresh: upsert every fresh row, then delete the rows whose key
+   * left the fresh set — all in ONE transaction.
+   *
+   * This replaced a shadow-table DROP/CREATE/rename (+ 2× CREATE INDEX) per
+   * 30s refresh: ~2,880 AccessExclusive DDL cycles a day on the exact table
+   * the screener's hottest reads hit, each one a lock spike plus catalog and
+   * index churn (steady-state destructive churn, audit finding #9). Reader
+   * atomicity is unchanged: under READ COMMITTED a concurrent SELECT keeps
+   * the pre-refresh snapshot until COMMIT, so the API sees the old rows or
+   * the new rows, never a half-refreshed mix — the same guarantee the rename
+   * gave, now without any DDL. The stale sweep ships the fresh key set as a
+   * single array parameter, so it never approaches the tuple-insert
+   * parameter limit that bulkInsert chunks under.
+   */
   async replaceAll(rows: TokenListingRow[]): Promise<void> {
-    // Shadow table + rename: readers keep hitting the old table until commit,
-    // and we avoid TRUNCATE's AccessExclusiveLock that stalled /listed-tokens.
+    // Dedupe by lowercased PK (last row wins): one INSERT may not touch the
+    // same conflict row twice, and chunking must not split duplicates apart.
+    const byAddress = new Map<string, TokenListingRow>();
+    for (const r of rows) byAddress.set(r.address.toLowerCase(), r);
     await this.batch(async (exec) => {
-      await exec.query(`DROP TABLE IF EXISTS token_listings_shadow`);
-      await exec.query(`
-        CREATE TABLE token_listings_shadow (
-          address            TEXT PRIMARY KEY,
-          primary_pool       TEXT NOT NULL,
-          volume_24h_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
-          volume_24h_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
-          txns_24h           BIGINT NOT NULL DEFAULT 0,
-          price_change_24h   DOUBLE PRECISION,
-          liquidity_usd      DOUBLE PRECISION,
-          pair_count         BIGINT NOT NULL DEFAULT 0,
-          last_ts            BIGINT NOT NULL DEFAULT 0,
-          updated_at         BIGINT NOT NULL DEFAULT 0
-        )
-      `);
-      if (rows.length > 0) {
-        await bulkInsert(
-          exec,
-          "token_listings_shadow",
-          [
-            "address",
-            "primary_pool",
-            "volume_24h_usd",
-            "volume_24h_native",
-            "txns_24h",
-            "price_change_24h",
-            "liquidity_usd",
-            "pair_count",
-            "last_ts",
-            "updated_at",
-          ],
-          rows.map((r) => [
-            r.address.toLowerCase(),
-            r.primaryPool.toLowerCase(),
-            r.volume24hUsd,
-            r.volume24hNative,
-            r.txns24h,
-            r.priceChange24h,
-            r.liquidityUsd,
-            r.pairCount,
-            r.lastTs,
-            r.updatedAt,
-          ]),
-          "",
-        );
+      if (!this.ensured) await this.ensureTokenListings(exec);
+      if (byAddress.size === 0) {
+        await exec.query(`DELETE FROM token_listings`);
+        return;
       }
-      await exec.query(`DROP TABLE token_listings`);
-      await exec.query(`ALTER TABLE token_listings_shadow RENAME TO token_listings`);
-      await exec.query(
-        `CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC)`,
+      await bulkInsert(
+        exec,
+        "token_listings",
+        [
+          "address",
+          "primary_pool",
+          "volume_24h_usd",
+          "volume_24h_native",
+          "txns_24h",
+          "price_change_24h",
+          "liquidity_usd",
+          "pair_count",
+          "last_ts",
+          "updated_at",
+        ],
+        [...byAddress.entries()].map(([address, r]) => [
+          address,
+          r.primaryPool.toLowerCase(),
+          r.volume24hUsd,
+          r.volume24hNative,
+          r.txns24h,
+          r.priceChange24h,
+          r.liquidityUsd,
+          r.pairCount,
+          r.lastTs,
+          r.updatedAt,
+        ]),
+        `ON CONFLICT (address) DO UPDATE SET
+           primary_pool = EXCLUDED.primary_pool,
+           volume_24h_usd = EXCLUDED.volume_24h_usd,
+           volume_24h_native = EXCLUDED.volume_24h_native,
+           txns_24h = EXCLUDED.txns_24h,
+           price_change_24h = EXCLUDED.price_change_24h,
+           liquidity_usd = EXCLUDED.liquidity_usd,
+           pair_count = EXCLUDED.pair_count,
+           last_ts = EXCLUDED.last_ts,
+           updated_at = EXCLUDED.updated_at`,
       );
-      await exec.query(
-        `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC)`,
-      );
+      // Key-set diff: only rows that genuinely left the listing set die, so a
+      // steady screener refresh deletes (near) nothing instead of everything.
+      await exec.query(`DELETE FROM token_listings WHERE NOT (address = ANY($1))`, [
+        [...byAddress.keys()],
+      ]);
     });
+    // Only after COMMIT — a rolled-back ensure must retry on the next refresh.
+    this.ensured = true;
   }
   async list(limit: number, sort: "volume" | "liquidity" | "recent" = "volume"): Promise<TokenListingRow[]> {
     const order =

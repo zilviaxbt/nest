@@ -181,6 +181,11 @@ CREATE TABLE IF NOT EXISTS token_listings (
 );
 CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC);
 CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC);
+-- One-time cleanup: the pre-2026-08 refresh rebuilt token_listings through a
+-- DROP/CREATE/rename shadow table every ~30s (retired for in-place upserts —
+-- steady-state DDL churn, audit finding #9). A crash mid-refresh could leave
+-- the shadow behind; drop it here so it can't shadow anything again.
+DROP TABLE IF EXISTS token_listings_shadow;
 
 -- Persistent per-pair / per-trader rollup (top-trader leaderboards).
 CREATE TABLE IF NOT EXISTS pair_trader_stats (

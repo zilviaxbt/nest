@@ -144,21 +144,35 @@ export class PairHourlyRepository {
       }
     });
 
-    const deleteMaterialized = db.prepare(`DELETE FROM pair_stats_24h`);
-    const insertMaterialized = db.prepare(`
+    // In-place snapshot refresh (upsert + stale-key sweep), mirroring
+    // PgPairHourlyRepository.replaceMaterialized24h: survivors update in
+    // place, only pairs that left the fresh set are deleted — one
+    // db.transaction, so readers never see a half-refreshed snapshot.
+    const upsertMaterialized = db.prepare(`
       INSERT INTO pair_stats_24h (
         pair, volume_usd, volume_native, tx_count, price_open, price_close, updated_at
       ) VALUES (
         @pair, @volumeUsd, @volumeNative, @txCount, @priceOpen, @priceClose, @updatedAt
       )
+      ON CONFLICT(pair) DO UPDATE SET
+        volume_usd = excluded.volume_usd,
+        volume_native = excluded.volume_native,
+        tx_count = excluded.tx_count,
+        price_open = excluded.price_open,
+        price_close = excluded.price_close,
+        updated_at = excluded.updated_at
     `);
+    const selectMaterializedPairs = db.prepare(`SELECT pair FROM pair_stats_24h`);
+    const deleteMaterializedByPair = db.prepare(`DELETE FROM pair_stats_24h WHERE pair = ?`);
     this.replaceMaterializedTx = db.transaction((stats: PairWindowStats[]) => {
-      deleteMaterialized.run();
       const now = Math.floor(Date.now() / 1000);
+      const fresh = new Set<string>();
       for (const s of stats) {
+        const pair = s.pair.toLowerCase();
+        fresh.add(pair);
         const tx = Number(s.txCount);
-        insertMaterialized.run({
-          pair: s.pair.toLowerCase(),
+        upsertMaterialized.run({
+          pair,
           volumeUsd: s.volumeUsd,
           volumeNative: s.volumeNative,
           txCount: Number.isFinite(tx) && tx >= 0 && tx < 1e9 ? Math.floor(tx) : 0,
@@ -166,6 +180,9 @@ export class PairHourlyRepository {
           priceClose: s.priceClose,
           updatedAt: now,
         });
+      }
+      for (const r of selectMaterializedPairs.all() as Array<{ pair: string }>) {
+        if (!fresh.has(r.pair)) deleteMaterializedByPair.run(r.pair);
       }
     });
     this.listMaterializedStmt = db.prepare(`

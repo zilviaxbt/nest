@@ -14,8 +14,12 @@ export class TokenListingRepository {
   private readonly getStmt: Statement;
 
   constructor(db: SqliteDatabase) {
-    const deleteAll = db.prepare(`DELETE FROM token_listings`);
-    const insert = db.prepare(`
+    // In-place refresh (upsert + stale-key sweep), mirroring
+    // PgTokenListingRepository.replaceAll: the old DELETE-all + reinsert
+    // rewrote every row per refresh; the upsert touches survivors in place and
+    // deletes only keys that left the fresh set. One db.transaction — readers
+    // see the old snapshot or the new one, never a half-refreshed mix.
+    const upsert = db.prepare(`
       INSERT INTO token_listings (
         address, primary_pool, volume_24h_usd, volume_24h_native, txns_24h,
         price_change_24h, liquidity_usd, pair_count, last_ts, updated_at
@@ -23,13 +27,27 @@ export class TokenListingRepository {
         @address, @primaryPool, @volume24hUsd, @volume24hNative, @txns24h,
         @priceChange24h, @liquidityUsd, @pairCount, @lastTs, @updatedAt
       )
+      ON CONFLICT(address) DO UPDATE SET
+        primary_pool = excluded.primary_pool,
+        volume_24h_usd = excluded.volume_24h_usd,
+        volume_24h_native = excluded.volume_24h_native,
+        txns_24h = excluded.txns_24h,
+        price_change_24h = excluded.price_change_24h,
+        liquidity_usd = excluded.liquidity_usd,
+        pair_count = excluded.pair_count,
+        last_ts = excluded.last_ts,
+        updated_at = excluded.updated_at
     `);
+    const selectAddresses = db.prepare(`SELECT address FROM token_listings`);
+    const deleteByAddress = db.prepare(`DELETE FROM token_listings WHERE address = ?`);
 
     this.replaceAllTx = db.transaction((rows: TokenListingRow[]) => {
-      deleteAll.run();
+      const fresh = new Set<string>();
       for (const row of rows) {
-        insert.run({
-          address: row.address.toLowerCase(),
+        const address = row.address.toLowerCase();
+        fresh.add(address);
+        upsert.run({
+          address,
           primaryPool: row.primaryPool.toLowerCase(),
           volume24hUsd: row.volume24hUsd,
           volume24hNative: row.volume24hNative,
@@ -40,6 +58,11 @@ export class TokenListingRepository {
           lastTs: row.lastTs,
           updatedAt: row.updatedAt,
         });
+      }
+      // Key-set diff in JS (SQLite has no array parameter; a prepared
+      // point-delete per stale key is already the batched form in-process).
+      for (const r of selectAddresses.all() as Array<{ address: string }>) {
+        if (!fresh.has(r.address)) deleteByAddress.run(r.address);
       }
     });
 
