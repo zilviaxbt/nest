@@ -26,6 +26,7 @@ import type { PriceService } from "../pricing";
 import type { AppConfig } from "../types";
 import { MAX_LIVE_CATCHUP_BLOCKS } from "../indexer/LogPoller";
 import type { BackfillTracker } from "./BackfillTracker";
+import { CounterRateTracker } from "./counterRate";
 import {
   INGEST_STALL_MIN_GAP_BLOCKS,
   INGEST_STALL_MS,
@@ -128,11 +129,13 @@ export class MetricsService {
   private readonly countJobs = new Map<string, CountJob>();
   /** Last observed explorer watermark, used to derive an ingestion rate. */
   private explorerRateState: { block: number | null; atMs: number } = { block: null, atMs: 0 };
-  /** Last observed OUTCOME counter, used to derive the committed-blocks rate. */
-  private explorerIngestRateState: { total: number | null; atMs: number } = {
-    total: null,
-    atMs: 0,
-  };
+  /**
+   * Committed-blocks rate from the OUTCOME counter. Never null once the counter
+   * exists (0 while warming, carries the last computed rate between windows) —
+   * the dashboard's outcome tile must not fall back to the watermark-derived
+   * rate just because the process booted seconds ago.
+   */
+  private readonly explorerIngestRate = new CounterRateTracker();
   /**
    * Ingestion-OUTCOME stall trackers (2026-08-12 incident: watermark motion is
    * not ingestion). One per pipeline; see ingestOutcome.ts for the policy.
@@ -633,19 +636,10 @@ export class MetricsService {
         // malformed record — treat as absent
       }
     }
-    let ingestBlocksPerMin: number | null = null;
-    const prevIngest = this.explorerIngestRateState;
-    if (ingestBlocksFlushedTotal != null && prevIngest.total != null && now > prevIngest.atMs) {
-      const dBlocks = ingestBlocksFlushedTotal - prevIngest.total;
-      const dMin = (now - prevIngest.atMs) / 60000;
-      if (dMin >= 0.05 && dBlocks >= 0) ingestBlocksPerMin = dBlocks / dMin;
-    }
-    if (
-      ingestBlocksFlushedTotal != null &&
-      (prevIngest.total == null || now - prevIngest.atMs >= 10000)
-    ) {
-      this.explorerIngestRateState = { total: ingestBlocksFlushedTotal, atMs: now };
-    }
+    // Number whenever the counter exists (0 while warming, last computed rate
+    // between measurement windows); null ONLY when the counter is absent — so
+    // the dashboard shows a dash/watermark fallback only in that genuine case.
+    const ingestBlocksPerMin = this.explorerIngestRate.observe(ingestBlocksFlushedTotal, now);
 
     let backfillProgressPercent: number | null = null;
     let backfillBlocksRemaining: number | null = null;
@@ -1227,11 +1221,15 @@ export class MetricsService {
       });
     }
 
+    // errorsPerMin counts TRANSPORT/SERVER failures only — deterministic
+    // contract reverts (pair discovery probing slot0/getReserves on non-pairs)
+    // are recorded under rpc.revertsPerMin and are business as usual, so they
+    // must never hold this warn amber.
     if (rpc.errorsPerMin > 0) {
       alerts.push({
         level: "warn",
         component: "rpc",
-        message: `RPC calls failing — ${formatPerMin(rpc.errorsPerMin)}/min right now`,
+        message: `RPC transport failing — ${formatPerMin(rpc.errorsPerMin)}/min right now (benign contract reverts excluded)`,
       });
       score -= 10;
     } else if (rpc.totalErrors > 0) {

@@ -36,7 +36,12 @@ function row(address: string): Pair {
 }
 
 /** A PairService over counting fakes, with Date.now pinned to a mutable clock. */
-function harness(opts?: { seed?: Pair[]; poolStateFails?: boolean }) {
+function harness(opts?: {
+  seed?: Pair[];
+  poolStateFails?: boolean;
+  /** Scripted failure per getPoolState call (1-based); return undefined to succeed. */
+  failWith?: (call: number) => Error | undefined;
+}) {
   const store = new Map<string, Pair>((opts?.seed ?? []).map((p) => [p.address, p]));
   const counts = { get: 0, poolState: 0 };
   const noop = () => {};
@@ -56,6 +61,8 @@ function harness(opts?: { seed?: Pair[]; poolStateFails?: boolean }) {
       getPoolState: async () => {
         counts.poolState += 1;
         if (opts?.poolStateFails) throw new Error("execution reverted");
+        const scripted = opts?.failWith?.(counts.poolState);
+        if (scripted) throw scripted;
         return {
           version: "v2",
           token0: "0x1111000000000000000000000000000000000000",
@@ -71,6 +78,11 @@ function harness(opts?: { seed?: Pair[]; poolStateFails?: boolean }) {
     { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
   );
   return { service, counts, store };
+}
+
+/** The wrapped shape HttpChainClient rethrows after transport-retry exhaustion. */
+function transportError(): Error {
+  return new Error('RPC "call" failed after 9 attempt(s): socket hang up');
 }
 
 describe("PairService pair-row cache", () => {
@@ -130,7 +142,7 @@ describe("PairService pair-row cache", () => {
 
     expect(await service.ensure(ADDR, 100, 1)).toBeUndefined();
     expect(await service.ensure(ADDR, 101, 2)).toBeUndefined();
-    // The `failed` set short-circuits before both the cache and the repo.
+    // The `failed` map short-circuits before both the cache and the repo.
     expect(counts.poolState).toBe(1);
   });
 
@@ -144,5 +156,108 @@ describe("PairService pair-row cache", () => {
     await service.ensureMany([ADDR], 101, 2, 4);
     expect(counts.get).toBe(1); // no existence re-check
     expect(counts.poolState).toBe(0);
+  });
+});
+
+/**
+ * Audit finding: a TRANSIENT RPC error used to blacklist a pool in-memory
+ * forever ("skipping future attempts"), silently dropping all of its swaps
+ * until restart. Only a deterministic revert proves "not a real pair" —
+ * transport failures must cool down and re-attempt on a later sighting.
+ */
+describe("PairService resolution-failure classification", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function clock() {
+    let now = T0;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    return { advance: (ms: number) => (now += ms) };
+  }
+
+  it("cools down after a transport failure instead of blacklisting, then heals", async () => {
+    const { advance } = clock();
+    // First call: transport failure. Second call (after the cooldown): success.
+    const { service, counts, store } = harness({
+      failWith: (call) => (call === 1 ? transportError() : undefined),
+    });
+
+    expect(await service.ensure(ADDR, 100, 1)).toBeUndefined();
+    // Inside the cooldown: no chain re-attempt, swaps for this pool skip quietly.
+    expect(await service.ensure(ADDR, 101, 2)).toBeUndefined();
+    expect(counts.poolState).toBe(1);
+
+    // Past the 30s base cooldown the next sighting re-resolves — and heals.
+    advance(31_000);
+    const pair = await service.ensure(ADDR, 102, 3);
+    expect(pair?.address).toBe(ADDR);
+    expect(store.has(ADDR)).toBe(true);
+    expect(counts.poolState).toBe(2);
+
+    // Fully recovered: subsequent sightings are served from cache, not chain.
+    expect(await service.ensure(ADDR, 103, 4)).toBe(pair);
+    expect(counts.poolState).toBe(2);
+  });
+
+  it("doubles the cooldown on repeated transport failures", async () => {
+    const { advance } = clock();
+    const { service, counts } = harness({ failWith: () => transportError() });
+
+    await service.ensure(ADDR, 100, 1); // attempt 1 → 30s cooldown
+    advance(31_000);
+    await service.ensure(ADDR, 101, 2); // attempt 2 → 60s cooldown
+    expect(counts.poolState).toBe(2);
+
+    advance(31_000); // only 31s into the 60s cooldown: still blocked
+    await service.ensure(ADDR, 102, 3);
+    expect(counts.poolState).toBe(2);
+
+    advance(30_000); // past the doubled cooldown: re-attempts
+    await service.ensure(ADDR, 103, 4);
+    expect(counts.poolState).toBe(3);
+  });
+
+  it("gives up only after the transient retry budget (8 attempts) is exhausted", async () => {
+    const { advance } = clock();
+    const { service, counts } = harness({ failWith: () => transportError() });
+
+    // Burn the whole budget, jumping far past every escalating cooldown.
+    for (let i = 0; i < 8; i++) {
+      await service.ensure(ADDR, 100 + i, i);
+      advance(11 * 60_000); // > the 10min cooldown cap
+    }
+    expect(counts.poolState).toBe(8);
+
+    // Budget spent: permanently skipped for this process, even after any wait.
+    advance(24 * 60 * 60_000);
+    expect(await service.ensure(ADDR, 999, 999)).toBeUndefined();
+    expect(counts.poolState).toBe(8);
+  });
+
+  it("blacklists a deterministic revert immediately and forever", async () => {
+    const { advance } = clock();
+    const { service, counts } = harness({ poolStateFails: true });
+
+    expect(await service.ensure(ADDR, 100, 1)).toBeUndefined();
+    advance(24 * 60 * 60_000); // no cooldown ever reopens a proven non-pair
+    expect(await service.ensure(ADDR, 101, 2)).toBeUndefined();
+    expect(counts.poolState).toBe(1);
+  });
+
+  it("ensureMany honors the cooldown and re-attempts after it lapses", async () => {
+    const { advance } = clock();
+    const { service, counts, store } = harness({
+      failWith: (call) => (call === 1 ? transportError() : undefined),
+    });
+
+    await service.ensureMany([ADDR], 100, 1, 4); // transport failure → cooldown
+    await service.ensureMany([ADDR], 101, 2, 4); // inside cooldown → skipped
+    expect(counts.poolState).toBe(1);
+
+    advance(31_000);
+    await service.ensureMany([ADDR], 102, 3, 4); // cooldown lapsed → healed
+    expect(counts.poolState).toBe(2);
+    expect(store.has(ADDR)).toBe(true);
   });
 });

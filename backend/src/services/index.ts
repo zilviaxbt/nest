@@ -6,6 +6,7 @@
  * interface and injected, mirroring the existing pattern.
  */
 export * from "./TokenMetadataService";
+export * from "./TokenMetadataRefresher";
 export * from "./PairService";
 export * from "./FeeTierBackfiller";
 export * from "./GapReplayer";

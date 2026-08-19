@@ -12,6 +12,14 @@ export interface IMetrics {
   recordRpc(op: string, ok: boolean, durationMs: number): void;
   /** Record that an RPC op was rate-limited (HTTP 429) and had to cool down. */
   recordRpcRateLimit(op: string): void;
+  /**
+   * Record an RPC op that failed with a DETERMINISTIC contract revert. These are
+   * routine probes (pair discovery calls getReserves/slot0 on contracts that may
+   * not be pools), not transport ill-health — they count toward total calls but
+   * must never drive the "RPC calls failing" error-rate alert. Optional so fakes
+   * and older implementations keep compiling.
+   */
+  recordRpcRevert?(op: string, durationMs: number): void;
   /** Record one completed HTTP API request. */
   recordApiRequest(route: string, statusCode: number, durationMs: number): void;
   /** Record swaps persisted during indexer flush (optional — no-op in tests). */

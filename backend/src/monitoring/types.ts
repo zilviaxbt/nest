@@ -26,6 +26,15 @@ export interface RpcMetrics {
   rateLimitHits: number;
   /** Rate-limit (429) hits per minute over a rolling 60s window (drives the alert). */
   rateLimitHitsPerMin: number;
+  /**
+   * Deterministic contract reverts (benign probes — pair discovery calls
+   * getReserves/slot0 on contracts that may not be pools). Counted in
+   * totalCalls, EXCLUDED from totalErrors/errorsPerMin so the failure alert
+   * reflects transport/server health only.
+   */
+  totalReverts: number;
+  /** Deterministic reverts per minute over a rolling 60s window. */
+  revertsPerMin: number;
   /** Smoothed calls-per-minute over a rolling 60s window. */
   callsPerMin: number;
   /** Mean duration across all RPC calls, ms. */

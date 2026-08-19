@@ -402,12 +402,24 @@ export class HttpChainClient implements IChainClient {
       });
       await sleep(delay);
     }
-    this.metrics?.recordRpc(label, false, Date.now() - startedAt);
+    // A deterministic revert is a legitimate on-chain ANSWER (pair discovery
+    // probes slot0/getReserves on non-pairs all day) — record it under its own
+    // metric so the "RPC calls failing" rate alert reflects only transport and
+    // server failures. Total-call accounting stays intact either way.
+    const deterministic = lastErr !== undefined && isDeterministicRevert(lastErr);
+    if (deterministic) {
+      if (this.metrics?.recordRpcRevert) {
+        this.metrics.recordRpcRevert(label, Date.now() - startedAt);
+      } else {
+        // Fallback for sinks without the revert channel: keep the call counted
+        // without polluting the error rate.
+        this.metrics?.recordRpc(label, true, Date.now() - startedAt);
+      }
+    } else {
+      this.metrics?.recordRpc(label, false, Date.now() - startedAt);
+    }
     // Count only attempts that actually ran (fail-fast reverts exit on attempt 0).
-    const attemptsMade =
-      lastErr !== undefined && isDeterministicRevert(lastErr)
-        ? 1
-        : this.maxRetries + 1;
+    const attemptsMade = deterministic ? 1 : this.maxRetries + 1;
     throw new Error(
       `RPC "${label}" failed after ${attemptsMade} attempt(s): ${
         lastErr instanceof Error ? lastErr.message : String(lastErr)

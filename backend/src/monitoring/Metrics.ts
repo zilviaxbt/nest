@@ -73,8 +73,10 @@ export class Metrics implements IMetrics {
   // so a recovered system returns to green without a process restart.
   private readonly rpcErrorRate = new RollingRate();
   private readonly rpcRateLimitRate = new RollingRate();
+  private readonly rpcRevertRate = new RollingRate();
   private readonly apiErrorRate = new RollingRate();
   private rpcRateLimitHits = 0;
+  private rpcReverts = 0;
 
   public recordRpc(op: string, ok: boolean, durationMs: number): void {
     this.bump(this.rpcOps, op, ok, durationMs);
@@ -85,6 +87,20 @@ export class Metrics implements IMetrics {
   public recordRpcRateLimit(_op: string): void {
     this.rpcRateLimitHits += 1;
     this.rpcRateLimitRate.increment();
+  }
+
+  /**
+   * A deterministic contract revert is an ANSWER, not an outage: pair discovery
+   * intentionally probes getReserves/slot0 on contracts that may not be pools.
+   * Count the call (total accounting stays intact) but keep it out of the
+   * error counters so the "RPC calls failing" alert reflects only
+   * transport/server failures.
+   */
+  public recordRpcRevert(op: string, durationMs: number): void {
+    this.bump(this.rpcOps, op, true, durationMs);
+    this.rpcRate.increment();
+    this.rpcReverts += 1;
+    this.rpcRevertRate.increment();
   }
 
   public recordApiRequest(route: string, statusCode: number, durationMs: number): void {
@@ -128,6 +144,8 @@ export class Metrics implements IMetrics {
       errorsPerMin: this.rpcErrorRate.perMinute(),
       rateLimitHits: this.rpcRateLimitHits,
       rateLimitHitsPerMin: this.rpcRateLimitRate.perMinute(),
+      totalReverts: this.rpcReverts,
+      revertsPerMin: this.rpcRevertRate.perMinute(),
       callsPerMin: this.rpcRate.perMinute(),
       avgMs: totalCalls > 0 ? totalMs / totalCalls : 0,
       byOp,

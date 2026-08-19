@@ -111,16 +111,19 @@ function ingestion(overrides: Partial<IngestionMetrics> = {}): IngestionMetrics 
   return { swapsPerMin: 10, blocksPerMin: 600, swapCoverage24hPercent: 100, ...overrides };
 }
 
-function quietRpc(): RpcMetrics {
+function quietRpc(overrides: Partial<RpcMetrics> = {}): RpcMetrics {
   return {
     totalCalls: 0,
     totalErrors: 0,
     errorsPerMin: 0,
     rateLimitHits: 0,
     rateLimitHitsPerMin: 0,
+    totalReverts: 0,
+    revertsPerMin: 0,
     callsPerMin: 0,
     avgMs: 0,
     byOp: [],
+    ...overrides,
   };
 }
 
@@ -401,5 +404,66 @@ describe("healthSummary ingestion-outcome rules (2026-08-12 incident)", () => {
     expect(result.alerts.some((a) => a.component === "indexer" && a.level === "critical")).toBe(
       false,
     );
+  });
+});
+
+describe("healthSummary RPC error-rate calibration (reverts are not failures)", () => {
+  const T0 = 1_754_000_000_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function callHealth(svc: HealthSeam, rpc: RpcMetrics): HealthSummary {
+    return svc.healthSummary(
+      healthyIndexer(),
+      ingestion(),
+      rpc,
+      quietApi(),
+      calmProcess(),
+      quietSwapOps(),
+      quietTraffic(),
+      noFailover(),
+      explorerFixture({ synced: true, blocksBehind: 0, ingestBlocksFlushedTotal: null }),
+    );
+  }
+
+  it("stays green on a stream of benign deterministic reverts (pair-discovery probes)", () => {
+    // The miscalibration this pins: discovery probes slot0/getReserves on
+    // non-pairs all day; those reverts used to feed errorsPerMin and held the
+    // "RPC calls failing" warn amber on a perfectly healthy transport.
+    const result = callHealth(
+      makeService(),
+      quietRpc({ totalCalls: 5_000, totalReverts: 900, revertsPerMin: 40 }),
+    );
+    expect(result.alerts.some((a) => a.component === "rpc")).toBe(false);
+    expect(result.status).toBe("healthy");
+  });
+
+  it("warns on transport failures, with copy that names transport and excludes reverts", () => {
+    const result = callHealth(
+      makeService(),
+      quietRpc({ totalCalls: 5_000, totalErrors: 12, errorsPerMin: 3 }),
+    );
+    const warn = result.alerts.find((a) => a.component === "rpc" && a.level === "warn");
+    expect(warn).toBeDefined();
+    expect(warn!.message).toContain("RPC transport failing");
+    expect(warn!.message).toContain("3/min");
+    expect(warn!.message).toContain("reverts excluded");
+  });
+
+  it("keeps the recovered-system info line when errors stop flowing", () => {
+    const result = callHealth(
+      makeService(),
+      quietRpc({ totalCalls: 5_000, totalErrors: 12, errorsPerMin: 0 }),
+    );
+    const info = result.alerts.find((a) => a.component === "rpc");
+    expect(info).toBeDefined();
+    expect(info!.level).toBe("info");
+    expect(info!.message).toContain("none in the last minute");
   });
 });

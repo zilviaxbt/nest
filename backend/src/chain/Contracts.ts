@@ -1,6 +1,7 @@
 import { Interface, decodeBytes32String } from "ethers";
 
 import type { IChainClient } from "../interfaces";
+import { isDeterministicRevert } from "../rpc/HttpChainClient";
 import { resolveTokenLogoUri } from "../utils/logoUri";
 
 /**
@@ -88,6 +89,30 @@ export interface PoolState {
 /** Every classic V2 pool charges 0.30%; the constant is in the pair contract. */
 const V2_FEE_TIER = 3000;
 
+/**
+ * True when a failed token-metadata read is DETERMINISTIC — the contract
+ * answered with a revert, or answered bytes we cannot decode (a contract that
+ * simply lacks the method returns "0x", which decodes to BAD_DATA/BUFFER_OVERRUN)
+ * — so substituting a documented fallback value is safe and permanent.
+ *
+ * A transport/RPC failure means the truth is UNKNOWN: the metadata readers must
+ * rethrow instead of silently defaulting. Defaulting `decimals` on a transport
+ * blip once persisted 18 for 6-decimal tokens and mispriced them by 10^12.
+ */
+function isDeterministicCallFailure(err: unknown): boolean {
+  if (isDeterministicRevert(err)) return true;
+  const code = (err as { code?: unknown } | null)?.code;
+  // ethers decode-layer failures: the call SUCCEEDED but the answer does not
+  // match the ABI — deterministic per contract, retrying cannot change it.
+  return (
+    code === "BAD_DATA" ||
+    code === "BUFFER_OVERRUN" ||
+    code === "NUMERIC_FAULT" ||
+    code === "INVALID_ARGUMENT" ||
+    code === "UNEXPECTED_ARGUMENT"
+  );
+}
+
 export class Contracts {
   constructor(private readonly client: IChainClient) {}
 
@@ -118,13 +143,18 @@ export class Contracts {
     }
   }
 
-  /** Read ERC-20 total supply (raw). Returns "0" if the call fails. */
+  /**
+   * Read ERC-20 total supply (raw). Returns "0" when the contract will not
+   * answer totalSupply() (deterministic). Transport failures are rethrown —
+   * "0" must document a contract's shape, never mask an RPC outage.
+   */
   public async getTotalSupply(address: string): Promise<string> {
     try {
       const res = await this.client.call(address, ERC20.encodeFunctionData("totalSupply"));
       return (ERC20.decodeFunctionResult("totalSupply", res)[0] as bigint).toString();
-    } catch {
-      return "0";
+    } catch (err) {
+      if (isDeterministicCallFailure(err)) return "0";
+      throw err;
     }
   }
 
@@ -188,7 +218,12 @@ export class Contracts {
         sqrtPriceX96: null,
         feeTier: V2_FEE_TIER,
       };
-    } catch {
+    } catch (err) {
+      // Only a DETERMINISTIC failure proves "not a V2 pool". A transport error
+      // proves nothing — falling through would burn the V3 retry budget and
+      // could end in slot0's deterministic revert, mislabeling a real V2 pool
+      // as not-a-pair for callers that classify failures.
+      if (!isDeterministicCallFailure(err)) throw err;
       /* not a V2 pool — fall through to V3 */
     }
 
@@ -212,25 +247,41 @@ export class Contracts {
     return Number(V3_POOL.decodeFunctionResult("fee", res)[0]);
   }
 
+  /**
+   * decimals() drives every price computation, so the 18 default is only safe
+   * when the CONTRACT is what refused to answer (deterministic). On a transport
+   * failure the real value might be 6 — persisting 18 would misprice the token
+   * by 10^12 — so the unknown is rethrown for the caller to classify.
+   */
   private async readDecimals(address: string): Promise<number> {
     try {
       const res = await this.client.call(address, ERC20.encodeFunctionData("decimals"));
       return Number(ERC20.decodeFunctionResult("decimals", res)[0]);
-    } catch {
-      return 18; // sensible default
+    } catch (err) {
+      if (isDeterministicCallFailure(err)) return 18; // contract lacks decimals()
+      throw err;
     }
   }
 
+  /**
+   * String first, bytes32 second (legacy MKR-style tokens): a string decode of
+   * a bytes32 answer fails DETERMINISTICALLY (BAD_DATA), which is exactly the
+   * cue to try the other ABI. Transport failures are rethrown at both levels —
+   * "" means "this contract has no readable symbol/name", never "the network
+   * was down when we asked".
+   */
   private async readStringOrBytes32(address: string, fn: "symbol" | "name"): Promise<string> {
     try {
       const res = await this.client.call(address, ERC20.encodeFunctionData(fn));
       return (ERC20.decodeFunctionResult(fn, res)[0] as string).trim();
-    } catch {
+    } catch (err) {
+      if (!isDeterministicCallFailure(err)) throw err;
       try {
         const res = await this.client.call(address, ERC20_BYTES32.encodeFunctionData(fn));
         const raw = ERC20_BYTES32.decodeFunctionResult(fn, res)[0] as string;
         return decodeBytes32String(raw).replace(/\0/g, "").trim();
-      } catch {
+      } catch (err2) {
+        if (!isDeterministicCallFailure(err2)) throw err2;
         return "";
       }
     }

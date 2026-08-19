@@ -174,6 +174,8 @@ function makeSnapshot(mutate?: (s: MetricsSnapshot) => void): MetricsSnapshot {
       errorsPerMin: 0,
       rateLimitHits: 0,
       rateLimitHitsPerMin: 0,
+      totalReverts: 0,
+      revertsPerMin: 0,
       callsPerMin: 0,
       avgMs: 0,
       byOp: [],
