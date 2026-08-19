@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import type { PairWindowStats, TokenListingRow } from "../../interfaces";
 import { makeEnv } from "../../test/kit";
 import type { Swap } from "../../types";
 
@@ -172,6 +173,121 @@ describe("IRepositories.transaction (SQLite)", () => {
     // retry re-inserts (and re-reports the id as new — no rollup under-count).
     expect(await repos.swaps.count()).toBe(0);
     expect(await repos.swaps.insertMany([swap("1-0")])).toEqual(["1-0"]);
+  });
+});
+
+describe("tokenListings.replaceAll (SQLite)", () => {
+  const listing = (address: string, over: Partial<TokenListingRow> = {}): TokenListingRow => ({
+    address,
+    primaryPool: "0xpool000000000000000000000000000000000000",
+    volume24hUsd: 10,
+    volume24hNative: 1,
+    txns24h: 5,
+    priceChange24h: 0.25,
+    liquidityUsd: 100,
+    pairCount: 1,
+    lastTs: 50,
+    updatedAt: 60,
+    ...over,
+  });
+
+  it("applies the fresh set in place: survivors update, newcomers insert, stale keys die", async () => {
+    // Mirrors the Postgres upsert + stale-key sweep (the DELETE-all +
+    // reinsert is retired in both dialects — keep-in-sync rule).
+    const { repos } = makeEnv();
+    await repos.tokenListings.replaceAll([listing("0xAAA"), listing("0xBBB")]);
+    await repos.tokenListings.replaceAll([listing("0xAAA", { txns24h: 42 }), listing("0xCCC")]);
+
+    const rows = await repos.tokenListings.getMany(["0xaaa", "0xbbb", "0xccc"]);
+    expect(rows.get("0xaaa")?.txns24h).toBe(42); // survivor updated in place
+    expect(rows.has("0xbbb")).toBe(false); // left the fresh set — swept
+    expect(rows.has("0xccc")).toBe(true); // newcomer inserted
+    expect(await repos.tokenListings.count()).toBe(2);
+  });
+
+  it("keeps the previous snapshot intact when a refresh dies mid-write (reader atomicity)", async () => {
+    const { repos } = makeEnv();
+    await repos.tokenListings.replaceAll([listing("0xAAA"), listing("0xBBB")]);
+
+    // Poison the SECOND row so the failure lands after 0xCCC already wrote
+    // inside the refresh transaction (primaryPool.toLowerCase() throws).
+    const poison = { ...listing("0xDDD"), primaryPool: undefined as unknown as string };
+    await expect(repos.tokenListings.replaceAll([listing("0xCCC"), poison])).rejects.toThrow();
+
+    // Nothing partial: 0xCCC vanished with the rolled-back refresh, and a
+    // reader still sees exactly the previous snapshot — old or new, never a
+    // half-refreshed mix.
+    expect(await repos.tokenListings.count()).toBe(2);
+    const rows = await repos.tokenListings.getMany(["0xaaa", "0xbbb", "0xccc", "0xddd"]);
+    expect([...rows.keys()].sort()).toEqual(["0xaaa", "0xbbb"]);
+  });
+
+  it("an empty refresh empties the table", async () => {
+    const { repos } = makeEnv();
+    await repos.tokenListings.replaceAll([listing("0xAAA")]);
+    await repos.tokenListings.replaceAll([]);
+    expect(await repos.tokenListings.count()).toBe(0);
+  });
+});
+
+describe("pairHourly.replaceMaterialized24h (SQLite)", () => {
+  const stat = (pair: string, over: Partial<PairWindowStats> = {}): PairWindowStats => ({
+    pair,
+    volumeUsd: 10,
+    volumeNative: 1,
+    txCount: 3,
+    priceOpen: 2,
+    priceClose: 4,
+    ...over,
+  });
+
+  it("keeps only the fresh pair set across refreshes (upsert + stale sweep)", async () => {
+    const { repos } = makeEnv();
+    await repos.pairHourly.replaceMaterialized24h([stat("0xa"), stat("0xb")]);
+    await repos.pairHourly.replaceMaterialized24h([stat("0xa", { txCount: 9 }), stat("0xc")]);
+
+    const map = await repos.pairHourly.materialized24h();
+    expect([...map.keys()].sort()).toEqual(["0xa", "0xc"]);
+    expect(map.get("0xa")?.txCount).toBe(9);
+    expect(map.get("0xc")?.priceClose).toBe(4);
+  });
+});
+
+describe("swaps.pairWindowStats open/close unit purity (SQLite)", () => {
+  const PAIR = "0xpool000000000000000000000000000000000000";
+  const priced = (id: string, ts: number, price: number | null, priceUsd: number | null): Swap => ({
+    ...swap(id),
+    ts,
+    price,
+    priceUsd,
+  });
+
+  it("takes open and close from the native price column, never a USD/native mix", async () => {
+    const { repos } = makeEnv();
+    // Open swap: USD pricer warm (both units known). Close swap: USD outage
+    // (native ratio only). The old COALESCE(price_usd, price) returned
+    // open=4000 (USD) against close=4 (native) — a nonsense −99.9% "change".
+    await repos.swaps.insertMany([
+      priced("1-0", 1_000, 2, 4_000),
+      priced("2-0", 1_001, 4, null),
+    ]);
+
+    const { windows } = await repos.swaps.pairWindowStats(PAIR, [900, 900, 900, 900], true);
+    for (const w of windows) {
+      expect(w.openPrice).toBe(2);
+      expect(w.closePrice).toBe(4);
+    }
+  });
+
+  it("reports honest nulls when no swap in the window carries a native price", async () => {
+    const { repos } = makeEnv();
+    // A row with ONLY a USD price must not leak a foreign unit into the
+    // native open/close — the ratio's other end may be native.
+    await repos.swaps.insertMany([priced("3-0", 1_000, null, 4_000)]);
+
+    const { windows } = await repos.swaps.pairWindowStats(PAIR, [900, 900, 900, 900], true);
+    expect(windows[0].openPrice).toBeNull();
+    expect(windows[0].closePrice).toBeNull();
   });
 });
 

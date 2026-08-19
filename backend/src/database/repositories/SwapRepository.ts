@@ -228,15 +228,24 @@ export class SwapRepository {
     this.activityStatsBase0Stmt = db.prepare(activityStatsSql("0"));
     this.activityStatsBase1Stmt = db.prepare(activityStatsSql("1"));
 
-    // First/last non-zero price in a window (indexed LIMIT-1 seeks) → price change.
+    // First/last positive NATIVE-ratio price (`price`) in a window (indexed
+    // LIMIT-1 seeks) → the open/close behind pairWindowStats' priceChange.
+    // `price` only, never COALESCE(price_usd, price): the two values are
+    // divided into a ratio, so both ends must be the SAME unit — the old
+    // COALESCE could return a USD open against a native-ratio close whenever
+    // the USD pricer was warm for one end and cold for the other. `price`
+    // matches every sibling open/close source (windowStats, hourlyBuckets,
+    // pair_hourly), and price_usd is derived from it, so dropping the
+    // fallback loses zero coverage; a window with no native-priced swap
+    // reports an honest null. Mirrors PgSwapRepository.firstPrice/lastPrice.
     this.firstPriceStmt = db.prepare(
-      `SELECT COALESCE(price_usd, price) AS px FROM swaps
-       WHERE pair = ? AND ts >= ? AND COALESCE(price_usd, price) > 0
+      `SELECT price AS px FROM swaps
+       WHERE pair = ? AND ts >= ? AND price > 0
        ORDER BY ts ASC, log_index ASC LIMIT 1`,
     );
     this.lastPriceStmt = db.prepare(
-      `SELECT COALESCE(price_usd, price) AS px FROM swaps
-       WHERE pair = ? AND ts >= ? AND COALESCE(price_usd, price) > 0
+      `SELECT price AS px FROM swaps
+       WHERE pair = ? AND ts >= ? AND price > 0
        ORDER BY ts DESC, log_index DESC LIMIT 1`,
     );
 

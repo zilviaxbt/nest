@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { CandleBucketDelta, PairHourlyDelta } from "../../interfaces";
+import type { CandleBucketDelta, PairHourlyDelta, TokenListingRow } from "../../interfaces";
 import { makeEnv } from "../../test/kit";
 import type { PgExecutor } from "../PgDatabase";
 import type { Swap } from "../../types";
@@ -407,14 +407,163 @@ describe("PgPairHourlyRepository pair_stats_24h snapshot", () => {
     expect(statements[0].text).toContain("FROM pair_stats_24h");
   });
 
-  it("replaceMaterialized24h still guards a fresh DB inside its own transaction", async () => {
+  it("replaceMaterialized24h guards a fresh DB on the FIRST refresh only, then stays pure DML", async () => {
     const { statements, repos } = fakeRepos();
-    await repos.pairHourly.replaceMaterialized24h([
-      { pair: "0xP", volumeUsd: 1, volumeNative: 1, txCount: 1, priceOpen: 1, priceClose: 1 },
+    const stat = { pair: "0xP", volumeUsd: 1, volumeNative: 1, txCount: 1, priceOpen: 1, priceClose: 1 };
+    await repos.pairHourly.replaceMaterialized24h([stat]);
+
+    // First refresh may still create the table (the writer can race a fresh
+    // DB whose schema apply hasn't finished)…
+    expect(statements.some((s) => s.text.includes("CREATE TABLE IF NOT EXISTS pair_stats_24h"))).toBe(true);
+    // …but the refresh body is an in-place upsert + stale-key sweep — the
+    // DELETE-all + reinsert (full-table dead-tuple churn every ~30s) is gone.
+    const upsert = statements.find((s) => s.text.includes("INSERT INTO pair_stats_24h"));
+    expect(upsert?.text).toContain("ON CONFLICT (pair) DO UPDATE");
+    const sweep = statements.find((s) => s.text.includes("DELETE FROM pair_stats_24h"));
+    expect(sweep?.text).toContain("WHERE NOT (pair = ANY($1))");
+    expect(sweep?.params).toEqual([["0xp"]]);
+
+    statements.length = 0;
+    await repos.pairHourly.replaceMaterialized24h([stat]);
+    // Steady state (this runs ~2,880×/day): zero DDL of any kind.
+    expect(statements.length).toBeGreaterThan(0);
+    for (const s of statements) expect(s.text).not.toMatch(/CREATE|DROP|ALTER|TRUNCATE/);
+  });
+
+  it("replaceMaterialized24h clears the snapshot with plain DML when the fresh set is empty", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairHourly.replaceMaterialized24h([]);
+
+    expect(statements.some((s) => s.text.trim().startsWith("DELETE FROM pair_stats_24h"))).toBe(true);
+    expect(statements.some((s) => s.text.includes("INSERT INTO pair_stats_24h"))).toBe(false);
+    for (const s of statements) expect(s.text).not.toMatch(/DROP TABLE|ALTER TABLE|TRUNCATE/);
+  });
+});
+
+describe("PgTokenListingRepository.replaceAll", () => {
+  const listing = (over: Partial<TokenListingRow> = {}): TokenListingRow => ({
+    address: "0xAAA",
+    primaryPool: "0xPOOL",
+    volume24hUsd: 10,
+    volume24hNative: 1,
+    txns24h: 5,
+    priceChange24h: 0.25,
+    liquidityUsd: 100,
+    pairCount: 2,
+    lastTs: 50,
+    updatedAt: 60,
+    ...over,
+  });
+
+  it("refreshes in place — upsert then stale-key sweep, never DROP/rename", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.replaceAll([listing(), listing({ address: "0xBBB" })]);
+
+    // The retired shape DROP/CREATE/renamed the table (+ 2× CREATE INDEX) on
+    // every ~30s refresh — an AccessExclusive DDL cycle on the screener's
+    // hottest read table, ~2,880×/day. It must never come back.
+    for (const s of statements) expect(s.text).not.toMatch(/DROP TABLE|ALTER TABLE|TRUNCATE/);
+
+    const upsertIdx = statements.findIndex((s) => s.text.includes("INSERT INTO token_listings"));
+    const sweepIdx = statements.findIndex((s) => s.text.includes("DELETE FROM token_listings"));
+    expect(upsertIdx).toBeGreaterThanOrEqual(0);
+    expect(statements[upsertIdx].text).toContain("ON CONFLICT (address) DO UPDATE");
+    // The sweep deletes only keys absent from the fresh set — shipped as ONE
+    // array parameter — and runs after the upsert in the same transaction, so
+    // a row is never missing from both the old and new snapshot.
+    expect(sweepIdx).toBeGreaterThan(upsertIdx);
+    expect(statements[sweepIdx].text).toContain("WHERE NOT (address = ANY($1))");
+    expect(statements[sweepIdx].params).toEqual([["0xaaa", "0xbbb"]]);
+  });
+
+  it("issues zero DDL in steady state — the fresh-DB guard runs once per process", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.replaceAll([listing()]);
+    // The first refresh may still guard a fresh DB whose schema apply hasn't
+    // landed (same rationale as pair_stats_24h)…
+    expect(
+      statements.some((s) => s.text.includes("CREATE TABLE IF NOT EXISTS token_listings")),
+    ).toBe(true);
+
+    statements.length = 0;
+    await repos.tokenListings.replaceAll([listing()]);
+    // …every refresh after it is pure DML.
+    expect(statements.length).toBeGreaterThan(0);
+    for (const s of statements) expect(s.text).not.toMatch(/CREATE|DROP|ALTER|TRUNCATE/);
+  });
+
+  it("dedupes by lowercased address with the last row winning", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.replaceAll([
+      listing({ address: "0xAAA", txns24h: 1 }),
+      listing({ address: "0xaaa", txns24h: 9 }),
     ]);
 
-    expect(statements.some((s) => s.text.includes("CREATE TABLE IF NOT EXISTS pair_stats_24h"))).toBe(true);
-    expect(statements.some((s) => s.text.includes("DELETE FROM pair_stats_24h"))).toBe(true);
+    const upsert = statements.find((s) => s.text.includes("INSERT INTO token_listings"));
+    // One tuple × 10 columns — the duplicate key folded away, last row
+    // winning (ON CONFLICT DO UPDATE rejects touching the same row twice).
+    expect(upsert?.params).toHaveLength(10);
+    expect(upsert?.params[4]).toBe(9);
+  });
+
+  it("clears the table with plain DML when the fresh set is empty", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.replaceAll([]);
+
+    expect(statements.some((s) => s.text.includes("DELETE FROM token_listings"))).toBe(true);
+    expect(statements.some((s) => s.text.includes("INSERT INTO token_listings"))).toBe(false);
+    for (const s of statements) expect(s.text).not.toMatch(/DROP TABLE|ALTER TABLE|TRUNCATE/);
+  });
+
+  it("rides ONE transaction, with no statement escaping to the autocommit pool", async () => {
+    // Reader atomicity hangs on this: under READ COMMITTED a concurrent
+    // screener SELECT keeps the pre-refresh snapshot until COMMIT, so the
+    // upsert and the stale sweep must land together or not at all. A single
+    // statement leaking to the pool executor would break that.
+    const inTx: string[] = [];
+    const onPool: string[] = [];
+    const mkExec = (sink: string[]): PgExecutor => ({
+      query: async <T>(text: string) => {
+        sink.push(text);
+        return { rows: [] as T[], rowCount: 0 };
+      },
+    });
+    let transactions = 0;
+    const pg = {
+      exec: mkExec(onPool),
+      withTransaction: async (fn: (e: PgExecutor) => Promise<unknown>) => {
+        transactions++;
+        return fn(mkExec(inTx));
+      },
+    };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+
+    await repos.tokenListings.replaceAll([listing(), listing({ address: "0xBBB" })]);
+
+    expect(transactions).toBe(1);
+    expect(onPool).toHaveLength(0);
+    // Ensure-guard + upsert + sweep all rode the one transaction.
+    expect(inTx.some((t) => t.includes("INSERT INTO token_listings"))).toBe(true);
+    expect(inTx.some((t) => t.includes("DELETE FROM token_listings"))).toBe(true);
+  });
+});
+
+describe("PgSwapRepository.pairWindowStats price seeks", () => {
+  it("reads open/close from the native price column only — no USD/native COALESCE", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.pairWindowStats("0xPAIR", [10, 20, 30, 40], true);
+
+    // 4 windows × (first, last). Each seek must stay single-unit: the two
+    // results are divided into ONE priceChange ratio, so a COALESCE that can
+    // hand back a USD open against a native-ratio close poisons the number
+    // (the same unit-mixing family the candle fallback fix removed).
+    const seeks = statements.filter((s) => s.text.includes("LIMIT 1"));
+    expect(seeks).toHaveLength(8);
+    for (const s of seeks) {
+      expect(s.text).toContain("SELECT price AS px");
+      expect(s.text).toContain("price > 0");
+      expect(s.text).not.toContain("COALESCE(price_usd, price)");
+    }
   });
 });
 
