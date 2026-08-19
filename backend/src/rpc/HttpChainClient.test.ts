@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import type { IMetrics } from "../interfaces";
 import { NoopLogger } from "../test/kit";
 import { HttpChainClient, type HttpChainClientOptions } from "./HttpChainClient";
 
@@ -7,6 +8,7 @@ import { HttpChainClient, type HttpChainClientOptions } from "./HttpChainClient"
 interface FakeProvider {
   getBlockNumber(): Promise<number>;
   getBlock(blockNumber: number): Promise<{ timestamp: number } | null>;
+  call(tx: { to: string; data: string }): Promise<string>;
   send(method: string, params: unknown[]): Promise<unknown>;
 }
 
@@ -24,6 +26,7 @@ interface LimiterSeam {
 function makeClient(
   provider: Partial<FakeProvider>,
   overrides: Partial<HttpChainClientOptions> = {},
+  metrics?: IMetrics,
 ): HttpChainClient {
   const client = new HttpChainClient(
     {
@@ -37,6 +40,7 @@ function makeClient(
       ...overrides,
     },
     new NoopLogger(),
+    metrics,
   );
   (client as unknown as { provider: Partial<FakeProvider> }).provider = provider;
   return client;
@@ -280,5 +284,96 @@ describe("HttpChainClient.getBlockTimestamp null blocks", () => {
     expect(b).toBe(1_700_000_333);
     // Both callers shared one promise: one null miss + one successful retry.
     expect(calls).toBe(2);
+  });
+});
+
+describe("HttpChainClient failure metrics classification", () => {
+  /**
+   * The recording seam behind the "RPC calls failing" alert: pair discovery
+   * probes slot0/getReserves on contracts that may not be pools, so a
+   * DETERMINISTIC revert must land on the revert channel (counted, benign)
+   * while only transport failures feed the error-rate metric.
+   */
+  interface Recorded {
+    rpc: Array<{ op: string; ok: boolean }>;
+    reverts: string[];
+  }
+
+  function countingMetrics(withRevertChannel = true): { metrics: IMetrics; seen: Recorded } {
+    const seen: Recorded = { rpc: [], reverts: [] };
+    const metrics: IMetrics = {
+      recordRpc: (op, ok) => {
+        seen.rpc.push({ op, ok });
+      },
+      recordRpcRateLimit: () => {},
+      recordApiRequest: () => {},
+      ...(withRevertChannel
+        ? {
+            recordRpcRevert: (op: string) => {
+              seen.reverts.push(op);
+            },
+          }
+        : {}),
+    };
+    return { metrics, seen };
+  }
+
+  it("routes a deterministic revert to the revert channel, not the error rate", async () => {
+    const { metrics, seen } = countingMetrics();
+    const client = makeClient(
+      {
+        call: async () => {
+          throw new Error("execution reverted");
+        },
+      },
+      {},
+      metrics,
+    );
+
+    await expect(client.call("0xdead", "0x01")).rejects.toThrow(/execution reverted/);
+    expect(seen.reverts).toEqual(["call"]);
+    expect(seen.rpc).toEqual([]); // never recorded as ok=false
+  });
+
+  it("still counts the call (ok=true) for sinks without the revert channel", async () => {
+    const { metrics, seen } = countingMetrics(false);
+    const client = makeClient(
+      {
+        call: async () => {
+          throw new Error("execution reverted");
+        },
+      },
+      {},
+      metrics,
+    );
+
+    await expect(client.call("0xdead", "0x01")).rejects.toThrow(/execution reverted/);
+    expect(seen.rpc).toEqual([{ op: "call", ok: true }]);
+  });
+
+  it("records a transport failure as an error (control)", async () => {
+    const { metrics, seen } = countingMetrics();
+    const client = makeClient(
+      {
+        call: async () => {
+          throw new Error("socket hang up");
+        },
+      },
+      {},
+      metrics,
+    );
+
+    await expect(client.call("0xdead", "0x01")).rejects.toThrow(/socket hang up/);
+    expect(seen.rpc).toEqual([{ op: "call", ok: false }]);
+    expect(seen.reverts).toEqual([]);
+  });
+
+  it("records a success normally (control)", async () => {
+    const { metrics, seen } = countingMetrics();
+    const client = makeClient({ call: async () => "0x01" }, {}, metrics);
+
+    expect(await client.call("0xdead", "0x01")).toBe("0x01");
+    expect(seen.rpc).toEqual([{ op: "call", ok: true }]);
+    expect(seen.reverts).toEqual([]);
   });
 });

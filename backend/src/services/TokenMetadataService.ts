@@ -1,8 +1,46 @@
 import type { Contracts } from "../chain";
 import type { ILogger, ITokenRepository } from "../interfaces";
+import { isDeterministicRevert } from "../rpc/HttpChainClient";
 import type { Token } from "../types";
 import type { DexscreenerLogoService } from "./DexscreenerLogoService";
 import { LogoResolver } from "./LogoResolver";
+
+/**
+ * How long an in-memory fallback token (metadata UNKNOWN after a transport
+ * failure) is served before the next sighting triggers a fresh chain fetch.
+ * Long enough not to hammer a struggling endpoint once per Swap on a hot
+ * token, short enough that the token heals within a minute of RPC recovery.
+ */
+const UNRESOLVED_RETRY_TTL_MS = 60_000;
+/** Hard cap on the unresolved cache — coldest (insertion-order) entry evicted. */
+const UNRESOLVED_MAX = 10_000;
+
+/**
+ * True for a token row carrying the documented FALLBACK metadata shapes rather
+ * than real on-chain values:
+ *  - `name === address` / `symbol === address.slice(0, 8)` — this service's
+ *    catch-path fallback.
+ *  - shortened "0x1234…abcd" symbol/name — Contracts.getTokenMetadata's
+ *    substitute when the contract will not answer symbol()/name().
+ *
+ * This is the cheap marker the low-cadence re-resolver keys off to heal rows
+ * persisted during the era when TRANSIENT fetch failures were cached as
+ * permanent facts. NOTE: rows from that era where only decimals() failed (real
+ * symbol, silently defaulted decimals:18) carry NO marker — if such rows are
+ * ever suspected, back-healing them needs a one-off script that re-reads
+ * decimals() for every token and compares; no schema change is warranted for
+ * that today.
+ */
+export function isFallbackTokenMetadata(token: Token): boolean {
+  const addr = token.address.toLowerCase();
+  const short = `${addr.slice(0, 6)}…${addr.slice(-4)}`;
+  return (
+    token.name === addr ||
+    token.symbol === addr.slice(0, 8) ||
+    token.name === short ||
+    token.symbol === short
+  );
+}
 
 /**
  * Resolves ERC-20 token metadata (symbol/name/decimals) straight from the chain
@@ -10,11 +48,24 @@ import { LogoResolver } from "./LogoResolver";
  * de-duplicated so we never issue redundant RPC calls.
  *
  * This is the on-chain replacement for third-party token metadata APIs.
+ *
+ * Failure policy (the 10^12 mispricing lesson): a DETERMINISTIC revert means
+ * the contract genuinely lacks the metadata methods, so a documented fallback
+ * (decimals 18) is persisted — that is a fact about the contract. A
+ * TRANSPORT/RPC failure means the metadata is UNKNOWN: nothing is persisted,
+ * an in-memory fallback with a TTL keeps indexing moving, and the token
+ * re-resolves on a later sighting once the endpoint recovers.
  */
 export class TokenMetadataService {
   private readonly logger: ILogger;
   private readonly pending = new Map<string, Promise<Token>>();
   private readonly logoResolver: LogoResolver;
+  /**
+   * Tokens whose metadata fetch failed for TRANSPORT reasons. Served from
+   * memory (never persisted) until the TTL lapses, then refetched on the next
+   * sighting. Insertion-ordered so the cap evicts the coldest entry.
+   */
+  private readonly unresolved = new Map<string, { token: Token; at: number }>();
 
   constructor(
     private readonly tokens: ITokenRepository,
@@ -30,6 +81,15 @@ export class TokenMetadataService {
   public async ensure(address: string, block: number): Promise<Token> {
     const key = address.toLowerCase();
 
+    // Metadata UNKNOWN after a transport failure: keep serving the in-memory
+    // fallback inside the TTL (no chain hammering on every Swap of a hot
+    // token), then fall through to a fresh fetch so the token can heal.
+    const unresolved = this.unresolved.get(key);
+    if (unresolved) {
+      if (Date.now() - unresolved.at < UNRESOLVED_RETRY_TTL_MS) return unresolved.token;
+      this.unresolved.delete(key);
+    }
+
     const existing = await this.tokens.get(key);
     if (existing) return existing;
 
@@ -41,11 +101,34 @@ export class TokenMetadataService {
     return promise;
   }
 
+  /**
+   * Re-fetch metadata from chain for a token that is already persisted (used by
+   * the low-cadence re-resolver for rows carrying fallback metadata). Upserts
+   * the fresh values — the repository upsert keeps first_seen_block and any
+   * existing logo — and returns the updated token. Transport failures reject so
+   * the caller can leave the row for a later pass; a contract that still will
+   * not answer re-persists the same documented fallback (idempotent).
+   */
+  public async refresh(token: Token): Promise<Token> {
+    const meta = await this.contracts.getTokenMetadata(token.address);
+    const updated: Token = {
+      ...token,
+      symbol: meta.symbol,
+      name: meta.name,
+      decimals: meta.decimals,
+      totalSupply: meta.totalSupply,
+    };
+    await this.tokens.upsert(updated);
+    return updated;
+  }
+
   private async fetchAndStore(address: string, block: number): Promise<Token> {
     try {
+      // Logos are cosmetic and have their own backfill/enrichment loops; a logo
+      // hiccup must never block (or misclassify) a metadata persist.
       const [meta, logoUrl] = await Promise.all([
         this.contracts.getTokenMetadata(address),
-        this.logoResolver.resolve(address),
+        this.logoResolver.resolve(address).catch(() => ""),
       ]);
       const token: Token = {
         address,
@@ -57,10 +140,11 @@ export class TokenMetadataService {
         logoUrl,
       };
       await this.tokens.upsert(token);
+      this.unresolved.delete(address);
       this.logger.debug("Resolved token", { address, symbol: token.symbol, hasLogo: Boolean(logoUrl) });
       return token;
     } catch (err) {
-      // Fall back to a minimal record so indexing can proceed.
+      // Minimal record so indexing can proceed either way.
       const token: Token = {
         address,
         symbol: address.slice(0, 8),
@@ -70,12 +154,36 @@ export class TokenMetadataService {
         firstSeenBlock: block,
         logoUrl: "",
       };
-      await this.tokens.upsert(token);
-      this.logger.warn("Token metadata fetch failed; stored fallback", {
+      if (isDeterministicRevert(err)) {
+        // The contract answered: it will not serve metadata. Persisting the
+        // documented fallback is a fact about the contract, not a guess.
+        await this.tokens.upsert(token);
+        this.logger.warn("Token metadata reverted on-chain; stored documented fallback", {
+          address,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return token;
+      }
+      // Transport/RPC failure: the metadata is UNKNOWN. Do NOT persist — a
+      // 6-decimal token stamped decimals:18 is mispriced by 10^12 with no
+      // healing. Serve the fallback from memory and retry after the TTL.
+      this.rememberUnresolved(address, token);
+      this.logger.warn("Token metadata fetch failed (transport); not persisted — will retry", {
         address,
+        retryInMs: UNRESOLVED_RETRY_TTL_MS,
         error: err instanceof Error ? err.message : String(err),
       });
       return token;
+    }
+  }
+
+  /** Cache an unresolved fallback, evicting the coldest entry past the cap. */
+  private rememberUnresolved(address: string, token: Token): void {
+    this.unresolved.delete(address);
+    this.unresolved.set(address, { token, at: Date.now() });
+    if (this.unresolved.size > UNRESOLVED_MAX) {
+      const oldest = this.unresolved.keys().next().value;
+      if (oldest !== undefined) this.unresolved.delete(oldest);
     }
   }
 }

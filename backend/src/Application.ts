@@ -90,6 +90,7 @@ import {
   SwapPruner,
   TokenListingRefresher,
   TokenListingService,
+  TokenMetadataRefresher,
   TokenMetadataService,
   TraderBackfiller,
   TraderRollupService,
@@ -707,6 +708,17 @@ export class Application {
       this.logger,
       backfillTracker,
     );
+    // Heals tokens persisted with FALLBACK metadata (decimals 18 / address-
+    // derived names) while transient RPC failures were being cached as
+    // permanent facts. Low cadence; contracts that genuinely revert are
+    // remembered and skipped, so steady-state RPC cost trends to zero.
+    const tokenMetadataRefresher = new TokenMetadataRefresher(
+      this.repositories.tokens,
+      tokenMetadata,
+      this.client,
+      this.repositories.meta,
+      this.logger,
+    );
     // Background write loop — indexer-side only (the API just reads logos).
     if (runIndexer) {
       logoEnrichment.startBackgroundBackfill(this.client, this.repositories.meta);
@@ -818,6 +830,7 @@ export class Application {
           supplyBackfiller,
           feeTierBackfiller,
           logoBackfiller,
+          tokenMetadataRefresher,
           v3Refresher,
           swapPruner,
           candlePruner,

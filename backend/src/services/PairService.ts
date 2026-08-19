@@ -1,5 +1,6 @@
 import type { Contracts } from "../chain";
 import type { ILogger, IPairRepository } from "../interfaces";
+import { isDeterministicRevert } from "../rpc/HttpChainClient";
 import type { Pair } from "../types";
 import { mapWithConcurrency } from "../utils/concurrency";
 import type { TokenMetadataService } from "./TokenMetadataService";
@@ -17,6 +18,29 @@ const CACHE_TTL_MS = 5_000;
 const CACHE_MAX = 50_000;
 
 /**
+ * Transport-failure retry policy for pool resolution. A pool that failed to
+ * resolve because the RPC hiccuped is NOT "not a pair" — blacklisting it
+ * silently dropped every one of its swaps until restart. Instead: cool down
+ * (doubling from the base, capped), re-attempt on a later sighting, and only
+ * after the attempt budget is spent treat the pool as unresolvable for this
+ * process (a restart clears it; a deterministic revert is what marks a pool
+ * permanently invalid).
+ */
+const TRANSIENT_RETRY_BASE_MS = 30_000;
+const TRANSIENT_RETRY_MAX_MS = 10 * 60_000;
+const TRANSIENT_MAX_ATTEMPTS = 8;
+
+/** Resolution-failure record: permanent (revert) or cooling down (transport). */
+interface FailedPool {
+  /** Transport-failure attempts so far (0 for a deterministic revert). */
+  attempts: number;
+  /** Epoch ms after which resolution may be re-attempted. */
+  retryAtMs: number;
+  /** True: never retry (revert = not a pair, or transport budget exhausted). */
+  permanent: boolean;
+}
+
+/**
  * Resolves and persists trading pairs.
  *
  * Pairs are discovered two ways:
@@ -26,13 +50,19 @@ const CACHE_MAX = 50_000;
  *
  * During history backfill, `ensureMany` batch-resolves unknown pools up front so
  * swap ingestion is not blocked on sequential RPC per event. Addresses that
- * revert on-chain are cached so we stop retrying them.
+ * revert on-chain are cached so we stop retrying them; addresses that merely hit
+ * a transport failure cool down and re-attempt (see the retry policy above) —
+ * a transient RPC error must never permanently drop a pool's swaps.
  */
 export class PairService {
   private readonly logger: ILogger;
   private readonly pending = new Map<string, Promise<Pair | undefined>>();
-  /** Pool addresses that are not valid AMM contracts (execution reverted). */
-  private readonly failed = new Set<string>();
+  /**
+   * Pools that failed to resolve. Deterministic reverts (not a real AMM
+   * contract) are permanent; transport failures cool down and re-attempt on a
+   * later sighting (see the retry policy constants above).
+   */
+  private readonly failed = new Map<string, FailedPool>();
   /**
    * Positive cache of pair rows, keyed by lowercased address.
    *
@@ -58,7 +88,7 @@ export class PairService {
   public async ensure(address: string, block: number, ts: number): Promise<Pair | undefined> {
     const key = address.toLowerCase();
 
-    if (this.failed.has(key)) return undefined;
+    if (this.isResolutionBlocked(key)) return undefined;
 
     const cached = this.cache.get(key);
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.pair;
@@ -104,7 +134,7 @@ export class PairService {
     // distinct pools; sequential await pairs.get() was freezing the live tail.
     const need = (
       await mapWithConcurrency(unique, Math.min(32, Math.max(8, concurrency)), async (a) => {
-        if (this.failed.has(a) || this.pending.has(a)) return null;
+        if (this.isResolutionBlocked(a) || this.pending.has(a)) return null;
         // A cached entry — even a TTL-expired one — proves existence, because
         // pairs are never deleted. This is an existence check, not a state read.
         if (this.cache.has(a)) return null;
@@ -192,17 +222,57 @@ export class PairService {
       };
       await this.pairs.upsert(pair);
       this.remember(pair);
+      this.failed.delete(address);
       this.logger.debug("Pair discovered lazily", { address, version: state.version });
       return pair;
     } catch (err) {
-      if (!this.failed.has(address)) {
-        this.failed.add(address);
-        this.logger.warn("Failed to resolve pair; skipping future attempts", {
-          address,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      this.recordResolutionFailure(address, err);
       return undefined;
     }
+  }
+
+  /** True while resolution must not be re-attempted (permanent or cooling down). */
+  private isResolutionBlocked(address: string): boolean {
+    const failure = this.failed.get(address);
+    if (!failure) return false;
+    return failure.permanent || Date.now() < failure.retryAtMs;
+  }
+
+  /**
+   * Classify a resolution failure. A deterministic revert proves the address is
+   * not a real AMM pool — blacklist it permanently. A transport/RPC failure
+   * proves nothing: cool down with doubling backoff and re-attempt on a later
+   * sighting, so a real pool's swaps are only DELAYED by an RPC blip, never
+   * silently dropped until restart.
+   */
+  private recordResolutionFailure(address: string, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    if (isDeterministicRevert(err)) {
+      this.failed.set(address, { attempts: 0, retryAtMs: Infinity, permanent: true });
+      this.logger.warn("Pool reverted on-chain (not a real pair); skipping future attempts", {
+        address,
+        error: message,
+      });
+      return;
+    }
+    const attempts = (this.failed.get(address)?.attempts ?? 0) + 1;
+    const permanent = attempts >= TRANSIENT_MAX_ATTEMPTS;
+    const delayMs = Math.min(
+      TRANSIENT_RETRY_BASE_MS * 2 ** (attempts - 1),
+      TRANSIENT_RETRY_MAX_MS,
+    );
+    this.failed.set(address, { attempts, retryAtMs: Date.now() + delayMs, permanent });
+    this.logger.warn(
+      permanent
+        ? "Failed to resolve pool (transport); retry budget exhausted — giving up until restart"
+        : "Failed to resolve pool (transport); will retry on a later sighting",
+      {
+        address,
+        attempt: attempts,
+        maxAttempts: TRANSIENT_MAX_ATTEMPTS,
+        ...(permanent ? {} : { retryInMs: delayMs }),
+        error: message,
+      },
+    );
   }
 }
