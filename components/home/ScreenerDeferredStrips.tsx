@@ -17,6 +17,11 @@ const HotPairsSection = dynamic(
   { ssr: false, loading: () => <CardStripFallback /> },
 );
 
+const ScreenerLiveFeed = dynamic(
+  () => import("@/components/home/ScreenerLiveFeed").then((m) => m.ScreenerLiveFeed),
+  { ssr: false, loading: () => <CardStripFallback /> },
+);
+
 const LazySwapClient = dynamic(
   () => import("@/components/home/LazySwapClient").then((m) => m.LazySwapClient),
   { ssr: false, loading: () => <SwapPanelFallback /> },
@@ -36,9 +41,12 @@ export function ScreenerDeferredStrips() {
         {/* TopGainersSection removed 2026-08-21 (owner call) — the /gainers-losers
             page remains the home of that data; the component file stays for it. */}
       </div>
-      <div className="w-full xl:w-[420px] xl:shrink-0">
+      <div className="w-full space-y-4 xl:w-[420px] xl:shrink-0">
         <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
           <LazySwapClient />
+        </WhenVisible>
+        <WhenVisible fallback={<CardStripFallback />} rootMargin="320px 0px">
+          <ScreenerLiveFeed />
         </WhenVisible>
       </div>
     </div>
