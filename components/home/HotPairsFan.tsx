@@ -59,11 +59,11 @@ const LIFT = 20;
 const ANGLE = 0.6;
 const SCALE_STEP = 0.032;
 const DIM_STEP = 0.14;
-const ADVANCE_MS = 4000;
+const ADVANCE_MS = 5000;
 /** Hover intent: a slot claims focus only after the pointer rests this long. */
 const INTENT_MS = 180;
 /** Walker cadence: one focus step per tick when heading to a distant slot. */
-const WALK_MS = 140;
+const WALK_MS = 200;
 /** Headroom above the resting card top: the focus lift PLUS the gold halo's
  * soft edge (~44px at the current blur/spread) — the stage clips overflow,
  * so anything the focused card wears must fit inside this. */
@@ -184,7 +184,7 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
             key={pair.key}
             aria-current={focused || undefined}
             aria-label={`${pair.symbol}/${pair.quote}${focused ? " — focused" : ""}`}
-            className={`pointer-events-none absolute left-1/2 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-300 ease-out motion-reduce:transition-none ${
+            className={`pointer-events-none absolute left-1/2 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-[400ms] ease-out motion-reduce:transition-none ${
               focused ? "border-gold/70" : "border-border"
             }`}
             style={{
