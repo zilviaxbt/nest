@@ -91,6 +91,11 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
   /** Hover-intent timer: a slot claims focus only after the pointer RESTS
    * on it (~180ms) — sweeping across the fan no longer churns it. */
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Press-and-drag scrubbing (owner request, mobile-first but mouse too):
+   * one card per pitch-width of horizontal travel, 1:1 while the pointer is
+   * down. A drag that actually moved suppresses the release's tap. */
+  const drag = useRef<{ startX: number; startFocus: number; moved: boolean } | null>(null);
+  const suppressTap = useRef(false);
 
   // Fit the fan to the stage: how many side cards fit each side of center.
   useEffect(() => {
@@ -155,10 +160,47 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
       aria-roledescription="carousel"
       aria-label="Hottest pairs fan — arrow keys browse, Enter opens the focused pair"
       tabIndex={0}
-      className="relative w-full overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-      style={{ height: geom.topPad + geom.cardH + DROP * sideCount + 10 }}
+      className="relative w-full select-none overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      style={{
+        height: geom.topPad + geom.cardH + DROP * sideCount + 10,
+        // Horizontal drags scrub the fan; vertical stays with the page scroll.
+        touchAction: "pan-y",
+      }}
       onPointerEnter={() => setHeld(true)}
       onPointerLeave={() => setHeld(false)}
+      onPointerDown={(e) => {
+        drag.current = { startX: e.clientX, startFocus: focusRef.current, moved: false };
+      }}
+      onPointerMove={(e) => {
+        const d = drag.current;
+        if (!d) return;
+        const dx = e.clientX - d.startX;
+        if (!d.moved && Math.abs(dx) < 8) return;
+        if (!d.moved) {
+          d.moved = true;
+          if (hoverTimer.current) clearTimeout(hoverTimer.current);
+          stageRef.current?.setPointerCapture(e.pointerId);
+        }
+        // Dragging left brings the next card (to the right) into the center.
+        const steps = Math.round(-dx / geom.pitch);
+        const next = (((d.startFocus + steps) % count) + count) % count;
+        if (next !== focusRef.current) {
+          setFocus(next);
+          setTarget(next);
+        }
+      }}
+      onPointerUp={() => {
+        if (drag.current?.moved) {
+          suppressTap.current = true;
+          setTimeout(() => {
+            suppressTap.current = false;
+          }, 80);
+        }
+        drag.current = null;
+      }}
+      onPointerCancel={() => {
+        drag.current = null;
+      }}
       onFocusCapture={() => setHeld(true)}
       onBlurCapture={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setHeld(false);
@@ -310,6 +352,7 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
             style={{ left, width, zIndex: 70 }}
             onPointerEnter={() => {
               if (hoverTimer.current) clearTimeout(hoverTimer.current);
+              if (drag.current?.moved) return; // scrubbing owns the pointer
               if (!isCenter) {
                 hoverTimer.current = setTimeout(() => {
                   setTarget((((focusRef.current + d) % count) + count) % count);
@@ -321,6 +364,7 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
             }}
             onClick={() => {
               if (hoverTimer.current) clearTimeout(hoverTimer.current);
+              if (suppressTap.current) return; // that "tap" was a drag's release
               if (isCenter) {
                 const dest = shown[focusRef.current];
                 if (dest) router.push(dest.href);
