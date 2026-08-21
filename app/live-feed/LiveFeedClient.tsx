@@ -31,7 +31,6 @@ import {
   tokenAvatarLetter,
 } from "@/lib/format";
 import { MINUS } from "@/lib/market-format";
-import { PremiumGate } from "@/components/PremiumGate";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import {
@@ -203,11 +202,6 @@ export function LiveFeedClient() {
 
   return (
     <div className="space-y-4">
-      <PremiumGate
-        featureName="Live Feed"
-        description="Live Feed is a premium tool for real-time trade monitoring across all Robinhood Chain DEX pools."
-      />
-
       {/* No page title: the app header's breadcrumb already says INTEL / LIVE
           FEED, so a second "Live Feed" heading was only spending vertical
           space. The controls ride the description line instead. */}
