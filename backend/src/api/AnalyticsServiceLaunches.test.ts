@@ -33,6 +33,7 @@ function makeService(repos: IRepositories): AnalyticsService {
     stablecoins: [],
     minLiquidityNative: 0,
     minMarketCapLiquidityUsd: 0,
+    maxMarketCapUsd: 1e15,
     listedQuotes: [],
     excludeStableBases: false,
     minListingLiquidityUsd: 0,
