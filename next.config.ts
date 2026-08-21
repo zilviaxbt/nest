@@ -62,6 +62,13 @@ const nextConfig: NextConfig = {
         destination: "/contactus",
         permanent: true,
       },
+      // /launches was renamed to /launchpads (the page now covers every pad,
+      // not just new pairs); the /api/launches proxy did NOT move.
+      {
+        source: "/launches",
+        destination: "/launchpads",
+        permanent: true,
+      },
     ];
   },
   experimental: {

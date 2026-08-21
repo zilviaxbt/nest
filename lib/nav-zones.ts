@@ -44,7 +44,7 @@ export const NAV_ZONES: readonly NavZone[] = [
     title: "Markets",
     items: [
       { href: "/screener", label: "Screener", icon: "moon", keywords: "nest screener pairs table markets" },
-      { href: "/launches", label: "New Pairs", icon: "rocket", keywords: "launches listings fresh tokens" },
+      { href: "/launchpads", label: "Launchpads", icon: "rocket", keywords: "new pairs launches launchpad listings fresh tokens" },
       { href: "/trending", label: "Trending", icon: "flame", keywords: "trending hot movers" },
       { href: "/gainers-losers", label: "Gainers & Losers", icon: "arrowupdown", keywords: "gainers losers winners top movers" },
     ],
