@@ -424,7 +424,7 @@ export function Header() {
       {/* Below md the first track is `auto`, not `1fr`: an fr track collapses
           to 0 under pressure and the badge would overflow it into the palette
           trigger. ≥md the badge is gone and the original 1fr balance returns. */}
-      <header className="sticky top-0 z-30 grid h-12 grid-cols-[auto_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3 md:grid-cols-[1fr_minmax(0,28rem)_1fr]">
+      <header className="sticky top-0 z-[35] grid h-12 grid-cols-[auto_minmax(0,28rem)_1fr] items-center gap-3 border-b border-border bg-background px-3 md:grid-cols-[1fr_minmax(0,28rem)_1fr]">
         {/* Temporary Nest badge (owner asset, 2026-08-07). The corner mark
             lives at the top of the rail (Sidebar → RailBrand); the rail is
             hidden below md, so the header carries the badge there — one mark

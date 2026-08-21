@@ -1,12 +1,10 @@
 import type { Metadata } from "next";
-import { Suspense, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { explorerClient } from "@/lib/explorer/client";
 import { explorerFlags } from "@/lib/explorer/flags";
 import { ExplorerSearch } from "@/components/explorer/ExplorerSearch";
 import { ExplorerNavTabs } from "@/components/explorer/ui/ExplorerNavTabs";
-import { IndexerStatusBanner } from "@/components/explorer/ui/IndexerStatusBanner";
 
 export const metadata: Metadata = {
   title: "Nest Explorer — Robinhood Chain",
@@ -14,26 +12,20 @@ export const metadata: Metadata = {
 };
 
 /**
- * Streams in after first paint so the explorer shell never blocks on the
- * backend health round-trip (worst case was a 15s frozen navigation).
- */
-async function ExplorerIndexerStatus() {
-  const health = await explorerClient.health();
-  return (
-    <IndexerStatusBanner
-      indexedBlock={health?.indexedBlock ?? null}
-      chainHead={health?.chainHead ?? null}
-      lag={health?.lag ?? null}
-    />
-  );
-}
-
-/**
  * Explorer shell — Aurora Wave 4. INTEL routes are SOLID surfaces
  * (docs/AURORA.md → Shape & elevation, DECISION D1): the wrapper declares
  * data-surface="solid" for every explorer route. The header strip speaks the
  * page-header grammar (mono breadcrumb voice, page-level tab bar); it is
  * solid ground — the only sanctioned blur is the L3 backdrop.
+ *
+ * OWNER RULING (2026-08-21): the indexer freshness chip that used to close
+ * this strip is gone. Robinhood Chain mints a block roughly every second, so
+ * the banner's `lag > 5` threshold tripped during entirely normal operation
+ * and read as a fault to anyone who did not know the chain's cadence.
+ * IndexerStatusBanner itself is KEPT, not deleted: it is the honest-freshness
+ * implementation and can come back behind a threshold that reflects 1s blocks
+ * (minutes of lag, not blocks). Dropping it also removes an explorerClient
+ * .health() round-trip from every explorer page render.
  */
 export default function ExplorerLayout({ children }: { children: ReactNode }) {
   if (!explorerFlags.enabled) notFound();
@@ -55,11 +47,6 @@ export default function ExplorerLayout({ children }: { children: ReactNode }) {
           </Link>
           <div className="flex-1 lg:max-w-2xl">
             <ExplorerSearch />
-          </div>
-          <div className="hidden shrink-0 lg:block">
-            <Suspense fallback={null}>
-              <ExplorerIndexerStatus />
-            </Suspense>
           </div>
         </div>
         <div className="mt-1">
