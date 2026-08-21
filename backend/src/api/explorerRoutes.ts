@@ -1,7 +1,8 @@
 import express, { type Request, type Response, type NextFunction, type Router } from "express";
 
 import type { ILogger } from "../interfaces";
-import type { ExplorerService } from "../services/ExplorerService";
+import type { NftLeaderboardSort } from "../database/repositories/explorer";
+import { ExplorerService, NFT_MARKET_WINDOWS } from "../services/ExplorerService";
 import type { AddressBackfiller } from "../indexers/core/AddressBackfiller";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -242,6 +243,60 @@ export function createExplorerRouter(
     const a = requireAddress(req, res);
     if (!a) return;
     res.json(await service.node(a));
+  }));
+
+  // ------------------------------ NFT market ------------------------------
+  // Stage A endpoints, gated on EXPLORER_NFT_MARKET_ENABLED via the service:
+  // the leaderboard serves { enabled:false, items:[] } and the detail/tape 404
+  // when the flag is off. Sort keys and windows are strict whitelists.
+
+  const NFT_SORTS = new Set<NftLeaderboardSort>([
+    "sale_count", "unique_buyers", "volume_native", "median_native", "floor_native", "wash_score",
+  ]);
+  const NFT_WINDOW_ALIASES: Record<string, number> = {
+    "1h": 3600,
+    "24h": 86400,
+    "7d": 604800,
+    "30d": 2592000,
+  };
+  const windowOf = (req: Request): number | null => {
+    const raw = String(req.query.window ?? "86400").trim();
+    const windowSec = NFT_WINDOW_ALIASES[raw] ?? Number.parseInt(raw, 10);
+    return NFT_MARKET_WINDOWS.has(windowSec) ? windowSec : null;
+  };
+  const SALE_CURSOR_RE = /^\d{1,15}:\d{1,9}:\d{1,9}$/;
+
+  r.get("/nft/collections", wrap(async (req, res) => {
+    const windowSec = windowOf(req);
+    if (windowSec === null) return res.status(400).json({ error: "invalid window" });
+    // DEFAULT sort is unique_buyers — people, not volume (wash-resistant).
+    const sort = String(req.query.sort ?? "unique_buyers") as NftLeaderboardSort;
+    if (!NFT_SORTS.has(sort)) return res.status(400).json({ error: "invalid sort" });
+    return res.json(
+      await service.nftMarketCollections({
+        windowSec,
+        sort,
+        limit: limitOf(req, 50, 200),
+        all: String(req.query.all ?? "") === "1",
+      }),
+    );
+  }));
+
+  r.get("/nft/collections/:address", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const detail = await service.nftMarketCollection(a);
+    if (!detail) return res.status(404).json({ error: "nft collection not found" });
+    return res.json(detail);
+  }));
+
+  // Normalized sales tape, cursor-paged by the composite "block:log:fill".
+  r.get("/nft/collections/:address/tape", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    const raw = String(req.query.cursor ?? "").trim();
+    const cursor = SALE_CURSOR_RE.test(raw) ? raw : undefined;
+    res.json(await service.nftMarketTape(a, limitOf(req, 50, 200), cursor));
   }));
 
   r.get("/search", wrap(async (req, res) => {
