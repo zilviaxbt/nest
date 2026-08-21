@@ -44,11 +44,26 @@ function hslToHex(h: number, s: number, l: number, alpha = 1): string {
     .padStart(2, "0")}`;
 }
 
+/**
+ * OWNER RULING (2026-08-21): the last-price line draws the theme accent a
+ * shade down. The token was already correct -- it IS --primary, the same
+ * orange the rest of the Satoshi chrome spends -- but the chart paints it as a
+ * solid rule PLUS a filled price label, where the UI elsewhere spends it on
+ * thin text and hairline borders. Identical colour, far hotter surface, so the
+ * line is drawn at 85% lightness to sit back into the canvas.
+ */
+const LAST_PRICE_LINE_L_SCALE = 0.85;
+
 /** Parse a bare "H S% L%" triple into a hex color, or null. */
-function tripleToHex(raw: string, alpha = 1): string | null {
+function tripleToHex(raw: string, alpha = 1, lScale = 1): string | null {
   const parts = raw.match(/^(-?[\d.]+)\s+([\d.]+)%\s+([\d.]+)%$/);
   if (!parts) return null;
-  return hslToHex(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]), alpha);
+  // lScale darkens the LIGHTNESS channel rather than compositing alpha. Alpha
+  // would read darker on a near-black canvas but LIGHTER on the light theme,
+  // because translucency pulls a colour toward whatever sits behind it;
+  // scaling L moves it the same direction on every canvas.
+  const l = Math.max(0, Math.min(100, parseFloat(parts[3]) * lScale));
+  return hslToHex(parseFloat(parts[1]), parseFloat(parts[2]), l, alpha);
 }
 
 /**
@@ -56,13 +71,13 @@ function tripleToHex(raw: string, alpha = 1): string | null {
  * libraries; optional alpha composes onto the resolved triple. The keyword
  * fallback only fires when a theme var is missing entirely.
  */
-function resolveCssColor(varExpr: string, alpha = 1, fallback = "gray"): string {
+function resolveCssColor(varExpr: string, alpha = 1, fallback = "gray", lScale = 1): string {
   if (typeof window === "undefined") return fallback;
   try {
     const match = varExpr.match(/var\(--([^)]+)\)/);
     if (!match) {
       // Already a concrete value ("H S% L%", hex, rgb…)
-      return tripleToHex(varExpr.trim(), alpha) ?? varExpr;
+      return tripleToHex(varExpr.trim(), alpha, lScale) ?? varExpr;
     }
     const raw = getComputedStyle(document.documentElement)
       .getPropertyValue(`--${match[1]}`)
@@ -71,8 +86,8 @@ function resolveCssColor(varExpr: string, alpha = 1, fallback = "gray"): string 
     if (raw.startsWith("#") || raw.startsWith("rgb")) return raw;
     // Emitted vars can alias each other (--chart-1: var(--primary)).
     const nested = raw.match(/^var\(--([^)]+)\)$/);
-    if (nested) return resolveCssColor(raw, alpha, fallback);
-    return tripleToHex(raw, alpha) ?? fallback;
+    if (nested) return resolveCssColor(raw, alpha, fallback, lScale);
+    return tripleToHex(raw, alpha, lScale) ?? fallback;
   } catch {
     return fallback;
   }
@@ -294,7 +309,7 @@ export function PriceChart({
           }));
 
       const applyAccent = (color: string) => {
-        const resolved = resolveCssColor(color);
+        const resolved = resolveCssColor(color, 1, "gray", LAST_PRICE_LINE_L_SCALE);
         series.applyOptions({ priceLineColor: resolved, priceLineWidth: 1 });
       };
       if (accentRef.current) applyAccent(accentRef.current);

@@ -1093,8 +1093,16 @@ export function PairDetailClient({
                   height={chartHeight}
                   onHeightChange={setChartHeight}
                   onNeedOlder={loadOlderCandles}
-                  /* Accent surface 3 of 3: the chart's last-price line. */
-                  accentColor={tokenAccent}
+                  /* OWNER RULING (2026-08-21): the last-price line leaves the
+                     token-accent system and speaks the THEME accent instead.
+                     The per-token hue is a symbol hash, so this line was a
+                     different colour on every pair (yellow here) and read as
+                     arbitrary rather than as brand. --primary keeps it correct
+                     under whichever theme is default -- orange on Satoshi,
+                     sage on Stak -- instead of pinning one hex.
+                     Accent surfaces 1 and 2 (the --token-accent var on the
+                     page root, and the share card) keep the token identity. */
+                  accentColor="var(--primary)"
                 />
               )}
             </div>
