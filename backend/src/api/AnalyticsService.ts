@@ -1,5 +1,14 @@
 import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
+import {
+  allLaunchpads,
+  byLaunchEventFactory,
+  byPoolFactory,
+  bySlug,
+  type LaunchpadEntry,
+  type LaunchpadKind,
+  type LaunchpadStatus,
+} from "../launchpads/registry";
 import type { PriceService } from "../pricing";
 import type { Candle, DexConfig, LaunchConfig, Pair, Swap, Token } from "../types";
 import { rawToNumber } from "../utils";
@@ -258,6 +267,8 @@ export interface LaunchDTO {
   marketCapUsd: number | null;
   liquidityUsd: number | null;
   volume24hUsd: number;
+  /** Raw initial buy amount from the launch event ("0" for synthesized rows). */
+  initialBuyAmount: string;
   /** Native (WETH) currently in the pool — drives graduation progress. */
   nativeInPool: number | null;
   graduationTarget: number;
@@ -265,8 +276,34 @@ export interface LaunchDTO {
   graduationProgress: number | null;
   status: "ongoing" | "finished";
   launchpadUrl: string;
-  source: "noxa";
+  /** Launchpad slug from the registry ("noxa", "pons", …; "unknown" if unattributed). */
+  source: string;
+  /** Human-readable pad name matching `source`. */
+  launchpadName: string;
 }
+
+/** Per-pad row in the launchpad status listing. */
+export interface LaunchpadStatusPadDTO {
+  slug: string;
+  name: string;
+  kind: LaunchpadKind;
+  status: LaunchpadStatus;
+  url: string | null;
+  count24h: number;
+  countTotal: number;
+}
+
+/** Pseudo-entry for launches whose factory matches nothing in the registry. */
+const UNKNOWN_PAD: LaunchpadEntry = {
+  slug: "unknown",
+  name: "Unknown",
+  url: null,
+  kind: "instant-pool",
+  status: "active",
+  poolFactories: [],
+  entryContracts: [],
+  launchEventFactories: [],
+};
 
 const INTERVALS: Record<string, number> = {
   "1m": 60,
@@ -1437,15 +1474,52 @@ export class AnalyticsService {
     return null;
   }
 
+  /**
+   * Attribute a stored launch to its launchpad. A row's `factory` is either the
+   * pad's event factory (TokenLaunched path) or its pool factory (synthesized
+   * path); anything configured as a legacy LAUNCH_FACTORY_ADDRESS resolves to
+   * NOXA, and unmatched factories fall through to the "unknown" pseudo-pad.
+   */
+  private padForLaunchFactory(factory: string): LaunchpadEntry {
+    const f = factory.toLowerCase();
+    const pad = byLaunchEventFactory(f) ?? byPoolFactory(f);
+    if (pad) return pad;
+    if (this.launchCfg.factories.includes(f)) return bySlug("noxa") ?? UNKNOWN_PAD;
+    return UNKNOWN_PAD;
+  }
+
+  /**
+   * Registry override else config default — except NOXA, whose target has
+   * always been the LAUNCH_GRADUATION_TARGET_ETH knob; keeping config
+   * authoritative there preserves existing operator behavior.
+   */
+  private graduationTargetFor(pad: LaunchpadEntry): number {
+    if (pad.slug === "noxa") return this.launchCfg.graduationTargetNative;
+    return pad.graduationTargetNative ?? this.launchCfg.graduationTargetNative;
+  }
+
+  /**
+   * Public token page for a launch. NOXA keeps its existing config-driven base
+   * URL; other pads link out only when the registry knows their site.
+   */
+  private launchpadUrlFor(pad: LaunchpadEntry, token: string): string {
+    if (pad.slug === "noxa") {
+      const base = this.launchCfg.launchpadUrl.replace(/\/$/, "");
+      return base ? `${base}/${token}` : "";
+    }
+    if (pad.url) return `${pad.url.replace(/\/$/, "")}/${token}`;
+    return "";
+  }
+
   /** Recent launches enriched with pool pricing + graduation progress. */
   public async launches(limit = 60): Promise<LaunchDTO[]> {
     const rows = await this.repos.launches.list(limit);
     const stats = await this.dayStats();
-    const target = this.launchCfg.graduationTargetNative;
-    const base = this.launchCfg.launchpadUrl.replace(/\/$/, "");
 
     const out: LaunchDTO[] = [];
     for (const row of rows) {
+      const pad = this.padForLaunchFactory(row.factory);
+      const target = this.graduationTargetFor(pad);
       const pair = await this.repos.pairs.get(row.pool);
       const pairDto = pair ? await this.buildPairDTO(pair, stats.get(pair.address)) : undefined;
       const tokenDto = await this.tokenDTO(row.token);
@@ -1471,22 +1545,53 @@ export class AnalyticsService {
         marketCapUsd: await this.marketCapUsd(row.token, priceUsd),
         liquidityUsd: pairDto?.liquidityUsd ?? null,
         volume24hUsd: pairDto?.volume24hUsd ?? 0,
+        initialBuyAmount: row.initialBuyAmount ?? "0",
         nativeInPool,
         graduationTarget: target,
         graduationProgress: progress,
         status: progress !== null && progress >= 100 ? "finished" : "ongoing",
-        launchpadUrl: base ? `${base}/${row.token}` : "",
-        source: "noxa",
+        launchpadUrl: this.launchpadUrlFor(pad, row.token),
+        source: pad.slug,
+        launchpadName: pad.name,
       });
     }
     return out;
   }
 
-  public launchpadStatus(): Record<string, string> {
+  /**
+   * Per-pad launch counts from the registry (zero-count pads included, e.g.
+   * pools.trade before its V4 ingestion lands). The legacy single-launchpad
+   * fields stay at the top level so the current frontend badge keeps working
+   * until the frontend half of the launchpads feature ships.
+   */
+  public async launchpadStatus(): Promise<{
+    launchpad: string;
+    factory: string;
+    graduation_target_eth: string;
+    pads: LaunchpadStatusPadDTO[];
+  }> {
+    const now = this.now();
+    const pads: LaunchpadStatusPadDTO[] = [];
+    for (const pad of allLaunchpads()) {
+      // A row's factory is the event factory (TokenLaunched path) or the pool
+      // factory (synthesized path) — count across both attribution axes.
+      const factories = [...pad.launchEventFactories, ...pad.poolFactories];
+      pads.push({
+        slug: pad.slug,
+        name: pad.name,
+        kind: pad.kind,
+        status: pad.status,
+        url: pad.url,
+        count24h: await this.repos.launches.countByFactorySince(factories, now - DAY),
+        countTotal: await this.repos.launches.countByFactorySince(factories, 0),
+      });
+    }
     return {
+      // Legacy shape — pre-launchpads frontend reads these exact keys.
       launchpad: this.launchCfg.launchpadUrl,
       factory: this.launchCfg.factories.join(","),
       graduation_target_eth: String(this.launchCfg.graduationTargetNative),
+      pads,
     };
   }
 

@@ -483,7 +483,7 @@ export class ApiServer implements ILifecycle {
     );
 
     r.get("/launches", this.wrap(async (req, res) => res.json(await this.analytics.launches(this.limit(req, 60, 200)))));
-    r.get("/launchpad-status", this.wrap((_req, res) => res.json(this.analytics.launchpadStatus())));
+    r.get("/launchpad-status", this.wrap(async (_req, res) => res.json(await this.analytics.launchpadStatus())));
 
     r.get("/trending", this.wrap(async (req, res) => {
       const pairs = await this.analytics.trending(this.limit(req, 50, 200));
