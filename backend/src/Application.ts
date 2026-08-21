@@ -31,6 +31,7 @@ import {
   type FeatureIndexer,
 } from "./indexers";
 import type { ILifecycle, ILogger, IRepositories } from "./interfaces";
+import { LaunchSynthesizer } from "./launchpads";
 import {
   BackfillTracker,
   Metrics,
@@ -255,6 +256,21 @@ export class Application {
       contracts,
       this.logger,
     );
+    // Instant-pool launchpads (Pons, Party, Openfair) never emit TokenLaunched —
+    // their launch IS the creation of a token/WETH pool from a registry factory.
+    // Hook the pair-discovery seam so those pools synthesize launches rows
+    // (fire-and-forget; ON CONFLICT DO NOTHING so TokenLaunched rows always win).
+    const launchSynthesizer = new LaunchSynthesizer(
+      this.repositories.launches,
+      explorerRepos.transactions,
+      this.client,
+      { wrappedNative: config.dex.wrappedNative, disabled: config.launch.synthDisabled },
+      this.logger,
+    );
+    if (config.launch.synthDisabled) {
+      this.logger.info("LAUNCHPAD_SYNTH_DISABLED=1 — pair-discovery launch synthesis off");
+    }
+    pairService.setOnNewPair((pair, ctx) => launchSynthesizer.onPairDiscovered(pair, ctx));
     const priceService = new PriceService(
       this.repositories.pairs,
       this.repositories.tokens,
