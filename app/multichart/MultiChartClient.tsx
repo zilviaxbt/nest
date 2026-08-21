@@ -14,7 +14,6 @@ import {
 import { tokensFromPools } from "@/components/mynest/WidgetTokenPicker";
 import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
 import { multiChartPollScale } from "@/lib/multichart-poll";
-import { PremiumGate } from "@/components/PremiumGate";
 import { toFiniteNumber } from "@/lib/format";
 import { tokenDisplayName } from "@/lib/utils";
 import type { Pool } from "@/lib/types";
@@ -354,10 +353,6 @@ export function MultiChartClient() {
         }}
       />
 
-      <PremiumGate
-        featureName="Multi Chart"
-        description="Multi Chart is a premium tool for viewing multiple Robinhood Chain DEX charts side by side in real time."
-      />
 
       {/* Slim desk branding strip — Desk surface: translucent panel, hairline
           border, no ambient glow (decoration never emits excitement). */}

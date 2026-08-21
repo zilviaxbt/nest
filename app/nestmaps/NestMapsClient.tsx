@@ -3,7 +3,6 @@
 import { useEffect, useRef } from "react";
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
-import { PremiumGate } from "@/components/PremiumGate";
 
 // The maps bundle (React Flow + 15 map components) is the heaviest client
 // graph in the app — load it as its own chunk, client-only, so the route
@@ -65,10 +64,6 @@ export default function NestMapsClient() {
 
   return (
     <NestMapsProvider initialAddress={initialAddress} initialMode={initialMode}>
-      <PremiumGate
-        featureName="Nest Maps"
-        description="Nest Maps is a premium blockchain investigation platform for exploring wallet networks, token holder distribution, and on-chain relationships."
-      />
       <NestMapsInner />
     </NestMapsProvider>
   );

@@ -23,7 +23,6 @@ import {
   tokenAvatarLetter,
 } from "@/lib/format";
 import { MINUS } from "@/lib/market-format";
-import { PremiumGate } from "@/components/PremiumGate";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import {
@@ -428,10 +427,6 @@ export function BridgeMonitorClient() {
 
   return (
     <div className="space-y-4">
-      <PremiumGate
-        featureName="Bridge Monitor"
-        description="Bridge Monitor is a premium tool for live canonical Orbit bridge flows between Ethereum and Robinhood Chain."
-      />
 
       {/* No page title: the app header's breadcrumb already says INTEL /
           BRIDGE MONITOR. The controls ride the description line — the copy
