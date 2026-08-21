@@ -336,3 +336,129 @@ CREATE TABLE IF NOT EXISTS address_entities (
   updated_at     BIGINT NOT NULL DEFAULT 0
 );
 
+-- =============================================================================
+-- NFT MARKET (Stage A) — sales tape, per-collection stats, listings, TBAs.
+-- All writers/readers are gated behind EXPLORER_NFT_MARKET_ENABLED (default
+-- FALSE), so on deployments with the flag off these tables exist but stay empty.
+-- Keep in sync with the SQLite twin in backend/src/database/Database.ts.
+-- =============================================================================
+
+-- Per-collection registry row, maintained by NftStatsJob (name/symbol via the
+-- collection-meta path, holder_count / lifetime_sales / last_activity_ts from
+-- the sales + ownership tables). lifetime_sales feeds the leaderboard's
+-- eligibility floor without a COUNT(*) over nft_sales per request.
+CREATE TABLE IF NOT EXISTS nft_collections (
+  contract          TEXT PRIMARY KEY,
+  name              TEXT,
+  symbol            TEXT,
+  standard          TEXT,               -- 'erc721' | 'erc1155' | NULL (unknown)
+  holder_count      BIGINT NOT NULL DEFAULT 0,
+  lifetime_sales    BIGINT NOT NULL DEFAULT 0,
+  first_sale_ts     BIGINT,
+  last_activity_ts  BIGINT,
+  updated_ts        BIGINT NOT NULL DEFAULT 0
+);
+
+-- Canonical normalized sales tape. One row per NFT leg of a venue fill event
+-- (fill_index = leg ordinal within the event), or per matched/mint transfer on
+-- the fallback path (fill_index 0, log_index = the transfer's own log).
+-- kind is NEVER blended: 'sale' (organic marketplace/mediated sale),
+-- 'amm_swap' (pool-priced AMM trade) and 'mint' (primary issuance) are three
+-- separate populations — stats aggregate them separately by design.
+-- price_raw is the exact raw amount in `currency` units (TEXT uint256);
+-- price_native is the app-level valuation (WETH 1:1, other ERC-20s via
+-- PriceService; NULL = honestly unpriceable, the row is KEPT).
+CREATE TABLE IF NOT EXISTS nft_sales (
+  tx_hash       TEXT NOT NULL,
+  log_index     INTEGER NOT NULL,
+  fill_index    INTEGER NOT NULL DEFAULT 0,
+  block_number  BIGINT NOT NULL,
+  ts            BIGINT NOT NULL,
+  contract      TEXT NOT NULL,
+  token_id      TEXT NOT NULL,
+  standard      TEXT NOT NULL DEFAULT 'erc721',  -- 'erc721' | 'erc1155'
+  amount        TEXT NOT NULL DEFAULT '1',       -- 1155 quantity; '1' for 721
+  buyer         TEXT NOT NULL,
+  seller        TEXT NOT NULL,
+  venue         TEXT NOT NULL,                   -- venueRegistry slug | 'unattributed'
+  kind          TEXT NOT NULL DEFAULT 'sale',    -- 'sale' | 'amm_swap' | 'mint'
+  currency      TEXT,                            -- NULL = native; else ERC-20 address
+  price_raw     TEXT NOT NULL DEFAULT '0',
+  price_native  DOUBLE PRECISION,
+  PRIMARY KEY (tx_hash, log_index, fill_index)
+);
+CREATE INDEX IF NOT EXISTS idx_nft_sales_contract_ts ON nft_sales(contract, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_nft_sales_token_ts ON nft_sales(contract, token_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_nft_sales_buyer_ts ON nft_sales(buyer, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_nft_sales_seller_ts ON nft_sales(seller, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_nft_sales_ts ON nft_sales(ts DESC);
+
+-- Rolled-up per-collection stats, one row per (contract, window_sec) with
+-- window_sec in {3600, 86400, 604800, 2592000}. Recomputed by NftStatsJob
+-- (60s cadence for collections with sales in the last hour, 10min otherwise).
+-- sale_* figures count kind='sale' ONLY; amm_* count kind='amm_swap' — never
+-- blended. floor_source ALWAYS labels floor_native ('listing' | 'last_sale');
+-- both NULL together when there is no basis for a floor.
+CREATE TABLE IF NOT EXISTS nft_collection_stats (
+  contract           TEXT NOT NULL,
+  window_sec         INTEGER NOT NULL,
+  sale_count         BIGINT NOT NULL DEFAULT 0,
+  volume_native      DOUBLE PRECISION NOT NULL DEFAULT 0,
+  amm_count          BIGINT NOT NULL DEFAULT 0,
+  amm_volume_native  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  unique_buyers      BIGINT NOT NULL DEFAULT 0,
+  unique_sellers     BIGINT NOT NULL DEFAULT 0,
+  median_native      DOUBLE PRECISION,
+  floor_native       DOUBLE PRECISION,
+  floor_source       TEXT,              -- 'listing' | 'last_sale' | NULL
+  holders            BIGINT NOT NULL DEFAULT 0,
+  top10_share        DOUBLE PRECISION,
+  wash_score         DOUBLE PRECISION NOT NULL DEFAULT 0,
+  wash_reasons       TEXT NOT NULL DEFAULT '[]',  -- JSON array of detector names
+  computed_ts        BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (contract, window_sec)
+);
+CREATE INDEX IF NOT EXISTS idx_nft_cs_window ON nft_collection_stats(window_sec);
+
+-- Active listings (floor source). token_id NULL = collection-wide listing
+-- (e.g. an AMM pool quote), realized in the identity as '*'. Postgres cannot
+-- put an expression inside a PRIMARY KEY constraint, so the design doc's
+-- PK (venue, source_addr, contract, COALESCE(token_id,'*')) is realized as a
+-- unique expression index; the SQLite twin materializes token_key instead.
+CREATE TABLE IF NOT EXISTS nft_listings (
+  venue         TEXT NOT NULL,
+  source_addr   TEXT NOT NULL,          -- listing/settlement/pool contract
+  contract      TEXT NOT NULL,
+  token_id      TEXT,                   -- NULL = collection-wide
+  listing_class TEXT NOT NULL DEFAULT 'onchain',  -- 'onchain' | 'offchain' | 'amm'
+  maker         TEXT,
+  currency      TEXT,                   -- NULL = native
+  price_raw     TEXT NOT NULL DEFAULT '0',
+  price_native  DOUBLE PRECISION,
+  expiry_ts     BIGINT,
+  updated_ts    BIGINT NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_nft_listings_pk
+  ON nft_listings(venue, source_addr, contract, COALESCE(token_id, '*'));
+CREATE INDEX IF NOT EXISTS idx_nft_listings_floor
+  ON nft_listings(contract, price_native ASC) WHERE price_native IS NOT NULL;
+
+-- ERC-6551 token-bound accounts (schema only in Stage A; the registry-event
+-- deriver is a later stage). account is the deployed TBA address.
+CREATE TABLE IF NOT EXISTS nft_tba_accounts (
+  account         TEXT PRIMARY KEY,
+  implementation  TEXT,
+  token_contract  TEXT NOT NULL,
+  token_id        TEXT NOT NULL,
+  salt            TEXT,
+  chain_id        BIGINT NOT NULL DEFAULT 0,
+  created_block   BIGINT,
+  created_ts      BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_nft_tba_token ON nft_tba_accounts(token_contract, token_id);
+
+-- Raw JSON metadata blob per token (Stage A schema; populated lazily by later
+-- metadata work — the existing token_uri/image_url columns stay authoritative
+-- for display until then).
+ALTER TABLE nft_tokens ADD COLUMN IF NOT EXISTS metadata JSONB;
+
