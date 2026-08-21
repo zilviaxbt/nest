@@ -626,7 +626,7 @@ export function MobileNavDrawer() {
         <button
           type="button"
           aria-label="Open navigation panel"
-          className="fixed left-0 top-1/2 z-30 flex h-16 w-7 -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-border bg-[hsl(var(--sidebar))] text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:hidden after:absolute after:-inset-y-2 after:left-0 after:-right-3"
+          className="fixed left-0 top-1/2 z-30 flex h-16 w-7 -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-btn/50 bg-[hsl(var(--sidebar))] text-btn-ink transition-colors duration-150 hover:border-btn hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:hidden after:absolute after:-inset-y-2 after:left-0 after:-right-3"
         >
           {/* 28px visible tab; the ::after pad grows the touch target to
               ~44px without widening the bookmark. */}
