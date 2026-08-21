@@ -119,6 +119,25 @@ describe("HttpChainClient.getBlockNumber micro-cache", () => {
     expect(await client.getBlockNumber()).toBe(777);
     expect(calls).toBe(2);
   });
+
+  it("head fetch fails FAST: at most one retry even with a deep instance budget", async () => {
+    // The head promise is coalesced — every subsystem awaits the same one. With
+    // the full gauntlet (8 retries x 30s timeout + backoff) one black-holed
+    // request parked the whole process for ~10 minutes at 0% CPU (2026-08-21
+    // box wedge). The head re-fires every poll tick, so 2 attempts is plenty.
+    let calls = 0;
+    const client = makeClient(
+      {
+        getBlockNumber: async () => {
+          calls++;
+          throw new Error("black hole");
+        },
+      },
+      { maxRetries: 8 },
+    );
+    await expect(client.getBlockNumber()).rejects.toThrow("black hole");
+    expect(calls).toBe(2);
+  });
 });
 
 describe("HttpChainClient unpaced mode (maxRps: 0)", () => {

@@ -789,8 +789,18 @@ export interface TreasuryMetrics {
 
 /** The complete snapshot returned by `GET /metrics.json`. */
 export interface MetricsSnapshot {
-  /** When this snapshot was taken (unix ms). */
+  /** When this snapshot was BUILT (unix ms) — not when it was served. */
   timestamp: number;
+  /**
+   * Serve-time stamps, added at the cache return site (MetricsService.snapshot),
+   * never at build. The 2026-08-20 lesson: the stale-while-revalidate cache
+   * served a frozen snapshot for 17.8h while dashboards read green — the cache
+   * must confess its own age, because every surface downstream trusts it.
+   */
+  snapshotAgeMs?: number;
+  /** True when the served copy is older than the staleness budget (a critical
+   * "snapshot is STALE" alert is injected into `health` alongside this). */
+  stale?: boolean;
   health: HealthSummary;
   config: ConfigSummary;
   market: MarketMetrics;

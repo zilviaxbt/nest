@@ -174,7 +174,15 @@ export class HttpChainClient implements IChainClient {
       if (fresh) return this.headPromise;
     }
 
-    const fetch = this.withRetry("getBlockNumber", () => this.provider.getBlockNumber());
+    // Fail-fast budget (at most 1 retry, never above the configured ceiling):
+    // see withRetry's doc — the head fetch re-fires every poll tick, so giving
+    // up in ~60s worst-case beats freezing every coalesced caller for the full
+    // gauntlet.
+    const fetch = this.withRetry(
+      "getBlockNumber",
+      () => this.provider.getBlockNumber(),
+      Math.min(1, this.maxRetries),
+    );
     this.headPromise = fetch;
     this.headResolvedAt = undefined;
     fetch.then(
@@ -363,11 +371,21 @@ export class HttpChainClient implements IChainClient {
    * Run an async RPC op through the concurrency limiter with bounded backoff.
    * HTTP 429 responses get a longer, dedicated cooldown so we respect the
    * endpoint's rate limit instead of hammering it.
+   *
+   * `maxRetries` overrides the instance budget for latency-critical calls.
+   * The head fetch uses 1: it re-fires every poll tick anyway, and its promise
+   * is COALESCED — with the full budget (8 retries × 30s timeout + exponential
+   * backoff ≈ 7–11 min) one black-holed head request parked every subsystem in
+   * the process at 0% CPU for the duration (2026-08-21 box wedge post-mortem).
    */
-  private async withRetry<T>(label: string, op: () => Promise<T>): Promise<T> {
+  private async withRetry<T>(
+    label: string,
+    op: () => Promise<T>,
+    maxRetries: number = this.maxRetries,
+  ): Promise<T> {
     const startedAt = Date.now();
     let lastErr: unknown;
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       // Pace first: every request (including retries) takes an evenly-spaced
       // slot so concurrent callers never burst past the endpoint's rate limit.
       // Unpaced mode (maxRps 0, self-hosted node) skips the slot entirely.
@@ -391,7 +409,7 @@ export class HttpChainClient implements IChainClient {
       // probe for a feature (e.g. V2 getReserves vs V3 slot0) resolve instantly.
       if (isDeterministicRevert(lastErr)) break;
 
-      if (attempt === this.maxRetries) break;
+      if (attempt === maxRetries) break;
       const rateLimited = isRateLimit(lastErr);
       if (rateLimited) this.metrics?.recordRpcRateLimit(label);
       const delay = rateLimited ? this.rateLimitDelayMs : this.retryDelayMs * 2 ** attempt;

@@ -105,6 +105,16 @@ const COUNT_TIMEOUT_MS = 2_000;
  * slowly; a minute of staleness is invisible on an ops chart.
  */
 const COUNT_CACHE_MS = 60_000;
+/**
+ * Snapshot-staleness policy (2026-08-20 incident: a dead builder let the
+ * stale-while-revalidate cache serve a frozen snapshot for 17.8 hours while
+ * every dashboard read green). STALE: the age past which a served copy carries
+ * a critical alert and demoted health. WEDGE: an in-flight build older than
+ * this is presumed hung and abandoned so the next poll can start a fresh one —
+ * without it, one unbounded await inside buildSnapshot blocks rebuilds forever.
+ */
+const SNAPSHOT_STALE_MS = 90_000;
+const SNAPSHOT_WEDGE_MS = 120_000;
 
 /**
  * Assembles the full {@link MetricsSnapshot} from every source: the system
@@ -117,6 +127,8 @@ export class MetricsService {
   private cachedHeadAt = 0;
   /** Coalesce overlapping dashboard polls so COUNT(*) storms can't wedge the pool. */
   private snapshotInflight: Promise<MetricsSnapshot> | null = null;
+  /** When the in-flight build started — the wedge watchdog's clock. */
+  private snapshotInflightStartedAt = 0;
   /** Last successful snapshot — served immediately while a rebuild is in flight. */
   private lastSnapshot: MetricsSnapshot | null = null;
   /** Cheap cold-start payload while the first full snapshot is still building. */
@@ -163,8 +175,22 @@ export class MetricsService {
   }
 
   public async snapshot(): Promise<MetricsSnapshot> {
+    // Wedge watchdog: a build that never settles would otherwise hold the
+    // inflight guard forever and freeze the cache at its last success — the
+    // exact 2026-08-20 masking. Abandon it; if the orphan ever settles, its
+    // finally() sees it is no longer current and leaves the new state alone.
+    if (
+      this.snapshotInflight &&
+      Date.now() - this.snapshotInflightStartedAt > SNAPSHOT_WEDGE_MS
+    ) {
+      this.logger.warn("Metrics snapshot build presumed wedged — abandoning it", {
+        inflightMs: Date.now() - this.snapshotInflightStartedAt,
+      });
+      this.snapshotInflight = null;
+    }
     if (!this.snapshotInflight) {
-      this.snapshotInflight = this.buildSnapshot()
+      this.snapshotInflightStartedAt = Date.now();
+      const inflight: Promise<MetricsSnapshot> = this.buildSnapshot()
         .then((snap) => {
           this.lastSnapshot = snap;
           this.bootstrapSnapshot = null;
@@ -178,11 +204,13 @@ export class MetricsService {
           throw err;
         })
         .finally(() => {
-          this.snapshotInflight = null;
+          if (this.snapshotInflight === inflight) this.snapshotInflight = null;
         });
+      this.snapshotInflight = inflight;
     }
-    // Prefer stale-while-revalidate so the dashboard isn't stuck on "connecting…".
-    if (this.lastSnapshot) return this.lastSnapshot;
+    // Prefer stale-while-revalidate so the dashboard isn't stuck on "connecting…"
+    // — but the served copy must confess its age (see withServeAge).
+    if (this.lastSnapshot) return this.withServeAge(this.lastSnapshot);
 
     // Cold start: never block Nest Ops on unbounded COUNT(*) under PG write load.
     const raced = await Promise.race([
@@ -197,6 +225,36 @@ export class MetricsService {
       this.bootstrapSnapshot = await this.buildBootstrapSnapshot();
     }
     return this.bootstrapSnapshot;
+  }
+
+  /**
+   * Stamp a served (cached) snapshot with its age; past the staleness budget,
+   * inject a loud critical alert and demote health. Shallow copies only —
+   * mutating `lastSnapshot.health.alerts` in place would stack a duplicate
+   * alert on every 3s poll. Fresh copies still carry `snapshotAgeMs` so
+   * clients can key liveness off DATA age instead of their own clocks.
+   */
+  private withServeAge(snap: MetricsSnapshot): MetricsSnapshot {
+    const ageMs = Date.now() - snap.timestamp;
+    if (ageMs < SNAPSHOT_STALE_MS) {
+      return { ...snap, snapshotAgeMs: ageMs, stale: false };
+    }
+    const health: HealthSummary = {
+      ...snap.health,
+      status: "unhealthy",
+      score: Math.min(snap.health.score, 50),
+      alerts: [
+        {
+          level: "critical",
+          component: "monitor",
+          message:
+            `Metrics snapshot is STALE — dashboards are showing data from ` +
+            `${Math.max(1, Math.round(ageMs / 60_000))}m ago (snapshot builder dead or wedged)`,
+        },
+        ...snap.health.alerts,
+      ],
+    };
+    return { ...snap, health, snapshotAgeMs: ageMs, stale: true };
   }
 
   /**

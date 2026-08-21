@@ -194,6 +194,22 @@ describe("CandleRollupService fold", () => {
     await service.applyMany([]);
     expect(calls).toHaveLength(0);
   });
+
+  it("skips zero and negative USD prices — a $0 print must never own a candle low", async () => {
+    // 0 is finite, so the finiteness check alone lets a malformed swap (zero
+    // WETH-side raw amount → priceUsd 0) through, and the monotonic MIN would
+    // pin the bucket's low at 0 forever (2026-08-21 wick post-mortem). A
+    // priced swap in the same bucket keeps its honest shape.
+    const { calls, service } = capture();
+    await service.applyMany([
+      swap({ block: 100, priceUsd: 4, amountUsd: 25 }),
+      swap({ block: 101, id: "101-0", priceUsd: 0, amountUsd: 10 }),
+      swap({ block: 102, id: "102-0", priceUsd: -1, amountUsd: 10 }),
+    ]);
+    const [minute] = deltasFor(calls, 60);
+    expect([minute.open, minute.high, minute.low, minute.close]).toEqual([4, 4, 4, 4]);
+    expect(minute.volume).toBe(25);
+  });
 });
 
 describe("CandleRollupService against the SQLite backend", () => {

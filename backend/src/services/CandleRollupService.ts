@@ -57,8 +57,11 @@ export class CandleRollupService {
 
     for (const swap of swaps) {
       // USD only — NEVER fall back to the native-ratio `price` (see above).
+      // price <= 0 is excluded too: 0 is finite, and a malformed swap (zero
+      // WETH-side raw amount) valuing to $0 would drag a candle's monotonic
+      // MIN low to zero forever — the 2026-08-21 chart-wick post-mortem.
       const price = swap.priceUsd;
-      if (price == null || !Number.isFinite(price)) continue;
+      if (price == null || !Number.isFinite(price) || price <= 0) continue;
 
       // USD only — NEVER fall back to amountNative (unit mixing, see above).
       const volume = swap.amountUsd ?? 0;
