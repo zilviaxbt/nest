@@ -26,7 +26,6 @@ import {
   StatCard,
   TokenImg,
 } from "@/components/launches/LaunchCard";
-import { LaunchSpotlight } from "@/components/launches/LaunchSpotlight";
 import {
   formatEth,
   graduationProgress,
@@ -429,8 +428,7 @@ export function LaunchpadsClient() {
         </section>
       ) : (
         <>
-          {/* ─── Hottest — spotlight strip (auto-advancing, hover steals) over
-               the remaining ranks as the familiar card grid ─── */}
+          {/* ─── Hottest — card grid, sort labeled ─── */}
           {hottest.list.length > 0 && (
             <section>
               <div className="mb-2 flex items-center justify-between">
@@ -439,26 +437,17 @@ export function LaunchpadsClient() {
                   <span className="text-[9px] text-muted-foreground/40">{hottest.sortLabel}</span>
                 </div>
               </div>
-              <LaunchSpotlight
-                items={hottest.list.slice(0, 7).map((launch) => ({
-                  launch,
-                  pad: padChipForLaunch(launch, pads),
-                }))}
-                images={images}
-              />
-              {hottest.list.length > 7 && (
-                <div className="mt-2 grid grid-cols-4 gap-2 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8">
-                  {hottest.list.slice(7, 16).map((launch, i) => (
-                    <LaunchCard
-                      key={launchAssetId(launch) ?? i + 7}
-                      launch={launch}
-                      images={images}
-                      rank={i + 8}
-                      pad={padChipForLaunch(launch, pads)}
-                    />
-                  ))}
-                </div>
-              )}
+              <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8">
+                {hottest.list.slice(0, 16).map((launch, i) => (
+                  <LaunchCard
+                    key={launchAssetId(launch) ?? i}
+                    launch={launch}
+                    images={images}
+                    rank={i + 1}
+                    pad={padChipForLaunch(launch, pads)}
+                  />
+                ))}
+              </div>
             </section>
           )}
 

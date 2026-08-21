@@ -13,6 +13,7 @@ import {
 } from "@/lib/format";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
+import { HotPairsFan } from "./HotPairsFan";
 import { useTokenImages } from "@/lib/token-image-cache";
 import type { Pool } from "@/lib/types";
 
@@ -246,7 +247,12 @@ export function HotPairsSection({ hideHeader = false }: { hideHeader?: boolean }
           </Link>
         </div>
       )}
-      <div className="flex min-w-0 gap-2 overflow-x-auto py-6 -my-5 px-2 -mx-2 scrollbar-none">
+      {/* lg+: the fanned-hand carousel (owner reference); below lg the
+          familiar horizontal strip remains — the fan needs stage width. */}
+      <div className="hidden lg:block">
+        <HotPairsFan pairs={hottest} />
+      </div>
+      <div className="flex min-w-0 gap-2 overflow-x-auto py-6 -my-5 px-2 -mx-2 scrollbar-none lg:hidden">
         {hottest.map((pair, i) => (
           <div key={pair.key} className="flex-shrink-0 w-[100px] sm:w-[110px]">
             <HotPairCard pair={pair} rank={i + 1} />

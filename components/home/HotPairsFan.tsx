@@ -1,0 +1,231 @@
+"use client";
+
+/**
+ * HotPairsFan — the fanned-hand card carousel (owner reference, 2026-08-21).
+ *
+ * A symmetric arc of trading-card-style pair cards with ONE focus slot at
+ * dead center. Cards never collapse or change width — focus is a TRANSFORM:
+ * the focused card sits upright, scaled up, lifted above the arc, front-most,
+ * and haloed; every other card recedes behind its inner neighbor as a
+ * function of signed distance d from the focused index:
+ *
+ *   translateX(d·pitch)  translateY(|d|·drop − lift·[d=0])
+ *   rotate(d·anglePerStep)  scale(1 − |d|·scaleStep)  z(60 − |d|)
+ *   dim overlay opacity |d|·dimStep
+ *
+ * Focus auto-advances every few seconds; hovering ANY card pulls it into the
+ * center (rotating the whole fan's states) and holds the cycle; leaving the
+ * stage resumes it; hidden tabs pause it. Cards stay real links.
+ *
+ * MOTION-LAW EXCEPTION (deliberate, owner-directed): this organism uses
+ * transforms and a gold focus halo — both otherwise outside the Aurora
+ * grammar — because the owner's reference explicitly specifies them. The
+ * exception is scoped to this component; `motion-reduce` drops transitions
+ * so state changes snap.
+ */
+
+import { useEffect, useRef, useState } from "react";
+import Image from "next/image";
+import Link from "next/link";
+import {
+  formatPercentCompact,
+  formatUsdCompact,
+  formatUsdPriceShort,
+  tokenAccentTriple,
+  tokenAvatarLetter,
+} from "@/lib/format";
+import type { CSSProperties } from "react";
+
+export interface FanPair {
+  key: string;
+  href: string;
+  symbol: string;
+  quote: string;
+  image: string | null;
+  volume24h: number;
+  change24h: number | null;
+  priceUsd: number | null;
+}
+
+/* Geometry lifted from the reference (225x391 focus card, ~94px pitch,
+ * 13px/step drop, ~30px lift, ~1.6°/step lean, ~4.5%/step shrink). */
+const CARD_W = 208;
+const CARD_H = 356;
+const PITCH = 92;
+const DROP = 13;
+const LIFT = 28;
+const ANGLE = 1.6;
+const SCALE_STEP = 0.045;
+const DIM_STEP = 0.14;
+const ADVANCE_MS = 4000;
+
+export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [sideCount, setSideCount] = useState(4);
+  const [focus, setFocus] = useState(0);
+  const [held, setHeld] = useState(false);
+
+  // Fit the fan to the stage: how many side cards fit each side of center.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      setSideCount(Math.max(2, Math.min(5, Math.floor((w - CARD_W) / (2 * PITCH)))));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const count = Math.min(pairs.length, sideCount * 2 + 1);
+  const shown = pairs.slice(0, count);
+
+  useEffect(() => {
+    if (count <= 1) return;
+    const id = setInterval(() => {
+      if (!held && !document.hidden) setFocus((f) => (f + 1) % count);
+    }, ADVANCE_MS);
+    return () => clearInterval(id);
+  }, [count, held]);
+
+  useEffect(() => {
+    if (focus >= count && count > 0) setFocus(0);
+  }, [focus, count]);
+
+  if (shown.length === 0) return null;
+
+  return (
+    <div
+      ref={stageRef}
+      role="region"
+      aria-roledescription="carousel"
+      aria-label="Hottest pairs fan"
+      className="relative w-full overflow-hidden"
+      style={{ height: CARD_H + LIFT + DROP * sideCount + 24 }}
+      onPointerEnter={() => setHeld(true)}
+      onPointerLeave={() => setHeld(false)}
+      onFocusCapture={() => setHeld(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setHeld(false);
+      }}
+    >
+      {shown.map((pair, i) => {
+        // Signed distance from focus along the ring's SHORT way, so the fan
+        // stays a symmetric hand instead of a linear strip with a seam.
+        let d = i - focus;
+        if (d > count / 2) d -= count;
+        if (d < -count / 2) d += count;
+        const abs = Math.abs(d);
+        const hidden = abs > sideCount;
+        const focused = d === 0;
+        return (
+          <Link
+            key={pair.key}
+            href={pair.href}
+            aria-current={focused || undefined}
+            aria-label={`${pair.symbol}/${pair.quote}${focused ? " — focused" : ""}`}
+            onPointerEnter={() => setFocus(i)}
+            onFocus={() => setFocus(i)}
+            className={`absolute left-1/2 top-3 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-500 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+              focused ? "border-gold/70" : "border-border"
+            }`}
+            style={{
+              width: CARD_W,
+              height: CARD_H,
+              zIndex: 60 - abs,
+              opacity: hidden ? 0 : 1,
+              pointerEvents: hidden ? "none" : "auto",
+              transform: `translateX(calc(-50% + ${d * PITCH}px)) translateY(${
+                focused ? -LIFT : abs * DROP
+              }px) rotate(${d * ANGLE}deg) scale(${1 - abs * SCALE_STEP})`,
+              transformOrigin: "50% 120%",
+              boxShadow: focused
+                ? "0 0 24px 2px hsl(var(--gold) / 0.35), 0 0 64px 10px hsl(var(--gold) / 0.12)"
+                : "none",
+            }}
+          >
+            {/* Header band — ticker + quote left, price right. */}
+            <div className="flex items-start justify-between gap-2 border-b border-border/60 bg-background/80 px-2.5 py-2">
+              <span className="min-w-0">
+                <span className="block truncate text-[13px] font-bold leading-tight text-foreground">
+                  ${pair.symbol}
+                </span>
+                <span className="block truncate font-mono text-[8px] text-muted-foreground">
+                  /{pair.quote}
+                </span>
+              </span>
+              <span className="shrink-0 text-right">
+                <span className="num block text-[12px] font-semibold leading-tight text-foreground">
+                  {pair.priceUsd != null ? formatUsdPriceShort(pair.priceUsd) : "—"}
+                </span>
+                {pair.change24h != null && (
+                  <span
+                    className={`num block text-[9px] font-semibold ${
+                      pair.change24h > 0
+                        ? "text-positive-text"
+                        : pair.change24h < 0
+                          ? "text-negative-text"
+                          : "text-muted-foreground"
+                    }`}
+                  >
+                    {formatPercentCompact(pair.change24h, { decimals: 1 })}
+                  </span>
+                )}
+              </span>
+            </div>
+
+            {/* Contained image window — inset with its own hairline, per the
+                reference's trading-card framing (not full-bleed). */}
+            <div className="p-2">
+              <div className="relative aspect-square w-full overflow-hidden rounded-lg border border-border/60 bg-background/40">
+                {pair.image ? (
+                  <Image
+                    src={pair.image}
+                    alt=""
+                    fill
+                    unoptimized
+                    sizes="220px"
+                    className="object-cover"
+                  />
+                ) : (
+                  <div
+                    className="absolute inset-0 flex items-center justify-center bg-token-accent/15"
+                    style={{ "--token-accent": tokenAccentTriple(pair.symbol) } as CSSProperties}
+                  >
+                    <span className="text-token-accent text-3xl font-bold">
+                      {tokenAvatarLetter(pair.symbol)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Stat strip — volume left, rank-agnostic. */}
+            <div className="flex items-end justify-between px-2.5 pb-2">
+              <span>
+                <span className="block font-mono text-[7px] uppercase tracking-wider text-muted-foreground">
+                  Vol 24h
+                </span>
+                <span className="num block text-[12px] font-semibold text-foreground">
+                  {formatUsdCompact(pair.volume24h)}
+                </span>
+              </span>
+              <span className="font-mono text-[7px] uppercase tracking-wider text-muted-foreground/60">
+                {pair.quote} pool
+              </span>
+            </div>
+
+            {/* Recession dim — deeper with distance from the focus slot. */}
+            <span
+              aria-hidden
+              className="pointer-events-none absolute inset-0 bg-background transition-opacity duration-500 motion-reduce:transition-none"
+              style={{ opacity: Math.min(0.55, abs * DIM_STEP) }}
+            />
+          </Link>
+        );
+      })}
+    </div>
+  );
+}
