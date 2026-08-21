@@ -2,7 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
-import { MobileTabBar, Sidebar } from "@/components/layout/Sidebar";
+import { MobileNavDrawer, MobileTabBar, Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
 import { TrendingBanner } from "@/components/layout/TrendingBanner";
 import { Toaster } from "@/components/ui/Toaster";
@@ -41,6 +41,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </main>
       </div>
       <MobileTabBar />
+      <MobileNavDrawer />
       {/* Alerts evaluate on the BACKEND now (they must fire with the tab
           closed), so nothing loops here — the header bell polls the count and
           the Alerts Center reads the book. One Toaster for the whole shell. */}

@@ -3,9 +3,9 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { NestWordmark } from "@/components/brand/NestWordmark";
 import { NAV_ZONES, SYSTEM_ZONE, type NavItem, type NavZone } from "@/lib/nav-zones";
-import { PALETTE_OPEN_EVENT } from "@/components/palette/palette-data";
 
 /**
  * The shell's navigation (docs/AURORA.md → "Navigation shell").
@@ -19,10 +19,12 @@ import { PALETTE_OPEN_EVENT } from "@/components/palette/palette-data";
  * foreground — the platform's one emphasis gesture, never a filled pill.
  * Rail / hover-expand / persisted pin behavior is unchanged.
  *
- * Mobile (<sm): the sidebar is hidden (as before — no drawer existed) and
- * MobileTabBar takes over: 5 tabs on a solid bar with safe-area padding,
- * ≥44px hit areas, Swap as the system's single round CTA (center), and
- * More opening the Command Palette.
+ * Mobile (<md): MobileTabBar carries the five flagships — Screener ·
+ * My Nest · Swap (the system's one round CTA) · Explorer · Wallet
+ * (Nestfolio; owner ruling 2026-08-21, replacing More) — and the FULL zone
+ * nav rides MobileNavDrawer, slid out by a bookmark-style handle on the left
+ * edge. Search/commands keep their mobile door via the header's palette
+ * trigger (which is all the old More tab opened).
  */
 
 function NavIcon({ icon }: { icon: string }) {
@@ -542,11 +544,14 @@ function MobileTab({
 }
 
 /**
- * <sm fixed bottom bar: Screener · My Nest · Swap (center — the system's one
- * round CTA, 44px rounded-full border-primary/50 outline) · Explorer · More (opens the
- * Command Palette). Solid ground, safe-area padding, every hit area ≥44px
- * (each cell is ~20vw × 56px). Active tab = the heat edge rotated to the top
- * edge + text-foreground. Hidden ≥sm — the sidebar owns navigation there.
+ * <md fixed bottom bar: Screener · My Nest · Swap (center — the system's one
+ * round CTA, 44px rounded-full border-primary/50 outline) · Explorer · Wallet
+ * (Nestfolio — owner ruling 2026-08-21: a destination beats a menu; the old
+ * More slot only opened the palette, which the header still does). Solid
+ * ground, safe-area padding, every hit area ≥44px (each cell is ~20vw ×
+ * 56px). Active tab = the heat edge rotated to the top edge +
+ * text-foreground. Hidden ≥md — the sidebar owns navigation there. The full
+ * zone nav is MobileNavDrawer's job (the left-edge handle).
  */
 export function MobileTabBar() {
   const pathname = usePathname();
@@ -574,17 +579,118 @@ export function MobileTabBar() {
           </span>
         </Link>
         <MobileTab href="/explorer" label="Explorer" icon="explorer" active={isActive("/explorer")} />
-        <button
-          type="button"
-          onClick={() => window.dispatchEvent(new Event(PALETTE_OPEN_EVENT))}
-          aria-label="More — search and commands"
-          aria-haspopup="dialog"
-          className="flex flex-col items-center justify-center gap-1 text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
-        >
-          <NavIcon icon="more" />
-          <span className="text-[10px] font-medium leading-none">More</span>
-        </button>
+        <MobileTab href="/wallet" label="Wallet" icon="wallet" active={isActive("/wallet")} />
       </div>
     </nav>
+  );
+}
+
+/* ── Mobile nav drawer (owner ruling 2026-08-21) ────────────────── */
+
+/**
+ * The full zone navigation on mobile, opened by a bookmark-style handle on
+ * the left edge (owner: "a little bookmark tab … would work better than the
+ * More button"). The panel is the sidebar's zone stack VERBATIM — same
+ * registry, same rows, same heat-edge active grammar, on the sidebar ground —
+ * so every route (Trending, NFT, Favorites, Alerts…) is finally reachable on
+ * mobile without the palette. Radix Dialog supplies overlay, focus trap,
+ * Escape and scroll lock; this file only supplies the surface.
+ */
+export function MobileNavDrawer() {
+  const pathname = usePathname();
+  const [open, setOpen] = useState(false);
+
+  // Navigating closes the drawer (covers every Link tap that changes route).
+  useEffect(() => {
+    setOpen(false);
+  }, [pathname]);
+
+  // Growing past md must ALSO close it: the panel is md:hidden, but Radix's
+  // body scroll lock is not — an open-but-invisible drawer would freeze the
+  // desktop page behind nothing.
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px)");
+    const onChange = () => {
+      if (mq.matches) setOpen(false);
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const isActive = (href: string) =>
+    pathname === href || pathname.startsWith(`${href}/`);
+
+  return (
+    <DialogPrimitive.Root open={open} onOpenChange={setOpen}>
+      <DialogPrimitive.Trigger asChild>
+        <button
+          type="button"
+          aria-label="Open navigation panel"
+          className="fixed left-0 top-1/2 z-30 flex h-16 w-7 -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-btn/50 bg-[hsl(var(--sidebar))] text-btn-ink transition-colors duration-150 hover:border-btn hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:hidden after:absolute after:-inset-y-2 after:left-0 after:-right-3"
+        >
+          {/* 28px visible tab; the ::after pad grows the touch target to
+              ~44px without widening the bookmark. */}
+          <ChevronsIcon direction="right" />
+        </button>
+      </DialogPrimitive.Trigger>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm md:hidden motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0" />
+        <DialogPrimitive.Content
+          aria-describedby={undefined}
+          className="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col gap-1 overflow-y-auto border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] scrollbar-none focus:outline-none md:hidden motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:slide-in-from-left motion-safe:data-[state=open]:duration-200 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:slide-out-to-left motion-safe:data-[state=closed]:duration-200"
+        >
+          <DialogPrimitive.Title className="sr-only">Navigation</DialogPrimitive.Title>
+          <div className="flex shrink-0 items-center justify-between pr-2">
+            <RailBrand expanded />
+            <DialogPrimitive.Close asChild>
+              <button
+                type="button"
+                aria-label="Close navigation panel"
+                className="flex h-8 w-8 items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                <ChevronsIcon direction="left" />
+              </button>
+            </DialogPrimitive.Close>
+          </div>
+          {/* Same-route taps never change pathname, so the route-change close
+              misses them; delegation catches every link. */}
+          <div
+            className="flex flex-1 flex-col gap-1"
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest("a")) setOpen(false);
+            }}
+          >
+            {NAV_ZONES.map((zone) => (
+              <div key={zone.id} className="flex shrink-0 flex-col gap-1">
+                <ZoneHeader title={zone.title} expanded />
+                {zone.items.map((item) => (
+                  <SidebarLink
+                    key={item.href}
+                    item={item}
+                    zone={zone}
+                    expanded
+                    active={isActive(item.href)}
+                  />
+                ))}
+              </div>
+            ))}
+            {/* SYSTEM pins to the bottom when the list is short, flows when
+                it scrolls — same contract as the desktop rail. */}
+            <div className="mt-auto flex shrink-0 flex-col gap-1 pt-2">
+              <ZoneHeader title={SYSTEM_ZONE.title} expanded />
+              {SYSTEM_ZONE.items.map((item) => (
+                <SidebarLink
+                  key={item.href}
+                  item={item}
+                  zone={SYSTEM_ZONE}
+                  expanded
+                  active={isActive(item.href)}
+                />
+              ))}
+            </div>
+          </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }

@@ -1,5 +1,6 @@
 "use client";
 
+import { createPortal } from "react-dom";
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import type { CSSProperties } from "react";
 import dynamic from "next/dynamic";
@@ -238,6 +239,15 @@ export function PairDetailClient({
   const [loadingCandles, setLoadingCandles] = useState(true);
   const [loadingTrades, setLoadingTrades] = useState(true);
   const [chartHeight, setChartHeight] = useState(stacked ? 300 : compact ? 400 : 800);
+  // Fullscreen chart takeover (owner ask, mobile-first but available
+  // everywhere): a CSS overlay portaled to <body>, NOT the Fullscreen API --
+  // iOS Safari does not allow element fullscreen, and .page-enter's
+  // fill-mode:both keeps a transform on the page wrapper forever, which makes
+  // the wrapper the containing block for ANY fixed descendant. The portal is
+  // load-bearing, not a nicety.
+  const [chartFull, setChartFull] = useState(false);
+  const [chartFullH, setChartFullH] = useState(480);
+  const chartFullBodyRef = useRef<HTMLDivElement | null>(null);
   const [change24h, setChange24h] = useState<number | null>(null);
   const [bottomTab, setBottomTab] = useState<"swaps" | "traders" | "holders" | "nests">("swaps");
   const [topTraders, setTopTraders] = useState<
@@ -300,6 +310,30 @@ export function PairDetailClient({
   const infoColRef = useRef<HTMLDivElement>(null);
   const chartHeightRef = useRef(chartHeight);
   chartHeightRef.current = chartHeight;
+
+  // While fullscreen: size the canvas to the measured body (rotation-proof --
+  // resize fires on orientation change), close on Escape, freeze page scroll.
+  useEffect(() => {
+    if (!chartFull) return;
+    const measure = () => {
+      const el = chartFullBodyRef.current;
+      if (el) setChartFullH(Math.max(160, el.clientHeight - 8));
+    };
+    const raf = requestAnimationFrame(measure);
+    window.addEventListener("resize", measure);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setChartFull(false);
+    };
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", measure);
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [chartFull]);
   useEffect(() => {
     const handle = hDragRef.current;
     if (!handle) return;
@@ -1008,10 +1042,16 @@ export function PairDetailClient({
           } ${compact ? "min-h-0" : ""}`}
           style={stacked ? undefined : { flex: overviewHidden ? "1 1 0%" : compact ? "0 0 75%" : "1 1 0%" }}
         >
+          {(() => {
+            const chartCard = (
           <div
-            className={`flex-1 min-w-0 rounded-lg border border-border bg-card ${
-              compact ? "flex min-h-0 flex-col overflow-hidden" : ""
-            }`}
+            className={
+              chartFull
+                ? "fixed inset-0 z-[120] flex flex-col bg-card pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
+                : `flex-1 min-w-0 rounded-lg border border-border bg-card ${
+                    compact ? "flex min-h-0 flex-col overflow-hidden" : ""
+                  }`
+            }
           >
             <div className="flex shrink-0 items-center justify-between px-3 py-1.5 border-b border-border">
               <span className="terminal-title">Price chart</span>
@@ -1036,6 +1076,37 @@ export function PairDetailClient({
                     </button>
                   ))}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!chartFull) setChartFullH(Math.max(320, window.innerHeight - 96));
+                    setChartFull((v) => !v);
+                  }}
+                  title={chartFull ? "Exit full screen" : "Full screen"}
+                  aria-label={chartFull ? "Exit full screen" : "Full screen chart"}
+                  aria-pressed={chartFull}
+                  className={`rgl-no-drag ml-1 inline-flex items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                    compact ? "h-6 w-6" : "h-7 w-7"
+                  }`}
+                >
+                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    {chartFull ? (
+                      <>
+                        <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+                        <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+                        <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+                        <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+                      </>
+                    ) : (
+                      <>
+                        <path d="M15 3h6v6" />
+                        <path d="M9 21H3v-6" />
+                        <path d="M21 3l-7 7" />
+                        <path d="M3 21l7-7" />
+                      </>
+                    )}
+                  </svg>
+                </button>
                 {canToggleOverview ? (
                   <button
                     type="button"
@@ -1084,14 +1155,15 @@ export function PairDetailClient({
                 ) : null}
               </div>
             </div>
-            <div className="p-1 shrink-0">
+            <div ref={chartFullBodyRef} className={chartFull ? "min-h-0 flex-1 p-1" : "p-1 shrink-0"}>
               {loadingCandles ? (
-                <div className="skeleton rounded" style={{ height: chartHeight }} />
+                <div className="skeleton rounded" style={{ height: chartFull ? chartFullH : chartHeight }} />
               ) : (
                 <PriceChart
                   data={reversed ? invertCandles(candles) : candles}
-                  height={chartHeight}
-                  onHeightChange={setChartHeight}
+                  height={chartFull ? chartFullH : chartHeight}
+                  bare={chartFull}
+                  onHeightChange={chartFull ? undefined : setChartHeight}
                   onNeedOlder={loadOlderCandles}
                   /* OWNER RULING (2026-08-21): the last-price line leaves the
                      token-accent system and speaks the THEME accent instead.
@@ -1183,6 +1255,9 @@ export function PairDetailClient({
               </div>
             ) : null}
           </div>
+            );
+            return chartFull ? createPortal(chartCard, document.body) : chartCard;
+          })()}
           {/* Horizontal drag handle (not shown when stacked) */}
           <div
             ref={hDragRef}
