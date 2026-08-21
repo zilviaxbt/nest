@@ -16,24 +16,34 @@ import { z } from "zod";
 
 // -------------------------------- conditions ---------------------------------
 
-/** v1 condition keys, in build order (spec §5). */
+/** Condition keys, in build order (spec §5 + §launch-alerts). */
 export const ALERT_CONDITIONS = [
   "WALLET_ANY_TX",
   "TOKEN_WHALE_TRADE",
   "TOKEN_PRICE_CROSS",
   "TOKEN_PCT_MOVE",
   "TOKEN_VOLUME",
+  "LAUNCH_NAME_MATCH",
+  "LAUNCH_BY_DEPLOYER",
 ] as const;
 
 export type AlertConditionKey = (typeof ALERT_CONDITIONS)[number];
 
+/** A target type a condition can declare. */
+export type AlertConditionTargetType = "WALLET" | "TOKEN" | "GLOBAL";
+
 /** What each condition watches — drives target validation and the UI picker. */
-export const ALERT_CONDITION_TARGET_TYPE: Record<AlertConditionKey, "WALLET" | "TOKEN"> = {
+export const ALERT_CONDITION_TARGET_TYPE: Record<AlertConditionKey, AlertConditionTargetType> = {
   WALLET_ANY_TX: "WALLET",
   TOKEN_WHALE_TRADE: "TOKEN",
   TOKEN_PRICE_CROSS: "TOKEN",
   TOKEN_PCT_MOVE: "TOKEN",
   TOKEN_VOLUME: "TOKEN",
+  // Name-kind launch rules watch EVERY launch (matched in memory server-side),
+  // so they are GLOBAL — target '' in storage. Deployer-kind rules watch a
+  // wallet, riding the same batched target probe as WALLET_ANY_TX.
+  LAUNCH_NAME_MATCH: "GLOBAL",
+  LAUNCH_BY_DEPLOYER: "WALLET",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The backend clamps the FLOOR. */
@@ -168,10 +178,45 @@ export const tokenVolumeParamsSchema = z
   })
   .strict();
 
+/**
+ * Ceiling for a LAUNCH_NAME_MATCH pattern, applied to the RAW string (the
+ * .max() below runs before the trim transform — the backend mirror checks the
+ * raw length for exactly that parity).
+ */
+export const ALERT_LAUNCH_PATTERN_MAX_LEN = 64;
+
+/**
+ * LAUNCH_NAME_MATCH — "new launch whose token name/symbol contains <text>".
+ * SAFETY (non-negotiable, mirrored in backend/src/alerts/params.ts): the
+ * pattern is a case-insensitive SUBSTRING ONLY — no regex, no glob — capped at
+ * {@link ALERT_LAUNCH_PATTERN_MAX_LEN} and never empty/whitespace-only (an
+ * empty pattern would match every launch on chain). Stored trimmed.
+ */
+export const launchNameMatchParamsSchema = z
+  .object({
+    pattern: z
+      .string()
+      .max(ALERT_LAUNCH_PATTERN_MAX_LEN)
+      .refine((value) => value.trim().length > 0, "must not be empty")
+      .transform((value) => value.trim()),
+    /**
+     * Which metadata field the substring may hit. `.default()` fires on
+     * undefined ONLY — `matchOn: null` is a refusal, and the backend mirror
+     * checks `=== undefined` for the same reason (parity fixtures both sides).
+     */
+    matchOn: z.enum(["name", "symbol", "both"]).default("both"),
+  })
+  .strict();
+
+/** LAUNCH_BY_DEPLOYER takes no parameters — the deployer wallet is the TARGET. */
+export const launchByDeployerParamsSchema = z.object({}).strict();
+
 export type TokenWhaleTradeParams = z.infer<typeof tokenWhaleTradeParamsSchema>;
 export type TokenPriceCrossParams = z.infer<typeof tokenPriceCrossParamsSchema>;
 export type TokenPctMoveParams = z.infer<typeof tokenPctMoveParamsSchema>;
 export type TokenVolumeParams = z.infer<typeof tokenVolumeParamsSchema>;
+export type LaunchNameMatchParams = z.infer<typeof launchNameMatchParamsSchema>;
+export type LaunchByDeployerParams = z.infer<typeof launchByDeployerParamsSchema>;
 
 const PARAMS_SCHEMA_BY_CONDITION: Record<AlertConditionKey, z.ZodTypeAny> = {
   WALLET_ANY_TX: walletAnyTxParamsSchema,
@@ -179,6 +224,8 @@ const PARAMS_SCHEMA_BY_CONDITION: Record<AlertConditionKey, z.ZodTypeAny> = {
   TOKEN_PRICE_CROSS: tokenPriceCrossParamsSchema,
   TOKEN_PCT_MOVE: tokenPctMoveParamsSchema,
   TOKEN_VOLUME: tokenVolumeParamsSchema,
+  LAUNCH_NAME_MATCH: launchNameMatchParamsSchema,
+  LAUNCH_BY_DEPLOYER: launchByDeployerParamsSchema,
 };
 
 export type AlertParamsResult =
@@ -202,17 +249,29 @@ export function validateAlertParams(condition: string, params: unknown): AlertPa
 }
 
 export type AlertTargetResult =
-  | { ok: true; targetType: "WALLET" | "TOKEN"; target: string }
+  | { ok: true; targetType: AlertConditionTargetType; target: string }
   | { ok: false; error: string };
 
 /**
  * Validate a rule's watched address for its condition. WALLET and TOKEN
  * conditions both require a checksum-valid address; the stored form is
- * lowercase (matching the repositories and the evaluator's probes).
+ * lowercase (matching the repositories and the evaluator's probes). GLOBAL
+ * conditions take NO target — absent/null/empty all normalize to the stored
+ * '' and anything else is a refusal, never silently dropped.
  */
 export function validateAlertTarget(condition: string, target: unknown): AlertTargetResult {
   const targetType = ALERT_CONDITION_TARGET_TYPE[condition as AlertConditionKey];
   if (!targetType) return { ok: false, error: `unknown condition: ${condition}` };
+  if (targetType === "GLOBAL") {
+    if (
+      target === undefined ||
+      target === null ||
+      (typeof target === "string" && target.trim() === "")
+    ) {
+      return { ok: true, targetType, target: "" };
+    }
+    return { ok: false, error: "target must be empty for a global condition" };
+  }
   if (typeof target !== "string" || !isChecksumAddress(target)) {
     return {
       ok: false,
@@ -233,7 +292,9 @@ export const alertRuleCreateSchema = z
   .object({
     owner: alertAddressSchema,
     condition: z.enum(ALERT_CONDITIONS),
-    target: z.string().min(1).max(64),
+    // Empty is legal structure now: GLOBAL conditions (launch name rules)
+    // carry target '' — validateAlertTarget owns which conditions may.
+    target: z.string().max(64),
     params: z.record(z.unknown()).default({}),
     /**
      * What the picker showed when the rule was made ("CASHCAT / WETH"). Sent

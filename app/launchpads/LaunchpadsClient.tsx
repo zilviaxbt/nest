@@ -15,6 +15,7 @@
 
 import { useEffect, useState, useMemo, useCallback } from "react";
 import type { Launch } from "@/lib/types";
+import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { isTokenNameTrending } from "@/lib/trending";
 import { EM_DASH, formatUsdCompact, toFiniteNumber } from "@/lib/format";
@@ -91,6 +92,8 @@ export function LaunchpadsClient() {
   const [meta, setMeta] = useState<LaunchMeta | null>(null);
   const { pads } = useLaunchpadRegistry();
   const [padFilter, setPadFilter] = useState<string | null>(null);
+  /** The header's "Create launch alert" dialog (preselects the launch-name kind). */
+  const [launchAlertOpen, setLaunchAlertOpen] = useState(false);
 
   useEffect(() => {
     fetch("/api/launches")
@@ -316,13 +319,33 @@ export function LaunchpadsClient() {
 
   return (
     <div className="space-y-6">
-      {/* ─── Header row: title + pad filter ─── */}
+      {/* ─── Header row: title + pad filter + launch-alert entry point ─── */}
       <section>
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="terminal-title text-foreground">Launchpads</h1>
           <span className="num text-[10px] text-muted-foreground/40">
             {launches.length} launches{pads.length > 0 ? ` · ${pads.length} pads` : ""}
           </span>
+          <button
+            type="button"
+            onClick={() => setLaunchAlertOpen(true)}
+            className="ml-auto inline-flex items-center gap-1.5 rounded border border-border bg-secondary/50 px-2.5 py-1 text-[10px] font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              className="h-3 w-3"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            Create launch alert
+          </button>
         </div>
         {pads.length > 0 && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -659,6 +682,15 @@ export function LaunchpadsClient() {
           </section>
         </>
       )}
+
+      {/* Launch alerts — the same dialog the pair pages host, with no pair
+          context and the launch-name kind preselected. */}
+      <CreateAlertDialog
+        open={launchAlertOpen}
+        onClose={() => setLaunchAlertOpen(false)}
+        poolName={null}
+        initialKind="launch-name"
+      />
     </div>
   );
 }

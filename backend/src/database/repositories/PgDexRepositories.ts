@@ -1892,6 +1892,14 @@ class PgLaunchRepository {
     );
     return Number(rows[0]?.c ?? 0);
   }
+  /** Launches with fromBlock <= block <= toBlock, in chain order (block ASC). */
+  async listByBlockRange(fromBlock: number, toBlock: number): Promise<Launch[]> {
+    const { rows } = await this.exec.query<LaunchRow>(
+      `SELECT * FROM launches WHERE block >= $1 AND block <= $2 ORDER BY block ASC, ts ASC`,
+      [fromBlock, toBlock],
+    );
+    return rows.map(toLaunch);
+  }
 }
 
 /**

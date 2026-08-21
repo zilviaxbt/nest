@@ -13,20 +13,26 @@ import type {
   AlertRule,
   AlertRuleState,
   AppConfig,
+  Launch,
   NewAlertNotification,
   Pair,
   StoredNativeTransfer,
   StoredTokenTransfer,
   Swap,
+  Token,
 } from "../types";
 import {
   AlertsEvaluator,
+  CONDITION_LAUNCH_BY_DEPLOYER,
+  CONDITION_LAUNCH_NAME_MATCH,
   CONDITION_TOKEN_PRICE_CROSS,
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_WALLET_ANY_TX,
   FirePipeline,
+  LAUNCH_ALERT_LAG_BLOCKS,
   META_ALERTS_HEARTBEAT,
   META_ALERTS_LAG_PREFIX,
+  META_ALERTS_LAUNCHES_BLOCK,
   META_ALERTS_NATIVE_BLOCK,
   META_ALERTS_SWAPS_BLOCK,
   META_ALERTS_TRANSFERS_BLOCK,
@@ -64,6 +70,9 @@ const TOKEN = "0xt0ken0000000000000000000000000000000000a";
 const TOKEN2 = "0xt0ken0000000000000000000000000000000000c";
 const PAIR = "0xpair00000000000000000000000000000000000b";
 const PAIR2 = "0xpair00000000000000000000000000000000000d";
+const DEPLOYER = "0xDep1000000000000000000000000000000000004";
+/** Pons' real pool factory — so registry attribution (padName) resolves. */
+const PAD_FACTORY = "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd";
 
 // -------------------------------- builders ----------------------------------
 
@@ -167,6 +176,32 @@ function nativeTransfer(
   };
 }
 
+function launchRow(over: Partial<Launch> & { block: number }): Launch {
+  return {
+    token: TOKEN,
+    deployer: DEPLOYER,
+    pool: PAIR,
+    pairToken: WNATIVE,
+    factory: PAD_FACTORY,
+    ts: 1_000,
+    txHash: `0xln${String(++txSeq).padStart(4, "0")}`,
+    initialBuyAmount: "0",
+    ...over,
+  };
+}
+
+function tokenRow(over: Partial<Token> & { address: string }): Token {
+  return {
+    symbol: "TOK",
+    name: "Token",
+    decimals: 18,
+    totalSupply: "0",
+    firstSeenBlock: 1,
+    ...over,
+    address: over.address.toLowerCase(),
+  };
+}
+
 /**
  * One token_listings row — the SNAPSHOT conditions' whole world. Note the key:
  * `address` IS the token address, the same string a TOKEN rule's target holds.
@@ -220,7 +255,10 @@ function fakeAlerts(rules: AlertRule[]) {
           .filter((r) => r.enabled && conditions.includes(r.condition))
           .sort((a, b) => a.id - b.id)
           .slice(0, limit),
-      findEnabledGlobal: async () => [],
+      findEnabledGlobal: async (conditions: string[]) =>
+        [...ruleById.values()].filter(
+          (r) => r.enabled && r.targetType === "GLOBAL" && conditions.includes(r.condition),
+        ),
     },
     ruleState: {
       get: async (ruleId: number) => states.get(ruleId),
@@ -265,6 +303,8 @@ interface HarnessOptions {
   rules?: AlertRule[];
   swaps?: Swap[];
   pairs?: Pair[];
+  launches?: Launch[];
+  tokens?: Token[];
   tokenTransfers?: StoredTokenTransfer[];
   nativeTransfers?: StoredNativeTransfer[];
   listings?: TokenListingRow[];
@@ -279,13 +319,17 @@ function harness(opts: HarnessOptions = {}) {
   const meta = new Map<string, number>();
   const swapReads: Array<[number, number]> = [];
   const swaps = [...(opts.swaps ?? [])];
+  const launches = [...(opts.launches ?? [])];
+  const launchReads: Array<[number, number]> = [];
   const live = { dex: opts.dexLive, explorer: opts.explorerLive };
   const pairsByAddr = new Map((opts.pairs ?? []).map((p) => [p.address.toLowerCase(), p]));
+  const tokensByAddr = new Map((opts.tokens ?? []).map((t) => [t.address.toLowerCase(), t]));
   const listings = new Map(
     (opts.listings ?? []).map((l) => [l.address.toLowerCase(), l] as const),
   );
   const listingReads: string[][] = [];
   let failNextSwapRead = false;
+  let failNextLaunchRead = false;
   let failNextListingRead = false;
   let onSwapRead: (() => void) | undefined;
 
@@ -310,6 +354,28 @@ function harness(opts: HarnessOptions = {}) {
         for (const address of addresses) {
           const p = pairsByAddr.get(address.toLowerCase());
           if (p) out.set(address, p);
+        }
+        return out;
+      },
+    } as never,
+    {
+      listByBlockRange: async (fromBlock: number, toBlock: number) => {
+        if (failNextLaunchRead) {
+          failNextLaunchRead = false;
+          throw new Error("launches store unavailable");
+        }
+        launchReads.push([fromBlock, toBlock]);
+        return launches
+          .filter((l) => l.block >= fromBlock && l.block <= toBlock)
+          .sort((a, b) => a.block - b.block);
+      },
+    } as never,
+    {
+      getMany: async (addresses: string[]) => {
+        const out = new Map<string, Token>();
+        for (const address of addresses) {
+          const t = tokensByAddr.get(address.toLowerCase());
+          if (t) out.set(t.address, t);
         }
         return out;
       },
@@ -380,6 +446,8 @@ function harness(opts: HarnessOptions = {}) {
     meta,
     swaps,
     swapReads,
+    launches,
+    launchReads,
     listingReads,
     setDexLive: (block: number) => {
       live.dex = block;
@@ -395,6 +463,9 @@ function harness(opts: HarnessOptions = {}) {
     },
     failNextSwapRead: () => {
       failNextSwapRead = true;
+    },
+    failNextLaunchRead: () => {
+      failNextLaunchRead = true;
     },
     failNextListingRead: () => {
       failNextListingRead = true;
@@ -1305,5 +1376,211 @@ describe("snapshot conditions — level with re-arm (§4.5)", () => {
     await h.run();
     expect(h.notifications).toHaveLength(1);
     expect(h.notifications[0].blockNumber).toBe(900);
+  });
+});
+
+describe("launch alerts (§launch-alerts)", () => {
+  const nameRule = (over: Partial<AlertRule> = {}) =>
+    rule({
+      targetType: "GLOBAL",
+      target: "",
+      condition: CONDITION_LAUNCH_NAME_MATCH,
+      params: { pattern: "moon", matchOn: "both" },
+      ...over,
+    });
+  const deployerRule = (over: Partial<AlertRule> = {}) =>
+    rule({
+      targetType: "WALLET",
+      target: DEPLOYER.toLowerCase(),
+      condition: CONDITION_LAUNCH_BY_DEPLOYER,
+      params: {},
+      ...over,
+    });
+  /** The dexLive that exposes launch blocks up to `ceiling` to the LAGGED stream. */
+  const liveFor = (ceiling: number) => ceiling + LAUNCH_ALERT_LAG_BLOCKS;
+
+  it("a name rule is GLOBAL and matches a case-insensitive SUBSTRING of the resolved name", async () => {
+    const r = nameRule({ params: { pattern: "MOON" } }); // matchOn defaults to both
+    const h = harness({
+      rules: [r],
+      launches: [launchRow({ block: 105 })],
+      tokens: [tokenRow({ address: TOKEN, name: "Super Mooncat", symbol: "SMC" })],
+      dexLive: liveFor(110),
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({
+      stream: "launches",
+      token: TOKEN,
+      tokenName: "Super Mooncat",
+      tokenSymbol: "SMC",
+      deployer: DEPLOYER.toLowerCase(),
+      padName: "Pons", // registry attribution by the launch's pool factory
+      pattern: "MOON",
+      matchedOn: "name",
+    });
+    expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(110);
+
+    // Replaying the window (crash-before-advance) is absorbed by the whole-tx
+    // dedup key — launches carry no log_index, same shape as native transfers.
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+    expect(h.notifications).toHaveLength(1);
+  });
+
+  it("a deployer rule is a WALLET rule on the deployer address and needs no metadata", async () => {
+    const r = deployerRule();
+    const h = harness({
+      rules: [r],
+      // No token row at all — deployer-kind rules evaluate regardless.
+      launches: [launchRow({ block: 105 })],
+      dexLive: liveFor(110),
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].ruleId).toBe(r.id);
+    expect(h.notifications[0].payload).toMatchObject({
+      stream: "launches",
+      token: TOKEN,
+      deployer: DEPLOYER.toLowerCase(),
+      padName: "Pons",
+    });
+    expect(h.notifications[0].payload).not.toHaveProperty("pattern");
+  });
+
+  it("matchOn restricts which resolved field the pattern may hit", async () => {
+    const symbolOnly = nameRule({ params: { pattern: "moon", matchOn: "symbol" } });
+    const nameOnly = nameRule({ params: { pattern: "smc", matchOn: "name" } });
+    const both = nameRule({ params: { pattern: "smc", matchOn: "both" } });
+    const h = harness({
+      rules: [symbolOnly, nameOnly, both],
+      launches: [launchRow({ block: 105 })],
+      tokens: [tokenRow({ address: TOKEN, name: "Mooncat", symbol: "SMC" })],
+      dexLive: liveFor(110),
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    // "moon" lives in the NAME only; "smc" lives in the SYMBOL only.
+    expect(h.notifications.map((n) => n.ruleId)).toEqual([both.id]);
+    expect(h.notifications[0].payload).toMatchObject({ matchedOn: "symbol" });
+  });
+
+  it("UNRESOLVED metadata is an honest miss for name rules — deployer rules still fire", async () => {
+    const nr = nameRule({ params: { pattern: "0x" } }); // would hit every placeholder shape
+    const dr = deployerRule();
+    const missing = launchRow({ block: 105, token: TOKEN });
+    const dtoFallback = launchRow({ block: 106, token: TOKEN2 });
+    const shortFallback = launchRow({
+      block: 107,
+      token: "0xfeed00000000000000000000000000000000cafe",
+    });
+    const h = harness({
+      rules: [nr, dr],
+      launches: [missing, dtoFallback, shortFallback],
+      tokens: [
+        // The documented placeholder shapes: name = address / symbol =
+        // address.slice(0, 8), and the shortened 0x1234…abcd form.
+        tokenRow({ address: TOKEN2, name: TOKEN2, symbol: TOKEN2.slice(0, 8) }),
+        tokenRow({
+          address: "0xfeed00000000000000000000000000000000cafe",
+          name: "0xfeed…cafe",
+          symbol: "0xfeed…cafe",
+        }),
+      ],
+      dexLive: liveFor(110),
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    // The name rule matched NOTHING (three unresolved launches); the deployer
+    // rule fired for all three.
+    expect(h.notifications.map((n) => n.ruleId)).toEqual([dr.id, dr.id, dr.id]);
+    // The window still completed and advanced — an honest miss, not a stall.
+    expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(110);
+  });
+
+  it("the pattern is a literal substring — regex metacharacters mean themselves", async () => {
+    const h = harness({
+      rules: [nameRule({ params: { pattern: ".*" } })],
+      launches: [launchRow({ block: 105 })],
+      tokens: [tokenRow({ address: TOKEN, name: "Mooncat", symbol: "MOON" })],
+      dexLive: liveFor(110),
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    // A regex ".*" would match every launch; the literal substring matches none.
+    expect(h.notifications).toEqual([]);
+  });
+
+  it("skips a malformed (empty) pattern and an empty deployer instead of matching everything", async () => {
+    const h = harness({
+      rules: [deployerRule(), nameRule({ params: { pattern: "   " } })],
+      // Synthesized launch whose tx sender never resolved.
+      launches: [launchRow({ block: 105, deployer: "" })],
+      tokens: [tokenRow({ address: TOKEN, name: "Mooncat", symbol: "MOON" })],
+      dexLive: liveFor(110),
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toEqual([]);
+    expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(110);
+  });
+
+  it("clamps the window ceiling to dexLive minus LAUNCH_ALERT_LAG_BLOCKS — the metadata lag", async () => {
+    const h = harness({
+      rules: [deployerRule()],
+      launches: [launchRow({ block: 150 }), launchRow({ block: 950, token: TOKEN2 })],
+      dexLive: 1_000, // lagged ceiling: 400
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    expect(h.launchReads).toEqual([[101, 400]]);
+    expect(h.notifications.map((n) => n.blockNumber)).toEqual([150]);
+    expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(400);
+    expect(h.meta.get(`${META_ALERTS_LAG_PREFIX}launches`)).toBe(0);
+  });
+
+  it("arms at the LAGGED head on first sight, evaluating nothing", async () => {
+    const h = harness({
+      rules: [deployerRule()],
+      launches: [launchRow({ block: 100 })],
+      dexLive: 1_000,
+    });
+    await h.run();
+
+    expect(h.launchReads).toEqual([]);
+    expect(h.notifications).toEqual([]);
+    expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(1_000 - LAUNCH_ALERT_LAG_BLOCKS);
+  });
+
+  it("a failed launch read leaves the watermark for a clean retry and starves nothing else", async () => {
+    const h = harness({
+      rules: [deployerRule()],
+      launches: [launchRow({ block: 105 })],
+      dexLive: liveFor(110),
+      explorerLive: 110,
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    h.failNextLaunchRead();
+    await h.run();
+
+    expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(100);
+    expect(h.meta.get(`${META_ALERTS_LAG_PREFIX}launches`)).toBeUndefined();
+    expect(h.notifications).toEqual([]);
+    expect(h.meta.get(META_ALERTS_HEARTBEAT)).toBeDefined();
+
+    await h.run(); // retry evaluates the SAME window
+    expect(h.launchReads).toEqual([[101, 110]]);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.meta.get(META_ALERTS_LAUNCHES_BLOCK)).toBe(110);
+    expect(h.meta.get(`${META_ALERTS_LAG_PREFIX}launches`)).toBe(0);
   });
 });

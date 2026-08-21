@@ -318,6 +318,20 @@ describe("PgPairRepository.getMany", () => {
   });
 });
 
+describe("PgLaunchRepository.listByBlockRange", () => {
+  it("reads one inclusive block window in chain order (idx_launches_block)", async () => {
+    // The alerts evaluator's launch-stream window read — same contract the
+    // SQLite dialect pins with real rows in SqliteDexAdapter.test.ts.
+    const { statements, repos } = fakeRepos();
+    await repos.launches.listByBlockRange(101, 400);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("WHERE block >= $1 AND block <= $2");
+    expect(statements[0].text).toContain("ORDER BY block ASC");
+    expect(statements[0].params).toEqual([101, 400]);
+  });
+});
+
 describe("PgCandleRepository.listRecent", () => {
   it("reads newest-first under LIMIT and returns the series ascending", async () => {
     // The point of the method: `list(pair, interval, 0, now)` + a head slice

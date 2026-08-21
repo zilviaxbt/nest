@@ -26,6 +26,7 @@ import {
   CreateAlertForm,
   toPickerPairs,
 } from "@/components/alerts/CreateAlertForm";
+import type { AlertKind } from "@/lib/alerts/display";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import { useWallet } from "@/lib/wallet/context";
 
@@ -33,11 +34,15 @@ export function CreateAlertDialog({
   open,
   onClose,
   poolName,
+  initialKind,
 }: {
   open: boolean;
   onClose: () => void;
-  /** The pair page's pool_name — prefills the picker (poolName or primary_pool match). */
-  poolName: string;
+  /** The pair page's pool_name — prefills the picker (poolName or primary_pool
+   * match). Null for hosts with no pair context (the /launchpads entry point). */
+  poolName: string | null;
+  /** Kind the form opens on (default preserves the original price-cross). */
+  initialKind?: AlertKind;
 }) {
   const { address, signMessage } = useWallet();
   // Same shared cache the Alerts Center picker rides — what you can pick is
@@ -73,6 +78,7 @@ export function CreateAlertDialog({
               connectCancelledAt={connectCancelledAt}
               onCreated={() => setCreatedCount((n) => n + 1)}
               onRequestConnect={() => setWalletModalOpen(true)}
+              initialKind={initialKind}
             />
           </div>
           <div className="flex items-center justify-between gap-3 border-t border-border pt-3">

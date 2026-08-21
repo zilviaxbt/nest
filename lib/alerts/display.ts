@@ -34,16 +34,26 @@ import { EM_DASH, formatUsdCompact, formatUsdPrice, toFiniteNumber } from "@/lib
 import { formatDelta } from "@/lib/market-format";
 import type { Pool } from "@/lib/types";
 
-export const ALERT_KINDS = ["price-cross", "pct-move", "volume-spike"] as const;
+export const ALERT_KINDS = [
+  "price-cross",
+  "pct-move",
+  "volume-spike",
+  "launch-name",
+  "launch-deployer",
+] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
 
 export type PriceCrossDirection = "above" | "below";
+/** Which token metadata field a launch-name pattern may hit. */
+export type LaunchMatchOn = "name" | "symbol" | "both";
 
 /** Short human label per kind (the condition segmented control). */
 export const ALERT_KIND_LABELS: Record<AlertKind, string> = {
   "price-cross": "Price cross",
   "pct-move": "24h move",
   "volume-spike": "Volume",
+  "launch-name": "Launch name",
+  "launch-deployer": "Launch deployer",
 };
 
 /** The backend condition each kind creates. */
@@ -51,6 +61,8 @@ export const CONDITION_BY_KIND: Record<AlertKind, AlertConditionKey> = {
   "price-cross": "TOKEN_PRICE_CROSS",
   "pct-move": "TOKEN_PCT_MOVE",
   "volume-spike": "TOKEN_VOLUME",
+  "launch-name": "LAUNCH_NAME_MATCH",
+  "launch-deployer": "LAUNCH_BY_DEPLOYER",
 };
 
 const KIND_BY_CONDITION = new Map<string, AlertKind>(
@@ -62,15 +74,31 @@ export function alertKindOf(condition: string): AlertKind | null {
   return KIND_BY_CONDITION.get(condition) ?? null;
 }
 
+/** The two launch kinds watch events, not a pool — no pair, no threshold. */
+export function isLaunchAlertKind(
+  kind: AlertKind | null,
+): kind is "launch-name" | "launch-deployer" {
+  return kind === "launch-name" || kind === "launch-deployer";
+}
+
+/** The launch-name inputs a create form supplies (see alertParamsFor). */
+export interface LaunchAlertInput {
+  pattern: string;
+  matchOn: LaunchMatchOn;
+}
+
 /**
  * The strict params body for one kind. TOKEN_PCT_MOVE and TOKEN_VOLUME take
  * their number and NOTHING else — both schemas are .strict(), so shipping the
- * form's Above/Below with them is a 400, not a hint.
+ * form's Above/Below with them is a 400, not a hint. The launch kinds ignore
+ * threshold/direction entirely: launch-name carries the form's pattern inputs,
+ * launch-deployer carries nothing (its wallet is the rule TARGET).
  */
 export function alertParamsFor(
   kind: AlertKind,
   threshold: number,
   direction: PriceCrossDirection,
+  launch?: LaunchAlertInput,
 ): Record<string, unknown> {
   switch (kind) {
     case "price-cross":
@@ -79,6 +107,10 @@ export function alertParamsFor(
       return { percent: threshold };
     case "volume-spike":
       return { minUsd: threshold };
+    case "launch-name":
+      return { pattern: launch?.pattern ?? "", matchOn: launch?.matchOn ?? "both" };
+    case "launch-deployer":
+      return {};
   }
 }
 
@@ -124,6 +156,12 @@ export interface AlertRuleView {
   label: string | null;
   threshold: number | null;
   direction: PriceCrossDirection | null;
+  /**
+   * The launch kinds' whole condition sentence, built from the rule's params
+   * ("New launch name contains \"moon\""). Null for the numeric kinds — their
+   * sentence is composed from threshold/direction in describeAlertCondition.
+   */
+  summary: string | null;
   enabled: boolean;
   oneShot: boolean;
   /** Paused by the user: disabled while it still has firing left to do. */
@@ -143,6 +181,56 @@ export interface AlertRuleView {
 function directionOf(params: Record<string, unknown>): PriceCrossDirection | null {
   const raw = params.direction;
   return raw === "above" || raw === "below" ? raw : null;
+}
+
+/** Non-empty string off a loose record, else null — payloads/params are wire data. */
+function str(source: Record<string, unknown>, key: string): string | null {
+  const raw = source[key];
+  return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+/**
+ * A launch RULE's condition sentence, from its stored params. Null when the
+ * params are unreadable — the row then prints its raw condition key rather
+ * than an invented sentence.
+ */
+function launchRuleSummary(kind: AlertKind, params: Record<string, unknown>): string | null {
+  if (kind === "launch-deployer") return "Any new launch by this deployer";
+  if (kind !== "launch-name") return null;
+  const pattern = str(params, "pattern");
+  if (!pattern) return null;
+  const matchOn = params.matchOn;
+  const field =
+    matchOn === "name" ? "name" : matchOn === "symbol" ? "symbol" : "name or symbol";
+  return `New launch ${field} contains "${pattern}"`;
+}
+
+/**
+ * A launch FIRE's sentence, from the payload the evaluator wrote:
+ * name-kind — `Launch: SYMBOL matched "moon" on Pons`;
+ * deployer-kind — `New launch by 0x1234…cdef on Pons`.
+ * Every part degrades honestly: an unresolved symbol falls back to the token
+ * address, an unknown pad drops its clause — nothing is invented.
+ */
+function launchFiredSummary(
+  kind: AlertKind,
+  condition: string,
+  payload: Record<string, unknown>,
+): string | null {
+  const padName = str(payload, "padName");
+  const onPad = padName ? ` on ${padName}` : "";
+  if (kind === "launch-name") {
+    const token = str(payload, "token");
+    const shown = str(payload, "tokenSymbol") ?? (token ? shortenAddress(token, 6) : EM_DASH);
+    const pattern = str(payload, "pattern");
+    if (!pattern) return null;
+    return `Launch: ${shown} matched "${pattern}"${onPad}`;
+  }
+  if (kind === "launch-deployer" || condition === "LAUNCH_BY_DEPLOYER") {
+    const deployer = str(payload, "deployer");
+    return deployer ? `New launch by ${shortenAddress(deployer, 6)}${onPad}` : `New launch${onPad}`;
+  }
+  return null;
 }
 
 function thresholdOf(kind: AlertKind | null, params: Record<string, unknown>): number | null {
@@ -170,6 +258,7 @@ export function toRuleView(rule: AlertRuleDto): AlertRuleView {
     label: rule.label ?? null,
     threshold: thresholdOf(kind, params),
     direction: kind === "price-cross" ? directionOf(params) : null,
+    summary: kind !== null && isLaunchAlertKind(kind) ? launchRuleSummary(kind, params) : null,
     enabled: rule.enabled,
     oneShot: rule.oneShot,
     muted: !rule.enabled && !(rule.oneShot && lastFiredAt != null),
@@ -202,6 +291,11 @@ export interface FiredAlertView {
   value: number | null;
   threshold: number | null;
   direction: PriceCrossDirection | null;
+  /**
+   * The launch kinds' whole fired sentence, built from the payload ("Launch:
+   * PEPE matched \"pep\" on Pons"). Null for the numeric kinds.
+   */
+  summary: string | null;
   read: boolean;
 }
 
@@ -236,6 +330,10 @@ export function toFiredView(notification: AlertNotificationDto): FiredAlertView 
     value,
     threshold: num(payload, "threshold"),
     direction: crossedTo === "above" || crossedTo === "below" ? crossedTo : null,
+    summary:
+      kind !== null && isLaunchAlertKind(kind)
+        ? launchFiredSummary(kind, notification.condition, payload)
+        : null,
     read: notification.read,
   };
 }
@@ -265,14 +363,18 @@ export interface DescribableAlert {
   kind: AlertKind | null;
   threshold: number | null;
   direction: PriceCrossDirection | null;
+  /** The launch kinds' pre-built sentence (rule params or fired payload). */
+  summary?: string | null;
 }
 
 /**
- * The alert's condition, e.g. "Price ≥ $0.0042" / "24h move ≥ 25%". A rule this
- * page has no vocabulary for prints its raw condition key — never an invented
- * sentence, and never a defaulted direction.
+ * The alert's condition, e.g. "Price ≥ $0.0042" / "24h move ≥ 25%". The launch
+ * kinds carry their whole sentence in `summary` (their condition has no number
+ * to compose). A rule this page has no vocabulary for prints its raw condition
+ * key — never an invented sentence, and never a defaulted direction.
  */
 export function describeAlertCondition(alert: DescribableAlert): string {
+  if (alert.summary) return alert.summary;
   if (alert.kind === null || alert.threshold === null) return alert.condition;
   switch (alert.kind) {
     case "price-cross":
@@ -281,6 +383,11 @@ export function describeAlertCondition(alert: DescribableAlert): string {
       return `24h move ≥ ${pctThresholdText(alert.threshold)}`;
     case "volume-spike":
       return `24h volume ≥ ${formatUsdCompact(alert.threshold)}`;
+    // No threshold exists for the launch kinds, so this is unreachable (the
+    // guard above already returned) — the case satisfies exhaustiveness.
+    case "launch-name":
+    case "launch-deployer":
+      return alert.condition;
   }
 }
 
@@ -293,6 +400,11 @@ export function alertValueText(kind: AlertKind, value: number): string {
       return formatDelta(value);
     case "volume-spike":
       return formatUsdCompact(value);
+    // The launch kinds carry no numeric value (their views keep value null),
+    // so this is never reached at runtime — plain digits, not an invention.
+    case "launch-name":
+    case "launch-deployer":
+      return String(value);
   }
 }
 
@@ -301,7 +413,7 @@ export function currentValueText(
   alert: DescribableAlert,
   metrics: PoolMetrics | null,
 ): string | null {
-  if (!metrics || alert.kind === null) return null;
+  if (!metrics || alert.kind === null || isLaunchAlertKind(alert.kind)) return null;
   const value =
     alert.kind === "price-cross"
       ? metrics.price

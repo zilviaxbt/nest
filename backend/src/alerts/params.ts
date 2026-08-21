@@ -14,19 +14,26 @@ import { getAddress } from "ethers";
 
 import type { AlertTargetType } from "../types";
 import {
+  ALERT_LAUNCH_PATTERN_MAX_LEN,
+  CONDITION_LAUNCH_BY_DEPLOYER,
+  CONDITION_LAUNCH_NAME_MATCH,
   CONDITION_TOKEN_PRICE_CROSS,
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_WALLET_ANY_TX,
 } from "./AlertsEvaluator";
 import { CONDITION_TOKEN_PCT_MOVE, CONDITION_TOKEN_VOLUME } from "./SnapshotWatcher";
 
-/** v1 condition keys, in build order (spec §5). */
+export { ALERT_LAUNCH_PATTERN_MAX_LEN };
+
+/** Condition keys, in build order (spec §5 + §launch-alerts). */
 export const ALERT_CONDITIONS = [
   CONDITION_WALLET_ANY_TX,
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_TOKEN_PRICE_CROSS,
   CONDITION_TOKEN_PCT_MOVE,
   CONDITION_TOKEN_VOLUME,
+  CONDITION_LAUNCH_NAME_MATCH,
+  CONDITION_LAUNCH_BY_DEPLOYER,
 ] as const;
 
 /** What each condition watches — drives target validation. */
@@ -36,6 +43,11 @@ const CONDITION_TARGET_TYPE: Record<string, AlertTargetType> = {
   [CONDITION_TOKEN_PRICE_CROSS]: "TOKEN",
   [CONDITION_TOKEN_PCT_MOVE]: "TOKEN",
   [CONDITION_TOKEN_VOLUME]: "TOKEN",
+  // Name-kind launch rules watch EVERY launch (matched in memory per window),
+  // so they are GLOBAL — target '' in storage. Deployer-kind rules watch a
+  // wallet and ride the same batched target probe as WALLET_ANY_TX.
+  [CONDITION_LAUNCH_NAME_MATCH]: "GLOBAL",
+  [CONDITION_LAUNCH_BY_DEPLOYER]: "WALLET",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The repository clamps the FLOOR. */
@@ -221,6 +233,37 @@ export function validateAlertParams(condition: string, raw: unknown): AlertParam
       }
       return { ok: true, params: { minUsd } };
     }
+    case CONDITION_LAUNCH_NAME_MATCH: {
+      const unknown = rejectUnknownKeys(params, ["pattern", "matchOn"]);
+      if (unknown) return invalid(unknown);
+      // SAFETY (non-negotiable, enforced identically in the shared zod mirror):
+      // the pattern is a case-insensitive SUBSTRING ONLY — no regex, no glob —
+      // capped at ALERT_LAUNCH_PATTERN_MAX_LEN on the RAW string (the zod
+      // .max() runs before the trim transform) and never empty/whitespace-only
+      // (an empty pattern would match every launch on chain).
+      const raw = params.pattern;
+      if (typeof raw !== "string") return invalid("params.pattern: must be a string");
+      if (raw.length > ALERT_LAUNCH_PATTERN_MAX_LEN) {
+        return invalid(`params.pattern: at most ${ALERT_LAUNCH_PATTERN_MAX_LEN} characters`);
+      }
+      const pattern = raw.trim();
+      if (pattern.length === 0) return invalid("params.pattern: must not be empty");
+      // `=== undefined`, not `??` — same reason as TOKEN_WHALE_TRADE's side:
+      // zod's .default() fires on undefined ONLY, so `matchOn: null` is a
+      // refusal on the shared side and must be one here too.
+      const matchOn = params.matchOn === undefined ? "both" : params.matchOn;
+      if (matchOn !== "name" && matchOn !== "symbol" && matchOn !== "both") {
+        return invalid("params.matchOn: must be name, symbol or both");
+      }
+      return { ok: true, params: { pattern, matchOn } };
+    }
+    case CONDITION_LAUNCH_BY_DEPLOYER: {
+      // The deployer wallet is the rule's TARGET; the condition itself takes
+      // no parameters.
+      const unknown = rejectUnknownKeys(params, []);
+      if (unknown) return invalid(unknown);
+      return { ok: true, params: {} };
+    }
     default:
       return invalid(`unknown condition: ${condition}`);
   }
@@ -229,11 +272,23 @@ export function validateAlertParams(condition: string, raw: unknown): AlertParam
 /**
  * Validate a rule's watched address for its condition. WALLET and TOKEN
  * conditions both require a checksum-valid address; the stored form is
- * lowercase (matching the repositories and the evaluator's probes).
+ * lowercase (matching the repositories and the evaluator's probes). GLOBAL
+ * conditions take NO target — absent/null/empty all normalize to the stored
+ * '' and anything else is a refusal, never silently dropped.
  */
 export function validateAlertTarget(condition: string, target: unknown): AlertTargetResult {
   const targetType = CONDITION_TARGET_TYPE[condition];
   if (!targetType) return invalid(`unknown condition: ${condition}`);
+  if (targetType === "GLOBAL") {
+    if (
+      target === undefined ||
+      target === null ||
+      (typeof target === "string" && target.trim() === "")
+    ) {
+      return { ok: true, targetType, target: "" };
+    }
+    return invalid("target must be empty for a global condition");
+  }
   if (typeof target !== "string" || !isChecksumAddress(target)) {
     return invalid(`target must be a valid ${targetType.toLowerCase()} address (bad checksum?)`);
   }

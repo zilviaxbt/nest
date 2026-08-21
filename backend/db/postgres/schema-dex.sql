@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS launches (
   initial_buy_amount  TEXT NOT NULL DEFAULT '0'
 );
 CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts DESC);
+-- Alerts evaluator launch-stream tail (listByBlockRange) — block-window scans.
+CREATE INDEX IF NOT EXISTS idx_launches_block ON launches(block);
 
 -- Chain-position guards (open_block/open_log_index/close_block/close_log_index):
 -- record which swap set `open` / `close` so the batched upsert can settle them

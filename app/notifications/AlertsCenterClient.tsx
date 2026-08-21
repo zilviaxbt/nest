@@ -56,6 +56,7 @@ import {
   alertValueText,
   currentValueText,
   describeAlertCondition,
+  isLaunchAlertKind,
   toFiredView,
   toRuleView,
   type AlertRuleView,
@@ -289,7 +290,9 @@ function ActiveAlertRow({
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
           <PairName label={alert.label} pair={pair} target={alert.target} />
-          {!pair ? <NoLivePriceChip /> : null}
+          {/* The chip means "this browser can't price the row" — launch rules
+              have no price to show, so its absence is honest, not a gap. */}
+          {!pair && !isLaunchAlertKind(alert.kind) ? <NoLivePriceChip /> : null}
           {alert.muted ? (
             <span className="num rounded border border-border bg-muted/40 px-1 py-px text-[9px] text-muted-foreground">
               muted

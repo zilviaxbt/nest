@@ -274,6 +274,11 @@ export interface ILaunchRepository {
    * Powers the per-pad status counters; an empty factory list returns 0.
    */
   countByFactorySince(factories: readonly string[], sinceTs: number): Promise<number>;
+  /**
+   * Launches with fromBlock <= block <= toBlock in chain order (block ASC) —
+   * the alerts evaluator's launch-stream window read (idx_launches_block).
+   */
+  listByBlockRange(fromBlock: number, toBlock: number): Promise<Launch[]>;
 }
 
 /**

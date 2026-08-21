@@ -16,16 +16,24 @@ import {
 } from "@/lib/alerts/client";
 import {
   ALERT_KIND_LABELS,
+  ALERT_KINDS,
   CONDITION_BY_KIND,
   alertParamsFor,
+  isLaunchAlertKind,
   poolMetrics,
   type AlertKind,
+  type LaunchMatchOn,
   type PoolMetrics,
   type PriceCrossDirection,
 } from "@/lib/alerts/display";
-import { validateAlertParams } from "@/lib/alerts-shared/schemas";
+import {
+  ALERT_LAUNCH_PATTERN_MAX_LEN,
+  isChecksumAddress,
+  validateAlertParams,
+} from "@/lib/alerts-shared/schemas";
 import { deltaCell } from "@/lib/market-format";
 import { EM_DASH, formatUsdCompact, formatUsdPriceShort } from "@/lib/format";
+import { shortenAddress } from "@/lib/explorer/format";
 import { tokenDisplayName } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import type { Pool } from "@/lib/types";
@@ -107,15 +115,21 @@ function Segmented<T extends string>({
 
 /* ── Create form ─────────────────────────────────────────────────────── */
 
-const KIND_OPTIONS: { id: AlertKind; label: string }[] = [
-  { id: "price-cross", label: ALERT_KIND_LABELS["price-cross"] },
-  { id: "pct-move", label: ALERT_KIND_LABELS["pct-move"] },
-  { id: "volume-spike", label: ALERT_KIND_LABELS["volume-spike"] },
-];
+const KIND_OPTIONS: { id: AlertKind; label: string }[] = ALERT_KINDS.map((id) => ({
+  id,
+  label: ALERT_KIND_LABELS[id],
+}));
 
 const DIRECTION_OPTIONS: { id: PriceCrossDirection; label: string }[] = [
   { id: "above", label: "Above" },
   { id: "below", label: "Below" },
+];
+
+/** Which metadata field a launch-name pattern may hit (Both is the default). */
+const MATCH_ON_OPTIONS: { id: LaunchMatchOn; label: string }[] = [
+  { id: "name", label: "Name" },
+  { id: "symbol", label: "Symbol" },
+  { id: "both", label: "Both" },
 ];
 
 /** Fire once and retire (v1's law, still the default) or keep watching. */
@@ -165,6 +179,7 @@ export function CreateAlertForm({
   onCreated,
   onRequestConnect,
   chrome = "card",
+  initialKind = "price-cross",
 }: {
   pairs: PickerPair[];
   poolsLoading: boolean;
@@ -179,13 +194,21 @@ export function CreateAlertForm({
   /** "card" (the /notifications column, default) renders its own section
    * chrome; "bare" is for hosts that own the chrome (CreateAlertDialog). */
   chrome?: "card" | "bare";
+  /** Which kind the form opens on (the /launchpads entry point preselects
+   * "launch-name"); the default preserves the original behavior. */
+  initialKind?: AlertKind;
 }) {
   const [query, setQuery] = useState("");
   const [selectedPoolName, setSelectedPoolName] = useState<string | null>(null);
-  const [kind, setKind] = useState<AlertKind>("price-cross");
+  const [kind, setKind] = useState<AlertKind>(initialKind);
   const [direction, setDirection] = useState<PriceCrossDirection>("above");
   const [repeat, setRepeat] = useState<RepeatMode>("once");
   const [threshold, setThreshold] = useState("");
+  // Launch-kind inputs: the substring for "Launch name", the wallet for
+  // "Launch deployer" — the pair picker plays no part in either.
+  const [pattern, setPattern] = useState("");
+  const [matchOn, setMatchOn] = useState<LaunchMatchOn>("both");
+  const [deployer, setDeployer] = useState("");
   const [prefillMiss, setPrefillMiss] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -239,7 +262,23 @@ export function CreateAlertForm({
   const thresholdNum = Number(threshold.trim());
   const thresholdValid = threshold.trim() !== "" && Number.isFinite(thresholdNum) && thresholdNum > 0;
   const thresholdError = threshold.trim() !== "" && !thresholdValid;
-  const canSubmit = selected != null && thresholdValid;
+
+  // Launch kinds replace the pair+threshold pair of requirements with their
+  // own single input: a non-empty pattern, or a checksum-valid wallet.
+  const isLaunchKind = isLaunchAlertKind(kind);
+  const patternTrimmed = pattern.trim();
+  const patternError = pattern.length > ALERT_LAUNCH_PATTERN_MAX_LEN;
+  const patternValid = patternTrimmed.length > 0 && !patternError;
+  const deployerTrimmed = deployer.trim();
+  const deployerValid = isChecksumAddress(deployerTrimmed);
+  const deployerError = deployerTrimmed !== "" && !deployerValid;
+
+  const canSubmit =
+    kind === "launch-name"
+      ? patternValid
+      : kind === "launch-deployer"
+        ? deployerValid
+        : selected != null && thresholdValid;
 
   // Honesty hint: an above/below level the price already satisfies only
   // fires on a genuine RE-cross — say so before the user finds out later.
@@ -259,13 +298,34 @@ export function CreateAlertForm({
    */
   const createNow = useCallback(
     async (owner: string) => {
-      if (!selected || !thresholdValid) return;
       const condition = CONDITION_BY_KIND[kind];
+      // Target + label per kind: the numeric kinds keep the picker's token
+      // address; launch-name is a GLOBAL rule (target ''), launch-deployer
+      // targets the typed wallet. The label is what the row will read as.
+      let target: string;
+      let label: string;
+      if (kind === "launch-name") {
+        if (!patternValid) return;
+        target = "";
+        label = `Launches matching "${patternTrimmed}"`;
+      } else if (kind === "launch-deployer") {
+        if (!deployerValid) return;
+        target = deployerTrimmed;
+        label = `Launches by ${shortenAddress(deployerTrimmed, 6)}`;
+      } else {
+        if (!selected || !thresholdValid) return;
+        // The picker's pool_name IS the token address — the rule target
+        // needs no translation.
+        target = selected.poolName;
+        // What the picker showed, stored WITH the rule: the row still reads
+        // "CASHCAT / WETH" on another device and after this cache rotates.
+        label = `${selected.baseSymbol} / ${selected.quoteSymbol}`;
+      }
       // The SAME registry the BFF and backend run, so what this form sends is
       // exactly what the server accepts — no extra key can slip past .strict().
       const params = validateAlertParams(
         condition,
-        alertParamsFor(kind, thresholdNum, direction)
+        alertParamsFor(kind, thresholdNum, direction, { pattern: patternTrimmed, matchOn })
       );
       if (!params.ok) {
         setSubmitError(params.error);
@@ -276,18 +336,14 @@ export function CreateAlertForm({
       try {
         const { sessionToken } = await createAlertRuleWithSession(owner, signMessage, {
           condition,
-          // The picker's pool_name IS the token address — the rule target
-          // needs no translation.
-          target: selected.poolName,
+          target,
           params: params.params,
-          // What the picker showed, stored WITH the rule: the row still reads
-          // "CASHCAT / WETH" on another device and after this cache rotates.
-          label: `${selected.baseSymbol} / ${selected.quoteSymbol}`,
+          label,
           oneShot: repeat === "once",
         });
         onCreated(sessionToken);
         // The new alert appears in Active beside the form — no toast needed.
-        seedThreshold(selected, kind);
+        if (!isLaunchAlertKind(kind)) seedThreshold(selected, kind);
       } catch (err) {
         setSubmitError(createErrorText(err));
       } finally {
@@ -295,9 +351,14 @@ export function CreateAlertForm({
       }
     },
     [
+      deployerTrimmed,
+      deployerValid,
       direction,
       kind,
+      matchOn,
       onCreated,
+      patternTrimmed,
+      patternValid,
       repeat,
       seedThreshold,
       selected,
@@ -342,7 +403,9 @@ export function CreateAlertForm({
         submit();
       }}
     >
-      {/* Pair picker — the tracked feed is the pickable universe. */}
+      {/* Pair picker — the tracked feed is the pickable universe. The launch
+          kinds watch EVENTS, not a pool, so the picker leaves entirely. */}
+      {isLaunchKind ? null : (
       <div className="space-y-1.5">
         <label htmlFor="alert-pair-filter" className="terminal-title block">
           Pair
@@ -419,6 +482,7 @@ export function CreateAlertForm({
           )}
         </div>
       </div>
+      )}
 
       {/* Kind + side — control-level segmented grammar. */}
       <div className="space-y-1.5">
@@ -441,11 +505,85 @@ export function CreateAlertForm({
               ariaLabel="Cross direction"
             />
           ) : null}
+          {kind === "launch-name" ? (
+            <Segmented
+              value={matchOn}
+              options={MATCH_ON_OPTIONS}
+              onChange={setMatchOn}
+              ariaLabel="Match against"
+              title="Which token field the text must appear in: its name, its ticker symbol, or either."
+            />
+          ) : null}
         </div>
       </div>
 
-      {/* Threshold — mono numeric input with the unit chip in the suffix
-          slot; errors are 11px mono below, never a toast. */}
+      {kind === "launch-name" ? (
+        /* Launch-name — one text input; the pattern is a case-insensitive
+           substring, plain text only (no wildcards to explain away). */
+        <div className="space-y-1.5">
+          <label htmlFor="alert-launch-pattern" className="terminal-title block">
+            Name contains
+          </label>
+          <input
+            id="alert-launch-pattern"
+            type="text"
+            value={pattern}
+            onChange={(e) => setPattern(e.target.value)}
+            placeholder="e.g. moon"
+            autoComplete="off"
+            aria-invalid={patternError || undefined}
+            className={`h-9 w-full rounded border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none ${
+              patternError
+                ? "border-destructive/60 focus:border-destructive/60 focus:ring-1 focus:ring-destructive/30"
+                : "border-border focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
+            }`}
+          />
+          {patternError ? (
+            <p className="font-mono text-[11px] text-destructive">
+              Up to {ALERT_LAUNCH_PATTERN_MAX_LEN} characters.
+            </p>
+          ) : null}
+          <p className="text-[11px] text-muted-foreground">
+            Fires on every new launchpad token whose{" "}
+            {matchOn === "both" ? "name or symbol" : matchOn} contains this
+            text. Plain text, case-insensitive.
+          </p>
+        </div>
+      ) : kind === "launch-deployer" ? (
+        /* Launch-deployer — the wallet IS the rule's target. */
+        <div className="space-y-1.5">
+          <label htmlFor="alert-launch-deployer" className="terminal-title block">
+            Deployer wallet
+          </label>
+          <input
+            id="alert-launch-deployer"
+            type="text"
+            inputMode="text"
+            value={deployer}
+            onChange={(e) => setDeployer(e.target.value)}
+            placeholder="0x…"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={deployerError || undefined}
+            className={`num h-9 w-full rounded border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none ${
+              deployerError
+                ? "border-destructive/60 focus:border-destructive/60 focus:ring-1 focus:ring-destructive/30"
+                : "border-border focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
+            }`}
+          />
+          {deployerError ? (
+            <p className="font-mono text-[11px] text-destructive">
+              Enter a valid wallet address (0x + 40 hex characters).
+            </p>
+          ) : null}
+          <p className="text-[11px] text-muted-foreground">
+            Fires whenever this wallet deploys a new token on any tracked
+            launchpad.
+          </p>
+        </div>
+      ) : (
+      /* Threshold — mono numeric input with the unit chip in the suffix
+          slot; errors are 11px mono below, never a toast. */
       <div className="space-y-1.5">
         <label htmlFor="alert-threshold" className="terminal-title block">
           {kind === "price-cross"
@@ -494,6 +632,7 @@ export function CreateAlertForm({
           </p>
         ) : null}
       </div>
+      )}
 
       {/* Repeat — one-shot (v1's law) or keep watching after the first hit.
           ONE inline row: the panel's rhythm is Pair → Condition → Level →

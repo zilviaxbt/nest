@@ -286,3 +286,52 @@ BEHIND it. What ships is v1's layout, unchanged in rhythm, reading server rows.
 7. Email/SMS channel stubs + alert_contacts (schema in step 2, classes here).
 8. Remaining conditions incrementally, each with tests: matching lookup, transitions,
    cooldown/dedup, backfill exclusion, per-rule floor.
+
+## 12. Launch alerts (§launch-alerts)
+
+Two event conditions fired from the `launches` table (multi-launchpad since the registry in
+`backend/src/launchpads/registry.ts`; rows carry deployer + factory; ~400 launches/day):
+
+- **`LAUNCH_NAME_MATCH`** — "new launch whose token name/symbol contains `<text>`". GLOBAL
+  rule (`target_type='GLOBAL'`, `target=''`): it watches every launch, so the evaluator uses
+  the inverse probe (`findEnabledGlobal`) and matches in memory per window. Params
+  `{pattern, matchOn?}` where `matchOn` ∈ name | symbol | both (default both).
+  **SAFETY (non-negotiable): the pattern is a case-insensitive SUBSTRING ONLY** — both sides
+  lowercased, `includes()`, no regex, no glob — capped at 64 chars
+  (`ALERT_LAUNCH_PATTERN_MAX_LEN`), never empty/whitespace-only, enforced identically in both
+  validation mirrors (`lib/alerts-shared/schemas.ts` + `backend/src/alerts/params.ts`, parity
+  fixtures both sides).
+- **`LAUNCH_BY_DEPLOYER`** — "new launch by deployer wallet `<address>`". A WALLET rule on
+  the lowercased deployer, riding the existing batched `findEnabledByTargets` probe. No
+  params. A synthesized launch whose tx sender never resolved carries `deployer=''` — a miss,
+  never a probe key.
+
+Stream mechanics: a fourth `tryStream` in the evaluator, meta key
+**`alerts:deploys_block`** (`META_ALERTS_LAUNCHES_BLOCK`) — the key §2 reserved, now in use —
+clamped to the DEX live watermark (LaunchIndexer / LaunchSynthesizer commit before it
+advances), lag written as `alerts:lag_launches`, surfaced in `/api/alerts/health`. Window
+reads use `ILaunchRepository.listByBlockRange` over the new `idx_launches_block` index (both
+dialects). Fires reuse the pipeline unchanged; launches carry no log_index, so dedup is
+whole-tx (log_index 0), same as native transfers.
+
+**THE METADATA RACE (design decision LOCKED — deliberate lag):** a launches row lands in the
+same flush wave as its token row, but the token's real name/symbol may persist a beat later.
+The launch stream therefore evaluates behind a deliberate lag: its window ceiling is
+`dexLive − LAUNCH_ALERT_LAG_BLOCKS` (constant **600**, ~1 min at 10 blk/s), giving metadata
+time to persist. At evaluation, names resolve via `repos.tokens.getMany`; a token that is
+missing entirely, or whose name/symbol still carries a documented placeholder shape (name =
+the address, symbol = `address.slice(0, 8)`, or the shortened `0x1234…abcd` form) counts as
+**UNRESOLVED** — name rules simply do not match it (an honest miss, counted and logged at
+debug), and they never match against a placeholder. Deployer rules need no metadata and
+evaluate regardless. The trade is latency for truth: ~1 minute later, never a fire on a hex
+string pretending to be a name.
+
+Fired payloads carry `stream:"launches"`, token, resolved tokenName/tokenSymbol (when known),
+deployer, pool, factory, `padName` (registry attribution by pool/event factory, null when the
+factory is unregistered), plus `pattern`/`matchOn`/`matchedOn` on name-kind fires. The
+frontend (`lib/alerts/display.ts`) speaks them as
+`Launch: <SYMBOL or shortened address> matched "<pattern>" on <padName>` and
+`New launch by <shortened wallet> on <padName>`. Create-side UI: the Alerts Center form gains
+"Launch name" / "Launch deployer" kinds (pattern + matchOn segmented, or a wallet input — no
+pair picker, no threshold), and /launchpads' header hosts a "Create launch alert" entry that
+opens the pair-page dialog preselecting the launch-name kind.

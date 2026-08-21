@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   ALERT_LABEL_MAX_LEN,
+  ALERT_LAUNCH_PATTERN_MAX_LEN,
   isChecksumAddress,
   normalizeOwner,
   scrubAlertLabel,
@@ -138,6 +139,73 @@ describe("validateAlertParams", () => {
     expect(validateAlertParams("TOKEN_VOLUME", { minUsd: 1, side: "buy" }).ok).toBe(false);
   });
 
+  it("LAUNCH_NAME_MATCH: a trimmed literal pattern with matchOn defaulting to both", () => {
+    // PARITY FIXTURES with lib/alerts-shared/schemas.test.ts (§launch-alerts).
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon" })).toEqual({
+      ok: true,
+      params: { pattern: "moon", matchOn: "both" },
+    });
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "  moon " })).toEqual({
+      ok: true,
+      params: { pattern: "moon", matchOn: "both" },
+    });
+    for (const matchOn of ["name", "symbol", "both"]) {
+      expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn })).toEqual({
+        ok: true,
+        params: { pattern: "moon", matchOn },
+      });
+    }
+    // SUBSTRING ONLY: regex/glob metacharacters are stored as literal text —
+    // there is no syntax for a pattern to have.
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: ".*" })).toEqual({
+      ok: true,
+      params: { pattern: ".*", matchOn: "both" },
+    });
+  });
+
+  it("LAUNCH_NAME_MATCH: rejects empty, whitespace-only, over-long and non-string patterns", () => {
+    for (const pattern of ["", "   ", 42, null, undefined, ["moon"]]) {
+      expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern }).ok).toBe(false);
+    }
+    // The cap applies to the RAW string (the shared zod .max() runs pre-trim):
+    // 64 raw chars pass, 65 fail — even when the trim would land under the cap.
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "a".repeat(ALERT_LAUNCH_PATTERN_MAX_LEN) })
+        .ok,
+    ).toBe(true);
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", {
+        pattern: "a".repeat(ALERT_LAUNCH_PATTERN_MAX_LEN + 1),
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", {
+        pattern: "a".repeat(ALERT_LAUNCH_PATTERN_MAX_LEN) + " ",
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("LAUNCH_NAME_MATCH: an explicit null matchOn is a refusal, not the default", () => {
+    // PARITY FIXTURE — same reason as TOKEN_WHALE_TRADE's side: zod's
+    // .default() fires on undefined ONLY.
+    const result = validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn: null });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toMatch(/^params\.matchOn: /);
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn: undefined }),
+    ).toEqual({ ok: true, params: { pattern: "moon", matchOn: "both" } });
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn: "regex" }).ok).toBe(
+      false,
+    );
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", extra: 1 }).ok).toBe(false);
+  });
+
+  it("LAUNCH_BY_DEPLOYER: takes nothing — the deployer wallet is the TARGET", () => {
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER", {})).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER", undefined)).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER", { pattern: "x" }).ok).toBe(false);
+  });
+
   it("rejects unknown conditions and non-object params", () => {
     expect(validateAlertParams("TOKEN_MCAP_CROSS", {}).ok).toBe(false);
     expect(validateAlertParams("WALLET_ANY_TX", [] as unknown).ok).toBe(false);
@@ -225,6 +293,29 @@ describe("validateAlertTarget", () => {
       targetType: "TOKEN",
       target: LOWER,
     });
+  });
+
+  it("LAUNCH_BY_DEPLOYER watches a wallet — the deployer address, lowercased", () => {
+    expect(validateAlertTarget("LAUNCH_BY_DEPLOYER", CHECKSUMMED)).toEqual({
+      ok: true,
+      targetType: "WALLET",
+      target: LOWER,
+    });
+    expect(validateAlertTarget("LAUNCH_BY_DEPLOYER", BAD_CHECKSUM).ok).toBe(false);
+  });
+
+  it("LAUNCH_NAME_MATCH is GLOBAL: no target — empty/absent normalize to '', anything else refuses", () => {
+    // PARITY FIXTURES with the shared zod side (§launch-alerts).
+    for (const empty of ["", "   ", null, undefined]) {
+      expect(validateAlertTarget("LAUNCH_NAME_MATCH", empty)).toEqual({
+        ok: true,
+        targetType: "GLOBAL",
+        target: "",
+      });
+    }
+    // A GLOBAL rule given a target is a mistake, refused rather than dropped.
+    expect(validateAlertTarget("LAUNCH_NAME_MATCH", LOWER).ok).toBe(false);
+    expect(validateAlertTarget("LAUNCH_NAME_MATCH", 42).ok).toBe(false);
   });
 
   it("rejects bad checksums, non-addresses and unknown conditions", () => {

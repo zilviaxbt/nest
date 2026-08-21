@@ -158,6 +158,8 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       count: async () => sync.launches.count(),
       countByFactorySince: async (factories, sinceTs) =>
         sync.launches.countByFactorySince(factories, sinceTs),
+      listByBlockRange: async (fromBlock, toBlock) =>
+        sync.launches.listByBlockRange(fromBlock, toBlock),
     },
     // Shared SQLite `meta` table (also the explorer-on-SQLite watermark store).
     meta: sync.meta,

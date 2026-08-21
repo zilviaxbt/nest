@@ -36,6 +36,7 @@ export class LaunchRepository {
   private readonly getStmt: Statement;
   private readonly listStmt: Statement;
   private readonly countStmt: Statement;
+  private readonly byBlockRangeStmt: Statement;
 
   constructor(db: SqliteDatabase) {
     this.db = db;
@@ -57,6 +58,10 @@ export class LaunchRepository {
     this.getStmt = db.prepare(`SELECT * FROM launches WHERE token = ?`);
     this.listStmt = db.prepare(`SELECT * FROM launches ORDER BY ts DESC, block DESC LIMIT ?`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM launches`);
+    // Alerts evaluator launch-stream window (idx_launches_block) — chain order.
+    this.byBlockRangeStmt = db.prepare(
+      `SELECT * FROM launches WHERE block >= ? AND block <= ? ORDER BY block ASC, ts ASC`,
+    );
   }
 
   public upsert(launch: Launch): void {
@@ -78,6 +83,11 @@ export class LaunchRepository {
 
   public count(): number {
     return (this.countStmt.get() as { c: number }).c;
+  }
+
+  /** Launches with fromBlock <= block <= toBlock, in chain order (block ASC). */
+  public listByBlockRange(fromBlock: number, toBlock: number): Launch[] {
+    return (this.byBlockRangeStmt.all(fromBlock, toBlock) as LaunchRow[]).map(toLaunch);
   }
 
   /** Launches from any of `factories` (lowercased) at or after `sinceTs`. */

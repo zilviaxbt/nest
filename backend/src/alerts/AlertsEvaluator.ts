@@ -7,13 +7,16 @@ import type { IAlertsRepositories } from "../database/repositories/PgAlertsRepos
 import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core";
 import type {
+  ILaunchRepository,
   ILifecycle,
   ILogger,
   IMetaRepository,
   IPairRepository,
   ISwapRepository,
   ITokenListingRepository,
+  ITokenRepository,
 } from "../interfaces";
+import { byLaunchEventFactory, byPoolFactory } from "../launchpads/registry";
 import type { AlertRule, AppConfig, Pair, Swap } from "../types";
 import type { ChannelDispatcher } from "./channels";
 import { META_ALERTS_SNAPSHOT_TS, SnapshotWatcher } from "./SnapshotWatcher";
@@ -21,9 +24,12 @@ import { META_ALERTS_SNAPSHOT_TS, SnapshotWatcher } from "./SnapshotWatcher";
 /**
  * Nest Alerts evaluator (docs/nest-alerts-architecture.md §4–§6, §9).
  *
- * Tails the already-indexed source tables — DEX `swaps` plus explorer
- * `token_transfers` / `native_transfers` — behind their LIVE watermarks and
- * matches new rows against user alert rules. Zero RPC on the hot path.
+ * Tails the already-indexed source tables — DEX `swaps` and `launches` plus
+ * explorer `token_transfers` / `native_transfers` — behind their LIVE
+ * watermarks and matches new rows against user alert rules. Zero RPC on the
+ * hot path. The launches stream additionally trails its watermark by
+ * {@link LAUNCH_ALERT_LAG_BLOCKS} (see that constant's doc for the metadata
+ * race it exists for).
  *
  * Correctness core:
  *  - FORWARD-ONLY: each stream's watermark initializes at the source's CURRENT
@@ -61,6 +67,8 @@ import { META_ALERTS_SNAPSHOT_TS, SnapshotWatcher } from "./SnapshotWatcher";
 export const META_ALERTS_SWAPS_BLOCK = "alerts:swaps_block";
 export const META_ALERTS_TRANSFERS_BLOCK = "alerts:transfers_block";
 export const META_ALERTS_NATIVE_BLOCK = "alerts:native_block";
+/** Launch stream progress — the key the architecture doc reserved (§2). */
+export const META_ALERTS_LAUNCHES_BLOCK = "alerts:deploys_block";
 /** Ops heartbeat (unix seconds) + per-stream lag in blocks (spec §9). */
 export const META_ALERTS_HEARTBEAT = "alerts:heartbeat";
 export const META_ALERTS_LAG_PREFIX = "alerts:lag_";
@@ -71,6 +79,31 @@ export const META_ALERTS_LAG_PREFIX = "alerts:lag_";
 export const CONDITION_WALLET_ANY_TX = "WALLET_ANY_TX";
 export const CONDITION_TOKEN_WHALE_TRADE = "TOKEN_WHALE_TRADE";
 export const CONDITION_TOKEN_PRICE_CROSS = "TOKEN_PRICE_CROSS";
+/** Launch conditions (§launch-alerts): fired from the `launches` table. */
+export const CONDITION_LAUNCH_NAME_MATCH = "LAUNCH_NAME_MATCH";
+export const CONDITION_LAUNCH_BY_DEPLOYER = "LAUNCH_BY_DEPLOYER";
+
+/**
+ * Ceiling for a LAUNCH_NAME_MATCH pattern. The pattern is a case-insensitive
+ * SUBSTRING and nothing else — no regex, no glob — enforced by both validation
+ * mirrors (params.ts here, lib/alerts-shared/schemas.ts on the BFF).
+ */
+export const ALERT_LAUNCH_PATTERN_MAX_LEN = 64;
+
+/**
+ * THE METADATA RACE (§launch-alerts, design decision LOCKED): a `launches` row
+ * lands in the same flush wave as its token row, but the token's real
+ * name/symbol may persist a beat later (RPC metadata reads ride their own
+ * path). Evaluating launches at the live DEX watermark would therefore match
+ * name rules against placeholder metadata. So the launch stream deliberately
+ * LAGS: its window ceiling is (dexLive − LAUNCH_ALERT_LAG_BLOCKS), ~1 minute
+ * at 10 blk/s — time for name/symbol to persist. A token still unresolved at
+ * evaluation (missing row, or carrying a documented placeholder shape — see
+ * {@link resolvedTokenField}) is an HONEST MISS for name rules: they simply do
+ * not match it (counted, logged at debug), never matched against a hex
+ * placeholder. Deployer rules need no metadata and evaluate regardless.
+ */
+export const LAUNCH_ALERT_LAG_BLOCKS = 600;
 
 /** Staggered behind startup so the first pass never competes with boot warm-up. */
 const START_DELAY_MS = 10_000;
@@ -204,6 +237,10 @@ export class AlertsEvaluator implements ILifecycle {
     private readonly alerts: IAlertsRepositories,
     private readonly swaps: ISwapRepository,
     private readonly pairs: IPairRepository,
+    /** Launchpad launches — the LAUNCH_* conditions' event source. */
+    private readonly launches: ILaunchRepository,
+    /** Token metadata for the name-kind launch match (see LAUNCH_ALERT_LAG_BLOCKS). */
+    private readonly tokens: ITokenRepository,
     /** Screener rollup keyed by TOKEN address — the snapshot conditions' metric source. */
     tokenListings: ITokenListingRepository,
     /** DEX live watermark (`lastProcessedBlock`) — the DEX meta store, read-only here. */
@@ -285,6 +322,17 @@ export class AlertsEvaluator implements ILifecycle {
       this.evaluateSwapWindow(f, t),
     );
     if (this.stopped) return;
+    // Launches ride the same source clock as swaps (LaunchIndexer /
+    // LaunchSynthesizer commit before the DEX watermark advances) but LAGGED
+    // by LAUNCH_ALERT_LAG_BLOCKS so token metadata has time to persist — see
+    // the constant's doc for the race this deliberately trades latency against.
+    const launchesLag = await this.tryStream(
+      "launches",
+      META_ALERTS_LAUNCHES_BLOCK,
+      dexLive === undefined ? undefined : Math.max(0, dexLive - LAUNCH_ALERT_LAG_BLOCKS),
+      (f, t) => this.evaluateLaunchWindow(f, t),
+    );
+    if (this.stopped) return;
     const explorerLive = await this.explorerMeta.getNumber(META_EXPLORER_LAST_BLOCK);
     const transfersLag = await this.tryStream(
       "transfers",
@@ -314,6 +362,7 @@ export class AlertsEvaluator implements ILifecycle {
     await this.explorerMeta.setNumber(META_ALERTS_HEARTBEAT, nowSec);
     const lags: Array<[string, number | undefined]> = [
       ["swaps", swapsLag],
+      ["launches", launchesLag],
       ["transfers", transfersLag],
       ["native", nativeLag],
     ];
@@ -626,6 +675,106 @@ export class AlertsEvaluator implements ILifecycle {
     return t0 === this.wnative ? pair.token1.toLowerCase() : t0;
   }
 
+  // ----------------------------- launches stream ----------------------------
+
+  /**
+   * LAUNCH_NAME_MATCH + LAUNCH_BY_DEPLOYER over one `launches` window
+   * (§launch-alerts). The window ceiling already trails the DEX watermark by
+   * {@link LAUNCH_ALERT_LAG_BLOCKS}, so token name/symbol have had time to
+   * persist; a token STILL unresolved here (see the constant's doc) is an
+   * honest miss for name rules and no obstacle for deployer rules.
+   *
+   * Probes follow §4.8: deployer rules via ONE `target = ANY($1)` probe over
+   * the window's distinct deployers; name rules are GLOBAL (target '') via the
+   * inverse probe, matched in memory. Launches carry no log_index, so dedup is
+   * whole-tx (log_index defaults to 0) — same as native transfers.
+   */
+  private async evaluateLaunchWindow(fromBlock: number, toBlock: number): Promise<void> {
+    const rows = await this.launches.listByBlockRange(fromBlock, toBlock);
+    if (!rows.length) return;
+
+    // A synthesized launch can carry deployer "" (tx sender unresolved —
+    // LaunchSynthesizer degrades rather than losing the launch). That is a
+    // miss for deployer rules, never a probe key.
+    const deployers = new Set<string>();
+    for (const launch of rows) {
+      const deployer = launch.deployer.toLowerCase();
+      if (deployer) deployers.add(deployer);
+    }
+    const deployerRules = byTarget(
+      await this.alerts.rules.findEnabledByTargets([...deployers], [CONDITION_LAUNCH_BY_DEPLOYER]),
+    );
+    const nameRules = await this.alerts.rules.findEnabledGlobal([CONDITION_LAUNCH_NAME_MATCH]);
+    if (!deployerRules.size && !nameRules.length) return;
+
+    // One batched metadata read per window: the name-kind match needs
+    // name/symbol, and both kinds' payloads carry them for display when known.
+    const tokenMap = await this.tokens.getMany(rows.map((l) => l.token.toLowerCase()));
+
+    let unresolved = 0;
+    for (const launch of rows) {
+      const token = launch.token.toLowerCase();
+      const meta = tokenMap.get(token);
+      const name = resolvedTokenField(meta?.name, namePlaceholders(token));
+      const symbol = resolvedTokenField(meta?.symbol, symbolPlaceholders(token));
+      // Which pad launched it — pool factory for instant-pool pads, event
+      // factory for the NOXA path; null when the factory left the registry.
+      const pad = byPoolFactory(launch.factory) ?? byLaunchEventFactory(launch.factory);
+      const basePayload = {
+        stream: "launches",
+        token,
+        ...(name !== null ? { tokenName: name } : {}),
+        ...(symbol !== null ? { tokenSymbol: symbol } : {}),
+        deployer: launch.deployer.toLowerCase(),
+        pool: launch.pool,
+        factory: launch.factory,
+        padName: pad?.name ?? null,
+        txHash: launch.txHash,
+        block: launch.block,
+        ts: launch.ts,
+      };
+
+      for (const rule of deployerRules.get(launch.deployer.toLowerCase()) ?? []) {
+        await this.pipeline.fire(rule, {
+          block: launch.block,
+          firedAt: launch.ts,
+          txHash: launch.txHash,
+          payload: { ...basePayload },
+        });
+      }
+
+      if (!nameRules.length) continue;
+      if (name === null && symbol === null) {
+        // Unresolved metadata even after the lag: honest miss (see the
+        // LAUNCH_ALERT_LAG_BLOCKS doc) — counted below, never guessed at.
+        unresolved += 1;
+        continue;
+      }
+      for (const rule of nameRules) {
+        const match = launchNameMatch(rule, name, symbol);
+        if (!match) continue;
+        await this.pipeline.fire(rule, {
+          block: launch.block,
+          firedAt: launch.ts,
+          txHash: launch.txHash,
+          payload: {
+            ...basePayload,
+            pattern: match.pattern,
+            matchOn: match.matchOn,
+            matchedOn: match.matchedOn,
+          },
+        });
+      }
+    }
+    if (unresolved > 0) {
+      this.logger.debug("Launches skipped for name rules — token metadata unresolved", {
+        fromBlock,
+        toBlock,
+        count: unresolved,
+      });
+    }
+  }
+
   // --------------------------- explorer streams -----------------------------
 
   /** WALLET_ANY_TX over one token_transfers window. */
@@ -713,6 +862,71 @@ export class AlertsEvaluator implements ILifecycle {
       }
     }
   }
+}
+
+/**
+ * The placeholder shapes a token row's NAME can carry before real metadata
+ * persists: the bare address (AnalyticsService's DTO fallback) and the
+ * shortened `0x1234…abcd` form (Contracts' on-chain-read fallback).
+ */
+function namePlaceholders(address: string): readonly string[] {
+  return [address, shortPlaceholder(address)];
+}
+
+/** Ditto for SYMBOL: `address.slice(0, 8)` plus the shortened-address form. */
+function symbolPlaceholders(address: string): readonly string[] {
+  return [address.slice(0, 8), shortPlaceholder(address), address];
+}
+
+/** Contracts.shortAddress mirrored — the stored fallback when reads fail. */
+function shortPlaceholder(address: string): string {
+  return `${address.slice(0, 6)}…${address.slice(-4)}`;
+}
+
+/**
+ * A metadata field, or null when it is UNRESOLVED — absent, empty, or one of
+ * the given placeholder shapes (compared lowercased; the placeholders are
+ * built from the already-lowercase address). Name rules match only against
+ * resolved fields.
+ */
+function resolvedTokenField(
+  field: string | undefined,
+  placeholders: readonly string[],
+): string | null {
+  const value = field?.trim();
+  if (!value) return null;
+  return placeholders.includes(value.toLowerCase()) ? null : value;
+}
+
+/**
+ * Does `rule`'s pattern hit this launch's resolved name/symbol? SAFETY
+ * (non-negotiable): the pattern is a case-insensitive SUBSTRING ONLY — both
+ * sides lowercased, `includes()`, no regex, no glob — capped at
+ * {@link ALERT_LAUNCH_PATTERN_MAX_LEN}. Params are zod-validated at the edges;
+ * a malformed rule is skipped here rather than guessed at (an empty pattern
+ * would match every launch).
+ */
+function launchNameMatch(
+  rule: AlertRule,
+  name: string | null,
+  symbol: string | null,
+): { pattern: string; matchOn: "name" | "symbol" | "both"; matchedOn: "name" | "symbol" } | null {
+  const raw = rule.params.pattern;
+  if (typeof raw !== "string") return null;
+  const pattern = raw.trim();
+  if (!pattern || pattern.length > ALERT_LAUNCH_PATTERN_MAX_LEN) return null;
+  const matchOn =
+    rule.params.matchOn === "name" || rule.params.matchOn === "symbol"
+      ? rule.params.matchOn
+      : "both";
+  const needle = pattern.toLowerCase();
+  if (matchOn !== "symbol" && name !== null && name.toLowerCase().includes(needle)) {
+    return { pattern, matchOn, matchedOn: "name" };
+  }
+  if (matchOn !== "name" && symbol !== null && symbol.toLowerCase().includes(needle)) {
+    return { pattern, matchOn, matchedOn: "symbol" };
+  }
+  return null;
 }
 
 /** Index rules by their (already lowercased) target for in-memory matching. */

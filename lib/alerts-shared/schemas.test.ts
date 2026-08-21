@@ -5,6 +5,7 @@ import {
   ALERT_CONDITION_TARGET_TYPE,
   ALERT_COOLDOWN_MAX_SEC,
   ALERT_LABEL_MAX_LEN,
+  ALERT_LAUNCH_PATTERN_MAX_LEN,
   alertInboxReadSchema,
   alertRuleCreateSchema,
   alertRulePatchSchema,
@@ -29,9 +30,12 @@ describe("condition registry", () => {
       // over the token_listings rollup rather than the swap stream.
       "TOKEN_PCT_MOVE",
       "TOKEN_VOLUME",
+      // Launch alerts (§launch-alerts): event conditions over the launches table.
+      "LAUNCH_NAME_MATCH",
+      "LAUNCH_BY_DEPLOYER",
     ]);
     for (const condition of ALERT_CONDITIONS) {
-      expect(ALERT_CONDITION_TARGET_TYPE[condition]).toMatch(/^(WALLET|TOKEN)$/);
+      expect(ALERT_CONDITION_TARGET_TYPE[condition]).toMatch(/^(WALLET|TOKEN|GLOBAL)$/);
     }
     // The wallet condition watches a wallet; every token condition watches tokens.
     expect(ALERT_CONDITION_TARGET_TYPE.WALLET_ANY_TX).toBe("WALLET");
@@ -39,6 +43,98 @@ describe("condition registry", () => {
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_PRICE_CROSS).toBe("TOKEN");
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_PCT_MOVE).toBe("TOKEN");
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_VOLUME).toBe("TOKEN");
+    // Name rules watch EVERY launch (GLOBAL, target ''); deployer rules watch
+    // the deployer's wallet.
+    expect(ALERT_CONDITION_TARGET_TYPE.LAUNCH_NAME_MATCH).toBe("GLOBAL");
+    expect(ALERT_CONDITION_TARGET_TYPE.LAUNCH_BY_DEPLOYER).toBe("WALLET");
+  });
+});
+
+describe("launch condition params (§launch-alerts)", () => {
+  // PARITY FIXTURES with backend/src/alerts/params.test.ts.
+  it("LAUNCH_NAME_MATCH: a trimmed literal pattern with matchOn defaulting to both", () => {
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon" })).toEqual({
+      ok: true,
+      params: { pattern: "moon", matchOn: "both" },
+    });
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "  moon " })).toEqual({
+      ok: true,
+      params: { pattern: "moon", matchOn: "both" },
+    });
+    for (const matchOn of ["name", "symbol", "both"]) {
+      expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn })).toEqual({
+        ok: true,
+        params: { pattern: "moon", matchOn },
+      });
+    }
+    // SUBSTRING ONLY: regex/glob metacharacters are stored as literal text —
+    // there is no syntax for a pattern to have.
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: ".*" })).toEqual({
+      ok: true,
+      params: { pattern: ".*", matchOn: "both" },
+    });
+  });
+
+  it("LAUNCH_NAME_MATCH: rejects empty, whitespace-only, over-long and non-string patterns", () => {
+    for (const pattern of ["", "   ", 42, null, undefined, ["moon"]]) {
+      expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern }).ok).toBe(false);
+    }
+    // The cap applies to the RAW string (zod's .max() runs before the trim
+    // transform): 64 raw chars pass, 65 fail — even when trimming would land
+    // under the cap. The backend mirror checks raw length for exact parity.
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "a".repeat(ALERT_LAUNCH_PATTERN_MAX_LEN) })
+        .ok,
+    ).toBe(true);
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", {
+        pattern: "a".repeat(ALERT_LAUNCH_PATTERN_MAX_LEN + 1),
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", {
+        pattern: "a".repeat(ALERT_LAUNCH_PATTERN_MAX_LEN) + " ",
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("LAUNCH_NAME_MATCH: an explicit null matchOn is a refusal, not the default", () => {
+    // PARITY FIXTURE — zod's .default() fires on undefined ONLY, same as
+    // TOKEN_WHALE_TRADE's side.
+    const result = validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn: null });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toMatch(/^params\.matchOn: /);
+    expect(
+      validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn: undefined }),
+    ).toEqual({ ok: true, params: { pattern: "moon", matchOn: "both" } });
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", matchOn: "regex" }).ok).toBe(
+      false,
+    );
+    expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern: "moon", extra: 1 }).ok).toBe(false);
+  });
+
+  it("LAUNCH_BY_DEPLOYER: takes nothing — the deployer wallet is the TARGET", () => {
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER", {})).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER", undefined)).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER", { pattern: "x" }).ok).toBe(false);
+  });
+
+  it("LAUNCH_BY_DEPLOYER watches a wallet; LAUNCH_NAME_MATCH is GLOBAL with target ''", () => {
+    expect(validateAlertTarget("LAUNCH_BY_DEPLOYER", CHECKSUM)).toEqual({
+      ok: true,
+      targetType: "WALLET",
+      target: LOWER,
+    });
+    for (const empty of ["", "   ", null, undefined]) {
+      expect(validateAlertTarget("LAUNCH_NAME_MATCH", empty)).toEqual({
+        ok: true,
+        targetType: "GLOBAL",
+        target: "",
+      });
+    }
+    // A GLOBAL rule given a target is a mistake, refused rather than dropped.
+    expect(validateAlertTarget("LAUNCH_NAME_MATCH", LOWER).ok).toBe(false);
+    expect(validateAlertTarget("LAUNCH_NAME_MATCH", 42).ok).toBe(false);
   });
 });
 
@@ -311,13 +407,16 @@ describe("alertRuleCreateSchema", () => {
     expect(alertRuleCreateSchema.safeParse({ ...base, label: 42 }).success).toBe(false);
   });
 
-  it("requires a non-empty target string but leaves its meaning to the registry", () => {
-    expect(alertRuleCreateSchema.safeParse({ ...base, target: "" }).success).toBe(false);
+  it("bounds the target string but leaves its meaning to the registry", () => {
+    // Empty is legal STRUCTURE since launch alerts: GLOBAL conditions carry
+    // target '' — validateAlertTarget refuses '' for the non-GLOBAL ones.
+    expect(alertRuleCreateSchema.safeParse({ ...base, target: "" }).success).toBe(true);
     expect(alertRuleCreateSchema.safeParse({ ...base, target: "x".repeat(65) }).success).toBe(false);
     // Structurally fine here; validateAlertTarget is what refuses it later.
     expect(alertRuleCreateSchema.safeParse({ ...base, target: "not-an-address" }).success).toBe(
       true,
     );
+    expect(validateAlertTarget("WALLET_ANY_TX", "").ok).toBe(false);
   });
 });
 

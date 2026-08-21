@@ -125,6 +125,8 @@ export class Database {
         initial_buy_amount  TEXT NOT NULL DEFAULT '0'
       );
       CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts);
+      -- Alerts evaluator launch-stream tail (listByBlockRange) — block windows.
+      CREATE INDEX IF NOT EXISTS idx_launches_block ON launches(block);
 
       CREATE TABLE IF NOT EXISTS meta (
         key    TEXT PRIMARY KEY,

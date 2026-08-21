@@ -342,3 +342,31 @@ describe("ingestGaps (SQLite)", () => {
     expect(await repos.ingestGaps.count()).toBe(2);
   });
 });
+
+describe("launches.listByBlockRange (SQLite)", () => {
+  const launch = (token: string, block: number, ts: number) => ({
+    token,
+    deployer: "0xdeployer00000000000000000000000000000001",
+    pool: "0xpool000000000000000000000000000000000000",
+    pairToken: "0xweth000000000000000000000000000000000000",
+    factory: "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd",
+    block,
+    ts,
+    txHash: `0xtx${token.slice(2, 8)}`,
+    initialBuyAmount: "0",
+  });
+
+  it("returns inclusive bounds in chain order — the alerts launch-stream window read", async () => {
+    const { repos } = makeEnv();
+    await repos.launches.upsert(launch("0xaaa0000000000000000000000000000000000001", 150, 3));
+    await repos.launches.upsert(launch("0xaaa0000000000000000000000000000000000002", 100, 1));
+    await repos.launches.upsert(launch("0xaaa0000000000000000000000000000000000003", 120, 2));
+    await repos.launches.upsert(launch("0xaaa0000000000000000000000000000000000004", 151, 4));
+
+    const window = await repos.launches.listByBlockRange(100, 150);
+    expect(window.map((l) => l.block)).toEqual([100, 120, 150]);
+    // Both bounds inclusive; rows outside stay outside.
+    expect(await repos.launches.listByBlockRange(151, 151)).toHaveLength(1);
+    expect(await repos.launches.listByBlockRange(152, 500)).toEqual([]);
+  });
+});

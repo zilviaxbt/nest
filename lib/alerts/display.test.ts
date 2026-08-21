@@ -285,3 +285,89 @@ describe("sentences", () => {
     ).toBeNull();
   });
 });
+
+describe("launch kinds (§launch-alerts)", () => {
+  const DEPLOYER = "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed";
+  const nameRule = (params: Record<string, unknown>) =>
+    makeRule({ condition: "LAUNCH_NAME_MATCH", targetType: "GLOBAL", target: "", params });
+  const deployerRule = () =>
+    makeRule({ condition: "LAUNCH_BY_DEPLOYER", targetType: "WALLET", target: DEPLOYER, params: {} });
+
+  it("maps both launch kinds onto their conditions and builds their strict params", () => {
+    expect(alertKindOf("LAUNCH_NAME_MATCH")).toBe("launch-name");
+    expect(alertKindOf("LAUNCH_BY_DEPLOYER")).toBe("launch-deployer");
+    expect(
+      alertParamsFor("launch-name", 0, "above", { pattern: "moon", matchOn: "symbol" }),
+    ).toEqual({ pattern: "moon", matchOn: "symbol" });
+    // Deployer rules carry NO params — the wallet is the rule's target.
+    expect(alertParamsFor("launch-deployer", 0, "above")).toEqual({});
+  });
+
+  it("a launch RULE describes itself from its params, matchOn-aware", () => {
+    expect(describeAlertCondition(toRuleView(nameRule({ pattern: "moon", matchOn: "both" })))).toBe(
+      'New launch name or symbol contains "moon"',
+    );
+    expect(describeAlertCondition(toRuleView(nameRule({ pattern: "moon", matchOn: "name" })))).toBe(
+      'New launch name contains "moon"',
+    );
+    expect(describeAlertCondition(toRuleView(deployerRule()))).toBe(
+      "Any new launch by this deployer",
+    );
+    // Unreadable params fall back to the raw condition key, never a guess.
+    expect(describeAlertCondition(toRuleView(nameRule({})))).toBe("LAUNCH_NAME_MATCH");
+  });
+
+  it("a launch FIRE reads its sentence from the payload the evaluator wrote", () => {
+    const named = toFiredView(
+      makeNotification({
+        condition: "LAUNCH_NAME_MATCH",
+        payload: {
+          stream: "launches",
+          token: TOKEN,
+          tokenSymbol: "PEPE",
+          deployer: DEPLOYER,
+          padName: "Pons",
+          pattern: "pep",
+          matchedOn: "symbol",
+        },
+      }),
+    );
+    expect(named.kind).toBe("launch-name");
+    expect(named.target).toBe(TOKEN);
+    expect(describeAlertCondition(named)).toBe('Launch: PEPE matched "pep" on Pons');
+
+    // Unresolved symbol → shortened token address; unknown pad → clause drops.
+    const bare = toFiredView(
+      makeNotification({
+        condition: "LAUNCH_NAME_MATCH",
+        payload: { stream: "launches", token: TOKEN, pattern: "pep", padName: null },
+      }),
+    );
+    expect(describeAlertCondition(bare)).toMatch(/^Launch: 0x020bfc.+ matched "pep"$/);
+
+    const byDeployer = toFiredView(
+      makeNotification({
+        condition: "LAUNCH_BY_DEPLOYER",
+        payload: { stream: "launches", token: TOKEN, deployer: DEPLOYER, padName: "Party" },
+      }),
+    );
+    expect(describeAlertCondition(byDeployer)).toMatch(/^New launch by 0x5aaeb6.+ on Party$/);
+  });
+
+  it("launch kinds carry no numeric value and no live 'now' reading", () => {
+    const view = toFiredView(
+      makeNotification({
+        condition: "LAUNCH_NAME_MATCH",
+        payload: { stream: "launches", token: TOKEN, pattern: "pep" },
+      }),
+    );
+    expect(view.value).toBeNull();
+    expect(
+      currentValueText(toRuleView(nameRule({ pattern: "moon", matchOn: "both" })), {
+        price: 1,
+        pct24h: 1,
+        vol24h: 1,
+      }),
+    ).toBeNull();
+  });
+});

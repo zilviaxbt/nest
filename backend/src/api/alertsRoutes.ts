@@ -9,6 +9,7 @@ import type { AlertsConfig, NewAlertRule } from "../types";
 import {
   META_ALERTS_HEARTBEAT,
   META_ALERTS_LAG_PREFIX,
+  META_ALERTS_LAUNCHES_BLOCK,
   META_ALERTS_NATIVE_BLOCK,
   META_ALERTS_SWAPS_BLOCK,
   META_ALERTS_TRANSFERS_BLOCK,
@@ -301,23 +302,41 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
   // lag from explorer meta, plus the source live watermarks it clamps to.
   r.get("/health", wrap(async (_req, res) => {
     const meta = deps.explorerMeta;
-    const [swaps, transfers, native, heartbeat, lagSwaps, lagTransfers, lagNative, explorerLive] =
-      await Promise.all([
-        meta.getNumber(META_ALERTS_SWAPS_BLOCK),
-        meta.getNumber(META_ALERTS_TRANSFERS_BLOCK),
-        meta.getNumber(META_ALERTS_NATIVE_BLOCK),
-        meta.getNumber(META_ALERTS_HEARTBEAT),
-        meta.getNumber(`${META_ALERTS_LAG_PREFIX}swaps`),
-        meta.getNumber(`${META_ALERTS_LAG_PREFIX}transfers`),
-        meta.getNumber(`${META_ALERTS_LAG_PREFIX}native`),
-        meta.getNumber(META_EXPLORER_LAST_BLOCK),
-      ]);
+    const [
+      swaps,
+      launches,
+      transfers,
+      native,
+      heartbeat,
+      lagSwaps,
+      lagLaunches,
+      lagTransfers,
+      lagNative,
+      explorerLive,
+    ] = await Promise.all([
+      meta.getNumber(META_ALERTS_SWAPS_BLOCK),
+      meta.getNumber(META_ALERTS_LAUNCHES_BLOCK),
+      meta.getNumber(META_ALERTS_TRANSFERS_BLOCK),
+      meta.getNumber(META_ALERTS_NATIVE_BLOCK),
+      meta.getNumber(META_ALERTS_HEARTBEAT),
+      meta.getNumber(`${META_ALERTS_LAG_PREFIX}swaps`),
+      meta.getNumber(`${META_ALERTS_LAG_PREFIX}launches`),
+      meta.getNumber(`${META_ALERTS_LAG_PREFIX}transfers`),
+      meta.getNumber(`${META_ALERTS_LAG_PREFIX}native`),
+      meta.getNumber(META_EXPLORER_LAST_BLOCK),
+    ]);
     res.json({
       enabled: config.enabled,
       heartbeat: heartbeat ?? null,
-      watermarks: { swaps: swaps ?? null, transfers: transfers ?? null, native: native ?? null },
+      watermarks: {
+        swaps: swaps ?? null,
+        launches: launches ?? null,
+        transfers: transfers ?? null,
+        native: native ?? null,
+      },
       lag: {
         swaps: lagSwaps ?? null,
+        launches: lagLaunches ?? null,
         transfers: lagTransfers ?? null,
         native: lagNative ?? null,
       },
