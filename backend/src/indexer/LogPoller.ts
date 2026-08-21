@@ -454,12 +454,16 @@ export class LogPoller implements ILifecycle {
 
     // Batch-resolve unknown pools before dispatch (live + backfill) so a dense
     // Swap window doesn't serialize hundreds of eth_calls inside each handler.
-    const pairAddrs = PairService.pairContractsFromEvents(events);
+    // Each pool's FIRST touching log rides along as its discovery context, so a
+    // lazily-discovered launchpad pool keeps the tx that revealed it (launch
+    // synthesis derives the deployer from that tx).
+    const pairCtx = PairService.pairDiscoveryContextsFromEvents(events);
     await this.pairService.ensureMany(
-      pairAddrs,
+      [...pairCtx.keys()],
       minBlock,
       batchTs,
       this.config.indexer.rpcMaxConcurrency,
+      pairCtx,
     );
 
     const rest = events.filter((e) => e.event !== "PairCreated");
