@@ -56,4 +56,11 @@ export interface IChainClient {
 
   /** Deployed bytecode at an address ("0x" when not a contract). */
   getCode?(address: string): Promise<string>;
+
+  /**
+   * Sender (`from`) of a transaction via eth_getTransactionByHash — null when
+   * the tx is unknown. Optional: used by launch synthesis to attribute a pool's
+   * deployer when the explorer transactions store has no row for the hash.
+   */
+  getTransactionSender?(hash: string): Promise<string | null>;
 }

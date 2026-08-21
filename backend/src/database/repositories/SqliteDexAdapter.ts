@@ -141,9 +141,14 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       upsert: async (l) => {
         sync.launches.upsert(l);
       },
+      insertIfAbsent: async (l) => {
+        sync.launches.insertIfAbsent(l);
+      },
       get: async (t) => sync.launches.get(t),
       list: async (limit) => sync.launches.list(limit),
       count: async () => sync.launches.count(),
+      countByFactorySince: async (factories, sinceTs) =>
+        sync.launches.countByFactorySince(factories, sinceTs),
     },
     // Synchronous, shared with the explorer SQLite adapter.
     meta: sync.meta,

@@ -113,6 +113,11 @@ export interface LaunchConfig {
   readonly graduationTargetNative: number;
   /** How far back to scan once, on startup, for historical launches. */
   readonly lookbackBlocks: number;
+  /**
+   * Kill switch (LAUNCHPAD_SYNTH_DISABLED=1) for synthesizing launches rows
+   * from instant-pool pad pair discovery. TokenLaunched ingestion is unaffected.
+   */
+  readonly synthDisabled: boolean;
 }
 
 /** Operations dashboard (health & usage) served on a separate, private port. */

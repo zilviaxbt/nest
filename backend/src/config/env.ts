@@ -267,6 +267,8 @@ export function loadConfig(): LoadConfigResult {
       launchpadUrl: optionalString("LAUNCHPAD_URL") ?? "https://fun.noxa.fi/rh",
       graduationTargetNative: parseFloatEnv("LAUNCH_GRADUATION_TARGET_ETH", 4.2),
       lookbackBlocks: Math.max(0, parseInteger("LAUNCH_LOOKBACK_BLOCKS", 2_000_000)),
+      // Kill switch for pair-discovery launch synthesis (instant-pool pads).
+      synthDisabled: parseBoolean("LAUNCHPAD_SYNTH_DISABLED", false),
     },
     dexscreenerLogoFallback: parseBoolean("DEXSCREENER_LOGO_FALLBACK", false),
     dexscreenerChainId: optionalString("DEXSCREENER_CHAIN_ID") ?? "robinhood",

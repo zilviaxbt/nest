@@ -213,10 +213,22 @@ export interface ISwapRepository {
 export interface ILaunchRepository {
   /** Insert or update a launch (idempotent by token address). */
   upsert(launch: Launch): Promise<void>;
+  /**
+   * Insert a launch ONLY when no row exists for the token (ON CONFLICT DO
+   * NOTHING). The synthesized (pair-discovery) path uses this so it can never
+   * overwrite a richer row written from a real TokenLaunched event — that
+   * event path keeps using {@link upsert}, which wins on conflict.
+   */
+  insertIfAbsent(launch: Launch): Promise<void>;
   get(token: string): Promise<Launch | undefined>;
   /** Most recent launches, newest first. */
   list(limit: number): Promise<Launch[]>;
   count(): Promise<number>;
+  /**
+   * Launches attributed to any of `factories` (lowercased) with ts >= sinceTs.
+   * Powers the per-pad status counters; an empty factory list returns 0.
+   */
+  countByFactorySince(factories: readonly string[], sinceTs: number): Promise<number>;
 }
 
 /**

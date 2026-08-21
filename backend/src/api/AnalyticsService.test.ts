@@ -89,6 +89,7 @@ function makeService(repos: IRepositories): AnalyticsService {
     launchpadUrl: "",
     graduationTargetNative: 0,
     lookbackBlocks: 0,
+    synthDisabled: false,
   };
   return new AnalyticsService(repos, price, dex, launch);
 }
