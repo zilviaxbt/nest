@@ -50,12 +50,8 @@ export interface FanPair {
 /* Geometry: started from the reference's measurements (225x391 focus card,
  * ~94px pitch, 13px/step drop, ~1.6°/step lean), then flattened per owner
  * feedback 2026-08-21 — the arc read too aggressive and ate vertical space.
- * TOP_PAD must stay >= LIFT + 8 or the focused card clips the stage top. */
-const CARD_W = 196;
-const CARD_H = 324;
-const PITCH = 88;
+ * Size geometry now lives in FanGeom below (FULL/COMPACT). */
 const DROP = 4;
-const LIFT = 20;
 const ANGLE = 0.6;
 const SCALE_STEP = 0.032;
 const DIM_STEP = 0.14;
@@ -64,15 +60,24 @@ const ADVANCE_MS = 5000;
 const INTENT_MS = 180;
 /** Walker cadence: one focus step per tick when heading to a distant slot. */
 const WALK_MS = 200;
-/** Headroom above the resting card top: the focus lift PLUS the gold halo's
- * soft edge (~44px at the current blur/spread) — the stage clips overflow,
- * so anything the focused card wears must fit inside this. */
-const GLOW_PAD = 44;
-const TOP_PAD = LIFT + GLOW_PAD;
+
+/** Size-dependent geometry: the fan adapts to its stage instead of hiding on
+ * phones (owner call 2026-08-21). topPad = lift + the halo's soft edge — the
+ * stage clips overflow, so everything the focused card wears must fit. */
+interface FanGeom {
+  cardW: number;
+  cardH: number;
+  pitch: number;
+  lift: number;
+  topPad: number;
+}
+const FULL: FanGeom = { cardW: 196, cardH: 324, pitch: 88, lift: 20, topPad: 20 + 44 };
+const COMPACT: FanGeom = { cardW: 150, cardH: 252, pitch: 62, lift: 14, topPad: 14 + 36 };
 
 export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
   const router = useRouter();
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const [geom, setGeom] = useState<FanGeom>(FULL);
   const [sideCount, setSideCount] = useState(4);
   const [focus, setFocus] = useState(0);
   /** Where focus is HEADING — focus walks toward it one step at a time
@@ -93,7 +98,9 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
     if (!el) return;
     const measure = () => {
       const w = el.clientWidth;
-      setSideCount(Math.max(2, Math.min(5, Math.floor((w - CARD_W) / (2 * PITCH)))));
+      const g = w < 560 ? COMPACT : FULL;
+      setGeom(g);
+      setSideCount(Math.max(1, Math.min(5, Math.floor((w - g.cardW) / (2 * g.pitch)))));
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -149,7 +156,7 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
       aria-label="Hottest pairs fan — arrow keys browse, Enter opens the focused pair"
       tabIndex={0}
       className="relative w-full overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-      style={{ height: TOP_PAD + CARD_H + DROP * sideCount + 10 }}
+      style={{ height: geom.topPad + geom.cardH + DROP * sideCount + 10 }}
       onPointerEnter={() => setHeld(true)}
       onPointerLeave={() => setHeld(false)}
       onFocusCapture={() => setHeld(true)}
@@ -188,13 +195,13 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
               focused ? "border-gold/70" : "border-border"
             }`}
             style={{
-              width: CARD_W,
-              height: CARD_H,
-              top: TOP_PAD,
+              width: geom.cardW,
+              height: geom.cardH,
+              top: geom.topPad,
               zIndex: 60 - abs,
               opacity: hidden ? 0 : 1,
-              transform: `translateX(calc(-50% + ${d * PITCH}px)) translateY(${
-                focused ? -LIFT : abs * DROP
+              transform: `translateX(calc(-50% + ${d * geom.pitch}px)) translateY(${
+                focused ? -geom.lift : abs * DROP
               }px) rotate(${d * ANGLE}deg) scale(${1 - abs * SCALE_STEP})`,
               transformOrigin: "50% 120%",
               boxShadow: focused
@@ -293,8 +300,8 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
       {Array.from({ length: sideCount * 2 + 1 }, (_, z) => {
         const d = z - sideCount;
         const isCenter = d === 0;
-        const width = isCenter ? CARD_W : PITCH;
-        const left = `calc(50% + ${d * PITCH}px - ${width / 2}px)`;
+        const width = isCenter ? geom.cardW : geom.pitch;
+        const left = `calc(50% + ${d * geom.pitch}px - ${width / 2}px)`;
         return (
           <div
             key={`zone-${d}`}
