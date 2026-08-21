@@ -170,7 +170,7 @@ function HeadlinePanel() {
               height={112}
               className="h-24 w-24 max-w-none xl:h-28 xl:w-28"
             />
-            <NestWordmark className="h-6 text-foreground xl:h-7" />
+            <NestWordmark className="text-[32px] text-foreground xl:text-[37px]" />
           </div>
         </div>
         <p className="mt-4 max-w-md text-sm leading-relaxed text-muted-foreground xl:text-[15px]">

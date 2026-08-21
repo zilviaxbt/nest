@@ -1,41 +1,33 @@
 import { twMerge } from "tailwind-merge";
 
 /**
- * The "nest" wordmark, lifted from the logo lockup itself.
+ * The "nest" wordmark, set LIVE in Satoshi Bold — the same face as the rest of
+ * the UI.
  *
- * WHY THIS IS NOT TEXT: the lockup's letterforms are not a typeface we ship —
- * the app's three faces are Satoshi, Clash Display and Geist Mono, and none of
- * them is it. Setting the word in Satoshi (what the rails did before) was
- * therefore never the logo's wordmark, only a stand-in for it.
+ * History: the previous mark shipped as a PNG mask of the old lockup's custom
+ * letterforms (not a typeface we carry). That lockup retired with the old logo
+ * (2026-08-21 brand refresh), and beside the new mark the app's own Satoshi is
+ * the wordmark — so this went back to real text: it inherits the active
+ * theme's colour like any `text-*` element, stays crisp at every density, and
+ * needs no artwork regenerated when the brand tweaks.
  *
- * WHY THIS IS NOT AN <img>: the wordmark has to speak whatever colour the
- * active theme puts on it — orange under Satoshi 21, sage under Stak, cream
- * under Stak 3 — and a flat raster cannot. Drawn as a MASK, the PNG supplies
- * only the shape and `bg-current` supplies the paint, so the mark tracks
- * `text-*` exactly like the live text it replaced.
+ * Lowercase and the tight tracking are the mark's fixed traits and live here;
+ * callers set COLOUR (`text-*`) and may override the 24px default size with a
+ * font-size utility.
  *
- * Callers set the COLOUR (a `text-*` class) and the HEIGHT; the width follows
- * from the artwork's own 61:16 ink ratio, so the lockup can never skew.
- *
- * Decorative by construction — it is a picture of a word, so every link that
- * carries it must name itself with `aria-label`.
+ * Still decorative by convention — links that carry it keep naming themselves
+ * with `aria-label`, so the word stays `aria-hidden`.
  */
 export function NestWordmark({ className }: { className?: string }) {
-  const url = "url(/brand/nest-wordmark.png)";
   return (
     <span
       aria-hidden
-      className={twMerge("inline-block aspect-[61/16] bg-current", className)}
-      style={{
-        WebkitMaskImage: url,
-        maskImage: url,
-        WebkitMaskSize: "contain",
-        maskSize: "contain",
-        WebkitMaskRepeat: "no-repeat",
-        maskRepeat: "no-repeat",
-        WebkitMaskPosition: "center",
-        maskPosition: "center",
-      }}
-    />
+      className={twMerge(
+        "inline-block select-none font-sans text-[24px] font-bold lowercase leading-none tracking-[-0.02em]",
+        className,
+      )}
+    >
+      nest
+    </span>
   );
 }

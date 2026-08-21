@@ -42,7 +42,7 @@ export function StatusRail() {
                 RailBrand): 32px mark, 24px semibold wordmark in the brand
                 colour. The landing and the product open with one lockup —
                 change both together. */}
-            <NestWordmark className="h-[18px] text-primary" />
+            <NestWordmark className="text-primary" />
             <span className="hidden rounded border border-border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground sm:inline-flex">
               V2 · RH CHAIN + EVM
             </span>
