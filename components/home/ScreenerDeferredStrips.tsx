@@ -17,11 +17,6 @@ const HotPairsSection = dynamic(
   { ssr: false, loading: () => <CardStripFallback /> },
 );
 
-const TopGainersSection = dynamic(
-  () => import("@/components/home/TopGainersSection").then((m) => m.TopGainersSection),
-  { ssr: false, loading: () => <CardStripFallback cards={6} width={110} /> },
-);
-
 const LazySwapClient = dynamic(
   () => import("@/components/home/LazySwapClient").then((m) => m.LazySwapClient),
   { ssr: false, loading: () => <SwapPanelFallback /> },
@@ -38,12 +33,8 @@ export function ScreenerDeferredStrips() {
         <WhenVisible fallback={<CardStripFallback />} rootMargin="280px 0px">
           <HotPairsSection />
         </WhenVisible>
-        <WhenVisible
-          fallback={<CardStripFallback cards={6} width={110} />}
-          rootMargin="280px 0px"
-        >
-          <TopGainersSection />
-        </WhenVisible>
+        {/* TopGainersSection removed 2026-08-21 (owner call) — the /gainers-losers
+            page remains the home of that data; the component file stays for it. */}
       </div>
       <div className="w-full xl:w-[420px] xl:shrink-0">
         <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
