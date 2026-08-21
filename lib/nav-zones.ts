@@ -47,6 +47,7 @@ export const NAV_ZONES: readonly NavZone[] = [
       { href: "/launchpads", label: "Launchpads", icon: "rocket", keywords: "new pairs launches launchpad listings fresh tokens" },
       { href: "/trending", label: "Trending", icon: "flame", keywords: "trending hot movers" },
       { href: "/gainers-losers", label: "Gainers & Losers", icon: "arrowupdown", keywords: "gainers losers winners top movers" },
+      { href: "/nft", label: "NFT", icon: "nft", keywords: "nft collections floor sales buyers wash erc721 erc1155" },
     ],
   },
   {
