@@ -1440,6 +1440,28 @@ tr.row-edge-negative > td:first-child {
   .launch-table td:nth-child(2) {
     left: 36px;
   }
+
+  /* NFT collections table (app/nft) — same pinning contract, its own column
+     set: # then Collection pin left; the numeric columns scroll behind them. */
+  .nft-table th:nth-child(-n + 2),
+  .nft-table td:nth-child(-n + 2) {
+    position: sticky;
+    z-index: 2;
+    background: hsl(var(--card));
+  }
+  .nft-table thead th:nth-child(-n + 2) {
+    z-index: 11; /* above the sticky-top header row's z-10 */
+  }
+  .nft-table th:nth-child(1),
+  .nft-table td:nth-child(1) {
+    left: 0;
+    width: 36px;
+    min-width: 36px;
+  }
+  .nft-table th:nth-child(2),
+  .nft-table td:nth-child(2) {
+    left: 36px;
+  }
 }
 
 /* ── Flow visualizer animations ──

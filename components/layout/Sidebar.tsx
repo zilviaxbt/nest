@@ -221,6 +221,16 @@ function NavIcon({ icon }: { icon: string }) {
         </>
       );
       break;
+    case "nft":
+      // Framed collectible (lucide "image" outline) — the collections route.
+      glyph = (
+        <>
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <circle cx="9" cy="9" r="2" />
+          <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+        </>
+      );
+      break;
     case "status":
       // Heartbeat line — the health instrument route.
       glyph = <path d="M22 12h-4l-3 8L9 4l-3 8H2" />;
