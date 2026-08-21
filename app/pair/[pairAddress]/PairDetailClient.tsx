@@ -7,6 +7,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
 import { ShareCardDialog } from "@/components/pair/ShareCardDialog";
+import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
 import {
   formatDeltaAmount,
   formatTimeAgo,
@@ -270,6 +271,8 @@ export function PairDetailClient({
   const [swapSide, setSwapSide] = useState<"buy" | "sell">("buy");
   // Masthead "Share" action (Wave 6 share cards).
   const [shareOpen, setShareOpen] = useState(false);
+  // Masthead "Create alert" — in-place dialog so the chart stays visible.
+  const [alertOpen, setAlertOpen] = useState(false);
   const swapPanelRef = useRef<HTMLDivElement>(null);
 
   const tradesFirstLoad = useRef(true);
@@ -811,20 +814,23 @@ export function PairDetailClient({
         </svg>
         <span>Reverse</span>
       </button>
-      {/* Alerts Center entry point: PairTable has no hover-action slot, so
-          inline creation lives here on the masthead chips — the Alerts Center
-          picker prefills from ?create=<pool>. */}
-      <Link
-        href={`/notifications?create=${encodeURIComponent(pool.pool_name)}`}
+      {/* Alert creation stays ON the chart (the level being typed usually
+          comes from it) — the chip opens CreateAlertDialog with this pair
+          prefilled instead of navigating to /notifications. */}
+      <button
+        type="button"
+        onClick={() => setAlertOpen(true)}
         className="inline-flex h-6 items-center gap-1 rounded border border-border bg-card/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-foreground/25 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         title={`Create a price, move, or volume alert for ${symbol0} / ${symbol1}`}
+        aria-haspopup="dialog"
+        aria-expanded={alertOpen}
       >
         <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
           <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
         </svg>
         <span>Create alert</span>
-      </Link>
+      </button>
       {/* Share card (Wave 6) — the masthead's marketing artifact. */}
       <button
         type="button"
@@ -968,6 +974,13 @@ export function PairDetailClient({
               poolAddress={poolAddress}
               tokenAccent={tokenAccent}
               onClose={() => setShareOpen(false)}
+            />
+          ) : null}
+          {alertOpen ? (
+            <CreateAlertDialog
+              open
+              onClose={() => setAlertOpen(false)}
+              poolName={pool.pool_name}
             />
           ) : null}
         </>
