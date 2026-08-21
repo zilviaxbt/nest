@@ -54,13 +54,17 @@ export interface FanPair {
 const CARD_W = 196;
 const CARD_H = 324;
 const PITCH = 88;
-const DROP = 7;
+const DROP = 4;
 const LIFT = 20;
-const ANGLE = 1.0;
-const SCALE_STEP = 0.04;
+const ANGLE = 0.6;
+const SCALE_STEP = 0.032;
 const DIM_STEP = 0.14;
 const ADVANCE_MS = 4000;
-const TOP_PAD = LIFT + 10;
+/** Headroom above the resting card top: the focus lift PLUS the gold halo's
+ * soft edge (~44px at the current blur/spread) — the stage clips overflow,
+ * so anything the focused card wears must fit inside this. */
+const GLOW_PAD = 44;
+const TOP_PAD = LIFT + GLOW_PAD;
 
 export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
   const router = useRouter();
