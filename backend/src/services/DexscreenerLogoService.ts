@@ -29,40 +29,75 @@ export class DexscreenerLogoService {
     addresses: string[],
     concurrency = 12,
   ): Promise<Map<string, string>> {
-    const out = new Map<string, string>();
-    if (!this.enabled) return out;
+    return (await this.fetchLogosDetailed(addresses, concurrency)).found;
+  }
+
+  /**
+   * Like {@link fetchLogos}, but the caller also learns which addresses
+   * DexScreener DEFINITIVELY has no logo for (a 200 answer with no image) —
+   * those are safe to negative-cache. Transient failures (429/5xx/timeout) are
+   * in neither set, so they stay eligible for retry. Sub-batches are paced to
+   * ~4 requests/second: the public API allows ~300/min, and an unpaced sweep
+   * turns into a silent 429 storm that reads as "no logo everywhere".
+   */
+  public async fetchLogosDetailed(
+    addresses: string[],
+    concurrency = 12,
+  ): Promise<{ found: Map<string, string>; definitiveMisses: Set<string> }> {
+    const found = new Map<string, string>();
+    const definitiveMisses = new Set<string>();
+    if (!this.enabled) return { found, definitiveMisses };
 
     const unique = [...new Set(addresses.map((a) => a.toLowerCase()))];
     for (let i = 0; i < unique.length; i += concurrency) {
       const batch = unique.slice(i, i + concurrency);
+      const startedAt = Date.now();
       await Promise.all(
         batch.map(async (addr) => {
-          const url = await this.fetchLogo(addr);
-          if (url) out.set(addr, url);
+          const res = await this.fetchOne(addr);
+          if (res.url) found.set(addr, res.url);
+          else if (res.definitive) definitiveMisses.add(addr);
         }),
       );
+      // Pace: each request-slot gets 250ms (~4/s) minus the time already spent.
+      const budgetMs = batch.length * 250;
+      const remaining = budgetMs - (Date.now() - startedAt);
+      if (remaining > 0 && i + concurrency < unique.length) {
+        await new Promise<void>((r) => setTimeout(r, remaining));
+      }
     }
-    return out;
+    return { found, definitiveMisses };
   }
 
   /** Fetch a logo URL for a single token address. */
   public async fetchLogo(address: string): Promise<string | null> {
-    if (!this.enabled) return null;
+    return (await this.fetchOne(address)).url;
+  }
+
+  private async fetchOne(
+    address: string,
+  ): Promise<{ url: string | null; definitive: boolean }> {
+    if (!this.enabled) return { url: null, definitive: false };
     const key = address.toLowerCase();
     try {
       const res = await fetch(
         `${DS_BASE}/token-pairs/v1/${encodeURIComponent(this.chainId)}/${encodeURIComponent(key)}`,
         { signal: AbortSignal.timeout(10_000), headers: { Accept: "application/json" } },
       );
-      if (!res.ok) return null;
+      // Only a 2xx answer is DexScreener actually speaking; a 429/5xx says
+      // nothing about the token and must not be cached as "no logo".
+      if (!res.ok) {
+        this.logger.debug("DexScreener logo fetch non-OK", { address: key, status: res.status });
+        return { url: null, definitive: false };
+      }
       const pairs = (await res.json()) as DsPairLite[];
-      return this.pickLogo(key, pairs);
+      return { url: this.pickLogo(key, pairs), definitive: true };
     } catch (err) {
       this.logger.debug("DexScreener logo fetch failed", {
         address: key,
         error: err instanceof Error ? err.message : String(err),
       });
-      return null;
+      return { url: null, definitive: false };
     }
   }
 

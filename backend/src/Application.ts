@@ -720,8 +720,10 @@ export class Application {
       this.logger,
     );
     // Background write loop — indexer-side only (the API just reads logos).
+    // No live-lag gate anymore: the sweep talks to DexScreener, not our RPC
+    // (see LogoEnrichmentService's 2026-08-21 rework note).
     if (runIndexer) {
-      logoEnrichment.startBackgroundBackfill(this.client, this.repositories.meta);
+      logoEnrichment.startBackgroundBackfill();
     }
 
     // Keeps Uniswap V3 pools' TVL + spot price fresh (V3 has no Sync event, so

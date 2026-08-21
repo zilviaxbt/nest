@@ -67,7 +67,8 @@ export class Database {
         decimals          INTEGER NOT NULL,
         total_supply      TEXT NOT NULL DEFAULT '0',
         first_seen_block  INTEGER NOT NULL,
-        logo_url          TEXT
+        logo_url          TEXT,
+        logo_checked_at   INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS pairs (
@@ -586,6 +587,7 @@ export class Database {
     // Additive migrations for databases created before a column existed.
     this.addColumnIfMissing("tokens", "total_supply", "TEXT NOT NULL DEFAULT '0'");
     this.addColumnIfMissing("tokens", "logo_url", "TEXT");
+    this.addColumnIfMissing("tokens", "logo_checked_at", "INTEGER");
     this.addColumnIfMissing("pairs", "version", "TEXT NOT NULL DEFAULT 'v2'");
     this.addColumnIfMissing("pairs", "sqrt_price_x96", "TEXT");
     // Nullable on purpose: existing rows have no fee tier and backfilling one would

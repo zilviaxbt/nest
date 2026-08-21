@@ -33,10 +33,11 @@ export class TokenRepository {
   private readonly searchStmt: Statement;
   private readonly listUncheckedLogosStmt: Statement;
   private readonly listEmptyLogosStmt: Statement;
+  private readonly markLogoCheckedStmt: Statement;
   private readonly listWithoutLogoStmt: Statement;
   private readonly updateLogoStmt: Statement;
 
-  constructor(db: SqliteDatabase) {
+  constructor(private readonly db: SqliteDatabase) {
     this.upsertStmt = db.prepare(`
       INSERT INTO tokens (address, symbol, name, decimals, total_supply, first_seen_block, logo_url)
       VALUES (@address, @symbol, @name, @decimals, @totalSupply, @firstSeenBlock, @logoUrl)
@@ -66,8 +67,14 @@ export class TokenRepository {
       SELECT * FROM tokens WHERE logo_url IS NULL ORDER BY first_seen_block DESC LIMIT ?
     `);
     this.listEmptyLogosStmt = db.prepare(`
-      SELECT * FROM tokens WHERE logo_url = '' ORDER BY first_seen_block DESC LIMIT ?
+      SELECT * FROM tokens
+      WHERE logo_url = ''
+        AND (logo_checked_at IS NULL OR logo_checked_at < ?)
+      ORDER BY first_seen_block DESC LIMIT ?
     `);
+    this.markLogoCheckedStmt = db.prepare(
+      `UPDATE tokens SET logo_checked_at = ? WHERE address = ?`,
+    );
     this.listWithoutLogoStmt = db.prepare(`
       SELECT * FROM tokens WHERE logo_url IS NULL OR logo_url = ''
       ORDER BY first_seen_block DESC LIMIT ?
@@ -120,9 +127,20 @@ export class TokenRepository {
     return (this.listUncheckedLogosStmt.all(limit) as TokenRow[]).map(toToken);
   }
 
-  /** Tokens checked on-chain but with no logo URL stored. */
-  public listEmptyLogos(limit: number): Token[] {
-    return (this.listEmptyLogosStmt.all(limit) as TokenRow[]).map(toToken);
+  /** Tokens checked on-chain but with no logo URL stored; `checkedBefore`
+   * (epoch seconds) excludes fresher DexScreener attempts — see IRepositories. */
+  public listEmptyLogos(limit: number, checkedBefore?: number): Token[] {
+    return (
+      this.listEmptyLogosStmt.all(checkedBefore ?? Number.MAX_SAFE_INTEGER, limit) as TokenRow[]
+    ).map(toToken);
+  }
+
+  /** Stamp a DexScreener attempt (hit or definitive miss). */
+  public markLogoChecked(addresses: string[], checkedAt: number): void {
+    const run = this.db.transaction((addrs: string[]) => {
+      for (const addr of addrs) this.markLogoCheckedStmt.run(checkedAt, addr.toLowerCase());
+    });
+    run(addresses);
   }
 
   /** Tokens without any resolved logo (unchecked or empty). */

@@ -273,12 +273,22 @@ class PgTokenRepository {
     );
     return rows.map(toToken);
   }
-  async listEmptyLogos(limit: number): Promise<Token[]> {
+  async listEmptyLogos(limit: number, checkedBefore?: number): Promise<Token[]> {
     const { rows } = await this.exec.query<TokenRow>(
-      `SELECT * FROM tokens WHERE logo_url = '' ORDER BY first_seen_block DESC LIMIT $1`,
-      [limit],
+      `SELECT * FROM tokens
+       WHERE logo_url = ''
+         AND (logo_checked_at IS NULL OR logo_checked_at < $2)
+       ORDER BY first_seen_block DESC LIMIT $1`,
+      [limit, checkedBefore ?? Number.MAX_SAFE_INTEGER],
     );
     return rows.map(toToken);
+  }
+  async markLogoChecked(addresses: string[], checkedAt: number): Promise<void> {
+    if (addresses.length === 0) return;
+    await this.exec.query(
+      `UPDATE tokens SET logo_checked_at = $2 WHERE address = ANY($1::text[])`,
+      [addresses.map((a) => a.toLowerCase()), checkedAt],
+    );
   }
   async listWithoutLogo(limit: number): Promise<Token[]> {
     const { rows } = await this.exec.query<TokenRow>(

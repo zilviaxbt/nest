@@ -27,10 +27,14 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       count: async () => sync.tokens.count(),
       search: async (q, limit) => sync.tokens.search(q, limit),
       listUncheckedLogos: async (limit) => sync.tokens.listUncheckedLogos(limit),
-      listEmptyLogos: async (limit) => sync.tokens.listEmptyLogos(limit),
+      listEmptyLogos: async (limit, checkedBefore) =>
+        sync.tokens.listEmptyLogos(limit, checkedBefore),
       listWithoutLogo: async (limit) => sync.tokens.listWithoutLogo(limit),
       updateLogo: async (a, url) => {
         sync.tokens.updateLogo(a, url);
+      },
+      markLogoChecked: async (addrs, at) => {
+        sync.tokens.markLogoChecked(addrs, at);
       },
     },
     pairs: {

@@ -33,8 +33,15 @@ CREATE TABLE IF NOT EXISTS tokens (
   decimals          INTEGER NOT NULL,
   total_supply      TEXT NOT NULL DEFAULT '0',
   first_seen_block  BIGINT NOT NULL,
-  logo_url          TEXT
+  logo_url          TEXT,
+  -- Epoch seconds of the last DexScreener logo attempt (hit or definitive
+  -- miss). Persistent negative cache: the enricher's in-memory attempted set
+  -- forgot every miss on restart, so each process life re-ground the same
+  -- logo-less tokens before reaching untried ones (2026-08-21, 16% listed
+  -- coverage). NULL = never tried; transient failures (429/5xx) do NOT stamp.
+  logo_checked_at   BIGINT
 );
+ALTER TABLE tokens ADD COLUMN IF NOT EXISTS logo_checked_at BIGINT;
 
 CREATE TABLE IF NOT EXISTS pairs (
   address         TEXT PRIMARY KEY,

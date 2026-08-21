@@ -27,12 +27,19 @@ export interface ITokenRepository {
   search(query: string, limit: number): Promise<Token[]>;
   /** Tokens whose on-chain logo has not been checked yet. */
   listUncheckedLogos(limit: number): Promise<Token[]>;
-  /** Tokens with no logo after on-chain check (logo_url = ''). */
-  listEmptyLogos(limit: number): Promise<Token[]>;
+  /**
+   * Tokens with no logo after on-chain check (logo_url = ''). When
+   * `checkedBefore` (epoch seconds) is given, rows whose DexScreener attempt
+   * is newer than it are excluded — the persistent negative cache that stops
+   * every restart from re-grinding the same definitive misses.
+   */
+  listEmptyLogos(limit: number, checkedBefore?: number): Promise<Token[]>;
   /** Tokens without a resolved logo URL (NULL or ''). */
   listWithoutLogo(limit: number): Promise<Token[]>;
   /** Store a resolved logo URL, or "" when none exists on-chain. */
   updateLogo(address: string, logoUrl: string): Promise<void>;
+  /** Stamp a DexScreener attempt (hit or definitive miss) at `checkedAt` epoch seconds. */
+  markLogoChecked(addresses: string[], checkedAt: number): Promise<void>;
 }
 
 /** Persistence for pairs. */
