@@ -28,6 +28,12 @@ import { usePriceChanges } from "@/lib/price-change-cache";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import type { Pool, Launch } from "@/lib/types";
 import { TRENDING_TOKENS, type TrendingDef } from "@/lib/trending";
+import { LaunchCard } from "@/components/launches/LaunchCard";
+import {
+  graduationProgress,
+  launchAssetId,
+} from "@/components/launches/launch-helpers";
+import { padChipForLaunch } from "@/components/launches/launchpad-registry";
 
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
@@ -116,65 +122,7 @@ function poolPairLabel(pool: Pool): string {
   return shouldReversePair(sym0, sym1) ? `${sym1}/${sym0}` : `${sym0}/${sym1}`;
 }
 
-/* ─── Launch / graduation helpers ─── */
-
-function graduationProgress(launch: Launch): number | null {
-  const cached = toFiniteNumber((launch as { graduation_progress?: number }).graduation_progress);
-  if (cached != null) return cached;
-  if (launch.sale_status?.toLowerCase() === "finished") return 100;
-  const currentPool = toFiniteNumber(launch.native_token_quantity);
-  if (currentPool == null) return null;
-  const target = toFiniteNumber((launch as { graduation_target?: number }).graduation_target) ?? 4.2;
-  return Math.max(0, Math.min(100, (currentPool / target) * 100));
-}
-
-function launchDisplayName(launch: Launch): string {
-  const typ = launch.selling_token_type;
-  if (typ && typ !== "none" && typ !== "null") return typ;
-  const col = launch.selling_token_collection;
-  if (col && col !== "none" && col !== "null") {
-    if (/^0x[a-fA-F0-9]{40}$/.test(col)) return col.slice(0, 6) + "…" + col.slice(-4);
-    return col;
-  }
-  return "Unknown";
-}
-
-function launchAssetId(launch: Launch): string | null {
-  const token = (launch as { token_address?: string }).token_address;
-  if (token && /^0x[a-fA-F0-9]{40}$/.test(token)) return token;
-  const col = launch.selling_token_collection;
-  if (col && /^0x[a-fA-F0-9]{40}$/.test(col)) return col;
-  return null;
-}
-
-function launchHref(launch: Launch): string {
-  const pair = (launch as { pair_href?: string }).pair_href;
-  if (pair) return pair;
-  const pool = (launch as { pool_address?: string }).pool_address ?? launch.vault_address;
-  if (pool) return `/pair/${pool}`;
-  return (launch as { launchpad_url?: string }).launchpad_url || "https://fun.noxa.fi/rh";
-}
-
-/* ─── Graduation progress bar — gold is the moonshot register ─── */
-function GradientBar({ percent, height = 4 }: { percent: number; height?: number }) {
-  const c = Math.max(0, Math.min(100, percent));
-  return (
-    <div className="w-full overflow-hidden rounded-full bg-muted/60" style={{ height }}>
-      <div
-        className="h-full rounded-full transition-all duration-700"
-        style={{
-          width: `${c}%`,
-          background:
-            c >= 80
-              ? "linear-gradient(90deg, hsl(var(--gold)), hsl(var(--heat)))"
-              : c >= 40
-                ? "linear-gradient(90deg, hsl(var(--gold) / 0.7), hsl(var(--gold)))"
-                : "linear-gradient(90deg, hsl(var(--gold) / 0.3), hsl(var(--gold) / 0.6))",
-        }}
-      />
-    </div>
-  );
-}
+/* ─── Launch / graduation helpers — shared module (components/launches) ─── */
 
 /* ─── Rank marker — gold speaks only for the podium ─── */
 function rankColor(rank: number): string {
@@ -185,139 +133,6 @@ function rankColor(rank: number): string {
 function rankBg(rank: number): string {
   if (rank <= 3) return "border border-gold/30 bg-gold/[0.12]";
   return "border border-border bg-background/70";
-}
-
-/* ─── Graduation Card (same box style as trending cards) ─── */
-function GraduationCard({
-  launch,
-  images,
-  rank,
-}: {
-  launch: Launch;
-  images: Record<string, { image?: string | null; price_usd?: number | null }>;
-  rank: number;
-}) {
-  const name = launchDisplayName(launch);
-  const assetId = launchAssetId(launch);
-  const img =
-    (launch as { image_url?: string | null }).image_url ??
-    (assetId ? images[assetId]?.image ?? null : null);
-  const progress = graduationProgress(launch);
-  const href = launchHref(launch);
-  const external = href.startsWith("http");
-  const owner = launch.sale_owner;
-  const shortOwner = owner
-    ? owner.length > 20
-      ? owner.slice(0, 8) + ".." + owner.slice(-4)
-      : owner
-    : null;
-
-  let priceUsd = toFiniteNumber((launch as { price_usd?: number }).price_usd);
-  if (priceUsd == null || priceUsd === 0) {
-    priceUsd = assetId ? images[assetId]?.price_usd ?? null : null;
-  }
-  if (priceUsd != null && !Number.isFinite(priceUsd)) priceUsd = null;
-  const mcap = toFiniteNumber((launch as { market_cap_usd?: number }).market_cap_usd);
-
-  return (
-    <a
-      href={href}
-      {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
-      className="group relative flex flex-col overflow-hidden rounded-lg border border-border bg-card transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-    >
-      {/* Rank badge */}
-      <div className="absolute left-1.5 top-1.5 z-10">
-        <span
-          className={`num flex h-4 w-4 items-center justify-center rounded-full text-[8px] font-bold ${rankBg(rank)} ${rankColor(rank)}`}
-        >
-          {rank}
-        </span>
-      </div>
-
-      {/* Status pill — live bonding speaks heat */}
-      <div className="absolute right-1.5 top-1.5 z-10">
-        <span className="flex items-center gap-0.5 rounded-full bg-heat/[0.12] px-1 py-[1px] text-[7px] font-semibold text-heat">
-          <svg className="h-2 w-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
-          </svg>
-          LIVE
-        </span>
-      </div>
-
-      {/* Token image hero */}
-      <div className="relative aspect-[1/1] w-full overflow-hidden bg-background/40">
-        {img ? (
-          <Image
-            src={img}
-            alt={name}
-            fill
-            unoptimized
-            className="object-cover"
-            onError={(e) => {
-              (e.target as HTMLImageElement).style.display = "none";
-            }}
-          />
-        ) : (
-          <div className="absolute inset-0 flex items-center justify-center">
-            <TokenImg name={name} size={64} />
-          </div>
-        )}
-        <div className="absolute inset-0 bg-gradient-to-t from-background/80 via-background/10 to-transparent" />
-
-        {/* Bottom overlay info */}
-        <div className="absolute bottom-0 left-0 right-0 px-2 pb-1.5 pt-5">
-          <div className="truncate text-[11px] font-bold text-foreground transition-colors group-hover:text-primary">
-            ${name}
-          </div>
-          {shortOwner && (
-            <div className="num truncate text-[7px] text-muted-foreground/70">by {shortOwner}</div>
-          )}
-        </div>
-      </div>
-
-      {/* Bottom data section */}
-      <div className="space-y-0.5 px-1.5 py-1">
-        {/* Progress bar */}
-        {progress !== null && (
-          <div>
-            <div className="flex items-center justify-between">
-              <span className="font-mono text-[7px] uppercase tracking-[0.1em] text-muted-foreground/50">
-                Progress
-              </span>
-              <span
-                className={`num text-[9px] font-semibold ${
-                  progress >= 80 ? "text-gold" : "text-foreground/80"
-                }`}
-              >
-                {progress.toFixed(1)}%
-              </span>
-            </div>
-            <GradientBar percent={progress} height={3} />
-          </div>
-        )}
-
-        {/* Price + Mkt Cap row */}
-        <div className="grid grid-cols-2 gap-x-1.5">
-          <div>
-            <div className="font-mono text-[6px] uppercase tracking-[0.1em] text-muted-foreground/40">
-              Price
-            </div>
-            <div className="num text-[9px] font-medium text-foreground/90">
-              {formatUsdCompact(priceUsd)}
-            </div>
-          </div>
-          <div className="text-right">
-            <div className="font-mono text-[6px] uppercase tracking-[0.1em] text-muted-foreground/40">
-              Mkt Cap
-            </div>
-            <div className="num text-[9px] font-medium text-foreground/90">
-              {formatUsdCompact(Number.isFinite(mcap ?? NaN) ? mcap : null)}
-            </div>
-          </div>
-        </div>
-      </div>
-    </a>
-  );
 }
 
 /* ─── Trending Token Card (compact, matching LaunchCard sizing) ─── */
@@ -716,7 +531,7 @@ export default function TrendingClient() {
             </span>
           )}
           <Link
-            href="/launches"
+            href="/launchpads"
             className="ml-auto text-[10px] text-muted-foreground transition-colors hover:text-foreground"
           >
             View all →
@@ -739,10 +554,11 @@ export default function TrendingClient() {
           <div className="scrollbar-none -mt-1 flex gap-2 overflow-x-auto pb-2 pt-1">
             {hotLaunches.slice(0, 12).map((launch, i) => (
               <div key={i} className="w-[120px] flex-shrink-0 sm:w-[130px]">
-                <GraduationCard
+                <LaunchCard
                   launch={launch}
                   images={launchImages}
                   rank={i + 1}
+                  pad={padChipForLaunch(launch)}
                 />
               </div>
             ))}
