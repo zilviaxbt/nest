@@ -316,10 +316,11 @@ function RailBrand({ expanded }: { expanded: boolean }) {
           className="h-8 w-8 max-w-none shrink-0"
         />
       </span>
-      {/* Live Satoshi wordmark (component default 24px — the size this rail
-          always rendered, whether as text or as the retired PNG mask). */}
+      {/* The logo's own wordmark, not type: see components/brand/NestWordmark.
+          Height replaces the old 24px font-size — it is set to the cap height
+          that text rendered, so the pair's optical weight is unchanged. */}
       <NestWordmark
-        className={`text-primary transition-opacity duration-200 ${
+        className={`h-[18px] text-primary transition-opacity duration-200 ${
           expanded ? "opacity-100" : "opacity-0"
         }`}
       />
