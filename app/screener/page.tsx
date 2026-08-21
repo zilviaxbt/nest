@@ -9,7 +9,6 @@ import { ScreenerDeferredStrips } from "@/components/home/ScreenerDeferredStrips
 import { getServices } from "@/blockchain";
 import type { Pool } from "@/lib/types";
 
-const dexUrl = process.env.NEXT_PUBLIC_DEX_URL?.replace(/\/$/, "") || "";
 
 export const metadata = {
   title: "Nest Screener | Nest",
@@ -41,7 +40,7 @@ async function LiveDexStream() {
   const pools = await getHomePools();
   // EarlyPoolSeed already renders <SeedPoolsData> for this same payload —
   // seeding here too serialized all 100 pools into the RSC stream twice.
-  return <LiveDexSection initialPools={pools} limit={100} dexUrl={dexUrl} />;
+  return <LiveDexSection initialPools={pools} limit={100} />;
 }
 
 /**
@@ -65,7 +64,7 @@ export default function ScreenerPage() {
 
       <ScreenerDeferredStrips />
 
-      <Suspense fallback={<LiveDexSkeleton dexUrl={dexUrl} />}>
+      <Suspense fallback={<LiveDexSkeleton />}>
         <LiveDexStream />
       </Suspense>
     </div>

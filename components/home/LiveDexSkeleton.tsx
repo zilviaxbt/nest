@@ -1,21 +1,12 @@
 import { DexStatsWidget } from "@/components/home/DexStatsWidget";
 
 /** SSR Suspense fallback while Nest `/listed-tokens` resolves. */
-export function LiveDexSkeleton({ dexUrl = "" }: { dexUrl?: string }) {
+export function LiveDexSkeleton() {
   return (
     <section id="live-dex-pairs">
       <div className="mb-2 flex items-center gap-3">
         <h2 className="terminal-title shrink-0">Live DEX Tokens</h2>
-        {dexUrl ? (
-          <a
-            href={dexUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="terminal-title rounded transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-          >
-            Open DEX ↗
-          </a>
-        ) : null}
+        {/* External DEX link removed 2026-08-21 (owner) — mirror of LiveDexSection. */}
         <DexStatsWidget ready={false} />
       </div>
       {/* Geometry-matched to the table organism: rows ride var(--row-h). */}

@@ -10,7 +10,6 @@ type LiveDexSectionProps = {
   /** SSR-prefetched pools — seeds shared cache and first paint. */
   initialPools?: Pool[];
   limit?: number;
-  dexUrl?: string;
 };
 
 /**
@@ -19,7 +18,6 @@ type LiveDexSectionProps = {
 export function LiveDexSection({
   initialPools,
   limit = 100,
-  dexUrl = "",
 }: LiveDexSectionProps) {
   if (initialPools?.length) {
     seedPoolsData(initialPools, { notifyListeners: false });
@@ -54,16 +52,8 @@ export function LiveDexSection({
     <section id="live-dex-pairs">
       <div className="mb-2 flex items-center gap-3">
         <h2 className="terminal-title shrink-0">Live DEX Tokens</h2>
-        {dexUrl ? (
-          <a
-            href={dexUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="terminal-title rounded transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-          >
-            Open DEX ↗
-          </a>
-        ) : null}
+        {/* "Open DEX" external link removed 2026-08-21 (owner): never route
+            swappers off Nest — fees only accrue when they swap here. */}
         <DexStatsWidget
           tvl={stats.tvl}
           vol24h={stats.vol24h}

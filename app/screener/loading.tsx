@@ -1,7 +1,6 @@
 import { LiveDexSkeleton } from "@/components/home/LiveDexSkeleton";
 import { CardStripFallback } from "@/components/home/ScreenerSectionFallbacks";
 
-const dexUrl = process.env.NEXT_PUBLIC_DEX_URL?.replace(/\/$/, "") || "";
 
 /**
  * Shown during client navigations to /screener while the route segment
@@ -39,7 +38,7 @@ export default function ScreenerLoading() {
         </div>
       </div>
 
-      <LiveDexSkeleton dexUrl={dexUrl} />
+      <LiveDexSkeleton />
     </div>
   );
 }
