@@ -187,6 +187,78 @@ export interface StoredNativeTransfer {
   isInternal: number;
 }
 
+/* ------------------------------- NFT market ------------------------------- */
+
+/** Sale classification — deliberately NEVER blended in any aggregate. */
+export type NftSaleKind = "sale" | "amm_swap" | "mint";
+
+export type NftStandard = "erc721" | "erc1155";
+
+/**
+ * One canonical normalized NFT sale (nft_sales row). Venue fills yield one row
+ * per NFT leg — (txHash, logIndex) locate the fill event, fillIndex the leg;
+ * fallback-matched and mint rows reuse the underlying transfer's logIndex with
+ * fillIndex 0. priceRaw is exact raw `currency` units (uint256 decimal string;
+ * currency null = native); priceNative is the app-level valuation and stays
+ * null when honestly unpriceable — the row is kept either way.
+ */
+export interface StoredNftSale {
+  txHash: string;
+  logIndex: number;
+  fillIndex: number;
+  blockNumber: number;
+  ts: number;
+  contract: string;
+  tokenId: string;
+  standard: NftStandard;
+  /** ERC-1155 quantity ("1" for ERC-721). */
+  amount: string;
+  buyer: string;
+  seller: string;
+  /** venueRegistry slug, or "unattributed" for fallback-matched rows. */
+  venue: string;
+  kind: NftSaleKind;
+  /** ERC-20 currency address, or null for the native asset. */
+  currency: string | null;
+  priceRaw: string;
+  priceNative: number | null;
+}
+
+/** One nft_collection_stats row (see schema for field semantics). */
+export interface NftCollectionWindowStats {
+  contract: string;
+  windowSec: number;
+  saleCount: number;
+  volumeNative: number;
+  ammCount: number;
+  ammVolumeNative: number;
+  uniqueBuyers: number;
+  uniqueSellers: number;
+  medianNative: number | null;
+  floorNative: number | null;
+  /** ALWAYS labels floorNative; the two are null together. */
+  floorSource: "listing" | "last_sale" | null;
+  holders: number;
+  top10Share: number | null;
+  washScore: number;
+  /** JSON array of fired wash-detector names. */
+  washReasons: string;
+  computedTs: number;
+}
+
+/** One nft_collections registry row (maintained by NftStatsJob). */
+export interface StoredNftCollection {
+  contract: string;
+  name: string | null;
+  symbol: string | null;
+  standard: NftStandard | null;
+  holderCount: number;
+  lifetimeSales: number;
+  firstSaleTs: number | null;
+  lastActivityTs: number | null;
+  updatedTs: number;
+}
+
 export interface StoredContractCreation {
   address: string;
   creator: string;

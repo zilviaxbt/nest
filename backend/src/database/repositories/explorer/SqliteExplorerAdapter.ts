@@ -176,6 +176,40 @@ export function createSqliteExplorerAdapter(
       transfer1155LogsInRange: async (single, batch, from, to) =>
         sync.nft.transfer1155LogsInRange(single, batch, from, to),
     },
+    nftMarket: {
+      insertSales: async (rows) => sync.nftMarket.insertSales(rows),
+      logsByTopicsInRange: async (topics, from, to) =>
+        sync.nftMarket.logsByTopicsInRange(topics, from, to),
+      nftTransfersInRange: async (from, to) => sync.nftMarket.nftTransfersInRange(from, to),
+      nft1155TransfersInRange: async (from, to) => sync.nftMarket.nft1155TransfersInRange(from, to),
+      transactionsByHashes: async (hashes) => sync.nftMarket.transactionsByHashes(hashes),
+      tokenTransfersByTxHashes: async (hashes, token) =>
+        sync.nftMarket.tokenTransfersByTxHashes(hashes, token),
+      knownContracts: async (addrs) => sync.nftMarket.knownContracts(addrs),
+      contractsWithSalesSince: async (since) => sync.nftMarket.contractsWithSalesSince(since),
+      saleContracts: async () => sync.nftMarket.saleContracts(),
+      saleAggregates: async (c, since) => sync.nftMarket.saleAggregates(c, since),
+      salesByContractSince: async (c, since, limit) =>
+        sync.nftMarket.salesByContractSince(c, since, limit),
+      salesByContract: async (c, limit, cursor) => sync.nftMarket.salesByContract(c, limit, cursor),
+      lifetimeSaleCount: async (c) => sync.nftMarket.lifetimeSaleCount(c),
+      lowestListingNative: async (c) => sync.nftMarket.lowestListingNative(c),
+      lowestSaleNativeSince: async (c, since) => sync.nftMarket.lowestSaleNativeSince(c, since),
+      holderDistribution: async (c) => sync.nftMarket.holderDistribution(c),
+      upsertCollectionStats: async (rows) => {
+        sync.nftMarket.upsertCollectionStats(rows);
+      },
+      upsertCollection: async (row) => {
+        sync.nftMarket.upsertCollection(row);
+      },
+      getCollection: async (c) => sync.nftMarket.getCollection(c),
+      collectionsMissingMeta: async (limit) => sync.nftMarket.collectionsMissingMeta(limit),
+      venuesSeen: async (c) => sync.nftMarket.venuesSeen(c),
+      statsForContract: async (c) => sync.nftMarket.statsForContract(c),
+      leaderboard: async (windowSec, sort, limit, minSales) =>
+        sync.nftMarket.leaderboard(windowSec, sort, limit, minSales),
+      saleCount: async () => sync.nftMarket.saleCount(),
+    },
     nativeTransfers: {
       upsertMany: async (rows) => {
         sync.nativeTransfers.upsertMany(rows);

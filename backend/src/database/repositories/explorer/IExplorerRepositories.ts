@@ -3,12 +3,15 @@ import type {
   AddressRelationship,
   AddressStat,
   EntityLabel,
+  NftCollectionWindowStats,
   StoredBlock,
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
   StoredNft1155Balance,
   StoredNft1155Transfer,
+  StoredNftCollection,
+  StoredNftSale,
   StoredNftToken,
   StoredNftTransfer,
   StoredTokenTransfer,
@@ -273,6 +276,117 @@ export interface INftRepository {
   ): Promise<Nft1155LogRow[]>;
 }
 
+/* ------------------------------- NFT market ------------------------------- */
+
+/** Aggregates over nft_sales for one (contract, window). kind='sale' figures
+ * and kind='amm_swap' figures are computed separately — never blended. */
+export interface NftSaleAggregates {
+  saleCount: number;
+  volumeNative: number;
+  uniqueBuyers: number;
+  uniqueSellers: number;
+  /** Median of priced kind='sale' rows (percentile_cont on PG, manual on SQLite). */
+  medianNative: number | null;
+  ammCount: number;
+  ammVolumeNative: number;
+}
+
+export interface NftHolderDistribution {
+  holders: number;
+  /** Share (0..1) of tracked supply held by the top 10 holders; null when empty. */
+  top10Share: number | null;
+}
+
+export interface NftVenueCount {
+  venue: string;
+  count: number;
+}
+
+/** Leaderboard sort keys (whitelist — mapped to columns, never interpolated raw). */
+export type NftLeaderboardSort =
+  | "sale_count"
+  | "unique_buyers"
+  | "volume_native"
+  | "median_native"
+  | "floor_native"
+  | "wash_score";
+
+export interface NftLeaderboardRow {
+  stats: NftCollectionWindowStats;
+  collection: StoredNftCollection;
+}
+
+/** Tape cursor: strictly-before position in (block, logIndex, fillIndex) DESC order. */
+export interface NftSaleCursor {
+  block: number;
+  logIndex: number;
+  fillIndex: number;
+}
+
+/**
+ * NFT market store (Stage A): the normalized sales tape plus the per-collection
+ * stats/collection registry the NftStatsJob maintains and the market API reads.
+ * Every write is idempotent (PK-gated ON CONFLICT DO NOTHING inserts, full-row
+ * upserts for the derived tables), so the normalizer's chunk replays and stats
+ * recomputes are always safe.
+ */
+export interface INftMarketRepository {
+  /** Insert sales (ON CONFLICT DO NOTHING); returns how many were genuinely new. */
+  insertSales(rows: StoredNftSale[]): Promise<number>;
+  /** Stored logs whose topic0 is in `topics`, in [from, to], block/log ASC (no RPC). */
+  logsByTopicsInRange(topics: string[], fromBlock: number, toBlock: number): Promise<StoredLog[]>;
+  /** ERC-721 transfers in the inclusive block range (fallback-matcher source). */
+  nftTransfersInRange(fromBlock: number, toBlock: number): Promise<StoredNftTransfer[]>;
+  /** ERC-1155 transfer legs in the inclusive block range (fallback-matcher source). */
+  nft1155TransfersInRange(fromBlock: number, toBlock: number): Promise<StoredNft1155Transfer[]>;
+  /** Transactions by hash (chunked IN — the fallback matcher's value/mediator read). */
+  transactionsByHashes(hashes: string[]): Promise<StoredTransaction[]>;
+  /** `token` (e.g. WETH) transfer legs within the given txs (payment detection). */
+  tokenTransfersByTxHashes(hashes: string[], token: string): Promise<StoredTokenTransfer[]>;
+  /**
+   * Which of `addrs` are known contracts (address_stats.is_contract or a
+   * contract_creations row). Absence proves nothing — callers treat unknown
+   * addresses as EOAs, the honest default on a partially-indexed store.
+   */
+  knownContracts(addrs: string[]): Promise<Set<string>>;
+  /** Distinct sale contracts with any nft_sales row since `since` (hot set). */
+  contractsWithSalesSince(since: number): Promise<string[]>;
+  /** All distinct contracts ever seen in nft_sales. */
+  saleContracts(): Promise<string[]>;
+  saleAggregates(contract: string, since: number): Promise<NftSaleAggregates>;
+  /** kind='sale' rows since `since`, (block, log, fill) ASC, capped at `limit` (wash input). */
+  salesByContractSince(contract: string, since: number, limit: number): Promise<StoredNftSale[]>;
+  /** Tape: newest-first sales page, strictly before the cursor when given. */
+  salesByContract(contract: string, limit: number, cursor?: NftSaleCursor): Promise<StoredNftSale[]>;
+  lifetimeSaleCount(contract: string): Promise<number>;
+  /** Lowest active listing price in native, or null (floor_source='listing'). */
+  lowestListingNative(contract: string): Promise<number | null>;
+  /** Lowest priced sale in the window, or null (floor_source='last_sale'). */
+  lowestSaleNativeSince(contract: string, since: number): Promise<number | null>;
+  /** Holder count + top-10 concentration from nft_tokens / nft_1155_balances. */
+  holderDistribution(contract: string): Promise<NftHolderDistribution>;
+  upsertCollectionStats(rows: NftCollectionWindowStats[]): Promise<void>;
+  upsertCollection(row: StoredNftCollection): Promise<void>;
+  getCollection(contract: string): Promise<StoredNftCollection | undefined>;
+  /** Contracts whose nft_collections row still lacks a name (meta resolution queue). */
+  collectionsMissingMeta(limit: number): Promise<string[]>;
+  /** Distinct venues seen in a collection's sales, with sale counts. */
+  venuesSeen(contract: string): Promise<NftVenueCount[]>;
+  /** All stored windows for one contract (detail endpoint). */
+  statsForContract(contract: string): Promise<NftCollectionWindowStats[]>;
+  /**
+   * Stats+collection join for one window, sorted by `sort` DESC (nulls last),
+   * filtered to collections with lifetime_sales >= minLifetimeSales.
+   */
+  leaderboard(
+    windowSec: number,
+    sort: NftLeaderboardSort,
+    limit: number,
+    minLifetimeSales: number,
+  ): Promise<NftLeaderboardRow[]>;
+  saleCount(): Promise<number>;
+}
+
 export interface INativeTransferRepository {
   upsertMany(rows: StoredNativeTransfer[]): Promise<void>;
   count(): Promise<number>;
@@ -376,6 +490,7 @@ export interface IExplorerRepositories {
   readonly logs: ILogRepository;
   readonly tokenTransfers: ITokenTransferRepository;
   readonly nft: INftRepository;
+  readonly nftMarket: INftMarketRepository;
   readonly nativeTransfers: INativeTransferRepository;
   readonly contractCreations: IContractCreationRepository;
   readonly relationships: IRelationshipRepository;

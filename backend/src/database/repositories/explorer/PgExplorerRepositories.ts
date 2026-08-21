@@ -5,12 +5,15 @@ import type {
   AddressStat,
   EntityLabel,
   EntityType,
+  NftCollectionWindowStats,
   StoredBlock,
   StoredContractCreation,
   StoredLog,
   StoredNativeTransfer,
   StoredNft1155Balance,
   StoredNft1155Transfer,
+  StoredNftCollection,
+  StoredNftSale,
   StoredNftToken,
   StoredNftTransfer,
   StoredTokenTransfer,
@@ -26,7 +29,13 @@ import type {
   Nft1155ApplyResult,
   Nft1155LogRow,
   NftCollectionStats,
+  NftHolderDistribution,
+  NftLeaderboardRow,
+  NftLeaderboardSort,
+  NftSaleAggregates,
+  NftSaleCursor,
   NftTransferLogRow,
+  NftVenueCount,
   RelTransferAgg,
   RelTxAgg,
   TxDirection,
@@ -1728,6 +1737,528 @@ class PgLabelRepository {
   }
 }
 
+interface NftSaleRow {
+  tx_hash: string;
+  log_index: number;
+  fill_index: number;
+  block_number: number;
+  ts: number;
+  contract: string;
+  token_id: string;
+  standard: string;
+  amount: string;
+  buyer: string;
+  seller: string;
+  venue: string;
+  kind: string;
+  currency: string | null;
+  price_raw: string;
+  price_native: number | null;
+}
+function toNftSale(r: NftSaleRow): StoredNftSale {
+  return {
+    txHash: r.tx_hash,
+    logIndex: r.log_index,
+    fillIndex: r.fill_index,
+    blockNumber: Number(r.block_number),
+    ts: Number(r.ts),
+    contract: r.contract,
+    tokenId: r.token_id,
+    standard: r.standard as StoredNftSale["standard"],
+    amount: r.amount,
+    buyer: r.buyer,
+    seller: r.seller,
+    venue: r.venue,
+    kind: r.kind as StoredNftSale["kind"],
+    currency: r.currency,
+    priceRaw: r.price_raw,
+    priceNative: r.price_native == null ? null : Number(r.price_native),
+  };
+}
+
+interface NftStatsPgRow {
+  contract: string;
+  window_sec: number;
+  sale_count: number;
+  volume_native: number;
+  amm_count: number;
+  amm_volume_native: number;
+  unique_buyers: number;
+  unique_sellers: number;
+  median_native: number | null;
+  floor_native: number | null;
+  floor_source: string | null;
+  holders: number;
+  top10_share: number | null;
+  wash_score: number;
+  wash_reasons: string;
+  computed_ts: number;
+}
+function toNftStats(r: NftStatsPgRow): NftCollectionWindowStats {
+  return {
+    contract: r.contract,
+    windowSec: Number(r.window_sec),
+    saleCount: Number(r.sale_count),
+    volumeNative: Number(r.volume_native),
+    ammCount: Number(r.amm_count),
+    ammVolumeNative: Number(r.amm_volume_native),
+    uniqueBuyers: Number(r.unique_buyers),
+    uniqueSellers: Number(r.unique_sellers),
+    medianNative: r.median_native == null ? null : Number(r.median_native),
+    floorNative: r.floor_native == null ? null : Number(r.floor_native),
+    floorSource: r.floor_source as NftCollectionWindowStats["floorSource"],
+    holders: Number(r.holders),
+    top10Share: r.top10_share == null ? null : Number(r.top10_share),
+    washScore: Number(r.wash_score),
+    washReasons: r.wash_reasons,
+    computedTs: Number(r.computed_ts),
+  };
+}
+
+interface NftCollectionPgRow {
+  contract: string;
+  name: string | null;
+  symbol: string | null;
+  standard: string | null;
+  holder_count: number;
+  lifetime_sales: number;
+  first_sale_ts: number | null;
+  last_activity_ts: number | null;
+  updated_ts: number;
+}
+function toNftCollection(r: NftCollectionPgRow): StoredNftCollection {
+  return {
+    contract: r.contract,
+    name: r.name,
+    symbol: r.symbol,
+    standard: r.standard as StoredNftCollection["standard"],
+    holderCount: Number(r.holder_count),
+    lifetimeSales: Number(r.lifetime_sales),
+    firstSaleTs: r.first_sale_ts == null ? null : Number(r.first_sale_ts),
+    lastActivityTs: r.last_activity_ts == null ? null : Number(r.last_activity_ts),
+    updatedTs: Number(r.updated_ts),
+  };
+}
+
+/** Whitelisted sort-key → column map (mirror of the SQLite repo's — never raw client input). */
+const NFT_SORT_COLUMNS: Record<NftLeaderboardSort, string> = {
+  sale_count: "s.sale_count",
+  unique_buyers: "s.unique_buyers",
+  volume_native: "s.volume_native",
+  median_native: "s.median_native",
+  floor_native: "s.floor_native",
+  wash_score: "s.wash_score",
+};
+
+class PgNftMarketRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+
+  public async insertSales(rows: StoredNftSale[]): Promise<number> {
+    if (!rows.length) return 0;
+    const inserted = await this.batch((exec) =>
+      bulkInsert(
+        exec,
+        "nft_sales",
+        [
+          "tx_hash", "log_index", "fill_index", "block_number", "ts", "contract", "token_id",
+          "standard", "amount", "buyer", "seller", "venue", "kind", "currency", "price_raw",
+          "price_native",
+        ],
+        rows.map((r) => [
+          r.txHash, r.logIndex, r.fillIndex, r.blockNumber, r.ts, r.contract, r.tokenId,
+          r.standard, r.amount, r.buyer, r.seller, r.venue, r.kind, r.currency, r.priceRaw,
+          r.priceNative,
+        ]),
+        `ON CONFLICT(tx_hash, log_index, fill_index) DO NOTHING`,
+        "tx_hash",
+      ),
+    );
+    return inserted.length;
+  }
+
+  public async logsByTopicsInRange(
+    topics: string[],
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<StoredLog[]> {
+    if (!topics.length) return [];
+    const { rows } = await this.exec.query<LogRow>(
+      `SELECT * FROM logs WHERE topic0 = ANY($1) AND block_number BETWEEN $2 AND $3
+       ORDER BY block_number ASC, log_index ASC`,
+      [topics, fromBlock, toBlock],
+    );
+    return rows.map(toLog);
+  }
+
+  public async nftTransfersInRange(fromBlock: number, toBlock: number): Promise<StoredNftTransfer[]> {
+    const { rows } = await this.exec.query<NftTransferRow>(
+      `SELECT * FROM nft_transfers WHERE block_number BETWEEN $1 AND $2
+       ORDER BY block_number ASC, log_index ASC`,
+      [fromBlock, toBlock],
+    );
+    return rows.map(toNftTransfer);
+  }
+
+  public async nft1155TransfersInRange(
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<StoredNft1155Transfer[]> {
+    const { rows } = await this.exec.query<{
+      tx_hash: string;
+      log_index: number;
+      transfer_index: number;
+      block_number: number;
+      ts: number;
+      contract: string;
+      token_id: string;
+      from_addr: string;
+      to_addr: string;
+      amount: string;
+    }>(
+      `SELECT * FROM nft_1155_transfers WHERE block_number BETWEEN $1 AND $2
+       ORDER BY block_number ASC, log_index ASC, transfer_index ASC`,
+      [fromBlock, toBlock],
+    );
+    return rows.map((r) => ({
+      txHash: r.tx_hash,
+      logIndex: r.log_index,
+      transferIndex: r.transfer_index,
+      blockNumber: Number(r.block_number),
+      ts: Number(r.ts),
+      contract: r.contract,
+      tokenId: r.token_id,
+      from: r.from_addr,
+      to: r.to_addr,
+      amount: r.amount,
+    }));
+  }
+
+  public async transactionsByHashes(hashes: string[]): Promise<StoredTransaction[]> {
+    if (!hashes.length) return [];
+    const { rows } = await this.exec.query<TxRow>(
+      `SELECT * FROM transactions WHERE hash = ANY($1)`,
+      [hashes],
+    );
+    return rows.map(toTx);
+  }
+
+  public async tokenTransfersByTxHashes(
+    hashes: string[],
+    token: string,
+  ): Promise<StoredTokenTransfer[]> {
+    if (!hashes.length) return [];
+    const { rows } = await this.exec.query<TransferRow>(
+      `SELECT * FROM token_transfers WHERE token = $1 AND tx_hash = ANY($2)`,
+      [token.toLowerCase(), hashes],
+    );
+    return rows.map(toTransfer);
+  }
+
+  public async knownContracts(addrs: string[]): Promise<Set<string>> {
+    const out = new Set<string>();
+    if (!addrs.length) return out;
+    const unique = [...new Set(addrs.map((a) => a.toLowerCase()))];
+    const { rows } = await this.exec.query<{ address: string }>(
+      `SELECT address FROM address_stats WHERE is_contract = 1 AND address = ANY($1)
+       UNION
+       SELECT address FROM contract_creations WHERE address = ANY($1)`,
+      [unique],
+    );
+    for (const r of rows) out.add(r.address);
+    return out;
+  }
+
+  public async contractsWithSalesSince(since: number): Promise<string[]> {
+    const { rows } = await this.exec.query<{ contract: string }>(
+      `SELECT DISTINCT contract FROM nft_sales WHERE ts >= $1`,
+      [since],
+    );
+    return rows.map((r) => r.contract);
+  }
+
+  public async saleContracts(): Promise<string[]> {
+    const { rows } = await this.exec.query<{ contract: string }>(
+      `SELECT DISTINCT contract FROM nft_sales`,
+    );
+    return rows.map((r) => r.contract);
+  }
+
+  public async saleAggregates(contract: string, since: number): Promise<NftSaleAggregates> {
+    const c = contract.toLowerCase();
+    // kind='sale' ONLY; amm_swap aggregated separately — never blended.
+    // Median via percentile_cont (the SQLite twin computes it manually in JS).
+    const { rows } = await this.exec.query<{
+      c: number;
+      vol: number | null;
+      buyers: number;
+      sellers: number;
+      median: number | null;
+    }>(
+      `SELECT COUNT(*) AS c,
+              COALESCE(SUM(price_native), 0) AS vol,
+              COUNT(DISTINCT buyer) AS buyers,
+              COUNT(DISTINCT seller) AS sellers,
+              percentile_cont(0.5) WITHIN GROUP (ORDER BY price_native)
+                FILTER (WHERE price_native IS NOT NULL) AS median
+       FROM nft_sales WHERE contract = $1 AND ts >= $2 AND kind = 'sale'`,
+      [c, since],
+    );
+    const { rows: amm } = await this.exec.query<{ c: number; vol: number | null }>(
+      `SELECT COUNT(*) AS c, COALESCE(SUM(price_native), 0) AS vol
+       FROM nft_sales WHERE contract = $1 AND ts >= $2 AND kind = 'amm_swap'`,
+      [c, since],
+    );
+    const r = rows[0];
+    return {
+      saleCount: Number(r.c),
+      volumeNative: Number(r.vol ?? 0),
+      uniqueBuyers: Number(r.buyers),
+      uniqueSellers: Number(r.sellers),
+      medianNative: r.median == null ? null : Number(r.median),
+      ammCount: Number(amm[0].c),
+      ammVolumeNative: Number(amm[0].vol ?? 0),
+    };
+  }
+
+  public async salesByContractSince(
+    contract: string,
+    since: number,
+    limit: number,
+  ): Promise<StoredNftSale[]> {
+    const { rows } = await this.exec.query<NftSaleRow>(
+      `SELECT * FROM nft_sales WHERE contract = $1 AND ts >= $2 AND kind = 'sale'
+       ORDER BY block_number ASC, log_index ASC, fill_index ASC LIMIT $3`,
+      [contract.toLowerCase(), since, limit],
+    );
+    return rows.map(toNftSale);
+  }
+
+  public async salesByContract(
+    contract: string,
+    limit: number,
+    cursor?: NftSaleCursor,
+  ): Promise<StoredNftSale[]> {
+    const c = contract.toLowerCase();
+    const { rows } = cursor
+      ? await this.exec.query<NftSaleRow>(
+          `SELECT * FROM nft_sales WHERE contract = $1
+             AND (block_number, log_index, fill_index) < ($2, $3, $4)
+           ORDER BY block_number DESC, log_index DESC, fill_index DESC LIMIT $5`,
+          [c, cursor.block, cursor.logIndex, cursor.fillIndex, limit],
+        )
+      : await this.exec.query<NftSaleRow>(
+          `SELECT * FROM nft_sales WHERE contract = $1
+           ORDER BY block_number DESC, log_index DESC, fill_index DESC LIMIT $2`,
+          [c, limit],
+        );
+    return rows.map(toNftSale);
+  }
+
+  public async lifetimeSaleCount(contract: string): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM nft_sales WHERE contract = $1 AND kind = 'sale'`,
+      [contract.toLowerCase()],
+    );
+    return Number(rows[0].c);
+  }
+
+  public async lowestListingNative(contract: string): Promise<number | null> {
+    const now = Math.floor(Date.now() / 1000);
+    const { rows } = await this.exec.query<{ p: number | null }>(
+      `SELECT MIN(price_native) AS p FROM nft_listings
+       WHERE contract = $1 AND price_native IS NOT NULL
+         AND (expiry_ts IS NULL OR expiry_ts > $2)`,
+      [contract.toLowerCase(), now],
+    );
+    return rows[0].p == null ? null : Number(rows[0].p);
+  }
+
+  public async lowestSaleNativeSince(contract: string, since: number): Promise<number | null> {
+    const { rows } = await this.exec.query<{ p: number | null }>(
+      `SELECT MIN(price_native) AS p FROM nft_sales
+       WHERE contract = $1 AND ts >= $2 AND kind = 'sale' AND price_native IS NOT NULL`,
+      [contract.toLowerCase(), since],
+    );
+    return rows[0].p == null ? null : Number(rows[0].p);
+  }
+
+  public async holderDistribution(contract: string): Promise<NftHolderDistribution> {
+    const c = contract.toLowerCase();
+    const burn = NFT_BURN_ADDRESSES.map((a) => `'${a}'`).join(", ");
+    // ERC-721 wins for the rare dual-standard contract (getContract precedence).
+    let { rows } = await this.exec.query<{ owner: string; n: number }>(
+      `SELECT owner, COUNT(*) AS n FROM nft_tokens
+       WHERE contract = $1 AND owner NOT IN (${burn})
+       GROUP BY owner ORDER BY n DESC`,
+      [c],
+    );
+    if (rows.length === 0) {
+      ({ rows } = await this.exec.query<{ owner: string; n: number }>(
+        `SELECT owner, SUM(amount::numeric)::double precision AS n FROM nft_1155_balances
+         WHERE contract = $1 AND amount::numeric > 0
+         GROUP BY owner ORDER BY n DESC`,
+        [c],
+      ));
+    }
+    if (rows.length === 0) return { holders: 0, top10Share: null };
+    const total = rows.reduce((s, r) => s + Number(r.n), 0);
+    const top10 = rows.slice(0, 10).reduce((s, r) => s + Number(r.n), 0);
+    return { holders: rows.length, top10Share: total > 0 ? top10 / total : null };
+  }
+
+  public async upsertCollectionStats(rows: NftCollectionWindowStats[]): Promise<void> {
+    if (!rows.length) return;
+    await this.batch((exec) =>
+      bulkInsert(
+        exec,
+        "nft_collection_stats",
+        [
+          "contract", "window_sec", "sale_count", "volume_native", "amm_count",
+          "amm_volume_native", "unique_buyers", "unique_sellers", "median_native",
+          "floor_native", "floor_source", "holders", "top10_share", "wash_score",
+          "wash_reasons", "computed_ts",
+        ],
+        rows.map((r) => [
+          r.contract.toLowerCase(), r.windowSec, r.saleCount, r.volumeNative, r.ammCount,
+          r.ammVolumeNative, r.uniqueBuyers, r.uniqueSellers, r.medianNative, r.floorNative,
+          r.floorSource, r.holders, r.top10Share, r.washScore, r.washReasons, r.computedTs,
+        ]),
+        `ON CONFLICT(contract, window_sec) DO UPDATE SET
+          sale_count = excluded.sale_count,
+          volume_native = excluded.volume_native,
+          amm_count = excluded.amm_count,
+          amm_volume_native = excluded.amm_volume_native,
+          unique_buyers = excluded.unique_buyers,
+          unique_sellers = excluded.unique_sellers,
+          median_native = excluded.median_native,
+          floor_native = excluded.floor_native,
+          floor_source = excluded.floor_source,
+          holders = excluded.holders,
+          top10_share = excluded.top10_share,
+          wash_score = excluded.wash_score,
+          wash_reasons = excluded.wash_reasons,
+          computed_ts = excluded.computed_ts`,
+      ),
+    );
+  }
+
+  public async upsertCollection(row: StoredNftCollection): Promise<void> {
+    // name/symbol/standard COALESCE so a null recompute never clobbers a
+    // previously-resolved value (meta resolution is best-effort and cached).
+    await this.exec.query(
+      `INSERT INTO nft_collections
+         (contract, name, symbol, standard, holder_count, lifetime_sales,
+          first_sale_ts, last_activity_ts, updated_ts)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT(contract) DO UPDATE SET
+         name = COALESCE(excluded.name, nft_collections.name),
+         symbol = COALESCE(excluded.symbol, nft_collections.symbol),
+         standard = COALESCE(excluded.standard, nft_collections.standard),
+         holder_count = excluded.holder_count,
+         lifetime_sales = excluded.lifetime_sales,
+         first_sale_ts = COALESCE(excluded.first_sale_ts, nft_collections.first_sale_ts),
+         last_activity_ts = excluded.last_activity_ts,
+         updated_ts = excluded.updated_ts`,
+      [
+        row.contract.toLowerCase(), row.name, row.symbol, row.standard, row.holderCount,
+        row.lifetimeSales, row.firstSaleTs, row.lastActivityTs, row.updatedTs,
+      ],
+    );
+  }
+
+  public async getCollection(contract: string): Promise<StoredNftCollection | undefined> {
+    const { rows } = await this.exec.query<NftCollectionPgRow>(
+      `SELECT * FROM nft_collections WHERE contract = $1`,
+      [contract.toLowerCase()],
+    );
+    return rows[0] ? toNftCollection(rows[0]) : undefined;
+  }
+
+  public async collectionsMissingMeta(limit: number): Promise<string[]> {
+    const { rows } = await this.exec.query<{ contract: string }>(
+      `SELECT contract FROM nft_collections WHERE name IS NULL LIMIT $1`,
+      [limit],
+    );
+    return rows.map((r) => r.contract);
+  }
+
+  public async venuesSeen(contract: string): Promise<NftVenueCount[]> {
+    const { rows } = await this.exec.query<{ venue: string; c: number }>(
+      `SELECT venue, COUNT(*) AS c FROM nft_sales
+       WHERE contract = $1 AND kind = 'sale' GROUP BY venue ORDER BY c DESC`,
+      [contract.toLowerCase()],
+    );
+    return rows.map((r) => ({ venue: r.venue, count: Number(r.c) }));
+  }
+
+  public async statsForContract(contract: string): Promise<NftCollectionWindowStats[]> {
+    const { rows } = await this.exec.query<NftStatsPgRow>(
+      `SELECT * FROM nft_collection_stats WHERE contract = $1 ORDER BY window_sec ASC`,
+      [contract.toLowerCase()],
+    );
+    return rows.map(toNftStats);
+  }
+
+  public async leaderboard(
+    windowSec: number,
+    sort: NftLeaderboardSort,
+    limit: number,
+    minLifetimeSales: number,
+  ): Promise<NftLeaderboardRow[]> {
+    const col = NFT_SORT_COLUMNS[sort];
+    const { rows } = await this.exec.query<Record<string, unknown>>(
+      `SELECT s.contract AS s_contract, s.window_sec, s.sale_count, s.volume_native,
+              s.amm_count, s.amm_volume_native, s.unique_buyers, s.unique_sellers,
+              s.median_native, s.floor_native, s.floor_source, s.holders, s.top10_share,
+              s.wash_score, s.wash_reasons, s.computed_ts,
+              c.contract AS c_contract, c.name, c.symbol, c.standard, c.holder_count,
+              c.lifetime_sales, c.first_sale_ts, c.last_activity_ts, c.updated_ts
+       FROM nft_collection_stats s
+       JOIN nft_collections c ON c.contract = s.contract
+       WHERE s.window_sec = $1 AND c.lifetime_sales >= $2
+       ORDER BY ${col} DESC NULLS LAST
+       LIMIT $3`,
+      [windowSec, minLifetimeSales, limit],
+    );
+    return rows.map((r) => ({
+      stats: toNftStats({
+        contract: r.s_contract as string,
+        window_sec: r.window_sec as number,
+        sale_count: r.sale_count as number,
+        volume_native: r.volume_native as number,
+        amm_count: r.amm_count as number,
+        amm_volume_native: r.amm_volume_native as number,
+        unique_buyers: r.unique_buyers as number,
+        unique_sellers: r.unique_sellers as number,
+        median_native: r.median_native as number | null,
+        floor_native: r.floor_native as number | null,
+        floor_source: r.floor_source as string | null,
+        holders: r.holders as number,
+        top10_share: r.top10_share as number | null,
+        wash_score: r.wash_score as number,
+        wash_reasons: r.wash_reasons as string,
+        computed_ts: r.computed_ts as number,
+      }),
+      collection: toNftCollection({
+        contract: r.c_contract as string,
+        name: r.name as string | null,
+        symbol: r.symbol as string | null,
+        standard: r.standard as string | null,
+        holder_count: r.holder_count as number,
+        lifetime_sales: r.lifetime_sales as number,
+        first_sale_ts: r.first_sale_ts as number | null,
+        last_activity_ts: r.last_activity_ts as number | null,
+        updated_ts: r.updated_ts as number,
+      }),
+    }));
+  }
+
+  public async saleCount(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM nft_sales`);
+    return Number(rows[0].c);
+  }
+}
+
 class PgExplorerMeta implements IExplorerMeta {
   constructor(private readonly exec: PgExecutor) {}
   public async get(key: string): Promise<string | undefined> {
@@ -1761,6 +2292,7 @@ function buildSet(exec: PgExecutor, batch: Batch): Omit<IExplorerRepositories, "
     logs: new PgLogRepository(exec, batch),
     tokenTransfers: new PgTokenTransferRepository(exec, batch),
     nft: new PgNftRepository(exec, batch),
+    nftMarket: new PgNftMarketRepository(exec, batch),
     nativeTransfers: new PgNativeTransferRepository(exec, batch),
     contractCreations: new PgContractCreationRepository(exec, batch),
     relationships: new PgRelationshipRepository(exec, batch),

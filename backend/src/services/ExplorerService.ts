@@ -13,12 +13,19 @@ import type {
   GraphEdge,
   GraphFilters,
   GraphNode,
+  NftCollectionWindowStats,
   StoredNft1155Balance,
+  StoredNftCollection,
+  StoredNftSale,
   StoredNftToken,
   StoredNftTransfer,
   StoredTokenTransfer,
 } from "../types";
-import type { IExplorerRepositories } from "../database/repositories/explorer";
+import type {
+  IExplorerRepositories,
+  NftLeaderboardSort,
+  NftSaleCursor,
+} from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK, EXPLORER_DECODER_VERSION } from "../indexers/core/CoreIndexer";
 import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
 import type { PriceService } from "../pricing";
@@ -84,6 +91,42 @@ export function substitute1155Id(uri: string, tokenId: string): string {
     return uri.split("{id}").join(hex);
   } catch {
     return uri;
+  }
+}
+
+/**
+ * Leaderboard eligibility floor: collections under this many LIFETIME sales
+ * are hidden unless the caller passes ?all=1 (design doc §7 — keeps the board
+ * from being squatted by one-off wash mints).
+ */
+export const NFT_MARKET_MIN_LIFETIME_SALES = 25;
+
+/** The four leaderboard windows the stats job maintains (seconds). */
+export const NFT_MARKET_WINDOWS = new Set([3600, 86400, 604800, 2592000]);
+
+/**
+ * Parse a sales-tape cursor `"block:logIndex:fillIndex"` (the composite the
+ * tape hands out as nextCursor). Invalid input reads as "no cursor" (first
+ * page), never an error — the transfer-cursor permissiveness idiom.
+ */
+export function parseSaleCursor(cursor: string | undefined): NftSaleCursor | undefined {
+  if (cursor === undefined) return undefined;
+  const m = /^(\d+):(\d+):(\d+)$/.exec(cursor.trim());
+  if (!m) return undefined;
+  const block = Number(m[1]);
+  const logIndex = Number(m[2]);
+  const fillIndex = Number(m[3]);
+  if (![block, logIndex, fillIndex].every(Number.isSafeInteger)) return undefined;
+  return { block, logIndex, fillIndex };
+}
+
+/** Stored wash_reasons JSON → string[]; malformed reads as [] (fail-soft serve). */
+function parseWashReasons(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((r): r is string => typeof r === "string") : [];
+  } catch {
+    return [];
   }
 }
 
@@ -1026,6 +1069,146 @@ export class ExplorerService {
       standard: "erc721" as const,
       isMint: t.from === ZERO_ADDRESS,
       isBurn: t.to === ZERO_ADDRESS || t.to === DEAD_ADDRESS,
+    };
+  }
+
+  /* ---------------------------- NFT market ---------------------------- */
+
+  /** Whether the NFT market feature (sales tape + stats + endpoints) is on. */
+  public get nftMarketEnabled(): boolean {
+    return this.config.flags.nftMarket === true;
+  }
+
+  /**
+   * Collections leaderboard from nft_collection_stats. Default sort is
+   * unique_buyers (people, not volume — the wash-resistant default) and the
+   * eligibility floor hides collections under {@link NFT_MARKET_MIN_LIFETIME_SALES}
+   * lifetime sales unless `all` is set.
+   */
+  public async nftMarketCollections(opts: {
+    windowSec: number;
+    sort: NftLeaderboardSort;
+    limit: number;
+    all: boolean;
+  }) {
+    if (!this.nftMarketEnabled) {
+      return { enabled: false, windowSec: opts.windowSec, sort: opts.sort, items: [] };
+    }
+    const rows = await this.explorer.nftMarket.leaderboard(
+      opts.windowSec,
+      opts.sort,
+      opts.limit,
+      opts.all ? 0 : NFT_MARKET_MIN_LIFETIME_SALES,
+    );
+    return {
+      enabled: true,
+      windowSec: opts.windowSec,
+      sort: opts.sort,
+      items: rows.map((r) => ({
+        ...this.nftCollectionSummaryDto(r.collection),
+        window: this.nftWindowStatsDto(r.stats),
+      })),
+    };
+  }
+
+  /** One collection's market detail: all windows + venues seen + wash detail. */
+  public async nftMarketCollection(contract: string) {
+    if (!this.nftMarketEnabled) return null;
+    const a = contract.toLowerCase();
+    const [collection, windows, venues] = await Promise.all([
+      this.explorer.nftMarket.getCollection(a),
+      this.explorer.nftMarket.statsForContract(a),
+      this.explorer.nftMarket.venuesSeen(a),
+    ]);
+    if (!collection && windows.length === 0) return null;
+    return {
+      ...(collection
+        ? this.nftCollectionSummaryDto(collection)
+        : { contract: a, name: null, symbol: null, standard: null, holderCount: 0, lifetimeSales: 0, firstSaleTs: null, lastActivityTs: null }),
+      venues,
+      windows: windows.map((w) => this.nftWindowStatsDto(w)),
+      // Wash detail alongside the per-window scores so the UI can explain them.
+      wash: windows.map((w) => ({
+        windowSec: w.windowSec,
+        score: w.washScore,
+        reasons: parseWashReasons(w.washReasons),
+      })),
+    };
+  }
+
+  /**
+   * The normalized sales tape, newest first, cursor-paged by the composite
+   * `"block:logIndex:fillIndex"` position (same idiom family as the transfer
+   * listings' block:log cursor).
+   */
+  public async nftMarketTape(contract: string, limit: number, cursor?: string) {
+    if (!this.nftMarketEnabled) {
+      return { items: [], nextCursor: undefined as string | undefined };
+    }
+    const parsed = parseSaleCursor(cursor);
+    const rows = await this.explorer.nftMarket.salesByContract(contract, limit + 1, parsed);
+    const items = rows.slice(0, limit).map((s) => this.nftSaleDto(s));
+    const last = rows.length > limit ? rows[limit - 1] : undefined;
+    return {
+      items,
+      nextCursor: last ? `${last.blockNumber}:${last.logIndex}:${last.fillIndex}` : undefined,
+    };
+  }
+
+  private nftCollectionSummaryDto(c: StoredNftCollection) {
+    return {
+      contract: c.contract,
+      // "" is the checked-empty sentinel (see NftStatsJob) — serve it as null.
+      name: c.name || null,
+      symbol: c.symbol || null,
+      standard: c.standard,
+      holderCount: c.holderCount,
+      lifetimeSales: c.lifetimeSales,
+      firstSaleTs: c.firstSaleTs,
+      lastActivityTs: c.lastActivityTs,
+    };
+  }
+
+  private nftWindowStatsDto(s: NftCollectionWindowStats) {
+    return {
+      windowSec: s.windowSec,
+      saleCount: s.saleCount,
+      volumeNative: s.volumeNative,
+      // AMM figures ride separately — never blended into the sale figures.
+      ammCount: s.ammCount,
+      ammVolumeNative: s.ammVolumeNative,
+      uniqueBuyers: s.uniqueBuyers,
+      uniqueSellers: s.uniqueSellers,
+      medianNative: s.medianNative,
+      // floorSource ALWAYS travels next to floorNative (DTO contract).
+      floorNative: s.floorNative,
+      floorSource: s.floorSource,
+      holders: s.holders,
+      top10Share: s.top10Share,
+      washScore: s.washScore,
+      washReasons: parseWashReasons(s.washReasons),
+      computedTs: s.computedTs,
+    };
+  }
+
+  private nftSaleDto(s: StoredNftSale) {
+    return {
+      txHash: s.txHash,
+      logIndex: s.logIndex,
+      fillIndex: s.fillIndex,
+      blockNumber: s.blockNumber,
+      ts: s.ts,
+      contract: s.contract,
+      tokenId: s.tokenId,
+      standard: s.standard,
+      amount: s.amount,
+      buyer: s.buyer,
+      seller: s.seller,
+      venue: s.venue,
+      kind: s.kind,
+      currency: s.currency,
+      priceRaw: s.priceRaw,
+      priceNative: s.priceNative,
     };
   }
 

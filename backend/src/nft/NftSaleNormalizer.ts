@@ -1,0 +1,533 @@
+import type { ILifecycle, ILogger, ITokenRepository } from "../interfaces";
+import type { IExplorerRepositories } from "../database/repositories/explorer";
+import type { NftStandard, StoredNftSale, StoredTransaction } from "../types";
+import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
+import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
+import {
+  allFillTopics,
+  isSettlementContract,
+  UNATTRIBUTED_VENUE,
+  venueByFillTopic,
+} from "./venueRegistry";
+import type { DecodedNftFillLeg } from "./types";
+
+/**
+ * Highest block the sales normalizer has fully processed (inclusive). Written
+ * ONLY after a chunk's inserts land — success-only, so a failed chunk replays.
+ */
+export const META_NFT_SALES_BLOCK = "explorer:nft_sales_block";
+
+/** Minimal pricing seam (PriceService in production; a stub in tests). */
+export interface INativeTokenPricer {
+  /** Spot price of `token` in native units, or null when unpriceable. WETH = 1. */
+  tokenPriceNative(token: string): Promise<number | null>;
+}
+
+export interface NftSaleNormalizerConfig {
+  /** Kill switch (EXPLORER_NFT_MARKET_ENABLED). */
+  readonly enabled: boolean;
+  /** Blocks per chunk (one topic-indexed logs read + a few range reads + one write). */
+  readonly chunkBlocks: number;
+  /** Pause between chunks while catching up (ms) — the self-pacing valve. */
+  readonly pauseMs: number;
+  /** Pause when fully caught up (ms). */
+  readonly idleMs: number;
+  /** Wrapped-native address (WETH) — the 1:1 currency and the fallback payment probe. */
+  readonly wrappedNative: string;
+}
+
+/** Unified per-transfer leg shape the fallback matcher works over. */
+interface TransferLeg {
+  txHash: string;
+  logIndex: number;
+  fillIndex: number;
+  blockNumber: number;
+  ts: number;
+  contract: string;
+  tokenId: string;
+  standard: NftStandard;
+  amount: string;
+  from: string;
+  to: string;
+}
+
+const BURN = new Set([ZERO_ADDRESS, DEAD_ADDRESS]);
+
+/**
+ * Post-commit tailer that derives the canonical nft_sales tape from data the
+ * explorer has ALREADY stored — zero RPC (and deliberately NO live-lag RPC
+ * yield gate: non-RPC workers self-pace with sleeps between chunks, the
+ * 2026-08-21 lesson). Lifecycle shape follows NftBackfiller: staggered start,
+ * cancellable sleeps, tests drive runOnce()/processChunk directly.
+ *
+ * Per chunk [from, to] (own watermark, clamped behind the explorer's):
+ *  1. VENUE PASS — pull stored logs by the registry's fillTopics, decode each
+ *     through its venue's decoder, join nft_transfers on tx_hash for item legs
+ *     the event lacks (and to patch zero-address parties), value the payment
+ *     (native/WETH 1:1, other ERC-20s via the pricer, else NULL and kept), and
+ *     insert one nft_sales row per NFT leg.
+ *  2. FALLBACK MATCHER — over the same chunk's nft transfers not claimed by a
+ *     venue: mints (from = 0x0) become kind='mint' with the tx value as price;
+ *     transfers between distinct EOAs mediated by an unknown contract, whose
+ *     tx carries native value or a WETH leg paying the seller, become
+ *     kind='sale' venue='unattributed'.
+ * Inserts are ON CONFLICT DO NOTHING and the watermark moves only on success,
+ * so replays are exact no-ops.
+ */
+export class NftSaleNormalizer implements ILifecycle {
+  private readonly logger: ILogger;
+  private running = true;
+  private scheduled?: ReturnType<typeof setTimeout>;
+  private sleeper?: ReturnType<typeof setTimeout>;
+
+  constructor(
+    private readonly repos: IExplorerRepositories,
+    private readonly pricer: INativeTokenPricer,
+    private readonly tokens: ITokenRepository,
+    private readonly config: NftSaleNormalizerConfig,
+    logger: ILogger,
+  ) {
+    this.logger = logger.child("nft-sales");
+  }
+
+  public async start(): Promise<void> {
+    if (!this.config.enabled) return;
+    this.running = true;
+    // Staggered behind startup so the live indexer establishes its watermark.
+    this.scheduled = setTimeout(() => void this.loop(), 15_000);
+    this.scheduled.unref?.();
+  }
+
+  public async stop(): Promise<void> {
+    this.running = false;
+    if (this.scheduled) {
+      clearTimeout(this.scheduled);
+      this.scheduled = undefined;
+    }
+    if (this.sleeper) {
+      clearTimeout(this.sleeper);
+      this.sleeper = undefined;
+    }
+  }
+
+  private async loop(): Promise<void> {
+    while (this.running) {
+      let progressed = false;
+      try {
+        progressed = await this.runOnce();
+      } catch (err) {
+        // Watermark untouched (success-only): this chunk replays next round.
+        this.logger.error("NFT sale normalizer chunk failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (!this.running) return;
+      await this.sleep(progressed ? this.config.pauseMs : this.config.idleMs);
+    }
+  }
+
+  /**
+   * Process at most one chunk. Returns true when a chunk was processed (more
+   * may be pending), false when idle. Public so tests drive it directly.
+   */
+  public async runOnce(): Promise<boolean> {
+    if (!this.config.enabled) return false;
+    const last = await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+    if (last === undefined) return false;
+
+    const wm = await this.repos.meta.getNumber(META_NFT_SALES_BLOCK);
+    if (wm === undefined) {
+      // Cold start: tail from the live head. History is the backfill script's
+      // job (scripts/backfill-nft-sales.mjs) — a tailer that started at block 0
+      // would grind through months of logs on the write path.
+      await this.repos.meta.setNumber(META_NFT_SALES_BLOCK, last);
+      this.logger.info("NFT sale normalizer initialized at live watermark", { block: last });
+      return false;
+    }
+    if (wm >= last) return false; // clamped behind the explorer watermark
+
+    const from = wm + 1;
+    const to = Math.min(last, wm + Math.max(1, this.config.chunkBlocks));
+    const inserted = await this.processChunk(from, to);
+    // SUCCESS-ONLY watermark: reached only when every read/insert above landed.
+    await this.repos.meta.setNumber(META_NFT_SALES_BLOCK, to);
+    if (inserted > 0) {
+      this.logger.debug("NFT sales chunk normalized", { from, to, inserted });
+    }
+    return true;
+  }
+
+  /** Normalize one block range. Public for tests; throws on failure (watermark held). */
+  public async processChunk(from: number, to: number): Promise<number> {
+    const market = this.repos.nftMarket;
+
+    // Shared transfer context: both passes need the chunk's NFT transfers.
+    const transfers721 = await market.nftTransfersInRange(from, to);
+    const transfers1155 = await market.nft1155TransfersInRange(from, to);
+    const legsByTx = new Map<string, TransferLeg[]>();
+    const addLeg = (leg: TransferLeg): void => {
+      const list = legsByTx.get(leg.txHash);
+      if (list) list.push(leg);
+      else legsByTx.set(leg.txHash, [leg]);
+    };
+    for (const t of transfers721) {
+      addLeg({
+        txHash: t.txHash,
+        logIndex: t.logIndex,
+        fillIndex: 0,
+        blockNumber: t.blockNumber,
+        ts: t.ts,
+        contract: t.contract,
+        tokenId: t.tokenId,
+        standard: "erc721",
+        amount: "1",
+        from: t.from,
+        to: t.to,
+      });
+    }
+    for (const t of transfers1155) {
+      addLeg({
+        txHash: t.txHash,
+        logIndex: t.logIndex,
+        fillIndex: t.transferIndex,
+        blockNumber: t.blockNumber,
+        ts: t.ts,
+        contract: t.contract,
+        tokenId: t.tokenId,
+        standard: "erc1155",
+        amount: t.amount,
+        from: t.from,
+        to: t.to,
+      });
+    }
+
+    const rows: StoredNftSale[] = [];
+    const claimedTx = new Set<string>();
+    rows.push(...(await this.venuePass(from, to, legsByTx, claimedTx)));
+    rows.push(...(await this.fallbackPass(legsByTx, claimedTx)));
+
+    return market.insertSales(rows);
+  }
+
+  /* ------------------------------ venue pass ------------------------------ */
+
+  private async venuePass(
+    from: number,
+    to: number,
+    legsByTx: Map<string, TransferLeg[]>,
+    claimedTx: Set<string>,
+  ): Promise<StoredNftSale[]> {
+    const topics = allFillTopics();
+    if (topics.length === 0) return [];
+    const logs = await this.repos.nftMarket.logsByTopicsInRange(topics, from, to);
+    const rows: StoredNftSale[] = [];
+
+    for (const log of logs) {
+      const venue = log.topic0 ? venueByFillTopic(log.topic0) : undefined;
+      if (!venue?.decoder) continue;
+      const decoded = venue.decoder(log);
+      if (decoded === null) {
+        // Malformed venue event — skip, never guess (raw log stays stored).
+        this.logger.warn("Undecodable venue fill event skipped", {
+          venue: venue.slug,
+          txHash: log.txHash,
+          logIndex: log.logIndex,
+        });
+        continue;
+      }
+      const kind = venue.listingClass === "amm" ? ("amm_swap" as const) : ("sale" as const);
+      const txLegs = legsByTx.get(log.txHash) ?? [];
+
+      let fillLegs: DecodedNftFillLeg[];
+      if (decoded.kind === "fills") {
+        fillLegs = decoded.legs.map((leg) => this.patchParties(leg, txLegs));
+      } else {
+        // The venue event lacks item legs — join the same-tx NFT transfers.
+        fillLegs = this.joinItemLegs(decoded, txLegs);
+      }
+      if (fillLegs.length === 0) continue;
+
+      claimedTx.add(log.txHash);
+      for (const leg of fillLegs) {
+        rows.push({
+          txHash: log.txHash,
+          logIndex: log.logIndex,
+          fillIndex: leg.fillIndex,
+          blockNumber: log.blockNumber,
+          ts: log.ts,
+          contract: leg.contract,
+          tokenId: leg.tokenId,
+          standard: leg.standard,
+          amount: leg.amount,
+          buyer: leg.buyer,
+          seller: leg.seller,
+          venue: venue.slug,
+          kind,
+          currency: leg.priced ? leg.currency : null,
+          priceRaw: leg.priced ? leg.priceRaw : "0",
+          priceNative: leg.priced ? await this.valueNative(leg.currency, leg.priceRaw) : null,
+        });
+      }
+    }
+    return rows;
+  }
+
+  /** Fill zero-address parties from the same-tx transfer of the same token. */
+  private patchParties(leg: DecodedNftFillLeg, txLegs: TransferLeg[]): DecodedNftFillLeg {
+    if (leg.buyer !== ZERO_ADDRESS && leg.seller !== ZERO_ADDRESS) return leg;
+    const match = txLegs.find((t) => t.contract === leg.contract && t.tokenId === leg.tokenId);
+    if (!match) return leg; // no transfer to patch from — keep the honest zeroes
+    return {
+      ...leg,
+      buyer: leg.buyer === ZERO_ADDRESS ? match.to : leg.buyer,
+      seller: leg.seller === ZERO_ADDRESS ? match.from : leg.seller,
+    };
+  }
+
+  /** Synthesize legs from same-tx transfers for events that carry no items. */
+  private joinItemLegs(
+    decoded: {
+      buyer: string | null;
+      seller: string | null;
+      priced: boolean;
+      currency: string | null;
+      priceRaw: string;
+    },
+    txLegs: TransferLeg[],
+  ): DecodedNftFillLeg[] {
+    if (txLegs.length === 0) return [];
+    const allocated = allocateProRata(decoded.priced ? decoded.priceRaw : "0", txLegs.length);
+    return txLegs.map((t, i) => ({
+      fillIndex: i,
+      contract: t.contract,
+      tokenId: t.tokenId,
+      standard: t.standard,
+      amount: t.amount,
+      buyer: decoded.buyer ?? t.to,
+      seller: decoded.seller ?? t.from,
+      priced: decoded.priced,
+      currency: decoded.currency,
+      priceRaw: allocated[i],
+    }));
+  }
+
+  /* ---------------------------- fallback pass ----------------------------- */
+
+  private async fallbackPass(
+    legsByTx: Map<string, TransferLeg[]>,
+    claimedTx: Set<string>,
+  ): Promise<StoredNftSale[]> {
+    const market = this.repos.nftMarket;
+    const openTx = [...legsByTx.keys()].filter((h) => !claimedTx.has(h));
+    if (openTx.length === 0) return [];
+
+    const txByHash = new Map<string, StoredTransaction>();
+    for (const tx of await market.transactionsByHashes(openTx)) txByHash.set(tx.hash, tx);
+
+    // Contract-ness of every party + mediator in one bulk read. Unknown
+    // addresses read as EOAs — the honest default on a partially-indexed store.
+    const addrs = new Set<string>();
+    for (const h of openTx) {
+      for (const leg of legsByTx.get(h) ?? []) {
+        addrs.add(leg.from);
+        addrs.add(leg.to);
+      }
+      const tx = txByHash.get(h);
+      if (tx?.to) addrs.add(tx.to);
+    }
+    const contracts = await market.knownContracts([...addrs]);
+
+    // WETH legs for candidate txs without native value (payment probe).
+    const weth = this.config.wrappedNative.toLowerCase();
+    const wethByTx = new Map<string, { to: string; amount: string }[]>();
+    if (weth) {
+      for (const t of await market.tokenTransfersByTxHashes(openTx, weth)) {
+        const list = wethByTx.get(t.txHash);
+        const entry = { to: t.to, amount: t.amount };
+        if (list) list.push(entry);
+        else wethByTx.set(t.txHash, [entry]);
+      }
+    }
+
+    const rows: StoredNftSale[] = [];
+    for (const h of openTx) {
+      const legs = legsByTx.get(h) ?? [];
+      const tx = txByHash.get(h);
+
+      // MINTS: from the zero address → kind='mint', tx value as the price
+      // (pro-rata across the tx's mint legs, native currency).
+      const mintLegs = legs.filter((l) => l.from === ZERO_ADDRESS && !BURN.has(l.to));
+      if (mintLegs.length > 0) {
+        const value = tx && tx.value !== "0" ? tx.value : null;
+        const allocated = allocateProRata(value ?? "0", mintLegs.length);
+        mintLegs.forEach((leg, i) => {
+          rows.push(
+            this.saleRow(leg, {
+              buyer: leg.to,
+              seller: ZERO_ADDRESS,
+              kind: "mint",
+              currency: null,
+              priceRaw: allocated[i],
+              priceNative: value !== null ? rawNativeToNumber(allocated[i]) : null,
+            }),
+          );
+        });
+      }
+
+      // SALES: distinct-EOA transfers mediated by an unknown contract, with a
+      // native or WETH payment reaching the seller.
+      if (!tx?.to) continue;
+      const mediator = tx.to;
+      if (isSettlementContract(mediator)) continue; // the venue pass owns these
+      const saleLegs = legs.filter(
+        (l) =>
+          l.from !== ZERO_ADDRESS &&
+          !BURN.has(l.to) &&
+          l.from !== l.to &&
+          l.from !== mediator &&
+          l.to !== mediator &&
+          l.contract !== mediator && // a direct transferFrom is a plain transfer
+          !contracts.has(l.from) &&
+          !contracts.has(l.to),
+      );
+      if (saleLegs.length === 0) continue;
+
+      const nativeValue = tx.value !== "0" ? BigInt(safeBig(tx.value)) : 0n;
+      if (nativeValue > 0n) {
+        const allocated = allocateProRata(nativeValue.toString(), saleLegs.length);
+        saleLegs.forEach((leg, i) => {
+          rows.push(
+            this.saleRow(leg, {
+              buyer: leg.to,
+              seller: leg.from,
+              kind: "sale",
+              currency: null,
+              priceRaw: allocated[i],
+              priceNative: rawNativeToNumber(allocated[i]),
+            }),
+          );
+        });
+        continue;
+      }
+
+      // WETH path: legs paying a seller of this tx. Allocation is per seller —
+      // that seller's proceeds split across their own legs.
+      const wethLegs = wethByTx.get(h) ?? [];
+      if (wethLegs.length === 0) continue;
+      const bySeller = new Map<string, bigint>();
+      const sellers = new Set(saleLegs.map((l) => l.from));
+      for (const wl of wethLegs) {
+        if (!sellers.has(wl.to)) continue;
+        bySeller.set(wl.to, (bySeller.get(wl.to) ?? 0n) + BigInt(safeBig(wl.amount)));
+      }
+      for (const seller of bySeller.keys()) {
+        const sellerLegs = saleLegs.filter((l) => l.from === seller);
+        const allocated = allocateProRata((bySeller.get(seller) ?? 0n).toString(), sellerLegs.length);
+        sellerLegs.forEach((leg, i) => {
+          rows.push(
+            this.saleRow(leg, {
+              buyer: leg.to,
+              seller,
+              kind: "sale",
+              currency: weth,
+              priceRaw: allocated[i],
+              // WETH is 1:1 native by definition.
+              priceNative: rawNativeToNumber(allocated[i]),
+            }),
+          );
+        });
+      }
+    }
+    return rows;
+  }
+
+  private saleRow(
+    leg: TransferLeg,
+    over: {
+      buyer: string;
+      seller: string;
+      kind: StoredNftSale["kind"];
+      currency: string | null;
+      priceRaw: string;
+      priceNative: number | null;
+    },
+  ): StoredNftSale {
+    return {
+      txHash: leg.txHash,
+      logIndex: leg.logIndex,
+      fillIndex: leg.fillIndex,
+      blockNumber: leg.blockNumber,
+      ts: leg.ts,
+      contract: leg.contract,
+      tokenId: leg.tokenId,
+      standard: leg.standard,
+      amount: leg.amount,
+      buyer: over.buyer,
+      seller: over.seller,
+      venue: UNATTRIBUTED_VENUE,
+      kind: over.kind,
+      currency: over.currency,
+      priceRaw: over.priceRaw,
+      priceNative: over.priceNative,
+    };
+  }
+
+  /* ------------------------------- pricing -------------------------------- */
+
+  /**
+   * Value a raw payment in native units. Native and WETH (wrappedNative) are
+   * 1:1 at 18 decimals; other ERC-20s route through the pricer and their
+   * indexed decimals — an unpriceable currency yields null (row kept).
+   */
+  private async valueNative(currency: string | null, priceRaw: string): Promise<number | null> {
+    if (currency === null || currency === this.config.wrappedNative.toLowerCase()) {
+      return rawNativeToNumber(priceRaw);
+    }
+    const price = await this.pricer.tokenPriceNative(currency);
+    if (price === null) return null;
+    const token = await this.tokens.get(currency);
+    const decimals = token?.decimals ?? 18;
+    const human = Number(priceRaw) / 10 ** decimals;
+    return Number.isFinite(human) ? human * price : null;
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.sleeper = setTimeout(resolve, ms);
+      this.sleeper.unref?.();
+    });
+  }
+}
+
+/** "0" when unparseable (skip-never-guess for amounts that must sum). */
+function safeBig(v: string): string {
+  try {
+    BigInt(v);
+    return v;
+  } catch {
+    return "0";
+  }
+}
+
+/**
+ * Split a raw uint total equally across `n` legs (decimal strings), assigning
+ * the integer-division remainder to leg 0 so the parts sum to the exact total.
+ */
+export function allocateProRata(total: string, n: number): string[] {
+  if (n <= 0) return [];
+  let t: bigint;
+  try {
+    t = BigInt(total);
+  } catch {
+    t = 0n;
+  }
+  const base = t / BigInt(n);
+  const remainder = t % BigInt(n);
+  return Array.from({ length: n }, (_, i) => (i === 0 ? base + remainder : base).toString());
+}
+
+/** Raw 18-decimal units → native number (nulls on non-finite). */
+function rawNativeToNumber(raw: string): number | null {
+  const v = Number(raw) / 1e18;
+  return Number.isFinite(v) ? v : null;
+}

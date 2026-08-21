@@ -348,6 +348,9 @@ export function loadConfig(): LoadConfigResult {
       // log-derived backfill + wallet/collection endpoints). Kept as a kill
       // switch — false stops NFT writes, the backfiller and the endpoints.
       nftEnabled: parseBoolean("EXPLORER_NFT_ENABLED", true),
+      // OFF by default: NFT market Stage A (sales tape, stats, market API)
+      // ships dark and is enabled deliberately per deployment.
+      nftMarketEnabled: parseBoolean("EXPLORER_NFT_MARKET_ENABLED", false),
       readContractEnabled: parseBoolean("EXPLORER_READ_CONTRACT_ENABLED", false),
       writeContractEnabled: parseBoolean("EXPLORER_WRITE_CONTRACT_ENABLED", false),
       nativeSymbol: optionalString("NATIVE_CURRENCY_SYMBOL") ?? "ETH",

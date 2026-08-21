@@ -262,6 +262,13 @@ export interface ExplorerConfig {
   readonly internalTracesEnabled: boolean;
   /** NFT (ERC-721/1155) transfer indexing. */
   readonly nftEnabled: boolean;
+  /**
+   * NFT market Stage A (sales normalizer + collection stats + market API).
+   * Default FALSE — everything behind it (writers, jobs, endpoints) stays off
+   * until the flag is flipped. Requires nftEnabled (the tape derives from the
+   * nft_transfers tables the NFT indexing path maintains).
+   */
+  readonly nftMarketEnabled: boolean;
   /** Contract "Read" tab (requires verified ABI). */
   readonly readContractEnabled: boolean;
   /** Contract "Write" tab (requires wallet + verified ABI). */

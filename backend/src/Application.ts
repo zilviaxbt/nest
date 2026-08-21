@@ -98,6 +98,8 @@ import {
   V3StateRefresher,
   VolumeRollupService,
 } from "./services";
+import { NftSaleNormalizer } from "./nft/NftSaleNormalizer";
+import { NftStatsJob } from "./nft/NftStatsJob";
 import type { AppConfig } from "./types";
 import { ConsoleLogger } from "./utils";
 
@@ -484,6 +486,8 @@ export class Application {
             coreIndexer: config.explorer.coreIndexerEnabled,
             internalTraces: config.explorer.internalTracesEnabled,
             nft: config.explorer.nftEnabled,
+            // Market endpoints require the NFT index itself to be on.
+            nftMarket: config.explorer.nftMarketEnabled && config.explorer.nftEnabled,
             readContract: config.explorer.readContractEnabled,
             writeContract: config.explorer.writeContractEnabled,
           },
@@ -883,6 +887,46 @@ export class Application {
           )
         : undefined;
 
+    // NFT market Stage A (EXPLORER_NFT_MARKET_ENABLED, default off): the sales
+    // normalizer tails stored logs/transfers (zero RPC — self-paced with batch
+    // sleeps, deliberately NOT the live-lag RPC yield gate; 2026-08-21 lesson)
+    // and the stats job rolls up nft_collection_stats on its two-speed cadence.
+    // Both ride the explorer role behind the same gating as the NFT backfiller.
+    const nftMarketOn =
+      config.explorer.coreIndexerEnabled &&
+      config.explorer.nftEnabled &&
+      config.explorer.nftMarketEnabled;
+    const nftSaleNormalizer = nftMarketOn
+      ? new NftSaleNormalizer(
+          explorerRepos,
+          priceService,
+          this.repositories.tokens,
+          {
+            enabled: true,
+            chunkBlocks: 3_000,
+            pauseMs: 250,
+            idleMs: 5_000,
+            wrappedNative: config.dex.wrappedNative,
+          },
+          this.logger,
+        )
+      : undefined;
+    const nftStatsJob = nftMarketOn
+      ? new NftStatsJob(
+          explorerRepos,
+          this.repositories.tokens,
+          this.client,
+          {
+            enabled: true,
+            tickMs: 60_000,
+            fullRecomputeMs: 600_000,
+            metaBatch: 5,
+            washSaleCap: 5_000,
+          },
+          this.logger,
+        )
+      : undefined;
+
     // Nest Alerts evaluator — runs in the explorer role (it owns most source
     // tables and adds zero RPC — spec §2). Storage is Postgres-only by design:
     // the rules/inbox tables ride schema-alerts.sql on the explorer store, so
@@ -949,6 +993,8 @@ export class Application {
           ...(this.receiptEnricher ? [this.receiptEnricher] : []),
           ...(this.addressBackfiller && this.coreIndexer ? [this.addressBackfiller] : []),
           ...(nftBackfiller ? [nftBackfiller] : []),
+          ...(nftSaleNormalizer ? [nftSaleNormalizer] : []),
+          ...(nftStatsJob ? [nftStatsJob] : []),
           ...(alertsEvaluator ? [alertsEvaluator] : []),
           ...(alertsPruner ? [alertsPruner] : []),
           ...(explorerPruner ? [explorerPruner] : []),

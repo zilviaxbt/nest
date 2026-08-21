@@ -5,6 +5,7 @@ import { ContractCreationRepository } from "./ContractCreationRepository";
 import { LabelRepository } from "./LabelRepository";
 import { LogRepository } from "./LogRepository";
 import { NativeTransferRepository } from "./NativeTransferRepository";
+import { NftMarketRepository } from "./NftMarketRepository";
 import { NftRepository } from "./NftRepository";
 import { RelationshipRepository } from "./RelationshipRepository";
 import { TokenTransferRepository } from "./TokenTransferRepository";
@@ -17,6 +18,7 @@ export {
   LabelRepository,
   LogRepository,
   NativeTransferRepository,
+  NftMarketRepository,
   NftRepository,
   RelationshipRepository,
   TokenTransferRepository,
@@ -40,12 +42,19 @@ export type {
   ILogRepository,
   ITokenTransferRepository,
   INftRepository,
+  INftMarketRepository,
   INativeTransferRepository,
   IContractCreationRepository,
   IRelationshipRepository,
   IAddressRepository,
   ILabelRepository,
   BlockWindowCounts,
+  NftHolderDistribution,
+  NftLeaderboardRow,
+  NftLeaderboardSort,
+  NftSaleAggregates,
+  NftSaleCursor,
+  NftVenueCount,
   RelTxAgg,
   RelTransferAgg,
 } from "./IExplorerRepositories";
@@ -59,6 +68,7 @@ export interface ExplorerRepositories {
   readonly logs: LogRepository;
   readonly tokenTransfers: TokenTransferRepository;
   readonly nft: NftRepository;
+  readonly nftMarket: NftMarketRepository;
   readonly nativeTransfers: NativeTransferRepository;
   readonly contractCreations: ContractCreationRepository;
   readonly relationships: RelationshipRepository;
@@ -88,6 +98,7 @@ export function createExplorerRepositories(database: Database): ExplorerReposito
     logs: new LogRepository(db),
     tokenTransfers: new TokenTransferRepository(db),
     nft: new NftRepository(db),
+    nftMarket: new NftMarketRepository(db),
     nativeTransfers: new NativeTransferRepository(db),
     contractCreations: new ContractCreationRepository(db),
     relationships: new RelationshipRepository(db),
