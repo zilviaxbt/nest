@@ -47,17 +47,20 @@ export interface FanPair {
   priceUsd: number | null;
 }
 
-/* Geometry lifted from the reference (225x391 focus card, ~94px pitch,
- * 13px/step drop, ~30px lift, ~1.6°/step lean, ~4.5%/step shrink). */
-const CARD_W = 208;
-const CARD_H = 356;
-const PITCH = 92;
-const DROP = 13;
-const LIFT = 28;
-const ANGLE = 1.6;
-const SCALE_STEP = 0.045;
+/* Geometry: started from the reference's measurements (225x391 focus card,
+ * ~94px pitch, 13px/step drop, ~1.6°/step lean), then flattened per owner
+ * feedback 2026-08-21 — the arc read too aggressive and ate vertical space.
+ * TOP_PAD must stay >= LIFT + 8 or the focused card clips the stage top. */
+const CARD_W = 196;
+const CARD_H = 324;
+const PITCH = 88;
+const DROP = 7;
+const LIFT = 20;
+const ANGLE = 1.0;
+const SCALE_STEP = 0.04;
 const DIM_STEP = 0.14;
 const ADVANCE_MS = 4000;
+const TOP_PAD = LIFT + 10;
 
 export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -103,7 +106,7 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
       aria-roledescription="carousel"
       aria-label="Hottest pairs fan"
       className="relative w-full overflow-hidden"
-      style={{ height: CARD_H + LIFT + DROP * sideCount + 24 }}
+      style={{ height: TOP_PAD + CARD_H + DROP * sideCount + 10 }}
       onPointerEnter={() => setHeld(true)}
       onPointerLeave={() => setHeld(false)}
       onFocusCapture={() => setHeld(true)}
@@ -128,12 +131,13 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
             aria-label={`${pair.symbol}/${pair.quote}${focused ? " — focused" : ""}`}
             onPointerEnter={() => setFocus(i)}
             onFocus={() => setFocus(i)}
-            className={`absolute left-1/2 top-3 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-500 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+            className={`absolute left-1/2 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-500 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
               focused ? "border-gold/70" : "border-border"
             }`}
             style={{
               width: CARD_W,
               height: CARD_H,
+              top: TOP_PAD,
               zIndex: 60 - abs,
               opacity: hidden ? 0 : 1,
               pointerEvents: hidden ? "none" : "auto",
