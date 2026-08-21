@@ -8,7 +8,7 @@ import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 
 /**
  * Shape of `?diagnostic=1`. Kept in step with LaunchMeta in
- * app/launches/LaunchesClient.tsx — the two disagreed on both the key and the
+ * app/launchpads/LaunchpadsClient.tsx — the two disagreed on both the key and the
  * fields, so the launches page's empty-state explanation never rendered.
  */
 export type LaunchesMeta = {
@@ -37,7 +37,7 @@ export async function GET(request: NextRequest) {
         count: launches.length,
         launchFactoryConfigured,
         note: launchFactoryConfigured
-          ? "Reading NOXA Fun TokenLaunched events, plus GeckoTerminal new pools."
+          ? "Reading launchpad factory events on-chain, plus GeckoTerminal new pools."
           : "LAUNCH_FACTORY_ADDRESS is not set, so on-chain launch discovery is off and only GeckoTerminal new pools are used.",
       };
       return Response.json({ launches, meta }, { headers: publicCache(20, 40) });
