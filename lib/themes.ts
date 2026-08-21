@@ -161,6 +161,30 @@ export const THEMES: Theme[] = [
     description: "Satoshi 2 with button labels resting mid-gray #808080 instead of white — quieter wording inside the same orange borders, igniting on approach.",
     swatch: { bg: "#090909", accent: "#ff9900" },
   },
+  {
+    id: "stak",
+    label: "Stak",
+    description: "The nest logo as a canvas: deep navy ground, sage-green actions, warm cream text.",
+    swatch: { bg: "#0c1522", accent: "#97bb90" },
+  },
+  {
+    id: "stak-2",
+    label: "Stak 2",
+    description: "Stak on a near-black navy canvas: every panel, table and widget sits at #041121, actions in sage #A6C0AB.",
+    swatch: { bg: "#041121", accent: "#a6c0ab" },
+  },
+  {
+    id: "stak-3",
+    label: "Stak 3",
+    description: "Stak 2 exactly — near-black navy canvas, #041121 panels — with the actions struck in the logo's cream white instead of sage.",
+    swatch: { bg: "#041121", accent: "#f4efe6" },
+  },
+  {
+    id: "satoshi-21",
+    label: "Satoshi 21",
+    description: "Satoshi 2 struck in Bitcoin orange #F7931A instead of #FF9900 — button labels rest white inside their orange borders and ignite on approach.",
+    swatch: { bg: "#090909", accent: "#f7931a" },
+  },
 ];
 // @themes:registry:end
 
@@ -271,6 +295,10 @@ export const CORE_SHELF_IDS = [
   "obsidian-3",
   "satoshi-2",
   "satoshi-3",
+  "satoshi-21",
+  "stak",
+  "stak-2",
+  "stak-3",
 ] as const;
 
 export interface ThemeShelf {

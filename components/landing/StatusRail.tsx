@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { NestWordmark } from "@/components/brand/NestWordmark";
 import { LandingTape } from "@/components/landing/LandingTape";
 
 const NAV_LINKS = [
@@ -21,7 +22,10 @@ export function StatusRail() {
     <header className="relative z-20">
       <div className="h-14 border-b border-border bg-background">
         <div className="flex h-full items-center justify-between px-5 lg:px-8">
-          <Link href="/" className="flex items-center gap-2">
+          {/* aria-label is load-bearing now: the wordmark beside the mark is a
+              picture of a word, and the mark's alt is empty, so without this
+              the link would announce as its bare href. */}
+          <Link href="/" aria-label="Nest home" className="flex items-center gap-2">
             {/* The same static mark the app shell's sidebar carries, so the
                 landing and the product open with one logo.
                 eslint-disable-next-line @next/next/no-img-element -- local
@@ -38,9 +42,7 @@ export function StatusRail() {
                 RailBrand): 32px mark, 24px semibold wordmark in the brand
                 colour. The landing and the product open with one lockup —
                 change both together. */}
-            <span className="font-sans text-[24px] font-semibold leading-none tracking-tight text-primary">
-              Nest
-            </span>
+            <NestWordmark className="h-[18px] text-primary" />
             <span className="hidden rounded border border-border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-widest text-muted-foreground sm:inline-flex">
               V2 · RH CHAIN + EVM
             </span>

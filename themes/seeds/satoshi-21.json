@@ -1,0 +1,32 @@
+{
+  "id": "satoshi-21",
+  "label": "Satoshi 21",
+  "description": "Satoshi 2 struck in Bitcoin orange #F7931A instead of #FF9900 — button labels rest white inside their orange borders and ignite on approach.",
+  "seeds": {
+    "bg": "0 0% 3.5%",
+    "brand": "#F7931A",
+    "fg": "0 0% 93%",
+    "accent": null,
+    "tint": null
+  },
+  "options": {
+    "brandInk": "auto",
+    "focus": "brand",
+    "tintScope": "hover"
+  },
+  "overrides": {
+    "heat": {
+      "value": "22 92% 54%",
+      "reason": "satoshi-2 parity — owner ruling: obsidian-exact, the pending-chip ember must not move. The guard would slide heat to 32° (indistinguishable from the brand); pinned to obsidian's emitted heat instead. Note the margin narrowed here: #F7931A sits at hue 32.9 against #FF9900's 36, so brand-to-ember distance is 10.8° rather than 14°, and their S/L are nearly identical — still far better than the 4° the guard would give, but this is the closest the ember has sat to a brand"
+    },
+    "negative": {
+      "value": "356 84% 58%",
+      "reason": "satoshi-2 parity, and the known orange-brand guard misfire (logged 2026-08-07, worked around the same way in kingfisher): the rule 'brand within 40° of 356 → slide negative to 8' exists to separate a RED brand from the loss color, but for an orange brand it drags losses TOWARD the brand. #FF9900 sits at hue 36 and lands exactly on the 40° boundary, so satoshi-2 never tripped it; #F7931A at 32.9 is 36.9° away and does — emitting negative at hue 8, only 25° from the brand instead of 37°, so a loss cell would speak in a near-brand orange-red. Pinned to satoshi-2's emitted negative; negative-text and destructive re-derive from this pin"
+    },
+    "btn-ink": {
+      "value": "0 0% 93%",
+      "reason": "satoshi-2 parity — owner ruling: button borders stay orange but the label rests in the theme's white (fg) and ignites to orange on hover/selection; the recipe's hover classes carry the escalation"
+    }
+  },
+  "pair": null
+}

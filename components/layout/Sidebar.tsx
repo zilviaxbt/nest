@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
+import { NestWordmark } from "@/components/brand/NestWordmark";
 import { NAV_ZONES, SYSTEM_ZONE, type NavItem, type NavZone } from "@/lib/nav-zones";
 import { PALETTE_OPEN_EVENT } from "@/components/palette/palette-data";
 
@@ -315,14 +316,14 @@ function RailBrand({ expanded }: { expanded: boolean }) {
           className="h-8 w-8 max-w-none shrink-0"
         />
       </span>
-      <span
-        aria-hidden
-        className={`font-sans text-[24px] font-semibold leading-none tracking-tight text-primary whitespace-nowrap transition-opacity duration-200 ${
+      {/* The logo's own wordmark, not type: see components/brand/NestWordmark.
+          Height replaces the old 24px font-size — it is set to the cap height
+          that text rendered, so the pair's optical weight is unchanged. */}
+      <NestWordmark
+        className={`h-[18px] text-primary transition-opacity duration-200 ${
           expanded ? "opacity-100" : "opacity-0"
         }`}
-      >
-        Nest
-      </span>
+      />
     </Link>
   );
 }

@@ -1,5 +1,7 @@
+import Image from "next/image";
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { NestWordmark } from "@/components/brand/NestWordmark";
 import { EggDot, EggGlyph } from "@/components/landing/NestMark";
 import { LiveFeedPanel } from "@/components/landing/LiveFeedPanel";
 import { MapsDeckDemo } from "@/components/landing/MapsDeckDemo";
@@ -126,11 +128,51 @@ function HeadlinePanel() {
             surface (docs/AURORA.md → Typography: "64 landing hero, Clash
             600, tracking-tight"); this file is allowlisted in
             scripts/aurora-lint.mjs gate 5. The gradient stays. */}
-        <h1 className="mt-4 font-display text-[40px] font-semibold leading-[1.15] tracking-tight text-foreground xl:text-[64px]">
-          <span className="block">Every egg.</span>
-          <span className="landing-gradient-text block">One basket.</span>
-          <span className="block">On purpose.</span>
-        </h1>
+        <div className="mt-4 flex items-center justify-between gap-4 xl:gap-5">
+          <h1 className="min-w-0 font-display text-[40px] font-semibold leading-[1.15] tracking-tight text-foreground xl:text-[64px]">
+            <span className="block">Every egg.</span>
+            <span className="landing-gradient-text block">One basket.</span>
+            <span className="block">On purpose.</span>
+          </h1>
+          {/* The full lockup as the headline's counterweight — mark over
+              wordmark, the same stacking the logo file itself uses, so the
+              claim and the brand read as one unit. Decorative: the rail above
+              already carries the home link and the accessible name, and the
+              headline beside it is the section's actual heading.
+
+              shrink-0 keeps the h1 from stealing its width; the h1 takes
+              min-w-0 so a squeezed column shrinks the HEADING rather than
+              overflowing the panel's clip. Hidden below sm, where the column
+              is too narrow to seat both without the claim wrapping. */}
+          <div
+            aria-hidden
+            className="hidden shrink-0 flex-col items-center gap-1 sm:flex"
+          >
+            {/* Proportions are the logo file's own, not eyeballed: in the
+                lockup the wordmark is 173px tall against a 675px mark (0.256)
+                and clears it by 19px (0.028). Hence h-24/h-6 and h-28/h-7 with
+                a 4px gap — scaling the pair while holding that ratio.
+
+                Size ceiling is the COLUMN, measured not guessed: the row is
+                523px at 1440, the headline needs 370px to keep "One basket."
+                on one line, and the gap takes 20px — so the mark cannot pass
+                ~128px without the h1 (min-w-0) compressing and wrapping. 112px
+                leaves 25px of slack for font-metric drift. */}
+            {/* next/image, not the raw <img> the rails use: at 112px the
+                128px-native asset resamples soft on a 2x display, and the
+                1024px master is 914KB — so the optimizer draws from the master
+                and emits a DPR-aware WebP instead of shipping it. Same ruling
+                as OneBasketCta. */}
+            <Image
+              src="/brand/nest-glyph.png"
+              alt=""
+              width={112}
+              height={112}
+              className="h-24 w-24 max-w-none xl:h-28 xl:w-28"
+            />
+            <NestWordmark className="h-6 text-foreground xl:h-7" />
+          </div>
+        </div>
         <p className="mt-4 max-w-md text-sm leading-relaxed text-muted-foreground xl:text-[15px]">
           Screener, swap, explorer, wallet maps, portfolio, live feed — the
           entire on-chain stack for Robinhood Chain + EVM, running in one
