@@ -91,6 +91,7 @@ function makeService(repos: IRepositories, dexOver: Partial<DexConfig> = {}): An
     launchpadUrl: "",
     graduationTargetNative: 0,
     lookbackBlocks: 0,
+    synthDisabled: false,
   };
   return new AnalyticsService(repos, price, dex, launch);
 }

@@ -30,12 +30,15 @@ function toLaunch(row: LaunchRow): Launch {
 
 /** SQLite-backed launch store (idempotent by token address). */
 export class LaunchRepository {
+  private readonly db: SqliteDatabase;
   private readonly upsertStmt: Statement;
+  private readonly insertIfAbsentStmt: Statement;
   private readonly getStmt: Statement;
   private readonly listStmt: Statement;
   private readonly countStmt: Statement;
 
   constructor(db: SqliteDatabase) {
+    this.db = db;
     this.upsertStmt = db.prepare(`
       INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
       VALUES (@token, @deployer, @pool, @pairToken, @factory, @block, @ts, @txHash, @initialBuyAmount)
@@ -45,6 +48,12 @@ export class LaunchRepository {
         deployer = excluded.deployer,
         factory = excluded.factory
     `);
+    // Synthesized (pair-discovery) path: never overwrite a TokenLaunched row.
+    this.insertIfAbsentStmt = db.prepare(`
+      INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
+      VALUES (@token, @deployer, @pool, @pairToken, @factory, @block, @ts, @txHash, @initialBuyAmount)
+      ON CONFLICT(token) DO NOTHING
+    `);
     this.getStmt = db.prepare(`SELECT * FROM launches WHERE token = ?`);
     this.listStmt = db.prepare(`SELECT * FROM launches ORDER BY ts DESC, block DESC LIMIT ?`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM launches`);
@@ -52,6 +61,10 @@ export class LaunchRepository {
 
   public upsert(launch: Launch): void {
     this.upsertStmt.run(launch);
+  }
+
+  public insertIfAbsent(launch: Launch): void {
+    this.insertIfAbsentStmt.run(launch);
   }
 
   public get(token: string): Launch | undefined {
@@ -65,5 +78,16 @@ export class LaunchRepository {
 
   public count(): number {
     return (this.countStmt.get() as { c: number }).c;
+  }
+
+  /** Launches from any of `factories` (lowercased) at or after `sinceTs`. */
+  public countByFactorySince(factories: readonly string[], sinceTs: number): number {
+    if (factories.length === 0) return 0;
+    // Prepared per call: the IN list's arity varies with the registry entry.
+    const placeholders = factories.map(() => "?").join(",");
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM launches WHERE ts >= ? AND factory IN (${placeholders})`)
+      .get(sinceTs, ...factories.map((f) => f.toLowerCase())) as { c: number };
+    return row.c;
   }
 }

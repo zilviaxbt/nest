@@ -1847,6 +1847,25 @@ class PgLaunchRepository {
       ],
     );
   }
+  /** Synthesized (pair-discovery) path: never overwrite a TokenLaunched row. */
+  async insertIfAbsent(l: Launch): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (token) DO NOTHING`,
+      [
+        l.token.toLowerCase(),
+        l.deployer,
+        l.pool,
+        l.pairToken,
+        l.factory,
+        l.block,
+        l.ts,
+        l.txHash,
+        l.initialBuyAmount,
+      ],
+    );
+  }
   async get(token: string): Promise<Launch | undefined> {
     const { rows } = await this.exec.query<LaunchRow>(`SELECT * FROM launches WHERE token=$1`, [
       token.toLowerCase(),
@@ -1863,6 +1882,15 @@ class PgLaunchRepository {
   async count(): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM launches`);
     return rows[0]?.c ?? 0;
+  }
+  /** Launches from any of `factories` (lowercased) at or after `sinceTs`. */
+  async countByFactorySince(factories: readonly string[], sinceTs: number): Promise<number> {
+    if (factories.length === 0) return 0;
+    const { rows } = await this.exec.query<{ c: number | string }>(
+      `SELECT COUNT(*)::int AS c FROM launches WHERE ts >= $1 AND factory = ANY($2)`,
+      [sinceTs, factories.map((f) => f.toLowerCase())],
+    );
+    return Number(rows[0]?.c ?? 0);
   }
 }
 
