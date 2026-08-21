@@ -26,7 +26,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   formatPercentCompact,
   formatUsdCompact,
@@ -63,10 +63,14 @@ const ADVANCE_MS = 4000;
 const TOP_PAD = LIFT + 10;
 
 export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
+  const router = useRouter();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [sideCount, setSideCount] = useState(4);
   const [focus, setFocus] = useState(0);
   const [held, setHeld] = useState(false);
+  /** Mirror for event handlers that must read the CURRENT focus (zone click). */
+  const focusRef = useRef(0);
+  focusRef.current = focus;
 
   // Fit the fan to the stage: how many side cards fit each side of center.
   useEffect(() => {
@@ -104,14 +108,28 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
       ref={stageRef}
       role="region"
       aria-roledescription="carousel"
-      aria-label="Hottest pairs fan"
-      className="relative w-full overflow-hidden"
+      aria-label="Hottest pairs fan — arrow keys browse, Enter opens the focused pair"
+      tabIndex={0}
+      className="relative w-full overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       style={{ height: TOP_PAD + CARD_H + DROP * sideCount + 10 }}
       onPointerEnter={() => setHeld(true)}
       onPointerLeave={() => setHeld(false)}
       onFocusCapture={() => setHeld(true)}
       onBlurCapture={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setHeld(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          setFocus((f) => (f + 1) % count);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          setFocus((f) => (f - 1 + count) % count);
+        } else if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          const target = shown[focusRef.current];
+          if (target) router.push(target.href);
+        }
       }}
     >
       {shown.map((pair, i) => {
@@ -124,14 +142,11 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
         const hidden = abs > sideCount;
         const focused = d === 0;
         return (
-          <Link
+          <div
             key={pair.key}
-            href={pair.href}
             aria-current={focused || undefined}
             aria-label={`${pair.symbol}/${pair.quote}${focused ? " — focused" : ""}`}
-            onPointerEnter={() => setFocus(i)}
-            onFocus={() => setFocus(i)}
-            className={`absolute left-1/2 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-500 ease-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+            className={`pointer-events-none absolute left-1/2 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-500 ease-out motion-reduce:transition-none ${
               focused ? "border-gold/70" : "border-border"
             }`}
             style={{
@@ -140,7 +155,6 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
               top: TOP_PAD,
               zIndex: 60 - abs,
               opacity: hidden ? 0 : 1,
-              pointerEvents: hidden ? "none" : "auto",
               transform: `translateX(calc(-50% + ${d * PITCH}px)) translateY(${
                 focused ? -LIFT : abs * DROP
               }px) rotate(${d * ANGLE}deg) scale(${1 - abs * SCALE_STEP})`,
@@ -227,7 +241,40 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
               className="pointer-events-none absolute inset-0 bg-background transition-opacity duration-500 motion-reduce:transition-none"
               style={{ opacity: Math.min(0.55, abs * DIM_STEP) }}
             />
-          </Link>
+          </div>
+        );
+      })}
+
+      {/* STATIC slot zones — the interaction layer (owner feedback: hovering
+          the moving cards re-triggered under a stationary cursor and made the
+          fan uncontrollable; zones never move, so pointing at slot d simply
+          brings that slot's occupant to center, once, until the cursor
+          crosses into a different zone). Click on the center slot opens the
+          focused pair; clicking a side slot centers it first (tap-to-center,
+          tap-again-to-open — also the touch contract). */}
+      {Array.from({ length: sideCount * 2 + 1 }, (_, z) => {
+        const d = z - sideCount;
+        const isCenter = d === 0;
+        const width = isCenter ? CARD_W : PITCH;
+        const left = `calc(50% + ${d * PITCH}px - ${width / 2}px)`;
+        return (
+          <div
+            key={`zone-${d}`}
+            aria-hidden
+            className="absolute top-0 h-full cursor-pointer"
+            style={{ left, width, zIndex: 70 }}
+            onPointerEnter={() => {
+              if (!isCenter) setFocus((f) => (((f + d) % count) + count) % count);
+            }}
+            onClick={() => {
+              if (isCenter) {
+                const target = shown[focusRef.current];
+                if (target) router.push(target.href);
+              } else {
+                setFocus((f) => (((f + d) % count) + count) % count);
+              }
+            }}
+          />
         );
       })}
     </div>
