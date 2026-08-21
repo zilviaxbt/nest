@@ -60,6 +60,10 @@ const ANGLE = 0.6;
 const SCALE_STEP = 0.032;
 const DIM_STEP = 0.14;
 const ADVANCE_MS = 4000;
+/** Hover intent: a slot claims focus only after the pointer rests this long. */
+const INTENT_MS = 180;
+/** Walker cadence: one focus step per tick when heading to a distant slot. */
+const WALK_MS = 140;
 /** Headroom above the resting card top: the focus lift PLUS the gold halo's
  * soft edge (~44px at the current blur/spread) — the stage clips overflow,
  * so anything the focused card wears must fit inside this. */
@@ -71,10 +75,17 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [sideCount, setSideCount] = useState(4);
   const [focus, setFocus] = useState(0);
+  /** Where focus is HEADING — focus walks toward it one step at a time
+   * (owner feedback: jumping the whole fan to a distant slot in one
+   * transition read as aggressive; a stepped walk reads as a wheel). */
+  const [target, setTarget] = useState(0);
   const [held, setHeld] = useState(false);
   /** Mirror for event handlers that must read the CURRENT focus (zone click). */
   const focusRef = useRef(0);
   focusRef.current = focus;
+  /** Hover-intent timer: a slot claims focus only after the pointer RESTS
+   * on it (~180ms) — sweeping across the fan no longer churns it. */
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Fit the fan to the stage: how many side cards fit each side of center.
   useEffect(() => {
@@ -96,14 +107,37 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
   useEffect(() => {
     if (count <= 1) return;
     const id = setInterval(() => {
-      if (!held && !document.hidden) setFocus((f) => (f + 1) % count);
+      if (!held && !document.hidden) setTarget((t) => (t + 1) % count);
     }, ADVANCE_MS);
     return () => clearInterval(id);
   }, [count, held]);
 
+  // The walker: one step toward the target every WALK_MS, along the ring's
+  // short way — the fan rotates through positions instead of teleporting.
   useEffect(() => {
-    if (focus >= count && count > 0) setFocus(0);
+    if (focus === target) return;
+    const id = setTimeout(() => {
+      setFocus((f) => {
+        if (f === target) return f;
+        let d = target - f;
+        if (d > count / 2) d -= count;
+        if (d < -count / 2) d += count;
+        return (f + (d > 0 ? 1 : -1) + count) % count;
+      });
+    }, WALK_MS);
+    return () => clearTimeout(id);
+  }, [focus, target, count]);
+
+  useEffect(() => {
+    if (focus >= count && count > 0) {
+      setFocus(0);
+      setTarget(0);
+    }
   }, [focus, count]);
+
+  useEffect(() => () => {
+    if (hoverTimer.current) clearTimeout(hoverTimer.current);
+  }, []);
 
   if (shown.length === 0) return null;
 
@@ -125,14 +159,14 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
       onKeyDown={(e) => {
         if (e.key === "ArrowRight") {
           e.preventDefault();
-          setFocus((f) => (f + 1) % count);
+          setTarget((t) => (t + 1) % count);
         } else if (e.key === "ArrowLeft") {
           e.preventDefault();
-          setFocus((f) => (f - 1 + count) % count);
+          setTarget((t) => (t - 1 + count) % count);
         } else if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          const target = shown[focusRef.current];
-          if (target) router.push(target.href);
+          const dest = shown[focusRef.current];
+          if (dest) router.push(dest.href);
         }
       }}
     >
@@ -150,7 +184,7 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
             key={pair.key}
             aria-current={focused || undefined}
             aria-label={`${pair.symbol}/${pair.quote}${focused ? " — focused" : ""}`}
-            className={`pointer-events-none absolute left-1/2 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-500 ease-out motion-reduce:transition-none ${
+            className={`pointer-events-none absolute left-1/2 block overflow-hidden rounded-xl border bg-card transition-[transform,opacity,box-shadow] duration-300 ease-out motion-reduce:transition-none ${
               focused ? "border-gold/70" : "border-border"
             }`}
             style={{
@@ -268,14 +302,23 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
             className="absolute top-0 h-full cursor-pointer"
             style={{ left, width, zIndex: 70 }}
             onPointerEnter={() => {
-              if (!isCenter) setFocus((f) => (((f + d) % count) + count) % count);
+              if (hoverTimer.current) clearTimeout(hoverTimer.current);
+              if (!isCenter) {
+                hoverTimer.current = setTimeout(() => {
+                  setTarget((((focusRef.current + d) % count) + count) % count);
+                }, INTENT_MS);
+              }
+            }}
+            onPointerLeave={() => {
+              if (hoverTimer.current) clearTimeout(hoverTimer.current);
             }}
             onClick={() => {
+              if (hoverTimer.current) clearTimeout(hoverTimer.current);
               if (isCenter) {
-                const target = shown[focusRef.current];
-                if (target) router.push(target.href);
+                const dest = shown[focusRef.current];
+                if (dest) router.push(dest.href);
               } else {
-                setFocus((f) => (((f + d) % count) + count) % count);
+                setTarget((((focusRef.current + d) % count) + count) % count);
               }
             }}
           />
