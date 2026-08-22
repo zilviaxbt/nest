@@ -196,7 +196,7 @@ function HeadlinePanel() {
           </Link>
         </div>
         <p className="mt-4 font-mono text-[10px] tracking-widest text-muted-foreground">
-          NO INSTALL · NO SIGNUP TO LOOK AROUND
+          NO INSTALL · NO SIGNUP · NO KEYS
         </p>
       </div>
     </div>
