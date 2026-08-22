@@ -87,6 +87,14 @@ export interface IPairRepository {
   listByToken(token: string): Promise<Pair[]>;
   /** All pairs quoted in the given asset (uncapped; for screener listings). */
   listByQuote(token: string, limit?: number): Promise<Pair[]>;
+  /**
+   * Pairs of `token` whose counterparty is a stablecoin — matched by upper-cased
+   * symbol or configured address. Anchored on the small stable side so the query
+   * never scans the token's full pair set: listByToken(wnative) matches ~93% of
+   * the pairs table and plans as a parallel seq scan. Used for the native/USD
+   * reference rate.
+   */
+  listStableCounterparties(token: string, stableSymbols: string[], stableAddresses: string[]): Promise<Pair[]>;
   count(): Promise<number>;
 }
 

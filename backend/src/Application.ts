@@ -777,6 +777,8 @@ export class Application {
       this.repositories.meta,
       this.logger,
       backfillTracker,
+      this.client,
+      config.indexer.pollIntervalMs,
     );
     const pairHourlyBackfiller = new PairHourlyBackfiller(
       this.repositories.swaps,

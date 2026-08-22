@@ -62,6 +62,12 @@ const V3_PRICE_RESERVE_SLACK = 1e6;
  */
 const TOKEN_MEMO_MAX = 400_000;
 
+/**
+ * Cap on recursion-memo entries (same FIFO idiom as the token memo). Entries
+ * expire by TTL logically; the cap only bounds the Map's footprint.
+ */
+const REC_PRICE_MEMO_MAX = 400_000;
+
 export interface SwapValuation {
   price: number | null;
   priceUsd: number | null;
@@ -93,6 +99,40 @@ export class PriceService {
   private readonly nativeUsdTtlMs = 15000;
 
   private readonly priceMemo = new Map<string, { value: number | null; at: number }>();
+
+  /**
+   * Memo for priceNativeRec, keyed `token:hopsLeft` (same TTL as priceMemo).
+   *
+   * Without it the router re-priced every intermediary on every branch: a token
+   * with 128 pairs recursed into up to 127 sub-tokens, each fanning its own
+   * listByToken — ~129 pair queries and ~16k materialized rows PER TOKEN per
+   * 4s window. Under ingestion (valueSwap prices both sides of every non-WETH
+   * swap) that pinned the indexer's main thread at ~100% and the DEX live tail
+   * stalled into a permanent skip-ahead loop (2026-08-22).
+   *
+   * SOUNDNESS — the cached value depends on the caller's `visited` set, so a
+   * naive (token, hops) key can reintroduce exactly the cycles `visited`
+   * exists to prevent: X memoized via its X/B pool, then served while pricing
+   * B itself, values B through B's own pool (adversarial review demonstrated a
+   * 100,000x error this way). Two rules make the memo safe:
+   *   1. Each entry records `deps` — the tokens on its winning route. A hit is
+   *      served only when deps ∩ visited = ∅; otherwise the walk recomputes
+   *      under the caller's real exclusions. Direct-WETH routes have empty
+   *      deps and are reusable everywhere — the common hub case.
+   *   2. Nulls are never cached here (a null is "every route failed under MY
+   *      exclusions" — there is no route whose deps could vouch for it).
+   * Depth stays in the key so a shallow answer never masquerades as full.
+   * Residual imprecision: a hit may reflect a route set narrowed by a
+   * different context, so WHICH sane route wins can differ for up to 4s —
+   * the same variance the top-level priceMemo already has across callers.
+   */
+  private readonly recPriceMemo = new Map<
+    string,
+    { value: number; deps: readonly string[]; at: number }
+  >();
+
+  /** In-flight native-USD recompute, shared so TTL expiry cannot stampede. */
+  private nativeUsdInflight: Promise<number | null> | null = null;
 
   /**
    * Memoized token metadata (decimals + symbol-derived stable flag). An ERC-20's
@@ -220,7 +260,7 @@ export class PriceService {
     const now = Date.now();
     if (cached && now - cached.at < PRICE_TTL_MS) return cached.value;
 
-    const value = await this.priceNativeRec(t, MAX_HOPS, new Set([t]));
+    const { value } = await this.priceNativeRec(t, MAX_HOPS, new Set([t]));
     this.priceMemo.set(t, { value, at: now });
     return value;
   }
@@ -230,9 +270,20 @@ export class PriceService {
    * other side is not WETH, recurse to price that side (fewer hops), multiplying
    * through. The route backed by the deepest native-equivalent liquidity wins.
    */
-  private async priceNativeRec(token: string, hopsLeft: number, visited: Set<string>): Promise<number | null> {
+  private async priceNativeRec(
+    token: string,
+    hopsLeft: number,
+    visited: Set<string>,
+  ): Promise<{ value: number | null; deps: readonly string[] }> {
+    const memoKey = `${token}:${hopsLeft}`;
+    const hit = this.recPriceMemo.get(memoKey);
+    if (hit && Date.now() - hit.at < PRICE_TTL_MS && !hit.deps.some((d) => visited.has(d))) {
+      return { value: hit.value, deps: hit.deps };
+    }
+
     let best: number | null = null;
     let bestDepth = -1;
+    let bestDeps: readonly string[] = [];
 
     for (const pair of await this.pairs.listByToken(token)) {
       const other = this.otherSide(pair, token);
@@ -245,12 +296,17 @@ export class PriceService {
       if (tokenReserve < DUST_RESERVE || otherReserve < DUST_RESERVE) continue;
 
       let otherPriceNative: number | null;
+      let otherDeps: readonly string[];
       if (other === this.wnative) {
         otherPriceNative = 1;
+        otherDeps = [];
       } else if (hopsLeft > 0) {
-        otherPriceNative = await this.priceNativeRec(other, hopsLeft - 1, new Set(visited).add(other));
+        const sub = await this.priceNativeRec(other, hopsLeft - 1, new Set(visited).add(other));
+        otherPriceNative = sub.value;
+        otherDeps = [other, ...sub.deps];
       } else {
         otherPriceNative = null;
+        otherDeps = [];
       }
       if (otherPriceNative === null) continue;
 
@@ -277,10 +333,19 @@ export class PriceService {
       if (depthNative > bestDepth) {
         bestDepth = depthNative;
         best = price;
+        bestDeps = otherDeps;
       }
     }
 
-    return best;
+    if (best !== null) {
+      this.recPriceMemo.set(memoKey, { value: best, deps: bestDeps, at: Date.now() });
+      while (this.recPriceMemo.size > REC_PRICE_MEMO_MAX) {
+        const oldest = this.recPriceMemo.keys().next().value;
+        if (oldest === undefined) break;
+        this.recPriceMemo.delete(oldest);
+      }
+    }
+    return { value: best, deps: bestDeps };
   }
 
   /** Native (WETH) price in USD, from the deepest WETH/stable pool reserves. */
@@ -289,16 +354,47 @@ export class PriceService {
     if (this.cachedNativeUsd !== null && now - this.cachedNativeUsdAt < this.nativeUsdTtlMs) {
       return this.cachedNativeUsd;
     }
+    // Single-flight: on TTL expiry, concurrent callers share one recompute
+    // instead of each launching its own WETH↔stable walk.
+    this.nativeUsdInflight ??= this.computeNativeUsd().finally(() => {
+      this.nativeUsdInflight = null;
+    });
+    return this.nativeUsdInflight;
+  }
 
+  private async computeNativeUsd(): Promise<number | null> {
+    const now = Date.now();
     // Reject scam "USDC" pools that invent absurd ETH/USD (we've seen ~$635M/ETH).
     const MIN_ETH_USD = 50;
     const MAX_ETH_USD = 50_000;
     const MIN_DEPTH_NATIVE = Math.max(this.minLiquidityNative, 0.05);
+    // Liveness: the reference pool must have traded recently. The old
+    // recent-128 candidate cap enforced this by accident; without it, the
+    // first deploy of the stable-anchored query elected a pool claiming 99k
+    // WETH that had been dead for a month and moved nativeUsd 23% (2424 →
+    // 1857) — deep, in-band, and wrong. Depth measures conviction only when
+    // arbitrage is actively holding the price; a pool nobody trades has
+    // neither. The real reference trades many times a minute, so a day is
+    // generous; if NOTHING qualifies the honest answer is null, not a corpse.
+    const MAX_REFERENCE_AGE_SEC = 86_400;
+    const nowSec = Math.floor(now / 1000);
 
     // Direct WETH↔stable reserve ratios only. Never walk the full token graph —
     // auto-detecting every "USDC"/"USDG" symbol and pricing each was freezing Nest.
+    // Anchored on the stable side: listByToken(wnative) matched ~93% of the
+    // pairs table, which planned as a parallel seq scan + disk sort (~880ms,
+    // 65MB spill) every 15s — and its LIMIT 128 by last_ts meant the deepest
+    // WETH/stable pool only stayed eligible while it kept trading recently.
+    // The stable-anchored query is a handful of index probes and has no LIMIT
+    // cliff. isStable() stays as a belt-and-braces re-check (memoized, free).
     let best: { ethUsd: number; depth: number } | null = null;
-    for (const pair of await this.pairs.listByToken(this.wnative)) {
+    const candidates = await this.pairs.listStableCounterparties(
+      this.wnative,
+      [...STABLE_SYMBOLS],
+      [...this.stablecoins],
+    );
+    for (const pair of candidates) {
+      if (nowSec - pair.lastTs > MAX_REFERENCE_AGE_SEC) continue;
       const stable = this.otherSide(pair, this.wnative);
       if (!await this.isStable(stable)) continue;
 

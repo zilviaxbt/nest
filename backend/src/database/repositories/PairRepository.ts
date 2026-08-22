@@ -46,7 +46,7 @@ export class PairRepository {
   private readonly byQuoteStmt: Statement;
   private readonly countStmt: Statement;
 
-  constructor(db: SqliteDatabase) {
+  constructor(private readonly db: SqliteDatabase) {
     this.upsertStmt = db.prepare(`
       INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, last_block, last_ts)
       VALUES (@address, @token0, @token1, @factory, @createdBlock, @reserve0, @reserve1, @version, @sqrtPriceX96, @feeTier, @lastBlock, @lastTs)
@@ -160,6 +160,45 @@ export class PairRepository {
     return (
       this.byQuoteStmt.all({ quote: token.toLowerCase(), limit }) as PairRow[]
     ).map(toPair);
+  }
+
+  /** Twin of PgDexRepositories.listStableCounterparties (rollback path). */
+  public listStableCounterparties(
+    token: string,
+    stableSymbols: string[],
+    stableAddresses: string[],
+  ): Pair[] {
+    const t = token.toLowerCase();
+    const syms = stableSymbols.map((s) => s.toUpperCase());
+    // Two steps, mirroring the Postgres twin: resolve symbol-matched stables
+    // to concrete addresses, then probe pairs with plain IN lists. Prepared
+    // per call — this is a cold path (once per native-USD TTL).
+    const symRows =
+      syms.length > 0
+        ? (this.db
+            .prepare(
+              `SELECT address FROM tokens WHERE upper(symbol) IN (${syms.map(() => "?").join(",")})`,
+            )
+            .all(...syms) as Array<{ address: string }>)
+        : [];
+    const stables = [
+      ...new Set([
+        ...symRows.map((r) => r.address.toLowerCase()),
+        ...stableAddresses.map((a) => a.toLowerCase()),
+      ]),
+    ];
+    if (stables.length === 0) return [];
+    const ph = stables.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM pairs
+         WHERE (token0 = ? AND token1 IN (${ph}))
+            OR (token1 = ? AND token0 IN (${ph}))
+         ORDER BY created_block ASC
+         LIMIT 2000`,
+      )
+      .all(t, ...stables, t, ...stables) as PairRow[];
+    return rows.map(toPair);
   }
 
   public count(): number {

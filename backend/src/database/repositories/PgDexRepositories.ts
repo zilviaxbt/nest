@@ -439,6 +439,48 @@ class PgPairRepository {
     );
     return rows.map(toPair);
   }
+  async listStableCounterparties(
+    token: string,
+    stableSymbols: string[],
+    stableAddresses: string[],
+  ): Promise<Pair[]> {
+    const t = token.toLowerCase();
+    const symbols = stableSymbols.map((s) => s.toUpperCase());
+    // Two steps on purpose. Inlining the symbol match as a CTE/subquery leaves
+    // the planner without statistics on upper(symbol) — it estimated 15.6k
+    // stables against an actual 211, and that misestimate bought a merge join
+    // walking the ENTIRE token1 index (~1.3s, 235k buffers). With a concrete
+    // address array the pairs query plans as a BitmapAnd of the two token
+    // indexes (~40ms measured on the 249k-pair table).
+    // left(symbol, 32) matches idx_tokens_upper_symbol exactly (a bare
+    // upper(symbol) index is impossible — the chain carries a 32KB-symbol spam
+    // token that busts the btree row limit). Semantics are identical for any
+    // target under 32 chars: a longer symbol's 32-char prefix can never equal
+    // a short stable symbol. 330ms seq scan -> 3.6ms index probe, measured.
+    const { rows: stableRows } = await this.exec.query<{ address: string }>(
+      `SELECT address FROM tokens WHERE upper(left(symbol, 32)) = ANY($1::text[])`,
+      [symbols],
+    );
+    const stables = [
+      ...new Set([
+        ...stableRows.map((r) => r.address.toLowerCase()),
+        ...stableAddresses.map((a) => a.toLowerCase()),
+      ]),
+    ];
+    if (stables.length === 0) return [];
+    // The LIMIT is a runaway guard against a scam-symbol pair flood; oldest
+    // pools first so an established reference pool can never be the row a
+    // flood of freshly-deployed fakes pushes out of the window.
+    const { rows } = await this.exec.query<PairRow>(
+      `SELECT * FROM pairs
+       WHERE (token0 = $1 AND token1 = ANY($2::text[]))
+          OR (token1 = $1 AND token0 = ANY($2::text[]))
+       ORDER BY created_block ASC
+       LIMIT 2000`,
+      [t, stables],
+    );
+    return rows.map(toPair);
+  }
   async count(): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM pairs`);
     return rows[0]?.c ?? 0;

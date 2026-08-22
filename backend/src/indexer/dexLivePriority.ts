@@ -15,6 +15,16 @@ export const META_DEX_BACKFILL_FLOOR = "backfillFloorReached";
  * otherwise starves the live tail and the watermark freezes while head runs away.
  */
 export const DEX_LIVE_LAG_YIELD_BLOCKS = 500;
+/**
+ * Hysteresis: a paused job resumes only when lag falls to this level — well
+ * BELOW both the yield line and LogPoller's post-skip warmup (~400). With a
+ * single 500 threshold the system thrashed: every skip-ahead landed the tail
+ * at ~440, instantly waking every gated job, whose combined I/O re-buried the
+ * tail before it ever reached the tip (observed 2026-08-22 on the disk-bound
+ * box: burst → freeze → skip → burst). Now a skip leaves the gated jobs
+ * asleep until the tail has genuinely caught up.
+ */
+export const DEX_LIVE_LAG_RESUME_BLOCKS = 150;
 
 /** Current DEX live lag in blocks, or null if the watermark is missing. */
 export async function dexLiveLagBlocks(
@@ -28,9 +38,25 @@ export async function dexLiveLagBlocks(
 }
 
 /**
- * Sleep until live lag is at or below {@link DEX_LIVE_LAG_YIELD_BLOCKS}, or
- * until `isRunning` returns false. Returns true if work may proceed.
+ * Sleep until the DEX live tail is healthy, or until `isRunning` returns
+ * false. Returns true if work may proceed.
+ *
+ * The suppression is STICKY and process-global (all gated jobs share the one
+ * live tail): once ANY gate call observes lag above the yield line, every
+ * gate holds until lag falls to the resume line. Per-call hysteresis was not
+ * enough — jobs consult the gate per chunk, so a skip-ahead landing the tail
+ * at ~440 (under the 500 yield line) let every fresh gate call pass and the
+ * jobs' combined I/O re-buried the tail before it reached the tip (the
+ * 2026-08-22 burst→freeze→skip thrash). Sticky suppression means a skip
+ * cannot wake the jobs; only genuinely reaching the tip can.
  */
+let liveLagSuppressed = false;
+
+/** Test hook: clear the sticky suppression between cases. */
+export function resetLiveLagGateForTests(): void {
+  liveLagSuppressed = false;
+}
+
 export async function waitWhileDexLiveLagHigh(
   isRunning: () => boolean,
   client: IChainClient,
@@ -42,7 +68,10 @@ export async function waitWhileDexLiveLagHigh(
   let announced = false;
   while (isRunning()) {
     const lag = await dexLiveLagBlocks(client, meta);
-    if (lag === null || lag <= DEX_LIVE_LAG_YIELD_BLOCKS) {
+    if (lag === null) return true; // no watermark yet — nothing to protect
+    if (lag > DEX_LIVE_LAG_YIELD_BLOCKS) liveLagSuppressed = true;
+    else if (lag <= DEX_LIVE_LAG_RESUME_BLOCKS) liveLagSuppressed = false;
+    if (!liveLagSuppressed) {
       if (announced) {
         logger.info(`${label} resuming — live lag within budget`, { lag });
       }
@@ -52,6 +81,7 @@ export async function waitWhileDexLiveLagHigh(
       logger.info(`${label} paused — yielding RPC to live tail`, {
         lag,
         yieldAbove: DEX_LIVE_LAG_YIELD_BLOCKS,
+        resumeAt: DEX_LIVE_LAG_RESUME_BLOCKS,
       });
       announced = true;
     }

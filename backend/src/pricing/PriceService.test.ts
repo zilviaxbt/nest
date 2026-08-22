@@ -50,7 +50,7 @@ function harness(seed: Token[]) {
   const store = new Map<string, Token>(seed.map((t) => [t.address, t]));
   const counts = new Map<string, number>();
   const service = new PriceService(
-    { listByToken: async () => [] } as never,
+    { listByToken: async () => [], listStableCounterparties: async () => [] } as never,
     {
       get: async (address: string) => {
         counts.set(address, (counts.get(address) ?? 0) + 1);
@@ -120,6 +120,7 @@ describe("PriceService artifact-price guards", () => {
     const store = new Map<string, Token>(tokens.map((t) => [t.address, t]));
     return new PriceService(
       {
+        listStableCounterparties: async () => [],
         listByToken: async (addr: string) =>
           pairs.filter((p) => p.token0 === addr || p.token1 === addr),
       } as never,
@@ -260,5 +261,297 @@ describe("PriceService.valueSwap non-WETH price orientation", () => {
     const { service } = harness([token(TOK_A, "AAA", 18), token(TOK_B, "BBB", 18)]);
     const v = await service.valueSwap(nonWethPair(), "0", "0", "0", "0");
     expect(v.price).toBeNull();
+  });
+});
+
+/**
+ * Regression cover for the recursion memo (2026-08-22 indexer stall).
+ *
+ * priceNativeRec re-walked every intermediary's pair set on every branch:
+ * pricing N tokens that all route through one hub token issued N listByToken
+ * calls for the hub inside a single TTL window — ~129 pair queries per priced
+ * token at the 128-pair cap, which pinned the indexer's main thread and stalled
+ * the DEX live tail into a permanent skip-ahead loop.
+ */
+describe("PriceService recursion memo", () => {
+  const B = "0xbbbb000000000000000000000000000000000000";
+  const A1 = "0xaaa1000000000000000000000000000000000000";
+  const A2 = "0xaaa2000000000000000000000000000000000000";
+
+  function pairOf(address: string, token0: string, token1: string): Pair {
+    return {
+      address,
+      token0,
+      token1,
+      factory: "0xfac0000000000000000000000000000000000000",
+      createdBlock: 1,
+      reserve0: "1000000000000000000000", // 1000e18
+      reserve1: "1000000000000000000000",
+      version: "v2",
+      sqrtPriceX96: null,
+      feeTier: 3000,
+      lastBlock: 1,
+      lastTs: 1_700_000_000,
+    };
+  }
+
+  function graphHarness() {
+    const graph = new Map<string, Pair[]>([
+      [A1, [pairOf("0xp01000000000000000000000000000000000000", A1, B)]],
+      [A2, [pairOf("0xp02000000000000000000000000000000000000", A2, B)]],
+      // The hub lists only its WETH pair so listByToken counts stay a clean
+      // measure of memo behavior (spoke pairs on the hub would recurse into
+      // the other spokes at hops 0 and muddy the counts).
+      [B, [pairOf("0xp03000000000000000000000000000000000000", B, WETH)]],
+    ]);
+    const listCounts = new Map<string, number>();
+    const service = new PriceService(
+      {
+        listByToken: async (address: string) => {
+          listCounts.set(address, (listCounts.get(address) ?? 0) + 1);
+          return graph.get(address) ?? [];
+        },
+      } as never,
+      { get: async (address: string) => token(address, "T", 18) } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+    return { service, listCounts };
+  }
+
+  it("prices two tokens through a shared hub with ONE walk of the hub's pairs", async () => {
+    const { service, listCounts } = graphHarness();
+
+    expect(await service.tokenPriceNative(A1)).toBe(1);
+    expect(await service.tokenPriceNative(A2)).toBe(1);
+
+    expect(listCounts.get(A1)).toBe(1);
+    expect(listCounts.get(A2)).toBe(1);
+    // The hub was walked once for A1's route; A2's route memo-hit it.
+    expect(listCounts.get(B)).toBe(1);
+  });
+
+  it("keys the memo by depth — the hub priced at full depth is a separate entry", async () => {
+    const { service, listCounts } = graphHarness();
+
+    await service.tokenPriceNative(A1); // caches B at hops=1
+    expect(await service.tokenPriceNative(B)).toBe(1); // full-depth walk of B
+    // A fresh top-level walk of B (hops=2) must not be satisfied by the
+    // shallow hops=1 entry: it walks B's pairs itself.
+    expect(listCounts.get(B)).toBe(2);
+  });
+});
+
+/**
+ * getNativeUsd: stable-anchored candidates + single-flight.
+ *
+ * listByToken(wnative) matched ~93% of the pairs table (parallel seq scan,
+ * ~880ms, 65MB disk spill every TTL expiry) and its LIMIT-128-by-last_ts cap
+ * meant the reference WETH/stable pool dropped out whenever 128 other WETH
+ * pairs out-traded it. The stable-anchored query has neither failure mode, and
+ * concurrent expiry callers share one recompute.
+ */
+describe("PriceService.getNativeUsd", () => {
+  const USDG = "0x5555000000000000000000000000000000000000";
+
+  function usdHarness() {
+    let calls = 0;
+    const wethStablePair: Pair = {
+      address: "0xpusd000000000000000000000000000000000000",
+      token0: WETH,
+      token1: USDG,
+      factory: "0xfac0000000000000000000000000000000000000",
+      createdBlock: 1,
+      reserve0: "1000000000000000000", // 1 WETH
+      reserve1: "2500000000", // 2500 USDG at 6 decimals
+      version: "v2",
+      sqrtPriceX96: null,
+      feeTier: 3000,
+      lastBlock: 1,
+      lastTs: Math.floor(Date.now() / 1000) - 60, // trading now — the liveness gate is real
+    };
+    const service = new PriceService(
+      {
+        listStableCounterparties: async () => {
+          calls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return [wethStablePair];
+        },
+        listByToken: async () => {
+          throw new Error("getNativeUsd must not walk the full wnative pair set");
+        },
+      } as never,
+      {
+        get: async (address: string) =>
+          address === USDG ? token(USDG, "USDG", 6) : token(address, "WETH", 18),
+      } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+    return { service, callCount: () => calls };
+  }
+
+  it("derives the rate from stable-anchored candidates only", async () => {
+    const { service } = usdHarness();
+    expect(await service.getNativeUsd()).toBe(2500);
+  });
+
+  it("ignores a deep but dead pool — liveness beats depth for the reference rate", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const deadDeep: Pair = {
+      address: "0xpdead00000000000000000000000000000000000",
+      token0: WETH,
+      token1: USDG,
+      factory: "0xfac0000000000000000000000000000000000000",
+      createdBlock: 1,
+      reserve0: (99_000n * 10n ** 18n).toString(), // 99k claimed WETH
+      reserve1: "183901999000000", // implies ~1857 — deep, in-band, and dead
+      version: "v2",
+      sqrtPriceX96: null,
+      feeTier: 3000,
+      lastBlock: 1,
+      lastTs: nowSec - 28 * 86_400, // last trade a month ago
+    };
+    const liveShallow: Pair = {
+      address: "0xplive00000000000000000000000000000000000",
+      token0: WETH,
+      token1: USDG,
+      factory: "0xfac0000000000000000000000000000000000000",
+      createdBlock: 2,
+      reserve0: (10n * 10n ** 18n).toString(), // 10 WETH
+      reserve1: "24300000000", // 24,300 USDG → 2430, trading now
+      version: "v2",
+      sqrtPriceX96: null,
+      feeTier: 3000,
+      lastBlock: 2,
+      lastTs: nowSec - 60,
+    };
+    const service = new PriceService(
+      { listStableCounterparties: async () => [deadDeep, liveShallow] } as never,
+      {
+        get: async (address: string) =>
+          address === USDG ? token(USDG, "USDG", 6) : token(address, "WETH", 18),
+      } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+    expect(await service.getNativeUsd()).toBe(2430);
+  });
+
+  it("single-flights concurrent recomputes and then serves the cache", async () => {
+    const { service, callCount } = usdHarness();
+    const [a, b] = await Promise.all([service.getNativeUsd(), service.getNativeUsd()]);
+    expect(a).toBe(2500);
+    expect(b).toBe(2500);
+    expect(callCount()).toBe(1);
+    expect(await service.getNativeUsd()).toBe(2500); // within TTL — cache hit
+    expect(callCount()).toBe(1);
+  });
+});
+
+/**
+ * Regression: the memo must be CONTEXT-SAFE, not just depth-keyed.
+ *
+ * Adversarial review demonstrated that a bare (token, hops) memo reintroduces
+ * the cycles `visited` exists to prevent: hub X memoized via its X/B pool,
+ * then served while pricing B itself, values B through B's own pool — a
+ * constructed graph produced a 100,000x error that passed every guard. The
+ * fix records each entry's route dependencies and refuses the hit when the
+ * route touches a token the caller has excluded.
+ */
+describe("PriceService recursion memo — route-dependency safety", () => {
+  const W = WETH;
+  const X = "0xcccc000000000000000000000000000000000000"; // hub
+  const A = "0xaaa3000000000000000000000000000000000000"; // spoke
+  const C = "0xaaa4000000000000000000000000000000000000"; // spoke
+  const B = "0xbbb2000000000000000000000000000000000000"; // the excluded token
+
+  function mk(address: string, token0: string, token1: string, r0: string, r1: string): Pair {
+    return {
+      address,
+      token0,
+      token1,
+      factory: "0xfac0000000000000000000000000000000000000",
+      createdBlock: 1,
+      reserve0: r0,
+      reserve1: r1,
+      version: "v2",
+      sqrtPriceX96: null,
+      feeTier: 3000,
+      lastBlock: 1,
+      lastTs: 1_700_000_000,
+    };
+  }
+
+  const E18 = 10n ** 18n;
+  const pXB = mk("0xpxb0000000000000000000000000000000000000", X, B, (1000n * E18).toString(), (1000000n * E18).toString()); // deep: X's best route
+  const pXW = mk("0xpxw0000000000000000000000000000000000000", X, W, (1000n * E18).toString(), (1n * E18).toString()); // thin direct
+  const pBW = mk("0xpbw0000000000000000000000000000000000000", B, W, (10n * E18).toString(), (10n * E18).toString()); // B direct = 1
+  const pAX = mk("0xpax0000000000000000000000000000000000000", A, X, (1000n * E18).toString(), (1000n * E18).toString());
+  const pCX = mk("0xpcx0000000000000000000000000000000000000", C, X, (1000n * E18).toString(), (1000n * E18).toString());
+
+  function cycleHarness() {
+    const graph = new Map<string, Pair[]>([
+      [A, [pAX]],
+      [C, [pCX]],
+      [X, [pXB, pXW]],
+      [B, [pBW, pXB]],
+    ]);
+    const listCounts = new Map<string, number>();
+    const service = new PriceService(
+      {
+        listByToken: async (address: string) => {
+          listCounts.set(address, (listCounts.get(address) ?? 0) + 1);
+          return graph.get(address) ?? [];
+        },
+      } as never,
+      { get: async (address: string) => token(address, "T", 18) } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+    return { service, listCounts };
+  }
+
+  it("reuses a hit for a spoke whose exclusions the route does not touch, but recomputes when the route runs through the caller's own pool", async () => {
+    const { service, listCounts } = cycleHarness();
+
+    // A: walks X fresh; X's winning route is via the deep X/B pool → deps=[B].
+    await service.tokenPriceNative(A);
+    expect(listCounts.get(X)).toBe(1);
+
+    // C excludes only {C, X}; the cached route's deps=[B] are untouched → reuse.
+    await service.tokenPriceNative(C);
+    expect(listCounts.get(X)).toBe(1);
+
+    // B excludes {B}; the cached route runs THROUGH B → the hit must be
+    // refused and X re-walked under B's real exclusions (X/B pool skipped).
+    const priceB = await service.tokenPriceNative(B);
+    expect(listCounts.get(X)).toBe(2);
+
+    // And B's price must be its sane direct-pool value: the fresh X walk
+    // (X via thin X/W = 0.001) leaves the B/X route depth 1 vs direct depth 10.
+    expect(priceB).toBe(1);
+  });
+
+  it("does not cache an unpriceable intermediary (null has no route to vouch for it)", async () => {
+    const orphan = "0xdddd000000000000000000000000000000000000";
+    const pAO = mk("0xpao0000000000000000000000000000000000000", A, orphan, (1000n * E18).toString(), (1000n * E18).toString());
+    const listCounts = new Map<string, number>();
+    const graph = new Map<string, Pair[]>([
+      [A, [pAO]],
+      [C, [mk("0xpco0000000000000000000000000000000000000", C, orphan, (1000n * E18).toString(), (1000n * E18).toString())]],
+      [orphan, []], // no route to WETH at all
+    ]);
+    const service = new PriceService(
+      {
+        listByToken: async (address: string) => {
+          listCounts.set(address, (listCounts.get(address) ?? 0) + 1);
+          return graph.get(address) ?? [];
+        },
+      } as never,
+      { get: async (address: string) => token(address, "T", 18) } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+
+    expect(await service.tokenPriceNative(A)).toBeNull();
+    expect(await service.tokenPriceNative(C)).toBeNull();
+    // The orphan was walked once per caller — its null was never memoized.
+    expect(listCounts.get(orphan)).toBe(2);
   });
 });

@@ -59,6 +59,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       list: async (limit) => sync.pairs.list(limit),
       listByToken: async (t) => sync.pairs.listByToken(t),
       listByQuote: async (t, limit) => sync.pairs.listByQuote(t, limit),
+      listStableCounterparties: async (t, ss, sa) => sync.pairs.listStableCounterparties(t, ss, sa),
       count: async () => sync.pairs.count(),
     },
     swaps: {

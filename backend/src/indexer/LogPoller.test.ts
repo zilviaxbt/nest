@@ -11,7 +11,10 @@ import type { PairService } from "../services/PairService";
 import { NoopLogger } from "../test/kit";
 import type { AppConfig, Log } from "../types";
 import {
+  DEX_LIVE_LAG_RESUME_BLOCKS,
   DEX_LIVE_LAG_YIELD_BLOCKS,
+  resetLiveLagGateForTests,
+  waitWhileDexLiveLagHigh,
   META_DEX_BACKFILL_FLOOR,
   META_DEX_LAST_BLOCK,
 } from "./dexLivePriority";
@@ -137,6 +140,10 @@ describe("LogPoller skip-ahead floor", () => {
     expect(LIVE_WARMUP_BLOCKS).toBeLessThan(DEX_LIVE_LAG_YIELD_BLOCKS);
     // Headroom so the invariant survives a realistic CONFIRMATIONS setting.
     expect(DEX_LIVE_LAG_YIELD_BLOCKS - LIVE_WARMUP_BLOCKS).toBeGreaterThanOrEqual(50);
+    // Hysteresis invariant: the resume line sits BELOW the post-skip warmup,
+    // so a skip-ahead can never instantly wake the paused background jobs
+    // whose I/O buried the tail in the first place (the 2026-08-22 thrash).
+    expect(DEX_LIVE_LAG_RESUME_BLOCKS).toBeLessThan(LIVE_WARMUP_BLOCKS);
     // The skip trigger must sit above the floor it skips to, or skipping loops.
     expect(MAX_LIVE_CATCHUP_BLOCKS).toBeGreaterThan(LIVE_WARMUP_BLOCKS);
   });
@@ -422,5 +429,48 @@ describe("LogPoller watermark vs flush failure", () => {
     const failAt = events.indexOf("meta:fail");
     expect(failAt).toBeGreaterThan(events.indexOf("flush:ok"));
     expect(events.indexOf(writes[0])).toBeGreaterThan(failAt);
+  });
+});
+
+describe("waitWhileDexLiveLagHigh sticky hysteresis", () => {
+  const logger = { info: () => undefined, child: () => undefined } as never;
+  const meta = { getNumber: async () => 1000 } as never;
+  function clientOf(lags: number[]) {
+    let i = 0;
+    return {
+      client: { getBlockNumber: async () => 1000 + lags[Math.min(i, lags.length - 1)] + 0 * i++ } as never,
+      calls: () => i,
+    };
+  }
+
+  it("pauses at the yield line and resumes only at the (lower) resume line", async () => {
+    resetLiveLagGateForTests();
+    const lags = [600, 300, 100]; // pre-fix, 300 would have resumed (≤500)
+    const { client, calls } = clientOf(lags);
+    const ok = await waitWhileDexLiveLagHigh(() => true, client, meta, logger, 1, "test");
+    expect(ok).toBe(true);
+    expect(calls()).toBe(3); // 600 pause · 300 still paused · 100 resume
+  });
+
+  it("suppression is sticky ACROSS calls — a post-skip lag under the yield line cannot wake a fresh gate call", async () => {
+    resetLiveLagGateForTests();
+    // Call 1: sees 600 (suppresses), then its caller stops mid-wait.
+    const c1 = clientOf([600]);
+    const stopped = await waitWhileDexLiveLagHigh(() => c1.calls() < 1, c1.client, meta, logger, 1, "t");
+    expect(stopped).toBe(false);
+    // Call 2 (a fresh per-chunk gate call): sees 440 — under the yield line,
+    // the exact post-skip-ahead value. It must STAY paused until ≤ resume.
+    const c2 = clientOf([440, 440, 120]);
+    const ok = await waitWhileDexLiveLagHigh(() => true, c2.client, meta, logger, 1, "t");
+    expect(ok).toBe(true);
+    expect(c2.calls()).toBe(3); // held through both 440 readings
+  });
+
+  it("without prior suppression, mid-band lag passes (no pause on jitter)", async () => {
+    resetLiveLagGateForTests();
+    const { client, calls } = clientOf([300]);
+    const ok = await waitWhileDexLiveLagHigh(() => true, client, meta, logger, 1, "t");
+    expect(ok).toBe(true);
+    expect(calls()).toBe(1);
   });
 });

@@ -11,14 +11,22 @@ before it keep whatever damage they already have. The existing
 1. Deploy the fix and let the indexer role boot once normally (the boot DDL
    adds the nullable guard columns to `candles` / `pair_hourly` — instant,
    no table rewrite).
-2. Stop the indexer role, then clear the backfill gate in the **SQLite** meta
-   store (meta stays on SQLite even when `DEX_DB_BACKEND=postgres`; the file is
-   `DATABASE_PATH`, default `./data/nest.db`):
+2. Stop the indexer role, then clear the backfill gate — **and the walk
+   checkpoint with it** — in the meta store. Since the 2026-08-16 migration
+   DEX meta lives in **Postgres** (`dex_meta`); the SQLite `meta` table is
+   empty and clearing it does nothing:
 
    ```sql
-   -- sqlite3 ./data/nest.db
-   DELETE FROM meta WHERE key = 'candlesBackfilledFromSwapsV2';
+   -- docker exec -it nest-pg psql -U nest -d nest
+   DELETE FROM dex_meta WHERE key IN
+     ('candlesBackfilledFromSwapsV2', 'candleBackfillCursorV2');
    ```
+
+   Clearing the cursor matters: the walk checkpoints its position every 25
+   pairs (`candleBackfillCursorV2`), and a rebuild resumed against a stale
+   cursor would skip everything already walked and silently no-op. (On a
+   normal completed pass the backfiller clears the cursor itself; this is
+   belt-and-braces for a mid-walk forced rebuild.)
 
 3. Restart the indexer role. `CandleBackfiller.start()` sees the flag unset and
    re-runs in the background.

@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS tokens (
   -- coverage). NULL = never tried; transient failures (429/5xx) do NOT stamp.
   logo_checked_at   BIGINT
 );
+CREATE INDEX IF NOT EXISTS idx_tokens_upper_symbol ON tokens (upper(left(symbol, 32)));
+
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS logo_checked_at BIGINT;
 
 CREATE TABLE IF NOT EXISTS pairs (
