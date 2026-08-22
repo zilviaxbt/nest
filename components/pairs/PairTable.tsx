@@ -550,6 +550,7 @@ export function PairTable({
             )}
             {withActions && (
               <>
+                <Th align="right" className="md:hidden">Price</Th>
                 <Th align="right">Chart</Th>
                 <Th align="right">Trade</Th>
               </>
@@ -791,13 +792,32 @@ export function PairTable({
                     )}
                   </td>
                 )}
+                {/* Phone-only: price + 24h in their own column LEFT of the
+                    sparkline, so Swap keeps the far-right edge (owner ruling
+                    2026-08-21, second pass -- the first cut sat the numbers
+                    inside the trade cell, right of Swap). Same values, same
+                    intensity ladder as the full-width columns. */}
+                {withActions && (
+                  <td className="num px-2 py-0 text-right whitespace-nowrap md:hidden">
+                    {price != null ? (
+                      <span className="block text-[11px] leading-tight text-foreground">
+                        {formatUsdPriceShort(price)}
+                      </span>
+                    ) : (
+                      <Dash />
+                    )}
+                    <span className={`block text-[10px] leading-tight ${delta.className}`}>
+                      {delta.text}
+                    </span>
+                  </td>
+                )}
                 {/* Chart — 1D sparkline, same organism as the DeFi pools table.
                     Gated on visibility: a 100-row screener would otherwise
                     either blank every row past an arbitrary cut-off or fire 100
                     candle requests at once (the endpoint is per-minute
                     budgeted; see components/defi/Sparkline.tsx). */}
                 {withActions && (
-                  <td className="px-2 py-0">
+                  <td className="px-2 py-0 max-md:pl-1 max-md:pr-0">
                     <div className="flex justify-end">
                       <WhenVisible fallback={<SparkPlaceholder />} minHeight={20}>
                         <Sparkline
@@ -815,7 +835,7 @@ export function PairTable({
                 {/* Trade — row actions. Both are links, so the row's own
                     click handler stands down (it bails inside a,button). */}
                 {withActions && (
-                  <td className="px-2 py-0 whitespace-nowrap">
+                  <td className="px-2 py-0 whitespace-nowrap max-md:pl-1">
                     <div className="flex items-center justify-end gap-1.5">
                       {swapTarget ? (
                         <Link
@@ -825,22 +845,6 @@ export function PairTable({
                           Swap
                         </Link>
                       ) : null}
-                      {/* Mobile: Add cedes its slot to the numbers the
-                          right-opening view was missing (owner ruling
-                          2026-08-21) -- the same price + 24h the full-width
-                          columns render, same intensity ladder. */}
-                      <div className="flex flex-col items-end md:hidden">
-                        {price != null ? (
-                          <span className="num text-[11px] leading-tight text-foreground">
-                            {formatUsdPriceShort(price)}
-                          </span>
-                        ) : (
-                          <Dash />
-                        )}
-                        <span className={`num text-[10px] leading-tight ${delta.className}`}>
-                          {delta.text}
-                        </span>
-                      </div>
                       {actionPool ? (
                         <Link
                           href={`/defi?pool=${encodeURIComponent(actionPool)}`}

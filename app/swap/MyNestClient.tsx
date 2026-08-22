@@ -628,7 +628,20 @@ export function MyNestClient({
       defaultLayout={defaultLayout}
       layoutRevision={liveFeedRows}
       title="My Nest"
-      subtitle="Your dashboard · swap and track Robinhood Chain tokens"
+      subtitle={
+        <>
+          <span className="max-md:hidden">
+            Your dashboard · swap and track Robinhood Chain tokens
+          </span>
+          {/* Owner ruling 2026-08-21: on phones this slot carries the
+              desktop steer instead -- the modular grid is a pointer surface
+              and the honest move is to say so where the tagline sat. */}
+          <span className="md:hidden">
+            To enjoy the full nest dashboard experience, please use a
+            non-mobile browser
+          </span>
+        </>
+      }
       toolbar={
         <WidgetManager
           catalog={WIDGET_CATALOG}
