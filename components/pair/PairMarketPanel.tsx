@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { copyText } from "@/lib/clipboard";
 import Image from "next/image";
 import { formatUsdCompact, formatUsdPrice, toFiniteNumber } from "@/lib/format";
 import { deltaCell, EM_DASH } from "@/lib/market-format";
@@ -179,7 +180,7 @@ function AddrChip({
       )}
       <button
         type="button"
-        onClick={() => navigator.clipboard.writeText(address)}
+        onClick={() => void copyText(address)}
         className="text-muted-foreground/40 transition-colors duration-150 hover:text-primary"
         title="Copy"
       >

@@ -1,6 +1,7 @@
 ﻿"use client";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { copyText } from "@/lib/clipboard";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { formatSignedAmount, formatTimeAgo, formatUsdCompactMicro } from "@/lib/format";
@@ -1649,7 +1650,7 @@ function GetPremiumBanner() {
                   className="shrink-0 rounded p-1 text-muted-foreground/50 hover:text-foreground hover:bg-muted/50 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px"
                   title="Copy address"
                   onClick={() => {
-                    navigator.clipboard.writeText("Configure PREMIUM_RECIPIENT in .env");
+                    void copyText("Configure PREMIUM_RECIPIENT in .env");
                   }}
                 >
                   <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

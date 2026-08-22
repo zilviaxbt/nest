@@ -9,6 +9,7 @@ import Link from "next/link";
 import { PairMarketPanel, type PairActivity, type PairStats } from "@/components/pair/PairMarketPanel";
 import { ShareCardDialog } from "@/components/pair/ShareCardDialog";
 import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
+import { copyText } from "@/lib/clipboard";
 import {
   formatDeltaAmount,
   formatTimeAgo,
@@ -187,7 +188,7 @@ function TradesAgeTick({ fetchedAt }: { fetchedAt: number | null }) {
 function CopyBtn({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
   const copy = useCallback(() => {
-    navigator.clipboard.writeText(text).then(() => {
+    void copyText(text).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });
@@ -1562,7 +1563,7 @@ export function PairDetailClient({
                                 </span>
                               )}
                               <button
-                                onClick={() => navigator.clipboard.writeText(wallet)}
+                                onClick={() => void copyText(wallet)}
                                 className="text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
                                 title="Copy wallet address"
                               >
@@ -1627,7 +1628,7 @@ export function PairDetailClient({
                               </span>
                             )}
                             <button
-                              onClick={() => navigator.clipboard.writeText(txHash)}
+                              onClick={() => void copyText(txHash)}
                               className="text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
                               title="Copy transaction hash"
                             >
@@ -1781,7 +1782,7 @@ export function PairDetailClient({
                               )}
                               <button
                                 onClick={() =>
-                                  navigator.clipboard.writeText(h.address)
+                                  void copyText(h.address)
                                 }
                                 className="text-muted-foreground/40 hover:text-primary transition-colors shrink-0"
                                 title="Copy address"

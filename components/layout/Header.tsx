@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { copyText } from "@/lib/clipboard";
 import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -301,7 +302,7 @@ function AccountMenu() {
             role="menuitem"
             onClick={async () => {
               try {
-                await navigator.clipboard.writeText(address);
+                await copyText(address);
                 setCopied(true);
               } catch {
                 /* ignore */

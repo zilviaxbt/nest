@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { copyText } from "@/lib/clipboard";
 import { Check, LayoutGrid, Link2, Plus, X } from "lucide-react";
 import { toast } from "@/components/ui/Toaster";
 import {
@@ -86,8 +87,7 @@ export function WidgetManager({
 
   const copyShareLink = (ws: Workspace) => {
     const url = `${window.location.origin}/my-nest${buildWorkspaceShareHash(ws)}`;
-    navigator.clipboard
-      .writeText(url)
+    copyText(url)
       .then(() =>
         toast({
           kind: "confirm",

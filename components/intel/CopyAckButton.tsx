@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { copyText } from "@/lib/clipboard";
 import { Check, Copy } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -63,7 +64,7 @@ export function CopyAckButton({
         e.preventDefault();
         e.stopPropagation();
         try {
-          await navigator.clipboard.writeText(value);
+          await copyText(value);
           setCopied(true);
           if (timer.current) clearTimeout(timer.current);
           timer.current = setTimeout(() => setCopied(false), 1500);

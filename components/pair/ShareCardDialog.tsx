@@ -1,6 +1,7 @@
 "use client";
 
 import { createPortal } from "react-dom";
+import { copyText } from "@/lib/clipboard";
 import {
   useCallback,
   useEffect,
@@ -268,7 +269,7 @@ export function ShareCardDialog({
           message: `${baseSymbol}/${quoteSymbol} is on your clipboard as an image.`,
         });
       } else {
-        await navigator.clipboard.writeText(buildShareCardText(cardData()));
+        await copyText(buildShareCardText(cardData()));
         toast({
           kind: "info",
           label: "Copied as text",

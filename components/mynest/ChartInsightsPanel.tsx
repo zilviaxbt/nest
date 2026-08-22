@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { copyText } from "@/lib/clipboard";
 import { formatTimeAgo, toFiniteNumber } from "@/lib/format";
 import { formatNumber } from "@/lib/utils";
 import { formatUsd, shortenAddress } from "@/lib/maps/format";
@@ -464,7 +465,7 @@ function SafetyTab({
 function CopyRow({ label, value, href }: { label: string; value: string; href: string | null }) {
   const [copied, setCopied] = useState(false);
   const copy = useCallback(() => {
-    navigator.clipboard.writeText(value).then(() => {
+    void copyText(value).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1200);
     });

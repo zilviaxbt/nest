@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { copyText } from "@/lib/clipboard";
 import { Check, Copy } from "lucide-react";
 import { LABEL_DISPLAY, NODE_COLORS } from "@/lib/maps/constants";
 import { explorerAddressUrl } from "@/lib/explorer/links";
@@ -22,8 +23,7 @@ export function NodeDetails({
 
   // Copy-ack: the icon swaps to a check for 1.5s — no toast for micro-copies.
   const copyAddress = () => {
-    navigator.clipboard
-      .writeText(address)
+    copyText(address)
       .then(() => {
         setCopied(true);
         if (copyTimer.current) window.clearTimeout(copyTimer.current);
