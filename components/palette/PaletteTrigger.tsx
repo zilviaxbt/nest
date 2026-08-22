@@ -85,10 +85,33 @@ export function PaletteTrigger() {
 
   return (
     <div className="flex w-full items-center">
-      {/* Mobile: no icon here any more -- the Header renders a full-width
-          input-look search row under the bar (owner ruling 2026-08-21),
-          opened through the same PALETTE_OPEN_EVENT bridge. Desktop keeps
-          the input-look front door below. */}
+      {/* Mobile: a compact input-look pill IN the bar, between the brand and
+          the bell (owner ruling 2026-08-21, third pass -- the icon read as
+          chrome, the second-row bar cost a row; this is the explorer voice
+          shrunk to the header's h-8 control height). The header grid's
+          middle column carries it; min-w-0 + truncate absorb whatever width
+          the action cluster leaves on any phone. */}
+      <button
+        type="button"
+        onClick={() => openPalette("")}
+        aria-label="Search"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        className="flex h-8 w-full min-w-0 items-center gap-2 rounded border border-border bg-input px-2.5 font-mono text-[12px] text-muted-foreground transition-colors duration-150 hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:hidden"
+      >
+        <svg
+          className="h-3.5 w-3.5 shrink-0"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          aria-hidden
+        >
+          <circle cx="11" cy="11" r="8" />
+          <path d="M21 21l-4.3-4.3" />
+        </svg>
+        <span className="truncate">Search anything, tokens, wallets, txs…</span>
+      </button>
 
       {/* Desktop: the input-look front door. */}
       <button
