@@ -43,7 +43,7 @@ backend/  (separate process group, NEST_ROLE = indexer | explorer | api)
                                      │
                             repositories (the only DB access layer)
                                      │
-                          Postgres (both datasets) + SQLite (meta watermarks)
+                          Postgres (both datasets) + SQLite (metrics history)
                                      │
                             Express REST on :4000  →  consumed by app/api/*
 ```
@@ -175,8 +175,9 @@ on-chain, rolls up candles / hourly volume / trader stats, and serves both the D
 analytics API and the block-explorer API on `:4000`.
 
 It runs as three processes selected by `NEST_ROLE` (`indexer`, `explorer`, `api`)
-which share one RPC quota by statically slicing it. Data lives in Postgres, with
-SQLite retained for meta watermarks and metrics history.
+which share one RPC quota by statically slicing it. Data lives in Postgres —
+DEX meta watermarks included, in the `dex_meta` table since the 2026-08-16
+migration — with SQLite retained only for monitoring metrics history.
 
 See [`backend/README.md`](backend/README.md) and
 [`docs/HANDOFF.md`](docs/HANDOFF.md).

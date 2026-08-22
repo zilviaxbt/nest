@@ -59,8 +59,7 @@ export function formatPercentCompact(
 /**
  * Signed percent at a fixed precision, with no magnitude collapse.
  *
- * Reproduces: DefiClient:126. Distinct from `lib/utils.formatPercent`, which
- * signs zero as "+0.00%".
+ * Reproduces: DefiClient:126.
  */
 export function formatPercentPrecise(
   value: string | number | null | undefined,

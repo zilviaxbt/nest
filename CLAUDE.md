@@ -1,0 +1,62 @@
+# CLAUDE.md — working on Nest
+
+Nest is a production DexScreener-style analytics platform for **Robinhood
+Chain** (Arbitrum Nitro L2, chainId 4663, ~10 blocks/sec). Read
+[docs/HANDOFF.md](docs/HANDOFF.md) for the full map (its top override box wins
+over older sections) and [docs/AURORA.md](docs/AURORA.md) for the UI
+constitution.
+
+## Architecture in one breath
+
+Two apps. Repo root = Next.js 15 web app (App Router, React 19, Tailwind,
+viem). `backend/` = separate Node service (Express + ethers) that indexes the
+chain itself over JSON-RPC and owns every number the UI renders. Postgres
+holds both datasets (DEX + explorer) in the `nest` database; SQLite remains
+only as a rollback path. Redis backs sessions/chat/rate limits.
+
+Seams that must never leak:
+- The **browser talks only to `app/api/*`** (the BFF). Never to the backend,
+  the DB, or vendor APIs directly.
+- Backend DB access goes **only through repositories**
+  (`backend/src/database/repositories/`); the raw handle never escapes.
+- The web app reaches the backend via server-only `NEST_API_URL`.
+- Server-only secrets (e.g. `UNISWAP_API_KEY`) must never become `NEXT_PUBLIC_`.
+
+## Commands
+
+```bash
+npm run dev / build / lint / test        # web app (vitest, eslint)
+cd backend && npm run dev                # all three roles (indexer/explorer/api)
+cd backend && npm run typecheck && npm test
+```
+
+Backend runs as three PM2 processes in production (`NEST_ROLE` = indexer |
+explorer | api; `ecosystem.config.cjs`). Deploy = `npm run build` then
+`pm2 restart <role>`. Restarts are cheap: long jobs are checkpointed.
+
+## Conventions
+
+- **The owner makes design/product decisions personally.** Visual changes,
+  theme tokens, page copy, fee logic: propose, don't decide. Decisions get
+  logged in docs/AURORA.md at their site of effect ("owner ruling" entries).
+- Commit messages are prose sentences describing intent, not
+  conventional-commit prefixes.
+- Background jobs that touch the DB or RPC must consult the DEX live-lag gate
+  (`backend/src/indexer/dexLivePriority.ts` — sticky hysteresis: pause >500
+  behind, resume ≤150). The live tail always wins.
+- Money paths (`swap/`, `lib/liquidity/`) get extra review; `lib/liquidity`
+  has NOT had the security review `swap/` has.
+
+## Gotchas that have bitten before
+
+- `backend/.env` is gitignored and holds real credentials; recreate from
+  `.env.example` on a new box.
+- DEX meta lives in **Postgres `dex_meta`** since 2026-08-16 — not SQLite.
+  Runbooks that say otherwise are stale.
+- The box is disk-I/O-bound (SATA until the NVMe upgrade): avoid adding
+  steady-state write churn; batch writes; never add an ungated backfill.
+- A `tokens` row can have a 32KB symbol — index/query `upper(left(symbol, 32))`.
+- The ETH/USD reference pool must be depth-ranked **and liveness-gated** —
+  a deep dead pool once moved the rate 23%.
+- `data/` (chat/guild/social JSON) is live user content, gitignored, and not
+  multi-instance safe.

@@ -34,14 +34,6 @@ export function formatNumber(n: number | string | null | undefined): string {
   return "0";
 }
 
-export function formatPercent(n: number | string | null | undefined): string {
-  if (n == null) return "—";
-  const num = typeof n === "string" ? parseFloat(n) : n;
-  if (Number.isNaN(num)) return "—";
-  const sign = num >= 0 ? "+" : "";
-  return sign + num.toFixed(2) + "%";
-}
-
 /** Turn API token strings like "WETH$Unit$none$none" or asset IDs like
  *  "Token/Unit/USDG/eth:..." into a short display symbol.
  *

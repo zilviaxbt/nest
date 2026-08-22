@@ -70,9 +70,14 @@ function tokenOfCall(index: number): string | undefined {
   return ((init?.headers ?? {}) as Record<string, string>)[SESSION_HEADER];
 }
 
-/** Let every queued promise reaction (then → catch → finally) run. */
+/**
+ * Let every queued promise reaction (then → catch → finally) run. A macrotask
+ * hop drains the whole microtask queue however deep the chain — a fixed count
+ * of microtask rounds proved too shallow for undici's Response.json() and let
+ * expect-zero assertions pass before the reply had even been processed.
+ */
 async function flush(): Promise<void> {
-  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 let mod: UnreadModule;
