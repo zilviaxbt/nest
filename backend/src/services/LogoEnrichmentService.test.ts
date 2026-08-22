@@ -78,7 +78,7 @@ function fakeTokens(empty: string[], volumes: Record<string, number> = {}) {
 }
 
 function fakeDexscreener(
-  answers: Record<string, string | "miss" | "transient">,
+  answers: Record<string, string>, // a URL, or the sentinels "miss" / "transient"
 ): DexscreenerLogoService & { calls: string[][] } {
   const calls: string[][] = [];
   return {

@@ -20,6 +20,7 @@ import type {
   StoredNftToken,
   StoredNftTransfer,
   StoredTokenTransfer,
+  Token,
 } from "../types";
 import type {
   IExplorerRepositories,
@@ -209,6 +210,16 @@ export class ExplorerService {
   private readonly counterpartyCountCache = new Map<string, { at: number; value: number }>();
   private readonly counterpartyCountTtlMs = 30_000;
   private readonly counterpartyCountCacheMax = 500;
+
+  // The text branch of search() is three ILIKE '%q%' predicates over the
+  // ~240k-row tokens table — a measured ~340ms parallel seq scan (no trigram
+  // index exists) — and the explorer search box fires it once per keystroke.
+  // Cache per normalized (query, limit) briefly so a typing pause / repeated
+  // hot query costs one scan per TTL instead of one per request, mirroring the
+  // dex-side AnalyticsService search cache.
+  private readonly tokenSearchCache = new Map<string, { at: number; value: Token[] }>();
+  private readonly tokenSearchTtlMs = 10_000;
+  private readonly tokenSearchCacheMax = 500;
 
   // Collection name/symbol are immutable contract reads; cache them so a wallet
   // gallery page costs at most one name()+symbol() pair per NEW contract, ever.
@@ -1451,7 +1462,7 @@ export class ExplorerService {
       if (block) results.push({ type: "block", number: block.number, hash: block.hash });
     }
 
-    for (const t of await this.tokens.search(query, limit)) {
+    for (const t of await this.searchTokensCached(query, limit)) {
       results.push({
         type: "token",
         address: t.address,
@@ -1482,6 +1493,26 @@ export class ExplorerService {
       }
     }
     this.counterpartyCountCache.set(address, { at: now, value });
+    return value;
+  }
+
+  /** tokens.search behind a short normalized-query cache (see field comment). */
+  private async searchTokensCached(query: string, limit: number): Promise<Token[]> {
+    const key = `${query.toLowerCase()}|${limit}`;
+    const now = Date.now();
+    const hit = this.tokenSearchCache.get(key);
+    if (hit && now - hit.at < this.tokenSearchTtlMs) return hit.value;
+    const value = await this.tokens.search(query, limit);
+    if (this.tokenSearchCache.size >= this.tokenSearchCacheMax) {
+      for (const [k, v] of this.tokenSearchCache) {
+        if (now - v.at >= this.tokenSearchTtlMs) this.tokenSearchCache.delete(k);
+      }
+      if (this.tokenSearchCache.size >= this.tokenSearchCacheMax) {
+        const oldest = this.tokenSearchCache.keys().next().value;
+        if (oldest !== undefined) this.tokenSearchCache.delete(oldest);
+      }
+    }
+    this.tokenSearchCache.set(key, { at: now, value });
     return value;
   }
 

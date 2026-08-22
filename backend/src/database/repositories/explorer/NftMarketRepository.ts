@@ -194,7 +194,7 @@ export class NftMarketRepository {
       let inserted = 0;
       for (const r of rows) inserted += this.insertSaleStmt.run(r).changes;
       return inserted;
-    }) as (rows: StoredNftSale[]) => number;
+    });
 
     // kind='sale' ONLY — amm_swap and mint are separate populations by design.
     this.saleAggStmt = db.prepare(`

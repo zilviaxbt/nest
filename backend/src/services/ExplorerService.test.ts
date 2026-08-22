@@ -214,6 +214,23 @@ describe("ExplorerService", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
+  it("caches the token text-search per normalized (query, limit) within the TTL", async () => {
+    const spy = vi.spyOn(ctx.env.repos.tokens, "search");
+    const first = await ctx.service.search("Test", 10);
+    expect(first.results.some((r) => (r as { type: string }).type === "token")).toBe(true);
+
+    // Uncached, every keystroke of the search box paid a ~340ms ILIKE seq
+    // scan over the ~240k-row tokens table; a repeat of the same query within
+    // the TTL must never reach the repository.
+    await ctx.service.search("Test", 10);
+    await ctx.service.search("TEST", 10); // key is case-normalized
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // A different query or limit is its own entry and does hit the repo.
+    await ctx.service.search("Test", 5);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
   it("prices the native balance in USD on getAddress (awaited, additive)", async () => {
     // Async fake proves the value is awaited, not a Promise that would
     // JSON-serialize as {} — the same regression class addressTokens had.

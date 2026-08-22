@@ -8,6 +8,7 @@ import {
   createPgDexRepositories,
   migrateDexMetaToPg,
   DEX_META_MIGRATED_KEY,
+  LIST_BY_QUOTE_LIMIT,
 } from "./PgDexRepositories";
 
 /**
@@ -318,6 +319,23 @@ describe("PgPairRepository.getMany", () => {
   });
 });
 
+describe("PgPairRepository.listByQuote", () => {
+  it("defaults to the shared cap, kept far above the pair population", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairs.listByQuote("0xWETH");
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].params).toEqual(["0xweth", LIST_BY_QUOTE_LIMIT]);
+    // The cap is a memory guard only — the listing build must see EVERY pair
+    // quoted in a listed asset. At its old 200k it sat BELOW the ~234k
+    // WETH-quoted pairs (250k total, 2026-08), and the last_ts DESC ordering
+    // silently dropped the dormant tail from every screener refresh. The
+    // SQLite twin imports this same constant as its default, so the backends
+    // cannot drift; this floor pins the headroom against pair growth.
+    expect(LIST_BY_QUOTE_LIMIT).toBeGreaterThanOrEqual(500_000);
+  });
+});
+
 describe("PgLaunchRepository.listByBlockRange", () => {
   it("reads one inclusive block window in chain order (idx_launches_block)", async () => {
     // The alerts evaluator's launch-stream window read — same contract the
@@ -444,6 +462,26 @@ describe("PgPairHourlyRepository pair_stats_24h snapshot", () => {
     for (const s of statements) expect(s.text).not.toMatch(/CREATE|DROP|ALTER|TRUNCATE/);
   });
 
+  it("replaceMaterialized24h writes nothing for a row whose data did not change (updated_at excluded)", async () => {
+    const { statements, repos } = fakeRepos();
+    const stat = { pair: "0xP", volumeUsd: 1, volumeNative: 1, txCount: 1, priceOpen: 1, priceClose: 1 };
+    await repos.pairHourly.replaceMaterialized24h([stat]);
+
+    // Every refresh restamps updated_at, so without this guard the DO UPDATE
+    // rewrote the full ~7.8k-row snapshot each 30s cycle just to bump the
+    // stamp. The guard must compare every data column — and NEVER updated_at,
+    // or the stamp alone forces the very write it exists to prevent.
+    const upsert = statements.find((s) => s.text.includes("INSERT INTO pair_stats_24h"));
+    const parts = (upsert?.text ?? "").split("WHERE");
+    expect(parts).toHaveLength(2);
+    expect(parts[1]).toContain("IS DISTINCT FROM");
+    for (const col of ["volume_usd", "volume_native", "tx_count", "price_open", "price_close"]) {
+      expect(parts[1]).toContain(`pair_stats_24h.${col}`);
+      expect(parts[1]).toContain(`EXCLUDED.${col}`);
+    }
+    expect(parts[1]).not.toContain("updated_at");
+  });
+
   it("replaceMaterialized24h clears the snapshot with plain DML when the fresh set is empty", async () => {
     const { statements, repos } = fakeRepos();
     await repos.pairHourly.replaceMaterialized24h([]);
@@ -504,6 +542,37 @@ describe("PgTokenListingRepository.replaceAll", () => {
     // …every refresh after it is pure DML.
     expect(statements.length).toBeGreaterThan(0);
     for (const s of statements) expect(s.text).not.toMatch(/CREATE|DROP|ALTER|TRUNCATE/);
+  });
+
+  it("writes nothing for a row whose data did not change (updated_at excluded from the guard)", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.replaceAll([listing()]);
+
+    // The service stamps updatedAt=now on every row every ~30s cycle, so
+    // without this guard the DO UPDATE turned over all ~102k rows per refresh
+    // (measured: 108.2M row updates on 101,793 live rows, autovacuum ~every
+    // minute on a ~100-IOPS disk). The guard must compare every data column —
+    // and NEVER updated_at, or the stamp alone forces the very write it
+    // exists to prevent. updated_at thereby means "last change".
+    const upsert = statements.find((s) => s.text.includes("INSERT INTO token_listings"));
+    const parts = (upsert?.text ?? "").split("WHERE");
+    expect(parts).toHaveLength(2);
+    expect(parts[1]).toContain("IS DISTINCT FROM");
+    const dataColumns = [
+      "primary_pool",
+      "volume_24h_usd",
+      "volume_24h_native",
+      "txns_24h",
+      "price_change_24h",
+      "liquidity_usd",
+      "pair_count",
+      "last_ts",
+    ];
+    for (const col of dataColumns) {
+      expect(parts[1]).toContain(`token_listings.${col}`);
+      expect(parts[1]).toContain(`EXCLUDED.${col}`);
+    }
+    expect(parts[1]).not.toContain("updated_at");
   });
 
   it("dedupes by lowercased address with the last row winning", async () => {

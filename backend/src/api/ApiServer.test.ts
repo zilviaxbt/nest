@@ -601,3 +601,67 @@ describe("ApiServer auth gate responses", () => {
     expect((await fetch(`${base}/api/stats`, { headers: { [AUTH_HEADER]: TOKEN } })).status).toBe(200);
   });
 });
+
+describe("ApiServer /launches cache", () => {
+  let env: ReturnType<typeof makeEnv> | undefined;
+  let server: ApiServer | undefined;
+  let base: string;
+  let launchCalls: number[];
+
+  /** Boots a real server whose analytics.launches records each build's limit. */
+  async function boot(): Promise<void> {
+    env = makeEnv();
+    const logger = new NoopLogger();
+    const logos = new LogoEnrichmentService(
+      env.repos.tokens,
+      new DexscreenerLogoService("robinhood", false, logger),
+      logger,
+    );
+    launchCalls = [];
+    const analytics = {
+      launches: async (limit: number) => {
+        launchCalls.push(limit);
+        // Yield a tick so concurrent cold requests genuinely overlap — the
+        // exact window the single-flight must collapse.
+        await new Promise((resolve) => setImmediate(resolve));
+        return [];
+      },
+    } as unknown as AnalyticsService;
+    server = await makeServer(logos, logger, analytics);
+    await server.start();
+    const address = (server as unknown as { server: { address(): AddressInfo } }).server.address();
+    base = `http://127.0.0.1:${address.port}`;
+  }
+
+  afterEach(async () => {
+    await server?.stop();
+    server = undefined;
+    env?.db.close();
+    env = undefined;
+  });
+
+  it("serves repeat polls within the TTL from cache — one enrichment build, not one per request", async () => {
+    await boot();
+    // The launches build is ~4-5 sequential point reads per row against the
+    // same Postgres the indexer writes to; polling tabs must share one build
+    // per TTL instead of each paying for their own.
+    expect((await fetch(`${base}/api/launches`)).status).toBe(200);
+    expect((await fetch(`${base}/api/launches`)).status).toBe(200);
+    expect(launchCalls).toEqual([60]);
+  });
+
+  it("collapses concurrent cold requests into one in-flight build", async () => {
+    await boot();
+    const [a, b] = await Promise.all([fetch(`${base}/api/launches`), fetch(`${base}/api/launches`)]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(launchCalls).toEqual([60]);
+  });
+
+  it("caches per limit — a different ?limit is its own entry, not a stale hit", async () => {
+    await boot();
+    await fetch(`${base}/api/launches`);
+    await fetch(`${base}/api/launches?limit=5`);
+    expect(launchCalls).toEqual([60, 5]);
+  });
+});

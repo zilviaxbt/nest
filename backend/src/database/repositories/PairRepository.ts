@@ -1,6 +1,7 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
 import type { Pair, PairVersion } from "../../types";
+import { LIST_BY_QUOTE_LIMIT } from "./PgDexRepositories";
 
 interface PairRow {
   address: string;
@@ -83,8 +84,10 @@ export class PairRepository {
       ORDER BY last_ts DESC
       LIMIT 128
     `);
-    // Uncapped variant for building screener listings, where every pool quoted
-    // in a listed asset (e.g. WETH) must be considered — not just recent ones.
+    // Effectively-uncapped variant for building screener listings, where every
+    // pool quoted in a listed asset (e.g. WETH) must be considered — not just
+    // recent ones. The default is the shared LIST_BY_QUOTE_LIMIT memory guard,
+    // kept far above the pair population (see PgDexRepositories for why).
     this.byQuoteStmt = db.prepare(`
       SELECT * FROM pairs
       WHERE token0 = @quote OR token1 = @quote
@@ -156,7 +159,7 @@ export class PairRepository {
     return (this.byTokenStmt.all(t, t) as PairRow[]).map(toPair);
   }
 
-  public listByQuote(token: string, limit = 200_000): Pair[] {
+  public listByQuote(token: string, limit = LIST_BY_QUOTE_LIMIT): Pair[] {
     return (
       this.byQuoteStmt.all({ quote: token.toLowerCase(), limit }) as PairRow[]
     ).map(toPair);

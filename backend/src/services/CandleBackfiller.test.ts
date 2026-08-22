@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import { NoopLogger } from "../test/kit";
 import { CandleBackfiller } from "./CandleBackfiller";
 
@@ -13,9 +14,9 @@ import { CandleBackfiller } from "./CandleBackfiller";
 const META_KEY = "candlesBackfilledFromSwapsV2";
 const CURSOR_KEY = "candleBackfillCursorV2";
 
-function bucketRow() {
+function bucketRow(time = 0) {
   return {
-    time: 0,
+    time,
     open: 1,
     high: 1,
     low: 1,
@@ -152,5 +153,52 @@ describe("CandleBackfiller checkpointing", () => {
     await new Promise((resolve) => setImmediate(resolve));
 
     expect(walked).toEqual([]);
+  });
+});
+
+describe("CandleBackfiller complete-bucket filter", () => {
+  it("upserts only complete buckets — the bucket straddling maxTs never reaches the repo", async () => {
+    // The bucket containing bounds.maxTs still belongs to the LIVE rollup: on
+    // a multi-hour walk it has folded in swaps newer than this run's snapshot,
+    // and the authoritative replace would erase them permanently. maxTs is
+    // deliberately mid-bucket for every persisted interval, so the fake serves
+    // one complete and one straddling bucket per interval and the filter has
+    // something real to reject at every tier.
+    const MAX_TS = 172_900; // past two days, so even the 1d interval has a complete bucket
+    const meta = new Map<string, string>();
+    const upserted: Array<{ pair: string; intervalSec: number; time: number }> = [];
+    const straddleTime = (intervalSec: number) => Math.floor(MAX_TS / intervalSec) * intervalSec;
+    const swaps = {
+      swapTimeBounds: async () => ({ minTs: 0, maxTs: MAX_TS }),
+      distinctPairs: async () => ["a"],
+      candles: async (_pair: string, intervalSec: number) => [
+        bucketRow(straddleTime(intervalSec) - intervalSec),
+        bucketRow(straddleTime(intervalSec)),
+      ],
+    } as never;
+    const candles = {
+      upsertMany: async (rows: Array<{ pair: string; intervalSec: number; time: number }>) => {
+        upserted.push(...rows);
+      },
+    } as never;
+    const metaRepo = {
+      get: async (key: string) => meta.get(key),
+      set: async (key: string, value: string) => {
+        meta.set(key, value);
+      },
+    } as never;
+    const backfiller = new CandleBackfiller(swaps, candles, metaRepo, new NoopLogger());
+    await backfiller.start();
+    await settle(meta);
+
+    expect(meta.get(META_KEY)).toBe("1");
+    // Exactly one write per interval: the complete bucket, never the straddler.
+    expect(upserted).toHaveLength(PERSISTED_CANDLE_INTERVALS.length);
+    for (const intervalSec of PERSISTED_CANDLE_INTERVALS) {
+      const written = upserted.filter((r) => r.intervalSec === intervalSec).map((r) => r.time);
+      expect(written).toEqual([straddleTime(intervalSec) - intervalSec]);
+    }
+    // The upsert spread stamps the pair onto every written row.
+    expect(upserted.every((r) => r.pair === "a")).toBe(true);
   });
 });

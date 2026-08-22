@@ -1,3 +1,4 @@
+import { LIST_BY_QUOTE_LIMIT } from "../database/repositories/PgDexRepositories";
 import type { IBackfillTracker, ILifecycle, ILogger, IRepositories, TokenListingRow } from "../interfaces";
 import type { PriceService } from "../pricing";
 import type { DexConfig, Pair } from "../types";
@@ -14,6 +15,10 @@ export class TokenListingService {
   private readonly listedQuotes: Set<string>;
   private readonly excludeStableBases: boolean;
   private readonly minListingLiquidityUsd: number;
+  // Handed over by TokenListingRefresher (the only production driver) so the
+  // truncation warning below lands in the indexer log under its scope; bare
+  // instances (tests, scripts) simply stay silent.
+  private logger: ILogger | null = null;
 
   constructor(
     private readonly repos: IRepositories,
@@ -24,6 +29,10 @@ export class TokenListingService {
     this.listedQuotes = new Set(dex.listedQuotes.map((q) => q.toLowerCase()));
     this.excludeStableBases = dex.excludeStableBases;
     this.minListingLiquidityUsd = dex.minListingLiquidityUsd;
+  }
+
+  public attachLogger(logger: ILogger): void {
+    this.logger = logger;
   }
 
   /** Full rebuild of token_listings from current DB state. */
@@ -162,7 +171,19 @@ export class TokenListingService {
     const seen = new Set<string>();
     const out: Pair[] = [];
     for (const quote of quotes) {
-      for (const pair of await this.repos.pairs.listByQuote(quote)) {
+      const pairs = await this.repos.pairs.listByQuote(quote);
+      // The repo cap is a memory guard, not a paging knob — a result consuming
+      // most of it means pair growth is closing in on the cliff that already
+      // bit once (200k cap vs 233k WETH pairs: ~34k dormant pairs silently
+      // dropped from every refresh, delisting their tokens). Warn every cycle
+      // while true, loudly enough that the cap gets raised before it truncates.
+      if (pairs.length >= LIST_BY_QUOTE_LIMIT * 0.8) {
+        this.logger?.warn(
+          "listByQuote result is within 20% of LIST_BY_QUOTE_LIMIT — raise the cap before pairs silently drop off the listing",
+          { quote, pairs: pairs.length, limit: LIST_BY_QUOTE_LIMIT },
+        );
+      }
+      for (const pair of pairs) {
         if (seen.has(pair.address)) continue;
         seen.add(pair.address);
         out.push(pair);
@@ -203,6 +224,9 @@ export class TokenListingRefresher implements ILifecycle {
     private readonly tracker?: IBackfillTracker,
   ) {
     this.logger = logger.child("token-listings");
+    // The service is constructed bare (no logger in its signature); wire our
+    // scoped logger in so its pair-cap truncation warning reaches the log.
+    service.attachLogger(this.logger);
   }
 
   private initialized = false;

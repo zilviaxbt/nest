@@ -21,6 +21,21 @@ import type { Candle, Launch, Pair, PairVersion, Swap, Token } from "../../types
 const PG_PARAM_LIMIT = 60000;
 
 /**
+ * Default cap for {@link listByQuote}, shared with the SQLite twin (which
+ * imports it) so the two backends can never drift apart. This is NOT a paging
+ * knob — the screener listing build must see EVERY pair quoted in a listed
+ * asset, so the cap exists purely as a memory guard, kept far above plausible
+ * growth. At its old value of 200k it sat BELOW the WETH-quoted pair
+ * population (233,972 of 250,143 pairs, measured 2026-08-22), and because the
+ * query orders by last_ts DESC the ~34k least-recently-active pairs fell off
+ * the end of every 30s listing refresh — silently delisting exactly the
+ * established-but-dormant tokens TokenListingService promises to keep.
+ * TokenListingService warns loudly once a result consumes >80% of this cap;
+ * when that fires, raise the value here.
+ */
+export const LIST_BY_QUOTE_LIMIT = 500_000;
+
+/**
  * Runs `fn` in a transaction — a fresh client on the pool, or the CURRENT one
  * when already inside {@link IRepositories.transaction} (no nested BEGIN). The
  * same seam the explorer repositories use: it is what lets SwapIndexer.flush
@@ -432,7 +447,7 @@ class PgPairRepository {
     );
     return rows.map(toPair);
   }
-  async listByQuote(token: string, limit = 200_000): Promise<Pair[]> {
+  async listByQuote(token: string, limit = LIST_BY_QUOTE_LIMIT): Promise<Pair[]> {
     const { rows } = await this.exec.query<PairRow>(
       `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT $2`,
       [token.toLowerCase(), limit],
@@ -1389,6 +1404,11 @@ class PgPairHourlyRepository {
         await exec.query(`DELETE FROM pair_stats_24h`);
         return;
       }
+      // The IS DISTINCT FROM guard on the DO UPDATE (updated_at deliberately
+      // excluded, same rationale as replaceAll's) makes an unchanged snapshot
+      // row a true no-op instead of a dead tuple: without it this table turned
+      // over all ~7.8k rows every 30s (measured: 5.5M row updates on 7,799
+      // live rows, autovacuum ~every minute) purely to restamp updated_at.
       await bulkInsert(
         exec,
         "pair_stats_24h",
@@ -1419,7 +1439,14 @@ class PgPairHourlyRepository {
            tx_count = EXCLUDED.tx_count,
            price_open = EXCLUDED.price_open,
            price_close = EXCLUDED.price_close,
-           updated_at = EXCLUDED.updated_at`,
+           updated_at = EXCLUDED.updated_at
+         WHERE ROW(pair_stats_24h.volume_usd, pair_stats_24h.volume_native,
+                   pair_stats_24h.tx_count, pair_stats_24h.price_open,
+                   pair_stats_24h.price_close)
+           IS DISTINCT FROM
+               ROW(EXCLUDED.volume_usd, EXCLUDED.volume_native,
+                   EXCLUDED.tx_count, EXCLUDED.price_open,
+                   EXCLUDED.price_close)`,
       );
       await exec.query(`DELETE FROM pair_stats_24h WHERE NOT (pair = ANY($1))`, [
         [...byPair.keys()],
@@ -1529,6 +1556,17 @@ class PgTokenListingRepository {
         await exec.query(`DELETE FROM token_listings`);
         return;
       }
+      // The IS DISTINCT FROM guard on the DO UPDATE compares every data
+      // column but NOT updated_at, so a row whose data did not move since the
+      // last refresh writes nothing at all. Without it the service's
+      // per-cycle updatedAt=now stamp forced the update on all ~102k rows
+      // every 30s (measured: 108.2M row updates on 101,793 live rows,
+      // autovacuum ~every minute) — the largest steady-state write churn left
+      // on this ~100-IOPS disk. Cost: updated_at now means "last change", not
+      // "last refresh" — verified fine for both consumers (SnapshotWatcher
+      // shows it as display-only snapshotAt and cools down on wall clock;
+      // monitoring only counts rows). Row-wise IS DISTINCT FROM treats
+      // NULL = NULL as equal, so null optional columns don't force a rewrite.
       await bulkInsert(
         exec,
         "token_listings",
@@ -1565,7 +1603,16 @@ class PgTokenListingRepository {
            liquidity_usd = EXCLUDED.liquidity_usd,
            pair_count = EXCLUDED.pair_count,
            last_ts = EXCLUDED.last_ts,
-           updated_at = EXCLUDED.updated_at`,
+           updated_at = EXCLUDED.updated_at
+         WHERE ROW(token_listings.primary_pool, token_listings.volume_24h_usd,
+                   token_listings.volume_24h_native, token_listings.txns_24h,
+                   token_listings.price_change_24h, token_listings.liquidity_usd,
+                   token_listings.pair_count, token_listings.last_ts)
+           IS DISTINCT FROM
+               ROW(EXCLUDED.primary_pool, EXCLUDED.volume_24h_usd,
+                   EXCLUDED.volume_24h_native, EXCLUDED.txns_24h,
+                   EXCLUDED.price_change_24h, EXCLUDED.liquidity_usd,
+                   EXCLUDED.pair_count, EXCLUDED.last_ts)`,
       );
       // Key-set diff: only rows that genuinely left the listing set die, so a
       // steady screener refresh deletes (near) nothing instead of everything.

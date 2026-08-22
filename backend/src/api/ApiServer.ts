@@ -6,7 +6,7 @@ import type { Server } from "node:http";
 import type { IChainClient, ILifecycle, ILogger, IMetrics } from "../interfaces";
 import type { LogoEnrichmentService } from "../services/LogoEnrichmentService";
 import type { AppConfig } from "../types";
-import type { AnalyticsService, PairDTO } from "./AnalyticsService";
+import type { AnalyticsService, LaunchDTO, PairDTO } from "./AnalyticsService";
 import type { TrafficOpsCollector } from "../monitoring/TrafficOpsCollector";
 import { truncateIp } from "../monitoring/TrafficOpsCollector";
 import type { ExplorerService } from "../services/ExplorerService";
@@ -56,6 +56,18 @@ export class ApiServer implements ILifecycle {
   private statsCache: { at: number; value: Record<string, unknown> } | null = null;
   private readonly statsCacheTtlMs = 3000;
   private statsRefreshing = false;
+  /**
+   * Short-TTL + single-flight cache for GET /launches. Uncached, every request
+   * re-ran AnalyticsService.launches — a sequential per-row enrichment loop
+   * (pair, token DTO, price, native reserve: ~4-5 point queries per launch, so
+   * ~240+ round trips at the default limit) against the same Postgres the
+   * indexer writes to — while the launchpads page polls it from every open
+   * tab. One rebuild per TTL per limit; concurrent cold callers share a single
+   * in-flight build. Key space is bounded by the route's limit clamp (1..200).
+   */
+  private readonly launchesCache = new Map<string, { at: number; value: LaunchDTO[] }>();
+  private readonly launchesCacheTtlMs = 5000;
+  private readonly launchesInflight = new Map<string, Promise<LaunchDTO[]>>();
   private readonly corsPolicy: CorsPolicy;
   private readonly proxyTrust: ProxyTrustPolicy;
   private readonly authPolicy: AuthPolicy;
@@ -186,6 +198,28 @@ export class ApiServer implements ILifecycle {
     if (this.statsCache) return this.statsCache.value;
     // Cold start, no head yet — return counts immediately; head fills in shortly.
     return { ...(await this.analytics.stats()), chainHead: null, chainId: this.config.chainId ?? null };
+  }
+
+  /** GET /launches payload behind the per-limit TTL + single-flight cache (see field docs). */
+  private async launchesPayload(limit: number): Promise<LaunchDTO[]> {
+    const key = String(limit);
+    const hit = this.launchesCache.get(key);
+    if (hit && Date.now() - hit.at < this.launchesCacheTtlMs) return hit.value;
+    const inflight = this.launchesInflight.get(key);
+    if (inflight) return inflight;
+    const pending = this.analytics
+      .launches(limit)
+      .then((value) => {
+        this.launchesCache.set(key, { at: Date.now(), value });
+        return value;
+      })
+      .finally(() => {
+        // On failure the stale entry (if any) survives for the next TTL check
+        // and the error propagates to wrap()'s handler; a later request retries.
+        this.launchesInflight.delete(key);
+      });
+    this.launchesInflight.set(key, pending);
+    return pending;
   }
 
   /**
@@ -484,7 +518,7 @@ export class ApiServer implements ILifecycle {
       }),
     );
 
-    r.get("/launches", this.wrap(async (req, res) => res.json(await this.analytics.launches(this.limit(req, 60, 200)))));
+    r.get("/launches", this.wrap(async (req, res) => res.json(await this.launchesPayload(this.limit(req, 60, 200)))));
     r.get("/launchpad-status", this.wrap(async (_req, res) => res.json(await this.analytics.launchpadStatus())));
 
     r.get("/trending", this.wrap(async (req, res) => {
