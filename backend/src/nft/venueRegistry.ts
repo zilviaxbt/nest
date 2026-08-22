@@ -48,10 +48,10 @@ export const NFT_VENUES: readonly NftVenueEntry[] = [
     // OrderFulfilled — verified against the box's logs table (~500k events/7d).
     fillTopics: [SEAPORT_ORDER_FULFILLED_TOPIC],
     decoder: decodeSeaportOrderFulfilled,
-    // TODO: confirm the deployed Seaport settlement address(es) on Robinhood
-    // Chain (the canonical cross-chain 1.5/1.6 deploys may or may not apply)
-    // via discover-nft-venues.mjs before listing them here.
-    settlementContracts: [],
+    // Canonical Seaport 1.6 deploy, CONFIRMED on Robinhood Chain by
+    // discover-nft-venues.mjs 2026-08-22: 804,940 mediated NFT movements
+    // across 2,508 collections in 14d — the only venue above threshold.
+    settlementContracts: ["0x0000000000000068f116a894984e2db1123eb395"],
     listingClass: "offchain",
     checkoutTier: 1,
   },
