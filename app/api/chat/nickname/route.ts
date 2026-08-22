@@ -11,6 +11,7 @@ import {
 } from "@/lib/chat/nickname-reserved";
 import { getNicknameByAddress } from "@/lib/chat/nickname-store";
 import { getClientIp } from "@/lib/http/client-ip";
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { rateLimit } from "@/lib/rate-limit";
 
 const getSchema = z.object({
@@ -59,7 +60,10 @@ export async function POST(request: NextRequest) {
       return apiError(new Error("Too many requests"), 429);
     }
 
-    const parsed = postSchema.safeParse(await request.json());
+    const body = await readJsonBody(request);
+    if (!body.ok) return body.response;
+
+    const parsed = postSchema.safeParse(body.data);
     if (!parsed.success) {
       return Response.json(
         { error: "Invalid parameters", details: parsed.error.flatten() },

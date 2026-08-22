@@ -1,0 +1,102 @@
+import { NextRequest } from "next/server";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { GET, POST } from "@/app/api/explorer/[...path]/route";
+import { resetMemoryCache } from "@/lib/indexer/cache";
+import { resetMemoryRateLimits } from "@/lib/rate-limit";
+
+// The proxy talks to Nest with the global fetch; stub it so no test can reach
+// a live backend.
+const fetchMock = vi.fn();
+vi.stubGlobal("fetch", fetchMock);
+
+/** What the backend answered. */
+function upstreamJson(status: number, body: unknown): void {
+  fetchMock.mockResolvedValueOnce(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    }),
+  );
+}
+
+function get(path: string[], search = ""): [NextRequest, { params: Promise<{ path: string[] }> }] {
+  return [
+    new NextRequest(`http://localhost/api/explorer/${path.join("/")}${search}`),
+    { params: Promise.resolve({ path }) },
+  ];
+}
+
+function post(path: string[]): [NextRequest, { params: Promise<{ path: string[] }> }] {
+  return [
+    new NextRequest(`http://localhost/api/explorer/${path.join("/")}`, { method: "POST" }),
+    { params: Promise.resolve({ path }) },
+  ];
+}
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  resetMemoryCache();
+  resetMemoryRateLimits();
+});
+
+describe("GET /api/explorer/[...path]", () => {
+  it("serves repeat polls within the TTL from the micro-cache (one upstream fetch)", async () => {
+    upstreamJson(200, { status: "ok" });
+
+    const first = await GET(...get(["health"]));
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ status: "ok" });
+    expect(first.headers.get("cache-control")).toContain("s-maxage=5");
+
+    const second = await GET(...get(["health"]));
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual({ status: "ok" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keys the cache on path plus query string", async () => {
+    upstreamJson(200, { items: [1] });
+    upstreamJson(200, { items: [1, 2] });
+
+    const one = await GET(...get(["transactions"], "?limit=1"));
+    const two = await GET(...get(["transactions"], "?limit=2"));
+    expect(await one.json()).toEqual({ items: [1] });
+    expect(await two.json()).toEqual({ items: [1, 2] });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("passes upstream errors through with their status, uncached", async () => {
+    upstreamJson(503, { error: "down" });
+    upstreamJson(200, { status: "ok" });
+
+    const errored = await GET(...get(["health"]));
+    expect(errored.status).toBe(503);
+    expect(errored.headers.get("cache-control")).toBeNull();
+
+    // The failure was not cached: the next poll fetches again and recovers.
+    const recovered = await GET(...get(["health"]));
+    expect(recovered.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects roots outside the allowlist without touching upstream", async () => {
+    const res = await GET(...get(["admin"]));
+    expect(res.status).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/explorer/[...path]", () => {
+  it("never caches the backfill trigger", async () => {
+    upstreamJson(200, { queued: true });
+    upstreamJson(200, { queued: true });
+
+    const addr = "0x00000000000000000000000000000000000000aa";
+    const first = await POST(...post(["addresses", addr, "backfill"]));
+    const second = await POST(...post(["addresses", addr, "backfill"]));
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});

@@ -8,6 +8,7 @@ import { consumeChatNonce } from "@/lib/chat/auth";
 import { explorerClient } from "@/lib/explorer/client";
 import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { refreshStaleAvatars } from "@/lib/profile/avatar-recheck";
 import { buildProfileClaimMessage } from "@/lib/profile/sign-message";
 import { profileSlug } from "@/lib/profile/slug";
@@ -120,7 +121,10 @@ export async function POST(request: NextRequest) {
     const session = await requireWalletSession(request);
     if (!session.ok) return session.response;
 
-    const parsed = postSchema.safeParse(await request.json());
+    const payload = await readJsonBody(request);
+    if (!payload.ok) return payload.response;
+
+    const parsed = postSchema.safeParse(payload.data);
     if (!parsed.success) {
       return Response.json(
         { error: "Invalid parameters", details: parsed.error.flatten() },

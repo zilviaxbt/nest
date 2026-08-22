@@ -113,6 +113,20 @@ describe("POST /api/profile", () => {
     expect(res.status).toBe(401);
   });
 
+  it("rejects an oversized body before parsing (4KB cap)", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const token = await mintSession(account);
+    // Over the byte cap but under nothing else: without the cap this would be
+    // a zod 400 (bio too long) instead of the 413 the guard must produce.
+    const res = await POST(
+      post(
+        { address: account.address, displayName: "Moon Walker", bio: "x".repeat(5000) },
+        { [SESSION_HEADER]: token },
+      ),
+    );
+    expect(res.status).toBe(413);
+  });
+
   it("rejects a session that does not match the profile address", async () => {
     const walletA = privateKeyToAccount(generatePrivateKey());
     const walletB = privateKeyToAccount(generatePrivateKey());

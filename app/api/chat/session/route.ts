@@ -4,6 +4,7 @@ import { z } from "zod";
 import { apiError } from "@/lib/api-error";
 import { createChatSession } from "@/lib/chat/auth";
 import { getClientIp } from "@/lib/http/client-ip";
+import { readJsonBody } from "@/lib/http/read-json-body";
 import { rateLimit } from "@/lib/rate-limit";
 
 const bodySchema = z.object({
@@ -23,7 +24,10 @@ export async function POST(request: NextRequest) {
       return apiError(new Error("Too many requests"), 429);
     }
 
-    const parsed = bodySchema.safeParse(await request.json());
+    const body = await readJsonBody(request);
+    if (!body.ok) return body.response;
+
+    const parsed = bodySchema.safeParse(body.data);
     if (!parsed.success) {
       return Response.json(
         { error: "Invalid parameters", details: parsed.error.flatten() },
