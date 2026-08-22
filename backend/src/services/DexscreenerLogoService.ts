@@ -2,7 +2,7 @@ import type { ILogger } from "../interfaces";
 
 const DS_BASE = "https://api.dexscreener.com";
 
-interface DsPairLite {
+export interface DsPairLite {
   chainId?: string;
   info?: { imageUrl?: string };
   baseToken?: { address?: string };
@@ -102,16 +102,33 @@ export class DexscreenerLogoService {
   }
 
   private pickLogo(address: string, pairs: DsPairLite[]): string | null {
-    if (!Array.isArray(pairs) || pairs.length === 0) return null;
-    const onChain = pairs.filter((p) => p.chainId === this.chainId);
-    const best = [...onChain].sort(
-      (a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0),
-    )[0];
-    if (!best?.info?.imageUrl) return null;
-    // pair.info.imageUrl is the base token's image.
-    if (best.baseToken?.address?.toLowerCase() === address) {
-      return best.info.imageUrl;
-    }
-    return null;
+    return pickLogoFromPairs(this.chainId, address, pairs);
   }
+}
+
+/**
+ * Best base-side image for `address` across its DexScreener pairs.
+ *
+ * `pair.info.imageUrl` is the BASE token's image, so only pairs with this
+ * token on their base side count. The old picker looked at the single
+ * highest-liquidity pair and gave up if the token sat on its QUOTE side —
+ * which wrongly negative-cached tokens whose top pair is oriented the other
+ * way even when a smaller pair carried their image (2026-08-22: part of why
+ * 42 of the top-100 base tokens "had no logo"). Exported for tests.
+ */
+export function pickLogoFromPairs(
+  chainId: string,
+  address: string,
+  pairs: DsPairLite[],
+): string | null {
+  if (!Array.isArray(pairs) || pairs.length === 0) return null;
+  const sorted = pairs
+    .filter((p) => p.chainId === chainId)
+    .sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0));
+  for (const p of sorted) {
+    if (p.baseToken?.address?.toLowerCase() === address && p.info?.imageUrl) {
+      return p.info.imageUrl;
+    }
+  }
+  return null;
 }
