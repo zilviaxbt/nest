@@ -36,7 +36,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <Header />
         {/* Bottom padding <sm clears the fixed tab bar + device safe area. */}
         {/* Bar covers <md (the sidebar's hidden range) — no nav dead zone. */}
-        <main className="flex-1 px-4 py-3 max-md:pb-[calc(3.5rem_+_env(safe-area-inset-bottom))]">
+        <main className="flex-1 px-4 py-3 max-md:pb-[calc(3.5rem_+_max(env(safe-area-inset-bottom),0.5rem))]">
           {children}
         </main>
       </div>
