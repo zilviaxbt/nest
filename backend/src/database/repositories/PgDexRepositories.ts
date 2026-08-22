@@ -283,6 +283,38 @@ class PgTokenRepository {
     );
     return rows.map(toToken);
   }
+  async listEmptyLogosByVolume(limit: number, checkedBefore?: number): Promise<Token[]> {
+    const { rows } = await this.exec.query<TokenRow>(
+      `WITH active AS (
+         SELECT addr, MAX(vol) AS vol FROM (
+           SELECT lower(p.token0) AS addr, COALESCE(s.volume_usd, 0) AS vol
+             FROM pair_stats_24h s JOIN pairs p ON p.address = s.pair
+           UNION ALL
+           SELECT lower(p.token1), COALESCE(s.volume_usd, 0)
+             FROM pair_stats_24h s JOIN pairs p ON p.address = s.pair
+         ) u GROUP BY addr
+       )
+       SELECT t.* FROM tokens t
+       JOIN active a ON a.addr = t.address
+       WHERE (t.logo_url = '' OR t.logo_url IS NULL)
+         AND (t.logo_checked_at IS NULL OR t.logo_checked_at < $2)
+       ORDER BY a.vol DESC
+       LIMIT $1`,
+      [limit, checkedBefore ?? Number.MAX_SAFE_INTEGER],
+    );
+    return rows.map(toToken);
+  }
+  async filterLogoEligible(addresses: string[], checkedBefore?: number): Promise<string[]> {
+    if (addresses.length === 0) return [];
+    const { rows } = await this.exec.query<{ address: string }>(
+      `SELECT address FROM tokens
+       WHERE address = ANY($1::text[])
+         AND (logo_url = '' OR logo_url IS NULL)
+         AND (logo_checked_at IS NULL OR logo_checked_at < $2)`,
+      [addresses.map((a) => a.toLowerCase()), checkedBefore ?? Number.MAX_SAFE_INTEGER],
+    );
+    return rows.map((r) => r.address);
+  }
   async markLogoChecked(addresses: string[], checkedAt: number): Promise<void> {
     if (addresses.length === 0) return;
     await this.exec.query(

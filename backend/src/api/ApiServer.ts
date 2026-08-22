@@ -576,6 +576,9 @@ export class ApiServer implements ILifecycle {
     for (const d of dtos) {
       d.logoUrl = logos.get(d.address.toLowerCase()) ?? d.logoUrl;
     }
+    this.enrichMissingInBackground(
+      dtos.filter((d) => !d.logoUrl).map((d) => d.address),
+    );
   }
 
   private async refreshLogosOnPairs(dtos: PairDTO[]): Promise<void> {
@@ -587,6 +590,20 @@ export class ApiServer implements ILifecycle {
       d.base.logoUrl = logos.get(d.base.address.toLowerCase()) ?? d.base.logoUrl;
       d.quote.logoUrl = logos.get(d.quote.address.toLowerCase()) ?? d.quote.logoUrl;
     }
+    this.enrichMissingInBackground(
+      dtos.flatMap((d) => [d.base, d.quote]).filter((t) => !t.logoUrl).map((t) => t.address),
+    );
+  }
+
+  /**
+   * Fire-and-forget DexScreener enrichment for addresses this response served
+   * without a logo — what users look at heals first. The service dedupes
+   * in-flight work, respects the negative cache, and caps each burst, so this
+   * is safe to call on every response. Never blocks or fails the request.
+   */
+  private enrichMissingInBackground(addresses: string[]): void {
+    if (addresses.length === 0) return;
+    void this.logoEnrichment.enrich(addresses).catch(() => {});
   }
 
   public async start(): Promise<void> {

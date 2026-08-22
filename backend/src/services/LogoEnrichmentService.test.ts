@@ -27,10 +27,17 @@ function token(address: string): Token {
   };
 }
 
-/** In-memory ITokenRepository covering exactly what the service touches. */
-function fakeTokens(empty: string[]) {
+/** In-memory ITokenRepository covering exactly what the service touches.
+ * `volumes` marks addresses as having 24h pair volume — those are what the
+ * priority lane (listEmptyLogosByVolume) serves, best volume first. */
+function fakeTokens(empty: string[], volumes: Record<string, number> = {}) {
   const logos = new Map<string, string>();
   const checkedAt = new Map<string, number>();
+  const eligible = (a: string, cutoff: number) => {
+    if (logos.has(a)) return false;
+    const at = checkedAt.get(a);
+    return at === undefined || at < cutoff;
+  };
   const repo = {
     async get(addr: string) {
       const t = token(addr.toLowerCase());
@@ -43,13 +50,22 @@ function fakeTokens(empty: string[]) {
     async listEmptyLogos(limit: number, checkedBefore?: number) {
       const cutoff = checkedBefore ?? Number.MAX_SAFE_INTEGER;
       return empty
-        .filter((a) => !logos.has(a))
-        .filter((a) => {
-          const at = checkedAt.get(a);
-          return at === undefined || at < cutoff;
-        })
+        .filter((a) => eligible(a, cutoff))
         .slice(0, limit)
         .map(token);
+    },
+    async listEmptyLogosByVolume(limit: number, checkedBefore?: number) {
+      const cutoff = checkedBefore ?? Number.MAX_SAFE_INTEGER;
+      return empty
+        .filter((a) => volumes[a] !== undefined)
+        .filter((a) => eligible(a, cutoff))
+        .sort((a, b) => (volumes[b] ?? 0) - (volumes[a] ?? 0))
+        .slice(0, limit)
+        .map(token);
+    },
+    async filterLogoEligible(addrs: string[], checkedBefore?: number) {
+      const cutoff = checkedBefore ?? Number.MAX_SAFE_INTEGER;
+      return addrs.map((a) => a.toLowerCase()).filter((a) => eligible(a, cutoff));
     },
     async updateLogo(addr: string, url: string) {
       logos.set(addr.toLowerCase(), url);
@@ -133,6 +149,46 @@ describe("LogoEnrichmentService persistent negative cache", () => {
     expect(logos.get("0xdd")).toBe("https://img/d.png");
     expect(checkedAt.has("0xdd")).toBe(true);
     expect(checkedAt.has("0xee")).toBe(true);
+  });
+
+  it("on-demand enrich skips fresh negative-cache entries — API traffic can't re-grind misses", async () => {
+    const { repo, checkedAt } = fakeTokens(["0xff"]);
+    const ds = fakeDexscreener({ "0xff": "miss" });
+    const svc = new LogoEnrichmentService(repo, ds, new NoopLogger() as never);
+
+    await svc.enrich(["0xff"]);
+    expect(checkedAt.has("0xff")).toBe(true);
+    expect(ds.calls).toHaveLength(1);
+
+    // Same address again while the stamp is fresh: no DexScreener call.
+    await svc.enrich(["0xff"]);
+    expect(ds.calls).toHaveLength(1);
+  });
+});
+
+describe("LogoEnrichmentService priority lane", () => {
+  it("drains volume-bearing tokens (best first) before the newest-first backlog", async () => {
+    // Backlog order (newest-first) would serve junk1/junk2 first; the
+    // priority lane must pull weth/spcx ahead, higher volume first.
+    const { repo } = fakeTokens(["0xjunk1", "0xjunk2", "0xweth", "0xspcx"], {
+      "0xweth": 500_000,
+      "0xspcx": 90_000,
+    });
+    const ds = fakeDexscreener({
+      "0xjunk1": "miss",
+      "0xjunk2": "miss",
+      "0xweth": "https://img/weth.png",
+      "0xspcx": "https://img/spcx.png",
+    });
+    const svc = makeService(repo, ds);
+
+    expect(await svc.backfillPass()).toBe("worked");
+    // First fetch batch = the priority lane, volume-descending.
+    expect(ds.calls[0]).toEqual(["0xweth", "0xspcx"]);
+    // The junk backlog still drains afterwards in the same pass.
+    expect(ds.calls.flat()).toEqual(
+      expect.arrayContaining(["0xjunk1", "0xjunk2"]),
+    );
   });
 });
 

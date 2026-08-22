@@ -33,6 +33,8 @@ export class TokenRepository {
   private readonly searchStmt: Statement;
   private readonly listUncheckedLogosStmt: Statement;
   private readonly listEmptyLogosStmt: Statement;
+  private readonly listEmptyLogosByVolumeStmt: Statement;
+  private readonly logoEligibleOneStmt: Statement;
   private readonly markLogoCheckedStmt: Statement;
   private readonly listWithoutLogoStmt: Statement;
   private readonly updateLogoStmt: Statement;
@@ -71,6 +73,29 @@ export class TokenRepository {
       WHERE logo_url = ''
         AND (logo_checked_at IS NULL OR logo_checked_at < ?)
       ORDER BY first_seen_block DESC LIMIT ?
+    `);
+    this.listEmptyLogosByVolumeStmt = db.prepare(`
+      WITH active AS (
+        SELECT addr, MAX(vol) AS vol FROM (
+          SELECT lower(p.token0) AS addr, COALESCE(s.volume_usd, 0) AS vol
+            FROM pair_stats_24h s JOIN pairs p ON p.address = s.pair
+          UNION ALL
+          SELECT lower(p.token1), COALESCE(s.volume_usd, 0)
+            FROM pair_stats_24h s JOIN pairs p ON p.address = s.pair
+        ) GROUP BY addr
+      )
+      SELECT t.* FROM tokens t
+      JOIN active a ON a.addr = t.address
+      WHERE (t.logo_url = '' OR t.logo_url IS NULL)
+        AND (t.logo_checked_at IS NULL OR t.logo_checked_at < ?)
+      ORDER BY a.vol DESC
+      LIMIT ?
+    `);
+    this.logoEligibleOneStmt = db.prepare(`
+      SELECT 1 FROM tokens
+      WHERE address = ?
+        AND (logo_url = '' OR logo_url IS NULL)
+        AND (logo_checked_at IS NULL OR logo_checked_at < ?)
     `);
     this.markLogoCheckedStmt = db.prepare(
       `UPDATE tokens SET logo_checked_at = ? WHERE address = ?`,
@@ -133,6 +158,24 @@ export class TokenRepository {
     return (
       this.listEmptyLogosStmt.all(checkedBefore ?? Number.MAX_SAFE_INTEGER, limit) as TokenRow[]
     ).map(toToken);
+  }
+
+  /** Priority lane: same eligibility as listEmptyLogos, best 24h volume first. */
+  public listEmptyLogosByVolume(limit: number, checkedBefore?: number): Token[] {
+    return (
+      this.listEmptyLogosByVolumeStmt.all(
+        checkedBefore ?? Number.MAX_SAFE_INTEGER,
+        limit,
+      ) as TokenRow[]
+    ).map(toToken);
+  }
+
+  /** Of `addresses`: still logo-less and not negative-cached fresher than the cutoff. */
+  public filterLogoEligible(addresses: string[], checkedBefore?: number): string[] {
+    const cutoff = checkedBefore ?? Number.MAX_SAFE_INTEGER;
+    return addresses
+      .map((a) => a.toLowerCase())
+      .filter((a) => this.logoEligibleOneStmt.get(a, cutoff) !== undefined);
   }
 
   /** Stamp a DexScreener attempt (hit or definitive miss). */

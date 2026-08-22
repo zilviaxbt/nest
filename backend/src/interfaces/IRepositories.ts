@@ -34,6 +34,22 @@ export interface ITokenRepository {
    * every restart from re-grinding the same definitive misses.
    */
   listEmptyLogos(limit: number, checkedBefore?: number): Promise<Token[]>;
+  /**
+   * Same eligibility as `listEmptyLogos` but ordered by the token's best 24h
+   * pair volume DESC instead of newest-first — the sweep's priority lane, so
+   * the tokens people actually see stop queuing behind hundreds of thousands
+   * of never-traded mints (2026-08-22: 89 of the top-100 volume pairs had
+   * never even been checked because WETH-era tokens sat LAST in the
+   * newest-first order). Only tokens with a pair_stats_24h row qualify.
+   */
+  listEmptyLogosByVolume(limit: number, checkedBefore?: number): Promise<Token[]>;
+  /**
+   * Of `addresses`, the ones still worth a DexScreener attempt: no stored
+   * logo AND not negative-cached fresher than `checkedBefore`. The on-demand
+   * enrich path filters through this so API traffic can't re-grind
+   * definitive misses.
+   */
+  filterLogoEligible(addresses: string[], checkedBefore?: number): Promise<string[]>;
   /** Tokens without a resolved logo URL (NULL or ''). */
   listWithoutLogo(limit: number): Promise<Token[]>;
   /** Store a resolved logo URL, or "" when none exists on-chain. */

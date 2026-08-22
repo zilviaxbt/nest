@@ -25,6 +25,16 @@ import type { DexscreenerLogoService } from "./DexscreenerLogoService";
  *  - IMMORTAL loop. Draining the backlog used to flip `running` off forever,
  *    so tokens listed after that moment never got enriched until the next
  *    restart. Now a drained sweep sleeps IDLE_SLEEP_MS and looks again.
+ *
+ * 2026-08-22 rework (89 of the top-100 volume pairs unchecked):
+ *  - PRIORITY LANE. The sweep ground newest-first, so the oldest tokens —
+ *    WETH itself, the established names every surface shows — queued behind
+ *    ~78k never-traded mints. Each batch now drains tokens that actually
+ *    have 24h pair volume (best volume first) before touching the
+ *    newest-first backlog.
+ *  - ON-DEMAND enrich is actually wired (ApiServer fires it for addresses it
+ *    served without a logo) and respects the negative cache, so API traffic
+ *    can't re-grind definitive misses.
  */
 
 /** Re-check a definitive DexScreener miss after a week — logos do get added. */
@@ -34,9 +44,16 @@ const IDLE_SLEEP_MS = 10 * 60_000;
 /** Progress log cadence (scanned tokens) — visibility was part of the outage. */
 const LOG_EVERY = 2_000;
 
+/** Per-call cap for the on-demand path — a 1000-row API response must not
+ * commandeer the DexScreener budget; the sweep's priority lane catches the
+ * rest within minutes. */
+const ON_DEMAND_MAX = 48;
+
 export class LogoEnrichmentService {
   private readonly logger: ILogger;
   private running = false;
+  /** Addresses an on-demand fetch is already in flight for. */
+  private readonly inflightOnDemand = new Set<string>();
 
   constructor(
     private readonly tokens: ITokenRepository,
@@ -47,28 +64,42 @@ export class LogoEnrichmentService {
     this.logger = logger.child("logo-enrich");
   }
 
-  /** Fetch DexScreener logos for tokens missing a stored URL; persist hits. */
+  /**
+   * Fetch DexScreener logos for tokens missing a stored URL; persist hits.
+   * Respects the persistent negative cache (a definitive miss inside
+   * RECHECK_SEC is skipped) and dedupes against in-flight requests, so the
+   * API paths can fire this on every response without re-grinding misses.
+   */
   public async enrich(addresses: string[]): Promise<void> {
     if (!this.dexscreener.enabled || addresses.length === 0) return;
 
-    const unique = [...new Set(addresses.map((a) => a.toLowerCase()))];
-    const need: string[] = [];
-    for (const addr of unique) {
-      const logo = (await this.tokens.get(addr))?.logoUrl?.trim();
-      if (!logo) need.push(addr);
-    }
+    const unique = [...new Set(addresses.map((a) => a.toLowerCase()))].filter(
+      (a) => !this.inflightOnDemand.has(a),
+    );
+    if (unique.length === 0) return;
+
+    const cutoff = Math.floor(Date.now() / 1000) - RECHECK_SEC;
+    const need = (await this.tokens.filterLogoEligible(unique, cutoff)).slice(
+      0,
+      ON_DEMAND_MAX,
+    );
     if (need.length === 0) return;
 
-    const { found, definitiveMisses } = await this.dexscreener.fetchLogosDetailed(need, 12);
-    for (const [addr, url] of found) {
-      await this.tokens.updateLogo(addr, url);
-    }
-    const checked = [...found.keys(), ...definitiveMisses];
-    if (checked.length > 0) {
-      await this.tokens.markLogoChecked(checked, Math.floor(Date.now() / 1000));
-    }
-    if (found.size > 0) {
-      this.logger.debug("Enriched logos on demand", { requested: need.length, found: found.size });
+    for (const addr of need) this.inflightOnDemand.add(addr);
+    try {
+      const { found, definitiveMisses } = await this.dexscreener.fetchLogosDetailed(need, 12);
+      for (const [addr, url] of found) {
+        await this.tokens.updateLogo(addr, url);
+      }
+      const checked = [...found.keys(), ...definitiveMisses];
+      if (checked.length > 0) {
+        await this.tokens.markLogoChecked(checked, Math.floor(Date.now() / 1000));
+      }
+      if (found.size > 0) {
+        this.logger.debug("Enriched logos on demand", { requested: need.length, found: found.size });
+      }
+    } finally {
+      for (const addr of need) this.inflightOnDemand.delete(addr);
     }
   }
 
@@ -120,9 +151,16 @@ export class LogoEnrichmentService {
 
     while (this.running || scanned === 0) {
       const cutoff = Math.floor(Date.now() / 1000) - RECHECK_SEC;
-      const batch = (await this.tokens.listEmptyLogos(batchSize * 4, cutoff))
+      // Priority lane first: tokens with real 24h volume are what every
+      // surface renders — they must never queue behind never-traded mints.
+      let batch = (await this.tokens.listEmptyLogosByVolume(batchSize * 4, cutoff))
         .filter((t) => !transient.has(t.address.toLowerCase()))
         .slice(0, batchSize);
+      if (batch.length === 0) {
+        batch = (await this.tokens.listEmptyLogos(batchSize * 4, cutoff))
+          .filter((t) => !transient.has(t.address.toLowerCase()))
+          .slice(0, batchSize);
+      }
       if (batch.length === 0) break;
 
       if (scanned === 0) {
