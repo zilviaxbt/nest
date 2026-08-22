@@ -825,10 +825,26 @@ export function PairTable({
                           Swap
                         </Link>
                       ) : null}
+                      {/* Mobile: Add cedes its slot to the numbers the
+                          right-opening view was missing (owner ruling
+                          2026-08-21) -- the same price + 24h the full-width
+                          columns render, same intensity ladder. */}
+                      <div className="flex flex-col items-end md:hidden">
+                        {price != null ? (
+                          <span className="num text-[11px] leading-tight text-foreground">
+                            {formatUsdPriceShort(price)}
+                          </span>
+                        ) : (
+                          <Dash />
+                        )}
+                        <span className={`num text-[10px] leading-tight ${delta.className}`}>
+                          {delta.text}
+                        </span>
+                      </div>
                       {actionPool ? (
                         <Link
                           href={`/defi?pool=${encodeURIComponent(actionPool)}`}
-                          className={`${btnRowAdd} h-6 px-2 text-[11px]`}
+                          className={`${btnRowAdd} h-6 px-2 text-[11px] max-md:hidden`}
                           title="Add liquidity to this pool"
                         >
                           Add
@@ -849,9 +865,9 @@ export function PairTable({
     <div
       ref={trackRef}
       aria-hidden
-      className="mt-1 h-1 overflow-hidden rounded bg-border/40 md:hidden"
+      className="mt-1 h-1.5 overflow-hidden rounded bg-border/60 md:hidden"
     >
-      <div ref={thumbRef} className="h-full rounded bg-muted-foreground/60" />
+      <div ref={thumbRef} className="h-full rounded bg-muted-foreground/90" />
     </div>
     </div>
   );
