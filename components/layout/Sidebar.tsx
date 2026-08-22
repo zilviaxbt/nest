@@ -561,7 +561,7 @@ export function MobileTabBar() {
   return (
     <nav
       aria-label="Primary"
-      className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-background pb-[env(safe-area-inset-bottom)] md:hidden"
+      className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-background pb-[max(env(safe-area-inset-bottom),0.5rem)] md:hidden"
     >
       <div className="grid h-14 grid-cols-5">
         <MobileTab href="/screener" label="Screener" icon="moon" active={isActive("/screener")} />
