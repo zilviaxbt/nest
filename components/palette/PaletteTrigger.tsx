@@ -85,27 +85,10 @@ export function PaletteTrigger() {
 
   return (
     <div className="flex w-full items-center">
-      {/* Mobile: compact icon; the palette is the full search surface. */}
-      <button
-        type="button"
-        onClick={() => openPalette("")}
-        aria-label="Search"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        className="rounded p-1.5 text-muted-foreground transition-colors duration-150 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:hidden"
-      >
-        <svg
-          className="h-4 w-4"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          aria-hidden
-        >
-          <circle cx="11" cy="11" r="8" />
-          <path d="M21 21l-4.3-4.3" />
-        </svg>
-      </button>
+      {/* Mobile: no icon here any more -- the Header renders a full-width
+          input-look search row under the bar (owner ruling 2026-08-21),
+          opened through the same PALETTE_OPEN_EVENT bridge. Desktop keeps
+          the input-look front door below. */}
 
       {/* Desktop: the input-look front door. */}
       <button

@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertsBell } from "@/components/alerts/AlertsBell";
 import { AppSettingsPanel } from "@/components/layout/AppSettingsPanel";
 import { PaletteTrigger } from "@/components/palette/PaletteTrigger";
+import { PALETTE_OPEN_EVENT } from "@/components/palette/palette-data";
 import { WatchlistPanel } from "@/components/layout/WatchlistPanel";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import { crumbForPathname } from "@/lib/nav-zones";
@@ -529,6 +530,41 @@ export function Header() {
           </div>
         </div>
       </header>
+
+      {/* Mobile search -- the palette front door gets the explorer treatment
+          (owner ruling 2026-08-21, "make it stand out like the explorer
+          page"): a full-width input-look bar under the header instead of a
+          bare icon lost in the chrome. It is a BUTTON dressed as an input --
+          the palette owns the real field -- in the explorer search's voice
+          (bg-input, mono, hairline border). Hidden on /explorer routes,
+          which carry their genuine search bar in this exact spot. Sticky one
+          notch under the header (top-12) and one z notch below it, so header
+          dropdowns (scoped inside the header's own stacking context) always
+          paint above the row. */}
+      {!pathname.startsWith("/explorer") ? (
+        <button
+          type="button"
+          onClick={() => window.dispatchEvent(new Event(PALETTE_OPEN_EVENT))}
+          aria-label="Search"
+          aria-haspopup="dialog"
+          className="sticky top-12 z-[34] flex w-full items-center border-b border-border bg-background px-3 py-1.5 md:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+        >
+          <span className="flex h-9 w-full items-center gap-2 rounded border border-border bg-input px-3 font-mono text-[13px] text-muted-foreground">
+            <svg
+              className="h-4 w-4 shrink-0"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              aria-hidden
+            >
+              <circle cx="11" cy="11" r="8" />
+              <path d="M21 21l-4.3-4.3" />
+            </svg>
+            <span className="truncate">Search anything, tokens, wallets, txs…</span>
+          </span>
+        </button>
+      ) : null}
 
       <WalletConnectModal open={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
     </>
