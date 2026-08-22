@@ -1,4 +1,4 @@
-# Nest / MoonScreener — Engineering Handoff
+# Nest — Engineering Handoff
 
 > Purpose: let another engineer (or agent) resume this project on a fresh machine
 > with full context. Read this top-to-bottom once, then keep it open as a map.
@@ -32,7 +32,7 @@
 
 ## 1. What this project is
 
-**Nest / MoonScreener** is a DexScreener-style analytics product for **Robinhood
+**Nest** is a DexScreener-style analytics product for **Robinhood
 Chain** (an Arbitrum-Nitro L2; `chainId = 4663`, ~0.1s blocks, ~864k blocks/day).
 
 It has three product surfaces, all backed by one local indexing pipeline:
@@ -55,7 +55,7 @@ been made and the Postgres half is done.
 ## 2. Repository layout
 
 ```
-MoonScreener/
+nest/
 ├─ app/                    # Next.js 15 (App Router) frontend + API route proxies
 │  ├─ api/                 # Next server routes that proxy to the backend REST API
 │  ├─ pair/[pairAddress]/  # Pair detail page (chart, stats, activity, trades)

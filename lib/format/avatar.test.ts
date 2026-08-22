@@ -8,7 +8,7 @@ const SYMBOLS: readonly (string | null | undefined)[] = [
   "$",
   "$$",
   "G",
-  "GALA",
+  "GMX",
   "$NEST",
   "moon",
   "1INCH",
@@ -23,7 +23,7 @@ describe("tokenAvatarLetter", () => {
     $: "?",
     $$: "?",
     G: "G",
-    GALA: "G",
+    GMX: "G",
     $NEST: "N",
     moon: "M",
     "1INCH": "1",
@@ -45,7 +45,7 @@ describe("tokenAvatarHue", () => {
     $: 0,
     $$: 0,
     G: 127,
-    GALA: 127,
+    GMX: 127,
     $NEST: 246,
     moon: 53,
     "1INCH": 113,
@@ -73,7 +73,7 @@ describe("tokenAvatarHue", () => {
 
 describe("tokenAccentTriple", () => {
   it("emits a bare H S% L% triple keyed off the avatar hue", () => {
-    expect(tokenAccentTriple("GALA")).toBe("127 70% 54%");
+    expect(tokenAccentTriple("GMX")).toBe("127 70% 54%");
     expect(tokenAccentTriple("$NEST")).toBe("246 70% 54%");
     expect(tokenAccentTriple(null)).toBe("0 70% 54%");
   });

@@ -1,6 +1,6 @@
 # Robinhood Chain Nitro archive node
 
-Self-hosted **archive** RPC for Nest/MoonScreener so you can drop paid archive providers (e.g. Dwellir) once synced.
+Self-hosted **archive** RPC for Nest so you can drop paid archive providers (e.g. Dwellir) once synced.
 
 Official Robinhood guide: <https://docs.robinhood.com/chain/run-a-full-node/>  
 Pinned image (ArbOS 61, re-check before launch): `offchainlabs/nitro-node:v3.11.2-3599aca`

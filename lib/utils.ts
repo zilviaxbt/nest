@@ -42,13 +42,13 @@ export function formatPercent(n: number | string | null | undefined): string {
   return sign + num.toFixed(2) + "%";
 }
 
-/** Turn API token strings like "GALA$Unit$none$none" or asset IDs like
- *  "Token/Unit/MOON/eth:..." into a short display symbol.
+/** Turn API token strings like "WETH$Unit$none$none" or asset IDs like
+ *  "Token/Unit/USDG/eth:..." into a short display symbol.
  *
  *  Handles both `$`-separated (pool token fields) and `/`-separated (asset_id) formats.
  *  Structure: collection / category / type / additionalKey
- *  - If collection is meaningful (not "Token", "Asset"), use it: "GALA", "MoonLauncher"
- *  - Otherwise fall back to type (3rd segment): "MOON" from "Token/Unit/MOON/..."
+ *  - If collection is meaningful (not "Token", "Asset"), use it: "WETH", "Wrapped Ether"
+ *  - Otherwise fall back to type (3rd segment): "USDG" from "Token/Unit/USDG/..."
  */
 const MAX_SYMBOL_LENGTH = 14;
 const GENERIC_PREFIXES = ["token", "asset"];

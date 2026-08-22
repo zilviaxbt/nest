@@ -17,7 +17,6 @@ export const CHAT_NICKNAME_PATTERN = /^[A-Za-z0-9_]{3,20}$/;
 export const CHAT_NICKNAME_RESERVED_WORDS = [
   // Nest / product
   "nest",
-  "moonscreener",
   "official",
   // Staff / roles
   "dev",

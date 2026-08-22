@@ -670,7 +670,7 @@ export function PairDetailClient({
     const poolParts = pool.pool_name.split("/");
     const fromPoolName0 = poolParts[0] ? toAssetId(poolParts[0]) : null;
     const fromPoolName1 = poolParts[1] ? toAssetId(poolParts[1]) : null;
-    // token0/token1 from overview may be display names (e.g. "MoonLauncher")
+    // token0/token1 from overview may be display names (e.g. "Wrapped Ether")
     // so only use them if they contain '$' (indicating a full token path)
     const fromField0 = pool.token0.includes("$") ? toAssetId(pool.token0) : null;
     const fromField1 = pool.token1.includes("$") ? toAssetId(pool.token1) : null;

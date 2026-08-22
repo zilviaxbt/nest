@@ -141,7 +141,7 @@ const GENERIC_NAMES = ["token", "asset", "none", "null", "unit", ""];
 function resolveTokenName(token: Token): { name: string; ticker: string } {
   const ticker = tokenDisplayName(token.asset_id);
 
-  // Check asset_collection for a real name (e.g. "Benefactor", "MoonLauncher")
+  // Check asset_collection for a real name (e.g. "Wrapped Ether", "USD Gold")
   const col = token.asset_collection?.trim();
   if (col && !GENERIC_NAMES.includes(col.toLowerCase()) && col.length <= 30) {
     // If the collection differs from the ticker, show both

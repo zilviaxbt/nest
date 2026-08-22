@@ -63,7 +63,7 @@ function tokenTicker(raw: string): string {
   const sep = raw.includes("$") ? "$" : raw.includes("/") ? "/" : null;
   if (!sep) return raw || EM_DASH;
   const parts = raw.split(sep).map((p) => p.trim()).filter(Boolean);
-  // 3rd segment = type (MOON, BENE, GDOG, etc.)
+  // 3rd segment = type (WETH, USDG, etc.)
   const third = parts[2];
   if (third && !FILLER.has(third.toLowerCase()) && /^[a-zA-Z0-9]+$/.test(third)) {
     return third;
