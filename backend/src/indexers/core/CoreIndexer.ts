@@ -116,6 +116,22 @@ export interface CoreIndexerConfig {
 /** How many unresolved contracts the background enricher processes per pass. */
 const CONTRACT_ENRICH_BATCH = 50;
 
+/**
+ * Split ascending block numbers into inclusive [from, to] runs of consecutive
+ * integers. Relationship aggregation takes ranges, and its range queries are
+ * BETWEEN scans — aggregating a sparse list as one span would sweep up (and
+ * double-count) every already-aggregated block sitting in the holes.
+ */
+export function contiguousRuns(sorted: readonly number[]): Array<[number, number]> {
+  const runs: Array<[number, number]> = [];
+  for (const n of sorted) {
+    const last = runs[runs.length - 1];
+    if (last && n === last[1] + 1) last[1] = n;
+    else if (!last || n > last[1]) runs.push([n, n]);
+  }
+  return runs;
+}
+
 /** Capacity of the per-process token-metadata LRU on the decode path. */
 const TOKEN_META_CACHE_MAX = 5000;
 
@@ -477,11 +493,22 @@ export class CoreIndexer implements ILifecycle {
           prefetch = this.prepareWindow(nextFrom, nextTop, { advanceLiveWatermark: false });
         }
 
-        const result = await this.commitWindow(prepared);
-        await this.repos.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, result.from);
-        if (this.config.onHistoryRangePersisted) {
-          // Don't stall the getLogs walker on local SQL rollups.
-          void this.config.onHistoryRangePersisted(result.from, result.to).catch((err) => {
+        // The floor rides the commit transaction — a crash can no longer land a
+        // chunk's rows without the floor and replay the whole chunk on restart.
+        const result = await this.commitWindow(prepared, { backfillFloor: prepared.from });
+        const hook = this.config.onHistoryRangePersisted;
+        if (hook && result.novel.length) {
+          // Aggregate only the blocks this window genuinely inserted, as exact
+          // contiguous runs — not the window span. A re-walked window (or one
+          // holding sparse address-backfill rows) contains blocks whose deltas
+          // the additive relationship table already absorbed; spanning them
+          // would double-count. Fresh walks are fully novel, so this stays the
+          // single whole-window call it always was. Don't stall the getLogs
+          // walker on local SQL rollups.
+          const runs = contiguousRuns(result.novel);
+          void (async () => {
+            for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
+          })().catch((err) => {
             this.logger.warn("History range relationship aggregation failed", {
               from: result.from,
               to: result.to,
@@ -677,7 +704,17 @@ export class CoreIndexer implements ILifecycle {
 
   private async commitWindow(
     prepared: PreparedWindow,
-  ): Promise<{ from: number; to: number; count: number }> {
+    opts?: {
+      /**
+       * History-walk floor to persist WITH the window's rows. Riding the commit
+       * transaction (instead of a follow-up write) means a crash can never land
+       * rows without their floor — the replay-a-whole-chunk-on-restart window
+       * the 2026-08-13 audit called out ("move watermarks inside the
+       * transaction") is gone.
+       */
+      backfillFloor?: number;
+    },
+  ): Promise<{ from: number; to: number; count: number; novel: number[] }> {
     const tPersist0 = Date.now();
     const count = prepared.decoded.length;
     const live = prepared.advanceLiveWatermark;
@@ -693,8 +730,12 @@ export class CoreIndexer implements ILifecycle {
     // the same transaction as the rows so the counter can never overclaim.
     const nextIngestTotal = live ? this.ingestCounterTotal + count : this.ingestCounterTotal;
     let staleSkip: "stale-generation" | "watermark-regression" | null = null;
+    let novel: number[] = [];
     await this.repos.transaction(async (tx) => {
-      await this.persistWindow(tx, prepared.decoded);
+      novel = await this.persistWindow(tx, prepared.decoded);
+      if (opts?.backfillFloor !== undefined) {
+        await tx.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, opts.backfillFloor);
+      }
       if (live) {
         await tx.meta.set(
           META_EXPLORER_INGEST_BLOCKS,
@@ -738,7 +779,7 @@ export class CoreIndexer implements ILifecycle {
       persistMs: Date.now() - tPersist0,
       live,
     });
-    return { from: prepared.from, to: prepared.to, count };
+    return { from: prepared.from, to: prepared.to, count, novel };
   }
 
   /**
@@ -851,10 +892,18 @@ export class CoreIndexer implements ILifecycle {
     return receipts;
   }
 
-  /** Fetch, decode and persist a single block. Idempotent. */
-  public async ingestBlock(blockNumber: number): Promise<void> {
+  /**
+   * Fetch, decode and persist a single block. Idempotent. Returns true when the
+   * block was genuinely new (no blocks row existed) — callers that feed additive
+   * rollups (AddressBackfiller → relationship aggregation) use this to touch a
+   * block's data exactly once; false means the block was already indexed and
+   * this call only refreshed its rows.
+   */
+  public async ingestBlock(blockNumber: number): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
-    if (decoded) await this.repos.transaction((tx) => this.persist(tx, decoded));
+    if (!decoded) return false;
+    const novel = await this.repos.transaction((tx) => this.persist(tx, decoded));
+    return novel.includes(blockNumber);
   }
 
   /** Fetch + decode a block (no DB writes). Returns null if the block is absent. */
@@ -1273,8 +1322,8 @@ export class CoreIndexer implements ILifecycle {
   }
 
   /** Persist a single decoded block (used by the one-off {@link ingestBlock} path). */
-  private async persist(repos: IExplorerRepositories, d: DecodedBlock): Promise<void> {
-    await this.persistWindow(repos, [d]);
+  private async persist(repos: IExplorerRepositories, d: DecodedBlock): Promise<number[]> {
+    return this.persistWindow(repos, [d]);
   }
 
   /**
@@ -1283,9 +1332,17 @@ export class CoreIndexer implements ILifecycle {
    * memory (min/max seen, summed counts) so each address yields exactly one
    * row — required because a single INSERT ... ON CONFLICT cannot touch the same
    * conflict target twice. Must run inside {@link IExplorerRepositories.transaction}.
+   *
+   * Returns the block numbers that were genuinely NEW (ascending). Additive
+   * address_stats deltas are computed ONLY from those blocks: the counters for
+   * a block land in the same transaction that first inserts its blocks row, and
+   * blocks are never pruned, so re-ingesting an already-indexed block (address
+   * backfill, crash replay) can never double-count. The row tables themselves
+   * still upsert for every block — re-ingest is how receipt-fidelity fields
+   * (status/gasUsed/failed_tx_count) heal — only the counters are gated.
    */
-  private async persistWindow(repos: IExplorerRepositories, blocks: DecodedBlock[]): Promise<void> {
-    if (blocks.length === 0) return;
+  private async persistWindow(repos: IExplorerRepositories, blocks: DecodedBlock[]): Promise<number[]> {
+    if (blocks.length === 0) return [];
 
     const allBlocks: StoredBlock[] = [];
     const allTxs: StoredTransaction[] = [];
@@ -1332,7 +1389,15 @@ export class CoreIndexer implements ILifecycle {
       for (const n of d.nft1155Transfers) allNft1155.push(n);
       for (const nt of d.nativeTransfers) allNative.push(nt);
       for (const cc of d.contractCreations) allCc.push(cc);
+    }
 
+    // Blocks first: the returned novelty set gates the additive counters below.
+    // A block whose row already existed had its counters applied by the
+    // transaction that first inserted it — deriving them again from the decoded
+    // content would inflate sent/recv/created_contracts permanently.
+    const novel = new Set(await repos.blocks.upsertMany(allBlocks));
+    for (const d of blocks) {
+      if (!novel.has(d.block.number)) continue;
       const ts = d.block.ts;
       const bn = d.block.number;
       for (const tx of d.transactions) {
@@ -1364,7 +1429,6 @@ export class CoreIndexer implements ILifecycle {
     }
     await repos.nativeTransfers.upsertMany(allNative);
     await repos.contractCreations.upsertMany(allCc);
-    await repos.blocks.upsertMany(allBlocks);
     await repos.addresses.touchMany(
       [...touches.entries()].map(([address, v]) => ({
         address,
@@ -1378,6 +1442,7 @@ export class CoreIndexer implements ILifecycle {
         createdContracts: v.created,
       })),
     );
+    return [...novel].sort((a, b) => a - b);
   }
 
   private sleep(ms: number): Promise<void> {

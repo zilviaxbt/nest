@@ -74,7 +74,16 @@ export interface BlockWindowCounts {
 
 export interface IBlockRepository {
   upsert(block: StoredBlock): Promise<void>;
-  upsertMany(blocks: StoredBlock[]): Promise<void>;
+  /**
+   * Upsert blocks and return the numbers that were genuinely NEW (no prior row).
+   * This is the freshness gate additive per-address counters key off: a block's
+   * address_stats deltas are applied in the same transaction that first inserts
+   * its blocks row, and blocks are never pruned, so "row already present" is a
+   * durable "already counted" signal (the token_transfers RETURNING idiom).
+   * Existing rows are still refreshed — receipt-fidelity fields arrive on
+   * re-ingest — they just don't report as new.
+   */
+  upsertMany(blocks: StoredBlock[]): Promise<number[]>;
   getByNumber(number: number): Promise<StoredBlock | undefined>;
   getByHash(hash: string): Promise<StoredBlock | undefined>;
   latest(limit: number, beforeNumber?: number): Promise<StoredBlock[]>;

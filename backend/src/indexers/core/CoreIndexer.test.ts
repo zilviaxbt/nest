@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import type { Log, RpcBlock, RpcReceipt, Token } from "../../types";
 import { fakeClient, makeEnv, topic, uint } from "../../test/kit";
 import {
+  contiguousRuns,
   CoreIndexer,
+  META_EXPLORER_BACKFILL_FLOOR,
   META_EXPLORER_INGEST_BLOCKS,
   META_EXPLORER_LAST_BLOCK,
   type ExplorerIngestCounter,
@@ -153,8 +155,10 @@ describe("CoreIndexer.decodeBlock", () => {
 describe("CoreIndexer.ingestBlock", () => {
   it("persists and is idempotent when re-ingesting", async () => {
     const { env, indexer } = makeIndexer();
-    await indexer.ingestBlock(100);
-    await indexer.ingestBlock(100); // re-run must not duplicate
+    // Novelty is reported once: the first ingest inserts the blocks row, the
+    // re-run only refreshes rows.
+    expect(await indexer.ingestBlock(100)).toBe(true);
+    expect(await indexer.ingestBlock(100)).toBe(false); // re-run must not duplicate
 
     expect(await env.explorer.blocks.count()).toBe(1);
     expect(await env.explorer.transactions.count()).toBe(2);
@@ -167,6 +171,54 @@ describe("CoreIndexer.ingestBlock", () => {
     const b = holders.find((h) => h.address === WALLET_B);
     expect(a?.balance).toBe("500");
     expect(b?.balance).toBe("500");
+
+    // Additive address_stats counters are gated on blocks-row freshness: the
+    // re-ingest above must leave every counter exactly where one ingest put it
+    // (block 100 has tx1 A->TOKEN and creation tx2 from B).
+    const statA = await env.explorer.addresses.get(WALLET_A);
+    expect(statA?.sentCount).toBe(1);
+    expect(statA?.recvCount).toBe(0);
+    const statB = await env.explorer.addresses.get(WALLET_B);
+    expect(statB?.sentCount).toBe(1);
+    expect(statB?.createdContracts).toBe(1);
+    expect((await env.explorer.addresses.get(TOKEN))?.recvCount).toBe(1);
+  });
+});
+
+describe("CoreIndexer history-window commit (freshness gate + floor-in-transaction)", () => {
+  it("rides the floor on the commit and reports novelty exactly once across a replay", async () => {
+    const { env, indexer } = makeIndexer();
+    const seam = indexer as unknown as WindowSeam;
+    seam.running = true;
+
+    const w1 = await seam.prepareWindow(100, 100, { advanceLiveWatermark: false });
+    const r1 = await seam.commitWindow(w1, { backfillFloor: 100 });
+    expect(r1.novel).toEqual([100]);
+    // The floor landed with the rows — no follow-up write to crash between.
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_BACKFILL_FLOOR)).toBe(100);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(1);
+
+    // Crash replay of the same chunk: data dedupes, nothing reports novel, and
+    // the additive counters hold.
+    const w2 = await seam.prepareWindow(100, 100, { advanceLiveWatermark: false });
+    const r2 = await seam.commitWindow(w2, { backfillFloor: 100 });
+    expect(r2.novel).toEqual([]);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(1);
+    expect((await env.explorer.addresses.get(WALLET_B))?.sentCount).toBe(1);
+  });
+});
+
+describe("contiguousRuns", () => {
+  it("splits ascending numbers into inclusive consecutive runs", () => {
+    expect(contiguousRuns([])).toEqual([]);
+    expect(contiguousRuns([5])).toEqual([[5, 5]]);
+    expect(contiguousRuns([1, 2, 3, 7, 9, 10])).toEqual([
+      [1, 3],
+      [7, 7],
+      [9, 10],
+    ]);
+    // Duplicates collapse instead of opening a bogus run.
+    expect(contiguousRuns([4, 4, 5])).toEqual([[4, 5]]);
   });
 });
 
@@ -218,7 +270,10 @@ interface WindowSeam {
     to: number,
     opts: { advanceLiveWatermark: boolean },
   ): Promise<unknown>;
-  commitWindow(prepared: unknown): Promise<{ from: number; to: number; count: number }>;
+  commitWindow(
+    prepared: unknown,
+    opts?: { backfillFloor?: number },
+  ): Promise<{ from: number; to: number; count: number; novel: number[] }>;
 }
 
 describe("CoreIndexer live receipts (EXPLORER_LIVE_RECEIPTS)", () => {

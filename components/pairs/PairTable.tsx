@@ -22,7 +22,7 @@
  *     (globals.css .pair-table mobile block)
  */
 
-import { useEffect, useState, useMemo, useRef } from "react";
+import { memo, useEffect, useState, useMemo, useRef } from "react";
 import type {
   CSSProperties,
   MouseEvent as ReactMouseEvent,
@@ -41,8 +41,9 @@ import {
 } from "@/lib/format";
 import { deltaCell } from "@/lib/market-format";
 import { useEffectiveTableDensity } from "@/lib/hooks/useDensity";
+import type { DensityLevel } from "@/lib/density";
 import { tokenDisplayName, encodePoolNameForUrl } from "@/lib/utils";
-import { useTokenImages } from "@/lib/token-image-cache";
+import { useTokenImages, type TokenImgInfo } from "@/lib/token-image-cache";
 import { usePriceChanges } from "@/lib/price-change-cache";
 import type { PoolSortBy } from "@/lib/sort-pools";
 import type { Pool } from "@/lib/types";
@@ -337,6 +338,370 @@ function StarButton({ active, onClick }: { active: boolean; onClick: () => void 
   );
 }
 
+/* ─── Memoized row plumbing ─── */
+
+/**
+ * Shallow record equality — the gate useStableRecord pins identity with.
+ * The lookup records here never store undefined values, so an own-key +
+ * Object.is sweep is exact. Exported for the colocated test.
+ */
+export function recordsShallowEqual<T>(
+  a: Record<string, T>,
+  b: Record<string, T>
+): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a);
+  if (aKeys.length !== Object.keys(b).length) return false;
+  for (const key of aKeys) {
+    if (!Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+/**
+ * Pin a lookup record's identity while its contents are unchanged.
+ * useTokenImages/usePriceChanges rebuild their result object on EVERY parent
+ * render, which would defeat PairRow's memo on exactly the renders it exists
+ * to skip (flash batches in/out, favorite toggles). Cache writes always store
+ * fresh values, so the shallow compare is exact; the render-phase ref write
+ * is the usual stable-value pattern and is idempotent under StrictMode.
+ */
+function useStableRecord<T>(record: Record<string, T>): Record<string, T> {
+  const ref = useRef(record);
+  if (!recordsShallowEqual(ref.current, record)) ref.current = record;
+  return ref.current;
+}
+
+type PairRowProps = {
+  pool: Pool;
+  idx: number;
+  /** poolFavoriteKey(pool, rollupMode) — computed once per pools payload. */
+  favKey: string;
+  isFavorite: boolean;
+  /** This row is mid trade-flash. A per-row boolean, never the Set — a Set
+   *  prop would re-render all ~100 rows on every flash batch. */
+  flashing: boolean;
+  compact: boolean;
+  rollupMode: boolean;
+  withActions: boolean;
+  rowH: string;
+  ladderDensity: DensityLevel;
+  tokenInfo: Record<string, TokenImgInfo>;
+  priceChanges: Record<string, number>;
+  launchpadStatus: Record<string, string>;
+  onToggleFavorite: (key: string) => void;
+  router: ReturnType<typeof useRouter>;
+};
+
+/**
+ * One screener row behind React.memo. The table's own state churns every
+ * poll cycle — flash batch in, batched clear out ~1.2s later, plus favorite
+ * toggles and the launchpad fetch landing — and the old inline rows re-ran
+ * every row's derivation (poolMeta's address regexes, pair reversal, the
+ * price fallback math) times ~100 rows per churn. Behind the memo, a churn
+ * re-renders only the rows whose props changed. Every prop is chosen to be
+ * identity-stable across those churns: pool/idx come off the pools array
+ * (new only when a fresh payload lands), flashing/isFavorite/favKey are
+ * per-row primitives, tokenInfo/priceChanges are pinned by useStableRecord,
+ * launchpadStatus is set once, and onToggleFavorite/router are stable
+ * (useFavorites' own useCallback; the app-router instance).
+ */
+const PairRow = memo(function PairRow({
+  pool,
+  idx,
+  favKey,
+  isFavorite,
+  flashing,
+  compact,
+  rollupMode,
+  withActions,
+  rowH,
+  ladderDensity,
+  tokenInfo,
+  priceChanges,
+  launchpadStatus,
+  onToggleFavorite,
+  router,
+}: PairRowProps) {
+  const poolExt = pool as Pool & {
+    market_cap_usd?: number | null;
+    fdv_usd?: number | null;
+    price_usd?: number | null;
+    price_change_24h?: number | null;
+    rollup?: boolean;
+    pool_count?: number;
+    token_address?: string;
+    primary_pool?: string;
+  };
+  const isRollup = rollupMode || poolExt.rollup === true;
+  const rawSymbol0 = tokenDisplayName(pool.token0);
+  const rawSymbol1 = tokenDisplayName(pool.token1);
+  const volume24h = toFiniteNumber(pool.volume_24h_usd);
+  const tvl = toFiniteNumber(pool.tvl_usd);
+  const mcap =
+    toFiniteNumber(poolExt.market_cap_usd) ??
+    toFiniteNumber(poolExt.fdv_usd);
+  const meta = poolMeta(pool);
+
+  // Resolve asset IDs
+  const rawId0 = pool.token0_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[0];
+  const rawId1 = pool.token1_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[1];
+
+  // Images
+  const rawImg0 = pool.token0_image ?? (rawId0 ? tokenInfo[rawId0]?.image : null) ?? null;
+  const rawImg1 = pool.token1_image ?? (rawId1 ? tokenInfo[rawId1]?.image : null) ?? null;
+
+  // ── Pair reversal: put quote (WETH/stable) second when needed ──
+  const reversed = shouldReversePair(rawSymbol0, rawSymbol1);
+  const symbol0 = reversed ? rawSymbol1 : rawSymbol0;
+  const symbol1 = reversed ? rawSymbol0 : rawSymbol1;
+  const img0 = reversed ? rawImg1 : rawImg0;
+  const img1 = reversed ? rawImg0 : rawImg1;
+  const id0 = reversed ? rawId1 : rawId0;
+  const id1 = reversed ? rawId0 : rawId1;
+
+  const tokenAddress = poolExt.token_address ?? id0 ?? pool.pool_name;
+  const pairHref = isRollup
+    ? `/token/${encodeURIComponent(tokenAddress)}`
+    : `/pair/${encodePoolNameForUrl(pool.pool_name)}`;
+
+  // Price: prefer DexScreener USD price, then token image cache / derived
+  const token0PriceUsd = id0 ? tokenInfo[id0]?.price_usd ?? null : null;
+  const token1PriceUsd = id1 ? tokenInfo[id1]?.price_usd ?? null : null;
+  const priceFromOverview = toFiniteNumber(pool.price_token1_per_token0);
+  const price =
+    toFiniteNumber(poolExt.price_usd) ??
+    token0PriceUsd ??
+    (reversed && priceFromOverview != null && priceFromOverview > 0 && token1PriceUsd != null
+      ? (1 / priceFromOverview) * token1PriceUsd
+      : (!reversed && priceFromOverview != null && token1PriceUsd != null
+        ? priceFromOverview * token1PriceUsd
+        : null));
+
+  // 24h price change — prefer pool field (same Nest source); API fills gaps only.
+  const change24h =
+    poolExt.price_change_24h != null && Number.isFinite(Number(poolExt.price_change_24h))
+      ? Number(poolExt.price_change_24h)
+      : id0
+        ? priceChanges[id0] ?? priceChanges[id0.toLowerCase()] ?? null
+        : null;
+
+  // Delta ladder: text + tokens for the cell, heat edge for the row.
+  const delta = deltaCell(change24h, { density: ladderDensity });
+
+  // Launchpad graduation status from /api/launchpad-status. Only the two
+  // states the launchpad actually reports get a badge — anything else
+  // (including a token that never launched there) renders nothing.
+  const lpStatus0 = id0 ? launchpadStatus[id0] : undefined;
+  const lpStatus1 = id1 ? launchpadStatus[id1] : undefined;
+  const graduated = lpStatus0 === "Finished" || lpStatus1 === "Finished";
+  const onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
+
+  // Row actions (Chart/Trade). A rollup row's chart and liquidity
+  // target is its deepest pool; a pool row is already one.
+  const actionPool = (isRollup ? poolExt.primary_pool : null) ?? meta.address;
+  const sparkPoolId = actionPool ?? pool.pool_name;
+  const swapTarget = /^0x[a-fA-F0-9]{40}$/.test(tokenAddress)
+    ? tokenAddress
+    : null;
+
+  // Whole-row navigation; inner links/buttons keep their own
+  // behavior (star, explorer address) — clicks on them bail here.
+  const handleRowClick = (e: ReactMouseEvent<HTMLTableRowElement>) => {
+    if (e.defaultPrevented) return;
+    if ((e.target as HTMLElement).closest("a,button")) return;
+    router.push(pairHref);
+  };
+
+  return (
+    <tr
+      className={["group cursor-pointer", rowH, flashing ? "animate-trade-flash" : "", delta.rowEdgeClass]
+        .filter(Boolean)
+        .join(" ")}
+      onClick={handleRowClick}
+    >
+      <td className="num px-2 py-0 text-muted-foreground/50 whitespace-nowrap">{idx + 1}</td>
+      <td className="px-1 py-0 text-center whitespace-nowrap">
+        <StarButton active={isFavorite} onClick={() => onToggleFavorite(favKey)} />
+      </td>
+      <td className="px-2 py-0 whitespace-nowrap">
+        <Link
+          href={pairHref}
+          className="row-link group/pair flex items-center gap-1.5 text-foreground transition-colors focus-visible:outline-none"
+        >
+          <span className="flex -space-x-1">
+            <TokenIcon symbol={symbol0} imageUrl={img0} compact={compact} />
+            <TokenIcon symbol={symbol1} imageUrl={img1} compact={compact} />
+          </span>
+          <span className="pair-label font-semibold transition-colors">{symbol0}</span>
+          <span className="text-muted-foreground/60">/</span>
+          <span className="pair-label font-semibold transition-colors">{symbol1}</span>
+          {isPoolTrending(pool.pool_name) && (
+            <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
+          )}
+          {(graduated || onLaunchpad) && <LaunchpadBadge graduated={graduated} />}
+        </Link>
+      </td>
+      {/* Pool identity — per-pool address, or pool count in rollup mode */}
+      {!compact && (
+        <td className="px-2 py-0 whitespace-nowrap">
+          {isRollup ? (
+            <span
+              className="num text-[10px] text-muted-foreground"
+              title={`${poolExt.pool_count ?? 1} WETH pool${(poolExt.pool_count ?? 1) !== 1 ? "s" : ""}`}
+            >
+              {(poolExt.pool_count ?? 1) === 1 ? "1 pool" : `${poolExt.pool_count} pools`}
+            </span>
+          ) : meta.address ? (
+            <div className="flex items-center gap-1.5 min-w-0">
+              {meta.version && (
+                <span
+                  className="shrink-0 rounded border border-border/80 bg-muted/40 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-muted-foreground"
+                  title={meta.dex ? `${meta.dex} ${meta.version}` : meta.version}
+                >
+                  {meta.version}
+                </span>
+              )}
+              {meta.feeLabel && meta.version !== "V2" && (
+                <span
+                  className="num shrink-0 text-[9px] text-muted-foreground/80"
+                  title="Pool fee tier"
+                >
+                  {meta.feeLabel}
+                </span>
+              )}
+              {explorerBase ? (
+                <a
+                  href={`${explorerBase}/address/${encodeURIComponent(meta.address)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="font-mono text-[10px] text-muted-foreground hover:text-primary transition-colors"
+                  title={meta.address}
+                >
+                  {shortPoolAddr(meta.address)}
+                </a>
+              ) : (
+                <span
+                  className="font-mono text-[10px] text-muted-foreground"
+                  title={meta.address}
+                >
+                  {shortPoolAddr(meta.address)}
+                </span>
+              )}
+            </div>
+          ) : (
+            <Dash />
+          )}
+        </td>
+      )}
+      {/* Price — fixed decimals, mono, right-aligned */}
+      <td className="num px-2 py-0 text-right whitespace-nowrap">
+        {price != null ? (
+          <span className="text-foreground">{formatUsdPriceShort(price)}</span>
+        ) : (
+          <Dash />
+        )}
+      </td>
+      {/* 24H% delta through the intensity ladder */}
+      <td className="num px-2 py-0 text-right whitespace-nowrap">
+        <span className={delta.className}>{delta.text}</span>
+      </td>
+      {/* Volume 24h */}
+      <td className="num px-2 py-0 text-right whitespace-nowrap">
+        {volume24h != null && volume24h > 0 ? (
+          <span className="text-foreground">{formatUsdCompact(volume24h)}</span>
+        ) : (
+          <Dash />
+        )}
+      </td>
+      {/* Market Cap */}
+      <td className="num px-2 py-0 text-right whitespace-nowrap">
+        {mcap != null && mcap > 0 ? (
+          <span className="text-foreground">{formatUsdCompact(mcap)}</span>
+        ) : (
+          <Dash />
+        )}
+      </td>
+      {/* TVL */}
+      {!compact && (
+        <td className="num px-2 py-0 text-right whitespace-nowrap">
+          {tvl != null && tvl > 0 ? (
+            <span className="text-foreground">{formatUsdCompact(tvl)}</span>
+          ) : (
+            <Dash />
+          )}
+        </td>
+      )}
+      {/* Phone-only: price + 24h in their own column LEFT of the
+          sparkline, so Swap keeps the far-right edge (owner ruling
+          2026-08-21, second pass -- the first cut sat the numbers
+          inside the trade cell, right of Swap). Same values, same
+          intensity ladder as the full-width columns. */}
+      {withActions && (
+        <td className="num px-2 py-0 text-right whitespace-nowrap md:hidden">
+          {price != null ? (
+            <span className="block text-[11px] leading-tight text-foreground">
+              {formatUsdPriceShort(price)}
+            </span>
+          ) : (
+            <Dash />
+          )}
+          <span className={`block text-[10px] leading-tight ${delta.className}`}>
+            {delta.text}
+          </span>
+        </td>
+      )}
+      {/* Chart — 1D sparkline, same organism as the DeFi pools table.
+          Gated on visibility: a 100-row screener would otherwise
+          either blank every row past an arbitrary cut-off or fire 100
+          candle requests at once (the endpoint is per-minute
+          budgeted; see components/defi/Sparkline.tsx). */}
+      {withActions && (
+        <td className="px-2 py-0 max-md:pl-1 max-md:pr-0">
+          <div className="flex justify-end">
+            <WhenVisible fallback={<SparkPlaceholder />} minHeight={20}>
+              <Sparkline
+                poolId={sparkPoolId}
+                positive={
+                  delta.direction === "flat" ? null : delta.direction === "up"
+                }
+                width={80}
+                height={20}
+              />
+            </WhenVisible>
+          </div>
+        </td>
+      )}
+      {/* Trade — row actions. Both are links, so the row's own
+          click handler stands down (it bails inside a,button). */}
+      {withActions && (
+        <td className="px-2 py-0 whitespace-nowrap max-md:pl-1">
+          <div className="flex items-center justify-end gap-1.5">
+            {swapTarget ? (
+              <Link
+                href={swapHref(swapTarget)}
+                className={`${btnSecondary} h-6 px-2 text-[11px]`}
+              >
+                Swap
+              </Link>
+            ) : null}
+            {actionPool ? (
+              <Link
+                href={`/defi?pool=${encodeURIComponent(actionPool)}`}
+                className={`${btnRowAdd} h-6 px-2 text-[11px] max-md:hidden`}
+                title="Add liquidity to this pool"
+              >
+                Add
+              </Link>
+            ) : null}
+          </div>
+        </td>
+      )}
+    </tr>
+  );
+});
+
 export function PairTable({
   pools,
   sortBy,
@@ -372,7 +737,9 @@ export function PairTable({
     return Array.from(ids);
   }, [pools]);
 
-  const tokenInfo = useTokenImages(missingImageOrPriceIds);
+  // Identity-pinned: the cache hooks rebuild their result object every
+  // render, which would break every PairRow memo bailout. See useStableRecord.
+  const tokenInfo = useStableRecord(useTokenImages(missingImageOrPriceIds));
 
   // Fetch launchpad graduation status
   useEffect(() => {
@@ -450,7 +817,17 @@ export function PairTable({
     return Array.from(ids);
   }, [pools]);
 
-  const priceChanges = usePriceChanges(missingPriceChangeIds);
+  const priceChanges = useStableRecord(usePriceChanges(missingPriceChangeIds));
+
+  // Favorites keys, once per pools payload — the shared helper so the star
+  // column and list-level favorites partitions can never drift apart. favKey
+  // doubles as the row key: for pool rows it IS pool_name, and for rollup
+  // rows it derives token_address ?? base id ?? pool_name exactly as the old
+  // inline rowKey did.
+  const favKeys = useMemo(
+    () => pools.map((pool) => poolFavoriteKey(pool, rollupMode)),
+    [pools, rollupMode]
+  );
 
   // Mobile: the table is wider than the phone, and the interesting end -- the
   // sparkline + Swap/Add -- is the RIGHT end (owner ruling 2026-08-21), so the
@@ -573,295 +950,29 @@ export function PairTable({
           </tr>
         </thead>
         <tbody className="divide-y divide-border">
-          {pools.map((pool, idx) => {
-            const poolExt = pool as Pool & {
-              market_cap_usd?: number | null;
-              fdv_usd?: number | null;
-              price_usd?: number | null;
-              price_change_24h?: number | null;
-              rollup?: boolean;
-              pool_count?: number;
-              token_address?: string;
-              primary_pool?: string;
-            };
-            const isRollup = rollupMode || poolExt.rollup === true;
-            const rawSymbol0 = tokenDisplayName(pool.token0);
-            const rawSymbol1 = tokenDisplayName(pool.token1);
-            const volume24h = toFiniteNumber(pool.volume_24h_usd);
-            const tvl = toFiniteNumber(pool.tvl_usd);
-            const mcap =
-              toFiniteNumber(poolExt.market_cap_usd) ??
-              toFiniteNumber(poolExt.fdv_usd);
-            const meta = poolMeta(pool);
-
-            // Resolve asset IDs
-            const rawId0 = pool.token0_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[0];
-            const rawId1 = pool.token1_asset_id ?? poolNameToAssetIds(pool.pool_name)?.[1];
-
-            // Images
-            const rawImg0 = pool.token0_image ?? (rawId0 ? tokenInfo[rawId0]?.image : null) ?? null;
-            const rawImg1 = pool.token1_image ?? (rawId1 ? tokenInfo[rawId1]?.image : null) ?? null;
-
-            // ── Pair reversal: put quote (WETH/stable) second when needed ──
-            const reversed = shouldReversePair(rawSymbol0, rawSymbol1);
-            const symbol0 = reversed ? rawSymbol1 : rawSymbol0;
-            const symbol1 = reversed ? rawSymbol0 : rawSymbol1;
-            const img0 = reversed ? rawImg1 : rawImg0;
-            const img1 = reversed ? rawImg0 : rawImg1;
-            const id0 = reversed ? rawId1 : rawId0;
-            const id1 = reversed ? rawId0 : rawId1;
-
-            const tokenAddress = poolExt.token_address ?? id0 ?? pool.pool_name;
-            const pairHref = isRollup
-              ? `/token/${encodeURIComponent(tokenAddress)}`
-              : `/pair/${encodePoolNameForUrl(pool.pool_name)}`;
-            // Same value as before, via the shared helper so the star column
-            // and list-level favorites partitions can never drift apart.
-            const favKey = poolFavoriteKey(pool, rollupMode);
-            const rowKey = isRollup ? tokenAddress : pool.pool_name;
-
-            // Price: prefer DexScreener USD price, then token image cache / derived
-            const token0PriceUsd = id0 ? tokenInfo[id0]?.price_usd ?? null : null;
-            const token1PriceUsd = id1 ? tokenInfo[id1]?.price_usd ?? null : null;
-            const priceFromOverview = toFiniteNumber(pool.price_token1_per_token0);
-            const price =
-              toFiniteNumber(poolExt.price_usd) ??
-              token0PriceUsd ??
-              (reversed && priceFromOverview != null && priceFromOverview > 0 && token1PriceUsd != null
-                ? (1 / priceFromOverview) * token1PriceUsd
-                : (!reversed && priceFromOverview != null && token1PriceUsd != null
-                  ? priceFromOverview * token1PriceUsd
-                  : null));
-
-            // 24h price change — prefer pool field (same Nest source); API fills gaps only.
-            const change24h =
-              poolExt.price_change_24h != null && Number.isFinite(Number(poolExt.price_change_24h))
-                ? Number(poolExt.price_change_24h)
-                : id0
-                  ? priceChanges[id0] ?? priceChanges[id0.toLowerCase()] ?? null
-                  : null;
-
-            // Delta ladder: text + tokens for the cell, heat edge for the row.
-            const delta = deltaCell(change24h, { density: ladderDensity });
-
-            // Launchpad graduation status from /api/launchpad-status. Only the two
-            // states the launchpad actually reports get a badge — anything else
-            // (including a token that never launched there) renders nothing.
-            const lpStatus0 = id0 ? launchpadStatus[id0] : undefined;
-            const lpStatus1 = id1 ? launchpadStatus[id1] : undefined;
-            const graduated = lpStatus0 === "Finished" || lpStatus1 === "Finished";
-            const onLaunchpad = lpStatus0 === "Ongoing" || lpStatus1 === "Ongoing";
-
-            const flashing = flashPools.has(pool.pool_name);
-
-            // Row actions (Chart/Trade). A rollup row's chart and liquidity
-            // target is its deepest pool; a pool row is already one.
-            const actionPool = (isRollup ? poolExt.primary_pool : null) ?? meta.address;
-            const sparkPoolId = actionPool ?? pool.pool_name;
-            const swapTarget = /^0x[a-fA-F0-9]{40}$/.test(tokenAddress)
-              ? tokenAddress
-              : null;
-
-            // Whole-row navigation; inner links/buttons keep their own
-            // behavior (star, explorer address) — clicks on them bail here.
-            const handleRowClick = (e: ReactMouseEvent<HTMLTableRowElement>) => {
-              if (e.defaultPrevented) return;
-              if ((e.target as HTMLElement).closest("a,button")) return;
-              router.push(pairHref);
-            };
-
-            return (
-              <tr
-                // Stable key + class toggle: baking the flash counter into the
-                // key remounted the whole row (incl. both token Images) on
-                // every live trade just to restart a CSS animation.
-                key={rowKey}
-                className={["group cursor-pointer", rowH, flashing ? "animate-trade-flash" : "", delta.rowEdgeClass]
-                  .filter(Boolean)
-                  .join(" ")}
-                onClick={handleRowClick}
-              >
-                <td className="num px-2 py-0 text-muted-foreground/50 whitespace-nowrap">{idx + 1}</td>
-                <td className="px-1 py-0 text-center whitespace-nowrap">
-                  <StarButton active={favorites.has(favKey)} onClick={() => toggleFavorite(favKey)} />
-                </td>
-                <td className="px-2 py-0 whitespace-nowrap">
-                  <Link
-                    href={pairHref}
-                    className="row-link group/pair flex items-center gap-1.5 text-foreground transition-colors focus-visible:outline-none"
-                  >
-                    <span className="flex -space-x-1">
-                      <TokenIcon symbol={symbol0} imageUrl={img0} compact={compact} />
-                      <TokenIcon symbol={symbol1} imageUrl={img1} compact={compact} />
-                    </span>
-                    <span className="pair-label font-semibold transition-colors">{symbol0}</span>
-                    <span className="text-muted-foreground/60">/</span>
-                    <span className="pair-label font-semibold transition-colors">{symbol1}</span>
-                    {isPoolTrending(pool.pool_name) && (
-                      <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
-                    )}
-                    {(graduated || onLaunchpad) && <LaunchpadBadge graduated={graduated} />}
-                  </Link>
-                </td>
-                {/* Pool identity — per-pool address, or pool count in rollup mode */}
-                {!compact && (
-                  <td className="px-2 py-0 whitespace-nowrap">
-                    {isRollup ? (
-                      <span
-                        className="num text-[10px] text-muted-foreground"
-                        title={`${poolExt.pool_count ?? 1} WETH pool${(poolExt.pool_count ?? 1) !== 1 ? "s" : ""}`}
-                      >
-                        {(poolExt.pool_count ?? 1) === 1 ? "1 pool" : `${poolExt.pool_count} pools`}
-                      </span>
-                    ) : meta.address ? (
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {meta.version && (
-                          <span
-                            className="shrink-0 rounded border border-border/80 bg-muted/40 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-muted-foreground"
-                            title={meta.dex ? `${meta.dex} ${meta.version}` : meta.version}
-                          >
-                            {meta.version}
-                          </span>
-                        )}
-                        {meta.feeLabel && meta.version !== "V2" && (
-                          <span
-                            className="num shrink-0 text-[9px] text-muted-foreground/80"
-                            title="Pool fee tier"
-                          >
-                            {meta.feeLabel}
-                          </span>
-                        )}
-                        {explorerBase ? (
-                          <a
-                            href={`${explorerBase}/address/${encodeURIComponent(meta.address)}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            className="font-mono text-[10px] text-muted-foreground hover:text-primary transition-colors"
-                            title={meta.address}
-                          >
-                            {shortPoolAddr(meta.address)}
-                          </a>
-                        ) : (
-                          <span
-                            className="font-mono text-[10px] text-muted-foreground"
-                            title={meta.address}
-                          >
-                            {shortPoolAddr(meta.address)}
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <Dash />
-                    )}
-                  </td>
-                )}
-                {/* Price — fixed decimals, mono, right-aligned */}
-                <td className="num px-2 py-0 text-right whitespace-nowrap">
-                  {price != null ? (
-                    <span className="text-foreground">{formatUsdPriceShort(price)}</span>
-                  ) : (
-                    <Dash />
-                  )}
-                </td>
-                {/* 24H% delta through the intensity ladder */}
-                <td className="num px-2 py-0 text-right whitespace-nowrap">
-                  <span className={delta.className}>{delta.text}</span>
-                </td>
-                {/* Volume 24h */}
-                <td className="num px-2 py-0 text-right whitespace-nowrap">
-                  {volume24h != null && volume24h > 0 ? (
-                    <span className="text-foreground">{formatUsdCompact(volume24h)}</span>
-                  ) : (
-                    <Dash />
-                  )}
-                </td>
-                {/* Market Cap */}
-                <td className="num px-2 py-0 text-right whitespace-nowrap">
-                  {mcap != null && mcap > 0 ? (
-                    <span className="text-foreground">{formatUsdCompact(mcap)}</span>
-                  ) : (
-                    <Dash />
-                  )}
-                </td>
-                {/* TVL */}
-                {!compact && (
-                  <td className="num px-2 py-0 text-right whitespace-nowrap">
-                    {tvl != null && tvl > 0 ? (
-                      <span className="text-foreground">{formatUsdCompact(tvl)}</span>
-                    ) : (
-                      <Dash />
-                    )}
-                  </td>
-                )}
-                {/* Phone-only: price + 24h in their own column LEFT of the
-                    sparkline, so Swap keeps the far-right edge (owner ruling
-                    2026-08-21, second pass -- the first cut sat the numbers
-                    inside the trade cell, right of Swap). Same values, same
-                    intensity ladder as the full-width columns. */}
-                {withActions && (
-                  <td className="num px-2 py-0 text-right whitespace-nowrap md:hidden">
-                    {price != null ? (
-                      <span className="block text-[11px] leading-tight text-foreground">
-                        {formatUsdPriceShort(price)}
-                      </span>
-                    ) : (
-                      <Dash />
-                    )}
-                    <span className={`block text-[10px] leading-tight ${delta.className}`}>
-                      {delta.text}
-                    </span>
-                  </td>
-                )}
-                {/* Chart — 1D sparkline, same organism as the DeFi pools table.
-                    Gated on visibility: a 100-row screener would otherwise
-                    either blank every row past an arbitrary cut-off or fire 100
-                    candle requests at once (the endpoint is per-minute
-                    budgeted; see components/defi/Sparkline.tsx). */}
-                {withActions && (
-                  <td className="px-2 py-0 max-md:pl-1 max-md:pr-0">
-                    <div className="flex justify-end">
-                      <WhenVisible fallback={<SparkPlaceholder />} minHeight={20}>
-                        <Sparkline
-                          poolId={sparkPoolId}
-                          positive={
-                            delta.direction === "flat" ? null : delta.direction === "up"
-                          }
-                          width={80}
-                          height={20}
-                        />
-                      </WhenVisible>
-                    </div>
-                  </td>
-                )}
-                {/* Trade — row actions. Both are links, so the row's own
-                    click handler stands down (it bails inside a,button). */}
-                {withActions && (
-                  <td className="px-2 py-0 whitespace-nowrap max-md:pl-1">
-                    <div className="flex items-center justify-end gap-1.5">
-                      {swapTarget ? (
-                        <Link
-                          href={swapHref(swapTarget)}
-                          className={`${btnSecondary} h-6 px-2 text-[11px]`}
-                        >
-                          Swap
-                        </Link>
-                      ) : null}
-                      {actionPool ? (
-                        <Link
-                          href={`/defi?pool=${encodeURIComponent(actionPool)}`}
-                          className={`${btnRowAdd} h-6 px-2 text-[11px] max-md:hidden`}
-                          title="Add liquidity to this pool"
-                        >
-                          Add
-                        </Link>
-                      ) : null}
-                    </div>
-                  </td>
-                )}
-              </tr>
-            );
-          })}
+          {pools.map((pool, idx) => (
+            <PairRow
+              // Stable key + class toggle: baking the flash counter into the
+              // key remounted the whole row (incl. both token Images) on
+              // every live trade just to restart a CSS animation.
+              key={favKeys[idx]}
+              pool={pool}
+              idx={idx}
+              favKey={favKeys[idx]}
+              isFavorite={favorites.has(favKeys[idx])}
+              flashing={flashPools.has(pool.pool_name)}
+              compact={compact}
+              rollupMode={rollupMode}
+              withActions={withActions}
+              rowH={rowH}
+              ladderDensity={ladderDensity}
+              tokenInfo={tokenInfo}
+              priceChanges={priceChanges}
+              launchpadStatus={launchpadStatus}
+              onToggleFavorite={toggleFavorite}
+              router={router}
+            />
+          ))}
         </tbody>
       </table>
     </div>

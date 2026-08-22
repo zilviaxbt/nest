@@ -296,6 +296,55 @@ describe("PgTokenTransferRepository.upsertMany balance-coverage gate", () => {
   });
 });
 
+describe("PgBlockRepository.upsertMany novelty gate", () => {
+  const storedBlock = (n: number) => ({
+    number: n,
+    hash: `0xb${n}`,
+    parentHash: null,
+    ts: 5_000 + n,
+    miner: null,
+    gasUsed: "0",
+    gasLimit: "0",
+    baseFee: null,
+    txCount: 0,
+    nativeValue: "0",
+    tokenTransferCount: 0,
+    contractDeployments: 0,
+    failedTxCount: 0,
+    indexedAt: 1,
+  });
+
+  it("reports only genuinely-new numbers and refreshes just the conflicted subset", async () => {
+    // Additive address_stats deltas key off this novelty report — a block whose
+    // row already existed had its counters applied by the inserting transaction.
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ number: 100 }]); // DO NOTHING + RETURNING: only 100 was new
+    results.push([]); // the refresh statement returns nothing
+
+    const novel = await repos.blocks.upsertMany([storedBlock(100), storedBlock(101)]);
+
+    expect(novel).toEqual([100]);
+    expect(statements[0].text).toContain("INSERT INTO blocks");
+    expect(statements[0].text).toContain("ON CONFLICT(number) DO NOTHING");
+    expect(statements[0].text).toContain("RETURNING number");
+    // Only the already-present block rides the DO UPDATE refresh (receipt-
+    // fidelity fields still heal on re-ingest).
+    expect(statements[1].text).toContain("ON CONFLICT(number) DO UPDATE");
+    expect(statements[1].params).toContain(101);
+    expect(statements[1].params).not.toContain(100);
+  });
+
+  it("issues no refresh at all when every block is new (the hot live path)", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ number: 100 }, { number: 101 }]);
+
+    const novel = await repos.blocks.upsertMany([storedBlock(100), storedBlock(101)]);
+
+    expect(novel).toEqual([100, 101]);
+    expect(statements).toHaveLength(1);
+  });
+});
+
 describe("PgBlockRepository.minNumberSince", () => {
   it("is an ordered LIMIT 1 seek on blocks.ts, not a MIN() aggregate", async () => {
     const { statements, results, repos } = fakeRepos();

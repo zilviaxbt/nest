@@ -167,6 +167,36 @@ describe("tokenTransfers balance-coverage gate (SQLite)", () => {
   });
 });
 
+describe("blocks.upsertMany novelty (SQLite)", () => {
+  const sblock = (n: number) => ({
+    number: n,
+    hash: `0xb${n}`,
+    parentHash: null,
+    ts: n * 100,
+    miner: null,
+    gasUsed: "0",
+    gasLimit: "0",
+    baseFee: null,
+    txCount: 0,
+    nativeValue: "0",
+    tokenTransferCount: 0,
+    contractDeployments: 0,
+    failedTxCount: 0,
+    indexedAt: 0,
+  });
+
+  it("reports each block number as new exactly once across re-ingests", async () => {
+    // The freshness signal the additive address_stats counters gate on: a
+    // re-ingested block must never report as new again.
+    const { explorer } = makeEnv();
+    expect(await explorer.blocks.upsertMany([sblock(10), sblock(11)])).toEqual([10, 11]);
+    expect(await explorer.blocks.upsertMany([sblock(10), sblock(12)])).toEqual([12]);
+    // A full re-ingest reports nothing new but still refreshes the rows.
+    expect(await explorer.blocks.upsertMany([sblock(10), sblock(11), sblock(12)])).toEqual([]);
+    expect(await explorer.blocks.count()).toBe(3);
+  });
+});
+
 describe("blocks.minNumberSince (SQLite)", () => {
   it("returns the first block at or after the ts cutoff, or null", async () => {
     const { explorer } = makeEnv();

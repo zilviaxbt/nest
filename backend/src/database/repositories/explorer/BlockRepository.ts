@@ -49,7 +49,8 @@ export class BlockRepository {
   private readonly maxStmt: Statement;
   private readonly minStmt: Statement;
   private readonly countInRangeStmt: Statement;
-  private readonly upsertTx: (blocks: StoredBlock[]) => void;
+  private readonly existsStmt: Statement;
+  private readonly upsertTx: (blocks: StoredBlock[]) => number[];
 
   constructor(db: SqliteDatabase) {
     this.upsertStmt = db.prepare(`
@@ -79,17 +80,29 @@ export class BlockRepository {
     this.countInRangeStmt = db.prepare(
       `SELECT COUNT(*) AS c FROM blocks WHERE number >= ? AND number <= ?`,
     );
+    this.existsStmt = db.prepare(`SELECT 1 AS one FROM blocks WHERE number = ?`);
     this.upsertTx = db.transaction((blocks: StoredBlock[]) => {
-      for (const b of blocks) this.upsertStmt.run(b);
-    });
+      // Existence is probed inside the same transaction as the upsert (SQLite is
+      // single-writer), so "no prior row" is an exact freshness signal.
+      const novel: number[] = [];
+      for (const b of blocks) {
+        if (this.existsStmt.get(b.number) === undefined) novel.push(b.number);
+        this.upsertStmt.run(b);
+      }
+      return novel;
+    }) as (blocks: StoredBlock[]) => number[];
   }
 
   public upsert(block: StoredBlock): void {
     this.upsertStmt.run(block);
   }
 
-  public upsertMany(blocks: StoredBlock[]): void {
-    if (blocks.length) this.upsertTx(blocks);
+  /**
+   * Upsert blocks; returns the numbers that were genuinely new. See
+   * IBlockRepository.upsertMany — additive address_stats counters gate on this.
+   */
+  public upsertMany(blocks: StoredBlock[]): number[] {
+    return blocks.length ? this.upsertTx(blocks) : [];
   }
 
   public getByNumber(number: number): StoredBlock | undefined {

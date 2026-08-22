@@ -82,9 +82,7 @@ export function createSqliteExplorerAdapter(
       upsert: async (b) => {
         sync.blocks.upsert(b);
       },
-      upsertMany: async (bs) => {
-        sync.blocks.upsertMany(bs);
-      },
+      upsertMany: async (bs) => sync.blocks.upsertMany(bs),
       getByNumber: async (n) => sync.blocks.getByNumber(n),
       getByHash: async (h) => sync.blocks.getByHash(h),
       latest: async (limit, before) => sync.blocks.latest(limit, before),

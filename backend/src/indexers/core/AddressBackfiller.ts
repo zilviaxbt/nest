@@ -2,8 +2,8 @@ import type { IChainClient, ILifecycle, ILogger } from "../../interfaces";
 import type { IExplorerMeta } from "../../database/repositories/explorer";
 import { BlockscoutClient } from "../../services/BlockscoutClient";
 import { mapWithConcurrency } from "../../utils/concurrency";
-import type { CoreIndexer } from "./CoreIndexer";
-import type { RelationshipAggregator } from "./RelationshipAggregator";
+import { contiguousRuns, type CoreIndexer } from "./CoreIndexer";
+import { META_REL_BLOCK, type RelationshipAggregator } from "./RelationshipAggregator";
 
 /** Meta queue of lowercase addresses waiting for on-demand backfill. */
 export const META_ADDR_BACKFILL_QUEUE = "explorer:addr_backfill_queue";
@@ -89,6 +89,16 @@ function parseStatus(raw: string | undefined): AddressBackfillStatus {
  * Blockscout, ingests them with {@link CoreIndexer.ingestBlock} (without moving
  * the live watermark), then runs {@link RelationshipAggregator.aggregateRange}
  * so graphs/counterparties light up immediately.
+ *
+ * Exactly-once aggregation: the relationship table is ADDITIVE, so a job may
+ * only aggregate blocks nobody else has or will. That set is precisely the
+ * blocks this job genuinely inserted (ingestBlock reported new — already-indexed
+ * blocks were aggregated by whichever pass first inserted them) that sit at or
+ * below the aggregator watermark read BEFORE ingestion began (the sweep passed
+ * that range while it was empty and never re-visits; anything above it is the
+ * sweep's to pick up when it arrives). Those blocks are aggregated as exact
+ * contiguous runs, never as one min..max span — the discovered list is sparse,
+ * and a span would re-sweep every already-aggregated block in the holes.
  */
 export class AddressBackfiller implements ILifecycle {
   private readonly logger: ILogger;
@@ -252,9 +262,17 @@ export class AddressBackfiller implements ILifecycle {
         startedAt: Date.now(),
       });
 
+      // Watermark BEFORE ingestion: a block we insert at or below it was missed
+      // by the sweep (it passed while the block was absent) and is ours to
+      // aggregate exactly once; a block above it is left for the sweep. Reading
+      // after ingestion would be ambiguous — the sweep may have advanced over a
+      // chunk containing our freshly-committed rows and counted them already.
+      const relWatermark = (await this.meta.getNumber(META_REL_BLOCK)) ?? -1;
+
       let done = 0;
+      const novel: number[] = [];
       await mapWithConcurrency(blocks, this.config.concurrency, async (blockNumber) => {
-        await this.coreIndexer!.ingestBlock(blockNumber);
+        if (await this.coreIndexer!.ingestBlock(blockNumber)) novel.push(blockNumber);
         done += 1;
         if (done === blocks.length || done % 5 === 0) {
           await this.writeStatus(a, {
@@ -267,9 +285,20 @@ export class AddressBackfiller implements ILifecycle {
         }
       });
 
-      const min = blocks[0];
-      const max = blocks[blocks.length - 1];
-      await this.relationships!.aggregateRange(min, max);
+      // Aggregate ONLY the genuinely-new blocks the sweep already passed, as
+      // exact contiguous runs — see the class comment. Already-indexed blocks
+      // and blocks ahead of the sweep must not feed the additive table again.
+      // Accepted residual (adversarial review 2026-08-22): a crash between the
+      // per-block ingest commits above and this loop leaves those novel blocks'
+      // relationships unaggregated — a bounded UNDERcount, chosen deliberately
+      // over any path that could permanently inflate the additive table. The
+      // history walk's fire-and-forget aggregation hook shares the same trade.
+      const runs = contiguousRuns(
+        novel.sort((x, y) => x - y).filter((b) => b <= relWatermark),
+      );
+      for (const [runFrom, runTo] of runs) {
+        await this.relationships!.aggregateRange(runFrom, runTo);
+      }
 
       await this.writeStatus(a, {
         status: "complete",
@@ -283,7 +312,9 @@ export class AddressBackfiller implements ILifecycle {
         address: a,
         txsFound: rows.length,
         blocks: blocks.length,
-        blockRange: `${min}-${max}`,
+        blockRange: `${blocks[0]}-${blocks[blocks.length - 1]}`,
+        newBlocks: novel.length,
+        aggregatedRuns: runs.length,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

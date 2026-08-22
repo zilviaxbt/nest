@@ -344,13 +344,35 @@ const BLOCK_CONFLICT = `ON CONFLICT(number) DO UPDATE SET
   failed_tx_count=excluded.failed_tx_count, indexed_at=excluded.indexed_at`;
 
 class PgBlockRepository {
-  constructor(private readonly exec: PgExecutor) {}
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
   public async upsert(b: StoredBlock): Promise<void> {
     await bulkInsert(this.exec, "blocks", BLOCK_COLS, [blockValues(b)], BLOCK_CONFLICT);
   }
-  public async upsertMany(blocks: StoredBlock[]): Promise<void> {
-    if (!blocks.length) return;
-    await bulkInsert(this.exec, "blocks", BLOCK_COLS, blocks.map(blockValues), BLOCK_CONFLICT);
+  public async upsertMany(blocks: StoredBlock[]): Promise<number[]> {
+    if (!blocks.length) return [];
+    return this.batch(async (exec) => {
+      // Novelty first: DO NOTHING + RETURNING reports exactly the rows that had
+      // no prior blocks row (the token_transfers freshness idiom). A concurrent
+      // inserter wins the speculative insert, so a raced duplicate reports as
+      // NOT new here — never counted twice.
+      const inserted = await bulkInsert(
+        exec,
+        "blocks",
+        BLOCK_COLS,
+        blocks.map(blockValues),
+        `ON CONFLICT(number) DO NOTHING`,
+        "number",
+      );
+      const novel = new Set(inserted.map((r) => Number(r.number)));
+      // Re-ingested blocks still refresh their row (receipt-fidelity fields like
+      // failed_tx_count only arrive on re-ingest) — update just the conflicted
+      // subset, which is empty on the hot live path.
+      const existing = blocks.filter((b) => !novel.has(b.number));
+      if (existing.length) {
+        await bulkInsert(exec, "blocks", BLOCK_COLS, existing.map(blockValues), BLOCK_CONFLICT);
+      }
+      return blocks.map((b) => b.number).filter((n) => novel.has(n));
+    });
   }
   public async getByNumber(n: number): Promise<StoredBlock | undefined> {
     const { rows } = await this.exec.query<BlockRow>(`SELECT * FROM blocks WHERE number=$1`, [n]);
@@ -2287,7 +2309,7 @@ class PgExplorerMeta implements IExplorerMeta {
 /** Build the full explorer repository set bound to one executor (pool or tx client). */
 function buildSet(exec: PgExecutor, batch: Batch): Omit<IExplorerRepositories, "transaction"> {
   return {
-    blocks: new PgBlockRepository(exec),
+    blocks: new PgBlockRepository(exec, batch),
     transactions: new PgTransactionRepository(exec, batch),
     logs: new PgLogRepository(exec, batch),
     tokenTransfers: new PgTokenTransferRepository(exec, batch),

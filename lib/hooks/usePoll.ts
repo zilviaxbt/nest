@@ -8,7 +8,16 @@ type UsePollOptions = {
   enabled?: boolean;
 };
 
-/** Run a callback on an interval; pauses while the document tab is hidden. */
+/**
+ * Run a callback on an interval; pauses while the document tab is hidden.
+ *
+ * `immediate` fires the callback when the poll arms — on mount, or when
+ * `enabled` flips true (a multichart tile scrolling into view). A mid-flight
+ * `intervalMs` change only reschedules the next tick; it never re-fires
+ * synchronously, because a desk resizing past 9 tiles rescales every visible
+ * tile's interval in the same commit and a refire per poller would burst the
+ * backend.
+ */
 export function usePoll(
   callback: () => void | Promise<void>,
   { intervalMs, immediate = true, enabled = true }: UsePollOptions,
@@ -16,8 +25,16 @@ export function usePoll(
   const cbRef = useRef(callback);
   cbRef.current = callback;
 
+  // True while the poll is armed. Survives an intervalMs re-arm (so the
+  // immediate run stays a once-per-arming event), and clears when the poll
+  // disables so the next enable fires immediately again.
+  const armedRef = useRef(false);
+
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      armedRef.current = false;
+      return;
+    }
 
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -42,7 +59,8 @@ export function usePoll(
       }
     };
 
-    if (immediate) run();
+    if (immediate && !armedRef.current) run();
+    armedRef.current = true;
     start();
     document.addEventListener("visibilitychange", onVisibility);
 

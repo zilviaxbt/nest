@@ -18,8 +18,11 @@ export interface RelationshipAggregatorConfig {
  *
  * Forward-only by watermark: each block range is aggregated exactly once and the
  * deltas are accumulated, so opening a graph never scans an address's full history.
- * Because ingestion is idempotent, re-aggregating a range after a reorg is safe
- * (reset `explorerRelBlock` to re-run).
+ * NOTE: applyDeltas is ADDITIVE — re-aggregating a range double-counts its edges.
+ * Every caller must guarantee exactly-once coverage: the loop via this watermark,
+ * the history walker and AddressBackfiller by aggregating only the exact blocks
+ * they genuinely inserted. Rewinding `explorerRelBlock` is NOT a safe re-run; a
+ * rebuild means clearing address_relationships first.
  */
 export class RelationshipAggregator implements ILifecycle {
   private readonly logger: ILogger;

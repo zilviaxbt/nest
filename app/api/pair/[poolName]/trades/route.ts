@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getServices } from "@/blockchain";
 import { apiError } from "@/lib/api-error";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { getOrSet } from "@/lib/indexer/cache";
 import { decodePoolNameFromUrl } from "@/lib/utils";
 
 const querySchema = z.object({
@@ -14,7 +15,11 @@ export async function GET(
   context: { params: Promise<{ poolName: string }> }
 ) {
   try {
-    // Uncached feed: a 16-pane multichart polls it every 5s per pane (~192/min).
+    // A 16-pane multichart polls this every 5s per pane (~192/min — hence the
+    // 300 limit), plus every pair-page viewer of the same pool. Single-flight
+    // cached at half the poll cadence: each 5s tick still lands within one TTL
+    // of fresh, while N viewers of a hot pair collapse to ~2 backend reads per
+    // tick instead of N. Response body is unchanged from the uncached era.
     const limited = await enforceRateLimit(request, "pair-trades", 300);
     if (limited) return limited;
 
@@ -25,7 +30,11 @@ export async function GET(
       limit: searchParams.get("limit") ?? undefined,
     });
     const limit = parsed.success ? parsed.data.limit : 50;
-    const trades = await getServices().trades.fetchPoolTrades(decoded, limit);
+    const trades = await getOrSet(
+      `pair-trades:${decoded}:${limit}`,
+      () => getServices().trades.fetchPoolTrades(decoded, limit),
+      2_500
+    );
     return Response.json(trades);
   } catch (e) {
     console.error("GET /api/pair/[poolName]/trades", e);

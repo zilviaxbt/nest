@@ -1,0 +1,180 @@
+import { describe, expect, it } from "vitest";
+
+import type { RpcBlock, RpcReceipt } from "../../types";
+import { fakeClient, makeEnv } from "../../test/kit";
+import type { BlockscoutTxRow } from "../../services/BlockscoutClient";
+import { AddressBackfiller } from "./AddressBackfiller";
+import { CoreIndexer, META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
+import { META_REL_BLOCK, RelationshipAggregator } from "./RelationshipAggregator";
+
+const WALLET_A = "0x1111111111111111111111111111111111111111";
+const WALLET_B = "0x2222222222222222222222222222222222222222";
+
+/**
+ * Regression suite for the additive-rollup double-count (2026-08-13 audit item
+ * 3): re-running an address backfill over already-indexed blocks must leave
+ * address_stats and address_relationships exactly where one pass put them, and
+ * a sparse discovered-block list must be aggregated as exact runs — never as
+ * one min..max span that re-sweeps the already-aggregated blocks in the holes.
+ */
+
+/** One block with a single native transfer A -> B (unique tx hash per block). */
+function chainBlock(n: number): { block: RpcBlock; receipt: RpcReceipt } {
+  const hash = `0xt${n}`;
+  return {
+    block: {
+      number: n,
+      hash: `0xb${n}`,
+      parentHash: `0xb${n - 1}`,
+      timestamp: 1_700_000_000 + n,
+      miner: "0x9999999999999999999999999999999999999999",
+      gasUsed: 21_000n,
+      gasLimit: 30_000_000n,
+      baseFeePerGas: 7n,
+      transactions: [
+        {
+          hash,
+          from: WALLET_A,
+          to: WALLET_B,
+          value: 1n,
+          nonce: n,
+          gasLimit: 21_000n,
+          gasPrice: 10n,
+          maxFeePerGas: null,
+          maxPriorityFeePerGas: null,
+          type: 0,
+          data: "0x",
+          index: 0,
+        },
+      ],
+    },
+    receipt: {
+      hash,
+      status: 1,
+      gasUsed: 21_000n,
+      effectiveGasPrice: 10n,
+      contractAddress: null,
+      logs: [],
+    },
+  };
+}
+
+/** Private seams: the worker loop drives runOne; Blockscout is an HTTP client. */
+interface BackfillerSeam {
+  runOne(address: string): Promise<void>;
+  blockscout: {
+    available: boolean;
+    discoverTransactionBlocks(address: string, maxTxs: number): Promise<BlockscoutTxRow[]>;
+  };
+}
+
+function makeFixture(blockNumbers: number[], discovered: number[]) {
+  const env = makeEnv();
+  const blocks: Record<number, RpcBlock> = {};
+  const receipts: Record<string, RpcReceipt> = {};
+  for (const n of blockNumbers) {
+    const { block, receipt } = chainBlock(n);
+    blocks[n] = block;
+    receipts[receipt.hash] = receipt;
+  }
+  const client = fakeClient({ head: 1_000, blocks, receipts });
+  const indexer = new CoreIndexer(
+    client,
+    env.explorer,
+    env.repos.tokens,
+    {
+      chainId: 4663,
+      confirmations: 2,
+      pollIntervalMs: 1000,
+      maxBlocksPerTick: 4,
+      backfillBlocks: 10,
+      historyBackfillBlocks: 0,
+      receiptConcurrency: 2,
+      blockConcurrency: 2,
+      maxLagBlocks: 0,
+      resolveBytecode: false,
+    },
+    env.logger,
+  );
+  const aggregator = new RelationshipAggregator(
+    env.explorer,
+    { intervalMs: 1000, chunkBlocks: 500 },
+    env.logger,
+  );
+  const backfiller = new AddressBackfiller(
+    indexer,
+    aggregator,
+    env.explorer.meta,
+    client,
+    {
+      enabled: true,
+      explorerApiUrl: "http://blockscout.test",
+      explorerApiKey: undefined,
+      maxTxs: 100,
+      maxBlocks: 50,
+      concurrency: 2,
+      pollIntervalMs: 1000,
+    },
+    env.logger,
+  );
+  const seam = backfiller as unknown as BackfillerSeam;
+  seam.blockscout = {
+    available: true,
+    discoverTransactionBlocks: async () =>
+      discovered.map((n) => ({ hash: `0xt${n}`, blockNumber: n })),
+  };
+  return { env, indexer, aggregator, seam };
+}
+
+async function txCountAtoB(env: ReturnType<typeof makeEnv>): Promise<number> {
+  const outbound = await env.explorer.relationships.outbound(WALLET_A, 10);
+  return outbound.find((r) => r.dst === WALLET_B)?.txCount ?? 0;
+}
+
+describe("AddressBackfiller exactly-once aggregation", () => {
+  it("aggregates sparse novel runs, skips the already-aggregated hole, and re-runs change nothing", async () => {
+    // Block 101 was live-indexed and swept by the watermark loop; the backfill
+    // then discovers blocks 100 and 102 around it.
+    const { env, indexer, aggregator, seam } = makeFixture([100, 101, 102], [100, 102]);
+    await indexer.ingestBlock(101);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    await aggregator.runOnce(); // aggregates 101, advances META_REL_BLOCK to 150
+    expect(await txCountAtoB(env)).toBe(1);
+
+    await seam.runOne(WALLET_A);
+
+    // 1 (block 101, swept) + 1 each for the novel blocks 100 and 102. The old
+    // span aggregation (100..102) re-counted 101 and reported 4.
+    expect(await txCountAtoB(env)).toBe(3);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(3);
+    expect((await env.explorer.addresses.get(WALLET_B))?.recvCount).toBe(3);
+
+    // Re-running the same job re-ingests the same blocks: nothing is novel, so
+    // neither additive table may move.
+    await seam.runOne(WALLET_A);
+    expect(await txCountAtoB(env)).toBe(3);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(3);
+    expect((await env.explorer.addresses.get(WALLET_B))?.recvCount).toBe(3);
+  });
+
+  it("leaves blocks above the aggregator watermark to the sweep (counted once, by the sweep)", async () => {
+    const { env, aggregator, seam } = makeFixture([100], [100]);
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 50);
+
+    await seam.runOne(WALLET_A);
+
+    // Ingested (stats counted once) but NOT aggregated — the sweep owns >50.
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(1);
+    expect(await txCountAtoB(env)).toBe(0);
+
+    // The sweep arrives and counts it exactly once...
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
+    await aggregator.runOnce();
+    expect(await txCountAtoB(env)).toBe(1);
+
+    // ...and a later re-run of the job still changes nothing.
+    await seam.runOne(WALLET_A);
+    expect(await txCountAtoB(env)).toBe(1);
+    expect((await env.explorer.addresses.get(WALLET_A))?.sentCount).toBe(1);
+  });
+});
