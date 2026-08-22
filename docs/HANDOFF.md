@@ -1,5 +1,7 @@
 # Nest — Engineering Handoff
 
+> **Newest session state lives in [HANDOFF-2026-08-22.md](HANDOFF-2026-08-22.md).**
+>
 > Purpose: let another engineer (or agent) resume this project on a fresh machine
 > with full context. Read this top-to-bottom once, then keep it open as a map.
 > Last updated: 2026-07-29.

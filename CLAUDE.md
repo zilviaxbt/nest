@@ -1,5 +1,9 @@
 # CLAUDE.md — working on Nest
 
+> **Resuming after 2026-08-22?** Read
+> [docs/HANDOFF-2026-08-22.md](docs/HANDOFF-2026-08-22.md) — which machine is
+> production, what changed, and what's open.
+
 Nest is a production DexScreener-style analytics platform for **Robinhood
 Chain** (Arbitrum Nitro L2, chainId 4663, ~10 blocks/sec). Read
 [docs/HANDOFF.md](docs/HANDOFF.md) for the full map (its top override box wins

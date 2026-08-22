@@ -29,8 +29,9 @@ module.exports = {
       env: {
         NODE_ENV: "production",
         NEST_ROLE: "indexer",
+        MONITOR_HOST: "0.0.0.0",
       },
-      max_memory_restart: "1500M",
+      max_memory_restart: "4000M",
       time: true,
     },
     {
