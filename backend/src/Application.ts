@@ -38,6 +38,9 @@ import {
   LogPoller,
   registerDefaultAbis,
 } from "./indexer";
+import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
+import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
+import { V4PoolIndexer } from "./indexers/v4/V4PoolIndexer";
 import {
   LaunchBackfiller,
   LaunchIndexer,
@@ -331,6 +334,16 @@ export class Application {
     // 4. Decoding stack.
     const registry = new AbiRegistry(this.logger);
     registerDefaultAbis(registry, this.logger);
+    // V4 is registered CONDITIONALLY: registration is what adds its topics to
+    // the poller's chain-wide filter, so an unset DEX_V4_POOL_MANAGERS keeps
+    // ingest byte-identical to before (the dark-deploy mechanism).
+    const v4Enabled = config.dex.v4PoolManagers.length > 0 && !config.dex.v4Disabled;
+    if (v4Enabled) {
+      registry.register("UniswapV4PoolManager", UNISWAP_V4_POOL_MANAGER_ABI);
+      this.logger.info("v4 ingestion enabled", { managers: config.dex.v4PoolManagers });
+    } else if (config.dex.v4PoolManagers.length > 0) {
+      this.logger.info("V4_INGEST_DISABLED=1 — v4 ingestion off");
+    }
     const decoder = new LogDecoderService(registry, this.logger);
 
     // 5. Domain services.
@@ -384,6 +397,7 @@ export class Application {
       volumeRollup,
       traderRollup,
       wrappedNative: config.dex.wrappedNative,
+      v4PoolManagers: v4Enabled ? config.dex.v4PoolManagers : [],
       metrics,
       logger: this.logger,
     });
@@ -412,6 +426,31 @@ export class Application {
       );
     } else {
       this.logger.warn("LAUNCH_FACTORY_ADDRESS not set — launches feed disabled");
+    }
+
+    // V4 singleton ingestion (pools.trade era): Initialize → pair rows (and
+    // launch synthesis via the same onNewPair seam), plus a one-shot history
+    // walk for pools created before enablement.
+    let v4InitBackfiller: V4InitializeBackfiller | undefined;
+    if (v4Enabled) {
+      const v4PoolIndexer = new V4PoolIndexer(
+        pairService,
+        config.dex.v4PoolManagers,
+        config.dex.wrappedNative,
+        this.logger,
+      );
+      this.featureIndexers.push(v4PoolIndexer);
+      trackedEvents.push("Initialize");
+      v4InitBackfiller = new V4InitializeBackfiller(
+        this.client,
+        decoder,
+        v4PoolIndexer,
+        this.repositories.meta,
+        registry,
+        config.dex.v4PoolManagers,
+        this.logger,
+        backfillTracker,
+      );
     }
 
     for (const indexer of this.featureIndexers) dispatcher.register(indexer);
@@ -866,6 +905,7 @@ export class Application {
           tokenListingRefresher,
           treasuryTracker,
           ...(launchBackfiller ? [launchBackfiller] : []),
+          ...(v4InitBackfiller ? [v4InitBackfiller] : []),
         ]
       : [];
     // Derives ALL historical ERC-721 ownership from the logs already stored by

@@ -45,6 +45,8 @@ export interface IndexerDeps {
    * is the base token, which is what makes an archived swap a buy or a sell.
    */
   readonly wrappedNative: string;
+  /** V4 PoolManager allowlist (empty = v4 swaps dropped). */
+  readonly v4PoolManagers?: string[];
   readonly metrics?: IMetrics;
   readonly logger: ILogger;
 }
@@ -65,6 +67,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
     volumeRollup,
     traderRollup,
     wrappedNative,
+    v4PoolManagers,
     metrics,
     logger,
   } = deps;
@@ -82,6 +85,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
       metrics,
       logger,
       wrappedNative,
+      v4PoolManagers ?? [],
     ),
   ];
 }

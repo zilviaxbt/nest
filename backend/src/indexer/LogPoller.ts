@@ -445,9 +445,12 @@ export class LogPoller implements ILifecycle {
     const minBlock = events[0].block;
     const batchTs = events[events.length - 1].ts;
 
-    // PairCreated first — provides token addresses without pool-state RPC.
+    // Pool-creating events first — PairCreated provides token addresses
+    // without pool-state RPC, and a v4 Initialize MUST land before any
+    // same-window v4 Swap (v4 swaps resolve their pool cache/DB-only; there
+    // is no lazy chain fallback for a PoolId).
     for (const event of events) {
-      if (event.event === "PairCreated") {
+      if (event.event === "PairCreated" || event.event === "Initialize") {
         await this.dispatcher.dispatch(event);
       }
     }
@@ -466,7 +469,7 @@ export class LogPoller implements ILifecycle {
       pairCtx,
     );
 
-    const rest = events.filter((e) => e.event !== "PairCreated");
+    const rest = events.filter((e) => e.event !== "PairCreated" && e.event !== "Initialize");
     const concurrency = opts.backfill
       ? this.config.indexer.backfillDispatchConcurrency
       : this.config.indexer.liveDispatchConcurrency;

@@ -14,6 +14,7 @@ interface PairRow {
   version: string;
   sqrt_price_x96: string | null;
   fee_tier: number | null;
+  pool_id: string | null;
   last_block: number;
   last_ts: number;
 }
@@ -30,6 +31,7 @@ function toPair(row: PairRow): Pair {
     version: (row.version as PairVersion) ?? "v2",
     sqrtPriceX96: row.sqrt_price_x96 ?? null,
     feeTier: row.fee_tier ?? null,
+    poolId: row.pool_id ?? null,
     lastBlock: row.last_block,
     lastTs: row.last_ts,
   };
@@ -49,15 +51,17 @@ export class PairRepository {
 
   constructor(private readonly db: SqliteDatabase) {
     this.upsertStmt = db.prepare(`
-      INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, last_block, last_ts)
-      VALUES (@address, @token0, @token1, @factory, @createdBlock, @reserve0, @reserve1, @version, @sqrtPriceX96, @feeTier, @lastBlock, @lastTs)
+      INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, pool_id, last_block, last_ts)
+      VALUES (@address, @token0, @token1, @factory, @createdBlock, @reserve0, @reserve1, @version, @sqrtPriceX96, @feeTier, @poolId, @lastBlock, @lastTs)
       ON CONFLICT(address) DO UPDATE SET
         token0 = excluded.token0,
         token1 = excluded.token1,
         factory = excluded.factory,
         version = excluded.version,
         -- Keep a tier we already know if a later write cannot supply one.
-        fee_tier = COALESCE(excluded.fee_tier, pairs.fee_tier)
+        fee_tier = COALESCE(excluded.fee_tier, pairs.fee_tier),
+        -- Same for the v4 PoolId — it never changes once known.
+        pool_id = COALESCE(excluded.pool_id, pairs.pool_id)
     `);
     this.getStmt = db.prepare(`SELECT * FROM pairs WHERE address = ?`);
     this.updateReservesStmt = db.prepare(`
@@ -98,7 +102,9 @@ export class PairRepository {
   }
 
   public upsert(pair: Pair): void {
-    this.upsertStmt.run(pair);
+    // better-sqlite3 requires every named param present — poolId is optional
+    // on the model (v2/v3 rows never carry one).
+    this.upsertStmt.run({ ...pair, poolId: pair.poolId ?? null });
   }
 
   public get(address: string): Pair | undefined {

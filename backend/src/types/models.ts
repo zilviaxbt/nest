@@ -24,10 +24,14 @@ export interface Token {
 }
 
 /** AMM protocol family of a pool. */
-export type PairVersion = "v2" | "v3";
+export type PairVersion = "v2" | "v3" | "v4";
 
 export interface Pair {
-  /** Lowercased pair contract address (primary key). */
+  /**
+   * Lowercased pair contract address (primary key). For V4 pools — which live
+   * inside a singleton PoolManager and have no contract of their own — this is
+   * a SYNTHETIC address: the first 20 bytes of the PoolId. Never eth_call it.
+   */
   address: string;
   token0: string;
   token1: string;
@@ -56,6 +60,13 @@ export interface Pair {
   /** Block/timestamp the reserves were last updated at. */
   lastBlock: number;
   lastTs: number;
+  /**
+   * V4 only: the full 32-byte PoolId (keccak256 of the PoolKey) this row's
+   * synthetic address was derived from. Null for v2/v3. Kept for state
+   * repair (StateView/extsload) and operator joins against raw logs — the
+   * 20-byte prefix in `address` is not reversible.
+   */
+  poolId?: string | null;
 }
 
 export interface Swap {

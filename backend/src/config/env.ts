@@ -310,6 +310,11 @@ export function loadConfig(): LoadConfigResult {
       v3Factories: parseAddressList("DEX_V3_FACTORY_ADDRESSES"),
       v3RefreshIntervalMs: Math.max(5000, parseInteger("V3_REFRESH_INTERVAL_MS", 20000)),
       v3RefreshMaxPools: Math.max(0, parseInteger("V3_REFRESH_MAX_POOLS", 200)),
+      // V4 singleton PoolManagers (pools.trade et al). Empty = v4 ingestion
+      // not constructed; V4_INGEST_DISABLED=1 kills it without unsetting the
+      // documented address.
+      v4PoolManagers: parseAddressList("DEX_V4_POOL_MANAGERS"),
+      v4Disabled: parseBoolean("V4_INGEST_DISABLED", false),
       wrappedNative,
       stablecoins: parseAddressList("STABLECOIN_ADDRESSES"),
       minLiquidityNative: Math.max(0, parseFloatEnv("MIN_LIQUIDITY_NATIVE", 0.001)),

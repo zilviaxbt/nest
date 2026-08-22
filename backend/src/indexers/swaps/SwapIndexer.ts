@@ -13,9 +13,12 @@ import type { PairService } from "../../services";
 import type { PriceService } from "../../pricing";
 import type { DecodedEvent, Swap } from "../../types";
 import { mapWithConcurrency } from "../../utils/concurrency";
+import { v4Amounts, v4SyntheticAddress, v4VirtualReserves } from "../v4/v4Identity";
 
 /** ABI name the registry assigns to Uniswap V3 pool logs. */
 const V3_ABI = "UniswapV3Pool";
+/** ABI name the registry assigns to V4 PoolManager logs. */
+const V4_ABI = "UniswapV4PoolManager";
 
 /** Concurrent UPDATEs at flush hit distinct rows, so a small pool is safe. */
 const FLUSH_CONCURRENCY = 8;
@@ -46,6 +49,20 @@ interface PendingSqrtPrice {
 }
 
 /**
+ * Chain-latest V4 pool state within the current batch. Every v4 Swap carries
+ * post-swap sqrtPriceX96 AND active liquidity, so price and virtual reserves
+ * both update with zero RPC (v3 needs the state refresher for balances).
+ */
+interface PendingV4State {
+  sqrtPriceX96: string;
+  reserve0: string;
+  reserve1: string;
+  block: number;
+  logIndex: number;
+  ts: number;
+}
+
+/**
  * SwapIndexer — records every trade and its computed value, for both Uniswap V2
  * and V3 pools. Buffers swaps per log batch and flushes the insert plus all
  * four derived writes (candles, hourly volume, trader stats, archive) as ONE
@@ -57,8 +74,12 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   public readonly events = ["Swap"] as const;
   private readonly logger: ILogger;
   private readonly wnative: string;
+  private readonly v4Managers: Set<string>;
   private pending: PendingSwap[] = [];
   private readonly pendingSqrtPrice = new Map<string, PendingSqrtPrice>();
+  private readonly pendingV4State = new Map<string, PendingV4State>();
+  /** v4 swaps whose Initialize we have not ingested yet (heals via backfiller). */
+  private v4UnknownPoolCount = 0;
 
   constructor(
     private readonly pairService: PairService,
@@ -77,9 +98,13 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     // Trails `logger` so existing wiring keeps compiling; without it every pool
     // is treated as base=token0, which inverts the side of WETH-as-token0 pools.
     wrappedNative = "",
+    // V4 PoolManager allowlist — a v4 Swap from any other emitter is spoofable
+    // (attacker-chosen PoolId) and dropped. Empty = no v4 swaps accepted.
+    v4Managers: string[] = [],
   ) {
     this.logger = logger.child("swap-indexer");
     this.wnative = wrappedNative.toLowerCase();
+    this.v4Managers = new Set(v4Managers.map((m) => m.toLowerCase()));
   }
 
   public async start(): Promise<void> {
@@ -103,13 +128,67 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   }
 
   public async handleEvent(event: DecodedEvent): Promise<void> {
-    const pair = await this.pairService.ensure(event.contract, event.block, event.ts);
-    if (!pair) return;
+    const isV4 = event.abi === V4_ABI;
+    let pair;
+    if (isV4) {
+      // The singleton is the trust boundary — and its address must NEVER be
+      // fed to `ensure` (there is no pool contract behind a v4 swap; the lazy
+      // resolver would eth_call the manager and grind the retry budget).
+      if (!this.v4Managers.has(event.contract.toLowerCase())) return;
+      const poolId = String(event.args.id ?? "");
+      if (poolId.length !== 66) return;
+      pair = await this.pairService.getKnown(v4SyntheticAddress(poolId));
+      if (!pair) {
+        // Initialize not ingested yet — swaps heal via the V4InitializeBackfiller
+        // + gap replay; dropping silently here would hide a wedged backfiller.
+        this.v4UnknownPoolCount++;
+        if (this.v4UnknownPoolCount % 1000 === 1) {
+          this.logger.debug("v4 swap for unknown pool (Initialize not yet ingested)", {
+            poolId,
+            total: this.v4UnknownPoolCount,
+          });
+        }
+        return;
+      }
+    } else {
+      pair = await this.pairService.ensure(event.contract, event.block, event.ts);
+      if (!pair) return;
+    }
 
     const isV3 = event.abi === V3_ABI;
-    const amounts = isV3 ? this.v3Amounts(event) : this.v2Amounts(event);
+    const amounts = isV4
+      ? this.v4DirectionalAmounts(event)
+      : isV3
+        ? this.v3Amounts(event)
+        : this.v2Amounts(event);
 
-    if (isV3 && event.args.sqrtPriceX96 !== undefined && event.args.sqrtPriceX96 !== null) {
+    if (isV4) {
+      // Post-swap state rides on every v4 Swap: price always; virtual reserves
+      // whenever the pool reports active liquidity (a custom-accounting hook
+      // can emit liquidity=0 — keep the last known reserves, price-only then).
+      const sqrtPriceX96 = String(event.args.sqrtPriceX96 ?? "0");
+      const reserves = v4VirtualReserves(
+        this.toBigInt(event.args.liquidity),
+        this.toBigInt(event.args.sqrtPriceX96),
+      );
+      if (reserves) {
+        this.keepLatestV4State(pair.address, {
+          sqrtPriceX96,
+          reserve0: reserves.reserve0.toString(),
+          reserve1: reserves.reserve1.toString(),
+          block: event.block,
+          logIndex: event.logIndex,
+          ts: event.ts,
+        });
+      } else if (sqrtPriceX96 !== "0") {
+        this.keepLatestSqrtPrice(pair.address, {
+          sqrtPriceX96,
+          block: event.block,
+          logIndex: event.logIndex,
+          ts: event.ts,
+        });
+      }
+    } else if (isV3 && event.args.sqrtPriceX96 !== undefined && event.args.sqrtPriceX96 !== null) {
       // Coalesced like the swaps below: dispatch delivers completion-ordered, so
       // per-event UPDATEs on a hot pool queued on one row lock and could land a
       // mid-block price last. Keep the chain-latest by (block, logIndex) and
@@ -139,7 +218,9 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         txHash: event.txHash,
         logIndex: event.logIndex,
         sender: String(event.args.sender ?? ""),
-        recipient: String(event.args.recipient ?? event.args.to ?? ""),
+        // V4 Swap has no recipient — the router lands in trader attribution
+        // via the sender fallback (tx.from resolution is a noted follow-up).
+        recipient: isV4 ? "" : String(event.args.recipient ?? event.args.to ?? ""),
         amount0In: amounts.amount0In,
         amount1In: amounts.amount1In,
         amount0Out: amounts.amount0Out,
@@ -169,6 +250,27 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         // the caller's retry still writes these pools' prices; rethrow so the
         // watermark never advances over a failed flush.
         for (const [address, p] of prices) this.keepLatestSqrtPrice(address, p);
+        throw err;
+      }
+    }
+
+    // V4 pool state (price + virtual reserves) — same contract as above.
+    if (this.pendingV4State.size > 0) {
+      const states = [...this.pendingV4State.entries()];
+      this.pendingV4State.clear();
+      try {
+        await mapWithConcurrency(states, FLUSH_CONCURRENCY, ([address, s]) =>
+          this.repos.pairs.updateV3State(
+            address,
+            s.sqrtPriceX96,
+            s.reserve0,
+            s.reserve1,
+            s.block,
+            s.ts,
+          ),
+        );
+      } catch (err) {
+        for (const [address, s] of states) this.keepLatestV4State(address, s);
         throw err;
       }
     }
@@ -237,6 +339,18 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     }
   }
 
+  /** Buffer a v4 pool's full state, keeping whichever is chain-latest. */
+  private keepLatestV4State(address: string, next: PendingV4State): void {
+    const prev = this.pendingV4State.get(address);
+    if (
+      !prev ||
+      next.block > prev.block ||
+      (next.block === prev.block && next.logIndex > prev.logIndex)
+    ) {
+      this.pendingV4State.set(address, next);
+    }
+  }
+
   private toArchive(pending: PendingSwap[]): ArchivedSwap[] {
     const out: ArchivedSwap[] = [];
     for (const { swap, baseIsToken0 } of pending) {
@@ -286,6 +400,18 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       amount0Out: a0 < 0n ? (-a0).toString() : "0",
       amount1In: a1 > 0n ? a1.toString() : "0",
       amount1Out: a1 < 0n ? (-a1).toString() : "0",
+    };
+  }
+
+  /** V4 amounts are the swapper's balance delta — the exact MIRROR of v3:
+   * negative = paid into the pool. v4Amounts (v4Identity) owns the flip. */
+  private v4DirectionalAmounts(event: DecodedEvent): Directional {
+    const q = v4Amounts(this.toBigInt(event.args.amount0), this.toBigInt(event.args.amount1));
+    return {
+      amount0In: q.amount0In.toString(),
+      amount1In: q.amount1In.toString(),
+      amount0Out: q.amount0Out.toString(),
+      amount1Out: q.amount1Out.toString(),
     };
   }
 

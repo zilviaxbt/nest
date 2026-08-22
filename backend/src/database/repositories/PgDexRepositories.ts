@@ -139,6 +139,7 @@ interface PairRow {
   version: string;
   sqrt_price_x96: string | null;
   fee_tier: number | null;
+  pool_id: string | null;
   last_block: number;
   last_ts: number;
 }
@@ -156,6 +157,7 @@ function toPair(r: PairRow): Pair {
     // pg returns INTEGER as a JS number, but a NULL still has to survive as null
     // rather than becoming 0 — a 0 tier would render as "0.00%".
     feeTier: r.fee_tier ?? null,
+    poolId: r.pool_id ?? null,
     lastBlock: r.last_block,
     lastTs: r.last_ts,
   };
@@ -357,13 +359,15 @@ class PgPairRepository {
 
   async upsert(p: Pair): Promise<void> {
     await this.exec.query(
-      `INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, last_block, last_ts)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      `INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, pool_id, last_block, last_ts)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
        ON CONFLICT (address) DO UPDATE SET
          token0 = EXCLUDED.token0, token1 = EXCLUDED.token1,
          factory = EXCLUDED.factory, version = EXCLUDED.version,
          -- Keep a tier we already know if a later write cannot supply one.
-         fee_tier = COALESCE(EXCLUDED.fee_tier, pairs.fee_tier)`,
+         fee_tier = COALESCE(EXCLUDED.fee_tier, pairs.fee_tier),
+         -- Same for the v4 PoolId — it never changes once known.
+         pool_id = COALESCE(EXCLUDED.pool_id, pairs.pool_id)`,
       [
         p.address.toLowerCase(),
         p.token0,
@@ -375,6 +379,7 @@ class PgPairRepository {
         p.version,
         p.sqrtPriceX96 ?? null,
         p.feeTier ?? null,
+        p.poolId ?? null,
         p.lastBlock,
         p.lastTs,
       ],

@@ -5,6 +5,7 @@ import { UNISWAP_V2_FACTORY_ABI } from "./uniswapV2Factory";
 import { UNISWAP_V2_PAIR_ABI } from "./uniswapV2Pair";
 import { UNISWAP_V3_FACTORY_ABI } from "./uniswapV3Factory";
 import { UNISWAP_V3_POOL_ABI } from "./uniswapV3Pool";
+import { UNISWAP_V4_POOL_MANAGER_ABI } from "./uniswapV4PoolManager";
 
 export {
   ERC20_ABI,
@@ -13,6 +14,7 @@ export {
   UNISWAP_V2_PAIR_ABI,
   UNISWAP_V3_FACTORY_ABI,
   UNISWAP_V3_POOL_ABI,
+  UNISWAP_V4_POOL_MANAGER_ABI,
 };
 
 /**

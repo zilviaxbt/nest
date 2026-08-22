@@ -1,6 +1,16 @@
 import type { IPairRepository, ITokenRepository } from "../interfaces";
-import type { DexConfig, Pair, Token } from "../types";
+import type { DexConfig, Pair, PairVersion, Token } from "../types";
 import { rawToNumber } from "../utils";
+
+/**
+ * Concentrated-liquidity families price via sqrtPriceX96 (Q64.96), not the
+ * reserve ratio. V4 shares v3's math exactly; its "reserves" are virtual
+ * (derived from L and sqrtP by the SwapIndexer), so the ratio is *close* at
+ * the current tick but sqrtPriceX96 is the truth — same reason as v3.
+ */
+function isConcentrated(version: PairVersion): boolean {
+  return version === "v3" || version === "v4";
+}
 
 /** Symbols we treat as ~$1 stablecoins when auto-detecting a USD reference. */
 const STABLE_SYMBOLS = new Set([
@@ -316,18 +326,19 @@ export class PriceService {
       if (depthNative < this.minLiquidityNative) continue;
 
       // Price of `token` denominated in `other`:
-      //  - V3: derived from sqrtPriceX96 (concentrated liquidity — the reserve
-      //    ratio is NOT the spot price).
+      //  - V3/V4: derived from sqrtPriceX96 (concentrated liquidity — the
+      //    reserve ratio is NOT the spot price; v4 shares v3's Q64.96 math).
       //  - V2: the constant-product reserve ratio.
-      const tokenInOther =
-        pair.version === "v3" ? await this.v3TokenInOther(pair, token) : otherReserve / tokenReserve;
+      const tokenInOther = isConcentrated(pair.version)
+        ? await this.v3TokenInOther(pair, token)
+        : otherReserve / tokenReserve;
       if (tokenInOther === null || !Number.isFinite(tokenInOther) || tokenInOther <= 0) continue;
 
       const price = tokenInOther * otherPriceNative;
       // Artifact guards — see the constants' doc comments. Skip the route, not
       // the token: a healthier pool later in the list can still price it.
       if (price > MAX_PLAUSIBLE_PRICE_NATIVE) continue;
-      if (pair.version === "v3" && tokenReserve * price > depthNative * V3_PRICE_RESERVE_SLACK) {
+      if (isConcentrated(pair.version) && tokenReserve * price > depthNative * V3_PRICE_RESERVE_SLACK) {
         continue;
       }
       if (depthNative > bestDepth) {
@@ -403,7 +414,7 @@ export class PriceService {
       if (wethReserve < MIN_DEPTH_NATIVE || stableReserve < DUST_RESERVE) continue;
 
       let ethUsd: number | null = null;
-      if (pair.version === "v3") {
+      if (isConcentrated(pair.version)) {
         const stablePerWeth = await this.v3TokenInOther(pair, this.wnative);
         if (stablePerWeth !== null) ethUsd = stablePerWeth;
       } else {
@@ -441,8 +452,9 @@ export class PriceService {
     const otherReserve = await this.reserveOf(pair, other);
     if (tokenReserve < DUST_RESERVE || otherReserve < DUST_RESERVE) return null;
 
-    const tokenInOther =
-      pair.version === "v3" ? await this.v3TokenInOther(pair, t) : otherReserve / tokenReserve;
+    const tokenInOther = isConcentrated(pair.version)
+      ? await this.v3TokenInOther(pair, t)
+      : otherReserve / tokenReserve;
     if (tokenInOther === null || !Number.isFinite(tokenInOther) || tokenInOther <= 0) return null;
 
     if (other === this.wnative) {

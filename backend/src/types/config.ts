@@ -209,6 +209,18 @@ export interface DexConfig {
   readonly v3RefreshIntervalMs: number;
   /** Max V3 pools (most-recently-active first) to refresh each cycle. */
   readonly v3RefreshMaxPools: number;
+  /**
+   * Uniswap-V4-style singleton PoolManager addresses (lowercased). Unlike
+   * v2/v3, EVERY v4 pool lives inside one of these contracts, keyed by
+   * PoolId — so this list is both the discovery source and the trust
+   * boundary: v4 handlers drop events from any other emitter (a v4 log
+   * carries no other proof it belongs to a real pool). Empty = the entire
+   * v4 subsystem is not constructed (the dark-deploy default).
+   */
+  readonly v4PoolManagers: string[];
+  /** Kill switch: true disables v4 ingestion without unsetting the
+   * documented manager address (precedent: LAUNCHPAD_SYNTH_DISABLED). */
+  readonly v4Disabled: boolean;
   /** Wrapped native token (WETH) address — the primary pricing base. */
   readonly wrappedNative: string;
   /**

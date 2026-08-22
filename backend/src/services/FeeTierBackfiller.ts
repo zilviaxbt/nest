@@ -83,8 +83,10 @@ export class FeeTierBackfiller implements ILifecycle {
       return;
     }
 
-    // Free half first: every V2 pair is 0.30% by construction.
-    const v2 = missing.filter((p) => p.version !== "v3");
+    // Free half first: every V2 pair is 0.30% by construction. V4 is excluded
+    // BOTH ways: a null-tier v4 row means the dynamic-fee flag (stamping 3000
+    // would be a lie), and its synthetic address answers no fee() call either.
+    const v2 = missing.filter((p) => p.version !== "v3" && p.version !== "v4");
     for (const pair of v2) {
       if (!this.running) return;
       await this.pairs.upsert({ ...pair, feeTier: V2_FEE_TIER });

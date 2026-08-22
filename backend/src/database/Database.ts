@@ -82,6 +82,7 @@ export class Database {
         version        TEXT NOT NULL DEFAULT 'v2',
         sqrt_price_x96 TEXT,
         fee_tier       INTEGER,
+        pool_id        TEXT,
         last_block     INTEGER NOT NULL DEFAULT 0,
         last_ts        INTEGER NOT NULL DEFAULT 0
       );
@@ -699,6 +700,7 @@ export class Database {
     // Nullable on purpose: existing rows have no fee tier and backfilling one would
     // mean an RPC read per pair. They fill in as each pool is next touched.
     this.addColumnIfMissing("pairs", "fee_tier", "INTEGER");
+    this.addColumnIfMissing("pairs", "pool_id", "TEXT");
     this.addColumnIfMissing("metrics_history", "swap_attempts_per_min", "REAL NOT NULL DEFAULT 0");
     this.addColumnIfMissing("metrics_history", "swap_failures_per_min", "REAL NOT NULL DEFAULT 0");
     this.addColumnIfMissing("metrics_history", "swap_rate_limited_per_min", "REAL NOT NULL DEFAULT 0");

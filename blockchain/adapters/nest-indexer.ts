@@ -35,7 +35,7 @@ interface NestPair {
   address: string;
   factory: string;
   createdBlock: number;
-  version?: "v2" | "v3";
+  version?: "v2" | "v3" | "v4";
   base: NestToken;
   quote: NestToken;
   reserveBase: number;
@@ -60,6 +60,16 @@ const RH_V3_FACTORY = "0x1f7d7550b1b028f7571e69a784071f0205fd2efa";
 function pairVersion(p: NestPair): "v2" | "v3" {
   if (p.version === "v3" || p.version === "v2") return p.version;
   return p.factory?.toLowerCase() === RH_V3_FACTORY ? "v3" : "v2";
+}
+
+/**
+ * V4 pools live in a singleton PoolManager behind SYNTHETIC pair addresses —
+ * there is no pool contract to read reserves from or mint LP against, so
+ * they must never reach the DeFi LP surface. Trading them happens through
+ * the pair pages/swap routing, not here.
+ */
+function isV4Pair(p: NestPair): boolean {
+  return p.version === "v4";
 }
 
 /**
@@ -741,7 +751,10 @@ export class NestIndexer implements IndexerPort {
     const data = await this.getJson<NestPair[]>(`/pairs?sort=liquidity&limit=50`);
     if (!data?.length) {
       const pools = await this.fetchPools({ limit: 50, order: "liquidity" });
-      return pools.map((p) => {
+      // Same v4 exclusion as the preferred path below — the string-shaped
+      // fallback would otherwise bucket v4 as "v2" and offer LP actions
+      // against a synthetic address.
+      return pools.filter((p) => String(p.pool_version).toLowerCase() !== "v4").map((p) => {
         const tvl = Number(p.tvl_usd) || 0;
         const volume24h = Number(p.volume_24h_usd) || 0;
         const fee = p.fee ?? null;
@@ -772,7 +785,7 @@ export class NestIndexer implements IndexerPort {
       });
     }
 
-    return data.map((p) => {
+    return data.filter((p) => !isV4Pair(p)).map((p) => {
       const version = pairVersion(p);
       const fee = p.feeTier ?? null;
       const tvl = Number(p.liquidityUsd) || 0;

@@ -200,12 +200,19 @@ export class PairService {
     );
   }
 
-  /** Collect pair contract addresses from a batch that may need resolution. */
+  /**
+   * Collect pair contract addresses from a batch that may need resolution.
+   * V4 PoolManager events are excluded by ABI: their contract is the singleton
+   * manager, not a pool — feeding it into ensureMany would eth_call token0()
+   * on a contract that has none and burn the transient-retry budget on a
+   * "failure" that is really a routing error.
+   */
   public static pairContractsFromEvents(
-    events: ReadonlyArray<{ event: string; contract: string }>,
+    events: ReadonlyArray<{ event: string; contract: string; abi?: string }>,
   ): string[] {
     const out: string[] = [];
     for (const e of events) {
+      if (e.abi === "UniswapV4PoolManager") continue;
       if (PAIR_TOUCH_EVENTS.has(e.event)) out.push(e.contract);
     }
     return out;
@@ -224,15 +231,94 @@ export class PairService {
       txHash: string;
       block: number;
       ts: number;
+      abi?: string;
     }>,
   ): Map<string, PairDiscoveryContext> {
     const out = new Map<string, PairDiscoveryContext>();
     for (const e of events) {
+      if (e.abi === "UniswapV4PoolManager") continue;
       if (!PAIR_TOUCH_EVENTS.has(e.event)) continue;
       const key = e.contract.toLowerCase();
       if (!out.has(key)) out.set(key, { txHash: e.txHash, block: e.block, ts: e.ts });
     }
     return out;
+  }
+
+  /**
+   * Cache/DB-only lookup — NEVER falls through to a chain fetch. The v4 swap
+   * path uses this: a v4 pool's synthetic address has no contract behind it,
+   * so `ensure`'s lazy resolution would eth_call a nonexistent address and
+   * grind the transient-retry loop. A miss here means the Initialize hasn't
+   * been ingested yet (heals via the V4InitializeBackfiller), not "unknown
+   * contract".
+   */
+  public async getKnown(address: string): Promise<Pair | undefined> {
+    const key = address.toLowerCase();
+    const cached = this.cache.get(key);
+    if (cached) return cached.pair;
+    const row = await this.pairs.get(key);
+    if (row) this.remember(row);
+    return row;
+  }
+
+  /**
+   * Insert a v4 pool from its PoolManager `Initialize` event. The pair row's
+   * address is SYNTHETIC (first 20 bytes of the PoolId) and `factory` holds
+   * the pool's HOOKS address — the v4 analogue of "what created/governs this
+   * pool", which is what launchpad attribution keys on (a shared PoolManager
+   * would attribute every v4 pool to whichever pad listed it first).
+   */
+  public async createFromV4Initialize(args: {
+    poolId: string;
+    /** Pre-normalized (native → wrapped) lowercased currencies. */
+    token0: string;
+    token1: string;
+    hooks: string;
+    /** Null when the dynamic-fee flag was set. */
+    feeTier: number | null;
+    sqrtPriceX96: string;
+    block: number;
+    ts: number;
+    ctx: PairDiscoveryContext;
+  }): Promise<Pair> {
+    const poolId = args.poolId.toLowerCase();
+    const key = poolId.slice(0, 42); // "0x" + first 20 bytes
+    const existing = this.cache.get(key)?.pair ?? (await this.pairs.get(key));
+    if (existing && existing.poolId && existing.poolId !== poolId) {
+      // 160-bit prefix collision odds are astronomical; refusing beats
+      // silently splicing two pools' histories together.
+      this.logger.error("v4 synthetic-address collision — refusing overwrite", {
+        address: key,
+        existingPoolId: existing.poolId,
+        newPoolId: poolId,
+      });
+      return existing;
+    }
+    const isNew = !existing;
+    await Promise.all([
+      this.tokenMetadata.ensure(args.token0, args.block),
+      this.tokenMetadata.ensure(args.token1, args.block),
+    ]);
+    const pair: Pair = {
+      address: key,
+      token0: args.token0,
+      token1: args.token1,
+      factory: args.hooks.toLowerCase(),
+      createdBlock: args.block,
+      reserve0: existing?.reserve0 ?? "0",
+      reserve1: existing?.reserve1 ?? "0",
+      version: "v4",
+      sqrtPriceX96: args.sqrtPriceX96,
+      feeTier: args.feeTier,
+      poolId,
+      lastBlock: existing?.lastBlock ?? 0,
+      lastTs: args.ts,
+    };
+    await this.pairs.upsert(pair);
+    this.remember(pair);
+    if (isNew) this.notifyNewPair(pair, args.ctx);
+    this.logger.debug("v4 pool initialized", { address: key, poolId });
+    return pair;
   }
 
   /** Insert a pair discovered from a PairCreated event (composition already known). */

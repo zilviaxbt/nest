@@ -29,6 +29,8 @@ function makeService(repos: IRepositories): AnalyticsService {
     v3Factories: [],
     v3RefreshIntervalMs: 0,
     v3RefreshMaxPools: 0,
+    v4PoolManagers: [],
+    v4Disabled: false,
     wrappedNative: WETH,
     stablecoins: [],
     minLiquidityNative: 0,

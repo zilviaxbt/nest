@@ -131,8 +131,10 @@ export interface PairDTO {
   address: string;
   factory: string;
   createdBlock: number;
-  /** AMM family — v2 constant-product or v3 concentrated liquidity. */
-  version: "v2" | "v3";
+  /** AMM family — v2 constant-product, v3 concentrated, or v4 singleton
+   * (v4 addresses are SYNTHETIC PoolId prefixes: no contract behind them, so
+   * frontends must never offer add-liquidity/contract calls against them). */
+  version: "v2" | "v3" | "v4";
   /**
    * Swap fee in hundredths of a basis point (500 = 0.05%, 3000 = 0.30%,
    * 10000 = 1%). 3000 for every v2 pair; read from the pool for v3, where two
@@ -586,7 +588,7 @@ export class AnalyticsService {
       address: pair.address,
       factory: pair.factory,
       createdBlock: pair.createdBlock,
-      version: pair.version === "v3" ? "v3" : "v2",
+      version: pair.version === "v3" ? "v3" : pair.version === "v4" ? "v4" : "v2",
       feeTier: pair.feeTier ?? null,
       base: baseDto,
       quote: quoteDto,

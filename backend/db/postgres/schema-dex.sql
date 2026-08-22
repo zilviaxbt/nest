@@ -58,12 +58,16 @@ CREATE TABLE IF NOT EXISTS pairs (
   -- Hundredths of a basis point (3000 = 0.30%). Nullable: rows written before this
   -- column existed have no tier, and backfilling would cost an RPC read per pair.
   fee_tier        INTEGER,
+  -- V4 only: full 32-byte PoolId (address holds its 20-byte prefix). NULL for v2/v3.
+  pool_id         TEXT,
   last_block      BIGINT NOT NULL DEFAULT 0,
   last_ts         BIGINT NOT NULL DEFAULT 0
 );
 -- Applied separately so an existing deployment picks the column up on boot; the
 -- CREATE TABLE above only runs on a fresh database.
 ALTER TABLE pairs ADD COLUMN IF NOT EXISTS fee_tier INTEGER;
+-- V4 singleton pools: full 32-byte PoolId behind the synthetic 20-byte address.
+ALTER TABLE pairs ADD COLUMN IF NOT EXISTS pool_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_pairs_token0 ON pairs(token0);
 CREATE INDEX IF NOT EXISTS idx_pairs_token1 ON pairs(token1);
 
