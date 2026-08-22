@@ -17,7 +17,6 @@ import { encodePoolNameForUrl } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import {
   EM_DASH,
-  formatTimeAgo,
   formatUsdCompact,
   toFiniteNumber,
 } from "@/lib/format";
@@ -33,12 +32,9 @@ import {
   isLaunchLive,
   launchAssetId,
   launchCreatedMs,
-  launchDisplayName,
-  launchHref,
-  launchImageUrl,
-  launchPriceUsd,
-  launchVolume24hUsd,
 } from "@/components/launches/launch-helpers";
+import { launchToFanPair } from "@/components/launches/launch-fan";
+import { padChipForLaunch } from "@/components/launches/launchpad-registry";
 
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
@@ -372,43 +368,6 @@ export default function TrendingClient() {
     };
   }, [images, priceChanges]);
 
-  const launchToFan = useMemo(() => {
-    return (l: Launch, i: number, stat: "graduation" | "age"): FanPair => {
-      const id = launchAssetId(l);
-      const prog = graduationProgress(l);
-      const createdMs = launchCreatedMs(l);
-      return {
-        key: `${id ?? "launch"}-${i}`,
-        href: launchHref(l),
-        symbol: launchDisplayName(l).replace(/^\$/, ""),
-        quote: "",
-        image:
-          launchImageUrl(l) ?? (id ? (launchImages[id]?.image ?? null) : null),
-        volume24h: launchVolume24hUsd(l) ?? 0,
-        change24h: null,
-        priceUsd:
-          launchPriceUsd(l) ?? (id ? (launchImages[id]?.price_usd ?? null) : null),
-        stat:
-          stat === "graduation"
-            ? {
-                label: "Graduated",
-                text: prog != null ? `${Math.round(prog)}%` : EM_DASH,
-              }
-            : {
-                label: "Launched",
-                text:
-                  createdMs > 0
-                    ? formatTimeAgo(createdMs, {
-                        minUnit: "m",
-                        maxUnit: "mo",
-                        nowLabel: "now",
-                      })
-                    : EM_DASH,
-              },
-      };
-    };
-  }, [launchImages]);
-
   /* ─── The five fans ─── */
 
   const trendingFan = useMemo<FanPair[]>(() => {
@@ -431,13 +390,26 @@ export default function TrendingClient() {
   }, [matchMap, fillerPools, poolToFan, images, priceChanges]);
 
   const graduatingFan = useMemo<FanPair[]>(
-    () => hotLaunches.slice(0, FAN_SIZE).map((l, i) => launchToFan(l, i, "graduation")),
-    [hotLaunches, launchToFan]
+    () =>
+      hotLaunches
+        .slice(0, FAN_SIZE)
+        .map((l, i) =>
+          launchToFanPair(l, i, launchImages, "graduation", {
+            pad: padChipForLaunch(l),
+          }),
+        ),
+    [hotLaunches, launchImages]
   );
 
   const freshFan = useMemo<FanPair[]>(
-    () => freshLaunches.map((l, i) => launchToFan(l, i, "age")),
-    [freshLaunches, launchToFan]
+    () =>
+      freshLaunches.map((l, i) =>
+        launchToFanPair(l, i, launchImages, "age", {
+          pad: padChipForLaunch(l),
+          withStatus: true,
+        }),
+      ),
+    [freshLaunches, launchImages]
   );
 
   const liquidityFan = useMemo<FanPair[]>(

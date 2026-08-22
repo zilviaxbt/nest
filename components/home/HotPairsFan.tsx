@@ -50,6 +50,13 @@ export interface FanPair {
   /** Overrides the default "Vol 24h" stat in the card's foot (e.g. Mkt Cap
    * on the gainers/losers surfaces). */
   stat?: { label: string; text: string };
+  /** Provenance line under the symbol when there is no quote (launch cards:
+   * the launchpad chip the old card grid carried). */
+  chip?: { text: string; dead?: boolean };
+  /** Status pill in the foot's right slot when there is no quote (launch
+   * cards: Live/Graduated — `tone` is the full status class string from
+   * launch-helpers' statusTone). */
+  badge?: { text: string; tone: string };
 }
 
 /* Geometry: started from the reference's measurements (225x391 focus card,
@@ -211,12 +218,15 @@ export function HotPairsFan({
     return () => clearTimeout(id);
   }, [focus, target, count]);
 
+  // Clamp BOTH indices when the list shrinks (pad filters resize the fan
+  // in place). An out-of-range target alone left the walker chasing a slot
+  // that no longer exists — stepping forever at WALK_MS (review finding,
+  // 2026-08-22).
   useEffect(() => {
-    if (focus >= count && count > 0) {
-      setFocus(0);
-      setTarget(0);
-    }
-  }, [focus, count]);
+    if (count <= 0) return;
+    if (focus >= count) setFocus(0);
+    if (target >= count) setTarget(0);
+  }, [focus, target, count]);
 
   useEffect(() => () => {
     if (hoverTimer.current) clearTimeout(hoverTimer.current);
@@ -331,9 +341,19 @@ export function HotPairsFan({
                 <span className="block truncate text-[13px] font-bold leading-tight text-foreground">
                   ${pair.symbol}
                 </span>
-                <span className="block truncate font-mono text-[8px] text-muted-foreground">
-                  /{pair.quote}
-                </span>
+                {pair.quote ? (
+                  <span className="block truncate font-mono text-[8px] text-muted-foreground">
+                    /{pair.quote}
+                  </span>
+                ) : pair.chip ? (
+                  <span
+                    className={`block truncate font-mono text-[8px] uppercase tracking-[0.08em] ${
+                      pair.chip.dead ? "text-muted-foreground/40" : "text-muted-foreground"
+                    }`}
+                  >
+                    {pair.chip.text}
+                  </span>
+                ) : null}
               </span>
               <span className="shrink-0 text-right">
                 <span className="num block text-[12px] font-semibold leading-tight text-foreground">
@@ -376,6 +396,12 @@ export function HotPairsFan({
               {pair.quote ? (
                 <span className="font-mono text-[7px] uppercase tracking-wider text-muted-foreground/60">
                   {pair.quote} pool
+                </span>
+              ) : pair.badge ? (
+                <span
+                  className={`rounded-full px-1.5 py-px text-[8px] font-semibold ${pair.badge.tone}`}
+                >
+                  {pair.badge.text}
                 </span>
               ) : null}
             </div>

@@ -203,9 +203,11 @@ export default function GainersLosersClient() {
     // em dashes, never skeletons.
     return (
       <div className="space-y-6">
+        {/* Both fans stack below xl on the loaded page too — occupy both
+            slots at the fan's real height or the tables jump on load. */}
         <div className="grid gap-4 xl:grid-cols-2">
-          <div className="skeleton h-[300px] rounded-lg" />
-          <div className="skeleton hidden h-[300px] rounded-lg xl:block" />
+          <div className="skeleton h-[400px] rounded-lg" />
+          <div className="skeleton h-[400px] rounded-lg" />
         </div>
         <div className="grid gap-4 xl:grid-cols-2">
           {Array.from({ length: 2 }).map((_, c) => (

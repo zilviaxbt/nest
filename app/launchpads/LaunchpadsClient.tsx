@@ -3,14 +3,16 @@
 /**
  * Launchpads — Wave 1 MARKETS CORE surface (docs/AURORA.md), reorganized for
  * the multi-pad era. Section stack: header row (terminal-title + pad filter
- * chips from /api/launchpad-status), per-pad overview StatCards, "Hottest"
- * card grid (labeled sort), "Newest" horizontal strip, "All launches" table
- * (screener-table organism + PAD column + pagination).
+ * chips from /api/launchpad-status), per-pad overview StatCards, "Hottest" +
+ * "Newest" fan carousels side by side (the HotPairsFan organism, owner
+ * request 2026-08-22 — sort labels stay so the ranking is honest), "All
+ * launches" table (screener-table organism + PAD column + pagination).
  *
  * Everything registry-driven degrades gracefully: when /api/launchpad-status
  * returns nothing recognizable the page renders today's single-list shapes —
- * no hardcoded pad names, no hardcoded external links. Card + table organs
- * live in components/launches (shared with home + trending).
+ * no hardcoded pad names, no hardcoded external links. Table organs live in
+ * components/launches (shared with home + trending); the fans read the same
+ * pad filter as everything else.
  */
 
 import { useEffect, useState, useMemo, useCallback } from "react";
@@ -21,11 +23,12 @@ import { isTokenNameTrending } from "@/lib/trending";
 import { EM_DASH, formatUsdCompact, toFiniteNumber } from "@/lib/format";
 import {
   GradientBar,
-  LaunchCard,
   LaunchpadChip,
   StatCard,
   TokenImg,
 } from "@/components/launches/LaunchCard";
+import { HotPairsFan } from "@/components/home/HotPairsFan";
+import { launchToFanPair } from "@/components/launches/launch-fan";
 import {
   formatEth,
   graduationProgress,
@@ -264,10 +267,16 @@ export function LaunchpadsClient() {
   if (loading) {
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+        <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="skeleton aspect-square rounded-lg" />
+            <div key={i} className="skeleton h-[41px] rounded-lg" />
           ))}
+        </div>
+        {/* Both fans stack below xl on the loaded page too — the skeleton
+            must occupy both slots or the table jumps a full fan height. */}
+        <div className="grid gap-4 xl:grid-cols-2">
+          <div className="skeleton h-[400px] rounded-lg" />
+          <div className="skeleton h-[400px] rounded-lg" />
         </div>
         <div className="space-y-1">
           {Array.from({ length: 8 }).map((_, i) => (
@@ -428,50 +437,51 @@ export function LaunchpadsClient() {
         </section>
       ) : (
         <>
-          {/* ─── Hottest — card grid, sort labeled ─── */}
-          {hottest.list.length > 0 && (
-            <section>
-              <div className="mb-2 flex items-center justify-between">
-                <div className="flex items-center gap-2">
+          {/* ─── Hottest + Newest — fan carousels, sorts still labeled ─── */}
+          <div className="grid gap-4 xl:grid-cols-2">
+            {hottest.list.length > 0 && (
+              <section className="min-w-0">
+                <div className="mb-2 flex items-center gap-2">
                   <h2 className="terminal-title text-foreground">Hottest</h2>
                   <span className="text-[9px] text-muted-foreground/40">{hottest.sortLabel}</span>
                 </div>
-              </div>
-              <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8">
-                {hottest.list.slice(0, 16).map((launch, i) => (
-                  <LaunchCard
-                    key={launchAssetId(launch) ?? i}
-                    launch={launch}
-                    images={images}
-                    rank={i + 1}
-                    pad={padChipForLaunch(launch, pads)}
-                  />
-                ))}
-              </div>
-            </section>
-          )}
+                <HotPairsFan
+                  pairs={hottest.list
+                    .slice(0, 12)
+                    .map((l, i) =>
+                      launchToFanPair(
+                        l,
+                        i,
+                        images,
+                        hottest.sortLabel.startsWith("by 24h") ? "volume" : "liquidity",
+                        { pad: padChipForLaunch(l, pads) },
+                      ),
+                    )}
+                  ariaLabel="Hottest launches fan — arrow keys browse, Enter opens the focused launch"
+                />
+              </section>
+            )}
 
-          {/* ─── Newest — single row, horizontal scroll ─── */}
-          <section>
-            <div className="mb-2 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <h2 className="terminal-title text-foreground">Newest</h2>
-                <span className="text-[9px] text-muted-foreground/40">Recently created</span>
-              </div>
-            </div>
-            <div className="scrollbar-none flex gap-2 overflow-x-auto pb-2">
-              {recentLaunches.slice(0, 16).map((launch, i) => (
-                <div key={launchAssetId(launch) ?? i} className="w-[120px] flex-shrink-0 sm:w-[130px]">
-                  <LaunchCard
-                    launch={launch}
-                    images={images}
-                    rank={i + 1}
-                    pad={padChipForLaunch(launch, pads)}
-                  />
+            {recentLaunches.length > 0 && (
+              <section className="min-w-0">
+                <div className="mb-2 flex items-center gap-2">
+                  <h2 className="terminal-title text-foreground">Newest</h2>
+                  <span className="text-[9px] text-muted-foreground/40">Recently created</span>
                 </div>
-              ))}
-            </div>
-          </section>
+                <HotPairsFan
+                  pairs={recentLaunches
+                    .slice(0, 12)
+                    .map((l, i) =>
+                      launchToFanPair(l, i, images, "age", {
+                        pad: padChipForLaunch(l, pads),
+                        withStatus: true,
+                      }),
+                    )}
+                  ariaLabel="Newest launches fan — arrow keys browse, Enter opens the focused launch"
+                />
+              </section>
+            )}
+          </div>
 
           {/* ─── Full data table — inherits the reference organism grammar ─── */}
           <section>
