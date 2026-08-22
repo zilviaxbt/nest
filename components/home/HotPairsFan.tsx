@@ -15,7 +15,9 @@
  *
  * Focus auto-advances every few seconds; hovering ANY card pulls it into the
  * center (rotating the whole fan's states) and holds the cycle; leaving the
- * stage resumes it; hidden tabs pause it. Cards stay real links.
+ * stage resumes it; hidden tabs and off-screen fans pause it. Each mount
+ * starts on its own random phase so surfaces that stack several fans
+ * (trending) don't advance in lockstep. Cards stay real links.
  *
  * MOTION-LAW EXCEPTION (deliberate, owner-directed): this organism uses
  * transforms and a gold focus halo — both otherwise outside the Aurora
@@ -77,7 +79,45 @@ interface FanGeom {
 const FULL: FanGeom = { cardW: 196, cardH: 324, pitch: 88, lift: 20, topPad: 20 + 44 };
 const COMPACT: FanGeom = { cardW: 150, cardH: 252, pitch: 62, lift: 14, topPad: 14 + 36 };
 
-export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
+/** Card image window: stored URL when it actually loads, letter-avatar
+ * market object otherwise — a dead CDN link must degrade the same way as no
+ * logo at all, never a broken-image square. */
+function FanCardImage({ image, symbol }: { image: string | null; symbol: string }) {
+  const [err, setErr] = useState(false);
+  if (image && !err) {
+    return (
+      <Image
+        src={image}
+        alt=""
+        fill
+        unoptimized
+        sizes="220px"
+        className="object-cover"
+        onError={() => setErr(true)}
+      />
+    );
+  }
+  return (
+    <div
+      className="absolute inset-0 flex items-center justify-center bg-token-accent/15"
+      style={{ "--token-accent": tokenAccentTriple(symbol) } as CSSProperties}
+    >
+      <span className="text-token-accent text-3xl font-bold">
+        {tokenAvatarLetter(symbol)}
+      </span>
+    </div>
+  );
+}
+
+export function HotPairsFan({
+  pairs,
+  ariaLabel,
+}: {
+  pairs: FanPair[];
+  /** Surface-specific carousel label — screener's default kept for callers
+   * that predate the prop. */
+  ariaLabel?: string;
+}) {
   const router = useRouter();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [geom, setGeom] = useState<FanGeom>(FULL);
@@ -88,6 +128,11 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
    * transition read as aggressive; a stepped walk reads as a wheel). */
   const [target, setTarget] = useState(0);
   const [held, setHeld] = useState(false);
+  /** Off-screen fans hold still — no point paying for motion nobody sees. */
+  const [inView, setInView] = useState(true);
+  /** One random offset per mount, consumed by the timer's FIRST arm only, so
+   * sibling fans on the same page drift apart instead of moving as a bloc. */
+  const phaseRef = useRef(Math.random() * ADVANCE_MS);
   /** Mirror for event handlers that must read the CURRENT focus (zone click). */
   const focusRef = useRef(0);
   focusRef.current = focus;
@@ -120,12 +165,35 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
   const shown = pairs.slice(0, count);
 
   useEffect(() => {
-    if (count <= 1) return;
-    const id = setInterval(() => {
-      if (!held && !document.hidden) setTarget((t) => (t + 1) % count);
-    }, ADVANCE_MS);
-    return () => clearInterval(id);
-  }, [count, held]);
+    const el = stageRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      ([entry]) => setInView(entry.isIntersecting),
+      { threshold: 0.15 }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (count <= 1 || !inView) return;
+    let iv: ReturnType<typeof setInterval> | null = null;
+    const to = setTimeout(() => {
+      // Consume the phase only when it actually ELAPSES. This effect re-arms
+      // on the post-mount measure (sideCount correction changes `count`) and
+      // on held/inView flips — consuming at arm time meant the first doomed
+      // arm swallowed the phase and every fan restarted at 0, back in
+      // lockstep (review finding, 2026-08-22).
+      phaseRef.current = 0;
+      iv = setInterval(() => {
+        if (!held && !document.hidden) setTarget((t) => (t + 1) % count);
+      }, ADVANCE_MS);
+    }, phaseRef.current);
+    return () => {
+      clearTimeout(to);
+      if (iv) clearInterval(iv);
+    };
+  }, [count, held, inView]);
 
   // The walker: one step toward the target every WALK_MS, along the ring's
   // short way — the fan rotates through positions instead of teleporting.
@@ -161,7 +229,10 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
       ref={stageRef}
       role="region"
       aria-roledescription="carousel"
-      aria-label="Hottest pairs fan — arrow keys browse, Enter opens the focused pair"
+      aria-label={
+        ariaLabel ??
+        "Hottest pairs fan — arrow keys browse, Enter opens the focused pair"
+      }
       tabIndex={0}
       className="relative w-full select-none overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       style={{
@@ -288,25 +359,7 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
                 reference's trading-card framing (not full-bleed). */}
             <div className="p-2">
               <div className="relative aspect-square w-full overflow-hidden rounded-lg border border-border/60 bg-background/40">
-                {pair.image ? (
-                  <Image
-                    src={pair.image}
-                    alt=""
-                    fill
-                    unoptimized
-                    sizes="220px"
-                    className="object-cover"
-                  />
-                ) : (
-                  <div
-                    className="absolute inset-0 flex items-center justify-center bg-token-accent/15"
-                    style={{ "--token-accent": tokenAccentTriple(pair.symbol) } as CSSProperties}
-                  >
-                    <span className="text-token-accent text-3xl font-bold">
-                      {tokenAvatarLetter(pair.symbol)}
-                    </span>
-                  </div>
-                )}
+                <FanCardImage image={pair.image} symbol={pair.symbol} />
               </div>
             </div>
 
