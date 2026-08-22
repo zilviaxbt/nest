@@ -29,15 +29,34 @@ export function getLiveTradesLastFetch(): number | null {
   return lastFetchMs;
 }
 
+// Raw body of the last accepted payload. A quiet market re-serves the same 50
+// trades every 15s; re-rendering every subscriber (TapeStrip, PairTable, the
+// widgets) for a byte-identical list is pure waste — same change-guard
+// convention as token-image-cache / price-change-cache.
+let lastPayloadText: string | null = null;
+
 async function fetchLiveTradesOnce(): Promise<LiveTrade[]> {
   if (inflight) return inflight;
 
   inflight = fetch(`/api/live-trades?limit=${LIMIT}`)
     .then(async (r) => {
       if (!r.ok) return cached;
-      const data = await r.json();
+      const text = await r.text();
+      if (text === lastPayloadText) {
+        // Unchanged payload: stamp feed freshness (the Tape's FEED tick reads
+        // it off the module var) but keep the array identity and skip notify.
+        lastFetchMs = Date.now();
+        return cached;
+      }
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
       if (!Array.isArray(data)) return cached;
       lastFetchMs = Date.now();
+      lastPayloadText = text;
       cached = data as LiveTrade[];
       notify();
       return cached;

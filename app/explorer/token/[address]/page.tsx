@@ -15,9 +15,20 @@ import { Tabs } from "@/components/explorer/ui/Tabs";
 import { NftTransferTable, TransferTable } from "@/components/explorer/tables";
 import { TokenHolders } from "@/components/explorer/TokenHolders";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
-import { BubbleMapPanel } from "@/components/explorer/graph/BubbleMapPanel";
+import nextDynamic from "next/dynamic";
 
 export const dynamic = "force-dynamic";
+
+// React Flow (~100KB gz plus its stylesheet) stays out of the route's initial
+// JS: the bubble-map chunk loads only when the tab actually renders — the same
+// lazy-load treatment the pair page gives this exact panel
+// (app/pair/[pairAddress]/PairDetailClient.tsx). Aliased import because the
+// segment config above already owns the name `dynamic`.
+const BubbleMapPanel = nextDynamic(
+  () =>
+    import("@/components/explorer/graph/BubbleMapPanel").then((m) => m.BubbleMapPanel),
+  { loading: () => <div className="skeleton h-[460px] w-full rounded-lg" /> },
+);
 
 const ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
 // Legacy bare block number OR the composite "block:logIndex" nextCursor.

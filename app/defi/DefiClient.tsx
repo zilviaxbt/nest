@@ -303,9 +303,21 @@ export function DefiClient() {
       setPositions([]);
       return;
     }
+    // fetchV3Positions is a multi-second sequence of on-chain reads, so a
+    // wallet switch (or disconnect) can outrun it — the cancelled flag keeps
+    // the previous wallet's positions from landing under the new one. Same
+    // guard as LiquidityWidget's copy of this call.
+    let cancelled = false;
     fetchV3Positions(address as Address)
-      .then(setPositions)
-      .catch(() => setPositions([]));
+      .then((rows) => {
+        if (!cancelled) setPositions(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setPositions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [address, isConnected]);
 
   // Aggregate tokens from Nest-indexed LP pools

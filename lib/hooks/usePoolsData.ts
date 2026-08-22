@@ -15,6 +15,12 @@ let cachedPools: Pool[] | null = null;
 let cacheTimestamp = 0;
 let inflight: Promise<Pool[]> | null = null;
 let lastError: string | null = null;
+// Raw body of the last accepted fetch. When a refresh returns byte-identical
+// pools (quiet market), we keep the array identity and skip the subscriber
+// fan-out — same change-guard convention as token-image-cache /
+// price-change-cache. Reset whenever a seed replaces cachedPools, so the
+// guard never compares against a payload that is no longer what we hold.
+let lastPayloadText: string | null = null;
 
 const CACHE_TTL_MS = 30_000; // 30s — matches server-side cache TTL
 
@@ -104,6 +110,7 @@ export function seedPoolsData(pools: Pool[], opts?: { notifyListeners?: boolean 
   cachedPools = pools;
   cacheTimestamp = Date.now();
   lastError = null;
+  lastPayloadText = null;
   if (shouldNotify) notify();
 }
 
@@ -134,12 +141,29 @@ async function fetchPoolsOnce(limit: number): Promise<Pool[]> {
       // Never cache a failure as an empty list — callers must be able to tell a
       // 429/5xx apart from a genuinely empty screener.
       if (!r.ok) throw new Error(`/api/pools failed (${r.status})`);
-      const data = await r.json();
+      const text = await r.text();
+      if (cachedPools && text === lastPayloadText) {
+        // Unchanged payload: refresh the TTL stamp (data-age chrome counts
+        // from it) and the enrichment caches' freshness stamps, but keep the
+        // array identity and skip the subscriber fan-out — hydration's own
+        // change guards stay silent on identical values.
+        cacheTimestamp = Date.now();
+        lastError = null;
+        hydrateFromPools(cachedPools);
+        return cachedPools;
+      }
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
       if (!Array.isArray(data)) throw new Error("/api/pools returned an unexpected payload");
       const pools = data as Pool[];
       cachedPools = pools;
       cacheTimestamp = Date.now();
       lastError = null;
+      lastPayloadText = text;
       hydrateFromPools(pools);
       notify();
       return pools;

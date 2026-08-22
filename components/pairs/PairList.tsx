@@ -98,6 +98,11 @@ export function PairList({
     const silent = deliveredKey.current === paramsKey;
     if (!silent) setLoading(true);
     setError(null);
+    // A view/params switch doesn't abort the in-flight request, so a slow
+    // reply for the previous params could land last and overwrite the current
+    // view's rows (and stamp deliveredKey with the old key). The stale flag —
+    // flipped by the effect cleanup — turns a superseded reply into a no-op.
+    let stale = false;
     const params = new URLSearchParams();
     params.set("limit", String(limit));
     params.set("view", viewMode);
@@ -112,6 +117,7 @@ export function PairList({
         return Array.isArray(data) ? data : [];
       })
       .then((rows) => {
+        if (stale) return;
         markPairListFetched();
         deliveredKey.current = paramsKey;
         setPools(rows);
@@ -119,11 +125,14 @@ export function PairList({
       .catch((e) => {
         // A background refresh hiccup must not flip a populated list into an
         // error state — the data-age tick already reports the growing age.
-        if (!silent) setError(e instanceof Error ? e.message : "Failed to load");
+        if (!stale && !silent) setError(e instanceof Error ? e.message : "Failed to load");
       })
       .finally(() => {
-        if (!silent) setLoading(false);
+        if (!stale && !silent) setLoading(false);
       });
+    return () => {
+      stale = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paramsKey, refreshTick, useExternal, externalPools, externalLoading, externalError]);
 

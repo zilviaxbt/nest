@@ -14,12 +14,25 @@ import { AddressChip } from "@/components/explorer/ui/AddressChip";
 import { Tabs } from "@/components/explorer/ui/Tabs";
 import { TransactionTable } from "@/components/explorer/tables";
 import { AddressHoldings } from "@/components/explorer/AddressHoldings";
-import { RelationshipGraphPanel } from "@/components/explorer/graph/RelationshipGraphPanel";
 import { OpenInNestMapsButton } from "@/components/explorer/OpenInNestMapsButton";
 import { AddressHero } from "@/components/explorer/AddressHero";
 import { NftGrid, NFT_PAGE_SIZE } from "@/components/explorer/NftGrid";
+import nextDynamic from "next/dynamic";
 
 export const dynamic = "force-dynamic";
+
+// React Flow (~100KB gz plus its stylesheet) stays out of the route's initial
+// JS: the relationship-graph chunk loads only when the tab actually renders —
+// the same lazy-load treatment the pair page gives its graph panel
+// (app/pair/[pairAddress]/PairDetailClient.tsx). Aliased import because the
+// segment config above already owns the name `dynamic`.
+const RelationshipGraphPanel = nextDynamic(
+  () =>
+    import("@/components/explorer/graph/RelationshipGraphPanel").then(
+      (m) => m.RelationshipGraphPanel,
+    ),
+  { loading: () => <div className="skeleton h-[400px] w-full rounded-lg" /> },
+);
 
 const ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
 

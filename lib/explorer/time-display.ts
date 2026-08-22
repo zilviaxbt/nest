@@ -78,6 +78,9 @@ export function subscribeAgeTick(fn: Listener): () => void {
   tickListeners.add(fn);
   if (!tickTimer) {
     tickTimer = setInterval(() => {
+      // Backgrounded tabs skip the churn; the next visible tick corrects.
+      // (globalThis: the store half must stay runnable in node for tests.)
+      if (globalThis.document?.visibilityState === "hidden") return;
       for (const listener of tickListeners) listener();
     }, TICK_MS);
   }

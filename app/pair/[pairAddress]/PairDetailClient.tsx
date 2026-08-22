@@ -289,8 +289,15 @@ export function PairDetailClient({
   const tradesFirstLoad = useRef(true);
   const knownTradeKeys = useRef<Set<string>>(new Set());
   const candlesFirstLoad = useRef(true);
+  // Generation stamp for the live fetchers. Bumped on a pair or interval
+  // switch so a still-in-flight reply for the previous pool/interval bails
+  // before writing — without it a slow 1m incremental candles poll can land
+  // after the 1h full fetch and merge wrong-interval bars into the series,
+  // which later polls (fetching from the newest bar time) never repair.
+  const fetchGen = useRef(0);
 
   useEffect(() => {
+    fetchGen.current += 1;
     setPool(initialPool);
     tradesFirstLoad.current = true;
     knownTradeKeys.current = new Set();
@@ -437,6 +444,7 @@ export function PairDetailClient({
   }, [candles]);
 
   const fetchCandles = useCallback(async () => {
+    const gen = fetchGen.current;
     try {
       const firstLoad = candlesFirstLoad.current;
       const sinceTime = firstLoad ? null : lastCandleTimeRef.current;
@@ -456,6 +464,7 @@ export function PairDetailClient({
       );
       if (r.ok) {
         const data = await r.json();
+        if (gen !== fetchGen.current) return;
         if (Array.isArray(data)) {
           if (sinceTime != null) {
             if (data.length > 0) {
@@ -475,20 +484,24 @@ export function PairDetailClient({
     } catch {
       /* ignore */
     } finally {
-      setLoadingCandles(false);
-      candlesFirstLoad.current = false;
+      if (gen === fetchGen.current) {
+        setLoadingCandles(false);
+        candlesFirstLoad.current = false;
+      }
     }
   }, [pool.pool_name, candleInterval]);
 
   const loadOlderCandles = useCallback(async () => {
     if (candles.length === 0) return;
     const oldest = candles[0]!.time;
+    const gen = fetchGen.current;
     try {
       const r = await fetch(
         `/api/candles?pool=${encodeURIComponent(pool.pool_name)}&interval=${candleInterval}&limit=500&to=${oldest - 1}`,
       );
       if (!r.ok) return;
       const data = await r.json();
+      if (gen !== fetchGen.current) return;
       if (!Array.isArray(data) || data.length === 0) return;
       setCandles((prev) => {
         const byT = new Map<number, (typeof prev)[number]>();
@@ -502,11 +515,13 @@ export function PairDetailClient({
   }, [candles, pool.pool_name, candleInterval]);
 
   const fetchTrades = useCallback(async () => {
+    const gen = fetchGen.current;
     try {
       if (tradesFirstLoad.current) setLoadingTrades(true);
       const r = await fetch(`/api/pair/${poolAddress}/trades?limit=200`, { cache: "no-store" });
       if (!r.ok) return;
       const data = await r.json();
+      if (gen !== fetchGen.current) return;
       if (!Array.isArray(data)) return;
       const rows = dedupeTrades(data);
 
@@ -529,33 +544,41 @@ export function PairDetailClient({
     } catch {
       /* ignore */
     } finally {
-      setLoadingTrades(false);
+      if (gen === fetchGen.current) setLoadingTrades(false);
     }
   }, [poolAddress]);
 
   const fetchActivity = useCallback(async () => {
+    const gen = fetchGen.current;
     try {
       const r = await fetch(`/api/pair/${poolAddress}/activity`, { cache: "no-store" });
-      if (r.ok) setActivity(await r.json());
+      if (!r.ok) return;
+      const data = await r.json();
+      if (gen === fetchGen.current) setActivity(data);
     } catch {
       /* ignore */
     }
   }, [poolAddress]);
 
   const fetchStats = useCallback(async () => {
+    const gen = fetchGen.current;
     try {
       const r = await fetch(`/api/pair/${poolAddress}/stats`, { cache: "no-store" });
-      if (r.ok) setStats(await r.json());
+      if (!r.ok) return;
+      const data = await r.json();
+      if (gen === fetchGen.current) setStats(data);
     } catch {
       /* ignore */
     }
   }, [poolAddress]);
 
   const fetchPool = useCallback(async () => {
+    const gen = fetchGen.current;
     try {
       const r = await fetch(`/api/pair/${poolAddress}?live=1`, { cache: "no-store" });
       if (r.ok) {
         const data = await r.json();
+        if (gen !== fetchGen.current) return;
         if (data?.pool_name) setPool(data);
       }
     } catch {
@@ -564,6 +587,7 @@ export function PairDetailClient({
   }, [poolAddress]);
 
   useEffect(() => {
+    fetchGen.current += 1;
     candlesFirstLoad.current = true;
   }, [pool.pool_name, candleInterval]);
 

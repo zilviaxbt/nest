@@ -156,6 +156,23 @@ describe("shared age ticker", () => {
     expect(vi.getTimerCount()).toBe(1);
   });
 
+  it("skips ticks while the document is hidden and resumes when visible", () => {
+    vi.useFakeTimers();
+    const gd = globalThis as { document?: { visibilityState: string } };
+    gd.document = { visibilityState: "hidden" };
+    try {
+      const a = vi.fn();
+      subscribeAgeTick(a);
+      vi.advanceTimersByTime(3000);
+      expect(a).not.toHaveBeenCalled();
+      gd.document.visibilityState = "visible";
+      vi.advanceTimersByTime(1000);
+      expect(a).toHaveBeenCalledTimes(1);
+    } finally {
+      delete gd.document;
+    }
+  });
+
   it("clears the interval when the last subscriber leaves and restarts on demand", () => {
     vi.useFakeTimers();
     const a = vi.fn();

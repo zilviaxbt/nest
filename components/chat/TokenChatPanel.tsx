@@ -124,7 +124,15 @@ export function TokenChatPanel({
     setChatReady(Boolean(readChatSession(address)));
   }, [address]);
 
+  // A room switch doesn't cancel the in-flight read, so a slow reply for the
+  // previous room — DMs included — could land after the switch and paint the
+  // old room's messages (or its error) into the new panel until the next poll.
+  // The generation stamp lets a late reply detect it lost the race and bail
+  // before every setState.
+  const fetchGen = useRef(0);
+
   const fetchMessages = useCallback(async () => {
+    const gen = fetchGen.current;
     try {
       const params = new URLSearchParams();
       // Guild/DM reads are authorized from the session, never from this address —
@@ -146,6 +154,7 @@ export function TokenChatPanel({
       );
       if (!res.ok) {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (gen !== fetchGen.current) return;
         // A stored token can outlive the server's record of it — memory-backed
         // sessions with no REDIS_URL, a restart, or a second replica. localStorage
         // still shows a future expiry, so the token is sent, refused, and would be
@@ -157,16 +166,19 @@ export function TokenChatPanel({
         throw new Error(data.error ?? "Failed to load chat");
       }
       const data = (await res.json()) as { messages?: ChatMessage[] };
+      if (gen !== fetchGen.current) return;
       setMessages(Array.isArray(data.messages) ? data.messages : []);
       setError(null);
     } catch (err) {
+      if (gen !== fetchGen.current) return;
       setError(err instanceof Error ? err.message : "Failed to load chat");
     } finally {
-      setLoading(false);
+      if (gen === fetchGen.current) setLoading(false);
     }
   }, [roomId, address]);
 
   useEffect(() => {
+    fetchGen.current += 1;
     setLoading(true);
     setMessages([]);
     setDraft("");

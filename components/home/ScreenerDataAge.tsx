@@ -25,7 +25,11 @@ export function ScreenerDataAge() {
       setAgeSec(ts == null ? null : Math.max(0, Math.round((Date.now() - ts) / 1000)));
     };
     tick();
-    const id = setInterval(tick, 1_000);
+    const id = setInterval(() => {
+      // Backgrounded tabs skip the churn; the next visible tick corrects.
+      if (document.visibilityState === "hidden") return;
+      tick();
+    }, 1_000);
     return () => clearInterval(id);
   }, []);
 

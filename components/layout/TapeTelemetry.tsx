@@ -45,7 +45,11 @@ export function TapeTelemetry({
       setFetchMs(getLiveTradesLastFetch());
     };
     update();
-    const timer = setInterval(update, 1_000);
+    const timer = setInterval(() => {
+      // Backgrounded tabs skip the churn; the next visible tick corrects.
+      if (document.visibilityState === "hidden") return;
+      update();
+    }, 1_000);
     return () => clearInterval(timer);
   }, []);
 

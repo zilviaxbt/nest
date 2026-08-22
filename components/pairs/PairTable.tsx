@@ -384,8 +384,8 @@ export function PairTable({
 
   // ── Live trade flash: shared poller (same feed as LatestTradeWidget) ──
   const liveTrades = useLiveTrades();
-  // Pools whose flash animation is currently running; entries are removed by
-  // the row's onAnimationEnd so the next trade can re-trigger the animation.
+  // Pools whose flash animation is currently running; the flash effect clears
+  // each batch in one timeout so the next trade can re-trigger the animation.
   const [flashPools, setFlashPools] = useState<Set<string>>(new Set());
   const knownTradeKeysRef = useRef<Set<string>>(new Set());
   const isFirstTradeLoad = useRef(true);
@@ -407,6 +407,21 @@ export function PairTable({
           for (const pn of newPools) next.add(pn);
           return next;
         });
+        // One batched clear per poll tick (LatestTradeWidget's pattern), just
+        // past the 1.2s trade-flash animation. Clearing per row from
+        // onAnimationEnd fired N discrete setState calls in a burst that React
+        // doesn't batch — N full re-renders of the table every poll cycle.
+        const timeout = setTimeout(() => {
+          setFlashPools((prev) => {
+            const next = new Set(prev);
+            for (const pn of newPools) next.delete(pn);
+            return next;
+          });
+        }, 1_250);
+        const nextKeys = new Set<string>();
+        for (const t of liveTrades) nextKeys.add(liveTradeKey(t));
+        knownTradeKeysRef.current = nextKeys;
+        return () => clearTimeout(timeout);
       }
     }
 
@@ -665,19 +680,6 @@ export function PairTable({
                   .filter(Boolean)
                   .join(" ")}
                 onClick={handleRowClick}
-                onAnimationEnd={
-                  flashing
-                    ? (e) => {
-                        if (e.animationName !== "trade-flash") return;
-                        setFlashPools((prev) => {
-                          if (!prev.has(pool.pool_name)) return prev;
-                          const next = new Set(prev);
-                          next.delete(pool.pool_name);
-                          return next;
-                        });
-                      }
-                    : undefined
-                }
               >
                 <td className="num px-2 py-0 text-muted-foreground/50 whitespace-nowrap">{idx + 1}</td>
                 <td className="px-1 py-0 text-center whitespace-nowrap">
