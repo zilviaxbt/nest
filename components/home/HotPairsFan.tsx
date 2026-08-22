@@ -45,6 +45,9 @@ export interface FanPair {
   volume24h: number;
   change24h: number | null;
   priceUsd: number | null;
+  /** Overrides the default "Vol 24h" stat in the card's foot (e.g. Mkt Cap
+   * on the gainers/losers surfaces). */
+  stat?: { label: string; text: string };
 }
 
 /* Geometry: started from the reference's measurements (225x391 focus card,
@@ -307,19 +310,21 @@ export function HotPairsFan({ pairs }: { pairs: FanPair[] }) {
               </div>
             </div>
 
-            {/* Stat strip — volume left, rank-agnostic. */}
+            {/* Stat strip — volume by default, overridable per surface. */}
             <div className="flex items-end justify-between px-2.5 pb-2">
               <span>
                 <span className="block font-mono text-[7px] uppercase tracking-wider text-muted-foreground">
-                  Vol 24h
+                  {pair.stat?.label ?? "Vol 24h"}
                 </span>
                 <span className="num block text-[12px] font-semibold text-foreground">
-                  {formatUsdCompact(pair.volume24h)}
+                  {pair.stat?.text ?? formatUsdCompact(pair.volume24h)}
                 </span>
               </span>
-              <span className="font-mono text-[7px] uppercase tracking-wider text-muted-foreground/60">
-                {pair.quote} pool
-              </span>
+              {pair.quote ? (
+                <span className="font-mono text-[7px] uppercase tracking-wider text-muted-foreground/60">
+                  {pair.quote} pool
+                </span>
+              ) : null}
             </div>
 
             {/* Recession dim — deeper with distance from the focus slot. */}
