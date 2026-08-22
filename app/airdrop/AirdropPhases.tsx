@@ -64,11 +64,13 @@ export function AirdropPhases() {
           <div className="mt-4 grid grid-cols-3 gap-3">
             {[
               { amount: "75K", symbol: `$${premiumSymbol}` },
-              { amount: "500K", symbol: "$GDOG" },
-              { amount: "10K", symbol: "$BENE" },
-            ].map((drop) => (
+              // Partner allocations TBA (owner ruling 2026-08-22): announced
+              // closer to launch; amounts and tickers land here when confirmed.
+              { amount: "TBA", symbol: "Partner token" },
+              { amount: "TBA", symbol: "Partner token" },
+            ].map((drop, i) => (
               <div
-                key={drop.symbol}
+                key={`${drop.symbol}-${i}`}
                 className="rounded border border-border bg-card/60 p-3 text-center"
               >
                 <p className="num text-lg font-semibold text-foreground">{drop.amount}</p>

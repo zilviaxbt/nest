@@ -26,7 +26,8 @@ export default function StakingPage() {
       <p className="max-w-xl text-[13px] leading-relaxed text-muted-foreground">
         Stake your ${premiumSymbol} tokens to earn a share of the distribution and
         platform fees as a bonus reward. A sustainable model designed to benefit long-term holders.
-        By staking ${premiumSymbol}, users may also receive rewards in other tokens such as $BENE or $DGOG.
+        By staking ${premiumSymbol}, users may also receive rewards in partner
+        tokens announced closer to launch.
       </p>
 
       {/* Planning caveat — risk/heat register, tokens only */}
