@@ -183,7 +183,7 @@ export function MyNestGrid({
   widgets: GridWidget[];
   defaultLayout: WidgetLayout[];
   title?: string;
-  subtitle?: string;
+  subtitle?: ReactNode;
   /** localStorage key for layout + lock state. Defaults to My Nest's key. */
   storageKey?: string;
   /** Extra controls rendered beside Reset / Lock (e.g. Multi Chart count). */
@@ -381,7 +381,7 @@ export function MyNestGrid({
               {title}
             </h1>
           ) : null}
-          <p className="terminal-title truncate leading-tight">
+          <p className="terminal-title truncate leading-tight max-md:whitespace-normal">
             {editing
               ? "Arrange mode — drag to move · drag an edge to resize"
               : subtitle ?? ""}

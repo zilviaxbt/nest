@@ -71,6 +71,26 @@ export function StatusRail() {
         </div>
       </div>
 
+      {/* Mobile: the section links stay reachable (owner ask 2026-08-21) --
+          the desktop set minus DeFi, per the owner's list, in a slim second
+          row under the bar. flex-wrap honours the "two rows if needed"
+          allowance on very narrow screens; at md+ the top-row nav owns this
+          and the row hides. */}
+      <nav
+        aria-label="Landing sections"
+        className="flex flex-wrap items-center justify-center gap-x-6 gap-y-1.5 border-b border-border bg-background px-4 py-2.5 md:hidden"
+      >
+        {NAV_LINKS.filter((l) => l.label !== "DeFi").map((l) => (
+          <Link
+            key={l.href}
+            href={l.href}
+            className="text-[13px] text-muted-foreground transition-colors hover:text-foreground"
+          >
+            {l.label}
+          </Link>
+        ))}
+      </nav>
+
       <LandingTape />
     </header>
   );
