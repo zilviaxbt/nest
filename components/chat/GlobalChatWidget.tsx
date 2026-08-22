@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 
 import { MultiChannelChatPanel } from "@/components/chat/MultiChannelChatPanel";
 import { useChat } from "@/lib/chat/context";
@@ -14,6 +15,10 @@ import { useChat } from "@/lib/chat/context";
  */
 export function GlobalChatWidget() {
   const [open, setOpen] = useState(false);
+  // The mobile tab bar (h-14 + safe-area pad, <md) exists on every shell
+  // route but not the marketing landing -- mirror AppShell's isMarketing
+  // split so launcher and popup clear the bar exactly where the bar exists.
+  const isMarketing = usePathname() === "/";
   const { widgetOpenRequestId } = useChat();
 
   // Honor programmatic open requests (e.g. a profile's "Send message" button):
@@ -30,7 +35,7 @@ export function GlobalChatWidget() {
         // Floats over scrolling content, so the hover tint must stay opaque:
         // the ghost-button hover (bg-primary/10) would let the page bleed
         // through — mix the tint over the card color instead.
-        className="fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded border border-btn/50 bg-card text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-[color-mix(in_srgb,hsl(var(--primary))_10%,hsl(var(--card)))] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
+        className={`fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded border border-btn/50 bg-card text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-[color-mix(in_srgb,hsl(var(--primary))_10%,hsl(var(--card)))] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px${isMarketing ? "" : " max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_1.25rem)]"}`}
         title="Chat"
         aria-expanded={open}
         aria-label={open ? "Close chat" : "Open chat"}
@@ -47,7 +52,7 @@ export function GlobalChatWidget() {
       </button>
 
       {open ? (
-        <div className="fixed bottom-20 right-5 z-50 w-80 overflow-hidden rounded border border-border bg-popover shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)]">
+        <div className={`fixed bottom-20 right-5 z-50 w-80 overflow-hidden rounded border border-border bg-popover shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)]${isMarketing ? "" : " max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_5rem)]"}`}>
           <div className="flex h-9 items-center justify-between border-b border-border bg-[hsl(var(--sidebar))] px-3">
             <div className="flex items-center gap-2">
               <svg className="h-3.5 w-3.5 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
