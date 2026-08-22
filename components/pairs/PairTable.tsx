@@ -437,8 +437,69 @@ export function PairTable({
 
   const priceChanges = usePriceChanges(missingPriceChangeIds);
 
+  // Mobile: the table is wider than the phone, and the interesting end -- the
+  // sparkline + Swap/Add -- is the RIGHT end (owner ruling 2026-08-21), so the
+  // view opens there. A slim indicator under the table keeps the sideways
+  // scroll visible at all: iOS auto-hides overlay scrollbars and ignores
+  // ::-webkit-scrollbar, so a native bar cannot be relied on to exist.
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const thumbRef = useRef<HTMLDivElement | null>(null);
+  const openedRightRef = useRef(false);
+
+  const syncScrollHint = () => {
+    const el = scrollRef.current;
+    const track = trackRef.current;
+    const thumb = thumbRef.current;
+    if (!el || !track || !thumb) return;
+    const max = el.scrollWidth - el.clientWidth;
+    if (max <= 1) {
+      track.style.display = "none";
+      return;
+    }
+    track.style.display = "";
+    const widthPct = Math.max(12, (el.clientWidth / el.scrollWidth) * 100);
+    thumb.style.width = `${widthPct}%`;
+    // translateX % is relative to the THUMB's own width: full travel spans
+    // (100 - widthPct)% of the track = (100-w)/w thumb-widths.
+    const travel = ((100 - widthPct) / widthPct) * 100;
+    thumb.style.transform = `translateX(${(el.scrollLeft / max) * travel}%)`;
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const layout = () => {
+      if (
+        !openedRightRef.current &&
+        el.scrollWidth > el.clientWidth &&
+        window.matchMedia("(max-width: 767px)").matches
+      ) {
+        // Once, the first time the table actually overflows: open at the
+        // action end. A ref, not state -- the user's own scrolling must
+        // never be yanked back by a later relayout.
+        openedRightRef.current = true;
+        el.scrollLeft = el.scrollWidth;
+      }
+      syncScrollHint();
+    };
+    layout();
+    // Content width changes as rows stream in; the scroller's own box does
+    // not. Watch the <table>, not the scroller.
+    const table = el.querySelector("table");
+    const ro =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(layout) : null;
+    if (table && ro) ro.observe(table);
+    return () => ro?.disconnect();
+  }, []);
+
   return (
-    <div className="overflow-x-auto rounded border border-border bg-card">
+    <div>
+    <div
+      ref={scrollRef}
+      onScroll={syncScrollHint}
+      className="overflow-x-auto rounded border border-border bg-card"
+    >
       <table
         className={`pair-table screener-table w-full ${
           compact ? "text-[10px]" : "text-[length:var(--table-fs)]"
@@ -781,6 +842,17 @@ export function PairTable({
           })}
         </tbody>
       </table>
+    </div>
+    {/* Sideways-scroll indicator (mobile). aria-hidden: it mirrors scroll
+        state; assistive tech gets the real scroller. JS hides the track
+        whenever the table fits. */}
+    <div
+      ref={trackRef}
+      aria-hidden
+      className="mt-1 h-1 overflow-hidden rounded bg-border/40 md:hidden"
+    >
+      <div ref={thumbRef} className="h-full rounded bg-muted-foreground/60" />
+    </div>
     </div>
   );
 }
