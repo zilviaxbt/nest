@@ -232,7 +232,7 @@ export function CommandDeckHero() {
           href="/nestmaps"
           ariaLabel="Open Nest Maps — wallet relationship bubblemaps"
           delayMs={120}
-          className="lg:col-start-1 lg:col-span-5 lg:row-start-1 lg:row-span-2"
+          className="max-lg:order-1 lg:col-start-1 lg:col-span-5 lg:row-start-1 lg:row-span-2"
         >
           <MapsDeckDemo />
         </DataPanel>
