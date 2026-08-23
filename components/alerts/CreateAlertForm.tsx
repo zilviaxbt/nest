@@ -19,7 +19,7 @@ import {
   ALERT_KINDS,
   CONDITION_BY_KIND,
   alertParamsFor,
-  isLaunchAlertKind,
+  isEventAlertKind,
   poolMetrics,
   type AlertKind,
   type LaunchMatchOn,
@@ -265,7 +265,9 @@ export function CreateAlertForm({
 
   // Launch kinds replace the pair+threshold pair of requirements with their
   // own single input: a non-empty pattern, or a checksum-valid wallet.
-  const isLaunchKind = isLaunchAlertKind(kind);
+  // Event kinds (launches + wallet-trade) replace the pair+threshold inputs
+  // with their own single input; wallet-trade reuses the wallet field.
+  const isLaunchKind = isEventAlertKind(kind);
   const patternTrimmed = pattern.trim();
   const patternError = pattern.length > ALERT_LAUNCH_PATTERN_MAX_LEN;
   const patternValid = patternTrimmed.length > 0 && !patternError;
@@ -276,7 +278,7 @@ export function CreateAlertForm({
   const canSubmit =
     kind === "launch-name"
       ? patternValid
-      : kind === "launch-deployer"
+      : kind === "launch-deployer" || kind === "wallet-trade"
         ? deployerValid
         : selected != null && thresholdValid;
 
@@ -312,6 +314,10 @@ export function CreateAlertForm({
         if (!deployerValid) return;
         target = deployerTrimmed;
         label = `Launches by ${shortenAddress(deployerTrimmed, 6)}`;
+      } else if (kind === "wallet-trade") {
+        if (!deployerValid) return;
+        target = deployerTrimmed;
+        label = `Trades by ${shortenAddress(deployerTrimmed, 6)}`;
       } else {
         if (!selected || !thresholdValid) return;
         // The picker's pool_name IS the token address — the rule target
@@ -343,7 +349,7 @@ export function CreateAlertForm({
         });
         onCreated(sessionToken);
         // The new alert appears in Active beside the form — no toast needed.
-        if (!isLaunchAlertKind(kind)) seedThreshold(selected, kind);
+        if (!isEventAlertKind(kind)) seedThreshold(selected, kind);
       } catch (err) {
         setSubmitError(createErrorText(err));
       } finally {
@@ -549,11 +555,11 @@ export function CreateAlertForm({
             text. Plain text, case-insensitive.
           </p>
         </div>
-      ) : kind === "launch-deployer" ? (
-        /* Launch-deployer — the wallet IS the rule's target. */
+      ) : kind === "launch-deployer" || kind === "wallet-trade" ? (
+        /* Launch-deployer / follow-wallet — the wallet IS the rule's target. */
         <div className="space-y-1.5">
           <label htmlFor="alert-launch-deployer" className="terminal-title block">
-            Deployer wallet
+            {kind === "wallet-trade" ? "Wallet to follow" : "Deployer wallet"}
           </label>
           <input
             id="alert-launch-deployer"
@@ -577,8 +583,9 @@ export function CreateAlertForm({
             </p>
           ) : null}
           <p className="text-[11px] text-muted-foreground">
-            Fires whenever this wallet deploys a new token on any tracked
-            launchpad.
+            {kind === "wallet-trade"
+              ? "Fires on every DEX trade this wallet makes — what they buy, what they sell, straight off the chain."
+              : "Fires whenever this wallet deploys a new token on any tracked launchpad."}
           </p>
         </div>
       ) : (

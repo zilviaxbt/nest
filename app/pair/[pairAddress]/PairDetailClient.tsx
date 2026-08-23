@@ -832,6 +832,24 @@ export function PairDetailClient({
     });
   }, []);
 
+  // ?swap=buy|sell deep link (follow-wallet alert CTAs land here): focus the
+  // embedded ticket on that side once, on arrival. The param is consumed —
+  // later manual side flips are never overridden.
+  const swapParamApplied = useRef(false);
+  useEffect(() => {
+    if (swapParamApplied.current) return;
+    try {
+      const raw = new URLSearchParams(window.location.search).get("swap");
+      if (raw === "buy" || raw === "sell") {
+        swapParamApplied.current = true;
+        // Let the page lay out before scrolling to the ticket.
+        setTimeout(() => focusSwap(raw), 150);
+      }
+    } catch {
+      /* URL parsing unavailable — no deep-link behavior */
+    }
+  }, [focusSwap]);
+
   // Shared pair controls (Favorite / Reverse / Fee / address copies) reused by
   // the standalone pair-page header strip and the embedded token-page bar.
   // Interactive-chip grammar: h-6, hairline border, hover sharpens.

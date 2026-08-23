@@ -77,6 +77,14 @@ export const META_ALERTS_LAG_PREFIX = "alerts:lag_";
 
 /** v1 condition keys (spec §5). */
 export const CONDITION_WALLET_ANY_TX = "WALLET_ANY_TX";
+/**
+ * Follow-a-trader (competitive mandate 2026-08-23): fires ONLY on DEX swaps
+ * where the watched wallet is the effective swapper (recipient||sender —
+ * the trader-rollup convention), never on plain transfers. The payload
+ * carries the base token + side so the notification can render "bought
+ * $X of TOKEN" with a Trade CTA.
+ */
+export const CONDITION_WALLET_TRADE = "WALLET_TRADE";
 export const CONDITION_TOKEN_WHALE_TRADE = "TOKEN_WHALE_TRADE";
 export const CONDITION_TOKEN_PRICE_CROSS = "TOKEN_PRICE_CROSS";
 /** Launch conditions (§launch-alerts): fired from the `launches` table. */
@@ -490,8 +498,15 @@ export class AlertsEvaluator implements ILifecycle {
     }
 
     // ONE ANY probe per condition family, matched in memory below.
+    const walletConditionRules = await this.alerts.rules.findEnabledByTargets(
+      [...wallets],
+      [CONDITION_WALLET_ANY_TX, CONDITION_WALLET_TRADE],
+    );
     const walletRules = byTarget(
-      await this.alerts.rules.findEnabledByTargets([...wallets], [CONDITION_WALLET_ANY_TX]),
+      walletConditionRules.filter((r) => r.condition === CONDITION_WALLET_ANY_TX),
+    );
+    const tradeRules = byTarget(
+      walletConditionRules.filter((r) => r.condition === CONDITION_WALLET_TRADE),
     );
     const tokenRules = await this.alerts.rules.findEnabledByTargets(
       [...tokens],
@@ -499,7 +514,7 @@ export class AlertsEvaluator implements ILifecycle {
     );
     const whaleRules = byTarget(tokenRules.filter((r) => r.condition === CONDITION_TOKEN_WHALE_TRADE));
     const crossRules = byTarget(tokenRules.filter((r) => r.condition === CONDITION_TOKEN_PRICE_CROSS));
-    if (!walletRules.size && !whaleRules.size && !crossRules.size) return;
+    if (!walletRules.size && !tradeRules.size && !whaleRules.size && !crossRules.size) return;
 
     // Event conditions — rows arrive in chain order (block ASC, log_index ASC).
     for (const swap of rows) {
@@ -524,6 +539,48 @@ export class AlertsEvaluator implements ILifecycle {
               ts: swap.ts,
               amountUsd: swap.amountUsd,
               priceUsd: swap.priceUsd,
+            },
+          });
+        }
+      }
+
+      // WALLET_TRADE — the effective swapper only (recipient||sender, the
+      // trader-rollup convention): following a trader means their trades,
+      // not every swap their address brushes against.
+      const trader = recipient || sender;
+      const followRules = tradeRules.get(trader);
+      if (followRules?.length) {
+        // Base = the non-WETH side; base leaving the pool = the trader
+        // BOUGHT. Payload copies everything the fired row renders (there is
+        // no rule join at read time) including the Trade-CTA ingredients.
+        let side: "buy" | "sell" | null = null;
+        let baseToken: string | null = null;
+        let baseSymbol: string | null = null;
+        if (pair) {
+          const baseIsToken0 = pair.token1.toLowerCase() === this.wnative || pair.token0.toLowerCase() !== this.wnative;
+          baseToken = (baseIsToken0 ? pair.token0 : pair.token1).toLowerCase();
+          const baseOut = baseIsToken0 ? swap.amount0Out : swap.amount1Out;
+          side = baseOut !== "0" ? "buy" : "sell";
+          baseSymbol = (await this.tokens.get(baseToken))?.symbol ?? null;
+        }
+        for (const rule of followRules) {
+          await this.pipeline.fire(rule, {
+            block: swap.block,
+            firedAt: swap.ts,
+            txHash: swap.txHash,
+            logIndex: swap.logIndex,
+            payload: {
+              stream: "swaps",
+              wallet: trader,
+              side,
+              pair: swap.pair,
+              token: baseToken,
+              tokenSymbol: baseSymbol,
+              amountUsd: swap.amountUsd,
+              priceUsd: swap.priceUsd,
+              txHash: swap.txHash,
+              block: swap.block,
+              ts: swap.ts,
             },
           });
         }

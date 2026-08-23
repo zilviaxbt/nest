@@ -20,6 +20,7 @@ import {
   CONDITION_TOKEN_PRICE_CROSS,
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_WALLET_ANY_TX,
+  CONDITION_WALLET_TRADE,
 } from "./AlertsEvaluator";
 import { CONDITION_TOKEN_PCT_MOVE, CONDITION_TOKEN_VOLUME } from "./SnapshotWatcher";
 
@@ -28,6 +29,7 @@ export { ALERT_LAUNCH_PATTERN_MAX_LEN };
 /** Condition keys, in build order (spec §5 + §launch-alerts). */
 export const ALERT_CONDITIONS = [
   CONDITION_WALLET_ANY_TX,
+  CONDITION_WALLET_TRADE,
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_TOKEN_PRICE_CROSS,
   CONDITION_TOKEN_PCT_MOVE,
@@ -39,6 +41,8 @@ export const ALERT_CONDITIONS = [
 /** What each condition watches — drives target validation. */
 const CONDITION_TARGET_TYPE: Record<string, AlertTargetType> = {
   [CONDITION_WALLET_ANY_TX]: "WALLET",
+  // Follow-a-trader: swaps-only (never plain transfers) by the watched wallet.
+  [CONDITION_WALLET_TRADE]: "WALLET",
   [CONDITION_TOKEN_WHALE_TRADE]: "TOKEN",
   [CONDITION_TOKEN_PRICE_CROSS]: "TOKEN",
   [CONDITION_TOKEN_PCT_MOVE]: "TOKEN",
@@ -179,6 +183,12 @@ export function validateAlertParams(condition: string, raw: unknown): AlertParam
 
   switch (condition) {
     case CONDITION_WALLET_ANY_TX: {
+      const unknown = rejectUnknownKeys(params, []);
+      if (unknown) return invalid(unknown);
+      return { ok: true, params: {} };
+    }
+    case CONDITION_WALLET_TRADE: {
+      // Parameterless like WALLET_ANY_TX — the wallet IS the rule.
       const unknown = rejectUnknownKeys(params, []);
       if (unknown) return invalid(unknown);
       return { ok: true, params: {} };

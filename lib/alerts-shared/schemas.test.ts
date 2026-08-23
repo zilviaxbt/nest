@@ -24,6 +24,8 @@ describe("condition registry", () => {
   it("carries the shipped conditions, and every one of them declares a target type", () => {
     expect([...ALERT_CONDITIONS]).toEqual([
       "WALLET_ANY_TX",
+      // Follow-a-trader (competitive mandate): swaps-only by the watched wallet.
+      "WALLET_TRADE",
       "TOKEN_WHALE_TRADE",
       "TOKEN_PRICE_CROSS",
       // The Alerts Center's other two condition types, server-side: level tests
@@ -39,6 +41,7 @@ describe("condition registry", () => {
     }
     // The wallet condition watches a wallet; every token condition watches tokens.
     expect(ALERT_CONDITION_TARGET_TYPE.WALLET_ANY_TX).toBe("WALLET");
+    expect(ALERT_CONDITION_TARGET_TYPE.WALLET_TRADE).toBe("WALLET");
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_WHALE_TRADE).toBe("TOKEN");
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_PRICE_CROSS).toBe("TOKEN");
     expect(ALERT_CONDITION_TARGET_TYPE.TOKEN_PCT_MOVE).toBe("TOKEN");
@@ -215,6 +218,12 @@ describe("validateAlertParams — WALLET_ANY_TX", () => {
     expect(validateAlertParams("WALLET_ANY_TX", {})).toEqual({ ok: true, params: {} });
     expect(validateAlertParams("WALLET_ANY_TX", undefined)).toEqual({ ok: true, params: {} });
     expect(validateAlertParams("WALLET_ANY_TX", null)).toEqual({ ok: true, params: {} });
+  });
+
+  it("WALLET_TRADE mirrors it exactly (parity with the zod-free backend mirror)", () => {
+    expect(validateAlertParams("WALLET_TRADE", {})).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("WALLET_TRADE", undefined)).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("WALLET_TRADE", { side: "buy" }).ok).toBe(false);
   });
 
   it("is strict — a parameter it does not have is a refusal, not a shrug", () => {

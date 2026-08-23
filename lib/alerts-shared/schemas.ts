@@ -19,6 +19,7 @@ import { z } from "zod";
 /** Condition keys, in build order (spec §5 + §launch-alerts). */
 export const ALERT_CONDITIONS = [
   "WALLET_ANY_TX",
+  "WALLET_TRADE",
   "TOKEN_WHALE_TRADE",
   "TOKEN_PRICE_CROSS",
   "TOKEN_PCT_MOVE",
@@ -35,6 +36,8 @@ export type AlertConditionTargetType = "WALLET" | "TOKEN" | "GLOBAL";
 /** What each condition watches — drives target validation and the UI picker. */
 export const ALERT_CONDITION_TARGET_TYPE: Record<AlertConditionKey, AlertConditionTargetType> = {
   WALLET_ANY_TX: "WALLET",
+  // Follow-a-trader: swaps-only (never plain transfers) by the watched wallet.
+  WALLET_TRADE: "WALLET",
   TOKEN_WHALE_TRADE: "TOKEN",
   TOKEN_PRICE_CROSS: "TOKEN",
   TOKEN_PCT_MOVE: "TOKEN",
@@ -135,6 +138,9 @@ export const alertAddressSchema = z
 /** WALLET_ANY_TX carries no parameters. */
 export const walletAnyTxParamsSchema = z.object({}).strict();
 
+/** WALLET_TRADE (follow-a-trader) carries no parameters — the wallet IS the rule. */
+export const walletTradeParamsSchema = z.object({}).strict();
+
 export const tokenWhaleTradeParamsSchema = z
   .object({
     /** USD size floor a trade must clear. */
@@ -220,6 +226,7 @@ export type LaunchByDeployerParams = z.infer<typeof launchByDeployerParamsSchema
 
 const PARAMS_SCHEMA_BY_CONDITION: Record<AlertConditionKey, z.ZodTypeAny> = {
   WALLET_ANY_TX: walletAnyTxParamsSchema,
+  WALLET_TRADE: walletTradeParamsSchema,
   TOKEN_WHALE_TRADE: tokenWhaleTradeParamsSchema,
   TOKEN_PRICE_CROSS: tokenPriceCrossParamsSchema,
   TOKEN_PCT_MOVE: tokenPctMoveParamsSchema,

@@ -38,6 +38,7 @@ import {
   useRef,
   useState,
 } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import {
@@ -56,7 +57,7 @@ import {
   alertValueText,
   currentValueText,
   describeAlertCondition,
-  isLaunchAlertKind,
+  isEventAlertKind,
   toFiredView,
   toRuleView,
   type AlertRuleView,
@@ -292,7 +293,7 @@ function ActiveAlertRow({
           <PairName label={alert.label} pair={pair} target={alert.target} />
           {/* The chip means "this browser can't price the row" — launch rules
               have no price to show, so its absence is honest, not a gap. */}
-          {!pair && !isLaunchAlertKind(alert.kind) ? <NoLivePriceChip /> : null}
+          {!pair && !isEventAlertKind(alert.kind) ? <NoLivePriceChip /> : null}
           {alert.muted ? (
             <span className="num rounded border border-border bg-muted/40 px-1 py-px text-[9px] text-muted-foreground">
               muted
@@ -370,6 +371,16 @@ function FiredAlertRow({
           ) : null}
         </p>
       </div>
+      {/* Per-kind CTA (wallet-trade → the pair page, ticket pre-focused on
+          the same side) — the follow-the-trader one-tap loop. */}
+      {alert.cta ? (
+        <Link
+          href={alert.cta.href}
+          className="num shrink-0 rounded border border-primary/40 bg-primary/[0.08] px-2 py-0.5 text-[10px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          {alert.cta.label}
+        </Link>
+      ) : null}
       <span
         className="num shrink-0 text-[10px] text-muted-foreground/70"
         title={new Date(alert.firedAt).toLocaleString()}

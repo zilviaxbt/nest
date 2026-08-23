@@ -40,6 +40,7 @@ export const ALERT_KINDS = [
   "volume-spike",
   "launch-name",
   "launch-deployer",
+  "wallet-trade",
 ] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
 
@@ -54,6 +55,7 @@ export const ALERT_KIND_LABELS: Record<AlertKind, string> = {
   "volume-spike": "Volume",
   "launch-name": "Launch name",
   "launch-deployer": "Launch deployer",
+  "wallet-trade": "Follow wallet",
 };
 
 /** The backend condition each kind creates. */
@@ -63,6 +65,7 @@ export const CONDITION_BY_KIND: Record<AlertKind, AlertConditionKey> = {
   "volume-spike": "TOKEN_VOLUME",
   "launch-name": "LAUNCH_NAME_MATCH",
   "launch-deployer": "LAUNCH_BY_DEPLOYER",
+  "wallet-trade": "WALLET_TRADE",
 };
 
 const KIND_BY_CONDITION = new Map<string, AlertKind>(
@@ -79,6 +82,16 @@ export function isLaunchAlertKind(
   kind: AlertKind | null,
 ): kind is "launch-name" | "launch-deployer" {
   return kind === "launch-name" || kind === "launch-deployer";
+}
+
+/**
+ * Event kinds (launches + wallet-trade) watch happenings, not a pool level —
+ * no threshold, no live "now …" reading, no pools-cache price chip.
+ */
+export function isEventAlertKind(
+  kind: AlertKind | null,
+): kind is "launch-name" | "launch-deployer" | "wallet-trade" {
+  return isLaunchAlertKind(kind) || kind === "wallet-trade";
 }
 
 /** The launch-name inputs a create form supplies (see alertParamsFor). */
@@ -110,6 +123,8 @@ export function alertParamsFor(
     case "launch-name":
       return { pattern: launch?.pattern ?? "", matchOn: launch?.matchOn ?? "both" };
     case "launch-deployer":
+      return {};
+    case "wallet-trade":
       return {};
   }
 }
@@ -196,6 +211,7 @@ function str(source: Record<string, unknown>, key: string): string | null {
  */
 function launchRuleSummary(kind: AlertKind, params: Record<string, unknown>): string | null {
   if (kind === "launch-deployer") return "Any new launch by this deployer";
+  if (kind === "wallet-trade") return "Every DEX trade by this wallet";
   if (kind !== "launch-name") return null;
   const pattern = str(params, "pattern");
   if (!pattern) return null;
@@ -233,6 +249,37 @@ function launchFiredSummary(
   return null;
 }
 
+/**
+ * A wallet-trade FIRE's sentence: "Bought $123 of PEPE" — side + size + token,
+ * each part degrading honestly (unknown side reads "Traded", unresolved symbol
+ * falls back to the token address, no size clause when USD was unpriceable).
+ */
+function walletTradeFiredSummary(payload: Record<string, unknown>): string {
+  const side =
+    payload.side === "buy" ? "Bought" : payload.side === "sell" ? "Sold" : "Traded";
+  const token = str(payload, "token");
+  const symbol = str(payload, "tokenSymbol") ?? (token ? shortenAddress(token, 6) : null);
+  const usdRaw = payload.amountUsd;
+  const usd = typeof usdRaw === "number" && Number.isFinite(usdRaw) ? usdRaw : null;
+  return `${side}${usd != null ? ` ${formatUsdCompact(usd)}` : ""}${symbol ? ` of ${symbol}` : ""}`;
+}
+
+/**
+ * A fired row's call-to-action, when its payload carries the ingredients: a
+ * wallet-trade fire links to the pair page with the swap ticket pre-focused
+ * on the same side — the follow-the-trader loop's one-tap landing.
+ */
+export function firedAlertCta(
+  kind: AlertKind | null,
+  payload: Record<string, unknown>,
+): { href: string; label: string } | null {
+  if (kind !== "wallet-trade") return null;
+  const pair = str(payload, "pair");
+  if (!pair) return null;
+  const side = payload.side === "sell" ? "sell" : "buy";
+  return { href: `/pair/${pair.toLowerCase()}?swap=${side}`, label: "Trade" };
+}
+
 function thresholdOf(kind: AlertKind | null, params: Record<string, unknown>): number | null {
   const raw =
     kind === "price-cross"
@@ -258,7 +305,7 @@ export function toRuleView(rule: AlertRuleDto): AlertRuleView {
     label: rule.label ?? null,
     threshold: thresholdOf(kind, params),
     direction: kind === "price-cross" ? directionOf(params) : null,
-    summary: kind !== null && isLaunchAlertKind(kind) ? launchRuleSummary(kind, params) : null,
+    summary: kind !== null && isEventAlertKind(kind) ? launchRuleSummary(kind, params) : null,
     enabled: rule.enabled,
     oneShot: rule.oneShot,
     muted: !rule.enabled && !(rule.oneShot && lastFiredAt != null),
@@ -276,6 +323,8 @@ export interface FiredAlertView {
   ruleId: number;
   condition: string;
   kind: AlertKind | null;
+  /** Per-kind call-to-action link (wallet-trade → pair page, ticket focused). */
+  cta: { href: string; label: string } | null;
   /** Lowercased token address from the payload; null when it carried none. */
   target: string | null;
   /**
@@ -324,16 +373,19 @@ export function toFiredView(notification: AlertNotificationDto): FiredAlertView 
     ruleId: notification.ruleId,
     condition: notification.condition,
     kind,
+    cta: firedAlertCta(kind, payload),
     target: typeof token === "string" && token ? token.toLowerCase() : null,
     label: typeof label === "string" && label ? label : null,
     firedAt: notification.firedAt * 1000,
-    value,
+    value: kind === "wallet-trade" ? num(payload, "amountUsd") : value,
     threshold: num(payload, "threshold"),
     direction: crossedTo === "above" || crossedTo === "below" ? crossedTo : null,
     summary:
-      kind !== null && isLaunchAlertKind(kind)
-        ? launchFiredSummary(kind, notification.condition, payload)
-        : null,
+      kind === "wallet-trade"
+        ? walletTradeFiredSummary(payload)
+        : kind !== null && isLaunchAlertKind(kind)
+          ? launchFiredSummary(kind, notification.condition, payload)
+          : null,
     read: notification.read,
   };
 }
@@ -383,10 +435,11 @@ export function describeAlertCondition(alert: DescribableAlert): string {
       return `24h move ≥ ${pctThresholdText(alert.threshold)}`;
     case "volume-spike":
       return `24h volume ≥ ${formatUsdCompact(alert.threshold)}`;
-    // No threshold exists for the launch kinds, so this is unreachable (the
-    // guard above already returned) — the case satisfies exhaustiveness.
+    // No threshold exists for the event kinds, so this is unreachable (the
+    // guard above already returned) — the cases satisfy exhaustiveness.
     case "launch-name":
     case "launch-deployer":
+    case "wallet-trade":
       return alert.condition;
   }
 }
@@ -405,6 +458,9 @@ export function alertValueText(kind: AlertKind, value: number): string {
     case "launch-name":
     case "launch-deployer":
       return String(value);
+    // wallet-trade's value is the trade's USD size.
+    case "wallet-trade":
+      return formatUsdCompact(value);
   }
 }
 
@@ -413,7 +469,7 @@ export function currentValueText(
   alert: DescribableAlert,
   metrics: PoolMetrics | null,
 ): string | null {
-  if (!metrics || alert.kind === null || isLaunchAlertKind(alert.kind)) return null;
+  if (!metrics || alert.kind === null || isEventAlertKind(alert.kind)) return null;
   const value =
     alert.kind === "price-cross"
       ? metrics.price

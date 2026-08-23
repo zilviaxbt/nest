@@ -59,6 +59,12 @@ describe("validateAlertParams", () => {
     expect(validateAlertParams("WALLET_ANY_TX", { minUsd: 1 }).ok).toBe(false);
   });
 
+  it("WALLET_TRADE: parameterless like WALLET_ANY_TX (parity with the zod mirror)", () => {
+    expect(validateAlertParams("WALLET_TRADE", {})).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("WALLET_TRADE", undefined)).toEqual({ ok: true, params: {} });
+    expect(validateAlertParams("WALLET_TRADE", { side: "buy" }).ok).toBe(false);
+  });
+
   it("TOKEN_WHALE_TRADE: requires positive finite minUsd", () => {
     expect(validateAlertParams("TOKEN_WHALE_TRADE", { minUsd: 500, side: "buy" })).toEqual({
       ok: true,
