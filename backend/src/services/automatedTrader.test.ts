@@ -7,6 +7,7 @@ import {
   BOT_MIN_TRADES,
   BOT_MIN_TRADES_PER_TOKEN,
   automatedReason,
+  demoPinAddress,
 } from "./automatedTrader";
 
 describe("automatedReason — telling machines from people", () => {
@@ -39,6 +40,25 @@ describe("automatedReason — telling machines from people", () => {
   it("never divides by zero on a wallet with no tokens", () => {
     expect(automatedReason({ tradeCount: 100_000, tokenCount: 0 })).toBe("high-frequency");
     expect(automatedReason({ tradeCount: 12_000, tokenCount: 0 })).toBeNull();
+  });
+
+  it("reads the demo pin LAZILY, so dotenv order cannot silently disable it", () => {
+    // First cut read process.env at module load. dotenv is configured inside
+    // config/env.ts, which evaluated later, so the pin was an empty string and
+    // the whole feature did nothing on a box where the env WAS set.
+    const prev = process.env.TRADER_BOARD_DEMO_PIN;
+    try {
+      process.env.TRADER_BOARD_DEMO_PIN = "0xAAaAaA00000000000000000000000000000000aA";
+      expect(demoPinAddress()).toBe("0xaaaaaa00000000000000000000000000000000aa");
+      // Junk must not pin anything — an unparseable value is not an address.
+      process.env.TRADER_BOARD_DEMO_PIN = "not-an-address";
+      expect(demoPinAddress()).toBe("");
+      delete process.env.TRADER_BOARD_DEMO_PIN;
+      expect(demoPinAddress()).toBe("");
+    } finally {
+      if (prev === undefined) delete process.env.TRADER_BOARD_DEMO_PIN;
+      else process.env.TRADER_BOARD_DEMO_PIN = prev;
+    }
   });
 
   it("keeps the SQL fragment and the TypeScript rule in step", () => {

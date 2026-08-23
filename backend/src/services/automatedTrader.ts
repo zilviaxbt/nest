@@ -88,7 +88,15 @@ export function automatedReason(row: {
  * REMOVE BY: clearing TRADER_BOARD_DEMO_PIN in backend/.env (no redeploy of
  * code needed) and deleting this block plus its use in AnalyticsService.
  */
-export const DEMO_PIN_ADDRESS = (process.env.TRADER_BOARD_DEMO_PIN ?? "").toLowerCase();
+/**
+ * Read LAZILY, never at module load: dotenv is configured inside
+ * config/env.ts, and a top-level `process.env` read here evaluated before it
+ * — so the pin silently did nothing on the first deploy.
+ */
+export function demoPinAddress(): string {
+  const raw = (process.env.TRADER_BOARD_DEMO_PIN ?? "").trim().toLowerCase();
+  return /^0x[0-9a-f]{40}$/.test(raw) ? raw : "";
+}
 
 /** Placeholder figures for the pinned demo row. Obvious, round, not a result. */
 export const DEMO_PIN_ROW = {
