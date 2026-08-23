@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 
 import {
   Dialog,
@@ -17,15 +18,29 @@ import {
 const STORAGE_KEY = "nest-terms-accepted-v1";
 
 /**
+ * The document the gate asks users to accept must be readable WITHOUT
+ * accepting it first — the modal's own link opens /terms, and gating that
+ * page trapped readers in a catch-22 (owner report 2026-08-23).
+ */
+const EXEMPT_PREFIXES = ["/terms"];
+
+/**
  * Blocking welcome + Terms of Use acceptance gate shown on first visit.
  * Acceptance persists to localStorage; the modal cannot be dismissed until the
- * user checks the box and continues.
+ * user checks the box and continues. Legal pages are exempt so the terms are
+ * readable before acceptance.
  */
 export function WelcomeTermsModal() {
+  const pathname = usePathname();
+  const exempt = EXEMPT_PREFIXES.some((p) => pathname?.startsWith(p));
   const [open, setOpen] = useState(false);
   const [accepted, setAccepted] = useState(false);
 
   useEffect(() => {
+    if (exempt) {
+      setOpen(false);
+      return;
+    }
     try {
       if (localStorage.getItem(STORAGE_KEY) !== "1") {
         setOpen(true);
@@ -34,7 +49,9 @@ export function WelcomeTermsModal() {
       /* storage may be unavailable — show the gate to be safe */
       setOpen(true);
     }
-  }, []);
+  }, [exempt]);
+
+  if (exempt) return null;
 
   const handleContinue = () => {
     if (!accepted) return;
