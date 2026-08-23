@@ -91,11 +91,11 @@ interface FanGeom {
   lift: number;
   topPad: number;
 }
-/* Card geometry for the stat-card layout (owner mockup 2026-08-23: avatar
- * header, big price, mini chart, 4-stat foot) — shorter and a touch wider
- * than the old portrait image cards. */
-const FULL: FanGeom = { cardW: 212, cardH: 240, pitch: 92, lift: 20, topPad: 20 + 44 };
-const COMPACT: FanGeom = { cardW: 168, cardH: 210, pitch: 66, lift: 14, topPad: 14 + 36 };
+/* Card geometry: the original trading-card portrait (big square art — owner
+ * verdict 2026-08-23: the large image IS the card) plus a slim sparkline
+ * strip and the compact Mcap/Liq/Vol/Hodl foot beneath it. */
+const FULL: FanGeom = { cardW: 196, cardH: 316, pitch: 88, lift: 20, topPad: 20 + 44 };
+const COMPACT: FanGeom = { cardW: 150, cardH: 254, pitch: 62, lift: 14, topPad: 14 + 36 };
 
 /** 4.1K-style holder counts (plain count — formatUsdCompact would add $). */
 const compactCount = (n: number) =>
@@ -422,78 +422,72 @@ export function HotPairsFan({
                 : "none",
             }}
           >
-            {/* Identity row — round avatar, $SYM /quote, provenance chip. */}
-            <div className={`flex items-center gap-2 ${compact ? "px-2 pt-1.5" : "px-2.5 pt-2"}`}>
-              <span
-                className={`relative shrink-0 overflow-hidden rounded-full border border-border/60 bg-background/40 ${
-                  compact ? "h-6 w-6" : "h-7 w-7"
-                }`}
-              >
-                <FanCardImage
-                  image={pair.image}
-                  symbol={pair.symbol}
-                  letterClass="text-[10px]"
-                />
-              </span>
-              <span className="min-w-0 flex-1 truncate leading-tight">
-                <span className={`font-bold text-foreground ${compact ? "text-[12px]" : "text-[13px]"}`}>
+            {/* Header band — ticker + quote/chip left, price + change right
+                (the original trading-card top). */}
+            <div className={`flex items-start justify-between gap-2 border-b border-border/60 bg-background/80 ${compact ? "px-2 py-1.5" : "px-2.5 py-2"}`}>
+              <span className="min-w-0">
+                <span className={`block truncate font-bold leading-tight text-foreground ${compact ? "text-[12px]" : "text-[13px]"}`}>
                   ${pair.symbol}
                 </span>
                 {pair.quote ? (
-                  <span className="ml-0.5 font-mono text-[9px] text-muted-foreground">
+                  <span className="block truncate font-mono text-[8px] text-muted-foreground">
                     /{pair.quote}
+                  </span>
+                ) : pair.chip ? (
+                  <span
+                    className={`block truncate font-mono text-[8px] uppercase tracking-[0.08em] ${
+                      pair.chip.dead ? "text-muted-foreground/40" : "text-primary/80"
+                    }`}
+                  >
+                    {pair.chip.text}
                   </span>
                 ) : null}
               </span>
-              {pair.chip ? (
-                <span
-                  className={`shrink-0 truncate font-mono text-[8px] uppercase tracking-[0.08em] ${
-                    pair.chip.dead ? "text-muted-foreground/40" : "text-primary/80"
-                  }`}
-                  style={{ maxWidth: "38%" }}
-                >
-                  {pair.chip.text}
+              <span className="shrink-0 text-right">
+                <span className={`num block font-semibold leading-tight text-foreground ${compact ? "text-[11px]" : "text-[12px]"}`}>
+                  {pair.priceUsd != null ? formatUsdPriceShort(pair.priceUsd) : "—"}
                 </span>
-              ) : null}
-            </div>
-
-            {/* Price row — big price, change, status pill. */}
-            <div className={`flex items-baseline gap-2 ${compact ? "px-2 pt-1" : "px-2.5 pt-1.5"}`}>
-              <span className={`num font-bold text-foreground ${compact ? "text-[15px]" : "text-[17px]"}`}>
-                {pair.priceUsd != null ? formatUsdPriceShort(pair.priceUsd) : "—"}
+                {pair.change24h != null && (
+                  <span
+                    className={`num block text-[9px] font-semibold ${
+                      pair.change24h > 0
+                        ? "text-positive-text"
+                        : pair.change24h < 0
+                          ? "text-negative-text"
+                          : "text-muted-foreground"
+                    }`}
+                  >
+                    {formatPercentCompact(pair.change24h, { decimals: 1 })}
+                  </span>
+                )}
               </span>
-              {pair.change24h != null && (
-                <span
-                  className={`num text-[10px] font-semibold ${
-                    pair.change24h > 0
-                      ? "text-positive-text"
-                      : pair.change24h < 0
-                        ? "text-negative-text"
-                        : "text-muted-foreground"
-                  }`}
-                >
-                  {formatPercentCompact(pair.change24h, { decimals: 1 })}
-                </span>
-              )}
-              {pair.badge ? (
-                <span
-                  className={`ml-auto rounded-full px-1.5 py-px text-[8px] font-semibold ${pair.badge.tone}`}
-                >
-                  {pair.badge.text}
-                </span>
-              ) : null}
             </div>
 
-            {/* Mini chart — the shared budgeted sparkline; hidden cards skip
-                the fetch entirely (they're mounted at opacity 0). */}
-            <div className={compact ? "px-2 pt-1" : "px-2.5 pt-1.5"}>
+            {/* The big art window — inset with its own hairline, the card's
+                soul (owner verdict). Status pill rides its corner. */}
+            <div className="p-2 pb-0">
+              <div className="relative aspect-square w-full overflow-hidden rounded-lg border border-border/60 bg-background/40">
+                <FanCardImage image={pair.image} symbol={pair.symbol} />
+                {pair.badge ? (
+                  <span
+                    className={`absolute right-1 top-1 rounded-full px-1.5 py-px text-[8px] font-semibold ${pair.badge.tone}`}
+                  >
+                    {pair.badge.text}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Mini chart strip — the shared budgeted sparkline; hidden cards
+                skip the fetch entirely (they're mounted at opacity 0). */}
+            <div className={compact ? "px-2 pt-1" : "px-2.5 pt-1"}>
               <Sparkline
                 poolId={pair.sparkPoolId}
                 positive={
                   pair.change24h != null ? (pair.change24h > 0 ? true : pair.change24h < 0 ? false : null) : null
                 }
                 width={geom.cardW - (compact ? 16 : 20)}
-                height={compact ? 34 : 46}
+                height={compact ? 22 : 28}
                 enabled={!hidden}
               />
             </div>
