@@ -46,10 +46,11 @@ function poolToHotPair(
   };
 }
 
-export function HotPairsSection({
-  hideHeader = false,
-  fitHeight = false,
-}: { hideHeader?: boolean; fitHeight?: boolean } = {}) {
+/**
+ * Top-volume unique-base pools as fan cards, with missing logos enriched —
+ * the section's data half, exported for the MyNest fan widget.
+ */
+export function useHottestFanPairs(): { pairs: FanPair[]; loading: boolean } {
   const { pools, loading } = usePoolsData(100);
 
   // Pick top-volume unique bases first, then enrich only missing logos for those rows.
@@ -85,10 +86,19 @@ export function HotPairsSection({
   }, [hottestPools]);
   const images = useTokenImages(missingImageIds);
 
-  const hottest = useMemo(
+  const pairs = useMemo(
     () => hottestPools.map((p) => poolToHotPair(p, images)),
     [hottestPools, images]
   );
+
+  return { pairs, loading };
+}
+
+export function HotPairsSection({
+  hideHeader = false,
+  fitHeight = false,
+}: { hideHeader?: boolean; fitHeight?: boolean } = {}) {
+  const { pairs: hottest, loading } = useHottestFanPairs();
 
   if (loading) {
     return (

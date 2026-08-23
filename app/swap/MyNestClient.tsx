@@ -46,7 +46,6 @@ import { LiveFeedWidget } from "@/components/mynest/LiveFeedWidget";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
 import { getPairListLastFetch } from "@/components/pairs/pair-list-feed";
 import { getLiveTradesLastFetch } from "@/lib/hooks/useLiveTrades";
-import { getPoolsLastUpdated } from "@/lib/hooks/usePoolsData";
 import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
 
 const MyNestGrid = dynamic(
@@ -81,9 +80,8 @@ const SwapClient = dynamic(
   },
 );
 
-const HotPairsSection = dynamic(
-  () =>
-    import("@/components/home/HotPairsSection").then((m) => m.HotPairsSection),
+const FanWidget = dynamic(
+  () => import("@/components/mynest/FanWidget").then((m) => m.FanWidget),
   { ssr: false },
 );
 
@@ -116,7 +114,6 @@ const MAX_EXTRA_CHARTS = 3;
  * the Tape's telemetry chip. */
 const LIVE_FEED_BUDGET_MS = 60_000;
 /** Pools cache TTL 30s (usePoolsData) — 1.5×, same as the screener header. */
-const HOT_PAIRS_BUDGET_MS = 45_000;
 /** PairList silent refresh cadence and its budget (two missed + slack). */
 const LIVE_DEX_REFRESH_MS = 30_000;
 const LIVE_DEX_BUDGET_MS = 90_000;
@@ -136,7 +133,7 @@ const WIDGET_CATALOG: WidgetCatalogEntry[] = [
   { id: "nestfolio", label: "Nestfolio" },
   { id: "nest-tier", label: "Nest Tier" },
   { id: "live-feed", label: "Live Feed" },
-  { id: "hottest-pairs", label: "Hottest Pairs" },
+  { id: "hottest-pairs", label: "Market Fan" },
   { id: "liquidity", label: "Liquidity" },
   { id: "guild", label: "Guild & Friends" },
   { id: "chat", label: "Chat" },
@@ -155,7 +152,7 @@ const DEFAULT_LAYOUT: WidgetLayout[] = [
   // half-width card-friendly size; the old h=5/maxH=6 band physically could
   // not contain the hand (~400px vs 214-260px) — saved layouts in that band
   // migrate back to this default via reconcile().
-  { i: "hottest-pairs", x: 0, y: 19, w: 6, h: 9, minW: 3, minH: 7, maxH: 12 },
+  { i: "hottest-pairs", x: 0, y: 19, w: 5, h: 9, minW: 3, minH: 7, maxH: 12 },
   // min/maxH pin the widget to its content (top-10 list) and migrate any
   // saved height outside the band back to default (see reconcile()).
   { i: "liquidity", x: 0, y: 24, w: 8, h: 10, minW: 4, minH: 8, maxH: 10 },
@@ -511,18 +508,9 @@ export function MyNestClient({
     },
     {
       id: "hottest-pairs",
-      node: (
-        <WidgetFrame
-          title="Hottest Pairs"
-          feed={{
-            getLastUpdated: getPoolsLastUpdated,
-            budgetMs: HOT_PAIRS_BUDGET_MS,
-            label: "pools feed",
-          }}
-        >
-          <HotPairsSection hideHeader fitHeight />
-        </WidgetFrame>
-      ),
+      // The fan widget owns its frame (ScreenerLiveFeed precedent): its
+      // title and header select switch between the trending decks.
+      node: <FanWidget />,
     },
     {
       id: "live-dex-tokens",
