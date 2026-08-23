@@ -1,0 +1,113 @@
+import type { ITraderPnlRepository } from "../interfaces";
+import type { Swap } from "../types";
+
+/**
+ * The verified-PnL rollup: applies each swap to the per-(trader, pair)
+ * clamp accumulator (owner oversell ruling 2026-08-23) — the persistent,
+ * global mirror of the wallet-service rule:
+ *
+ *   - buys add qty + USD to lifetime totals and raise tracked position;
+ *   - sells realize (usd·covered/qty − covered·avgCost) where
+ *     covered = min(qty, position) and avgCost = boughtUsd/boughtQty —
+ *     the uncovered excess (unseen basis) realizes NOTHING;
+ *   - position floors at zero; buys after an oversell rebuild it.
+ *
+ * The rule is ORDER-SENSITIVE, so each batch is applied in chain order
+ * (block, logIndex) after loading the touched rows; whole rows are then
+ * upserted. Correctness leans on two facts: SwapIndexer.flush is the ONLY
+ * live writer and is serialized, and quantities are raw base-token units
+ * (scale cancels inside the realized formula, so no decimals are needed).
+ *
+ * Same swap-shape conventions as TraderRollupService: trader is
+ * recipient||sender, base is the non-quote side via `baseIsToken0`, a buy is
+ * base leaving the pool. Quantity is DERIVED as usd / priceUsd (human token
+ * units) — the same derivation the archive seed script must use, so live and
+ * seeded state share units; raw amounts are used only for direction. Trades
+ * with unusable USD or price are counted (tradeCount) but move no PnL state
+ * — mirroring the wallet service's `if (!(qty > 0) || !(usd > 0))` skip.
+ */
+export class ClampPnlRollupService {
+  public async applyMany(
+    entries: ReadonlyArray<{ swap: Swap; baseIsToken0: boolean }>,
+    target: ITraderPnlRepository,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+
+    // Chain order — the clamp gives different answers for reordered fills.
+    const ordered = [...entries].sort(
+      (a, b) => a.swap.block - b.swap.block || a.swap.logIndex - b.swap.logIndex,
+    );
+
+    // Load current accumulators for every touched key.
+    const keySet = new Map<string, { trader: string; pair: string }>();
+    for (const { swap } of ordered) {
+      const trader = (swap.recipient || swap.sender || "").toLowerCase();
+      if (!trader || !/^0x[a-f0-9]{40}$/.test(trader)) continue;
+      const pair = swap.pair.toLowerCase();
+      keySet.set(`${trader}|${pair}`, { trader, pair });
+    }
+    if (keySet.size === 0) return;
+
+    const existing = await target.getMany([...keySet.values()]);
+    const acc = new Map<string, (typeof existing)[number]>();
+    for (const row of existing) acc.set(`${row.trader}|${row.pair}`, { ...row });
+
+    const touched = new Set<string>();
+    for (const { swap, baseIsToken0 } of ordered) {
+      const trader = (swap.recipient || swap.sender || "").toLowerCase();
+      if (!trader || !/^0x[a-f0-9]{40}$/.test(trader)) continue;
+      const pair = swap.pair.toLowerCase();
+      const key = `${trader}|${pair}`;
+
+      let row = acc.get(key);
+      if (!row) {
+        row = {
+          trader,
+          pair,
+          boughtQty: 0,
+          boughtUsd: 0,
+          soldQty: 0,
+          soldUsd: 0,
+          positionQty: 0,
+          realizedPnl: 0,
+          tradeCount: 0,
+          firstTs: swap.ts,
+          lastTs: swap.ts,
+        };
+        acc.set(key, row);
+      }
+
+      row.tradeCount += 1;
+      row.firstTs = row.firstTs === 0 ? swap.ts : Math.min(row.firstTs, swap.ts);
+      row.lastTs = Math.max(row.lastTs, swap.ts);
+      touched.add(key);
+
+      const baseOut = Number(baseIsToken0 ? swap.amount0Out : swap.amount1Out);
+      const isBuy = baseOut > 0;
+      const usd = Number.isFinite(swap.amountUsd ?? NaN) ? (swap.amountUsd as number) : 0;
+      const priceUsd = Number.isFinite(swap.priceUsd ?? NaN) ? (swap.priceUsd as number) : 0;
+      // Human-unit qty via the swap's own valuation — the ONLY qty derivation
+      // (seed + live must share units; see the doc comment).
+      const qty = usd > 0 && priceUsd > 0 ? usd / priceUsd : 0;
+      if (!(qty > 0) || !(usd > 0)) continue;
+
+      if (isBuy) {
+        row.boughtQty += qty;
+        row.boughtUsd += usd;
+        row.positionQty += qty;
+      } else {
+        const avg = row.boughtQty > 0 ? row.boughtUsd / row.boughtQty : 0;
+        row.soldQty += qty;
+        row.soldUsd += usd;
+        const covered = Math.min(qty, row.positionQty);
+        if (avg > 0 && covered > 0) {
+          row.realizedPnl += (usd * covered) / qty - covered * avg;
+        }
+        row.positionQty = Math.max(0, row.positionQty - qty);
+      }
+    }
+
+    const rows = [...touched].map((k) => acc.get(k)!);
+    await target.upsertMany(rows);
+  }
+}

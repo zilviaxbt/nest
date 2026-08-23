@@ -329,6 +329,13 @@ export function loadConfig(): LoadConfigResult {
       excludeStableBases: parseBoolean("EXCLUDE_STABLE_BASES", true),
       minListingLiquidityUsd: Math.max(0, parseFloatEnv("MIN_LISTING_LIQUIDITY_USD", 50)),
     },
+    // Global Top Traders board (verified clamp-PnL). Floors keep the board
+    // honest and are printed on the page — change them deliberately.
+    traderBoard: {
+      refreshMs: Math.max(60_000, parseInteger("TRADER_BOARD_REFRESH_MS", 600_000)),
+      minTrades: Math.max(1, parseInteger("TRADER_BOARD_MIN_TRADES", 5)),
+      minVolumeUsd: Math.max(0, parseFloatEnv("TRADER_BOARD_MIN_VOLUME_USD", 500)),
+    },
     launch: {
       factories: parseAddressList("LAUNCH_FACTORY_ADDRESS"),
       launchpadUrl: optionalString("LAUNCHPAD_URL") ?? "https://fun.noxa.fi/rh",

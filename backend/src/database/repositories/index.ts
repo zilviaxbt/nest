@@ -9,6 +9,7 @@ import { SwapArchiveRepository } from "./SwapArchiveRepository";
 import { SwapRepository } from "./SwapRepository";
 import { TokenListingRepository } from "./TokenListingRepository";
 import { TokenRepository } from "./TokenRepository";
+import { TraderPnlRepository } from "./TraderPnlRepository";
 import { TraderStatsRepository } from "./TraderStatsRepository";
 
 export {
@@ -22,6 +23,7 @@ export {
   SwapRepository,
   TokenListingRepository,
   TokenRepository,
+  TraderPnlRepository,
   TraderStatsRepository,
 };
 
@@ -47,6 +49,7 @@ export interface SyncDexRepositories {
   readonly pairHourly: PairHourlyRepository;
   readonly tokenListings: TokenListingRepository;
   readonly traderStats: TraderStatsRepository;
+  readonly traderPnl: TraderPnlRepository;
   readonly swapArchive: SwapArchiveRepository;
   readonly ingestGaps: IngestGapRepository;
   readonly launches: LaunchRepository;
@@ -63,6 +66,7 @@ export function createSyncDexRepositories(database: Database): SyncDexRepositori
     pairHourly: new PairHourlyRepository(database.db),
     tokenListings: new TokenListingRepository(database.db),
     traderStats: new TraderStatsRepository(database.db),
+    traderPnl: new TraderPnlRepository(database.db),
     swapArchive: new SwapArchiveRepository(database.db),
     ingestGaps: new IngestGapRepository(database.db),
     launches: new LaunchRepository(database.db),

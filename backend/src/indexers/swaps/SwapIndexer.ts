@@ -7,6 +7,7 @@ import type {
   IRepositories,
 } from "../../interfaces";
 import type { CandleRollupService } from "../../services/CandleRollupService";
+import type { ClampPnlRollupService } from "../../services/ClampPnlRollupService";
 import type { TraderRollupService } from "../../services/TraderRollupService";
 import type { VolumeRollupService } from "../../services/VolumeRollupService";
 import type { PairService } from "../../services";
@@ -101,6 +102,8 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     // V4 PoolManager allowlist — a v4 Swap from any other emitter is spoofable
     // (attacker-chosen PoolId) and dropped. Empty = no v4 swaps accepted.
     v4Managers: string[] = [],
+    // Verified-PnL clamp rollup (Top Traders) — rides the same transaction.
+    private readonly clampPnl?: ClampPnlRollupService,
   ) {
     this.logger = logger.child("swap-indexer");
     this.wnative = wrappedNative.toLowerCase();
@@ -309,6 +312,9 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         await this.candleRollup.applyMany(freshSwaps, tx.candles);
         await this.volumeRollup.applyMany(freshSwaps, tx.pairHourly);
         await this.traderRollup.applyMany(freshSwaps, tx.traderStats);
+        // Verified-PnL clamp accumulators — order-sensitive, whole-row state;
+        // only genuinely-new swaps feed it (same dedupe contract as above).
+        if (this.clampPnl) await this.clampPnl.applyMany(fresh, tx.traderPnl);
         await tx.swapArchive.insertMany(this.toArchive(fresh));
         freshCount = freshSwaps.length;
       });

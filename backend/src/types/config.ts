@@ -466,6 +466,12 @@ export interface AppConfig {
   readonly treasury: TreasuryConfig;
   /** DEX/token addresses. */
   readonly dex: DexConfig;
+  /** Global Top Traders board (verified clamp-PnL) refresh + honesty floors. */
+  readonly traderBoard: {
+    readonly refreshMs: number;
+    readonly minTrades: number;
+    readonly minVolumeUsd: number;
+  };
   /** Launchpad indexing (NOXA Fun, etc.). */
   readonly launch: LaunchConfig;
   /** Optional DexScreener logo fallback when on-chain logo() is unavailable. */

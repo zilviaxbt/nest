@@ -128,6 +128,17 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       topByPair: async (p, limit, sort) => sync.traderStats.topByPair(p, limit, sort),
       count: async () => sync.traderStats.count(),
     },
+    traderPnl: {
+      getMany: async (keys) => sync.traderPnl.getMany(keys),
+      upsertMany: async (rows) => {
+        sync.traderPnl.upsertMany(rows);
+      },
+      byTrader: async (t, limit) => sync.traderPnl.byTrader(t, limit),
+      refreshLeaderboard: async (opts) => sync.traderPnl.refreshLeaderboard(opts),
+      leaderboard: async (limit) => sync.traderPnl.leaderboard(limit),
+      leaderboardComputedTs: async () => sync.traderPnl.leaderboardComputedTs(),
+      count: async () => sync.traderPnl.count(),
+    },
     swapArchive: {
       insertMany: async (rows) => sync.swapArchive.insertMany(rows),
       byTrader: async (t, limit, before) => sync.swapArchive.byTrader(t, limit, before),

@@ -220,6 +220,40 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_pair_trader_vol
         ON pair_trader_stats(pair, (buy_volume_usd + sell_volume_usd) DESC);
 
+      -- Per-(trader, pair) clamp-PnL accumulators (owner oversell ruling
+      -- 2026-08-23; see schema-dex.sql for the full doc). ORDER-SENSITIVE:
+      -- whole-row upserts only, chain-ordered application by the writer.
+      CREATE TABLE IF NOT EXISTS trader_pnl (
+        trader        TEXT NOT NULL,
+        pair          TEXT NOT NULL,
+        bought_qty    REAL NOT NULL DEFAULT 0,
+        bought_usd    REAL NOT NULL DEFAULT 0,
+        sold_qty      REAL NOT NULL DEFAULT 0,
+        sold_usd      REAL NOT NULL DEFAULT 0,
+        position_qty  REAL NOT NULL DEFAULT 0,
+        realized_pnl  REAL NOT NULL DEFAULT 0,
+        trade_count   INTEGER NOT NULL DEFAULT 0,
+        first_ts      INTEGER NOT NULL DEFAULT 0,
+        last_ts       INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (trader, pair)
+      );
+
+      -- Refreshed global Top Traders board (TraderLeaderboardJob rewrites it
+      -- wholesale; API reads never scan trader_pnl).
+      CREATE TABLE IF NOT EXISTS trader_leaderboard (
+        trader        TEXT PRIMARY KEY,
+        realized_pnl  REAL NOT NULL,
+        volume_usd    REAL NOT NULL,
+        trade_count   INTEGER NOT NULL,
+        pair_count    INTEGER NOT NULL,
+        win_pairs     INTEGER NOT NULL,
+        loss_pairs    INTEGER NOT NULL,
+        last_ts       INTEGER NOT NULL,
+        computed_ts   INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_trader_leaderboard_pnl
+        ON trader_leaderboard(realized_pnl DESC);
+
       -- Permanent compact swap archive (never pruned) for full per-address /
       -- per-pair swap history beyond the raw hot window.
       CREATE TABLE IF NOT EXISTS swap_archive (
@@ -237,6 +271,7 @@ export class Database {
       );
       CREATE INDEX IF NOT EXISTS idx_swap_archive_trader_ts ON swap_archive(trader, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index);
 
       -- Block ranges the live tail skipped over (LogPoller skip-ahead) awaiting
       -- replay by GapReplayer. Recorded BEFORE the watermark rewrite so a crash

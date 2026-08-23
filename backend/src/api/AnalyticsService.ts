@@ -1496,6 +1496,127 @@ export class AnalyticsService {
     }));
   }
 
+  /**
+   * The global Top Traders board — verified clamp-PnL (owner ruling
+   * 2026-08-23), refreshed by TraderLeaderboardJob. Meta carries the
+   * eligibility floors and freshness so the page can print its honesty
+   * labels; rows never come from a live scan.
+   */
+  public async traderLeaderboard(
+    limit = 50,
+    floors: { minTrades: number; minVolumeUsd: number } = { minTrades: 5, minVolumeUsd: 500 },
+  ): Promise<{
+    rows: Array<{
+      trader: string;
+      realizedPnl: number;
+      volumeUsd: number;
+      tradeCount: number;
+      pairCount: number;
+      winPairs: number;
+      lossPairs: number;
+      lastTs: number;
+    }>;
+    computedTs: number | null;
+    minTrades: number;
+    minVolumeUsd: number;
+  }> {
+    const [rows, computedTs] = await Promise.all([
+      this.repos.traderPnl.leaderboard(limit),
+      this.repos.traderPnl.leaderboardComputedTs(),
+    ]);
+    return {
+      rows: rows.map((r) => ({
+        trader: r.trader,
+        realizedPnl: r.realizedPnl,
+        volumeUsd: r.volumeUsd,
+        tradeCount: r.tradeCount,
+        pairCount: r.pairCount,
+        winPairs: r.winPairs,
+        lossPairs: r.lossPairs,
+        lastTs: r.lastTs,
+      })),
+      computedTs,
+      minTrades: floors.minTrades,
+      minVolumeUsd: floors.minVolumeUsd,
+    };
+  }
+
+  /**
+   * One trader's verified per-pair PnL breakdown, pairs enriched for
+   * display. The receipts drill-down (individual archived trades with tx
+   * hashes) is served separately via traderTrades.
+   */
+  public async traderPnlBreakdown(
+    trader: string,
+    limit = 25,
+  ): Promise<{
+    trader: string;
+    totals: { realizedPnl: number; volumeUsd: number; tradeCount: number; pairCount: number };
+    pairs: Array<{
+      pair: string;
+      base: { address: string; symbol: string; logoUrl: string | null };
+      realizedPnl: number;
+      boughtUsd: number;
+      soldUsd: number;
+      tradeCount: number;
+      lastTs: number;
+    }>;
+  }> {
+    const rows = await this.repos.traderPnl.byTrader(trader.toLowerCase(), limit);
+    const totals = { realizedPnl: 0, volumeUsd: 0, tradeCount: 0, pairCount: rows.length };
+    const pairs = [];
+    for (const r of rows) {
+      totals.realizedPnl += r.realizedPnl;
+      totals.volumeUsd += r.boughtUsd + r.soldUsd;
+      totals.tradeCount += r.tradeCount;
+      const pairRow = await this.repos.pairs.get(r.pair);
+      let base = { address: "", symbol: "?", logoUrl: null as string | null };
+      if (pairRow) {
+        const baseAddr = pairRow.token1 === this.wnative ? pairRow.token0 : pairRow.token1;
+        const dto = await this.tokenDTO(baseAddr);
+        base = { address: baseAddr, symbol: dto.symbol || "?", logoUrl: dto.logoUrl ?? null };
+      }
+      pairs.push({
+        pair: r.pair,
+        base,
+        realizedPnl: r.realizedPnl,
+        boughtUsd: r.boughtUsd,
+        soldUsd: r.soldUsd,
+        tradeCount: r.tradeCount,
+        lastTs: r.lastTs,
+      });
+    }
+    return { trader: trader.toLowerCase(), totals, pairs };
+  }
+
+  /** A trader's archived trades (the receipts: every row has its tx hash). */
+  public async traderTrades(
+    trader: string,
+    limit = 50,
+    beforeTs?: number,
+  ): Promise<
+    Array<{
+      txHash: string;
+      pair: string;
+      side: string;
+      amountUsd: number | null;
+      priceUsd: number | null;
+      ts: number;
+      block: number;
+    }>
+  > {
+    const rows = await this.repos.swapArchive.byTrader(trader.toLowerCase(), limit, beforeTs);
+    return rows.map((r) => ({
+      txHash: r.txHash,
+      pair: r.pair,
+      side: r.side,
+      amountUsd: r.amountUsd,
+      priceUsd: r.priceUsd,
+      ts: r.ts,
+      block: r.block,
+    }));
+  }
+
   /** Native (WETH) reserve currently in a pool, in native units, if present. */
   private async nativeInPool(pair: Pair): Promise<number | null> {
     const weth = await this.tokenDTO(this.wnative);

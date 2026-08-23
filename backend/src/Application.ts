@@ -102,6 +102,8 @@ import {
   TokenMetadataService,
   TraderBackfiller,
   TraderRollupService,
+  ClampPnlRollupService,
+  TraderLeaderboardJob,
   V3StateRefresher,
   VolumeRollupService,
 } from "./services";
@@ -390,6 +392,9 @@ export class Application {
       this.repositories.pairs,
       config.dex.wrappedNative,
     );
+    // Verified-PnL clamp rollup — the Top Traders backbone (owner mandate
+    // 2026-08-23). Stateless service; rides SwapIndexer's transaction.
+    const clampPnl = new ClampPnlRollupService();
 
     // 6. Event routing + feature indexers (handlers that persist data).
     const dispatcher = new EventDispatcher(this.logger);
@@ -402,6 +407,7 @@ export class Application {
       traderRollup,
       wrappedNative: config.dex.wrappedNative,
       v4PoolManagers: v4Enabled ? config.dex.v4PoolManagers : [],
+      clampPnl,
       metrics,
       logger: this.logger,
     });
@@ -938,6 +944,15 @@ export class Application {
           ...(launchBackfiller ? [launchBackfiller] : []),
           ...(v4InitBackfiller ? [v4InitBackfiller] : []),
           ...(poolsTradeBackfiller ? [poolsTradeBackfiller] : []),
+          new TraderLeaderboardJob(
+            this.repositories.traderPnl,
+            {
+              refreshMs: Math.max(60_000, config.traderBoard.refreshMs),
+              minTrades: config.traderBoard.minTrades,
+              minVolumeUsd: config.traderBoard.minVolumeUsd,
+            },
+            this.logger,
+          ),
         ]
       : [];
     // Derives ALL historical ERC-721 ownership from the logs already stored by

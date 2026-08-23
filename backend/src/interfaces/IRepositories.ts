@@ -1,4 +1,12 @@
-import type { Candle, Launch, Pair, Swap, Token } from "../types";
+import type {
+  Candle,
+  Launch,
+  Pair,
+  Swap,
+  Token,
+  TraderLeaderboardRow,
+  TraderPnlRow,
+} from "../types";
 
 /**
  * DEX product persistence contract.
@@ -530,6 +538,36 @@ export interface ITraderStatsRepository {
   count(): Promise<number>;
 }
 
+/**
+ * Persistent per-(trader, pair) clamp-PnL accumulators (see TraderPnlRow).
+ * The clamp is ORDER-SENSITIVE, so writers read current rows, apply swaps in
+ * chain order in memory, and upsert whole rows — never additive deltas.
+ * Single-writer by construction (SwapIndexer.flush is serialized).
+ */
+export interface ITraderPnlRepository {
+  /** Fetch existing rows for the given keys (missing keys simply absent). */
+  getMany(keys: Array<{ trader: string; pair: string }>): Promise<TraderPnlRow[]>;
+  /** Replace-or-insert whole accumulator rows (state-carrying upsert). */
+  upsertMany(rows: TraderPnlRow[]): Promise<void>;
+  /** Per-trader breakdown, biggest absolute realized PnL first. */
+  byTrader(trader: string, limit: number): Promise<TraderPnlRow[]>;
+  /**
+   * Recompute the global board from trader_pnl into trader_leaderboard in
+   * one statement pass (refresh-job only — this scans the whole table).
+   * Floors keep the board honest and the table small.
+   */
+  refreshLeaderboard(opts: {
+    minTrades: number;
+    minVolumeUsd: number;
+    computedTs: number;
+  }): Promise<number>;
+  /** Read the refreshed board, biggest realized PnL first. */
+  leaderboard(limit: number): Promise<TraderLeaderboardRow[]>;
+  /** Leaderboard freshness (computed_ts of the current board), or null. */
+  leaderboardComputedTs(): Promise<number | null>;
+  count(): Promise<number>;
+}
+
 /** The archive's (tx_hash, log_index) primary key, as reported by insertMany. */
 export interface ArchivedSwapKey {
   txHash: string;
@@ -611,6 +649,7 @@ export interface IRepositories {
   readonly pairHourly: IPairHourlyRepository;
   readonly tokenListings: ITokenListingRepository;
   readonly traderStats: ITraderStatsRepository;
+  readonly traderPnl: ITraderPnlRepository;
   readonly swapArchive: ISwapArchiveRepository;
   readonly ingestGaps: IIngestGapRepository;
   readonly launches: ILaunchRepository;

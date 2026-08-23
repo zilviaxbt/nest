@@ -3,6 +3,7 @@ import type { PriceService } from "../pricing";
 import type {
   PairService,
   CandleRollupService,
+  ClampPnlRollupService,
   VolumeRollupService,
   TraderRollupService,
 } from "../services";
@@ -47,6 +48,8 @@ export interface IndexerDeps {
   readonly wrappedNative: string;
   /** V4 PoolManager allowlist (empty = v4 swaps dropped). */
   readonly v4PoolManagers?: string[];
+  /** Verified-PnL clamp rollup (Top Traders) — rides the swap transaction. */
+  readonly clampPnl?: ClampPnlRollupService;
   readonly metrics?: IMetrics;
   readonly logger: ILogger;
 }
@@ -68,6 +71,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
     traderRollup,
     wrappedNative,
     v4PoolManagers,
+    clampPnl,
     metrics,
     logger,
   } = deps;
@@ -86,6 +90,7 @@ export function createFeatureIndexers(deps: IndexerDeps): FeatureIndexer[] {
       logger,
       wrappedNative,
       v4PoolManagers ?? [],
+      clampPnl,
     ),
   ];
 }

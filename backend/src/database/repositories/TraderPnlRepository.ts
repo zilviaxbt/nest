@@ -1,0 +1,167 @@
+import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
+
+import type { TraderLeaderboardRow, TraderPnlRow } from "../../types";
+
+interface PnlDbRow {
+  trader: string;
+  pair: string;
+  bought_qty: number;
+  bought_usd: number;
+  sold_qty: number;
+  sold_usd: number;
+  position_qty: number;
+  realized_pnl: number;
+  trade_count: number;
+  first_ts: number;
+  last_ts: number;
+}
+
+function toRow(r: PnlDbRow): TraderPnlRow {
+  return {
+    trader: r.trader,
+    pair: r.pair,
+    boughtQty: r.bought_qty,
+    boughtUsd: r.bought_usd,
+    soldQty: r.sold_qty,
+    soldUsd: r.sold_usd,
+    positionQty: r.position_qty,
+    realizedPnl: r.realized_pnl,
+    tradeCount: r.trade_count,
+    firstTs: r.first_ts,
+    lastTs: r.last_ts,
+  };
+}
+
+/**
+ * SQLite clamp-PnL accumulators — whole-row upserts only (order-sensitive
+ * state; see ITraderPnlRepository). Mirrors PgTraderPnlRepository semantics.
+ */
+export class TraderPnlRepository {
+  private readonly getStmt: Statement;
+  private readonly upsertStmt: Statement;
+  private readonly byTraderStmt: Statement;
+  private readonly boardStmt: Statement;
+  private readonly boardTsStmt: Statement;
+  private readonly countStmt: Statement;
+  private readonly upsertManyTx: (rows: TraderPnlRow[]) => void;
+  private readonly refreshTx: (opts: {
+    minTrades: number;
+    minVolumeUsd: number;
+    computedTs: number;
+  }) => number;
+
+  constructor(db: SqliteDatabase) {
+    this.getStmt = db.prepare(`SELECT * FROM trader_pnl WHERE trader = ? AND pair = ?`);
+    this.upsertStmt = db.prepare(`
+      INSERT INTO trader_pnl
+        (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, first_ts, last_ts)
+      VALUES
+        (@trader, @pair, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @firstTs, @lastTs)
+      ON CONFLICT(trader, pair) DO UPDATE SET
+        bought_qty = excluded.bought_qty, bought_usd = excluded.bought_usd,
+        sold_qty = excluded.sold_qty, sold_usd = excluded.sold_usd,
+        position_qty = excluded.position_qty, realized_pnl = excluded.realized_pnl,
+        trade_count = excluded.trade_count, first_ts = excluded.first_ts,
+        last_ts = excluded.last_ts
+    `);
+    this.byTraderStmt = db.prepare(`
+      SELECT * FROM trader_pnl WHERE trader = ?
+      ORDER BY ABS(realized_pnl) DESC, (bought_usd + sold_usd) DESC
+      LIMIT ?
+    `);
+    this.boardStmt = db.prepare(
+      `SELECT * FROM trader_leaderboard ORDER BY realized_pnl DESC LIMIT ?`,
+    );
+    this.boardTsStmt = db.prepare(`SELECT MAX(computed_ts) AS c FROM trader_leaderboard`);
+    this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM trader_pnl`);
+    this.upsertManyTx = db.transaction((rows: TraderPnlRow[]) => {
+      for (const r of rows) {
+        this.upsertStmt.run({
+          ...r,
+          trader: r.trader.toLowerCase(),
+          pair: r.pair.toLowerCase(),
+        });
+      }
+    });
+    this.refreshTx = db.transaction((opts) => {
+      db.prepare(`DELETE FROM trader_leaderboard`).run();
+      const info = db
+        .prepare(
+          `INSERT INTO trader_leaderboard
+             (trader, realized_pnl, volume_usd, trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
+           SELECT trader,
+                  SUM(realized_pnl),
+                  SUM(bought_usd + sold_usd),
+                  SUM(trade_count),
+                  COUNT(*),
+                  SUM(CASE WHEN realized_pnl > 0 THEN 1 ELSE 0 END),
+                  SUM(CASE WHEN realized_pnl < 0 THEN 1 ELSE 0 END),
+                  MAX(last_ts),
+                  @computedTs
+           FROM trader_pnl
+           GROUP BY trader
+           HAVING SUM(trade_count) >= @minTrades
+              AND SUM(bought_usd + sold_usd) >= @minVolumeUsd`,
+        )
+        .run(opts);
+      return info.changes;
+    });
+  }
+
+  public getMany(keys: Array<{ trader: string; pair: string }>): TraderPnlRow[] {
+    const out: TraderPnlRow[] = [];
+    for (const k of keys) {
+      const row = this.getStmt.get(k.trader.toLowerCase(), k.pair.toLowerCase()) as
+        | PnlDbRow
+        | undefined;
+      if (row) out.push(toRow(row));
+    }
+    return out;
+  }
+
+  public upsertMany(rows: TraderPnlRow[]): void {
+    if (rows.length === 0) return;
+    this.upsertManyTx(rows);
+  }
+
+  public byTrader(trader: string, limit: number): TraderPnlRow[] {
+    return (
+      this.byTraderStmt.all(trader.toLowerCase(), Math.max(1, Math.min(500, limit))) as PnlDbRow[]
+    ).map(toRow);
+  }
+
+  public refreshLeaderboard(opts: {
+    minTrades: number;
+    minVolumeUsd: number;
+    computedTs: number;
+  }): number {
+    return this.refreshTx(opts);
+  }
+
+  public leaderboard(limit: number): TraderLeaderboardRow[] {
+    const rows = this.boardStmt.all(Math.max(1, Math.min(200, limit))) as Array<{
+      trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
+      pair_count: number; win_pairs: number; loss_pairs: number; last_ts: number; computed_ts: number;
+    }>;
+    return rows.map((r) => ({
+      trader: r.trader,
+      realizedPnl: r.realized_pnl,
+      volumeUsd: r.volume_usd,
+      tradeCount: r.trade_count,
+      pairCount: r.pair_count,
+      winPairs: r.win_pairs,
+      lossPairs: r.loss_pairs,
+      lastTs: r.last_ts,
+      computedTs: r.computed_ts,
+    }));
+  }
+
+  public leaderboardComputedTs(): number | null {
+    const r = this.boardTsStmt.get() as { c: number | null };
+    return r?.c ?? null;
+  }
+
+  public count(): number {
+    return (this.countStmt.get() as { c: number }).c;
+  }
+}

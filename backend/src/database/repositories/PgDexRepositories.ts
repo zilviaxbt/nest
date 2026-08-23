@@ -16,7 +16,16 @@ import type {
   TokenListingRow,
   TraderStatsRow,
 } from "../../interfaces";
-import type { Candle, Launch, Pair, PairVersion, Swap, Token } from "../../types";
+import type {
+  Candle,
+  Launch,
+  Pair,
+  PairVersion,
+  Swap,
+  Token,
+  TraderLeaderboardRow,
+  TraderPnlRow,
+} from "../../types";
 
 const PG_PARAM_LIMIT = 60000;
 
@@ -1796,6 +1805,160 @@ class PgTraderStatsRepository {
   }
 }
 
+interface TraderPnlDbRow {
+  trader: string;
+  pair: string;
+  bought_qty: number;
+  bought_usd: number;
+  sold_qty: number;
+  sold_usd: number;
+  position_qty: number;
+  realized_pnl: number;
+  trade_count: number;
+  first_ts: number;
+  last_ts: number;
+}
+function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
+  return {
+    trader: r.trader,
+    pair: r.pair,
+    boughtQty: Number(r.bought_qty),
+    boughtUsd: Number(r.bought_usd),
+    soldQty: Number(r.sold_qty),
+    soldUsd: Number(r.sold_usd),
+    positionQty: Number(r.position_qty),
+    realizedPnl: Number(r.realized_pnl),
+    tradeCount: Number(r.trade_count),
+    firstTs: Number(r.first_ts),
+    lastTs: Number(r.last_ts),
+  };
+}
+
+/** Clamp-PnL accumulators — whole-row upserts only (order-sensitive state). */
+class PgTraderPnlRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  async getMany(keys: Array<{ trader: string; pair: string }>): Promise<TraderPnlRow[]> {
+    if (keys.length === 0) return [];
+    const { rows } = await this.exec.query<TraderPnlDbRow>(
+      `SELECT t.* FROM trader_pnl t
+       JOIN unnest($1::text[], $2::text[]) AS k(trader, pair)
+         ON t.trader = k.trader AND t.pair = k.pair`,
+      [keys.map((k) => k.trader.toLowerCase()), keys.map((k) => k.pair.toLowerCase())],
+    );
+    return rows.map(toTraderPnl);
+  }
+
+  async upsertMany(rowsIn: TraderPnlRow[]): Promise<void> {
+    if (rowsIn.length === 0) return;
+    const values: unknown[] = [];
+    const tuples = rowsIn.map((r, i) => {
+      values.push(
+        r.trader.toLowerCase(), r.pair.toLowerCase(), r.boughtQty, r.boughtUsd,
+        r.soldQty, r.soldUsd, r.positionQty, r.realizedPnl, r.tradeCount,
+        r.firstTs, r.lastTs,
+      );
+      const b = i * 11;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11})`;
+    });
+    await this.exec.query(
+      `INSERT INTO trader_pnl (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, first_ts, last_ts)
+       VALUES ${tuples.join(",")}
+       ON CONFLICT (trader, pair) DO UPDATE SET
+         bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
+         sold_qty = EXCLUDED.sold_qty, sold_usd = EXCLUDED.sold_usd,
+         position_qty = EXCLUDED.position_qty, realized_pnl = EXCLUDED.realized_pnl,
+         trade_count = EXCLUDED.trade_count, first_ts = EXCLUDED.first_ts,
+         last_ts = EXCLUDED.last_ts`,
+      values,
+    );
+  }
+
+  async byTrader(trader: string, limit: number): Promise<TraderPnlRow[]> {
+    const { rows } = await this.exec.query<TraderPnlDbRow>(
+      `SELECT * FROM trader_pnl WHERE trader = $1
+       ORDER BY ABS(realized_pnl) DESC, (bought_usd + sold_usd) DESC
+       LIMIT $2`,
+      [trader.toLowerCase(), Math.max(1, Math.min(500, limit))],
+    );
+    return rows.map(toTraderPnl);
+  }
+
+  async refreshLeaderboard(opts: {
+    minTrades: number;
+    minVolumeUsd: number;
+    computedTs: number;
+  }): Promise<number> {
+    // One statement: readers see the old board until this commits, never a
+    // half-refreshed one. Floors keep the board honest and the table small.
+    const { rows } = await this.exec.query<{ n: string }>(
+      `WITH agg AS (
+         SELECT trader,
+                SUM(realized_pnl)           AS realized_pnl,
+                SUM(bought_usd + sold_usd)  AS volume_usd,
+                SUM(trade_count)            AS trade_count,
+                COUNT(*)                    AS pair_count,
+                COUNT(*) FILTER (WHERE realized_pnl > 0) AS win_pairs,
+                COUNT(*) FILTER (WHERE realized_pnl < 0) AS loss_pairs,
+                MAX(last_ts)                AS last_ts
+         FROM trader_pnl
+         GROUP BY trader
+         HAVING SUM(trade_count) >= $1 AND SUM(bought_usd + sold_usd) >= $2
+       ), del AS (
+         DELETE FROM trader_leaderboard
+       ), ins AS (
+         INSERT INTO trader_leaderboard
+           (trader, realized_pnl, volume_usd, trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
+         SELECT trader, realized_pnl, volume_usd, trade_count, pair_count, win_pairs, loss_pairs, last_ts, $3
+         FROM agg
+         RETURNING 1
+       )
+       SELECT count(*)::text AS n FROM ins`,
+      [opts.minTrades, opts.minVolumeUsd, opts.computedTs],
+    );
+    return Number(rows[0]?.n ?? 0);
+  }
+
+  async leaderboard(limit: number): Promise<TraderLeaderboardRow[]> {
+    const { rows } = await this.exec.query<{
+      trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
+      pair_count: number; win_pairs: number; loss_pairs: number; last_ts: number; computed_ts: number;
+    }>(
+      `SELECT * FROM trader_leaderboard ORDER BY realized_pnl DESC LIMIT $1`,
+      [Math.max(1, Math.min(200, limit))],
+    );
+    return rows.map((r) => ({
+      trader: r.trader,
+      realizedPnl: Number(r.realized_pnl),
+      volumeUsd: Number(r.volume_usd),
+      tradeCount: Number(r.trade_count),
+      pairCount: Number(r.pair_count),
+      winPairs: Number(r.win_pairs),
+      lossPairs: Number(r.loss_pairs),
+      lastTs: Number(r.last_ts),
+      computedTs: Number(r.computed_ts),
+    }));
+  }
+
+  async leaderboardComputedTs(): Promise<number | null> {
+    const { rows } = await this.exec.query<{ c: string | null }>(
+      `SELECT MAX(computed_ts)::text AS c FROM trader_leaderboard`,
+    );
+    const c = rows[0]?.c;
+    return c != null ? Number(c) : null;
+  }
+
+  async count(): Promise<number> {
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "trader_pnl", async () => {
+      const { rows } = await this.exec.query<{ c: string }>(
+        `SELECT count(*)::text AS c FROM trader_pnl`,
+      );
+      return Number(rows[0]?.c ?? 0);
+    });
+  }
+}
+
 class PgSwapArchiveRepository {
   constructor(
     private readonly exec: PgExecutor,
@@ -2089,6 +2252,7 @@ export function createPgDexRepositories(pg: PgDatabase, sqliteDb: Database): IRe
     pairHourly: new PgPairHourlyRepository(exec, batch),
     tokenListings: new PgTokenListingRepository(exec, batch),
     traderStats: new PgTraderStatsRepository(exec, batch),
+    traderPnl: new PgTraderPnlRepository(exec),
     swapArchive: new PgSwapArchiveRepository(exec, batch),
     ingestGaps: new PgIngestGapRepository(exec),
     launches: new PgLaunchRepository(exec),

@@ -518,6 +518,48 @@ export class ApiServer implements ILifecycle {
       }),
     );
 
+    // ── Verified Top Traders (global clamp-PnL board + receipts) ──
+    r.get(
+      "/traders/leaderboard",
+      this.wrap(async (req, res) => {
+        res.json(
+          await this.analytics.traderLeaderboard(this.limit(req, 50, 200), {
+            minTrades: this.config.traderBoard.minTrades,
+            minVolumeUsd: this.config.traderBoard.minVolumeUsd,
+          }),
+        );
+      }),
+    );
+    r.get(
+      "/traders/:address/pnl",
+      this.wrap(async (req, res) => {
+        const address = String(req.params.address).toLowerCase();
+        if (!/^0x[a-f0-9]{40}$/.test(address)) {
+          return res.status(400).json({ error: "invalid address" });
+        }
+        return res.json(
+          await this.analytics.traderPnlBreakdown(address, this.limit(req, 25, 100)),
+        );
+      }),
+    );
+    r.get(
+      "/traders/:address/trades",
+      this.wrap(async (req, res) => {
+        const address = String(req.params.address).toLowerCase();
+        if (!/^0x[a-f0-9]{40}$/.test(address)) {
+          return res.status(400).json({ error: "invalid address" });
+        }
+        const beforeTs = Number.parseInt(String(req.query.beforeTs ?? ""), 10);
+        return res.json(
+          await this.analytics.traderTrades(
+            address,
+            this.limit(req, 50, 200),
+            Number.isFinite(beforeTs) && beforeTs > 0 ? beforeTs : undefined,
+          ),
+        );
+      }),
+    );
+
     r.get("/launches", this.wrap(async (req, res) => res.json(await this.launchesPayload(this.limit(req, 60, 200)))));
     r.get("/launchpad-status", this.wrap(async (_req, res) => res.json(await this.analytics.launchpadStatus())));
 

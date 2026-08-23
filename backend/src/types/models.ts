@@ -23,6 +23,45 @@ export interface Token {
   logoUrl?: string | null;
 }
 
+/**
+ * Per-(trader, pair) clamp-PnL accumulator — the persistent, chain-ordered
+ * mirror of the wallet-service oversell ruling (owner policy 2026-08-23):
+ * tracked inventory floors at zero; sells realize only on the covered
+ * portion at lifetime average cost; unseen basis scores NOTHING. Quantities
+ * are RAW base-token units (scale-invariant within a pair — the realized
+ * formula cancels units, so no decimals lookup is needed). Fed at ingest in
+ * the same transaction as the swap insert; seeded from swap_archive by
+ * scripts/seed-trader-pnl.mjs.
+ */
+export interface TraderPnlRow {
+  trader: string;
+  pair: string;
+  boughtQty: number;
+  boughtUsd: number;
+  soldQty: number;
+  soldUsd: number;
+  /** Clamp state: tracked inventory, floored at zero. */
+  positionQty: number;
+  realizedPnl: number;
+  tradeCount: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+/** One row of the periodically-refreshed global Top Traders board. */
+export interface TraderLeaderboardRow {
+  trader: string;
+  realizedPnl: number;
+  volumeUsd: number;
+  tradeCount: number;
+  pairCount: number;
+  /** Pairs with positive / negative realized PnL (win-rate inputs). */
+  winPairs: number;
+  lossPairs: number;
+  lastTs: number;
+  computedTs: number;
+}
+
 /** AMM protocol family of a pool. */
 export type PairVersion = "v2" | "v3" | "v4";
 

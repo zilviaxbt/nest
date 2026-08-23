@@ -218,6 +218,46 @@ CREATE TABLE IF NOT EXISTS pair_trader_stats (
 CREATE INDEX IF NOT EXISTS idx_pair_trader_vol
   ON pair_trader_stats(pair, ((buy_volume_usd + sell_volume_usd)) DESC);
 
+-- Per-(trader, pair) clamp-PnL accumulators (owner oversell ruling
+-- 2026-08-23): tracked inventory floors at zero, sells realize only on the
+-- covered portion at lifetime average cost. ORDER-SENSITIVE — writers read
+-- rows, apply swaps chain-ordered in memory, upsert whole rows. Quantities
+-- are raw base-token units (scale cancels in the realized formula). Fed at
+-- ingest atomically with the swap insert; seeded from swap_archive by
+-- scripts/seed-trader-pnl.mjs. This is the verified-PnL backbone of the Top
+-- Traders board.
+CREATE TABLE IF NOT EXISTS trader_pnl (
+  trader        TEXT NOT NULL,
+  pair          TEXT NOT NULL,
+  bought_qty    DOUBLE PRECISION NOT NULL DEFAULT 0,
+  bought_usd    DOUBLE PRECISION NOT NULL DEFAULT 0,
+  sold_qty      DOUBLE PRECISION NOT NULL DEFAULT 0,
+  sold_usd      DOUBLE PRECISION NOT NULL DEFAULT 0,
+  position_qty  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  realized_pnl  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  trade_count   BIGINT NOT NULL DEFAULT 0,
+  first_ts      BIGINT NOT NULL DEFAULT 0,
+  last_ts       BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (trader, pair)
+);
+
+-- The refreshed global Top Traders board (TraderLeaderboardJob rewrites it
+-- wholesale on a timer — API reads NEVER scan trader_pnl). Eligibility
+-- floors applied at refresh keep it honest and small.
+CREATE TABLE IF NOT EXISTS trader_leaderboard (
+  trader        TEXT PRIMARY KEY,
+  realized_pnl  DOUBLE PRECISION NOT NULL,
+  volume_usd    DOUBLE PRECISION NOT NULL,
+  trade_count   BIGINT NOT NULL,
+  pair_count    BIGINT NOT NULL,
+  win_pairs     BIGINT NOT NULL,
+  loss_pairs    BIGINT NOT NULL,
+  last_ts       BIGINT NOT NULL,
+  computed_ts   BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trader_leaderboard_pnl
+  ON trader_leaderboard(realized_pnl DESC);
+
 -- Permanent compact swap archive (never pruned) for full history.
 CREATE TABLE IF NOT EXISTS swap_archive (
   tx_hash        TEXT NOT NULL,
@@ -234,6 +274,8 @@ CREATE TABLE IF NOT EXISTS swap_archive (
 );
 CREATE INDEX IF NOT EXISTS idx_swap_archive_trader_ts ON swap_archive(trader, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);
+-- Chain-order walks (trader_pnl seeding replays history in (block, log_index)).
+CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index);
 
 -- Block ranges the live tail skipped over (LogPoller skip-ahead) awaiting
 -- replay by GapReplayer. Recorded BEFORE the watermark rewrite so a crash
