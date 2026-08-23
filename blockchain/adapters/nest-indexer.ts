@@ -13,6 +13,7 @@ import type { Candle } from "../types/candle";
 import type { Launch } from "../types/launch";
 import type { TokenInfo } from "../types/token";
 import { env } from "@/lib/env";
+import { proxiedImageUrl } from "@/lib/img-proxy";
 import { nestApiHeaders } from "@/lib/http/nest-api";
 import { knownTokenLogo } from "@/lib/known-token-logos";
 import { fetchDexscreenerLogos, LogoCache } from "@/lib/dexscreener-logo";
@@ -289,10 +290,14 @@ export class NestIndexer implements IndexerPort {
 
   /** Backend-stored logo, with DexScreener + hardcoded fallbacks. */
   private logoUrl(token: { address: string; symbol?: string | null; logoUrl?: string | null }): string | null {
-    if (token.logoUrl) return token.logoUrl;
+    // IPFS-gateway URLs re-home onto our own proxy: public gateways
+    // rate-limit page-load bursts into broken images (lib/img-proxy.ts).
+    if (token.logoUrl) return proxiedImageUrl(token.logoUrl);
     // A cached DexScreener miss (null) still falls through to the hardcoded
     // list — a known logo should never be hidden by a DS negative entry.
-    return this.logoCache.get(token.address) || knownTokenLogo(token.address, token.symbol) || null;
+    return proxiedImageUrl(
+      this.logoCache.get(token.address) || knownTokenLogo(token.address, token.symbol) || null,
+    );
   }
 
   private mapListedToken(t: NestListedToken): Pool {

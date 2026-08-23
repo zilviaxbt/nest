@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getServices } from "@/blockchain";
 import type { TokenInfo } from "@/blockchain/types/token";
 import { apiError } from "@/lib/api-error";
+import { proxiedImageUrl } from "@/lib/img-proxy";
 import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { get, set, getOrSet } from "@/lib/indexer/cache";
@@ -45,7 +46,9 @@ const querySchema = z.object({
 
 function toRow(info: TokenInfo): ImageRow {
   return {
-    image: info.image ?? null,
+    // IPFS-gateway logos re-home onto our proxy (lib/img-proxy.ts): public
+    // gateways rate-limit page bursts into broken images.
+    image: proxiedImageUrl(info.image ?? null),
     price_usd: info.priceUsd ?? null,
     asset_address: info.address ?? null,
     supply: info.totalSupply ?? null,
