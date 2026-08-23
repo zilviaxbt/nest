@@ -35,6 +35,7 @@ export function CreateAlertDialog({
   onClose,
   poolName,
   initialKind,
+  initialWallet,
 }: {
   open: boolean;
   onClose: () => void;
@@ -43,6 +44,8 @@ export function CreateAlertDialog({
   poolName: string | null;
   /** Kind the form opens on (default preserves the original price-cross). */
   initialKind?: AlertKind;
+  /** Pre-fills the wallet field (Follow buttons: launch-deployer/wallet-trade). */
+  initialWallet?: string;
 }) {
   const { address, signMessage } = useWallet();
   // Same shared cache the Alerts Center picker rides — what you can pick is
@@ -68,6 +71,10 @@ export function CreateAlertDialog({
           </DialogTitle>
           <div className="-mt-1 max-h-[65vh] overflow-y-auto pr-1">
             <CreateAlertForm
+              // Remount when the prefilled wallet changes — the wallet field
+              // seeds from props on mount only (Follow different traders in
+              // one session must not reuse stale input).
+              key={initialWallet ?? "no-prefill"}
               chrome="bare"
               pairs={pairs}
               poolsLoading={poolsLoading}
@@ -79,6 +86,7 @@ export function CreateAlertDialog({
               onCreated={() => setCreatedCount((n) => n + 1)}
               onRequestConnect={() => setWalletModalOpen(true)}
               initialKind={initialKind}
+              initialWallet={initialWallet}
             />
           </div>
           <div className="flex items-center justify-between gap-3 border-t border-border pt-3">

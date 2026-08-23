@@ -1,0 +1,391 @@
+"use client";
+
+/**
+ * The verified Top Traders board (competitive mandate 2026-08-23): global
+ * clamp-PnL rankings straight off the chain — the anti-fake-PnL statement.
+ * Every figure traces to receipts: rows expand into the per-pair breakdown
+ * and the trader's archived trades, each with its transaction hash.
+ *
+ * Honesty grammar: the window strip prints the board's real floors and
+ * refresh age; the methodology line states the clamp rule in one sentence;
+ * numbers land as em dashes when absent, never invented.
+ */
+
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { EM_DASH, formatTimeAgo, formatUsdCompact } from "@/lib/format";
+import { shortenAddress } from "@/lib/explorer/format";
+import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
+
+/* ── Data ────────────────────────────────────────────────────────────── */
+
+interface BoardRow {
+  trader: string;
+  realizedPnl: number;
+  volumeUsd: number;
+  tradeCount: number;
+  pairCount: number;
+  winPairs: number;
+  lossPairs: number;
+  lastTs: number;
+}
+
+interface BoardPayload {
+  rows?: BoardRow[];
+  computedTs?: number | null;
+  minTrades?: number;
+  minVolumeUsd?: number;
+}
+
+interface DetailPayload {
+  breakdown?: {
+    totals?: { realizedPnl: number; volumeUsd: number; tradeCount: number; pairCount: number };
+    pairs?: Array<{
+      pair: string;
+      base: { address: string; symbol: string; logoUrl: string | null };
+      realizedPnl: number;
+      boughtUsd: number;
+      soldUsd: number;
+      tradeCount: number;
+      lastTs: number;
+    }>;
+  };
+  trades?: Array<{
+    txHash: string;
+    pair: string;
+    side: string;
+    amountUsd: number | null;
+    ts: number;
+  }>;
+}
+
+/** Data-age stamp at THIS fetch site (the house data-age tick pattern). */
+let lastFetchMs = 0;
+export function getTopTradersLastFetch(): number {
+  return lastFetchMs;
+}
+
+/* ── Formatting ──────────────────────────────────────────────────────── */
+
+function signedUsd(n: number): { text: string; cls: string } {
+  if (!Number.isFinite(n) || n === 0) {
+    return { text: formatUsdCompact(0), cls: "text-muted-foreground" };
+  }
+  const text = `${n > 0 ? "+" : "−"}${formatUsdCompact(Math.abs(n))}`;
+  return { text, cls: n > 0 ? "text-positive-text" : "text-negative-text" };
+}
+
+function winRateText(win: number, loss: number): string {
+  const total = win + loss;
+  if (total === 0) return EM_DASH;
+  return `${Math.round((win / total) * 100)}%`;
+}
+
+/* ── The board ───────────────────────────────────────────────────────── */
+
+export function TopTradersBoard() {
+  const [payload, setPayload] = useState<BoardPayload | null>(null);
+  const [error, setError] = useState(false);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [details, setDetails] = useState<Record<string, DetailPayload | "loading" | "error">>({});
+  const [followWallet, setFollowWallet] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      fetch("/api/traders/leaderboard?limit=50")
+        .then((r) => {
+          if (!r.ok) throw new Error(String(r.status));
+          return r.json();
+        })
+        .then((data: BoardPayload) => {
+          if (cancelled) return;
+          lastFetchMs = Date.now();
+          setPayload(data);
+          setError(false);
+        })
+        .catch(() => {
+          if (!cancelled) setError(true);
+        });
+    void load();
+    const iv = setInterval(load, 120_000);
+    return () => {
+      cancelled = true;
+      clearInterval(iv);
+    };
+  }, []);
+
+  const toggle = useCallback(
+    (trader: string) => {
+      setExpanded((cur) => (cur === trader ? null : trader));
+      setDetails((cur) => {
+        if (cur[trader]) return cur;
+        fetch(`/api/traders/${trader}`)
+          .then((r) => {
+            if (!r.ok) throw new Error(String(r.status));
+            return r.json();
+          })
+          .then((data: DetailPayload) =>
+            setDetails((d) => ({ ...d, [trader]: data })),
+          )
+          .catch(() => setDetails((d) => ({ ...d, [trader]: "error" })));
+        return { ...cur, [trader]: "loading" };
+      });
+    },
+    [],
+  );
+
+  const rows = payload?.rows ?? [];
+  const computedAgo =
+    payload?.computedTs != null
+      ? formatTimeAgo(payload.computedTs * 1000, { suffix: true })
+      : null;
+
+  return (
+    <section className="space-y-2">
+      {/* The honesty strip: real floors, real freshness, the proof claim. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
+          verified on-chain · all-time realized PnL
+          {payload ? ` · min ${payload.minTrades ?? 5} trades · ${formatUsdCompact(payload.minVolumeUsd ?? 500)} volume` : ""}
+          {computedAgo ? ` · refreshed ${computedAgo}` : ""}
+        </span>
+      </div>
+
+      {error && !payload ? (
+        <div className="rounded border border-border bg-card px-4 py-6 text-center text-[12px] text-muted-foreground">
+          The board did not load. It retries on its own.
+        </div>
+      ) : !payload ? (
+        <div className="space-y-1">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <div key={i} className="skeleton h-[var(--row-h)] rounded" />
+          ))}
+        </div>
+      ) : rows.length === 0 ? (
+        <div className="rounded border border-border bg-card px-4 py-6 text-center text-[12px] text-muted-foreground">
+          The first board computes after the PnL history seed completes.
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded border border-border bg-card">
+          <table className="screener-table w-full text-[length:var(--table-fs)]">
+            <thead>
+              <tr className="border-b border-border">
+                <th className="terminal-title h-8 w-8 px-2 text-left align-middle font-medium">#</th>
+                <th className="terminal-title h-8 px-2 text-left align-middle font-medium">Trader</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Realized PnL</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Win rate</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Volume</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Trades</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Last</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium" />
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border">
+              {rows.map((row, i) => {
+                const pnl = signedUsd(row.realizedPnl);
+                const isOpen = expanded === row.trader;
+                const detail = details[row.trader];
+                return (
+                  <TraderRowGroup
+                    key={row.trader}
+                    rank={i + 1}
+                    row={row}
+                    pnl={pnl}
+                    isOpen={isOpen}
+                    detail={detail}
+                    onToggle={() => toggle(row.trader)}
+                    onFollow={() => setFollowWallet(row.trader)}
+                  />
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Methodology, in one honest breath. */}
+      <p className="max-w-3xl text-[11px] leading-relaxed text-muted-foreground/70">
+        PnL is computed from every indexed swap, in chain order: sells realize
+        profit only against inventory we watched being bought — coins from
+        before indexing score nothing, so nobody mints phantom profit. Every
+        figure traces to transactions you can open. Boards refresh on a timer
+        from the full-history archive.
+      </p>
+
+      {/* Follow → the wallet-trade alert, wallet pre-filled. */}
+      <CreateAlertDialog
+        open={followWallet !== null}
+        onClose={() => setFollowWallet(null)}
+        poolName={null}
+        initialKind="wallet-trade"
+        initialWallet={followWallet ?? undefined}
+      />
+    </section>
+  );
+}
+
+/* ── Rows ────────────────────────────────────────────────────────────── */
+
+function TraderRowGroup({
+  rank,
+  row,
+  pnl,
+  isOpen,
+  detail,
+  onToggle,
+  onFollow,
+}: {
+  rank: number;
+  row: BoardRow;
+  pnl: { text: string; cls: string };
+  isOpen: boolean;
+  detail: DetailPayload | "loading" | "error" | undefined;
+  onToggle: () => void;
+  onFollow: () => void;
+}) {
+  return (
+    <>
+      <tr
+        className="group h-[var(--row-h)] cursor-pointer"
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("a,button")) return;
+          onToggle();
+        }}
+      >
+        <td className="num px-2 py-0 text-muted-foreground/50">{rank}</td>
+        <td className="px-2 py-0 whitespace-nowrap">
+          <Link
+            href={`/explorer/address/${row.trader}`}
+            className="num text-foreground transition-colors hover:text-primary"
+          >
+            {shortenAddress(row.trader, 6)}
+          </Link>
+        </td>
+        <td className={`num px-2 py-0 text-right font-semibold whitespace-nowrap ${pnl.cls}`}>
+          {pnl.text}
+        </td>
+        <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/80">
+          {winRateText(row.winPairs, row.lossPairs)}
+        </td>
+        <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/80">
+          {formatUsdCompact(row.volumeUsd)}
+        </td>
+        <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/60">
+          {row.tradeCount}
+        </td>
+        <td className="num px-2 py-0 text-right whitespace-nowrap text-muted-foreground/70">
+          {row.lastTs > 0 ? formatTimeAgo(row.lastTs * 1000, { suffix: false }) : EM_DASH}
+        </td>
+        <td className="px-2 py-0 text-right whitespace-nowrap">
+          <button
+            type="button"
+            onClick={onFollow}
+            className="num rounded border border-primary/40 bg-primary/[0.08] px-2 py-0.5 text-[10px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            title="Alert me on every trade this wallet makes"
+          >
+            Follow
+          </button>
+        </td>
+      </tr>
+      {isOpen ? (
+        <tr>
+          <td colSpan={8} className="bg-background/40 px-4 py-3">
+            {detail === "loading" || detail === undefined ? (
+              <div className="skeleton h-16 rounded" />
+            ) : detail === "error" ? (
+              <p className="text-[11px] text-muted-foreground">
+                Breakdown did not load — reopen to retry.
+              </p>
+            ) : (
+              <TraderDetail detail={detail} trader={row.trader} />
+            )}
+          </td>
+        </tr>
+      ) : null}
+    </>
+  );
+}
+
+function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: string }) {
+  const pairs = detail.breakdown?.pairs ?? [];
+  const trades = detail.trades ?? [];
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <div>
+        <p className="terminal-title mb-1.5 text-muted-foreground">By token</p>
+        {pairs.length === 0 ? (
+          <p className="text-[11px] text-muted-foreground">{EM_DASH}</p>
+        ) : (
+          <ul className="space-y-1">
+            {pairs.slice(0, 8).map((p) => {
+              const pnl = signedUsd(p.realizedPnl);
+              return (
+                <li key={p.pair} className="flex items-baseline justify-between gap-3 text-[12px]">
+                  <Link
+                    href={`/pair/${p.pair}`}
+                    className="min-w-0 truncate font-semibold text-foreground transition-colors hover:text-primary"
+                  >
+                    ${p.base.symbol}
+                  </Link>
+                  <span className="num flex shrink-0 items-baseline gap-3">
+                    <span className="text-muted-foreground/60">
+                      {p.tradeCount} trades
+                    </span>
+                    <span className={`font-semibold ${pnl.cls}`}>{pnl.text}</span>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+      <div>
+        <p className="terminal-title mb-1.5 text-muted-foreground">
+          Recent trades · every number has a receipt
+        </p>
+        {trades.length === 0 ? (
+          <p className="text-[11px] text-muted-foreground">{EM_DASH}</p>
+        ) : (
+          <ul className="space-y-1">
+            {trades.slice(0, 8).map((t) => (
+              <li
+                key={`${t.txHash}-${t.ts}`}
+                className="flex items-baseline justify-between gap-3 text-[12px]"
+              >
+                <span className="num min-w-0 truncate">
+                  <span
+                    className={
+                      t.side === "buy" ? "text-positive-text" : "text-negative-text"
+                    }
+                  >
+                    {t.side === "buy" ? "BUY" : "SELL"}
+                  </span>
+                  <span className="text-foreground/80">
+                    {" "}
+                    {t.amountUsd != null ? formatUsdCompact(t.amountUsd) : EM_DASH}
+                  </span>
+                </span>
+                <span className="num flex shrink-0 items-baseline gap-3 text-muted-foreground/70">
+                  {formatTimeAgo(t.ts * 1000, { suffix: false })}
+                  <Link
+                    href={`/explorer/tx/${t.txHash}`}
+                    className="text-primary/80 transition-colors hover:text-primary"
+                  >
+                    tx ↗
+                  </Link>
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <Link
+          href={`/explorer/address/${trader}`}
+          className="mt-2 inline-block text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+        >
+          Full history →
+        </Link>
+      </div>
+    </div>
+  );
+}

@@ -36,6 +36,10 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
+import {
+  TopTradersBoard,
+  getTopTradersLastFetch,
+} from "@/components/leaderboards/TopTradersBoard";
 import { EmptyState, ErrorState } from "@/components/explorer/ui/primitives";
 import { Sparkline } from "@/components/defi/Sparkline";
 import {
@@ -69,7 +73,7 @@ import { formatFeePercent } from "@/lib/liquidity/constants";
 import { explorerAddressUrl } from "@/lib/explorer/links";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 
-type RoostTab = "movers" | "whales" | "pools";
+type RoostTab = "movers" | "traders" | "whales" | "pools";
 
 const MOVERS_LIMIT = 20;
 const WHALES_LIMIT = 10;
@@ -281,9 +285,11 @@ export function RoostClient() {
   const tick =
     tab === "movers"
       ? { get: getPoolsLastUpdated, budget: POOLS_BUDGET_MS, label: "pools feed" }
-      : tab === "whales"
-        ? { get: getLiveTradesLastFetch, budget: TRADES_BUDGET_MS, label: "trades feed" }
-        : { get: getRoostDefiLastFetch, budget: DEFI_BUDGET_MS, label: "APR feed" };
+      : tab === "traders"
+        ? { get: getTopTradersLastFetch, budget: 10 * 60_000, label: "PnL board" }
+        : tab === "whales"
+          ? { get: getLiveTradesLastFetch, budget: TRADES_BUDGET_MS, label: "trades feed" }
+          : { get: getRoostDefiLastFetch, budget: DEFI_BUDGET_MS, label: "APR feed" };
 
   return (
     <div className="space-y-4">
@@ -298,6 +304,7 @@ export function RoostClient() {
             {(
               [
                 { id: "movers", label: "Movers" },
+                { id: "traders", label: "Top Traders" },
                 { id: "whales", label: "Whale wallets" },
                 { id: "pools", label: "Top pools" },
               ] as const
@@ -330,6 +337,9 @@ export function RoostClient() {
           </div>
         </div>
       </div>
+
+      {/* ── Top Traders — verified clamp-PnL board (competitive mandate) ── */}
+      {tab === "traders" && <TopTradersBoard />}
 
       {/* ── Movers — top |24h Δ| from the pools cache ─────────────────── */}
       {tab === "movers" && (

@@ -180,6 +180,7 @@ export function CreateAlertForm({
   onRequestConnect,
   chrome = "card",
   initialKind = "price-cross",
+  initialWallet,
 }: {
   pairs: PickerPair[];
   poolsLoading: boolean;
@@ -197,6 +198,8 @@ export function CreateAlertForm({
   /** Which kind the form opens on (the /launchpads entry point preselects
    * "launch-name"); the default preserves the original behavior. */
   initialKind?: AlertKind;
+  /** Pre-fills the wallet field (Follow buttons pass the trader/deployer). */
+  initialWallet?: string;
 }) {
   const [query, setQuery] = useState("");
   const [selectedPoolName, setSelectedPoolName] = useState<string | null>(null);
@@ -208,7 +211,7 @@ export function CreateAlertForm({
   // "Launch deployer" — the pair picker plays no part in either.
   const [pattern, setPattern] = useState("");
   const [matchOn, setMatchOn] = useState<LaunchMatchOn>("both");
-  const [deployer, setDeployer] = useState("");
+  const [deployer, setDeployer] = useState(initialWallet ?? "");
   const [prefillMiss, setPrefillMiss] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
