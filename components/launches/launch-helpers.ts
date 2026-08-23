@@ -47,6 +47,11 @@ export function launchAssetId(launch: Launch): string | null {
   return null;
 }
 
+/** The launch's AMM pool address, when one exists (candles/spark charts). */
+export function launchPoolAddress(launch: Launch): string | null {
+  return readString(launch, "pool_address") ?? launch.vault_address ?? null;
+}
+
 /**
  * Card/row destination. Prefers the in-app pair page; a launch that has no
  * pool yet falls back to its own launchpad URL, then the caller-supplied

@@ -77,15 +77,15 @@ export function pickDisplaySide(p: Pool): {
   };
 }
 
-/** Map a pool row to a fan card; stat "tvl" swaps the foot to TVL. */
+/** Map a pool row to a fan card (stat-card layout: chart + Mcap/Liq/Vol/Hodl). */
 export function poolToFanPair(
   p: Pool,
   images: Record<string, TokenImgInfo>,
   priceChanges: Record<string, number | null | undefined>,
-  stat?: "tvl",
 ): FanPair {
   const side = pickDisplaySide(p);
   const assetId = side.assetId;
+  const ext = p as Pool & { market_cap_usd?: number | null; fdv_usd?: number | null };
   return {
     key: p.pool_name,
     href: `/pair/${encodePoolNameForUrl(p.pool_name)}`,
@@ -95,13 +95,9 @@ export function poolToFanPair(
     volume24h: toFiniteNumber(p.volume_24h_usd) ?? 0,
     change24h: assetId ? (priceChanges[assetId] ?? null) : null,
     priceUsd: assetId ? (images[assetId]?.price_usd ?? null) : null,
-    ...(stat === "tvl"
-      ? {
-          stat: {
-            label: "TVL",
-            text: formatUsdCompact(toFiniteNumber(p.tvl_usd)),
-          },
-        }
-      : {}),
+    marketCap: toFiniteNumber(ext.market_cap_usd) ?? toFiniteNumber(ext.fdv_usd),
+    liquidity: toFiniteNumber(p.tvl_usd),
+    assetId,
+    sparkPoolId: p.pool_hash ?? null,
   };
 }

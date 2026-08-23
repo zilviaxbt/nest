@@ -26,9 +26,11 @@
  * so state changes snap.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
+import { Sparkline } from "@/components/defi/Sparkline";
+import { useHolderCounts } from "@/lib/hooks/useHolderCounts";
 import {
   formatPercentCompact,
   formatUsdCompact,
@@ -47,16 +49,22 @@ export interface FanPair {
   volume24h: number;
   change24h: number | null;
   priceUsd: number | null;
-  /** Overrides the default "Vol 24h" stat in the card's foot (e.g. Mkt Cap
-   * on the gainers/losers surfaces). */
+  /** Fills the foot grid's FOURTH slot (Graduated %, Launched age, …);
+   * absent = the slot shows Hodl (holder count via assetId). */
   stat?: { label: string; text: string };
-  /** Provenance line under the symbol when there is no quote (launch cards:
-   * the launchpad chip the old card grid carried). */
+  /** Provenance chip in the header's right slot (launchpad name / venue). */
   chip?: { text: string; dead?: boolean };
-  /** Status pill in the foot's right slot when there is no quote (launch
-   * cards: Live/Graduated — `tone` is the full status class string from
-   * launch-helpers' statusTone). */
+  /** Status pill beside the price (launch cards: Live/Graduated — `tone` is
+   * the full status class string from launch-helpers' statusTone). */
   badge?: { text: string; tone: string };
+  /** Market cap USD → the foot grid's Mcap slot. */
+  marketCap?: number | null;
+  /** Liquidity/TVL USD → the foot grid's Liq slot. */
+  liquidity?: number | null;
+  /** 0x token address — keys the fan's own holder-count lookup (Hodl slot). */
+  assetId?: string | null;
+  /** Pool/pair address the mini chart's candles come from. */
+  sparkPoolId?: string | null;
 }
 
 /* Geometry: started from the reference's measurements (225x391 focus card,
@@ -83,8 +91,15 @@ interface FanGeom {
   lift: number;
   topPad: number;
 }
-const FULL: FanGeom = { cardW: 196, cardH: 324, pitch: 88, lift: 20, topPad: 20 + 44 };
-const COMPACT: FanGeom = { cardW: 150, cardH: 252, pitch: 62, lift: 14, topPad: 14 + 36 };
+/* Card geometry for the stat-card layout (owner mockup 2026-08-23: avatar
+ * header, big price, mini chart, 4-stat foot) — shorter and a touch wider
+ * than the old portrait image cards. */
+const FULL: FanGeom = { cardW: 212, cardH: 240, pitch: 92, lift: 20, topPad: 20 + 44 };
+const COMPACT: FanGeom = { cardW: 168, cardH: 210, pitch: 66, lift: 14, topPad: 14 + 36 };
+
+/** 4.1K-style holder counts (plain count — formatUsdCompact would add $). */
+const compactCount = (n: number) =>
+  new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 
 /** Side cards that fit each side of center at a given stage width. */
 function sideCountFor(width: number, g: FanGeom): number {
@@ -99,7 +114,15 @@ function stageHeightFor(width: number, g: FanGeom): number {
 /** Card image window: stored URL when it actually loads, letter-avatar
  * market object otherwise — a dead CDN link must degrade the same way as no
  * logo at all, never a broken-image square. */
-function FanCardImage({ image, symbol }: { image: string | null; symbol: string }) {
+function FanCardImage({
+  image,
+  symbol,
+  letterClass = "text-3xl",
+}: {
+  image: string | null;
+  symbol: string;
+  letterClass?: string;
+}) {
   const [err, setErr] = useState(false);
   if (image && !err) {
     return (
@@ -119,7 +142,7 @@ function FanCardImage({ image, symbol }: { image: string | null; symbol: string 
       className="absolute inset-0 flex items-center justify-center bg-token-accent/15"
       style={{ "--token-accent": tokenAccentTriple(symbol) } as CSSProperties}
     >
-      <span className="text-token-accent text-3xl font-bold">
+      <span className={`text-token-accent font-bold ${letterClass}`}>
         {tokenAvatarLetter(symbol)}
       </span>
     </div>
@@ -269,8 +292,17 @@ export function HotPairsFan({
     if (hoverTimer.current) clearTimeout(hoverTimer.current);
   }, []);
 
+  // Hodl slot: the fan resolves holder counts itself so every deck gets them
+  // without per-surface wiring; decks with a stat override never fetch.
+  const holderIds = useMemo(
+    () => shown.filter((p) => !p.stat).map((p) => p.assetId ?? null),
+    [shown],
+  );
+  const holderCounts = useHolderCounts(holderIds);
+
   if (shown.length === 0) return null;
 
+  const compact = geom === COMPACT;
   const stageH = geom.topPad + geom.cardH + DROP * sideCount + 10;
   /** Center the (possibly scaled) stage inside a taller fitHeight box. */
   const topOffset = fitHeight ? Math.max(0, (boxH - stageH * scale) / 2) : 0;
@@ -390,75 +422,118 @@ export function HotPairsFan({
                 : "none",
             }}
           >
-            {/* Header band — ticker + quote left, price right. */}
-            <div className="flex items-start justify-between gap-2 border-b border-border/60 bg-background/80 px-2.5 py-2">
-              <span className="min-w-0">
-                <span className="block truncate text-[13px] font-bold leading-tight text-foreground">
+            {/* Identity row — round avatar, $SYM /quote, provenance chip. */}
+            <div className={`flex items-center gap-2 ${compact ? "px-2 pt-1.5" : "px-2.5 pt-2"}`}>
+              <span
+                className={`relative shrink-0 overflow-hidden rounded-full border border-border/60 bg-background/40 ${
+                  compact ? "h-6 w-6" : "h-7 w-7"
+                }`}
+              >
+                <FanCardImage
+                  image={pair.image}
+                  symbol={pair.symbol}
+                  letterClass="text-[10px]"
+                />
+              </span>
+              <span className="min-w-0 flex-1 truncate leading-tight">
+                <span className={`font-bold text-foreground ${compact ? "text-[12px]" : "text-[13px]"}`}>
                   ${pair.symbol}
                 </span>
                 {pair.quote ? (
-                  <span className="block truncate font-mono text-[8px] text-muted-foreground">
+                  <span className="ml-0.5 font-mono text-[9px] text-muted-foreground">
                     /{pair.quote}
-                  </span>
-                ) : pair.chip ? (
-                  <span
-                    className={`block truncate font-mono text-[8px] uppercase tracking-[0.08em] ${
-                      pair.chip.dead ? "text-muted-foreground/40" : "text-muted-foreground"
-                    }`}
-                  >
-                    {pair.chip.text}
                   </span>
                 ) : null}
               </span>
-              <span className="shrink-0 text-right">
-                <span className="num block text-[12px] font-semibold leading-tight text-foreground">
-                  {pair.priceUsd != null ? formatUsdPriceShort(pair.priceUsd) : "—"}
-                </span>
-                {pair.change24h != null && (
-                  <span
-                    className={`num block text-[9px] font-semibold ${
-                      pair.change24h > 0
-                        ? "text-positive-text"
-                        : pair.change24h < 0
-                          ? "text-negative-text"
-                          : "text-muted-foreground"
-                    }`}
-                  >
-                    {formatPercentCompact(pair.change24h, { decimals: 1 })}
-                  </span>
-                )}
-              </span>
-            </div>
-
-            {/* Contained image window — inset with its own hairline, per the
-                reference's trading-card framing (not full-bleed). */}
-            <div className="p-2">
-              <div className="relative aspect-square w-full overflow-hidden rounded-lg border border-border/60 bg-background/40">
-                <FanCardImage image={pair.image} symbol={pair.symbol} />
-              </div>
-            </div>
-
-            {/* Stat strip — volume by default, overridable per surface. */}
-            <div className="flex items-end justify-between px-2.5 pb-2">
-              <span>
-                <span className="block font-mono text-[7px] uppercase tracking-wider text-muted-foreground">
-                  {pair.stat?.label ?? "Vol 24h"}
-                </span>
-                <span className="num block text-[12px] font-semibold text-foreground">
-                  {pair.stat?.text ?? formatUsdCompact(pair.volume24h)}
-                </span>
-              </span>
-              {pair.quote ? (
-                <span className="font-mono text-[7px] uppercase tracking-wider text-muted-foreground/60">
-                  {pair.quote} pool
-                </span>
-              ) : pair.badge ? (
+              {pair.chip ? (
                 <span
-                  className={`rounded-full px-1.5 py-px text-[8px] font-semibold ${pair.badge.tone}`}
+                  className={`shrink-0 truncate font-mono text-[8px] uppercase tracking-[0.08em] ${
+                    pair.chip.dead ? "text-muted-foreground/40" : "text-primary/80"
+                  }`}
+                  style={{ maxWidth: "38%" }}
+                >
+                  {pair.chip.text}
+                </span>
+              ) : null}
+            </div>
+
+            {/* Price row — big price, change, status pill. */}
+            <div className={`flex items-baseline gap-2 ${compact ? "px-2 pt-1" : "px-2.5 pt-1.5"}`}>
+              <span className={`num font-bold text-foreground ${compact ? "text-[15px]" : "text-[17px]"}`}>
+                {pair.priceUsd != null ? formatUsdPriceShort(pair.priceUsd) : "—"}
+              </span>
+              {pair.change24h != null && (
+                <span
+                  className={`num text-[10px] font-semibold ${
+                    pair.change24h > 0
+                      ? "text-positive-text"
+                      : pair.change24h < 0
+                        ? "text-negative-text"
+                        : "text-muted-foreground"
+                  }`}
+                >
+                  {formatPercentCompact(pair.change24h, { decimals: 1 })}
+                </span>
+              )}
+              {pair.badge ? (
+                <span
+                  className={`ml-auto rounded-full px-1.5 py-px text-[8px] font-semibold ${pair.badge.tone}`}
                 >
                   {pair.badge.text}
                 </span>
               ) : null}
+            </div>
+
+            {/* Mini chart — the shared budgeted sparkline; hidden cards skip
+                the fetch entirely (they're mounted at opacity 0). */}
+            <div className={compact ? "px-2 pt-1" : "px-2.5 pt-1.5"}>
+              <Sparkline
+                poolId={pair.sparkPoolId}
+                positive={
+                  pair.change24h != null ? (pair.change24h > 0 ? true : pair.change24h < 0 ? false : null) : null
+                }
+                width={geom.cardW - (compact ? 16 : 20)}
+                height={compact ? 34 : 46}
+                enabled={!hidden}
+              />
+            </div>
+
+            {/* Foot grid — Mcap / Liq / Vol / (deck stat or Hodl). */}
+            <div
+              className={`absolute inset-x-0 bottom-0 grid grid-cols-4 gap-1 border-t border-border/60 bg-background/40 ${
+                compact ? "px-2 py-1" : "px-2.5 py-1.5"
+              }`}
+            >
+              {(
+                [
+                  ["Mcap", pair.marketCap != null ? formatUsdCompact(pair.marketCap) : "—"],
+                  ["Liq", pair.liquidity != null ? formatUsdCompact(pair.liquidity) : "—"],
+                  ["Vol", formatUsdCompact(pair.volume24h)],
+                  pair.stat
+                    ? [pair.stat.label, pair.stat.text]
+                    : [
+                        "Hodl",
+                        (() => {
+                          const id = pair.assetId?.toLowerCase();
+                          const n = id ? holderCounts[id] : undefined;
+                          return n != null && n > 0 ? compactCount(n) : "—";
+                        })(),
+                      ],
+                ] as [string, string][]
+              ).map(([label, text]) => (
+                <span key={label} className="min-w-0">
+                  <span className="block truncate font-mono text-[7px] uppercase tracking-wider text-muted-foreground">
+                    {label}
+                  </span>
+                  <span
+                    className={`num block truncate font-semibold text-foreground ${
+                      compact ? "text-[9px]" : "text-[10px]"
+                    }`}
+                  >
+                    {text}
+                  </span>
+                </span>
+              ))}
             </div>
 
             {/* Recession dim — deeper with distance from the focus slot. */}

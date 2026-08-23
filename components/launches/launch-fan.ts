@@ -17,6 +17,8 @@ import {
   launchHref,
   launchImageUrl,
   launchLiquidityUsd,
+  launchMcapUsd,
+  launchPoolAddress,
   launchPriceUsd,
   launchVolume24hUsd,
   statusLabel,
@@ -51,6 +53,10 @@ export function launchToFanPair(
     volume24h: launchVolume24hUsd(l) ?? 0,
     change24h: null,
     priceUsd: launchPriceUsd(l) ?? (id ? (images[id]?.price_usd ?? null) : null),
+    marketCap: launchMcapUsd(l),
+    liquidity: launchLiquidityUsd(l),
+    assetId: id,
+    sparkPoolId: launchPoolAddress(l),
   };
   if (opts?.pad) {
     base.chip = { text: opts.pad.name, dead: opts.pad.dead };

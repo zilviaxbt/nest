@@ -171,6 +171,18 @@ export function createExplorerRouter(
     );
   }));
 
+  // Static path registered BEFORE /tokens/:address — Express would otherwise
+  // capture "holder-counts" as an address param and 400 it.
+  r.get("/tokens/holder-counts", wrap(async (req, res) => {
+    const raw = String(req.query.addresses ?? "");
+    const addrs = raw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => /^0x[a-f0-9]{40}$/.test(s))
+      .slice(0, 30);
+    res.json({ counts: await service.holderCounts(addrs) });
+  }));
+
   r.get("/tokens/:address", wrap(async (req, res) => {
     const a = requireAddress(req, res);
     if (!a) return;

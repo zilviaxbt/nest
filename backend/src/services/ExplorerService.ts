@@ -888,6 +888,22 @@ export class ExplorerService {
     };
   }
 
+  /**
+   * Batch holder counts — count-only, none of tokenHolders' list/entity
+   * work. Feeds the fan cards' Hodl stat (≤30 per call, one indexed COUNT
+   * per token).
+   */
+  public async holderCounts(addresses: string[]): Promise<Record<string, number>> {
+    const unique = [...new Set(addresses.map((a) => a.toLowerCase()))].slice(0, 30);
+    const out: Record<string, number> = {};
+    await Promise.all(
+      unique.map(async (a) => {
+        out[a] = await this.explorer.tokenTransfers.holderCount(a);
+      }),
+    );
+    return out;
+  }
+
   public async tokenHolders(address: string, limit: number) {
     const a = address.toLowerCase();
     const [holders, holderCount] = await Promise.all([

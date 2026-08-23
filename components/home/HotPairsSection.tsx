@@ -29,6 +29,8 @@ function poolToHotPair(
   const ext = pool as Pool & {
     price_usd?: number | null;
     price_change_24h?: number | null;
+    market_cap_usd?: number | null;
+    fdv_usd?: number | null;
   };
 
   return {
@@ -43,6 +45,10 @@ function poolToHotPair(
         ? Number(ext.price_change_24h)
         : null,
     priceUsd: ext.price_usd != null ? Number(ext.price_usd) : null,
+    marketCap: toFiniteNumber(ext.market_cap_usd) ?? toFiniteNumber(ext.fdv_usd),
+    liquidity: toFiniteNumber(pool.tvl_usd),
+    assetId: baseId ?? null,
+    sparkPoolId: pool.pool_hash ?? null,
   };
 }
 

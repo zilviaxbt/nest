@@ -18,7 +18,6 @@ import { useRouter } from "next/navigation";
 import { useTokenChanges, type TokenChangeEntry } from "@/lib/hooks/useTokenChanges";
 import {
   EM_DASH,
-  formatUsdCompact,
   formatUsdPriceShort,
   tokenAccentTriple,
   tokenAvatarLetter,
@@ -67,10 +66,9 @@ function toFanPair(entry: TokenChangeEntry): FanPair {
     volume24h: 0,
     change24h: entry.change24h,
     priceUsd: entry.priceUsd,
-    stat: {
-      label: "Mkt Cap",
-      text: entry.marketCap != null ? formatUsdCompact(entry.marketCap) : EM_DASH,
-    },
+    marketCap: entry.marketCap,
+    assetId: entry.assetId,
+    sparkPoolId: entry.poolAddress,
   };
 }
 

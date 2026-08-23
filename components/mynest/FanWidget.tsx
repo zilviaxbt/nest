@@ -27,7 +27,7 @@ import {
 import { usePoolsData, getPoolsLastUpdated } from "@/lib/hooks/usePoolsData";
 import { useTokenImages } from "@/lib/token-image-cache";
 import { usePriceChanges } from "@/lib/price-change-cache";
-import { EM_DASH, formatUsdCompact, toFiniteNumber } from "@/lib/format";
+import { toFiniteNumber } from "@/lib/format";
 import type { Launch } from "@/lib/types";
 
 const SOURCE_KEY = "mynest-fan-source-v1";
@@ -101,7 +101,7 @@ export function FanWidget() {
   const liqImages = useTokenImages(liquidityIds);
   const liqChanges = usePriceChanges(liquidityIds);
   const liquidityFan = useMemo(
-    () => liquidityPools.map((p) => poolToFanPair(p, liqImages, liqChanges, "tvl")),
+    () => liquidityPools.map((p) => poolToFanPair(p, liqImages, liqChanges)),
     [liquidityPools, liqImages, liqChanges]
   );
 
@@ -204,10 +204,9 @@ export function FanWidget() {
         volume24h: 0,
         change24h: m.change24h,
         priceUsd: m.priceUsd,
-        stat: {
-          label: "Mkt Cap",
-          text: m.marketCap != null ? formatUsdCompact(m.marketCap) : EM_DASH,
-        },
+        marketCap: m.marketCap,
+        assetId: m.assetId,
+        sparkPoolId: m.poolAddress,
       }));
   }, [movers, source]);
 

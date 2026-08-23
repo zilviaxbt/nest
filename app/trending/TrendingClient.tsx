@@ -14,11 +14,7 @@
 import { useEffect, useState, useMemo } from "react";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
-import {
-  EM_DASH,
-  formatUsdCompact,
-  toFiniteNumber,
-} from "@/lib/format";
+import { toFiniteNumber } from "@/lib/format";
 import {
   pickDisplaySide,
   poolToFanPair,
@@ -277,7 +273,7 @@ export default function TrendingClient() {
   /* ─── FanPair mappers ─── */
 
   const poolToFan = useMemo(() => {
-    return (p: Pool, stat?: "tvl"): FanPair => poolToFanPair(p, images, priceChanges, stat);
+    return (p: Pool): FanPair => poolToFanPair(p, images, priceChanges);
   }, [images, priceChanges]);
 
   /* ─── The five fans ─── */
@@ -325,7 +321,7 @@ export default function TrendingClient() {
   );
 
   const liquidityFan = useMemo<FanPair[]>(
-    () => liquidityPools.map((p) => poolToFan(p, "tvl")),
+    () => liquidityPools.map((p) => poolToFan(p)),
     [liquidityPools, poolToFan]
   );
 
@@ -343,11 +339,9 @@ export default function TrendingClient() {
           volume24h: 0,
           change24h: m.change24h,
           priceUsd: m.priceUsd,
-          stat: {
-            label: "Mkt Cap",
-            text:
-              m.marketCap != null ? formatUsdCompact(m.marketCap) : EM_DASH,
-          },
+          marketCap: m.marketCap,
+          assetId: m.assetId,
+          sparkPoolId: m.poolAddress,
         })),
     [movers]
   );
