@@ -71,6 +71,36 @@ export function automatedReason(row: {
   return null;
 }
 
+/**
+ * TEMPORARY, DEMO ONLY — pin one wallet at the top of the Top Traders board.
+ *
+ * Requested 2026-08-23 to preview how a CLAIMED wallet (avatar + display name
+ * linking to its explorer profile) reads at #1, because no claimed wallet has
+ * traded yet. The pinned row's PROFILE is real; its trading figures are
+ * INVENTED, so it is served with `demo: true` and the UI stamps it "DEMO".
+ *
+ * A leaderboard whose entire claim is "verified on-chain, every number has a
+ * receipt" cannot carry an unmarked fabricated row — that is precisely the
+ * thing this product accuses its competition of. Hence: off unless
+ * TRADER_BOARD_DEMO_PIN names an address, flagged in the payload, stamped in
+ * the UI, and logged loudly on every boot that has it set.
+ *
+ * REMOVE BY: clearing TRADER_BOARD_DEMO_PIN in backend/.env (no redeploy of
+ * code needed) and deleting this block plus its use in AnalyticsService.
+ */
+export const DEMO_PIN_ADDRESS = (process.env.TRADER_BOARD_DEMO_PIN ?? "").toLowerCase();
+
+/** Placeholder figures for the pinned demo row. Obvious, round, not a result. */
+export const DEMO_PIN_ROW = {
+  realizedPnl: 250_000,
+  volumeUsd: 4_200_000,
+  tradeCount: 1_284,
+  pricedTradeCount: 1_190,
+  tokenCount: 37,
+  winTokens: 24,
+  lossTokens: 13,
+} as const;
+
 /** Machine-readable description of the rule, published with the board. */
 export const AUTOMATED_CRITERIA = {
   minTrades: BOT_MIN_TRADES,

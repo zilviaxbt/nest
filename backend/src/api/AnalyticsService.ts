@@ -1,5 +1,5 @@
 import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
-import { AUTOMATED_CRITERIA } from "../services/automatedTrader";
+import { AUTOMATED_CRITERIA, DEMO_PIN_ADDRESS, DEMO_PIN_ROW } from "../services/automatedTrader";
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import {
   allLaunchpads,
@@ -1529,11 +1529,26 @@ export class AnalyticsService {
     includeAutomated: boolean;
     automatedCriteria: typeof AUTOMATED_CRITERIA;
   }> {
-    const [rows, computedTs, automatedHidden] = await Promise.all([
+    const [rowsRaw, computedTs, automatedHidden] = await Promise.all([
       this.repos.traderPnl.leaderboard(limit, includeAutomated),
       this.repos.traderPnl.leaderboardComputedTs(),
       this.repos.traderPnl.countAutomated(),
     ]);
+    // TEMPORARY demo pin — see DEMO_PIN_ADDRESS. Off unless the env names an
+    // address. The row is flagged so the UI can stamp it; nothing unmarked.
+    const rows = DEMO_PIN_ADDRESS
+      ? [
+          {
+            trader: DEMO_PIN_ADDRESS,
+            ...DEMO_PIN_ROW,
+            lastTs: Math.floor(Date.now() / 1000),
+            computedTs: computedTs ?? Math.floor(Date.now() / 1000),
+            automatedReason: null,
+            demo: true,
+          },
+          ...rowsRaw.filter((r) => r.trader.toLowerCase() !== DEMO_PIN_ADDRESS),
+        ].slice(0, limit)
+      : rowsRaw;
     return {
       rows: rows.map((r) => ({
         trader: r.trader,

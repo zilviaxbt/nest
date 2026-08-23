@@ -2,6 +2,7 @@ import {
   DEX_LIVE_LAG_YIELD_BLOCKS,
   dexLiveLagBlocks,
 } from "../indexer/dexLivePriority";
+import { DEMO_PIN_ADDRESS } from "./automatedTrader";
 import type {
   IChainClient,
   ILifecycle,
@@ -96,6 +97,15 @@ export class TraderLeaderboardJob implements ILifecycle {
     kick.unref?.();
     this.timer = setInterval(() => void this.refresh(), this.config.refreshMs);
     this.timer.unref?.();
+    // A fabricated row on a board that claims every number has a receipt must
+    // never be quiet. This warns on every boot until the env is cleared.
+    if (DEMO_PIN_ADDRESS) {
+      this.logger.warn(
+        "TRADER_BOARD_DEMO_PIN IS SET — a placeholder row is pinned at #1 of the Top Traders board " +
+          "with INVENTED figures. Demo only. Clear TRADER_BOARD_DEMO_PIN in backend/.env before launch.",
+        { pinned: DEMO_PIN_ADDRESS },
+      );
+    }
     this.logger.info("started", {
       refreshMs: this.config.refreshMs,
       minTrades: this.config.minTrades,

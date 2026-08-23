@@ -11,11 +11,14 @@
  * numbers land as em dashes when absent, never invented.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { EM_DASH, formatTimeAgo, formatUsdCompact } from "@/lib/format";
 import { shortenAddress } from "@/lib/explorer/format";
 import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
+import { useProfiles } from "@/lib/profile/use-profiles";
+import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
+import type { PublicProfile } from "@/lib/profile/types";
 
 /* ── Data ────────────────────────────────────────────────────────────── */
 
@@ -32,6 +35,8 @@ interface BoardRow {
   lastTs: number;
   /** Non-null when the wallet reads as automated — see the notice below. */
   automatedReason?: string | null;
+  /** Placeholder row injected by TRADER_BOARD_DEMO_PIN — never real trading. */
+  demo?: boolean;
 }
 
 interface BoardPayload {
@@ -205,6 +210,10 @@ export function TopTradersBoard() {
   );
 
   const rows = payload?.rows ?? [];
+  // Claimed identities for everyone on screen — one batched call, cached a
+  // minute (the board itself only moves every ten).
+  const traderAddresses = useMemo(() => rows.map((r) => r.trader), [rows]);
+  const { profileFor } = useProfiles(traderAddresses);
   const automatedHidden = payload?.automatedHidden ?? 0;
   const crit = payload?.automatedCriteria;
   const computedAgo =
@@ -311,6 +320,7 @@ export function TopTradersBoard() {
                     pnl={pnl}
                     isOpen={isOpen}
                     detail={detail}
+                    profile={profileFor(row.trader) ?? null}
                     onToggle={() => toggle(row.trader)}
                     onFollow={() => setFollowWallet(row.trader)}
                   />
@@ -352,6 +362,7 @@ function TraderRowGroup({
   rank,
   row,
   pnl,
+  profile,
   isOpen,
   detail,
   onToggle,
@@ -360,6 +371,8 @@ function TraderRowGroup({
   rank: number;
   row: BoardRow;
   pnl: { text: string; cls: string };
+  /** Claimed identity, or null when this wallet has never claimed one. */
+  profile: PublicProfile | null;
   isOpen: boolean;
   detail: DetailPayload | "loading" | "error" | undefined;
   onToggle: () => void;
@@ -377,13 +390,33 @@ function TraderRowGroup({
         <td className="num px-2 py-0 text-muted-foreground/50">{rank}</td>
         <td className="px-2 py-0 whitespace-nowrap">
           <span className="flex items-center gap-1.5">
+            {/* A claimed wallet leads with who it is; the same link either way,
+                so an unclaimed trader loses nothing. */}
             <Link
               href={`/explorer/address/${row.trader}`}
-              className="num text-foreground transition-colors hover:text-primary"
+              className="flex min-w-0 items-center gap-1.5 text-foreground transition-colors hover:text-primary"
+              title={profile ? `${profile.displayName} · ${row.trader}` : row.trader}
             >
-              {shortenAddress(row.trader, 6)}
+              {profile ? (
+                <>
+                  <ProfileAvatarThumb profile={profile} size={20} />
+                  <span className="min-w-0 truncate text-[12px] font-semibold">
+                    {profile.displayName}
+                  </span>
+                </>
+              ) : (
+                <span className="num">{shortenAddress(row.trader, 6)}</span>
+              )}
             </Link>
             {row.automatedReason ? <AutoChip reason={row.automatedReason} /> : null}
+            {row.demo ? (
+              <span
+                className="num rounded border border-warning/50 bg-warning/10 px-1 py-px text-[9px] uppercase tracking-[0.06em] text-warning"
+                title="Demo row — placeholder figures, not a real trading result. Set TRADER_BOARD_DEMO_PIN empty to remove."
+              >
+                demo
+              </span>
+            ) : null}
           </span>
         </td>
         <td className={`num px-2 py-0 text-right font-semibold whitespace-nowrap ${pnl.cls}`}>
