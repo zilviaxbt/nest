@@ -32,8 +32,8 @@
  * row can commit underneath us, so the final walk provably reaches the head.
  * The lock is held for one small walk (~seconds), not the whole insert.
  *
- * MEMORY. One accumulator per (trader, pair) is held for the whole pass —
- * ~6.2M keys on Robinhood Chain as of 2026-08, roughly 2.5GB of heap, over
+ * MEMORY. One accumulator per (trader, token) is held for the whole pass —
+ * millions of keys on Robinhood Chain as of 2026-08, gigabytes of heap, over
  * Node's ~4GB default ceiling. Run it with room:
  *
  *   node --max-old-space-size=12288 scripts/seed-trader-pnl.mjs
@@ -80,7 +80,7 @@ if (!Number.isInteger(BATCH) || BATCH < 1_000) throw new Error("--batch must be 
 const heapMb = Math.round(v8.getHeapStatistics().heap_size_limit / 1048576);
 if (heapMb < MIN_HEAP_MB && !FORCE) {
   console.error(
-    `Heap ceiling is ${heapMb}MB; this pass holds one accumulator per (trader, pair)\n` +
+    `Heap ceiling is ${heapMb}MB; this pass holds one accumulator per (trader, token)\n` +
       `and will exhaust it partway through, wasting the whole walk. Re-run as:\n\n` +
       `  node --max-old-space-size=12288 scripts/seed-trader-pnl.mjs\n\n` +
       `(--force overrides, e.g. on a small chain.)`,
@@ -118,16 +118,51 @@ const rssMb = () => Math.round(process.memoryUsage().rss / 1048576);
 }
 
 /**
- * Clamp accumulators keyed `trader|pair`. Deliberately holds NO strings per
- * entry — trader and pair are recovered from the key at write time. At 6M+
- * keys the duplicated address strings alone cost hundreds of MB.
+ * pool address → its traded (non-quote) token, mirroring
+ * SwapIndexer.baseIsToken0: the quote is the wrapped native, and when NEITHER
+ * side is it the base is token0. swap_archive records the POOL, but PnL is
+ * accounted per TOKEN (owner ruling 2026-08-23), so the walk resolves one to
+ * the other. ~15k pools — trivially small next to the accumulators.
+ */
+const WNATIVE = (process.env.WRAPPED_NATIVE_ADDRESS ?? "").toLowerCase();
+if (!WNATIVE) {
+  throw new Error(
+    "WRAPPED_NATIVE_ADDRESS not set in backend/.env — without it every pool " +
+      "resolves to token0 and roughly 89% of positions would be keyed to WETH.",
+  );
+}
+const poolToken = new Map();
+{
+  const { rows } = await client.query(`SELECT address, token0, token1 FROM pairs`);
+  for (const p of rows) {
+    const t0 = String(p.token0 ?? "").toLowerCase();
+    const t1 = String(p.token1 ?? "").toLowerCase();
+    const base = t1 === WNATIVE ? t0 : t0 === WNATIVE ? t1 : t0;
+    if (base) poolToken.set(String(p.address).toLowerCase(), base);
+  }
+  log(`Loaded ${poolToken.size.toLocaleString()} pool→token mappings.`);
+}
+let unmappedPools = 0;
+
+/**
+ * Clamp accumulators keyed `trader|token`. Deliberately holds NO strings per
+ * entry — trader and token are recovered from the key at write time. At
+ * millions of keys the duplicated address strings alone cost hundreds of MB.
  */
 const acc = new Map();
 /** Keys touched since the last write — only tracked once the bulk insert has run. */
 let dirty = null;
 
 function apply(row) {
-  const key = `${row.trader}|${row.pair}`;
+  const token = poolToken.get(row.pair);
+  if (!token) {
+    // A pool the pairs table never learned about. Keying it by pool address
+    // would invent a fake token, so drop it and report the count rather than
+    // silently mixing two units in one table.
+    unmappedPools += 1;
+    return;
+  }
+  const key = `${row.trader}|${token}`;
   let a = acc.get(key);
   if (a === undefined) {
     a = {
@@ -218,11 +253,11 @@ async function writeKeys(table, keys) {
     });
     await client.query(
       `INSERT INTO ${table}
-         (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty,
+         (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty,
           realized_pnl, trade_count, priced_trade_count, last_block, stale,
           first_ts, last_ts)
        VALUES ${tuples.join(",")}
-       ON CONFLICT (trader, pair) DO UPDATE SET
+       ON CONFLICT (trader, token) DO UPDATE SET
          bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
          sold_qty = EXCLUDED.sold_qty, sold_usd = EXCLUDED.sold_usd,
          position_qty = EXCLUDED.position_qty, realized_pnl = EXCLUDED.realized_pnl,
@@ -248,7 +283,7 @@ log("Walking swap_archive chronologically…");
 let cursor = await walk(-1, -1, "main");
 log(
   `Main pass: ${cursor.rows.toLocaleString()} rows, ` +
-    `${acc.size.toLocaleString()} (trader,pair) keys, rss=${rssMb()}MB.`,
+    `${acc.size.toLocaleString()} (trader,token) keys, rss=${rssMb()}MB.`,
 );
 
 // ── 2. unlocked catch-up ────────────────────────────────────────────────────
@@ -272,6 +307,12 @@ log(
   `Coverage: ${pricedTrades.toLocaleString()}/${totalTrades.toLocaleString()} trades ` +
     `(${coveragePct.toFixed(1)}%) carried a usable USD price and scored.`,
 );
+if (unmappedPools > 0) {
+  log(
+    `NOTE: ${unmappedPools.toLocaleString()} archived swaps referenced a pool ` +
+      `absent from the pairs table and were skipped (no token to account them to).`,
+  );
+}
 
 if (DRY) {
   let totalRealized = 0;

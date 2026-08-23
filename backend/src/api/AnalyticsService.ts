@@ -1513,9 +1513,9 @@ export class AnalyticsService {
       tradeCount: number;
       /** Of tradeCount, those that carried a price and actually scored. */
       pricedTradeCount: number;
-      pairCount: number;
-      winPairs: number;
-      lossPairs: number;
+      tokenCount: number;
+      winTokens: number;
+      lossTokens: number;
       lastTs: number;
     }>;
     computedTs: number | null;
@@ -1533,9 +1533,9 @@ export class AnalyticsService {
         volumeUsd: r.volumeUsd,
         tradeCount: r.tradeCount,
         pricedTradeCount: r.pricedTradeCount,
-        pairCount: r.pairCount,
-        winPairs: r.winPairs,
-        lossPairs: r.lossPairs,
+        tokenCount: r.tokenCount,
+        winTokens: r.winTokens,
+        lossTokens: r.lossTokens,
         lastTs: r.lastTs,
       })),
       computedTs,
@@ -1559,18 +1559,19 @@ export class AnalyticsService {
       volumeUsd: number;
       tradeCount: number;
       pricedTradeCount: number;
-      pairCount: number;
+      tokenCount: number;
     };
-    pairs: Array<{
-      pair: string;
-      base: { address: string; symbol: string; logoUrl: string | null };
+    tokens: Array<{
+      token: string;
+      symbol: string;
+      logoUrl: string | null;
       realizedPnl: number;
       boughtUsd: number;
       soldUsd: number;
       tradeCount: number;
       pricedTradeCount: number;
-      /** Pools this token traded across, folded into the one row. */
-      poolCount: number;
+      /** An out-of-order swap was refused here; the row understates. */
+      stale: boolean;
       lastTs: number;
     }>;
   }> {
@@ -1580,72 +1581,31 @@ export class AnalyticsService {
       volumeUsd: 0,
       tradeCount: 0,
       pricedTradeCount: 0,
-      pairCount: rows.length,
+      tokenCount: rows.length,
     };
-    // Accumulators are per POOL, but a token can trade across v2/v3/v4 pools
-    // and the panel is headed "By token" — ungrouped, one token appears
-    // several times with different numbers and reads like a bug. Group them,
-    // keeping the busiest pool as the row's link target.
-    const byToken = new Map<string, (typeof pairs)[number]>();
-    const pairs: Array<{
-      pair: string;
-      base: { address: string; symbol: string; logoUrl: string | null };
-      realizedPnl: number;
-      boughtUsd: number;
-      soldUsd: number;
-      tradeCount: number;
-      pricedTradeCount: number;
-      poolCount: number;
-      lastTs: number;
-    }> = [];
+    // Rows ARE per token now, so the panel headed "By token" is literally one
+    // row per token — no pool lookup, no grouping, nothing to reconcile.
+    const tokens = [];
     for (const r of rows) {
       totals.realizedPnl += r.realizedPnl;
       totals.volumeUsd += r.boughtUsd + r.soldUsd;
       totals.tradeCount += r.tradeCount;
       totals.pricedTradeCount += r.pricedTradeCount;
-      const pairRow = await this.repos.pairs.get(r.pair);
-      let base = { address: "", symbol: "?", logoUrl: null as string | null };
-      if (pairRow) {
-        // Same orientation rule as SwapIndexer.baseIsToken0, which produced
-        // these numbers: quote is the wrapped native, and when NEITHER side is
-        // it the base is token0. Picking token1 there labelled the row with
-        // the wrong token.
-        const baseAddr =
-          pairRow.token0.toLowerCase() === this.wnative ? pairRow.token1 : pairRow.token0;
-        const dto = await this.tokenDTO(baseAddr);
-        base = { address: baseAddr, symbol: dto.symbol || "?", logoUrl: dto.logoUrl ?? null };
-      }
-      const key = base.address || r.pair;
-      const existing = byToken.get(key);
-      if (existing) {
-        existing.realizedPnl += r.realizedPnl;
-        existing.boughtUsd += r.boughtUsd;
-        existing.soldUsd += r.soldUsd;
-        existing.tradeCount += r.tradeCount;
-        existing.pricedTradeCount += r.pricedTradeCount;
-        existing.poolCount += 1;
-        if (r.lastTs > existing.lastTs) existing.lastTs = r.lastTs;
-        if (r.boughtUsd + r.soldUsd > 0 && r.tradeCount > existing.tradeCount) {
-          existing.pair = r.pair;
-        }
-        continue;
-      }
-      const row = {
-        pair: r.pair,
-        base,
+      const dto = await this.tokenDTO(r.token);
+      tokens.push({
+        token: r.token,
+        symbol: dto.symbol || "?",
+        logoUrl: dto.logoUrl ?? null,
         realizedPnl: r.realizedPnl,
         boughtUsd: r.boughtUsd,
         soldUsd: r.soldUsd,
         tradeCount: r.tradeCount,
         pricedTradeCount: r.pricedTradeCount,
-        poolCount: 1,
+        stale: r.stale,
         lastTs: r.lastTs,
-      };
-      byToken.set(key, row);
-      pairs.push(row);
+      });
     }
-    pairs.sort((a, b) => Math.abs(b.realizedPnl) - Math.abs(a.realizedPnl));
-    return { trader: trader.toLowerCase(), totals, pairs };
+    return { trader: trader.toLowerCase(), totals, tokens };
   }
 
   /** A trader's archived trades (the receipts: every row has its tx hash). */

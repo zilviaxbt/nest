@@ -539,14 +539,14 @@ export interface ITraderStatsRepository {
 }
 
 /**
- * Persistent per-(trader, pair) clamp-PnL accumulators (see TraderPnlRow).
+ * Persistent per-(trader, token) clamp-PnL accumulators (see TraderPnlRow).
  * The clamp is ORDER-SENSITIVE, so writers read current rows, apply swaps in
  * chain order in memory, and upsert whole rows — never additive deltas.
  * Single-writer by construction (SwapIndexer.flush is serialized).
  */
 export interface ITraderPnlRepository {
   /** Fetch existing rows for the given keys (missing keys simply absent). */
-  getMany(keys: Array<{ trader: string; pair: string }>): Promise<TraderPnlRow[]>;
+  getMany(keys: Array<{ trader: string; token: string }>): Promise<TraderPnlRow[]>;
   /** Replace-or-insert whole accumulator rows (state-carrying upsert). */
   upsertMany(rows: TraderPnlRow[]): Promise<void>;
   /** Per-trader breakdown, biggest absolute realized PnL first. */

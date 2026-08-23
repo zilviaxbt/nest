@@ -24,11 +24,11 @@ interface BoardRow {
   realizedPnl: number;
   volumeUsd: number;
   tradeCount: number;
-  /** Of tradeCount, those the indexer could value — see coverageCell. */
+  /** Of tradeCount, those the indexer could value — see CoverageCell. */
   pricedTradeCount?: number;
-  pairCount: number;
-  winPairs: number;
-  lossPairs: number;
+  tokenCount: number;
+  winTokens: number;
+  lossTokens: number;
   lastTs: number;
 }
 
@@ -46,17 +46,18 @@ interface DetailPayload {
       volumeUsd: number;
       tradeCount: number;
       pricedTradeCount?: number;
-      pairCount: number;
+      tokenCount: number;
     };
-    pairs?: Array<{
-      pair: string;
-      base: { address: string; symbol: string; logoUrl: string | null };
+    tokens?: Array<{
+      token: string;
+      symbol: string;
+      logoUrl: string | null;
       realizedPnl: number;
       boughtUsd: number;
       soldUsd: number;
       tradeCount: number;
       pricedTradeCount?: number;
-      poolCount?: number;
+      stale?: boolean;
       lastTs: number;
     }>;
   };
@@ -246,9 +247,10 @@ export function TopTradersBoard() {
 
       {/* Methodology, in one honest breath. */}
       <p className="max-w-3xl text-[11px] leading-relaxed text-muted-foreground/70">
-        PnL is computed from every indexed swap, in chain order: sells realize
-        profit only against inventory we watched being bought — coins from
-        before indexing score nothing, so nobody mints phantom profit. Where a
+        PnL is computed from every indexed swap, in chain order, one position
+        per coin across all of its pools: sells realize profit only against
+        inventory we watched being bought — coins from before indexing score
+        nothing, so nobody mints phantom profit. Where a
         swap carries no verifiable USD price we count the trade but score
         nothing from it, shown as <span className="num">scored/total</span> under
         Trades; that can only understate a result, never inflate one. Every
@@ -309,7 +311,7 @@ function TraderRowGroup({
           {pnl.text}
         </td>
         <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/80">
-          {winRateText(row.winPairs, row.lossPairs)}
+          {winRateText(row.winTokens, row.lossTokens)}
         </td>
         <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/80">
           {formatUsdCompact(row.volumeUsd)}
@@ -351,36 +353,36 @@ function TraderRowGroup({
 }
 
 function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: string }) {
-  const pairs = detail.breakdown?.pairs ?? [];
+  const tokens = detail.breakdown?.tokens ?? [];
   const trades = detail.trades ?? [];
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <div>
         <p className="terminal-title mb-1.5 text-muted-foreground">By token</p>
-        {pairs.length === 0 ? (
+        {tokens.length === 0 ? (
           <p className="text-[11px] text-muted-foreground">{EM_DASH}</p>
         ) : (
           <ul className="space-y-1">
-            {pairs.slice(0, TOKEN_ROWS).map((p) => {
-              const pnl = signedUsd(p.realizedPnl);
+            {tokens.slice(0, TOKEN_ROWS).map((t) => {
+              const pnl = signedUsd(t.realizedPnl);
               return (
-                <li key={p.pair} className="flex items-baseline justify-between gap-3 text-[12px]">
+                <li key={t.token} className="flex items-baseline justify-between gap-3 text-[12px]">
                   <Link
-                    href={`/pair/${p.pair}`}
+                    href={`/token/${t.token}`}
                     className="min-w-0 truncate font-semibold text-foreground transition-colors hover:text-primary"
                   >
-                    ${p.base.symbol}
+                    ${t.symbol}
                   </Link>
                   <span className="num flex shrink-0 items-baseline gap-3">
                     <span className="text-muted-foreground/60">
-                      <CoverageCell total={p.tradeCount} priced={p.pricedTradeCount} /> trades
-                      {p.poolCount && p.poolCount > 1 ? (
+                      <CoverageCell total={t.tradeCount} priced={t.pricedTradeCount} /> trades
+                      {t.stale ? (
                         <span
                           className="text-muted-foreground/40"
-                          title={`Traded across ${p.poolCount} pools; accounted per pool and summed here.`}
+                          title="A trade arrived out of chain order here and was refused rather than scored against inventory bought later. This figure is short, never inflated; a history rebuild restores it."
                         >
                           {" "}
-                          · {p.poolCount} pools
+                          · short
                         </span>
                       ) : null}
                     </span>
@@ -393,9 +395,9 @@ function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: strin
         )}
         {/* The totals above sum every token; this list shows the biggest few.
             Say so rather than letting the two quietly disagree. */}
-        {pairs.length > TOKEN_ROWS ? (
+        {tokens.length > TOKEN_ROWS ? (
           <p className="mt-1.5 text-[11px] text-muted-foreground/70">
-            Showing the {TOKEN_ROWS} largest by absolute PnL of {pairs.length} tokens; totals cover
+            Showing the {TOKEN_ROWS} largest by absolute PnL of {tokens.length} tokens; totals cover
             all of them.
           </p>
         ) : null}

@@ -225,7 +225,9 @@ export class Database {
       -- whole-row upserts only, chain-ordered application by the writer.
       CREATE TABLE IF NOT EXISTS trader_pnl (
         trader        TEXT NOT NULL,
-        pair          TEXT NOT NULL,
+        -- The traded TOKEN, not a pool (owner ruling 2026-08-23): one coin is
+        -- one position across all of its pools.
+        token         TEXT NOT NULL,
         bought_qty    REAL NOT NULL DEFAULT 0,
         bought_usd    REAL NOT NULL DEFAULT 0,
         sold_qty      REAL NOT NULL DEFAULT 0,
@@ -243,7 +245,7 @@ export class Database {
         stale         INTEGER NOT NULL DEFAULT 0,
         first_ts      INTEGER NOT NULL DEFAULT 0,
         last_ts       INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (trader, pair)
+        PRIMARY KEY (trader, token)
       );
 
       -- Refreshed global Top Traders board (TraderLeaderboardJob rewrites it
@@ -254,9 +256,9 @@ export class Database {
         volume_usd    REAL NOT NULL,
         trade_count   INTEGER NOT NULL,
         priced_trade_count INTEGER NOT NULL DEFAULT 0,
-        pair_count    INTEGER NOT NULL,
-        win_pairs     INTEGER NOT NULL,
-        loss_pairs    INTEGER NOT NULL,
+        token_count   INTEGER NOT NULL,
+        win_tokens    INTEGER NOT NULL,
+        loss_tokens   INTEGER NOT NULL,
         last_ts       INTEGER NOT NULL,
         computed_ts   INTEGER NOT NULL
       );

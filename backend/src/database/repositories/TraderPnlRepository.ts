@@ -4,7 +4,7 @@ import type { TraderLeaderboardRow, TraderPnlRow } from "../../types";
 
 interface PnlDbRow {
   trader: string;
-  pair: string;
+  token: string;
   bought_qty: number;
   bought_usd: number;
   sold_qty: number;
@@ -22,7 +22,7 @@ interface PnlDbRow {
 function toRow(r: PnlDbRow): TraderPnlRow {
   return {
     trader: r.trader,
-    pair: r.pair,
+    token: r.token,
     boughtQty: r.bought_qty,
     boughtUsd: r.bought_usd,
     soldQty: r.sold_qty,
@@ -58,13 +58,13 @@ export class TraderPnlRepository {
   }) => number;
 
   constructor(db: SqliteDatabase) {
-    this.getStmt = db.prepare(`SELECT * FROM trader_pnl WHERE trader = ? AND pair = ?`);
+    this.getStmt = db.prepare(`SELECT * FROM trader_pnl WHERE trader = ? AND token = ?`);
     this.upsertStmt = db.prepare(`
       INSERT INTO trader_pnl
-        (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
+        (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
       VALUES
-        (@trader, @pair, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @pricedTradeCount, @lastBlock, @stale, @firstTs, @lastTs)
-      ON CONFLICT(trader, pair) DO UPDATE SET
+        (@trader, @token, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @pricedTradeCount, @lastBlock, @stale, @firstTs, @lastTs)
+      ON CONFLICT(trader, token) DO UPDATE SET
         bought_qty = excluded.bought_qty, bought_usd = excluded.bought_usd,
         sold_qty = excluded.sold_qty, sold_usd = excluded.sold_usd,
         position_qty = excluded.position_qty, realized_pnl = excluded.realized_pnl,
@@ -90,7 +90,7 @@ export class TraderPnlRepository {
         this.upsertStmt.run({
           ...r,
           trader: r.trader.toLowerCase(),
-          pair: r.pair.toLowerCase(),
+          token: r.token.toLowerCase(),
           // better-sqlite3 refuses to bind a JS boolean.
           stale: r.stale ? 1 : 0,
         });
@@ -101,7 +101,7 @@ export class TraderPnlRepository {
       const info = db
         .prepare(
           `INSERT INTO trader_leaderboard
-             (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
+             (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, last_ts, computed_ts)
            SELECT trader,
                   SUM(realized_pnl),
                   SUM(bought_usd + sold_usd),
@@ -122,10 +122,10 @@ export class TraderPnlRepository {
     });
   }
 
-  public getMany(keys: Array<{ trader: string; pair: string }>): TraderPnlRow[] {
+  public getMany(keys: Array<{ trader: string; token: string }>): TraderPnlRow[] {
     const out: TraderPnlRow[] = [];
     for (const k of keys) {
-      const row = this.getStmt.get(k.trader.toLowerCase(), k.pair.toLowerCase()) as
+      const row = this.getStmt.get(k.trader.toLowerCase(), k.token.toLowerCase()) as
         | PnlDbRow
         | undefined;
       if (row) out.push(toRow(row));
@@ -155,8 +155,8 @@ export class TraderPnlRepository {
   public leaderboard(limit: number): TraderLeaderboardRow[] {
     const rows = this.boardStmt.all(Math.max(1, Math.min(200, limit))) as Array<{
       trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
-      priced_trade_count: number; pair_count: number; win_pairs: number;
-      loss_pairs: number; last_ts: number; computed_ts: number;
+      priced_trade_count: number; token_count: number; win_tokens: number;
+      loss_tokens: number; last_ts: number; computed_ts: number;
     }>;
     return rows.map((r) => ({
       trader: r.trader,
@@ -164,9 +164,9 @@ export class TraderPnlRepository {
       volumeUsd: r.volume_usd,
       tradeCount: r.trade_count,
       pricedTradeCount: r.priced_trade_count ?? 0,
-      pairCount: r.pair_count,
-      winPairs: r.win_pairs,
-      lossPairs: r.loss_pairs,
+      tokenCount: r.token_count,
+      winTokens: r.win_tokens,
+      lossTokens: r.loss_tokens,
       lastTs: r.last_ts,
       computedTs: r.computed_ts,
     }));

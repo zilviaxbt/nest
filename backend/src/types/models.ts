@@ -36,7 +36,11 @@ export interface Token {
  */
 export interface TraderPnlRow {
   trader: string;
-  pair: string;
+  /**
+   * The traded token, NOT a pool. A coin is one position across all of its
+   * pools (owner ruling 2026-08-23) — see ClampPnlRollupService.
+   */
+  token: string;
   boughtQty: number;
   boughtUsd: number;
   soldQty: number;
@@ -80,10 +84,11 @@ export interface TraderLeaderboardRow {
   tradeCount: number;
   /** Of `tradeCount`, the trades that actually scored (see TraderPnlRow). */
   pricedTradeCount: number;
-  pairCount: number;
-  /** Pairs with positive / negative realized PnL (win-rate inputs). */
-  winPairs: number;
-  lossPairs: number;
+  /** Distinct tokens traded. */
+  tokenCount: number;
+  /** Tokens with positive / negative realized PnL (the "Tokens up" inputs). */
+  winTokens: number;
+  lossTokens: number;
   lastTs: number;
   computedTs: number;
 }

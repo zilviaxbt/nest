@@ -17,6 +17,13 @@ import type { Swap } from "../types";
  * upserted. Correctness leans on one fact: SwapIndexer.flush is the ONLY live
  * writer and is serialized.
  *
+ * Accumulators are keyed per (trader, TOKEN), not per pool (owner ruling
+ * 2026-08-23). A coin trading across its v2/v3/v4 pools is ONE position:
+ * splitting cost basis per pool would let a cheap fill on one pool cover a
+ * sell on another at a flattering basis, and would disagree with the wallet
+ * pages — two Nest surfaces contradicting each other over the same trader is
+ * worse than either convention.
+ *
  * Same swap-shape conventions as TraderRollupService: trader is
  * recipient||sender, base is the non-quote side via `baseIsToken0`, a buy is
  * base leaving the pool. Quantity is DERIVED as usd / priceUsd (human token
@@ -36,7 +43,7 @@ import type { Swap } from "../types";
  */
 export class ClampPnlRollupService {
   public async applyMany(
-    entries: ReadonlyArray<{ swap: Swap; baseIsToken0: boolean }>,
+    entries: ReadonlyArray<{ swap: Swap; baseIsToken0: boolean; baseToken: string }>,
     target: ITraderPnlRepository,
   ): Promise<void> {
     if (entries.length === 0) return;
@@ -47,31 +54,33 @@ export class ClampPnlRollupService {
     );
 
     // Load current accumulators for every touched key.
-    const keySet = new Map<string, { trader: string; pair: string }>();
-    for (const { swap } of ordered) {
+    const keySet = new Map<string, { trader: string; token: string }>();
+    for (const { swap, baseToken } of ordered) {
       const trader = (swap.recipient || swap.sender || "").toLowerCase();
       if (!trader || !/^0x[a-f0-9]{40}$/.test(trader)) continue;
-      const pair = swap.pair.toLowerCase();
-      keySet.set(`${trader}|${pair}`, { trader, pair });
+      const token = baseToken.toLowerCase();
+      if (!token) continue;
+      keySet.set(`${trader}|${token}`, { trader, token });
     }
     if (keySet.size === 0) return;
 
     const existing = await target.getMany([...keySet.values()]);
     const acc = new Map<string, (typeof existing)[number]>();
-    for (const row of existing) acc.set(`${row.trader}|${row.pair}`, { ...row });
+    for (const row of existing) acc.set(`${row.trader}|${row.token}`, { ...row });
 
     const touched = new Set<string>();
-    for (const { swap, baseIsToken0 } of ordered) {
+    for (const { swap, baseIsToken0, baseToken } of ordered) {
       const trader = (swap.recipient || swap.sender || "").toLowerCase();
       if (!trader || !/^0x[a-f0-9]{40}$/.test(trader)) continue;
-      const pair = swap.pair.toLowerCase();
-      const key = `${trader}|${pair}`;
+      const token = baseToken.toLowerCase();
+      if (!token) continue;
+      const key = `${trader}|${token}`;
 
       let row = acc.get(key);
       if (!row) {
         row = {
           trader,
-          pair,
+          token,
           boughtQty: 0,
           boughtUsd: 0,
           soldQty: 0,

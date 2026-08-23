@@ -6,21 +6,22 @@ import type { Swap, TraderPnlRow } from "../types";
 
 const TRADER = "0x00000000000000000000000000000000000000aa";
 const PAIR = "0x00000000000000000000000000000000000000pp";
+const TOKEN = "0x00000000000000000000000000000000000000bb";
 
 /** In-memory ITraderPnlRepository — whole-row semantics like the real ones. */
 function fakeRepo() {
   const rows = new Map<string, TraderPnlRow>();
   const repo = {
-    async getMany(keys: Array<{ trader: string; pair: string }>) {
+    async getMany(keys: Array<{ trader: string; token: string }>) {
       const out: TraderPnlRow[] = [];
       for (const k of keys) {
-        const row = rows.get(`${k.trader}|${k.pair}`);
+        const row = rows.get(`${k.trader}|${k.token}`);
         if (row) out.push({ ...row });
       }
       return out;
     },
     async upsertMany(input: TraderPnlRow[]) {
-      for (const r of input) rows.set(`${r.trader}|${r.pair}`, { ...r });
+      for (const r of input) rows.set(`${r.trader}|${r.token}`, { ...r });
     },
   } as unknown as ITraderPnlRepository;
   return { repo, rows };
@@ -35,15 +36,19 @@ function swap(over: {
   block?: number;
   logIndex?: number;
   trader?: string;
-}): { swap: Swap; baseIsToken0: boolean } {
+  /** Which pool the fill happened in — must NOT affect the accounting. */
+  pair?: string;
+  token?: string;
+}): { swap: Swap; baseIsToken0: boolean; baseToken: string } {
   seq += 1;
   const block = over.block ?? seq;
   const logIndex = over.logIndex ?? 0;
   return {
     baseIsToken0: true,
+    baseToken: over.token ?? TOKEN,
     swap: {
       id: `${block}-${logIndex}`,
-      pair: PAIR,
+      pair: over.pair ?? PAIR,
       block,
       ts: 1_700_000_000 + block,
       txHash: `0xtx${block}`,
@@ -65,7 +70,7 @@ function swap(over: {
 }
 
 function row(rows: Map<string, TraderPnlRow>) {
-  return rows.get(`${TRADER}|${PAIR.toLowerCase()}`)!;
+  return rows.get(`${TRADER}|${TOKEN}`)!;
 }
 
 describe("ClampPnlRollupService — the wallet-service ruling, made global", () => {
@@ -182,6 +187,50 @@ describe("ClampPnlRollupService — the wallet-service ruling, made global", () 
     const r = row(rows);
     expect(r.tradeCount).toBe(3);
     expect(r.pricedTradeCount).toBe(2);
+  });
+
+  it("accounts a coin as ONE position across all of its pools", async () => {
+    // Owner ruling 2026-08-23. Buy cheap on one pool, sell on another: per-POOL
+    // the sell would find no basis there (or, worse, a flattering one), and the
+    // leaderboard would disagree with the wallet page over the same trader.
+    // Per TOKEN the two fills are one position: $200 proceeds − $10 basis.
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    const V3 = "0x00000000000000000000000000000000000000v3";
+    const V2 = "0x00000000000000000000000000000000000000v2";
+    await svc.applyMany(
+      [
+        swap({ side: "buy", qty: 10, usd: 10, block: 1, pair: V3 }),
+        swap({ side: "sell", qty: 10, usd: 200, block: 2, pair: V2 }),
+      ],
+      repo,
+    );
+    // One row, not two.
+    expect(rows.size).toBe(1);
+    const r = row(rows);
+    expect(r.token).toBe(TOKEN);
+    expect(r.realizedPnl).toBeCloseTo(190, 10);
+    expect(r.positionQty).toBe(0);
+    expect(r.tradeCount).toBe(2);
+  });
+
+  it("keeps different tokens in different positions", async () => {
+    const OTHER = "0x00000000000000000000000000000000000000cc";
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany(
+      [
+        swap({ side: "buy", qty: 10, usd: 10, block: 1 }),
+        swap({ side: "sell", qty: 10, usd: 50, block: 2, token: OTHER }),
+      ],
+      repo,
+    );
+    expect(rows.size).toBe(2);
+    // The other token's sell has no basis of its own and must score nothing —
+    // it must NOT reach across into this token's inventory.
+    expect(rows.get(`${TRADER}|${OTHER}`)!.realizedPnl).toBe(0);
+    expect(row(rows).realizedPnl).toBe(0);
+    expect(row(rows).positionQty).toBe(10);
   });
 
   it("REFUSES an out-of-order swap rather than inventing profit from it", async () => {

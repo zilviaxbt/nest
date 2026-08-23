@@ -39,6 +39,13 @@ interface Directional {
 interface PendingSwap {
   swap: Swap;
   baseIsToken0: boolean;
+  /**
+   * The traded (non-quote) token. Clamp-PnL accounts per TOKEN, not per pool
+   * (owner ruling 2026-08-23): a coin trading across its v2/v3/v4 pools is one
+   * position, and splitting cost basis by pool would disagree with the wallet
+   * pages over the same trader.
+   */
+  baseToken: string;
 }
 
 /** Chain-latest V3 sqrtPriceX96 observed for one pool within the current batch. */
@@ -214,6 +221,8 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       amounts.amount1Out,
     );
 
+    const baseIsToken0 = this.baseIsToken0(pair.token0, pair.token1);
+
     this.pending.push({
       swap: {
         id: `${event.block}-${event.logIndex}`,
@@ -235,7 +244,8 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         amountNative: valuation.amountNative,
         amountUsd: valuation.amountUsd,
       },
-      baseIsToken0: this.baseIsToken0(pair.token0, pair.token1),
+      baseIsToken0: baseIsToken0,
+      baseToken: (baseIsToken0 ? pair.token0 : pair.token1).toLowerCase(),
     });
   }
 

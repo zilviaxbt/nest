@@ -1807,7 +1807,7 @@ class PgTraderStatsRepository {
 
 interface TraderPnlDbRow {
   trader: string;
-  pair: string;
+  token: string;
   bought_qty: number;
   bought_usd: number;
   sold_qty: number;
@@ -1824,7 +1824,7 @@ interface TraderPnlDbRow {
 function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
   return {
     trader: r.trader,
-    pair: r.pair,
+    token: r.token,
     boughtQty: Number(r.bought_qty),
     boughtUsd: Number(r.bought_usd),
     soldQty: Number(r.sold_qty),
@@ -1844,13 +1844,13 @@ function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
 class PgTraderPnlRepository {
   constructor(private readonly exec: PgExecutor) {}
 
-  async getMany(keys: Array<{ trader: string; pair: string }>): Promise<TraderPnlRow[]> {
+  async getMany(keys: Array<{ trader: string; token: string }>): Promise<TraderPnlRow[]> {
     if (keys.length === 0) return [];
     const { rows } = await this.exec.query<TraderPnlDbRow>(
       `SELECT t.* FROM trader_pnl t
-       JOIN unnest($1::text[], $2::text[]) AS k(trader, pair)
-         ON t.trader = k.trader AND t.pair = k.pair`,
-      [keys.map((k) => k.trader.toLowerCase()), keys.map((k) => k.pair.toLowerCase())],
+       JOIN unnest($1::text[], $2::text[]) AS k(trader, token)
+         ON t.trader = k.trader AND t.token = k.token`,
+      [keys.map((k) => k.trader.toLowerCase()), keys.map((k) => k.token.toLowerCase())],
     );
     return rows.map(toTraderPnl);
   }
@@ -1858,7 +1858,7 @@ class PgTraderPnlRepository {
   async upsertMany(rowsIn: TraderPnlRow[]): Promise<void> {
     if (rowsIn.length === 0) return;
     // Postgres refuses a statement with more than 65535 bind parameters. At 14
-    // columns that is 4681 rows, and a dense flush (one key per trader×pair
+    // columns that is 4681 rows, and a dense flush (one key per trader×token
     // touched in the window) can exceed it — the throw would roll back the
     // whole flush transaction, SwapIndexer would restore the batch, and the
     // retry would fail identically: ingestion wedged permanently, not degraded.
@@ -1872,7 +1872,7 @@ class PgTraderPnlRepository {
     const values: unknown[] = [];
     const tuples = rowsIn.map((r, i) => {
       values.push(
-        r.trader.toLowerCase(), r.pair.toLowerCase(), r.boughtQty, r.boughtUsd,
+        r.trader.toLowerCase(), r.token.toLowerCase(), r.boughtQty, r.boughtUsd,
         r.soldQty, r.soldUsd, r.positionQty, r.realizedPnl, r.tradeCount,
         r.pricedTradeCount, r.lastBlock, r.stale, r.firstTs, r.lastTs,
       );
@@ -1880,9 +1880,9 @@ class PgTraderPnlRepository {
       return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12},$${b + 13},$${b + 14})`;
     });
     await this.exec.query(
-      `INSERT INTO trader_pnl (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
+      `INSERT INTO trader_pnl (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
        VALUES ${tuples.join(",")}
-       ON CONFLICT (trader, pair) DO UPDATE SET
+       ON CONFLICT (trader, token) DO UPDATE SET
          bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
          sold_qty = EXCLUDED.sold_qty, sold_usd = EXCLUDED.sold_usd,
          position_qty = EXCLUDED.position_qty, realized_pnl = EXCLUDED.realized_pnl,
@@ -1928,9 +1928,9 @@ class PgTraderPnlRepository {
                 SUM(bought_usd + sold_usd)  AS volume_usd,
                 SUM(trade_count)            AS trade_count,
                 SUM(priced_trade_count)     AS priced_trade_count,
-                COUNT(*)                    AS pair_count,
-                COUNT(*) FILTER (WHERE realized_pnl > 0) AS win_pairs,
-                COUNT(*) FILTER (WHERE realized_pnl < 0) AS loss_pairs,
+                COUNT(*)                    AS token_count,
+                COUNT(*) FILTER (WHERE realized_pnl > 0) AS win_tokens,
+                COUNT(*) FILTER (WHERE realized_pnl < 0) AS loss_tokens,
                 MAX(last_ts)                AS last_ts
          FROM trader_pnl
          GROUP BY trader
@@ -1940,17 +1940,17 @@ class PgTraderPnlRepository {
          WHERE NOT EXISTS (SELECT 1 FROM agg a WHERE a.trader = b.trader)
        ), ins AS (
          INSERT INTO trader_leaderboard
-           (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
-         SELECT trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, $3
+           (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, last_ts, computed_ts)
+         SELECT trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, last_ts, $3
          FROM agg
          ON CONFLICT (trader) DO UPDATE SET
            realized_pnl = EXCLUDED.realized_pnl,
            volume_usd = EXCLUDED.volume_usd,
            trade_count = EXCLUDED.trade_count,
            priced_trade_count = EXCLUDED.priced_trade_count,
-           pair_count = EXCLUDED.pair_count,
-           win_pairs = EXCLUDED.win_pairs,
-           loss_pairs = EXCLUDED.loss_pairs,
+           token_count = EXCLUDED.token_count,
+           win_tokens = EXCLUDED.win_tokens,
+           loss_tokens = EXCLUDED.loss_tokens,
            last_ts = EXCLUDED.last_ts,
            computed_ts = EXCLUDED.computed_ts
          RETURNING 1
@@ -1964,8 +1964,8 @@ class PgTraderPnlRepository {
   async leaderboard(limit: number): Promise<TraderLeaderboardRow[]> {
     const { rows } = await this.exec.query<{
       trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
-      priced_trade_count: number; pair_count: number; win_pairs: number;
-      loss_pairs: number; last_ts: number; computed_ts: number;
+      priced_trade_count: number; token_count: number; win_tokens: number;
+      loss_tokens: number; last_ts: number; computed_ts: number;
     }>(
       `SELECT * FROM trader_leaderboard ORDER BY realized_pnl DESC LIMIT $1`,
       [Math.max(1, Math.min(200, limit))],
@@ -1976,9 +1976,9 @@ class PgTraderPnlRepository {
       volumeUsd: Number(r.volume_usd),
       tradeCount: Number(r.trade_count),
       pricedTradeCount: Number(r.priced_trade_count ?? 0),
-      pairCount: Number(r.pair_count),
-      winPairs: Number(r.win_pairs),
-      lossPairs: Number(r.loss_pairs),
+      tokenCount: Number(r.token_count),
+      winTokens: Number(r.win_tokens),
+      lossTokens: Number(r.loss_tokens),
       lastTs: Number(r.last_ts),
       computedTs: Number(r.computed_ts),
     }));

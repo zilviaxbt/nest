@@ -228,7 +228,11 @@ CREATE INDEX IF NOT EXISTS idx_pair_trader_vol
 -- Traders board.
 CREATE TABLE IF NOT EXISTS trader_pnl (
   trader        TEXT NOT NULL,
-  pair          TEXT NOT NULL,
+  -- The traded TOKEN, not a pool: a coin is one position across all of its
+  -- v2/v3/v4 pools (owner ruling 2026-08-23). Per-pool basis would let a cheap
+  -- fill on one pool cover a sell on another, and would disagree with the
+  -- wallet pages over the same trader.
+  token         TEXT NOT NULL,
   bought_qty    DOUBLE PRECISION NOT NULL DEFAULT 0,
   bought_usd    DOUBLE PRECISION NOT NULL DEFAULT 0,
   sold_qty      DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -252,12 +256,43 @@ CREATE TABLE IF NOT EXISTS trader_pnl (
   stale         BOOLEAN NOT NULL DEFAULT FALSE,
   first_ts      BIGINT NOT NULL DEFAULT 0,
   last_ts       BIGINT NOT NULL DEFAULT 0,
-  PRIMARY KEY (trader, pair)
+  PRIMARY KEY (trader, token)
 );
 -- Additive for anyone who created trader_pnl before these were tracked.
 ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS priced_trade_count BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS last_block BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS stale BOOLEAN NOT NULL DEFAULT FALSE;
+-- Accounting basis changed from per-pool to per-token (owner ruling
+-- 2026-08-23). A `pair`-keyed table holds a DIFFERENT quantity under the same
+-- column names, so it is dropped rather than migrated: the seed rebuilds it
+-- from the archive in minutes, and the board stays withheld until it does.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'trader_pnl' AND column_name = 'pair'
+  ) THEN
+    DROP TABLE trader_pnl;
+    DELETE FROM dex_meta WHERE key = 'traderPnlSeededThroughBlock';
+    CREATE TABLE trader_pnl (
+      trader        TEXT NOT NULL,
+      token         TEXT NOT NULL,
+      bought_qty    DOUBLE PRECISION NOT NULL DEFAULT 0,
+      bought_usd    DOUBLE PRECISION NOT NULL DEFAULT 0,
+      sold_qty      DOUBLE PRECISION NOT NULL DEFAULT 0,
+      sold_usd      DOUBLE PRECISION NOT NULL DEFAULT 0,
+      position_qty  DOUBLE PRECISION NOT NULL DEFAULT 0,
+      realized_pnl  DOUBLE PRECISION NOT NULL DEFAULT 0,
+      trade_count   BIGINT NOT NULL DEFAULT 0,
+      priced_trade_count BIGINT NOT NULL DEFAULT 0,
+      last_block    BIGINT NOT NULL DEFAULT 0,
+      stale         BOOLEAN NOT NULL DEFAULT FALSE,
+      first_ts      BIGINT NOT NULL DEFAULT 0,
+      last_ts       BIGINT NOT NULL DEFAULT 0,
+      PRIMARY KEY (trader, token)
+    );
+  END IF;
+END $$;
 
 -- The refreshed global Top Traders board (TraderLeaderboardJob rewrites it
 -- wholesale on a timer — API reads NEVER scan trader_pnl). Eligibility
@@ -268,13 +303,27 @@ CREATE TABLE IF NOT EXISTS trader_leaderboard (
   volume_usd    DOUBLE PRECISION NOT NULL,
   trade_count   BIGINT NOT NULL,
   priced_trade_count BIGINT NOT NULL DEFAULT 0,
-  pair_count    BIGINT NOT NULL,
-  win_pairs     BIGINT NOT NULL,
-  loss_pairs    BIGINT NOT NULL,
+  token_count   BIGINT NOT NULL,
+  win_tokens    BIGINT NOT NULL,
+  loss_tokens   BIGINT NOT NULL,
   last_ts       BIGINT NOT NULL,
   computed_ts   BIGINT NOT NULL
 );
 ALTER TABLE trader_leaderboard ADD COLUMN IF NOT EXISTS priced_trade_count BIGINT NOT NULL DEFAULT 0;
+-- Renamed with the per-token basis; the counts now mean tokens, not pools.
+-- Guarded: a bare RENAME is not idempotent and would fail every boot after
+-- the first, taking the whole schema application down with it.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_name = 'trader_leaderboard' AND column_name = 'pair_count'
+  ) THEN
+    ALTER TABLE trader_leaderboard RENAME COLUMN pair_count TO token_count;
+    ALTER TABLE trader_leaderboard RENAME COLUMN win_pairs TO win_tokens;
+    ALTER TABLE trader_leaderboard RENAME COLUMN loss_pairs TO loss_tokens;
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_trader_leaderboard_pnl
   ON trader_leaderboard(realized_pnl DESC);
 
