@@ -135,7 +135,12 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       },
       byTrader: async (t, limit) => sync.traderPnl.byTrader(t, limit),
       refreshLeaderboard: async (opts) => sync.traderPnl.refreshLeaderboard(opts),
-      leaderboard: async (limit) => sync.traderPnl.leaderboard(limit),
+      leaderboard: async (limit, includeAutomated) =>
+        sync.traderPnl.leaderboard(limit, includeAutomated),
+      countAutomated: async () => sync.traderPnl.countAutomated(),
+      clearLeaderboard: async () => {
+        sync.traderPnl.clearLeaderboard();
+      },
       leaderboardComputedTs: async () => sync.traderPnl.leaderboardComputedTs(),
       count: async () => sync.traderPnl.count(),
     },

@@ -17,9 +17,13 @@ export async function GET(request: NextRequest) {
 
     const limitRaw = Number.parseInt(request.nextUrl.searchParams.get("limit") ?? "50", 10);
     const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(100, limitRaw)) : 50;
+    // Suspected market makers / MEV bots are excluded unless explicitly asked
+    // for. Part of the cache key — the two boards are different rows.
+    const includeAutomated = request.nextUrl.searchParams.get("includeAutomated") === "1";
 
-    const payload = await getOrSet(`traders:board:${limit}`, async () => {
-      const res = await fetch(`${env.NEST_API_URL}/traders/leaderboard?limit=${limit}`, {
+    const payload = await getOrSet(`traders:board:${limit}:${includeAutomated ? "all" : "human"}`, async () => {
+      const upstream = `${env.NEST_API_URL}/traders/leaderboard?limit=${limit}${includeAutomated ? "&includeAutomated=1" : ""}`;
+      const res = await fetch(upstream, {
         signal: AbortSignal.timeout(10_000),
         headers: { accept: "application/json", ...nestApiHeaders() },
         cache: "no-store",

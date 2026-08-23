@@ -523,10 +523,15 @@ export class ApiServer implements ILifecycle {
       "/traders/leaderboard",
       this.wrap(async (req, res) => {
         res.json(
-          await this.analytics.traderLeaderboard(this.limit(req, 50, 200), {
-            minTrades: this.config.traderBoard.minTrades,
-            minVolumeUsd: this.config.traderBoard.minVolumeUsd,
-          }),
+          await this.analytics.traderLeaderboard(
+            this.limit(req, 50, 200),
+            {
+              minTrades: this.config.traderBoard.minTrades,
+              minVolumeUsd: this.config.traderBoard.minVolumeUsd,
+            },
+            // Suspected market makers / MEV bots are hidden unless asked for.
+            String(req.query.includeAutomated ?? "") === "1",
+          ),
         );
       }),
     );

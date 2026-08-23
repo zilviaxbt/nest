@@ -2,6 +2,7 @@ import type { Database } from "../Database";
 import { approxPgCount } from "./pgCount";
 import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
+import { AUTOMATED_REASON_SQL } from "../../services/automatedTrader";
 import type {
   ArchivedSwap,
   ArchivedSwapKey,
@@ -1961,14 +1962,21 @@ class PgTraderPnlRepository {
     return Number(rows[0]?.n ?? 0);
   }
 
-  async leaderboard(limit: number): Promise<TraderLeaderboardRow[]> {
+  async leaderboard(limit: number, includeAutomated = false): Promise<TraderLeaderboardRow[]> {
+    // Filter in SQL, not after the fetch: hiding rows client-side would make
+    // "top 50" mean "top 50 minus however many bots happened to be in it".
     const { rows } = await this.exec.query<{
       trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
       priced_trade_count: number; token_count: number; win_tokens: number;
       loss_tokens: number; last_ts: number; computed_ts: number;
+      automated_reason: string | null;
     }>(
-      `SELECT * FROM trader_leaderboard ORDER BY realized_pnl DESC LIMIT $1`,
-      [Math.max(1, Math.min(200, limit))],
+      `SELECT *, ${AUTOMATED_REASON_SQL} AS automated_reason
+         FROM trader_leaderboard
+        WHERE $2::boolean OR (${AUTOMATED_REASON_SQL}) IS NULL
+        ORDER BY realized_pnl DESC
+        LIMIT $1`,
+      [Math.max(1, Math.min(200, limit)), includeAutomated],
     );
     return rows.map((r) => ({
       trader: r.trader,
@@ -1981,7 +1989,20 @@ class PgTraderPnlRepository {
       lossTokens: Number(r.loss_tokens),
       lastTs: Number(r.last_ts),
       computedTs: Number(r.computed_ts),
+      automatedReason: (r.automated_reason as TraderLeaderboardRow["automatedReason"]) ?? null,
     }));
+  }
+
+  async countAutomated(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM trader_leaderboard
+        WHERE (${AUTOMATED_REASON_SQL}) IS NOT NULL`,
+    );
+    return Number(rows[0]?.c ?? 0);
+  }
+
+  async clearLeaderboard(): Promise<void> {
+    await this.exec.query(`DELETE FROM trader_leaderboard`);
   }
 
   async leaderboardComputedTs(): Promise<number | null> {

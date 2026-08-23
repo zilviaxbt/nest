@@ -1,4 +1,7 @@
-import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import {
+  DEX_LIVE_LAG_YIELD_BLOCKS,
+  dexLiveLagBlocks,
+} from "../indexer/dexLivePriority";
 import type {
   IChainClient,
   ILifecycle,
@@ -23,9 +26,19 @@ import type {
  *    the page calls it "all-time realized PnL … from the full-history
  *    archive". Until scripts/seed-trader-pnl.mjs records its watermark there
  *    is no board at all, which is what the page's empty state already says.
- * 2. The DEX live-lag gate. This is a full GROUP BY over a multi-million-row
+ * 2. The DEX live-lag gate. This is a ~30s GROUP BY over a multi-million-row
  *    table on a disk-I/O-bound box; house rule is that background work yields
- *    to the live tail.
+ *    to the live tail. It YIELDS BY SKIPPING THE TICK, with a staleness
+ *    ceiling — it never blocks waiting for the gate.
+ *
+ *    Blocking was the first attempt and it was wrong twice over. The live tail
+ *    thrashes (skip-ahead, catch-up, skip-ahead), so lag rarely sits under the
+ *    resume line and the board simply never published — observed in production
+ *    2026-08-23: "paused — yielding RPC to live tail {lag:1480}" with an empty
+ *    board behind it. And blocking used the SHARED waitWhileDexLiveLagHigh,
+ *    whose suppression is process-global: a refresh sitting in that loop would
+ *    have held down every other gated job too. This refresh issues no RPC at
+ *    all, so it reads the lag and decides for itself.
  */
 
 /** dex_meta key written by scripts/seed-trader-pnl.mjs on success. */
@@ -41,8 +54,11 @@ export class TraderLeaderboardJob implements ILifecycle {
   private readonly logger: ILogger;
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
-  private stopped = false;
   private warnedUnseeded = false;
+  /** 0 = never refreshed in this process. */
+  private lastRefreshMs = 0;
+  /** Past this with no refresh, publish even if the tail is busy. */
+  private readonly maxStaleMs: number;
 
   constructor(
     private readonly traderPnl: ITraderPnlRepository,
@@ -52,6 +68,9 @@ export class TraderLeaderboardJob implements ILifecycle {
     private readonly meta?: IMetaRepository,
   ) {
     this.logger = logger.child("trader-leaderboard");
+    // Four skipped ticks is a generous yield; beyond that the page's
+    // "refreshed X ago" starts telling a story the data does not support.
+    this.maxStaleMs = Math.max(15 * 60_000, config.refreshMs * 4);
   }
 
   public async start(): Promise<void> {
@@ -69,7 +88,6 @@ export class TraderLeaderboardJob implements ILifecycle {
   }
 
   public async stop(): Promise<void> {
-    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }
@@ -79,23 +97,14 @@ export class TraderLeaderboardJob implements ILifecycle {
     this.running = true;
     try {
       if (!(await this.seeded())) return;
-      if (this.meta && this.client) {
-        const mayProceed = await waitWhileDexLiveLagHigh(
-          () => !this.stopped,
-          this.client,
-          this.meta,
-          this.logger,
-          15_000,
-          "Top Traders refresh",
-        );
-        if (!mayProceed) return;
-      }
+      if (await this.shouldYield()) return;
       const started = Date.now();
       const rows = await this.traderPnl.refreshLeaderboard({
         minTrades: this.config.minTrades,
         minVolumeUsd: this.config.minVolumeUsd,
         computedTs: Math.floor(Date.now() / 1000),
       });
+      this.lastRefreshMs = Date.now();
       this.logger.debug("Top Traders board refreshed", {
         rows,
         ms: Date.now() - started,
@@ -111,11 +120,51 @@ export class TraderLeaderboardJob implements ILifecycle {
     }
   }
 
+  /**
+   * Yield to the live tail by SKIPPING this tick — never by waiting. Past
+   * `maxStaleMs` with no successful refresh we go ahead anyway: a board that
+   * never publishes is a worse outcome than one bounded aggregate landing
+   * while the tail is busy, and on a thrashing tail the lag may never settle.
+   */
+  private async shouldYield(): Promise<boolean> {
+    if (!this.meta || !this.client) return false;
+    const lag = await dexLiveLagBlocks(this.client, this.meta);
+    if (lag === null || lag <= DEX_LIVE_LAG_YIELD_BLOCKS) return false;
+
+    // Staleness is a property of the BOARD, not of this process. Using process
+    // age would force a full aggregate on every restart, which is exactly when
+    // the box is busiest; and the board's own computed_ts survives restarts.
+    // A board that has never been computed at all is infinitely stale, so it
+    // publishes immediately whatever the tail is doing.
+    const at =
+      this.lastRefreshMs > 0
+        ? this.lastRefreshMs
+        : await this.traderPnl
+            .leaderboardComputedTs()
+            .then((ts) => (ts != null && ts > 0 ? ts * 1000 : null))
+            .catch(() => null);
+    const since = at === null ? Infinity : Date.now() - at;
+    if (since >= this.maxStaleMs) {
+      this.logger.info("Top Traders refresh proceeding despite live lag — board would go stale", {
+        lag,
+        staleForMs: since === Infinity ? null : since,
+      });
+      return false;
+    }
+    this.logger.debug("Top Traders refresh skipped this tick — yielding to live tail", { lag });
+    return true;
+  }
+
   /** True once the history seed has recorded its watermark. */
   private async seeded(): Promise<boolean> {
     if (!this.meta) return true; // no meta wired (tests) — nothing to check
     const through = await this.meta.getNumber(META_TRADER_PNL_SEEDED);
     if (through !== undefined && through > 0) return true;
+    // Actively EMPTY the board rather than merely skipping. The read path has
+    // no seeded check, so a board left populated over an unseeded trader_pnl
+    // keeps serving stale figures whose drill-downs are blank. Withholding has
+    // to be a fact about the table, not an intention in this job.
+    await this.traderPnl.clearLeaderboard().catch(() => undefined);
     if (!this.warnedUnseeded) {
       this.warnedUnseeded = true;
       this.logger.info(

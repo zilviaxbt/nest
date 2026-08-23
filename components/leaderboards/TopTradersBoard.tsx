@@ -30,6 +30,8 @@ interface BoardRow {
   winTokens: number;
   lossTokens: number;
   lastTs: number;
+  /** Non-null when the wallet reads as automated — see the notice below. */
+  automatedReason?: string | null;
 }
 
 interface BoardPayload {
@@ -37,6 +39,14 @@ interface BoardPayload {
   computedTs?: number | null;
   minTrades?: number;
   minVolumeUsd?: number;
+  automatedHidden?: number;
+  includeAutomated?: boolean;
+  automatedCriteria?: {
+    minTrades: number;
+    minTokens: number;
+    minTradesPerToken: number;
+    grinderMinTrades: number;
+  };
 }
 
 interface DetailPayload {
@@ -96,6 +106,26 @@ function winRateText(win: number, loss: number): string {
 }
 
 /**
+ * The label on a suspected market maker / MEV bot. Says "suspected" on the
+ * face of it, never just "bot": this is a read of public behaviour, and being
+ * wrong about a person is the expensive direction.
+ */
+function AutoChip({ reason, bare = false }: { reason: string; bare?: boolean }) {
+  return (
+    <span
+      className="num rounded border border-border bg-muted/40 px-1 py-px text-[9px] uppercase tracking-[0.06em] text-muted-foreground"
+      title={
+        bare
+          ? "Suspected automated wallet"
+          : `Suspected automated wallet (${reason}). Flagged on trading behaviour alone — not an identity claim.`
+      }
+    >
+      auto
+    </span>
+  );
+}
+
+/**
  * "42/51" — trades that scored over trades made. A swap the indexer could not
  * value moves no PnL, so a bare trade count next to a PnL figure overstates
  * what was actually measured. Collapses to a single number at full coverage.
@@ -121,11 +151,14 @@ export function TopTradersBoard() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, DetailPayload | "loading" | "error">>({});
   const [followWallet, setFollowWallet] = useState<string | null>(null);
+  // Machines out-earn people by orders of magnitude, so an unfiltered board is
+  // a bot ranking. Off by default; one click to inspect them.
+  const [showAutomated, setShowAutomated] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     const load = () =>
-      fetch("/api/traders/leaderboard?limit=50")
+      fetch(`/api/traders/leaderboard?limit=50${showAutomated ? "&includeAutomated=1" : ""}`)
         .then((r) => {
           if (!r.ok) throw new Error(String(r.status));
           return r.json();
@@ -145,7 +178,7 @@ export function TopTradersBoard() {
       cancelled = true;
       clearInterval(iv);
     };
-  }, []);
+  }, [showAutomated]);
 
   const toggle = useCallback(
     (trader: string) => {
@@ -172,6 +205,8 @@ export function TopTradersBoard() {
   );
 
   const rows = payload?.rows ?? [];
+  const automatedHidden = payload?.automatedHidden ?? 0;
+  const crit = payload?.automatedCriteria;
   const computedAgo =
     payload?.computedTs != null
       ? formatTimeAgo(payload.computedTs * 1000, { suffix: true })
@@ -180,13 +215,54 @@ export function TopTradersBoard() {
   return (
     <section className="space-y-2">
       {/* The honesty strip: real floors, real freshness, the proof claim. */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
           verified on-chain · all-time realized PnL
           {payload ? ` · min ${payload.minTrades ?? 5} trades · ${formatUsdCompact(payload.minVolumeUsd ?? 500)} volume` : ""}
           {computedAgo ? ` · refreshed ${computedAgo}` : ""}
         </span>
+        <button
+          type="button"
+          onClick={() => setShowAutomated((v) => !v)}
+          aria-pressed={showAutomated}
+          className="num shrink-0 rounded border border-border px-2 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          title="Market makers and MEV bots trade orders of magnitude more than people and dominate any PnL ranking. This shows or hides them."
+        >
+          {showAutomated ? "Hide automated wallets" : "Show automated wallets"}
+          {!showAutomated && automatedHidden > 0 ? (
+            <span className="text-muted-foreground/50"> ({automatedHidden})</span>
+          ) : null}
+        </button>
       </div>
+
+      {/* Why the ranking is not simply "highest PnL wins". */}
+      {automatedHidden > 0 || showAutomated ? (
+        <p className="text-[11px] leading-relaxed text-muted-foreground/70">
+          {showAutomated ? (
+            <>
+              Showing suspected automated wallets, tagged <AutoChip reason="" bare /> . These are
+              market makers and MEV bots — their PnL is as real as anyone&apos;s, but they trade in
+              volumes no person can follow.
+            </>
+          ) : (
+            <>
+              {automatedHidden} suspected automated {automatedHidden === 1 ? "wallet is" : "wallets are"} hidden
+              from this ranking — market makers and MEV bots whose PnL is real but who cannot be
+              copy-traded.
+            </>
+          )}{" "}
+          {crit ? (
+            <>
+              A wallet is flagged on behaviour alone: more than {crit.minTrades.toLocaleString()}{" "}
+              trades, or more than {crit.minTokens.toLocaleString()} different coins, or over{" "}
+              {crit.minTradesPerToken.toLocaleString()} trades concentrated on a single coin. For
+              scale, a typical wallet here has made 17 trades across 8 coins.
+            </>
+          ) : null}{" "}
+          It is a guess from public activity, never an identity claim, and nothing is deleted —
+          every wallet stays inspectable.
+        </p>
+      ) : null}
 
       {error && !payload ? (
         <div className="rounded border border-border bg-card px-4 py-6 text-center text-[12px] text-muted-foreground">
@@ -300,12 +376,15 @@ function TraderRowGroup({
       >
         <td className="num px-2 py-0 text-muted-foreground/50">{rank}</td>
         <td className="px-2 py-0 whitespace-nowrap">
-          <Link
-            href={`/explorer/address/${row.trader}`}
-            className="num text-foreground transition-colors hover:text-primary"
-          >
-            {shortenAddress(row.trader, 6)}
-          </Link>
+          <span className="flex items-center gap-1.5">
+            <Link
+              href={`/explorer/address/${row.trader}`}
+              className="num text-foreground transition-colors hover:text-primary"
+            >
+              {shortenAddress(row.trader, 6)}
+            </Link>
+            {row.automatedReason ? <AutoChip reason={row.automatedReason} /> : null}
+          </span>
         </td>
         <td className={`num px-2 py-0 text-right font-semibold whitespace-nowrap ${pnl.cls}`}>
           {pnl.text}

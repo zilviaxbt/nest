@@ -91,6 +91,15 @@ export interface TraderLeaderboardRow {
   lossTokens: number;
   lastTs: number;
   computedTs: number;
+  /**
+   * Why this wallet reads as automated ("high-frequency", "broad-sweeper",
+   * "single-pair market maker"), or null for an apparently human trader. A
+   * behavioural heuristic over public activity, never an identity claim — see
+   * services/automatedTrader.ts. Hidden by default on the board because the
+   * machines out-earn people by orders of magnitude and drown out the traders
+   * anyone would actually want to follow.
+   */
+  automatedReason: string | null;
 }
 
 /** AMM protocol family of a pool. */

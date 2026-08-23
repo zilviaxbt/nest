@@ -561,8 +561,19 @@ export interface ITraderPnlRepository {
     minVolumeUsd: number;
     computedTs: number;
   }): Promise<number>;
-  /** Read the refreshed board, biggest realized PnL first. */
-  leaderboard(limit: number): Promise<TraderLeaderboardRow[]>;
+  /**
+   * Read the refreshed board, biggest realized PnL first. Suspected automated
+   * wallets are EXCLUDED unless `includeAutomated` — filtered in the query so
+   * "top N" stays top N (see services/automatedTrader.ts).
+   */
+  leaderboard(limit: number, includeAutomated?: boolean): Promise<TraderLeaderboardRow[]>;
+  /** How many eligible wallets the automated filter is holding back. */
+  countAutomated(): Promise<number>;
+  /**
+   * Empty the board. The read path has no seeded check, so withholding has to
+   * be a fact about the table — see TraderLeaderboardJob.seeded.
+   */
+  clearLeaderboard(): Promise<void>;
   /** Leaderboard freshness (computed_ts of the current board), or null. */
   leaderboardComputedTs(): Promise<number | null>;
   count(): Promise<number>;

@@ -1,6 +1,7 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
 import type { TraderLeaderboardRow, TraderPnlRow } from "../../types";
+import { automatedReason } from "../../services/automatedTrader";
 
 interface PnlDbRow {
   trader: string;
@@ -50,6 +51,7 @@ export class TraderPnlRepository {
   private readonly boardStmt: Statement;
   private readonly boardTsStmt: Statement;
   private readonly countStmt: Statement;
+  private readonly clearBoardStmt: Statement;
   private readonly upsertManyTx: (rows: TraderPnlRow[]) => void;
   private readonly refreshTx: (opts: {
     minTrades: number;
@@ -85,6 +87,7 @@ export class TraderPnlRepository {
     );
     this.boardTsStmt = db.prepare(`SELECT MAX(computed_ts) AS c FROM trader_leaderboard`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM trader_pnl`);
+    this.clearBoardStmt = db.prepare(`DELETE FROM trader_leaderboard`);
     this.upsertManyTx = db.transaction((rows: TraderPnlRow[]) => {
       for (const r of rows) {
         this.upsertStmt.run({
@@ -152,24 +155,50 @@ export class TraderPnlRepository {
     return this.refreshTx(opts);
   }
 
-  public leaderboard(limit: number): TraderLeaderboardRow[] {
-    const rows = this.boardStmt.all(Math.max(1, Math.min(200, limit))) as Array<{
+  public leaderboard(limit: number, includeAutomated = false): TraderLeaderboardRow[] {
+    // SQLite is the rollback path and carries far less data, so it filters in
+    // JS against the same rule the Postgres SQL fragment encodes. Over-fetch
+    // so hiding bots still fills the page.
+    const fetch = includeAutomated ? limit : Math.min(200, limit * 4);
+    const rows = this.boardStmt.all(Math.max(1, Math.min(200, fetch))) as Array<{
       trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
       priced_trade_count: number; token_count: number; win_tokens: number;
       loss_tokens: number; last_ts: number; computed_ts: number;
     }>;
-    return rows.map((r) => ({
-      trader: r.trader,
-      realizedPnl: r.realized_pnl,
-      volumeUsd: r.volume_usd,
-      tradeCount: r.trade_count,
-      pricedTradeCount: r.priced_trade_count ?? 0,
-      tokenCount: r.token_count,
-      winTokens: r.win_tokens,
-      lossTokens: r.loss_tokens,
-      lastTs: r.last_ts,
-      computedTs: r.computed_ts,
-    }));
+    return rows
+      .map((r) => ({
+        trader: r.trader,
+        realizedPnl: r.realized_pnl,
+        volumeUsd: r.volume_usd,
+        tradeCount: r.trade_count,
+        pricedTradeCount: r.priced_trade_count ?? 0,
+        tokenCount: r.token_count,
+        winTokens: r.win_tokens,
+        lossTokens: r.loss_tokens,
+        lastTs: r.last_ts,
+        computedTs: r.computed_ts,
+        automatedReason: automatedReason({
+          tradeCount: r.trade_count,
+          tokenCount: r.token_count,
+        }),
+      }))
+      .filter((r) => includeAutomated || r.automatedReason === null)
+      .slice(0, Math.max(1, Math.min(200, limit)));
+  }
+
+  public countAutomated(): number {
+    const rows = this.boardStmt.all(200) as Array<{
+      trade_count: number;
+      token_count: number;
+    }>;
+    return rows.filter(
+      (r) =>
+        automatedReason({ tradeCount: r.trade_count, tokenCount: r.token_count }) !== null,
+    ).length;
+  }
+
+  public clearLeaderboard(): void {
+    this.clearBoardStmt.run();
   }
 
   public leaderboardComputedTs(): number | null {

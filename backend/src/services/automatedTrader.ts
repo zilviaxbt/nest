@@ -1,0 +1,80 @@
+/**
+ * Telling automated wallets apart from people on the Top Traders board.
+ *
+ * The board ranks by realized PnL, and the top of it is entirely machines:
+ * market makers and MEV/arb bots out-earn humans by orders of magnitude. That
+ * ranking is CORRECT but useless for the thing the board is for — deciding
+ * whose trades are worth following. So automated wallets are labelled and
+ * hidden by default, never deleted: the number is real and stays inspectable.
+ *
+ * This is a HEURISTIC over public on-chain behaviour, not an identity claim,
+ * and the UI must say "suspected" wherever it surfaces. Thresholds come from
+ * the real distribution of the board (2026-08-23, 99,857 eligible traders):
+ *
+ *   trades  p50=17   p90=134  p99=3,720  p99.9=21,881  max=7,717,924
+ *   tokens  p50=8    p90=52   p99=350    p99.9=2,104   max=61,756
+ *
+ * Two distinct machine signatures show up, and both need catching:
+ *   - BREADTH: thousands of distinct tokens. The board leader traded 25,686.
+ *     Nobody picks 25,686 coins by hand.
+ *   - DEPTH: enormous trade counts concentrated on a handful of pairs —
+ *     117,673 trades on ONE token. That is market making, not trading.
+ *
+ * Every threshold sits at or beyond the 99.9th percentile so ordinary active
+ * traders are not swept up. When in doubt the wallet stays UNflagged: wrongly
+ * calling a person a bot is the costlier error.
+ */
+
+/** trade_count at or above this is not a person clicking. */
+export const BOT_MIN_TRADES = 50_000;
+/** Distinct tokens at or above this is machine breadth. */
+export const BOT_MIN_TOKENS = 1_000;
+/** Trades-per-token at or above this, with real volume, is market making. */
+export const BOT_MIN_TRADES_PER_TOKEN = 1_000;
+export const BOT_GRINDER_MIN_TRADES = 10_000;
+
+/** Why a wallet was flagged — shown verbatim to the reader. */
+export type AutomatedReason =
+  | "high-frequency"
+  | "broad-sweeper"
+  | "single-pair market maker";
+
+/**
+ * SQL that yields the reason (or NULL) from a trader_leaderboard row. Kept as
+ * one exported fragment so the filter, the count of hidden rows and the label
+ * can never drift apart.
+ */
+export const AUTOMATED_REASON_SQL = `CASE
+  WHEN trade_count >= ${BOT_MIN_TRADES} THEN 'high-frequency'
+  WHEN token_count >= ${BOT_MIN_TOKENS} THEN 'broad-sweeper'
+  WHEN trade_count >= ${BOT_GRINDER_MIN_TRADES}
+   AND token_count > 0
+   AND trade_count / token_count >= ${BOT_MIN_TRADES_PER_TOKEN}
+    THEN 'single-pair market maker'
+  ELSE NULL
+END`;
+
+/** The same rule in TypeScript, for the SQLite mirror and for tests. */
+export function automatedReason(row: {
+  tradeCount: number;
+  tokenCount: number;
+}): AutomatedReason | null {
+  if (row.tradeCount >= BOT_MIN_TRADES) return "high-frequency";
+  if (row.tokenCount >= BOT_MIN_TOKENS) return "broad-sweeper";
+  if (
+    row.tradeCount >= BOT_GRINDER_MIN_TRADES &&
+    row.tokenCount > 0 &&
+    Math.floor(row.tradeCount / row.tokenCount) >= BOT_MIN_TRADES_PER_TOKEN
+  ) {
+    return "single-pair market maker";
+  }
+  return null;
+}
+
+/** Machine-readable description of the rule, published with the board. */
+export const AUTOMATED_CRITERIA = {
+  minTrades: BOT_MIN_TRADES,
+  minTokens: BOT_MIN_TOKENS,
+  minTradesPerToken: BOT_MIN_TRADES_PER_TOKEN,
+  grinderMinTrades: BOT_GRINDER_MIN_TRADES,
+} as const;

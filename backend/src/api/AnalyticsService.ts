@@ -1,4 +1,5 @@
 import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
+import { AUTOMATED_CRITERIA } from "../services/automatedTrader";
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import {
   allLaunchpads,
@@ -1505,6 +1506,7 @@ export class AnalyticsService {
   public async traderLeaderboard(
     limit = 50,
     floors: { minTrades: number; minVolumeUsd: number } = { minTrades: 5, minVolumeUsd: 500 },
+    includeAutomated = false,
   ): Promise<{
     rows: Array<{
       trader: string;
@@ -1517,14 +1519,20 @@ export class AnalyticsService {
       winTokens: number;
       lossTokens: number;
       lastTs: number;
+      automatedReason: string | null;
     }>;
     computedTs: number | null;
     minTrades: number;
     minVolumeUsd: number;
+    /** Eligible wallets the automated filter is holding back. */
+    automatedHidden: number;
+    includeAutomated: boolean;
+    automatedCriteria: typeof AUTOMATED_CRITERIA;
   }> {
-    const [rows, computedTs] = await Promise.all([
-      this.repos.traderPnl.leaderboard(limit),
+    const [rows, computedTs, automatedHidden] = await Promise.all([
+      this.repos.traderPnl.leaderboard(limit, includeAutomated),
       this.repos.traderPnl.leaderboardComputedTs(),
+      this.repos.traderPnl.countAutomated(),
     ]);
     return {
       rows: rows.map((r) => ({
@@ -1537,10 +1545,14 @@ export class AnalyticsService {
         winTokens: r.winTokens,
         lossTokens: r.lossTokens,
         lastTs: r.lastTs,
+        automatedReason: r.automatedReason,
       })),
       computedTs,
       minTrades: floors.minTrades,
       minVolumeUsd: floors.minVolumeUsd,
+      automatedHidden,
+      includeAutomated,
+      automatedCriteria: AUTOMATED_CRITERIA,
     };
   }
 

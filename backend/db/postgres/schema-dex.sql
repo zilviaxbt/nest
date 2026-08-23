@@ -274,6 +274,16 @@ BEGIN
   ) THEN
     DROP TABLE trader_pnl;
     DELETE FROM dex_meta WHERE key = 'traderPnlSeededThroughBlock';
+    -- trader_leaderboard is DERIVED from the rows just dropped, and the read
+    -- path serves it with NO seeded check. Leaving it populated publishes
+    -- per-pool aggregates under token-labelled columns — "Tokens up" computed
+    -- from pool win/loss counts, PnL on the abandoned basis — while every
+    -- drill-down reads the now-empty trader_pnl and comes back blank. Large
+    -- numbers with no receipts is the one thing this product cannot show.
+    -- Guarded because this block runs before the table's CREATE below.
+    IF to_regclass('public.trader_leaderboard') IS NOT NULL THEN
+      DELETE FROM trader_leaderboard;
+    END IF;
     CREATE TABLE trader_pnl (
       trader        TEXT NOT NULL,
       token         TEXT NOT NULL,
