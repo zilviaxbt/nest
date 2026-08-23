@@ -1520,6 +1520,8 @@ export class AnalyticsService {
       lossTokens: number;
       lastTs: number;
       automatedReason: string | null;
+      /** TEMPORARY: placeholder demo row, never a real trading result. */
+      demo?: boolean;
     }>;
     computedTs: number | null;
     minTrades: number;
@@ -1562,6 +1564,10 @@ export class AnalyticsService {
         lossTokens: r.lossTokens,
         lastTs: r.lastTs,
         automatedReason: r.automatedReason,
+        // MUST survive this mapping: without it the pinned row reaches the UI
+        // indistinguishable from a real trading result, which is the single
+        // outcome the demo pin's guardrails exist to prevent.
+        ...((r as { demo?: boolean }).demo === true ? { demo: true as const } : {}),
       })),
       computedTs,
       minTrades: floors.minTrades,
