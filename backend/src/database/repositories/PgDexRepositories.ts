@@ -1816,6 +1816,8 @@ interface TraderPnlDbRow {
   realized_pnl: number;
   trade_count: number;
   priced_trade_count: number;
+  last_block: number;
+  stale: boolean;
   first_ts: number;
   last_ts: number;
 }
@@ -1831,6 +1833,8 @@ function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
     realizedPnl: Number(r.realized_pnl),
     tradeCount: Number(r.trade_count),
     pricedTradeCount: Number(r.priced_trade_count ?? 0),
+    lastBlock: Number(r.last_block ?? 0),
+    stale: Boolean(r.stale),
     firstTs: Number(r.first_ts),
     lastTs: Number(r.last_ts),
   };
@@ -1853,18 +1857,30 @@ class PgTraderPnlRepository {
 
   async upsertMany(rowsIn: TraderPnlRow[]): Promise<void> {
     if (rowsIn.length === 0) return;
+    // Postgres refuses a statement with more than 65535 bind parameters. At 14
+    // columns that is 4681 rows, and a dense flush (one key per trader×pair
+    // touched in the window) can exceed it — the throw would roll back the
+    // whole flush transaction, SwapIndexer would restore the batch, and the
+    // retry would fail identically: ingestion wedged permanently, not degraded.
+    const MAX_ROWS = 1_000;
+    for (let i = 0; i < rowsIn.length; i += MAX_ROWS) {
+      await this.upsertChunk(rowsIn.slice(i, i + MAX_ROWS));
+    }
+  }
+
+  private async upsertChunk(rowsIn: TraderPnlRow[]): Promise<void> {
     const values: unknown[] = [];
     const tuples = rowsIn.map((r, i) => {
       values.push(
         r.trader.toLowerCase(), r.pair.toLowerCase(), r.boughtQty, r.boughtUsd,
         r.soldQty, r.soldUsd, r.positionQty, r.realizedPnl, r.tradeCount,
-        r.pricedTradeCount, r.firstTs, r.lastTs,
+        r.pricedTradeCount, r.lastBlock, r.stale, r.firstTs, r.lastTs,
       );
-      const b = i * 12;
-      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12})`;
+      const b = i * 14;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12},$${b + 13},$${b + 14})`;
     });
     await this.exec.query(
-      `INSERT INTO trader_pnl (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, first_ts, last_ts)
+      `INSERT INTO trader_pnl (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
        VALUES ${tuples.join(",")}
        ON CONFLICT (trader, pair) DO UPDATE SET
          bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
@@ -1872,6 +1888,8 @@ class PgTraderPnlRepository {
          position_qty = EXCLUDED.position_qty, realized_pnl = EXCLUDED.realized_pnl,
          trade_count = EXCLUDED.trade_count,
          priced_trade_count = EXCLUDED.priced_trade_count,
+         last_block = EXCLUDED.last_block,
+         stale = EXCLUDED.stale,
          first_ts = EXCLUDED.first_ts,
          last_ts = EXCLUDED.last_ts`,
       values,
@@ -1895,6 +1913,14 @@ class PgTraderPnlRepository {
   }): Promise<number> {
     // One statement: readers see the old board until this commits, never a
     // half-refreshed one. Floors keep the board honest and the table small.
+    //
+    // The delete MUST be scoped to traders that fell out of eligibility, and
+    // the insert MUST upsert. Data-modifying CTEs all run against the same
+    // snapshot and cannot see each other's effects, so a blanket
+    // `DELETE FROM trader_leaderboard` beside a plain INSERT of the same
+    // traders raises duplicate key on every refresh after the first — the
+    // board computes once and then freezes silently forever. Verified against
+    // Postgres directly; pinned in PgTraderPnlRepository.test.ts.
     const { rows } = await this.exec.query<{ n: string }>(
       `WITH agg AS (
          SELECT trader,
@@ -1910,12 +1936,23 @@ class PgTraderPnlRepository {
          GROUP BY trader
          HAVING SUM(trade_count) >= $1 AND SUM(bought_usd + sold_usd) >= $2
        ), del AS (
-         DELETE FROM trader_leaderboard
+         DELETE FROM trader_leaderboard b
+         WHERE NOT EXISTS (SELECT 1 FROM agg a WHERE a.trader = b.trader)
        ), ins AS (
          INSERT INTO trader_leaderboard
            (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
          SELECT trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, $3
          FROM agg
+         ON CONFLICT (trader) DO UPDATE SET
+           realized_pnl = EXCLUDED.realized_pnl,
+           volume_usd = EXCLUDED.volume_usd,
+           trade_count = EXCLUDED.trade_count,
+           priced_trade_count = EXCLUDED.priced_trade_count,
+           pair_count = EXCLUDED.pair_count,
+           win_pairs = EXCLUDED.win_pairs,
+           loss_pairs = EXCLUDED.loss_pairs,
+           last_ts = EXCLUDED.last_ts,
+           computed_ts = EXCLUDED.computed_ts
          RETURNING 1
        )
        SELECT count(*)::text AS n FROM ins`,

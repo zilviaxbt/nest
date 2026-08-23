@@ -236,6 +236,11 @@ export class Database {
         -- Of trade_count, those that actually moved PnL state (had a usable
         -- USD amount AND price). Unvalued swaps bias realized PnL DOWN.
         priced_trade_count INTEGER NOT NULL DEFAULT 0,
+        -- Chain watermark; swaps at or below it are refused rather than
+        -- applied out of order (GapReplayer replays older ranges live).
+        last_block    INTEGER NOT NULL DEFAULT 0,
+        -- A refused swap happened: this row understates until a re-seed.
+        stale         INTEGER NOT NULL DEFAULT 0,
         first_ts      INTEGER NOT NULL DEFAULT 0,
         last_ts       INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (trader, pair)

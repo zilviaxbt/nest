@@ -133,6 +133,57 @@ describe("toRuleView", () => {
   });
 });
 
+describe("wallet-trade fired rows — the follow-a-trader payoff", () => {
+  const WALLET = "0xDEAD00000000000000000000000000000000BEEF";
+  const PAIR = "0xPa1r000000000000000000000000000000000001".toLowerCase();
+  const walletFire = (payload: Record<string, unknown>) =>
+    toFiredView(
+      makeNotification({
+        condition: "WALLET_TRADE",
+        payload: { stream: "swaps", wallet: WALLET, pair: PAIR, ...payload },
+      }),
+    );
+
+  it("identifies the row by the WALLET being followed, not the token it traded", () => {
+    // The rule is "follow this trader"; labelling the row with the token makes
+    // an unlabelled follow look like a token alert.
+    const view = walletFire({ side: "buy", token: TOKEN, tokenSymbol: "PEPE", amountUsd: 123 });
+    expect(view.target).toBe(WALLET.toLowerCase());
+  });
+
+  it("states the trade size once, in the summary", () => {
+    const view = walletFire({ side: "buy", token: TOKEN, tokenSymbol: "PEPE", amountUsd: 123 });
+    expect(view.summary).toBe("Bought $123.00 of PEPE");
+    // `value` renders under "at", which means PRICE for every other kind —
+    // printing the size there said it twice and mislabelled it.
+    expect(view.value).toBeNull();
+  });
+
+  it("points the Trade CTA at the side that actually fired", () => {
+    expect(walletFire({ side: "sell", tokenSymbol: "PEPE" }).cta).toEqual({
+      href: `/pair/${PAIR}?swap=sell`,
+      label: "Trade",
+    });
+  });
+
+  it("opens the pair without pre-picking a side when the side is unknown", () => {
+    // Guessing "buy" under a row that says "Sold" is the one wrong default
+    // that costs the reader money.
+    expect(walletFire({ tokenSymbol: "PEPE" }).cta).toEqual({
+      href: `/pair/${PAIR}`,
+      label: "Trade",
+    });
+  });
+
+  it("degrades honestly when the swap could not be priced", () => {
+    // No size clause invented, and an unresolved symbol falls back to the
+    // address rather than a placeholder.
+    const view = walletFire({ side: "sell", token: TOKEN });
+    expect(view.summary).toBe("Sold of 0x020bfc…222324");
+    expect(view.value).toBeNull();
+  });
+});
+
 describe("toFiredView", () => {
   it("reads the swap-stream price cross", () => {
     const view = toFiredView(makeNotification());

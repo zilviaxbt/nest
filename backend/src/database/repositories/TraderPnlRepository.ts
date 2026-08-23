@@ -13,6 +13,8 @@ interface PnlDbRow {
   realized_pnl: number;
   trade_count: number;
   priced_trade_count: number;
+  last_block: number;
+  stale: number;
   first_ts: number;
   last_ts: number;
 }
@@ -29,6 +31,9 @@ function toRow(r: PnlDbRow): TraderPnlRow {
     realizedPnl: r.realized_pnl,
     tradeCount: r.trade_count,
     pricedTradeCount: r.priced_trade_count ?? 0,
+    lastBlock: r.last_block ?? 0,
+    // SQLite has no boolean; 0/1 round-trips through the same field.
+    stale: Boolean(r.stale),
     firstTs: r.first_ts,
     lastTs: r.last_ts,
   };
@@ -56,15 +61,17 @@ export class TraderPnlRepository {
     this.getStmt = db.prepare(`SELECT * FROM trader_pnl WHERE trader = ? AND pair = ?`);
     this.upsertStmt = db.prepare(`
       INSERT INTO trader_pnl
-        (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, first_ts, last_ts)
+        (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
       VALUES
-        (@trader, @pair, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @pricedTradeCount, @firstTs, @lastTs)
+        (@trader, @pair, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @pricedTradeCount, @lastBlock, @stale, @firstTs, @lastTs)
       ON CONFLICT(trader, pair) DO UPDATE SET
         bought_qty = excluded.bought_qty, bought_usd = excluded.bought_usd,
         sold_qty = excluded.sold_qty, sold_usd = excluded.sold_usd,
         position_qty = excluded.position_qty, realized_pnl = excluded.realized_pnl,
         trade_count = excluded.trade_count,
         priced_trade_count = excluded.priced_trade_count,
+        last_block = excluded.last_block,
+        stale = excluded.stale,
         first_ts = excluded.first_ts,
         last_ts = excluded.last_ts
     `);
@@ -84,6 +91,8 @@ export class TraderPnlRepository {
           ...r,
           trader: r.trader.toLowerCase(),
           pair: r.pair.toLowerCase(),
+          // better-sqlite3 refuses to bind a JS boolean.
+          stale: r.stale ? 1 : 0,
         });
       }
     });

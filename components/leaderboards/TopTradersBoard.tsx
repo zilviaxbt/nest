@@ -56,6 +56,7 @@ interface DetailPayload {
       soldUsd: number;
       tradeCount: number;
       pricedTradeCount?: number;
+      poolCount?: number;
       lastTs: number;
     }>;
   };
@@ -67,6 +68,9 @@ interface DetailPayload {
     ts: number;
   }>;
 }
+
+/** Token rows shown in a drill-down before the "and N more" line. */
+const TOKEN_ROWS = 8;
 
 /** Data-age stamp at THIS fetch site (the house data-age tick pattern). */
 let lastFetchMs = 0;
@@ -146,7 +150,11 @@ export function TopTradersBoard() {
     (trader: string) => {
       setExpanded((cur) => (cur === trader ? null : trader));
       setDetails((cur) => {
-        if (cur[trader]) return cur;
+        // A cached "error" must NOT short-circuit: the panel tells the reader
+        // to reopen to retry, so reopening has to actually re-fetch. Only a
+        // successful payload or an in-flight request is worth reusing.
+        const held = cur[trader];
+        if (held && held !== "error") return cur;
         fetch(`/api/traders/${trader}`)
           .then((r) => {
             if (!r.ok) throw new Error(String(r.status));
@@ -201,7 +209,12 @@ export function TopTradersBoard() {
                 <th className="terminal-title h-8 w-8 px-2 text-left align-middle font-medium">#</th>
                 <th className="terminal-title h-8 px-2 text-left align-middle font-medium">Trader</th>
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Realized PnL</th>
-                <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Win rate</th>
+                <th
+                  className="terminal-title h-8 px-2 text-right align-middle font-medium"
+                  title="Share of this trader's tokens that ended up in profit — tokens, not individual trades. Tokens with exactly zero realized PnL are not counted either way."
+                >
+                  Tokens up
+                </th>
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Volume</th>
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Trades</th>
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium">Last</th>
@@ -348,7 +361,7 @@ function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: strin
           <p className="text-[11px] text-muted-foreground">{EM_DASH}</p>
         ) : (
           <ul className="space-y-1">
-            {pairs.slice(0, 8).map((p) => {
+            {pairs.slice(0, TOKEN_ROWS).map((p) => {
               const pnl = signedUsd(p.realizedPnl);
               return (
                 <li key={p.pair} className="flex items-baseline justify-between gap-3 text-[12px]">
@@ -361,6 +374,15 @@ function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: strin
                   <span className="num flex shrink-0 items-baseline gap-3">
                     <span className="text-muted-foreground/60">
                       <CoverageCell total={p.tradeCount} priced={p.pricedTradeCount} /> trades
+                      {p.poolCount && p.poolCount > 1 ? (
+                        <span
+                          className="text-muted-foreground/40"
+                          title={`Traded across ${p.poolCount} pools; accounted per pool and summed here.`}
+                        >
+                          {" "}
+                          · {p.poolCount} pools
+                        </span>
+                      ) : null}
                     </span>
                     <span className={`font-semibold ${pnl.cls}`}>{pnl.text}</span>
                   </span>
@@ -369,6 +391,14 @@ function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: strin
             })}
           </ul>
         )}
+        {/* The totals above sum every token; this list shows the biggest few.
+            Say so rather than letting the two quietly disagree. */}
+        {pairs.length > TOKEN_ROWS ? (
+          <p className="mt-1.5 text-[11px] text-muted-foreground/70">
+            Showing the {TOKEN_ROWS} largest by absolute PnL of {pairs.length} tokens; totals cover
+            all of them.
+          </p>
+        ) : null}
       </div>
       <div>
         <p className="terminal-title mb-1.5 text-muted-foreground">

@@ -241,12 +241,23 @@ CREATE TABLE IF NOT EXISTS trader_pnl (
   -- realized PnL DOWN, never up; the board states this coverage rather than
   -- implying it replayed every trade.
   priced_trade_count BIGINT NOT NULL DEFAULT 0,
+  -- Chain watermark: the newest block applied here. The clamp is
+  -- order-sensitive and GapReplayer feeds replayed (older) swaps through the
+  -- live pipeline, so anything at or below this is refused rather than
+  -- applied out of order — applying it could realize against basis that did
+  -- not exist yet, i.e. invent profit.
+  last_block    BIGINT NOT NULL DEFAULT 0,
+  -- Set when such a swap was refused: this row is missing trades and
+  -- understates. A full re-seed replays the archive in order and clears it.
+  stale         BOOLEAN NOT NULL DEFAULT FALSE,
   first_ts      BIGINT NOT NULL DEFAULT 0,
   last_ts       BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY (trader, pair)
 );
--- Additive for anyone who created trader_pnl before coverage was tracked.
+-- Additive for anyone who created trader_pnl before these were tracked.
 ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS priced_trade_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS last_block BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS stale BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- The refreshed global Top Traders board (TraderLeaderboardJob rewrites it
 -- wholesale on a timer — API reads NEVER scan trader_pnl). Eligibility

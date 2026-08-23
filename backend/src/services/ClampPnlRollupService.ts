@@ -80,6 +80,8 @@ export class ClampPnlRollupService {
           realizedPnl: 0,
           tradeCount: 0,
           pricedTradeCount: 0,
+          lastBlock: 0,
+          stale: false,
           firstTs: swap.ts,
           lastTs: swap.ts,
         };
@@ -90,6 +92,19 @@ export class ClampPnlRollupService {
       row.firstTs = row.firstTs === 0 ? swap.ts : Math.min(row.firstTs, swap.ts);
       row.lastTs = Math.max(row.lastTs, swap.ts);
       touched.add(key);
+
+      // ORDER GUARD. Sorting the batch only orders swaps *within* it, and
+      // GapReplayer pushes previously-skipped ranges back through this same
+      // pipeline long after newer blocks scored. Applying an old sell now
+      // would realize it against inventory bought later — profit that did not
+      // exist at that moment. Refuse it and mark the row instead: it then
+      // understates, which is the only direction we allow being wrong in. A
+      // re-seed replays the archive in true order and clears the flag.
+      if (swap.block < row.lastBlock) {
+        row.stale = true;
+        continue;
+      }
+      row.lastBlock = swap.block;
 
       const baseOut = Number(baseIsToken0 ? swap.amount0Out : swap.amount1Out);
       const isBuy = baseOut > 0;

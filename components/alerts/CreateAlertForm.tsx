@@ -135,6 +135,16 @@ const MATCH_ON_OPTIONS: { id: LaunchMatchOn; label: string }[] = [
 /** Fire once and retire (v1's law, still the default) or keep watching. */
 type RepeatMode = "once" | "repeat";
 
+/**
+ * A price threshold is crossed once and is done — one-shot is right there.
+ * Following a wallet or a deployer is a subscription to a stream of events:
+ * one-shot would retire the rule after the trader's next trade while the
+ * button, the rule summary and the alert copy all promise "every trade".
+ */
+function defaultRepeatFor(kind: AlertKind): RepeatMode {
+  return isEventAlertKind(kind) ? "repeat" : "once";
+}
+
 const REPEAT_OPTIONS: { id: RepeatMode; label: string }[] = [
   { id: "once", label: "Once" },
   { id: "repeat", label: "Repeating" },
@@ -205,7 +215,7 @@ export function CreateAlertForm({
   const [selectedPoolName, setSelectedPoolName] = useState<string | null>(null);
   const [kind, setKind] = useState<AlertKind>(initialKind);
   const [direction, setDirection] = useState<PriceCrossDirection>("above");
-  const [repeat, setRepeat] = useState<RepeatMode>("once");
+  const [repeat, setRepeat] = useState<RepeatMode>(defaultRepeatFor(initialKind));
   const [threshold, setThreshold] = useState("");
   // Launch-kind inputs: the substring for "Launch name", the wallet for
   // "Launch deployer" — the pair picker plays no part in either.
@@ -503,6 +513,10 @@ export function CreateAlertForm({
             onChange={(next) => {
               setKind(next);
               seedThreshold(selected, next);
+              // Switching condition starts a different kind of rule, so the
+              // repeat mode follows its default rather than carrying over a
+              // one-shot that would silently retire a follow after one trade.
+              setRepeat(defaultRepeatFor(next));
             }}
             ariaLabel="Alert type"
           />

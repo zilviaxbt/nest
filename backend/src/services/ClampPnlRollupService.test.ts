@@ -184,6 +184,59 @@ describe("ClampPnlRollupService — the wallet-service ruling, made global", () 
     expect(r.pricedTradeCount).toBe(2);
   });
 
+  it("REFUSES an out-of-order swap rather than inventing profit from it", async () => {
+    // GapReplayer pushes previously-skipped ranges back through the live
+    // pipeline, so an OLD sell can arrive after newer buys already scored.
+    // Applied naively it realizes against inventory bought later — profit that
+    // did not exist at that moment, which is precisely the thing we accuse the
+    // competition of. The row must refuse it and admit it is short instead.
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany([swap({ side: "buy", qty: 100, usd: 100, block: 5000 })], repo);
+    await svc.applyMany([swap({ side: "sell", qty: 100, usd: 900, block: 1000 })], repo);
+    const r = row(rows);
+    expect(r.realizedPnl).toBe(0); // NOT +800
+    expect(r.positionQty).toBe(100);
+    expect(r.soldQty).toBe(0);
+    expect(r.stale).toBe(true);
+    expect(r.tradeCount).toBe(2); // the trade happened; it just did not score
+    expect(r.pricedTradeCount).toBe(1);
+  });
+
+  it("keeps the watermark at the batch high-water mark, not the last row seen", async () => {
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany(
+      [
+        swap({ side: "buy", qty: 1, usd: 1, block: 100 }),
+        swap({ side: "buy", qty: 1, usd: 1, block: 300 }),
+      ],
+      repo,
+    );
+    expect(row(rows).lastBlock).toBe(300);
+    // A later batch at block 200 is behind the watermark: refused.
+    await svc.applyMany([swap({ side: "sell", qty: 2, usd: 50, block: 200 })], repo);
+    expect(row(rows).realizedPnl).toBe(0);
+    expect(row(rows).stale).toBe(true);
+  });
+
+  it("still accepts same-block swaps — equal is not out of order", async () => {
+    // Two fills in one block are contemporaneous; the batch sort already puts
+    // them in logIndex order, so refusing them would drop honest trades.
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany(
+      [
+        swap({ side: "buy", qty: 10, usd: 10, block: 42, logIndex: 1 }),
+        swap({ side: "sell", qty: 10, usd: 30, block: 42, logIndex: 2 }),
+      ],
+      repo,
+    );
+    const r = row(rows);
+    expect(r.realizedPnl).toBeCloseTo(20, 10);
+    expect(r.stale).toBe(false);
+  });
+
   it("drops swaps without a valid trader address entirely", async () => {
     const { repo, rows } = fakeRepo();
     const svc = new ClampPnlRollupService();

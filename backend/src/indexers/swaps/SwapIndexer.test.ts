@@ -726,4 +726,54 @@ describe("SwapIndexer single-transaction flush", () => {
     // The archive write rode the same transaction.
     expect(h.committedArchive.map((a) => a.logIndex)).toEqual([0, 1]);
   });
+
+  it("serializes overlapping flushes so clamp-PnL rows cannot lose an update", async () => {
+    // GapReplayer drains skipped ranges through LogPoller.ingestRange while
+    // the live loop runs its own windows: two concurrent callers, one indexer.
+    // The additive rollups survive that, but trader_pnl is a whole-row
+    // read-modify-write — two open transactions read the same base row and the
+    // second commit erases the first batch's PnL. Overlap must be impossible.
+    let depth = 0;
+    let maxDepth = 0;
+    const noop = async () => {};
+    const repos = {
+      pairs: { updateSqrtPrice: noop },
+      swaps: { insertMany: async (rows: Swap[]) => rows.map((r) => r.id) },
+      swapArchive: { insertMany: noop },
+      transaction: async <T>(fn: (tx: IRepositories) => Promise<T>): Promise<T> => {
+        depth += 1;
+        maxDepth = Math.max(maxDepth, depth);
+        try {
+          // Yield so a genuinely concurrent flush would be observed inside.
+          await new Promise((r) => setTimeout(r, 5));
+          return await fn(repos as unknown as IRepositories);
+        } finally {
+          depth -= 1;
+        }
+      },
+    };
+    const indexer = new SwapIndexer(
+      { ensure: async () => pair(BASE, WNATIVE) } as never,
+      {
+        valueSwap: async () => ({ price: 1, priceUsd: 1, amountNative: 1, amountUsd: 1 }),
+      } as never,
+      repos as unknown as IRepositories,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      undefined,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+      [],
+      { applyMany: noop } as never,
+    );
+
+    await indexer.handleEvent(buyAt(100, 0));
+    const first = indexer.flush();
+    await indexer.handleEvent(buyAt(101, 0));
+    const second = indexer.flush();
+    await Promise.all([first, second]);
+
+    expect(maxDepth).toBe(1);
+  });
 });

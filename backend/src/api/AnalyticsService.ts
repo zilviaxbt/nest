@@ -1569,6 +1569,8 @@ export class AnalyticsService {
       soldUsd: number;
       tradeCount: number;
       pricedTradeCount: number;
+      /** Pools this token traded across, folded into the one row. */
+      poolCount: number;
       lastTs: number;
     }>;
   }> {
@@ -1580,7 +1582,22 @@ export class AnalyticsService {
       pricedTradeCount: 0,
       pairCount: rows.length,
     };
-    const pairs = [];
+    // Accumulators are per POOL, but a token can trade across v2/v3/v4 pools
+    // and the panel is headed "By token" — ungrouped, one token appears
+    // several times with different numbers and reads like a bug. Group them,
+    // keeping the busiest pool as the row's link target.
+    const byToken = new Map<string, (typeof pairs)[number]>();
+    const pairs: Array<{
+      pair: string;
+      base: { address: string; symbol: string; logoUrl: string | null };
+      realizedPnl: number;
+      boughtUsd: number;
+      soldUsd: number;
+      tradeCount: number;
+      pricedTradeCount: number;
+      poolCount: number;
+      lastTs: number;
+    }> = [];
     for (const r of rows) {
       totals.realizedPnl += r.realizedPnl;
       totals.volumeUsd += r.boughtUsd + r.soldUsd;
@@ -1589,11 +1606,31 @@ export class AnalyticsService {
       const pairRow = await this.repos.pairs.get(r.pair);
       let base = { address: "", symbol: "?", logoUrl: null as string | null };
       if (pairRow) {
-        const baseAddr = pairRow.token1 === this.wnative ? pairRow.token0 : pairRow.token1;
+        // Same orientation rule as SwapIndexer.baseIsToken0, which produced
+        // these numbers: quote is the wrapped native, and when NEITHER side is
+        // it the base is token0. Picking token1 there labelled the row with
+        // the wrong token.
+        const baseAddr =
+          pairRow.token0.toLowerCase() === this.wnative ? pairRow.token1 : pairRow.token0;
         const dto = await this.tokenDTO(baseAddr);
         base = { address: baseAddr, symbol: dto.symbol || "?", logoUrl: dto.logoUrl ?? null };
       }
-      pairs.push({
+      const key = base.address || r.pair;
+      const existing = byToken.get(key);
+      if (existing) {
+        existing.realizedPnl += r.realizedPnl;
+        existing.boughtUsd += r.boughtUsd;
+        existing.soldUsd += r.soldUsd;
+        existing.tradeCount += r.tradeCount;
+        existing.pricedTradeCount += r.pricedTradeCount;
+        existing.poolCount += 1;
+        if (r.lastTs > existing.lastTs) existing.lastTs = r.lastTs;
+        if (r.boughtUsd + r.soldUsd > 0 && r.tradeCount > existing.tradeCount) {
+          existing.pair = r.pair;
+        }
+        continue;
+      }
+      const row = {
         pair: r.pair,
         base,
         realizedPnl: r.realizedPnl,
@@ -1601,9 +1638,13 @@ export class AnalyticsService {
         soldUsd: r.soldUsd,
         tradeCount: r.tradeCount,
         pricedTradeCount: r.pricedTradeCount,
+        poolCount: 1,
         lastTs: r.lastTs,
-      });
+      };
+      byToken.set(key, row);
+      pairs.push(row);
     }
+    pairs.sort((a, b) => Math.abs(b.realizedPnl) - Math.abs(a.realizedPnl));
     return { trader: trader.toLowerCase(), totals, pairs };
   }
 

@@ -276,8 +276,14 @@ export function firedAlertCta(
   if (kind !== "wallet-trade") return null;
   const pair = str(payload, "pair");
   if (!pair) return null;
-  const side = payload.side === "sell" ? "sell" : "buy";
-  return { href: `/pair/${pair.toLowerCase()}?swap=${side}`, label: "Trade" };
+  // Only pre-focus a side we actually know. Defaulting an unknown side to buy
+  // would open the BUY ticket under a row whose own text says "Sold" — the
+  // one place a wrong default costs the reader money.
+  const side = payload.side === "sell" ? "sell" : payload.side === "buy" ? "buy" : null;
+  return {
+    href: `/pair/${pair.toLowerCase()}${side ? `?swap=${side}` : ""}`,
+    label: "Trade",
+  };
 }
 
 function thresholdOf(kind: AlertKind | null, params: Record<string, unknown>): number | null {
@@ -374,10 +380,21 @@ export function toFiredView(notification: AlertNotificationDto): FiredAlertView 
     condition: notification.condition,
     kind,
     cta: firedAlertCta(kind, payload),
-    target: typeof token === "string" && token ? token.toLowerCase() : null,
+    // A follow-a-wallet row is ABOUT the wallet: identify it by the wallet, so
+    // an unlabelled rule does not present itself as the token it happened to
+    // trade. Every other kind is about its token.
+    target:
+      kind === "wallet-trade"
+        ? (str(payload, "wallet")?.toLowerCase() ?? null)
+        : typeof token === "string" && token
+          ? token.toLowerCase()
+          : null,
     label: typeof label === "string" && label ? label : null,
     firedAt: notification.firedAt * 1000,
-    value: kind === "wallet-trade" ? num(payload, "amountUsd") : value,
+    // The wallet-trade summary already reads "Bought $123 of PEPE"; carrying
+    // the same figure in `value` printed it twice, the second time under "at",
+    // which means PRICE on every other kind.
+    value: kind === "wallet-trade" ? null : value,
     threshold: num(payload, "threshold"),
     direction: crossedTo === "above" || crossedTo === "below" ? crossedTo : null,
     summary:

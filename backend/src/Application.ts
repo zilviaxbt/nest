@@ -952,6 +952,9 @@ export class Application {
               minVolumeUsd: config.traderBoard.minVolumeUsd,
             },
             this.logger,
+            // Live-lag gate + the history-seed watermark check.
+            this.client,
+            this.repositories.meta,
           ),
         ]
       : [];

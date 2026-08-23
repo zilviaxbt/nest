@@ -53,6 +53,21 @@ export interface TraderPnlRow {
    * board can state its own coverage instead of implying completeness.
    */
   pricedTradeCount: number;
+  /**
+   * Chain position of the newest swap applied to this row. The clamp is
+   * order-sensitive, and GapReplayer replays skipped ranges through the live
+   * pipeline — delivering OLD swaps after newer ones have already scored.
+   * Applying those in arrival order can realize a sell against basis that did
+   * not exist yet, i.e. invent profit. Swaps at or below this watermark are
+   * therefore refused (see ClampPnlRollupService).
+   */
+  lastBlock: number;
+  /**
+   * Set when such an out-of-order swap was refused: this row is missing
+   * trades and understates. Cleared by a full re-seed, which replays the
+   * archive in true chain order.
+   */
+  stale: boolean;
   firstTs: number;
   lastTs: number;
 }

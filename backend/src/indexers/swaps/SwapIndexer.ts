@@ -77,6 +77,8 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   private readonly wnative: string;
   private readonly v4Managers: Set<string>;
   private pending: PendingSwap[] = [];
+  /** Tail of the flush queue — see flush(). */
+  private flushChain: Promise<void> = Promise.resolve();
   private readonly pendingSqrtPrice = new Map<string, PendingSqrtPrice>();
   private readonly pendingV4State = new Map<string, PendingV4State>();
   /** v4 swaps whose Initialize we have not ingested yet (heals via backfiller). */
@@ -237,7 +239,31 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     });
   }
 
+  /**
+   * Serialized entry point. GapReplayer drains skipped ranges through
+   * LogPoller.ingestRange WHILE the live loop is running its own windows —
+   * two independent call chains into this one instance, with nothing between
+   * them. The additive rollups tolerate that (their upserts are `x = x +
+   * excluded.x`), but trader_pnl is a whole-row read-modify-write: two
+   * overlapping flushes both read the same base row and the second write
+   * silently erases the first batch's PnL. Chaining flushes makes the
+   * "serialized writer" the clamp's correctness depends on an enforced fact
+   * rather than an assumption.
+   */
   public async flush(): Promise<void> {
+    const run = this.flushChain.then(
+      () => this.flushInner(),
+      () => this.flushInner(),
+    );
+    // Keep the chain alive after a failed flush; the caller still sees `run`.
+    this.flushChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async flushInner(): Promise<void> {
     // Pair state first, so a pool's spot price is current before any reader
     // triggered by the swap rows below looks at it. Flushed independently of
     // `pending`: a valuation failure can leave a buffered price with no swap.

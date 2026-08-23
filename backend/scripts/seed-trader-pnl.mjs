@@ -69,7 +69,7 @@ const BATCH = Number.parseInt(flag("--batch", "100000"), 10);
 /** How close to the archive head the unlocked passes must get before fencing. */
 const CATCHUP_SLACK = 2_000;
 /** Params per row; Postgres caps a statement at 65535. */
-const COLS = 12;
+const COLS = 14;
 const CHUNK = 4_000;
 const MIN_HEAP_MB = 8_192;
 
@@ -98,10 +98,24 @@ const rssMb = () => Math.round(process.memoryUsage().rss / 1048576);
 // CONCURRENTLY: a plain build holds SHARE on swap_archive and blocks every
 // INSERT until it finishes — on a large archive that stalls the live tail for
 // tens of minutes and mints ingest_gaps. Cannot run inside a transaction.
-log("Ensuring chain-order index on swap_archive (CONCURRENTLY; no-op if present)…");
-await client.query(
-  `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index)`,
-);
+// A --dry-run must not build a multi-GB index as a side effect, so it only
+// reports what a real run would do.
+{
+  const { rows: idx } = await client.query(
+    `SELECT to_regclass('public.idx_swap_archive_block_logi') IS NOT NULL AS present`,
+  );
+  const present = idx[0]?.present === true;
+  if (present) {
+    log("Chain-order index present.");
+  } else if (DRY) {
+    log("DRY RUN: chain-order index is MISSING; a real run would build it CONCURRENTLY.");
+  } else {
+    log("Building chain-order index on swap_archive (CONCURRENTLY, may take a while)…");
+    await client.query(
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index)`,
+    );
+  }
+}
 
 /**
  * Clamp accumulators keyed `trader|pair`. Deliberately holds NO strings per
@@ -119,7 +133,7 @@ function apply(row) {
     a = {
       boughtQty: 0, boughtUsd: 0, soldQty: 0, soldUsd: 0,
       positionQty: 0, realizedPnl: 0, tradeCount: 0, pricedTradeCount: 0,
-      firstTs: 0, lastTs: 0,
+      lastBlock: 0, firstTs: 0, lastTs: 0,
     };
     acc.set(key, a);
   }
@@ -129,6 +143,9 @@ function apply(row) {
   a.tradeCount += 1;
   a.firstTs = a.firstTs === 0 ? ts : Math.min(a.firstTs, ts);
   a.lastTs = Math.max(a.lastTs, ts);
+  // This walk IS chain order, so the watermark simply advances. Seeded rows
+  // are never stale: the archive was replayed in true order.
+  a.lastBlock = Math.max(a.lastBlock, Number(row.block));
 
   const usd = Number(row.amount_usd);
   const price = Number(row.price_usd);
@@ -193,15 +210,17 @@ async function writeKeys(table, keys) {
       values.push(
         key.slice(0, cut), key.slice(cut + 1),
         a.boughtQty, a.boughtUsd, a.soldQty, a.soldUsd, a.positionQty,
-        a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.firstTs, a.lastTs,
+        a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.lastBlock, false,
+        a.firstTs, a.lastTs,
       );
       const b = j * COLS;
-      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12})`;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12},$${b + 13},$${b + 14})`;
     });
     await client.query(
       `INSERT INTO ${table}
          (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty,
-          realized_pnl, trade_count, priced_trade_count, first_ts, last_ts)
+          realized_pnl, trade_count, priced_trade_count, last_block, stale,
+          first_ts, last_ts)
        VALUES ${tuples.join(",")}
        ON CONFLICT (trader, pair) DO UPDATE SET
          bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
@@ -209,6 +228,7 @@ async function writeKeys(table, keys) {
          position_qty = EXCLUDED.position_qty, realized_pnl = EXCLUDED.realized_pnl,
          trade_count = EXCLUDED.trade_count,
          priced_trade_count = EXCLUDED.priced_trade_count,
+         last_block = EXCLUDED.last_block, stale = EXCLUDED.stale,
          first_ts = EXCLUDED.first_ts, last_ts = EXCLUDED.last_ts`,
       values,
     );
@@ -312,6 +332,22 @@ try {
 await client
   .query(`ALTER INDEX IF EXISTS trader_pnl_seed_pkey RENAME TO trader_pnl_pkey`)
   .catch(() => {});
+
+// The swapped-in table has no planner statistics, so the per-flush getMany
+// could plan as a sequential scan over millions of rows until autovacuum
+// catches up. Analyze now.
+log("Analyzing trader_pnl…");
+await client.query(`ANALYZE trader_pnl`);
+
+// TraderLeaderboardJob refuses to publish a board until this exists: without
+// it the board would rank whoever traded since the deploy while the page
+// calls it all-time. Keep the key in step with META_TRADER_PNL_SEEDED in
+// src/services/TraderLeaderboardJob.ts.
+await client.query(
+  `INSERT INTO dex_meta (key, value) VALUES ('traderPnlSeededThroughBlock', $1)
+   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+  [String(cursor.lastBlock)],
+);
 
 log(
   `DONE: trader_pnl seeded with ${acc.size.toLocaleString()} rows through block ` +
