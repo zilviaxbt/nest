@@ -52,6 +52,7 @@ export class TraderPnlRepository {
   private readonly boardTsStmt: Statement;
   private readonly countStmt: Statement;
   private readonly clearBoardStmt: Statement;
+  private readonly totalsStmt: Statement;
   private readonly upsertManyTx: (rows: TraderPnlRow[]) => void;
   private readonly refreshTx: (opts: {
     minTrades: number;
@@ -88,6 +89,14 @@ export class TraderPnlRepository {
     this.boardTsStmt = db.prepare(`SELECT MAX(computed_ts) AS c FROM trader_leaderboard`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM trader_pnl`);
     this.clearBoardStmt = db.prepare(`DELETE FROM trader_leaderboard`);
+    this.totalsStmt = db.prepare(`
+      SELECT COALESCE(SUM(realized_pnl),0) AS realized_pnl,
+             COALESCE(SUM(bought_usd + sold_usd),0) AS volume_usd,
+             COALESCE(SUM(trade_count),0) AS trade_count,
+             COALESCE(SUM(priced_trade_count),0) AS priced_trade_count,
+             COUNT(*) AS token_count
+        FROM trader_pnl WHERE trader = ?
+    `);
     this.upsertManyTx = db.transaction((rows: TraderPnlRow[]) => {
       for (const r of rows) {
         this.upsertStmt.run({
@@ -145,6 +154,26 @@ export class TraderPnlRepository {
     return (
       this.byTraderStmt.all(trader.toLowerCase(), Math.max(1, Math.min(500, limit))) as PnlDbRow[]
     ).map(toRow);
+  }
+
+  public totalsByTrader(trader: string): {
+    realizedPnl: number;
+    volumeUsd: number;
+    tradeCount: number;
+    pricedTradeCount: number;
+    tokenCount: number;
+  } {
+    const r = this.totalsStmt.get(trader.toLowerCase()) as {
+      realized_pnl: number | null; volume_usd: number | null; trade_count: number | null;
+      priced_trade_count: number | null; token_count: number | null;
+    };
+    return {
+      realizedPnl: r?.realized_pnl ?? 0,
+      volumeUsd: r?.volume_usd ?? 0,
+      tradeCount: r?.trade_count ?? 0,
+      pricedTradeCount: r?.priced_trade_count ?? 0,
+      tokenCount: r?.token_count ?? 0,
+    };
   }
 
   public refreshLeaderboard(opts: {

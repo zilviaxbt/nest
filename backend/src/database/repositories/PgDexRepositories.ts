@@ -1907,6 +1907,36 @@ class PgTraderPnlRepository {
     return rows.map(toTraderPnl);
   }
 
+  async totalsByTrader(trader: string): Promise<{
+    realizedPnl: number;
+    volumeUsd: number;
+    tradeCount: number;
+    pricedTradeCount: number;
+    tokenCount: number;
+  }> {
+    // PK is (trader, token), so this rides the primary key prefix.
+    const { rows } = await this.exec.query<{
+      realized_pnl: string; volume_usd: string; trade_count: string;
+      priced_trade_count: string; token_count: string;
+    }>(
+      `SELECT COALESCE(SUM(realized_pnl),0)::text        AS realized_pnl,
+              COALESCE(SUM(bought_usd + sold_usd),0)::text AS volume_usd,
+              COALESCE(SUM(trade_count),0)::text          AS trade_count,
+              COALESCE(SUM(priced_trade_count),0)::text   AS priced_trade_count,
+              COUNT(*)::text                              AS token_count
+         FROM trader_pnl WHERE trader = $1`,
+      [trader.toLowerCase()],
+    );
+    const r = rows[0];
+    return {
+      realizedPnl: Number(r?.realized_pnl ?? 0),
+      volumeUsd: Number(r?.volume_usd ?? 0),
+      tradeCount: Number(r?.trade_count ?? 0),
+      pricedTradeCount: Number(r?.priced_trade_count ?? 0),
+      tokenCount: Number(r?.token_count ?? 0),
+    };
+  }
+
   async refreshLeaderboard(opts: {
     minTrades: number;
     minVolumeUsd: number;

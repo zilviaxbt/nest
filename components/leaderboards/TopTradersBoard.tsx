@@ -433,6 +433,8 @@ function TraderRowGroup({
 
 function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: string }) {
   const tokens = detail.breakdown?.tokens ?? [];
+  // Every token the wallet traded, not just the page returned above.
+  const totalTokens = detail.breakdown?.totals?.tokenCount ?? tokens.length;
   const trades = detail.trades ?? [];
   return (
     <div className="grid gap-4 lg:grid-cols-2">
@@ -474,10 +476,11 @@ function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: strin
         )}
         {/* The totals above sum every token; this list shows the biggest few.
             Say so rather than letting the two quietly disagree. */}
-        {tokens.length > TOKEN_ROWS ? (
+        {totalTokens > TOKEN_ROWS ? (
           <p className="mt-1.5 text-[11px] text-muted-foreground/70">
-            Showing the {TOKEN_ROWS} largest by absolute PnL of {tokens.length} tokens; totals cover
-            all of them.
+            Showing the {Math.min(TOKEN_ROWS, tokens.length)} largest by absolute PnL of{" "}
+            {totalTokens.toLocaleString()} tokens this wallet has traded. The totals above, and the
+            PnL on the row, cover every one of them.
           </p>
         ) : null}
       </div>

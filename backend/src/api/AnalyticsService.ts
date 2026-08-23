@@ -1587,22 +1587,18 @@ export class AnalyticsService {
       lastTs: number;
     }>;
   }> {
-    const rows = await this.repos.traderPnl.byTrader(trader.toLowerCase(), limit);
-    const totals = {
-      realizedPnl: 0,
-      volumeUsd: 0,
-      tradeCount: 0,
-      pricedTradeCount: 0,
-      tokenCount: rows.length,
-    };
+    // Totals come from an aggregate over ALL of this trader's tokens, not from
+    // summing the page below. The page is the biggest `limit` positions; a
+    // heavy trader holds hundreds more, and totalling only what fitted made
+    // the drill-down contradict the board row it is supposed to corroborate.
+    const [rows, totals] = await Promise.all([
+      this.repos.traderPnl.byTrader(trader.toLowerCase(), limit),
+      this.repos.traderPnl.totalsByTrader(trader.toLowerCase()),
+    ]);
     // Rows ARE per token now, so the panel headed "By token" is literally one
     // row per token — no pool lookup, no grouping, nothing to reconcile.
     const tokens = [];
     for (const r of rows) {
-      totals.realizedPnl += r.realizedPnl;
-      totals.volumeUsd += r.boughtUsd + r.soldUsd;
-      totals.tradeCount += r.tradeCount;
-      totals.pricedTradeCount += r.pricedTradeCount;
       const dto = await this.tokenDTO(r.token);
       tokens.push({
         token: r.token,

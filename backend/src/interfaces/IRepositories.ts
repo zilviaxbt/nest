@@ -552,6 +552,19 @@ export interface ITraderPnlRepository {
   /** Per-trader breakdown, biggest absolute realized PnL first. */
   byTrader(trader: string, limit: number): Promise<TraderPnlRow[]>;
   /**
+   * Totals across ALL of a trader's tokens. Summing the `byTrader` page
+   * instead would silently total only the tokens that fitted on it, and
+   * disagree with the board row above — the drill-down exists to corroborate
+   * that figure, not to contradict it.
+   */
+  totalsByTrader(trader: string): Promise<{
+    realizedPnl: number;
+    volumeUsd: number;
+    tradeCount: number;
+    pricedTradeCount: number;
+    tokenCount: number;
+  }>;
+  /**
    * Recompute the global board from trader_pnl into trader_leaderboard in
    * one statement pass (refresh-job only — this scans the whole table).
    * Floors keep the board honest and the table small.
