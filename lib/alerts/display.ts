@@ -94,6 +94,22 @@ export function isEventAlertKind(
   return isLaunchAlertKind(kind) || kind === "wallet-trade";
 }
 
+/** Fire once and retire, or stay armed and keep firing. */
+export type AlertRepeatMode = "once" | "repeat";
+
+/**
+ * The repeat mode a NEW rule of this kind should open on.
+ *
+ * A price threshold is crossed once and is done, so one-shot (v1's law) is
+ * right there. But following a wallet or a deployer is a subscription to a
+ * stream: one-shot would retire the rule after the trader's very next trade
+ * while the Follow button, the rule summary and the form copy all promise
+ * "every trade". Defaults belong with the kind vocabulary, not the form.
+ */
+export function defaultRepeatFor(kind: AlertKind): AlertRepeatMode {
+  return isEventAlertKind(kind) ? "repeat" : "once";
+}
+
 /** The launch-name inputs a create form supplies (see alertParamsFor). */
 export interface LaunchAlertInput {
   pattern: string;

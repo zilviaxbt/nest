@@ -19,9 +19,11 @@ import {
   ALERT_KINDS,
   CONDITION_BY_KIND,
   alertParamsFor,
+  defaultRepeatFor,
   isEventAlertKind,
   poolMetrics,
   type AlertKind,
+  type AlertRepeatMode,
   type LaunchMatchOn,
   type PoolMetrics,
   type PriceCrossDirection,
@@ -132,18 +134,8 @@ const MATCH_ON_OPTIONS: { id: LaunchMatchOn; label: string }[] = [
   { id: "both", label: "Both" },
 ];
 
-/** Fire once and retire (v1's law, still the default) or keep watching. */
-type RepeatMode = "once" | "repeat";
-
-/**
- * A price threshold is crossed once and is done — one-shot is right there.
- * Following a wallet or a deployer is a subscription to a stream of events:
- * one-shot would retire the rule after the trader's next trade while the
- * button, the rule summary and the alert copy all promise "every trade".
- */
-function defaultRepeatFor(kind: AlertKind): RepeatMode {
-  return isEventAlertKind(kind) ? "repeat" : "once";
-}
+/** Fire once and retire (v1's law) or keep watching — see defaultRepeatFor. */
+type RepeatMode = AlertRepeatMode;
 
 const REPEAT_OPTIONS: { id: RepeatMode; label: string }[] = [
   { id: "once", label: "Once" },

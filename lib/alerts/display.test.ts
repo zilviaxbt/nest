@@ -18,6 +18,7 @@ import {
   alertTargetName,
   alertValueText,
   currentValueText,
+  defaultRepeatFor,
   describeAlertCondition,
   poolMetrics,
   toFiredView,
@@ -130,6 +131,23 @@ describe("toRuleView", () => {
     expect(view.kind).toBeNull();
     expect(view.threshold).toBeNull();
     expect(describeAlertCondition(view)).toBe("WALLET_ANY_TX");
+  });
+});
+
+describe("defaultRepeatFor", () => {
+  it("opens follow-a-wallet and launch rules as REPEATING", () => {
+    // Following a trader is a subscription. One-shot would retire the rule
+    // after their very next trade while the Follow button promises "every
+    // trade this wallet makes" — the feature would look broken after one fire.
+    expect(defaultRepeatFor("wallet-trade")).toBe("repeat");
+    expect(defaultRepeatFor("launch-deployer")).toBe("repeat");
+    expect(defaultRepeatFor("launch-name")).toBe("repeat");
+  });
+
+  it("keeps threshold rules one-shot — a level is crossed once", () => {
+    expect(defaultRepeatFor("price-cross")).toBe("once");
+    expect(defaultRepeatFor("pct-move")).toBe("once");
+    expect(defaultRepeatFor("volume-spike")).toBe("once");
   });
 });
 
