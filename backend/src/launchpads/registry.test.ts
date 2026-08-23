@@ -56,12 +56,16 @@ describe("launchpad registry lookups", () => {
     }
   });
 
-  it("lists pools.trade as a known pad with no factories yet (stage-3 V4 ingestion)", () => {
+  it("pools.trade attributes via its four TokenLaunched emitters (hookless v4 — no pool factories)", () => {
     const pt = bySlug("poolstrade");
     expect(pt?.kind).toBe("v4-hooks");
     expect(pt?.status).toBe("active");
+    // Its pools are hookless, so pool-factory (hook) attribution stays EMPTY
+    // by design — the launchpad contracts' TokenLaunched event is the key.
     expect(pt?.poolFactories).toHaveLength(0);
-    expect(pt?.launchEventFactories).toHaveLength(0);
+    expect(pt?.launchEventFactories).toHaveLength(4);
+    expect(pt?.launchEventFactories).toContain("0x23f8209572b4a1c2ad88a42749e830791fb027f1");
+    expect(pt?.url).toBe("https://pools.trade");
     expect(allLaunchpads().map((p) => p.slug)).toContain("poolstrade");
   });
 

@@ -107,17 +107,38 @@ export const LAUNCHPADS: readonly LaunchpadEntry[] = [
     // Stage 3: pools.trade launches live inside the Uniswap V4 PoolManager
     // singleton at 0x8366a39cc670b4001a1121b8f6a443a643e40951 — pools there are
     // ids inside the manager, not standalone pair contracts, so today's
-    // pair-discovery synthesis cannot see them. Listed with empty factories so
-    // the API already reports it as a known pad (with zero counts) until the
-    // V4 ingestion lands.
+    // pools.trade — CORRECTED MODEL (2026-08-23, chain-verified): its pools
+    // are HOOKLESS v4 (hooks=0x0, fee 2500, tickSpacing 25 current / 60
+    // original, currency0 = native), so hook attribution can never see them.
+    // Attribution rides its launchpad contracts' TokenLaunched event
+    // (poolId + full PoolKey — see abis/poolsTradeLaunchpad.ts), ingested by
+    // PoolsTradeLaunchIndexer when v4 ingestion is enabled. Both entry
+    // generations are live (filtering only the current one drops ~40% of
+    // launches). Graduation has NO on-chain event — the site derives it
+    // off-chain from FDV vs a $50k target; Crowd Launches (the CCA auction
+    // factory) are the exception with real terminal state.
     slug: "poolstrade",
     name: "pools.trade",
-    url: null,
+    url: "https://pools.trade",
     kind: "v4-hooks",
     status: "active",
     poolFactories: [],
-    entryContracts: [],
-    launchEventFactories: [],
+    // Users launch through these (current + original entries, token factory
+    // for desc/image/socials, CCA auction factory) — documentational.
+    entryContracts: [
+      "0x0000ffffbe8efe702c8703ae3477ff5de3d319c0",
+      "0x00004c4ccc709ef590f7c81102c0689f0263d4e9",
+      "0x000000e200088d55c39a11f609e5f667729ad49b",
+      "0x000000001f26a0044baa66024e7b6599c61963f8",
+    ],
+    // The four TokenLaunched emitters, chain-verified 2026-08-23 (counts in
+    // the retention window: 4,713 / 1,023 / 47 / 4).
+    launchEventFactories: [
+      "0x23f8209572b4a1c2ad88a42749e830791fb027f1",
+      "0xad44d55e7f8337c3ce113fbb591486e85be104b2",
+      "0x60d73b21cdf2ea846ab3d58699bbbb8f29d72491",
+      "0xce57498d3474dcc244dfb6710ffbe6d4441cd2b2",
+    ],
   },
 ];
 

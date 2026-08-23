@@ -8,7 +8,12 @@ import {
   V4_MODIFY_LIQUIDITY_TOPIC,
   V4_SWAP_TOPIC,
 } from "../../indexer/abis/uniswapV4PoolManager";
-import type { DecodedEvent } from "../../types";
+import {
+  POOLS_TRADE_LAUNCHPAD_ABI,
+  POOLS_TRADE_TOKEN_LAUNCHED_TOPIC,
+} from "../../indexer/abis/poolsTradeLaunchpad";
+import type { DecodedEvent, Launch } from "../../types";
+import { PoolsTradeLaunchIndexer } from "./PoolsTradeLaunchIndexer";
 import { V4PoolIndexer } from "./V4PoolIndexer";
 import {
   normalizeV4Currency,
@@ -41,6 +46,14 @@ describe("v4 ABI registration", () => {
     expect(registry.topicsForEvents(["Initialize"])).toContain(V4_INITIALIZE_TOPIC);
     expect(registry.topicsForEvents(["Swap"])).toContain(V4_SWAP_TOPIC);
     expect(registry.topicsForEvents(["ModifyLiquidity"])).toContain(V4_MODIFY_LIQUIDITY_TOPIC);
+  });
+
+  it("pools.trade TokenLaunched fragment hashes to the chain-verified topic0", () => {
+    const registry = new AbiRegistry(new NoopLogger() as never);
+    registry.register("PoolsTradeLaunchpad", POOLS_TRADE_LAUNCHPAD_ABI);
+    expect(registry.topicsForEvents(["TokenLaunched"])).toContain(
+      POOLS_TRADE_TOKEN_LAUNCHED_TOPIC,
+    );
   });
 });
 
@@ -151,5 +164,80 @@ describe("V4PoolIndexer", () => {
     const { indexer, createFromV4Initialize } = makeIndexer();
     await indexer.handleEvent(initializeEvent({ args: { ...initializeEvent().args, id: "0x1234" } }));
     expect(createFromV4Initialize).not.toHaveBeenCalled();
+  });
+});
+
+const PT_LAUNCHPAD = "0x23f8209572b4a1c2ad88a42749e830791fb027f1";
+
+function tokenLaunchedEvent(over: Partial<DecodedEvent> = {}): DecodedEvent {
+  return {
+    block: 200,
+    ts: 1_700_000_100,
+    blockHash: "0xbh",
+    txHash: "0xlaunchtx",
+    logIndex: 4,
+    contract: PT_LAUNCHPAD,
+    event: "TokenLaunched",
+    signature: "TokenLaunched(...)",
+    abi: "PoolsTradeLaunchpad",
+    args: {
+      poolId: POOL_ID,
+      token: "0x39B854C14b67CE486aA2bB6068B0f1485d18F3e9",
+      creator: "0xEfF166Aaf189323C58Dc27ED1206eb2C37faacdF",
+      key: {
+        currency0: "0x0000000000000000000000000000000000000000",
+        currency1: "0x39b854c14b67ce486aa2bb6068b0f1485d18f3e9",
+        fee: 2500,
+        tickSpacing: 25,
+        hooks: "0x0000000000000000000000000000000000000000",
+      },
+    },
+    ...over,
+  } as DecodedEvent;
+}
+
+describe("PoolsTradeLaunchIndexer", () => {
+  function makeIndexer() {
+    const upserts: Launch[] = [];
+    const launches = {
+      upsert: async (l: Launch) => {
+        upserts.push(l);
+      },
+    } as never;
+    const indexer = new PoolsTradeLaunchIndexer(
+      launches,
+      [PT_LAUNCHPAD],
+      WETH,
+      new NoopLogger() as never,
+    );
+    return { indexer, upserts };
+  }
+
+  it("writes a launches row joined to the v4 pair via the PoolId's synthetic address", async () => {
+    const { indexer, upserts } = makeIndexer();
+    await indexer.handleEvent(tokenLaunchedEvent());
+    expect(upserts).toHaveLength(1);
+    const l = upserts[0];
+    expect(l.token).toBe("0x39b854c14b67ce486aa2bb6068b0f1485d18f3e9");
+    expect(l.deployer).toBe("0xeff166aaf189323c58dc27ed1206eb2c37faacdf");
+    expect(l.pool).toBe(POOL_ID.slice(0, 42));
+    // Native currency0 lands wrapped, orienting graduation/pricing normally.
+    expect(l.pairToken).toBe(WETH);
+    expect(l.factory).toBe(PT_LAUNCHPAD);
+    expect(l.txHash).toBe("0xlaunchtx");
+  });
+
+  it("ignores NOXA-shaped TokenLaunched events (different ABI)", async () => {
+    const { indexer, upserts } = makeIndexer();
+    await indexer.handleEvent(tokenLaunchedEvent({ abi: "NoxaLaunchFactory" }));
+    expect(upserts).toHaveLength(0);
+  });
+
+  it("drops look-alike events from unlisted contracts", async () => {
+    const { indexer, upserts } = makeIndexer();
+    await indexer.handleEvent(
+      tokenLaunchedEvent({ contract: "0x000000000000000000000000000000000000dead" }),
+    );
+    expect(upserts).toHaveLength(0);
   });
 });

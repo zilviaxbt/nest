@@ -39,8 +39,11 @@ import {
   registerDefaultAbis,
 } from "./indexer";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
+import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
 import { V4PoolIndexer } from "./indexers/v4/V4PoolIndexer";
+import { PoolsTradeLaunchBackfiller } from "./indexers/v4/PoolsTradeLaunchBackfiller";
+import { PoolsTradeLaunchIndexer } from "./indexers/v4/PoolsTradeLaunchIndexer";
 import {
   LaunchBackfiller,
   LaunchIndexer,
@@ -49,6 +52,7 @@ import {
 } from "./indexers";
 import type { IChainClient, ILifecycle, ILogger, IMetrics, IRepositories } from "./interfaces";
 import { LaunchSynthesizer } from "./launchpads";
+import { bySlug } from "./launchpads/registry";
 import {
   BackfillTracker,
   Metrics,
@@ -432,6 +436,7 @@ export class Application {
     // launch synthesis via the same onNewPair seam), plus a one-shot history
     // walk for pools created before enablement.
     let v4InitBackfiller: V4InitializeBackfiller | undefined;
+    let poolsTradeBackfiller: PoolsTradeLaunchBackfiller | undefined;
     if (v4Enabled) {
       const v4PoolIndexer = new V4PoolIndexer(
         pairService,
@@ -451,6 +456,32 @@ export class Application {
         this.logger,
         backfillTracker,
       );
+
+      // pools.trade launch attribution: its pools are HOOKLESS v4, invisible
+      // to the synthesizer's hook keying — its launchpads announce launches
+      // via TokenLaunched(poolId + PoolKey) instead (registry-driven set).
+      const poolsTrade = bySlug("poolstrade");
+      const ptFactories = poolsTrade?.launchEventFactories ?? [];
+      if (ptFactories.length > 0) {
+        registry.register("PoolsTradeLaunchpad", POOLS_TRADE_LAUNCHPAD_ABI);
+        const ptIndexer = new PoolsTradeLaunchIndexer(
+          this.repositories.launches,
+          ptFactories,
+          config.dex.wrappedNative,
+          this.logger,
+        );
+        this.featureIndexers.push(ptIndexer);
+        if (!trackedEvents.includes("TokenLaunched")) trackedEvents.push("TokenLaunched");
+        poolsTradeBackfiller = new PoolsTradeLaunchBackfiller(
+          this.client,
+          decoder,
+          ptIndexer,
+          this.repositories.meta,
+          ptFactories,
+          this.logger,
+          backfillTracker,
+        );
+      }
     }
 
     for (const indexer of this.featureIndexers) dispatcher.register(indexer);
@@ -906,6 +937,7 @@ export class Application {
           treasuryTracker,
           ...(launchBackfiller ? [launchBackfiller] : []),
           ...(v4InitBackfiller ? [v4InitBackfiller] : []),
+          ...(poolsTradeBackfiller ? [poolsTradeBackfiller] : []),
         ]
       : [];
     // Derives ALL historical ERC-721 ownership from the logs already stored by
