@@ -96,9 +96,53 @@ export const nftCollectionRowSchema = z
 export type NftCollectionRow = z.infer<typeof nftCollectionRowSchema>;
 
 /**
+ * The shape the backend ACTUALLY ships (discovered at go-live 2026-08-22):
+ * camelCase, with the per-window stats NESTED under `window`. The halves were
+ * built in parallel to different wire contracts, and because every field here
+ * is optional the mismatch parsed "successfully" as a row of em dashes.
+ * flattenWireRow maps that reality onto the flat snake_case row the UI reads;
+ * already-flat rows pass through untouched, so both contracts work.
+ */
+const CAMEL_TO_SNAKE: ReadonlyArray<[string, string]> = [
+  ["saleCount", "sale_count"],
+  ["ammCount", "amm_swap_count"],
+  ["uniqueBuyers", "unique_buyers"],
+  ["uniqueSellers", "unique_sellers"],
+  ["medianNative", "median_native"],
+  ["meanNative", "mean_native"],
+  ["volumeNative", "volume_native"],
+  ["ammVolumeNative", "amm_volume_native"],
+  ["floorNative", "floor_native"],
+  ["floorSource", "floor_source"],
+  ["holders", "holders"],
+  ["top10Share", "top10_share"],
+  ["washScore", "wash_score"],
+  ["washReasons", "wash_reasons"],
+];
+
+function flattenWireRow(item: unknown): unknown {
+  if (!item || typeof item !== "object") return item;
+  const obj = item as Record<string, unknown>;
+  const win = obj.window;
+  const out: Record<string, unknown> = { ...obj };
+  const source = win && typeof win === "object" ? (win as Record<string, unknown>) : obj;
+  for (const [camel, snake] of CAMEL_TO_SNAKE) {
+    if (out[snake] === undefined && source[camel] !== undefined) {
+      out[snake] = source[camel];
+    }
+  }
+  // Lifetime holder count rides at the top level as holderCount.
+  if (out.holders === undefined && obj.holderCount !== undefined) {
+    out.holders = obj.holderCount;
+  }
+  return out;
+}
+
+/**
  * Accepts whatever envelope the backend settles on — a bare array or an
  * object keyed rows/items/collections/data — and keeps only rows that carry
- * at least a contract. Malformed rows are dropped, not fatal.
+ * at least a contract. Malformed rows are dropped, not fatal. Each row is
+ * flattened from the backend's nested camelCase reality first (see above).
  */
 export function parseLeaderboardPayload(payload: unknown): NftCollectionRow[] {
   let candidates: unknown[] | null = null;
@@ -116,7 +160,7 @@ export function parseLeaderboardPayload(payload: unknown): NftCollectionRow[] {
   if (!candidates) return [];
   const rows: NftCollectionRow[] = [];
   for (const item of candidates) {
-    const parsed = nftCollectionRowSchema.safeParse(item);
+    const parsed = nftCollectionRowSchema.safeParse(flattenWireRow(item));
     if (parsed.success) rows.push(parsed.data);
   }
   return rows;

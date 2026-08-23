@@ -168,6 +168,68 @@ describe("parseLeaderboardPayload", () => {
     expect((parsed[0] as Record<string, unknown>).brand_new_field).toBe("kept");
   });
 
+  it("flattens the backend's REAL wire shape: camelCase stats nested under `window`", () => {
+    // Verbatim shape from GET /explorer/nft/collections at go-live 2026-08-22.
+    // The parallel-built halves disagreed on the contract; every stat rendered
+    // as an em dash because the all-optional schema 'succeeded' on name-only
+    // rows. This payload is the regression pin.
+    const wire = {
+      enabled: true,
+      windowSec: 86400,
+      items: [
+        {
+          contract: "0x5b52b71517c8f843d2eb87b5328b24b553a6716d",
+          name: null,
+          symbol: null,
+          standard: "erc721",
+          holderCount: 877,
+          lifetimeSales: 8045,
+          window: {
+            windowSec: 86400,
+            saleCount: 8045,
+            volumeNative: 8.2015,
+            ammCount: 0,
+            ammVolumeNative: 0,
+            uniqueBuyers: 998,
+            uniqueSellers: 1160,
+            medianNative: 0.000999,
+            floorNative: 0.0003,
+            floorSource: "last_sale",
+            holders: 877,
+            top10Share: 0.3024,
+            washScore: 0.986,
+            washReasons: ["self_trade", "round_trip"],
+          },
+        },
+      ],
+    };
+    const [r] = parseLeaderboardPayload(wire);
+    expect(r.sale_count).toBe(8045);
+    expect(r.unique_buyers).toBe(998);
+    expect(r.volume_native).toBe(8.2015);
+    expect(r.median_native).toBe(0.000999);
+    expect(r.floor_native).toBe(0.0003);
+    expect(r.floor_source).toBe("last_sale");
+    expect(r.holders).toBe(877);
+    expect(r.top10_share).toBe(0.3024);
+    expect(r.wash_score).toBe(0.986);
+    expect(r.wash_reasons).toEqual(["self_trade", "round_trip"]);
+  });
+
+  it("prefers flat snake_case fields when both shapes are present", () => {
+    const [r] = parseLeaderboardPayload([
+      { contract: "0xabc", sale_count: 7, window: { saleCount: 999 } },
+    ]);
+    expect(r.sale_count).toBe(7);
+  });
+
+  it("falls back to top-level holderCount when window carries no holders", () => {
+    const [r] = parseLeaderboardPayload([
+      { contract: "0xabc", holderCount: 42, window: { saleCount: 1 } },
+    ]);
+    expect(r.holders).toBe(42);
+  });
+
   it("returns empty for unrecognizable payloads", () => {
     expect(parseLeaderboardPayload(null)).toEqual([]);
     expect(parseLeaderboardPayload("nope")).toEqual([]);
