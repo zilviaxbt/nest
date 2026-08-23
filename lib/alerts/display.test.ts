@@ -177,17 +177,17 @@ describe("wallet-trade fired rows — the follow-a-trader payoff", () => {
     expect(view.value).toBeNull();
   });
 
-  it("points the Trade CTA at the side that actually fired", () => {
-    expect(walletFire({ side: "sell", tokenSymbol: "PEPE" }).cta).toEqual({
-      href: `/pair/${PAIR}?swap=sell`,
-      label: "Trade",
-    });
+  it("points the Trade CTA at the side that actually fired, and offers the wallet", () => {
+    expect(walletFire({ side: "sell", tokenSymbol: "PEPE" }).cta).toEqual([
+      { href: `/pair/${PAIR}?swap=sell`, label: "Trade" },
+      { href: `/explorer/address/${WALLET.toLowerCase()}`, label: "Wallet" },
+    ]);
   });
 
   it("opens the pair without pre-picking a side when the side is unknown", () => {
     // Guessing "buy" under a row that says "Sold" is the one wrong default
     // that costs the reader money.
-    expect(walletFire({ tokenSymbol: "PEPE" }).cta).toEqual({
+    expect(walletFire({ tokenSymbol: "PEPE" }).cta[0]).toEqual({
       href: `/pair/${PAIR}`,
       label: "Trade",
     });
@@ -357,6 +357,7 @@ describe("sentences", () => {
 
 describe("launch kinds (§launch-alerts)", () => {
   const DEPLOYER = "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed";
+  const POOL = "0x1111111111111111111111111111111111111111";
   const nameRule = (params: Record<string, unknown>) =>
     makeRule({ condition: "LAUNCH_NAME_MATCH", targetType: "GLOBAL", target: "", params });
   const deployerRule = () =>
@@ -395,6 +396,8 @@ describe("launch kinds (§launch-alerts)", () => {
           token: TOKEN,
           tokenSymbol: "PEPE",
           deployer: DEPLOYER,
+          // The evaluator always writes the pool alongside the token.
+          pool: POOL,
           padName: "Pons",
           pattern: "pep",
           matchedOn: "symbol",
@@ -403,7 +406,16 @@ describe("launch kinds (§launch-alerts)", () => {
     );
     expect(named.kind).toBe("launch-name");
     expect(named.target).toBe(TOKEN);
-    expect(describeAlertCondition(named)).toBe('Launch: PEPE matched "pep" on Pons');
+    // Symbol AND address: half the coins on this chain share a name, so the
+    // address is the only thing that says WHICH one just launched.
+    expect(describeAlertCondition(named)).toBe(
+      'Launch: PEPE 0x020bfc…222324 matched "pep" on Pons',
+    );
+    // ...and the row leads somewhere: the chart, plus the deployer's wallet.
+    expect(named.cta).toEqual([
+      { href: `/pair/${POOL.toLowerCase()}`, label: "Chart" },
+      { href: `/explorer/address/${DEPLOYER.toLowerCase()}`, label: "Deployer" },
+    ]);
 
     // Unresolved symbol → shortened token address; unknown pad → clause drops.
     const bare = toFiredView(

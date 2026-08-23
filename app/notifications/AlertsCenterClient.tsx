@@ -371,16 +371,20 @@ function FiredAlertRow({
           ) : null}
         </p>
       </div>
-      {/* Per-kind CTA (wallet-trade → the pair page, ticket pre-focused on
-          the same side) — the follow-the-trader one-tap loop. */}
-      {alert.cta ? (
+      {/* Where the row leads. A fired alert that names a coin but hands over
+          no address makes the reader go find it themselves — which is the job
+          the alert existed to do. Wallet trades get the ticket pre-focused on
+          the same side (the follow-the-trader one-tap loop); launches get the
+          chart and the deployer; token alerts get the chart. */}
+      {alert.cta.map((cta) => (
         <Link
-          href={alert.cta.href}
+          key={cta.href}
+          href={cta.href}
           className="num shrink-0 rounded border border-primary/40 bg-primary/[0.08] px-2 py-0.5 text-[10px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
-          {alert.cta.label}
+          {cta.label}
         </Link>
-      ) : null}
+      ))}
       <span
         className="num shrink-0 text-[10px] text-muted-foreground/70"
         title={new Date(alert.firedAt).toLocaleString()}

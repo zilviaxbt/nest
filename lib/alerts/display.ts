@@ -251,16 +251,26 @@ function launchFiredSummary(
 ): string | null {
   const padName = str(payload, "padName");
   const onPad = padName ? ` on ${padName}` : "";
+  // Name and address BOTH, never just the name: a row reading `Launch: TRUTH
+  // matched "TRUTH" on Pons` tells the reader nothing they can act on — half
+  // the coins on this chain share a name, and the address is the only thing
+  // that identifies which one just launched.
+  const token = str(payload, "token");
+  const addr = token ? ` ${shortenAddress(token, 6)}` : "";
   if (kind === "launch-name") {
-    const token = str(payload, "token");
     const shown = str(payload, "tokenSymbol") ?? (token ? shortenAddress(token, 6) : EM_DASH);
     const pattern = str(payload, "pattern");
     if (!pattern) return null;
-    return `Launch: ${shown} matched "${pattern}"${onPad}`;
+    const named = str(payload, "tokenSymbol") ? `${shown}${addr}` : shown;
+    return `Launch: ${named} matched "${pattern}"${onPad}`;
   }
   if (kind === "launch-deployer" || condition === "LAUNCH_BY_DEPLOYER") {
     const deployer = str(payload, "deployer");
-    return deployer ? `New launch by ${shortenAddress(deployer, 6)}${onPad}` : `New launch${onPad}`;
+    const shown = str(payload, "tokenSymbol") ?? str(payload, "tokenName");
+    const what = shown ? `${shown}${addr}` : token ? shortenAddress(token, 6) : "a token";
+    return deployer
+      ? `New launch by ${shortenAddress(deployer, 6)}: ${what}${onPad}`
+      : `New launch: ${what}${onPad}`;
   }
   return null;
 }
@@ -288,18 +298,42 @@ function walletTradeFiredSummary(payload: Record<string, unknown>): string {
 export function firedAlertCta(
   kind: AlertKind | null,
   payload: Record<string, unknown>,
-): { href: string; label: string } | null {
-  if (kind !== "wallet-trade") return null;
-  const pair = str(payload, "pair");
-  if (!pair) return null;
-  // Only pre-focus a side we actually know. Defaulting an unknown side to buy
-  // would open the BUY ticket under a row whose own text says "Sold" — the
-  // one place a wrong default costs the reader money.
-  const side = payload.side === "sell" ? "sell" : payload.side === "buy" ? "buy" : null;
-  return {
-    href: `/pair/${pair.toLowerCase()}${side ? `?swap=${side}` : ""}`,
-    label: "Trade",
-  };
+): Array<{ href: string; label: string }> {
+  const out: Array<{ href: string; label: string }> = [];
+
+  if (kind === "wallet-trade") {
+    const pair = str(payload, "pair");
+    if (pair) {
+      // Only pre-focus a side we actually know. Defaulting an unknown side to
+      // buy would open the BUY ticket under a row whose own text says "Sold" —
+      // the one place a wrong default costs the reader money.
+      const side = payload.side === "sell" ? "sell" : payload.side === "buy" ? "buy" : null;
+      out.push({
+        href: `/pair/${pair.toLowerCase()}${side ? `?swap=${side}` : ""}`,
+        label: "Trade",
+      });
+    }
+    const wallet = str(payload, "wallet");
+    if (wallet) out.push({ href: `/explorer/address/${wallet.toLowerCase()}`, label: "Wallet" });
+    return out;
+  }
+
+  // Everything else: a fired row that names a coin but hands over no address
+  // is a dead end — the reader has to go find it themselves, which is the
+  // whole job the alert was supposed to do. Launch and token payloads already
+  // carry the pool, the token and (for launches) the deployer.
+  const pool = str(payload, "pool") ?? str(payload, "pair");
+  const token = str(payload, "token");
+  if (pool) out.push({ href: `/pair/${pool.toLowerCase()}`, label: "Chart" });
+  else if (token) out.push({ href: `/token/${token.toLowerCase()}`, label: "Token" });
+
+  // A "launches by this deployer" row is about the deployer; give the reader
+  // the wallet as well as the coin it just shipped.
+  const deployer = str(payload, "deployer");
+  if (deployer && isLaunchAlertKind(kind)) {
+    out.push({ href: `/explorer/address/${deployer.toLowerCase()}`, label: "Deployer" });
+  }
+  return out;
 }
 
 function thresholdOf(kind: AlertKind | null, params: Record<string, unknown>): number | null {
@@ -346,7 +380,8 @@ export interface FiredAlertView {
   condition: string;
   kind: AlertKind | null;
   /** Per-kind call-to-action link (wallet-trade → pair page, ticket focused). */
-  cta: { href: string; label: string } | null;
+  /** Where this row leads — a fired alert with nowhere to click is a dead end. */
+  cta: Array<{ href: string; label: string }>;
   /** Lowercased token address from the payload; null when it carried none. */
   target: string | null;
   /**
