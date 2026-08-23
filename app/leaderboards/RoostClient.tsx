@@ -207,7 +207,9 @@ function rowClick(router: ReturnType<typeof useRouter>, href: string) {
 
 export function RoostClient() {
   const router = useRouter();
-  const [tab, setTab] = useState<RoostTab>("movers");
+  // Top Traders opens the room: verified on-chain PnL is the thing here that
+  // nowhere else can show, and it is what people come to the Roost to find.
+  const [tab, setTab] = useState<RoostTab>("traders");
 
   /* Movers — the shared pools cache. */
   const { pools, loading: poolsLoading, error: poolsError } = usePoolsData(100);
@@ -303,8 +305,10 @@ export function RoostClient() {
           <div className="flex items-center" role="tablist" aria-label="Roost boards">
             {(
               [
-                { id: "movers", label: "Movers" },
+                // Leads because it opens by default — a selected tab sitting
+                // second reads like something got clicked.
                 { id: "traders", label: "Top Traders" },
+                { id: "movers", label: "Movers" },
                 { id: "whales", label: "Whale wallets" },
                 { id: "pools", label: "Top pools" },
               ] as const
