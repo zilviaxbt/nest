@@ -44,6 +44,21 @@ import type {
 /** dex_meta key written by scripts/seed-trader-pnl.mjs on success. */
 export const META_TRADER_PNL_SEEDED = "traderPnlSeededThroughBlock";
 
+/**
+ * Lag above which this refresh stands down — deliberately well above the
+ * shared DEX_LIVE_LAG_YIELD_BLOCKS (500).
+ *
+ * That 500-block line exists to protect the live tail's RPC budget from
+ * history and backfill jobs. This refresh issues NO RPC: it is one bounded
+ * ~30s SQL aggregate over a table with eligibility floors. Holding it to the
+ * RPC line meant routine tail oscillation — which on this disk-bound box is
+ * near-constant — skipped every ordinary tick, and the board only ever
+ * published when it hit the staleness ceiling. Measured in production
+ * 2026-08-23: 48 minutes between refreshes on a page that prints how fresh it
+ * is. Standing down now means genuine trouble, not routine wobble.
+ */
+const YIELD_ABOVE_BLOCKS = DEX_LIVE_LAG_YIELD_BLOCKS * 3;
+
 export interface TraderLeaderboardJobConfig {
   readonly refreshMs: number;
   readonly minTrades: number;
@@ -68,9 +83,10 @@ export class TraderLeaderboardJob implements ILifecycle {
     private readonly meta?: IMetaRepository,
   ) {
     this.logger = logger.child("trader-leaderboard");
-    // Four skipped ticks is a generous yield; beyond that the page's
-    // "refreshed X ago" starts telling a story the data does not support.
-    this.maxStaleMs = Math.max(15 * 60_000, config.refreshMs * 4);
+    // Two skipped ticks is a fair yield; beyond that the page's "refreshed X
+    // ago" starts telling a story the data does not support. Was four, which
+    // let the board reach 48 minutes old in production.
+    this.maxStaleMs = Math.max(15 * 60_000, config.refreshMs * 2);
   }
 
   public async start(): Promise<void> {
@@ -129,7 +145,7 @@ export class TraderLeaderboardJob implements ILifecycle {
   private async shouldYield(): Promise<boolean> {
     if (!this.meta || !this.client) return false;
     const lag = await dexLiveLagBlocks(this.client, this.meta);
-    if (lag === null || lag <= DEX_LIVE_LAG_YIELD_BLOCKS) return false;
+    if (lag === null || lag <= YIELD_ABOVE_BLOCKS) return false;
 
     // Staleness is a property of the BOARD, not of this process. Using process
     // age would force a full aggregate on every restart, which is exactly when

@@ -74,6 +74,17 @@ describe("TraderLeaderboardJob", () => {
     expect(h.refreshLeaderboard).not.toHaveBeenCalled();
   });
 
+  it("does NOT stand down for routine tail wobble — it issues no RPC", async () => {
+    // The shared 500-block line protects the live tail's RPC budget from
+    // history jobs. This refresh is one bounded SQL aggregate with no RPC at
+    // all, and on a disk-bound box the tail sits above 500 much of the time.
+    // Holding it to that line skipped every ordinary tick and let the board
+    // reach 48 minutes old in production while printing how fresh it was.
+    const h = harness({ head: 44_000_900, lastBlock: 44_000_000, computedTs: Math.floor(Date.now()/1000) - 60 });
+    await h.tick();
+    expect(h.refreshLeaderboard).toHaveBeenCalledTimes(1);
+  });
+
   it("publishes anyway once the board would go stale — a busy tail must not starve it forever", async () => {
     // Production 2026-08-23: the tail thrashed between skip-ahead and
     // catch-up, lag almost never settled under the resume line, and the board
