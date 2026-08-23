@@ -1815,6 +1815,7 @@ interface TraderPnlDbRow {
   position_qty: number;
   realized_pnl: number;
   trade_count: number;
+  priced_trade_count: number;
   first_ts: number;
   last_ts: number;
 }
@@ -1829,6 +1830,7 @@ function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
     positionQty: Number(r.position_qty),
     realizedPnl: Number(r.realized_pnl),
     tradeCount: Number(r.trade_count),
+    pricedTradeCount: Number(r.priced_trade_count ?? 0),
     firstTs: Number(r.first_ts),
     lastTs: Number(r.last_ts),
   };
@@ -1856,19 +1858,21 @@ class PgTraderPnlRepository {
       values.push(
         r.trader.toLowerCase(), r.pair.toLowerCase(), r.boughtQty, r.boughtUsd,
         r.soldQty, r.soldUsd, r.positionQty, r.realizedPnl, r.tradeCount,
-        r.firstTs, r.lastTs,
+        r.pricedTradeCount, r.firstTs, r.lastTs,
       );
-      const b = i * 11;
-      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11})`;
+      const b = i * 12;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12})`;
     });
     await this.exec.query(
-      `INSERT INTO trader_pnl (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, first_ts, last_ts)
+      `INSERT INTO trader_pnl (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, first_ts, last_ts)
        VALUES ${tuples.join(",")}
        ON CONFLICT (trader, pair) DO UPDATE SET
          bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
          sold_qty = EXCLUDED.sold_qty, sold_usd = EXCLUDED.sold_usd,
          position_qty = EXCLUDED.position_qty, realized_pnl = EXCLUDED.realized_pnl,
-         trade_count = EXCLUDED.trade_count, first_ts = EXCLUDED.first_ts,
+         trade_count = EXCLUDED.trade_count,
+         priced_trade_count = EXCLUDED.priced_trade_count,
+         first_ts = EXCLUDED.first_ts,
          last_ts = EXCLUDED.last_ts`,
       values,
     );
@@ -1897,6 +1901,7 @@ class PgTraderPnlRepository {
                 SUM(realized_pnl)           AS realized_pnl,
                 SUM(bought_usd + sold_usd)  AS volume_usd,
                 SUM(trade_count)            AS trade_count,
+                SUM(priced_trade_count)     AS priced_trade_count,
                 COUNT(*)                    AS pair_count,
                 COUNT(*) FILTER (WHERE realized_pnl > 0) AS win_pairs,
                 COUNT(*) FILTER (WHERE realized_pnl < 0) AS loss_pairs,
@@ -1908,8 +1913,8 @@ class PgTraderPnlRepository {
          DELETE FROM trader_leaderboard
        ), ins AS (
          INSERT INTO trader_leaderboard
-           (trader, realized_pnl, volume_usd, trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
-         SELECT trader, realized_pnl, volume_usd, trade_count, pair_count, win_pairs, loss_pairs, last_ts, $3
+           (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
+         SELECT trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, $3
          FROM agg
          RETURNING 1
        )
@@ -1922,7 +1927,8 @@ class PgTraderPnlRepository {
   async leaderboard(limit: number): Promise<TraderLeaderboardRow[]> {
     const { rows } = await this.exec.query<{
       trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
-      pair_count: number; win_pairs: number; loss_pairs: number; last_ts: number; computed_ts: number;
+      priced_trade_count: number; pair_count: number; win_pairs: number;
+      loss_pairs: number; last_ts: number; computed_ts: number;
     }>(
       `SELECT * FROM trader_leaderboard ORDER BY realized_pnl DESC LIMIT $1`,
       [Math.max(1, Math.min(200, limit))],
@@ -1932,6 +1938,7 @@ class PgTraderPnlRepository {
       realizedPnl: Number(r.realized_pnl),
       volumeUsd: Number(r.volume_usd),
       tradeCount: Number(r.trade_count),
+      pricedTradeCount: Number(r.priced_trade_count ?? 0),
       pairCount: Number(r.pair_count),
       winPairs: Number(r.win_pairs),
       lossPairs: Number(r.loss_pairs),

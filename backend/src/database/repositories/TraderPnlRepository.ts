@@ -12,6 +12,7 @@ interface PnlDbRow {
   position_qty: number;
   realized_pnl: number;
   trade_count: number;
+  priced_trade_count: number;
   first_ts: number;
   last_ts: number;
 }
@@ -27,6 +28,7 @@ function toRow(r: PnlDbRow): TraderPnlRow {
     positionQty: r.position_qty,
     realizedPnl: r.realized_pnl,
     tradeCount: r.trade_count,
+    pricedTradeCount: r.priced_trade_count ?? 0,
     firstTs: r.first_ts,
     lastTs: r.last_ts,
   };
@@ -54,14 +56,16 @@ export class TraderPnlRepository {
     this.getStmt = db.prepare(`SELECT * FROM trader_pnl WHERE trader = ? AND pair = ?`);
     this.upsertStmt = db.prepare(`
       INSERT INTO trader_pnl
-        (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, first_ts, last_ts)
+        (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, first_ts, last_ts)
       VALUES
-        (@trader, @pair, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @firstTs, @lastTs)
+        (@trader, @pair, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @pricedTradeCount, @firstTs, @lastTs)
       ON CONFLICT(trader, pair) DO UPDATE SET
         bought_qty = excluded.bought_qty, bought_usd = excluded.bought_usd,
         sold_qty = excluded.sold_qty, sold_usd = excluded.sold_usd,
         position_qty = excluded.position_qty, realized_pnl = excluded.realized_pnl,
-        trade_count = excluded.trade_count, first_ts = excluded.first_ts,
+        trade_count = excluded.trade_count,
+        priced_trade_count = excluded.priced_trade_count,
+        first_ts = excluded.first_ts,
         last_ts = excluded.last_ts
     `);
     this.byTraderStmt = db.prepare(`
@@ -88,11 +92,12 @@ export class TraderPnlRepository {
       const info = db
         .prepare(
           `INSERT INTO trader_leaderboard
-             (trader, realized_pnl, volume_usd, trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
+             (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, pair_count, win_pairs, loss_pairs, last_ts, computed_ts)
            SELECT trader,
                   SUM(realized_pnl),
                   SUM(bought_usd + sold_usd),
                   SUM(trade_count),
+                  SUM(priced_trade_count),
                   COUNT(*),
                   SUM(CASE WHEN realized_pnl > 0 THEN 1 ELSE 0 END),
                   SUM(CASE WHEN realized_pnl < 0 THEN 1 ELSE 0 END),
@@ -141,13 +146,15 @@ export class TraderPnlRepository {
   public leaderboard(limit: number): TraderLeaderboardRow[] {
     const rows = this.boardStmt.all(Math.max(1, Math.min(200, limit))) as Array<{
       trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
-      pair_count: number; win_pairs: number; loss_pairs: number; last_ts: number; computed_ts: number;
+      priced_trade_count: number; pair_count: number; win_pairs: number;
+      loss_pairs: number; last_ts: number; computed_ts: number;
     }>;
     return rows.map((r) => ({
       trader: r.trader,
       realizedPnl: r.realized_pnl,
       volumeUsd: r.volume_usd,
       tradeCount: r.trade_count,
+      pricedTradeCount: r.priced_trade_count ?? 0,
       pairCount: r.pair_count,
       winPairs: r.win_pairs,
       lossPairs: r.loss_pairs,

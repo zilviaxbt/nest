@@ -11,26 +11,46 @@
  *   - clamp rule: src/services/ClampPnlRollupService.ts (owner ruling
  *     2026-08-23) — position floors at 0; sells realize only on
  *     covered = min(qty, position) at lifetime avg cost; qty is DERIVED as
- *     amount_usd / price_usd (human units — the live path uses the same
- *     derivation so seeded and live state share units); rows with unusable
- *     usd/price count trades but move no PnL state.
+ *     amount_usd / price_usd (the only derivation the archive supports, so
+ *     the live path uses it too and both share units); rows with unusable
+ *     usd/price count in trade_count but move no PnL state and do NOT count
+ *     in priced_trade_count (the board's published coverage).
  *   - trader/side: swap_archive rows already carry the resolved trader and
  *     side (src/indexers/swaps/SwapIndexer.toArchive).
  *
- * SAFE RE-RUN: builds into a TEMP table, catch-up loops until it is within
- * CATCHUP_SLACK blocks of the archive head, then swaps it in atomically —
- * readers never see a half-seeded table. Rows written by the live path
- * during the final swap window are recomputed by the NEXT re-run; drift is
- * bounded to seconds and the archive keeps the truth.
+ * EXACTNESS. The naive build-then-swap loses every trade the live indexer
+ * ingests while the seed is inserting — potentially many minutes of trades,
+ * silently, forever. Instead the swap-in is fenced:
+ *   1. bulk walk         — build accumulators for all history
+ *   2. catch-up walks    — the archive grew while we walked
+ *   3. bulk insert       — write every row into trader_pnl_seed
+ *   4. converge          — re-walk + upsert only what changed, unlocked,
+ *                          until a walk returns nothing
+ *   5. fenced swap-in    — LOCK trader_pnl, final walk, upsert, DROP+RENAME
+ * Step 5 works because SwapIndexer writes swap_archive and trader_pnl in ONE
+ * transaction: holding ACCESS EXCLUSIVE on trader_pnl means no new archive
+ * row can commit underneath us, so the final walk provably reaches the head.
+ * The lock is held for one small walk (~seconds), not the whole insert.
+ *
+ * MEMORY. One accumulator per (trader, pair) is held for the whole pass —
+ * ~6.2M keys on Robinhood Chain as of 2026-08, roughly 2.5GB of heap, over
+ * Node's ~4GB default ceiling. Run it with room:
+ *
+ *   node --max-old-space-size=12288 scripts/seed-trader-pnl.mjs
+ *
+ * The script refuses to start below MIN_HEAP_MB rather than OOM an hour in.
  *
  * USAGE
- *   node scripts/seed-trader-pnl.mjs [--batch 100000] [--dry-run]
+ *   node --max-old-space-size=12288 scripts/seed-trader-pnl.mjs \
+ *     [--batch 100000] [--dry-run] [--force]
  *
- * Requires DEX_DATABASE_URL in backend/.env. Creates (IF NOT EXISTS) the
- * chain-order index idx_swap_archive_block_logi the walk depends on.
+ * Requires DEX_DATABASE_URL in backend/.env. Ensures the chain-order index
+ * idx_swap_archive_block_logi exists, built CONCURRENTLY — a plain CREATE
+ * INDEX would take a SHARE lock and stall live ingest for the whole build.
  */
 
 import path from "node:path";
+import v8 from "node:v8";
 import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
 import pg from "pg";
@@ -44,45 +64,69 @@ const flag = (name, fallback) => {
   return i === -1 ? fallback : (args[i + 1] ?? fallback);
 };
 const DRY = args.includes("--dry-run");
+const FORCE = args.includes("--force");
 const BATCH = Number.parseInt(flag("--batch", "100000"), 10);
+/** How close to the archive head the unlocked passes must get before fencing. */
 const CATCHUP_SLACK = 2_000;
+/** Params per row; Postgres caps a statement at 65535. */
+const COLS = 12;
+const CHUNK = 4_000;
+const MIN_HEAP_MB = 8_192;
 
 const DB_URL = process.env.DEX_DATABASE_URL;
 if (!DB_URL) throw new Error("DEX_DATABASE_URL not set in backend/.env");
 if (!Number.isInteger(BATCH) || BATCH < 1_000) throw new Error("--batch must be >= 1000");
+
+const heapMb = Math.round(v8.getHeapStatistics().heap_size_limit / 1048576);
+if (heapMb < MIN_HEAP_MB && !FORCE) {
+  console.error(
+    `Heap ceiling is ${heapMb}MB; this pass holds one accumulator per (trader, pair)\n` +
+      `and will exhaust it partway through, wasting the whole walk. Re-run as:\n\n` +
+      `  node --max-old-space-size=12288 scripts/seed-trader-pnl.mjs\n\n` +
+      `(--force overrides, e.g. on a small chain.)`,
+  );
+  process.exit(1);
+}
 
 const client = new pg.Client({ connectionString: DB_URL });
 await client.connect();
 
 const now = () => new Date().toISOString();
 const log = (msg) => console.log(`${now()} ${msg}`);
+const rssMb = () => Math.round(process.memoryUsage().rss / 1048576);
 
-// Chain-order pagination needs this once; harmless if it already exists.
-log("Ensuring chain-order index on swap_archive (one-time, may take minutes)…");
+// CONCURRENTLY: a plain build holds SHARE on swap_archive and blocks every
+// INSERT until it finishes — on a large archive that stalls the live tail for
+// tens of minutes and mints ingest_gaps. Cannot run inside a transaction.
+log("Ensuring chain-order index on swap_archive (CONCURRENTLY; no-op if present)…");
 await client.query(
-  `CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index)`,
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index)`,
 );
 
-// The clamp accumulators, keyed trader|pair — in memory for the whole pass.
-// ~row count of pair_trader_stats × small object; watch RSS on huge chains.
+/**
+ * Clamp accumulators keyed `trader|pair`. Deliberately holds NO strings per
+ * entry — trader and pair are recovered from the key at write time. At 6M+
+ * keys the duplicated address strings alone cost hundreds of MB.
+ */
 const acc = new Map();
+/** Keys touched since the last write — only tracked once the bulk insert has run. */
+let dirty = null;
 
 function apply(row) {
-  const trader = row.trader;
-  const pair = row.pair;
-  const key = `${trader}|${pair}`;
+  const key = `${row.trader}|${row.pair}`;
   let a = acc.get(key);
-  if (!a) {
+  if (a === undefined) {
     a = {
-      trader, pair,
       boughtQty: 0, boughtUsd: 0, soldQty: 0, soldUsd: 0,
-      positionQty: 0, realizedPnl: 0, tradeCount: 0,
-      firstTs: Number(row.ts), lastTs: Number(row.ts),
+      positionQty: 0, realizedPnl: 0, tradeCount: 0, pricedTradeCount: 0,
+      firstTs: 0, lastTs: 0,
     };
     acc.set(key, a);
   }
-  a.tradeCount += 1;
+  if (dirty !== null) dirty.add(key);
+
   const ts = Number(row.ts);
+  a.tradeCount += 1;
   a.firstTs = a.firstTs === 0 ? ts : Math.min(a.firstTs, ts);
   a.lastTs = Math.max(a.lastTs, ts);
 
@@ -91,6 +135,7 @@ function apply(row) {
   if (!(usd > 0) || !(price > 0)) return;
   const qty = usd / price;
   if (!(qty > 0)) return;
+  a.pricedTradeCount += 1;
 
   if (row.side === "buy") {
     a.boughtQty += qty;
@@ -106,7 +151,8 @@ function apply(row) {
   }
 }
 
-async function walk(fromBlock, fromIdx) {
+/** Walk chronologically from just after (fromBlock, fromIdx) to the head. */
+async function walk(fromBlock, fromIdx, label) {
   let lastBlock = fromBlock;
   let lastIdx = fromIdx;
   let rows = 0;
@@ -126,68 +172,150 @@ async function walk(fromBlock, fromIdx) {
     lastBlock = Number(tail.block);
     lastIdx = Number(tail.log_index);
     if (rows % (BATCH * 5) === 0) {
-      log(`…${rows.toLocaleString()} rows, at block ${lastBlock.toLocaleString()}, keys=${acc.size.toLocaleString()}`);
+      log(
+        `…${label}: ${rows.toLocaleString()} rows, block ${lastBlock.toLocaleString()}, ` +
+          `keys=${acc.size.toLocaleString()}, rss=${rssMb()}MB`,
+      );
     }
   }
   return { lastBlock, lastIdx, rows };
 }
 
-log("Walking swap_archive chronologically…");
-let cursor = await walk(-1, -1);
-log(`Main pass: ${cursor.rows.toLocaleString()} rows, ${acc.size.toLocaleString()} (trader,pair) keys.`);
+/** Upsert the given keys into `table` (whole rows — the state is order-sensitive). */
+async function writeKeys(table, keys) {
+  const list = [...keys];
+  for (let i = 0; i < list.length; i += CHUNK) {
+    const slice = list.slice(i, i + CHUNK);
+    const values = [];
+    const tuples = slice.map((key, j) => {
+      const cut = key.indexOf("|");
+      const a = acc.get(key);
+      values.push(
+        key.slice(0, cut), key.slice(cut + 1),
+        a.boughtQty, a.boughtUsd, a.soldQty, a.soldUsd, a.positionQty,
+        a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.firstTs, a.lastTs,
+      );
+      const b = j * COLS;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12})`;
+    });
+    await client.query(
+      `INSERT INTO ${table}
+         (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty,
+          realized_pnl, trade_count, priced_trade_count, first_ts, last_ts)
+       VALUES ${tuples.join(",")}
+       ON CONFLICT (trader, pair) DO UPDATE SET
+         bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
+         sold_qty = EXCLUDED.sold_qty, sold_usd = EXCLUDED.sold_usd,
+         position_qty = EXCLUDED.position_qty, realized_pnl = EXCLUDED.realized_pnl,
+         trade_count = EXCLUDED.trade_count,
+         priced_trade_count = EXCLUDED.priced_trade_count,
+         first_ts = EXCLUDED.first_ts, last_ts = EXCLUDED.last_ts`,
+      values,
+    );
+    if ((i / CHUNK) % 20 === 0) {
+      log(`…wrote ${Math.min(i + CHUNK, list.length).toLocaleString()}/${list.length.toLocaleString()}`);
+    }
+  }
+}
 
-// Catch-up: archive keeps growing while we walk; loop until the remaining
-// delta is one small batch.
+const archiveHead = async () => {
+  const r = await client.query(`SELECT MAX(block) AS b FROM swap_archive`);
+  return Number(r.rows[0]?.b ?? 0);
+};
+
+// ── 1. bulk walk ────────────────────────────────────────────────────────────
+log("Walking swap_archive chronologically…");
+let cursor = await walk(-1, -1, "main");
+log(
+  `Main pass: ${cursor.rows.toLocaleString()} rows, ` +
+    `${acc.size.toLocaleString()} (trader,pair) keys, rss=${rssMb()}MB.`,
+);
+
+// ── 2. unlocked catch-up ────────────────────────────────────────────────────
 for (let i = 0; i < 10; i++) {
-  const head = await client.query(`SELECT MAX(block) AS b FROM swap_archive`);
-  const headBlock = Number(head.rows[0]?.b ?? 0);
-  if (headBlock - cursor.lastBlock <= CATCHUP_SLACK) break;
-  const step = await walk(cursor.lastBlock, cursor.lastIdx);
+  const head = await archiveHead();
+  if (head - cursor.lastBlock <= CATCHUP_SLACK) break;
+  const step = await walk(cursor.lastBlock, cursor.lastIdx, `catch-up ${i + 1}`);
   log(`Catch-up pass ${i + 1}: +${step.rows.toLocaleString()} rows.`);
   if (step.rows === 0) break;
   cursor = step;
 }
 
+let totalTrades = 0;
+let pricedTrades = 0;
+for (const a of acc.values()) {
+  totalTrades += a.tradeCount;
+  pricedTrades += a.pricedTradeCount;
+}
+const coveragePct = totalTrades > 0 ? (100 * pricedTrades) / totalTrades : 0;
+log(
+  `Coverage: ${pricedTrades.toLocaleString()}/${totalTrades.toLocaleString()} trades ` +
+    `(${coveragePct.toFixed(1)}%) carried a usable USD price and scored.`,
+);
+
 if (DRY) {
   let totalRealized = 0;
   for (const a of acc.values()) totalRealized += a.realizedPnl;
-  log(`DRY RUN: would write ${acc.size.toLocaleString()} rows; Σ realized = $${totalRealized.toFixed(2)}. Nothing written.`);
+  log(
+    `DRY RUN: would write ${acc.size.toLocaleString()} rows; ` +
+      `Σ realized = $${totalRealized.toFixed(2)}. Nothing written.`,
+  );
   await client.end();
   process.exit(0);
 }
 
-log("Writing into trader_pnl_seed (temp) …");
+// ── 3. bulk insert into the shadow table ────────────────────────────────────
+log(`Writing ${acc.size.toLocaleString()} rows into trader_pnl_seed…`);
 await client.query(`DROP TABLE IF EXISTS trader_pnl_seed`);
 await client.query(`CREATE TABLE trader_pnl_seed (LIKE trader_pnl INCLUDING ALL)`);
+await writeKeys("trader_pnl_seed", acc.keys());
 
-const rows = [...acc.values()];
-const CHUNK = 5_000;
-for (let i = 0; i < rows.length; i += CHUNK) {
-  const slice = rows.slice(i, i + CHUNK);
-  const values = [];
-  const tuples = slice.map((r, j) => {
-    values.push(
-      r.trader, r.pair, r.boughtQty, r.boughtUsd, r.soldQty, r.soldUsd,
-      r.positionQty, r.realizedPnl, r.tradeCount, r.firstTs, r.lastTs,
-    );
-    const b = j * 11;
-    return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11})`;
-  });
-  await client.query(
-    `INSERT INTO trader_pnl_seed
-       (trader, pair, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, first_ts, last_ts)
-     VALUES ${tuples.join(",")}`,
-    values,
-  );
-  if ((i / CHUNK) % 20 === 0) log(`…inserted ${Math.min(i + CHUNK, rows.length).toLocaleString()}/${rows.length.toLocaleString()}`);
+// ── 4. converge, unlocked ───────────────────────────────────────────────────
+// The archive grew during that insert. Re-walk and push only what changed, so
+// the fenced step below has almost nothing left to do.
+dirty = new Set();
+for (let i = 0; i < 10; i++) {
+  const step = await walk(cursor.lastBlock, cursor.lastIdx, `converge ${i + 1}`);
+  if (step.rows === 0) break;
+  cursor = step;
+  log(`Converge pass ${i + 1}: +${step.rows.toLocaleString()} rows, ${dirty.size.toLocaleString()} rows to re-write.`);
+  await writeKeys("trader_pnl_seed", dirty);
+  dirty.clear();
 }
 
-log("Atomic swap-in…");
+// ── 5. fenced swap-in ───────────────────────────────────────────────────────
+// ACCESS EXCLUSIVE on trader_pnl blocks SwapIndexer's flush transaction, which
+// writes swap_archive in that SAME transaction — so once we hold it, the
+// archive head cannot advance and this final walk provably reaches it.
+log("Fencing trader_pnl for the final catch-up and swap-in…");
 await client.query("BEGIN");
-await client.query(`DROP TABLE trader_pnl`);
-await client.query(`ALTER TABLE trader_pnl_seed RENAME TO trader_pnl`);
-await client.query("COMMIT");
+try {
+  await client.query("LOCK TABLE trader_pnl IN ACCESS EXCLUSIVE MODE");
+  const tail = await walk(cursor.lastBlock, cursor.lastIdx, "fenced");
+  if (tail.rows > 0) {
+    cursor = tail;
+    log(`Fenced catch-up: +${tail.rows.toLocaleString()} rows, ${dirty.size.toLocaleString()} rows to re-write.`);
+    await writeKeys("trader_pnl_seed", dirty);
+  } else {
+    log("Fenced catch-up: already at the head.");
+  }
+  await client.query(`DROP TABLE trader_pnl`);
+  await client.query(`ALTER TABLE trader_pnl_seed RENAME TO trader_pnl`);
+  await client.query("COMMIT");
+} catch (err) {
+  await client.query("ROLLBACK").catch(() => {});
+  throw err;
+}
 
-log(`DONE: trader_pnl seeded with ${rows.length.toLocaleString()} rows through block ${cursor.lastBlock.toLocaleString()}.`);
-log("Run the leaderboard refresh (TraderLeaderboardJob ticks within its interval) or restart nest-indexer to refresh immediately.");
+// Cosmetic: keep the constraint name matching the table for anyone reading
+// psql \d later. Never worth failing the seed over.
+await client
+  .query(`ALTER INDEX IF EXISTS trader_pnl_seed_pkey RENAME TO trader_pnl_pkey`)
+  .catch(() => {});
+
+log(
+  `DONE: trader_pnl seeded with ${acc.size.toLocaleString()} rows through block ` +
+    `${cursor.lastBlock.toLocaleString()} (coverage ${coveragePct.toFixed(1)}%).`,
+);
+log("TraderLeaderboardJob rebuilds the board on its next tick; restart nest-indexer to force it.");
 await client.end();

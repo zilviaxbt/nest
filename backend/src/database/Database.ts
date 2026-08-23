@@ -233,6 +233,9 @@ export class Database {
         position_qty  REAL NOT NULL DEFAULT 0,
         realized_pnl  REAL NOT NULL DEFAULT 0,
         trade_count   INTEGER NOT NULL DEFAULT 0,
+        -- Of trade_count, those that actually moved PnL state (had a usable
+        -- USD amount AND price). Unvalued swaps bias realized PnL DOWN.
+        priced_trade_count INTEGER NOT NULL DEFAULT 0,
         first_ts      INTEGER NOT NULL DEFAULT 0,
         last_ts       INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (trader, pair)
@@ -245,6 +248,7 @@ export class Database {
         realized_pnl  REAL NOT NULL,
         volume_usd    REAL NOT NULL,
         trade_count   INTEGER NOT NULL,
+        priced_trade_count INTEGER NOT NULL DEFAULT 0,
         pair_count    INTEGER NOT NULL,
         win_pairs     INTEGER NOT NULL,
         loss_pairs    INTEGER NOT NULL,

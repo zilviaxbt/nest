@@ -24,6 +24,8 @@ interface BoardRow {
   realizedPnl: number;
   volumeUsd: number;
   tradeCount: number;
+  /** Of tradeCount, those the indexer could value — see coverageCell. */
+  pricedTradeCount?: number;
   pairCount: number;
   winPairs: number;
   lossPairs: number;
@@ -39,7 +41,13 @@ interface BoardPayload {
 
 interface DetailPayload {
   breakdown?: {
-    totals?: { realizedPnl: number; volumeUsd: number; tradeCount: number; pairCount: number };
+    totals?: {
+      realizedPnl: number;
+      volumeUsd: number;
+      tradeCount: number;
+      pricedTradeCount?: number;
+      pairCount: number;
+    };
     pairs?: Array<{
       pair: string;
       base: { address: string; symbol: string; logoUrl: string | null };
@@ -47,6 +55,7 @@ interface DetailPayload {
       boughtUsd: number;
       soldUsd: number;
       tradeCount: number;
+      pricedTradeCount?: number;
       lastTs: number;
     }>;
   };
@@ -68,17 +77,35 @@ export function getTopTradersLastFetch(): number {
 /* ── Formatting ──────────────────────────────────────────────────────── */
 
 function signedUsd(n: number): { text: string; cls: string } {
-  if (!Number.isFinite(n) || n === 0) {
-    return { text: formatUsdCompact(0), cls: "text-muted-foreground" };
-  }
+  // A number we do not have is an em dash, never a zero we made up.
+  if (!Number.isFinite(n)) return { text: EM_DASH, cls: "text-muted-foreground" };
+  if (n === 0) return { text: formatUsdCompact(0), cls: "text-muted-foreground" };
   const text = `${n > 0 ? "+" : "−"}${formatUsdCompact(Math.abs(n))}`;
   return { text, cls: n > 0 ? "text-positive-text" : "text-negative-text" };
 }
 
 function winRateText(win: number, loss: number): string {
   const total = win + loss;
-  if (total === 0) return EM_DASH;
+  if (!Number.isFinite(total) || total === 0) return EM_DASH;
   return `${Math.round((win / total) * 100)}%`;
+}
+
+/**
+ * "42/51" — trades that scored over trades made. A swap the indexer could not
+ * value moves no PnL, so a bare trade count next to a PnL figure overstates
+ * what was actually measured. Collapses to a single number at full coverage.
+ */
+function CoverageCell({ total, priced }: { total: number; priced?: number }) {
+  if (!Number.isFinite(total)) return <>{EM_DASH}</>;
+  if (priced == null || !Number.isFinite(priced) || priced >= total) return <>{total}</>;
+  return (
+    <span
+      title={`${priced} of ${total} trades carried a verifiable USD price and scored. The rest are counted but move no PnL — which can only understate this trader's result, never inflate it.`}
+    >
+      {priced}
+      <span className="text-muted-foreground/40">/{total}</span>
+    </span>
+  );
 }
 
 /* ── The board ───────────────────────────────────────────────────────── */
@@ -208,7 +235,10 @@ export function TopTradersBoard() {
       <p className="max-w-3xl text-[11px] leading-relaxed text-muted-foreground/70">
         PnL is computed from every indexed swap, in chain order: sells realize
         profit only against inventory we watched being bought — coins from
-        before indexing score nothing, so nobody mints phantom profit. Every
+        before indexing score nothing, so nobody mints phantom profit. Where a
+        swap carries no verifiable USD price we count the trade but score
+        nothing from it, shown as <span className="num">scored/total</span> under
+        Trades; that can only understate a result, never inflate one. Every
         figure traces to transactions you can open. Boards refresh on a timer
         from the full-history archive.
       </p>
@@ -272,7 +302,7 @@ function TraderRowGroup({
           {formatUsdCompact(row.volumeUsd)}
         </td>
         <td className="num px-2 py-0 text-right whitespace-nowrap text-foreground/60">
-          {row.tradeCount}
+          <CoverageCell total={row.tradeCount} priced={row.pricedTradeCount} />
         </td>
         <td className="num px-2 py-0 text-right whitespace-nowrap text-muted-foreground/70">
           {row.lastTs > 0 ? formatTimeAgo(row.lastTs * 1000, { suffix: false }) : EM_DASH}
@@ -330,7 +360,7 @@ function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: strin
                   </Link>
                   <span className="num flex shrink-0 items-baseline gap-3">
                     <span className="text-muted-foreground/60">
-                      {p.tradeCount} trades
+                      <CoverageCell total={p.tradeCount} priced={p.pricedTradeCount} /> trades
                     </span>
                     <span className={`font-semibold ${pnl.cls}`}>{pnl.text}</span>
                   </span>

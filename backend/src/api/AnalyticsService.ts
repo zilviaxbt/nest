@@ -1511,6 +1511,8 @@ export class AnalyticsService {
       realizedPnl: number;
       volumeUsd: number;
       tradeCount: number;
+      /** Of tradeCount, those that carried a price and actually scored. */
+      pricedTradeCount: number;
       pairCount: number;
       winPairs: number;
       lossPairs: number;
@@ -1530,6 +1532,7 @@ export class AnalyticsService {
         realizedPnl: r.realizedPnl,
         volumeUsd: r.volumeUsd,
         tradeCount: r.tradeCount,
+        pricedTradeCount: r.pricedTradeCount,
         pairCount: r.pairCount,
         winPairs: r.winPairs,
         lossPairs: r.lossPairs,
@@ -1551,7 +1554,13 @@ export class AnalyticsService {
     limit = 25,
   ): Promise<{
     trader: string;
-    totals: { realizedPnl: number; volumeUsd: number; tradeCount: number; pairCount: number };
+    totals: {
+      realizedPnl: number;
+      volumeUsd: number;
+      tradeCount: number;
+      pricedTradeCount: number;
+      pairCount: number;
+    };
     pairs: Array<{
       pair: string;
       base: { address: string; symbol: string; logoUrl: string | null };
@@ -1559,16 +1568,24 @@ export class AnalyticsService {
       boughtUsd: number;
       soldUsd: number;
       tradeCount: number;
+      pricedTradeCount: number;
       lastTs: number;
     }>;
   }> {
     const rows = await this.repos.traderPnl.byTrader(trader.toLowerCase(), limit);
-    const totals = { realizedPnl: 0, volumeUsd: 0, tradeCount: 0, pairCount: rows.length };
+    const totals = {
+      realizedPnl: 0,
+      volumeUsd: 0,
+      tradeCount: 0,
+      pricedTradeCount: 0,
+      pairCount: rows.length,
+    };
     const pairs = [];
     for (const r of rows) {
       totals.realizedPnl += r.realizedPnl;
       totals.volumeUsd += r.boughtUsd + r.soldUsd;
       totals.tradeCount += r.tradeCount;
+      totals.pricedTradeCount += r.pricedTradeCount;
       const pairRow = await this.repos.pairs.get(r.pair);
       let base = { address: "", symbol: "?", logoUrl: null as string | null };
       if (pairRow) {
@@ -1583,6 +1600,7 @@ export class AnalyticsService {
         boughtUsd: r.boughtUsd,
         soldUsd: r.soldUsd,
         tradeCount: r.tradeCount,
+        pricedTradeCount: r.pricedTradeCount,
         lastTs: r.lastTs,
       });
     }

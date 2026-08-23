@@ -14,9 +14,8 @@ import type { Swap } from "../types";
  *
  * The rule is ORDER-SENSITIVE, so each batch is applied in chain order
  * (block, logIndex) after loading the touched rows; whole rows are then
- * upserted. Correctness leans on two facts: SwapIndexer.flush is the ONLY
- * live writer and is serialized, and quantities are raw base-token units
- * (scale cancels inside the realized formula, so no decimals are needed).
+ * upserted. Correctness leans on one fact: SwapIndexer.flush is the ONLY live
+ * writer and is serialized.
  *
  * Same swap-shape conventions as TraderRollupService: trader is
  * recipient||sender, base is the non-quote side via `baseIsToken0`, a buy is
@@ -25,6 +24,15 @@ import type { Swap } from "../types";
  * seeded state share units; raw amounts are used only for direction. Trades
  * with unusable USD or price are counted (tradeCount) but move no PnL state
  * — mirroring the wallet service's `if (!(qty > 0) || !(usd > 0))` skip.
+ *
+ * Those skips are NOT rare: swap_archive carries a usable price on roughly
+ * 80% of board-relevant trades and far less on dust, because a swap the
+ * indexer could not value has no price to derive a quantity from. A skipped
+ * buy leaves basis unseen (a later sell then realizes nothing against it) and
+ * a skipped sell realizes nothing — both understate realized PnL, and neither
+ * can invent it. `pricedTradeCount` records how many actually scored, so the
+ * board publishes its own coverage instead of implying it replayed every
+ * trade.
  */
 export class ClampPnlRollupService {
   public async applyMany(
@@ -71,6 +79,7 @@ export class ClampPnlRollupService {
           positionQty: 0,
           realizedPnl: 0,
           tradeCount: 0,
+          pricedTradeCount: 0,
           firstTs: swap.ts,
           lastTs: swap.ts,
         };
@@ -90,6 +99,8 @@ export class ClampPnlRollupService {
       // (seed + live must share units; see the doc comment).
       const qty = usd > 0 && priceUsd > 0 ? usd / priceUsd : 0;
       if (!(qty > 0) || !(usd > 0)) continue;
+      // Past this line the trade scores — that is exactly what coverage means.
+      row.pricedTradeCount += 1;
 
       if (isBuy) {
         row.boughtQty += qty;

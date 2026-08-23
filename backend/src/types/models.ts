@@ -28,10 +28,11 @@ export interface Token {
  * mirror of the wallet-service oversell ruling (owner policy 2026-08-23):
  * tracked inventory floors at zero; sells realize only on the covered
  * portion at lifetime average cost; unseen basis scores NOTHING. Quantities
- * are RAW base-token units (scale-invariant within a pair — the realized
- * formula cancels units, so no decimals lookup is needed). Fed at ingest in
- * the same transaction as the swap insert; seeded from swap_archive by
- * scripts/seed-trader-pnl.mjs.
+ * are DERIVED as amountUsd / priceUsd — the only derivation swap_archive can
+ * support for history, so live ingest uses it too and both share units (the
+ * realized formula cancels the unit anyway, so no decimals lookup is needed).
+ * Fed at ingest in the same transaction as the swap insert; seeded from
+ * swap_archive by scripts/seed-trader-pnl.mjs.
  */
 export interface TraderPnlRow {
   trader: string;
@@ -44,6 +45,14 @@ export interface TraderPnlRow {
   positionQty: number;
   realizedPnl: number;
   tradeCount: number;
+  /**
+   * Of `tradeCount`, how many carried a usable USD amount AND price and so
+   * actually moved PnL state. Roughly 80% of board-relevant trades chain-wide,
+   * far less on dust — a swap the indexer could not value is counted but
+   * scores nothing, which biases realized PnL DOWN, never up. Surfaced so the
+   * board can state its own coverage instead of implying completeness.
+   */
+  pricedTradeCount: number;
   firstTs: number;
   lastTs: number;
 }
@@ -54,6 +63,8 @@ export interface TraderLeaderboardRow {
   realizedPnl: number;
   volumeUsd: number;
   tradeCount: number;
+  /** Of `tradeCount`, the trades that actually scored (see TraderPnlRow). */
+  pricedTradeCount: number;
   pairCount: number;
   /** Pairs with positive / negative realized PnL (win-rate inputs). */
   winPairs: number;

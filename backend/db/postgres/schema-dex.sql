@@ -236,10 +236,17 @@ CREATE TABLE IF NOT EXISTS trader_pnl (
   position_qty  DOUBLE PRECISION NOT NULL DEFAULT 0,
   realized_pnl  DOUBLE PRECISION NOT NULL DEFAULT 0,
   trade_count   BIGINT NOT NULL DEFAULT 0,
+  -- Of trade_count, those that carried a usable USD amount AND price and so
+  -- actually moved PnL state. Unvalued swaps score nothing, which biases
+  -- realized PnL DOWN, never up; the board states this coverage rather than
+  -- implying it replayed every trade.
+  priced_trade_count BIGINT NOT NULL DEFAULT 0,
   first_ts      BIGINT NOT NULL DEFAULT 0,
   last_ts       BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY (trader, pair)
 );
+-- Additive for anyone who created trader_pnl before coverage was tracked.
+ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS priced_trade_count BIGINT NOT NULL DEFAULT 0;
 
 -- The refreshed global Top Traders board (TraderLeaderboardJob rewrites it
 -- wholesale on a timer — API reads NEVER scan trader_pnl). Eligibility
@@ -249,12 +256,14 @@ CREATE TABLE IF NOT EXISTS trader_leaderboard (
   realized_pnl  DOUBLE PRECISION NOT NULL,
   volume_usd    DOUBLE PRECISION NOT NULL,
   trade_count   BIGINT NOT NULL,
+  priced_trade_count BIGINT NOT NULL DEFAULT 0,
   pair_count    BIGINT NOT NULL,
   win_pairs     BIGINT NOT NULL,
   loss_pairs    BIGINT NOT NULL,
   last_ts       BIGINT NOT NULL,
   computed_ts   BIGINT NOT NULL
 );
+ALTER TABLE trader_leaderboard ADD COLUMN IF NOT EXISTS priced_trade_count BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_trader_leaderboard_pnl
   ON trader_leaderboard(realized_pnl DESC);
 
@@ -275,6 +284,13 @@ CREATE TABLE IF NOT EXISTS swap_archive (
 CREATE INDEX IF NOT EXISTS idx_swap_archive_trader_ts ON swap_archive(trader, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);
 -- Chain-order walks (trader_pnl seeding replays history in (block, log_index)).
+-- OPERATOR NOTE: this is boot DDL, and a plain CREATE INDEX takes a SHARE lock
+-- that blocks every INSERT for the whole build — on an archive already tens of
+-- millions of rows deep that stalls live ingest for tens of minutes and mints
+-- ingest_gaps. On such a box, build it CONCURRENTLY *before* deploying:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_block_logi
+--     ON swap_archive(block, log_index);
+-- after which this statement is a no-op. Fresh installs are empty: instant.
 CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index);
 
 -- Block ranges the live tail skipped over (LogPoller skip-ahead) awaiting

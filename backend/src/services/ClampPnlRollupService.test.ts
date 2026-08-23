@@ -147,6 +147,41 @@ describe("ClampPnlRollupService — the wallet-service ruling, made global", () 
     expect(r.boughtQty).toBe(0);
     expect(r.realizedPnl).toBe(0);
     expect(r.positionQty).toBe(0);
+    // ...and the board must be able to say so: neither trade scored.
+    expect(r.pricedTradeCount).toBe(0);
+  });
+
+  it("reports coverage: pricedTradeCount counts only trades that scored", async () => {
+    // Roughly half of archived swaps carry no usable price, so a row that
+    // claims "all-time realized PnL" over N trades is claiming too much. The
+    // board publishes this ratio; it has to be exact.
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany(
+      [
+        swap({ side: "buy", qty: 10, usd: 10, block: 1 }),
+        swap({ side: "buy", qty: 999, usd: null, block: 2 }),
+        swap({ side: "sell", qty: 10, usd: 30, block: 3 }),
+      ],
+      repo,
+    );
+    const r = row(rows);
+    expect(r.tradeCount).toBe(3);
+    expect(r.pricedTradeCount).toBe(2);
+    // The unpriced buy contributed no basis, so it cannot inflate the result:
+    // $30 proceeds − $10 basis = $20, exactly as if it had never existed.
+    expect(r.realizedPnl).toBeCloseTo(20, 10);
+  });
+
+  it("accumulates coverage across batches like every other field", async () => {
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany([swap({ side: "buy", qty: 1, usd: 5, block: 1 })], repo);
+    await svc.applyMany([swap({ side: "buy", qty: 1, usd: null, block: 2 })], repo);
+    await svc.applyMany([swap({ side: "buy", qty: 1, usd: 7, block: 3 })], repo);
+    const r = row(rows);
+    expect(r.tradeCount).toBe(3);
+    expect(r.pricedTradeCount).toBe(2);
   });
 
   it("drops swaps without a valid trader address entirely", async () => {
