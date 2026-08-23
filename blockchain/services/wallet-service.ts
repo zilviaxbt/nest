@@ -84,6 +84,31 @@ export interface WalletTokenPnl {
   }[];
 }
 
+/**
+ * Per-token PnL accumulator shared by getPnl and the transfer-path helpers
+ * (was quadruplicated inline in the helper signatures).
+ */
+type PnlAcc = {
+  symbol: string;
+  assetId: string;
+  image: string | null;
+  totalBoughtQty: number;
+  totalBoughtUsd: number;
+  totalSoldQty: number;
+  totalSoldUsd: number;
+  realizedPnl: number;
+  /**
+   * Tracked inventory, floored at zero (owner policy 2026-08-23): a sell
+   * beyond what the ledger saw bought realizes PnL only on the covered
+   * portion — proceeds of unseen-basis tokens score NOTHING, the same rule
+   * as a sell with no prior buys. Buys after an oversell rebuild from zero,
+   * so later genuine round-trips still score. The raw bought/sold totals
+   * stay factual history and may net negative.
+   */
+  position: number;
+  trades: WalletTokenPnl["trades"];
+};
+
 export class WalletService {
   constructor(
     private readonly provider: BlockchainProvider,
@@ -332,17 +357,7 @@ export class WalletService {
     const ethUsd = coinPrice && coinPrice > 0 ? coinPrice : null;
     const weth = (env.WRAPPED_NATIVE_ADDRESS ?? "").toLowerCase();
 
-    type Acc = {
-      symbol: string;
-      assetId: string;
-      image: string | null;
-      totalBoughtQty: number;
-      totalBoughtUsd: number;
-      totalSoldQty: number;
-      totalSoldUsd: number;
-      realizedPnl: number;
-      trades: WalletTokenPnl["trades"];
-    };
+    type Acc = PnlAcc;
     const byToken = new Map<string, Acc>();
 
     const ensure = (key: string, symbol: string, assetId: string): Acc => {
@@ -357,6 +372,7 @@ export class WalletService {
           totalSoldQty: 0,
           totalSoldUsd: 0,
           realizedPnl: 0,
+          position: 0,
           trades: [],
         };
         byToken.set(key, acc);
@@ -377,12 +393,22 @@ export class WalletService {
       if (side === "buy") {
         acc.totalBoughtQty += qty;
         acc.totalBoughtUsd += usd;
+        acc.position += qty;
       } else {
         const avg =
           acc.totalBoughtQty > 0 ? acc.totalBoughtUsd / acc.totalBoughtQty : 0;
         acc.totalSoldQty += qty;
         acc.totalSoldUsd += usd;
-        if (avg > 0) acc.realizedPnl += usd - qty * avg;
+        // Realize only on tracked inventory: the covered slice earns its
+        // pro-rata proceeds minus basis; the uncovered excess (tokens the
+        // ledger never saw bought) contributes zero, exactly like a sell
+        // with no prior buys. Pre-history whales stop minting phantom
+        // leaderboard profit from unseen basis.
+        const covered = Math.min(qty, acc.position);
+        if (avg > 0 && covered > 0) {
+          acc.realizedPnl += (usd * covered) / qty - covered * avg;
+        }
+        acc.position = Math.max(0, acc.position - qty);
       }
       acc.trades.push({
         date,
@@ -669,29 +695,9 @@ export class WalletService {
     ethUsd: number | null;
     weth: string;
     balById: Map<string, WalletBalanceEntry>;
-    ensure: (key: string, symbol: string, assetId: string) => {
-      symbol: string;
-      assetId: string;
-      image: string | null;
-      totalBoughtQty: number;
-      totalBoughtUsd: number;
-      totalSoldQty: number;
-      totalSoldUsd: number;
-      realizedPnl: number;
-      trades: WalletTokenPnl["trades"];
-    };
+    ensure: (key: string, symbol: string, assetId: string) => PnlAcc;
     applyTrade: (
-      acc: {
-        symbol: string;
-        assetId: string;
-        image: string | null;
-        totalBoughtQty: number;
-        totalBoughtUsd: number;
-        totalSoldQty: number;
-        totalSoldUsd: number;
-        realizedPnl: number;
-        trades: WalletTokenPnl["trades"];
-      },
+      acc: PnlAcc,
       side: "buy" | "sell",
       qty: number,
       usd: number,
@@ -848,29 +854,9 @@ export class WalletService {
     weth: string;
     usedTx: Set<string>;
     balById: Map<string, WalletBalanceEntry>;
-    ensure: (key: string, symbol: string, assetId: string) => {
-      symbol: string;
-      assetId: string;
-      image: string | null;
-      totalBoughtQty: number;
-      totalBoughtUsd: number;
-      totalSoldQty: number;
-      totalSoldUsd: number;
-      realizedPnl: number;
-      trades: WalletTokenPnl["trades"];
-    };
+    ensure: (key: string, symbol: string, assetId: string) => PnlAcc;
     applyTrade: (
-      acc: {
-        symbol: string;
-        assetId: string;
-        image: string | null;
-        totalBoughtQty: number;
-        totalBoughtUsd: number;
-        totalSoldQty: number;
-        totalSoldUsd: number;
-        realizedPnl: number;
-        trades: WalletTokenPnl["trades"];
-      },
+      acc: PnlAcc,
       side: "buy" | "sell",
       qty: number,
       usd: number,

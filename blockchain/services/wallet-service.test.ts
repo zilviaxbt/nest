@@ -302,7 +302,7 @@ describe("WalletService.getPnl — Path A (Nest DEX swaps)", () => {
     });
   });
 
-  it("an oversell realizes basis for the full quantity, drives the book negative, and clamps the chart inventory at zero", async () => {
+  it("an oversell realizes PnL only on tracked inventory — unseen basis scores nothing (owner policy 2026-08-23)", async () => {
     // Candles let markPortfolio price the chart so the clamp is observable.
     vi.mocked(fetchNestLocalCandleCloses).mockResolvedValue(
       new Map<string, GeckoOhlcvPoint[]>([
@@ -319,19 +319,42 @@ describe("WalletService.getPnl — Path A (Nest DEX swaps)", () => {
     const pnl = await service.getPnl(WALLET);
     const token = pnl.tokens[0]!;
 
-    // FLAGGED: only 10 tokens were ever bought, but the sell of 100 applies
-    // the $1 average to all 100 — $200 − 100×$1 = $100 realized, of which
-    // $90 is basis for tokens the ledger never saw bought. The book position
-    // (bought − sold) goes to −90 with no floor.
-    expect(token.realizedPnl).toBe(100);
+    // Only 10 of the 100 sold were ever seen bought: the covered slice earns
+    // its pro-rata proceeds minus basis — 200×(10/100) − 10×$1 = $10. The
+    // other 90 tokens' $180 of proceeds have no known basis and realize
+    // NOTHING (the same rule as a sell with no prior buys). Pre-history
+    // whales no longer mint phantom leaderboard profit.
+    expect(token.realizedPnl).toBe(10);
+    // The raw bought/sold totals stay factual history — they may net
+    // negative; only the PnL engine's tracked position floors at zero.
     expect(token.totalBoughtQty - token.totalSoldQty).toBe(-90);
-    // The value chart's inventory replay, by contrast, clamps at zero — the
-    // portfolio line never goes negative.
+    // The value chart's inventory replay clamps at zero as before.
     expect(pnl.valueChart.length).toBeGreaterThan(0);
     for (const point of pnl.valueChart) {
       expect(point.value).toBeGreaterThanOrEqual(0);
     }
     expect(pnl.valueChart[pnl.valueChart.length - 1]!.value).toBe(0);
+  });
+
+  it("buys after an oversell rebuild tracked inventory from zero, so later round-trips still score", async () => {
+    const service = makeService({
+      nestTrades: [
+        // Oversell era: 10 bought, 100 sold → tracked position floors at 0.
+        nestTrade({ ts: T0, side: "buy", baseAmount: 10, quoteAmount: 10 }),
+        nestTrade({ ts: T0 + 3600, side: "sell", baseAmount: 100, quoteAmount: 200 }),
+        // Fresh round-trip: buy 50, sell 50 — fully covered by rebuilt
+        // inventory, so it realizes normally against the lifetime average
+        // ((10+50)/(10+50) = $1): $120 − 50×$1 = $70.
+        nestTrade({ ts: T0 + 7200, side: "buy", baseAmount: 50, quoteAmount: 50 }),
+        nestTrade({ ts: T0 + 10800, side: "sell", baseAmount: 50, quoteAmount: 120 }),
+      ],
+    });
+
+    const pnl = await service.getPnl(WALLET);
+    const token = pnl.tokens[0]!;
+
+    // $10 from the oversell's covered slice + $70 from the clean round-trip.
+    expect(token.realizedPnl).toBe(80);
   });
 
   it("keeps dust-sized trades (no minimum size) and drops trades whose quote value is zero", async () => {
