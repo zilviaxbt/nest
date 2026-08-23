@@ -46,7 +46,10 @@ function poolToHotPair(
   };
 }
 
-export function HotPairsSection({ hideHeader = false }: { hideHeader?: boolean } = {}) {
+export function HotPairsSection({
+  hideHeader = false,
+  fitHeight = false,
+}: { hideHeader?: boolean; fitHeight?: boolean } = {}) {
   const { pools, loading } = usePoolsData(100);
 
   // Pick top-volume unique bases first, then enrich only missing logos for those rows.
@@ -110,7 +113,7 @@ export function HotPairsSection({ hideHeader = false }: { hideHeader?: boolean }
   if (hottest.length === 0) return null;
 
   return (
-    <section className="min-w-0 w-full overflow-hidden">
+    <section className={`min-w-0 w-full overflow-hidden ${fitHeight ? "h-full" : ""}`}>
       {!hideHeader && (
         <div className="mb-2 flex items-center gap-3">
           <h2 className="terminal-title">Hottest Pairs</h2>
@@ -133,9 +136,10 @@ export function HotPairsSection({ hideHeader = false }: { hideHeader?: boolean }
         </div>
       )}
       {/* The fanned-hand carousel at every size — it adapts its geometry to
-          the stage (compact cards below tablet width). Owner call: the fan IS
-          the hottest-pairs presentation, mobile included. */}
-      <HotPairsFan pairs={hottest} />
+          the stage (compact cards below tablet width; in fitHeight mode it
+          also scales into the widget's box). Owner call: the fan IS the
+          hottest-pairs presentation, mobile included. */}
+      <HotPairsFan pairs={hottest} fitHeight={fitHeight} />
     </section>
   );
 }

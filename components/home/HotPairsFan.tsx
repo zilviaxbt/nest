@@ -86,6 +86,16 @@ interface FanGeom {
 const FULL: FanGeom = { cardW: 196, cardH: 324, pitch: 88, lift: 20, topPad: 20 + 44 };
 const COMPACT: FanGeom = { cardW: 150, cardH: 252, pitch: 62, lift: 14, topPad: 14 + 36 };
 
+/** Side cards that fit each side of center at a given stage width. */
+function sideCountFor(width: number, g: FanGeom): number {
+  return Math.max(1, Math.min(5, Math.floor((width - g.cardW) / (2 * g.pitch))));
+}
+
+/** Natural stage height for a geometry at a given width. */
+function stageHeightFor(width: number, g: FanGeom): number {
+  return g.topPad + g.cardH + DROP * sideCountFor(width, g) + 10;
+}
+
 /** Card image window: stored URL when it actually loads, letter-avatar
  * market object otherwise — a dead CDN link must degrade the same way as no
  * logo at all, never a broken-image square. */
@@ -119,16 +129,28 @@ function FanCardImage({ image, symbol }: { image: string | null; symbol: string 
 export function HotPairsFan({
   pairs,
   ariaLabel,
+  fitHeight = false,
 }: {
   pairs: FanPair[];
   /** Surface-specific carousel label — screener's default kept for callers
    * that predate the prop. */
   ariaLabel?: string;
+  /**
+   * Fit the fan into the PARENT's height instead of dictating its own —
+   * dashboard widgets (MyNest) hand the fan a user-resizable box, and the
+   * fixed-geometry stage clipped inside it (owner report 2026-08-23). The
+   * whole hand scales down uniformly when even compact geometry overflows.
+   */
+  fitHeight?: boolean;
 }) {
   const router = useRouter();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [geom, setGeom] = useState<FanGeom>(FULL);
   const [sideCount, setSideCount] = useState(4);
+  /** Uniform shrink applied when fitHeight's box is shorter than the stage. */
+  const [scale, setScale] = useState(1);
+  /** Measured box height (fitHeight only) — centers the scaled stage. */
+  const [boxH, setBoxH] = useState(0);
   const [focus, setFocus] = useState(0);
   /** Where focus is HEADING — focus walks toward it one step at a time
    * (owner feedback: jumping the whole fan to a distant slot in one
@@ -152,21 +174,36 @@ export function HotPairsFan({
   const drag = useRef<{ startX: number; startFocus: number; moved: boolean } | null>(null);
   const suppressTap = useRef(false);
 
-  // Fit the fan to the stage: how many side cards fit each side of center.
+  // Fit the fan to the stage: geometry by width, and in fitHeight mode also
+  // by the box's height — FULL degrades to COMPACT, COMPACT degrades to a
+  // uniform scale-down, so no widget size can clip the hand.
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const measure = () => {
       const w = el.clientWidth;
-      const g = w < 560 ? COMPACT : FULL;
+      if (w <= 0) return;
+      const availH = fitHeight ? el.clientHeight : Number.POSITIVE_INFINITY;
+      let g = w < 560 ? COMPACT : FULL;
+      if (g === FULL && stageHeightFor(w, FULL) > availH) g = COMPACT;
+      let s = 1;
+      if (stageHeightFor(w, g) > availH) {
+        // Scaling widens the logical stage (more logical px in the same box),
+        // which can admit another side card and grow the needed height a
+        // touch — one fixed-point iteration settles it.
+        s = Math.max(0.5, availH / stageHeightFor(w, g));
+        s = Math.max(0.5, Math.min(1, availH / stageHeightFor(w / s, g)));
+      }
       setGeom(g);
-      setSideCount(Math.max(1, Math.min(5, Math.floor((w - g.cardW) / (2 * g.pitch)))));
+      setScale(s);
+      setBoxH(fitHeight ? el.clientHeight : 0);
+      setSideCount(sideCountFor(w / s, g));
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [fitHeight]);
 
   const count = Math.min(pairs.length, sideCount * 2 + 1);
   const shown = pairs.slice(0, count);
@@ -234,6 +271,10 @@ export function HotPairsFan({
 
   if (shown.length === 0) return null;
 
+  const stageH = geom.topPad + geom.cardH + DROP * sideCount + 10;
+  /** Center the (possibly scaled) stage inside a taller fitHeight box. */
+  const topOffset = fitHeight ? Math.max(0, (boxH - stageH * scale) / 2) : 0;
+
   return (
     <div
       ref={stageRef}
@@ -246,7 +287,7 @@ export function HotPairsFan({
       tabIndex={0}
       className="relative w-full select-none overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       style={{
-        height: geom.topPad + geom.cardH + DROP * sideCount + 10,
+        height: fitHeight ? "100%" : stageH,
         // Horizontal drags scrub the fan; vertical stays with the page scroll.
         touchAction: "pan-y",
       }}
@@ -266,7 +307,8 @@ export function HotPairsFan({
           stageRef.current?.setPointerCapture(e.pointerId);
         }
         // Dragging left brings the next card (to the right) into the center.
-        const steps = Math.round(-dx / geom.pitch);
+        // Pitch is in LOGICAL px — a scaled fan travels scale·pitch visually.
+        const steps = Math.round(-dx / (geom.pitch * scale));
         const next = (((d.startFocus + steps) % count) + count) % count;
         if (next !== focusRef.current) {
           setFocus(next);
@@ -303,6 +345,19 @@ export function HotPairsFan({
         }
       }}
     >
+      {/* The logical stage: geometry math lives in unscaled px; the whole
+          hand (cards + interaction zones together, so hit targets always
+          match pixels) scales uniformly when fitHeight's box is short. */}
+      <div
+        className="absolute left-0"
+        style={{
+          top: topOffset,
+          width: scale !== 1 ? `${100 / scale}%` : "100%",
+          height: stageH,
+          transform: scale !== 1 ? `scale(${scale})` : undefined,
+          transformOrigin: "top left",
+        }}
+      >
       {shown.map((pair, i) => {
         // Signed distance from focus along the ring's SHORT way, so the fan
         // stays a symmetric hand instead of a linear strip with a seam.
@@ -459,6 +514,7 @@ export function HotPairsFan({
           />
         );
       })}
+      </div>
     </div>
   );
 }

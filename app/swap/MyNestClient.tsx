@@ -151,7 +151,11 @@ const DEFAULT_LAYOUT: WidgetLayout[] = [
   { i: "nestfolio", x: 8, y: 14, w: 4, h: 9, minW: 3, minH: 6 },
   { i: "nest-tier", x: 8, y: 23, w: 4, h: 6, minW: 3, minH: 4, maxH: 8 },
   // "live-feed" is appended dynamically — its height derives from the rows pref.
-  { i: "hottest-pairs", x: 0, y: 19, w: 8, h: 5, minW: 3, minH: 4, maxH: 6 },
+  // The fan scales into whatever box it gets (fitHeight), but default to a
+  // half-width card-friendly size; the old h=5/maxH=6 band physically could
+  // not contain the hand (~400px vs 214-260px) — saved layouts in that band
+  // migrate back to this default via reconcile().
+  { i: "hottest-pairs", x: 0, y: 19, w: 6, h: 9, minW: 3, minH: 7, maxH: 12 },
   // min/maxH pin the widget to its content (top-10 list) and migrate any
   // saved height outside the band back to default (see reconcile()).
   { i: "liquidity", x: 0, y: 24, w: 8, h: 10, minW: 4, minH: 8, maxH: 10 },
@@ -516,7 +520,7 @@ export function MyNestClient({
             label: "pools feed",
           }}
         >
-          <HotPairsSection hideHeader />
+          <HotPairsSection hideHeader fitHeight />
         </WidgetFrame>
       ),
     },
