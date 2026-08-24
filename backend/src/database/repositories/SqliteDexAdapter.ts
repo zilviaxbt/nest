@@ -184,6 +184,15 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       listByBlockRange: async (fromBlock, toBlock) =>
         sync.launches.listByBlockRange(fromBlock, toBlock),
     },
+    launchOutcomes: {
+      upsertMany: async (rows) => {
+        sync.launchOutcomes.upsertMany(rows);
+      },
+      listMissing: async (limit) => sync.launchOutcomes.listMissing(limit),
+      listRefreshDue: async (now, limit) => sync.launchOutcomes.listRefreshDue(now, limit),
+      summaryByDeployers: async (d) => sync.launchOutcomes.summaryByDeployers(d),
+      count: async () => sync.launchOutcomes.count(),
+    },
     // Shared SQLite `meta` table (also the explorer-on-SQLite watermark store).
     meta: sync.meta,
     transaction: async <T>(fn: (tx: IRepositories) => Promise<T>): Promise<T> => {

@@ -1,0 +1,79 @@
+/**
+ * The deployer safety vocabulary (mandate #4, design at
+ * docs/proposals/deployer-safety-score.md) — the automatedTrader.ts pattern:
+ * every threshold in one module, published to the UI verbatim, behaviour
+ * never intent, and the SQL and TS forms pinned together by test.
+ *
+ * A launch's STATUS names what the chain shows:
+ *   collapsed — drawdown ≥ 95% AND (no trade for 7 days OR liquidity < $100)
+ *   inactive  — no trade for 14 days, whatever the price did
+ *   active    — everything else
+ *
+ * A deployer's TIER is four defined words over their outcome counts:
+ *   first-launch — no prior history ("" deployers render "deployer unknown")
+ *   established  — ≥ 2 prior launches, none collapsed
+ *   mixed        — both active and collapsed in history
+ *   high-risk    — ≥ 2 collapsed AND collapsed > active
+ * No composite number: a 0-100 invites gaming and hides its inputs; four
+ * words with visible counts do not.
+ */
+
+export const OUTCOME_COLLAPSE_DRAWDOWN_PCT = 95;
+export const OUTCOME_COLLAPSE_QUIET_SEC = 7 * 86_400;
+export const OUTCOME_COLLAPSE_MIN_LIQUIDITY_USD = 100;
+export const OUTCOME_INACTIVE_QUIET_SEC = 14 * 86_400;
+
+export type LaunchOutcomeStatus = "active" | "inactive" | "collapsed";
+
+export function launchOutcomeStatus(input: {
+  nowSec: number;
+  drawdownPct: number | null;
+  lastTradeTs: number | null;
+  liquidityUsd: number | null;
+}): LaunchOutcomeStatus {
+  const quiet = input.lastTradeTs != null ? input.nowSec - input.lastTradeTs : null;
+  const collapsedPrice =
+    input.drawdownPct != null && input.drawdownPct >= OUTCOME_COLLAPSE_DRAWDOWN_PCT;
+  const dead =
+    (quiet != null && quiet >= OUTCOME_COLLAPSE_QUIET_SEC) ||
+    (input.liquidityUsd != null && input.liquidityUsd < OUTCOME_COLLAPSE_MIN_LIQUIDITY_USD);
+  if (collapsedPrice && dead) return "collapsed";
+  if (quiet != null && quiet >= OUTCOME_INACTIVE_QUIET_SEC) return "inactive";
+  return "active";
+}
+
+export type DeployerTier = "first-launch" | "established" | "mixed" | "high-risk";
+
+export interface DeployerSummary {
+  deployer: string;
+  launches: number;
+  active: number;
+  inactive: number;
+  collapsed: number;
+  firstLaunchTs: number;
+}
+
+/**
+ * Tier over PRIOR history — the launch being looked at is excluded by the
+ * caller (a brand-new token must not count itself as an "active" credit).
+ */
+export function deployerTier(s: {
+  launches: number;
+  active: number;
+  collapsed: number;
+}): DeployerTier {
+  if (s.launches <= 0) return "first-launch";
+  if (s.collapsed >= 2 && s.collapsed > s.active) return "high-risk";
+  if (s.collapsed > 0) return "mixed";
+  if (s.launches >= 2) return "established";
+  // One prior launch, not collapsed: not enough history to call established.
+  return "first-launch";
+}
+
+/** Published with every enriched launch row, like AUTOMATED_CRITERIA. */
+export const DEPLOYER_SCORE_CRITERIA = {
+  collapseDrawdownPct: OUTCOME_COLLAPSE_DRAWDOWN_PCT,
+  collapseQuietDays: OUTCOME_COLLAPSE_QUIET_SEC / 86_400,
+  collapseMinLiquidityUsd: OUTCOME_COLLAPSE_MIN_LIQUIDITY_USD,
+  inactiveQuietDays: OUTCOME_INACTIVE_QUIET_SEC / 86_400,
+} as const;

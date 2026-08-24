@@ -1,6 +1,7 @@
 import type {
   Candle,
   Launch,
+  LaunchOutcome,
   Pair,
   Swap,
   Token,
@@ -311,6 +312,33 @@ export interface ILaunchRepository {
    * the alerts evaluator's launch-stream window read (idx_launches_block).
    */
   listByBlockRange(fromBlock: number, toBlock: number): Promise<Launch[]>;
+}
+
+/**
+ * Per-launch outcomes for the deployer safety score (see LaunchOutcome and
+ * services/deployerScore.ts). Written by LaunchOutcomeJob only.
+ */
+export interface ILaunchOutcomeRepository {
+  upsertMany(rows: LaunchOutcome[]): Promise<void>;
+  /** Newest launches with NO outcome row yet — fresh tokens score fastest. */
+  listMissing(limit: number): Promise<Launch[]>;
+  /**
+   * Outcomes due a refresh: active rows older than an hour, settled
+   * (inactive/collapsed) older than seven days.
+   */
+  listRefreshDue(nowSec: number, limit: number): Promise<LaunchOutcome[]>;
+  /** Outcome counts per deployer over the given (lowercased) addresses. */
+  summaryByDeployers(deployers: string[]): Promise<
+    Array<{
+      deployer: string;
+      launches: number;
+      active: number;
+      inactive: number;
+      collapsed: number;
+      firstLaunchTs: number;
+    }>
+  >;
+  count(): Promise<number>;
 }
 
 /**
@@ -687,6 +715,7 @@ export interface IRepositories {
   readonly swapArchive: ISwapArchiveRepository;
   readonly ingestGaps: IIngestGapRepository;
   readonly launches: ILaunchRepository;
+  readonly launchOutcomes: ILaunchOutcomeRepository;
   /** Indexer bookkeeping, same store as the data tables (see module doc). */
   readonly meta: IMetaRepository;
   /**

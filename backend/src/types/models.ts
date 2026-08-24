@@ -173,6 +173,28 @@ export interface Swap {
 }
 
 /** A token launch observed from a launchpad factory (e.g. NOXA `TokenLaunched`). */
+/**
+ * What became of one launch — the deployer safety score's raw material
+ * (docs/proposals/deployer-safety-score.md). Written by LaunchOutcomeJob;
+ * status semantics live in services/deployerScore.ts and are published to
+ * the UI verbatim. Named for what the chain shows, never for intent.
+ */
+export interface LaunchOutcome {
+  token: string;
+  deployer: string;
+  pool: string | null;
+  launchedTs: number;
+  /** Highest candle high since launch; null when no price history survives. */
+  peakPrice: number | null;
+  lastPrice: number | null;
+  /** Peak → last, 0..100; null without price history. */
+  drawdownPct: number | null;
+  lastTradeTs: number | null;
+  liquidityUsd: number | null;
+  status: "active" | "inactive" | "collapsed";
+  computedTs: number;
+}
+
 export interface Launch {
   /** Launched token address (lowercased, primary key). */
   token: string;

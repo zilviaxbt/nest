@@ -1671,16 +1671,36 @@ export class AnalyticsService {
       txHash: string;
     }>;
     realizedPnl: number | null;
+    /** The token's FULL verified trade count — the replay may carry fewer. */
+    totalTradeCount: number;
+    /** True when the 500-trade replay cap cut this position's tail off. */
+    truncated: boolean;
+    /** True when the verified total itself is understated (stale row). */
+    staleTotal: boolean;
   } | null> {
     const t = trader.toLowerCase();
     const tok = token.toLowerCase();
-    const pools = await this.repos.pairs.listByToken(tok);
+    // The quote asset itself is unreplayable BY CONSTRUCTION: archive rows
+    // carry side/price relative to each pool's BASE (the non-native side), so
+    // WETH is never a base, holds no trader_pnl row, and a "WETH replay"
+    // would animate a fabricated counter over the trader's meme trades. The
+    // early return also skips listByToken(wnative), the documented ~93%%
+    // parallel seq scan.
+    if (tok === this.wnative) return null;
+    // Only pools where the replayed token IS the base — the same orientation
+    // trader_pnl accumulated under. A pool holding the token as its QUOTE
+    // stores sides/prices about the OTHER token; including it inverted
+    // receipts and inflated counts (review-confirmed critical).
+    const pools = (await this.repos.pairs.listByToken(tok)).filter(
+      (p) => this.baseToken(p) === tok,
+    );
     if (pools.length === 0) return null;
     const poolAddrs = pools.map((p) => p.address.toLowerCase());
     const trades = await this.repos.swapArchive.byTraderOnPairs(t, poolAddrs, 500);
     const dto = await this.tokenDTO(tok);
     const pnlRows = await this.repos.traderPnl.getMany([{ trader: t, token: tok }]);
-    const realizedPnl = pnlRows[0]?.realizedPnl ?? null;
+    const pnlRow = pnlRows[0];
+    const realizedPnl = pnlRow?.realizedPnl ?? null;
     if (trades.length === 0) {
       return {
         token: tok,
@@ -1690,13 +1710,21 @@ export class AnalyticsService {
         candles: [],
         trades: [],
         realizedPnl,
+        totalTradeCount: pnlRow?.tradeCount ?? 0,
+        truncated: false,
+        staleTotal: pnlRow?.stale ?? false,
       };
     }
 
-    // Busiest pool carries the chart; trades from EVERY pool still play.
+    // Busiest pool carries the chart, counting only PRICED trades — unpriced
+    // rows neither score nor mark, so they must not vote a chartless pool in.
     const byPool = new Map<string, number>();
-    for (const s of trades) byPool.set(s.pair, (byPool.get(s.pair) ?? 0) + 1);
-    const pool = [...byPool.entries()].sort((a, b) => b[1] - a[1])[0][0];
+    for (const s of trades) {
+      if (s.priceUsd && s.priceUsd > 0) byPool.set(s.pair, (byPool.get(s.pair) ?? 0) + 1);
+    }
+    if (byPool.size === 0) for (const s of trades) byPool.set(s.pair, (byPool.get(s.pair) ?? 0) + 1);
+    const rankedPools = [...byPool.entries()].sort((a, b) => b[1] - a[1]).map((e) => e[0]);
+    const pool = rankedPools[0];
 
     const firstTs = trades[0].ts;
     const lastTs = trades[trades.length - 1].ts;
@@ -1705,30 +1733,41 @@ export class AnalyticsService {
     let intervalSec = intervals.find((i) => span / i <= 400) ?? 86_400;
 
     let candles: Array<{ t: number; o: number; h: number; l: number; c: number }> = [];
-    for (;;) {
-      const pad = intervalSec * 15;
-      const rows = await this.repos.candles.list(
-        pool,
-        intervalSec,
-        firstTs - pad,
-        Math.min(lastTs + pad, Math.floor(Date.now() / 1000)),
-      );
-      candles = rows.map((c) => ({
-        t: c.time,
-        o: Number(c.open),
-        h: Number(c.high),
-        l: Number(c.low),
-        c: Number(c.close),
-      }));
-      const next = intervals[intervals.indexOf(intervalSec) + 1];
-      if (candles.length >= 10 || next === undefined) break;
-      intervalSec = next; // fine candles pruned by retention — degrade honestly
+    let chartPool = pool;
+    // A pool can win the vote yet hold no USD candles at any interval; try the
+    // next-busiest before settling for an empty chart.
+    for (const candidate of rankedPools.slice(0, 3)) {
+      let picked = intervals.find((i) => span / i <= 400) ?? 86_400;
+      for (;;) {
+        const pad = picked * 15;
+        const rows = await this.repos.candles.list(
+          candidate,
+          picked,
+          firstTs - pad,
+          Math.min(lastTs + pad, Math.floor(Date.now() / 1000)),
+        );
+        candles = rows.map((c) => ({
+          t: c.time,
+          o: Number(c.open),
+          h: Number(c.high),
+          l: Number(c.low),
+          c: Number(c.close),
+        }));
+        const next = intervals[intervals.indexOf(picked) + 1];
+        if (candles.length >= 10 || next === undefined) break;
+        picked = next; // fine candles pruned by retention — degrade honestly
+      }
+      if (candles.length > 0) {
+        chartPool = candidate;
+        intervalSec = picked;
+        break;
+      }
     }
 
     return {
       token: tok,
       symbol: dto.symbol || "?",
-      pool,
+      pool: chartPool,
       intervalSec,
       candles,
       trades: trades.map((s) => ({
@@ -1739,6 +1778,9 @@ export class AnalyticsService {
         txHash: s.txHash,
       })),
       realizedPnl,
+      totalTradeCount: Math.max(pnlRow?.tradeCount ?? 0, trades.length),
+      truncated: trades.length >= 500 && (pnlRow?.tradeCount ?? 0) > trades.length,
+      staleTotal: pnlRow?.stale ?? false,
     };
   }
 

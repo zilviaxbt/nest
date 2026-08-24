@@ -128,6 +128,26 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts);
       -- Alerts evaluator launch-stream tail (listByBlockRange) — block windows.
       CREATE INDEX IF NOT EXISTS idx_launches_block ON launches(block);
+      -- Deployer history reads for the safety score.
+      CREATE INDEX IF NOT EXISTS idx_launches_deployer ON launches(deployer);
+
+      -- What became of each launch (deployer safety score raw material).
+      -- Status named for what the chain shows, never for intent — see
+      -- docs/proposals/deployer-safety-score.md and schema-dex.sql.
+      CREATE TABLE IF NOT EXISTS launch_outcomes (
+        token         TEXT PRIMARY KEY,
+        deployer      TEXT NOT NULL,
+        pool          TEXT,
+        launched_ts   INTEGER NOT NULL,
+        peak_price    REAL,
+        last_price    REAL,
+        drawdown_pct  REAL,
+        last_trade_ts INTEGER,
+        liquidity_usd REAL,
+        status        TEXT NOT NULL,
+        computed_ts   INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_launch_outcomes_deployer ON launch_outcomes(deployer);
 
       CREATE TABLE IF NOT EXISTS meta (
         key    TEXT PRIMARY KEY,

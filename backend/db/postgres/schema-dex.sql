@@ -367,6 +367,30 @@ CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DES
 -- after which this statement is a no-op. Fresh installs are empty: instant.
 CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index);
 
+-- What became of each launch — the deployer safety score's raw material
+-- (docs/proposals/deployer-safety-score.md). Computed by LaunchOutcomeJob
+-- (batched, live-lag-gated); per-deployer summaries are a GROUP BY over this.
+-- Status is named for what the chain SHOWS (a collapsed chart, a dead pool),
+-- never for intent: 'collapsed' = drawdown >= 95% AND (no trade 7d OR
+-- liquidity < $100); 'inactive' = no trade 14d; else 'active'.
+CREATE TABLE IF NOT EXISTS launch_outcomes (
+  token         TEXT PRIMARY KEY,
+  deployer      TEXT NOT NULL,
+  pool          TEXT,
+  launched_ts   BIGINT NOT NULL,
+  peak_price    DOUBLE PRECISION,
+  last_price    DOUBLE PRECISION,
+  drawdown_pct  DOUBLE PRECISION,
+  last_trade_ts BIGINT,
+  liquidity_usd DOUBLE PRECISION,
+  status        TEXT NOT NULL,
+  computed_ts   BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_launch_outcomes_deployer ON launch_outcomes(deployer);
+-- The deployer history read ("all launches by 0x…") had no index until the
+-- safety score needed it.
+CREATE INDEX IF NOT EXISTS idx_launches_deployer ON launches(deployer);
+
 -- Block ranges the live tail skipped over (LogPoller skip-ahead) awaiting
 -- replay by GapReplayer. Recorded BEFORE the watermark rewrite so a crash
 -- between the two re-records rather than silently losing the range; rows are

@@ -2,6 +2,7 @@ import type { Database } from "../Database";
 import { CandleRepository } from "./CandleRepository";
 import { IngestGapRepository } from "./IngestGapRepository";
 import { LaunchRepository } from "./LaunchRepository";
+import { LaunchOutcomeRepository } from "./LaunchOutcomeRepository";
 import { MetaRepository } from "./MetaRepository";
 import { PairHourlyRepository } from "./PairHourlyRepository";
 import { PairRepository } from "./PairRepository";
@@ -16,6 +17,7 @@ export {
   CandleRepository,
   IngestGapRepository,
   LaunchRepository,
+  LaunchOutcomeRepository,
   MetaRepository,
   PairHourlyRepository,
   PairRepository,
@@ -53,6 +55,7 @@ export interface SyncDexRepositories {
   readonly swapArchive: SwapArchiveRepository;
   readonly ingestGaps: IngestGapRepository;
   readonly launches: LaunchRepository;
+  readonly launchOutcomes: LaunchOutcomeRepository;
   readonly meta: MetaRepository;
 }
 
@@ -70,6 +73,7 @@ export function createSyncDexRepositories(database: Database): SyncDexRepositori
     swapArchive: new SwapArchiveRepository(database.db),
     ingestGaps: new IngestGapRepository(database.db),
     launches: new LaunchRepository(database.db),
+    launchOutcomes: new LaunchOutcomeRepository(database.db),
     meta: new MetaRepository(database.db),
   };
 }

@@ -1,0 +1,164 @@
+import {
+  DEX_LIVE_LAG_YIELD_BLOCKS,
+  dexLiveLagBlocks,
+} from "../indexer/dexLivePriority";
+import { launchOutcomeStatus } from "./deployerScore";
+import type {
+  IChainClient,
+  ILifecycle,
+  ILogger,
+  IMetaRepository,
+  IRepositories,
+} from "../interfaces";
+import type { LaunchOutcome } from "../types";
+
+/**
+ * Computes what became of each launch (docs/proposals/deployer-safety-score.md)
+ * into launch_outcomes — the one heavy read per token (a candle scan for the
+ * peak) done ONCE by a background job instead of per page view.
+ *
+ * Cadence: newest launches without an outcome first (a fresh token scores
+ * within a tick), then refreshes — active rows hourly, settled weekly. Small
+ * batches, and the same yield-by-skipping lag discipline as
+ * TraderLeaderboardJob: this job reads no RPC, so it stands down only for
+ * genuine trouble (3x the RPC yield line), never for routine tail wobble.
+ */
+const TICK_MS = 120_000;
+const KICK_MS = 60_000;
+const BATCH = 25;
+const YIELD_ABOVE_BLOCKS = DEX_LIVE_LAG_YIELD_BLOCKS * 3;
+
+export class LaunchOutcomeJob implements ILifecycle {
+  private readonly logger: ILogger;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private running = false;
+
+  constructor(
+    private readonly repos: IRepositories,
+    logger: ILogger,
+    private readonly client?: IChainClient,
+    private readonly meta?: IMetaRepository,
+  ) {
+    this.logger = logger.child("launch-outcomes");
+  }
+
+  public async start(): Promise<void> {
+    const kick = setTimeout(() => void this.tick(), KICK_MS);
+    kick.unref?.();
+    this.timer = setInterval(() => void this.tick(), TICK_MS);
+    this.timer.unref?.();
+    this.logger.info("started", { batch: BATCH, tickMs: TICK_MS });
+  }
+
+  public async stop(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  private async tick(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    try {
+      if (this.meta && this.client) {
+        const lag = await dexLiveLagBlocks(this.client, this.meta);
+        if (lag !== null && lag > YIELD_ABOVE_BLOCKS) {
+          this.logger.debug("Outcome tick skipped — live tail far behind", { lag });
+          return;
+        }
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+      const missing = await this.repos.launchOutcomes.listMissing(BATCH);
+      const due =
+        missing.length < BATCH
+          ? await this.repos.launchOutcomes.listRefreshDue(nowSec, BATCH - missing.length)
+          : [];
+      if (missing.length === 0 && due.length === 0) return;
+
+      const outcomes: LaunchOutcome[] = [];
+      for (const launch of missing) {
+        outcomes.push(await this.compute(launch.token, launch.deployer, launch.pool, launch.ts, nowSec));
+      }
+      for (const prior of due) {
+        outcomes.push(
+          await this.compute(prior.token, prior.deployer, prior.pool ?? "", prior.launchedTs, nowSec, prior.peakPrice),
+        );
+      }
+      await this.repos.launchOutcomes.upsertMany(outcomes);
+      this.logger.debug("Launch outcomes computed", {
+        fresh: missing.length,
+        refreshed: due.length,
+      });
+    } catch (err) {
+      this.logger.warn("Launch outcome tick failed; next tick retries", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /**
+   * One launch's outcome. `priorPeak` carries the stored peak on refreshes so
+   * the candle scan can stay bounded to the recent window: the all-time peak
+   * is max(stored peak, recent window's high) — the full-history scan happens
+   * exactly once per token.
+   */
+  private async compute(
+    token: string,
+    deployer: string,
+    pool: string,
+    launchedTs: number,
+    nowSec: number,
+    priorPeak: number | null = null,
+  ): Promise<LaunchOutcome> {
+    const poolAddr = pool ? pool.toLowerCase() : null;
+    let lastTradeTs: number | null = null;
+    let peak: number | null = priorPeak;
+    let last: number | null = null;
+
+    if (poolAddr) {
+      const pair = await this.repos.pairs.get(poolAddr);
+      if (pair) lastTradeTs = pair.lastTs || null;
+
+      // Coarse candles only — 1d survives retention forever; 1h covers a
+      // young token. Refreshes scan just the window since the last compute.
+      const from = priorPeak != null ? nowSec - 8 * 86_400 : launchedTs;
+      let candles = await this.repos.candles.list(poolAddr, 86_400, from, nowSec);
+      if (candles.length < 2 && nowSec - launchedTs < 3 * 86_400) {
+        candles = await this.repos.candles.list(poolAddr, 3_600, from, nowSec);
+      }
+      for (const c of candles) {
+        const h = Number(c.high);
+        if (Number.isFinite(h) && h > 0 && (peak === null || h > peak)) peak = h;
+      }
+      const tail = candles[candles.length - 1];
+      if (tail) {
+        const cl = Number(tail.close);
+        if (Number.isFinite(cl) && cl > 0) last = cl;
+      }
+    }
+
+    const listing = (await this.repos.tokenListings.getMany([token.toLowerCase()])).get(
+      token.toLowerCase(),
+    );
+    const liquidityUsd = listing?.liquidityUsd ?? null;
+    const drawdownPct =
+      peak != null && peak > 0 && last != null
+        ? Math.min(100, Math.max(0, (1 - last / peak) * 100))
+        : null;
+
+    return {
+      token: token.toLowerCase(),
+      deployer: deployer.toLowerCase(),
+      pool: poolAddr,
+      launchedTs,
+      peakPrice: peak,
+      lastPrice: last,
+      drawdownPct,
+      lastTradeTs,
+      liquidityUsd,
+      status: launchOutcomeStatus({ nowSec, drawdownPct, lastTradeTs, liquidityUsd }),
+      computedTs: nowSec,
+    };
+  }
+}

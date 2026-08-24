@@ -104,6 +104,7 @@ import {
   TraderRollupService,
   ClampPnlRollupService,
   TraderLeaderboardJob,
+  LaunchOutcomeJob,
   V3StateRefresher,
   VolumeRollupService,
 } from "./services";
@@ -961,6 +962,8 @@ export class Application {
             this.client,
             this.repositories.meta,
           ),
+          // Deployer safety score raw material — per-launch outcomes.
+          new LaunchOutcomeJob(this.repositories, this.logger, this.client, this.repositories.meta),
         ]
       : [];
     // Derives ALL historical ERC-721 ownership from the logs already stored by

@@ -28,6 +28,8 @@ export * from "./VolumeRollupService";
 export * from "./TraderRollupService";
 export * from "./ClampPnlRollupService";
 export * from "./TraderLeaderboardJob";
+export * from "./LaunchOutcomeJob";
+export * from "./deployerScore";
 export * from "./TraderBackfiller";
 export * from "./SwapArchiveBackfiller";
 export * from "./TokenListingService";

@@ -33,6 +33,9 @@ export interface ReplayData {
     txHash: string;
   }>;
   realizedPnl: number | null;
+  totalTradeCount: number;
+  truncated: boolean;
+  staleTotal: boolean;
 }
 
 /** Play duration at 1x — long enough to feel a hold, short enough to share. */
@@ -214,13 +217,25 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
 
   useEffect(() => {
     if (!playing) return;
+    // `alive` dies with this effect run: a scrub (playing=false) or a speed
+    // change tears the run down, and any already-scheduled rAF frame sees the
+    // flag and drops itself instead of overwriting the scrubbed position.
+    let alive = true;
     startRef.current = null;
     const base = progressRef.current >= 1 ? 0 : progressRef.current;
+    let lastStateAt = 0;
     const step = (now: number) => {
+      if (!alive) return;
       if (startRef.current === null) startRef.current = now;
       const p = Math.min(1, base + ((now - startRef.current) / PLAY_MS) * speed);
       progressRef.current = p;
-      setProgress(p);
+      // The CANVAS paints every frame; React re-renders (the counter and a
+      // 500-row receipts list) at ~10fps — driving setState at 60fps
+      // re-rendered the whole tree per frame for no visible gain.
+      if (now - lastStateAt > 100 || p >= 1) {
+        lastStateAt = now;
+        setProgress(p);
+      }
       draw(p);
       if (p < 1) {
         rafRef.current = requestAnimationFrame(step);
@@ -230,6 +245,7 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
     };
     rafRef.current = requestAnimationFrame(step);
     return () => {
+      alive = false;
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
   }, [playing, speed, draw]);
@@ -238,6 +254,16 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
   useEffect(() => {
     if (!playing) draw(progress);
   }, [progress, playing, draw]);
+
+  // Redraw on container resize — the canvas backing store is sized in draw(),
+  // so without this a finished chart went stretched/blurry on window resize.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => draw(progressRef.current));
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, [draw]);
 
   const cutoffTs = t0 + (t1 - t0) * progress;
   const live = runningPnl(data.trades, cutoffTs);
@@ -248,7 +274,10 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
     <div className="space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-3">
         <p className="terminal-title text-muted-foreground">
-          ${data.symbol} · {data.trades.length} trades
+          ${data.symbol} ·{" "}
+          {data.truncated
+            ? `first ${data.trades.length} of ${data.totalTradeCount.toLocaleString()} trades`
+            : `${data.trades.length} trades`}
           {data.intervalSec > 0 ? ` · ${data.intervalSec / 60}m candles` : ""}
         </p>
         <p className="num text-[22px] font-semibold leading-none">
@@ -323,17 +352,34 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
         ) : null}
       </div>
 
-      {/* The counter's final answer must match the server's clamp — when it
-          cannot (coverage gaps), say which number is canonical. */}
-      {finalKnown != null && live.scored > 0 && progress >= 1 ? (
-        Math.abs(finalKnown - live.realized) > Math.max(1, Math.abs(finalKnown) * 0.01) ? (
-          <p className="text-[10px] leading-snug text-muted-foreground">
-            Verified total for this token: {finalKnown >= 0 ? "+" : "−"}
-            {formatUsdCompact(Math.abs(finalKnown))} — the animated counter covers the {""}
-            {data.trades.length} replayed trades only (older trades beyond the replay cap, or
-            unpriceable ones, still count server-side).
-          </p>
-        ) : null
+      {/* Which number is canonical, stated whenever the animated one is not.
+          Three separate honesty cases, each in its own words. */}
+      {data.truncated ? (
+        <p className="text-[10px] leading-snug text-muted-foreground">
+          This replay carries the position&apos;s FIRST {data.trades.length} trades —{" "}
+          {(data.totalTradeCount - data.trades.length).toLocaleString()} newer trades (including
+          any exit) are beyond the replay cap. The verified total below covers all of them.
+        </p>
+      ) : null}
+      {finalKnown != null ? (
+        <p className="text-[10px] leading-snug text-muted-foreground">
+          Verified total for this token:{" "}
+          <span className={finalKnown >= 0 ? "text-positive-text" : "text-negative-text"}>
+            {finalKnown >= 0 ? "+" : "−"}
+            {formatUsdCompact(Math.abs(finalKnown))}
+          </span>
+          {data.staleTotal
+            ? " — currently understated: some trades arrived out of order and were refused rather than guessed at; a history rebuild restores them."
+            : Math.abs(finalKnown - live.realized) > Math.max(1, Math.abs(finalKnown) * 0.01) &&
+                progress >= 1
+              ? " — the canonical figure; the animated counter covers only the replayed, priceable trades."
+              : ""}
+        </p>
+      ) : live.scored > 0 ? (
+        <p className="text-[10px] leading-snug text-muted-foreground">
+          No verified board total exists for this token — the animated figure covers the replayed
+          trades only and is not a verified result.
+        </p>
       ) : null}
 
       {/* Receipts. */}

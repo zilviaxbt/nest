@@ -18,6 +18,7 @@ import type {
   TraderStatsRow,
 } from "../../interfaces";
 import type {
+  LaunchOutcome,
   Candle,
   Launch,
   Pair,
@@ -2379,6 +2380,122 @@ class PgDexMetaRepository implements IMetaRepository {
  * inside BEGIN/COMMIT, and every internal per-repo batch reuses that client
  * instead of opening a nested transaction.
  */
+/** Launch outcomes — the deployer safety score's raw material (job-written). */
+class PgLaunchOutcomeRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  async upsertMany(rows: LaunchOutcome[]): Promise<void> {
+    if (rows.length === 0) return;
+    const values: unknown[] = [];
+    const tuples = rows.map((r, i) => {
+      values.push(
+        r.token.toLowerCase(), r.deployer.toLowerCase(), r.pool?.toLowerCase() ?? null,
+        r.launchedTs, r.peakPrice, r.lastPrice, r.drawdownPct, r.lastTradeTs,
+        r.liquidityUsd, r.status, r.computedTs,
+      );
+      const b = i * 11;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11})`;
+    });
+    await this.exec.query(
+      `INSERT INTO launch_outcomes
+         (token, deployer, pool, launched_ts, peak_price, last_price, drawdown_pct, last_trade_ts, liquidity_usd, status, computed_ts)
+       VALUES ${tuples.join(",")}
+       ON CONFLICT (token) DO UPDATE SET
+         deployer = EXCLUDED.deployer, pool = EXCLUDED.pool,
+         launched_ts = EXCLUDED.launched_ts, peak_price = EXCLUDED.peak_price,
+         last_price = EXCLUDED.last_price, drawdown_pct = EXCLUDED.drawdown_pct,
+         last_trade_ts = EXCLUDED.last_trade_ts, liquidity_usd = EXCLUDED.liquidity_usd,
+         status = EXCLUDED.status, computed_ts = EXCLUDED.computed_ts`,
+      values,
+    );
+  }
+
+  async listMissing(limit: number): Promise<Launch[]> {
+    // Newest first: a fresh launch earns its outcome (and its deployer's
+    // history a data point) within one job tick, not after a genesis walk.
+    const { rows } = await this.exec.query<LaunchRow>(
+      `SELECT l.* FROM launches l
+       LEFT JOIN launch_outcomes o ON o.token = l.token
+       WHERE o.token IS NULL AND l.deployer <> ''
+       ORDER BY l.ts DESC LIMIT $1`,
+      [Math.max(1, Math.min(500, limit))],
+    );
+    return rows.map(toLaunch);
+  }
+
+  async listRefreshDue(nowSec: number, limit: number): Promise<LaunchOutcome[]> {
+    const { rows } = await this.exec.query<LaunchOutcomeDbRow>(
+      `SELECT * FROM launch_outcomes
+       WHERE (status = 'active' AND computed_ts < $1)
+          OR (status <> 'active' AND computed_ts < $2)
+       ORDER BY computed_ts ASC LIMIT $3`,
+      [nowSec - 3_600, nowSec - 7 * 86_400, Math.max(1, Math.min(500, limit))],
+    );
+    return rows.map(toLaunchOutcome);
+  }
+
+  async summaryByDeployers(deployers: string[]): Promise<
+    Array<{
+      deployer: string; launches: number; active: number; inactive: number;
+      collapsed: number; firstLaunchTs: number;
+    }>
+  > {
+    if (deployers.length === 0) return [];
+    const { rows } = await this.exec.query<{
+      deployer: string; launches: string; active: string; inactive: string;
+      collapsed: string; first_launch_ts: string;
+    }>(
+      `SELECT deployer,
+              COUNT(*)::text AS launches,
+              COUNT(*) FILTER (WHERE status = 'active')::text    AS active,
+              COUNT(*) FILTER (WHERE status = 'inactive')::text  AS inactive,
+              COUNT(*) FILTER (WHERE status = 'collapsed')::text AS collapsed,
+              COALESCE(MIN(launched_ts),0)::text                 AS first_launch_ts
+         FROM launch_outcomes
+        WHERE deployer = ANY($1::text[])
+        GROUP BY deployer`,
+      [deployers.map((d) => d.toLowerCase())],
+    );
+    return rows.map((r) => ({
+      deployer: r.deployer,
+      launches: Number(r.launches),
+      active: Number(r.active),
+      inactive: Number(r.inactive),
+      collapsed: Number(r.collapsed),
+      firstLaunchTs: Number(r.first_launch_ts),
+    }));
+  }
+
+  async count(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM launch_outcomes`,
+    );
+    return Number(rows[0]?.c ?? 0);
+  }
+}
+
+interface LaunchOutcomeDbRow {
+  token: string; deployer: string; pool: string | null; launched_ts: number;
+  peak_price: number | null; last_price: number | null; drawdown_pct: number | null;
+  last_trade_ts: number | null; liquidity_usd: number | null; status: string;
+  computed_ts: number;
+}
+function toLaunchOutcome(r: LaunchOutcomeDbRow): LaunchOutcome {
+  return {
+    token: r.token,
+    deployer: r.deployer,
+    pool: r.pool,
+    launchedTs: Number(r.launched_ts),
+    peakPrice: r.peak_price != null ? Number(r.peak_price) : null,
+    lastPrice: r.last_price != null ? Number(r.last_price) : null,
+    drawdownPct: r.drawdown_pct != null ? Number(r.drawdown_pct) : null,
+    lastTradeTs: r.last_trade_ts != null ? Number(r.last_trade_ts) : null,
+    liquidityUsd: r.liquidity_usd != null ? Number(r.liquidity_usd) : null,
+    status: r.status as LaunchOutcome["status"],
+    computedTs: Number(r.computed_ts),
+  };
+}
+
 export function createPgDexRepositories(pg: PgDatabase, sqliteDb: Database): IRepositories {
   // Rollback path: the shared SQLite meta table (constructed once — prepared
   // statements are per-connection, and the sqlite handle is a singleton).
@@ -2397,6 +2514,7 @@ export function createPgDexRepositories(pg: PgDatabase, sqliteDb: Database): IRe
     swapArchive: new PgSwapArchiveRepository(exec, batch),
     ingestGaps: new PgIngestGapRepository(exec),
     launches: new PgLaunchRepository(exec),
+    launchOutcomes: new PgLaunchOutcomeRepository(exec),
     meta: sqliteMeta ?? new PgDexMetaRepository(exec),
     transaction: async <T>(fn: (tx: IRepositories) => Promise<T>): Promise<T> =>
       batch(async (client) => {
