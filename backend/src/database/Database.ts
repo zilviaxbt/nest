@@ -259,6 +259,8 @@ export class Database {
         token_count   INTEGER NOT NULL,
         win_tokens    INTEGER NOT NULL,
         loss_tokens   INTEGER NOT NULL,
+        -- Lifetime span for the sustained-rate bot rule; 0 = pre-column row.
+        first_ts      INTEGER NOT NULL DEFAULT 0,
         last_ts       INTEGER NOT NULL,
         computed_ts   INTEGER NOT NULL
       );

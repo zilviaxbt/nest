@@ -32,12 +32,24 @@ export const BOT_MIN_TOKENS = 1_000;
 /** Trades-per-token at or above this, with real volume, is market making. */
 export const BOT_MIN_TRADES_PER_TOKEN = 1_000;
 export const BOT_GRINDER_MIN_TRADES = 10_000;
+/**
+ * Sustained trades per ACTIVE DAY (lifetime trades over lifetime span, floor
+ * one day) at or above this is automation regardless of totals — added
+ * 2026-08-24 after wallets trading 3–8×/minute passed the lifetime filters.
+ * 1,500/day is a trade every 58 seconds around the clock; measured over the
+ * live board: p50 = 3.3/day, p99 = 662, p99.9 = 2,760, and this line catches
+ * 265 of ~100k eligible wallets (0.26%). Sits below p99.9 deliberately: the
+ * usual when-in-doubt-unflagged margin is for ambiguous signals, and a
+ * sustained sub-minute cadence is not ambiguous.
+ */
+export const BOT_MAX_TRADES_PER_DAY = 1_500;
 
 /** Why a wallet was flagged — shown verbatim to the reader. */
 export type AutomatedReason =
   | "high-frequency"
   | "broad-sweeper"
-  | "single-pair market maker";
+  | "single-pair market maker"
+  | "sustained-rate";
 
 /**
  * SQL that yields the reason (or NULL) from a trader_leaderboard row. Kept as
@@ -51,6 +63,9 @@ export const AUTOMATED_REASON_SQL = `CASE
    AND token_count > 0
    AND trade_count / token_count >= ${BOT_MIN_TRADES_PER_TOKEN}
     THEN 'single-pair market maker'
+  WHEN first_ts > 0
+   AND trade_count / GREATEST((last_ts - first_ts) / 86400.0, 1.0) >= ${BOT_MAX_TRADES_PER_DAY}
+    THEN 'sustained-rate'
   ELSE NULL
 END`;
 
@@ -58,6 +73,9 @@ END`;
 export function automatedReason(row: {
   tradeCount: number;
   tokenCount: number;
+  /** Lifetime span, unix seconds. 0/absent = unknown span, rate rule skipped. */
+  firstTs?: number;
+  lastTs?: number;
 }): AutomatedReason | null {
   if (row.tradeCount >= BOT_MIN_TRADES) return "high-frequency";
   if (row.tokenCount >= BOT_MIN_TOKENS) return "broad-sweeper";
@@ -67,6 +85,12 @@ export function automatedReason(row: {
     Math.floor(row.tradeCount / row.tokenCount) >= BOT_MIN_TRADES_PER_TOKEN
   ) {
     return "single-pair market maker";
+  }
+  // Unknown span (first_ts 0 on rows from before the column) skips the rule —
+  // it can only fail to flag, never wrongly flag.
+  if (row.firstTs && row.firstTs > 0 && row.lastTs && row.lastTs >= row.firstTs) {
+    const days = Math.max((row.lastTs - row.firstTs) / 86_400, 1);
+    if (row.tradeCount / days >= BOT_MAX_TRADES_PER_DAY) return "sustained-rate";
   }
   return null;
 }
@@ -115,4 +139,5 @@ export const AUTOMATED_CRITERIA = {
   minTokens: BOT_MIN_TOKENS,
   minTradesPerToken: BOT_MIN_TRADES_PER_TOKEN,
   grinderMinTrades: BOT_GRINDER_MIN_TRADES,
+  maxTradesPerDay: BOT_MAX_TRADES_PER_DAY,
 } as const;

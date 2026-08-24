@@ -316,10 +316,14 @@ CREATE TABLE IF NOT EXISTS trader_leaderboard (
   token_count   BIGINT NOT NULL,
   win_tokens    BIGINT NOT NULL,
   loss_tokens   BIGINT NOT NULL,
+  -- Lifetime span: the automated-wallet filter's sustained-rate rule reads
+  -- trades over active days. 0 = row predates the column; the rule skips it.
+  first_ts      BIGINT NOT NULL DEFAULT 0,
   last_ts       BIGINT NOT NULL,
   computed_ts   BIGINT NOT NULL
 );
 ALTER TABLE trader_leaderboard ADD COLUMN IF NOT EXISTS priced_trade_count BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE trader_leaderboard ADD COLUMN IF NOT EXISTS first_ts BIGINT NOT NULL DEFAULT 0;
 -- Renamed with the per-token basis; the counts now mean tokens, not pools.
 -- Guarded: a bare RENAME is not idempotent and would fail every boot after
 -- the first, taking the whole schema application down with it.

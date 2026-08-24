@@ -1960,6 +1960,7 @@ class PgTraderPnlRepository {
                 SUM(trade_count)            AS trade_count,
                 SUM(priced_trade_count)     AS priced_trade_count,
                 COUNT(*)                    AS token_count,
+                MIN(first_ts)               AS first_ts,
                 COUNT(*) FILTER (WHERE realized_pnl > 0) AS win_tokens,
                 COUNT(*) FILTER (WHERE realized_pnl < 0) AS loss_tokens,
                 MAX(last_ts)                AS last_ts
@@ -1971,8 +1972,8 @@ class PgTraderPnlRepository {
          WHERE NOT EXISTS (SELECT 1 FROM agg a WHERE a.trader = b.trader)
        ), ins AS (
          INSERT INTO trader_leaderboard
-           (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, last_ts, computed_ts)
-         SELECT trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, last_ts, $3
+           (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, first_ts, last_ts, computed_ts)
+         SELECT trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, first_ts, last_ts, $3
          FROM agg
          ON CONFLICT (trader) DO UPDATE SET
            realized_pnl = EXCLUDED.realized_pnl,
@@ -1982,6 +1983,7 @@ class PgTraderPnlRepository {
            token_count = EXCLUDED.token_count,
            win_tokens = EXCLUDED.win_tokens,
            loss_tokens = EXCLUDED.loss_tokens,
+           first_ts = EXCLUDED.first_ts,
            last_ts = EXCLUDED.last_ts,
            computed_ts = EXCLUDED.computed_ts
          RETURNING 1

@@ -113,7 +113,7 @@ export class TraderPnlRepository {
       const info = db
         .prepare(
           `INSERT INTO trader_leaderboard
-             (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, last_ts, computed_ts)
+             (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, first_ts, last_ts, computed_ts)
            SELECT trader,
                   SUM(realized_pnl),
                   SUM(bought_usd + sold_usd),
@@ -122,6 +122,7 @@ export class TraderPnlRepository {
                   COUNT(*),
                   SUM(CASE WHEN realized_pnl > 0 THEN 1 ELSE 0 END),
                   SUM(CASE WHEN realized_pnl < 0 THEN 1 ELSE 0 END),
+                  MIN(first_ts),
                   MAX(last_ts),
                   @computedTs
            FROM trader_pnl
@@ -192,7 +193,7 @@ export class TraderPnlRepository {
     const rows = this.boardStmt.all(Math.max(1, Math.min(200, fetch))) as Array<{
       trader: string; realized_pnl: number; volume_usd: number; trade_count: number;
       priced_trade_count: number; token_count: number; win_tokens: number;
-      loss_tokens: number; last_ts: number; computed_ts: number;
+      loss_tokens: number; first_ts: number; last_ts: number; computed_ts: number;
     }>;
     return rows
       .map((r) => ({
@@ -209,6 +210,8 @@ export class TraderPnlRepository {
         automatedReason: automatedReason({
           tradeCount: r.trade_count,
           tokenCount: r.token_count,
+          firstTs: r.first_ts,
+          lastTs: r.last_ts,
         }),
       }))
       .filter((r) => includeAutomated || r.automatedReason === null)
@@ -219,10 +222,17 @@ export class TraderPnlRepository {
     const rows = this.boardStmt.all(200) as Array<{
       trade_count: number;
       token_count: number;
+      first_ts: number;
+      last_ts: number;
     }>;
     return rows.filter(
       (r) =>
-        automatedReason({ tradeCount: r.trade_count, tokenCount: r.token_count }) !== null,
+        automatedReason({
+          tradeCount: r.trade_count,
+          tokenCount: r.token_count,
+          firstTs: r.first_ts,
+          lastTs: r.last_ts,
+        }) !== null,
     ).length;
   }
 

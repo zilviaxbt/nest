@@ -6,6 +6,7 @@ import {
   BOT_MIN_TOKENS,
   BOT_MIN_TRADES,
   BOT_MIN_TRADES_PER_TOKEN,
+  BOT_MAX_TRADES_PER_DAY,
   automatedReason,
   demoPinAddress,
 } from "./automatedTrader";
@@ -35,6 +36,32 @@ describe("automatedReason — telling machines from people", () => {
     expect(automatedReason({ tradeCount: 21_881, tokenCount: 900 })).toBeNull();
     // A concentrated but human-scale trader: 900 trades on one favourite coin.
     expect(automatedReason({ tradeCount: 900, tokenCount: 1 })).toBeNull();
+  });
+
+  it("flags a sustained sub-minute cadence whatever the lifetime totals", () => {
+    // The wallets that slipped the lifetime filters: 3-8 trades/min but under
+    // 50k total. 1,500/active-day is a trade every 58 seconds around the
+    // clock. Measured on the live board: p50=3.3/day, p99=662, p99.9=2,760.
+    const day = 86_400;
+    expect(
+      automatedReason({ tradeCount: 20_000, tokenCount: 115, firstTs: 1_000, lastTs: 1_000 + 10 * day }),
+    ).toBe("sustained-rate"); // 2,000/day over ten days
+    // A same-day burst floors the span at ONE day, not zero.
+    expect(
+      automatedReason({ tradeCount: 1_600, tokenCount: 4, firstTs: 1_000, lastTs: 1_000 + 3_600 }),
+    ).toBe("sustained-rate");
+  });
+
+  it("leaves long-lived active humans and unknown spans unflagged", () => {
+    const day = 86_400;
+    // 21,881 trades over a year is ~60/day — heavy, human, unflagged.
+    expect(
+      automatedReason({ tradeCount: 21_881, tokenCount: 900, firstTs: 1_000, lastTs: 1_000 + 365 * day }),
+    ).toBeNull();
+    // Rows from before the first_ts column carry 0 — the rule must SKIP, not
+    // divide against a 1970 epoch and flag everyone.
+    expect(automatedReason({ tradeCount: 20_000, tokenCount: 115, firstTs: 0, lastTs: 1_700_000_000 })).toBeNull();
+    expect(automatedReason({ tradeCount: 20_000, tokenCount: 115 })).toBeNull();
   });
 
   it("never divides by zero on a wallet with no tokens", () => {
@@ -69,10 +96,11 @@ describe("automatedReason — telling machines from people", () => {
       BOT_MIN_TOKENS,
       BOT_MIN_TRADES_PER_TOKEN,
       BOT_GRINDER_MIN_TRADES,
+      BOT_MAX_TRADES_PER_DAY,
     ]) {
       expect(AUTOMATED_REASON_SQL).toContain(String(threshold));
     }
-    for (const reason of ["high-frequency", "broad-sweeper", "single-pair market maker"]) {
+    for (const reason of ["high-frequency", "broad-sweeper", "single-pair market maker", "sustained-rate"]) {
       expect(AUTOMATED_REASON_SQL).toContain(reason);
     }
   });

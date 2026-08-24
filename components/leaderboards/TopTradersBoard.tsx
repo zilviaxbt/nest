@@ -59,6 +59,7 @@ interface BoardPayload {
     minTokens: number;
     minTradesPerToken: number;
     grinderMinTrades: number;
+    maxTradesPerDay?: number;
   };
 }
 
@@ -406,8 +407,11 @@ export function TopTradersBoard() {
             <>
               A wallet is flagged on behaviour alone: more than {crit.minTrades.toLocaleString()}{" "}
               trades, or more than {crit.minTokens.toLocaleString()} different coins, or over{" "}
-              {crit.minTradesPerToken.toLocaleString()} trades concentrated on a single coin. For
-              scale, a typical wallet here has made 17 trades across 8 coins.
+              {crit.minTradesPerToken.toLocaleString()} trades concentrated on a single coin
+              {crit.maxTradesPerDay
+                ? `, or a sustained pace above ${crit.maxTradesPerDay.toLocaleString()} trades a day — one every minute, around the clock`
+                : ""}
+              . For scale, a typical wallet here has made 17 trades across 8 coins.
             </>
           ) : null}{" "}
           It is a guess from public activity, never an identity claim, and nothing is deleted —
