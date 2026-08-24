@@ -15,7 +15,8 @@
  * pad filter as everything else.
  */
 
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
+import { usePoll } from "@/lib/hooks/usePoll";
 import type { Launch } from "@/lib/types";
 import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
 import { useTokenImages } from "@/lib/token-image-cache";
@@ -103,56 +104,53 @@ export function LaunchpadsClient() {
   /** The header's "Create launch alert" dialog (preselects the launch-name kind). */
   const [launchAlertOpen, setLaunchAlertOpen] = useState(false);
 
-  // Polls on the BFF's own 20s single-flight cache rhythm so new launches
-  // appear without a reload, and only while the tab is visible — a background
-  // tab must never poll the disk-bound box. A failed poll keeps the last good
-  // list rather than blanking the page.
+  // Re-poll via the shared usePoll (pauses fully while hidden), 45s cadence —
+  // see NewLaunchesSection for the load math. Failure rule (review-pinned):
+  // HTTP errors and transient empty payloads while rows are showing keep the
+  // last good list; the empty-state diagnostic is fetched ONCE per truly-empty
+  // session, not on every poll (its note derives from env vars that cannot
+  // change between deploys).
+  const alive = useRef(true);
+  const diagnosticFetched = useRef(false);
   useEffect(() => {
-    let alive = true;
-    const load = () =>
-      fetch("/api/launches")
-        .then(async (r) => {
-          if (!r.ok) return { launches: [] as Launch[] };
-          const data = await r.json();
-          if (Array.isArray(data)) return { launches: data };
-          return { launches: data.launches ?? [] };
-        })
-        .then(({ launches: list }) => {
-          if (!alive) return;
-          setLaunches(list);
-          if (list.length === 0) {
-            fetch("/api/launches?diagnostic=1")
-              .then((r) => (r.ok ? r.json() : { meta: null }))
-              .then((d: { meta?: LaunchMeta | null }) => {
-                if (alive) setMeta(d.meta ?? null);
-              })
-              .catch(() => {
-                if (alive) setMeta(null);
-              });
-          } else {
-            setMeta(null);
-          }
-        })
-        .catch(() => {
-          /* keep the last good list */
-        })
-        .finally(() => {
-          if (alive) setLoading(false);
-        });
-    void load();
-    const id = setInterval(() => {
-      if (document.visibilityState === "visible") void load();
-    }, 20_000);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void load();
-    };
-    document.addEventListener("visibilitychange", onVisible);
+    alive.current = true;
     return () => {
-      alive = false;
-      clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisible);
+      alive.current = false;
     };
   }, []);
+  usePoll(
+    async () => {
+      try {
+        const r = await fetch("/api/launches");
+        if (!r.ok) return; // keep last good — 429/5xx is a blip, not a truth
+        const data = await r.json();
+        const list = (Array.isArray(data) ? data : (data.launches ?? [])) as Launch[];
+        if (!alive.current) return;
+        setLaunches((prev) => {
+          if (list.length === 0 && prev.length > 0) return prev;
+          return list;
+        });
+        if (list.length === 0 && !diagnosticFetched.current) {
+          diagnosticFetched.current = true;
+          fetch("/api/launches?diagnostic=1")
+            .then((r2) => (r2.ok ? r2.json() : { meta: null }))
+            .then((d: { meta?: LaunchMeta | null }) => {
+              if (alive.current) setMeta(d.meta ?? null);
+            })
+            .catch(() => {
+              if (alive.current) setMeta(null);
+            });
+        } else if (list.length > 0) {
+          setMeta(null);
+        }
+      } catch {
+        /* keep the last good list */
+      } finally {
+        if (alive.current) setLoading(false);
+      }
+    },
+    { intervalMs: 45_000 },
+  );
 
   /* ─── Pad filter — every section below reads `filtered` ─── */
   const filtered = useMemo(() => {

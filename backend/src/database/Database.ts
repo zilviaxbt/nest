@@ -804,6 +804,9 @@ export class Database {
     // Raw JSON metadata blob per token (NFT Stage A; JSONB on Postgres, TEXT
     // here). Nullable, no default — an instant additive ALTER.
     this.addColumnIfMissing("nft_tokens", "metadata", "TEXT");
+    // Detection receipt (services/launchReceipts.ts). Nullable, NO default —
+    // adding the column must not stamp pre-receipts rows (never backfilled).
+    this.addColumnIfMissing("launches", "first_seen_ms", "INTEGER");
   }
 
   /**

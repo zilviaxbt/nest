@@ -8,7 +8,8 @@
  * strip can never drift from the launchpads page again.
  */
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { usePoll } from "@/lib/hooks/usePoll";
 import Link from "next/link";
 import type { Launch } from "@/lib/types";
 import { useTokenImages } from "@/lib/token-image-cache";
@@ -24,43 +25,36 @@ export function NewLaunchesSection() {
   const [launches, setLaunches] = useState<Launch[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // Re-poll on the BFF's own cache rhythm so new launches appear without a
-  // reload. Costs the backend nothing extra: /api/launches is single-flight
-  // cached (20s), so a poll inside that window is served from memory. Paused
-  // while the tab is hidden — a background tab must not poll a disk-bound box.
+  // Re-poll so new launches appear without a reload — via the shared usePoll
+  // (pauses fully while hidden). 45s cadence: continuous polling rebuilds the
+  // BFF cache roughly once per interval, and on the disk-bound box a slower
+  // honest drip beats a fast one. Failure rule (review-pinned): an HTTP error
+  // OR a transient empty payload while rows are showing keeps the last good
+  // list — a blip must never blank a populated strip.
+  const alive = useRef(true);
   useEffect(() => {
-    let alive = true;
-    const load = () =>
-      fetch("/api/launches")
-        .then(async (r) => {
-          if (!r.ok) return [];
-          const data = await r.json();
-          if (Array.isArray(data)) return data;
-          return (data.launches ?? []) as Launch[];
-        })
-        .then((list) => {
-          if (alive) setLaunches(list);
-        })
-        .catch(() => {
-          /* keep the last good list — a blip must not blank the strip */
-        })
-        .finally(() => {
-          if (alive) setLoading(false);
-        });
-    void load();
-    const id = setInterval(() => {
-      if (document.visibilityState === "visible") void load();
-    }, 20_000);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void load();
-    };
-    document.addEventListener("visibilitychange", onVisible);
+    alive.current = true;
     return () => {
-      alive = false;
-      clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisible);
+      alive.current = false;
     };
   }, []);
+  usePoll(
+    async () => {
+      try {
+        const r = await fetch("/api/launches");
+        if (!r.ok) return; // keep last good — 429/5xx is a blip, not a truth
+        const data = await r.json();
+        const list = (Array.isArray(data) ? data : (data.launches ?? [])) as Launch[];
+        if (!alive.current) return;
+        setLaunches((prev) => (list.length === 0 && prev.length > 0 ? prev : list));
+      } catch {
+        /* keep the last good list */
+      } finally {
+        if (alive.current) setLoading(false);
+      }
+    },
+    { intervalMs: 45_000 },
+  );
 
   const launchAssetIds = useMemo(() => {
     return launches

@@ -21,7 +21,9 @@ export type LaunchesMeta = {
 
 export async function GET(request: NextRequest) {
   try {
-    const limited = await enforceRateLimit(request, "launches", 60);
+    // 240/min: the launch surfaces poll while visible (~1.3 req/min/tab), and
+    // this budget is per-IP — an office or CGNAT egress must not exhaust it.
+    const limited = await enforceRateLimit(request, "launches", 240);
     if (limited) return limited;
 
     const diagnostic = request.nextUrl.searchParams.get("diagnostic") === "1";

@@ -737,7 +737,11 @@ export class DexScreenerIndexer implements IndexerPort {
       return launches;
     } catch (e) {
       console.warn("[DexScreenerIndexer] fetchLaunches failed:", e);
-      return this.launchesCache?.launches ?? [];
+      // Stamp the FAILURE too: without this, a polling page on a degraded
+      // backend relaunched the multi-million-block on-chain scan on every
+      // cache miss, indefinitely. One attempt per cache window, success or not.
+      this.launchesCache = { at: Date.now(), launches: this.launchesCache?.launches ?? [] };
+      return this.launchesCache.launches;
     }
   }
 

@@ -201,21 +201,26 @@ async function creationTxHash(pair) {
 }
 
 async function insertLaunch(row) {
+  // first_seen_ms = NOW, honestly: these are catch-up writes, and the stamp
+  // puts them in the disclosed excludedCatchUp bucket (launchReceipts.ts)
+  // instead of masquerading as pre-receipts history. NEVER derive a stamp
+  // from the block time — that would fabricate a live-detection receipt.
+  const firstSeenMs = Date.now();
   if (dexPg) {
     await dexPg.query(
-      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount, first_seen_ms)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        ON CONFLICT (token) DO NOTHING`,
-      [row.token, row.deployer, row.pool, row.pair_token, row.factory, row.block, row.ts, row.tx_hash, "0"],
+      [row.token, row.deployer, row.pool, row.pair_token, row.factory, row.block, row.ts, row.tx_hash, "0", firstSeenMs],
     );
   } else {
     sqlite
       .prepare(
-        `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
-         VALUES (?,?,?,?,?,?,?,?,'0')
+        `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount, first_seen_ms)
+         VALUES (?,?,?,?,?,?,?,?,'0',?)
          ON CONFLICT(token) DO NOTHING`,
       )
-      .run(row.token, row.deployer, row.pool, row.pair_token, row.factory, row.block, row.ts, row.tx_hash);
+      .run(row.token, row.deployer, row.pool, row.pair_token, row.factory, row.block, row.ts, row.tx_hash, firstSeenMs);
   }
 }
 
