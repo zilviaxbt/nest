@@ -15,7 +15,15 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { EM_DASH, formatTimeAgo, formatUsdCompact } from "@/lib/format";
 import { shortenAddress } from "@/lib/explorer/format";
-import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
+import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
+import { useWallet } from "@/lib/wallet/context";
+import {
+  followWallet,
+  unfollowWallet,
+  useFollowedWallets,
+  type FollowRefusal,
+  type FollowState,
+} from "@/lib/follows/useFollowedWallets";
 import { useProfiles } from "@/lib/profile/use-profiles";
 import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
 import type { PublicProfile } from "@/lib/profile/types";
@@ -148,6 +156,97 @@ function CoverageCell({ total, priced }: { total: number; priced?: number }) {
   );
 }
 
+/**
+ * The row's follow control — one button, three real states plus unknown.
+ *
+ *   none/unknown → "Follow"   (click: authorize → reconcile → create)
+ *   followed     → "Following"; first click ARMS ("Unfollow?", 3s revert),
+ *                  second click deletes — the two-stage destructive pattern
+ *                  (owner ruling #2), because DELETE cascades fire history.
+ *   muted        → "Muted"    (click re-ENABLES the existing rule — a PATCH,
+ *                  never a second POST; the server has no unique constraint
+ *                  and a duplicate would double-fire forever)
+ *
+ * "unknown" (no session yet) still reads "Follow": the click path reconciles
+ * against the server before creating, so it can never mint a duplicate.
+ */
+function FollowCell({
+  state,
+  busy,
+  onFollow,
+  onUnfollow,
+}: {
+  state: FollowState;
+  busy: boolean;
+  onFollow: () => void;
+  onUnfollow: () => void;
+}) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), 3000);
+    return () => clearTimeout(t);
+  }, [armed]);
+
+  if (busy) {
+    return (
+      <span className="num inline-block rounded border border-border px-2 py-0.5 text-[10px] text-muted-foreground">
+        …
+      </span>
+    );
+  }
+  if (state === "followed") {
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          if (!armed) {
+            setArmed(true);
+            return;
+          }
+          setArmed(false);
+          onUnfollow();
+        }}
+        onBlur={() => setArmed(false)}
+        className={`num rounded border px-2 py-0.5 text-[10px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+          armed
+            ? "border-destructive bg-destructive/15 text-destructive"
+            : "border-border bg-muted/40 text-muted-foreground hover:border-destructive/60 hover:text-destructive"
+        }`}
+        title={
+          armed
+            ? "Click again to unfollow — this deletes the alert rule and its fire history"
+            : "Following — every trade fires an alert"
+        }
+      >
+        {armed ? "Unfollow?" : "Following"}
+      </button>
+    );
+  }
+  if (state === "muted") {
+    return (
+      <button
+        type="button"
+        onClick={onFollow}
+        className="num rounded border border-warning/50 bg-warning/10 px-2 py-0.5 text-[10px] font-semibold text-warning transition-colors hover:border-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        title="Muted — the rule exists but fires nothing, and missed trades are NOT replayed on unmute. Click to re-enable."
+      >
+        Muted
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={onFollow}
+      className="num rounded border border-primary/40 bg-primary/[0.08] px-2 py-0.5 text-[10px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      title="Alert me on every trade this wallet makes"
+    >
+      Follow
+    </button>
+  );
+}
+
 /* ── The board ───────────────────────────────────────────────────────── */
 
 export function TopTradersBoard() {
@@ -155,10 +254,53 @@ export function TopTradersBoard() {
   const [error, setError] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, DetailPayload | "loading" | "error">>({});
-  const [followWallet, setFollowWallet] = useState<string | null>(null);
   // Machines out-earn people by orders of magnitude, so an unfiltered board is
   // a bot ranking. Off by default; one click to inspect them.
   const [showAutomated, setShowAutomated] = useState(false);
+  // One-click follow (owner ruling 2026-08-24): the WALLET_TRADE rule IS the
+  // follow state, and the singleton hook is its one reader.
+  const { address, signMessage } = useWallet();
+  const follows = useFollowedWallets(address);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [followBusy, setFollowBusy] = useState<string | null>(null);
+  const [followErrors, setFollowErrors] = useState<Record<string, FollowRefusal>>({});
+
+  const onFollowClick = useCallback(
+    async (trader: string) => {
+      if (!address) {
+        setConnectOpen(true);
+        return;
+      }
+      setFollowBusy(trader);
+      setFollowErrors((e) => {
+        const { [trader]: _, ...rest } = e;
+        return rest;
+      });
+      try {
+        await followWallet(address, signMessage, trader);
+      } catch (refusal) {
+        setFollowErrors((e) => ({ ...e, [trader]: refusal as FollowRefusal }));
+      } finally {
+        setFollowBusy((b) => (b === trader ? null : b));
+      }
+    },
+    [address, signMessage],
+  );
+
+  const onUnfollowConfirm = useCallback(
+    async (trader: string) => {
+      if (!address) return;
+      setFollowBusy(trader);
+      try {
+        await unfollowWallet(address, trader);
+      } catch (refusal) {
+        setFollowErrors((e) => ({ ...e, [trader]: refusal as FollowRefusal }));
+      } finally {
+        setFollowBusy((b) => (b === trader ? null : b));
+      }
+    },
+    [address],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -209,7 +351,7 @@ export function TopTradersBoard() {
     [],
   );
 
-  const rows = payload?.rows ?? [];
+  const rows = useMemo(() => payload?.rows ?? [], [payload]);
   // Claimed identities for everyone on screen — one batched call, cached a
   // minute (the board itself only moves every ten).
   const traderAddresses = useMemo(() => rows.map((r) => r.trader), [rows]);
@@ -321,8 +463,14 @@ export function TopTradersBoard() {
                     isOpen={isOpen}
                     detail={detail}
                     profile={profileFor(row.trader) ?? null}
+                    followState={follows.stateFor(row.trader)}
+                    followBusy={followBusy === row.trader}
+                    followError={followErrors[row.trader]}
+                    followCount={follows.count}
+                    followCap={follows.cap}
                     onToggle={() => toggle(row.trader)}
-                    onFollow={() => setFollowWallet(row.trader)}
+                    onFollow={() => void onFollowClick(row.trader)}
+                    onUnfollow={() => void onUnfollowConfirm(row.trader)}
                   />
                 );
               })}
@@ -344,14 +492,9 @@ export function TopTradersBoard() {
         from the full-history archive.
       </p>
 
-      {/* Follow → the wallet-trade alert, wallet pre-filled. */}
-      <CreateAlertDialog
-        open={followWallet !== null}
-        onClose={() => setFollowWallet(null)}
-        poolName={null}
-        initialKind="wallet-trade"
-        initialWallet={followWallet ?? undefined}
-      />
+      {/* Following needs a connected wallet; the signature itself is popped by
+          followWallet only when no stored session exists. */}
+      <WalletConnectModal open={connectOpen} onClose={() => setConnectOpen(false)} />
     </section>
   );
 }
@@ -365,8 +508,14 @@ function TraderRowGroup({
   profile,
   isOpen,
   detail,
+  followState,
+  followBusy,
+  followError,
+  followCount,
+  followCap,
   onToggle,
   onFollow,
+  onUnfollow,
 }: {
   rank: number;
   row: BoardRow;
@@ -375,8 +524,14 @@ function TraderRowGroup({
   profile: PublicProfile | null;
   isOpen: boolean;
   detail: DetailPayload | "loading" | "error" | undefined;
+  followState: FollowState;
+  followBusy: boolean;
+  followError: FollowRefusal | undefined;
+  followCount: number;
+  followCap: number;
   onToggle: () => void;
   onFollow: () => void;
+  onUnfollow: () => void;
 }) {
   return (
     <>
@@ -435,16 +590,27 @@ function TraderRowGroup({
           {row.lastTs > 0 ? formatTimeAgo(row.lastTs * 1000, { suffix: false }) : EM_DASH}
         </td>
         <td className="px-2 py-0 text-right whitespace-nowrap">
-          <button
-            type="button"
-            onClick={onFollow}
-            className="num rounded border border-primary/40 bg-primary/[0.08] px-2 py-0.5 text-[10px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-            title="Alert me on every trade this wallet makes"
-          >
-            Follow
-          </button>
+          <FollowCell
+            state={followState}
+            busy={followBusy}
+            onFollow={onFollow}
+            onUnfollow={onUnfollow}
+          />
         </td>
       </tr>
+      {followError ? (
+        <tr>
+          <td colSpan={8} className="px-4 pb-1.5 pt-0 text-right">
+            {/* The refusal renders VERBATIM on the clicked row — a page-level
+                banner for row 31 of 50 is off-screen. The cap tally rides
+                beside the 409 so the reader sees why before retrying. */}
+            <span className="font-mono text-[10px] leading-snug text-destructive">
+              {followError.message}
+              {followError.atCap ? ` · ${followCount}/${followCap} alert slots used` : ""}
+            </span>
+          </td>
+        </tr>
+      ) : null}
       {isOpen ? (
         <tr>
           <td colSpan={8} className="bg-background/40 px-4 py-3">

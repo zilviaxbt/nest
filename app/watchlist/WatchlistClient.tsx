@@ -6,6 +6,7 @@ import {
   WatchlistBubbleList,
   WatchlistSortPills,
 } from "@/components/watchlist/WatchlistBubbleList";
+import { FollowedTradersSection } from "@/components/watchlist/FollowedTradersSection";
 import { ScreenerDataAge } from "@/components/home/ScreenerDataAge";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
@@ -23,6 +24,11 @@ export function WatchlistClient() {
 
   return (
     <div className="page-enter space-y-4">
+      {/* Followed traders lead: they are per-wallet truth (derived from the
+          WALLET_TRADE alert rules), while the starred pairs below are
+          per-browser convenience. */}
+      <FollowedTradersSection />
+
       {/* Watchlist is a DESK surface — panels stay translucent over the grid.
           No page title: the app header's breadcrumb already says DESK /
           FAVORITES. The trust chrome and the count ride the description
