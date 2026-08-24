@@ -2,7 +2,7 @@ import {
   DEX_LIVE_LAG_YIELD_BLOCKS,
   dexLiveLagBlocks,
 } from "../indexer/dexLivePriority";
-import { launchOutcomeStatus } from "./deployerScore";
+import { applyCollapseLatch, launchOutcomeStatus } from "./deployerScore";
 import type {
   IChainClient,
   ILifecycle,
@@ -28,6 +28,13 @@ import type { LaunchOutcome } from "../types";
 const TICK_MS = 120_000;
 const KICK_MS = 60_000;
 const BATCH = 100;
+/**
+ * Refresh capacity reserved out of every batch even while the backfill has
+ * missing rows queued — otherwise the ~day-long first pass (and any future
+ * re-index) starves refreshes entirely and young rows sit unjudged past
+ * maturity while their deployers' chips claim full coverage.
+ */
+const RESERVED_FOR_REFRESH = 20;
 const YIELD_ABOVE_BLOCKS = DEX_LIVE_LAG_YIELD_BLOCKS * 3;
 
 export class LaunchOutcomeJob implements ILifecycle {
@@ -69,11 +76,8 @@ export class LaunchOutcomeJob implements ILifecycle {
         }
       }
       const nowSec = Math.floor(Date.now() / 1000);
-      const missing = await this.repos.launchOutcomes.listMissing(BATCH);
-      const due =
-        missing.length < BATCH
-          ? await this.repos.launchOutcomes.listRefreshDue(nowSec, BATCH - missing.length)
-          : [];
+      const missing = await this.repos.launchOutcomes.listMissing(BATCH - RESERVED_FOR_REFRESH);
+      const due = await this.repos.launchOutcomes.listRefreshDue(nowSec, BATCH - missing.length);
       if (missing.length === 0 && due.length === 0) return;
 
       const outcomes: LaunchOutcome[] = [];
@@ -82,7 +86,7 @@ export class LaunchOutcomeJob implements ILifecycle {
       }
       for (const prior of due) {
         outcomes.push(
-          await this.compute(prior.token, prior.deployer, prior.pool ?? "", prior.launchedTs, nowSec, prior.peakPrice),
+          await this.compute(prior.token, prior.deployer, prior.pool ?? "", prior.launchedTs, nowSec, prior),
         );
       }
       await this.repos.launchOutcomes.upsertMany(outcomes);
@@ -100,10 +104,18 @@ export class LaunchOutcomeJob implements ILifecycle {
   }
 
   /**
-   * One launch's outcome. `priorPeak` carries the stored peak on refreshes so
-   * the candle scan can stay bounded to the recent window: the all-time peak
-   * is max(stored peak, recent window's high) — the full-history scan happens
-   * exactly once per token.
+   * One launch's outcome. `prior` carries the stored row on refreshes so the
+   * candle scan can stay bounded: the all-time peak is max(stored peak, scan
+   * window's high) and the full-history scan happens exactly once per token.
+   * Three refresh rules keep a judged record from quietly rotting:
+   * - the scan window is anchored at the PRIOR compute (with the 8-day floor
+   *   as a minimum), so a refresh that slips late — job downtime, lag-gate
+   *   stand-downs, the box's hypervisor reboots — never leaves an unscanned
+   *   gap whose peak (and therefore collapse) would be missed forever;
+   * - a token with no candles in the window keeps its stored last price and
+   *   last-trade time instead of "forgetting" them into nulls;
+   * - a stored collapse stays collapsed unless the token has actually traded
+   *   since it was recorded (applyCollapseLatch).
    */
   private async compute(
     token: string,
@@ -111,20 +123,28 @@ export class LaunchOutcomeJob implements ILifecycle {
     pool: string,
     launchedTs: number,
     nowSec: number,
-    priorPeak: number | null = null,
+    prior: {
+      peakPrice: number | null;
+      lastPrice: number | null;
+      lastTradeTs: number | null;
+      status: LaunchOutcome["status"];
+      computedTs: number;
+    } | null = null,
   ): Promise<LaunchOutcome> {
     const poolAddr = pool ? pool.toLowerCase() : null;
-    let lastTradeTs: number | null = null;
-    let peak: number | null = priorPeak;
-    let last: number | null = null;
+    let lastTradeTs: number | null = prior?.lastTradeTs ?? null;
+    let peak: number | null = prior?.peakPrice ?? null;
+    let last: number | null = prior?.lastPrice ?? null;
 
     if (poolAddr) {
       const pair = await this.repos.pairs.get(poolAddr);
-      if (pair) lastTradeTs = pair.lastTs || null;
+      if (pair?.lastTs) lastTradeTs = pair.lastTs;
 
       // Coarse candles only — 1d survives retention forever; 1h covers a
-      // young token. Refreshes scan just the window since the last compute.
-      const from = priorPeak != null ? nowSec - 8 * 86_400 : launchedTs;
+      // young token.
+      const from = prior
+        ? Math.min(nowSec - 8 * 86_400, prior.computedTs - 3_600)
+        : launchedTs;
       let candles = await this.repos.candles.list(poolAddr, 86_400, from, nowSec);
       if (candles.length < 2 && nowSec - launchedTs < 3 * 86_400) {
         candles = await this.repos.candles.list(poolAddr, 3_600, from, nowSec);
@@ -149,6 +169,7 @@ export class LaunchOutcomeJob implements ILifecycle {
         ? Math.min(100, Math.max(0, (1 - last / peak) * 100))
         : null;
 
+    const computed = launchOutcomeStatus({ nowSec, launchedTs, drawdownPct, lastTradeTs, liquidityUsd });
     return {
       token: token.toLowerCase(),
       deployer: deployer.toLowerCase(),
@@ -159,7 +180,12 @@ export class LaunchOutcomeJob implements ILifecycle {
       drawdownPct,
       lastTradeTs,
       liquidityUsd,
-      status: launchOutcomeStatus({ nowSec, launchedTs, drawdownPct, lastTradeTs, liquidityUsd }),
+      status: applyCollapseLatch({
+        priorStatus: prior?.status ?? null,
+        computed,
+        priorLastTradeTs: prior?.lastTradeTs ?? null,
+        lastTradeTs,
+      }),
       computedTs: nowSec,
     };
   }

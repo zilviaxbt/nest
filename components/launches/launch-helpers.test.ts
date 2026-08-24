@@ -69,6 +69,15 @@ describe("deployerChip", () => {
     expect(chip).toMatchObject({ label: "0/1 collapsed", tone: "muted" });
   });
 
+  it("a diverged aggregation (totalPrior 0 WITH judged counts) shows the collapse, never '1st launch'", () => {
+    // Reachable when the outcomes and launches tables disagree on a deployer:
+    // the summary keys off outcomes, the population off launches.
+    const chip = deployerChip(
+      hist({ tier: "mixed", launches: 1, active: 0, inactive: 0, collapsed: 1, totalPrior: 0, rawPrior: 0 }),
+    );
+    expect(chip).toMatchObject({ label: "1/1 collapsed", tone: "muted" });
+  });
+
   it("all-young siblings read 'too new', never '1st launch' and never established", () => {
     const chip = deployerChip(
       hist({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0, totalPrior: 0, rawPrior: 9 }),

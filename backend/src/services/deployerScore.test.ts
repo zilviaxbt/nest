@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  applyCollapseLatch,
   DEPLOYER_SCORE_CRITERIA,
   deployerTier,
   launchOutcomeStatus,
@@ -63,6 +64,46 @@ describe("launchOutcomeStatus — named for what the chain shows", () => {
     // Launched this morning, 99% down, liquidity pulled: collapsed, not young.
     expect(
       launchOutcomeStatus({ nowSec: NOW, launchedTs: NOW - 8 * 3_600, drawdownPct: 99, lastTradeTs: NOW - 3_600, liquidityUsd: 3 }),
+    ).toBe("collapsed");
+  });
+});
+
+describe("applyCollapseLatch — a collapse only heals through new on-chain life", () => {
+  it("holds the collapse when a refresh recomputes softer WITHOUT fresh trades", () => {
+    // The laundering path: dead token's candles aged out of the scan window,
+    // recompute says 'inactive' (or even 'active') off null price data.
+    for (const computed of ["inactive", "active", "young"] as const) {
+      expect(
+        applyCollapseLatch({
+          priorStatus: "collapsed", computed,
+          priorLastTradeTs: NOW - 20 * day, lastTradeTs: NOW - 20 * day,
+        }),
+      ).toBe("collapsed");
+    }
+    // No trade data at all on either side: still latched.
+    expect(
+      applyCollapseLatch({ priorStatus: "collapsed", computed: "inactive", priorLastTradeTs: NOW - 20 * day, lastTradeTs: null }),
+    ).toBe("collapsed");
+  });
+
+  it("releases only when the token has traded since the collapse was recorded", () => {
+    expect(
+      applyCollapseLatch({
+        priorStatus: "collapsed", computed: "active",
+        priorLastTradeTs: NOW - 20 * day, lastTradeTs: NOW - 60,
+      }),
+    ).toBe("active");
+  });
+
+  it("never interferes with non-collapsed priors or a recomputed collapse", () => {
+    expect(
+      applyCollapseLatch({ priorStatus: "active", computed: "inactive", priorLastTradeTs: NOW - day, lastTradeTs: NOW - day }),
+    ).toBe("inactive");
+    expect(
+      applyCollapseLatch({ priorStatus: null, computed: "young", priorLastTradeTs: null, lastTradeTs: NOW }),
+    ).toBe("young");
+    expect(
+      applyCollapseLatch({ priorStatus: "collapsed", computed: "collapsed", priorLastTradeTs: NOW - 20 * day, lastTradeTs: NOW - 20 * day }),
     ).toBe("collapsed");
   });
 });

@@ -199,7 +199,12 @@ export const DEPLOYER_CHIP_CRITERIA =
 export function deployerChip(h: DeployerHistory | null): { label: string; tone: "muted" | "positive" | "heat"; title: string } | null {
   if (!h) return null;
   const covered = h.totalPrior != null && h.launches >= h.totalPrior;
-  if (covered && h.totalPrior === 0) {
+  // The empty-record faces additionally require launches === 0: a diverged
+  // aggregation can hand us totalPrior 0 WITH judged counts (the summary and
+  // population reads key off different tables), and that shape must fall
+  // through to the counts face — "1st launch" while collapses ride in the
+  // same object is the one lie this function exists to prevent.
+  if (covered && h.totalPrior === 0 && h.launches === 0) {
     if (!h.rawPrior) {
       return {
         label: "1st launch",

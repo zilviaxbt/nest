@@ -54,6 +54,28 @@ export function launchOutcomeStatus(input: {
   return "active";
 }
 
+/**
+ * A collapse can only heal through new on-chain life. Refreshes rebuild the
+ * last price from a bounded candle window, and a token dead longer than that
+ * window has no candles left — the naive recompute would return a null
+ * drawdown and quietly launder 'collapsed' into 'inactive' (or 'active'),
+ * erasing a rug from its deployer's record. So a previously-collapsed row
+ * keeps its collapse unless the token has actually traded since the collapse
+ * was recorded; only fresh trades earn a re-judgement.
+ */
+export function applyCollapseLatch(input: {
+  priorStatus: LaunchOutcomeStatus | null;
+  computed: LaunchOutcomeStatus;
+  priorLastTradeTs: number | null;
+  lastTradeTs: number | null;
+}): LaunchOutcomeStatus {
+  if (input.priorStatus !== "collapsed" || input.computed === "collapsed") return input.computed;
+  const freshLife =
+    input.lastTradeTs != null &&
+    (input.priorLastTradeTs == null || input.lastTradeTs > input.priorLastTradeTs);
+  return freshLife ? input.computed : "collapsed";
+}
+
 export type DeployerTier = "first-launch" | "established" | "mixed" | "high-risk";
 
 export interface DeployerSummary {
