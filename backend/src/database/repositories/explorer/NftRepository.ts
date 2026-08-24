@@ -334,7 +334,7 @@ export class NftRepository {
       SELECT * FROM nft_tokens
       WHERE token_uri IS NOT NULL AND image_url IS NULL
         AND (image_checked_ts IS NULL OR image_checked_ts < @staleBefore)
-      ORDER BY image_checked_ts ASC NULLS FIRST
+      ORDER BY image_checked_ts ASC NULLS FIRST, last_ts DESC
       LIMIT @limit
     `);
     this.setImageStmt = db.prepare(`

@@ -1055,7 +1055,7 @@ class PgNftRepository {
       `SELECT * FROM nft_tokens
         WHERE token_uri IS NOT NULL AND image_url IS NULL
           AND (image_checked_ts IS NULL OR image_checked_ts < $1)
-        ORDER BY image_checked_ts ASC NULLS FIRST
+        ORDER BY image_checked_ts ASC NULLS FIRST, last_ts DESC
         LIMIT $2`,
       [nowSec - retrySec, Math.max(1, Math.min(200, limit))],
     );
