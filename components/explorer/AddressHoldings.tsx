@@ -80,7 +80,12 @@ export function AddressHoldings({ data }: { data: AddressTokensResponse }) {
                       <CopyAckButton variant="quiet" value={t.tokenAddress} label="Copy token address" />
                     </span>
                   </td>
-                  <td className="num px-2 py-0 text-right whitespace-nowrap">{formatAmount(t.balance, t.decimals)}</td>
+                  {/* Full 8-decimal precision: a holdings row is a statement of
+                      record, and truncating it below what other explorers show
+                      made our own number look wrong (owner-reported). */}
+                  <td className="num px-2 py-0 text-right whitespace-nowrap" title={formatAmount(t.balance, t.decimals, 18)}>
+                    {formatAmount(t.balance, t.decimals, 8)}
+                  </td>
                   {anyPriced && (
                     <td className="num px-2 py-0 text-right text-muted-foreground whitespace-nowrap">{formatUsdPrice(t.priceUsd)}</td>
                   )}

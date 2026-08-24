@@ -178,3 +178,25 @@ describe("computeUsdValues", () => {
     expect(usdOut).toBeUndefined();
   });
 });
+
+describe("computeMaxAmount floors — MAX may never exceed the balance", () => {
+  it("floors the 8th decimal instead of rounding up past the balance", () => {
+    // The owner-reported shape: a balance whose 9th decimal would round UP.
+    const balance = 19607.650146335;
+    const max = computeMaxAmount(balance, false);
+    expect(max).toBe("19607.65014633");
+    expect(Number(max)).toBeLessThanOrEqual(balance);
+  });
+
+  it("MAX output always passes the sufficiency check that gates the button", () => {
+    for (const balance of [19607.650146335, 0.000000019, 1.999999995, 123.456789004999]) {
+      const max = Number(computeMaxAmount(balance, false));
+      expect(max).toBeLessThanOrEqual(balance);
+    }
+  });
+
+  it("native reserve still applies before flooring", () => {
+    const max = Number(computeMaxAmount(1.0, true));
+    expect(max).toBeLessThanOrEqual(1.0 - 0.0005);
+  });
+});

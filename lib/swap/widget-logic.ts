@@ -81,8 +81,14 @@ export function computeMaxAmount(
   if (!Number.isFinite(balance) || balance <= 0) return "0";
   const spendable = isNative ? balance - reserve : balance;
   if (spendable <= 0) return "0";
-  // Trim to a reasonable precision without floating artifacts in display.
-  return trimTrailingZeros(spendable.toFixed(8));
+  // FLOOR to 8 decimals — never round. toFixed rounds to nearest, and when
+  // the 9th decimal rounded UP, MAX filled an amount a hair above the real
+  // balance and the (correct) sufficiency check rejected the user's own MAX
+  // button with "Insufficient balance" (owner-reported, 2026-08-24). Flooring
+  // may leave dust below 1e-8 unspent; it can never overshoot.
+  const floored = Math.floor(spendable * 1e8) / 1e8;
+  if (floored <= 0) return "0";
+  return trimTrailingZeros(floored.toFixed(8));
 }
 
 function trimTrailingZeros(s: string): string {
