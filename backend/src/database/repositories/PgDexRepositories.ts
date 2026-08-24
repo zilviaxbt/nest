@@ -1913,17 +1913,26 @@ class PgTraderPnlRepository {
     tradeCount: number;
     pricedTradeCount: number;
     tokenCount: number;
+    winTokens: number;
+    lossTokens: number;
+    firstTs: number;
+    lastTs: number;
   }> {
     // PK is (trader, token), so this rides the primary key prefix.
     const { rows } = await this.exec.query<{
       realized_pnl: string; volume_usd: string; trade_count: string;
       priced_trade_count: string; token_count: string;
+      win_tokens: string; loss_tokens: string; first_ts: string; last_ts: string;
     }>(
       `SELECT COALESCE(SUM(realized_pnl),0)::text        AS realized_pnl,
               COALESCE(SUM(bought_usd + sold_usd),0)::text AS volume_usd,
               COALESCE(SUM(trade_count),0)::text          AS trade_count,
               COALESCE(SUM(priced_trade_count),0)::text   AS priced_trade_count,
-              COUNT(*)::text                              AS token_count
+              COUNT(*)::text                              AS token_count,
+              COUNT(*) FILTER (WHERE realized_pnl > 0)::text AS win_tokens,
+              COUNT(*) FILTER (WHERE realized_pnl < 0)::text AS loss_tokens,
+              COALESCE(MIN(first_ts),0)::text             AS first_ts,
+              COALESCE(MAX(last_ts),0)::text              AS last_ts
          FROM trader_pnl WHERE trader = $1`,
       [trader.toLowerCase()],
     );
@@ -1934,6 +1943,10 @@ class PgTraderPnlRepository {
       tradeCount: Number(r?.trade_count ?? 0),
       pricedTradeCount: Number(r?.priced_trade_count ?? 0),
       tokenCount: Number(r?.token_count ?? 0),
+      winTokens: Number(r?.win_tokens ?? 0),
+      lossTokens: Number(r?.loss_tokens ?? 0),
+      firstTs: Number(r?.first_ts ?? 0),
+      lastTs: Number(r?.last_ts ?? 0),
     };
   }
 

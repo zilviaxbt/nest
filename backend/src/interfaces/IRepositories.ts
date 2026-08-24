@@ -563,6 +563,10 @@ export interface ITraderPnlRepository {
     tradeCount: number;
     pricedTradeCount: number;
     tokenCount: number;
+    winTokens: number;
+    lossTokens: number;
+    firstTs: number;
+    lastTs: number;
   }>;
   /**
    * Recompute the global board from trader_pnl into trader_leaderboard in

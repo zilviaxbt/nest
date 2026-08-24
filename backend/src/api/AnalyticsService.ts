@@ -1594,6 +1594,12 @@ export class AnalyticsService {
       tradeCount: number;
       pricedTradeCount: number;
       tokenCount: number;
+      /** Tokens closed in profit / loss — the share card's "Tokens up". */
+      winTokens: number;
+      lossTokens: number;
+      /** Lifetime span (unix s) — "trading here since …". */
+      firstTs: number;
+      lastTs: number;
     };
     tokens: Array<{
       token: string;

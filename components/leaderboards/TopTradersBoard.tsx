@@ -549,10 +549,11 @@ function TraderRowGroup({
         <td className="num px-2 py-0 text-muted-foreground/50">{rank}</td>
         <td className="px-2 py-0 whitespace-nowrap">
           <span className="flex items-center gap-1.5">
-            {/* A claimed wallet leads with who it is; the same link either way,
-                so an unclaimed trader loses nothing. */}
+            {/* A claimed wallet leads with who it is. The name goes to the
+                trader's SHARE CARD (mandate #3) — the page built to be posted;
+                the raw-explorer view stays one hop away inside it. */}
             <Link
-              href={`/explorer/address/${row.trader}`}
+              href={`/trader/${row.trader}`}
               className="flex min-w-0 items-center gap-1.5 text-foreground transition-colors hover:text-primary"
               title={profile ? `${profile.displayName} · ${row.trader}` : row.trader}
             >
@@ -726,12 +727,20 @@ function TraderDetail({ detail, trader }: { detail: DetailPayload; trader: strin
             ))}
           </ul>
         )}
-        <Link
-          href={`/explorer/address/${trader}`}
-          className="mt-2 inline-block text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-        >
-          Full history →
-        </Link>
+        <span className="mt-2 flex items-center gap-4">
+          <Link
+            href={`/trader/${trader}`}
+            className="inline-block text-[11px] text-primary/90 transition-colors hover:text-primary"
+          >
+            Share card →
+          </Link>
+          <Link
+            href={`/explorer/address/${trader}`}
+            className="inline-block text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+          >
+            Full history →
+          </Link>
+        </span>
       </div>
     </div>
   );

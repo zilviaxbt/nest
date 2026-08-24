@@ -94,7 +94,11 @@ export class TraderPnlRepository {
              COALESCE(SUM(bought_usd + sold_usd),0) AS volume_usd,
              COALESCE(SUM(trade_count),0) AS trade_count,
              COALESCE(SUM(priced_trade_count),0) AS priced_trade_count,
-             COUNT(*) AS token_count
+             COUNT(*) AS token_count,
+             SUM(CASE WHEN realized_pnl > 0 THEN 1 ELSE 0 END) AS win_tokens,
+             SUM(CASE WHEN realized_pnl < 0 THEN 1 ELSE 0 END) AS loss_tokens,
+             COALESCE(MIN(first_ts),0) AS first_ts,
+             COALESCE(MAX(last_ts),0) AS last_ts
         FROM trader_pnl WHERE trader = ?
     `);
     this.upsertManyTx = db.transaction((rows: TraderPnlRow[]) => {
@@ -163,10 +167,16 @@ export class TraderPnlRepository {
     tradeCount: number;
     pricedTradeCount: number;
     tokenCount: number;
+    winTokens: number;
+    lossTokens: number;
+    firstTs: number;
+    lastTs: number;
   } {
     const r = this.totalsStmt.get(trader.toLowerCase()) as {
       realized_pnl: number | null; volume_usd: number | null; trade_count: number | null;
       priced_trade_count: number | null; token_count: number | null;
+      win_tokens: number | null; loss_tokens: number | null;
+      first_ts: number | null; last_ts: number | null;
     };
     return {
       realizedPnl: r?.realized_pnl ?? 0,
@@ -174,6 +184,10 @@ export class TraderPnlRepository {
       tradeCount: r?.trade_count ?? 0,
       pricedTradeCount: r?.priced_trade_count ?? 0,
       tokenCount: r?.token_count ?? 0,
+      winTokens: r?.win_tokens ?? 0,
+      lossTokens: r?.loss_tokens ?? 0,
+      firstTs: r?.first_ts ?? 0,
+      lastTs: r?.last_ts ?? 0,
     };
   }
 
