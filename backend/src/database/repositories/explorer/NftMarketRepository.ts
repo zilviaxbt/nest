@@ -125,6 +125,7 @@ interface CollectionRow {
   first_sale_ts: number | null;
   last_activity_ts: number | null;
   updated_ts: number;
+  cover_image?: string | null;
 }
 
 function toCollection(r: CollectionRow): StoredNftCollection {
@@ -138,6 +139,7 @@ function toCollection(r: CollectionRow): StoredNftCollection {
     firstSaleTs: r.first_sale_ts,
     lastActivityTs: r.last_activity_ts,
     updatedTs: r.updated_ts,
+    coverImage: r.cover_image ?? null,
   };
 }
 
@@ -632,6 +634,31 @@ export class NftMarketRepository {
     ).map((r) => ({ venue: r.venue, count: r.c }));
   }
 
+  /** First sane token image becomes the cover; never overwrites one. */
+  public setCollectionCoverIfEmpty(contract: string, url: string): void {
+    this.db
+      .prepare(`UPDATE nft_collections SET cover_image = ? WHERE contract = ? AND cover_image IS NULL`)
+      .run(url, contract.toLowerCase());
+  }
+
+  /** Display images for a page of tokens in one read, keyed by tokenId. */
+  public imagesFor(contract: string, tokenIds: string[]): Map<string, string> {
+    if (tokenIds.length === 0) return new Map();
+    const out = new Map<string, string>();
+    for (let i = 0; i < tokenIds.length; i += IN_CHUNK) {
+      const chunk = tokenIds.slice(i, i + IN_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(
+          `SELECT token_id, image_url FROM nft_tokens
+            WHERE contract = ? AND token_id IN (${placeholders}) AND image_url IS NOT NULL`,
+        )
+        .all(contract.toLowerCase(), ...chunk) as Array<{ token_id: string; image_url: string }>;
+      for (const r of rows) out.set(r.token_id, r.image_url);
+    }
+    return out;
+  }
+
   public statsForContract(contract: string): NftCollectionWindowStats[] {
     return (
       this.statsForContractStmt.all({ contract: contract.toLowerCase() }) as StatsRow[]
@@ -654,7 +681,7 @@ export class NftMarketRepository {
                s.median_native, s.floor_native, s.floor_source, s.holders, s.top10_share,
                s.wash_score, s.wash_reasons, s.computed_ts,
                c.contract AS c_contract, c.name, c.symbol, c.standard, c.holder_count,
-               c.lifetime_sales, c.first_sale_ts, c.last_activity_ts, c.updated_ts
+               c.lifetime_sales, c.first_sale_ts, c.last_activity_ts, c.updated_ts, c.cover_image
         FROM nft_collection_stats s
         JOIN nft_collections c ON c.contract = s.contract
         WHERE s.window_sec = @windowSec AND c.lifetime_sales >= @minSales
@@ -695,6 +722,7 @@ export class NftMarketRepository {
         first_sale_ts: r.first_sale_ts as number | null,
         last_activity_ts: r.last_activity_ts as number | null,
         updated_ts: r.updated_ts as number,
+        cover_image: (r.cover_image as string | null) ?? null,
       }),
     }));
   }

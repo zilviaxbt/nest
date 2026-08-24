@@ -185,6 +185,8 @@ export class NftStatsJob implements ILifecycle {
       firstSaleTs: firstSale?.ts ?? null,
       lastActivityTs: latest?.ts ?? null,
       updatedTs: now,
+      // The image job owns the cover; the upsert never writes this column.
+      coverImage: null,
     });
   }
 

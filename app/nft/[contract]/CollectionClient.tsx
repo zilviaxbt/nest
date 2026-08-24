@@ -26,6 +26,7 @@ import {
   WASH_SCORE_THRESHOLD,
 } from "@/lib/nft/leaderboard";
 import {
+  displayImageUrl,
   parseTapePage,
   shortAddr,
   UNATTRIBUTED_EXPLAINER,
@@ -114,7 +115,8 @@ export function CollectionClient({
     <div data-surface="solid" className="page-enter space-y-4">
       {/* ── Header ── */}
       <section className="space-y-1">
-        <div className="flex flex-wrap items-baseline gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <CoverThumb url={displayImageUrl(detail.coverImage)} name={name} />
           <h1 className="terminal-title text-foreground">{name}</h1>
           {detail.symbol && <span className="num text-[11px] text-muted-foreground/70">{detail.symbol}</span>}
           {detail.standard && (
@@ -297,10 +299,15 @@ export function CollectionClient({
                       {formatTimeAgo(s.ts * 1000, { minUnit: "s", invalid: EM_DASH })}
                     </td>
                     <td className="num whitespace-nowrap px-2 text-foreground/90">
-                      {s.tokenId ? `#${s.tokenId.length > 12 ? s.tokenId.slice(0, 10) + "…" : s.tokenId}` : EM_DASH}
-                      {s.amount != null && Number(s.amount) > 1 ? (
-                        <span className="text-muted-foreground/60"> ×{s.amount}</span>
-                      ) : null}
+                      <span className="inline-flex items-center gap-1.5">
+                        <TapeThumb url={displayImageUrl(s.image)} />
+                        <span>
+                          {s.tokenId ? `#${s.tokenId.length > 12 ? s.tokenId.slice(0, 10) + "…" : s.tokenId}` : EM_DASH}
+                          {s.amount != null && Number(s.amount) > 1 ? (
+                            <span className="text-muted-foreground/60"> ×{s.amount}</span>
+                          ) : null}
+                        </span>
+                      </span>
                     </td>
                     <td className="num whitespace-nowrap px-2 text-right text-foreground">
                       {formatNativeAmount(s.priceNative) != null
@@ -350,6 +357,45 @@ export function CollectionClient({
         )}
       </section>
     </div>
+  );
+}
+
+/** Header cover — image or nothing; a missing cover claims no space. */
+function CoverThumb({ url, name }: { url: string | null; name: string }) {
+  const [err, setErr] = useState(false);
+  if (!url || err) return null;
+  // Plain <img>: external gateway hosts, lazy, no referrer leaked.
+  // eslint-disable-next-line @next/next/no-img-element
+  return (
+    <img
+      src={url}
+      alt={name}
+      width={28}
+      height={28}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      className="h-7 w-7 shrink-0 rounded object-cover"
+      onError={() => setErr(true)}
+    />
+  );
+}
+
+/** Tape row thumbnail — image or nothing; the numbers never wait on it. */
+function TapeThumb({ url }: { url: string | null }) {
+  const [err, setErr] = useState(false);
+  if (!url || err) return null;
+  // eslint-disable-next-line @next/next/no-img-element
+  return (
+    <img
+      src={url}
+      alt=""
+      width={20}
+      height={20}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      className="h-5 w-5 shrink-0 rounded object-cover"
+      onError={() => setErr(true)}
+    />
   );
 }
 

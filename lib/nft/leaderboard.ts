@@ -135,6 +135,10 @@ function flattenWireRow(item: unknown): unknown {
   if (out.holders === undefined && obj.holderCount !== undefined) {
     out.holders = obj.holderCount;
   }
+  // Collection cover (image job) rides as coverImage → the row's imageUrl.
+  if (out.imageUrl === undefined && obj.coverImage !== undefined) {
+    out.imageUrl = obj.coverImage;
+  }
   return out;
 }
 

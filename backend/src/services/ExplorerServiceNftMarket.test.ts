@@ -23,6 +23,7 @@ function collection(over: Partial<StoredNftCollection> & { contract: string }): 
     firstSaleTs: 1,
     lastActivityTs: 2,
     updatedTs: 3,
+    coverImage: null,
     ...over,
   };
 }

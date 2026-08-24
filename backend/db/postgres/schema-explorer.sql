@@ -461,4 +461,12 @@ CREATE INDEX IF NOT EXISTS idx_nft_tba_token ON nft_tba_accounts(token_contract,
 -- metadata work — the existing token_uri/image_url columns stay authoritative
 -- for display until then).
 ALTER TABLE nft_tokens ADD COLUMN IF NOT EXISTS metadata JSONB;
+-- Image-fetch attempt stamp (NftImageJob) — separate from metadata_fetched_ts
+-- (the tokenURI eth_call stamp) so the JSON fetch has its own retry window.
+ALTER TABLE nft_tokens ADD COLUMN IF NOT EXISTS image_checked_ts BIGINT;
+-- Collection cover: the first sane token image the job sees (display only).
+ALTER TABLE nft_collections ADD COLUMN IF NOT EXISTS cover_image TEXT;
+-- The image job's work queue: uri'd tokens without an image, oldest attempt first.
+CREATE INDEX IF NOT EXISTS idx_nft_tokens_image_pending
+  ON nft_tokens(image_checked_ts) WHERE token_uri IS NOT NULL AND image_url IS NULL;
 

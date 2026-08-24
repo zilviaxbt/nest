@@ -1048,6 +1048,29 @@ class PgNftRepository {
       [contract.toLowerCase(), tokenId, tokenUri, imageUrl, fetchedTs],
     );
   }
+
+  /** NftImageJob work queue: uri'd, imageless, attempt stale (or never tried). */
+  public async listImagePending(nowSec: number, retrySec: number, limit: number): Promise<StoredNftToken[]> {
+    const { rows } = await this.exec.query<NftTokenRow>(
+      `SELECT * FROM nft_tokens
+        WHERE token_uri IS NOT NULL AND image_url IS NULL
+          AND (image_checked_ts IS NULL OR image_checked_ts < $1)
+        ORDER BY image_checked_ts ASC NULLS FIRST
+        LIMIT $2`,
+      [nowSec - retrySec, Math.max(1, Math.min(200, limit))],
+    );
+    return rows.map(toNftToken);
+  }
+
+  /** Store a fetched image (or stamp a failed attempt with imageUrl null). */
+  public async setImage(contract: string, tokenId: string, imageUrl: string | null, checkedTs: number): Promise<void> {
+    await this.exec.query(
+      `UPDATE nft_tokens SET image_url = COALESCE($3, image_url), image_checked_ts = $4
+        WHERE contract=$1 AND token_id=$2`,
+      [contract.toLowerCase(), tokenId, imageUrl, checkedTs],
+    );
+  }
+
   public async collectionStats(contract: string): Promise<NftCollectionStats> {
     const c = contract.toLowerCase();
     // Burn addresses never count as holders; burned tokens still count as tokens.
@@ -1847,6 +1870,7 @@ interface NftCollectionPgRow {
   first_sale_ts: number | null;
   last_activity_ts: number | null;
   updated_ts: number;
+  cover_image?: string | null;
 }
 function toNftCollection(r: NftCollectionPgRow): StoredNftCollection {
   return {
@@ -1859,6 +1883,7 @@ function toNftCollection(r: NftCollectionPgRow): StoredNftCollection {
     firstSaleTs: r.first_sale_ts == null ? null : Number(r.first_sale_ts),
     lastActivityTs: r.last_activity_ts == null ? null : Number(r.last_activity_ts),
     updatedTs: Number(r.updated_ts),
+    coverImage: r.cover_image ?? null,
   };
 }
 
@@ -2204,6 +2229,26 @@ class PgNftMarketRepository {
     return rows.map((r) => r.contract);
   }
 
+  /** First sane token image becomes the cover; never overwrites one. */
+  public async setCollectionCoverIfEmpty(contract: string, url: string): Promise<void> {
+    await this.exec.query(
+      `UPDATE nft_collections SET cover_image = $2
+        WHERE contract = $1 AND cover_image IS NULL`,
+      [contract.toLowerCase(), url],
+    );
+  }
+
+  /** Display images for a page of tokens in one read, keyed by tokenId. */
+  public async imagesFor(contract: string, tokenIds: string[]): Promise<Map<string, string>> {
+    if (tokenIds.length === 0) return new Map();
+    const { rows } = await this.exec.query<{ token_id: string; image_url: string }>(
+      `SELECT token_id, image_url FROM nft_tokens
+        WHERE contract = $1 AND token_id = ANY($2::text[]) AND image_url IS NOT NULL`,
+      [contract.toLowerCase(), tokenIds],
+    );
+    return new Map(rows.map((r) => [r.token_id, r.image_url]));
+  }
+
   public async venuesSeen(contract: string): Promise<NftVenueCount[]> {
     const { rows } = await this.exec.query<{ venue: string; c: number }>(
       `SELECT venue, COUNT(*) AS c FROM nft_sales
@@ -2234,7 +2279,7 @@ class PgNftMarketRepository {
               s.median_native, s.floor_native, s.floor_source, s.holders, s.top10_share,
               s.wash_score, s.wash_reasons, s.computed_ts,
               c.contract AS c_contract, c.name, c.symbol, c.standard, c.holder_count,
-              c.lifetime_sales, c.first_sale_ts, c.last_activity_ts, c.updated_ts
+              c.lifetime_sales, c.first_sale_ts, c.last_activity_ts, c.updated_ts, c.cover_image
        FROM nft_collection_stats s
        JOIN nft_collections c ON c.contract = s.contract
        WHERE s.window_sec = $1 AND c.lifetime_sales >= $2
@@ -2271,6 +2316,7 @@ class PgNftMarketRepository {
         first_sale_ts: r.first_sale_ts as number | null,
         last_activity_ts: r.last_activity_ts as number | null,
         updated_ts: r.updated_ts as number,
+        cover_image: (r.cover_image as string | null) ?? null,
       }),
     }));
   }

@@ -256,6 +256,8 @@ export class NftRepository {
   private readonly countByOwnerStmt: Statement;
   private readonly getTokenStmt: Statement;
   private readonly setMetadataStmt: Statement;
+  private readonly listImagePendingStmt: Statement;
+  private readonly setImageStmt: Statement;
   private readonly holderCountStmt: Statement;
   private readonly tokenCountStmt: Statement;
   private readonly transferCountStmt: Statement;
@@ -325,6 +327,19 @@ export class NftRepository {
     this.setMetadataStmt = db.prepare(`
       UPDATE nft_tokens
       SET token_uri = @tokenUri, image_url = @imageUrl, metadata_fetched_ts = @fetchedTs
+      WHERE contract = @contract AND token_id = @tokenId
+    `);
+    // NftImageJob queue + writes: uri'd, imageless, attempt stale/never.
+    this.listImagePendingStmt = db.prepare(`
+      SELECT * FROM nft_tokens
+      WHERE token_uri IS NOT NULL AND image_url IS NULL
+        AND (image_checked_ts IS NULL OR image_checked_ts < @staleBefore)
+      ORDER BY image_checked_ts ASC NULLS FIRST
+      LIMIT @limit
+    `);
+    this.setImageStmt = db.prepare(`
+      UPDATE nft_tokens
+      SET image_url = COALESCE(@imageUrl, image_url), image_checked_ts = @checkedTs
       WHERE contract = @contract AND token_id = @tokenId
     `);
     const burnList = NFT_BURN_ADDRESSES.map((a) => `'${a}'`).join(", ");
@@ -536,6 +551,20 @@ export class NftRepository {
       imageUrl,
       fetchedTs,
     });
+  }
+
+  /** NftImageJob work queue (see the prepared statement for the predicate). */
+  public listImagePending(nowSec: number, retrySec: number, limit: number): StoredNftToken[] {
+    const rows = this.listImagePendingStmt.all({
+      staleBefore: nowSec - retrySec,
+      limit: Math.max(1, Math.min(200, limit)),
+    }) as TokenRow[];
+    return rows.map(toToken);
+  }
+
+  /** Store a fetched image (or stamp a failed attempt with imageUrl null). */
+  public setImage(contract: string, tokenId: string, imageUrl: string | null, checkedTs: number): void {
+    this.setImageStmt.run({ contract: contract.toLowerCase(), tokenId, imageUrl, checkedTs });
   }
 
   public collectionStats(contract: string): NftCollectionStats {

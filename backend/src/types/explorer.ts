@@ -257,6 +257,8 @@ export interface StoredNftCollection {
   firstSaleTs: number | null;
   lastActivityTs: number | null;
   updatedTs: number;
+  /** Display cover — first sane token image the image job saw. Display only. */
+  coverImage: string | null;
 }
 
 export interface StoredContractCreation {

@@ -110,6 +110,7 @@ import {
 } from "./services";
 import { NftSaleNormalizer } from "./nft/NftSaleNormalizer";
 import { NftStatsJob } from "./nft/NftStatsJob";
+import { NftImageJob } from "./nft/NftImageJob";
 import type { AppConfig } from "./types";
 import { ConsoleLogger } from "./utils";
 
@@ -1027,6 +1028,10 @@ export class Application {
         )
       : undefined;
 
+    // NFT images (tier 1 of the images plan): metadata JSON → sanitized image
+    // URLs, gated by the same nftMarket switch. A network-bound trickle.
+    const nftImageJob = nftMarketOn ? new NftImageJob(explorerRepos, this.logger) : undefined;
+
     // Nest Alerts evaluator — runs in the explorer role (it owns most source
     // tables and adds zero RPC — spec §2). Storage is Postgres-only by design:
     // the rules/inbox tables ride schema-alerts.sql on the explorer store, so
@@ -1095,6 +1100,7 @@ export class Application {
           ...(nftBackfiller ? [nftBackfiller] : []),
           ...(nftSaleNormalizer ? [nftSaleNormalizer] : []),
           ...(nftStatsJob ? [nftStatsJob] : []),
+          ...(nftImageJob ? [nftImageJob] : []),
           ...(alertsEvaluator ? [alertsEvaluator] : []),
           ...(alertsPruner ? [alertsPruner] : []),
           ...(explorerPruner ? [explorerPruner] : []),

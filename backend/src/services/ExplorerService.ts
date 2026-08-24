@@ -1174,7 +1174,14 @@ export class ExplorerService {
     }
     const parsed = parseSaleCursor(cursor);
     const rows = await this.explorer.nftMarket.salesByContract(contract, limit + 1, parsed);
-    const items = rows.slice(0, limit).map((s) => this.nftSaleDto(s));
+    const page = rows.slice(0, limit);
+    // One batched read decorates the page with stored token images (the image
+    // job fills these lazily; rows without one simply carry null).
+    const images = await this.explorer.nftMarket.imagesFor(
+      contract,
+      [...new Set(page.map((s) => s.tokenId))],
+    );
+    const items = page.map((s) => ({ ...this.nftSaleDto(s), image: images.get(s.tokenId) ?? null }));
     const last = rows.length > limit ? rows[limit - 1] : undefined;
     return {
       items,
@@ -1193,6 +1200,7 @@ export class ExplorerService {
       lifetimeSales: c.lifetimeSales,
       firstSaleTs: c.firstSaleTs,
       lastActivityTs: c.lastActivityTs,
+      coverImage: c.coverImage,
     };
   }
 

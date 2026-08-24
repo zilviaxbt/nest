@@ -156,6 +156,10 @@ export function createSqliteExplorerAdapter(
       setMetadata: async (c, id, uri, img, ts) => {
         sync.nft.setMetadata(c, id, uri, img, ts);
       },
+      listImagePending: async (now, retry, limit) => sync.nft.listImagePending(now, retry, limit),
+      setImage: async (c, id, img, ts) => {
+        sync.nft.setImage(c, id, img, ts);
+      },
       collectionStats: async (c) => sync.nft.collectionStats(c),
       hasActivity: async (c) => sync.nft.hasActivity(c),
       count: async () => sync.nft.count(),
@@ -203,6 +207,10 @@ export function createSqliteExplorerAdapter(
       getCollection: async (c) => sync.nftMarket.getCollection(c),
       collectionsMissingMeta: async (limit) => sync.nftMarket.collectionsMissingMeta(limit),
       venuesSeen: async (c) => sync.nftMarket.venuesSeen(c),
+      setCollectionCoverIfEmpty: async (c, url) => {
+        sync.nftMarket.setCollectionCoverIfEmpty(c, url);
+      },
+      imagesFor: async (c, ids) => sync.nftMarket.imagesFor(c, ids),
       statsForContract: async (c) => sync.nftMarket.statsForContract(c),
       leaderboard: async (windowSec, sort, limit, minSales) =>
         sync.nftMarket.leaderboard(windowSec, sort, limit, minSales),

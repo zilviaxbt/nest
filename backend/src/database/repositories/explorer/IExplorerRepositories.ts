@@ -235,6 +235,10 @@ export interface INftRepository {
     imageUrl: string | null,
     fetchedTs: number,
   ): Promise<void>;
+  /** NftImageJob queue: uri'd, imageless, attempt older than the retry window. */
+  listImagePending(nowSec: number, retrySec: number, limit: number): Promise<StoredNftToken[]>;
+  /** Store a fetched image (null = stamp a failed attempt only). */
+  setImage(contract: string, tokenId: string, imageUrl: string | null, checkedTs: number): Promise<void>;
   /** Holder/token/transfer counts (holders exclude burn addresses). */
   collectionStats(contract: string): Promise<NftCollectionStats>;
   /** Whether the contract has any tracked ERC-721 tokens (tokenStandard chip). */
@@ -381,6 +385,10 @@ export interface INftMarketRepository {
   collectionsMissingMeta(limit: number): Promise<string[]>;
   /** Distinct venues seen in a collection's sales, with sale counts. */
   venuesSeen(contract: string): Promise<NftVenueCount[]>;
+  /** First sane token image becomes the collection cover; never overwrites. */
+  setCollectionCoverIfEmpty(contract: string, url: string): Promise<void>;
+  /** Display images for a page of tokens in one read, keyed by tokenId. */
+  imagesFor(contract: string, tokenIds: string[]): Promise<Map<string, string>>;
   /** All stored windows for one contract (detail endpoint). */
   statsForContract(contract: string): Promise<NftCollectionWindowStats[]>;
   /**

@@ -53,6 +53,7 @@ export const collectionDetailSchema = z
     lifetimeSales: z.number().nullable().optional(),
     firstSaleTs: z.number().nullable().optional(),
     lastActivityTs: z.number().nullable().optional(),
+    coverImage: z.string().nullable().optional(),
     venues: z.array(z.object({ venue: z.string(), count: z.number() }).passthrough()).default([]),
     windows: z.array(collectionWindowSchema).default([]),
   })
@@ -82,6 +83,7 @@ export const saleRowSchema = z
     venue: z.string().nullable().optional(),
     kind: z.string().nullable().optional(),
     priceNative: numeric,
+    image: z.string().nullable().optional(),
   })
   .passthrough();
 export type SaleRow = z.infer<typeof saleRowSchema>;
@@ -177,6 +179,24 @@ const VENUE_LABELS: Record<string, string> = {
 export const UNATTRIBUTED_EXPLAINER =
   "Sales our decoder recognized as sales but could not attribute to a named venue contract. " +
   "Counted and shown rather than hidden — coverage you can check, not coverage we claim.";
+
+/* ── Image safety (client-side defense in depth) ──────────────────────── */
+
+/**
+ * The backend sanitizes extracted image URLs at write time, but the client
+ * re-checks before putting anything in an <img src>: https and bounded
+ * data:image only. Belt AND suspenders — a poisoned row must not become
+ * markup even if a write-path bug ships one.
+ */
+export function displayImageUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^https:\/\//i.test(trimmed) && trimmed.length <= 2_048) return trimmed;
+  if (/^data:image\/(png|jpe?g|gif|webp|avif|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(trimmed) && trimmed.length <= 8_192) {
+    return trimmed;
+  }
+  return null;
+}
 
 /* ── Small display helpers ────────────────────────────────────────────── */
 
