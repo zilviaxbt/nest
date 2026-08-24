@@ -36,32 +36,53 @@ export function launchDetectionLatencySec(input: {
   const { blockTs, firstSeenMs } = input;
   if (firstSeenMs == null || !Number.isFinite(firstSeenMs) || firstSeenMs <= 0) return null;
   if (!Number.isFinite(blockTs) || blockTs <= 0) return null;
-  const seconds = Math.round(firstSeenMs / 1000 - blockTs);
-  if (seconds < 0) return null;
+  // Reject on the RAW value, before rounding. Math.round(-0.4) is -0, and
+  // `-0 < 0` is false in JS — rounding first laundered a sub-second clock
+  // skew into a published "indexed 0s", the precise claim the ruling forbids.
+  const raw = firstSeenMs / 1000 - blockTs;
+  if (raw < 0) return null;
+  const seconds = Math.round(raw);
   if (seconds > LAUNCH_RECEIPT_MAX_LIVE_SEC) return null;
   return seconds;
 }
 
+/**
+ * Below this many samples a nearest-rank p95 is just max(sample) dressed as a
+ * tail statistic, so we publish no p95 at all.
+ */
+export const LAUNCH_RECEIPT_MIN_P95_SAMPLE = 20;
+
 export interface LaunchDetectionStats {
   /** Launches carrying a live-detection receipt in the window. */
   sampled: number;
-  /** Rows that had a stamp but were catch-up writes (disclosed, never hidden). */
+  /** Stamped rows written well after their block — a backfill or gap replay. */
   excludedCatchUp: number;
+  /** Stamped rows whose latency was impossible (clock skew, malformed stamp). */
+  excludedUnusable: number;
   /** Rows with no stamp at all — written before receipts existed. */
   unstamped: number;
+  /**
+   * True when the row cap cut the window short: the percentiles then describe
+   * the newest N launches, not the whole period, and must say so.
+   */
+  truncated: boolean;
   p50Sec: number | null;
   p95Sec: number | null;
 }
 
 /**
- * Percentiles over live-detected launches only. Everything filtered out is
- * counted and reported, so the sample can always be checked against the total.
+ * Percentiles over live-detected launches only. Every row the sample drops is
+ * counted in its own bucket — catch-up writes and unusable stamps are
+ * different facts and are never merged into one flattering number — so the
+ * sample can always be checked against the total.
  */
 export function launchDetectionStats(
   rows: Array<{ ts: number; firstSeenMs: number | null | undefined }>,
+  opts: { truncated?: boolean } = {},
 ): LaunchDetectionStats {
   const latencies: number[] = [];
   let excludedCatchUp = 0;
+  let excludedUnusable = 0;
   let unstamped = 0;
   for (const r of rows) {
     if (r.firstSeenMs == null) {
@@ -70,7 +91,16 @@ export function launchDetectionStats(
     }
     const l = launchDetectionLatencySec({ blockTs: r.ts, firstSeenMs: r.firstSeenMs });
     if (l === null) {
-      excludedCatchUp += 1;
+      // Separate the two reasons: a catch-up write is a real, later write;
+      // an impossible latency means our own clock or stamp cannot be trusted.
+      const usable =
+        Number.isFinite(r.firstSeenMs) &&
+        r.firstSeenMs > 0 &&
+        Number.isFinite(r.ts) &&
+        r.ts > 0 &&
+        r.firstSeenMs / 1000 - r.ts >= 0;
+      if (usable) excludedCatchUp += 1;
+      else excludedUnusable += 1;
       continue;
     }
     latencies.push(l);
@@ -84,9 +114,11 @@ export function launchDetectionStats(
   return {
     sampled: latencies.length,
     excludedCatchUp,
+    excludedUnusable,
     unstamped,
+    truncated: opts.truncated === true,
     p50Sec: pct(50),
-    p95Sec: pct(95),
+    p95Sec: latencies.length >= LAUNCH_RECEIPT_MIN_P95_SAMPLE ? pct(95) : null,
   };
 }
 
@@ -96,4 +128,5 @@ export const LAUNCH_RECEIPT_CRITERIA = {
   measures: "block timestamp to first write in our database",
   granularitySec: 1,
   backfilled: false,
+  minP95Sample: LAUNCH_RECEIPT_MIN_P95_SAMPLE,
 } as const;

@@ -2042,9 +2042,15 @@ export class AnalyticsService {
     // saw live. Everything the percentiles exclude is counted and published
     // alongside them, so the sample can always be checked against the total.
     const windowHours = 24;
-    const recent = await this.repos.launches.listSince(now - windowHours * 3600, 2000);
+    // Read one past the cap so a truncated window is DETECTED rather than
+    // silently flattering the percentiles: rows come newest-first, so a cut
+    // sample drops the oldest launches in the period.
+    const cap = 2000;
+    const recent = await this.repos.launches.listSince(now - windowHours * 3600, cap + 1);
+    const truncated = recent.length > cap;
     const detection = launchDetectionStats(
-      recent.map((r) => ({ ts: r.ts, firstSeenMs: r.firstSeenMs })),
+      recent.slice(0, cap).map((r) => ({ ts: r.ts, firstSeenMs: r.firstSeenMs })),
+      { truncated },
     );
     return {
       // Legacy shape — pre-launchpads frontend reads these exact keys.

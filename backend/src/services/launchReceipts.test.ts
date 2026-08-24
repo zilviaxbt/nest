@@ -27,6 +27,15 @@ describe("launchDetectionLatencySec", () => {
     expect(launchDetectionLatencySec({ blockTs: BLOCK_TS, firstSeenMs: (BLOCK_TS - 5) * 1000 })).toBeNull();
   });
 
+  it("refuses a SUB-SECOND negative too — rounding must not launder skew into '0s'", () => {
+    // Math.round(-0.4) is -0 and `-0 < 0` is false, so rounding before the
+    // guard published "indexed 0s" off a 400ms clock disagreement.
+    expect(launchDetectionLatencySec({ blockTs: BLOCK_TS, firstSeenMs: BLOCK_TS * 1000 - 400 })).toBeNull();
+    expect(launchDetectionLatencySec({ blockTs: BLOCK_TS, firstSeenMs: BLOCK_TS * 1000 - 1 })).toBeNull();
+    // Exactly on the block second is a real zero and still reads as 0s.
+    expect(launchDetectionLatencySec({ blockTs: BLOCK_TS, firstSeenMs: BLOCK_TS * 1000 })).toBe(0);
+  });
+
   it("refuses catch-up writes — a gap replay is not a detection time", () => {
     expect(launchDetectionLatencySec({ blockTs: BLOCK_TS, firstSeenMs: (BLOCK_TS + 120) * 1000 })).toBe(120);
     expect(launchDetectionLatencySec({ blockTs: BLOCK_TS, firstSeenMs: (BLOCK_TS + 121) * 1000 })).toBeNull();
@@ -37,16 +46,41 @@ describe("launchDetectionLatencySec", () => {
 describe("launchDetectionStats", () => {
   const stamped = (offsetSec: number) => ({ ts: BLOCK_TS, firstSeenMs: (BLOCK_TS + offsetSec) * 1000 });
 
+  const manyAt = (sec: number, n: number) => Array.from({ length: n }, () => stamped(sec));
+
   it("computes percentiles over live detections and discloses everything it dropped", () => {
     const stats = launchDetectionStats([
-      stamped(4), stamped(5), stamped(6), stamped(7), stamped(30),
-      stamped(6_000), // catch-up
+      ...manyAt(6, 20),
+      stamped(6_000), // catch-up write
+      { ts: BLOCK_TS, firstSeenMs: BLOCK_TS * 1000 - 5_000 }, // clock skew
       { ts: BLOCK_TS, firstSeenMs: null }, // historical
       { ts: BLOCK_TS, firstSeenMs: null },
     ]);
-    expect(stats).toMatchObject({ sampled: 5, excludedCatchUp: 1, unstamped: 2 });
+    expect(stats).toMatchObject({
+      sampled: 20, excludedCatchUp: 1, excludedUnusable: 1, unstamped: 2,
+    });
     expect(stats.p50Sec).toBe(6);
-    expect(stats.p95Sec).toBe(30);
+  });
+
+  it("keeps catch-up writes and unusable stamps in SEPARATE buckets", () => {
+    // A later write is a fact about us being slow; an impossible latency is a
+    // fact about our clock. Merging them would hide the second one.
+    const stats = launchDetectionStats([
+      stamped(6_000),
+      { ts: BLOCK_TS, firstSeenMs: BLOCK_TS * 1000 - 400 },
+    ]);
+    expect(stats).toMatchObject({ excludedCatchUp: 1, excludedUnusable: 1, sampled: 0 });
+  });
+
+  it("withholds p95 below the minimum sample — max() is not a tail statistic", () => {
+    const small = launchDetectionStats([stamped(4), stamped(5), stamped(90)]);
+    expect(small).toMatchObject({ sampled: 3, p50Sec: 5, p95Sec: null });
+    // At n=20 the nearest-rank p95 is the 19th smallest, so a single outlier
+    // correctly does NOT move it — the tail must be real to be reported.
+    const oneOutlier = launchDetectionStats([...manyAt(5, 19), stamped(90)]);
+    expect(oneOutlier).toMatchObject({ sampled: 20, p95Sec: 5 });
+    const realTail = launchDetectionStats([...manyAt(5, 18), stamped(90), stamped(90)]);
+    expect(realTail).toMatchObject({ sampled: 20, p95Sec: 90 });
   });
 
   it("reports null percentiles rather than inventing one from an empty sample", () => {
@@ -56,8 +90,9 @@ describe("launchDetectionStats", () => {
     });
   });
 
-  it("a single sample is its own p50 and p95", () => {
-    expect(launchDetectionStats([stamped(9)])).toMatchObject({ sampled: 1, p50Sec: 9, p95Sec: 9 });
+  it("carries the truncation flag so a capped window never reads as the whole period", () => {
+    expect(launchDetectionStats([stamped(5)]).truncated).toBe(false);
+    expect(launchDetectionStats([stamped(5)], { truncated: true }).truncated).toBe(true);
   });
 });
 
@@ -68,6 +103,7 @@ describe("published criteria", () => {
       measures: "block timestamp to first write in our database",
       granularitySec: 1,
       backfilled: false,
+      minP95Sample: 20,
     });
   });
 });
