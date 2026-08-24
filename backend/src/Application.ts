@@ -201,7 +201,12 @@ export class Application {
       const dexMax =
         config.role === "api" ? 12 : config.role === "indexer" ? 24 : config.role === "explorer" ? 8 : 16;
       this.pgDexDatabase = new PgDatabase(config.dexDatabaseUrl, this.logger, {
-        migrate: runIndexer,
+        // EVERY role applies the (idempotent, advisory-locked) DEX schema.
+        // Reads and the DDL they depend on ship in the same commit; when only
+        // the indexer migrated, an api role restarting first served 42703s
+        // for every board read — a full endpoint outage from a column that
+        // existed in the repo but not yet in the database.
+        migrate: true,
         schemaFile: "schema-dex.sql",
         maxConnections: dexMax,
         statementTimeoutMs: runApi && !runIndexer ? 8_000 : undefined,

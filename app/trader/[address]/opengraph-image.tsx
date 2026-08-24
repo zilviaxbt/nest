@@ -1,6 +1,7 @@
 import { ImageResponse } from "next/og";
 
 import { env } from "@/lib/env";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 import { getProfiles } from "@/lib/profile/store";
 
 /**
@@ -41,6 +42,7 @@ export default async function TraderOgImage({
   const address = ADDR_RE.test(raw) ? raw.toLowerCase() : null;
 
   let name = address ? `${address.slice(0, 6)}…${address.slice(-4)}` : "Unknown wallet";
+  let unavailable = false;
   let pnl: number | null = null;
   let winPct: string | null = null;
   let volume: string | null = null;
@@ -50,12 +52,14 @@ export default async function TraderOgImage({
     try {
       const [res, profiles] = await Promise.all([
         fetch(`${env.NEST_API_URL}/traders/${address}/pnl?limit=1`, {
+          headers: { accept: "application/json", ...nestApiHeaders() },
           next: { revalidate: 60 },
         }),
         getProfiles([address]),
       ]);
       const display = profiles.get(address)?.displayName;
       if (display) name = display;
+      if (!res.ok) unavailable = true;
       if (res.ok) {
         const data = (await res.json()) as {
           totals: {
@@ -75,12 +79,17 @@ export default async function TraderOgImage({
         }
       }
     } catch {
-      // The card renders its empty-state truthfully on any failure.
+      // Failure is "unavailable", never "no history" — that would be a lie
+      // about a real trader, cached by every crawler that fetched during a blip.
+      unavailable = true;
     }
   }
 
-  const pnlText =
-    pnl === null ? "No indexed history" : `${pnl >= 0 ? "+" : "−"}${compactUsd(pnl)}`;
+  const pnlText = unavailable
+    ? "Record unavailable"
+    : pnl === null
+      ? "No indexed history"
+      : `${pnl >= 0 ? "+" : "−"}${compactUsd(pnl)}`;
   const pnlColor = pnl === null ? "#8a8f98" : pnl >= 0 ? "#4ade80" : "#f87171";
 
   return new ImageResponse(
@@ -161,6 +170,16 @@ export default async function TraderOgImage({
         </div>
       </div>
     ),
-    size,
+    {
+      ...size,
+      // Override next/og's immutable year-long default: a PnL card must be
+      // allowed to move, and an "unavailable" render must not be pinned into
+      // every crawler cache for a year.
+      headers: {
+        "cache-control": unavailable
+          ? "public, max-age=30"
+          : "public, max-age=300, s-maxage=300, stale-while-revalidate=600",
+      },
+    },
   );
 }

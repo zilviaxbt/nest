@@ -740,6 +740,10 @@ export class Database {
     `);
 
     // Additive migrations for databases created before a column existed.
+    // The rollback path is only a rollback path if it BOOTS: CREATE TABLE IF
+    // NOT EXISTS no-ops against an old-shape table, and a prepared INSERT
+    // naming a missing column throws on every leaderboard refresh.
+    this.addColumnIfMissing("trader_leaderboard", "first_ts", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("tokens", "total_supply", "TEXT NOT NULL DEFAULT '0'");
     this.addColumnIfMissing("tokens", "logo_url", "TEXT");
     this.addColumnIfMissing("tokens", "logo_checked_at", "INTEGER");

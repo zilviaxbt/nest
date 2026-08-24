@@ -6,6 +6,7 @@ import { TraderFollowButton } from "@/components/trader/TraderFollowButton";
 import { env } from "@/lib/env";
 import { shortenAddress } from "@/lib/explorer/format";
 import { formatUsdCompact } from "@/lib/format";
+import { nestApiHeaders } from "@/lib/http/nest-api";
 import { getProfiles } from "@/lib/profile/store";
 
 /**
@@ -58,7 +59,9 @@ async function fetchTrader(address: string): Promise<{
   trades: TradeRow[];
 } | null> {
   try {
-    const headers = { accept: "application/json" } as const;
+    // Same auth header discipline as the BFF relays — the moment the backend
+    // API gate turns on, an unheadered fetch starts 401ing.
+    const headers = { accept: "application/json", ...nestApiHeaders() };
     const [pnlRes, tradesRes] = await Promise.all([
       fetch(`${env.NEST_API_URL}/traders/${address}/pnl?limit=10`, {
         headers,
@@ -161,7 +164,20 @@ export default async function TraderPage({ params }: Props) {
         </div>
       </header>
 
-      {!hasHistory ? (
+      {data === null ? (
+        // Fetch failed ≠ empty history. Saying "no history" here would be a
+        // LIE about any real trader during a backend blip — and ISR would
+        // cache the lie for 60s on the one page built to be shared.
+        <div className="rounded-lg border border-border bg-card px-5 py-8 text-center">
+          <p className="text-[14px] text-foreground">
+            This record could not be loaded right now.
+          </p>
+          <p className="mx-auto mt-2 max-w-sm text-[12px] leading-relaxed text-muted-foreground">
+            Nothing is wrong with the wallet — the data service did not answer. Refresh in a
+            moment.
+          </p>
+        </div>
+      ) : !hasHistory ? (
         <div className="rounded-lg border border-border bg-card px-5 py-8 text-center">
           <p className="text-[14px] text-foreground">No indexed trading history for this wallet.</p>
           <p className="mx-auto mt-2 max-w-sm text-[12px] leading-relaxed text-muted-foreground">

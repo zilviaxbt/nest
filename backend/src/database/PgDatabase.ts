@@ -139,11 +139,26 @@ export class PgDatabase {
       // Schema files live at backend/db/postgres/ relative to this module
       // (backend/src/database in dev, backend/dist/database when compiled — both
       // resolve to backend/ via ../..). Applied in order; all idempotent DDL.
-      for (const schemaFile of this.schemaFiles) {
-        const schemaPath = join(__dirname, "..", "..", "db", "postgres", schemaFile);
-        const sql = readFileSync(schemaPath, "utf8");
-        await this.pool.query(sql);
-        this.logger.info("Postgres schema applied", { schema: schemaFile });
+      //
+      // Serialized under an advisory lock: with every role applying schema
+      // (the fix for reads shipping in the same commit as the DDL they need,
+      // then 42703ing when a non-migrating role restarted first), concurrent
+      // role boots must not race the CREATE/ALTER statements. The lock is
+      // session-scoped, so it lives on one dedicated connection.
+      const client = await this.pool.connect();
+      try {
+        await client.query(
+          "SELECT pg_advisory_lock(hashtext('nest:schema:' || current_database()))",
+        );
+        for (const schemaFile of this.schemaFiles) {
+          const schemaPath = join(__dirname, "..", "..", "db", "postgres", schemaFile);
+          const sql = readFileSync(schemaPath, "utf8");
+          await client.query(sql);
+          this.logger.info("Postgres schema applied", { schema: schemaFile });
+        }
+      } finally {
+        await client.query("SELECT pg_advisory_unlock_all()").catch(() => {});
+        client.release();
       }
     }
     this.logger.info("Postgres ready", { migrated: this.migrateOnInit });
