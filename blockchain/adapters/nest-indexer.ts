@@ -147,8 +147,9 @@ interface NestLaunch {
   launchpadUrl: string;
   source: "noxa";
   /**
-   * The deployer's PRIOR track record (this launch excluded) — absent or null
-   * until the backend's outcome job has scored something for this deployer.
+   * The deployer's PRIOR track record (this launch excluded): judged outcome
+   * counts, the judgeable-prior denominator (`totalPrior`), and every prior
+   * launch at any age (`rawPrior`). Null only when the deployer is unknown.
    */
   deployerHistory?: {
     tier: "first-launch" | "established" | "mixed" | "high-risk";
@@ -156,7 +157,8 @@ interface NestLaunch {
     active: number;
     inactive: number;
     collapsed: number;
-    firstLaunchTs: number;
+    totalPrior: number;
+    rawPrior: number;
   } | null;
 }
 

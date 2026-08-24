@@ -22,6 +22,7 @@ import { useTokenImages } from "@/lib/token-image-cache";
 import { isTokenNameTrending } from "@/lib/trending";
 import { EM_DASH, formatUsdCompact, toFiniteNumber } from "@/lib/format";
 import {
+  DeployerChip,
   GradientBar,
   LaunchpadChip,
   StatCard,
@@ -30,12 +31,14 @@ import {
 import { HotPairsFan } from "@/components/home/HotPairsFan";
 import { launchToFanPair } from "@/components/launches/launch-fan";
 import {
+  deployerChip,
   formatEth,
   graduationProgress,
   graduationTarget,
   isLaunchLive,
   launchAssetId,
   launchCreatedMs,
+  launchDeployerHistory,
   launchDisplayName,
   launchHref,
   launchImageUrl,
@@ -539,6 +542,7 @@ export function LaunchpadsClient() {
                     const shortOwner = owner
                       ? owner.length > 16 ? owner.slice(0, 6) + ".." + owner.slice(-4) : owner
                       : null;
+                    const dChip = deployerChip(launchDeployerHistory(launch));
 
                     let priceUsd = launchPriceUsd(launch);
                     if (priceUsd == null || priceUsd === 0) {
@@ -567,6 +571,7 @@ export function LaunchpadsClient() {
                             {shortOwner && (
                               <span className="num text-[9px] text-muted-foreground/60">{shortOwner}</span>
                             )}
+                            {dChip && <DeployerChip chip={dChip} />}
                           </a>
                         </td>
                         <td className="px-2 py-0 whitespace-nowrap">

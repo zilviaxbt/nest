@@ -155,3 +155,99 @@ describe("AnalyticsService.launchpadStatus", () => {
     });
   });
 });
+
+describe("AnalyticsService.launches deployer history", () => {
+  const day = 86_400;
+  const D1 = "0x00000000000000000000000000000000000000e1";
+  const P1 = "0x00000000000000000000000000000000000000b1";
+  const P2 = "0x00000000000000000000000000000000000000b2";
+  const P3 = "0x00000000000000000000000000000000000000b3";
+  const OWN = "0x00000000000000000000000000000000000000b9";
+
+  function outcome(
+    token: string,
+    deployer: string,
+    status: "active" | "inactive" | "collapsed" | "young",
+    launchedTs: number,
+  ) {
+    return {
+      token, deployer, pool: null, launchedTs,
+      peakPrice: 1, lastPrice: status === "collapsed" ? 0.01 : 0.9,
+      drawdownPct: status === "collapsed" ? 99 : 10,
+      lastTradeTs: launchedTs + 60, liquidityUsd: 1_000,
+      status, computedTs: NOW,
+    };
+  }
+
+  it("subtracts the own token from exactly its bucket, keeps the sum invariant, and reports coverage", async () => {
+    const { repos } = makeEnv();
+    // Three mature priors (2 active, 1 collapsed) plus the fresh own token.
+    for (const [tok, st] of [[P1, "active"], [P2, "active"], [P3, "collapsed"]] as const) {
+      await repos.launches.upsert(launch(tok, PONS_FACTORY, { deployer: D1, ts: NOW - 30 * day }));
+      await repos.launchOutcomes.upsertMany([outcome(tok, D1, st, NOW - 30 * day)]);
+    }
+    await repos.launches.upsert(launch(OWN, PONS_FACTORY, { deployer: D1, ts: NOW - 60 }));
+    const rows = await makeService(repos).launches();
+
+    // The fresh own token: nothing scored for it, so nothing subtracted.
+    const own = rows.find((r) => r.token === OWN)?.deployerHistory;
+    expect(own).toMatchObject({ launches: 3, active: 2, inactive: 0, collapsed: 1, tier: "mixed" });
+    // Own token is too young to be judgeable, so all 3 mature priors are the denominator.
+    expect(own).toMatchObject({ totalPrior: 3, rawPrior: 3 });
+
+    // A mature prior's own card subtracts its own bucket exactly: the
+    // collapsed one loses its collapse (2 active remain -> established).
+    const p3 = rows.find((r) => r.token === P3)?.deployerHistory;
+    expect(p3).toMatchObject({ launches: 2, active: 2, collapsed: 0, tier: "established" });
+    // P3 itself is mature+scored, so it leaves its own denominator too:
+    // 2 judged priors of 2 judgeable priors — a complete, covered record.
+    expect(p3).toMatchObject({ totalPrior: 2, rawPrior: 3 });
+    for (const r of rows) {
+      const h = r.deployerHistory;
+      if (h) expect(h.active + h.inactive + h.collapsed).toBe(h.launches);
+    }
+  });
+
+  it("young siblings vouch for nothing: spam-launch wallets read as unproven, not established", async () => {
+    const { repos } = makeEnv();
+    // Three same-hour siblings, all scored young, plus the own token.
+    for (const tok of [P1, P2, P3]) {
+      await repos.launches.upsert(launch(tok, PONS_FACTORY, { deployer: D1, ts: NOW - 3_600 }));
+      await repos.launchOutcomes.upsertMany([outcome(tok, D1, "young", NOW - 3_600)]);
+    }
+    await repos.launches.upsert(launch(OWN, PONS_FACTORY, { deployer: D1, ts: NOW - 60 }));
+    const h = (await makeService(repos).launches()).find((r) => r.token === OWN)?.deployerHistory;
+
+    // Nothing judged, nothing judgeable — but the raw sibling count is visible.
+    expect(h).toMatchObject({ launches: 0, active: 0, collapsed: 0, tier: "first-launch", totalPrior: 0, rawPrior: 3 });
+  });
+
+  it("an own outcome naming a DIFFERENT deployer is never subtracted", async () => {
+    const { repos } = makeEnv();
+    const other = "0x00000000000000000000000000000000000000e2";
+    await repos.launches.upsert(launch(P1, PONS_FACTORY, { deployer: D1, ts: NOW - 30 * day }));
+    await repos.launchOutcomes.upsertMany([outcome(P1, D1, "collapsed", NOW - 30 * day)]);
+    await repos.launches.upsert(launch(OWN, PONS_FACTORY, { deployer: D1, ts: NOW - 30 * day }));
+    // Diverged: the outcome row for OWN claims a different deployer.
+    await repos.launchOutcomes.upsertMany([outcome(OWN, other, "collapsed", NOW - 30 * day)]);
+
+    const h = (await makeService(repos).launches()).find((r) => r.token === OWN)?.deployerHistory;
+    // D1's summary counts only P1 (the diverged row groups under `other`),
+    // and the diverged own row must not soften it further.
+    expect(h).toMatchObject({ launches: 1, collapsed: 1, tier: "mixed" });
+  });
+
+  it("a brand-new deployer's first token reads first-launch without waiting for the backfill", async () => {
+    const { repos } = makeEnv();
+    await repos.launches.upsert(launch(OWN, PONS_FACTORY, { deployer: D1, ts: NOW - 60 }));
+    const h = (await makeService(repos).launches()).find((r) => r.token === OWN)?.deployerHistory;
+    expect(h).toMatchObject({ launches: 0, tier: "first-launch", totalPrior: 0, rawPrior: 0 });
+  });
+
+  it("an unknown deployer ('') carries no history at all", async () => {
+    const { repos } = makeEnv();
+    await repos.launches.upsert(launch(OWN, PONS_FACTORY, { deployer: "", ts: NOW - 60 }));
+    const rows = await makeService(repos).launches();
+    expect(rows.find((r) => r.token === OWN)?.deployerHistory).toBeNull();
+  });
+});

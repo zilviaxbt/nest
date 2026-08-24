@@ -7,12 +7,20 @@
  * A launch's STATUS names what the chain shows:
  *   collapsed — drawdown ≥ 95% AND (no trade for 7 days OR liquidity < $100)
  *   inactive  — no trade for 14 days, whatever the price did
+ *   young     — under 7 days old and not collapsed: too new to have proven
+ *               anything either way, so it is NOT track record yet. Collapses
+ *               count at any age (a rug is proven bad immediately); survival
+ *               only counts once the token has outlived the collapse window.
+ *               Without this, a spammer's same-hour siblings all score
+ *               "active" and self-certify the wallet as established.
  *   active    — everything else
  *
- * A deployer's TIER is four defined words over their outcome counts:
- *   first-launch — no prior history ("" deployers render "deployer unknown")
- *   established  — ≥ 2 prior launches, none collapsed
- *   mixed        — both active and collapsed in history
+ * A deployer's TIER is four defined words over their JUDGED outcome counts
+ * (young rows are excluded from every count):
+ *   first-launch — no judged prior history ("" deployers render "deployer unknown")
+ *   established  — ≥ 2 judged prior launches, none collapsed
+ *   mixed        — some collapses in history, below the high-risk bar (the
+ *                  deployer may or may not also have active launches)
  *   high-risk    — ≥ 2 collapsed AND collapsed > active
  * No composite number: a 0-100 invites gaming and hides its inputs; four
  * words with visible counts do not.
@@ -22,11 +30,14 @@ export const OUTCOME_COLLAPSE_DRAWDOWN_PCT = 95;
 export const OUTCOME_COLLAPSE_QUIET_SEC = 7 * 86_400;
 export const OUTCOME_COLLAPSE_MIN_LIQUIDITY_USD = 100;
 export const OUTCOME_INACTIVE_QUIET_SEC = 14 * 86_400;
+/** A launch younger than this that has not collapsed is `young` — unjudged. */
+export const OUTCOME_MATURITY_SEC = 7 * 86_400;
 
-export type LaunchOutcomeStatus = "active" | "inactive" | "collapsed";
+export type LaunchOutcomeStatus = "active" | "inactive" | "collapsed" | "young";
 
 export function launchOutcomeStatus(input: {
   nowSec: number;
+  launchedTs: number;
   drawdownPct: number | null;
   lastTradeTs: number | null;
   liquidityUsd: number | null;
@@ -38,6 +49,7 @@ export function launchOutcomeStatus(input: {
     (quiet != null && quiet >= OUTCOME_COLLAPSE_QUIET_SEC) ||
     (input.liquidityUsd != null && input.liquidityUsd < OUTCOME_COLLAPSE_MIN_LIQUIDITY_USD);
   if (collapsedPrice && dead) return "collapsed";
+  if (input.nowSec - input.launchedTs < OUTCOME_MATURITY_SEC) return "young";
   if (quiet != null && quiet >= OUTCOME_INACTIVE_QUIET_SEC) return "inactive";
   return "active";
 }
@@ -46,11 +58,11 @@ export type DeployerTier = "first-launch" | "established" | "mixed" | "high-risk
 
 export interface DeployerSummary {
   deployer: string;
+  /** Judged outcomes only — young rows never count toward any of these. */
   launches: number;
   active: number;
   inactive: number;
   collapsed: number;
-  firstLaunchTs: number;
 }
 
 /**
@@ -76,4 +88,5 @@ export const DEPLOYER_SCORE_CRITERIA = {
   collapseQuietDays: OUTCOME_COLLAPSE_QUIET_SEC / 86_400,
   collapseMinLiquidityUsd: OUTCOME_COLLAPSE_MIN_LIQUIDITY_USD,
   inactiveQuietDays: OUTCOME_INACTIVE_QUIET_SEC / 86_400,
+  maturityDays: OUTCOME_MATURITY_SEC / 86_400,
 } as const;

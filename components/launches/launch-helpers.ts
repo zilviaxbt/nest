@@ -139,11 +139,19 @@ export function launchCreatedMs(launch: Launch): number {
 
 export interface DeployerHistory {
   tier: "first-launch" | "established" | "mixed" | "high-risk";
+  /** PRIOR tokens JUDGED so far (young never counts) — ≤ totalPrior during backfill. */
   launches: number;
   active: number;
   inactive: number;
   collapsed: number;
-  firstLaunchTs: number;
+  /**
+   * Prior tokens old enough to judge or already collapsed — the denominator a
+   * complete record must reach. Absent on a backend that predates it —
+   * treated as unknown coverage, never good enough to claim a clean record.
+   */
+  totalPrior?: number;
+  /** Every prior launch at any age — what "too new to judge" counts. */
+  rawPrior?: number;
 }
 
 const DEPLOYER_TIERS = new Set(["first-launch", "established", "mixed", "high-risk"]);
@@ -151,14 +159,19 @@ const DEPLOYER_TIERS = new Set(["first-launch", "established", "mixed", "high-ri
 /**
  * The deployer's PRIOR record riding on the DTO as `deployer_history` (the
  * card's own token already subtracted server-side). Null when the backend has
- * not scored anything for this deployer yet — callers render no chip rather
- * than guessing.
+ * not scored anything for this deployer yet, and null on ANY malformed shape —
+ * counts must be non-negative integers whose buckets sum to `launches`, so a
+ * corrupt row can never render as "1st launch" while hiding collapses.
  */
 export function launchDeployerHistory(launch: Launch): DeployerHistory | null {
   const h = (launch as Record<string, unknown>).deployer_history as DeployerHistory | null | undefined;
   if (!h || typeof h !== "object") return null;
   if (!DEPLOYER_TIERS.has(h.tier)) return null;
-  if (![h.launches, h.active, h.inactive, h.collapsed].every((n) => Number.isFinite(n) && n >= 0)) return null;
+  const counts = [h.launches, h.active, h.inactive, h.collapsed];
+  if (!counts.every((n) => Number.isInteger(n) && n >= 0)) return null;
+  if (h.active + h.inactive + h.collapsed !== h.launches) return null;
+  if (h.totalPrior != null && (!Number.isInteger(h.totalPrior) || h.totalPrior < 0)) return null;
+  if (h.rawPrior != null && (!Number.isInteger(h.rawPrior) || h.rawPrior < 0)) return null;
   return h;
 }
 
@@ -171,34 +184,54 @@ export const DEPLOYER_CHIP_CRITERIA =
   "Counted from this deployer's PRIOR tokens on Robinhood Chain — the current one is excluded, so a launch never vouches for itself. " +
   "Collapsed = price fell ≥95% from its peak AND the token looks dead (no trades for 7 days, or under $100 of liquidity). " +
   "Inactive = no trades for 14 days without a price collapse. " +
+  "Tokens under 7 days old count only once they collapse or outlive that window — a fresh sibling launch proves nothing. " +
   "A read of on-chain outcomes only — not an identity or intent claim.";
 
 /**
- * Chip face + tone per tier. Counts speak for themselves ("3 prior · 2
- * collapsed"); the tier only picks the tone. Returns null when there is no
- * history to speak about.
+ * Chip face + tone. The collapsed count leads the label ("4/12 collapsed") so
+ * a cramped card can never truncate away the safety-critical half; the tier
+ * only picks the tone. Coverage is honest about the backfill: while the
+ * outcome job has scored fewer prior tokens than the deployer actually has,
+ * partial data can only UNDERSTATE collapses — so collapses show as a "≥N"
+ * floor, and a clean record ("0/N collapsed", the only positive-toned face)
+ * is claimed only once every prior token is scored. No provable claim → null.
  */
 export function deployerChip(h: DeployerHistory | null): { label: string; tone: "muted" | "positive" | "heat"; title: string } | null {
   if (!h) return null;
-  if (h.tier === "first-launch" || h.launches === 0) {
+  const covered = h.totalPrior != null && h.launches >= h.totalPrior;
+  if (covered && h.totalPrior === 0) {
+    if (!h.rawPrior) {
+      return {
+        label: "1st launch",
+        tone: "muted",
+        title: `This deployer's first token launch on Robinhood Chain — no prior record to judge. ${DEPLOYER_CHIP_CRITERIA}`,
+      };
+    }
+    // Priors exist but every one is too young to judge — the launch-spam
+    // shape. Say that, never "1st launch".
     return {
-      label: "1st launch",
+      label: `${h.rawPrior} prior · too new`,
       tone: "muted",
-      title: `First token we have scored from this deployer — no prior record to judge. ${DEPLOYER_CHIP_CRITERIA}`,
+      title: `This deployer has ${h.rawPrior} earlier token${h.rawPrior === 1 ? "" : "s"}, all under 7 days old — too new to have proven anything either way. ${DEPLOYER_CHIP_CRITERIA}`,
     };
   }
-  const prior = `${h.launches} prior`;
-  if (h.collapsed === 0) {
+  const spread = `${h.active} active, ${h.inactive} inactive, ${h.collapsed} collapsed`;
+  if (!covered) {
+    if (h.collapsed === 0) return null;
+    const scope =
+      h.totalPrior != null
+        ? `${h.launches} of this deployer's ${h.totalPrior} judgeable prior tokens scored so far`
+        : `${h.launches} of this deployer's prior tokens scored so far`;
     return {
-      label: `${prior} · 0 collapsed`,
-      tone: h.tier === "established" ? "positive" : "muted",
-      title: `This deployer has ${h.launches} earlier scored token${h.launches === 1 ? "" : "s"}: ${h.active} active, ${h.inactive} inactive, none collapsed. ${DEPLOYER_CHIP_CRITERIA}`,
+      label: `≥${h.collapsed} collapsed`,
+      tone: h.tier === "high-risk" ? "heat" : "muted",
+      title: `${scope}: ${spread}. Scoring is still catching up, which can only UNDERCOUNT collapses — the real number is at least this. ${DEPLOYER_CHIP_CRITERIA}`,
     };
   }
   return {
-    label: `${prior} · ${h.collapsed} collapsed`,
-    tone: h.tier === "high-risk" ? "heat" : "muted",
-    title: `This deployer has ${h.launches} earlier scored token${h.launches === 1 ? "" : "s"}: ${h.active} active, ${h.inactive} inactive, ${h.collapsed} collapsed. ${DEPLOYER_CHIP_CRITERIA}`,
+    label: `${h.collapsed}/${h.launches} collapsed`,
+    tone: h.collapsed === 0 && h.tier === "established" ? "positive" : h.tier === "high-risk" ? "heat" : "muted",
+    title: `All ${h.launches} of this deployer's judgeable prior token${h.launches === 1 ? "" : "s"} scored: ${spread}. ${DEPLOYER_CHIP_CRITERIA}`,
   };
 }
 

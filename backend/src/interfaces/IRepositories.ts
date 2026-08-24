@@ -325,11 +325,15 @@ export interface ILaunchOutcomeRepository {
   /** Newest launches with NO outcome row yet — fresh tokens score fastest. */
   listMissing(limit: number): Promise<Launch[]>;
   /**
-   * Outcomes due a refresh: active rows older than an hour, settled
-   * (inactive/collapsed) older than seven days.
+   * Outcomes due a refresh: active and young rows older than an hour (young
+   * must graduate promptly), settled (inactive/collapsed) older than seven days.
    */
   listRefreshDue(nowSec: number, limit: number): Promise<LaunchOutcome[]>;
-  /** Outcome counts per deployer over the given (lowercased) addresses. */
+  /**
+   * JUDGED outcome counts per deployer over the given (lowercased) addresses —
+   * young rows count toward nothing (an hours-old sibling launch must never
+   * vouch for its deployer), so active+inactive+collapsed === launches.
+   */
   summaryByDeployers(deployers: string[]): Promise<
     Array<{
       deployer: string;
@@ -337,9 +341,18 @@ export interface ILaunchOutcomeRepository {
       active: number;
       inactive: number;
       collapsed: number;
-      firstLaunchTs: number;
     }>
   >;
+  /**
+   * Per deployer, from the launches table itself: `raw` = launches ever made;
+   * `judgeable` = old enough to judge (past the maturity window) or already
+   * collapsed. Coverage claims compare scored history against `judgeable`, so
+   * they never depend on how far the outcome backfill has walked.
+   */
+  historyPopulationByDeployers(
+    deployers: string[],
+    nowSec: number,
+  ): Promise<Map<string, { raw: number; judgeable: number }>>;
   count(): Promise<number>;
 }
 

@@ -131,12 +131,12 @@ export function LaunchpadChip({ name, dead }: PadChip) {
 }
 
 /* ─── Deployer track-record chip — outcomes vocabulary, AutoChip grammar ───
- * Counts on the face, tier only picks the tone, full criteria in the title so
- * the read is never a black box. No nested link (the whole card is an <a>);
- * the deployer address itself is already on the overlay. */
-function DeployerChip({ launch }: { launch: Launch }) {
-  const chip = deployerChip(launchDeployerHistory(launch));
-  if (!chip) return null;
+ * Collapsed count leads the face, tier only picks the tone, full criteria in
+ * the title so the read is never a black box. Rendered from a precomputed
+ * deployerChip() result so card surfaces evaluate the history exactly once.
+ * No nested link (cards are whole-card <a>s); the deployer address is already
+ * beside it wherever this renders. */
+export function DeployerChip({ chip }: { chip: NonNullable<ReturnType<typeof deployerChip>> }) {
   const tone =
     chip.tone === "heat"
       ? "border-heat/40 bg-heat/[0.08] text-heat"
@@ -173,6 +173,7 @@ export function LaunchCard({
   const age = formatTimeAgo(launch.created_at ?? launch.updated_at, { minUnit: "m", maxUnit: "mo", invalid: "" });
   const owner = launch.sale_owner;
   const shortOwner = owner ? (owner.length > 20 ? owner.slice(0, 8) + ".." + owner.slice(-4) : owner) : null;
+  const dChip = deployerChip(launchDeployerHistory(launch));
 
   let priceUsd = launchPriceUsd(launch);
   if (priceUsd == null || priceUsd === 0) {
@@ -222,10 +223,10 @@ export function LaunchCard({
       {/* Bottom data section */}
       <div className="space-y-0.5 px-1.5 py-1">
         {/* Provenance row — pad chip + deployer track record, clear of rank badge + status pill */}
-        {(pad?.name || launchDeployerHistory(launch)) && (
+        {(pad?.name || dChip) && (
           <div className="flex flex-wrap gap-1">
             {pad?.name && <LaunchpadChip name={pad.name} dead={pad.dead} />}
-            <DeployerChip launch={launch} />
+            {dChip && <DeployerChip chip={dChip} />}
           </div>
         )}
         {/* Progress */}

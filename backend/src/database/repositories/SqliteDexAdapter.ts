@@ -192,6 +192,8 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       listMissing: async (limit) => sync.launchOutcomes.listMissing(limit),
       listRefreshDue: async (now, limit) => sync.launchOutcomes.listRefreshDue(now, limit),
       summaryByDeployers: async (d) => sync.launchOutcomes.summaryByDeployers(d),
+      historyPopulationByDeployers: async (d, now) =>
+        sync.launchOutcomes.historyPopulationByDeployers(d, now),
       count: async () => sync.launchOutcomes.count(),
     },
     // Shared SQLite `meta` table (also the explorer-on-SQLite watermark store).

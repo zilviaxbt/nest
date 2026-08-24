@@ -1,5 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
+import { OUTCOME_MATURITY_SEC } from "../../services/deployerScore";
 import type { Launch, LaunchOutcome } from "../../types";
 
 /**
@@ -79,8 +80,8 @@ export class LaunchOutcomeRepository {
     `);
     this.dueStmt = db.prepare(`
       SELECT * FROM launch_outcomes
-      WHERE (status = 'active' AND computed_ts < ?)
-         OR (status <> 'active' AND computed_ts < ?)
+      WHERE (status IN ('active','young') AND computed_ts < ?)
+         OR (status NOT IN ('active','young') AND computed_ts < ?)
       ORDER BY computed_ts ASC LIMIT ?
     `);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM launch_outcomes`);
@@ -140,25 +141,24 @@ export class LaunchOutcomeRepository {
     active: number;
     inactive: number;
     collapsed: number;
-    firstLaunchTs: number;
   }> {
     if (deployers.length === 0) return [];
+    // Judged history only — young rows count toward nothing (see the Pg twin).
     const placeholders = deployers.map(() => "?").join(",");
     const rows = this.db
       .prepare(
         `SELECT deployer,
-                COUNT(*) AS launches,
+                SUM(CASE WHEN status <> 'young' THEN 1 ELSE 0 END) AS launches,
                 SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
                 SUM(CASE WHEN status = 'inactive' THEN 1 ELSE 0 END) AS inactive,
-                SUM(CASE WHEN status = 'collapsed' THEN 1 ELSE 0 END) AS collapsed,
-                COALESCE(MIN(launched_ts), 0) AS first_launch_ts
+                SUM(CASE WHEN status = 'collapsed' THEN 1 ELSE 0 END) AS collapsed
            FROM launch_outcomes
           WHERE deployer IN (${placeholders})
           GROUP BY deployer`,
       )
       .all(...deployers.map((d) => d.toLowerCase())) as Array<{
       deployer: string; launches: number; active: number; inactive: number;
-      collapsed: number; first_launch_ts: number;
+      collapsed: number;
     }>;
     return rows.map((r) => ({
       deployer: r.deployer,
@@ -166,8 +166,32 @@ export class LaunchOutcomeRepository {
       active: r.active,
       inactive: r.inactive,
       collapsed: r.collapsed,
-      firstLaunchTs: r.first_launch_ts,
     }));
+  }
+
+  /** SQLite twin of PgLaunchOutcomeRepository.historyPopulationByDeployers. */
+  public historyPopulationByDeployers(
+    deployers: string[],
+    nowSec: number,
+  ): Map<string, { raw: number; judgeable: number }> {
+    if (deployers.length === 0) return new Map();
+    const placeholders = deployers.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT l.deployer,
+                COUNT(*) AS raw,
+                SUM(CASE WHEN l.ts <= ? OR EXISTS (
+                      SELECT 1 FROM launch_outcomes o
+                       WHERE o.token = l.token AND o.status = 'collapsed'
+                    ) THEN 1 ELSE 0 END) AS judgeable
+           FROM launches l
+          WHERE l.deployer IN (${placeholders})
+          GROUP BY l.deployer`,
+      )
+      .all(nowSec - OUTCOME_MATURITY_SEC, ...deployers.map((d) => d.toLowerCase())) as Array<{
+      deployer: string; raw: number; judgeable: number;
+    }>;
+    return new Map(rows.map((r) => [r.deployer, { raw: r.raw, judgeable: r.judgeable }]));
   }
 
   public count(): number {

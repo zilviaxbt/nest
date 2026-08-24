@@ -18,14 +18,16 @@ import type { LaunchOutcome } from "../types";
  * peak) done ONCE by a background job instead of per page view.
  *
  * Cadence: newest launches without an outcome first (a fresh token scores
- * within a tick), then refreshes — active rows hourly, settled weekly. Small
- * batches, and the same yield-by-skipping lag discipline as
- * TraderLeaderboardJob: this job reads no RPC, so it stands down only for
- * genuine trouble (3x the RPC yield line), never for routine tail wobble.
+ * within a tick), then refreshes — active and young rows hourly (young must
+ * graduate promptly once they outlive the maturity window), settled weekly.
+ * Batches are sized to first-pass the ~74k backlog in about a day, and the
+ * same yield-by-skipping lag discipline as TraderLeaderboardJob applies: this
+ * job reads no RPC, so it stands down only for genuine trouble (3x the RPC
+ * yield line), never for routine tail wobble.
  */
 const TICK_MS = 120_000;
 const KICK_MS = 60_000;
-const BATCH = 25;
+const BATCH = 100;
 const YIELD_ABOVE_BLOCKS = DEX_LIVE_LAG_YIELD_BLOCKS * 3;
 
 export class LaunchOutcomeJob implements ILifecycle {
@@ -157,7 +159,7 @@ export class LaunchOutcomeJob implements ILifecycle {
       drawdownPct,
       lastTradeTs,
       liquidityUsd,
-      status: launchOutcomeStatus({ nowSec, drawdownPct, lastTradeTs, liquidityUsd }),
+      status: launchOutcomeStatus({ nowSec, launchedTs, drawdownPct, lastTradeTs, liquidityUsd }),
       computedTs: nowSec,
     };
   }

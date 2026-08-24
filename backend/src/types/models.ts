@@ -191,7 +191,8 @@ export interface LaunchOutcome {
   drawdownPct: number | null;
   lastTradeTs: number | null;
   liquidityUsd: number | null;
-  status: "active" | "inactive" | "collapsed";
+  /** `young` = under the maturity window and not collapsed — not track record yet. */
+  status: "active" | "inactive" | "collapsed" | "young";
   computedTs: number;
 }
 

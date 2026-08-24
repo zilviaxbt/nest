@@ -3,6 +3,7 @@ import { approxPgCount } from "./pgCount";
 import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
 import { AUTOMATED_REASON_SQL } from "../../services/automatedTrader";
+import { OUTCOME_MATURITY_SEC } from "../../services/deployerScore";
 import type {
   ArchivedSwap,
   ArchivedSwapKey,
@@ -2433,10 +2434,12 @@ class PgLaunchOutcomeRepository {
   }
 
   async listRefreshDue(nowSec: number, limit: number): Promise<LaunchOutcome[]> {
+    // Young rows refresh on the active cadence: they must graduate to a
+    // judged status promptly once they outlive the maturity window.
     const { rows } = await this.exec.query<LaunchOutcomeDbRow>(
       `SELECT * FROM launch_outcomes
-       WHERE (status = 'active' AND computed_ts < $1)
-          OR (status <> 'active' AND computed_ts < $2)
+       WHERE (status IN ('active','young') AND computed_ts < $1)
+          OR (status NOT IN ('active','young') AND computed_ts < $2)
        ORDER BY computed_ts ASC LIMIT $3`,
       [nowSec - 3_600, nowSec - 7 * 86_400, Math.max(1, Math.min(500, limit))],
     );
@@ -2446,20 +2449,22 @@ class PgLaunchOutcomeRepository {
   async summaryByDeployers(deployers: string[]): Promise<
     Array<{
       deployer: string; launches: number; active: number; inactive: number;
-      collapsed: number; firstLaunchTs: number;
+      collapsed: number;
     }>
   > {
     if (deployers.length === 0) return [];
+    // Judged history only: young rows are in the table (so refresh finds
+    // them) but count toward nothing — an hours-old sibling launch must not
+    // vouch for its deployer.
     const { rows } = await this.exec.query<{
       deployer: string; launches: string; active: string; inactive: string;
-      collapsed: string; first_launch_ts: string;
+      collapsed: string;
     }>(
       `SELECT deployer,
-              COUNT(*)::text AS launches,
+              COUNT(*) FILTER (WHERE status <> 'young')::text    AS launches,
               COUNT(*) FILTER (WHERE status = 'active')::text    AS active,
               COUNT(*) FILTER (WHERE status = 'inactive')::text  AS inactive,
-              COUNT(*) FILTER (WHERE status = 'collapsed')::text AS collapsed,
-              COALESCE(MIN(launched_ts),0)::text                 AS first_launch_ts
+              COUNT(*) FILTER (WHERE status = 'collapsed')::text AS collapsed
          FROM launch_outcomes
         WHERE deployer = ANY($1::text[])
         GROUP BY deployer`,
@@ -2471,8 +2476,36 @@ class PgLaunchOutcomeRepository {
       active: Number(r.active),
       inactive: Number(r.inactive),
       collapsed: Number(r.collapsed),
-      firstLaunchTs: Number(r.first_launch_ts),
     }));
+  }
+
+  /**
+   * Per deployer: how many launches they have EVER made (`raw`) and how many
+   * are old enough to be judged or already collapsed (`judgeable` — the
+   * denominator a complete track record must reach). Both computed from the
+   * launches table + collapsed outcomes, so coverage claims never depend on
+   * how far the outcome backfill has walked.
+   */
+  async historyPopulationByDeployers(
+    deployers: string[],
+    nowSec: number,
+  ): Promise<Map<string, { raw: number; judgeable: number }>> {
+    if (deployers.length === 0) return new Map();
+    const { rows } = await this.exec.query<{ deployer: string; raw: string; judgeable: string }>(
+      `SELECT l.deployer,
+              COUNT(*)::text AS raw,
+              COUNT(*) FILTER (
+                WHERE l.ts <= $2 OR EXISTS (
+                  SELECT 1 FROM launch_outcomes o
+                   WHERE o.token = l.token AND o.status = 'collapsed'
+                )
+              )::text AS judgeable
+         FROM launches l
+        WHERE l.deployer = ANY($1::text[])
+        GROUP BY l.deployer`,
+      [deployers.map((d) => d.toLowerCase()), nowSec - OUTCOME_MATURITY_SEC],
+    );
+    return new Map(rows.map((r) => [r.deployer, { raw: Number(r.raw), judgeable: Number(r.judgeable) }]));
   }
 
   async count(): Promise<number> {

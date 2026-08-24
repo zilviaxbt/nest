@@ -13,7 +13,8 @@ const hist = (over: Partial<DeployerHistory> = {}): DeployerHistory => ({
   active: 1,
   inactive: 1,
   collapsed: 1,
-  firstLaunchTs: 1_700_000_000,
+  totalPrior: 3,
+  rawPrior: 3,
   ...over,
 });
 
@@ -34,6 +35,15 @@ describe("launchDeployerHistory", () => {
     expect(launchDeployerHistory(launchWith(hist({ tier: "scammer" as DeployerHistory["tier"] })))).toBeNull();
     expect(launchDeployerHistory(launchWith(hist({ launches: Number.NaN })))).toBeNull();
     expect(launchDeployerHistory(launchWith(hist({ collapsed: -1 })))).toBeNull();
+    expect(launchDeployerHistory(launchWith(hist({ launches: 2.5 })))).toBeNull();
+    expect(launchDeployerHistory(launchWith(hist({ totalPrior: -2 })))).toBeNull();
+    expect(launchDeployerHistory(launchWith(hist({ rawPrior: 1.5 })))).toBeNull();
+  });
+
+  it("rejects buckets that do not sum to launches — a corrupt row can never hide collapses", () => {
+    // The masking shape: zero launches claimed while collapses exist.
+    expect(launchDeployerHistory(launchWith(hist({ launches: 0, active: 0, inactive: 0, collapsed: 3 })))).toBeNull();
+    expect(launchDeployerHistory(launchWith(hist({ launches: 5 })))).toBeNull();
   });
 });
 
@@ -42,43 +52,78 @@ describe("deployerChip", () => {
     expect(deployerChip(null)).toBeNull();
   });
 
-  it("first-launch: muted, no counts to speak of", () => {
-    const chip = deployerChip(hist({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0 }));
+  it("1st launch requires a TRULY empty prior record, not merely an unscored one", () => {
+    const chip = deployerChip(
+      hist({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0, totalPrior: 0, rawPrior: 0 }),
+    );
     expect(chip).toMatchObject({ label: "1st launch", tone: "muted" });
     expect(chip!.title).toContain("no prior record");
   });
 
-  it("zero launches wins over a stale tier — never claims priors that aren't there", () => {
-    expect(deployerChip(hist({ tier: "established", launches: 0, active: 0, inactive: 0, collapsed: 0 }))!.label).toBe(
-      "1st launch",
+  it("a deployer with one judged prior shows the count, never '1st launch'", () => {
+    // Backend deliberately tiers one clean prior as "first-launch" (not
+    // enough for established) — the FACE must still show the prior exists.
+    const chip = deployerChip(
+      hist({ tier: "first-launch", launches: 1, active: 1, inactive: 0, collapsed: 0, totalPrior: 1, rawPrior: 1 }),
     );
+    expect(chip).toMatchObject({ label: "0/1 collapsed", tone: "muted" });
   });
 
-  it("established with no collapses speaks positive; counts are on the face", () => {
-    const chip = deployerChip(hist({ tier: "established", launches: 4, active: 3, inactive: 1, collapsed: 0 }));
-    expect(chip).toMatchObject({ label: "4 prior · 0 collapsed", tone: "positive" });
-    expect(chip!.title).toContain("3 active, 1 inactive, none collapsed");
+  it("all-young siblings read 'too new', never '1st launch' and never established", () => {
+    const chip = deployerChip(
+      hist({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0, totalPrior: 0, rawPrior: 9 }),
+    );
+    expect(chip).toMatchObject({ label: "9 prior · too new", tone: "muted" });
+    expect(chip!.title).toContain("too new to have proven anything");
   });
 
-  it("mixed with collapses stays muted — counts carry the judgement, not the color", () => {
-    const chip = deployerChip(hist({ tier: "mixed", launches: 3, active: 1, inactive: 1, collapsed: 1 }));
-    expect(chip).toMatchObject({ label: "3 prior · 1 collapsed", tone: "muted" });
+  it("a complete clean record speaks positive with the collapsed count leading", () => {
+    const chip = deployerChip(
+      hist({ tier: "established", launches: 4, active: 3, inactive: 1, collapsed: 0, totalPrior: 4, rawPrior: 4 }),
+    );
+    expect(chip).toMatchObject({ label: "0/4 collapsed", tone: "positive" });
+    expect(chip!.title).toContain("3 active, 1 inactive, 0 collapsed");
   });
 
-  it("high-risk speaks heat", () => {
-    const chip = deployerChip(hist({ tier: "high-risk", launches: 5, active: 1, inactive: 0, collapsed: 4 }));
-    expect(chip).toMatchObject({ label: "5 prior · 4 collapsed", tone: "heat" });
-    expect(chip!.title).toContain("1 active, 0 inactive, 4 collapsed");
+  it("an INCOMPLETE clean record claims nothing — no chip until coverage", () => {
+    expect(
+      deployerChip(hist({ tier: "established", launches: 2, active: 2, inactive: 0, collapsed: 0, totalPrior: 40, rawPrior: 41 })),
+    ).toBeNull();
+    // Unknown coverage (old backend without totalPrior) is treated the same.
+    expect(
+      deployerChip(hist({ tier: "established", launches: 2, active: 2, inactive: 0, collapsed: 0, totalPrior: undefined, rawPrior: undefined })),
+    ).toBeNull();
+  });
+
+  it("partial coverage still surfaces collapses as a floor — undercounts only", () => {
+    const chip = deployerChip(
+      hist({ tier: "high-risk", launches: 3, active: 1, inactive: 0, collapsed: 2, totalPrior: 40, rawPrior: 41 }),
+    );
+    expect(chip).toMatchObject({ label: "≥2 collapsed", tone: "heat" });
+    expect(chip!.title).toContain("UNDERCOUNT");
+  });
+
+  it("complete records with collapses lead with the fraction; high-risk speaks heat", () => {
+    const risky = deployerChip(
+      hist({ tier: "high-risk", launches: 5, active: 1, inactive: 0, collapsed: 4, totalPrior: 5, rawPrior: 6 }),
+    );
+    expect(risky).toMatchObject({ label: "4/5 collapsed", tone: "heat" });
+    const mixed = deployerChip(
+      hist({ tier: "mixed", launches: 3, active: 1, inactive: 1, collapsed: 1, totalPrior: 3, rawPrior: 3 }),
+    );
+    expect(mixed).toMatchObject({ label: "1/3 collapsed", tone: "muted" });
   });
 
   it("every title publishes the criteria — the tiers are never a black box", () => {
     for (const h of [
-      hist({ tier: "first-launch", launches: 0 }),
-      hist({ tier: "established", collapsed: 0 }),
-      hist({ tier: "high-risk", collapsed: 4 }),
+      hist({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0, totalPrior: 0, rawPrior: 0 }),
+      hist({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0, totalPrior: 0, rawPrior: 3 }),
+      hist({ tier: "established", launches: 2, active: 2, inactive: 0, collapsed: 0, totalPrior: 2, rawPrior: 2 }),
+      hist({ tier: "high-risk", launches: 5, active: 1, inactive: 0, collapsed: 4, totalPrior: 40, rawPrior: 41 }),
     ]) {
-      expect(deployerChip(h)!.title).toContain("price fell ≥95%");
-      expect(deployerChip(h)!.title).toContain("not an identity or intent claim");
+      const chip = deployerChip(h)!;
+      expect(chip.title).toContain("price fell ≥95%");
+      expect(chip.title).toContain("not an identity or intent claim");
     }
   });
 });
