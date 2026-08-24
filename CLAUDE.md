@@ -1,11 +1,15 @@
 # CLAUDE.md — working on Nest
 
-> **Resuming after 2026-08-23?** Read
-> [docs/HANDOFF-2026-08-23.md](docs/HANDOFF-2026-08-23.md) — the verified Top
-> Traders board + follow-alerts went live, a FABRICATED demo row is currently
-> pinned at #1 and must be removed before launch, and the next task is mapped
-> out there. [docs/HANDOFF-2026-08-22.md](docs/HANDOFF-2026-08-22.md) still
-> has the machine topology and git flow.
+> **Resuming after 2026-08-24?** Read
+> [docs/HANDOFF-2026-08-24.md](docs/HANDOFF-2026-08-24.md) **first, §1 before
+> touching anything** — every `ingest_gaps` row is parked and the `trader_pnl`
+> reseed cron is disabled, both deliberately, and un-parking without the fix in
+> its §2 will kill the DEX live tail again. It also carries the follow/unfollow
+> owner rulings. [docs/HANDOFF-2026-08-23.md](docs/HANDOFF-2026-08-23.md) is the
+> previous session (Top Traders board live; a FABRICATED demo row is still
+> pinned at #1 and must be removed before launch).
+> [docs/HANDOFF-2026-08-22.md](docs/HANDOFF-2026-08-22.md) still has the machine
+> topology and git flow.
 
 Nest is a production DexScreener-style analytics platform for **Robinhood
 Chain** (Arbitrum Nitro L2, chainId 4663, ~10 blocks/sec). Read
