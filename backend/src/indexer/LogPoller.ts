@@ -346,7 +346,13 @@ export class LogPoller implements ILifecycle {
     }
 
     let top = resumeFloor !== undefined ? resumeFloor - 1 : head;
-    const chunk = this.config.indexer.logChunkSize;
+    // The REPLAY chunk, not the live one: this loop is gated background
+    // ingestion through the same processRange as GapReplayer, and it had the
+    // identical defect — one gate check per logChunkSize (4,000) blocks, so a
+    // dense region became a single uninterruptible call that starved the
+    // event loop (the 2026-08-24 stall was this shape at 1,223 blocks;
+    // 4,000 is worse). Small chunks put a yield point between every piece.
+    const chunk = this.config.indexer.gapReplayChunkSize;
 
     this.logger.info("Starting history backfill (recent-first)", {
       from: top,

@@ -14,6 +14,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   followWallet,
+  getFollowsSnapshotForTests,
   resetFollowsForTests,
   syncFollows,
   unfollowWallet,
@@ -138,26 +139,87 @@ describe("reconcile before create", () => {
 });
 
 describe("wallet-switch safety", () => {
-  it("drops wallet A's sync reply once wallet B owns the store", async () => {
+  it("keeps operations serialized: B's claim waits for A's in-flight sync", async () => {
     let resolveA!: (v: unknown) => void;
-    fetchAlertRules.mockImplementationOnce(
-      () => new Promise((r) => (resolveA = r)),
-    );
-    const syncA = syncFollows(A); // in flight for A…
+    fetchAlertRules.mockImplementationOnce(() => new Promise((r) => (resolveA = r)));
+    const syncA = syncFollows(A, { claim: true }); // in flight for A…
+    // The serialized op body starts on a microtask — flush so A's fetch is
+    // actually issued (and resolveA assigned) before we resolve it.
+    await new Promise((r) => setTimeout(r, 0));
     fetchAlertRules.mockResolvedValueOnce({ rules: [], count: 0, cap: 30 });
-    await syncFollows(B); // …B takes over…
-    resolveA({ rules: [rule({ id: 1 })], count: 1, cap: 30 }); // …then A lands
+    const syncB = syncFollows(B, { claim: true }); // …queued behind A
+    resolveA({ rules: [rule({ id: 1 })], count: 1, cap: 30 });
     await syncA;
-    // B's empty map must survive; A's rules must not be attributed to B.
-    const { useFollowedWallets: _u, ...mod } = await import("./useFollowedWallets");
-    void _u;
-    void mod;
+    await syncB;
+    // B owns the store, empty — A's rules were applied and then superseded by
+    // B's claim, never blended into B's view.
+    const snap = getFollowsSnapshotForTests();
+    expect(snap.address).toBe(B);
+    expect(snap.byTarget?.size).toBe(0);
+    // A reconcile-backed follow under B must therefore CREATE (rule 1 was A's).
     fetchAlertRules.mockResolvedValue({ rules: [], count: 0, cap: 30 });
     createAlertRule.mockResolvedValue({ rule: rule({ id: 2, owner: B }) });
     await followWallet(B, async () => "sig", TRADER);
-    // If A's reply had landed, the reconcile would have found rule id 1 and
-    // skipped this create.
     expect(createAlertRule).toHaveBeenCalledTimes(1);
+  });
+
+  it("REFUSES a stale wallet's follow instead of stealing the store (one-way-ratchet fix)", async () => {
+    // The review's trace: authorize closured wallet A across a signature
+    // prompt, the user switched to B, then A's continuation ran. It must be
+    // refused — the previous design let it claim the store, after which B's
+    // UI rendered A's follows and Unfollow deleted by A's rule id under B's
+    // session (404 read as success).
+    fetchAlertRules.mockResolvedValue({ rules: [], count: 0, cap: 30 });
+    await syncFollows(B, { claim: true }); // B is the connected wallet
+    await expect(followWallet(A, async () => "sig", TRADER)).rejects.toMatchObject({
+      message: "Wallet changed",
+    });
+    await expect(unfollowWallet(A, TRADER)).rejects.toMatchObject({
+      message: "Wallet changed",
+    });
+    expect(getFollowsSnapshotForTests().address).toBe(B); // store never stolen
+  });
+
+  it("a stale unclaimed-flag sync cannot steal an owned store", async () => {
+    fetchAlertRules.mockResolvedValue({ rules: [rule({ id: 3, owner: B })], count: 1, cap: 30 });
+    await syncFollows(B, { claim: true });
+    await syncFollows(A); // shelf-authorize style call, stale closure — no claim
+    const snap = getFollowsSnapshotForTests();
+    expect(snap.address).toBe(B);
+    expect(snap.byTarget?.size).toBe(1);
+  });
+});
+
+describe("concurrent follows", () => {
+  it("two overlapping follows on different traders BOTH survive in the store", async () => {
+    // The review's clobber: each call's emit was built from its own captured
+    // reconcile map, so the second click's emit erased the first click's rule
+    // — row flips back to "Follow" while the rule fires, and the shelf's
+    // Unfollow silently no-ops. Serialization makes the second call see the
+    // first call's write.
+    const OTHER = "0x1111111111111111111111111111111111111111";
+    // A STATEFUL mock server: created rules must show up in later reads —
+    // that is what the real reconcile leans on, and modelling the server as
+    // forgetful would fail the test for the wrong reason.
+    const serverRules: AlertRuleDto[] = [];
+    fetchAlertRules.mockImplementation(async () => ({
+      rules: [...serverRules],
+      count: serverRules.length,
+      cap: 30,
+    }));
+    let nextId = 100;
+    createAlertRule.mockImplementation(async (_t: unknown, input: { target: string }) => {
+      const created = rule({ id: nextId++, target: input.target });
+      serverRules.push(created);
+      return { rule: created };
+    });
+    const p1 = followWallet(A, async () => "sig", TRADER);
+    const p2 = followWallet(A, async () => "sig", OTHER);
+    await Promise.all([p1, p2]);
+    const snap = getFollowsSnapshotForTests();
+    expect(snap.byTarget?.has(TRADER.toLowerCase())).toBe(true);
+    expect(snap.byTarget?.has(OTHER)).toBe(true);
+    expect(snap.count).toBe(2);
   });
 });
 

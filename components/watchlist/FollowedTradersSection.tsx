@@ -119,22 +119,44 @@ export function FollowedTradersSection() {
         </span>
       </div>
 
-      {!hasSession && follows.followedTargets.length === 0 ? (
-        // Unknown is not "none": without a session we cannot read the rules,
-        // so say that instead of showing an empty list that looks like truth.
-        <div className="flex items-center justify-between gap-3 rounded border border-border/60 bg-card/60 px-4 py-3">
-          <p className="text-[12px] text-muted-foreground">
-            Follows live on your wallet, not this browser — authorize to load them.
-          </p>
-          <button
-            type="button"
-            disabled={authorizing}
-            onClick={() => void authorize()}
-            className="num shrink-0 rounded border border-primary/40 bg-primary/[0.08] px-3 py-1 text-[11px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
-          >
-            {authorizing ? "Authorizing…" : "Authorize"}
-          </button>
-        </div>
+      {!follows.ready ? (
+        follows.loading || authorizing ? (
+          // Reading the wallet's rules — say so; an empty list here would be
+          // asserting "you follow nobody" about a state we have not read.
+          <div className="rounded border border-border/60 bg-card/60 px-4 py-3">
+            <p className="text-[12px] text-muted-foreground">Loading your follows…</p>
+          </div>
+        ) : hasSession ? (
+          // Session present but the read failed (or has not started) —
+          // unknown, with a retry. NOT "you follow nobody".
+          <div className="flex items-center justify-between gap-3 rounded border border-border/60 bg-card/60 px-4 py-3">
+            <p className="text-[12px] text-muted-foreground">
+              Could not load your follows just now.
+            </p>
+            <button
+              type="button"
+              onClick={() => void authorize()}
+              className="num shrink-0 rounded border border-border px-3 py-1 text-[11px] font-semibold text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          // No session: the truthful answer is "unknown", so offer the key.
+          <div className="flex items-center justify-between gap-3 rounded border border-border/60 bg-card/60 px-4 py-3">
+            <p className="text-[12px] text-muted-foreground">
+              Follows live on your wallet, not this browser — authorize to load them.
+            </p>
+            <button
+              type="button"
+              disabled={authorizing}
+              onClick={() => void authorize()}
+              className="num shrink-0 rounded border border-primary/40 bg-primary/[0.08] px-3 py-1 text-[11px] font-semibold text-primary transition-colors hover:border-primary hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
+            >
+              {authorizing ? "Authorizing…" : "Authorize"}
+            </button>
+          </div>
+        )
       ) : follows.followedTargets.length === 0 ? (
         <div className="rounded border border-border/60 bg-card/60 px-4 py-3">
           <p className="text-[12px] text-muted-foreground">

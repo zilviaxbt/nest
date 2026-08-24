@@ -64,6 +64,26 @@ let snapshot: FollowsSnapshot = {
   loading: false,
 };
 
+/**
+ * ALL store operations are serialized through this chain. The review traced
+ * two real races through unserialized ops: (a) two Follow clicks on different
+ * rows — each emit was built from its OWN reconcile fetch, so the second
+ * click's emit erased the first click's rule from the map (server fine, UI
+ * showing "Follow" on a wallet whose rule fires); (b) a mount-time sync
+ * resolving late erased a rule created mid-flight. With one op in flight at a
+ * time, every mutation sees its predecessor's map. A queued op runs whether
+ * its predecessor resolved or rejected.
+ */
+let opChain: Promise<unknown> = Promise.resolve();
+function serialized<T>(op: () => Promise<T>): Promise<T> {
+  const run = opChain.then(op, op);
+  opChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 const listeners = new Set<() => void>();
 
 function emit(next: Partial<FollowsSnapshot>): void {
@@ -101,22 +121,37 @@ function still(address: string): boolean {
 /**
  * Load the wallet's rules using a STORED session only — mounts must never pop
  * a signature. No session leaves the map null (state reads "unknown").
+ *
+ * Serialized, and the claim is re-checked INSIDE the op: a stale caller (an
+ * authorize closure from before a wallet switch) must not steal the store
+ * from the wallet that owns it now — the review traced that steal through to
+ * a DELETE of the old wallet's rule under the new wallet's session. The hook
+ * passes `claim: true` for the wallet it currently renders; stale callers get
+ * the default, which only refreshes a store they still own.
  */
-export async function syncFollows(address: string): Promise<void> {
-  emit({ address, byTarget: null, loading: false });
-  const session = readChatSession(address);
-  if (!session) return;
-  emit({ loading: true });
-  try {
-    const res = await fetchAlertRules(session.token);
-    if (!still(address)) return;
-    emit({ byTarget: indexRules(res.rules), count: res.count, cap: res.cap, loading: false });
-  } catch {
-    if (!still(address)) return;
-    // Unknown beats wrong: a failed read keeps the map null, so buttons show
-    // "Follow" and the click path reconciles before creating.
-    emit({ byTarget: null, loading: false });
-  }
+export async function syncFollows(address: string, opts?: { claim?: boolean }): Promise<void> {
+  return serialized(async () => {
+    if (opts?.claim || snapshot.address === null) {
+      // Claiming an UNCLAIMED store steals nothing; the explicit flag is the
+      // hook asserting "this is the wallet actually connected".
+      emit({ address, byTarget: null, loading: false });
+    } else if (!still(address)) {
+      return; // store belongs to a different wallet now — do not steal it
+    }
+    const session = readChatSession(address);
+    if (!session) return;
+    emit({ loading: true });
+    try {
+      const res = await fetchAlertRules(session.token);
+      if (!still(address)) return;
+      emit({ byTarget: indexRules(res.rules), count: res.count, cap: res.cap, loading: false });
+    } catch {
+      if (!still(address)) return;
+      // Unknown beats wrong: a failed read keeps the map null, so buttons show
+      // "Follow" and the click path reconciles before creating.
+      emit({ byTarget: null, loading: false });
+    }
+  });
 }
 
 export function clearFollows(): void {
@@ -146,14 +181,24 @@ export async function followWallet(
   signMessage: (msg: string) => Promise<string | null | undefined>,
   target: string,
 ): Promise<FollowState> {
-  const wallet = target.toLowerCase();
-  // Claim the store for the acting wallet up front. An unclaimed store (first
-  // interaction before any sync) is NOT a wallet switch — conflating the two
-  // made every fresh page's first Follow fail. After this, still() only trips
-  // when a DIFFERENT wallet genuinely supersedes this one mid-flight.
-  if (!still(address)) emit({ address, byTarget: null, loading: false });
+  // The signature prompt stays OUTSIDE the serialized section — a user
+  // reading a wallet popup must not block every other store operation.
   const token = await ensureWalletSession(address, signMessage as never);
-  if (!still(address)) throw refusalOf(new Error("Wallet changed"));
+  return serialized(() => followInner(address, token, target));
+}
+
+async function followInner(
+  address: string,
+  token: string,
+  target: string,
+): Promise<FollowState> {
+  const wallet = target.toLowerCase();
+  // Claim only an UNCLAIMED or same-wallet store. An occupied store belonging
+  // to another wallet means this call is stale (the user switched mid-prompt)
+  // — refuse rather than steal; the hook's self-heal keeps the store with the
+  // wallet actually connected.
+  if (snapshot.address === null) emit({ address, byTarget: null, loading: false });
+  else if (!still(address)) throw refusalOf(new Error("Wallet changed"));
 
   // Reconcile against the SERVER, not the cache — the cache may be null
   // (expired session until a second ago) or stale (another tab followed).
@@ -174,7 +219,10 @@ export async function followWallet(
       // Muted: re-enable the existing rule. Never a second POST.
       const res = await patchAlertRule(token, held.id, { owner: address, enabled: true });
       if (still(address)) {
-        const next = new Map(map);
+        // Merge into the LIVE snapshot, not this call's captured map — under
+        // serialization they are the same thing, but a captured-map emit is
+        // the exact clobber shape the review confirmed, so it stays banned.
+        const next = new Map(snapshot.byTarget ?? map);
         next.set(wallet, res.rule);
         emit({ byTarget: next });
       }
@@ -192,9 +240,9 @@ export async function followWallet(
       enabled: true,
     });
     if (still(address)) {
-      const next = new Map(map);
+      const next = new Map(snapshot.byTarget ?? map);
       next.set(wallet, res.rule);
-      emit({ byTarget: next, count: rules.count + 1 });
+      emit({ byTarget: next, count: snapshot.count + 1 });
     }
     return "followed";
   } catch (err) {
@@ -207,7 +255,15 @@ export async function followWallet(
  * module indexes — a hand-built one-shot can never be reached from here.
  */
 export async function unfollowWallet(address: string, target: string): Promise<FollowState> {
+  return serialized(() => unfollowInner(address, target));
+}
+
+async function unfollowInner(address: string, target: string): Promise<FollowState> {
   const wallet = target.toLowerCase();
+  // Entry guard: a destructive op may only act on a store this wallet owns.
+  // Without it, a stolen store composes into deleting the OTHER wallet's rule
+  // id under this wallet's session (the 404 then reads as success).
+  if (!still(address)) throw refusalOf(new Error("Wallet changed"));
   const session = readChatSession(address);
   if (!session) throw refusalOf(new Error("Session expired — connect again"));
   const held = snapshot.byTarget?.get(wallet);
@@ -241,20 +297,31 @@ export interface FollowedWallets {
   count: number;
   cap: number;
   loading: boolean;
+  /**
+   * True only once this wallet's rules have actually been READ. While false,
+   * an empty followedTargets means "unknown", and no surface may render it as
+   * "you follow nobody" — unknown and none are different truths.
+   */
+  ready: boolean;
 }
 
 export function useFollowedWallets(address: string | null | undefined): FollowedWallets {
   const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 
+  // Self-healing claim: `snap.address` is in the deps, so if ANY stale caller
+  // claims the store for another wallet (the one-way-ratchet steal the review
+  // traced), the resulting re-render re-runs this effect, which sees the
+  // mismatch and re-claims for the wallet actually connected. The stale
+  // caller's in-flight replies then die on still().
   useEffect(() => {
     if (!address) {
       if (snapshot.address !== null) clearFollows();
       return;
     }
-    if (snapshot.address?.toLowerCase() !== address.toLowerCase()) {
-      void syncFollows(address);
+    if (snap.address?.toLowerCase() !== address.toLowerCase()) {
+      void syncFollows(address, { claim: true });
     }
-  }, [address]);
+  }, [address, snap.address]);
 
   const stateFor = useCallback(
     (target: string): FollowState => {
@@ -278,6 +345,7 @@ export function useFollowedWallets(address: string | null | undefined): Followed
     count: snap.count,
     cap: snap.cap,
     loading: snap.loading,
+    ready: snap.byTarget !== null,
   };
 }
 
@@ -285,4 +353,10 @@ export function useFollowedWallets(address: string | null | undefined): Followed
 export function resetFollowsForTests(): void {
   snapshot = { address: null, byTarget: null, count: 0, cap: 30, loading: false };
   listeners.clear();
+  opChain = Promise.resolve();
+}
+
+/** Test seam — observe the store without a React render. */
+export function getFollowsSnapshotForTests(): FollowsSnapshot {
+  return snapshot;
 }
