@@ -105,7 +105,7 @@ function harness(opts: {
       },
     } as never,
     { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? 1_000 : undefined) } as never,
-    { indexer: { logChunkSize: CHUNK, pollIntervalMs: 5 } } as AppConfig,
+    { indexer: { logChunkSize: CHUNK * 8, gapReplayChunkSize: CHUNK, pollIntervalMs: 5 } } as AppConfig,
     { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never,
   );
 
@@ -156,6 +156,29 @@ describe("GapReplayer", () => {
 
     expect(h.ranges).toHaveLength(4);
     expect(h.headCalls).toBe(4);
+  });
+
+  it("still yields inside a gap SMALLER than the live log chunk", async () => {
+    // The 2026-08-24 stall. drain() used logChunkSize, so a gap shorter than
+    // one live chunk took min(chunk, gapSize) = the WHOLE gap: one gate check,
+    // then a single ingestRange with no yield point anywhere inside it. That
+    // call ran 35 minutes at 101% CPU and, Node being single-threaded, the
+    // poller never ran — the DEX tail served 0 blocks/min for 31 minutes and
+    // fell 9,070 behind. The skip-ahead valve could not save it; that valve
+    // lives inside the loop that was not executing.
+    //
+    // 350 blocks is far under the harness's logChunkSize (CHUNK * 8 = 800) and
+    // is the shape of 25 of the 41 gaps pending on the box. It must split.
+    const h = harness({ gaps: [gap(1_000, 1_349)] });
+    await h.run();
+
+    expect(h.ranges.length).toBeGreaterThan(1);
+    // One gate check per chunk — several chances for the live tail to breathe.
+    expect(h.headCalls).toBe(h.ranges.length);
+    // And no single call may swallow the whole range.
+    for (const [from, to] of h.ranges) {
+      expect(to - from + 1).toBeLessThan(1_349 - 1_000 + 1);
+    }
   });
 
   it("waits for live lag to clear before ingesting a chunk", async () => {

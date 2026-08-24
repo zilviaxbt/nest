@@ -41,6 +41,8 @@ export interface IndexerConfig {
   readonly pollIntervalMs: number;
   /** Max block span per `getLogs` request (nodes cap this; we chunk to it). */
   readonly logChunkSize: number;
+  /** Replay chunk for GapReplayer — see env.ts; must stay well under logChunkSize. */
+  readonly gapReplayChunkSize: number;
   /** How many blocks back to scan on first run to seed the database. */
   readonly backfillBlocks: number;
   /** Blocks to stay behind the head to avoid reorgs. */

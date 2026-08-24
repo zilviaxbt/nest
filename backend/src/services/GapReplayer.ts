@@ -121,7 +121,12 @@ export class GapReplayer implements ILifecycle {
 
   /** Replay one gap chunk-by-chunk, persisting progress after every chunk. */
   private async drain(gap: IngestGap): Promise<void> {
-    const chunk = Math.max(1, this.config.indexer.logChunkSize);
+    // The REPLAY chunk, not the live one. Using logChunkSize here meant any
+    // gap smaller than a chunk got a single gate check and then no yield point
+    // for its entire range — see gapReplayChunkSize in config/env.ts for the
+    // 31-minute stall that caused. Smaller chunks guarantee that
+    // min(chunk, gapSize) is never the whole gap.
+    const chunk = Math.max(1, this.config.indexer.gapReplayChunkSize);
     this.logger.info("Replaying skipped range", {
       from: gap.fromBlock,
       to: gap.toBlock,

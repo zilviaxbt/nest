@@ -257,6 +257,25 @@ export function loadConfig(): LoadConfigResult {
     indexer: {
       pollIntervalMs: Math.max(500, parseInteger("POLL_INTERVAL_MS", 3000)),
       logChunkSize: Math.max(100, parseInteger("LOG_CHUNK_SIZE", 4000)),
+      /**
+       * Replay chunk for GapReplayer, deliberately MUCH smaller than
+       * logChunkSize and separate from it.
+       *
+       * GapReplayer checks the live-lag gate once per chunk, so a gap smaller
+       * than one chunk got exactly one check and then NO yield point for its
+       * whole range. On 2026-08-24 a 1,223-block gap ran one ingestRange for
+       * 35 minutes at 101% CPU; Node is single-threaded, so LogPoller never
+       * ran and the DEX tail served 0 blocks/min for 31 minutes, peaking
+       * 9,070 blocks behind. The skip-ahead valve could not save it — that
+       * valve lives inside the poller loop that was not executing.
+       *
+       * Small enough that every real gap splits into several chunks (the
+       * smallest pending gap on the box is ~1,100 blocks), which restores a
+       * gate check between each and shrinks the per-call getLogs payload that
+       * burned the CPU. NOT shared with live ingestion: lowering
+       * LOG_CHUNK_SIZE would retune the live path too.
+       */
+      gapReplayChunkSize: Math.max(50, parseInteger("GAP_REPLAY_CHUNK_SIZE", 250)),
       backfillBlocks: Math.max(0, parseInteger("BACKFILL_BLOCKS", 50000)),
       // 40 blocks ≈ 4s behind head on this ~10 blk/s chain — real reorg
       // protection for the cost of barely-perceptible latency. The old default
