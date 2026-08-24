@@ -1,8 +1,11 @@
 # CLAUDE.md — working on Nest
 
-> **Resuming after 2026-08-22?** Read
-> [docs/HANDOFF-2026-08-22.md](docs/HANDOFF-2026-08-22.md) — which machine is
-> production, what changed, and what's open.
+> **Resuming after 2026-08-23?** Read
+> [docs/HANDOFF-2026-08-23.md](docs/HANDOFF-2026-08-23.md) — the verified Top
+> Traders board + follow-alerts went live, a FABRICATED demo row is currently
+> pinned at #1 and must be removed before launch, and the next task is mapped
+> out there. [docs/HANDOFF-2026-08-22.md](docs/HANDOFF-2026-08-22.md) still
+> has the machine topology and git flow.
 
 Nest is a production DexScreener-style analytics platform for **Robinhood
 Chain** (Arbitrum Nitro L2, chainId 4663, ~10 blocks/sec). Read
