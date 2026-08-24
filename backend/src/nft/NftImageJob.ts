@@ -1,5 +1,8 @@
+import { Interface } from "ethers";
+
 import type { IExplorerRepositories } from "../database/repositories/explorer";
-import type { ILifecycle, ILogger } from "../interfaces";
+import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
+import { resolveNftUris } from "../services/ExplorerService";
 import {
   decodeDataJsonUri,
   extractImageUrl,
@@ -7,6 +10,8 @@ import {
   NFT_IMAGE_RETRY_SEC,
   NFT_METADATA_JSON_MAX_BYTES,
 } from "./nftImage";
+
+const ERC721 = new Interface(["function tokenURI(uint256) view returns (string)"]);
 
 /**
  * Tier 1 of the NFT images plan (memory: gateway hotlinks now, self-served
@@ -33,6 +38,7 @@ export class NftImageJob implements ILifecycle {
 
   constructor(
     private readonly explorer: IExplorerRepositories,
+    private readonly client: IChainClient,
     logger: ILogger,
   ) {
     this.logger = logger.child("nft-images");
@@ -56,10 +62,10 @@ export class NftImageJob implements ILifecycle {
     this.running = true;
     try {
       const nowSec = Math.floor(Date.now() / 1000);
-      const pending = await this.explorer.nft.listImagePending(nowSec, NFT_IMAGE_RETRY_SEC, BATCH);
-      if (pending.length === 0) return;
-
       let stored = 0;
+
+      // Phase A: tokens that already have a URI but no image → JSON fetch.
+      const pending = await this.explorer.nft.listImagePending(nowSec, NFT_IMAGE_RETRY_SEC, BATCH);
       for (const token of pending) {
         const image = await this.resolveImage(token.tokenUri);
         // Stamp EVERY attempt — null image included — so a dead or imageless
@@ -70,7 +76,38 @@ export class NftImageJob implements ILifecycle {
           await this.explorer.nftMarket.setCollectionCoverIfEmpty(token.contract, image);
         }
       }
-      if (stored > 0) this.logger.debug("NFT images stored", { stored, tried: pending.length });
+
+      // Phase B: page views resolve tokenURIs lazily, which leaves every
+      // never-viewed token unresolved forever — so the spare batch budget
+      // resolves URIs proactively (one bounded eth_call each, recently-active
+      // tokens first) and chases the image in the same pass.
+      const uriBudget = BATCH - pending.length;
+      if (uriBudget > 0) {
+        const unresolved = await this.explorer.nft.listUriPending(nowSec, NFT_IMAGE_RETRY_SEC, uriBudget);
+        for (const token of unresolved) {
+          let tokenUri: string | null = null;
+          let directImage: string | null = null;
+          try {
+            const res = await this.client.call(
+              token.contract,
+              ERC721.encodeFunctionData("tokenURI", [BigInt(token.tokenId)]),
+            );
+            const raw = ERC721.decodeFunctionResult("tokenURI", res)[0] as string;
+            ({ tokenUri, imageUrl: directImage } = resolveNftUris(String(raw)));
+          } catch {
+            // fail-soft: the setMetadata below stamps the attempt either way.
+          }
+          await this.explorer.nft.setMetadata(token.contract, token.tokenId, tokenUri, directImage, nowSec);
+          const image = directImage ?? (tokenUri ? await this.resolveImage(tokenUri) : null);
+          await this.explorer.nft.setImage(token.contract, token.tokenId, image, nowSec);
+          if (image) {
+            stored += 1;
+            await this.explorer.nftMarket.setCollectionCoverIfEmpty(token.contract, image);
+          }
+        }
+      }
+
+      if (stored > 0) this.logger.debug("NFT images stored", { stored });
     } catch (err) {
       this.logger.warn("NFT image tick failed; next tick retries", {
         error: err instanceof Error ? err.message : String(err),

@@ -1030,7 +1030,7 @@ export class Application {
 
     // NFT images (tier 1 of the images plan): metadata JSON → sanitized image
     // URLs, gated by the same nftMarket switch. A network-bound trickle.
-    const nftImageJob = nftMarketOn ? new NftImageJob(explorerRepos, this.logger) : undefined;
+    const nftImageJob = nftMarketOn ? new NftImageJob(explorerRepos, this.client, this.logger) : undefined;
 
     // Nest Alerts evaluator — runs in the explorer role (it owns most source
     // tables and adds zero RPC — spec §2). Storage is Postgres-only by design:

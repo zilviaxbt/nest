@@ -237,6 +237,12 @@ export interface INftRepository {
   ): Promise<void>;
   /** NftImageJob queue: uri'd, imageless, attempt older than the retry window. */
   listImagePending(nowSec: number, retrySec: number, limit: number): Promise<StoredNftToken[]>;
+  /**
+   * NftImageJob upstream: tokens with NO tokenURI yet (page views resolve
+   * these lazily, which leaves everything nobody viewed unresolved forever) —
+   * recently-active first.
+   */
+  listUriPending(nowSec: number, retrySec: number, limit: number): Promise<StoredNftToken[]>;
   /** Store a fetched image (null = stamp a failed attempt only). */
   setImage(contract: string, tokenId: string, imageUrl: string | null, checkedTs: number): Promise<void>;
   /** Holder/token/transfer counts (holders exclude burn addresses). */

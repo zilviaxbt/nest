@@ -157,6 +157,7 @@ export function createSqliteExplorerAdapter(
         sync.nft.setMetadata(c, id, uri, img, ts);
       },
       listImagePending: async (now, retry, limit) => sync.nft.listImagePending(now, retry, limit),
+      listUriPending: async (now, retry, limit) => sync.nft.listUriPending(now, retry, limit),
       setImage: async (c, id, img, ts) => {
         sync.nft.setImage(c, id, img, ts);
       },
