@@ -101,6 +101,15 @@ export class LaunchOutcomeRepository {
     this.upsertManyTx(rows);
   }
 
+  public getMany(tokens: string[]): Map<string, LaunchOutcome> {
+    if (tokens.length === 0) return new Map();
+    const placeholders = tokens.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT * FROM launch_outcomes WHERE token IN (${placeholders})`)
+      .all(...tokens.map((t) => t.toLowerCase())) as OutcomeRow[];
+    return new Map(rows.map((r) => [r.token, toOutcome(r)]));
+  }
+
   public listMissing(limit: number): Launch[] {
     const rows = this.missingStmt.all(Math.max(1, Math.min(500, limit))) as LaunchRowSql[];
     return rows.map((r) => ({

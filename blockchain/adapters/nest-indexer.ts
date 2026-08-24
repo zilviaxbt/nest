@@ -146,6 +146,18 @@ interface NestLaunch {
   status: "ongoing" | "finished";
   launchpadUrl: string;
   source: "noxa";
+  /**
+   * The deployer's PRIOR track record (this launch excluded) — absent or null
+   * until the backend's outcome job has scored something for this deployer.
+   */
+  deployerHistory?: {
+    tier: "first-launch" | "established" | "mixed" | "high-risk";
+    launches: number;
+    active: number;
+    inactive: number;
+    collapsed: number;
+    firstLaunchTs: number;
+  } | null;
 }
 
 /**
@@ -853,6 +865,7 @@ export class NestIndexer implements IndexerPort {
       launchpad_url: l.launchpadUrl,
       launch_source: "noxa",
       pair_href: `/pair/${l.pool}`,
+      deployer_history: l.deployerHistory ?? null,
     } as Launch;
   }
 

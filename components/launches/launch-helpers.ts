@@ -135,6 +135,73 @@ export function launchCreatedMs(launch: Launch): number {
   return new Date(launch.created_at ?? launch.updated_at ?? 0).getTime() || 0;
 }
 
+/* ─── Deployer history (backend launch_outcomes; see docs/proposals/deployer-safety-score.md) ─── */
+
+export interface DeployerHistory {
+  tier: "first-launch" | "established" | "mixed" | "high-risk";
+  launches: number;
+  active: number;
+  inactive: number;
+  collapsed: number;
+  firstLaunchTs: number;
+}
+
+const DEPLOYER_TIERS = new Set(["first-launch", "established", "mixed", "high-risk"]);
+
+/**
+ * The deployer's PRIOR record riding on the DTO as `deployer_history` (the
+ * card's own token already subtracted server-side). Null when the backend has
+ * not scored anything for this deployer yet — callers render no chip rather
+ * than guessing.
+ */
+export function launchDeployerHistory(launch: Launch): DeployerHistory | null {
+  const h = (launch as Record<string, unknown>).deployer_history as DeployerHistory | null | undefined;
+  if (!h || typeof h !== "object") return null;
+  if (!DEPLOYER_TIERS.has(h.tier)) return null;
+  if (![h.launches, h.active, h.inactive, h.collapsed].every((n) => Number.isFinite(n) && n >= 0)) return null;
+  return h;
+}
+
+/**
+ * How a launch outcome is judged — shown wherever the deployer chip appears so
+ * the tiers are never a black box. Mirrors backend/src/services/deployerScore.ts
+ * (DEPLOYER_SCORE_CRITERIA); keep the two in sync.
+ */
+export const DEPLOYER_CHIP_CRITERIA =
+  "Counted from this deployer's PRIOR tokens on Robinhood Chain — the current one is excluded, so a launch never vouches for itself. " +
+  "Collapsed = price fell ≥95% from its peak AND the token looks dead (no trades for 7 days, or under $100 of liquidity). " +
+  "Inactive = no trades for 14 days without a price collapse. " +
+  "A read of on-chain outcomes only — not an identity or intent claim.";
+
+/**
+ * Chip face + tone per tier. Counts speak for themselves ("3 prior · 2
+ * collapsed"); the tier only picks the tone. Returns null when there is no
+ * history to speak about.
+ */
+export function deployerChip(h: DeployerHistory | null): { label: string; tone: "muted" | "positive" | "heat"; title: string } | null {
+  if (!h) return null;
+  if (h.tier === "first-launch" || h.launches === 0) {
+    return {
+      label: "1st launch",
+      tone: "muted",
+      title: `First token we have scored from this deployer — no prior record to judge. ${DEPLOYER_CHIP_CRITERIA}`,
+    };
+  }
+  const prior = `${h.launches} prior`;
+  if (h.collapsed === 0) {
+    return {
+      label: `${prior} · 0 collapsed`,
+      tone: h.tier === "established" ? "positive" : "muted",
+      title: `This deployer has ${h.launches} earlier scored token${h.launches === 1 ? "" : "s"}: ${h.active} active, ${h.inactive} inactive, none collapsed. ${DEPLOYER_CHIP_CRITERIA}`,
+    };
+  }
+  return {
+    label: `${prior} · ${h.collapsed} collapsed`,
+    tone: h.tier === "high-risk" ? "heat" : "muted",
+    title: `This deployer has ${h.launches} earlier scored token${h.launches === 1 ? "" : "s"}: ${h.active} active, ${h.inactive} inactive, ${h.collapsed} collapsed. ${DEPLOYER_CHIP_CRITERIA}`,
+  };
+}
+
 /* ─── Status vocabulary — shared with PairTable's LaunchpadBadge ─── */
 
 export function isLaunchLive(launch: Launch): boolean {

@@ -320,6 +320,8 @@ export interface ILaunchRepository {
  */
 export interface ILaunchOutcomeRepository {
   upsertMany(rows: LaunchOutcome[]): Promise<void>;
+  /** Point-reads for a page of tokens (lowercased), keyed by token. */
+  getMany(tokens: string[]): Promise<Map<string, LaunchOutcome>>;
   /** Newest launches with NO outcome row yet — fresh tokens score fastest. */
   listMissing(limit: number): Promise<Launch[]>;
   /**

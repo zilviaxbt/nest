@@ -2410,6 +2410,15 @@ class PgLaunchOutcomeRepository {
     );
   }
 
+  async getMany(tokens: string[]): Promise<Map<string, LaunchOutcome>> {
+    if (tokens.length === 0) return new Map();
+    const { rows } = await this.exec.query<LaunchOutcomeDbRow>(
+      `SELECT * FROM launch_outcomes WHERE token = ANY($1::text[])`,
+      [tokens.map((t) => t.toLowerCase())],
+    );
+    return new Map(rows.map((r) => [r.token, toLaunchOutcome(r)]));
+  }
+
   async listMissing(limit: number): Promise<Launch[]> {
     // Newest first: a fresh launch earns its outcome (and its deployer's
     // history a data point) within one job tick, not after a genesis walk.

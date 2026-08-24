@@ -31,9 +31,11 @@ import {
   tokenAvatarLetter,
 } from "@/lib/format";
 import {
+  deployerChip,
   formatEth,
   graduationProgress,
   launchAssetId,
+  launchDeployerHistory,
   launchDisplayName,
   launchHref,
   launchImageUrl,
@@ -128,6 +130,29 @@ export function LaunchpadChip({ name, dead }: PadChip) {
   );
 }
 
+/* ─── Deployer track-record chip — outcomes vocabulary, AutoChip grammar ───
+ * Counts on the face, tier only picks the tone, full criteria in the title so
+ * the read is never a black box. No nested link (the whole card is an <a>);
+ * the deployer address itself is already on the overlay. */
+function DeployerChip({ launch }: { launch: Launch }) {
+  const chip = deployerChip(launchDeployerHistory(launch));
+  if (!chip) return null;
+  const tone =
+    chip.tone === "heat"
+      ? "border-heat/40 bg-heat/[0.08] text-heat"
+      : chip.tone === "positive"
+        ? "border-positive/40 bg-positive/[0.08] text-positive-text"
+        : "border-border/80 bg-muted/40 text-muted-foreground";
+  return (
+    <span
+      className={`inline-flex max-w-full shrink-0 items-center truncate rounded border px-1 py-px font-mono text-[8px] font-semibold uppercase leading-none tracking-[0.08em] ${tone}`}
+      title={chip.title}
+    >
+      {chip.label}
+    </span>
+  );
+}
+
 /* ─── Featured card (image-rich launchpad style) ─── */
 export function LaunchCard({
   launch, images, rank, pad,
@@ -196,10 +221,11 @@ export function LaunchCard({
       </div>
       {/* Bottom data section */}
       <div className="space-y-0.5 px-1.5 py-1">
-        {/* Launchpad provenance — its own row, clear of rank badge + status pill */}
-        {pad?.name && (
-          <div className="flex">
-            <LaunchpadChip name={pad.name} dead={pad.dead} />
+        {/* Provenance row — pad chip + deployer track record, clear of rank badge + status pill */}
+        {(pad?.name || launchDeployerHistory(launch)) && (
+          <div className="flex flex-wrap gap-1">
+            {pad?.name && <LaunchpadChip name={pad.name} dead={pad.dead} />}
+            <DeployerChip launch={launch} />
           </div>
         )}
         {/* Progress */}

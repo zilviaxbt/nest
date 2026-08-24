@@ -1,5 +1,6 @@
 import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
 import { AUTOMATED_CRITERIA, DEMO_PIN_ROW, demoPinAddress } from "../services/automatedTrader";
+import { deployerTier } from "../services/deployerScore";
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import {
   allLaunchpads,
@@ -283,6 +284,19 @@ export interface LaunchDTO {
   source: string;
   /** Human-readable pad name matching `source`. */
   launchpadName: string;
+  /**
+   * The deployer's PRIOR track record (this launch excluded) and its tier —
+   * services/deployerScore.ts. Null while the outcome job has not yet scored
+   * any of their prior launches, or when the deployer is unknown ("").
+   */
+  deployerHistory: {
+    tier: "first-launch" | "established" | "mixed" | "high-risk";
+    launches: number;
+    active: number;
+    inactive: number;
+    collapsed: number;
+    firstLaunchTs: number;
+  } | null;
 }
 
 /** Per-pad row in the launchpad status listing. */
@@ -1862,6 +1876,18 @@ export class AnalyticsService {
     const rows = await this.repos.launches.list(limit);
     const stats = await this.dayStats();
 
+    // Two batched reads cover every card's deployer history: the per-deployer
+    // aggregates, and each card token's OWN outcome row so it can be
+    // subtracted exactly — a launch must never vouch for itself, and blind
+    // minus-one would undercount deployers whose current token is unscored.
+    const deployers = [...new Set(rows.map((r) => r.deployer.toLowerCase()).filter(Boolean))];
+    const summaries = new Map(
+      (await this.repos.launchOutcomes.summaryByDeployers(deployers)).map((s) => [s.deployer, s]),
+    );
+    const ownOutcomes = await this.repos.launchOutcomes.getMany(
+      rows.map((r) => r.token.toLowerCase()),
+    );
+
     const out: LaunchDTO[] = [];
     for (const row of rows) {
       const pad = this.padForLaunchFactory(row.factory);
@@ -1899,9 +1925,43 @@ export class AnalyticsService {
         launchpadUrl: this.launchpadUrlFor(pad, row.token),
         source: pad.slug,
         launchpadName: pad.name,
+        deployerHistory: this.deployerHistoryFor(
+          summaries.get(row.deployer.toLowerCase()),
+          ownOutcomes.get(row.token.toLowerCase()),
+          row.deployer,
+        ),
       });
     }
     return out;
+  }
+
+  /**
+   * A deployer's PRIOR record for one launch card. The card's own token is
+   * subtracted from exactly the bucket its outcome sits in (when scored at
+   * all) — a launch never vouches for itself, and blind minus-one would
+   * undercount deployers whose current token has no outcome row yet. Null
+   * when the deployer is unknown ("") or nothing has been scored.
+   */
+  private deployerHistoryFor(
+    summary:
+      | { launches: number; active: number; inactive: number; collapsed: number; firstLaunchTs: number }
+      | undefined,
+    own: { status: "active" | "inactive" | "collapsed" } | undefined,
+    deployer: string,
+  ): LaunchDTO["deployerHistory"] {
+    if (!deployer || !summary) return null;
+    const launches = Math.max(0, summary.launches - (own ? 1 : 0));
+    const active = Math.max(0, summary.active - (own?.status === "active" ? 1 : 0));
+    const inactive = Math.max(0, summary.inactive - (own?.status === "inactive" ? 1 : 0));
+    const collapsed = Math.max(0, summary.collapsed - (own?.status === "collapsed" ? 1 : 0));
+    return {
+      tier: deployerTier({ launches, active, collapsed }),
+      launches,
+      active,
+      inactive,
+      collapsed,
+      firstLaunchTs: summary.firstLaunchTs,
+    };
   }
 
   /**

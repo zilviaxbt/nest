@@ -188,6 +188,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       upsertMany: async (rows) => {
         sync.launchOutcomes.upsertMany(rows);
       },
+      getMany: async (tokens) => sync.launchOutcomes.getMany(tokens),
       listMissing: async (limit) => sync.launchOutcomes.listMissing(limit),
       listRefreshDue: async (now, limit) => sync.launchOutcomes.listRefreshDue(now, limit),
       summaryByDeployers: async (d) => sync.launchOutcomes.summaryByDeployers(d),
