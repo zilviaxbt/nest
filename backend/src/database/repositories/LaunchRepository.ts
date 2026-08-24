@@ -12,6 +12,7 @@ interface LaunchRow {
   ts: number;
   tx_hash: string;
   initial_buy_amount: string;
+  first_seen_ms: number | null;
 }
 
 function toLaunch(row: LaunchRow): Launch {
@@ -25,6 +26,7 @@ function toLaunch(row: LaunchRow): Launch {
     ts: row.ts,
     txHash: row.tx_hash,
     initialBuyAmount: row.initial_buy_amount,
+    firstSeenMs: row.first_seen_ms ?? null,
   };
 }
 
@@ -41,8 +43,8 @@ export class LaunchRepository {
   constructor(db: SqliteDatabase) {
     this.db = db;
     this.upsertStmt = db.prepare(`
-      INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
-      VALUES (@token, @deployer, @pool, @pairToken, @factory, @block, @ts, @txHash, @initialBuyAmount)
+      INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount, first_seen_ms)
+      VALUES (@token, @deployer, @pool, @pairToken, @factory, @block, @ts, @txHash, @initialBuyAmount, @firstSeenMs)
       ON CONFLICT(token) DO UPDATE SET
         pool = excluded.pool,
         pair_token = excluded.pair_token,
@@ -51,8 +53,8 @@ export class LaunchRepository {
     `);
     // Synthesized (pair-discovery) path: never overwrite a TokenLaunched row.
     this.insertIfAbsentStmt = db.prepare(`
-      INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
-      VALUES (@token, @deployer, @pool, @pairToken, @factory, @block, @ts, @txHash, @initialBuyAmount)
+      INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount, first_seen_ms)
+      VALUES (@token, @deployer, @pool, @pairToken, @factory, @block, @ts, @txHash, @initialBuyAmount, @firstSeenMs)
       ON CONFLICT(token) DO NOTHING
     `);
     this.getStmt = db.prepare(`SELECT * FROM launches WHERE token = ?`);
@@ -64,12 +66,30 @@ export class LaunchRepository {
     );
   }
 
+  /**
+   * `firstSeenMs` is stamped here, at the write, when the caller has not
+   * supplied one — the detection receipt is OUR observation time, and on the
+   * upsert path it only lands via INSERT (the DO UPDATE branch deliberately
+   * leaves it alone, so a later correction never moves the receipt).
+   */
+  private bind(launch: Launch): Launch & { firstSeenMs: number } {
+    return { ...launch, firstSeenMs: launch.firstSeenMs ?? Date.now() };
+  }
+
   public upsert(launch: Launch): void {
-    this.upsertStmt.run(launch);
+    this.upsertStmt.run(this.bind(launch));
   }
 
   public insertIfAbsent(launch: Launch): void {
-    this.insertIfAbsentStmt.run(launch);
+    this.insertIfAbsentStmt.run(this.bind(launch));
+  }
+
+  /** Recent launches by block time — the detection-receipt stats window. */
+  public listSince(sinceTs: number, limit: number): Launch[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM launches WHERE ts >= ? ORDER BY ts DESC LIMIT ?`)
+      .all(sinceTs, Math.max(1, Math.min(5000, limit))) as LaunchRow[];
+    return rows.map(toLaunch);
   }
 
   public get(token: string): Launch | undefined {

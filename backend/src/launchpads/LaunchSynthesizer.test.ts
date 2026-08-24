@@ -153,8 +153,14 @@ describe("LaunchSynthesizer (direct)", () => {
     await synth.whenIdle();
 
     // ON CONFLICT DO NOTHING: the richer event row survives untouched.
-    expect(await repos.launches.get(TOKEN)).toEqual(eventOrigin);
+    const stored = await repos.launches.get(TOKEN);
+    expect(stored).toMatchObject(eventOrigin);
     expect(await repos.launches.count()).toBe(1);
+    // The detection receipt was stamped by the FIRST write and the synthesized
+    // pass must not have moved it (see services/launchReceipts.ts).
+    expect(stored?.firstSeenMs).toBeTypeOf("number");
+    const again = await repos.launches.get(TOKEN);
+    expect(again?.firstSeenMs).toBe(stored?.firstSeenMs);
   });
 
   it("falls back to RPC when the explorer store has no row, and to '' when both fail", async () => {

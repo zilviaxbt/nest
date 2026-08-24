@@ -123,7 +123,9 @@ export class Database {
         block               INTEGER NOT NULL,
         ts                  INTEGER NOT NULL,
         tx_hash             TEXT NOT NULL,
-        initial_buy_amount  TEXT NOT NULL DEFAULT '0'
+        initial_buy_amount  TEXT NOT NULL DEFAULT '0',
+        -- Detection receipt; see services/launchReceipts.ts. Never backfilled.
+        first_seen_ms       INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts);
       -- Alerts evaluator launch-stream tail (listByBlockRange) — block windows.

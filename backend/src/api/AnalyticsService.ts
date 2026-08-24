@@ -1,6 +1,12 @@
 import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
 import { AUTOMATED_CRITERIA, DEMO_PIN_ROW, demoPinAddress } from "../services/automatedTrader";
 import { deployerTier, OUTCOME_MATURITY_SEC } from "../services/deployerScore";
+import {
+  LAUNCH_RECEIPT_CRITERIA,
+  launchDetectionLatencySec,
+  launchDetectionStats,
+  type LaunchDetectionStats,
+} from "../services/launchReceipts";
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import {
   allLaunchpads,
@@ -302,6 +308,13 @@ export interface LaunchDTO {
     totalPrior: number;
     rawPrior: number;
   } | null;
+  /**
+   * Whole seconds from the launch block to our first write of this row — the
+   * detection receipt (services/launchReceipts.ts). Null when the row predates
+   * receipts, when the clock disagrees, or when the row was a catch-up write
+   * rather than a live detection. Never backfilled or estimated.
+   */
+  indexLatencySec: number | null;
 }
 
 /** Per-pad row in the launchpad status listing. */
@@ -1945,6 +1958,7 @@ export class AnalyticsService {
           row.ts,
           nowSec,
         ),
+        indexLatencySec: launchDetectionLatencySec({ blockTs: row.ts, firstSeenMs: row.firstSeenMs }),
       });
     }
     return out;
@@ -2006,6 +2020,7 @@ export class AnalyticsService {
     factory: string;
     graduation_target_eth: string;
     pads: LaunchpadStatusPadDTO[];
+    detection: LaunchDetectionStats & { criteria: typeof LAUNCH_RECEIPT_CRITERIA; windowHours: number };
   }> {
     const now = this.now();
     const pads: LaunchpadStatusPadDTO[] = [];
@@ -2023,12 +2038,21 @@ export class AnalyticsService {
         countTotal: await this.repos.launches.countByFactorySince(factories, 0),
       });
     }
+    // Detection receipts over a recent window: how fast we saw the launches we
+    // saw live. Everything the percentiles exclude is counted and published
+    // alongside them, so the sample can always be checked against the total.
+    const windowHours = 24;
+    const recent = await this.repos.launches.listSince(now - windowHours * 3600, 2000);
+    const detection = launchDetectionStats(
+      recent.map((r) => ({ ts: r.ts, firstSeenMs: r.firstSeenMs })),
+    );
     return {
       // Legacy shape — pre-launchpads frontend reads these exact keys.
       launchpad: this.launchCfg.launchpadUrl,
       factory: this.launchCfg.factories.join(","),
       graduation_target_eth: String(this.launchCfg.graduationTargetNative),
       pads,
+      detection: { ...detection, criteria: LAUNCH_RECEIPT_CRITERIA, windowHours },
     };
   }
 

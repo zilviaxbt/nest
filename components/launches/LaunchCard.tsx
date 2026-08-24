@@ -41,6 +41,7 @@ import {
   launchImageUrl,
   launchMcapUsd,
   launchPriceUsd,
+  launchReceiptChip,
   statusLabel,
   statusTone,
 } from "./launch-helpers";
@@ -153,6 +154,19 @@ export function DeployerChip({ chip }: { chip: NonNullable<ReturnType<typeof dep
   );
 }
 
+/* ─── Detection receipt — how fast our own indexer saw this launch ───
+ * A measured number with its method in the tooltip; absent when unproven. */
+export function ReceiptChip({ chip }: { chip: NonNullable<ReturnType<typeof launchReceiptChip>> }) {
+  return (
+    <span
+      className="inline-flex max-w-full shrink-0 items-center truncate rounded border border-border/60 bg-muted/30 px-1 py-px font-mono text-[8px] font-medium uppercase leading-none tracking-[0.08em] text-muted-foreground/80"
+      title={chip.title}
+    >
+      {chip.label}
+    </span>
+  );
+}
+
 /* ─── Featured card (image-rich launchpad style) ─── */
 export function LaunchCard({
   launch, images, rank, pad,
@@ -174,6 +188,7 @@ export function LaunchCard({
   const owner = launch.sale_owner;
   const shortOwner = owner ? (owner.length > 20 ? owner.slice(0, 8) + ".." + owner.slice(-4) : owner) : null;
   const dChip = deployerChip(launchDeployerHistory(launch));
+  const rChip = launchReceiptChip(launch);
 
   let priceUsd = launchPriceUsd(launch);
   if (priceUsd == null || priceUsd === 0) {
@@ -223,10 +238,11 @@ export function LaunchCard({
       {/* Bottom data section */}
       <div className="space-y-0.5 px-1.5 py-1">
         {/* Provenance row — pad chip + deployer track record, clear of rank badge + status pill */}
-        {(pad?.name || dChip) && (
+        {(pad?.name || dChip || rChip) && (
           <div className="flex flex-wrap gap-1">
             {pad?.name && <LaunchpadChip name={pad.name} dead={pad.dead} />}
             {dChip && <DeployerChip chip={dChip} />}
+            {rChip && <ReceiptChip chip={rChip} />}
           </div>
         )}
         {/* Progress */}

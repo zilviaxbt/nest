@@ -240,6 +240,42 @@ export function deployerChip(h: DeployerHistory | null): { label: string; tone: 
   };
 }
 
+/* ─── Detection receipt (backend/src/services/launchReceipts.ts) ─── */
+
+/**
+ * How fast we saw this launch: whole seconds from the block to our own first
+ * write, as computed and filtered server-side. Null means we have no honest
+ * receipt (row predates receipts, clock disagreement, or a catch-up write) —
+ * and a missing receipt renders nothing rather than a guess.
+ */
+export function launchIndexLatencySec(launch: Launch): number | null {
+  const v = (launch as Record<string, unknown>).index_latency_sec;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return null;
+  return Math.round(v);
+}
+
+/**
+ * Published with the receipt wherever it appears. Whole seconds only: block
+ * timestamps carry one-second granularity, so a decimal would claim precision
+ * the chain does not give us.
+ */
+export const LAUNCH_RECEIPT_EXPLAINER =
+  "Time from this launch's block to the moment our own indexer wrote it to the database — " +
+  "we run the node and the indexer, so this is measured, not estimated. " +
+  "Includes the confirmation wait we take deliberately (correctness over a raced number). " +
+  "Shown in whole seconds because block timestamps are second-granular, and never backfilled: " +
+  "launches indexed before we started recording this carry no number at all.";
+
+/** Chip face + tooltip for a launch's detection receipt, or null when unproven. */
+export function launchReceiptChip(launch: Launch): { label: string; title: string } | null {
+  const sec = launchIndexLatencySec(launch);
+  if (sec === null) return null;
+  return {
+    label: `indexed ${sec}s`,
+    title: `Indexed ${sec} second${sec === 1 ? "" : "s"} after its block. ${LAUNCH_RECEIPT_EXPLAINER}`,
+  };
+}
+
 /* ─── Status vocabulary — shared with PairTable's LaunchpadBadge ─── */
 
 export function isLaunchLive(launch: Launch): boolean {

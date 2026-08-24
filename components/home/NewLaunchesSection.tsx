@@ -24,17 +24,42 @@ export function NewLaunchesSection() {
   const [launches, setLaunches] = useState<Launch[]>([]);
   const [loading, setLoading] = useState(true);
 
+  // Re-poll on the BFF's own cache rhythm so new launches appear without a
+  // reload. Costs the backend nothing extra: /api/launches is single-flight
+  // cached (20s), so a poll inside that window is served from memory. Paused
+  // while the tab is hidden — a background tab must not poll a disk-bound box.
   useEffect(() => {
-    fetch("/api/launches")
-      .then(async (r) => {
-        if (!r.ok) return [];
-        const data = await r.json();
-        if (Array.isArray(data)) return data;
-        return (data.launches ?? []) as Launch[];
-      })
-      .then((list) => setLaunches(list))
-      .catch(() => setLaunches([]))
-      .finally(() => setLoading(false));
+    let alive = true;
+    const load = () =>
+      fetch("/api/launches")
+        .then(async (r) => {
+          if (!r.ok) return [];
+          const data = await r.json();
+          if (Array.isArray(data)) return data;
+          return (data.launches ?? []) as Launch[];
+        })
+        .then((list) => {
+          if (alive) setLaunches(list);
+        })
+        .catch(() => {
+          /* keep the last good list — a blip must not blank the strip */
+        })
+        .finally(() => {
+          if (alive) setLoading(false);
+        });
+    void load();
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 20_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   const launchAssetIds = useMemo(() => {

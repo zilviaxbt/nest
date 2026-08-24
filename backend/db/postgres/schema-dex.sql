@@ -107,6 +107,11 @@ CREATE TABLE IF NOT EXISTS launches (
   tx_hash             TEXT NOT NULL,
   initial_buy_amount  TEXT NOT NULL DEFAULT '0'
 );
+-- Wall-clock ms at which OUR writer first inserted this launch row — the
+-- detection receipt (services/launchReceipts.ts). Nullable and NEVER
+-- backfilled: rows written before this column existed carry no receipt, and a
+-- synthetic value would be a fabricated number.
+ALTER TABLE launches ADD COLUMN IF NOT EXISTS first_seen_ms BIGINT;
 CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts DESC);
 -- Alerts evaluator launch-stream tail (listByBlockRange) — block-window scans.
 CREATE INDEX IF NOT EXISTS idx_launches_block ON launches(block);

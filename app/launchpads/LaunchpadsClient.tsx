@@ -23,6 +23,7 @@ import { isTokenNameTrending } from "@/lib/trending";
 import { EM_DASH, formatUsdCompact, toFiniteNumber } from "@/lib/format";
 import {
   DeployerChip,
+  ReceiptChip,
   GradientBar,
   LaunchpadChip,
   StatCard,
@@ -46,6 +47,7 @@ import {
   launchMcapUsd,
   launchPadUrl,
   launchPriceUsd,
+  launchReceiptChip,
   launchSource,
   launchVolume24hUsd,
   statusLabel,
@@ -101,27 +103,55 @@ export function LaunchpadsClient() {
   /** The header's "Create launch alert" dialog (preselects the launch-name kind). */
   const [launchAlertOpen, setLaunchAlertOpen] = useState(false);
 
+  // Polls on the BFF's own 20s single-flight cache rhythm so new launches
+  // appear without a reload, and only while the tab is visible — a background
+  // tab must never poll the disk-bound box. A failed poll keeps the last good
+  // list rather than blanking the page.
   useEffect(() => {
-    fetch("/api/launches")
-      .then(async (r) => {
-        if (!r.ok) return { launches: [] as Launch[] };
-        const data = await r.json();
-        if (Array.isArray(data)) return { launches: data };
-        return { launches: data.launches ?? [] };
-      })
-      .then(({ launches: list }) => {
-        setLaunches(list);
-        if (list.length === 0) {
-          fetch("/api/launches?diagnostic=1")
-            .then((r) => (r.ok ? r.json() : { meta: null }))
-            .then((d: { meta?: LaunchMeta | null }) => setMeta(d.meta ?? null))
-            .catch(() => setMeta(null));
-        } else {
-          setMeta(null);
-        }
-      })
-      .catch(() => setLaunches([]))
-      .finally(() => setLoading(false));
+    let alive = true;
+    const load = () =>
+      fetch("/api/launches")
+        .then(async (r) => {
+          if (!r.ok) return { launches: [] as Launch[] };
+          const data = await r.json();
+          if (Array.isArray(data)) return { launches: data };
+          return { launches: data.launches ?? [] };
+        })
+        .then(({ launches: list }) => {
+          if (!alive) return;
+          setLaunches(list);
+          if (list.length === 0) {
+            fetch("/api/launches?diagnostic=1")
+              .then((r) => (r.ok ? r.json() : { meta: null }))
+              .then((d: { meta?: LaunchMeta | null }) => {
+                if (alive) setMeta(d.meta ?? null);
+              })
+              .catch(() => {
+                if (alive) setMeta(null);
+              });
+          } else {
+            setMeta(null);
+          }
+        })
+        .catch(() => {
+          /* keep the last good list */
+        })
+        .finally(() => {
+          if (alive) setLoading(false);
+        });
+    void load();
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 20_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   /* ─── Pad filter — every section below reads `filtered` ─── */
@@ -543,6 +573,7 @@ export function LaunchpadsClient() {
                       ? owner.length > 16 ? owner.slice(0, 6) + ".." + owner.slice(-4) : owner
                       : null;
                     const dChip = deployerChip(launchDeployerHistory(launch));
+                    const rChip = launchReceiptChip(launch);
 
                     let priceUsd = launchPriceUsd(launch);
                     if (priceUsd == null || priceUsd === 0) {
@@ -575,11 +606,14 @@ export function LaunchpadsClient() {
                           </a>
                         </td>
                         <td className="px-2 py-0 whitespace-nowrap">
-                          {pad ? (
-                            <LaunchpadChip name={pad.name} dead={pad.dead} />
-                          ) : (
-                            <span className="text-muted-foreground/50">{EM_DASH}</span>
-                          )}
+                          <span className="inline-flex items-center gap-1">
+                            {pad ? (
+                              <LaunchpadChip name={pad.name} dead={pad.dead} />
+                            ) : (
+                              <span className="text-muted-foreground/50">{EM_DASH}</span>
+                            )}
+                            {rChip && <ReceiptChip chip={rChip} />}
+                          </span>
                         </td>
                         <td className="px-2 py-0 whitespace-nowrap">
                           {progress !== null ? (

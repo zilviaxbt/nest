@@ -163,6 +163,8 @@ interface NestLaunch {
     totalPrior: number;
     rawPrior: number;
   } | null;
+  /** Whole seconds from the launch block to our first write; null = no receipt. */
+  indexLatencySec?: number | null;
 }
 
 /**
@@ -876,6 +878,7 @@ export class NestIndexer implements IndexerPort {
       launch_source: l.source || "unknown",
       pair_href: `/pair/${l.pool}`,
       deployer_history: l.deployerHistory ?? null,
+      index_latency_sec: l.indexLatencySec ?? null,
     } as Launch;
   }
 

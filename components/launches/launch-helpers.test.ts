@@ -4,6 +4,8 @@ import type { Launch } from "@/lib/types";
 import {
   deployerChip,
   launchDeployerHistory,
+  launchIndexLatencySec,
+  launchReceiptChip,
   type DeployerHistory,
 } from "./launch-helpers";
 
@@ -134,5 +136,39 @@ describe("deployerChip", () => {
       expect(chip.title).toContain("price fell ≥95%");
       expect(chip.title).toContain("not an identity or intent claim");
     }
+  });
+});
+
+describe("launch detection receipt", () => {
+  const withLatency = (v: unknown): Launch => ({ index_latency_sec: v }) as unknown as Launch;
+
+  it("reads a served latency and renders the measured chip", () => {
+    expect(launchIndexLatencySec(withLatency(6))).toBe(6);
+    const chip = launchReceiptChip(withLatency(6))!;
+    expect(chip.label).toBe("indexed 6s");
+    expect(chip.title).toContain("6 seconds after its block");
+  });
+
+  it("renders nothing when there is no receipt — never a guess", () => {
+    for (const v of [null, undefined, "6", Number.NaN, -3]) {
+      expect(launchIndexLatencySec(withLatency(v))).toBeNull();
+      expect(launchReceiptChip(withLatency(v))).toBeNull();
+    }
+    expect(launchIndexLatencySec({} as Launch)).toBeNull();
+  });
+
+  it("says zero seconds honestly rather than suppressing it", () => {
+    expect(launchReceiptChip(withLatency(0))!.label).toBe("indexed 0s");
+  });
+
+  it("uses the singular for one second", () => {
+    expect(launchReceiptChip(withLatency(1))!.title).toContain("1 second after");
+  });
+
+  it("publishes the method: measured, includes the confirmation wait, never backfilled", () => {
+    const title = launchReceiptChip(withLatency(9))!.title;
+    expect(title).toContain("measured, not estimated");
+    expect(title).toContain("confirmation wait");
+    expect(title).toContain("never backfilled");
   });
 });

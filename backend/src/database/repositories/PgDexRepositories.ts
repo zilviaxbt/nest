@@ -224,6 +224,7 @@ interface LaunchRow {
   ts: number;
   tx_hash: string;
   initial_buy_amount: string;
+  first_seen_ms: number | null;
 }
 function toLaunch(r: LaunchRow): Launch {
   return {
@@ -236,6 +237,7 @@ function toLaunch(r: LaunchRow): Launch {
     ts: r.ts,
     txHash: r.tx_hash,
     initialBuyAmount: r.initial_buy_amount,
+    firstSeenMs: r.first_seen_ms ?? null,
   };
 }
 
@@ -2260,9 +2262,11 @@ class PgLaunchRepository {
   constructor(private readonly exec: PgExecutor) {}
 
   async upsert(l: Launch): Promise<void> {
+    // first_seen_ms is stamped on INSERT only — an update means we already had
+    // the row, and moving the receipt later would misreport our own detection.
     await this.exec.query(
-      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount, first_seen_ms)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        ON CONFLICT (token) DO UPDATE SET
          pool = EXCLUDED.pool, pair_token = EXCLUDED.pair_token,
          deployer = EXCLUDED.deployer, factory = EXCLUDED.factory`,
@@ -2276,14 +2280,15 @@ class PgLaunchRepository {
         l.ts,
         l.txHash,
         l.initialBuyAmount,
+        l.firstSeenMs ?? Date.now(),
       ],
     );
   }
   /** Synthesized (pair-discovery) path: never overwrite a TokenLaunched row. */
   async insertIfAbsent(l: Launch): Promise<void> {
     await this.exec.query(
-      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+      `INSERT INTO launches (token, deployer, pool, pair_token, factory, block, ts, tx_hash, initial_buy_amount, first_seen_ms)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
        ON CONFLICT (token) DO NOTHING`,
       [
         l.token.toLowerCase(),
@@ -2295,6 +2300,7 @@ class PgLaunchRepository {
         l.ts,
         l.txHash,
         l.initialBuyAmount,
+        l.firstSeenMs ?? Date.now(),
       ],
     );
   }
@@ -2323,6 +2329,14 @@ class PgLaunchRepository {
       [sinceTs, factories.map((f) => f.toLowerCase())],
     );
     return Number(rows[0]?.c ?? 0);
+  }
+  /** Recent launches by block time — the detection-receipt stats window. */
+  async listSince(sinceTs: number, limit: number): Promise<Launch[]> {
+    const { rows } = await this.exec.query<LaunchRow>(
+      `SELECT * FROM launches WHERE ts >= $1 ORDER BY ts DESC LIMIT $2`,
+      [sinceTs, Math.max(1, Math.min(5000, limit))],
+    );
+    return rows.map(toLaunch);
   }
   /** Launches with fromBlock <= block <= toBlock, in chain order (block ASC). */
   async listByBlockRange(fromBlock: number, toBlock: number): Promise<Launch[]> {

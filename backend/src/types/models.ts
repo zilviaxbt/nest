@@ -196,6 +196,12 @@ export interface LaunchOutcome {
   computedTs: number;
 }
 
+/**
+ * A token launch. `firstSeenMs` is the wall-clock millisecond at which OUR
+ * writer first inserted the row — the detection receipt behind the
+ * "indexed Ns after block" chip (services/launchReceipts.ts). Null on rows
+ * written before receipts existed; never backfilled.
+ */
 export interface Launch {
   /** Launched token address (lowercased, primary key). */
   token: string;
@@ -212,6 +218,8 @@ export interface Launch {
   txHash: string;
   /** Raw initial buy amount from the launch event (decimal string). */
   initialBuyAmount: string;
+  /** Detection receipt (see the interface doc). Stamped at insert; nullable. */
+  firstSeenMs?: number | null;
 }
 
 /** OHLC candle (computed from swaps). USD-denominated throughout. */
