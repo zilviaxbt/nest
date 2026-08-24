@@ -548,6 +548,19 @@ export class ApiServer implements ILifecycle {
       }),
     );
     r.get(
+      "/traders/:address/replay/:token",
+      this.wrap(async (req, res) => {
+        const address = String(req.params.address).toLowerCase();
+        const token = String(req.params.token).toLowerCase();
+        if (!/^0x[a-f0-9]{40}$/.test(address) || !/^0x[a-f0-9]{40}$/.test(token)) {
+          return res.status(400).json({ error: "invalid address" });
+        }
+        const replay = await this.analytics.traderReplay(address, token);
+        if (!replay) return res.status(404).json({ error: "unknown token" });
+        return res.json(replay);
+      }),
+    );
+    r.get(
       "/traders/:address/trades",
       this.wrap(async (req, res) => {
         const address = String(req.params.address).toLowerCase();

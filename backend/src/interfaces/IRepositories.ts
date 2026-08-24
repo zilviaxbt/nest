@@ -616,6 +616,12 @@ export interface ISwapArchiveRepository {
   insertMany(rows: ArchivedSwap[]): Promise<ArchivedSwapKey[]>;
   /** Full swap history for a wallet, newest first, paginated by `beforeTs`. */
   byTrader(trader: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]>;
+  /**
+   * One trader's trades across a set of pools, CHAIN-ORDERED ascending — the
+   * replay feed (a position plays forward). Pools, not token: the archive
+   * stores the pool, and the caller resolves a token to its pools.
+   */
+  byTraderOnPairs(trader: string, pairs: string[], limit: number): Promise<ArchivedSwap[]>;
   /** Full swap history for a pair, newest first, paginated by `beforeTs`. */
   byPair(pair: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]>;
   count(): Promise<number>;

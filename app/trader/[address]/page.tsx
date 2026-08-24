@@ -250,6 +250,13 @@ export default async function TraderPage({ params }: Props) {
                       ${t.symbol}
                     </Link>
                     <span className="num flex shrink-0 items-baseline gap-3 text-[12px]">
+                      <Link
+                        href={`/trader/${address}/replay/${t.token}`}
+                        className="text-primary/80 transition-colors hover:text-primary"
+                        title="Watch this position play out on the real chart, trade by trade"
+                      >
+                        Replay ▸
+                      </Link>
                       <span className="text-muted-foreground/60">{t.tradeCount} trades</span>
                       <span
                         className={`font-semibold ${

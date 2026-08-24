@@ -2163,6 +2163,37 @@ class PgSwapArchiveRepository {
       ? this.query(`pair=$1 AND ts < $2`, [p, beforeTs, lim])
       : this.query(`pair=$1`, [p, lim]);
   }
+  async byTraderOnPairs(trader: string, pairs: string[], limit: number): Promise<ArchivedSwap[]> {
+    if (pairs.length === 0) return [];
+    // ASCENDING chain order — a replay plays forward (the shared `query`
+    // helper orders DESC for feeds, so this one is bespoke). Rides
+    // idx_swap_archive_trader_ts on the trader prefix.
+    const lim = Math.max(1, Math.min(limit, 1000));
+    const { rows } = await this.exec.query<{
+      tx_hash: string; log_index: number; pair: string; trader: string; side: string;
+      amount_usd: number | null; amount_native: number | null; price_usd: number | null;
+      ts: number; block: number;
+    }>(
+      `SELECT tx_hash, log_index, pair, trader, side, amount_usd, amount_native, price_usd, ts, block
+         FROM swap_archive
+        WHERE trader = $1 AND pair = ANY($2::text[])
+        ORDER BY block ASC, log_index ASC
+        LIMIT $3`,
+      [trader.toLowerCase(), pairs.map((p) => p.toLowerCase()), lim],
+    );
+    return rows.map((r) => ({
+      txHash: r.tx_hash,
+      logIndex: r.log_index,
+      pair: r.pair,
+      trader: r.trader,
+      side: r.side,
+      amountUsd: r.amount_usd,
+      amountNative: r.amount_native,
+      priceUsd: r.price_usd,
+      ts: r.ts,
+      block: r.block,
+    }));
+  }
   async count(): Promise<number> {
     // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
     return approxPgCount(this.exec, "swap_archive", async () => {

@@ -1,0 +1,350 @@
+"use client";
+
+/**
+ * The trade replay (mandate #3.5, the Trickshot idea made verifiable): a
+ * trader's position in one token played forward on the real chart — the
+ * drawdowns they held through, the candles they sold into — with a running
+ * REALIZED PnL counter computed by the same clamp rule as everywhere else
+ * (qty derived usd/price, sells realize only covered inventory at average
+ * cost). Every marker is an archived swap with a tx receipt below the chart.
+ *
+ * House rules: a PnL of unknown is an em dash, never zero; no decoration
+ * pretending to be data; prefers-reduced-motion renders the finished frame
+ * with a scrubber instead of autoplaying.
+ */
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { EM_DASH, formatUsdCompact } from "@/lib/format";
+import { shortenAddress } from "@/lib/explorer/format";
+
+export interface ReplayData {
+  token: string;
+  symbol: string;
+  pool: string | null;
+  intervalSec: number;
+  candles: Array<{ t: number; o: number; h: number; l: number; c: number }>;
+  trades: Array<{
+    ts: number;
+    side: string;
+    amountUsd: number | null;
+    priceUsd: number | null;
+    txHash: string;
+  }>;
+  realizedPnl: number | null;
+}
+
+/** Play duration at 1x — long enough to feel a hold, short enough to share. */
+const PLAY_MS = 10_000;
+
+/** The clamp rule, client-side, for the running counter only (display). */
+function runningPnl(
+  trades: ReplayData["trades"],
+  uptoTs: number,
+): { realized: number; scored: number } {
+  let boughtQty = 0;
+  let boughtUsd = 0;
+  let position = 0;
+  let realized = 0;
+  let scored = 0;
+  for (const t of trades) {
+    if (t.ts > uptoTs) break;
+    const usd = t.amountUsd ?? 0;
+    const price = t.priceUsd ?? 0;
+    if (!(usd > 0) || !(price > 0)) continue;
+    const qty = usd / price;
+    scored += 1;
+    if (t.side === "buy") {
+      boughtQty += qty;
+      boughtUsd += usd;
+      position += qty;
+    } else {
+      const avg = boughtQty > 0 ? boughtUsd / boughtQty : 0;
+      const covered = Math.min(qty, position);
+      if (avg > 0 && covered > 0) realized += (usd * covered) / qty - covered * avg;
+      position = Math.max(0, position - qty);
+    }
+  }
+  return { realized, scored };
+}
+
+export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayData }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const startRef = useRef<number | null>(null);
+  const progressRef = useRef(0);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [progress, setProgress] = useState(0);
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  const { t0, t1 } = useMemo(() => {
+    const ts: number[] = [
+      ...data.candles.map((c) => c.t),
+      ...data.trades.map((t) => t.ts),
+    ];
+    const min = Math.min(...ts);
+    const max = Math.max(...ts) + data.intervalSec;
+    return { t0: min, t1: max };
+  }, [data]);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (mq?.matches) {
+      setReducedMotion(true);
+      setProgress(1);
+      progressRef.current = 1;
+    } else {
+      setPlaying(true);
+    }
+  }, []);
+
+  const draw = useCallback(
+    (p: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const dpr = window.devicePixelRatio || 1;
+      const cssW = canvas.clientWidth;
+      const cssH = canvas.clientHeight;
+      if (canvas.width !== cssW * dpr) canvas.width = cssW * dpr;
+      if (canvas.height !== cssH * dpr) canvas.height = cssH * dpr;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      const cutoff = t0 + (t1 - t0) * p;
+      const pad = { l: 8, r: 64, t: 10, b: 18 };
+      const w = cssW - pad.l - pad.r;
+      const h = cssH - pad.t - pad.b;
+
+      // Price range over the WHOLE window so the axis never jumps mid-play.
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const c of data.candles) {
+        lo = Math.min(lo, c.l);
+        hi = Math.max(hi, c.h);
+      }
+      if (!Number.isFinite(lo) || hi <= lo) {
+        lo = 0;
+        hi = 1;
+      }
+      const x = (ts: number) => pad.l + ((ts - t0) / (t1 - t0)) * w;
+      const y = (price: number) => pad.t + (1 - (price - lo) / (hi - lo)) * h;
+
+      // Faint grid (3 lines) + right-edge price labels.
+      ctx.strokeStyle = "rgba(128,134,145,0.14)";
+      ctx.fillStyle = "rgba(128,134,145,0.75)";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 2; i++) {
+        const gy = pad.t + (h * i) / 2;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, gy);
+        ctx.lineTo(pad.l + w, gy);
+        ctx.stroke();
+        const price = hi - ((hi - lo) * i) / 2;
+        ctx.fillText(price >= 1 ? price.toFixed(2) : price.toPrecision(3), pad.l + w + 6, gy + 3);
+      }
+
+      // Candles up to the cursor.
+      const cw = Math.max(1.5, (w / Math.max(data.candles.length, 1)) * 0.7);
+      for (const c of data.candles) {
+        if (c.t > cutoff) break;
+        const cx = x(c.t + data.intervalSec / 2);
+        const up = c.c >= c.o;
+        ctx.strokeStyle = up ? "rgba(74,222,128,0.9)" : "rgba(248,113,113,0.9)";
+        ctx.fillStyle = up ? "rgba(74,222,128,0.85)" : "rgba(248,113,113,0.85)";
+        ctx.beginPath();
+        ctx.moveTo(cx, y(c.h));
+        ctx.lineTo(cx, y(c.l));
+        ctx.stroke();
+        const top = y(Math.max(c.o, c.c));
+        const bot = y(Math.min(c.o, c.c));
+        ctx.fillRect(cx - cw / 2, top, cw, Math.max(1, bot - top));
+      }
+
+      // Trade markers up to the cursor — receipts, not decoration.
+      for (const t of data.trades) {
+        if (t.ts > cutoff) break;
+        if (!(t.priceUsd && t.priceUsd > 0)) continue;
+        const mx = x(t.ts);
+        const my = y(t.priceUsd);
+        const buy = t.side === "buy";
+        ctx.fillStyle = buy ? "#4ade80" : "#f87171";
+        ctx.beginPath();
+        if (buy) {
+          ctx.moveTo(mx, my + 10);
+          ctx.lineTo(mx - 5, my + 18);
+          ctx.lineTo(mx + 5, my + 18);
+        } else {
+          ctx.moveTo(mx, my - 10);
+          ctx.lineTo(mx - 5, my - 18);
+          ctx.lineTo(mx + 5, my - 18);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+    },
+    [data, t0, t1],
+  );
+
+  useEffect(() => {
+    if (!playing) return;
+    startRef.current = null;
+    const base = progressRef.current >= 1 ? 0 : progressRef.current;
+    const step = (now: number) => {
+      if (startRef.current === null) startRef.current = now;
+      const p = Math.min(1, base + ((now - startRef.current) / PLAY_MS) * speed);
+      progressRef.current = p;
+      setProgress(p);
+      draw(p);
+      if (p < 1) {
+        rafRef.current = requestAnimationFrame(step);
+      } else {
+        setPlaying(false);
+      }
+    };
+    rafRef.current = requestAnimationFrame(step);
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, [playing, speed, draw]);
+
+  // Paint whenever progress is set outside the play loop (scrub, mount, end).
+  useEffect(() => {
+    if (!playing) draw(progress);
+  }, [progress, playing, draw]);
+
+  const cutoffTs = t0 + (t1 - t0) * progress;
+  const live = runningPnl(data.trades, cutoffTs);
+  const seen = data.trades.filter((t) => t.ts <= cutoffTs).length;
+  const finalKnown = data.realizedPnl;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-3">
+        <p className="terminal-title text-muted-foreground">
+          ${data.symbol} · {data.trades.length} trades
+          {data.intervalSec > 0 ? ` · ${data.intervalSec / 60}m candles` : ""}
+        </p>
+        <p className="num text-[22px] font-semibold leading-none">
+          <span
+            className={
+              live.realized > 0
+                ? "text-positive-text"
+                : live.realized < 0
+                  ? "text-negative-text"
+                  : "text-muted-foreground"
+            }
+          >
+            {live.scored > 0
+              ? `${live.realized >= 0 ? "+" : "−"}${formatUsdCompact(Math.abs(live.realized))}`
+              : EM_DASH}
+          </span>
+          <span className="ml-2 align-middle text-[11px] font-normal text-muted-foreground">
+            realized · {seen}/{data.trades.length} trades
+          </span>
+        </p>
+      </div>
+
+      <div className="rounded-lg border border-border bg-card p-2">
+        <canvas ref={canvasRef} className="h-[320px] w-full" aria-label="Trade replay chart" />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            if (progressRef.current >= 1) {
+              progressRef.current = 0;
+              setProgress(0);
+            }
+            setPlaying((v) => !v);
+          }}
+          className="num rounded border border-primary/40 bg-primary/[0.08] px-3 py-1 text-[12px] font-semibold text-primary transition-colors hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          {playing ? "Pause" : progress >= 1 ? "Replay" : "Play"}
+        </button>
+        {[1, 2, 4].map((s) => (
+          <button
+            key={s}
+            type="button"
+            onClick={() => setSpeed(s)}
+            aria-pressed={speed === s}
+            className={`num rounded border px-2 py-1 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+              speed === s
+                ? "border-foreground/40 text-foreground"
+                : "border-border text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {s}x
+          </button>
+        ))}
+        <input
+          type="range"
+          min={0}
+          max={1000}
+          value={Math.round(progress * 1000)}
+          onChange={(e) => {
+            setPlaying(false);
+            const p = Number(e.target.value) / 1000;
+            progressRef.current = p;
+            setProgress(p);
+          }}
+          aria-label="Scrub replay"
+          className="min-w-[140px] flex-1 accent-[var(--primary)]"
+        />
+        {reducedMotion ? (
+          <span className="text-[10px] text-muted-foreground">autoplay off (reduced motion)</span>
+        ) : null}
+      </div>
+
+      {/* The counter's final answer must match the server's clamp — when it
+          cannot (coverage gaps), say which number is canonical. */}
+      {finalKnown != null && live.scored > 0 && progress >= 1 ? (
+        Math.abs(finalKnown - live.realized) > Math.max(1, Math.abs(finalKnown) * 0.01) ? (
+          <p className="text-[10px] leading-snug text-muted-foreground">
+            Verified total for this token: {finalKnown >= 0 ? "+" : "−"}
+            {formatUsdCompact(Math.abs(finalKnown))} — the animated counter covers the {""}
+            {data.trades.length} replayed trades only (older trades beyond the replay cap, or
+            unpriceable ones, still count server-side).
+          </p>
+        ) : null
+      ) : null}
+
+      {/* Receipts. */}
+      <div className="rounded border border-border bg-card px-3 py-2">
+        <p className="terminal-title mb-1 text-muted-foreground">
+          Receipts · {shortenAddress(trader, 6)}
+        </p>
+        <ul className="max-h-40 space-y-0.5 overflow-y-auto">
+          {data.trades.map((t) => (
+            <li
+              key={`${t.txHash}-${t.ts}`}
+              className={`flex items-baseline justify-between gap-3 text-[11px] ${
+                t.ts <= cutoffTs ? "" : "opacity-35"
+              }`}
+            >
+              <span className="num min-w-0 truncate">
+                <span className={t.side === "buy" ? "text-positive-text" : "text-negative-text"}>
+                  {t.side === "buy" ? "BUY" : "SELL"}
+                </span>{" "}
+                <span className="text-foreground/80">
+                  {t.amountUsd != null ? formatUsdCompact(t.amountUsd) : EM_DASH}
+                </span>
+              </span>
+              <Link
+                href={`/explorer/tx/${t.txHash}`}
+                className="num shrink-0 text-primary/80 transition-colors hover:text-primary"
+              >
+                tx ↗
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}

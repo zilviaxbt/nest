@@ -148,6 +148,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
     swapArchive: {
       insertMany: async (rows) => sync.swapArchive.insertMany(rows),
       byTrader: async (t, limit, before) => sync.swapArchive.byTrader(t, limit, before),
+      byTraderOnPairs: async (t, pairs, limit) => sync.swapArchive.byTraderOnPairs(t, pairs, limit),
       byPair: async (p, limit, before) => sync.swapArchive.byPair(p, limit, before),
       count: async () => sync.swapArchive.count(),
       minBlock: async () => sync.swapArchive.minBlock(),

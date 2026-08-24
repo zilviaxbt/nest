@@ -40,8 +40,11 @@ export class SwapArchiveRepository {
   private readonly countStmt: Statement;
   private readonly minBlockStmt: Statement;
   private readonly insertManyTx: (rows: ArchivedSwap[]) => ArchivedSwapKey[];
+  /** Held for byTraderOnPairs, whose IN-list length varies per call. */
+  private readonly db: SqliteDatabase;
 
   constructor(db: SqliteDatabase) {
+    this.db = db;
     this.insertStmt = db.prepare(`
       INSERT OR IGNORE INTO swap_archive
         (tx_hash, log_index, pair, trader, side, amount_usd, amount_native, price_usd, ts, block)
@@ -99,6 +102,21 @@ export class SwapArchiveRepository {
         ? this.byTraderBeforeStmt.all(t, beforeTs, lim)
         : this.byTraderStmt.all(t, lim)
     ) as ArchiveRow[];
+    return rows.map(toArchived);
+  }
+
+  public byTraderOnPairs(trader: string, pairs: string[], limit: number): ArchivedSwap[] {
+    if (pairs.length === 0) return [];
+    // ASC chain order — a replay plays forward. Prepared per call: the IN
+    // list length varies and this is an operator-scale read, not a hot path.
+    const lim = Math.max(1, Math.min(limit, 1000));
+    const placeholders = pairs.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM swap_archive WHERE trader = ? AND pair IN (${placeholders})
+         ORDER BY block ASC, log_index ASC LIMIT ?`,
+      )
+      .all(trader.toLowerCase(), ...pairs.map((p) => p.toLowerCase()), lim) as ArchiveRow[];
     return rows.map(toArchived);
   }
 

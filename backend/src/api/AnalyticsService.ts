@@ -1644,6 +1644,104 @@ export class AnalyticsService {
     return { trader: trader.toLowerCase(), totals, tokens };
   }
 
+  /**
+   * The trade replay feed (mandate #3.5): everything a client needs to play
+   * one trader's position in one token forward — candles for the busiest
+   * pool over the position's window, and the trader's trades in chain order.
+   *
+   * Interval is chosen so the window fits ~≤400 candles, then COARSENED when
+   * the fine candles come back thin: fine intervals live under windowed
+   * retention, so an old position simply has no 1m data left — an honest
+   * degrade to 1h/4h/1d, never an empty chart presented as "no trading".
+   */
+  public async traderReplay(
+    trader: string,
+    token: string,
+  ): Promise<{
+    token: string;
+    symbol: string;
+    pool: string | null;
+    intervalSec: number;
+    candles: Array<{ t: number; o: number; h: number; l: number; c: number }>;
+    trades: Array<{
+      ts: number;
+      side: string;
+      amountUsd: number | null;
+      priceUsd: number | null;
+      txHash: string;
+    }>;
+    realizedPnl: number | null;
+  } | null> {
+    const t = trader.toLowerCase();
+    const tok = token.toLowerCase();
+    const pools = await this.repos.pairs.listByToken(tok);
+    if (pools.length === 0) return null;
+    const poolAddrs = pools.map((p) => p.address.toLowerCase());
+    const trades = await this.repos.swapArchive.byTraderOnPairs(t, poolAddrs, 500);
+    const dto = await this.tokenDTO(tok);
+    const pnlRows = await this.repos.traderPnl.getMany([{ trader: t, token: tok }]);
+    const realizedPnl = pnlRows[0]?.realizedPnl ?? null;
+    if (trades.length === 0) {
+      return {
+        token: tok,
+        symbol: dto.symbol || "?",
+        pool: null,
+        intervalSec: 0,
+        candles: [],
+        trades: [],
+        realizedPnl,
+      };
+    }
+
+    // Busiest pool carries the chart; trades from EVERY pool still play.
+    const byPool = new Map<string, number>();
+    for (const s of trades) byPool.set(s.pair, (byPool.get(s.pair) ?? 0) + 1);
+    const pool = [...byPool.entries()].sort((a, b) => b[1] - a[1])[0][0];
+
+    const firstTs = trades[0].ts;
+    const lastTs = trades[trades.length - 1].ts;
+    const span = Math.max(lastTs - firstTs, 60);
+    const intervals = [60, 300, 900, 3600, 14_400, 86_400];
+    let intervalSec = intervals.find((i) => span / i <= 400) ?? 86_400;
+
+    let candles: Array<{ t: number; o: number; h: number; l: number; c: number }> = [];
+    for (;;) {
+      const pad = intervalSec * 15;
+      const rows = await this.repos.candles.list(
+        pool,
+        intervalSec,
+        firstTs - pad,
+        Math.min(lastTs + pad, Math.floor(Date.now() / 1000)),
+      );
+      candles = rows.map((c) => ({
+        t: c.time,
+        o: Number(c.open),
+        h: Number(c.high),
+        l: Number(c.low),
+        c: Number(c.close),
+      }));
+      const next = intervals[intervals.indexOf(intervalSec) + 1];
+      if (candles.length >= 10 || next === undefined) break;
+      intervalSec = next; // fine candles pruned by retention — degrade honestly
+    }
+
+    return {
+      token: tok,
+      symbol: dto.symbol || "?",
+      pool,
+      intervalSec,
+      candles,
+      trades: trades.map((s) => ({
+        ts: s.ts,
+        side: s.side,
+        amountUsd: s.amountUsd,
+        priceUsd: s.priceUsd,
+        txHash: s.txHash,
+      })),
+      realizedPnl,
+    };
+  }
+
   /** A trader's archived trades (the receipts: every row has its tx hash). */
   public async traderTrades(
     trader: string,
