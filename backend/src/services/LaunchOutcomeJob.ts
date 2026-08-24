@@ -20,14 +20,13 @@ import type { LaunchOutcome } from "../types";
  * Cadence: newest launches without an outcome first (a fresh token scores
  * within a tick), then refreshes — active and young rows hourly (young must
  * graduate promptly once they outlive the maturity window), settled weekly.
- * Batches are sized to first-pass the ~74k backlog in about a day, and the
- * same yield-by-skipping lag discipline as TraderLeaderboardJob applies: this
- * job reads no RPC, so it stands down only for genuine trouble (3x the RPC
- * yield line), never for routine tail wobble.
+ * Batches first-pass the ~74k backlog in roughly two days at a size the
+ * CPU-saturated box can absorb, behind the standard live-lag gate — the tail
+ * skipping ahead and minting a gap costs far more than a slower backfill.
  */
 const TICK_MS = 120_000;
 const KICK_MS = 60_000;
-const BATCH = 100;
+const BATCH = 50;
 /**
  * Refresh capacity reserved out of every batch even while the backfill has
  * missing rows queued — otherwise the ~day-long first pass (and any future
@@ -35,7 +34,15 @@ const BATCH = 100;
  * maturity while their deployers' chips claim full coverage.
  */
 const RESERVED_FOR_REFRESH = 20;
-const YIELD_ABOVE_BLOCKS = DEX_LIVE_LAG_YIELD_BLOCKS * 3;
+/**
+ * Stand down at the SAME lag line as every other background job. This job
+ * reads no RPC, which once justified a 3x-wider tolerance — but the box is
+ * CPU- and disk-bound, so its candle scans compete for exactly the resources
+ * the live tail needs. Worse, the wider line sat above the poller's own
+ * skip-ahead threshold: the job kept working right up to the moment the tail
+ * gave up and minted a gap. The live tail always wins (CLAUDE.md).
+ */
+const YIELD_ABOVE_BLOCKS = DEX_LIVE_LAG_YIELD_BLOCKS;
 
 export class LaunchOutcomeJob implements ILifecycle {
   private readonly logger: ILogger;
