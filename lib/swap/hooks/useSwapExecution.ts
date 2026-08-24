@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { EIP1193Provider } from "viem";
 import type { SwapAction, TypedDataPayload, WalletTransactionRequest } from "../actions";
 import type { NestSwapStatus } from "../types";
+import { buildSignTypedDataV4Payload } from "../typed-data";
 import {
   advancePlan,
   fetchSwapStatus,
@@ -43,11 +44,9 @@ function toHex(value?: string): string | undefined {
   }
 }
 
-function primaryTypeOf(td: TypedDataPayload): string {
-  if (td.primaryType) return td.primaryType;
-  const keys = Object.keys(td.types).filter((k) => k !== "EIP712Domain");
-  return keys[0] ?? "Permit";
-}
+// primaryType + v4 payload construction live in lib/swap/typed-data.ts — the
+// payload builder carries the EIP712Domain injection a production incident
+// proved load-bearing (see that module's doc).
 
 async function switchChain(provider: EIP1193Provider, chainId: number): Promise<void> {
   const hex = `0x${chainId.toString(16)}`;
@@ -115,12 +114,7 @@ async function signTypedData(
   from: string,
   td: TypedDataPayload
 ): Promise<`0x${string}`> {
-  const payload = {
-    domain: td.domain,
-    types: td.types,
-    primaryType: primaryTypeOf(td),
-    message: td.values,
-  };
+  const payload = buildSignTypedDataV4Payload(td);
   const sig = (await provider.request({
     method: "eth_signTypedData_v4",
     params: [from, JSON.stringify(payload)],
