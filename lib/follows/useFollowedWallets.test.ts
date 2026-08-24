@@ -249,6 +249,32 @@ describe("unfollow", () => {
   });
 });
 
+describe("mute", () => {
+  it("mutes with PATCH enabled:false and the store flips to muted", async () => {
+    fetchAlertRules.mockResolvedValue({ rules: [rule({ id: 4 })], count: 1, cap: 30 });
+    await syncFollows(A, { claim: true });
+    patchAlertRule.mockResolvedValue({ rule: rule({ id: 4, enabled: false }) });
+    const { muteWallet } = await import("./useFollowedWallets");
+    await expect(muteWallet(A, TRADER)).resolves.toBe("muted");
+    expect(patchAlertRule).toHaveBeenCalledWith("session-token", 4, {
+      owner: A,
+      enabled: false,
+    });
+  });
+
+  it("is idempotent on an already-muted rule — no second PATCH", async () => {
+    fetchAlertRules.mockResolvedValue({
+      rules: [rule({ id: 4, enabled: false })],
+      count: 1,
+      cap: 30,
+    });
+    await syncFollows(A, { claim: true });
+    const { muteWallet } = await import("./useFollowedWallets");
+    await expect(muteWallet(A, TRADER)).resolves.toBe("muted");
+    expect(patchAlertRule).not.toHaveBeenCalled();
+  });
+});
+
 describe("the 409 cap refusal", () => {
   it("surfaces the server's message verbatim with atCap set", async () => {
     fetchAlertRules.mockResolvedValue({ rules: [], count: 30, cap: 30 });

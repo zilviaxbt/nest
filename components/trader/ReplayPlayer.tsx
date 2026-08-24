@@ -115,20 +115,38 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
       ctx.clearRect(0, 0, cssW, cssH);
 
       const cutoff = t0 + (t1 - t0) * p;
-      const pad = { l: 8, r: 64, t: 10, b: 18 };
+      // pad.t matches the sell glyph's 18px upward reach exactly as pad.b
+      // matches the buy glyph's downward reach — a sell at the range high
+      // must render whole, not clipped at the canvas edge.
+      const pad = { l: 8, r: 64, t: 18, b: 18 };
       const w = cssW - pad.l - pad.r;
       const h = cssH - pad.t - pad.b;
 
-      // Price range over the WHOLE window so the axis never jumps mid-play.
+      // Price range over the WHOLE window so the axis never jumps mid-play —
+      // and over the TRADES as well as the candles: markers plot trades from
+      // every pool of the token while candles chart only the busiest pool, so
+      // a secondary pool's price can sit outside the candle envelope. A
+      // receipt must never be silently clipped off-canvas.
       let lo = Infinity;
       let hi = -Infinity;
       for (const c of data.candles) {
         lo = Math.min(lo, c.l);
         hi = Math.max(hi, c.h);
       }
-      if (!Number.isFinite(lo) || hi <= lo) {
+      for (const t of data.trades) {
+        if (t.priceUsd && t.priceUsd > 0) {
+          lo = Math.min(lo, t.priceUsd);
+          hi = Math.max(hi, t.priceUsd);
+        }
+      }
+      if (!Number.isFinite(lo)) {
         lo = 0;
         hi = 1;
+      } else if (hi <= lo) {
+        // One price in the whole window: pad it rather than fabricate 0..1.
+        const m = lo;
+        lo = m * 0.95;
+        hi = m * 1.05 || 1;
       }
       const x = (ts: number) => pad.l + ((ts - t0) / (t1 - t0)) * w;
       const y = (price: number) => pad.t + (1 - (price - lo) / (hi - lo)) * h;
@@ -148,10 +166,14 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
         ctx.fillText(price >= 1 ? price.toFixed(2) : price.toPrecision(3), pad.l + w + 6, gy + 3);
       }
 
-      // Candles up to the cursor.
+      // Candles up to the cursor — revealed when their bucket CLOSES, never at
+      // bucket start. A candle's OHLC includes everything that happened inside
+      // it, so painting it early shows the crash before the sell that caused
+      // it, inverting the exact story a replay exists to tell. (t1 already
+      // includes +intervalSec, so the final candle completes by progress=1.)
       const cw = Math.max(1.5, (w / Math.max(data.candles.length, 1)) * 0.7);
       for (const c of data.candles) {
-        if (c.t > cutoff) break;
+        if (c.t + data.intervalSec > cutoff) break;
         const cx = x(c.t + data.intervalSec / 2);
         const up = c.c >= c.o;
         ctx.strokeStyle = up ? "rgba(74,222,128,0.9)" : "rgba(248,113,113,0.9)";

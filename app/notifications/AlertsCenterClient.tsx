@@ -41,6 +41,7 @@ import {
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
+import { PeopleShelf } from "@/components/alerts/PeopleShelf";
 import {
   AlertsRequestError,
   clearAlertInbox,
@@ -884,6 +885,11 @@ export function AlertsCenterClient() {
           {notice ? (
             <p className="font-mono text-[11px] leading-snug text-muted-foreground">{notice}</p>
           ) : null}
+
+          {/* The People roster rides ABOVE the machinery (owner-approved
+              proposal; ruling in docs/AURORA.md) — who you watch, whether it
+              is live, and the actions that change that. No tabs. */}
+          <PeopleShelf sessionToken={sessionToken} />
 
           <section className="rounded-lg border border-border bg-card">
             <div className="flex h-9 items-center justify-between border-b border-border px-3">

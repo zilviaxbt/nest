@@ -251,6 +251,38 @@ async function followInner(
 }
 
 /**
+ * Mute = PATCH {enabled:false} on the indexed repeating rule. The rule keeps
+ * its slot under the 30-cap and fires nothing; missed trades are NOT replayed
+ * on unmute (the evaluator is forward-only) — every surface presenting mute
+ * must say so. Unmute is followWallet, which PATCHes the same rule back on.
+ */
+export async function muteWallet(address: string, target: string): Promise<FollowState> {
+  return serialized(async () => {
+    const wallet = target.toLowerCase();
+    if (!still(address)) throw refusalOf(new Error("Wallet changed"));
+    const session = readChatSession(address);
+    if (!session) throw refusalOf(new Error("Session expired — connect again"));
+    const held = snapshot.byTarget?.get(wallet);
+    if (!held) return "none";
+    if (!held.enabled) return "muted"; // already muted — nothing to send
+    try {
+      const res = await patchAlertRule(session.token, held.id, {
+        owner: address,
+        enabled: false,
+      });
+      if (still(address) && snapshot.byTarget) {
+        const next = new Map(snapshot.byTarget);
+        next.set(wallet, res.rule);
+        emit({ byTarget: next });
+      }
+      return "muted";
+    } catch (err) {
+      throw refusalOf(err);
+    }
+  });
+}
+
+/**
  * Unfollow = DELETE (owner ruling #2), scoped to the repeating rule this
  * module indexes — a hand-built one-shot can never be reached from here.
  */
