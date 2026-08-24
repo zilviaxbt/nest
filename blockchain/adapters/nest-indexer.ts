@@ -145,7 +145,10 @@ interface NestLaunch {
   graduationProgress: number | null;
   status: "ongoing" | "finished";
   launchpadUrl: string;
-  source: "noxa";
+  /** Pad slug from the backend registry ("noxa", "pons", …; "unknown" if unattributed). */
+  source: string;
+  /** Human-readable pad name matching `source`. */
+  launchpadName?: string;
   /**
    * The deployer's PRIOR track record (this launch excluded): judged outcome
    * counts, the judgeable-prior denominator (`totalPrior`), and every prior
@@ -865,7 +868,12 @@ export class NestIndexer implements IndexerPort {
       graduation_target: l.graduationTarget,
       graduation_progress: l.graduationProgress,
       launchpad_url: l.launchpadUrl,
-      launch_source: "noxa",
+      // The backend already attributes the pad (registry: noxa/pons/party/…).
+      // This adapter once hardcoded "noxa" here, which mislabeled every other
+      // pad's launches on the web — pass the real attribution through.
+      source: l.source || "unknown",
+      launchpad_name: l.launchpadName ?? null,
+      launch_source: l.source || "unknown",
       pair_href: `/pair/${l.pool}`,
       deployer_history: l.deployerHistory ?? null,
     } as Launch;
