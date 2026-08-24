@@ -104,6 +104,57 @@ export function deployerTier(s: {
   return "first-launch";
 }
 
+export interface DeployerHistoryView {
+  tier: DeployerTier;
+  launches: number;
+  active: number;
+  inactive: number;
+  collapsed: number;
+  totalPrior: number;
+  rawPrior: number;
+}
+
+/**
+ * A deployer's PRIOR record for one launch — THE shared implementation
+ * (launch cards via AnalyticsService, alert fires via AlertsEvaluator; one
+ * math, one set of honesty rules). The launch's own token is subtracted from
+ * exactly the bucket its outcome sits in; the subtraction only trusts an own
+ * row naming the SAME deployer; `launches` is recomputed as the bucket sum so
+ * the invariant holds mid-race; a young own row subtracts nothing. Null only
+ * when the deployer is unknown ("").
+ */
+export function computeDeployerHistory(input: {
+  summary?: { deployer: string; launches: number; active: number; inactive: number; collapsed: number };
+  own?: { deployer: string; status: LaunchOutcomeStatus };
+  population?: { raw: number; judgeable: number };
+  deployer: string;
+  launchTs: number;
+  nowSec: number;
+}): DeployerHistoryView | null {
+  const { summary, own, population, deployer, launchTs, nowSec } = input;
+  if (!deployer) return null;
+  const key = deployer.toLowerCase();
+  const sub = own && own.deployer === key ? own.status : null;
+  const active = Math.max(0, (summary?.active ?? 0) - (sub === "active" ? 1 : 0));
+  const inactive = Math.max(0, (summary?.inactive ?? 0) - (sub === "inactive" ? 1 : 0));
+  const collapsed = Math.max(0, (summary?.collapsed ?? 0) - (sub === "collapsed" ? 1 : 0));
+  const launches = active + inactive + collapsed;
+  // The own token is always one of the deployer's launches rows; it counts in
+  // the judgeable population only once mature or already collapsed.
+  const ownJudgeable = sub === "collapsed" || nowSec - launchTs >= OUTCOME_MATURITY_SEC;
+  const rawPrior = Math.max(0, (population?.raw ?? 1) - 1);
+  const totalPrior = Math.max(0, (population?.judgeable ?? 0) - (ownJudgeable ? 1 : 0));
+  return {
+    tier: deployerTier({ launches, active, collapsed }),
+    launches,
+    active,
+    inactive,
+    collapsed,
+    totalPrior,
+    rawPrior,
+  };
+}
+
 /** Published with every enriched launch row, like AUTOMATED_CRITERIA. */
 export const DEPLOYER_SCORE_CRITERIA = {
   collapseDrawdownPct: OUTCOME_COLLAPSE_DRAWDOWN_PCT,

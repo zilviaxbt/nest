@@ -1,6 +1,6 @@
 import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
 import { AUTOMATED_CRITERIA, DEMO_PIN_ROW, demoPinAddress } from "../services/automatedTrader";
-import { deployerTier, OUTCOME_MATURITY_SEC } from "../services/deployerScore";
+import { computeDeployerHistory } from "../services/deployerScore";
 import {
   LAUNCH_RECEIPT_CRITERIA,
   launchDetectionLatencySec,
@@ -1964,18 +1964,7 @@ export class AnalyticsService {
     return out;
   }
 
-  /**
-   * A deployer's PRIOR record for one launch card. The card's own token is
-   * subtracted from exactly the bucket its outcome sits in — a launch never
-   * vouches for itself, and blind minus-one would undercount deployers whose
-   * current token has no outcome row yet. The subtraction only trusts an own
-   * row that names the SAME deployer (the two reads are not transactional,
-   * and a stale or diverged own row must not soften a real record), and
-   * `launches` is recomputed as the bucket sum so the DTO's invariant
-   * (buckets sum to launches) holds by construction even mid-race. A young
-   * own row subtracts nothing — young rows were never counted.
-   * Null only when the deployer is unknown ("").
-   */
+  /** Delegates to the shared implementation (services/deployerScore.ts). */
   private deployerHistoryFor(
     summary:
       | { deployer: string; launches: number; active: number; inactive: number; collapsed: number }
@@ -1986,27 +1975,7 @@ export class AnalyticsService {
     launchTs: number,
     nowSec: number,
   ): LaunchDTO["deployerHistory"] {
-    if (!deployer) return null;
-    const key = deployer.toLowerCase();
-    const sub = own && own.deployer === key ? own.status : null;
-    const active = Math.max(0, (summary?.active ?? 0) - (sub === "active" ? 1 : 0));
-    const inactive = Math.max(0, (summary?.inactive ?? 0) - (sub === "inactive" ? 1 : 0));
-    const collapsed = Math.max(0, (summary?.collapsed ?? 0) - (sub === "collapsed" ? 1 : 0));
-    const launches = active + inactive + collapsed;
-    // The own token is always one of the deployer's launches rows; it counts
-    // in the judgeable population only once mature or already collapsed.
-    const ownJudgeable = sub === "collapsed" || nowSec - launchTs >= OUTCOME_MATURITY_SEC;
-    const rawPrior = Math.max(0, (population?.raw ?? 1) - 1);
-    const totalPrior = Math.max(0, (population?.judgeable ?? 0) - (ownJudgeable ? 1 : 0));
-    return {
-      tier: deployerTier({ launches, active, collapsed }),
-      launches,
-      active,
-      inactive,
-      collapsed,
-      totalPrior,
-      rawPrior,
-    };
+    return computeDeployerHistory({ summary, own, population, deployer, launchTs, nowSec });
   }
 
   /**

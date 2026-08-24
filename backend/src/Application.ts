@@ -1055,6 +1055,7 @@ export class Application {
         this.repositories.pairs,
         this.repositories.launches,
         this.repositories.tokens,
+        this.repositories.launchOutcomes,
         this.repositories.tokenListings,
         this.repositories.meta,
         explorerRepos.tokenTransfers,

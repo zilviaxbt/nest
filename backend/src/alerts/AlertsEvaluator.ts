@@ -7,6 +7,7 @@ import type { IAlertsRepositories } from "../database/repositories/PgAlertsRepos
 import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core";
 import type {
+  ILaunchOutcomeRepository,
   ILaunchRepository,
   ILifecycle,
   ILogger,
@@ -16,6 +17,7 @@ import type {
   ITokenListingRepository,
   ITokenRepository,
 } from "../interfaces";
+import { computeDeployerHistory } from "../services/deployerScore";
 import { byLaunchEventFactory, byPoolFactory } from "../launchpads/registry";
 import type { AlertRule, AppConfig, Pair, Swap } from "../types";
 import type { ChannelDispatcher } from "./channels";
@@ -249,6 +251,12 @@ export class AlertsEvaluator implements ILifecycle {
     private readonly launches: ILaunchRepository,
     /** Token metadata for the name-kind launch match (see LAUNCH_ALERT_LAG_BLOCKS). */
     private readonly tokens: ITokenRepository,
+    /**
+     * Launch outcomes — the deployer's judged record, stamped into launch
+     * fires AT FIRE TIME (services/deployerScore.ts). Optional so the
+     * evaluator keeps running against a store that predates the table.
+     */
+    private readonly launchOutcomes: ILaunchOutcomeRepository | undefined,
     /** Screener rollup keyed by TOKEN address — the snapshot conditions' metric source. */
     tokenListings: ITokenListingRepository,
     /** DEX live watermark (`lastProcessedBlock`) — the DEX meta store, read-only here. */
@@ -768,6 +776,34 @@ export class AlertsEvaluator implements ILifecycle {
     // name/symbol, and both kinds' payloads carry them for display when known.
     const tokenMap = await this.tokens.getMany(rows.map((l) => l.token.toLowerCase()));
 
+    // The deployer's judged record, stamped into the fire payload AS OF FIRE
+    // TIME — an inbox row keeps saying what was known when it fired, even
+    // after the record changes. Three batched reads per window, same shared
+    // math as the launch cards (computeDeployerHistory). Fail-soft: a probe
+    // failure stamps nothing rather than delaying or dropping the fire.
+    const nowSec = Math.floor(Date.now() / 1000);
+    let summaries = new Map<string, { deployer: string; launches: number; active: number; inactive: number; collapsed: number }>();
+    let ownOutcomes = new Map<string, { deployer: string; status: "active" | "inactive" | "collapsed" | "young" }>();
+    let populations = new Map<string, { raw: number; judgeable: number }>();
+    // Stamp only when the probe actually RAN: computeDeployerHistory over
+    // all-empty inputs yields a zeros "first launch" view, which would be a
+    // fabricated claim on a store that merely predates the table or a probe
+    // that failed. No probe → no stamp, never a guess.
+    let probed = false;
+    if (this.launchOutcomes && deployers.size > 0) {
+      try {
+        const list = [...deployers];
+        summaries = new Map((await this.launchOutcomes.summaryByDeployers(list)).map((s) => [s.deployer, s]));
+        ownOutcomes = await this.launchOutcomes.getMany(rows.map((l) => l.token.toLowerCase()));
+        populations = await this.launchOutcomes.historyPopulationByDeployers(list, nowSec);
+        probed = true;
+      } catch (err) {
+        this.logger.debug("Deployer record probe failed — fires go unstamped this window", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     let unresolved = 0;
     for (const launch of rows) {
       const token = launch.token.toLowerCase();
@@ -777,18 +813,42 @@ export class AlertsEvaluator implements ILifecycle {
       // Which pad launched it — pool factory for instant-pool pads, event
       // factory for the NOXA path; null when the factory left the registry.
       const pad = byPoolFactory(launch.factory) ?? byLaunchEventFactory(launch.factory);
+      const deployerKey = launch.deployer.toLowerCase();
+      const history = probed
+        ? computeDeployerHistory({
+            summary: summaries.get(deployerKey),
+            own: ownOutcomes.get(token),
+            population: populations.get(deployerKey),
+            deployer: launch.deployer,
+            launchTs: launch.ts,
+            nowSec,
+          })
+        : null;
       const basePayload = {
         stream: "launches",
         token,
         ...(name !== null ? { tokenName: name } : {}),
         ...(symbol !== null ? { tokenSymbol: symbol } : {}),
-        deployer: launch.deployer.toLowerCase(),
+        deployer: deployerKey,
         pool: launch.pool,
         factory: launch.factory,
         padName: pad?.name ?? null,
         txHash: launch.txHash,
         block: launch.block,
         ts: launch.ts,
+        // Judged-record stamp, flat fields (absent entirely when unknown —
+        // the display side renders nothing rather than a guess).
+        ...(history
+          ? {
+              deployerTier: history.tier,
+              deployerJudged: history.launches,
+              deployerActive: history.active,
+              deployerInactive: history.inactive,
+              deployerCollapsed: history.collapsed,
+              deployerTotalPrior: history.totalPrior,
+              deployerRawPrior: history.rawPrior,
+            }
+          : {}),
       };
 
       for (const rule of deployerRules.get(launch.deployer.toLowerCase()) ?? []) {

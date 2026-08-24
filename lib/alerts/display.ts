@@ -238,6 +238,36 @@ function launchRuleSummary(kind: AlertKind, params: Record<string, unknown>): st
 }
 
 /**
+ * The deployer's judged record as a sentence clause, from the stamp the
+ * evaluator wrote AT FIRE TIME (deployerTier/deployerJudged/…): the counts an
+ * inbox row shows are what was known when it fired, not what is known now.
+ * Same honesty gates as the launch-card chip: a clean record is claimed only
+ * at full coverage, partial scoring may state a collapse floor (undercounts
+ * only), all-young reads unjudged, and an absent stamp renders NOTHING.
+ */
+export function deployerRecordClause(payload: Record<string, unknown>): string {
+  const n = (key: string): number | null => {
+    const v = payload[key];
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+  };
+  const judged = n("deployerJudged");
+  const collapsed = n("deployerCollapsed");
+  const totalPrior = n("deployerTotalPrior");
+  const rawPrior = n("deployerRawPrior");
+  if (judged === null || collapsed === null) return "";
+  const covered = totalPrior !== null && judged >= totalPrior;
+  if (covered && totalPrior === 0 && judged === 0) {
+    if (!rawPrior) return " — deployer's first launch";
+    return ` — deployer has ${rawPrior} token${rawPrior === 1 ? "" : "s"} under 7 days old, unjudged`;
+  }
+  if (!covered) {
+    if (collapsed > 0) return ` — deployer record: ≥${collapsed} collapsed (scoring incomplete)`;
+    return "";
+  }
+  return ` — deployer record: ${collapsed}/${judged} prior collapsed`;
+}
+
+/**
  * A launch FIRE's sentence, from the payload the evaluator wrote:
  * name-kind — `Launch: SYMBOL matched "moon" on Pons`;
  * deployer-kind — `New launch by 0x1234…cdef on Pons`.
@@ -262,15 +292,16 @@ function launchFiredSummary(
     const pattern = str(payload, "pattern");
     if (!pattern) return null;
     const named = str(payload, "tokenSymbol") ? `${shown}${addr}` : shown;
-    return `Launch: ${named} matched "${pattern}"${onPad}`;
+    return `Launch: ${named} matched "${pattern}"${onPad}${deployerRecordClause(payload)}`;
   }
   if (kind === "launch-deployer" || condition === "LAUNCH_BY_DEPLOYER") {
     const deployer = str(payload, "deployer");
     const shown = str(payload, "tokenSymbol") ?? str(payload, "tokenName");
     const what = shown ? `${shown}${addr}` : token ? shortenAddress(token, 6) : "a token";
-    return deployer
+    const base = deployer
       ? `New launch by ${shortenAddress(deployer, 6)}: ${what}${onPad}`
       : `New launch: ${what}${onPad}`;
+    return `${base}${deployerRecordClause(payload)}`;
   }
   return null;
 }

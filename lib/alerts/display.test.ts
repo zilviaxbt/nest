@@ -19,6 +19,7 @@ import {
   alertValueText,
   currentValueText,
   defaultRepeatFor,
+  deployerRecordClause,
   describeAlertCondition,
   poolMetrics,
   toFiredView,
@@ -450,5 +451,44 @@ describe("launch kinds (§launch-alerts)", () => {
         vol24h: 1,
       }),
     ).toBeNull();
+  });
+});
+
+describe("deployerRecordClause — the fire-time stamp as a sentence", () => {
+  const stamp = (over: Record<string, unknown> = {}) => ({
+    deployerTier: "mixed", deployerJudged: 4, deployerActive: 3,
+    deployerInactive: 0, deployerCollapsed: 1, deployerTotalPrior: 4,
+    deployerRawPrior: 5, ...over,
+  });
+
+  it("covered records state the fraction — a provable 0 included", () => {
+    expect(deployerRecordClause(stamp())).toBe(" — deployer record: 1/4 prior collapsed");
+    expect(
+      deployerRecordClause(stamp({ deployerCollapsed: 0, deployerTier: "established" })),
+    ).toBe(" — deployer record: 0/4 prior collapsed");
+  });
+
+  it("a truly empty record reads first launch; all-young reads unjudged", () => {
+    expect(
+      deployerRecordClause(stamp({ deployerJudged: 0, deployerCollapsed: 0, deployerTotalPrior: 0, deployerRawPrior: 0 })),
+    ).toBe(" — deployer's first launch");
+    expect(
+      deployerRecordClause(stamp({ deployerJudged: 0, deployerCollapsed: 0, deployerTotalPrior: 0, deployerRawPrior: 3 })),
+    ).toBe(" — deployer has 3 tokens under 7 days old, unjudged");
+  });
+
+  it("incomplete scoring may state a collapse floor, never cleanliness", () => {
+    expect(
+      deployerRecordClause(stamp({ deployerJudged: 2, deployerCollapsed: 2, deployerTotalPrior: 40 })),
+    ).toBe(" — deployer record: ≥2 collapsed (scoring incomplete)");
+    expect(
+      deployerRecordClause(stamp({ deployerJudged: 2, deployerCollapsed: 0, deployerTotalPrior: 40 })),
+    ).toBe("");
+  });
+
+  it("an absent or malformed stamp renders nothing — never a guess", () => {
+    expect(deployerRecordClause({})).toBe("");
+    expect(deployerRecordClause({ deployerJudged: "4", deployerCollapsed: 1 })).toBe("");
+    expect(deployerRecordClause(stamp({ deployerCollapsed: -1 }))).toBe("");
   });
 });

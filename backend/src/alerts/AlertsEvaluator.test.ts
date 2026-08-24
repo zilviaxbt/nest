@@ -312,6 +312,11 @@ interface HarnessOptions {
   explorerLive?: number;
   batchBlocks?: number;
   snapshotPollMs?: number;
+  /** Judged-record probe backing the launch-fire deployer stamp. */
+  outcomes?: {
+    summaries?: Array<{ deployer: string; launches: number; active: number; inactive: number; collapsed: number }>;
+    populations?: Map<string, { raw: number; judgeable: number }>;
+  };
 }
 
 function harness(opts: HarnessOptions = {}) {
@@ -380,6 +385,15 @@ function harness(opts: HarnessOptions = {}) {
         return out;
       },
     } as never,
+    // launchOutcomes — undefined exercises the predates-the-table path; the
+    // stamp tests swap in a fake via the harness options.
+    (opts.outcomes
+      ? {
+          summaryByDeployers: async () => opts.outcomes?.summaries ?? [],
+          getMany: async () => new Map(),
+          historyPopulationByDeployers: async () => opts.outcomes?.populations ?? new Map(),
+        }
+      : undefined) as never,
     {
       getMany: async (addresses: string[]) => {
         if (failNextListingRead) {
@@ -1450,6 +1464,53 @@ describe("launch alerts (§launch-alerts)", () => {
       padName: "Pons",
     });
     expect(h.notifications[0].payload).not.toHaveProperty("pattern");
+  });
+
+  it("stamps the deployer's judged record into the fire AT FIRE TIME", async () => {
+    const r = deployerRule();
+    const h = harness({
+      rules: [r],
+      // ts = now: a real fire is about a seconds-old launch, which is not yet
+      // judgeable itself — so the full judgeable population stays the denominator.
+      launches: [launchRow({ block: 105, ts: Math.floor(Date.now() / 1000) })],
+      dexLive: liveFor(110),
+      outcomes: {
+        // 4 judged priors (1 collapsed), 5 judgeable, 6 raw — the fresh own
+        // token is unscored, so nothing is subtracted from the buckets.
+        summaries: [
+          { deployer: DEPLOYER.toLowerCase(), launches: 4, active: 3, inactive: 0, collapsed: 1 },
+        ],
+        populations: new Map([[DEPLOYER.toLowerCase(), { raw: 7, judgeable: 5 }]]),
+      },
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).toMatchObject({
+      deployerTier: "mixed",
+      deployerJudged: 4,
+      deployerActive: 3,
+      deployerCollapsed: 1,
+      deployerTotalPrior: 5,
+      deployerRawPrior: 6,
+    });
+  });
+
+  it("an unknown record stamps NOTHING — the fire never carries a guess", async () => {
+    const r = deployerRule();
+    const h = harness({
+      rules: [r],
+      launches: [launchRow({ block: 105 })],
+      dexLive: liveFor(110),
+      // No outcomes store at all (predates the table).
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].payload).not.toHaveProperty("deployerTier");
+    expect(h.notifications[0].payload).not.toHaveProperty("deployerCollapsed");
   });
 
   it("matchOn restricts which resolved field the pattern may hit", async () => {
