@@ -75,7 +75,18 @@ export default async function AddressPage({ params }: { params: Promise<{ addres
     explorerFlags.graph ? explorerClient.addressGraph(address, "all", 40) : Promise.resolve(null),
   ]);
 
-  if (!detail) return <ErrorState title="Address not found" description="Could not load address data from the backend." />;
+  // Fetch failure ≠ nonexistence: every syntactically valid address is a real
+  // page (zero balance, no history — like any block explorer), so a backend
+  // error must say "couldn't load", never "not found". The claimed-identity
+  // flow depends on this: a wallet with no Robinhood history can hold a
+  // username, and its page must be reachable by everyone.
+  if (!detail)
+    return (
+      <ErrorState
+        title="Could not load this address right now"
+        description="The indexer did not answer. The address is valid — try again shortly."
+      />
+    );
 
   const needsBackfill = detail.transactionCount === 0 && !detail.firstSeenTs;
   const backfill = detail.backfill;

@@ -419,14 +419,16 @@ export class ExplorerService {
       this.countCounterpartiesCached(a),
     ]);
     // address_stats' sent/recv counters are maintained incrementally by the
-    // indexer, so prefer their sum over COUNT(*) with an OR predicate — that
-    // count walks millions of index entries for hot addresses, on every page
-    // view. Accepted skew: a self-transfer (from = to) bumps both counters, so
-    // it counts twice here where the OR-count counted it once. This is a display
-    // count, not accounting. Exact-count fallback when the stats row is missing.
-    const transactionCount = stat
-      ? stat.sentCount + stat.recvCount
-      : await this.explorer.transactions.countForAddress(a);
+    // indexer, so prefer their sum over COUNT(*) with an OR predicate.
+    // Accepted skew: a self-transfer (from = to) bumps both counters, so it
+    // counts twice here where the OR-count counted it once. Display, not
+    // accounting. NO exact-count fallback: the from/to indexes were dropped
+    // 2026-08-15 (see schema-explorer.sql), so the fallback was a full scan
+    // of the 100M-row table — every never-seen address (any valid wallet can
+    // claim a username and be looked up) hit the statement timeout and the
+    // page 500'd. A missing stats row IS the answer: the indexer has never
+    // seen this address, so its on-chain count here is zero.
+    const transactionCount = stat ? stat.sentCount + stat.recvCount : 0;
     let nativeBalance: string | null;
     try {
       nativeBalance = (await this.client.getBalance(a)).toString();
@@ -479,7 +481,20 @@ export class ExplorerService {
     };
   }
 
+  /**
+   * True when the indexer has EVER seen this address. The per-address list
+   * queries below filter un-indexed columns (the from/to indexes were dropped
+   * 2026-08-15 as unused), which is fine for seen addresses — their rows sit
+   * near the head of the block-ordered walk — but a never-seen address made
+   * the walk cover the whole 100M-row table before returning empty, and the
+   * statement timeout turned that into a 500. One PK probe answers it first.
+   */
+  private async addressSeen(address: string): Promise<boolean> {
+    return Boolean(await this.explorer.addresses.get(address.toLowerCase()));
+  }
+
   public async addressTransactions(address: string, direction: "from" | "to" | "all", limit: number, cursor?: number) {
+    if (!(await this.addressSeen(address))) return { items: [], cursor: undefined };
     const txs = await this.explorer.transactions.byAddress(
       address,
       direction,
@@ -492,6 +507,7 @@ export class ExplorerService {
   }
 
   public async addressTransfers(address: string, limit: number, cursor?: number) {
+    if (!(await this.addressSeen(address))) return { items: [], cursor: undefined };
     const rows = await this.explorer.tokenTransfers.byAddress(address, limit + 1, cursor ?? Number.MAX_SAFE_INTEGER);
     const items = rows.slice(0, limit).map((t) => this.transferDto(t));
     const nextCursor = rows.length > limit ? rows[limit - 1].blockNumber : undefined;

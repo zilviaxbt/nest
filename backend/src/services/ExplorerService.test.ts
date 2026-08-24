@@ -198,12 +198,16 @@ describe("ExplorerService", () => {
     expect(countSpy).not.toHaveBeenCalled();
   });
 
-  it("falls back to the exact count when the stats row is missing", async () => {
+  it("a missing stats row answers zero WITHOUT the exact-count scan", async () => {
+    // The old fallback COUNT walked the whole transactions table for every
+    // never-seen address (the from/to indexes were dropped 2026-08-15) and
+    // 500'd the page on the statement timeout. A missing stats row IS the
+    // answer: the indexer has never seen the address.
     const unknown = "0x9999999999999999999999999999999999999999";
     const countSpy = vi.spyOn(ctx.env.explorer.transactions, "countForAddress");
 
     const out = await ctx.service.getAddress(unknown);
-    expect(countSpy).toHaveBeenCalledTimes(1);
+    expect(countSpy).not.toHaveBeenCalled();
     expect(out.transactionCount).toBe(0);
   });
 
@@ -324,6 +328,9 @@ describe("ExplorerService", () => {
     await ctx.env.explorer.transactions.upsertMany([
       selfTx({ hash: "0xselftx", from: self, to: self, blockNumber: 51 }),
     ]);
+    // Production invariant: any address with rows has been touched into
+    // address_stats by the aggregator — the cold-address gate relies on it.
+    await ctx.env.explorer.addresses.touchMany([{ address: self, ts: 1_000, block: 51, sent: 1, recv: 1 }]);
 
     const { items } = await ctx.service.addressTransactions(self, "all", 10);
     expect(items).toHaveLength(1);
@@ -381,3 +388,38 @@ function selfTx(over: Partial<StoredTransaction>): StoredTransaction {
     ...over,
   };
 }
+
+describe("never-seen addresses (§cold-address honesty)", () => {
+  const UNSEEN = "0x00000000000000000000000000000000000dead0";
+
+  it("getAddress answers zeros from the stats probe — the fallback scan is gone", async () => {
+    const { env, service } = await setup();
+    // If anything touches the exact-count scan for a cold address, fail loud:
+    // that path full-scanned the 100M-row table in production and 500'd the page.
+    env.explorer.transactions.countForAddress = async () => {
+      throw new Error("cold address must not reach the transactions scan");
+    };
+    const detail = await service.getAddress(UNSEEN);
+    expect(detail.transactionCount).toBe(0);
+    expect(detail.firstSeenTs).toBeNull();
+    expect(detail.entityType).toBe("WALLET");
+  });
+
+  it("per-address lists short-circuit to empty without touching the big tables", async () => {
+    const { env, service } = await setup();
+    env.explorer.transactions.byAddress = async () => {
+      throw new Error("cold address must not walk transactions");
+    };
+    env.explorer.tokenTransfers.byAddress = async () => {
+      throw new Error("cold address must not walk token_transfers");
+    };
+    expect(await service.addressTransactions(UNSEEN, "all", 30)).toEqual({ items: [], cursor: undefined });
+    expect(await service.addressTransfers(UNSEEN, 30)).toEqual({ items: [], cursor: undefined });
+  });
+
+  it("a SEEN address still reads its lists — the gate only stops cold walks", async () => {
+    const { service } = await setup();
+    const txs = await service.addressTransactions(WALLET_A, "all", 30);
+    expect(txs.items.length).toBeGreaterThan(0);
+  });
+});
