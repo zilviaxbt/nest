@@ -24,7 +24,15 @@ const KICK_MS = 15_000;
 const BATCH = 30;
 /** How far back to consider launches — older ones belong to Dexscreener. */
 const LOOKBACK_SEC = 7 * 86_400;
-/** Re-ask Gecko about a missing token after this long (it indexes lazily). */
+/**
+ * Re-ask cadence, age-dependent: Gecko indexes a new pool within minutes to
+ * hours, so a token asked at minute two must not wait six hours for its
+ * second chance — the launches page IS the newest tokens, and this retry is
+ * what closes the visible gap at the top of it. Older tokens settle down to
+ * the slow cadence.
+ */
+const RETRY_FRESH_SEC = 30 * 60;
+const FRESH_AGE_SEC = 24 * 3_600;
 const RETRY_SEC = 6 * 3_600;
 /** In-memory attempt map cap — oldest entries drop; a re-ask is just cheap. */
 const ATTEMPT_CAP = 20_000;
@@ -68,6 +76,7 @@ export class LaunchLogoJob implements ILifecycle {
       const recent = await this.repos.launches.listSince(nowSec - LOOKBACK_SEC, 300);
       if (recent.length === 0) return;
 
+      const launchTs = new Map(recent.map((l) => [l.token.toLowerCase(), l.ts]));
       const addrs = [...new Set(recent.map((l) => l.token.toLowerCase()))];
       const tokens = await this.repos.tokens.getMany(addrs);
       const batch = addrs
@@ -75,7 +84,9 @@ export class LaunchLogoJob implements ILifecycle {
           const t = tokens.get(a);
           if (t?.logoUrl && t.logoUrl.trim() !== "") return false;
           const last = this.attempted.get(a);
-          return last === undefined || nowSec - last > RETRY_SEC;
+          if (last === undefined) return true;
+          const age = nowSec - (launchTs.get(a) ?? 0);
+          return nowSec - last > (age < FRESH_AGE_SEC ? RETRY_FRESH_SEC : RETRY_SEC);
         })
         .slice(0, BATCH);
       if (batch.length === 0) return;
