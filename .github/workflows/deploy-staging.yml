@@ -1,0 +1,57 @@
+# Staging frontend: merge to `staging` → build in Actions → ship the Next.js
+# standalone bundle to the droplet over SSH → activate via the droplet-side
+# script. The droplet NEVER builds (build RAM stays in Actions).
+#
+# Inert until (a) the `staging` branch exists and (b) these secrets are set
+# (repo or `staging` environment): DROPLET_HOST, DROPLET_SSH_USER,
+# DROPLET_SSH_KEY (private key), DROPLET_KNOWN_HOSTS (`ssh-keyscan <host>`).
+# Droplet prerequisite: deploy/droplet/deploy-nest-droplet.sh installed as
+# ~/deploy-nest-droplet.sh (see deploy/droplet/README.md).
+name: Deploy staging
+
+on:
+  push:
+    branches: [staging]
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Build with staging public config
+        # NEXT_PUBLIC_* values are baked into the bundle AT BUILD TIME — they
+        # must be present here, not just in the droplet's runtime env.
+        run: |
+          set -a
+          source deploy/droplet/staging.build.env
+          set +a
+          npm run build
+      - name: Pack standalone bundle
+        run: |
+          cp -r .next/static .next/standalone/.next/static
+          cp -r public .next/standalone/public
+          tar -C .next/standalone -czf nest-staging.tar.gz .
+      - name: Ship and activate
+        env:
+          HOST: ${{ secrets.DROPLET_HOST }}
+          USER: ${{ secrets.DROPLET_SSH_USER }}
+          KEY: ${{ secrets.DROPLET_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DROPLET_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          scp -i ~/.ssh/deploy_key nest-staging.tar.gz "$USER@$HOST:/tmp/"
+          ssh -i ~/.ssh/deploy_key "$USER@$HOST" \
+            "bash ~/deploy-nest-droplet.sh staging /tmp/nest-staging.tar.gz"

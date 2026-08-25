@@ -1,0 +1,54 @@
+# Production frontend: push a tag `v*` → build in Actions → ship the Next.js
+# standalone bundle to the droplet → activate. Same shape as staging but
+# deliberately tag-gated: production deploys are an explicit act, never a
+# side effect of a merge.
+#
+# Inert until the DROPLET_* secrets exist (repo or `production` environment)
+# and the WG peer to the backend is live — do not tag a release before
+# NEST_API_URL is reachable from the droplet.
+name: Deploy production
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Build with production public config
+        run: |
+          set -a
+          source deploy/droplet/production.build.env
+          set +a
+          npm run build
+      - name: Pack standalone bundle
+        run: |
+          cp -r .next/static .next/standalone/.next/static
+          cp -r public .next/standalone/public
+          tar -C .next/standalone -czf nest-prod.tar.gz .
+      - name: Ship and activate
+        env:
+          HOST: ${{ secrets.DROPLET_HOST }}
+          USER: ${{ secrets.DROPLET_SSH_USER }}
+          KEY: ${{ secrets.DROPLET_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DROPLET_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          scp -i ~/.ssh/deploy_key nest-prod.tar.gz "$USER@$HOST:/tmp/"
+          ssh -i ~/.ssh/deploy_key "$USER@$HOST" \
+            "bash ~/deploy-nest-droplet.sh prod /tmp/nest-prod.tar.gz"

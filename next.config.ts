@@ -27,6 +27,9 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  // The droplet pipeline ships .next/standalone as the deploy artifact so the
+  // droplet never builds. `next start` on the box is unaffected.
+  output: "standalone",
   images: {
     remotePatterns: [
       { protocol: "https", hostname: "assets.coingecko.com" },

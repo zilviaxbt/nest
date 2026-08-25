@@ -48,7 +48,15 @@ export function middleware(req: NextRequest) {
     // ignore
   }
 
-  return NextResponse.next();
+  const res = NextResponse.next();
+  // Non-production surfaces must never enter a search index: any deploy that
+  // sets NEST_NOINDEX (staging), and the alpha hostname (which is served by
+  // the production process, so an env flag alone cannot distinguish it).
+  const host = req.headers.get("host") ?? "";
+  if (process.env.NEST_NOINDEX || /^(staging|alpha)\./i.test(host)) {
+    res.headers.set("X-Robots-Tag", "noindex, nofollow");
+  }
+  return res;
 }
 
 export const config = {
