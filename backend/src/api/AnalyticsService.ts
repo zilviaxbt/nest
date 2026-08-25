@@ -273,6 +273,8 @@ export interface LaunchDTO {
   symbol: string;
   name: string;
   decimals: number;
+  /** Token logo when known — pad tokens carry theirs on-chain (LaunchLogoJob). */
+  logoUrl: string | null;
   priceUsd: number | null;
   marketCapUsd: number | null;
   liquidityUsd: number | null;
@@ -1938,6 +1940,7 @@ export class AnalyticsService {
         symbol: tokenDto.symbol,
         name: tokenDto.name,
         decimals: tokenDto.decimals,
+        logoUrl: tokenDto.logoUrl,
         priceUsd,
         marketCapUsd: await this.marketCapUsd(row.token, priceUsd),
         liquidityUsd: pairDto?.liquidityUsd ?? null,

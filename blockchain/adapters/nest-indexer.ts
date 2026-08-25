@@ -136,6 +136,8 @@ interface NestLaunch {
   symbol: string;
   name: string;
   decimals: number;
+  /** Token logo when known — pad tokens carry theirs on-chain. */
+  logoUrl?: string | null;
   priceUsd: number | null;
   marketCapUsd: number | null;
   liquidityUsd: number | null;
@@ -862,7 +864,10 @@ export class NestIndexer implements IndexerPort {
       token_address: l.token,
       pool_address: l.pool,
       pair_token: l.pairToken,
-      image_url: knownTokenLogo(l.token, l.symbol),
+      // The token's own logo first (pad tokens bake it on-chain; the backend
+      // serves it once LaunchLogoJob has asked) — the static map is the
+      // last-resort fallback it always was.
+      image_url: l.logoUrl ?? knownTokenLogo(l.token, l.symbol),
       price_usd: l.priceUsd,
       market_cap_usd: l.marketCapUsd ?? null,
       volume_24h_usd: l.volume24hUsd,
