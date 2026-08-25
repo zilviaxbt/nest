@@ -244,8 +244,11 @@ export class GapReplayer implements ILifecycle {
       from = to + 1;
       // Keep the dashboard bar moving through LONG ranges (an un-parked
       // million-block gap would otherwise freeze it for the whole range).
+      // Every 5 chunks ≈ a few minutes of work under the yield cycle — one
+      // cheap aggregate query each, and the card never looks stalled while
+      // the drain is actually eating (the 25-chunk cadence did, 2026-08-25).
       chunksSinceReport += 1;
-      if (chunksSinceReport >= 25) {
+      if (chunksSinceReport >= 5) {
         chunksSinceReport = 0;
         await this.reportBacklog();
       }
