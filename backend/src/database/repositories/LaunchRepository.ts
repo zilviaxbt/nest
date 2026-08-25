@@ -84,6 +84,14 @@ export class LaunchRepository {
     this.insertIfAbsentStmt.run(this.bind(launch));
   }
 
+  /** One deployer's launches, newest first. */
+  public listByDeployer(deployer: string, limit: number): Launch[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM launches WHERE deployer = ? ORDER BY ts DESC LIMIT ?`)
+      .all(deployer.toLowerCase(), Math.max(1, Math.min(500, limit))) as LaunchRow[];
+    return rows.map(toLaunch);
+  }
+
   /** Recent launches by block time — the detection-receipt stats window. */
   public listSince(sinceTs: number, limit: number): Launch[] {
     const rows = this.db

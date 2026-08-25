@@ -309,6 +309,8 @@ export interface ILaunchRepository {
   countByFactorySince(factories: readonly string[], sinceTs: number): Promise<number>;
   /** Recent launches by block time (newest first) — detection-receipt stats. */
   listSince(sinceTs: number, limit: number): Promise<Launch[]>;
+  /** One deployer's launches, newest first (idx_launches_deployer). */
+  listByDeployer(deployer: string, limit: number): Promise<Launch[]>;
   /**
    * Launches with fromBlock <= block <= toBlock in chain order (block ASC) —
    * the alerts evaluator's launch-stream window read (idx_launches_block).

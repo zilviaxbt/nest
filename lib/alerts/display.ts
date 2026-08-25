@@ -395,11 +395,11 @@ export function firedAlertCta(
   if (pool) out.push({ href: `/pair/${pool.toLowerCase()}`, label: "Chart" });
   else if (token) out.push({ href: `/token/${token.toLowerCase()}`, label: "Token" });
 
-  // A "launches by this deployer" row is about the deployer; give the reader
-  // the wallet as well as the coin it just shipped.
+  // A launch row is about the deployer as much as the coin: link the judged
+  // RECORD page (every launch + outcome + Follow), not the raw explorer view.
   const deployer = str(payload, "deployer");
   if (deployer && isLaunchAlertKind(kind)) {
-    out.push({ href: `/explorer/address/${deployer.toLowerCase()}`, label: "Deployer" });
+    out.push({ href: `/deployer/${deployer.toLowerCase()}`, label: "Deployer" });
   }
   return out;
 }

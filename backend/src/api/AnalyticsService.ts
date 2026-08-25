@@ -1,6 +1,6 @@
 import type { IRepositories, PairWindowStats, TokenListingRow } from "../interfaces";
 import { AUTOMATED_CRITERIA, DEMO_PIN_ROW, demoPinAddress } from "../services/automatedTrader";
-import { computeDeployerHistory } from "../services/deployerScore";
+import { computeDeployerHistory, deployerTier, DEPLOYER_SCORE_CRITERIA } from "../services/deployerScore";
 import {
   LAUNCH_RECEIPT_CRITERIA,
   launchDetectionLatencySec,
@@ -1962,6 +1962,90 @@ export class AnalyticsService {
       });
     }
     return out;
+  }
+
+  /**
+   * One deployer's full launch record — the dossier page. Unlike the per-card
+   * history there is NO own-token subtraction: the subject here is the WALLET,
+   * so every judged launch counts, and each launch row carries its own
+   * outcome status so the tier math is visible in the open. Null when the
+   * deployer has no launches at all.
+   */
+  public async deployerDossier(deployer: string): Promise<{
+    deployer: string;
+    tier: "first-launch" | "established" | "mixed" | "high-risk";
+    launches: number;
+    active: number;
+    inactive: number;
+    collapsed: number;
+    totalJudgeable: number;
+    rawTotal: number;
+    covered: boolean;
+    criteria: typeof DEPLOYER_SCORE_CRITERIA;
+    items: Array<{
+      token: string;
+      symbol: string;
+      name: string;
+      pool: string;
+      ts: number;
+      txHash: string;
+      source: string;
+      launchpadName: string;
+      status: "active" | "inactive" | "collapsed" | "young" | null;
+      drawdownPct: number | null;
+    }>;
+  } | null> {
+    const key = deployer.toLowerCase();
+    const rows = await this.repos.launches.listByDeployer(key, 200);
+    if (rows.length === 0) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const [summaries, populations, outcomes] = await Promise.all([
+      this.repos.launchOutcomes.summaryByDeployers([key]),
+      this.repos.launchOutcomes.historyPopulationByDeployers([key], nowSec),
+      this.repos.launchOutcomes.getMany(rows.map((r) => r.token.toLowerCase())),
+    ]);
+    const summary = summaries[0];
+    const pop = populations.get(key);
+    const active = summary?.active ?? 0;
+    const inactive = summary?.inactive ?? 0;
+    const collapsed = summary?.collapsed ?? 0;
+    const launches = active + inactive + collapsed;
+    const totalJudgeable = pop?.judgeable ?? 0;
+
+    const items = await Promise.all(
+      rows.map(async (r) => {
+        const tokenDto = await this.tokenDTO(r.token);
+        const outcome = outcomes.get(r.token.toLowerCase());
+        const pad = this.padForLaunchFactory(r.factory);
+        return {
+          token: r.token,
+          symbol: tokenDto.symbol,
+          name: tokenDto.name,
+          pool: r.pool,
+          ts: r.ts,
+          txHash: r.txHash,
+          source: pad.slug,
+          launchpadName: pad.name,
+          status: outcome?.status ?? null,
+          drawdownPct: outcome?.drawdownPct ?? null,
+        };
+      }),
+    );
+
+    return {
+      deployer: key,
+      tier: deployerTier({ launches, active, collapsed }),
+      launches,
+      active,
+      inactive,
+      collapsed,
+      totalJudgeable,
+      rawTotal: pop?.raw ?? rows.length,
+      covered: launches >= totalJudgeable,
+      criteria: DEPLOYER_SCORE_CRITERIA,
+      items,
+    };
   }
 
   /** Delegates to the shared implementation (services/deployerScore.ts). */

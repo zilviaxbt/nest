@@ -2330,6 +2330,15 @@ class PgLaunchRepository {
     );
     return Number(rows[0]?.c ?? 0);
   }
+  /** One deployer's launches, newest first (idx_launches_deployer). */
+  async listByDeployer(deployer: string, limit: number): Promise<Launch[]> {
+    const { rows } = await this.exec.query<LaunchRow>(
+      `SELECT * FROM launches WHERE deployer = $1 ORDER BY ts DESC LIMIT $2`,
+      [deployer.toLowerCase(), Math.max(1, Math.min(500, limit))],
+    );
+    return rows.map(toLaunch);
+  }
+
   /** Recent launches by block time — the detection-receipt stats window. */
   async listSince(sinceTs: number, limit: number): Promise<Launch[]> {
     const { rows } = await this.exec.query<LaunchRow>(

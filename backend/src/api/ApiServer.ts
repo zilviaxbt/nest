@@ -580,6 +580,13 @@ export class ApiServer implements ILifecycle {
 
     r.get("/launches", this.wrap(async (req, res) => res.json(await this.launchesPayload(this.limit(req, 60, 200)))));
     r.get("/launchpad-status", this.wrap(async (_req, res) => res.json(await this.analytics.launchpadStatus())));
+    r.get("/deployers/:address", this.wrap(async (req, res) => {
+      const address = String(req.params.address ?? "");
+      if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return res.status(400).json({ error: "invalid address" });
+      const dossier = await this.analytics.deployerDossier(address);
+      if (!dossier) return res.status(404).json({ error: "no launches by this deployer" });
+      return res.json(dossier);
+    }));
 
     r.get("/trending", this.wrap(async (req, res) => {
       const pairs = await this.analytics.trending(this.limit(req, 50, 200));

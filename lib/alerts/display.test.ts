@@ -412,10 +412,11 @@ describe("launch kinds (§launch-alerts)", () => {
     expect(describeAlertCondition(named)).toBe(
       'Launch: PEPE 0x020bfc…222324 matched "pep" on Pons',
     );
-    // ...and the row leads somewhere: the chart, plus the deployer's wallet.
+    // ...and the row leads somewhere: the chart, plus the deployer's judged
+    // RECORD page (every launch + outcome + Follow — not the raw explorer).
     expect(named.cta).toEqual([
       { href: `/pair/${POOL.toLowerCase()}`, label: "Chart" },
-      { href: `/explorer/address/${DEPLOYER.toLowerCase()}`, label: "Deployer" },
+      { href: `/deployer/${DEPLOYER.toLowerCase()}`, label: "Deployer" },
     ]);
 
     // Unresolved symbol → shortened token address; unknown pad → clause drops.
