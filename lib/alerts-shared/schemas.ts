@@ -26,6 +26,7 @@ export const ALERT_CONDITIONS = [
   "TOKEN_VOLUME",
   "LAUNCH_NAME_MATCH",
   "LAUNCH_BY_DEPLOYER",
+  "LAUNCH_BY_DEPLOYER_TIER",
 ] as const;
 
 export type AlertConditionKey = (typeof ALERT_CONDITIONS)[number];
@@ -47,6 +48,8 @@ export const ALERT_CONDITION_TARGET_TYPE: Record<AlertConditionKey, AlertConditi
   // wallet, riding the same batched target probe as WALLET_ANY_TX.
   LAUNCH_NAME_MATCH: "GLOBAL",
   LAUNCH_BY_DEPLOYER: "WALLET",
+  // Tier rules watch EVERY launch, matched by judged deployer tier — GLOBAL.
+  LAUNCH_BY_DEPLOYER_TIER: "GLOBAL",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The backend clamps the FLOOR. */
@@ -217,12 +220,31 @@ export const launchNameMatchParamsSchema = z
 /** LAUNCH_BY_DEPLOYER takes no parameters — the deployer wallet is the TARGET. */
 export const launchByDeployerParamsSchema = z.object({}).strict();
 
+/** The four judged tier words — the ONLY values a tier rule may claim. */
+export const ALERT_DEPLOYER_TIERS = ["first-launch", "established", "mixed", "high-risk"] as const;
+
+/**
+ * LAUNCH_BY_DEPLOYER_TIER — one GLOBAL rule covering every launch, matched by
+ * the deployer's judged tier at fire time. SAFETY (mirrored verbatim in the
+ * backend validator): tiers is a NON-EMPTY subset of the four published tier
+ * words, deduped, stored sorted for stable display.
+ */
+export const launchByTierParamsSchema = z
+  .object({
+    tiers: z
+      .array(z.enum(ALERT_DEPLOYER_TIERS))
+      .min(1, "pick at least one tier")
+      .transform((arr) => [...new Set(arr)].sort()),
+  })
+  .strict();
+
 export type TokenWhaleTradeParams = z.infer<typeof tokenWhaleTradeParamsSchema>;
 export type TokenPriceCrossParams = z.infer<typeof tokenPriceCrossParamsSchema>;
 export type TokenPctMoveParams = z.infer<typeof tokenPctMoveParamsSchema>;
 export type TokenVolumeParams = z.infer<typeof tokenVolumeParamsSchema>;
 export type LaunchNameMatchParams = z.infer<typeof launchNameMatchParamsSchema>;
 export type LaunchByDeployerParams = z.infer<typeof launchByDeployerParamsSchema>;
+export type LaunchByTierParams = z.infer<typeof launchByTierParamsSchema>;
 
 const PARAMS_SCHEMA_BY_CONDITION: Record<AlertConditionKey, z.ZodTypeAny> = {
   WALLET_ANY_TX: walletAnyTxParamsSchema,
@@ -233,6 +255,7 @@ const PARAMS_SCHEMA_BY_CONDITION: Record<AlertConditionKey, z.ZodTypeAny> = {
   TOKEN_VOLUME: tokenVolumeParamsSchema,
   LAUNCH_NAME_MATCH: launchNameMatchParamsSchema,
   LAUNCH_BY_DEPLOYER: launchByDeployerParamsSchema,
+  LAUNCH_BY_DEPLOYER_TIER: launchByTierParamsSchema,
 };
 
 export type AlertParamsResult =

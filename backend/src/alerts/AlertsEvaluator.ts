@@ -17,7 +17,11 @@ import type {
   ITokenListingRepository,
   ITokenRepository,
 } from "../interfaces";
-import { computeDeployerHistory } from "../services/deployerScore";
+import {
+  computeDeployerHistory,
+  tierMatchesForAlert,
+  type DeployerTier,
+} from "../services/deployerScore";
 import { byLaunchEventFactory, byPoolFactory } from "../launchpads/registry";
 import type { AlertRule, AppConfig, Pair, Swap } from "../types";
 import type { ChannelDispatcher } from "./channels";
@@ -92,6 +96,8 @@ export const CONDITION_TOKEN_PRICE_CROSS = "TOKEN_PRICE_CROSS";
 /** Launch conditions (§launch-alerts): fired from the `launches` table. */
 export const CONDITION_LAUNCH_NAME_MATCH = "LAUNCH_NAME_MATCH";
 export const CONDITION_LAUNCH_BY_DEPLOYER = "LAUNCH_BY_DEPLOYER";
+/** GLOBAL: one rule watches EVERY launch, matched by the deployer's judged tier. */
+export const CONDITION_LAUNCH_BY_TIER = "LAUNCH_BY_DEPLOYER_TIER";
 
 /**
  * Ceiling for a LAUNCH_NAME_MATCH pattern. The pattern is a case-insensitive
@@ -770,7 +776,8 @@ export class AlertsEvaluator implements ILifecycle {
       await this.alerts.rules.findEnabledByTargets([...deployers], [CONDITION_LAUNCH_BY_DEPLOYER]),
     );
     const nameRules = await this.alerts.rules.findEnabledGlobal([CONDITION_LAUNCH_NAME_MATCH]);
-    if (!deployerRules.size && !nameRules.length) return;
+    const tierRules = await this.alerts.rules.findEnabledGlobal([CONDITION_LAUNCH_BY_TIER]);
+    if (!deployerRules.size && !nameRules.length && !tierRules.length) return;
 
     // One batched metadata read per window: the name-kind match needs
     // name/symbol, and both kinds' payloads carry them for display when known.
@@ -857,6 +864,26 @@ export class AlertsEvaluator implements ILifecycle {
           firedAt: launch.ts,
           txHash: launch.txHash,
           payload: { ...basePayload },
+        });
+      }
+
+      // Tier rules: one GLOBAL rule covers every launch; the match runs the
+      // stricter alert semantics (tierMatchesForAlert — an alert is a pushed
+      // claim). `history` is null when the probe did not run, and null
+      // matches nothing — an unproven record never pages anyone.
+      for (const rule of tierRules) {
+        const tiers = Array.isArray((rule.params as { tiers?: unknown }).tiers)
+          ? ((rule.params as { tiers: unknown[] }).tiers.filter(
+              (t): t is DeployerTier => typeof t === "string",
+            ) as DeployerTier[])
+          : [];
+        const matched = tiers.find((t) => tierMatchesForAlert(history, t));
+        if (!matched) continue;
+        await this.pipeline.fire(rule, {
+          block: launch.block,
+          firedAt: launch.ts,
+          txHash: launch.txHash,
+          payload: { ...basePayload, matchedTier: matched },
         });
       }
 

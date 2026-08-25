@@ -40,6 +40,7 @@ export const ALERT_KINDS = [
   "volume-spike",
   "launch-name",
   "launch-deployer",
+  "launch-tier",
   "wallet-trade",
 ] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
@@ -55,6 +56,7 @@ export const ALERT_KIND_LABELS: Record<AlertKind, string> = {
   "volume-spike": "Volume",
   "launch-name": "Launch name",
   "launch-deployer": "Launch deployer",
+  "launch-tier": "Deployer tier",
   "wallet-trade": "Follow wallet",
 };
 
@@ -65,6 +67,7 @@ export const CONDITION_BY_KIND: Record<AlertKind, AlertConditionKey> = {
   "volume-spike": "TOKEN_VOLUME",
   "launch-name": "LAUNCH_NAME_MATCH",
   "launch-deployer": "LAUNCH_BY_DEPLOYER",
+  "launch-tier": "LAUNCH_BY_DEPLOYER_TIER",
   "wallet-trade": "WALLET_TRADE",
 };
 
@@ -80,8 +83,8 @@ export function alertKindOf(condition: string): AlertKind | null {
 /** The two launch kinds watch events, not a pool — no pair, no threshold. */
 export function isLaunchAlertKind(
   kind: AlertKind | null,
-): kind is "launch-name" | "launch-deployer" {
-  return kind === "launch-name" || kind === "launch-deployer";
+): kind is "launch-name" | "launch-deployer" | "launch-tier" {
+  return kind === "launch-name" || kind === "launch-deployer" || kind === "launch-tier";
 }
 
 /**
@@ -90,7 +93,7 @@ export function isLaunchAlertKind(
  */
 export function isEventAlertKind(
   kind: AlertKind | null,
-): kind is "launch-name" | "launch-deployer" | "wallet-trade" {
+): kind is "launch-name" | "launch-deployer" | "launch-tier" | "wallet-trade" {
   return isLaunchAlertKind(kind) || kind === "wallet-trade";
 }
 
@@ -110,10 +113,12 @@ export function defaultRepeatFor(kind: AlertKind): AlertRepeatMode {
   return isEventAlertKind(kind) ? "repeat" : "once";
 }
 
-/** The launch-name inputs a create form supplies (see alertParamsFor). */
+/** The launch-kind inputs a create form supplies (see alertParamsFor). */
 export interface LaunchAlertInput {
   pattern: string;
   matchOn: LaunchMatchOn;
+  /** launch-tier only: the judged tiers the rule subscribes to. */
+  tiers?: string[];
 }
 
 /**
@@ -140,6 +145,10 @@ export function alertParamsFor(
       return { pattern: launch?.pattern ?? "", matchOn: launch?.matchOn ?? "both" };
     case "launch-deployer":
       return {};
+    case "launch-tier":
+      // Default = the warn-me pair: collapse-driven tiers only. The picker
+      // overrides via LaunchAlertInput.tiers.
+      return { tiers: launch?.tiers?.length ? launch.tiers : ["high-risk", "mixed"] };
     case "wallet-trade":
       return {};
   }
@@ -220,6 +229,14 @@ function str(source: Record<string, unknown>, key: string): string | null {
   return typeof raw === "string" && raw.length > 0 ? raw : null;
 }
 
+/** Tier keys → the words sentences use (behaviour-record language). */
+const TIER_WORDS: Record<string, string> = {
+  "first-launch": "first-launch",
+  established: "established",
+  mixed: "mixed-record",
+  "high-risk": "high-risk",
+};
+
 /**
  * A launch RULE's condition sentence, from its stored params. Null when the
  * params are unreadable — the row then prints its raw condition key rather
@@ -228,6 +245,13 @@ function str(source: Record<string, unknown>, key: string): string | null {
 function launchRuleSummary(kind: AlertKind, params: Record<string, unknown>): string | null {
   if (kind === "launch-deployer") return "Any new launch by this deployer";
   if (kind === "wallet-trade") return "Every DEX trade by this wallet";
+  if (kind === "launch-tier") {
+    const tiers = Array.isArray(params.tiers)
+      ? (params.tiers as unknown[]).filter((t): t is string => typeof t === "string" && TIER_WORDS[t] !== undefined)
+      : [];
+    if (tiers.length === 0) return null;
+    return `Any launch by a ${tiers.map((t) => TIER_WORDS[t]).join(" or ")} deployer`;
+  }
   if (kind !== "launch-name") return null;
   const pattern = str(params, "pattern");
   if (!pattern) return null;
@@ -303,7 +327,20 @@ function launchFiredSummary(
       : `New launch: ${what}${onPad}`;
     return `${base}${deployerRecordClause(payload)}`;
   }
+  if (kind === "launch-tier" || condition === "LAUNCH_BY_DEPLOYER_TIER") {
+    // Lede = the matched tier AT FIRE TIME (stored in the payload); the
+    // record clause carries the counts behind the word.
+    const matched = str(payload, "matchedTier");
+    const lede = matched && TIER_WORDS[matched] ? `${capitalize(TIER_WORDS[matched])} deployer launched` : "Launch by watched tier:";
+    const shown = str(payload, "tokenSymbol") ?? str(payload, "tokenName");
+    const what = shown ? `${shown}${addr}` : token ? shortenAddress(token, 6) : "a token";
+    return `${lede} ${what}${onPad}${deployerRecordClause(payload)}`;
+  }
   return null;
+}
+
+function capitalize(s: string): string {
+  return s.length > 0 ? s[0].toUpperCase() + s.slice(1) : s;
 }
 
 /**
@@ -538,6 +575,7 @@ export function describeAlertCondition(alert: DescribableAlert): string {
     // guard above already returned) — the cases satisfy exhaustiveness.
     case "launch-name":
     case "launch-deployer":
+    case "launch-tier":
     case "wallet-trade":
       return alert.condition;
   }
@@ -556,6 +594,7 @@ export function alertValueText(kind: AlertKind, value: number): string {
     // so this is never reached at runtime — plain digits, not an invention.
     case "launch-name":
     case "launch-deployer":
+    case "launch-tier":
       return String(value);
     // wallet-trade's value is the trade's USD size.
     case "wallet-trade":

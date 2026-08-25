@@ -35,6 +35,7 @@ describe("condition registry", () => {
       // Launch alerts (§launch-alerts): event conditions over the launches table.
       "LAUNCH_NAME_MATCH",
       "LAUNCH_BY_DEPLOYER",
+      "LAUNCH_BY_DEPLOYER_TIER",
     ]);
     for (const condition of ALERT_CONDITIONS) {
       expect(ALERT_CONDITION_TARGET_TYPE[condition]).toMatch(/^(WALLET|TOKEN|GLOBAL)$/);
@@ -76,6 +77,29 @@ describe("launch condition params (§launch-alerts)", () => {
       ok: true,
       params: { pattern: ".*", matchOn: "both" },
     });
+  });
+
+  it("LAUNCH_BY_DEPLOYER_TIER: a deduped sorted subset of the four tier words, never empty", () => {
+    // PARITY FIXTURES with backend/src/alerts/params.test.ts (§launch-alerts).
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["high-risk", "mixed"] })).toEqual({
+      ok: true,
+      params: { tiers: ["high-risk", "mixed"] },
+    });
+    expect(
+      validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["mixed", "high-risk", "mixed"] }),
+    ).toEqual({ ok: true, params: { tiers: ["high-risk", "mixed"] } });
+    expect(
+      validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", {
+        tiers: ["first-launch", "established", "mixed", "high-risk"],
+      }).ok,
+    ).toBe(true);
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: [] }).ok).toBe(false);
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["scammer"] }).ok).toBe(false);
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: [42] }).ok).toBe(false);
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", {}).ok).toBe(false);
+    expect(
+      validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["mixed"], extra: 1 }).ok,
+    ).toBe(false);
   });
 
   it("LAUNCH_NAME_MATCH: rejects empty, whitespace-only, over-long and non-string patterns", () => {

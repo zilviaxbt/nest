@@ -16,6 +16,7 @@ import type { AlertTargetType } from "../types";
 import {
   ALERT_LAUNCH_PATTERN_MAX_LEN,
   CONDITION_LAUNCH_BY_DEPLOYER,
+  CONDITION_LAUNCH_BY_TIER,
   CONDITION_LAUNCH_NAME_MATCH,
   CONDITION_TOKEN_PRICE_CROSS,
   CONDITION_TOKEN_WHALE_TRADE,
@@ -36,6 +37,7 @@ export const ALERT_CONDITIONS = [
   CONDITION_TOKEN_VOLUME,
   CONDITION_LAUNCH_NAME_MATCH,
   CONDITION_LAUNCH_BY_DEPLOYER,
+  CONDITION_LAUNCH_BY_TIER,
 ] as const;
 
 /** What each condition watches — drives target validation. */
@@ -52,6 +54,8 @@ const CONDITION_TARGET_TYPE: Record<string, AlertTargetType> = {
   // wallet and ride the same batched target probe as WALLET_ANY_TX.
   [CONDITION_LAUNCH_NAME_MATCH]: "GLOBAL",
   [CONDITION_LAUNCH_BY_DEPLOYER]: "WALLET",
+  // Tier rules watch EVERY launch, matched by judged deployer tier — GLOBAL.
+  [CONDITION_LAUNCH_BY_TIER]: "GLOBAL",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The repository clamps the FLOOR. */
@@ -273,6 +277,26 @@ export function validateAlertParams(condition: string, raw: unknown): AlertParam
       const unknown = rejectUnknownKeys(params, []);
       if (unknown) return invalid(unknown);
       return { ok: true, params: {} };
+    }
+    case CONDITION_LAUNCH_BY_TIER: {
+      // SAFETY (enforced identically in the shared zod mirror): tiers is a
+      // NON-EMPTY subset of the four published tier words, deduped, stored
+      // sorted for stable display. An empty list would be a rule that can
+      // never fire; unknown words would be claims we never make.
+      const unknown = rejectUnknownKeys(params, ["tiers"]);
+      if (unknown) return invalid(unknown);
+      const raw = params.tiers;
+      if (!Array.isArray(raw) || raw.length === 0) {
+        return invalid("params.tiers: must be a non-empty array");
+      }
+      const allowed = ["first-launch", "established", "mixed", "high-risk"];
+      const tiers = [...new Set(raw)];
+      for (const t of tiers) {
+        if (typeof t !== "string" || !allowed.includes(t)) {
+          return invalid(`params.tiers: unknown tier ${String(t)}`);
+        }
+      }
+      return { ok: true, params: { tiers: (tiers as string[]).sort() } };
     }
     default:
       return invalid(`unknown condition: ${condition}`);

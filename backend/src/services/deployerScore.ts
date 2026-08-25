@@ -155,6 +155,41 @@ export function computeDeployerHistory(input: {
   };
 }
 
+/**
+ * Whether a launch's deployer history satisfies a tier ALERT subscription —
+ * stricter than the display tier, because an alert is a claim pushed at
+ * someone rather than a chip they inspect:
+ *
+ * - `first-launch` matches only a TRULY empty record (rawPrior 0). The tier
+ *   label alone also covers one-clean-prior and all-young shapes; alerting
+ *   "first launch" on those would be false.
+ * - `established` matches only at FULL coverage — a partially-scored clean
+ *   record must not page anyone as established (partial data may never claim
+ *   cleanliness).
+ * - `mixed` / `high-risk` match on the tier as computed: they are driven by
+ *   collapses, which partial coverage can only UNDERCOUNT — so a match is
+ *   safe (we may miss, we never falsely accuse).
+ * - No history (unknown deployer, probe skipped) matches nothing.
+ */
+export function tierMatchesForAlert(
+  history: DeployerHistoryView | null,
+  tier: DeployerTier,
+): boolean {
+  if (!history) return false;
+  switch (tier) {
+    case "first-launch":
+      return history.rawPrior === 0;
+    case "established":
+      return history.tier === "established" && history.launches >= history.totalPrior;
+    case "mixed":
+      return history.tier === "mixed";
+    case "high-risk":
+      return history.tier === "high-risk";
+    default:
+      return false;
+  }
+}
+
 /** Published with every enriched launch row, like AUTOMATED_CRITERIA. */
 export const DEPLOYER_SCORE_CRITERIA = {
   collapseDrawdownPct: OUTCOME_COLLAPSE_DRAWDOWN_PCT,

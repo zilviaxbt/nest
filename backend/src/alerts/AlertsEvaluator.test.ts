@@ -1513,6 +1513,71 @@ describe("launch alerts (§launch-alerts)", () => {
     expect(h.notifications[0].payload).not.toHaveProperty("deployerCollapsed");
   });
 
+  it("a GLOBAL tier rule fires on a matching judged record and stamps the matched tier", async () => {
+    const r = rule({
+      condition: "LAUNCH_BY_DEPLOYER_TIER",
+      targetType: "GLOBAL",
+      target: "",
+      params: { tiers: ["high-risk", "mixed"] },
+    });
+    const h = harness({
+      rules: [r],
+      launches: [launchRow({ block: 105, ts: Math.floor(Date.now() / 1000) })],
+      dexLive: liveFor(110),
+      outcomes: {
+        // 5 judged priors, 4 collapsed vs 1 active -> high-risk.
+        summaries: [
+          { deployer: DEPLOYER.toLowerCase(), launches: 5, active: 1, inactive: 0, collapsed: 4 },
+        ],
+        populations: new Map([[DEPLOYER.toLowerCase(), { raw: 8, judgeable: 6 }]]),
+      },
+    });
+    h.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await h.run();
+
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].ruleId).toBe(r.id);
+    expect(h.notifications[0].payload).toMatchObject({
+      matchedTier: "high-risk",
+      deployerCollapsed: 4,
+    });
+  });
+
+  it("a tier rule NEVER fires without a probe, and partial-clean never fires 'established'", async () => {
+    const est = rule({
+      condition: "LAUNCH_BY_DEPLOYER_TIER",
+      targetType: "GLOBAL",
+      target: "",
+      params: { tiers: ["established"] },
+    });
+    // No outcomes store at all: no probe, no fire — an unproven record pages nobody.
+    const noProbe = harness({
+      rules: [est],
+      launches: [launchRow({ block: 105 })],
+      dexLive: liveFor(110),
+    });
+    noProbe.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await noProbe.run();
+    expect(noProbe.notifications).toHaveLength(0);
+
+    // Probe present but coverage incomplete: partial clean must not page.
+    const partial = harness({
+      rules: [rule({ condition: "LAUNCH_BY_DEPLOYER_TIER",
+      targetType: "GLOBAL", target: "", params: { tiers: ["established"] } })],
+      launches: [launchRow({ block: 105, ts: Math.floor(Date.now() / 1000) })],
+      dexLive: liveFor(110),
+      outcomes: {
+        summaries: [
+          { deployer: DEPLOYER.toLowerCase(), launches: 2, active: 2, inactive: 0, collapsed: 0 },
+        ],
+        populations: new Map([[DEPLOYER.toLowerCase(), { raw: 41, judgeable: 40 }]]),
+      },
+    });
+    partial.meta.set(META_ALERTS_LAUNCHES_BLOCK, 100);
+    await partial.run();
+    expect(partial.notifications).toHaveLength(0);
+  });
+
   it("matchOn restricts which resolved field the pattern may hit", async () => {
     const symbolOnly = nameRule({ params: { pattern: "moon", matchOn: "symbol" } });
     const nameOnly = nameRule({ params: { pattern: "smc", matchOn: "name" } });

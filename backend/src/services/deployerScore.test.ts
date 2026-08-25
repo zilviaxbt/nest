@@ -5,6 +5,7 @@ import {
   DEPLOYER_SCORE_CRITERIA,
   deployerTier,
   launchOutcomeStatus,
+  tierMatchesForAlert,
 } from "./deployerScore";
 
 const NOW = 1_800_000_000;
@@ -137,5 +138,36 @@ describe("published criteria", () => {
       inactiveQuietDays: 14,
       maturityDays: 7,
     });
+  });
+});
+
+describe("tierMatchesForAlert — an alert is a pushed claim, held to a stricter bar", () => {
+  const view = (over: Partial<import("./deployerScore").DeployerHistoryView> = {}) => ({
+    tier: "mixed" as const, launches: 3, active: 1, inactive: 1, collapsed: 1,
+    totalPrior: 3, rawPrior: 3, ...over,
+  });
+
+  it("first-launch requires a TRULY empty record", () => {
+    expect(tierMatchesForAlert(view({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0, totalPrior: 0, rawPrior: 0 }), "first-launch")).toBe(true);
+    // One clean prior tiers as first-launch but is NOT a first launch.
+    expect(tierMatchesForAlert(view({ tier: "first-launch", launches: 1, active: 1, inactive: 0, collapsed: 0, totalPrior: 1, rawPrior: 1 }), "first-launch")).toBe(false);
+    // All-young spam tiers as first-launch but has 9 prior tokens.
+    expect(tierMatchesForAlert(view({ tier: "first-launch", launches: 0, active: 0, inactive: 0, collapsed: 0, totalPrior: 0, rawPrior: 9 }), "first-launch")).toBe(false);
+  });
+
+  it("established requires FULL coverage — partial clean pages nobody", () => {
+    expect(tierMatchesForAlert(view({ tier: "established", launches: 4, active: 4, inactive: 0, collapsed: 0, totalPrior: 4 }), "established")).toBe(true);
+    expect(tierMatchesForAlert(view({ tier: "established", launches: 2, active: 2, inactive: 0, collapsed: 0, totalPrior: 40 }), "established")).toBe(false);
+  });
+
+  it("collapse-driven tiers match as computed — undercounts only, never false accusations", () => {
+    expect(tierMatchesForAlert(view({ tier: "high-risk", collapsed: 4, active: 1, inactive: 0, launches: 5, totalPrior: 40 }), "high-risk")).toBe(true);
+    expect(tierMatchesForAlert(view(), "mixed")).toBe(true);
+    expect(tierMatchesForAlert(view(), "high-risk")).toBe(false);
+  });
+
+  it("no history matches nothing", () => {
+    expect(tierMatchesForAlert(null, "first-launch")).toBe(false);
+    expect(tierMatchesForAlert(null, "high-risk")).toBe(false);
   });
 });

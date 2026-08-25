@@ -169,6 +169,31 @@ describe("validateAlertParams", () => {
     });
   });
 
+  it("LAUNCH_BY_DEPLOYER_TIER: a deduped sorted subset of the four tier words, never empty", () => {
+    // PARITY FIXTURES with lib/alerts-shared/schemas.test.ts (§launch-alerts).
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["high-risk", "mixed"] })).toEqual({
+      ok: true,
+      params: { tiers: ["high-risk", "mixed"] },
+    });
+    // Dedup + stable sort on store.
+    expect(
+      validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["mixed", "high-risk", "mixed"] }),
+    ).toEqual({ ok: true, params: { tiers: ["high-risk", "mixed"] } });
+    expect(
+      validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", {
+        tiers: ["first-launch", "established", "mixed", "high-risk"],
+      }).ok,
+    ).toBe(true);
+    // Never empty, never unknown words, never extra keys.
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: [] }).ok).toBe(false);
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["scammer"] }).ok).toBe(false);
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: [42] }).ok).toBe(false);
+    expect(validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", {}).ok).toBe(false);
+    expect(
+      validateAlertParams("LAUNCH_BY_DEPLOYER_TIER", { tiers: ["mixed"], extra: 1 }).ok,
+    ).toBe(false);
+  });
+
   it("LAUNCH_NAME_MATCH: rejects empty, whitespace-only, over-long and non-string patterns", () => {
     for (const pattern of ["", "   ", 42, null, undefined, ["moon"]]) {
       expect(validateAlertParams("LAUNCH_NAME_MATCH", { pattern }).ok).toBe(false);

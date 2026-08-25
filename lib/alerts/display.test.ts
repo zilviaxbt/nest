@@ -492,3 +492,34 @@ describe("deployerRecordClause — the fire-time stamp as a sentence", () => {
     expect(deployerRecordClause(stamp({ deployerCollapsed: -1 }))).toBe("");
   });
 });
+
+describe("launch-tier sentences", () => {
+  it("rule rows state the subscription in tier words", () => {
+    const view = toRuleView({
+      id: 9, condition: "LAUNCH_BY_DEPLOYER_TIER", target: "", label: null,
+      params: { tiers: ["high-risk", "mixed"] }, enabled: true, oneShot: false,
+      createdAt: 1000, lastFiredAt: null, fireCount: 0,
+    } as never);
+    expect(view.kind).toBe("launch-tier");
+    expect(view.summary).toBe("Any launch by a high-risk or mixed-record deployer");
+  });
+
+  it("fired rows lead with the matched tier AT FIRE TIME and carry the record clause", () => {
+    const view = toFiredView({
+      id: 1, ruleId: 9, condition: "LAUNCH_BY_DEPLOYER_TIER", firedAt: 1000, read: false,
+      payload: {
+        stream: "launches", token: "0x00000000000000000000000000000000000000aa",
+        tokenSymbol: "PEPE", padName: "Pons", matchedTier: "high-risk",
+        deployerTier: "high-risk", deployerJudged: 5, deployerActive: 1,
+        deployerInactive: 0, deployerCollapsed: 4, deployerTotalPrior: 5, deployerRawPrior: 6,
+        pool: "0x00000000000000000000000000000000000000bb",
+        deployer: "0x00000000000000000000000000000000000000cc",
+      },
+    } as never);
+    expect(view.summary).toContain("High-risk deployer launched PEPE");
+    expect(view.summary).toContain("on Pons");
+    expect(view.summary).toContain("deployer record: 4/5 prior collapsed");
+    // CTA: chart + the deployer the row is about.
+    expect(view.cta.some((c) => c.label === "Deployer")).toBe(true);
+  });
+});
