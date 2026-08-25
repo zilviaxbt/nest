@@ -101,18 +101,15 @@ const NODE_GEOM: Record<WarRoomNodeId, NodeGeom> = {
     ],
   },
   postgres: {
-    y: 150,
-    h: 118,
+    // Sole store card since the SQLite node came off the map (rollback file
+    // only — its size lives in this card's detail panel now).
+    y: 196,
+    h: 130,
     stats: [
       { key: "pg-swaps", label: "swap rows" },
       { key: "pg-txs", label: "tx rows" },
       { key: "pg-blocks", label: "blocks" },
     ],
-  },
-  sqlite: {
-    y: 400,
-    h: 86,
-    stats: [{ key: "sq-disk", label: "on disk" }],
   },
   api: {
     y: 180,
@@ -172,7 +169,6 @@ const EDGE_GEOM: Record<WarRoomEdgeId, EdgeGeom> = {
   "rpc-indexer": { so: -8, to_: 8, ch: 42 },
   "rpc-explorer": { so: 8, to_: 8, ch: 18 },
   "indexer-postgres": { so: -8, to_: -8, ch: 18 },
-  "indexer-sqlite": { so: 8, to_: 0, ch: 30 },
   "explorer-postgres": { so: 0, to_: 8, ch: 42 },
   "postgres-api": { so: 0, to_: 0, ch: 24 },
   "api-web": { so: 0, to_: -8, ch: 18 },
@@ -225,18 +221,25 @@ function nodeSvg(n: NodeLayout): string {
   const sourceBlock = n.sourceCard
     ? `<div class="nbadge" id="badge-${n.def.id}"></div><div class="nroles" id="roles-${n.def.id}"></div>`
     : "";
+  // The box prefix answers "which machine is that?" at a glance; dynamic sub
+  // rewrites in apply() carry the same prefix so it never blinks away.
   return `
       <g class="node" data-node="${n.def.id}" tabindex="0" role="button" aria-label="${n.def.title} — details">
         <foreignObject x="${n.x}" y="${n.y}" width="${W}" height="${n.h}">
           <div xmlns="http://www.w3.org/1999/xhtml" class="ncard">
             <div class="nhead"><span class="ntitle">${n.def.title}</span><span class="nstatus" id="st-${n.def.id}">—</span></div>
-            <div class="nsub" id="sub-${n.def.id}">${n.def.sub}</div>
+            <div class="nsub" id="sub-${n.def.id}"><b class="nboxtag">${n.def.box}</b> · ${n.def.sub}</div>
             ${statsBlock}${sourceBlock}
             <div class="nalert" id="al-${n.def.id}" hidden=""></div>
           </div>
         </foreignObject>
       </g>`;
 }
+
+/** Topbar legend: which titles live on which machine, from the shared defs. */
+const BOX_LEGEND = (["node VM", "box B"] as const)
+  .map((box) => `${box} — ${WARROOM_NODES.filter((n) => n.box === box).map((n) => n.title).join(" · ")}`)
+  .join("&ensp;·&ensp;");
 
 const MAP_SVG = `
     <svg viewBox="0 0 1455 510" role="img" aria-label="Nest pipeline system map">
@@ -347,6 +350,9 @@ export const WARROOM_HTML = `<!doctype html>
   .node.standby .nstatus, .node.down .nstatus { color: var(--dim); }
   .nsub { margin-top: 2px; font-size: 10px; line-height: 1.35; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .node[data-node="archive"] .nsub, .node[data-node="rpc"] .nsub { white-space: normal; }
+  .nboxtag { font: 600 9.5px var(--mono); color: var(--accent2); letter-spacing: .03em; }
+  .pjobs { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pjobs .rchip { font-size: 9.5px; padding: 2px 7px; }
   .nstats { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
   .nrow { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 10px; color: var(--muted); }
   .nrow b { font: 500 11px var(--mono); color: var(--text); }
@@ -433,11 +439,12 @@ export const WARROOM_HTML = `<!doctype html>
     <a class="navlink" href="/">← Ops dashboard</a>
     <h1>War Room</h1>
     <span class="meta" id="chainMeta">chain —</span>
+    <span class="meta dim">${BOX_LEGEND}</span>
     <span class="meta failover" id="foMeta" hidden="">RPC FAILOVER</span>
   </div>
   <div class="tb">
     <span class="meta" id="updMeta">connecting…</span>
-    <span class="meta dim">localhost only · 5s refresh</span>
+    <span class="meta dim">WG-private · 5s refresh</span>
     <a class="navlink" href="/db">DB lookup</a>
   </div>
 </header>
@@ -514,6 +521,12 @@ ${MAP_SVG}
     return "";
   }
   function setText(id, s) { var el = $(id); if (el && el.textContent !== s) el.textContent = s; }
+  function setSub(id, box, s) {
+    var el = $(id);
+    if (!el) return;
+    var html = '<b class="nboxtag">' + esc(box) + "</b> · " + esc(s);
+    if (el.innerHTML !== html) el.innerHTML = html;
+  }
   function setVal(id, s, t) {
     var el = $(id);
     if (!el) return;
@@ -549,19 +562,19 @@ ${MAP_SVG}
     // configured primary since the cutover; the hosted card sits on retainer
     // until the breaker swings load onto it.
     if (selfPrimary) {
-      setText("sub-archive", src.fullFallback
+      setSub("sub-archive", "node VM", src.fullFallback
         ? "self-hosted primary — offline, load shifted to the hosted fallback"
         : src.mixed
           ? "self-hosted primary — some roles failed over"
           : "self-hosted node · primary feed");
-      setText("sub-rpc", foActive
+      setSub("sub-rpc", "vendor", foActive
         ? "hosted fallback · carrying the load"
         : src.fallbackConfigured
           ? "hosted fallback · armed, on retainer"
           : "hosted fallback · not configured");
     } else {
-      setText("sub-archive", "self-hosted node · standing by");
-      setText("sub-rpc", "hosted endpoint · primary");
+      setSub("sub-archive", "node VM", "self-hosted node · standing by");
+      setSub("sub-rpc", "vendor", "hosted endpoint · primary");
     }
 
     var badge = $("badge-rpc");
@@ -625,8 +638,6 @@ ${MAP_SVG}
     setText("v-pg-swaps", fmtInt(tableRows(p.stores.dexTables, "swaps")));
     setText("v-pg-txs", fmtInt(tableRows(p.stores.explorerTables, "transactions")));
     setText("v-pg-blocks", fmtInt(tableRows(p.stores.explorerTables, "blocks")));
-    setText("v-sq-disk", fmtBytes(p.stores.sqliteBytes));
-    setText("sub-sqlite", p.stores.sqliteTenants || "watermarks · meta");
     setText("v-api-rpm", fmtRate(p.api.requestsPerMin));
     setText("v-api-avg", fmtMs(p.api.avgLatencyMs));
     setVal("v-api-err", fmtInt(p.api.totalErrors), (p.api.errorsPerMin || 0) > 0 ? "warn" : "");
@@ -684,6 +695,29 @@ ${MAP_SVG}
     var html = "";
     tables.forEach(function (t) { html += row(t.table, fmtInt(t.rows)); });
     return html;
+  }
+  function rosterFor(role) {
+    var list = (payload && payload.roster) || [];
+    for (var i = 0; i < list.length; i++) if (list[i].role === role) return list[i];
+    // Dev single-process mode reports as "all" and covers every role.
+    for (var j = 0; j < list.length; j++) if (list[j].role === "all") return list[j];
+    return null;
+  }
+  function rosterSecs(role) {
+    var r = rosterFor(role);
+    if (!r) return sec("Process", note("No roster report from this role yet."));
+    var rows =
+      row("Box", r.box + (r.stale ? " · STALE" : ""), r.stale ? "warn" : "") +
+      row("Host", r.host) +
+      row("PID", fmtInt(r.pid)) +
+      row("Node", r.nodeVersion) +
+      row("Booted", fmtAgo(r.startedAt)) +
+      row("Last report", fmtAgo(r.updatedAt), r.stale ? "warn" : "");
+    var chips = "";
+    (r.jobs || []).forEach(function (j) { chips += '<span class="rchip">' + esc(j) + "</span>"; });
+    var jobs = chips ? '<div class="pjobs">' + chips + "</div>" : note("No jobs reported.");
+    return sec("Process · " + r.box, rows) +
+      sec("Jobs on this process" + (r.jobs ? " · " + r.jobs.length : ""), jobs);
   }
   function failoverSec(p) {
     var src = p.sources || {};
@@ -771,10 +805,11 @@ ${MAP_SVG}
           row("Swaps / min", fmtRate(ix.swapsPerMin)) +
           (th ? note("Skip-ahead valve self-heals lag; degraded past " +
             fmtInt(th.warnBlocks) + " behind, critical past " + fmtInt(th.alertBlocks) + ".") : "")) +
-        sec("Process",
+        sec("Resources",
           row("Uptime", fmtDur(ix.uptimeSec)) +
           row("CPU", fmtPct(ix.cpuPercent)) +
           row("Memory (RSS)", fmtBytes(ix.rssBytes))) +
+        rosterSecs("indexer") +
         sec("Backfill campaigns" + (ix.backfillActive != null ? " · " + ix.backfillActive + " active" : ""), tasks) +
         alertsHtml("indexer");
     },
@@ -803,6 +838,7 @@ ${MAP_SVG}
           row("Relationships behind", fmtInt(ex.relationshipsBehind)) +
           row("History backfill", fmtPct(ex.historyProgressPercent)) +
           row("Address queue", fmtInt(ex.addressQueueLength))) +
+        rosterSecs("explorer") +
         alertsHtml("explorer");
     },
     postgres: function (p) {
@@ -810,17 +846,11 @@ ${MAP_SVG}
           row("DEX tables", p.stores.dexBackend || "—") +
           row("Explorer tables", p.stores.explorerBackend || "—")) +
         sec("DEX tables", countRows(p.stores.dexTables)) +
-        sec("Explorer tables", countRows(p.stores.explorerTables));
-    },
-    sqlite: function (p) {
-      var s = p.stores;
-      return sec("Remaining tenants",
-          row("Holds", s.sqliteTenants || "watermarks · meta") +
-          row("On disk", fmtBytes(s.sqliteBytes)) +
-          row("DEX rows live in", s.dexBackend || "—") +
-          row("Explorer rows live in", s.explorerBackend || "—") +
-          note("The tenant list is derived from the configured backends and " +
-            "shrinks as stores migrate to Postgres."));
+        sec("Explorer tables", countRows(p.stores.explorerTables)) +
+        sec("SQLite rollback file",
+          row("On disk", fmtBytes(p.stores.sqliteBytes)) +
+          note("Postgres owns both datasets; the SQLite file remains only as " +
+            "the documented rollback path and gets no live writes."));
     },
     redis: function () {
       return sec("Role",
@@ -839,6 +869,7 @@ ${MAP_SVG}
           row("Pairs", fmtInt(a.pairs)) +
           row("Swaps", fmtInt(a.swaps)) +
           row("Native USD", fmtUsd(a.nativeUsd))) +
+        rosterSecs("api") +
         alertsHtml("api");
     },
     web: function (p) {

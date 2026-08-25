@@ -122,6 +122,34 @@ export interface RpcFailoverMetrics {
   roles: RpcFailoverRoleStat[];
 }
 
+/** One process/role's fleet-roster report: which box it runs on, which jobs it started. */
+export interface RoleRosterEntry {
+  role: string;
+  /** OS hostname of the machine the process runs on. */
+  host: string;
+  /** Operator-friendly box name (NEST_BOX_LABEL), hostname when unset. */
+  box: string;
+  pid: number;
+  nodeVersion: string;
+  /** Process boot (unix ms). */
+  startedAt: number;
+  /** Constructor names of every lifecycle component the process started. */
+  jobs: string[];
+  /** When this role last flushed its report (unix ms). */
+  updatedAt: number;
+  /** True when the role hasn't reported recently (process likely down). */
+  stale: boolean;
+}
+
+/**
+ * Fleet roster aggregated across every backend process via the shared meta
+ * store — the "what runs where" answer since the 2026-08-25 indexer move put
+ * the roles on different machines.
+ */
+export interface RoleRosterMetrics {
+  roles: RoleRosterEntry[];
+}
+
 export interface ApiMetrics {
   totalRequests: number;
   totalErrors: number;
@@ -821,6 +849,8 @@ export interface MetricsSnapshot {
   rpcUsage: RpcUsageMetrics;
   /** Cross-process RPC failover breaker state ("RPC FALLBACK MODE" alert). */
   rpcFailover: RpcFailoverMetrics;
+  /** Fleet roster: which box each role runs on + the jobs it started. */
+  roster: RoleRosterMetrics;
   api: ApiMetrics;
   /** Swap-widget operations pushed from the public web app. */
   swapOps: SwapOpsMetrics;

@@ -183,6 +183,12 @@ export interface MonitorConfig {
    */
   readonly ingestToken: string | undefined;
   /**
+   * Operator-friendly name for the machine this process runs on ("box B",
+   * "node VM"), shown on the fleet roster. Hostname when unset. Per-box: set
+   * it in each box's .env, never in the shared ecosystem file.
+   */
+  readonly boxLabel: string | undefined;
+  /**
    * Uniswap Trading API rate-limit budget (requests/sec) for the ops dashboard
    * gauge. Match whatever your Uniswap developer-key plan allows (e.g. 6).
    * Set 0 to hide the budget %.

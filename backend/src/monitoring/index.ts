@@ -4,6 +4,7 @@ export * from "./ingestOutcome";
 export * from "./Metrics";
 export * from "./RpcUsageReporter";
 export * from "./RpcFailoverReporter";
+export * from "./RoleRosterReporter";
 export * from "./SwapOpsCollector";
 export * from "./TrafficOpsCollector";
 export * from "./TreasuryTracker";

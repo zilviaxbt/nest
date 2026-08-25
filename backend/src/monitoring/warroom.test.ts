@@ -12,7 +12,6 @@ import {
   nodeStatus,
   redactTermsFor,
   scrubText,
-  sqliteTenantsLabel,
   statusLabel,
   WARROOM_EDGES,
   WARROOM_NODE_IDS,
@@ -193,6 +192,32 @@ function makeSnapshot(mutate?: (s: MetricsSnapshot) => void): MetricsSnapshot {
       roles: [],
     },
     rpcFailover: { configured: false, fallbackActive: false, roles: [] },
+    roster: {
+      roles: [
+        {
+          role: "indexer",
+          host: "nitro-node-vm",
+          box: "node VM",
+          pid: 4321,
+          nodeVersion: "v22.23.2",
+          startedAt: T0 - 3_600_000,
+          jobs: ["LivePoller", "GapReplayer", "LaunchLogoJob"],
+          updatedAt: T0,
+          stale: false,
+        },
+        {
+          role: "explorer",
+          host: "nest-box-b",
+          box: "box B",
+          pid: 987,
+          nodeVersion: "v22.23.2",
+          startedAt: T0 - 7_200_000,
+          jobs: ["CoreIndexer", "NftStatsJob"],
+          updatedAt: T0,
+          stale: false,
+        },
+      ],
+    },
     api: {
       totalRequests: 0,
       totalErrors: 0,
@@ -480,7 +505,6 @@ describe("nodeStatus — rpc and general", () => {
   it("keeps the quiet nodes nominal", () => {
     const d = data();
     expect(nodeStatus(d, "postgres")).toBe("ok");
-    expect(nodeStatus(d, "sqlite")).toBe("ok");
     expect(nodeStatus(d, "redis")).toBe("ok");
     expect(nodeStatus(d, "browser")).toBe("ok");
   });
@@ -678,10 +702,10 @@ describe("edgeActivity", () => {
       "api-web",
       "web-browser",
     ]);
-    // The sqlite watermark trickle and redis are always drawn dormant.
+    // Redis is always drawn dormant (no telemetry from it).
     const ids = edgeActivity(d).map((e) => e.id);
-    expect(ids).toContain("indexer-sqlite");
     expect(ids).toContain("redis-web");
+    expect(ids).not.toContain("indexer-sqlite");
   });
 });
 
@@ -716,19 +740,55 @@ describe("shared schematic definition", () => {
   });
 });
 
-describe("sqlite tenants", () => {
-  it("derives the card label from the configured backends", () => {
-    expect(sqliteTenantsLabel("postgres", "postgres")).toBe("watermarks · meta");
-    expect(sqliteTenantsLabel("sqlite", "postgres")).toBe("DEX tables · watermarks · meta");
-    expect(sqliteTenantsLabel("sqlite", "sqlite")).toBe(
-      "DEX tables · explorer tables · watermarks · meta",
-    );
+describe("fleet roster and box attribution", () => {
+  it("assigns every map node a machine and keeps the two-box split honest", () => {
+    for (const n of WARROOM_NODES) {
+      expect(["node VM", "box B", "vendor", "anywhere"]).toContain(n.box);
+    }
+    const byId = Object.fromEntries(WARROOM_NODES.map((n) => [n.id, n.box]));
+    // The 2026-08-25 move: indexer lives WITH the archive node; stores and
+    // serving stay on box B. A failing expectation here means the topology
+    // changed — update NODE_DEFS deliberately, not this test.
+    expect(byId.indexer).toBe("node VM");
+    expect(byId.archive).toBe("node VM");
+    expect(byId.explorer).toBe("box B");
+    expect(byId.postgres).toBe("box B");
+    expect(byId.api).toBe("box B");
+    expect(byId.web).toBe("box B");
   });
 
-  it("ships the derived label in the payload", () => {
-    expect(buildWarRoomPayload(makeSnapshot()).stores.sqliteTenants).toBe("watermarks · meta");
-    const sqliteDex = buildWarRoomPayload(makeSnapshot((s) => (s.config.dexDbBackend = "sqlite")));
-    expect(sqliteDex.stores.sqliteTenants).toBe("DEX tables · watermarks · meta");
+  it("ships the roster in the payload with jobs and staleness intact", () => {
+    const p = buildWarRoomPayload(makeSnapshot());
+    expect(p.roster).toHaveLength(2);
+    const ix = p.roster.find((r) => r.role === "indexer");
+    expect(ix?.box).toBe("node VM");
+    expect(ix?.host).toBe("nitro-node-vm");
+    expect(ix?.jobs).toContain("LaunchLogoJob");
+    expect(ix?.stale).toBe(false);
+  });
+
+  it("scrubs secret-bearing strings out of roster fields like all other copy", () => {
+    const keyedUrl = "https://rpc.dwellir-example.com/sk-live-abc123def456xyz";
+    const p = buildWarRoomPayload(
+      makeSnapshot((s) => {
+        s.config.rpcHost = keyedUrl;
+        s.roster.roles[0] = {
+          ...s.roster.roles[0],
+          host: `host-${keyedUrl}`,
+          jobs: [`Job-${keyedUrl}`],
+        };
+      }),
+    );
+    const json = JSON.stringify(p.roster);
+    expect(json).not.toContain("sk-live-abc123def456xyz");
+    expect(json).not.toContain("dwellir-example.com");
+  });
+
+  it("no longer draws the SQLite node — the rollback file is a postgres detail", () => {
+    expect(WARROOM_NODE_IDS).not.toContain("sqlite");
+    expect(WARROOM_EDGES.map((e) => e.id)).not.toContain("indexer-sqlite");
+    const p = buildWarRoomPayload(makeSnapshot());
+    expect(p.stores.sqliteBytes).toBe(42_000_000);
   });
 });
 

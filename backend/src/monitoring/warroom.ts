@@ -31,6 +31,16 @@ import type { AlertLevel, BackfillStatus, MetricsSnapshot } from "./types";
  * with its hand-tuned geometry (and throws at build time on any mismatch), and
  * the payload builder emits statuses/edges keyed by the same ids.
  */
+/**
+ * Which MACHINE each subsystem lives on. "node VM" and "box B" are the two
+ * real boxes since the 2026-08-25 indexer move; "vendor" is the hosted RPC
+ * provider's infrastructure; "anywhere" is the audience. This static field is
+ * the map's default — the roster reports (per-role, live) are the runtime
+ * truth the detail panels show, so a future role move shows up as a
+ * disagreement here before anyone edits this file.
+ */
+export type WarRoomBox = "node VM" | "box B" | "vendor" | "anywhere";
+
 const NODE_DEFS = [
   {
     id: "rpc",
@@ -38,16 +48,19 @@ const NODE_DEFS = [
     title: "Hosted RPC",
     sub: "hosted fallback",
     panelTitle: "Hosted RPC fallback",
+    box: "vendor",
   },
   {
-    // The self-hosted Nitro archive node. Primary since the 2026-08 cutover
-    // (RPC_URL points at it over the WireGuard tunnel); the hosted endpoint
-    // above is the armed fallback the failover breaker swings to.
+    // The self-hosted Nitro archive node. Primary since the 2026-08 cutover;
+    // since the indexer moved onto the node VM (2026-08-25) the indexer reads
+    // it over localhost while the explorer still crosses the tunnel. The
+    // hosted endpoint above is the armed fallback the breaker swings to.
     id: "archive",
     column: 0,
     title: "Nitro archive",
     sub: "self-hosted node",
     panelTitle: "Nitro archive node",
+    box: "node VM",
   },
   {
     id: "indexer",
@@ -55,6 +68,7 @@ const NODE_DEFS = [
     title: "Indexer",
     sub: "LogPoller → batched flush · :9090 monitor",
     panelTitle: "Indexer role",
+    box: "node VM",
   },
   {
     id: "explorer",
@@ -62,6 +76,7 @@ const NODE_DEFS = [
     title: "Explorer",
     sub: "CoreIndexer · relationships · NFTs",
     panelTitle: "Explorer role",
+    box: "box B",
   },
   {
     id: "postgres",
@@ -69,13 +84,7 @@ const NODE_DEFS = [
     title: "Postgres",
     sub: "nest-pg · shared store",
     panelTitle: "Postgres · nest-pg",
-  },
-  {
-    id: "sqlite",
-    column: 2,
-    title: "SQLite",
-    sub: "watermarks · meta",
-    panelTitle: "SQLite",
+    box: "box B",
   },
   {
     id: "api",
@@ -83,6 +92,7 @@ const NODE_DEFS = [
     title: "REST API",
     sub: ":4000 · Analytics + Explorer reads",
     panelTitle: "REST API :4000",
+    box: "box B",
   },
   {
     id: "redis",
@@ -90,6 +100,7 @@ const NODE_DEFS = [
     title: "Redis",
     sub: "nest-redis · cache · rate limits · social",
     panelTitle: "Redis · nest-redis",
+    box: "box B",
   },
   {
     id: "web",
@@ -97,6 +108,7 @@ const NODE_DEFS = [
     title: "Web app",
     sub: "Next.js :3000 · BFF · SSR · social stores",
     panelTitle: "Web app",
+    box: "box B",
   },
   {
     id: "browser",
@@ -104,6 +116,7 @@ const NODE_DEFS = [
     title: "Browser",
     sub: "the audience",
     panelTitle: "Browser",
+    box: "anywhere",
   },
 ] as const;
 
@@ -119,6 +132,8 @@ export interface WarRoomNodeDef {
   readonly sub: string;
   /** Detail-panel heading. */
   readonly panelTitle: string;
+  /** Which machine this subsystem lives on (static default; roster is live truth). */
+  readonly box: WarRoomBox;
 }
 
 export const WARROOM_NODES: readonly WarRoomNodeDef[] = NODE_DEFS;
@@ -141,7 +156,6 @@ const EDGE_DEFS = [
   { id: "archive-indexer", from: "archive", to: "indexer" },
   { id: "archive-explorer", from: "archive", to: "explorer" },
   { id: "indexer-postgres", from: "indexer", to: "postgres" },
-  { id: "indexer-sqlite", from: "indexer", to: "sqlite" },
   { id: "explorer-postgres", from: "explorer", to: "postgres" },
   { id: "postgres-api", from: "postgres", to: "api" },
   { id: "api-web", from: "api", to: "web" },
@@ -194,6 +208,22 @@ export interface WarRoomTask {
 export interface WarRoomTableCount {
   table: string;
   rows: number;
+}
+
+/** One role process on the fleet roster: which box it runs on, what it started. */
+export interface WarRoomRosterRole {
+  role: string;
+  /** Operator box label (NEST_BOX_LABEL / hostname) — scrubbed like all copy. */
+  box: string;
+  host: string;
+  pid: number;
+  nodeVersion: string;
+  startedAt: number;
+  /** Lifecycle components the process reported starting (bounded). */
+  jobs: string[];
+  updatedAt: number;
+  /** True when the role stopped reporting (process likely down). */
+  stale: boolean;
 }
 
 /** One process role's failover-breaker mode, for the source cards' chips. */
@@ -299,13 +329,15 @@ export interface WarRoomData {
     explorerBackend: "sqlite" | "postgres";
     dexTables: WarRoomTableCount[];
     explorerTables: WarRoomTableCount[];
-    sqliteBytes: number;
     /**
-     * What the SQLite file is still FOR, derived from the configured backends —
-     * shrinks on its own as tenants migrate to Postgres.
+     * The SQLite rollback file's size. Postgres owns both datasets since
+     * 2026-08-16; the file stays only as the documented rollback path, so it
+     * is a detail-panel line now, not a map node.
      */
-    sqliteTenants: string;
+    sqliteBytes: number;
   };
+  /** Fleet roster: per-role box/host/jobs reports (see RoleRosterReporter). */
+  roster: WarRoomRosterRole[];
   api: {
     requestsPerMin: number;
     avgLatencyMs: number;
@@ -521,7 +553,6 @@ export function nodeStatus(data: WarRoomData, nodeId: WarRoomNodeId): NodeStatus
       return merge(pressureStatus, fromAlerts(worstLevel(alertsForNode(data, "web"))));
     }
     case "postgres":
-    case "sqlite":
     case "redis":
     case "browser":
       return "ok";
@@ -586,7 +617,6 @@ export function edgeActivity(data: WarRoomData): WarRoomEdgeFlag[] {
     "archive-indexer": archiveFeeding,
     "archive-explorer": archiveFeeding,
     "indexer-postgres": indexerWriting,
-    "indexer-sqlite": false,
     "explorer-postgres": explorerWriting,
     "postgres-api": apiServing,
     "api-web": apiServing,
@@ -625,20 +655,9 @@ const EXPLORER_TABLES = [
   "relationships",
 ] as const;
 
-/**
- * What the SQLite file is still for, from the configured backends. As tenants
- * migrate to Postgres this label shrinks by itself — no prose to hand-edit.
- */
-export function sqliteTenantsLabel(
-  dexBackend: "sqlite" | "postgres",
-  explorerBackend: "sqlite" | "postgres",
-): string {
-  const tenants: string[] = [];
-  if (dexBackend === "sqlite") tenants.push("DEX tables");
-  if (explorerBackend === "sqlite") tenants.push("explorer tables");
-  tenants.push("watermarks · meta");
-  return tenants.join(" · ");
-}
+/** Roster rows the payload will carry — plenty for 3 roles + a dev "all". */
+const MAX_ROSTER_ROLES = 8;
+const MAX_ROSTER_JOBS = 48;
 
 function maxOrNull(values: Array<number | null>): number | null {
   let max: number | null = null;
@@ -774,8 +793,18 @@ export function buildWarRoomData(snap: MetricsSnapshot): WarRoomData {
         rows: snap.explorer.counts[table],
       })),
       sqliteBytes: snap.storage.databaseBytes,
-      sqliteTenants: sqliteTenantsLabel(snap.config.dexDbBackend, snap.explorer.dbBackend),
     },
+    roster: snap.roster.roles.slice(0, MAX_ROSTER_ROLES).map((r) => ({
+      role: scrub(r.role, 16),
+      box: scrub(r.box, 32),
+      host: scrub(r.host, 48),
+      pid: r.pid,
+      nodeVersion: scrub(r.nodeVersion, 16),
+      startedAt: r.startedAt,
+      jobs: r.jobs.slice(0, MAX_ROSTER_JOBS).map((j) => scrub(j, 48)),
+      updatedAt: r.updatedAt,
+      stale: r.stale,
+    })),
     api: {
       requestsPerMin: snap.api.requestsPerMin,
       avgLatencyMs: snap.api.avgLatencyMs,

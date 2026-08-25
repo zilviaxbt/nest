@@ -374,6 +374,23 @@ export const DASHBOARD_HTML = `<!doctype html>
   .role-card .rc-state { margin-left: auto; font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .05em; }
   .role-card.live .rc-state { color: var(--good2); }
   .role-card.stale .rc-state { color: #fca5a5; }
+  .role-card .rc-box {
+    display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 5px;
+    border: 1px solid var(--border); font: 600 10px var(--mono); color: var(--accent2);
+    text-transform: none; letter-spacing: .02em; vertical-align: 1px;
+  }
+  .rc-jobs { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 5px; }
+  .rc-jobs .rc-job {
+    font: 500 10px var(--mono); padding: 2px 7px; border-radius: 5px;
+    border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .role-block { flex: 1; min-width: 240px; }
+  .role-block .role-card { border-radius: 12px 12px 0 0; }
+  .role-block .rc-jobswrap {
+    border: 1px solid var(--border); border-top: 0; border-radius: 0 0 12px 12px;
+    background: var(--surface); padding: 10px 14px;
+  }
+  .role-block .rc-jobshead { font: 600 10px var(--mono); color: var(--dim); text-transform: uppercase; letter-spacing: .08em; margin-bottom: 6px; }
   .waterline { margin: 16px 0 4px; }
   .waterline .wl-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 7px; }
   .waterline .wl-title { font-weight: 600; font-size: 13px; }
@@ -451,7 +468,7 @@ export const DASHBOARD_HTML = `<!doctype html>
     </nav>
     <div class="sidebar-foot">
       Private ops dashboard<br />
-      localhost only · 3s refresh · role-split fleet
+      WG-private · 3s refresh · two-box fleet
     </div>
   </aside>
 
@@ -470,8 +487,8 @@ export const DASHBOARD_HTML = `<!doctype html>
       <section id="fleet">
         <div class="hero" id="hero"></div>
         <div class="section-head" style="margin-top:20px">
-          <h2>Fleet — role processes</h2>
-          <span class="hint" id="fleetHint">indexer · explorer · api reporting to shared meta</span>
+          <h2>Fleet — who runs where</h2>
+          <span class="hint" id="fleetHint">roles report box · host · jobs to shared meta</span>
         </div>
         <div class="role-strip" id="roleStrip"></div>
         <div class="grid g2" style="margin-top:20px">
@@ -1013,29 +1030,56 @@ export const DASHBOARD_HTML = `<!doctype html>
     var roles = (m.rpcUsage && m.rpcUsage.roles) || [];
     var byRole = {};
     roles.forEach(function (r) { byRole[r.role] = r; });
+    var roster = (m.roster && m.roster.roles) || [];
+    var byRoster = {};
+    roster.forEach(function (r) { byRoster[r.role] = r; });
     var names = ["indexer", "explorer", "api"];
     roles.forEach(function (r) { if (names.indexOf(r.role) < 0) names.push(r.role); });
+    roster.forEach(function (r) { if (names.indexOf(r.role) < 0) names.push(r.role); });
 
     strip.innerHTML = names.map(function (name) {
       var r = byRole[name];
-      var live = !!(r && !r.stale);
-      var cls = r ? (live ? "live" : "stale") : "stale";
-      var state = r ? (live ? "live" : "idle") : "no data";
+      var ro = byRoster[name] || byRoster.all;
+      var live = !!((r && !r.stale) || (ro && !ro.stale));
+      var cls = live ? "live" : "stale";
+      var state = (r || ro) ? (live ? "live" : "idle") : "no data";
       var meta = r
         ? (live
             ? Math.round(r.callsPerMin) + " rpc/min · " + fmtNum(r.totalCalls) + " total"
             : "last seen " + fmtAgo(r.updatedAt))
         : "not reporting to shared meta";
-      return '<div class="role-card ' + cls + '">' +
+      // The roster line answers the two-box question: which machine, which build.
+      var where = ro
+        ? '<div class="rc-meta">' + esc(ro.host) + " · pid " + esc(String(ro.pid)) +
+          " · " + esc(ro.nodeVersion) + " · up " + fmtAgo(ro.startedAt).replace(" ago", "") + '</div>'
+        : "";
+      var boxTag = ro ? '<span class="rc-box">' + esc(ro.box) + "</span>" : "";
+      var jobs = "";
+      if (ro && ro.jobs && ro.jobs.length) {
+        jobs = '<div class="rc-jobswrap"><div class="rc-jobshead">' + ro.jobs.length +
+          " jobs on this process</div><div class=\"rc-jobs\">" +
+          ro.jobs.map(function (j) { return '<span class="rc-job">' + esc(j) + "</span>"; }).join("") +
+          "</div></div>";
+      }
+      return '<div class="role-block">' +
+        '<div class="role-card ' + cls + '">' +
         '<span class="rc-dot"></span>' +
-        '<div><div class="rc-name">' + esc(name) + '</div>' +
-        '<div class="rc-meta">' + meta + '</div></div>' +
-        '<span class="rc-state">' + state + '</span></div>';
+        '<div><div class="rc-name">' + esc(name) + boxTag + '</div>' +
+        '<div class="rc-meta">' + meta + '</div>' + where + '</div>' +
+        '<span class="rc-state">' + state + '</span></div>' +
+        jobs + '</div>';
     }).join("");
 
     if (hint) {
-      var liveCount = names.filter(function (n) { return byRole[n] && !byRole[n].stale; }).length;
-      hint.textContent = liveCount + " of " + names.length + " role" + (names.length === 1 ? "" : "s") + " reporting";
+      var boxes = {};
+      roster.forEach(function (r) { if (!r.stale) boxes[r.box] = true; });
+      var boxNames = Object.keys(boxes);
+      var liveCount = names.filter(function (n) {
+        var r = byRole[n], ro = byRoster[n] || byRoster.all;
+        return (r && !r.stale) || (ro && !ro.stale);
+      }).length;
+      hint.textContent = liveCount + " of " + names.length + " roles reporting" +
+        (boxNames.length ? " across " + boxNames.length + " box" + (boxNames.length === 1 ? "" : "es") + " (" + boxNames.join(", ") + ")" : "");
     }
   }
 

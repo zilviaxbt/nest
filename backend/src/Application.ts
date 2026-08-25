@@ -71,6 +71,7 @@ import {
   type RpcUsageRecord,
   RpcUsageReporter,
   RpcFailoverReporter,
+  RoleRosterReporter,
   SwapOpsCollector,
   SystemProbe,
   TrafficOpsCollector,
@@ -1118,7 +1119,17 @@ export class Application {
     // the 2026-08-12 cutover restart had the explorer role invisible on the
     // dashboard for ~5 minutes because its reporter was queued behind a
     // schema apply that was crawling under boot-time DB contention.
+    // The roster reporter reads this very array through a thunk at flush time,
+    // so listing it first still reports the complete final roster.
+    const rosterReporter = new RoleRosterReporter(
+      config.role,
+      config.monitor.boxLabel,
+      () => this.startables,
+      explorerRepos.meta,
+      this.logger,
+    );
     this.startables = [
+      rosterReporter,
       rpcUsageReporter,
       ...(this.failoverReporter ? [this.failoverReporter] : []),
       ...apiStartables,

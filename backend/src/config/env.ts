@@ -315,6 +315,9 @@ export function loadConfig(): LoadConfigResult {
       // Bind to loopback by default so the dashboard is never exposed publicly.
       host: optionalString("MONITOR_HOST") ?? "127.0.0.1",
       ingestToken: optionalString("MONITOR_INGEST_TOKEN"),
+      // Operator-friendly machine name for the fleet roster ("box B", "node
+      // VM"). Per-BOX, so it lives in each box's .env; hostname when unset.
+      boxLabel: optionalString("NEST_BOX_LABEL"),
       // Dashboard budget for Uniswap Trading API calls (match your key's plan).
       uniswapApiRpsLimit: Math.max(0, parseFloatEnv("UNISWAP_API_RPS_LIMIT", 6)),
     },

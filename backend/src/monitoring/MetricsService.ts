@@ -50,6 +50,11 @@ import {
   RPC_FAILOVER_STALE_MS,
   type RpcFailoverRecord,
 } from "./RpcFailoverReporter";
+import {
+  ROLE_ROSTER_KEY_PREFIX,
+  ROLE_ROSTER_STALE_MS,
+  type RoleRosterRecord,
+} from "./RoleRosterReporter";
 import type { SwapOpsCollector } from "./SwapOpsCollector";
 import { TRAFFIC_THRESHOLDS, type TrafficOpsCollector } from "./TrafficOpsCollector";
 import type { TreasuryTracker } from "./TreasuryTracker";
@@ -70,6 +75,8 @@ import type {
   HealthSummary,
   IndexerMetrics,
   MetricsSnapshot,
+  RoleRosterEntry,
+  RoleRosterMetrics,
   RpcFailoverMetrics,
   RpcFailoverRoleStat,
   RpcUsageMetrics,
@@ -301,6 +308,7 @@ export class MetricsService {
         fallbackActive: false,
         roles: [],
       } satisfies RpcFailoverMetrics);
+    const roster = this.lastSnapshot?.roster ?? { roles: [] };
     const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer);
     health.alerts = [
       {
@@ -345,6 +353,7 @@ export class MetricsService {
       rpc,
       rpcUsage,
       rpcFailover,
+      roster,
       api,
       swapOps,
       trafficOps,
@@ -458,9 +467,10 @@ export class MetricsService {
     const indexer = await this.indexerMetrics(chainHead, ingestion.blocksPerMin);
     const rpc = this.metrics.rpcSnapshot();
     const api = this.metrics.apiSnapshot();
-    const [rpcUsage, rpcFailover, swapCoverage24hPercent, nativeUsd, explorer] = await Promise.all([
+    const [rpcUsage, rpcFailover, roster, swapCoverage24hPercent, nativeUsd, explorer] = await Promise.all([
       this.rpcUsage(),
       this.rpcFailover(),
+      this.roleRoster(),
       this.swapCoverage24hPercent(),
       withTimeout(this.price.getNativeUsd(), COUNT_TIMEOUT_MS, this.lastSnapshot?.market.nativeUsd ?? null),
       this.explorerMetrics(chainHead),
@@ -498,6 +508,7 @@ export class MetricsService {
       rpc,
       rpcUsage,
       rpcFailover,
+      roster,
       api,
       swapOps,
       trafficOps,
@@ -1676,6 +1687,47 @@ export class MetricsService {
       fallbackActive: roles.some((r) => r.mode === "fallback" && !r.stale),
       roles,
     };
+  }
+
+  /**
+   * Aggregate each role's fleet-roster report (box, host, jobs) from the
+   * shared meta store — same per-role channel as {@link rpcFailover}. Stale
+   * entries still render (last known home of a dead process) but are flagged.
+   */
+  private async roleRoster(): Promise<RoleRosterMetrics> {
+    const repos = this.explorerRepos;
+    if (!repos) return { roles: [] };
+
+    const now = Date.now();
+    const roles: RoleRosterEntry[] = [];
+    for (const role of RPC_USAGE_ROLES) {
+      let raw: string | undefined;
+      try {
+        raw = await repos.meta.get(`${ROLE_ROSTER_KEY_PREFIX}${role}`);
+      } catch {
+        continue;
+      }
+      if (!raw) continue;
+      let rec: RoleRosterRecord;
+      try {
+        rec = JSON.parse(raw) as RoleRosterRecord;
+      } catch {
+        continue;
+      }
+      if (typeof rec.host !== "string" || !Array.isArray(rec.jobs)) continue;
+      roles.push({
+        role,
+        host: rec.host,
+        box: typeof rec.box === "string" && rec.box.trim() !== "" ? rec.box : rec.host,
+        pid: rec.pid,
+        nodeVersion: rec.nodeVersion,
+        startedAt: rec.startedAt,
+        jobs: rec.jobs.filter((j): j is string => typeof j === "string"),
+        updatedAt: rec.updatedAt,
+        stale: now - rec.updatedAt > ROLE_ROSTER_STALE_MS,
+      });
+    }
+    return { roles };
   }
 
   private async rpcUsage(): Promise<RpcUsageMetrics> {
