@@ -1,43 +1,47 @@
-import { Interface } from "ethers";
-
 import type { IChainClient, ILifecycle, ILogger, IRepositories } from "../interfaces";
-import { resolveTokenLogoUri } from "../utils/logoUri";
 
 /**
- * Launchpad tokens bake their uploaded image into the CONTRACT — a `logo()`
- * view returning a URI. The general logo pipeline (Dexscreener-sourced) never
- * learns fresh memecoins, so launch cards rendered letter avatars while the
- * real image sat one eth_call away (owner-reported, 2026-08-25; only 7 of the
- * last day's 3,265 launch tokens had a logo).
+ * Launch-card images. History of this file, because the source moved twice:
+ * pad tokens ONCE carried their image on-chain (a `logo()` view — the NOXA
+ * era), but NOXA died in July and today's pads' tokens revert on that call.
+ * The general logo pipeline is Dexscreener-sourced, which barely knows fresh
+ * memecoins (7 of one day's 3,265 launch tokens had a logo). What actually
+ * knows them is GeckoTerminal: its Robinhood network indexes new pools within
+ * minutes-to-hours and serves token image URLs.
  *
- * This job walks RECENT launches' tokens that still lack a logo, asks each
- * contract once, and stores what it finds through the existing token-logo
- * seams: filterLogoEligible (respects the checked-at stamp), updateLogo,
- * markLogoChecked — so a token without a logo() function is stamped and not
- * re-called every tick, and the Dexscreener enrichment path stays untouched
- * as the later fallback for tokens that graduate to listings.
+ * So: one bounded GeckoTerminal call per tick — up to 30 of the newest
+ * logoless launch tokens — storing hits through tokens.updateLogo. Misses are
+ * throttled with the job's OWN in-memory attempt map (a 6h recheck), NOT the
+ * shared logo_checked_at stamp: the Dexscreener enrichment service stamps the
+ * same tokens on its own cadence, and two services contending for one stamp
+ * starved the previous version of this job into doing nothing.
  *
- * Gentle by design (the shared-box discipline): a small bounded batch of
- * eth_calls per tick, newest launches first, nothing on any page path.
+ * Rate discipline: 1 API call / 45s ≈ 80/hour — far inside Gecko's public
+ * limits, and nothing here rides a page path.
  */
 const TICK_MS = 45_000;
 const KICK_MS = 15_000;
-const BATCH = 10;
+const BATCH = 30;
 /** How far back to consider launches — older ones belong to Dexscreener. */
 const LOOKBACK_SEC = 7 * 86_400;
-/** Re-ask a logoless contract after this long (it may adopt one later). */
-const RECHECK_SEC = 24 * 3_600;
+/** Re-ask Gecko about a missing token after this long (it indexes lazily). */
+const RETRY_SEC = 6 * 3_600;
+/** In-memory attempt map cap — oldest entries drop; a re-ask is just cheap. */
+const ATTEMPT_CAP = 20_000;
 
-const LOGO_ABI = new Interface(["function logo() view returns (string)"]);
+const GECKO_NETWORK = process.env.GECKO_NETWORK || "robinhood";
+const GECKO_BASE = "https://api.geckoterminal.com/api/v2";
 
 export class LaunchLogoJob implements ILifecycle {
   private readonly logger: ILogger;
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  /** token(lower) → last attempt (sec). Session-local; restarts re-ask, fine. */
+  private readonly attempted = new Map<string, number>();
 
   constructor(
     private readonly repos: IRepositories,
-    private readonly client: IChainClient,
+    _client: IChainClient,
     logger: ILogger,
   ) {
     this.logger = logger.child("launch-logos");
@@ -48,7 +52,7 @@ export class LaunchLogoJob implements ILifecycle {
     kick.unref?.();
     this.timer = setInterval(() => void this.tick(), TICK_MS);
     this.timer.unref?.();
-    this.logger.info("started", { batch: BATCH, tickMs: TICK_MS });
+    this.logger.info("started", { batch: BATCH, tickMs: TICK_MS, network: GECKO_NETWORK });
   }
 
   public async stop(): Promise<void> {
@@ -63,32 +67,52 @@ export class LaunchLogoJob implements ILifecycle {
       const nowSec = Math.floor(Date.now() / 1000);
       const recent = await this.repos.launches.listSince(nowSec - LOOKBACK_SEC, 300);
       if (recent.length === 0) return;
-      // filterLogoEligible keeps only tokens with no logo whose last attempt
-      // is older than the recheck window — the stamp does the rate limiting.
-      const eligible = await this.repos.tokens.filterLogoEligible(
-        recent.map((l) => l.token.toLowerCase()),
-        nowSec - RECHECK_SEC,
-      );
-      const batch = eligible.slice(0, BATCH);
+
+      const addrs = [...new Set(recent.map((l) => l.token.toLowerCase()))];
+      const tokens = await this.repos.tokens.getMany(addrs);
+      const batch = addrs
+        .filter((a) => {
+          const t = tokens.get(a);
+          if (t?.logoUrl && t.logoUrl.trim() !== "") return false;
+          const last = this.attempted.get(a);
+          return last === undefined || nowSec - last > RETRY_SEC;
+        })
+        .slice(0, BATCH);
       if (batch.length === 0) return;
 
-      let stored = 0;
-      const checked: string[] = [];
-      for (const token of batch) {
-        checked.push(token);
-        try {
-          const res = await this.client.call(token, LOGO_ABI.encodeFunctionData("logo", []));
-          const raw = LOGO_ABI.decodeFunctionResult("logo", res)[0] as string;
-          const url = resolveTokenLogoUri(String(raw));
-          if (url) {
-            await this.repos.tokens.updateLogo(token, url);
-            stored += 1;
-          }
-        } catch {
-          // Not a pad token, or no logo() — the stamp below stops re-calls.
+      for (const a of batch) this.attempted.set(a, nowSec);
+      if (this.attempted.size > ATTEMPT_CAP) {
+        for (const key of this.attempted.keys()) {
+          if (this.attempted.size <= ATTEMPT_CAP) break;
+          this.attempted.delete(key);
         }
       }
-      await this.repos.tokens.markLogoChecked(checked, nowSec);
+
+      const res = await fetch(
+        `${GECKO_BASE}/networks/${GECKO_NETWORK}/tokens/multi/${batch.join(",")}`,
+        { headers: { accept: "application/json" }, signal: AbortSignal.timeout(15_000) },
+      );
+      if (!res.ok) {
+        this.logger.debug("Gecko token lookup refused", { status: res.status });
+        return;
+      }
+      const json = (await res.json()) as {
+        data?: Array<{ attributes?: { address?: string; image_url?: string | null } }>;
+      };
+
+      let stored = 0;
+      for (const item of json.data ?? []) {
+        const address = item.attributes?.address?.toLowerCase();
+        const image = item.attributes?.image_url;
+        if (!address || !batch.includes(address)) continue;
+        // Gecko's "no image yet" placeholder contains "missing" — skip it;
+        // only real https URLs are worth storing (the UI hotlinks them).
+        if (typeof image !== "string" || !/^https:\/\//i.test(image) || image.includes("missing")) {
+          continue;
+        }
+        await this.repos.tokens.updateLogo(address, image);
+        stored += 1;
+      }
       if (stored > 0) this.logger.debug("Launch logos stored", { stored, tried: batch.length });
     } catch (err) {
       this.logger.warn("Launch logo tick failed; next tick retries", {
