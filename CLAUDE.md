@@ -1,11 +1,12 @@
 # CLAUDE.md — working on Nest
 
-> **Resuming after 2026-08-24?** Read
-> [docs/HANDOFF-2026-08-24.md](docs/HANDOFF-2026-08-24.md) **first, §1 before
-> touching anything** — every `ingest_gaps` row is parked and the `trader_pnl`
-> reseed cron is disabled, both deliberately, and un-parking without the fix in
-> its §2 will kill the DEX live tail again. It also carries the follow/unfollow
-> owner rulings. [docs/HANDOFF-2026-08-23.md](docs/HANDOFF-2026-08-23.md) is the
+> **Resuming after 2026-08-25?** Read
+> [docs/HANDOFF-2026-08-25.md](docs/HANDOFF-2026-08-25.md) **first** — it
+> carries the full session state: mandate #5 complete, the five owner-found
+> bug fixes, the capacity ceiling that BLOCKS un-parking the 1,542 parked
+> gaps and the reseed, the ready-to-run node-box move (awaiting one
+> approval), and the DigitalOcean frontend track. The gap/reseed laws from
+> [docs/HANDOFF-2026-08-24.md](docs/HANDOFF-2026-08-24.md) §1 still stand. [docs/HANDOFF-2026-08-23.md](docs/HANDOFF-2026-08-23.md) is the
 > previous session (Top Traders board live; a FABRICATED demo row is still
 > pinned at #1 and must be removed before launch).
 > [docs/HANDOFF-2026-08-22.md](docs/HANDOFF-2026-08-22.md) still has the machine
