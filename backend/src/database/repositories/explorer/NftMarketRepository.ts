@@ -639,7 +639,7 @@ export class NftMarketRepository {
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS total,
-                SUM(CASE WHEN venue <> '' AND venue <> 'unknown' THEN 1 ELSE 0 END) AS attributed
+                SUM(CASE WHEN venue NOT IN ('', 'unknown', 'unattributed') THEN 1 ELSE 0 END) AS attributed
            FROM nft_sales WHERE kind = 'sale'`,
       )
       .get() as { total: number; attributed: number | null };

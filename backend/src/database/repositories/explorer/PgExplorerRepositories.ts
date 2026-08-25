@@ -2246,7 +2246,7 @@ class PgNftMarketRepository {
   public async globalSaleCoverage(): Promise<{ total: number; attributed: number }> {
     const { rows } = await this.exec.query<{ total: string; attributed: string }>(
       `SELECT COUNT(*)::text AS total,
-              COUNT(*) FILTER (WHERE venue <> '' AND venue <> 'unknown')::text AS attributed
+              COUNT(*) FILTER (WHERE venue NOT IN ('', 'unknown', 'unattributed'))::text AS attributed
          FROM nft_sales WHERE kind = 'sale'`,
     );
     return { total: Number(rows[0]?.total ?? 0), attributed: Number(rows[0]?.attributed ?? 0) };
