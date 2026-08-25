@@ -81,6 +81,13 @@ export interface PgDatabaseOptions {
  *
  * SEAM RULE (same as SQLite): the raw pool never escapes the repository layer.
  */
+/** How long one schema statement may WAIT for a relation lock before retrying. */
+const SCHEMA_LOCK_TIMEOUT_MS = 4_000;
+/** Lock-contention retries per schema file before giving up loudly. */
+const SCHEMA_LOCK_ATTEMPTS = 8;
+const SCHEMA_RETRY_BASE_MS = 1_500;
+const SCHEMA_RETRY_JITTER_MS = 1_500;
+
 export class PgDatabase {
   public readonly pool: Pool;
   /** The pool as a driver-agnostic executor (autocommit). */
@@ -145,20 +152,53 @@ export class PgDatabase {
       // then 42703ing when a non-migrating role restarted first), concurrent
       // role boots must not race the CREATE/ALTER statements. The lock is
       // session-scoped, so it lives on one dedicated connection.
+      //
+      // The schema session gets its OWN timeout discipline, overriding the
+      // pool's on-connect statement_timeout (the api role sets 8s for serving
+      // reads — a budget the boot DDL cannot meet under write load):
+      //  - statement_timeout=0: waiting on the advisory lock or running the
+      //    files is legitimate work, however long the box takes tonight.
+      //  - lock_timeout: the idempotent ALTERs take ACCESS EXCLUSIVE even when
+      //    they no-op, and while that request WAITS, every reader of the table
+      //    queues behind it. 2026-08-25: under the gap-drain write storm the
+      //    api role crash-looped 80× on this — each attempt held the tokens
+      //    read queue hostage for its whole statement_timeout, stalling the
+      //    public site. Failing the lock wait fast and retrying in a gap is
+      //    strictly better on both axes.
       const client = await this.pool.connect();
       try {
+        await client.query("SET statement_timeout = 0");
+        await client.query(`SET lock_timeout = ${SCHEMA_LOCK_TIMEOUT_MS}`);
         await client.query(
           "SELECT pg_advisory_lock(hashtext('nest:schema:' || current_database()))",
         );
         for (const schemaFile of this.schemaFiles) {
           const schemaPath = join(__dirname, "..", "..", "db", "postgres", schemaFile);
           const sql = readFileSync(schemaPath, "utf8");
-          await client.query(sql);
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              await client.query(sql);
+              break;
+            } catch (err) {
+              const lockBusy = (err as { code?: string }).code === "55P03";
+              if (!lockBusy || attempt >= SCHEMA_LOCK_ATTEMPTS) throw err;
+              const backoffMs =
+                SCHEMA_RETRY_BASE_MS * attempt + Math.floor(Math.random() * SCHEMA_RETRY_JITTER_MS);
+              this.logger.warn("Schema apply hit lock contention; retrying", {
+                schema: schemaFile,
+                attempt,
+                backoffMs,
+              });
+              await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            }
+          }
           this.logger.info("Postgres schema applied", { schema: schemaFile });
         }
       } finally {
         await client.query("SELECT pg_advisory_unlock_all()").catch(() => {});
-        client.release();
+        // Discard rather than reuse: this session carries schema-only timeout
+        // settings that must never leak into a serving connection.
+        client.release(true);
       }
     }
     this.logger.info("Postgres ready", { migrated: this.migrateOnInit });
