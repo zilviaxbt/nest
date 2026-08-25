@@ -1057,7 +1057,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       var jobs = "";
       if (ro && ro.jobs && ro.jobs.length) {
         jobs = '<div class="rc-jobswrap"><div class="rc-jobshead">' + ro.jobs.length +
-          " jobs on this process</div><div class=\"rc-jobs\">" +
+          ' jobs on this process</div><div class="rc-jobs">' +
           ro.jobs.map(function (j) { return '<span class="rc-job">' + esc(j) + "</span>"; }).join("") +
           "</div></div>";
       }
