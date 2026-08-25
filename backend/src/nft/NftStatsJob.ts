@@ -7,6 +7,11 @@ import type { NftCollectionWindowStats, StoredNftSale } from "../types";
 /** The four rolled-up windows: 1h / 24h / 7d / 30d. */
 export const NFT_STATS_WINDOWS = [3600, 86400, 604800, 2592000] as const;
 
+/** Meta keys for the chain-wide coverage counters (written each full pass). */
+export const META_NFT_SALES_TOTAL = "nftMarketSalesTotal";
+export const META_NFT_SALES_ATTRIBUTED = "nftMarketSalesAttributed";
+export const META_NFT_COVERAGE_TS = "nftMarketCoverageTs";
+
 /** Wash-detector weights; score = 1 - Π(1 - w) over the FIRED detectors. */
 const WASH_WEIGHTS = {
   self_trade: 0.9,
@@ -108,6 +113,13 @@ export class NftStatsJob implements ILifecycle {
       if (Date.now() - this.lastFullRun >= this.config.fullRecomputeMs) {
         targets = await market.saleContracts();
         this.lastFullRun = Date.now();
+        // Chain-wide coverage counters, refreshed once per full pass and read
+        // from meta by the API — the /nft header must never cost a page view
+        // a 1.45M-row scan on the disk-bound box.
+        const coverage = await market.globalSaleCoverage();
+        await this.repos.meta.setNumber(META_NFT_SALES_TOTAL, coverage.total);
+        await this.repos.meta.setNumber(META_NFT_SALES_ATTRIBUTED, coverage.attributed);
+        await this.repos.meta.setNumber(META_NFT_COVERAGE_TS, now);
       } else {
         targets = hot;
       }

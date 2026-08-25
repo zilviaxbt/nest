@@ -11,6 +11,7 @@ import {
   DEFAULT_NFT_WINDOW,
   NFT_SORT_KEYS,
   NFT_WINDOWS,
+  parseCoverage,
   parseLeaderboardPayload,
   type NftCollectionRow,
 } from "@/lib/nft/leaderboard";
@@ -35,7 +36,9 @@ const querySchema = z.object({
   all: z.enum(["0", "1"]).default("0"),
 });
 
-async function fetchLeaderboardRows(query: string): Promise<NftCollectionRow[]> {
+async function fetchLeaderboardRows(
+  query: string,
+): Promise<{ rows: NftCollectionRow[]; coverage: ReturnType<typeof parseCoverage> }> {
   const res = await fetch(`${env.NEST_API_URL}/explorer/nft/collections?${query}`, {
     signal: AbortSignal.timeout(15_000),
     headers: { accept: "application/json", ...nestApiHeaders() },
@@ -44,7 +47,8 @@ async function fetchLeaderboardRows(query: string): Promise<NftCollectionRow[]> 
   if (!res.ok) {
     throw new Error(`NFT collections upstream responded ${res.status}`);
   }
-  return parseLeaderboardPayload(await res.json());
+  const json = await res.json();
+  return { rows: parseLeaderboardPayload(json), coverage: parseCoverage(json) };
 }
 
 export async function GET(request: NextRequest) {
@@ -81,14 +85,17 @@ export async function GET(request: NextRequest) {
 
     // Empty results ride getOrSet's built-in short TTL for empty arrays, so a
     // backend that is still backfilling recovers quickly.
-    const rows = await getOrSet(
+    const payload = await getOrSet(
       `nft:leaderboard:${upstreamQuery}`,
       () => fetchLeaderboardRows(upstreamQuery),
       20_000,
     );
 
     const { publicCache } = await import("@/lib/http/cache-headers");
-    return Response.json({ rows }, { headers: publicCache(20, 40) });
+    return Response.json(
+      { rows: payload.rows, coverage: payload.coverage },
+      { headers: publicCache(20, 40) },
+    );
   } catch (e) {
     console.error("GET /api/nft/leaderboard", e);
     return apiError(e);

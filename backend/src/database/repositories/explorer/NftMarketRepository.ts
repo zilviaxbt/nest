@@ -634,6 +634,18 @@ export class NftMarketRepository {
     ).map((r) => ({ venue: r.venue, count: r.c }));
   }
 
+  /** Chain-wide sale coverage (cached by the stats job — never per view). */
+  public globalSaleCoverage(): { total: number; attributed: number } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN venue <> '' AND venue <> 'unknown' THEN 1 ELSE 0 END) AS attributed
+           FROM nft_sales WHERE kind = 'sale'`,
+      )
+      .get() as { total: number; attributed: number | null };
+    return { total: row.total, attributed: row.attributed ?? 0 };
+  }
+
   /** First sane token image becomes the cover; never overwrites one. */
   public setCollectionCoverIfEmpty(contract: string, url: string): void {
     this.db

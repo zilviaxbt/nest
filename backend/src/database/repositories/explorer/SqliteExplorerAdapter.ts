@@ -211,6 +211,7 @@ export function createSqliteExplorerAdapter(
       setCollectionCoverIfEmpty: async (c, url) => {
         sync.nftMarket.setCollectionCoverIfEmpty(c, url);
       },
+      globalSaleCoverage: async () => sync.nftMarket.globalSaleCoverage(),
       imagesFor: async (c, ids) => sync.nftMarket.imagesFor(c, ids),
       statsForContract: async (c) => sync.nftMarket.statsForContract(c),
       leaderboard: async (windowSec, sort, limit, minSales) =>

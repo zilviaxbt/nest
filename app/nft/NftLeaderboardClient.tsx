@@ -40,7 +40,9 @@ import {
   formatShare,
   NFT_WINDOWS,
   standardChip,
+  parseCoverage,
   washChip,
+  type NftCoverage,
   type NftCollectionRow,
   type NftSortDir,
   type NftSortKey,
@@ -272,6 +274,7 @@ export default function NftLeaderboardClient() {
   const [dir, setDir] = useState<NftSortDir>("desc");
   const [longTail, setLongTail] = useState(false);
   const [rows, setRows] = useState<NftCollectionRow[] | null>(null);
+  const [coverage, setCoverage] = useState<NftCoverage | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -293,7 +296,8 @@ export default function NftLeaderboardClient() {
         if (!r.ok) throw new Error(String(r.status));
         return r.json();
       })
-      .then((data: { rows?: unknown }) => {
+      .then((data: { rows?: unknown; coverage?: unknown }) => {
+        setCoverage(parseCoverage(data));
         if (cancelled) return;
         setRows(Array.isArray(data?.rows) ? (data.rows as NftCollectionRow[]) : []);
       })
@@ -329,6 +333,18 @@ export default function NftLeaderboardClient() {
             ? "Ranked by distinct buyers — the hardest number to fake."
             : `Ranked by ${SORT_LABELS[sort].toLowerCase()} — Buyers is the wash-resistant default.`}
         </p>
+        {coverage && (
+          /* Coverage counter — a live database fact, stated with its honest
+             attributed/total split (4 of 5 venues remain unattributed). */
+          <p
+            className="num text-[10px] text-muted-foreground/60"
+            title="Counted from our own genesis-complete sales index. Attributed = sales our decoders tie to a named venue contract; the rest are counted, never hidden."
+          >
+            {coverage.salesIndexed.toLocaleString()} sales indexed since genesis
+            {" · "}
+            {coverage.venueAttributed.toLocaleString()} venue-attributed
+          </p>
+        )}
       </section>
 
       {/* ── Window tabs + long-tail toggle ────────────────────────────── */}

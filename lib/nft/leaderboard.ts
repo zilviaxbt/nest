@@ -148,6 +148,31 @@ function flattenWireRow(item: unknown): unknown {
  * at least a contract. Malformed rows are dropped, not fatal. Each row is
  * flattened from the backend's nested camelCase reality first (see above).
  */
+/** Chain-wide coverage counters (stats-job meta; absent until the first full pass). */
+export interface NftCoverage {
+  salesIndexed: number;
+  venueAttributed: number;
+  computedTs: number | null;
+}
+
+/** Coverage from the same payload; null renders NO line, never a guess. */
+export function parseCoverage(payload: unknown): NftCoverage | null {
+  const c = (payload as { coverage?: unknown } | null)?.coverage as
+    | { salesIndexed?: unknown; venueAttributed?: unknown; computedTs?: unknown }
+    | null
+    | undefined;
+  if (!c || typeof c !== "object") return null;
+  const salesIndexed = typeof c.salesIndexed === "number" && Number.isFinite(c.salesIndexed) ? c.salesIndexed : null;
+  const venueAttributed =
+    typeof c.venueAttributed === "number" && Number.isFinite(c.venueAttributed) ? c.venueAttributed : null;
+  if (salesIndexed == null || venueAttributed == null || venueAttributed > salesIndexed) return null;
+  return {
+    salesIndexed,
+    venueAttributed,
+    computedTs: typeof c.computedTs === "number" ? c.computedTs : null,
+  };
+}
+
 export function parseLeaderboardPayload(payload: unknown): NftCollectionRow[] {
   let candidates: unknown[] | null = null;
   if (Array.isArray(payload)) {

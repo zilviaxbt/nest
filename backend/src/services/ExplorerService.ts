@@ -28,6 +28,11 @@ import type {
   NftSaleCursor,
 } from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK, EXPLORER_DECODER_VERSION } from "../indexers/core/CoreIndexer";
+import {
+  META_NFT_COVERAGE_TS,
+  META_NFT_SALES_ATTRIBUTED,
+  META_NFT_SALES_TOTAL,
+} from "../nft/NftStatsJob";
 import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
 import type { PriceService } from "../pricing";
 import { resolveTokenLogoUri } from "../utils/logoUri";
@@ -1143,10 +1148,22 @@ export class ExplorerService {
       opts.limit,
       opts.all ? 0 : NFT_MARKET_MIN_LIFETIME_SALES,
     );
+    // Coverage header counters — meta reads only (the stats job's full pass
+    // writes them); null until the first full pass, and the UI then renders
+    // no coverage line rather than a guess.
+    const [salesIndexed, venueAttributed, coverageTs] = await Promise.all([
+      this.explorer.meta.getNumber(META_NFT_SALES_TOTAL),
+      this.explorer.meta.getNumber(META_NFT_SALES_ATTRIBUTED),
+      this.explorer.meta.getNumber(META_NFT_COVERAGE_TS),
+    ]);
     return {
       enabled: true,
       windowSec: opts.windowSec,
       sort: opts.sort,
+      coverage:
+        salesIndexed != null && venueAttributed != null
+          ? { salesIndexed, venueAttributed, computedTs: coverageTs ?? null }
+          : null,
       items: rows.map((r) => ({
         ...this.nftCollectionSummaryDto(r.collection),
         window: this.nftWindowStatsDto(r.stats),

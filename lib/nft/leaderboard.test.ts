@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  parseCoverage,
   ammChip,
   buildLeaderboardQuery,
   collectionLabel,
@@ -286,5 +287,18 @@ describe("number formatting — null means an em dash, never NaN", () => {
     expect(formatShare(62)).toBe("62%");
     expect(formatShare(7.25)).toBe("7.3%");
     expect(formatShare(140)).toBe("100%");
+  });
+});
+
+describe("parseCoverage — the header counter never guesses", () => {
+  it("accepts well-formed coverage and rejects impossible splits", () => {
+    expect(parseCoverage({ coverage: { salesIndexed: 100, venueAttributed: 80, computedTs: 5 } })).toEqual({
+      salesIndexed: 100, venueAttributed: 80, computedTs: 5,
+    });
+    // attributed > total is impossible — render nothing over a wrong claim.
+    expect(parseCoverage({ coverage: { salesIndexed: 10, venueAttributed: 20 } })).toBeNull();
+    expect(parseCoverage({ coverage: null })).toBeNull();
+    expect(parseCoverage({})).toBeNull();
+    expect(parseCoverage({ coverage: { salesIndexed: "1.4M", venueAttributed: 3 } })).toBeNull();
   });
 });

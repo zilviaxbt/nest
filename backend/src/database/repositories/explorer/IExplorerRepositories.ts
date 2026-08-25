@@ -391,6 +391,12 @@ export interface INftMarketRepository {
   collectionsMissingMeta(limit: number): Promise<string[]>;
   /** Distinct venues seen in a collection's sales, with sale counts. */
   venuesSeen(contract: string): Promise<NftVenueCount[]>;
+  /**
+   * Chain-wide sale coverage: kind='sale' rows total and how many carry a
+   * NAMED venue. One aggregate scan — callers cache it (NftStatsJob writes it
+   * to meta on the full pass; nothing reads it per page view).
+   */
+  globalSaleCoverage(): Promise<{ total: number; attributed: number }>;
   /** First sane token image becomes the collection cover; never overwrites. */
   setCollectionCoverIfEmpty(contract: string, url: string): Promise<void>;
   /** Display images for a page of tokens in one read, keyed by tokenId. */

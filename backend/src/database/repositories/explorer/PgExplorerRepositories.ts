@@ -2242,6 +2242,16 @@ class PgNftMarketRepository {
     return rows.map((r) => r.contract);
   }
 
+  /** Chain-wide sale coverage (cached by the stats job — never per view). */
+  public async globalSaleCoverage(): Promise<{ total: number; attributed: number }> {
+    const { rows } = await this.exec.query<{ total: string; attributed: string }>(
+      `SELECT COUNT(*)::text AS total,
+              COUNT(*) FILTER (WHERE venue <> '' AND venue <> 'unknown')::text AS attributed
+         FROM nft_sales WHERE kind = 'sale'`,
+    );
+    return { total: Number(rows[0]?.total ?? 0), attributed: Number(rows[0]?.attributed ?? 0) };
+  }
+
   /** First sane token image becomes the cover; never overwrites one. */
   public async setCollectionCoverIfEmpty(contract: string, url: string): Promise<void> {
     await this.exec.query(
