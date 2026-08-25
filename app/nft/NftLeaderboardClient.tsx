@@ -19,6 +19,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from "react";
 import Image from "next/image";
 import Link from "next/link";
@@ -130,9 +131,14 @@ function FloorValue({ value, source }: { value: number; source: "listing" | "las
 }
 
 /**
- * The wash flag + its explanation popover. Fixed-positioned (the table lives
- * in an overflow-x-auto scroller that would clip an absolute card); closes on
- * outside click, Escape, scroll, and resize.
+ * The wash flag + its explanation popover. Rendered through a PORTAL into
+ * document.body: `position: fixed` alone is not enough here, because an
+ * ancestor with a transform (the page-enter animation) becomes the containing
+ * block and the "fixed" card ends up positioned — and clipped — inside the
+ * table's overflow scroller (owner-reported: the card cut off mid-sentence).
+ * The portal escapes every ancestor; the card also flips above the button
+ * when the viewport below is too short. Closes on outside click, Escape,
+ * scroll, and resize.
  */
 function WashFlag({ chip, label }: { chip: WashChip; label: string }) {
   const [open, setOpen] = useState(false);
@@ -144,8 +150,16 @@ function WashFlag({ chip, label }: { chip: WashChip; label: string }) {
     if (!open && btnRef.current) {
       const r = btnRef.current.getBoundingClientRect();
       const width = 300;
+      // Estimated card height for the flip decision; the card is content-sized
+      // but this only decides above-vs-below, not exact placement.
+      const estHeight = 200 + chip.reasons.length * 44;
       const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
-      setPos({ top: r.bottom + 6, left });
+      const below = r.bottom + 6;
+      const top =
+        below + estHeight > window.innerHeight - 8 && r.top - estHeight - 6 > 8
+          ? r.top - estHeight - 6
+          : below;
+      setPos({ top, left });
     }
     setOpen((o) => !o);
   };
@@ -185,7 +199,7 @@ function WashFlag({ chip, label }: { chip: WashChip; label: string }) {
       >
         wash?
       </button>
-      {open && pos && (
+      {open && pos && createPortal(
         <div
           ref={cardRef}
           role="dialog"
@@ -215,7 +229,8 @@ function WashFlag({ chip, label }: { chip: WashChip; label: string }) {
               The feed did not name the fired detectors for this row.
             </p>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );
