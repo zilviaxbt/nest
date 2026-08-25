@@ -4,7 +4,10 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, X } from "lucide-react";
 
-const STORAGE_KEY = "screener-build-nest-banner-dismissed";
+// v2: the banner gained "Claim your profile" (2026-08-25) — a content change
+// earns ONE re-show for people who dismissed the old version; dismissing
+// again persists as before.
+const STORAGE_KEY = "screener-build-nest-banner-dismissed-v2";
 
 /**
  * Call-to-action banner on the Screener page linking to "My Nest".
