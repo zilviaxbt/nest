@@ -719,6 +719,20 @@ export interface IIngestGapRepository {
   /** Sideline a persistently-failing gap (kept, but excluded from list()). */
   park(fromBlock: number, toBlock: number): Promise<void>;
   count(): Promise<number>;
+  /** One-query backlog picture for the ops dashboard's drain campaign. */
+  summary(): Promise<IngestGapSummary>;
+}
+
+/** Aggregate state of the gap backlog (both statuses), for ops surfaces. */
+export interface IngestGapSummary {
+  /** Ranges awaiting replay. */
+  pending: number;
+  /** Ranges sidelined for an operator (excluded from the drain loop). */
+  parked: number;
+  /** Total blocks across pending ranges — the real size of the debt. */
+  pendingBlocks: number;
+  /** Lower bound of the oldest pending range, or null when clear. */
+  oldestPendingFrom: number | null;
 }
 
 /** Aggregate of all repositories, injected as one unit. */

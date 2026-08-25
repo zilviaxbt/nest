@@ -168,6 +168,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
         sync.ingestGaps.park(from, to);
       },
       count: async () => sync.ingestGaps.count(),
+      summary: async () => sync.ingestGaps.summary(),
     },
     launches: {
       upsert: async (l) => {

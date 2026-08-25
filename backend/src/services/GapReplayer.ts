@@ -1,4 +1,5 @@
 import type {
+  IBackfillTracker,
   IChainClient,
   IIngestGapRepository,
   ILifecycle,
@@ -63,6 +64,15 @@ export class GapReplayer implements ILifecycle {
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
 
+  /**
+   * Session-relative drain baseline: the largest pending-blocks figure this
+   * process has seen. Progress % is measured against it, so the bar shows
+   * "how much of what I found have I cleared" and re-anchors upward when new
+   * gaps are minted (or a parked batch is released) mid-drain. The tracker
+   * derives its own ETA from how current/total move over time.
+   */
+  private baselineBlocks = 0;
+
   constructor(
     private readonly gaps: IIngestGapRepository,
     private readonly ingester: IRangeIngester,
@@ -70,6 +80,7 @@ export class GapReplayer implements ILifecycle {
     private readonly meta: IMetaRepository,
     private readonly config: AppConfig,
     logger: ILogger,
+    private readonly tracker?: IBackfillTracker,
   ) {
     this.logger = logger.child("gap-replay");
   }
@@ -113,9 +124,47 @@ export class GapReplayer implements ILifecycle {
       // Re-list each round: drain() re-keys its row as it advances, and new
       // gaps recorded mid-pass should be picked up before going idle. A parked
       // gap drops out of list(), so the loop moves on to the next range.
+      await this.reportBacklog();
       const gap = (await this.gaps.list())[0];
       if (!gap) return;
       await this.drain(gap);
+    }
+  }
+
+  /**
+   * Publish the backlog picture to the ops dashboard's campaign list. One
+   * cheap aggregate query per call; failures are swallowed — reporting must
+   * never interfere with draining.
+   */
+  private async reportBacklog(): Promise<void> {
+    if (!this.tracker) return;
+    try {
+      const s = await this.gaps.summary();
+      if (s.pendingBlocks > this.baselineBlocks) this.baselineBlocks = s.pendingBlocks;
+
+      const parkedNote = s.parked > 0 ? ` · ${s.parked.toLocaleString("en-US")} parked` : "";
+      if (s.pending === 0) {
+        this.baselineBlocks = 0;
+        this.tracker.complete("gap-backlog", `backlog clear${parkedNote}`);
+        return;
+      }
+
+      this.tracker.update("gap-backlog", {
+        status: "running",
+        progressPercent:
+          this.baselineBlocks > 0
+            ? Math.max(0, Math.min(100, (1 - s.pendingBlocks / this.baselineBlocks) * 100))
+            : null,
+        current: this.baselineBlocks - s.pendingBlocks,
+        total: this.baselineBlocks,
+        detail:
+          `${s.pending.toLocaleString("en-US")} ranges · ` +
+          `${s.pendingBlocks.toLocaleString("en-US")} blocks owed${parkedNote}`,
+      });
+    } catch (err) {
+      this.logger.debug("Backlog report skipped", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -138,6 +187,7 @@ export class GapReplayer implements ILifecycle {
     // every advance/delete/park after the first must address the moved key.
     let rowFrom = gap.fromBlock;
     let attempts = 0;
+    let chunksSinceReport = 0;
     while (this.running && from <= gap.toBlock) {
       // Once per CHUNK, not once per block: the gate calls getBlockNumber(), so
       // a finer check would spend an RPC round trip asking permission for every
@@ -192,6 +242,13 @@ export class GapReplayer implements ILifecycle {
         rowFrom = to + 1;
       }
       from = to + 1;
+      // Keep the dashboard bar moving through LONG ranges (an un-parked
+      // million-block gap would otherwise freeze it for the whole range).
+      chunksSinceReport += 1;
+      if (chunksSinceReport >= 25) {
+        chunksSinceReport = 0;
+        await this.reportBacklog();
+      }
     }
   }
 

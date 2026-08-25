@@ -1,6 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
-import type { IngestGap } from "../../interfaces";
+import type { IngestGap, IngestGapSummary } from "../../interfaces";
 
 interface GapRow {
   from_block: number;
@@ -28,6 +28,7 @@ export class IngestGapRepository {
   private readonly deleteStmt: Statement;
   private readonly parkStmt: Statement;
   private readonly countStmt: Statement;
+  private readonly summaryStmt: Statement;
 
   constructor(db: SqliteDatabase) {
     this.recordStmt = db.prepare(`
@@ -45,6 +46,14 @@ export class IngestGapRepository {
       `UPDATE ingest_gaps SET status = 'parked' WHERE from_block = ? AND to_block = ?`,
     );
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM ingest_gaps`);
+    this.summaryStmt = db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+        COALESCE(SUM(CASE WHEN status = 'parked' THEN 1 ELSE 0 END), 0) AS parked,
+        COALESCE(SUM(CASE WHEN status = 'pending' THEN to_block - from_block + 1 ELSE 0 END), 0) AS pending_blocks,
+        MIN(CASE WHEN status = 'pending' THEN from_block END) AS oldest
+      FROM ingest_gaps
+    `);
   }
 
   public record(gap: IngestGap): void {
@@ -69,5 +78,20 @@ export class IngestGapRepository {
 
   public count(): number {
     return (this.countStmt.get() as { c: number }).c;
+  }
+
+  public summary(): IngestGapSummary {
+    const r = this.summaryStmt.get() as {
+      pending: number;
+      parked: number;
+      pending_blocks: number;
+      oldest: number | null;
+    };
+    return {
+      pending: r.pending,
+      parked: r.parked,
+      pendingBlocks: r.pending_blocks,
+      oldestPendingFrom: r.oldest,
+    };
   }
 }

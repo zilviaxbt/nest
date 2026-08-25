@@ -57,6 +57,17 @@ function gapStore(initial: IngestGap[]) {
         if (row) row.status = "parked";
       },
       count: async () => rows.length,
+      summary: async () => {
+        const pending = rows.filter((r) => r.status === "pending");
+        return {
+          pending: pending.length,
+          parked: rows.length - pending.length,
+          pendingBlocks: pending.reduce((a, r) => a + (r.toBlock - r.fromBlock + 1), 0),
+          oldestPendingFrom: pending.length
+            ? Math.min(...pending.map((r) => r.fromBlock))
+            : null,
+        };
+      },
     },
   };
 }

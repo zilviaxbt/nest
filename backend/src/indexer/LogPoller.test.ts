@@ -87,6 +87,12 @@ function makePoller(
         delete: async () => {},
         park: async () => {},
         count: async () => 0,
+        summary: async () => ({
+          pending: 0,
+          parked: 0,
+          pendingBlocks: 0,
+          oldestPendingFrom: null,
+        }),
       },
     { register: () => {}, getByTopic: () => undefined, topicsForEvents: () => ["0xdeadbeef"], size: () => 1 },
     config,
@@ -127,6 +133,14 @@ function recordingGaps(
     delete: async () => {},
     park: async () => {},
     count: async () => recorded.length,
+    summary: async () => ({
+      pending: recorded.length,
+      parked: 0,
+      pendingBlocks: recorded.reduce((a, g) => a + (g.toBlock - g.fromBlock + 1), 0),
+      oldestPendingFrom: recorded.length
+        ? Math.min(...recorded.map((g) => g.fromBlock))
+        : null,
+    }),
   };
   return { repo, recorded };
 }

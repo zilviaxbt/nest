@@ -12,6 +12,7 @@ import type {
   ILogger,
   IMetaRepository,
   IngestGap,
+  IngestGapSummary,
   IRepositories,
   PairHourlyDelta,
   PairWindowStats,
@@ -2255,6 +2256,28 @@ class PgIngestGapRepository {
   async count(): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM ingest_gaps`);
     return rows[0]?.c ?? 0;
+  }
+  async summary(): Promise<IngestGapSummary> {
+    const { rows } = await this.exec.query<{
+      pending: number;
+      parked: number;
+      pending_blocks: number;
+      oldest: number | null;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (WHERE status='pending')::int AS pending,
+         COUNT(*) FILTER (WHERE status='parked')::int AS parked,
+         COALESCE(SUM(to_block - from_block + 1) FILTER (WHERE status='pending'), 0)::bigint AS pending_blocks,
+         MIN(from_block) FILTER (WHERE status='pending') AS oldest
+       FROM ingest_gaps`,
+    );
+    const r = rows[0];
+    return {
+      pending: r?.pending ?? 0,
+      parked: r?.parked ?? 0,
+      pendingBlocks: r?.pending_blocks ?? 0,
+      oldestPendingFrom: r?.oldest ?? null,
+    };
   }
 }
 

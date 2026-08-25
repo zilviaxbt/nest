@@ -526,6 +526,7 @@ export class Application {
       this.repositories.meta,
       config,
       this.logger,
+      backfillTracker,
     );
 
     // 8. Read API for the frontend.

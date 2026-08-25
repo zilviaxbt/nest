@@ -21,6 +21,11 @@ const TASK_DEFS: Record<
     label: "Explorer receipt backfill",
     description: "Gas used, fee & status for indexed transactions",
   },
+  "gap-backlog": {
+    category: "ingestion",
+    label: "Gap backlog drain",
+    description: "Skipped block ranges being replayed into complete history",
+  },
   candles: {
     category: "aggregates",
     label: "OHLC candles",
