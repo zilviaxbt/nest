@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -153,46 +154,78 @@ export class PgDatabase {
       // role boots must not race the CREATE/ALTER statements. The lock is
       // session-scoped, so it lives on one dedicated connection.
       //
-      // The schema session gets its OWN timeout discipline, overriding the
-      // pool's on-connect statement_timeout (the api role sets 8s for serving
-      // reads — a budget the boot DDL cannot meet under write load):
-      //  - statement_timeout=0: waiting on the advisory lock or running the
-      //    files is legitimate work, however long the box takes tonight.
-      //  - lock_timeout: the idempotent ALTERs take ACCESS EXCLUSIVE even when
-      //    they no-op, and while that request WAITS, every reader of the table
-      //    queues behind it. 2026-08-25: under the gap-drain write storm the
-      //    api role crash-looped 80× on this — each attempt held the tokens
-      //    read queue hostage for its whole statement_timeout, stalling the
-      //    public site. Failing the lock wait fast and retrying in a gap is
-      //    strictly better on both axes.
+      // FINGERPRINT GATE (2026-08-25): the idempotent ALTERs take ACCESS
+      // EXCLUSIVE even when they no-op, and while that request WAITS, every
+      // reader of the table queues behind it. Under the post-move gap-drain
+      // write storm that starved every boot: the api role crash-looped 80+
+      // times and each attempt stalled the public site's tokens reads for the
+      // whole lock wait. Restarts vastly outnumber schema changes, so the DDL
+      // now runs only when the schema files' hash differs from the one stored
+      // in schema_state — an unchanged boot touches no app table at all. When
+      // the DDL does run (a real change), it fails lock waits fast
+      // (lock_timeout) and retries into a gap instead of holding readers
+      // hostage. lock_timeout is set AFTER the advisory acquisition — it
+      // applies to advisory waits too, and queueing behind a peer's apply is
+      // legitimate (first deploy of this fix: three roles restart into the
+      // same new fingerprint at once; the winner applies, the queuers then
+      // read the fresh marker and skip). To force a re-apply by hand:
+      // DELETE FROM schema_state; — the next boot re-runs every file.
+      const fingerprint = createHash("sha256");
+      const files: Array<{ name: string; sql: string }> = [];
+      for (const schemaFile of this.schemaFiles) {
+        const schemaPath = join(__dirname, "..", "..", "db", "postgres", schemaFile);
+        const sql = readFileSync(schemaPath, "utf8");
+        files.push({ name: schemaFile, sql });
+        fingerprint.update(schemaFile).update(" ").update(sql).update(" ");
+      }
+      const digest = fingerprint.digest("hex");
+      const stateKey = this.schemaFiles.join("+");
+
       const client = await this.pool.connect();
       try {
         await client.query("SET statement_timeout = 0");
-        await client.query(`SET lock_timeout = ${SCHEMA_LOCK_TIMEOUT_MS}`);
         await client.query(
           "SELECT pg_advisory_lock(hashtext('nest:schema:' || current_database()))",
         );
-        for (const schemaFile of this.schemaFiles) {
-          const schemaPath = join(__dirname, "..", "..", "db", "postgres", schemaFile);
-          const sql = readFileSync(schemaPath, "utf8");
-          for (let attempt = 1; ; attempt += 1) {
-            try {
-              await client.query(sql);
-              break;
-            } catch (err) {
-              const lockBusy = (err as { code?: string }).code === "55P03";
-              if (!lockBusy || attempt >= SCHEMA_LOCK_ATTEMPTS) throw err;
-              const backoffMs =
-                SCHEMA_RETRY_BASE_MS * attempt + Math.floor(Math.random() * SCHEMA_RETRY_JITTER_MS);
-              this.logger.warn("Schema apply hit lock contention; retrying", {
-                schema: schemaFile,
-                attempt,
-                backoffMs,
-              });
-              await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        // Tiny bookkeeping table, never touched by app queries — creating or
+        // reading it cannot collide with serving load.
+        await client.query(
+          "CREATE TABLE IF NOT EXISTS schema_state (" +
+            "store TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL)",
+        );
+        const current = await client.query<{ fingerprint: string }>(
+          "SELECT fingerprint FROM schema_state WHERE store = $1",
+          [stateKey],
+        );
+        if (current.rows[0]?.fingerprint === digest) {
+          this.logger.info("Postgres schema current — DDL skipped", { store: stateKey });
+        } else {
+          await client.query(`SET lock_timeout = ${SCHEMA_LOCK_TIMEOUT_MS}`);
+          for (const file of files) {
+            for (let attempt = 1; ; attempt += 1) {
+              try {
+                await client.query(file.sql);
+                break;
+              } catch (err) {
+                const lockBusy = (err as { code?: string }).code === "55P03";
+                if (!lockBusy || attempt >= SCHEMA_LOCK_ATTEMPTS) throw err;
+                const backoffMs =
+                  SCHEMA_RETRY_BASE_MS * attempt + Math.floor(Math.random() * SCHEMA_RETRY_JITTER_MS);
+                this.logger.warn("Schema apply hit lock contention; retrying", {
+                  schema: file.name,
+                  attempt,
+                  backoffMs,
+                });
+                await new Promise((resolve) => setTimeout(resolve, backoffMs));
+              }
             }
+            this.logger.info("Postgres schema applied", { schema: file.name });
           }
-          this.logger.info("Postgres schema applied", { schema: schemaFile });
+          await client.query(
+            "INSERT INTO schema_state (store, fingerprint, applied_at) VALUES ($1, $2, now()) " +
+              "ON CONFLICT (store) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, applied_at = EXCLUDED.applied_at",
+            [stateKey, digest],
+          );
         }
       } finally {
         await client.query("SELECT pg_advisory_unlock_all()").catch(() => {});
