@@ -116,8 +116,14 @@ export const TRAFFIC_THRESHOLDS = {
   topIpWarnShare: 40,
   /** Top IP share (%) that suggests a concentrated attack. */
   topIpCriticalShare: 70,
-  /** Min RPM before top-IP share alerts fire (avoids noise on quiet sites). */
-  topIpMinRpm: 60,
+  /**
+   * Min RPM before top-IP share alerts fire. One engaged human browsing the
+   * screener sustains 100–200 req/min alone, and on a quiet night they ARE
+   * 100% of traffic — the original floor of 60 declared the owner's own
+   * browsing a "concentrated attack" (2026-08-25). 600 rpm from one origin
+   * (~10 req/s sustained) is where concentration starts meaning flood.
+   */
+  topIpMinRpm: 600,
   /** 5xx/min that warrants a warn. */
   errors5xxWarnPerMin: 20,
   /** 4xx/min flood (scanning / probing). */
