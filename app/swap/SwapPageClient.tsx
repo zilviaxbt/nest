@@ -27,10 +27,10 @@ export function SwapPageClient({
        tunnel is fixed to the viewport but this column lives in the content
        area, which the sidebar pushes right — so the ticket slides back left
        by half the sidebar's own width variable (tracking its expanded
-       state). Vertically, the min-h subtracts the tape+header chrome, whose
-       height ≈ the calc's margin, landing the center at 50vh without a
-       fudge. Phones keep the top-aligned full-width sheet. */
-    <div className="page-enter flex w-full justify-center pt-2 md:min-h-[calc(100vh-11rem)] md:items-center md:pt-0">
+       state). Vertically, the min-h subtracts the surrounding chrome —
+       tape+header on desktop, header+tab-bar on phones (owner follow-up
+       2026-08-26: phones center too) — landing the center at ~50vh. */
+    <div className="page-enter flex min-h-[calc(100vh-13rem)] w-full items-center justify-center md:min-h-[calc(100vh-11rem)]">
       <div className="w-full max-w-md md:-translate-x-[calc(var(--app-sidebar-width,3rem)/2)]">
         <SwapClient initialTokenIn={initialTokenIn} initialTokenOut={initialTokenOut} />
       </div>
