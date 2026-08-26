@@ -644,6 +644,10 @@ export function MyNestClient({
       defaultLayout={defaultLayout}
       layoutRevision={liveFeedRows}
       title="My Nest"
+      // Reset view also restores every removed widget (owner ruling
+      // 2026-08-26). Added charts are the user's own creations, not part of
+      // the default board, so they stay.
+      onResetView={() => setHidden([])}
       subtitle={
         <>
           <span className="max-md:hidden">

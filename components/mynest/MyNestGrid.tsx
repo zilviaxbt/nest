@@ -180,6 +180,7 @@ export function MyNestGrid({
   storageKey = DEFAULT_STORAGE_KEY,
   toolbar,
   layoutRevision,
+  onResetView,
 }: {
   widgets: GridWidget[];
   defaultLayout: WidgetLayout[];
@@ -189,6 +190,9 @@ export function MyNestGrid({
   storageKey?: string;
   /** Extra controls rendered beside Reset / Lock (e.g. Multi Chart count). */
   toolbar?: ReactNode;
+  /** Runs alongside Reset view (button AND palette action) — the owner of any
+   * board state beyond layout (e.g. hidden widgets) restores it here. */
+  onResetView?: () => void;
   /**
    * Bump when default-layout CONSTRAINTS change for existing widgets (e.g. a
    * widget's height now derives from a user setting). Forces a clean grid
@@ -326,6 +330,9 @@ export function MyNestGrid({
     const fresh = { lg: defaultLayout.map((it) => ({ ...it })) };
     setLayouts(fresh);
     persist({ layouts: fresh, locked });
+    // Board-state reset beyond layout (owner ruling 2026-08-26: Reset view
+    // also brings removed widgets back) — the state's owner does the work.
+    onResetView?.();
   };
 
   // Command Palette bridge (docs/AURORA.md → "New features" P1): the "> "
@@ -398,7 +405,7 @@ export function MyNestGrid({
             type="button"
             onClick={resetView}
             className={`${btnPrimaryOutline} h-8 gap-1.5 px-3 text-[12px] focus-visible:ring-offset-2 focus-visible:ring-offset-background`}
-            title="Reset widgets to their default positions and sizes"
+            title="Reset widgets to their default positions and sizes, and bring back any you removed"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Reset view
