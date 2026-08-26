@@ -142,17 +142,27 @@ function pairHref(t: Trade): string | null {
   return poolAddr ? `/pair/${encodeURIComponent(poolAddr)}` : null;
 }
 
+/** Fixed row height in viewport mode — the scroller shows viewport.rows of these. */
+const VIEWPORT_ROW_PX = 28;
+
 /**
  * My Nest live-feed widget on the real trade stream. Row count is a lifted
  * pref (it drives the widget's grid height); min-size filter and sort are
  * local. Rows stretch to fill the panel so no height shows dead space.
+ *
+ * `viewport` mode (the /screener seat, owner request 2026-08-26): no row
+ * picker — the card holds a fixed window of `viewport.rows` rows and keeps
+ * `viewport.buffer` trades loaded behind it, scrollable with the wheel.
+ * Rows take a fixed height there so exactly `viewport.rows` fit the window.
  */
 export function LiveFeedWidget({
-  rows,
+  rows = 10,
   onRowsChange,
+  viewport,
 }: {
-  rows: LiveFeedRows;
-  onRowsChange: (rows: LiveFeedRows) => void;
+  rows?: LiveFeedRows;
+  onRowsChange?: (rows: LiveFeedRows) => void;
+  viewport?: { rows: number; buffer: number };
 }) {
   const liveTrades = useLiveTrades();
   const [paused, setPaused] = useState(false);
@@ -219,7 +229,7 @@ export function LiveFeedWidget({
           (toFiniteNumber(b.usd_volume) ?? 0) - (toFiniteNumber(a.usd_volume) ?? 0),
       );
     }
-    return out.slice(0, rows);
+    return out.slice(0, viewport ? viewport.buffer : rows);
   })();
 
   // Classified over the WHOLE window: a 10-row view sorted by size would never
@@ -280,24 +290,28 @@ export function LiveFeedWidget({
       {/* Controls: rows / min-size / sort. Buttons speak sans, never uppercase
           (component grammar); the numerics stay mono. */}
       <div className="flex h-6 shrink-0 items-center gap-2 border-b border-border px-2 text-[10px] font-medium text-muted-foreground">
-        <span className="flex items-center gap-1" role="group" aria-label="Visible rows">
-          {ROW_OPTIONS.map((n) => (
-            <button
-              key={n}
-              type="button"
-              onClick={() => onRowsChange(n)}
-              aria-pressed={rows === n}
-              className={`rgl-no-drag num rounded-sm px-1 py-px transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
-                rows === n
-                  ? "bg-primary/10 text-primary"
-                  : "hover:text-foreground"
-              }`}
-            >
-              {n}
-            </button>
-          ))}
-        </span>
-        <span aria-hidden className="text-border">|</span>
+        {onRowsChange && !viewport ? (
+          <>
+            <span className="flex items-center gap-1" role="group" aria-label="Visible rows">
+              {ROW_OPTIONS.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => onRowsChange(n)}
+                  aria-pressed={rows === n}
+                  className={`rgl-no-drag num rounded-sm px-1 py-px transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                    rows === n
+                      ? "bg-primary/10 text-primary"
+                      : "hover:text-foreground"
+                  }`}
+                >
+                  {n}
+                </button>
+              ))}
+            </span>
+            <span aria-hidden className="text-border">|</span>
+          </>
+        ) : null}
         <button
           type="button"
           onClick={cycleMinUsd}
@@ -331,7 +345,17 @@ export function LiveFeedWidget({
         </button>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-1.5 py-1">
+      <div
+        className={`flex flex-col px-1.5 py-1 ${
+          viewport
+            ? // Fixed window: exactly viewport.rows rows tall, the buffer
+              // behind it reachable with the wheel. overscroll-contain keeps
+              // an end-of-list wheel tick from yanking the page.
+              "overflow-y-auto overscroll-contain"
+            : "min-h-0 flex-1 overflow-hidden"
+        }`}
+        style={viewport ? { height: viewport.rows * VIEWPORT_ROW_PX + 8 } : undefined}
+      >
         {trades.length === 0 ? (
           <div className="flex flex-1 items-center justify-center px-3 text-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
             {/* Order matters: "still asking" must never be reported as "none
@@ -370,11 +394,14 @@ export function LiveFeedWidget({
             return (
               <div
                 key={key}
-                className={`flex min-h-0 flex-1 items-center gap-2 border-b border-border/50 px-1 font-mono text-[11px] last:border-0 ${
+                className={`flex items-center gap-2 border-b border-border/50 px-1 font-mono text-[11px] last:border-0 ${
+                  viewport ? "shrink-0" : "min-h-0 flex-1"
+                } ${
                   isNew(key)
                     ? "motion-safe:animate-[landing-fade-up_0.4s_ease-out]"
                     : ""
                 }`}
+                style={viewport ? { height: VIEWPORT_ROW_PX } : undefined}
               >
                 <span className={`w-11 shrink-0 uppercase ${tag.className}`}>
                   {tag.label}
