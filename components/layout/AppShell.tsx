@@ -29,7 +29,12 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <>
-      <div aria-hidden className="app-backdrop" />
+      {/* The two side walls of the backdrop tunnel are real children —
+          ceiling and floor ride the element's own pseudo pair. */}
+      <div aria-hidden className="app-backdrop">
+        <i className="app-backdrop-wall-left" />
+        <i className="app-backdrop-wall-right" />
+      </div>
       <Sidebar />
       <div className="ml-0 md:ml-[var(--app-sidebar-width,3rem)] flex min-h-screen flex-col transition-[margin] duration-200 ease-in-out">
         {isTapeRoute(pathname) ? <TrendingBanner /> : null}

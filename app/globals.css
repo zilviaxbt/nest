@@ -992,39 +992,69 @@
     96px 48px;
 }
 
-/* Depth planes (owner ruling 2026-08-26, from a reference the owner liked):
-   the same grid folded into a ceiling and a floor receding toward a horizon —
-   retro-cyberpunk depth without animation, glow, or any new color (tokens
-   only, so every theme tints its own horizon). Static transforms: zero
-   runtime cost. Lines converge naturally via perspective(); each plane fades
-   out before the viewport's calm middle band. */
+/* Depth tunnel (owner rulings 2026-08-26, from a reference the owner liked,
+   then extended: "on both sides, top and bottom — sort of like a tunnel"):
+   the same grid folded into a ceiling, a floor, and two side walls, all
+   receding toward the center — retro-cyberpunk depth without animation,
+   glow, or any new color (tokens only, so every theme tints its own
+   tunnel). Static transforms: zero runtime cost. Lines converge naturally
+   via perspective(); every plane fades out before the viewport's calm
+   middle band, and the soft corner overlaps are what sell the tunnel.
+   Ceiling/floor ride the pseudo pair; the walls are the two <i> children
+   AppShell renders inside the backdrop. */
 .app-backdrop::before,
-.app-backdrop::after {
+.app-backdrop::after,
+.app-backdrop-wall-left,
+.app-backdrop-wall-right {
   content: "";
   position: absolute;
+  display: block;
+  background-image:
+    linear-gradient(hsl(var(--border) / 0.34) 1px, transparent 1px),
+    linear-gradient(90deg, hsl(var(--border) / 0.34) 1px, transparent 1px);
+  background-size: 108px 108px;
+}
+.app-backdrop::before,
+.app-backdrop::after {
   left: -60%;
   width: 220%;
   height: 85%;
-  background-image:
-    linear-gradient(hsl(var(--border) / 0.4) 1px, transparent 1px),
-    linear-gradient(90deg, hsl(var(--border) / 0.4) 1px, transparent 1px);
-  background-size: 108px 108px;
+}
+.app-backdrop-wall-left,
+.app-backdrop-wall-right {
+  top: -60%;
+  height: 220%;
+  width: 85%;
 }
 .app-backdrop::before {
   /* Ceiling: hinged at the viewport's top edge, far edge sinking away. */
   top: 0;
   transform: perspective(1300px) rotateX(-58deg);
   transform-origin: 50% 0%;
-  -webkit-mask-image: linear-gradient(to bottom, black 12%, transparent 78%);
-  mask-image: linear-gradient(to bottom, black 12%, transparent 78%);
+  -webkit-mask-image: linear-gradient(to bottom, black 12%, transparent 72%);
+  mask-image: linear-gradient(to bottom, black 12%, transparent 72%);
 }
 .app-backdrop::after {
   /* Floor: hinged at the bottom edge, receding up toward its horizon. */
   bottom: 0;
   transform: perspective(1300px) rotateX(58deg);
   transform-origin: 50% 100%;
-  -webkit-mask-image: linear-gradient(to top, black 12%, transparent 78%);
-  mask-image: linear-gradient(to top, black 12%, transparent 78%);
+  -webkit-mask-image: linear-gradient(to top, black 12%, transparent 72%);
+  mask-image: linear-gradient(to top, black 12%, transparent 72%);
+}
+.app-backdrop-wall-left {
+  left: 0;
+  transform: perspective(1300px) rotateY(58deg);
+  transform-origin: 0% 50%;
+  -webkit-mask-image: linear-gradient(to right, black 12%, transparent 72%);
+  mask-image: linear-gradient(to right, black 12%, transparent 72%);
+}
+.app-backdrop-wall-right {
+  right: 0;
+  transform: perspective(1300px) rotateY(-58deg);
+  transform-origin: 100% 50%;
+  -webkit-mask-image: linear-gradient(to left, black 12%, transparent 72%);
+  mask-image: linear-gradient(to left, black 12%, transparent 72%);
 }
 
 /* Panel chrome — translucent so the grid shows through. */
