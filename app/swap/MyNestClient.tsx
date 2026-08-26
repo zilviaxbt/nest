@@ -647,7 +647,8 @@ export function MyNestClient({
       subtitle={
         <>
           <span className="max-md:hidden">
-            Your dashboard · swap and track Robinhood Chain tokens
+            Your modular dashboard · swap and track Robinhood Chain tokens ·
+            add or remove widgets and resize them anywhere you&apos;d like
           </span>
           {/* Owner ruling 2026-08-21: on phones this slot carries the
               desktop steer instead -- the modular grid is a pointer surface
