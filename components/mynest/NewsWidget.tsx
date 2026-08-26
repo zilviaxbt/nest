@@ -289,7 +289,7 @@ export function NewsWidget() {
               <div
                 role="dialog"
                 aria-label={`Preview: ${preview.title}`}
-                className="l2-cast fixed z-[80] flex flex-col gap-2.5 rounded-lg border border-border bg-popover p-3.5 shadow-lg"
+                className="l2-cast fixed z-[80] flex flex-col gap-2.5 rounded-lg border border-border bg-popover p-3.5"
                 style={{ top: cardPos.top, left: cardPos.left, width: cardPos.width }}
                 onMouseEnter={() => {
                   if (hideTimer.current) clearTimeout(hideTimer.current);
