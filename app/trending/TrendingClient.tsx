@@ -384,11 +384,11 @@ export default function TrendingClient() {
         </div>
       </div>
 
-      {/* ─── Two-column shell (owner ruling 2026-08-26): everything below the
-          sponsor banner flows left; the swap widget rides the /screener's
-          420px right rail down the whole page, stacking below on <xl. ─── */}
+      {/* ─── Hero + swap: the rail sits beside the hero fan ONLY (owner
+          correction 2026-08-26 — the category grids below must keep the full
+          page width). Stacks below on <xl. ─── */}
       <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
-        <div className="min-w-0 flex-1 space-y-6 overflow-hidden">
+        <div className="min-w-0 flex-1 overflow-hidden">
 
       {/* ─── Trending — the hero fan, framed so it outranks the rest ─── */}
       <section className="relative overflow-hidden rounded-lg border border-heat/25 bg-card/60">
@@ -422,6 +422,16 @@ export default function TrendingClient() {
           )}
         </div>
       </section>
+
+        </div>
+
+        {/* Swap rail — beside the hero fan only, /screener-gated. */}
+        <div className="w-full space-y-4 xl:w-[420px] xl:shrink-0">
+          <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
+            <LazySwapClient />
+          </WhenVisible>
+        </div>
+      </div>
 
       {/* ─── Category sections — mini-card grids, two rows each (owner ruling
           2026-08-26: the fan stays the hero's presentation; the categories
@@ -558,16 +568,6 @@ export default function TrendingClient() {
           </div>
         </div>
       </section>
-
-        </div>
-
-        {/* Swap rail — code-split and viewport-gated exactly as on /screener. */}
-        <div className="w-full space-y-4 xl:w-[420px] xl:shrink-0">
-          <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
-            <LazySwapClient />
-          </WhenVisible>
-        </div>
-      </div>
     </div>
   );
 }
