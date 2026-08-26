@@ -40,6 +40,41 @@ import { tokenDisplayName } from "@/lib/utils";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import type { Pool } from "@/lib/types";
 
+/* ── Deployer-tier chips ─────────────────────────────────────────────── */
+
+/**
+ * Plain-words definitions for the tier chips — the ALERT semantics, which
+ * are stricter than the launch-card chip where they differ (established
+ * needs the full record scored; first-launch needs a truly empty record).
+ * Source of truth: backend deployerScore.ts + tierMatchesForAlert.
+ */
+const TIER_CHIPS = [
+  {
+    id: "high-risk",
+    label: "High-risk",
+    blurb:
+      "Two or more of this wallet's past launches collapsed — lost essentially all value, then went quiet — and the collapses outnumber their tokens still trading. The strongest warning tier.",
+  },
+  {
+    id: "mixed",
+    label: "Mixed record",
+    blurb:
+      "At least one of the wallet's past launches collapsed, but the record sits below the high-risk bar: failures alongside tokens that are still alive.",
+  },
+  {
+    id: "established",
+    label: "Established",
+    blurb:
+      "Two or more prior launches, none collapsed. This alert fires only once the wallet's full record has been scored — partial data never pages you as established.",
+  },
+  {
+    id: "first-launch",
+    label: "First launch",
+    blurb:
+      "The wallet has never launched a token before — the alert fires only on a truly empty record. Brand-new deployers, for better or worse.",
+  },
+] as const;
+
 /* ── Pair helpers ────────────────────────────────────────────────────── */
 
 export interface PickerPair {
@@ -217,6 +252,8 @@ export function CreateAlertForm({
   // Deployer-tier subscription — defaults to the warn-me pair (the
   // collapse-driven tiers), the kind's primary use.
   const [tiers, setTiers] = useState<string[]>(["high-risk", "mixed"]);
+  /** Chip the pointer/focus is on — its definition swaps into the copy slot. */
+  const [tierHint, setTierHint] = useState<string | null>(null);
   const [prefillMiss, setPrefillMiss] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -385,6 +422,7 @@ export function CreateAlertForm({
       signMessage,
       thresholdNum,
       thresholdValid,
+      tiers,
     ]
   );
 
@@ -575,27 +613,31 @@ export function CreateAlertForm({
         </div>
       ) : kind === "launch-tier" ? (
         /* One GLOBAL rule over every launch, matched by the deployer's judged
-           tier. Multi-select chips; the copy states the judgment source. */
+           tier. Multi-select chips; hovering, focusing, or tapping a chip
+           swaps its plain-words definition into the copy slot below (owner
+           ruling 2026-08-26: people need to know how the tool works). */
         <div className="space-y-1.5">
           <span className="terminal-title block">Deployer tiers to watch</span>
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Deployer tiers to watch">
-            {(
-              [
-                ["high-risk", "High-risk"],
-                ["mixed", "Mixed record"],
-                ["established", "Established"],
-                ["first-launch", "First launch"],
-              ] as const
-            ).map(([id, labelText]) => {
+          <div
+            className="flex flex-wrap gap-1.5"
+            role="group"
+            aria-label="Deployer tiers to watch"
+            onMouseLeave={() => setTierHint(null)}
+          >
+            {TIER_CHIPS.map(({ id, label: labelText, blurb }) => {
               const active = tiers.includes(id);
               return (
                 <button
                   key={id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() =>
-                    setTiers((prev) => (prev.includes(id) ? prev.filter((t) => t !== id) : [...prev, id]))
-                  }
+                  title={blurb}
+                  onMouseEnter={() => setTierHint(id)}
+                  onFocus={() => setTierHint(id)}
+                  onClick={() => {
+                    setTierHint(id);
+                    setTiers((prev) => (prev.includes(id) ? prev.filter((t) => t !== id) : [...prev, id]));
+                  }}
                   className={`rounded-full border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.06em] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                     active
                       ? "border-primary/60 bg-primary/[0.10] text-foreground"
@@ -610,10 +652,22 @@ export function CreateAlertForm({
           {tiers.length === 0 ? (
             <p className="font-mono text-[11px] text-destructive">Pick at least one tier.</p>
           ) : null}
-          <p className="text-[11px] text-muted-foreground">
-            One rule covers every launch on the chain. Tiers come from the deployer&apos;s judged
-            on-chain record (the same criteria as the launch-card chips) — a record of behaviour,
-            not an identity claim. &ldquo;Established&rdquo; only fires on fully-scored records.
+          {/* aria-live so screen readers hear the definition the pointer sees. */}
+          <p className="text-[11px] text-muted-foreground" aria-live="polite">
+            {tierHint != null ? (
+              <>
+                <span className="font-semibold text-foreground/80">
+                  {TIER_CHIPS.find((t) => t.id === tierHint)?.label}:
+                </span>{" "}
+                {TIER_CHIPS.find((t) => t.id === tierHint)?.blurb}
+              </>
+            ) : (
+              <>
+                One rule covers every launch on the chain. Tiers come from the deployer&apos;s judged
+                on-chain record (the same criteria as the launch-card chips) — a record of behaviour,
+                not an identity claim. Hover a tier for what it means.
+              </>
+            )}
           </p>
         </div>
       ) : kind === "launch-deployer" || kind === "wallet-trade" ? (
