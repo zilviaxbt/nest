@@ -22,13 +22,16 @@ export function SwapPageClient({
   initialTokenOut?: { chainId: number; address: string };
 }) {
   return (
-    /* Desktop: dead-center of the content area, so the ticket sits on the
-       backdrop tunnel's vanishing point (owner ruling 2026-08-26) — the
-       min-h subtracts the tape+header+padding chrome and the small upward
-       nudge compensates for the chrome sitting above the viewport center.
-       Phones keep the top-aligned full-width sheet. */
+    /* Desktop: dead-center of the VIEWPORT, so the ticket sits on the
+       backdrop tunnel's vanishing point (owner ruling 2026-08-26). The
+       tunnel is fixed to the viewport but this column lives in the content
+       area, which the sidebar pushes right — so the ticket slides back left
+       by half the sidebar's own width variable (tracking its expanded
+       state). Vertically, the min-h subtracts the tape+header chrome, whose
+       height ≈ the calc's margin, landing the center at 50vh without a
+       fudge. Phones keep the top-aligned full-width sheet. */
     <div className="page-enter flex w-full justify-center pt-2 md:min-h-[calc(100vh-11rem)] md:items-center md:pt-0">
-      <div className="w-full max-w-md md:-translate-y-6">
+      <div className="w-full max-w-md md:-translate-x-[calc(var(--app-sidebar-width,3rem)/2)]">
         <SwapClient initialTokenIn={initialTokenIn} initialTokenOut={initialTokenOut} />
       </div>
     </div>
