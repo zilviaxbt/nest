@@ -272,11 +272,17 @@ export function LiveFeedClient() {
                 <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Age</th>
                 <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Type</th>
                 <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Pair</th>
-                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Amount 0</th>
-                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Amount 1</th>
+                {/* USD sits directly after Pair (owner ruling 2026-08-26) on
+                    every width: it is the number a reader scans for, and behind
+                    two token-denominated amounts it was the last thing they
+                    reached. The four columns that carry the story — Age, Type,
+                    Pair, USD — are the four that survive below md, so a phone
+                    never has to scroll sideways to read a trade. */}
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">USD</th>
-                <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Trader</th>
-                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Tx</th>
+                <th className="terminal-title hidden h-8 px-2 text-right align-middle font-medium whitespace-nowrap md:table-cell">Amount 0</th>
+                <th className="terminal-title hidden h-8 px-2 text-right align-middle font-medium whitespace-nowrap md:table-cell">Amount 1</th>
+                <th className="terminal-title hidden h-8 px-2 text-left align-middle font-medium whitespace-nowrap md:table-cell">Trader</th>
+                <th className="terminal-title hidden h-8 px-2 text-right align-middle font-medium whitespace-nowrap md:table-cell">Tx</th>
               </tr>
             </thead>
             <tbody>
@@ -384,23 +390,23 @@ export function LiveFeedClient() {
                         );
                       })()}
                     </td>
-                    <td className="num px-2 py-0 text-right text-foreground whitespace-nowrap">
-                      {amt0 != null ? formatAmt(amt0) : <Dash />}{" "}
-                      <span className="text-[10px] text-muted-foreground">{sym0}</span>
-                    </td>
-                    <td className="num px-2 py-0 text-right text-foreground whitespace-nowrap">
-                      {amt1 != null ? formatAmt(amt1) : <Dash />}{" "}
-                      <span className="text-[10px] text-muted-foreground">{sym1}</span>
-                    </td>
                     <td className="num px-2 py-0 text-right font-medium text-foreground whitespace-nowrap">
                       {usd != null ? formatUsdCompactCents(usd) : <Dash />}
                       <TradeSizeIcon usd={usd} />
+                    </td>
+                    <td className="num hidden px-2 py-0 text-right text-foreground whitespace-nowrap md:table-cell">
+                      {amt0 != null ? formatAmt(amt0) : <Dash />}{" "}
+                      <span className="text-[10px] text-muted-foreground">{sym0}</span>
+                    </td>
+                    <td className="num hidden px-2 py-0 text-right text-foreground whitespace-nowrap md:table-cell">
+                      {amt1 != null ? formatAmt(amt1) : <Dash />}{" "}
+                      <span className="text-[10px] text-muted-foreground">{sym1}</span>
                     </td>
                     {/* Claimed profiles read as names; everyone else keeps the
                         truncated address. Both unknown-yet and confirmed-
                         unclaimed fall through to the address, so the column
                         never flashes a loading state between 10s polls. */}
-                    <td className="px-2 py-0 whitespace-nowrap">
+                    <td className="hidden px-2 py-0 whitespace-nowrap md:table-cell">
                       {trader ? (
                         <Link
                           href={explorerAddressUrl(trader)}
@@ -421,7 +427,7 @@ export function LiveFeedClient() {
                         <Dash />
                       )}
                     </td>
-                    <td className="px-2 py-0 text-right whitespace-nowrap">
+                    <td className="hidden px-2 py-0 text-right whitespace-nowrap md:table-cell">
                       <div className="inline-flex items-center gap-0.5 justify-end">
                         {txUrl ? (
                           <a
