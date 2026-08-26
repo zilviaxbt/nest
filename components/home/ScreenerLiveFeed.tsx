@@ -29,7 +29,9 @@ export function ScreenerLiveFeed() {
         label: "trades feed",
       }}
     >
-      <LiveFeedWidget viewport={{ rows: 10, buffer: 30 }} />
+      {/* 7 visible (owner ruling 2026-08-26, was 10) — the 30-deep scroll
+          buffer stays. */}
+      <LiveFeedWidget viewport={{ rows: 7, buffer: 30 }} />
     </WidgetFrame>
   );
 }

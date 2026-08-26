@@ -73,7 +73,8 @@ export function useHottestFanPairs(): { pairs: FanPair[]; loading: boolean } {
       const baseId = (reversed ? p.token1_asset_id : p.token0_asset_id)?.toLowerCase();
       const key = baseId || p.pool_name.toLowerCase();
       if (!byBase.has(key)) byBase.set(key, p);
-      if (byBase.size >= 12) break;
+      // 14 covers the fan's widest hand (6 per side + focus) with a spare.
+      if (byBase.size >= 14) break;
     }
     return [...byBase.values()];
   }, [pools]);

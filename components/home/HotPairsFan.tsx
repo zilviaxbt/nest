@@ -102,9 +102,11 @@ const COMPACT: FanGeom = { cardW: 150, cardH: 254, pitch: 62, lift: 14, topPad: 
 const compactCount = (n: number) =>
   new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 
-/** Side cards that fit each side of center at a given stage width. */
+/** Side cards that fit each side of center at a given stage width. Cap
+ * raised 5 → 6 (owner ruling 2026-08-26: one more card each end — wide
+ * stages left dead space at the wings). */
 function sideCountFor(width: number, g: FanGeom): number {
-  return Math.max(1, Math.min(5, Math.floor((width - g.cardW) / (2 * g.pitch))));
+  return Math.max(1, Math.min(6, Math.floor((width - g.cardW) / (2 * g.pitch))));
 }
 
 /** Natural stage height for a geometry at a given width. */
