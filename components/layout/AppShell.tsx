@@ -7,18 +7,15 @@ import { MobileNavDrawer, MobileTabBar, Sidebar } from "@/components/layout/Side
 import { Header } from "@/components/layout/Header";
 import { TrendingBanner } from "@/components/layout/TrendingBanner";
 import { Toaster } from "@/components/ui/Toaster";
-import { isTapeRoute } from "@/lib/nav-zones";
 
 /**
  * Product chrome for all dApp routes (docs/AURORA.md → "Navigation shell"):
  * zoned sidebar (≥md), the Tape, header, and the <sm bottom tab bar. The
  * marketing landing at `/` renders children full-bleed with no shell.
  *
- * Tape scoping (Wave 5, deferred Wave-1 finding): the Tape rides the h-8
- * rail ABOVE the header on MARKETS + INTEL routes only — the DESK and the
- * EARN/SYSTEM surfaces stay calm. Route → zone comes from lib/nav-zones,
- * the same registry the Sidebar and Command Palette read. (The Tape also
- * hides itself on mobile portrait via CSS.)
+ * The Tape rides the h-8 rail ABOVE the header on EVERY app page (owner
+ * ruling 2026-08-26, retiring the Wave-5 MARKETS+INTEL scoping). It still
+ * hides itself on mobile portrait via CSS.
  */
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -35,7 +32,9 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
       <Sidebar />
       <div className="ml-0 md:ml-[var(--app-sidebar-width,3rem)] flex min-h-screen flex-col transition-[margin] duration-200 ease-in-out">
-        {isTapeRoute(pathname) ? <TrendingBanner /> : null}
+        {/* Owner ruling 2026-08-26: the Tape rides every app page — the old
+            MARKETS+INTEL scoping is retired (isTapeRoute went with it). */}
+        <TrendingBanner />
         <Header />
         {/* Bottom padding <sm clears the fixed tab bar + device safe area. */}
         {/* Bar covers <md (the sidebar's hidden range) — no nav dead zone. */}

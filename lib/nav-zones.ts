@@ -182,12 +182,5 @@ export function crumbForPathname(
   return route ? { zone: ZONE_TITLES[route.zone], label: route.label } : null;
 }
 
-/**
- * Tape scoping (deferred Wave-1 finding, owned by Wave 5): the Tape renders
- * on MARKETS + INTEL routes only — hidden on the DESK, on EARN/SYSTEM
- * surfaces, and everywhere unclassified.
- */
-export function isTapeRoute(pathname: string | null | undefined): boolean {
-  const zone = zoneForPathname(pathname);
-  return zone === "markets" || zone === "intel";
-}
+// Tape scoping retired 2026-08-26 (owner ruling: the Tape rides every app
+// page) — isTapeRoute and the MARKETS+INTEL gate went with it.
