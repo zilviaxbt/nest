@@ -68,7 +68,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       },
       insertMany: async (ss) => sync.swaps.insertMany(ss),
       recentByPair: async (p, limit) => sync.swaps.recentByPair(p, limit),
-      recent: async (limit, sinceTs) => sync.swaps.recent(limit, sinceTs),
+      recent: async (limit, sinceTs, minUsd) => sync.swaps.recent(limit, sinceTs, minUsd),
       recentByWallet: async (w, limit) => sync.swaps.recentByWallet(w, limit),
       listByBlockRange: async (from, to) => sync.swaps.listByBlockRange(from, to),
       candles: async (p, i, from, to) => sync.swaps.candles(p, i, from, to),

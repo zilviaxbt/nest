@@ -376,7 +376,12 @@ export class ApiServer implements ILifecycle {
           Number.isFinite(sinceHoursRaw) && sinceHoursRaw > 0
             ? Math.floor(Date.now() / 1000) - Math.floor(sinceHoursRaw * 3600)
             : undefined;
-        res.json(await this.analytics.recentTrades(limit, sinceTs));
+        // Dust floor for the Live Feed. Filtered in SQL so `limit` still yields
+        // `limit` rows above the floor rather than however many survive.
+        const minUsdRaw = Number.parseFloat(String(req.query.minUsd ?? ""));
+        const minUsd =
+          Number.isFinite(minUsdRaw) && minUsdRaw > 0 ? minUsdRaw : undefined;
+        res.json(await this.analytics.recentTrades(limit, sinceTs, minUsd));
       }),
     );
 

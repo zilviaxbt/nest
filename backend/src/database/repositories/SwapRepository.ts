@@ -67,8 +67,11 @@ export class SwapRepository {
   private readonly lastPriceStmt: Statement;
   private readonly hourlyStmt: Statement;
   private readonly insertManyTx: (swaps: Swap[]) => string[];
+  /** Kept for the rare query built at call time — see recent()'s minUsd path. */
+  private readonly db: SqliteDatabase;
 
   constructor(db: SqliteDatabase) {
+    this.db = db;
     this.insertStmt = db.prepare(`
       INSERT OR IGNORE INTO swaps
         (id, pair, block, ts, tx_hash, log_index, sender, recipient,
@@ -308,7 +311,22 @@ export class SwapRepository {
     return (this.recentByPairStmt.all(pair.toLowerCase(), limit) as SwapRow[]).map(toSwap);
   }
 
-  public recent(limit: number, sinceTs?: number): Swap[] {
+  /**
+   * `minUsd` filters dust in SQL for the same reason the Postgres path does —
+   * the Live Feed fetches exactly what it renders. Built ad hoc rather than as
+   * a prepared statement: this is the rollback path, not the hot path, and four
+   * floor values times two window shapes is not worth eight cached statements.
+   */
+  public recent(limit: number, sinceTs?: number, minUsd?: number): Swap[] {
+    if (minUsd != null && minUsd > 0) {
+      const where = sinceTs != null ? "WHERE ts >= ? AND amount_usd >= ?" : "WHERE amount_usd >= ?";
+      const params = sinceTs != null ? [sinceTs, minUsd, limit] : [minUsd, limit];
+      return (
+        this.db
+          .prepare(`SELECT * FROM swaps ${where} ORDER BY ts DESC, log_index DESC LIMIT ?`)
+          .all(...params) as SwapRow[]
+      ).map(toSwap);
+    }
     if (sinceTs != null) {
       return (this.recentSinceStmt.all(sinceTs, limit) as SwapRow[]).map(toSwap);
     }

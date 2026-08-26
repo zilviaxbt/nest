@@ -534,11 +534,12 @@ export class NestIndexer implements IndexerPort {
     return (data ?? []).map((t) => this.mapTrade(t));
   }
 
-  async fetchRecentTrades(limit = 50, sinceHours?: number): Promise<Trade[]> {
+  async fetchRecentTrades(limit = 50, sinceHours?: number, minUsd?: number): Promise<Trade[]> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (sinceHours != null && sinceHours > 0) {
       params.set("sinceHours", String(sinceHours));
     }
+    if (minUsd != null && minUsd > 0) params.set("minUsd", String(minUsd));
     const data = await this.getJson<NestTrade[]>(`/trades?${params}`, { noStore: true });
     return (data ?? []).map((t) => this.mapTrade(t));
   }

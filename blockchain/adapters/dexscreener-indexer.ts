@@ -641,7 +641,7 @@ export class DexScreenerIndexer implements IndexerPort {
     });
   }
 
-  async fetchRecentTrades(limit = 50, _sinceHours?: number): Promise<Trade[]> {
+  async fetchRecentTrades(limit = 50, _sinceHours?: number, _minUsd?: number): Promise<Trade[]> {
     // Keep this light — polling /api/live-trades must not fan out to many
     // upstream APIs (that was rate-limiting DexScreener and causing pair 404s).
     const capped = Math.min(Math.max(limit, 1), 50);

@@ -594,17 +594,29 @@ class PgSwapRepository {
     );
     return rows.map(toSwap);
   }
-  async recent(limit: number, sinceTs?: number): Promise<Swap[]> {
+  /**
+   * `minUsd` filters dust HERE rather than in the browser, because the Live
+   * Feed asks for exactly as many rows as it renders — filtering afterwards
+   * would just render fewer. At a $1,000 floor only ~4% of swaps qualify, so a
+   * client-side filter would leave a handful of rows in a hundred-row table.
+   * Ordering stays on idx_swaps_ts; the floor is a filter over that scan.
+   */
+  async recent(limit: number, sinceTs?: number, minUsd?: number): Promise<Swap[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
     if (sinceTs != null) {
-      const { rows } = await this.exec.query<SwapRow>(
-        `SELECT * FROM swaps WHERE ts >= $1 ORDER BY ts DESC, log_index DESC LIMIT $2`,
-        [sinceTs, limit],
-      );
-      return rows.map(toSwap);
+      params.push(sinceTs);
+      where.push(`ts >= $${params.length}`);
     }
+    if (minUsd != null && minUsd > 0) {
+      params.push(minUsd);
+      where.push(`amount_usd >= $${params.length}`);
+    }
+    params.push(limit);
     const { rows } = await this.exec.query<SwapRow>(
-      `SELECT * FROM swaps ORDER BY ts DESC, log_index DESC LIMIT $1`,
-      [limit],
+      `SELECT * FROM swaps${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ` +
+        `ORDER BY ts DESC, log_index DESC LIMIT $${params.length}`,
+      params,
     );
     return rows.map(toSwap);
   }

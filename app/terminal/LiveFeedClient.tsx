@@ -20,7 +20,7 @@ import { useTokenImages } from "@/lib/token-image-cache";
 import { isPoolTrending, isTokenNameTrending } from "@/lib/trending";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { dedupeTrades, traderWallet, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
-import { flowFetchLimit } from "@/lib/live-feed-flow";
+import { DEFAULT_MIN_USD, MIN_USD_STEPS, flowFetchLimit } from "@/lib/live-feed-flow";
 import { usePoll } from "@/lib/hooks/usePoll";
 import {
   EM_DASH,
@@ -123,6 +123,8 @@ export function LiveFeedClient() {
 
   // Community filter: only swaps whose wallet has claimed a /social profile.
   const [claimedOnly, setClaimedOnly] = useState(false);
+  // Dust floor, sent to the API rather than applied here — see the control.
+  const [minUsd, setMinUsd] = useState<number>(DEFAULT_MIN_USD);
   // Profiles resolve over the WHOLE fetched window, not the table slice, so
   // filtering can reach past the newest TABLE_LIMIT rows.
   const {
@@ -144,7 +146,9 @@ export function LiveFeedClient() {
       // Fetch just enough for the table plus the selected flow window instead
       // of a fixed 5,000-row multi-MB payload every poll.
       const limit = flowFetchLimit(flowWindowMs);
-      const res = await fetch(`/api/live-trades?limit=${limit}&sinceHours=24`);
+      const res = await fetch(
+        `/api/live-trades?limit=${limit}&sinceHours=24${minUsd > 0 ? `&minUsd=${minUsd}` : ""}`,
+      );
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
@@ -176,7 +180,7 @@ export function LiveFeedClient() {
       }
     } catch { /* ignore */ }
     setLoading(false);
-  }, [flowWindowMs]);
+  }, [flowWindowMs, minUsd]);
 
   // Fetch on mount and whenever the flow window resizes the fetch; the poll
   // below owns the steady-state cadence.
@@ -220,6 +224,30 @@ export function LiveFeedClient() {
               paused
             </span>
           )}
+          {/* Dust floor (owner ruling 2026-08-26). Applied server-side, so the
+              table still fills: at $1,000 only ~4% of swaps qualify and a
+              client-side filter would leave a handful of rows. That also means
+              the flow bar above reflects the same floor — if you are hiding
+              dust from the table, you are hiding it from the flow stats too. */}
+          <div className="inline-flex h-8 shrink-0 items-center overflow-hidden rounded border border-border">
+            <span className="terminal-title px-2 text-[10px] text-muted-foreground">Min</span>
+            {MIN_USD_STEPS.map((step) => (
+              <button
+                key={step}
+                type="button"
+                onClick={() => setMinUsd(step)}
+                aria-pressed={minUsd === step}
+                title={`Hide trades under $${step.toLocaleString()}`}
+                className={`num h-full border-l border-border px-2 text-[12px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 ${
+                  minUsd === step
+                    ? "bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:bg-secondary hover:text-foreground"
+                }`}
+              >
+                ${step >= 1000 ? `${step / 1000}k` : step}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             onClick={() => setClaimedOnly((v) => !v)}
