@@ -25,6 +25,9 @@ export interface NavItem {
   icon: string;
   /** Extra fuzzy fodder for the palette jump list (aliases, old names). */
   keywords: string;
+  /** Header-breadcrumb label when it should read longer than the sidebar row
+   * (owner ruling 2026-08-26: sidebar "Alerts", crumb "Alerts & Notifications"). */
+  crumbLabel?: string;
 }
 
 export interface NavZone {
@@ -60,7 +63,7 @@ export const NAV_ZONES: readonly NavZone[] = [
       { href: "/multichart", label: "Multi Charts", icon: "chart", keywords: "multichart charts grid compare" },
       { href: "/watchlist", label: "Favorites", icon: "star", keywords: "watchlist favorites starred saved" },
       { href: "/wallet", label: "Nestfolio", icon: "wallet", keywords: "wallet portfolio holdings balances nestfolio" },
-      { href: "/notifications", label: "Alerts", icon: "bell", keywords: "alerts notifications inbox bell" },
+      { href: "/notifications", label: "Alerts", crumbLabel: "Alerts & Notifications", icon: "bell", keywords: "alerts notifications inbox bell" },
       { href: "/social", label: "Social", icon: "social", keywords: "social friends guilds chat profiles" },
     ],
   },
@@ -130,7 +133,9 @@ interface ZonedRoute {
 
 const ALL_ROUTES: readonly ZonedRoute[] = [
   ...[...NAV_ZONES, SYSTEM_ZONE].flatMap((zone) =>
-    zone.items.map((item) => ({ href: item.href, label: item.label, zone: zone.id })),
+    // The crumb consumer reads these labels; the sidebar reads NAV_ZONES
+    // directly, so crumbLabel diverges only the header.
+    zone.items.map((item) => ({ href: item.href, label: item.crumbLabel ?? item.label, zone: zone.id })),
   ),
   ...EXTRA_ROUTES,
 ];
