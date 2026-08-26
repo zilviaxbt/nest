@@ -7,6 +7,7 @@ import { resolveNftUris } from "../services/ExplorerService";
 import {
   decodeDataJsonUri,
   extractImageUrl,
+  imageFromRawTokenUri,
   NFT_IMAGE_FETCH_TIMEOUT_MS,
   NFT_IMAGE_RETRY_SEC,
   NFT_METADATA_JSON_MAX_BYTES,
@@ -107,6 +108,11 @@ export class NftImageJob implements ILifecycle {
             );
             const raw = ERC721.decodeFunctionResult("tokenURI", res)[0] as string;
             ({ tokenUri, imageUrl: directImage } = resolveNftUris(String(raw)));
+            // Fully on-chain metadata blows the 2KB URI cap; the image inside
+            // is still recoverable locally (and stays bounded by safeImageUrl).
+            if (tokenUri === null && directImage === null) {
+              directImage = imageFromRawTokenUri(String(raw));
+            }
           } catch {
             // fail-soft: the setMetadata below stamps the attempt either way.
           }

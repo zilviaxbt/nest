@@ -34,6 +34,7 @@ import {
   META_NFT_SALES_TOTAL,
 } from "../nft/NftStatsJob";
 import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
+import { imageFromRawTokenUri } from "../nft/nftImage";
 import type { PriceService } from "../pricing";
 import { resolveTokenLogoUri } from "../utils/logoUri";
 import { BundlingAnalyzer } from "./BundlingAnalyzer";
@@ -1311,6 +1312,11 @@ export class ExplorerService {
           );
           const raw = ERC721.decodeFunctionResult("tokenURI", res)[0] as string;
           ({ tokenUri, imageUrl } = resolveNftUris(String(raw)));
+          // Fully on-chain metadata blows the 2KB URI cap; the image inside
+          // is still recoverable locally (bounded by safeImageUrl).
+          if (tokenUri === null && imageUrl === null) {
+            imageUrl = imageFromRawTokenUri(String(raw));
+          }
         } catch {
           // fail-soft: stamp the attempt below so this token is not re-called
           // on every page view; it retries after NFT_METADATA_RETRY_SEC.
@@ -1368,7 +1374,12 @@ export class ExplorerService {
             ERC1155.encodeFunctionData("uri", [BigInt(t.tokenId)]),
           );
           const raw = ERC1155.decodeFunctionResult("uri", res)[0] as string;
-          ({ tokenUri, imageUrl } = resolveNftUris(substitute1155Id(String(raw), t.tokenId)));
+          const substituted = substitute1155Id(String(raw), t.tokenId);
+          ({ tokenUri, imageUrl } = resolveNftUris(substituted));
+          // Same oversize on-chain data-JSON salvage as the ERC-721 path.
+          if (tokenUri === null && imageUrl === null) {
+            imageUrl = imageFromRawTokenUri(substituted);
+          }
         } catch {
           // fail-soft: stamp the attempt below so this token is not re-called
           // on every page view; it retries after NFT_METADATA_RETRY_SEC.

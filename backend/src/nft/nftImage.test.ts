@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   decodeDataJsonUri,
   extractImageUrl,
+  imageFromRawTokenUri,
   NFT_DATA_IMAGE_MAX_CHARS,
   safeImageUrl,
 } from "./nftImage";
@@ -86,5 +87,29 @@ describe("decodeDataJsonUri — on-chain metadata without a network hop", () => 
     expect(decodeDataJsonUri("data:text/plain,hello")).toBeNull();
     expect(decodeDataJsonUri("data:application/json;base64,%%%%")).toBeNull();
     expect(decodeDataJsonUri("https://x/meta.json")).toBeNull();
+  });
+});
+
+describe("imageFromRawTokenUri — salvage over the 2KB never-persist cap", () => {
+  it("recovers the bounded image from an oversize on-chain data-JSON URI", () => {
+    // Pad the doc past resolveNftUris' 2,048-char drop threshold, the shape
+    // fully-on-chain collections (StonkBrokers et al.) actually return.
+    const svg = `data:image/svg+xml;base64,${Buffer.from("<svg/>").toString("base64")}`;
+    const doc = { name: "x", description: "y".repeat(2_500), image: svg };
+    const raw = `data:application/json;base64,${Buffer.from(JSON.stringify(doc)).toString("base64")}`;
+    expect(raw.length).toBeGreaterThan(2_048);
+    expect(imageFromRawTokenUri(raw)).toBe(svg);
+  });
+
+  it("an oversize doc whose image busts the data:image cap still yields null", () => {
+    const fat = `data:image/svg+xml;base64,${"A".repeat(NFT_DATA_IMAGE_MAX_CHARS)}`;
+    const raw = `data:application/json;base64,${Buffer.from(
+      JSON.stringify({ image: fat }),
+    ).toString("base64")}`;
+    expect(imageFromRawTokenUri(raw)).toBeNull();
+  });
+
+  it("non-data-JSON raws yield null", () => {
+    expect(imageFromRawTokenUri(`https://x/${"a".repeat(3_000)}`)).toBeNull();
   });
 });

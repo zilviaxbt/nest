@@ -70,6 +70,18 @@ export function extractImageUrl(metadata: unknown): string | null {
 }
 
 /**
+ * Salvage the image from a RAW tokenURI that resolveNftUris dropped for
+ * length: fully on-chain collections return multi-KB data:application/json
+ * URIs (metadata + SVG in one blob), which the 2KB never-persist-giant-URIs
+ * rule rejects wholesale. Decoding locally keeps that rule intact — only the
+ * sanitized, safeImageUrl-bounded image survives, never the URI itself.
+ */
+export function imageFromRawTokenUri(raw: string): string | null {
+  const doc = decodeDataJsonUri(raw);
+  return doc === null ? null : extractImageUrl(doc);
+}
+
+/**
  * Decode an on-chain data:application/json tokenURI locally (no network).
  * Returns the parsed document, or null when the URI is not a data-JSON or
  * fails to decode/parse within the size cap.
