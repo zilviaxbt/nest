@@ -470,3 +470,33 @@ ALTER TABLE nft_collections ADD COLUMN IF NOT EXISTS cover_image TEXT;
 CREATE INDEX IF NOT EXISTS idx_nft_tokens_image_pending
   ON nft_tokens(image_checked_ts) WHERE token_uri IS NOT NULL AND image_url IS NULL;
 
+
+-- Block ranges the explorer's live tail skipped over (CoreIndexer's
+-- fast-forward safety valve, planLiveWindow) awaiting replay by
+-- ExplorerGapHealer. The DEX side has had ingest_gaps since its own
+-- skip-ahead shipped; the explorer had NO such record until 2026-08-26,
+-- when a 20,109-block fast-forward left a silent hole in explorer history
+-- (owner ruling: "we should never have gaps — that defeats the whole point
+-- of our product"). Recorded BEFORE the watermark rewrite so a crash
+-- between the two re-records rather than loses the range; rows are deleted
+-- once healed. Chunked progress raises from_block, so the row is re-keyed
+-- as it drains.
+CREATE TABLE IF NOT EXISTS explorer_gaps (
+  from_block  BIGINT NOT NULL,
+  to_block    BIGINT NOT NULL,
+  created_ts  BIGINT NOT NULL,
+  PRIMARY KEY (from_block, to_block)
+);
+
+-- Autovacuum throttle on the giants (2026-08-26 incident): with the cluster's
+-- autovacuum_vacuum_cost_limit=2000 (10x stock), a single VACUUM of
+-- token_transfers saturated the SATA disk for 72 minutes and held the explorer
+-- 25k blocks behind the chain — the live tail lost to housekeeping. Per-table
+-- cost_delay=10ms (5x stock) makes these vacuums yield I/O instead: slower to
+-- finish, never a stall. Same doctrine as every gate in this system — the live
+-- tail always wins. Applied on box B 2026-08-26; kept here so a rebuilt box
+-- inherits it. The 0.02 scale factors are the owner's earlier tuning.
+ALTER TABLE token_transfers       SET (autovacuum_vacuum_cost_delay = 10);
+ALTER TABLE logs                  SET (autovacuum_vacuum_cost_delay = 10);
+ALTER TABLE transactions          SET (autovacuum_vacuum_cost_delay = 10);
+ALTER TABLE address_relationships SET (autovacuum_vacuum_cost_delay = 10);

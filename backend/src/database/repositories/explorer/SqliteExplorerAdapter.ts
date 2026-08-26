@@ -279,6 +279,15 @@ export function createSqliteExplorerAdapter(
       forAddress: async (a) => sync.labels.forAddress(a),
       forAddresses: async (addrs) => sync.labels.forAddresses(addrs),
     },
+    // Gap healing is a Postgres-path feature (the rollback SQLite store never
+    // fast-forwards far enough to owe ranges) — a no-op that reports nothing owed.
+    gaps: {
+      record: async () => {},
+      list: async () => [],
+      advance: async () => {},
+      remove: async () => {},
+      summary: async () => ({ ranges: 0, blocks: 0 }),
+    },
     meta: new SqliteExplorerMeta(meta),
     transaction: async <T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> => {
       // Manual BEGIN/COMMIT (not db.transaction, which requires a sync fn). The

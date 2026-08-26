@@ -380,11 +380,31 @@ export class CoreIndexer implements ILifecycle {
       target - last > this.config.maxLagBlocks
     ) {
       const jumpTo = Math.max(last + 1, target - this.config.backfillBlocks);
+      const skippedFrom = last + 1;
+      const skippedTo = jumpTo - 1;
       this.logger.warn("Explorer indexer too far behind head; fast-forwarding watermark", {
         blocksBehind: target - last,
         skipped: jumpTo - (last + 1),
         resumeFrom: jumpTo,
       });
+      // The skipped range is OWED, not lost (owner ruling 2026-08-26 after a
+      // 20,109-block jump left a silent hole: "we should never have gaps").
+      // Recorded BEFORE the watermark rewrite, exactly like the DEX side's
+      // ingest_gaps, so a crash between the two re-records rather than loses
+      // it; ExplorerGapHealer replays it once the tail is calm.
+      if (skippedTo >= skippedFrom) {
+        try {
+          await this.repos.gaps.record(skippedFrom, skippedTo, Math.floor(Date.now() / 1000));
+        } catch (err) {
+          // A failed record must not block the fast-forward — falling further
+          // behind is worse. Loud, because this range is now only in the log.
+          this.logger.error("Failed to record skipped explorer range — GAP NOT TRACKED", {
+            from: skippedFrom,
+            to: skippedTo,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       // 2026-08-12 stale-watermark race: windows in flight across this jump
       // must not chain or write their (now old) end block back over the jumped
       // watermark. Bump the generation (commitWindow refuses stale watermark
@@ -899,6 +919,36 @@ export class CoreIndexer implements ILifecycle {
    * block's data exactly once; false means the block was already indexed and
    * this call only refreshed its rows.
    */
+  /**
+   * Re-ingest a skipped range as history (ExplorerGapHealer's primitive).
+   * Uses the same window pair the history backfill walks with, so it gets the
+   * cheap range-getLogs path — and NEVER advances the live watermark: this is
+   * repair behind the tail, not the tail itself. Returns false when the window
+   * could not be prepared, leaving the range owed for the next attempt.
+   */
+  public async healRange(from: number, to: number): Promise<boolean> {
+    const prepared = await this.prepareWindow(from, to, { advanceLiveWatermark: false });
+    if (!prepared) return false;
+    const result = await this.commitWindow(prepared);
+    // Feed the relationship aggregator exactly the blocks this pass inserted,
+    // as contiguous runs — the same contract the history walk honors, so the
+    // additive graph never double-counts a re-walked block.
+    const hook = this.config.onHistoryRangePersisted;
+    if (hook && result.novel.length) {
+      const runs = contiguousRuns(result.novel);
+      void (async () => {
+        for (const [runFrom, runTo] of runs) await hook(runFrom, runTo);
+      })().catch((err) => {
+        this.logger.warn("Healed range relationship aggregation failed", {
+          from: result.from,
+          to: result.to,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+    return true;
+  }
+
   public async ingestBlock(blockNumber: number): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
     if (!decoded) return false;

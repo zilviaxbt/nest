@@ -24,6 +24,7 @@ import type {
   AddressTouch,
   BlockWindowCounts,
   HolderBalance,
+  IExplorerGapRepository,
   IExplorerMeta,
   IExplorerRepositories,
   Nft1155ApplyResult,
@@ -1463,8 +1464,13 @@ class PgContractCreationRepository {
     return [cc.address, cc.creator, cc.txHash, cc.blockNumber, cc.ts, cc.bytecodeHash, cc.isProxy, cc.implementation];
   }
   public async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM contract_creations`);
-    return rows[0].c;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "contract_creations", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM contract_creations`,
+      );
+      return rows[0].c;
+    });
   }
   public async unresolved(limit: number): Promise<StoredContractCreation[]> {
     const { rows } = await this.exec.query<CcRow>(
@@ -1574,10 +1580,16 @@ class PgRelationshipRepository {
     return rows[0].c;
   }
   public async count(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(
-      `SELECT COUNT(*) AS c FROM address_relationships`,
-    );
-    return rows[0].c;
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    // THE table that proved the rule: 46M rows, and on 2026-08-26 three roles'
+    // abandoned scans stacked on top of an autovacuum and helped hold the
+    // explorer 25k blocks behind the chain.
+    return approxPgCount(this.exec, "address_relationships", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM address_relationships`,
+      );
+      return rows[0].c;
+    });
   }
   public async nextDataBlock(from: number): Promise<number | null> {
     const { rows } = await this.exec.query<{ lo: number | null }>(
@@ -2363,8 +2375,11 @@ class PgNftMarketRepository {
   }
 
   public async saleCount(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM nft_sales`);
-    return Number(rows[0].c);
+    // Estimated: exact COUNT(*) here is a full heap scan — see approxPgCount.
+    return approxPgCount(this.exec, "nft_sales", async () => {
+      const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM nft_sales`);
+      return Number(rows[0].c);
+    });
   }
 }
 
@@ -2393,6 +2408,60 @@ class PgExplorerMeta implements IExplorerMeta {
   }
 }
 
+/**
+ * Ranges the explorer's fast-forward skipped and still owes (see
+ * IExplorerGapRepository). Mirrors the DEX ingest_gaps contract: recording is
+ * idempotent on the (from,to) key so a crash between recording and the
+ * watermark rewrite re-records rather than loses the range, and chunked
+ * healing re-keys the row by raising from_block.
+ */
+class PgExplorerGapRepository implements IExplorerGapRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  public async record(fromBlock: number, toBlock: number, createdTs: number): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO explorer_gaps (from_block, to_block, created_ts)
+       VALUES ($1, $2, $3) ON CONFLICT (from_block, to_block) DO NOTHING`,
+      [fromBlock, toBlock, createdTs],
+    );
+  }
+
+  public async list(): Promise<Array<{ fromBlock: number; toBlock: number; createdTs: number }>> {
+    const { rows } = await this.exec.query<{
+      from_block: string | number;
+      to_block: string | number;
+      created_ts: string | number;
+    }>(`SELECT from_block, to_block, created_ts FROM explorer_gaps ORDER BY from_block ASC`);
+    return rows.map((r) => ({
+      fromBlock: Number(r.from_block),
+      toBlock: Number(r.to_block),
+      createdTs: Number(r.created_ts),
+    }));
+  }
+
+  public async advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void> {
+    await this.exec.query(
+      `UPDATE explorer_gaps SET from_block = $3 WHERE from_block = $1 AND to_block = $2`,
+      [fromBlock, toBlock, newFromBlock],
+    );
+  }
+
+  public async remove(fromBlock: number, toBlock: number): Promise<void> {
+    await this.exec.query(`DELETE FROM explorer_gaps WHERE from_block = $1 AND to_block = $2`, [
+      fromBlock,
+      toBlock,
+    ]);
+  }
+
+  public async summary(): Promise<{ ranges: number; blocks: number }> {
+    const { rows } = await this.exec.query<{ ranges: string | number; blocks: string | number | null }>(
+      `SELECT COUNT(*) AS ranges, COALESCE(SUM(to_block - from_block + 1), 0) AS blocks
+         FROM explorer_gaps`,
+    );
+    return { ranges: Number(rows[0]?.ranges ?? 0), blocks: Number(rows[0]?.blocks ?? 0) };
+  }
+}
+
 /** Build the full explorer repository set bound to one executor (pool or tx client). */
 function buildSet(exec: PgExecutor, batch: Batch): Omit<IExplorerRepositories, "transaction"> {
   return {
@@ -2407,6 +2476,7 @@ function buildSet(exec: PgExecutor, batch: Batch): Omit<IExplorerRepositories, "
     relationships: new PgRelationshipRepository(exec, batch),
     addresses: new PgAddressRepository(exec, batch),
     labels: new PgLabelRepository(exec),
+    gaps: new PgExplorerGapRepository(exec),
     meta: new PgExplorerMeta(exec),
   };
 }

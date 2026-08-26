@@ -523,8 +523,30 @@ export interface IExplorerMeta {
 }
 
 /** The full async explorer repository set + a batched-write transaction seam. */
+/**
+ * Block ranges the explorer's live tail skipped (CoreIndexer's fast-forward
+ * safety valve) and still owes. The DEX side has had this since its own
+ * skip-ahead shipped; the explorer gained it 2026-08-26 after a 20,109-block
+ * fast-forward left a silent hole (owner ruling: never have gaps). Postgres
+ * only — the SQLite adapter no-ops, and its rollback path never fast-forwards
+ * far enough to matter.
+ */
+export interface IExplorerGapRepository {
+  /** Record a skipped range (idempotent on (from_block, to_block)). */
+  record(fromBlock: number, toBlock: number, createdTs: number): Promise<void>;
+  /** All owed ranges, lowest first. */
+  list(): Promise<Array<{ fromBlock: number; toBlock: number; createdTs: number }>>;
+  /** Raise a range's lower bound after a healed chunk (re-keys the row). */
+  advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void>;
+  /** Drop a fully healed range. */
+  remove(fromBlock: number, toBlock: number): Promise<void>;
+  /** Owed ranges and the total blocks they cover — ops surface. */
+  summary(): Promise<{ ranges: number; blocks: number }>;
+}
+
 export interface IExplorerRepositories {
   readonly blocks: IBlockRepository;
+  readonly gaps: IExplorerGapRepository;
   readonly transactions: ITransactionRepository;
   readonly logs: ILogRepository;
   readonly tokenTransfers: ITokenTransferRepository;

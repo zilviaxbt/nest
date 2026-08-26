@@ -25,6 +25,7 @@ import {
 import {
   CoreIndexer,
   META_RECEIPT_BACKFILL_ENABLED,
+  ExplorerGapHealer,
   ReceiptEnricher,
   RelationshipAggregator,
   AddressBackfiller,
@@ -147,6 +148,7 @@ export class Application {
   private readonly coreIndexer: CoreIndexer | undefined;
   private readonly relationshipAggregator: RelationshipAggregator | undefined;
   private readonly receiptEnricher: ReceiptEnricher | undefined;
+  private readonly explorerGapHealer: ExplorerGapHealer | undefined;
   private readonly addressBackfiller: AddressBackfiller | undefined;
   private readonly apiServer: ApiServer;
   private readonly systemProbe: SystemProbe;
@@ -612,6 +614,15 @@ export class Application {
           onHistoryRangePersisted: (from, to) =>
             this.relationshipAggregator!.aggregateRange(from, to),
         },
+        this.logger,
+      );
+      // Heals the ranges the live tail's fast-forward skipped (owner ruling
+      // 2026-08-26: never have gaps). Yields to the tail on the same sticky
+      // hysteresis the DEX replayer uses.
+      this.explorerGapHealer = new ExplorerGapHealer(
+        explorerRepos,
+        this.coreIndexer,
+        this.client,
         this.logger,
       );
       // Backfills gas used / fee / status that the fast log-based path leaves null,
@@ -1115,6 +1126,7 @@ export class Application {
           ...(this.coreIndexer ? [this.coreIndexer] : []),
           ...(this.relationshipAggregator ? [this.relationshipAggregator] : []),
           ...(this.receiptEnricher ? [this.receiptEnricher] : []),
+          ...(this.explorerGapHealer ? [this.explorerGapHealer] : []),
           ...(this.addressBackfiller && this.coreIndexer ? [this.addressBackfiller] : []),
           ...(nftBackfiller ? [nftBackfiller] : []),
           ...(nftSaleNormalizer ? [nftSaleNormalizer] : []),
