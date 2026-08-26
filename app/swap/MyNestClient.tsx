@@ -568,11 +568,14 @@ export function MyNestClient({
           {/* favoritesFirst: First Flight's starred tokens (and any star
               toggled later) lead this board — the onboarding stars literally
               shape My Nest (docs/AURORA.md → First Flight onboarding). */}
+          {/* flush: the frame already paints the card ground — a second one
+              would stack two 75% layers (see PairTable's `flush`). */}
           <PairList
             limit={100}
             showSort
             refreshMs={LIVE_DEX_REFRESH_MS}
             favoritesFirst
+            flush
           />
         </WidgetFrame>
       ),

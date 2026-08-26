@@ -46,6 +46,9 @@ type PairListProps = {
   /** Rendered at the toolbar rail's right end (it carries its own ml-auto) —
    * Live DEX passes its TVL / Vol 24h chips there. */
   toolbarEnd?: ReactNode;
+  /** Table drops its own card ground — for widget frames that already paint
+   * one (see PairTable's `flush`: one ground per surface). */
+  flush?: boolean;
 };
 
 const SORT_OPTIONS: { key: PoolSortBy; label: string }[] = [
@@ -74,6 +77,7 @@ export function PairList({
   refreshMs,
   favoritesFirst = false,
   toolbarEnd,
+  flush = false,
 }: PairListProps) {
   const [pools, setPools] = useState<Pool[]>(externalPools ?? []);
   const [loading, setLoading] = useState(externalPools == null);
@@ -251,6 +255,7 @@ export function PairList({
         compact={compact}
         rollupMode={rollupMode}
         showActions={showActions}
+        flush={flush}
       />
     </div>
   );

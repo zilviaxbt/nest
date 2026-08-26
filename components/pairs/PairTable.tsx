@@ -210,6 +210,14 @@ type PairTableProps = {
    * Ignored when `compact`.
    */
   showActions?: boolean;
+  /**
+   * Drop the table's own card ground and border — for when a parent already
+   * paints one. ONE GROUND PER SURFACE: since every card surface went
+   * translucent (bg-card/75, 2026-08-26), a table painting its own card
+   * inside a widget frame stacked two 75% layers into ~94% and made the Live
+   * DEX widget visibly heavier than its neighbours (owner report).
+   */
+  flush?: boolean;
 };
 
 /** Swap deep link — mirrors DefiClient.swapHref so both tables land alike. */
@@ -709,6 +717,7 @@ export function PairTable({
   compact = false,
   rollupMode = false,
   showActions = false,
+  flush = false,
 }: PairTableProps) {
   const withActions = showActions && !compact;
   const router = useRouter();
@@ -890,7 +899,9 @@ export function PairTable({
     <div
       ref={scrollRef}
       onScroll={syncScrollHint}
-      className="overflow-x-auto rounded border border-border bg-card"
+      className={`overflow-x-auto ${
+        flush ? "" : "rounded border border-border bg-card"
+      }`}
     >
       <table
         className={`pair-table screener-table w-full ${
