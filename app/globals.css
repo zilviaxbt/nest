@@ -997,6 +997,16 @@
     transparent 65%
   );
 }
+/* The tunnel centers on the VISIBLE PAGE, not the monitor (owner catch
+   2026-08-26: the vanishing point read left-of-center because the backdrop
+   ran behind the opaque sidebar). Starting it at the sidebar's edge puts
+   the convergence at the content area's center — and it tracks the
+   sidebar's expanded width live. The sidebar only exists ≥md. */
+@media (min-width: 768px) {
+  .app-backdrop {
+    left: var(--app-sidebar-width, 3rem);
+  }
+}
 
 
 /* Panel chrome — translucent so the grid shows through. */
