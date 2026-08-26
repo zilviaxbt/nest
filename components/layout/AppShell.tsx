@@ -2,6 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
+import { BackdropTunnel } from "@/components/layout/BackdropTunnel";
 import { MobileNavDrawer, MobileTabBar, Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
 import { TrendingBanner } from "@/components/layout/TrendingBanner";
@@ -29,11 +30,8 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <>
-      {/* The two side walls of the backdrop tunnel are real children —
-          ceiling and floor ride the element's own pseudo pair. */}
       <div aria-hidden className="app-backdrop">
-        <i className="app-backdrop-wall-left" />
-        <i className="app-backdrop-wall-right" />
+        <BackdropTunnel />
       </div>
       <Sidebar />
       <div className="ml-0 md:ml-[var(--app-sidebar-width,3rem)] flex min-h-screen flex-col transition-[margin] duration-200 ease-in-out">
