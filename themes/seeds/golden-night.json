@@ -1,6 +1,7 @@
 {
   "id": "golden-night",
   "label": "Golden Night",
+  "retired": true,
   "description": "Neutral black/gray midnight canvas with rich gold accents.",
   "seeds": {
     "bg": "0 0% 4%",

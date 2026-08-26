@@ -1,6 +1,7 @@
 {
   "id": "vault",
   "label": "Vault",
+  "retired": true,
   "description": "Emerald felt with gold-leaf actions, cream ledger text, mint gains, oxblood losses.",
   "seeds": {
     "bg": "168 32% 4.5%",

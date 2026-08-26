@@ -50,20 +50,15 @@ describe("switcher shelves (docs/AURORA.md §5 curation)", () => {
       "Midnight Amber",
       "Flashbang",
     ]);
+    // Owner cull 2026-08-26: neon-orchid, modern-tech, phosphor,
+    // golden-night, outrun, vault and obsidian-2 retired from the deck.
     expect(deck?.themes.map((t) => t.id)).toEqual([
       "midnight-emerald",
-      "neon-orchid",
       "hood-nest",
       "hood-nest-2",
       "verdant",
-      "golden-night",
-      "modern-tech",
-      "phosphor",
       "kingfisher",
-      "outrun",
-      "vault",
       "falcon",
-      "obsidian-2",
     ]);
     for (const s of shelves) {
       expect(s.themes.some((t) => t.retired)).toBe(false);

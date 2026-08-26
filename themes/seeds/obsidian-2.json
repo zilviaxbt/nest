@@ -1,6 +1,7 @@
 {
   "id": "obsidian-2",
   "label": "Obsidian 2",
+  "retired": true,
   "description": "Obsidian's machined grays, lifted a step and struck with signal orange. Owner palette: #FF9800 · #808080 · #464646 · #323232 · #1A1A1A.",
   "seeds": {
     "bg": "0 0% 10%",

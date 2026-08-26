@@ -1,6 +1,7 @@
 {
   "id": "outrun",
   "label": "Outrun",
+  "retired": true,
   "description": "Violet night, hot-pink actions, cyan focus and wireframes, chrome-gold numbers.",
   "seeds": {
     "bg": "260 38% 6.5%",

@@ -1,6 +1,7 @@
 {
   "id": "neon-orchid",
   "label": "Neon Orchid",
+  "retired": true,
   "description": "Deep violet with a vivid magenta/orchid accent.",
   "seeds": {
     "bg": "265 40% 6%",

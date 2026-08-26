@@ -1,6 +1,7 @@
 {
   "id": "modern-tech",
   "label": "Blue Dream",
+  "retired": true,
   "description": "Blue-black canvas with a bright cyan primary and violet accents.",
   "seeds": {
     "bg": "223 22% 6%",

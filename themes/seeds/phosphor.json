@@ -1,6 +1,7 @@
 {
   "id": "phosphor",
   "label": "Phosphor",
+  "retired": true,
   "description": "Pure-black CRT with classic green-phosphor text.",
   "seeds": {
     "bg": "120 25% 2%",

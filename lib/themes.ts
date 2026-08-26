@@ -55,6 +55,7 @@ export const THEMES: Theme[] = [
     id: "neon-orchid",
     label: "Neon Orchid",
     description: "Deep violet with a vivid magenta/orchid accent.",
+    retired: true,
     swatch: { bg: "#0e0915", accent: "#ef4def" },
   },
   {
@@ -79,18 +80,21 @@ export const THEMES: Theme[] = [
     id: "golden-night",
     label: "Golden Night",
     description: "Neutral black/gray midnight canvas with rich gold accents.",
+    retired: true,
     swatch: { bg: "#0a0a0a", accent: "#f0b319" },
   },
   {
     id: "modern-tech",
     label: "Blue Dream",
     description: "Blue-black canvas with a bright cyan primary and violet accents.",
+    retired: true,
     swatch: { bg: "#0c0e13", accent: "#00e5ff" },
   },
   {
     id: "phosphor",
     label: "Phosphor",
     description: "Pure-black CRT with classic green-phosphor text.",
+    retired: true,
     swatch: { bg: "#040604", accent: "#1aff1a" },
   },
   {
@@ -110,12 +114,14 @@ export const THEMES: Theme[] = [
     id: "outrun",
     label: "Outrun",
     description: "Violet night, hot-pink actions, cyan focus and wireframes, chrome-gold numbers.",
+    retired: true,
     swatch: { bg: "#0e0a17", accent: "#fc36a6" },
   },
   {
     id: "vault",
     label: "Vault",
     description: "Emerald felt with gold-leaf actions, cream ledger text, mint gains, oxblood losses.",
+    retired: true,
     swatch: { bg: "#080f0e", accent: "#f3b720" },
   },
   {
@@ -141,6 +147,7 @@ export const THEMES: Theme[] = [
     id: "obsidian-2",
     label: "Obsidian 2",
     description: "Obsidian's machined grays, lifted a step and struck with signal orange. Owner palette: #FF9800 · #808080 · #464646 · #323232 · #1A1A1A.",
+    retired: true,
     swatch: { bg: "#1a1a1a", accent: "#ff9900" },
   },
   {
