@@ -24,6 +24,10 @@ jobs:
       # seed⇄CSS drift check + the five lint greps. Zero-dep node scripts.
       - run: node scripts/generate-theme.mjs --check
       - run: node scripts/aurora-lint.mjs
+      # The droplet build configs are SOURCED by the shell before `next build`:
+      # an unquoted spaced value runs as a command and a secret here would ship
+      # inside client JS. Both are CI failures now, not deploy-time surprises.
+      - run: node scripts/check-build-config.mjs
       # Commands invoked directly rather than via package.json scripts so this
       # workflow, not the dev scripts, owns the gate flags (--max-warnings=0).
       - run: npx tsc --noEmit
