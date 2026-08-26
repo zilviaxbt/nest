@@ -11,7 +11,8 @@
  * rank ahead of the volume fillers in the hero fan.
  */
 
-import { useEffect, useState, useMemo } from "react";
+import { useState, useMemo } from "react";
+import { usePoll } from "@/lib/hooks/usePoll";
 import Link from "next/link";
 import { encodePoolNameForUrl } from "@/lib/utils";
 import { toFiniteNumber } from "@/lib/format";
@@ -43,8 +44,12 @@ import { SwapPanelFallback } from "@/components/home/ScreenerSectionFallbacks";
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
 
-/** How many cards each fan is fed — sideCount caps what's shown per width. */
+/** How many cards the hero fan is fed — sideCount caps what's shown per width. */
 const FAN_SIZE = FAN_CARD_COUNT;
+
+/** Cards per category mini-grid (owner ruling 2026-08-26: sixteen — two
+ * guaranteed rows of eight). */
+const GRID_SIZE = 16;
 
 /* ─── Helpers now live in components/home/pool-fan (shared with the MyNest
    fan widget) — this file keeps only its page chrome. ─── */
@@ -162,27 +167,80 @@ function MiniGridSkeleton() {
   );
 }
 
+/* ─── One category section — header + skeleton/grid/quiet-empty. Always
+   mounted: sections used to unmount when their feed came back empty, which
+   read as a missing feature rather than a data blip. ─── */
+function CategoryGrid({
+  icon,
+  title,
+  note,
+  viewAllHref,
+  loading,
+  pairs,
+  ariaLabel,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  note?: string;
+  viewAllHref?: string;
+  loading: boolean;
+  pairs: FanPair[];
+  ariaLabel: string;
+}) {
+  return (
+    <section className="min-w-0">
+      <SectionHeader icon={icon} title={title} note={note} viewAllHref={viewAllHref} />
+      {loading ? (
+        <MiniGridSkeleton />
+      ) : (
+        <MiniCardGrid
+          pairs={pairs}
+          rows={2}
+          ariaLabel={ariaLabel}
+          emptyState={
+            <div className="rounded-lg border border-border bg-card px-4 py-6 text-center">
+              <p className="text-[11px] text-muted-foreground">
+                Feed is quiet — it retries automatically.
+              </p>
+            </div>
+          }
+        />
+      )}
+    </section>
+  );
+}
+
 /* ─── Main Client Component ─── */
 export default function TrendingClient() {
   const { pools, loading } = usePoolsData(100);
   const [launches, setLaunches] = useState<Launch[]>([]);
   const [launchesLoading, setLaunchesLoading] = useState(true);
+  // Polls with keep-last-good: a one-shot fetch here is how Big Movers
+  // silently vanished (owner report 2026-08-26) — one 429 blanked the
+  // section for the life of the page.
   const { allTokens: movers, loading: moversLoading } = useTokenChanges({
     limit: 60,
+    pollMs: 45_000,
   });
 
-  useEffect(() => {
-    fetch("/api/launches")
-      .then(async (r) => {
-        if (!r.ok) return [];
+  // Same failure rule as /launchpads' poller: errors and transient empties
+  // keep the last good list — a blip must never blank a populated section.
+  usePoll(
+    async () => {
+      try {
+        const r = await fetch("/api/launches");
+        if (!r.ok) return;
         const data = await r.json();
-        if (Array.isArray(data)) return data;
-        return (data.launches ?? []) as Launch[];
-      })
-      .then((list) => setLaunches(list))
-      .catch(() => setLaunches([]))
-      .finally(() => setLaunchesLoading(false));
-  }, []);
+        const list = (Array.isArray(data) ? data : (data.launches ?? [])) as Launch[];
+        setLaunches((prev) => (list.length === 0 && prev.length > 0 ? prev : list));
+      } catch {
+        /* keep the last good list */
+      } finally {
+        setLaunchesLoading(false);
+      }
+    },
+    { intervalMs: 45_000 },
+  );
 
   /* Map curated trending tokens → pool/asset data */
   const matchMap = useMemo(() => {
@@ -237,7 +295,7 @@ export default function TrendingClient() {
       .sort(
         (a, b) => (toFiniteNumber(b.tvl_usd) ?? 0) - (toFiniteNumber(a.tvl_usd) ?? 0)
       )
-      .slice(0, FAN_SIZE);
+      .slice(0, GRID_SIZE);
   }, [pools]);
 
   /* Collect asset IDs needing images/changes (curated + filler + liquidity) */
@@ -281,7 +339,7 @@ export default function TrendingClient() {
       [...launches]
         .filter((l) => launchCreatedMs(l) > 0)
         .sort((a, b) => launchCreatedMs(b) - launchCreatedMs(a))
-        .slice(0, FAN_SIZE),
+        .slice(0, GRID_SIZE),
     [launches]
   );
 
@@ -315,7 +373,7 @@ export default function TrendingClient() {
   const graduatingFan = useMemo<FanPair[]>(
     () =>
       hotLaunches
-        .slice(0, FAN_SIZE)
+        .slice(0, GRID_SIZE)
         .map((l, i) =>
           launchToFanPair(l, i, launchImages, "graduation", {
             pad: padChipForLaunch(l),
@@ -344,7 +402,7 @@ export default function TrendingClient() {
     () =>
       [...movers]
         .sort((a, b) => Math.abs(b.change24h) - Math.abs(a.change24h))
-        .slice(0, FAN_SIZE)
+        .slice(0, GRID_SIZE)
         .map((m) => ({
           key: m.assetId,
           href: `/pair/${m.poolAddress}`,
@@ -433,89 +491,46 @@ export default function TrendingClient() {
         </div>
       </div>
 
-      {/* ─── Category sections — mini-card grids, two rows each (owner ruling
-          2026-08-26: the fan stays the hero's presentation; the categories
-          speak the home page's mini-card style). Same FanPair arrays as
-          before — only the renderer changed. ─── */}
+      {/* ─── Category sections — mini-card grids, two rows of eight (owner
+          rulings 2026-08-26): Deep Liquidity + Big Movers lead, Graduating
+          Soon + Fresh Launches follow. Every section ALWAYS renders — the
+          old `loading || length > 0` gate is how Big Movers silently
+          vanished after one failed fetch; now the feeds retry and an empty
+          section says so instead of disappearing. ─── */}
       <div className="grid gap-4 xl:grid-cols-2">
-        {(launchesLoading || graduatingFan.length > 0) && (
-          <section className="min-w-0">
-            <SectionHeader
-              icon={GraduationIcon}
-              title="Graduating Soon"
-              note={
-                hotLaunches.length > 0 ? `${hotLaunches.length} active` : undefined
-              }
-              viewAllHref="/launchpads"
-            />
-            {launchesLoading ? (
-              <MiniGridSkeleton />
-            ) : (
-              <MiniCardGrid
-                pairs={graduatingFan}
-                rows={2}
-                ariaLabel="Graduating soon — mini cards"
-              />
-            )}
-          </section>
-        )}
-
-        {(launchesLoading || freshFan.length > 0) && (
-          <section className="min-w-0">
-            <SectionHeader
-              icon={SparkIcon}
-              title="Fresh Launches"
-              viewAllHref="/launchpads"
-            />
-            {launchesLoading ? (
-              <MiniGridSkeleton />
-            ) : (
-              <MiniCardGrid
-                pairs={freshFan}
-                rows={2}
-                ariaLabel="Fresh launches — mini cards"
-              />
-            )}
-          </section>
-        )}
-
-        {(loading || liquidityFan.length > 0) && (
-          <section className="min-w-0">
-            <SectionHeader
-              icon={DropletIcon}
-              title="Deep Liquidity"
-              viewAllHref="/pairs"
-            />
-            {loading ? (
-              <MiniGridSkeleton />
-            ) : (
-              <MiniCardGrid
-                pairs={liquidityFan}
-                rows={2}
-                ariaLabel="Deep liquidity — mini cards"
-              />
-            )}
-          </section>
-        )}
-
-        {(moversLoading || moversFan.length > 0) && (
-          <section className="min-w-0">
-            <SectionHeader
-              icon={MoversIcon}
-              title="Big Movers"
-              viewAllHref="/gainers-losers"
-            />
-            {moversLoading ? (
-              <MiniGridSkeleton />
-            ) : (
-              <MiniCardGrid
-                pairs={moversFan}
-                rows={2}
-                ariaLabel="Big movers — mini cards"
-              />
-            )}
-          </section>
-        )}
+        <CategoryGrid
+          icon={DropletIcon}
+          title="Deep Liquidity"
+          viewAllHref="/pairs"
+          loading={loading}
+          pairs={liquidityFan}
+          ariaLabel="Deep liquidity — mini cards"
+        />
+        <CategoryGrid
+          icon={MoversIcon}
+          title="Big Movers"
+          viewAllHref="/gainers-losers"
+          loading={moversLoading}
+          pairs={moversFan}
+          ariaLabel="Big movers — mini cards"
+        />
+        <CategoryGrid
+          icon={GraduationIcon}
+          title="Graduating Soon"
+          note={hotLaunches.length > 0 ? `${hotLaunches.length} active` : undefined}
+          viewAllHref="/launchpads"
+          loading={launchesLoading}
+          pairs={graduatingFan}
+          ariaLabel="Graduating soon — mini cards"
+        />
+        <CategoryGrid
+          icon={SparkIcon}
+          title="Fresh Launches"
+          viewAllHref="/launchpads"
+          loading={launchesLoading}
+          pairs={freshFan}
+          ariaLabel="Fresh launches — mini cards"
+        />
       </div>
 
       {/* How to get listed info */}
