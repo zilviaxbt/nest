@@ -563,11 +563,16 @@ export function LaunchpadsClient() {
                   live sales by progress
                 </span>
               </div>
+              {/* 24 cards, not the home strip's 12 (owner 2026-08-26: the row
+                  must reach under the swap widget on desktop). Twelve ~118px
+                  cards die out around 1,430px and left the right side of a
+                  1080p+ screen bare; 24 fills any desktop and the overflow
+                  keeps its sideways scroll. */}
               <LaunchCardStrip
                 launches={graduating}
                 images={images}
                 pads={pads}
-                maxCards={12}
+                maxCards={24}
               />
             </section>
           )}
