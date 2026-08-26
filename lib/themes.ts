@@ -188,7 +188,8 @@ export const THEMES: Theme[] = [
 ];
 // @themes:registry:end
 
-export const DEFAULT_THEME_ID = "midnight-amber";
+/** Owner ruling 2026-08-26: Satoshi 2 is the site default (was midnight-amber). */
+export const DEFAULT_THEME_ID = "satoshi-2";
 
 /** localStorage key used to persist the user's theme choice. */
 export const THEME_STORAGE_KEY = "nest-theme";

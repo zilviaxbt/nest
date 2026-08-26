@@ -17,6 +17,7 @@ import {
   type ResponsiveLayouts,
 } from "react-grid-layout/legacy";
 import { Lock, LockOpen, RotateCcw } from "lucide-react";
+import { btnPrimaryOutline } from "@/components/ui/button-recipes";
 import {
   GRID_LOCK_TOGGLE_EVENT,
   GRID_RESET_VIEW_EVENT,
@@ -389,10 +390,14 @@ export function MyNestGrid({
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           {toolbar}
+          {/* Board controls speak the app's ONE button voice — the shared
+              outline recipe every other control uses (Connect, row actions),
+              so a theme's button tokens dress them too (owner call
+              2026-08-26: these read as foreign chips in Satoshi 2). */}
           <button
             type="button"
             onClick={resetView}
-            className="inline-flex h-8 items-center gap-1.5 rounded border border-border bg-secondary/50 px-3 text-[12px] font-semibold text-foreground transition-colors duration-150 hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
+            className={`${btnPrimaryOutline} h-8 gap-1.5 px-3 text-[12px] focus-visible:ring-offset-2 focus-visible:ring-offset-background`}
             title="Reset widgets to their default positions and sizes"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -401,10 +406,9 @@ export function MyNestGrid({
           <button
             type="button"
             onClick={toggleLock}
-            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded border px-3 text-[12px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px ${
-              editing
-                ? "border-primary/50 bg-primary/[0.10] text-primary hover:bg-primary/[0.12]"
-                : "border-border bg-secondary/50 text-foreground hover:bg-secondary"
+            className={`${btnPrimaryOutline} h-8 shrink-0 gap-1.5 px-3 text-[12px] focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
+              // Engaged reads as the hover state made permanent.
+              editing ? "border-primary bg-primary/10 text-primary" : ""
             }`}
             title={editing ? "Lock layout" : "Unlock to rearrange and resize widgets"}
             aria-pressed={editing}

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { copyText } from "@/lib/clipboard";
 import { Check, LayoutGrid, Link2, Plus, X } from "lucide-react";
 import { toast } from "@/components/ui/Toaster";
+import { btnPrimaryOutline } from "@/components/ui/button-recipes";
 import {
   buildWorkspaceShareHash,
   isStarterWorkspace,
@@ -111,10 +112,10 @@ export function WidgetManager({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="true"
         aria-expanded={open}
-        className={`rgl-no-drag inline-flex h-8 items-center gap-1.5 rounded border px-3 text-[12px] font-semibold transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px ${
-          open
-            ? "border-primary/50 bg-primary/[0.06] text-foreground"
-            : "border-border bg-secondary/50 text-foreground hover:bg-secondary"
+        className={`rgl-no-drag ${btnPrimaryOutline} h-8 gap-1.5 px-3 text-[12px] focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
+          // Open reads as the hover state made permanent (MyNestGrid's lock
+          // button pattern) — one button voice across the board chrome.
+          open ? "border-primary bg-primary/10 text-primary" : ""
         }`}
         title="Add or remove dashboard widgets"
       >
