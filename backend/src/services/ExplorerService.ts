@@ -1223,6 +1223,35 @@ export class ExplorerService {
     };
   }
 
+  /**
+   * The collection gallery: id-ordered tokens with images, offset-paged with
+   * the total so the UI can page honestly ("page 3 of 41", a real Next gate).
+   */
+  public async nftMarketTokens(contract: string, limit: number, offset: number) {
+    if (!this.nftMarketEnabled) {
+      return { items: [], total: 0 };
+    }
+    return await this.explorer.nftMarket.tokensPage(contract, limit, offset);
+  }
+
+  /**
+   * The hero ranking: tokens by their highest sale ever, images attached.
+   * Labeled TOP SALES, not rarity — trait metadata is not ingested yet
+   * (nft_tokens.metadata is empty chain-wide as of 2026-08-26), so price is
+   * the only per-token distinction the index can honestly rank by.
+   */
+  public async nftMarketTopSales(contract: string, limit: number) {
+    if (!this.nftMarketEnabled) return { items: [] };
+    const ranked = await this.explorer.nftMarket.topSaleTokens(contract, limit);
+    const images = await this.explorer.nftMarket.imagesFor(
+      contract,
+      ranked.map((r) => r.tokenId),
+    );
+    return {
+      items: ranked.map((r) => ({ ...r, image: images.get(r.tokenId) ?? null })),
+    };
+  }
+
   private nftCollectionSummaryDto(c: StoredNftCollection) {
     return {
       contract: c.contract,

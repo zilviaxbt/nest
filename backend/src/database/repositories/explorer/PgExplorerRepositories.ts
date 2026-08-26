@@ -2292,6 +2292,78 @@ class PgNftMarketRepository {
   }
 
   /** Display images for a page of tokens in one read, keyed by tokenId. */
+  public async tokensPage(
+    contract: string,
+    limit: number,
+    offset: number,
+  ): Promise<{
+    items: Array<{ tokenId: string; imageUrl: string | null; owner: string; lastPriceNative: number | null }>;
+    total: number;
+  }> {
+    const a = contract.toLowerCase();
+    const [{ rows }, { rows: countRows }] = await Promise.all([
+      this.exec.query<{
+        token_id: string;
+        image_url: string | null;
+        owner: string;
+        last_price: number | null;
+      }>(
+        // length-then-value ordering sorts TEXT uint256 ids numerically
+        // (1,2,…,10) without a cast that could throw on a hex-shaped id.
+        `SELECT t.token_id, t.image_url, t.owner,
+                (SELECT s.price_native FROM nft_sales s
+                  WHERE s.contract = t.contract AND s.token_id = t.token_id
+                    AND s.kind = 'sale' AND s.price_native IS NOT NULL
+                  ORDER BY s.ts DESC LIMIT 1) AS last_price
+           FROM nft_tokens t
+          WHERE t.contract = $1
+          ORDER BY length(t.token_id), t.token_id
+          LIMIT $2 OFFSET $3`,
+        [a, limit, offset],
+      ),
+      this.exec.query<{ n: string }>(
+        `SELECT COUNT(*) AS n FROM nft_tokens WHERE contract = $1`,
+        [a],
+      ),
+    ]);
+    return {
+      items: rows.map((r) => ({
+        tokenId: r.token_id,
+        imageUrl: r.image_url,
+        owner: r.owner,
+        lastPriceNative: r.last_price,
+      })),
+      total: Number(countRows[0]?.n ?? 0),
+    };
+  }
+
+  public async topSaleTokens(
+    contract: string,
+    limit: number,
+  ): Promise<Array<{ tokenId: string; topPriceNative: number; saleCount: number; lastTs: number }>> {
+    const { rows } = await this.exec.query<{
+      token_id: string;
+      top_price: number;
+      sale_count: string;
+      last_ts: string;
+    }>(
+      `SELECT token_id, MAX(price_native) AS top_price,
+              COUNT(*) AS sale_count, MAX(ts) AS last_ts
+         FROM nft_sales
+        WHERE contract = $1 AND kind = 'sale' AND price_native IS NOT NULL
+        GROUP BY token_id
+        ORDER BY top_price DESC
+        LIMIT $2`,
+      [contract.toLowerCase(), limit],
+    );
+    return rows.map((r) => ({
+      tokenId: r.token_id,
+      topPriceNative: Number(r.top_price),
+      saleCount: Number(r.sale_count),
+      lastTs: Number(r.last_ts),
+    }));
+  }
+
   public async imagesFor(contract: string, tokenIds: string[]): Promise<Map<string, string>> {
     if (tokenIds.length === 0) return new Map();
     const { rows } = await this.exec.query<{ token_id: string; image_url: string }>(
