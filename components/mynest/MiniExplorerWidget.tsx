@@ -11,19 +11,33 @@
  */
 
 import Link from "next/link";
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
+import { ArrowLeft, ExternalLink, Search } from "lucide-react";
 import { usePoll } from "@/lib/hooks/usePoll";
 import {
   formatNative,
   formatNumber,
+  formatUsd,
+  shortenAddress,
   shortenHash,
   timeAgo,
 } from "@/lib/explorer/format";
-import type { OverviewResponse } from "@/lib/explorer/types";
+import type { AddressDetail, OverviewResponse, Paginated, TxSummary } from "@/lib/explorer/types";
 
 const POLL_MS = 15_000;
 const BLOCK_ROWS = 4;
 const TX_ROWS = 5;
+const LOOKUP_TX_ROWS = 4;
+
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/** A settled address lookup: the overview panel's data, or why there is none. */
+type Lookup =
+  | { state: "loading"; address: string }
+  | { state: "not-found"; address: string }
+  | { state: "error"; address: string }
+  | { state: "ok"; address: string; detail: AddressDetail; txs: TxSummary[] };
 
 /** Epoch ms of the last good overview payload — the frame tick's getter
  * (the LiveActivity / RoostClient fetch-site pattern). */
@@ -49,6 +63,48 @@ function Stat({ label, value }: { label: string; value: string }) {
 export function MiniExplorerWidget() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [failed, setFailed] = useState(false);
+  const [query, setQuery] = useState("");
+  /** Non-null while the widget shows an address overview instead of the feed. */
+  const [lookup, setLookup] = useState<Lookup | null>(null);
+  const [queryHint, setQueryHint] = useState<string | null>(null);
+
+  const runLookup = async (address: string) => {
+    setLookup({ state: "loading", address });
+    try {
+      const [detailRes, txRes] = await Promise.all([
+        fetch(`/api/explorer/addresses/${address}`, { cache: "no-store" }),
+        fetch(`/api/explorer/addresses/${address}/transactions?limit=${LOOKUP_TX_ROWS}`, {
+          cache: "no-store",
+        }),
+      ]);
+      if (detailRes.status === 404) {
+        setLookup({ state: "not-found", address });
+        return;
+      }
+      if (!detailRes.ok) throw new Error(String(detailRes.status));
+      const detail = (await detailRes.json()) as AddressDetail;
+      const txs = txRes.ok ? ((await txRes.json()) as Paginated<TxSummary>).items ?? [] : [];
+      setLookup({ state: "ok", address, detail, txs });
+    } catch {
+      setLookup({ state: "error", address });
+    }
+  };
+
+  const onSearch = (e: FormEvent) => {
+    e.preventDefault();
+    const q = query.trim();
+    setQueryHint(null);
+    if (ADDRESS_RE.test(q)) {
+      void runLookup(q);
+    } else if (TX_HASH_RE.test(q)) {
+      // A tx hash has no mini view — the detail page IS the overview.
+      window.open(`/explorer/tx/${q}`, "_blank", "noopener");
+    } else if (/^\d+$/.test(q) && q.length <= 12) {
+      window.open(`/explorer/block/${q}`, "_blank", "noopener");
+    } else if (q) {
+      setQueryHint("Enter a 0x… address (or a tx hash / block number).");
+    }
+  };
 
   usePoll(
     async () => {
@@ -101,6 +157,121 @@ export function MiniExplorerWidget() {
         />
       </div>
 
+      {/* Search — the full page's search shrunk to one input: an address
+          opens the mini overview below; tx hashes and block numbers go
+          straight to their detail pages (owner ruling 2026-08-26). */}
+      <form onSubmit={onSearch} className="flex shrink-0 items-center gap-1.5 border-b border-border px-2 py-1.5">
+        <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search address / tx / block…"
+          autoComplete="off"
+          spellCheck={false}
+          className="rgl-no-drag num h-6 w-full min-w-0 flex-1 rounded border-0 bg-transparent text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          aria-label="Search the explorer"
+        />
+        {lookup ? (
+          <button
+            type="button"
+            onClick={() => {
+              setLookup(null);
+              setQuery("");
+              setQueryHint(null);
+            }}
+            className="rgl-no-drag flex shrink-0 items-center gap-1 rounded px-1 text-[10px] font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <ArrowLeft className="h-3 w-3" aria-hidden />
+            Back
+          </button>
+        ) : null}
+      </form>
+      {queryHint ? (
+        <p className="shrink-0 border-b border-border px-2.5 py-1 font-mono text-[10px] text-muted-foreground">
+          {queryHint}
+        </p>
+      ) : null}
+
+      {lookup ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-1.5 py-1">
+          {lookup.state === "loading" ? (
+            <div className="flex flex-1 items-center justify-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+              Looking up {shortenAddress(lookup.address, 4)}…
+            </div>
+          ) : lookup.state === "not-found" ? (
+            <div className="flex flex-1 items-center justify-center px-3 text-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+              Address not seen on this chain yet
+            </div>
+          ) : lookup.state === "error" ? (
+            <div className="flex flex-1 items-center justify-center px-3 text-center font-mono text-[11px] uppercase tracking-widest text-muted-foreground">
+              Lookup failed — try again
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-2 px-1 pb-1">
+                <span className="num min-w-0 truncate text-[12px] font-semibold text-foreground">
+                  {lookup.detail.displayName ?? shortenAddress(lookup.address, 8)}
+                </span>
+                {lookup.detail.isContract ? (
+                  <span className="shrink-0 rounded-full border border-border px-1.5 py-px font-mono text-[8px] uppercase tracking-wider text-muted-foreground">
+                    Contract
+                  </span>
+                ) : null}
+              </div>
+              <div className="grid shrink-0 grid-cols-2 gap-x-3 gap-y-1 px-1 pb-1.5">
+                <Stat
+                  label="Balance"
+                  value={`${formatNative(lookup.detail.nativeBalance, lookup.detail.nativeSymbol, 4)}${
+                    lookup.detail.nativeUsd != null ? ` · ${formatUsd(lookup.detail.nativeUsd)}` : ""
+                  }`}
+                />
+                <Stat label="Transactions" value={formatNumber(lookup.detail.transactionCount, 0)} />
+                <Stat
+                  label="Counterparties"
+                  value={formatNumber(lookup.detail.uniqueCounterparties, 0)}
+                />
+                <Stat
+                  label="Last seen"
+                  value={lookup.detail.lastSeenTs != null ? timeAgo(lookup.detail.lastSeenTs) : "—"}
+                />
+              </div>
+              {lookup.txs.length > 0 ? (
+                <>
+                  <p className="terminal-title shrink-0 px-1 pb-0.5">Recent transactions</p>
+                  {lookup.txs.map((t) => (
+                    <div
+                      key={t.hash}
+                      className="flex shrink-0 items-center gap-2 border-b border-border/50 px-1 py-[3px] font-mono text-[11px] last:border-0"
+                    >
+                      <Link
+                        href={`/explorer/tx/${t.hash}`}
+                        className="rgl-no-drag shrink-0 rounded text-foreground transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      >
+                        {shortenHash(t.hash, 5)}
+                      </Link>
+                      <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                        {t.methodName ?? t.category ?? "transfer"}
+                        {t.status === 0 ? " · failed" : ""}
+                      </span>
+                      <span className="shrink-0 text-muted-foreground">{timeAgo(t.ts)}</span>
+                    </div>
+                  ))}
+                </>
+              ) : null}
+              <a
+                href={`/explorer/address/${lookup.address}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rgl-no-drag mx-1 mt-2 inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded border border-btn/50 bg-transparent px-3 text-[11px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                Open in Explorer
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </>
+          )}
+        </div>
+      ) : (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-1.5 py-1">
         <p className="terminal-title shrink-0 px-1 pb-0.5">Latest blocks</p>
         {latestBlocks.slice(0, BLOCK_ROWS).map((b) => (
@@ -145,6 +316,7 @@ export function MiniExplorerWidget() {
           </div>
         ))}
       </div>
+      )}
 
       <div className="flex h-7 shrink-0 items-stretch border-t border-border">
         <Link

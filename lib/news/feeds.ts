@@ -19,6 +19,11 @@ export interface NewsItem {
   type: NewsType;
   /** ISO-8601 timestamp, or null when the feed omits a usable date. */
   publishedAt: string | null;
+  /** Feed-supplied summary/description, plain text, or null. Powers the
+   * in-app preview card (owner ruling 2026-08-26) — never the full article. */
+  summary: string | null;
+  /** Feed-supplied illustration (https only), or null. */
+  image: string | null;
 }
 
 interface FeedSource {
@@ -109,6 +114,46 @@ function isoOrNull(raw: string | null): string | null {
   return Number.isNaN(t) ? null : new Date(t).toISOString();
 }
 
+const SUMMARY_MAX = 320;
+
+/** Plain-text summary out of an item's description/content, or null. */
+function extractSummary(block: string): string | null {
+  const raw =
+    extractTag(block, "description") ??
+    extractTag(block, "content:encoded") ??
+    extractTag(block, "summary") ??
+    extractTag(block, "content");
+  if (!raw) return null;
+  const text = decodeEntities(raw);
+  if (!text) return null;
+  return text.length > SUMMARY_MAX ? `${text.slice(0, SUMMARY_MAX - 1)}…` : text;
+}
+
+/** First https image the item carries (media:content / enclosure / inline
+ * <img>), or null. Feeds are untrusted input: https URLs only, nothing else. */
+function extractImage(block: string): string | null {
+  // Feeds ship description HTML both raw-in-CDATA and entity-encoded; a
+  // shallow entity pass exposes the encoded <img> tags to the same regexes.
+  const unescaped = block
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&");
+  const candidates = [
+    block.match(/<media:content[^>]*url="([^"]+)"/i)?.[1],
+    block.match(/<media:thumbnail[^>]*url="([^"]+)"/i)?.[1],
+    block.match(/<enclosure[^>]*type="image\/[^"]*"[^>]*url="([^"]+)"/i)?.[1],
+    block.match(/<enclosure[^>]*url="([^"]+\.(?:png|jpe?g|gif|webp))"/i)?.[1],
+    unescaped.match(/<img[^>]*src="([^"]+)"/i)?.[1],
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    const url = decodeEntities(c);
+    if (/^https:\/\//i.test(url)) return url;
+  }
+  return null;
+}
+
 function parseFeed(xml: string, src: FeedSource): NewsItem[] {
   // Supports both RSS <item> and Atom <entry> blocks.
   const blocks =
@@ -140,6 +185,8 @@ function parseFeed(xml: string, src: FeedSource): NewsItem[] {
       category: src.category,
       type: src.type,
       publishedAt,
+      summary: extractSummary(block),
+      image: extractImage(block),
     });
   }
   return out;

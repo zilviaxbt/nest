@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink, Newspaper } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, ChevronRight, ExternalLink, Newspaper, X } from "lucide-react";
 import { formatTimeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { WidgetDataAge } from "./WidgetDataAge";
@@ -15,6 +16,9 @@ interface NewsItem {
   category: string;
   type: "news" | "tweet";
   publishedAt: string | null;
+  /** Optional preview-card fields — older cached payloads omit them. */
+  summary?: string | null;
+  image?: string | null;
 }
 
 const ROTATE_MS = 6000;
@@ -56,6 +60,77 @@ export function NewsWidget() {
   const [paused, setPaused] = useState(false);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  /** Preview card (owner rulings 2026-08-26): hovering the headline floats
+   * the story's preview under the strip; a click PINS it (the touch path);
+   * the external tab is always its own deliberate click. Portaled to body —
+   * the grid cell's transform would trap a fixed card (the wash-popover
+   * lesson). */
+  const [preview, setPreview] = useState<NewsItem | null>(null);
+  const [pinned, setPinned] = useState(false);
+  const [previewImgOk, setPreviewImgOk] = useState(true);
+  const [cardPos, setCardPos] = useState<{ top: number; left: number; width: number } | null>(null);
+  const stripRef = useRef<HTMLElement | null>(null);
+  const showTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const placeCard = useCallback(() => {
+    const rect = stripRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = Math.min(480, window.innerWidth - 24);
+    const left = Math.min(Math.max(rect.left, 12), window.innerWidth - width - 12);
+    setCardPos({ top: rect.bottom + 6, left, width });
+  }, []);
+
+  const openPreview = useCallback(
+    (item: NewsItem, pin: boolean) => {
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+      setPreviewImgOk(true);
+      placeCard();
+      setPreview(item);
+      setPinned((p) => pin || p);
+    },
+    [placeCard],
+  );
+
+  const scheduleShow = (item: NewsItem) => {
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    if (showTimer.current) clearTimeout(showTimer.current);
+    // Hover intent: a pointer crossing the strip must not flash the card.
+    showTimer.current = setTimeout(() => openPreview(item, false), 150);
+  };
+
+  const scheduleHide = () => {
+    if (showTimer.current) clearTimeout(showTimer.current);
+    if (pinned) return;
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    // Grace window long enough to travel from headline into the card.
+    hideTimer.current = setTimeout(() => setPreview(null), 250);
+  };
+
+  const closePreview = useCallback(() => {
+    if (showTimer.current) clearTimeout(showTimer.current);
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    setPreview(null);
+    setPinned(false);
+  }, []);
+
+  // A pinned card behaves like a popover: Escape closes, scroll closes (the
+  // anchor moved), and so does any click outside it.
+  useEffect(() => {
+    if (!preview) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closePreview();
+    };
+    const onScroll = () => closePreview();
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [preview, closePreview]);
 
   const load = useCallback(async () => {
     try {
@@ -84,10 +159,10 @@ export function NewsWidget() {
   }, [load]);
 
   useEffect(() => {
-    if (paused || items.length <= 1) return;
+    if (paused || preview != null || items.length <= 1) return;
     const id = setInterval(() => setIdx((i) => (i + 1) % items.length), ROTATE_MS);
     return () => clearInterval(id);
-  }, [paused, items.length]);
+  }, [paused, preview, items.length]);
 
   const go = useCallback(
     (dir: number) =>
@@ -102,6 +177,7 @@ export function NewsWidget() {
 
   return (
     <section
+      ref={stripRef}
       className="flex h-full w-full items-center gap-3 overflow-hidden rounded-lg border border-border bg-card/72 px-3 sm:px-4"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
@@ -129,12 +205,14 @@ export function NewsWidget() {
             <span className="skeleton h-4 w-2/3 rounded" />
           </div>
         ) : current ? (
-          <a
+          <button
             key={current.id + idx}
-            href={current.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="rgl-no-drag animate-news-in group flex min-w-0 items-center gap-2.5"
+            type="button"
+            onClick={() => openPreview(current, true)}
+            onMouseEnter={() => scheduleShow(current)}
+            onMouseLeave={scheduleHide}
+            onFocus={() => openPreview(current, false)}
+            className="rgl-no-drag animate-news-in group flex w-full min-w-0 items-center gap-2.5 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             title={current.title}
           >
             <span
@@ -164,7 +242,7 @@ export function NewsWidget() {
               )}
               <ExternalLink className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-100" />
             </span>
-          </a>
+          </button>
         ) : (
           <span className="text-[12px] text-muted-foreground/60">
             {failed ? "News feed unavailable right now." : "No headlines yet."}
@@ -198,6 +276,93 @@ export function NewsWidget() {
           <ChevronRight className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      {/* Preview card — floats under the strip on hover, pins on click/tap;
+          the external tab is always its own deliberate click. Portaled to
+          body: the grid cell's transform would trap a fixed element. */}
+      {preview && cardPos
+        ? createPortal(
+            <>
+              {pinned ? (
+                <div aria-hidden className="fixed inset-0 z-[75]" onClick={closePreview} />
+              ) : null}
+              <div
+                role="dialog"
+                aria-label={`Preview: ${preview.title}`}
+                className="l2-cast fixed z-[80] flex flex-col gap-2.5 rounded-lg border border-border bg-popover p-3.5 shadow-lg"
+                style={{ top: cardPos.top, left: cardPos.left, width: cardPos.width }}
+                onMouseEnter={() => {
+                  if (hideTimer.current) clearTimeout(hideTimer.current);
+                }}
+                onMouseLeave={scheduleHide}
+              >
+                <div className="flex flex-wrap items-center gap-2 pr-6 text-[10px] text-muted-foreground">
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide",
+                      categoryClass(preview.category)
+                    )}
+                  >
+                    {preview.type === "tweet" ? "𝕏 Post" : `News · ${preview.category}`}
+                  </span>
+                  <span className="truncate">{preview.source}</span>
+                  {preview.publishedAt ? (
+                    <>
+                      <span aria-hidden className="text-muted-foreground/30">·</span>
+                      <span className="tabular-nums">
+                        {formatTimeAgo(preview.publishedAt, { minUnit: "m", nowLabel: "now", invalid: "" })}
+                      </span>
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={closePreview}
+                    aria-label="Close preview"
+                    className="absolute right-2.5 top-2.5 rounded p-0.5 text-muted-foreground/70 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <p className="text-[15px] font-semibold leading-snug text-foreground">
+                  {preview.title}
+                </p>
+                {preview.image && previewImgOk ? (
+                  // Plain <img>: feed hosts are arbitrary, next/image's
+                  // allowlist is not for them; a dead link collapses away.
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={preview.image}
+                    alt=""
+                    className="max-h-48 w-full rounded border border-border/60 object-cover"
+                    onError={() => setPreviewImgOk(false)}
+                  />
+                ) : null}
+                {preview.summary ? (
+                  <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+                    {preview.summary}
+                  </p>
+                ) : (
+                  <p className="text-[12px] italic text-muted-foreground/60">
+                    No preview text from this source — the full{" "}
+                    {preview.type === "tweet" ? "post" : "article"} is one click away.
+                  </p>
+                )}
+                <div className="flex items-center justify-end pt-0.5">
+                  <a
+                    href={preview.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-8 items-center gap-1.5 rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  >
+                    {preview.type === "tweet" ? "Open on X" : "Open full article"}
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+              </div>
+            </>,
+            document.body,
+          )
+        : null}
     </section>
   );
 }
