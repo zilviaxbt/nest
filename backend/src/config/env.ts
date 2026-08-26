@@ -368,6 +368,8 @@ export function loadConfig(): LoadConfigResult {
     },
     dexscreenerLogoFallback: parseBoolean("DEXSCREENER_LOGO_FALLBACK", false),
     dexscreenerChainId: optionalString("DEXSCREENER_CHAIN_ID") ?? "robinhood",
+    openseaApiKey: optionalString("OPENSEA_API_KEY") ?? null,
+    openseaChainSlug: optionalString("OPENSEA_CHAIN_SLUG") ?? "robinhood",
     reconnect: {
       baseDelayMs: Math.max(100, parseInteger("RECONNECT_BASE_DELAY_MS", 1000)),
       maxDelayMs: Math.max(1000, parseInteger("RECONNECT_MAX_DELAY_MS", 30000)),

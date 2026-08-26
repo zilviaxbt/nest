@@ -12,6 +12,7 @@ import {
   NFT_IMAGE_RETRY_SEC,
   NFT_METADATA_JSON_MAX_BYTES,
 } from "./nftImage";
+import type { OpenSeaImageService } from "./OpenSeaImageService";
 
 const ERC721 = new Interface(["function tokenURI(uint256) view returns (string)"]);
 
@@ -54,6 +55,7 @@ export class NftImageJob implements ILifecycle {
     private readonly explorer: IExplorerRepositories,
     private readonly client: IChainClient,
     logger: ILogger,
+    private readonly opensea?: OpenSeaImageService,
   ) {
     this.logger = logger.child("nft-images");
   }
@@ -81,7 +83,11 @@ export class NftImageJob implements ILifecycle {
       // Phase A: tokens that already have a URI but no image → JSON fetch.
       const pending = await this.explorer.nft.listImagePending(nowSec, NFT_IMAGE_RETRY_SEC, BATCH);
       for (const token of pending) {
-        const image = await this.resolveImage(token.tokenUri);
+        const image = await this.withFallback(
+          await this.resolveImage(token.tokenUri),
+          token.contract,
+          token.tokenId,
+        );
         // Stamp EVERY attempt — null image included — so a dead or imageless
         // URI waits out the retry window instead of re-fetching every tick.
         await this.explorer.nft.setImage(token.contract, token.tokenId, image, nowSec);
@@ -117,7 +123,11 @@ export class NftImageJob implements ILifecycle {
             // fail-soft: the setMetadata below stamps the attempt either way.
           }
           await this.explorer.nft.setMetadata(token.contract, token.tokenId, tokenUri, directImage, nowSec);
-          const image = directImage ?? (tokenUri ? await this.resolveImage(tokenUri) : null);
+          const image = await this.withFallback(
+            directImage ?? (tokenUri ? await this.resolveImage(tokenUri) : null),
+            token.contract,
+            token.tokenId,
+          );
           await this.explorer.nft.setImage(token.contract, token.tokenId, image, nowSec);
           if (image) {
             stored += 1;
@@ -179,6 +189,20 @@ export class NftImageJob implements ILifecycle {
       for (const t of global) if (!seen.has(`${t.contract}:${t.tokenId}`)) picked.push(t);
     }
     return picked;
+  }
+
+  /**
+   * OpenSea as the last resort (owner ruling 2026-08-26) — only consulted
+   * when every on-chain/metadata route came up empty, so the API budget goes
+   * entirely to tokens we genuinely cannot resolve ourselves.
+   */
+  private async withFallback(
+    image: string | null,
+    contract: string,
+    tokenId: string,
+  ): Promise<string | null> {
+    if (image !== null || !this.opensea?.enabled) return image;
+    return (await this.opensea.fetchImage(contract, tokenId)).url;
   }
 
   /** Metadata JSON → sanitized image URL, or null. Never throws. */

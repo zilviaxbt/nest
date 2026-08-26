@@ -486,6 +486,10 @@ export interface AppConfig {
   readonly dexscreenerLogoFallback: boolean;
   /** DexScreener chain slug (e.g. robinhood). */
   readonly dexscreenerChainId: string;
+  /** OpenSea API key — NFT image fallback stays off while null. */
+  readonly openseaApiKey: string | null;
+  /** OpenSea v2 chain slug for this chain (correct value discovered live). */
+  readonly openseaChainSlug: string;
   /** WebSocket reconnection behaviour (used only in ws mode). */
   readonly reconnect: ReconnectConfig;
   /** Nest Explorer + shared normalized-data pipeline. */
