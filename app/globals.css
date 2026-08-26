@@ -1049,8 +1049,18 @@
    The :is() list enumerates every bg-card/NN step in use; a new step must be
    added here to resolve solid (variant-prefixed classes like hover:bg-card/60
    are intentionally untouched — hover tints are not panel grounds). */
+/* OWNER RULING 2026-08-26, amending D1: every card surface carries the swap
+   ticket's /75 breath — the barest backdrop show-through — INCLUDING the
+   solid data routes. The bg-card utility itself is redefined so raw
+   surfaces (tables, chart panels, cards) breathe identically; the solid
+   surface mode now resolves the translucency LADDER to /75 instead of
+   opaque. One exception below: sticky table headers stay opaque — they
+   must mask the rows scrolling beneath them. */
+.bg-card {
+  background-color: hsl(var(--card) / 0.75);
+}
 [data-surface="solid"] .terminal-panel {
-  background: hsl(var(--card));
+  background: hsl(var(--card) / 0.75);
 }
 [data-surface="solid"]
   :is(
@@ -1064,6 +1074,9 @@
     .bg-card\/80,
     .bg-card\/95
   ) {
+  background-color: hsl(var(--card) / 0.75);
+}
+.screener-table thead {
   background-color: hsl(var(--card));
 }
 
