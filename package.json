@@ -16,6 +16,7 @@
     "themes": "node scripts/generate-theme.mjs --all",
     "themes:check": "node scripts/generate-theme.mjs --check",
     "lint:aurora": "node scripts/aurora-lint.mjs",
+    "check:build-config": "node scripts/check-build-config.mjs",
     "load:smoke": "k6 run -e BASE_URL=http://localhost:3000 scripts/load/smoke.js",
     "nitro:check-host": "node infra/robinhood-nitro/scripts/check-host.mjs",
     "nitro:verify-l1": "node infra/robinhood-nitro/scripts/verify-l1.mjs",
