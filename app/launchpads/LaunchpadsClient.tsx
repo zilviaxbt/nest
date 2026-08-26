@@ -483,11 +483,6 @@ export function LaunchpadsClient() {
         )}
       </section>
 
-      {/* ─── Two-column shell (the /screener pattern, owner ruling 2026-08-26):
-          fans + strip + table flow left, the swap widget rides a 420px right
-          rail on xl and stacks below on narrower screens. ─── */}
-      <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
-        <div className="min-w-0 flex-1 space-y-6 overflow-hidden">
       {filtered.length === 0 ? (
         /* Filter selected, nothing indexed from that pad yet. */
         <section className="rounded border border-border bg-card px-6 py-8 text-center">
@@ -497,6 +492,11 @@ export function LaunchpadsClient() {
         </section>
       ) : (
         <>
+          {/* ─── Fans + swap: the rail sits beside the fans ONLY (owner
+              correction 2026-08-26 — it must not narrow the graduating strip
+              or the table, which span the full page below). ─── */}
+          <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
+            <div className="min-w-0 flex-1 overflow-hidden">
           {/* ─── Hottest + Newest — fan carousels, sorts still labeled ─── */}
           <div className="grid gap-4 xl:grid-cols-2">
             {hottest.list.length > 0 && (
@@ -542,9 +542,19 @@ export function LaunchpadsClient() {
               </section>
             )}
           </div>
+            </div>
+
+            {/* Swap rail — beside the fans only, /screener-gated. */}
+            <div className="w-full space-y-4 xl:w-[420px] xl:shrink-0">
+              <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
+                <LazySwapClient />
+              </WhenVisible>
+            </div>
+          </div>
 
           {/* ─── Closest to Graduating — the home mini-card strip, over the
-              page's pad-filtered list (owner ruling 2026-08-26) ─── */}
+              page's pad-filtered list (owner ruling 2026-08-26); FULL page
+              width, below the fans+swap row ─── */}
           {graduating.length > 0 && (
             <section className="min-w-0 overflow-hidden">
               <div className="mb-2 flex items-center gap-2">
@@ -777,15 +787,6 @@ export function LaunchpadsClient() {
           </section>
         </>
       )}
-        </div>
-
-        {/* Swap rail — code-split and viewport-gated exactly as on /screener. */}
-        <div className="w-full space-y-4 xl:w-[420px] xl:shrink-0">
-          <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
-            <LazySwapClient />
-          </WhenVisible>
-        </div>
-      </div>
 
       {/* Launch alerts — the same dialog the pair pages host, with no pair
           context and the launch-name kind preselected. */}
