@@ -34,9 +34,10 @@ export interface NavZone {
 }
 
 /**
- * The sidebar's four main zone groups, in shell order. The Roost joins EARN
- * this wave (Wave-5 ruling — the ranked room lives with the earn surfaces);
- * /leaderboards and /status ship in this same wave from sibling agents.
+ * The sidebar's four main zone groups, in shell order. Owner rulings
+ * 2026-08-26: the Roost is renamed "Leaderboards" in the shell and takes
+ * Social's old INTEL slot (superseding the Wave-5 EARN seating); Social
+ * moves to the DESK, right after Alerts.
  */
 export const NAV_ZONES: readonly NavZone[] = [
   {
@@ -60,6 +61,7 @@ export const NAV_ZONES: readonly NavZone[] = [
       { href: "/watchlist", label: "Favorites", icon: "star", keywords: "watchlist favorites starred saved" },
       { href: "/wallet", label: "Nestfolio", icon: "wallet", keywords: "wallet portfolio holdings balances nestfolio" },
       { href: "/notifications", label: "Alerts", icon: "bell", keywords: "alerts notifications inbox bell" },
+      { href: "/social", label: "Social", icon: "social", keywords: "social friends guilds chat profiles" },
     ],
   },
   {
@@ -71,14 +73,13 @@ export const NAV_ZONES: readonly NavZone[] = [
       { href: "/live-feed", label: "Live Feed", icon: "globe", keywords: "live feed trades tape prints" },
       { href: "/bridge-monitor", label: "Bridge Monitor", icon: "bridge", keywords: "bridge monitor cross-chain transfers" },
       { href: "/defi", label: "Liquidity Pools", icon: "defi", keywords: "defi liquidity pools lp earn apr" },
-      { href: "/social", label: "Social", icon: "social", keywords: "social friends guilds chat profiles" },
+      { href: "/leaderboards", label: "Leaderboards", icon: "roost", keywords: "leaderboards the roost ranks movers whales top lp earners" },
     ],
   },
   {
     id: "earn",
     title: "Earn",
     items: [
-      { href: "/leaderboards", label: "The Roost", icon: "roost", keywords: "leaderboards roost ranks movers whales top lp earners" },
       { href: "/staking", label: "Staking", icon: "staking", keywords: "staking stake earn yield" },
       { href: "/airdrop", label: "Airdrop", icon: "parachute", keywords: "airdrop drop claim phases" },
       { href: "/dex-boost", label: "DEX Boost", icon: "flame-boost", keywords: "dex boost promote listing" },

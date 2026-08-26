@@ -413,9 +413,6 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
               </>
             )}
 
-            <p className="mt-3.5 text-center font-mono text-[9px] uppercase tracking-widest text-muted-foreground/70">
-              Thank you for swapping with Nest
-            </p>
           </div>
         )}
       </div>
