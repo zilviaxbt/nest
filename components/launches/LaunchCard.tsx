@@ -169,13 +169,17 @@ export function ReceiptChip({ chip }: { chip: NonNullable<ReturnType<typeof laun
 
 /* ─── Featured card (image-rich launchpad style) ─── */
 export function LaunchCard({
-  launch, images, rank, pad,
+  launch, images, rank, pad, highlighted = false,
 }: {
   launch: Launch;
   images: Record<string, TokenImgInfo>;
   rank: number;
   /** Optional launchpad provenance chip; omit to render today's card exactly. */
   pad?: PadChip | null;
+  /** Focus treatment — the fan's gold focus border (owner ruling 2026-08-26:
+   * the home strip walks its cards left→right at the fan's cadence, and a
+   * hovered card takes the same highlight). No transform, no glow. */
+  highlighted?: boolean;
 }) {
   const name = launchDisplayName(launch);
   const assetId = launchAssetId(launch);
@@ -201,7 +205,9 @@ export function LaunchCard({
     <a
       href={href}
       {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
-      className="group relative flex flex-col overflow-hidden rounded-lg border border-border bg-card transition-colors duration-150 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      className={`group relative flex flex-col overflow-hidden rounded-lg border bg-card transition-colors duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+        highlighted ? "border-gold/70" : "border-border hover:border-foreground/25"
+      }`}
     >
       {/* Rank badge */}
       <div className="num absolute left-1.5 top-1.5 z-10 flex h-4 w-4 items-center justify-center rounded-full bg-background/70 text-[8px] font-bold text-foreground/70">
