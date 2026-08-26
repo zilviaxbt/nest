@@ -72,6 +72,19 @@ const nextConfig: NextConfig = {
         destination: "/launchpads",
         permanent: true,
       },
+      // Owner renames 2026-08-26. The pages moved wholesale (app/live-feed →
+      // app/terminal, app/bridge-monitor → app/bridge); these keep every
+      // bookmark, shared link and in-flight client nav working.
+      {
+        source: "/live-feed",
+        destination: "/terminal",
+        permanent: true,
+      },
+      {
+        source: "/bridge-monitor",
+        destination: "/bridge",
+        permanent: true,
+      },
     ];
   },
   experimental: {

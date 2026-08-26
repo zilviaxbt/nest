@@ -504,7 +504,7 @@ export function MyNestClient({
           flush
           actions={
             <Link
-              href="/live-feed"
+              href="/terminal"
               className="rgl-no-drag flex items-center gap-1 rounded-sm px-1 text-[10px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               Open full feed

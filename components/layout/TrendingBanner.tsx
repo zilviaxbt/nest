@@ -20,7 +20,7 @@ import { TapeTelemetry } from "./TapeTelemetry";
  */
 export function TrendingBanner() {
   const feed = useTapePrints();
-  const capHref = feed.mode === "trades" ? "/live-feed" : "/trending";
+  const capHref = feed.mode === "trades" ? "/terminal" : "/trending";
   const capLabel = feed.mode === "trending" ? "Trending" : "Tape";
 
   return (

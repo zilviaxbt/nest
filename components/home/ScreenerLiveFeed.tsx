@@ -26,7 +26,7 @@ export function ScreenerLiveFeed() {
       hideMaximize
       actions={
         <Link
-          href="/live-feed"
+          href="/terminal"
           className="flex items-center gap-1 rounded-sm px-1 text-[10px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           Open full feed
@@ -34,8 +34,9 @@ export function ScreenerLiveFeed() {
         </Link>
       }
     >
-      {/* 9 visible (owner ruling 2026-08-26) — the 30-deep scroll buffer stays. */}
-      <LiveFeedWidget viewport={{ rows: 9, buffer: 30 }} />
+      {/* 10 visible (owner ruling 2026-08-26, after trying 7 and 9) — the
+          30-deep scroll buffer stays. */}
+      <LiveFeedWidget viewport={{ rows: 10, buffer: 30 }} />
     </WidgetFrame>
   );
 }

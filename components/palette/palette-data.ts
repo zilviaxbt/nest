@@ -270,7 +270,7 @@ export function buildPaletteActions(ctx: PaletteActionContext): PaletteAction[] 
     kind: "open-feed",
     id: "open-feed",
     label: "Open full feed",
-    sub: "/live-feed",
+    sub: "/terminal",
     keywords: "open full feed live trades tape",
   });
   if (ctx.systemPair) {

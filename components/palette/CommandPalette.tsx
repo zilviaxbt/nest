@@ -527,7 +527,7 @@ export function CommandPalette({
           return;
         }
         case "open-feed":
-          navigate("/live-feed");
+          navigate("/terminal");
           return;
       }
     },

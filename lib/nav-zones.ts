@@ -73,8 +73,11 @@ export const NAV_ZONES: readonly NavZone[] = [
     items: [
       { href: "/explorer", label: "Explorer", icon: "explorer", keywords: "explorer blocks transactions chain scan" },
       { href: "/nestmaps", label: "Nest Maps", icon: "crosshair", keywords: "maps graph wallets flows bubble" },
-      { href: "/live-feed", label: "Live Feed", icon: "globe", keywords: "live feed trades tape prints" },
-      { href: "/bridge-monitor", label: "Bridge Monitor", icon: "bridge", keywords: "bridge monitor cross-chain transfers" },
+      // URLs renamed 2026-08-26 (owner): /live-feed → /terminal, /bridge-monitor
+      // → /bridge. Labels deliberately unchanged; the old slugs stay in the
+      // keywords so the palette still finds these by their former names.
+      { href: "/terminal", label: "Live Feed", icon: "globe", keywords: "live feed terminal trades tape prints" },
+      { href: "/bridge", label: "Bridge Monitor", icon: "bridge", keywords: "bridge monitor cross-chain transfers" },
       { href: "/defi", label: "Liquidity Pools", icon: "defi", keywords: "defi liquidity pools lp earn apr" },
       { href: "/leaderboards", label: "Leader Boards", icon: "roost", keywords: "leaderboards leader boards the roost ranks movers whales top profiles" },
     ],
