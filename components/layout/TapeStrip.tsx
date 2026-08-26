@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
 import { EM_DASH, formatUsdCompact, toFiniteNumber } from "@/lib/format";
 import { formatDelta } from "@/lib/market-format";
@@ -295,8 +295,12 @@ export function TapeStrip({
   const reduced = usePrefersReducedMotion();
 
   const shown = reduced ? prints.slice(0, STATIC_PRINTS) : prints;
-  // Three identical copies make the -33.333% marquee loop seamless.
-  const looped = hasPrints && !reduced ? [...shown, ...shown, ...shown] : shown;
+  // Three identical copies make the -33.333% marquee loop seamless. Each copy
+  // ENDS with a wide seam spacer (owner ruling 2026-08-26: clear air between
+  // the #10 token and #1 so the wrap reads as starting over) — the spacer is
+  // part of the repeated unit, so every third stays identical and the loop
+  // math holds.
+  const marquee = hasPrints && !reduced;
 
   return (
     <div
@@ -322,9 +326,19 @@ export function TapeStrip({
                 </span>
               </span>
             ))
-          : looped.map((print, i) => (
-              <TapeBlock key={`${print.key}-${i}`} print={print} />
-            ))}
+          : !marquee
+            ? shown.map((print, i) => (
+                <TapeBlock key={`${print.key}-${i}`} print={print} />
+              ))
+            : [0, 1, 2].map((copy) => (
+                <Fragment key={`copy-${copy}`}>
+                  {shown.map((print) => (
+                    <TapeBlock key={`${print.key}-${copy}`} print={print} />
+                  ))}
+                  {/* Loop seam — the visible restart between last and first. */}
+                  <span aria-hidden className="w-12 shrink-0" />
+                </Fragment>
+              ))}
         {reduced && hasPrints && (
           <span className="flex h-5 shrink-0 items-center rounded border border-border/60 px-1.5 font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground">
             paused
