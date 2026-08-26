@@ -1,7 +1,6 @@
 ﻿"use client";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { copyText } from "@/lib/clipboard";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { formatSignedAmount, formatTimeAgo, formatUsdCompactMicro } from "@/lib/format";
@@ -14,8 +13,6 @@ import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
 
-const premiumSymbol =
-  process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
 const nativeSymbol =
   process.env.NEXT_PUBLIC_NATIVE_CURRENCY_SYMBOL || "ETH";
 
@@ -1509,7 +1506,9 @@ function StatCard({
 }
 
 /* ===============================================================
-   Get Premium banner
+   Nestfolio feature cards (disconnected hero) — every one of these is
+   free: the premium subscription was retired 2026-08-26 (owner ruling,
+   "no more premium subscription to this app, it's free to use").
    =============================================================== */
 
 const FEATURES = [
@@ -1588,134 +1587,6 @@ function WalletButton({
    Main Component
    =============================================================== */
 
-function GetPremiumBanner() {
-  const { isPremium, premiumLoading, isConnected } = useWallet();
-
-  return (
-    <div className={`rounded-lg border p-5 ${isPremium ? "border-success/20 bg-success/[0.03]" : "border-gold/20 bg-gold/[0.03]"}`}>
-      <div className="flex items-start gap-4">
-        <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full border ${isPremium ? "bg-success/10 border-success/25" : "bg-gold/10 border-gold/25"}`}>
-          {isPremium ? (
-            <svg className="h-5 w-5 text-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
-              <polyline points="22 4 12 14.01 9 11.01" />
-            </svg>
-          ) : (
-            <svg className="h-5 w-5 text-gold" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M12 23c-4.97 0-9-3.58-9-8 0-3.07 2.1-6.13 4.5-8.25.34-.3.87-.05.87.41 0 1.58.89 3.07 2.13 3.84.2.12.45-.05.4-.28-.27-1.12-.2-2.36.3-3.72C12.07 4.63 14.2 2.44 16 1c.3-.24.74-.02.72.36-.1 1.88.42 3.72 1.53 5.14C19.88 8.56 21 10.86 21 13.5c0 5.28-4.03 9.5-9 9.5z" />
-            </svg>
-          )}
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2.5">
-            <h3 className="text-sm font-bold text-foreground">{isPremium ? "Premium Active" : "Get Premium"}</h3>
-            {!isPremium && (
-              <span className="inline-flex h-6 items-center rounded border border-gold/25 bg-gold/10 px-2 font-mono text-[10px] text-gold">
-                Monthly
-              </span>
-            )}
-            {isPremium && (
-              <span className="inline-flex h-6 items-center gap-1 rounded border border-success/25 bg-success/10 px-2 font-mono text-[10px] text-success">
-                Active
-              </span>
-            )}
-            {premiumLoading && isConnected && (
-              <svg className="h-3.5 w-3.5 motion-safe:animate-spin text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
-                <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
-              </svg>
-            )}
-          </div>
-          {isPremium ? (
-            <p className="mt-1 text-[11px] text-muted-foreground leading-relaxed">
-              All premium features are unlocked. Thank you for supporting Nest!
-            </p>
-          ) : (
-            <>
-              <p className="mt-1 text-[11px] text-muted-foreground leading-relaxed">
-                Unlock all premium features for <span className="text-foreground/80">30 days</span> by sending{" "}
-                <span className="num font-bold text-gold">4,000 ${premiumSymbol}</span> tokens
-                from your connected wallet to the address below.
-                Renew each month to keep access. Premium status is checked automatically.
-                Please refresh the webpage 5 minutes after completion. Clear web cache and restart browser if needed.
-                A portion of ${premiumSymbol} received is permanently burned, and the rest is redistributed as staking rewards to the community.
-              </p>
-              <div className="mt-2.5 flex items-center gap-2 rounded bg-muted/40 border border-border/60 px-3 py-2">
-                <span className="terminal-title text-[9px] shrink-0">Send to</span>
-                <code className="text-[11px] text-gold font-mono truncate select-all">
-                  Configure PREMIUM_RECIPIENT in .env
-                </code>
-                <button
-                  type="button"
-                  className="shrink-0 rounded p-1 text-muted-foreground/50 hover:text-foreground hover:bg-muted/50 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:translate-y-px"
-                  title="Copy address"
-                  onClick={() => {
-                    void copyText("Configure PREMIUM_RECIPIENT in .env");
-                  }}
-                >
-                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                  </svg>
-                </button>
-              </div>
-            </>
-          )}
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            {[
-              { label: "Live Feed", icon: <><circle cx="12" cy="12" r="10" /><path d="M2 12h20" /><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" /></> },
-              { label: "Bridge Flows", icon: <><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></> },
-              { label: "Nest Maps", icon: <><circle cx="12" cy="12" r="3" /><circle cx="6" cy="8" r="2" /><circle cx="18" cy="8" r="2" /><circle cx="8" cy="17" r="2" /><circle cx="16" cy="17" r="2" /></> },
-              { label: "Multi Chart", icon: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></> },
-              { label: "Staking Bonus", icon: <><polyline points="22 7 13.5 15.5 8.5 10.5 2 17" /><polyline points="16 7 22 7 22 13" /></> },
-              { label: "Premium Airdrops", icon: <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" /> },
-            ].map(({ label, icon }) => (
-              <span
-                key={label}
-                className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[10px] ${
-                  isPremium
-                    ? "bg-success/[0.06] border-success/15 text-success"
-                    : "bg-card/60 border-border text-muted-foreground"
-                }`}
-              >
-                {isPremium ? (
-                  <svg className="h-3 w-3 text-success" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <polyline points="20 6 9 17 4 12" />
-                  </svg>
-                ) : (
-                  <svg className="h-3 w-3 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    {icon}
-                  </svg>
-                )}
-                {label}
-              </span>
-            ))}
-          </div>
-          {!isPremium && (
-            <a
-              href="/terms"
-              className="mt-2 inline-flex items-center gap-1 text-[10px] text-muted-foreground/50 hover:text-muted-foreground transition-colors"
-            >
-              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                <polyline points="14 2 14 8 20 8" />
-                <line x1="16" y1="13" x2="8" y2="13" />
-                <line x1="16" y1="17" x2="8" y2="17" />
-                <polyline points="10 9 9 9 8 9" />
-              </svg>
-              Terms of Service
-            </a>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ===============================================================
-   Section
-   =============================================================== */
-
 export default function WalletClient() {
   const {
     isConnected,
@@ -1792,11 +1663,6 @@ export default function WalletClient() {
           </button>
         </div>
 
-        {/* -- Get Premium banner -- */}
-        <div className="mt-4">
-          <GetPremiumBanner />
-        </div>
-
         {/* -- Address bar -- */}
         <div className="mt-4 rounded-lg border border-border bg-card/72 px-4 py-2.5 flex items-center gap-2">
           <span className="terminal-title text-[9px] shrink-0">Address</span>
@@ -1850,11 +1716,6 @@ export default function WalletClient() {
   /* --- Disconnected state --- */
   return (
     <div className="page-enter mx-auto max-w-5xl px-4 py-4">
-      {/* -- Get Premium banner -- */}
-      <div className="mt-2 mb-6">
-        <GetPremiumBanner />
-      </div>
-
       {/* -- Main hero card -- */}
       <div className="rounded-lg border border-border bg-card/60 overflow-hidden">
         <div className="grid grid-cols-1 lg:grid-cols-5">
