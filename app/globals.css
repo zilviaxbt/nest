@@ -961,6 +961,21 @@
   }
 }
 
+/* Mobile legibility (owner report 2026-08-26: "everything is just too
+   small on my phone — almost like it needs to be zoomed in a little").
+   The desk-dense type scale is the identity on desktop; on phones the
+   whole page zooms one step instead, which scales text, buttons, icons
+   and spacing uniformly — including the pixel-locked sizes a root
+   font-size bump would miss. The page effectively lays out ~13% narrower
+   and renders ~15% larger, like a slightly smaller phone held closer.
+   vh units compute against the unzoomed viewport, so full-height math
+   drifts a hair — tolerated by every mobile surface we ship. */
+@media (max-width: 767px) {
+  html {
+    zoom: 1.15;
+  }
+}
+
 /* ── Nest Terminal (app-wide skin) ──
    The dApp shares the landing page's command-deck language: a faint grid
    behind everything, translucent hard-edged panels, mono uppercase labels. */
