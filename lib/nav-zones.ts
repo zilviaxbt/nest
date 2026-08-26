@@ -76,7 +76,7 @@ export const NAV_ZONES: readonly NavZone[] = [
       { href: "/live-feed", label: "Live Feed", icon: "globe", keywords: "live feed trades tape prints" },
       { href: "/bridge-monitor", label: "Bridge Monitor", icon: "bridge", keywords: "bridge monitor cross-chain transfers" },
       { href: "/defi", label: "Liquidity Pools", icon: "defi", keywords: "defi liquidity pools lp earn apr" },
-      { href: "/leaderboards", label: "Leaderboards", icon: "roost", keywords: "leaderboards the roost ranks movers whales top lp earners" },
+      { href: "/leaderboards", label: "Leader Boards", icon: "roost", keywords: "leaderboards leader boards the roost ranks movers whales top profiles" },
     ],
   },
   {

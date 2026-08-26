@@ -26,11 +26,12 @@
  *   Whales      · the shared live-trades window (the Tape's own feed),
  *                 aggregated by trader wallet and labeled with the honest
  *                 window ("last N prints").
- *   Top pools   · /api/defi-pools fee-APR estimates (24h volume basis).
+ * (Top pools by APR left the room 2026-08-26, owner call; Top Profiles —
+ * currently the same board as Top Traders — joined the same day.)
  * No new backend endpoints; numbers land as em dashes until real data does.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type { CSSProperties, MouseEvent as ReactMouseEvent } from "react";
 import Image from "next/image";
 import Link from "next/link";
@@ -60,7 +61,6 @@ import { dedupeTrades, traderWallet } from "@/lib/trade-display";
 import { deltaCell } from "@/lib/market-format";
 import {
   EM_DASH,
-  formatAprPercent,
   formatUsdCompact,
   formatUsdCompactCents,
   formatUsdPriceShort,
@@ -69,15 +69,12 @@ import {
   tokenAvatarLetter,
 } from "@/lib/format";
 import { encodePoolNameForUrl } from "@/lib/utils";
-import { formatFeePercent } from "@/lib/liquidity/constants";
 import { explorerAddressUrl } from "@/lib/explorer/links";
-import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 
-type RoostTab = "movers" | "traders" | "whales" | "pools";
+type RoostTab = "traders" | "profiles" | "movers" | "whales";
 
 const MOVERS_LIMIT = 20;
 const WHALES_LIMIT = 10;
-const POOLS_LIMIT = 20;
 /** Sparkline candle fetches only for the loud top of the board. */
 const SPARK_ROWS = 12;
 
@@ -85,16 +82,6 @@ const SPARK_ROWS = 12;
 const POOLS_BUDGET_MS = 45_000;
 /** Trades poll is 15s; 2 missed rounds reads as stale (Live Feed's budget). */
 const TRADES_BUDGET_MS = 30_000;
-/** One-shot APR fetch; anything older than 2 minutes is honestly stale. */
-const DEFI_BUDGET_MS = 120_000;
-
-/** Epoch ms of this page's last successful /api/defi-pools payload — module
- * stamp read by the header data-age tick via getter (the LiveFeedClient /
- * DefiClient fetch-site pattern). */
-let roostDefiLastFetchMs: number | null = null;
-export function getRoostDefiLastFetch(): number | null {
-  return roostDefiLastFetchMs;
-}
 
 /* ── Shared organism bits ─────────────────────────────────────────────── */
 
@@ -252,46 +239,14 @@ export function RoostClient() {
   }, [trades]);
   const tradesEverDelivered = getLiveTradesLastFetch() != null;
 
-  /* Top pools by APR — one-shot /api/defi-pools. */
-  const [defiPools, setDefiPools] = useState<DefiPoolDto[] | null>(null);
-  const [defiError, setDefiError] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetch("/api/defi-pools");
-        if (!res.ok) throw new Error(String(res.status));
-        const data = await res.json();
-        if (!Array.isArray(data)) throw new Error("unexpected payload");
-        if (cancelled) return;
-        roostDefiLastFetchMs = Date.now();
-        setDefiPools(data as DefiPoolDto[]);
-      } catch {
-        if (!cancelled) setDefiError(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-  const aprRows = useMemo(() => {
-    if (!defiPools) return [];
-    // A leaderboard slot needs a real APR — pools without one don't rank.
-    return defiPools
-      .filter((p) => Number.isFinite(p.apr) && p.apr > 0)
-      .sort((a, b) => b.apr - a.apr)
-      .slice(0, POOLS_LIMIT);
-  }, [defiPools]);
-
   /* The header tick follows the active board's real feed. */
   const tick =
     tab === "movers"
       ? { get: getPoolsLastUpdated, budget: POOLS_BUDGET_MS, label: "pools feed" }
-      : tab === "traders"
-        ? { get: getTopTradersLastFetch, budget: 10 * 60_000, label: "PnL board" }
-        : tab === "whales"
-          ? { get: getLiveTradesLastFetch, budget: TRADES_BUDGET_MS, label: "trades feed" }
-          : { get: getRoostDefiLastFetch, budget: DEFI_BUDGET_MS, label: "APR feed" };
+      : tab === "whales"
+        ? { get: getLiveTradesLastFetch, budget: TRADES_BUDGET_MS, label: "trades feed" }
+        : // traders and profiles both ride the PnL board's feed today.
+        { get: getTopTradersLastFetch, budget: 10 * 60_000, label: "PnL board" };
 
   return (
     <div className="space-y-4">
@@ -308,9 +263,9 @@ export function RoostClient() {
                 // Leads because it opens by default — a selected tab sitting
                 // second reads like something got clicked.
                 { id: "traders", label: "Top Traders" },
+                { id: "profiles", label: "Top Profiles" },
                 { id: "movers", label: "Movers" },
                 { id: "whales", label: "Whale wallets" },
-                { id: "pools", label: "Top pools" },
               ] as const
             ).map((t) => (
               <button
@@ -344,6 +299,10 @@ export function RoostClient() {
 
       {/* ── Top Traders — verified clamp-PnL board (competitive mandate) ── */}
       {tab === "traders" && <TopTradersBoard />}
+
+      {/* ── Top Profiles — the same board for now (owner call 2026-08-26);
+          a profiles-specific cut can replace this without moving the tab. ── */}
+      {tab === "profiles" && <TopTradersBoard />}
 
       {/* ── Movers — top |24h Δ| from the pools cache ─────────────────── */}
       {tab === "movers" && (
@@ -525,85 +484,6 @@ export function RoostClient() {
         </section>
       )}
 
-      {/* ── Top pools by APR — /api/defi-pools fee-APR estimates ────────── */}
-      {tab === "pools" && (
-        <section className="space-y-2">
-          <WindowStrip>
-            {aprRows.length > 0 && defiPools
-              ? `fee APR, 24h volume basis · top ${aprRows.length} of ${defiPools.length} pools`
-              : "fee APR, 24h volume basis"}
-          </WindowStrip>
-          {defiError ? (
-            <ErrorState
-              title="APR feed unavailable"
-              description="The pools feed did not answer, so there is no board to rank. Reload to retry."
-            />
-          ) : defiPools == null ? (
-            <BoardSkeleton />
-          ) : aprRows.length === 0 ? (
-            <EmptyState
-              title="No pools roosting yet"
-              description="No pool carries a computable fee APR right now."
-            />
-          ) : (
-            <div className="overflow-x-auto rounded border border-border bg-card">
-              <table className="screener-table w-full text-[12px]">
-                <thead>
-                  <tr className="border-b border-border">
-                    <th className={`${thLeft} w-14`}>#</th>
-                    <th className={thLeft}>Pool</th>
-                    <th className={thRight}>APR</th>
-                    <th className={thRight}>TVL</th>
-                    <th className={thRight}>24h volume</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {aprRows.map((p, i) => {
-                    const href = `/pair/${p.poolHash}`;
-                    return (
-                      <tr
-                        key={p.poolHash}
-                        onClick={rowClick(router, href)}
-                        className="h-12 cursor-pointer"
-                      >
-                        <td className="w-14 p-0">
-                          <PerchRank rank={i + 1} />
-                        </td>
-                        <td className="px-2 py-0 whitespace-nowrap">
-                          <Link
-                            href={href}
-                            className="flex items-center gap-2 rounded text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                          >
-                            <span className="flex shrink-0 items-center -space-x-1.5">
-                              <TokenImg name={p.token0} url={p.token0Image} size={22} />
-                              <TokenImg name={p.token1} url={p.token1Image} size={22} />
-                            </span>
-                            <span className="pair-label text-[13px] font-semibold transition-colors">
-                              {p.token0}/{p.token1}
-                            </span>
-                            <span className="num text-[10px] text-muted-foreground">
-                              {formatFeePercent(p.fee)} · {p.version}
-                            </span>
-                          </Link>
-                        </td>
-                        <td className="num px-2 py-0 text-right whitespace-nowrap font-semibold">
-                          {formatAprPercent(p.apr)}
-                        </td>
-                        <td className="num px-2 py-0 text-right whitespace-nowrap">
-                          {formatUsdCompact(p.tvl)}
-                        </td>
-                        <td className="num px-2 py-0 text-right whitespace-nowrap">
-                          {formatUsdCompact(p.volume24h)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
     </div>
   );
 }
