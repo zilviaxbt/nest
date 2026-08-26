@@ -32,6 +32,10 @@ import {
 } from "@/components/launches/LaunchCard";
 import { FAN_CARD_COUNT, HotPairsFan } from "@/components/home/HotPairsFan";
 import { launchToFanPair } from "@/components/launches/launch-fan";
+import { LaunchCardStrip } from "@/components/launches/LaunchCardStrip";
+import { LazySwapClient } from "@/components/home/LazySwapClient";
+import { WhenVisible } from "@/components/home/WhenVisible";
+import { SwapPanelFallback } from "@/components/home/ScreenerSectionFallbacks";
 import {
   deployerChip,
   formatEth,
@@ -206,6 +210,26 @@ export function LaunchpadsClient() {
   /* ─── Newest — strictly by creation time ─── */
   const recentLaunches = useMemo(
     () => [...filtered].sort((a, b) => launchCreatedMs(b) - launchCreatedMs(a)),
+    [filtered]
+  );
+
+  /* ─── Closest to graduating — the home strip's exact list, but over the
+     page's filtered set (owner ruling 2026-08-26: the strip respects the pad
+     filter). Same predicate as NewLaunchesSection: statusless launches count
+     as live — isLaunchLive alone would drop pads that never stamp a status. */
+  const graduating = useMemo(
+    () =>
+      filtered
+        .filter((l) => {
+          const s = l.sale_status?.toLowerCase();
+          return !s || isLaunchLive(l);
+        })
+        .sort((a, b) => {
+          const pa = graduationProgress(a) ?? -1;
+          const pb = graduationProgress(b) ?? -1;
+          if (pb !== pa) return pb - pa;
+          return launchCreatedMs(b) - launchCreatedMs(a);
+        }),
     [filtered]
   );
 
@@ -459,6 +483,11 @@ export function LaunchpadsClient() {
         )}
       </section>
 
+      {/* ─── Two-column shell (the /screener pattern, owner ruling 2026-08-26):
+          fans + strip + table flow left, the swap widget rides a 420px right
+          rail on xl and stacks below on narrower screens. ─── */}
+      <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
+        <div className="min-w-0 flex-1 space-y-6 overflow-hidden">
       {filtered.length === 0 ? (
         /* Filter selected, nothing indexed from that pad yet. */
         <section className="rounded border border-border bg-card px-6 py-8 text-center">
@@ -513,6 +542,25 @@ export function LaunchpadsClient() {
               </section>
             )}
           </div>
+
+          {/* ─── Closest to Graduating — the home mini-card strip, over the
+              page's pad-filtered list (owner ruling 2026-08-26) ─── */}
+          {graduating.length > 0 && (
+            <section className="min-w-0 overflow-hidden">
+              <div className="mb-2 flex items-center gap-2">
+                <h2 className="terminal-title text-foreground">Closest to Graduating</h2>
+                <span className="text-[9px] text-muted-foreground/40">
+                  live sales by progress
+                </span>
+              </div>
+              <LaunchCardStrip
+                launches={graduating}
+                images={images}
+                pads={pads}
+                maxCards={12}
+              />
+            </section>
+          )}
 
           {/* ─── Full data table — inherits the reference organism grammar ─── */}
           <section>
@@ -729,6 +777,15 @@ export function LaunchpadsClient() {
           </section>
         </>
       )}
+        </div>
+
+        {/* Swap rail — code-split and viewport-gated exactly as on /screener. */}
+        <div className="w-full space-y-4 xl:w-[420px] xl:shrink-0">
+          <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
+            <LazySwapClient />
+          </WhenVisible>
+        </div>
+      </div>
 
       {/* Launch alerts — the same dialog the pair pages host, with no pair
           context and the launch-name kind preselected. */}
