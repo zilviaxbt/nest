@@ -32,6 +32,14 @@ type UseTokenChangesOptions = {
   limit?: number;
   /** Only enrich logos for this many top gainers + losers (each). Default: all missing. */
   imageEnrichLimit?: number;
+  /**
+   * Re-fetch cadence in ms. Without it the hook fetches ONCE — and a single
+   * 429 or timeout then blanks the movers for the life of the page, which is
+   * how trending's Big Movers section silently vanished (owner report
+   * 2026-08-26). With polling, failures and transient empties keep the last
+   * good list, the page's standing failure rule.
+   */
+  pollMs?: number;
 };
 
 /**
@@ -44,38 +52,55 @@ type UseTokenChangesOptions = {
  * token-image cache so display parity with the rest of the app is preserved.
  */
 export function useTokenChanges(options: UseTokenChangesOptions = {}) {
-  const { limit = 200, imageEnrichLimit } = options;
+  const { limit = 200, imageEnrichLimit, pollMs } = options;
   const [raw, setRaw] = useState<MoverEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/movers?limit=${limit}`)
-      .then((r) => (r.ok ? r.json() : { gainers: [], losers: [] }))
-      .then((data: MoversResponse) => {
-        if (cancelled) return;
-        const merged = [...(data.gainers ?? []), ...(data.losers ?? [])];
-        // Dedupe by token (a token shouldn't be both a gainer and loser, but
-        // guard anyway — keep the first, i.e. the gainer).
-        const seen = new Set<string>();
-        const out: MoverEntry[] = [];
-        for (const e of merged) {
-          if (!e.assetId || seen.has(e.assetId)) continue;
-          seen.add(e.assetId);
-          out.push(e);
-        }
-        setRaw(out);
-      })
-      .catch(() => {
-        if (!cancelled) setRaw([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+
+    const fetchOnce = () =>
+      fetch(`/api/movers?limit=${limit}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: MoversResponse | null) => {
+          if (cancelled) return;
+          // A failed poll is a blip, not a truth — keep the last good list.
+          if (data == null) return;
+          const merged = [...(data.gainers ?? []), ...(data.losers ?? [])];
+          // Dedupe by token (a token shouldn't be both a gainer and loser, but
+          // guard anyway — keep the first, i.e. the gainer).
+          const seen = new Set<string>();
+          const out: MoverEntry[] = [];
+          for (const e of merged) {
+            if (!e.assetId || seen.has(e.assetId)) continue;
+            seen.add(e.assetId);
+            out.push(e);
+          }
+          // A transient empty must not blank rows already showing.
+          setRaw((prev) => (out.length === 0 && prev.length > 0 ? prev : out));
+        })
+        .catch(() => {
+          /* keep the last good list */
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+
+    void fetchOnce();
+    if (!pollMs) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      void fetchOnce();
+    }, pollMs);
     return () => {
       cancelled = true;
+      window.clearInterval(id);
     };
-  }, [limit]);
+  }, [limit, pollMs]);
 
   const missingImageIds = useMemo(() => {
     const gainers = raw.filter((t) => t.change24h > 0).sort((a, b) => b.change24h - a.change24h);
