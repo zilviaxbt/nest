@@ -68,7 +68,7 @@ const FONT_DISPLAY_ALLOW = new Set([
   "components/swap/ActivityPanel.tsx", // Wave 3 — empty-state headline (20px, leash-permitted surface)
   "app/notifications/AlertsCenterClient.tsx", // Wave 3 — empty-state headline (20px, leash-permitted surface)
   "components/palette/CommandPalette.tsx", // Wave 3 — palette zero-result empty-state headline (20px, leash-permitted surface)
-  "app/watchlist/WatchlistClient.tsx", // Wave 3 — watchlist bowl empty-state headline (20px, leash-permitted surface)
+  "app/favorites/WatchlistClient.tsx", // Wave 3 — favorites bowl empty-state headline (20px, leash-permitted surface); path moved with the /watchlist → /favorites rename 2026-08-26
   "components/explorer/ui/primitives.tsx", // Wave 4 — explorer bowl empty-state headline (20px, leash-permitted surface)
   "app/search/page.tsx", // Wave 5 — zero-result-search bowl empty-state headline (20px, leash-permitted surface)
   "app/leaderboards/RoostClient.tsx", // SANCTIONED (Wave 5): Roost rank numerals — the leash's enumerated leaderboard-rank surface (Clash at 22px, ≥20px floor)

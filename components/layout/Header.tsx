@@ -492,8 +492,8 @@ export function Header() {
           <div ref={watchlistRef} className="relative shrink-0">
             <button
               type="button"
-              title="Watchlist"
-              aria-label="Watchlist"
+              title="Favorites"
+              aria-label="Favorites"
               aria-haspopup="dialog"
               aria-expanded={watchlistOpen}
               onClick={() => {

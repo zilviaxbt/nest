@@ -85,6 +85,13 @@ const nextConfig: NextConfig = {
         destination: "/bridge",
         permanent: true,
       },
+      // /watchlist → /favorites (owner 2026-08-26): the sidebar and the star
+      // popover already said "Favorites"; the URL and page title now agree.
+      {
+        source: "/watchlist",
+        destination: "/favorites",
+        permanent: true,
+      },
     ];
   },
   experimental: {

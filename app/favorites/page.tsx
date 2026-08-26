@@ -1,7 +1,7 @@
 import { WatchlistClient } from "./WatchlistClient";
 
 export const metadata = {
-  title: "Watchlist | Nest",
+  title: "Favorites | Nest",
 };
 
 export default function WatchlistPage() {

@@ -340,8 +340,8 @@ export function FirstFlightClient() {
             <Link href="/my-nest" className={BTN_PRIMARY}>
               Enter My Nest
             </Link>
-            <Link href="/watchlist" className={BTN_SECONDARY}>
-              See your watchlist
+            <Link href="/favorites" className={BTN_SECONDARY}>
+              See your favorites
             </Link>
           </div>
         </div>
@@ -528,7 +528,7 @@ export function FirstFlightClient() {
                   Star your first three tokens
                 </h2>
                 <p className="mt-1 max-w-md text-[12px] leading-relaxed text-muted-foreground">
-                  Stars seed your watchlist and follow you across the screener
+                  Stars seed your favorites and follow you across the screener
                   and My Nest. Tap a row to star it.
                 </p>
               </div>

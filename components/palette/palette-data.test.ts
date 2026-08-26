@@ -114,7 +114,7 @@ describe("route jump list", () => {
 
   it("rankRoutes finds by label, keyword, and href", () => {
     expect(rankRoutes("screener")[0]?.href).toBe("/screener");
-    expect(rankRoutes("favorites")[0]?.href).toBe("/watchlist");
+    expect(rankRoutes("favorites")[0]?.href).toBe("/favorites");
     expect(rankRoutes("/defi")[0]?.href).toBe("/defi");
     expect(rankRoutes("no-such-page")).toHaveLength(0);
   });

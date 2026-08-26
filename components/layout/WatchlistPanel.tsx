@@ -19,12 +19,12 @@ export function WatchlistPanel({ onClose }: { onClose: () => void }) {
   return (
     <div
       role="dialog"
-      aria-label="Watchlist"
+      aria-label="Favorites"
       className="l2-cast absolute right-0 z-[100] mt-2 w-[min(100vw-1.5rem,22rem)] overflow-hidden rounded border border-border bg-popover"
     >
       <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5">
         <div>
-          <p className="text-sm font-semibold text-foreground">Watchlist</p>
+          <p className="text-sm font-semibold text-foreground">Favorites</p>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
             {favorites.size === 0
               ? "Star pairs to track them here"
@@ -34,7 +34,7 @@ export function WatchlistPanel({ onClose }: { onClose: () => void }) {
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close watchlist"
+          aria-label="Close favorites"
           className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         >
           <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -63,11 +63,11 @@ export function WatchlistPanel({ onClose }: { onClose: () => void }) {
 
       <div className="border-t border-border p-3">
         <Link
-          href="/watchlist"
+          href="/favorites"
           onClick={onClose}
           className="flex w-full items-center justify-between rounded-xl border border-btn/50 bg-transparent px-3.5 py-2.5 text-[12px] font-semibold text-btn-ink transition-colors hover:border-primary hover:bg-primary/10 hover:text-primary"
         >
-          <span>Open full watchlist</span>
+          <span>Open full favorites</span>
           <span aria-hidden>→</span>
         </Link>
       </div>
