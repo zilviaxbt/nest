@@ -21,10 +21,9 @@ export default function ScreenerLoading() {
       {/* Build-your-nest banner ghost */}
       <div className="skeleton h-[88px] w-full rounded" />
 
-      {/* Latest swaps strip ghost */}
-      <div className="flex items-center gap-3">
-        <div className="skeleton h-3 w-24 rounded" />
-        <div className="skeleton h-7 flex-1 rounded" />
+      {/* Data-age tick ghost (the Latest Swaps strip left 2026-08-26) */}
+      <div className="flex items-center justify-end">
+        <div className="skeleton h-3 w-16 rounded" />
       </div>
 
       <div className="flex flex-col gap-4 xl:flex-row xl:items-start">

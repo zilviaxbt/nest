@@ -1,6 +1,5 @@
 import { Suspense, cache } from "react";
 import { ScreenerDataAge } from "@/components/home/ScreenerDataAge";
-import { LatestTradeWidget } from "@/components/home/LatestTradeWidget";
 import { LiveDexSection } from "@/components/home/LiveDexSection";
 import { LiveDexSkeleton } from "@/components/home/LiveDexSkeleton";
 import { BuildYourNestBanner } from "@/components/home/BuildYourNestBanner";
@@ -44,7 +43,9 @@ async function LiveDexStream() {
 }
 
 /**
- * Critical path: banner, latest swaps, Live DEX.
+ * Critical path: banner, Live DEX. (The Latest Swaps ticker strip was
+ * removed 2026-08-26, owner call — the Live Feed widget's scroll window
+ * made it redundant. The data-age tick it carried stays: trust chrome.)
  * Launches / hot pairs / gainers / swap are code-split and viewport-gated.
  */
 export default function ScreenerPage() {
@@ -56,9 +57,7 @@ export default function ScreenerPage() {
 
       <BuildYourNestBanner />
 
-      <div className="flex items-center gap-3">
-        <h2 className="terminal-title shrink-0">Latest Swaps</h2>
-        <LatestTradeWidget />
+      <div className="flex items-center justify-end">
         <ScreenerDataAge />
       </div>
 
