@@ -65,6 +65,14 @@ export interface FanPair {
   assetId?: string | null;
   /** Pool/pair address the mini chart's candles come from. */
   sparkPoolId?: string | null;
+  /**
+   * Full foot-grid override: exactly four [label, text] slots replacing the
+   * default Mcap / Liq / Vol / (stat|Hodl) row. For decks whose numbers are
+   * not a DEX pair's — the NFT fan uses Floor / Vol / Sales / Holders. Absent
+   * = the default grid renders untouched, so every existing caller keeps its
+   * exact card.
+   */
+  foot?: [string, string][];
 }
 
 /* Geometry: started from the reference's measurements (225x391 focus card,
@@ -534,7 +542,8 @@ export function HotPairsFan({
               }`}
             >
               {(
-                [
+                pair.foot ??
+                ([
                   ["Mcap", pair.marketCap != null ? formatUsdCompact(pair.marketCap) : "—"],
                   ["Liq", pair.liquidity != null ? formatUsdCompact(pair.liquidity) : "—"],
                   ["Vol", formatUsdCompact(pair.volume24h)],
@@ -548,7 +557,7 @@ export function HotPairsFan({
                           return n != null && n > 0 ? compactCount(n) : "—";
                         })(),
                       ],
-                ] as [string, string][]
+                ] as [string, string][])
               ).map(([label, text]) => (
                 <span key={label} className="min-w-0">
                   <span className="block truncate font-mono text-[7px] uppercase tracking-wider text-muted-foreground">

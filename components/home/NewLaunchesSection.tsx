@@ -13,25 +13,20 @@ import { usePoll } from "@/lib/hooks/usePoll";
 import Link from "next/link";
 import type { Launch } from "@/lib/types";
 import { useTokenImages } from "@/lib/token-image-cache";
-import { LaunchCard } from "@/components/launches/LaunchCard";
+import { LaunchCardStrip } from "@/components/launches/LaunchCardStrip";
 import {
   graduationProgress,
   launchAssetId,
 } from "@/components/launches/launch-helpers";
-import { padChipForLaunch } from "@/components/launches/launchpad-registry";
 
 /* ─── Main section for home page ─── */
-/** Highlight walk cadence — HotPairsFan's ADVANCE_MS, so the two strips
- * breathe together (owner ruling 2026-08-26: no fan, no rotation — just the
- * gold focus walking the cards left to right at the fan's rate). */
-const HIGHLIGHT_ADVANCE_MS = 5000;
+/* The strip presentation (walking gold highlight, LaunchCard row) lives in
+ * components/launches/LaunchCardStrip since the 2026-08-26 extraction — this
+ * file is the /screener data wrapper: the poller, the sort, the header. */
 
 export function NewLaunchesSection() {
   const [launches, setLaunches] = useState<Launch[]>([]);
   const [loading, setLoading] = useState(true);
-  /** The walking highlight; a hovered card overrides and holds the walk. */
-  const [focusIdx, setFocusIdx] = useState(0);
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   // Re-poll so new launches appear without a reload — via the shared usePoll
   // (pauses fully while hidden). 45s cadence: continuous polling rebuilds the
@@ -90,19 +85,6 @@ export function NewLaunchesSection() {
     [launches]
   );
 
-  // The walk: one step right every HIGHLIGHT_ADVANCE_MS, wrapping. Holds
-  // while a card is hovered (the hover IS the highlight then) and skips
-  // hidden tabs — the fan's own pause rules.
-  const cardCount = Math.min(12, hotLaunches.length);
-  useEffect(() => {
-    if (cardCount <= 1 || hoverIdx != null) return;
-    const id = window.setInterval(() => {
-      if (document.hidden) return;
-      setFocusIdx((f) => (f + 1) % cardCount);
-    }, HIGHLIGHT_ADVANCE_MS);
-    return () => window.clearInterval(id);
-  }, [cardCount, hoverIdx]);
-
   if (loading) {
     return (
       <section className="min-w-0 w-full overflow-hidden">
@@ -137,24 +119,7 @@ export function NewLaunchesSection() {
           View all →
         </Link>
       </div>
-      <div className="flex min-w-0 gap-2 overflow-x-auto py-6 -my-5 px-2 -mx-2 scrollbar-none">
-        {hotLaunches.slice(0, 12).map((launch, i) => (
-          <div
-            key={launchAssetId(launch) ?? launch.vault_address ?? i}
-            className="flex-shrink-0 w-[100px] sm:w-[110px]"
-            onMouseEnter={() => setHoverIdx(i)}
-            onMouseLeave={() => setHoverIdx((h) => (h === i ? null : h))}
-          >
-            <LaunchCard
-              launch={launch}
-              images={images}
-              rank={i + 1}
-              pad={padChipForLaunch(launch)}
-              highlighted={hoverIdx != null ? hoverIdx === i : focusIdx === i}
-            />
-          </div>
-        ))}
-      </div>
+      <LaunchCardStrip launches={hotLaunches} images={images} maxCards={12} />
     </section>
   );
 }
