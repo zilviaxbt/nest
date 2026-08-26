@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from "react";
 
-type CacheEntry = { at: number; points: number[] };
+type CacheEntry = { at: number; points: SparkPoint[] };
 const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<number[]>>();
+const inflight = new Map<string, Promise<SparkPoint[]>>();
 const TTL_MS = 60_000;
 
 /**
@@ -38,30 +38,50 @@ function releaseSlot(): void {
   waiting.shift()?.();
 }
 
-function pointsFrom(data: unknown): number[] {
+/**
+ * One plotted point: the close plus the bucket's OWN timestamp.
+ *
+ * The timestamp is why this is a shape, not just a list. Candles exist only
+ * for hours that actually traded, so spacing points evenly by INDEX drew a
+ * token that traded at 2am and again at 11pm exactly like one that traded two
+ * hours running — inventing a smooth line across a nine-hour silence (owner
+ * ruling 2026-08-26: the chart must not imply activity that never happened).
+ * With real time on x, that silence renders as the long flat run it was.
+ */
+export interface SparkPoint {
+  t: number;
+  v: number;
+}
+
+function pointsFrom(data: unknown): SparkPoint[] {
   const rows = Array.isArray(data)
     ? data
     : Array.isArray((data as { candles?: unknown })?.candles)
       ? (data as { candles: unknown[] }).candles
       : [];
-  const points: number[] = [];
+  const points: SparkPoint[] = [];
   for (const c of rows) {
-    const close = Number(
-      (c as { close?: number; c?: number }).close ?? (c as { c?: number }).c
-    );
-    if (Number.isFinite(close) && close > 0) points.push(close);
+    const row = c as { close?: number; c?: number; time?: number; t?: number };
+    const close = Number(row.close ?? row.c);
+    const time = Number(row.time ?? row.t);
+    if (Number.isFinite(close) && close > 0) {
+      points.push({ t: Number.isFinite(time) ? time : Number.NaN, v: close });
+    }
   }
+  // Oldest → newest, so x always runs left-to-right no matter how the API
+  // ordered the payload.
+  points.sort((a, b) => a.t - b.t);
   return points;
 }
 
-async function fetchSparkPoints(poolId: string): Promise<number[]> {
+async function fetchSparkPoints(poolId: string): Promise<SparkPoint[]> {
   const key = poolId.toLowerCase();
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.points;
   const existing = inflight.get(key);
   if (existing) return existing;
 
-  const p = (async (): Promise<number[]> => {
+  const p = (async (): Promise<SparkPoint[]> => {
     await acquireSlot();
     try {
       const r = await fetch(
@@ -86,6 +106,45 @@ async function fetchSparkPoints(poolId: string): Promise<number[]> {
   return p;
 }
 
+/**
+ * Points → SVG path, with X as REAL TIME across the window so an hour without
+ * trades occupies an hour of width. Pure and exported so the honesty rule
+ * (silence must look like silence) is testable without a DOM.
+ *
+ * Falls back to index spacing when a payload carries no usable timestamps
+ * (older API shapes) or when every point shares one bucket — never divides by
+ * a zero span.
+ */
+export function sparkGeometry(
+  points: SparkPoint[],
+  width: number,
+  height: number,
+): { d: string; last: { x: number; y: number }; byTime: boolean } {
+  const values = points.map((p) => p.v);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min || 1;
+  const pad = 2;
+  const innerW = width - pad * 2;
+  const innerH = height - pad * 2;
+
+  const t0 = points[0].t;
+  const timeSpan = points[points.length - 1].t - t0;
+  const byTime = Number.isFinite(timeSpan) && timeSpan > 0;
+
+  const xy = points.map((p, i) => ({
+    x: pad + (byTime ? (p.t - t0) / timeSpan : i / (points.length - 1)) * innerW,
+    y: pad + (1 - (p.v - min) / span) * innerH,
+  }));
+  return {
+    d: xy
+      .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+      .join(" "),
+    last: xy[xy.length - 1],
+    byTime,
+  };
+}
+
 /** Tiny 1D price sparkline from Nest candles. */
 export function Sparkline({
   poolId,
@@ -102,7 +161,7 @@ export function Sparkline({
   /** Skip network fetch (e.g. rows below the fold). */
   enabled?: boolean;
 }) {
-  const [points, setPoints] = useState<number[]>(() => {
+  const [points, setPoints] = useState<SparkPoint[]>(() => {
     if (!poolId) return [];
     return cache.get(poolId.toLowerCase())?.points ?? [];
   });
@@ -131,20 +190,7 @@ export function Sparkline({
     );
   }
 
-  const min = Math.min(...points);
-  const max = Math.max(...points);
-  const span = max - min || 1;
-  const pad = 2;
-  const innerW = width - pad * 2;
-  const innerH = height - pad * 2;
-  const xy = points.map((v, i) => ({
-    x: pad + (i / (points.length - 1)) * innerW,
-    y: pad + (1 - (v - min) / span) * innerH,
-  }));
-  const d = xy
-    .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-    .join(" ");
-  const last = xy[xy.length - 1];
+  const { d, last } = sparkGeometry(points, width, height);
 
   // Data-viz rules: stroke color = direction of the visible window via the
   // market tokens (never raw literals); 1.5px stroke; 3px terminal dot at
