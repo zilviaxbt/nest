@@ -35,6 +35,10 @@ import {
 } from "@/components/launches/launch-helpers";
 import { launchToFanPair } from "@/components/launches/launch-fan";
 import { padChipForLaunch } from "@/components/launches/launchpad-registry";
+import { MiniCardGrid } from "@/components/cards/MiniCardGrid";
+import { LazySwapClient } from "@/components/home/LazySwapClient";
+import { WhenVisible } from "@/components/home/WhenVisible";
+import { SwapPanelFallback } from "@/components/home/ScreenerSectionFallbacks";
 
 const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
@@ -145,6 +149,17 @@ const MoversIcon = (
 /* ─── Geometry-matched fan skeleton (two-step breathe, no pulse) ─── */
 function FanSkeleton() {
   return <div className="skeleton h-[400px] w-full rounded-lg" />;
+}
+
+/* ─── Two rows of mini-card-shaped blocks for the category grids ─── */
+function MiniGridSkeleton() {
+  return (
+    <div className="grid grid-flow-col grid-rows-2 gap-2 overflow-hidden">
+      {Array.from({ length: 8 }).map((_, i) => (
+        <div key={i} className="skeleton h-[170px] w-[100px] rounded-lg sm:w-[110px]" />
+      ))}
+    </div>
+  );
 }
 
 /* ─── Main Client Component ─── */
@@ -369,6 +384,12 @@ export default function TrendingClient() {
         </div>
       </div>
 
+      {/* ─── Two-column shell (owner ruling 2026-08-26): everything below the
+          sponsor banner flows left; the swap widget rides the /screener's
+          420px right rail down the whole page, stacking below on <xl. ─── */}
+      <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
+        <div className="min-w-0 flex-1 space-y-6 overflow-hidden">
+
       {/* ─── Trending — the hero fan, framed so it outranks the rest ─── */}
       <section className="relative overflow-hidden rounded-lg border border-heat/25 bg-card/60">
         <div
@@ -402,7 +423,10 @@ export default function TrendingClient() {
         </div>
       </section>
 
-      {/* ─── Category fans — half-width each on wide screens ─── */}
+      {/* ─── Category sections — mini-card grids, two rows each (owner ruling
+          2026-08-26: the fan stays the hero's presentation; the categories
+          speak the home page's mini-card style). Same FanPair arrays as
+          before — only the renderer changed. ─── */}
       <div className="grid gap-4 xl:grid-cols-2">
         {(launchesLoading || graduatingFan.length > 0) && (
           <section className="min-w-0">
@@ -415,11 +439,12 @@ export default function TrendingClient() {
               viewAllHref="/launchpads"
             />
             {launchesLoading ? (
-              <FanSkeleton />
+              <MiniGridSkeleton />
             ) : (
-              <HotPairsFan
+              <MiniCardGrid
                 pairs={graduatingFan}
-                ariaLabel="Graduating soon fan — arrow keys browse, Enter opens the focused launch"
+                rows={2}
+                ariaLabel="Graduating soon — mini cards"
               />
             )}
           </section>
@@ -433,11 +458,12 @@ export default function TrendingClient() {
               viewAllHref="/launchpads"
             />
             {launchesLoading ? (
-              <FanSkeleton />
+              <MiniGridSkeleton />
             ) : (
-              <HotPairsFan
+              <MiniCardGrid
                 pairs={freshFan}
-                ariaLabel="Fresh launches fan — arrow keys browse, Enter opens the focused launch"
+                rows={2}
+                ariaLabel="Fresh launches — mini cards"
               />
             )}
           </section>
@@ -451,11 +477,12 @@ export default function TrendingClient() {
               viewAllHref="/pairs"
             />
             {loading ? (
-              <FanSkeleton />
+              <MiniGridSkeleton />
             ) : (
-              <HotPairsFan
+              <MiniCardGrid
                 pairs={liquidityFan}
-                ariaLabel="Deep liquidity fan — arrow keys browse, Enter opens the focused pair"
+                rows={2}
+                ariaLabel="Deep liquidity — mini cards"
               />
             )}
           </section>
@@ -469,11 +496,12 @@ export default function TrendingClient() {
               viewAllHref="/gainers-losers"
             />
             {moversLoading ? (
-              <FanSkeleton />
+              <MiniGridSkeleton />
             ) : (
-              <HotPairsFan
+              <MiniCardGrid
                 pairs={moversFan}
-                ariaLabel="Big movers fan — arrow keys browse, Enter opens the focused pair"
+                rows={2}
+                ariaLabel="Big movers — mini cards"
               />
             )}
           </section>
@@ -530,6 +558,16 @@ export default function TrendingClient() {
           </div>
         </div>
       </section>
+
+        </div>
+
+        {/* Swap rail — code-split and viewport-gated exactly as on /screener. */}
+        <div className="w-full space-y-4 xl:w-[420px] xl:shrink-0">
+          <WhenVisible fallback={<SwapPanelFallback />} rootMargin="320px 0px">
+            <LazySwapClient />
+          </WhenVisible>
+        </div>
+      </div>
     </div>
   );
 }
