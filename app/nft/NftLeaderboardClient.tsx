@@ -51,7 +51,14 @@ import {
   type WashChip,
 } from "@/lib/nft/leaderboard";
 
+import { FAN_CARD_COUNT, HotPairsFan } from "@/components/home/HotPairsFan";
+import { MiniCardGrid } from "@/components/cards/MiniCardGrid";
+import { heroFanRows, nftRowToFanPair } from "@/lib/nft/fan";
+
 const PAGE_LIMIT = 100;
+
+/** How many collections the mini-card gallery browses (two rows of ~12). */
+const GALLERY_COUNT = 24;
 
 const WINDOW_LABELS: Record<NftWindow, string> = {
   "1h": "1H",
@@ -436,9 +443,43 @@ export default function NftLeaderboardClient() {
           }
         />
       ) : (
+        <>
+          {/* ── Top Collections — the fan, artwork leading (plan 2026-08-26:
+              it's artwork, so the page opens with art). Rows follow the
+              active sort; collections WITH covers deal first because only a
+              few percent of the long tail carry one, and a hand of letter
+              avatars would defeat the point. Wash flags ride the badge. ── */}
+          <section className="min-w-0 overflow-hidden">
+            <div className="mb-2 flex items-center gap-2">
+              <h2 className="terminal-title text-foreground">Top Collections</h2>
+              <span className="num text-[10px] text-muted-foreground/40">
+                by {SORT_LABELS[sort].toLowerCase()} · art first
+              </span>
+            </div>
+            <HotPairsFan
+              pairs={heroFanRows(rows, FAN_CARD_COUNT).map(nftRowToFanPair)}
+              ariaLabel="Top collections fan — arrow keys browse, Enter opens the focused collection"
+            />
+          </section>
+
+          {/* ── Gallery — the browse surface, same ranking as the table ── */}
+          <section className="min-w-0 overflow-hidden">
+            <div className="mb-2 flex items-center gap-2">
+              <h2 className="terminal-title text-foreground">Gallery</h2>
+              <span className="num text-[10px] text-muted-foreground/40">
+                top {Math.min(GALLERY_COUNT, rows.length)} · {WINDOW_LABELS[windowKey].toLowerCase()} window
+              </span>
+            </div>
+            <MiniCardGrid
+              pairs={rows.slice(0, GALLERY_COUNT).map(nftRowToFanPair)}
+              rows={2}
+              ariaLabel="Collection gallery — mini cards"
+            />
+          </section>
+
         <section className="space-y-2">
           <div className="flex items-center justify-between">
-            <h2 className="terminal-title text-foreground">Leaderboard</h2>
+            <h2 className="terminal-title text-foreground">All Collections</h2>
             <span className="num text-[10px] text-muted-foreground/40">
               {rows.length} collections · {WINDOW_LABELS[windowKey].toLowerCase()} window
               {longTail ? " · long tail" : ""}
@@ -610,6 +651,7 @@ export default function NftLeaderboardClient() {
             </table>
           </div>
         </section>
+        </>
       )}
     </div>
   );

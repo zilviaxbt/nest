@@ -241,6 +241,15 @@ function NavIcon({ icon }: { icon: string }) {
         </>
       );
       break;
+    case "stonks":
+      // Trending-up arrow (lucide) — tokenized equities vs the closed floor.
+      glyph = (
+        <>
+          <path d="M3 17l6-6 4 4 8-8" />
+          <path d="M14 7h7v7" />
+        </>
+      );
+      break;
     case "status":
       // Heartbeat line — the health instrument route.
       glyph = <path d="M22 12h-4l-3 8L9 4l-3 8H2" />;
