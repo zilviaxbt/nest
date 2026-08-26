@@ -2,9 +2,17 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { NestWordmark } from "@/components/brand/NestWordmark";
+import { isDrawerOpenSwipe } from "@/lib/gestures";
 import { NAV_ZONES, SYSTEM_ZONE, type NavItem, type NavZone } from "@/lib/nav-zones";
 
 /**
@@ -340,9 +348,15 @@ function RailBrand({ expanded }: { expanded: boolean }) {
   );
 }
 
-function ChevronsIcon({ direction }: { direction: "left" | "right" }) {
+function ChevronsIcon({
+  direction,
+  className = "h-4 w-4",
+}: {
+  direction: "left" | "right";
+  className?: string;
+}) {
   return (
-    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
       {direction === "right" ? (
         <>
           <path d="m13 17 5-5-5-5" />
@@ -600,6 +614,52 @@ export function MobileNavDrawer() {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
 
+  // Drag-to-open (owner 2026-08-26: "can a user swipe to expand it?"). The
+  // gesture must START on the handle rather than anywhere along the screen
+  // edge: a bare left-edge zone would fight iOS Safari's back-swipe and every
+  // horizontally scrolling table on the page. The handle is a visible thing to
+  // grab, so the gesture stays discoverable without claiming shared territory.
+  const dragRef = useRef<{ x: number; y: number } | null>(null);
+  const swipedRef = useRef(false);
+
+  const beginDrag = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    dragRef.current = { x: e.clientX, y: e.clientY };
+    // Every fresh press clears the suppression flag, so a swipe that never
+    // produced a click (pointercancel) cannot swallow the NEXT tap.
+    swipedRef.current = false;
+    // The handle is ~20px wide and the gesture travels 40px, so the finger
+    // leaves the element almost immediately — without capture the moves would
+    // stop arriving and the swipe could never complete.
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Capture is an optimisation, not a requirement — tap still works.
+    }
+  };
+
+  const continueDrag = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const start = dragRef.current;
+    if (!start || swipedRef.current) return;
+    if (isDrawerOpenSwipe(e.clientX - start.x, e.clientY - start.y)) {
+      swipedRef.current = true;
+      dragRef.current = null;
+      setOpen(true);
+    }
+  };
+
+  const endDrag = () => {
+    dragRef.current = null;
+  };
+
+  // Lifting the finger after a swipe also fires a click, and Radix's trigger
+  // TOGGLES — so the drawer we just opened would shut again. Radix composes
+  // with checkForDefaultPrevented, so preventing default here drops its handler.
+  const suppressClickAfterSwipe = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (!swipedRef.current) return;
+    swipedRef.current = false;
+    e.preventDefault();
+  };
+
   // Navigating closes the drawer (covers every Link tap that changes route).
   useEffect(() => {
     setOpen(false);
@@ -626,11 +686,25 @@ export function MobileNavDrawer() {
         <button
           type="button"
           aria-label="Open navigation panel"
-          className="fixed left-0 top-1/2 z-30 flex h-16 w-7 -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-btn/50 bg-[hsl(var(--sidebar))] text-btn-ink transition-colors duration-150 hover:border-btn hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 md:hidden after:absolute after:-inset-y-2 after:left-0 after:-right-3"
+          onPointerDown={beginDrag}
+          onPointerMove={continueDrag}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onClick={suppressClickAfterSwipe}
+          // Claim horizontal movement for the swipe while leaving vertical
+          // movement to the page, so grabbing the handle never blocks scroll.
+          style={{ touchAction: "pan-y" }}
+          className="group fixed left-0 top-1/2 z-30 flex h-12 w-5 -translate-y-1/2 items-center justify-center rounded-r-md border border-l-0 border-btn/40 bg-[hsl(var(--sidebar))] text-btn-ink transition-[height,width,border-color,color] duration-150 ease-out hover:h-16 hover:w-7 hover:border-btn hover:text-primary focus-visible:h-16 focus-visible:w-7 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:h-16 active:w-7 active:border-btn active:text-primary md:hidden after:absolute after:-inset-y-2 after:left-0 after:-right-6"
         >
-          {/* 28px visible tab; the ::after pad grows the touch target to
-              ~44px without widening the bookmark. */}
-          <ChevronsIcon direction="right" />
+          {/* Owner 2026-08-26: a 20px tab at rest, quieter than the page, that
+              grows to 28px under a finger or cursor — the affordance appears
+              when it is being reached for instead of sitting on top of the
+              content. The ::after pad keeps the real touch target ~44px at
+              BOTH sizes, so shrinking the paint never shrinks the hit area. */}
+          <ChevronsIcon
+            direction="right"
+            className="h-3.5 w-3.5 transition-[height,width] duration-150 ease-out group-hover:h-4 group-hover:w-4 group-active:h-4 group-active:w-4"
+          />
         </button>
       </DialogPrimitive.Trigger>
       <DialogPrimitive.Portal>
