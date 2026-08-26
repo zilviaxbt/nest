@@ -1,7 +1,6 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import Link from "next/link";
 import {
   useCallback,
   useEffect,
@@ -9,7 +8,6 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Users } from "lucide-react";
 import {
   WidgetManager,
   type WidgetCatalogEntry,
@@ -48,6 +46,7 @@ import {
   getAlertsWidgetLastFetch,
 } from "@/components/mynest/AlertsWidget";
 import { LiveFeedWidget } from "@/components/mynest/LiveFeedWidget";
+import { SocialWidget } from "@/components/mynest/SocialWidget";
 import {
   MiniExplorerWidget,
   MINI_EXPLORER_BUDGET_MS,
@@ -147,7 +146,7 @@ const WIDGET_CATALOG: WidgetCatalogEntry[] = [
   { id: "explorer", label: "Explorer" },
   { id: "alerts", label: "Alerts" },
   { id: "liquidity", label: "Liquidity" },
-  { id: "guild", label: "Guild & Friends" },
+  { id: "guild", label: "Social" },
   { id: "chat", label: "Chat" },
   { id: "live-dex-tokens", label: "Live DEX Tokens" },
 ];
@@ -477,25 +476,13 @@ export function MyNestClient({
       ),
     },
     {
-      // Guild & friends management moved to /social. The widget id ("guild")
-      // and frame stay so users' saved grid layouts keep resolving; the cell
-      // now just points at the new page.
+      // The /social page itself, in widget format (owner ruling 2026-08-26 —
+      // the old moved-to-Social placeholder retires). The widget id ("guild")
+      // stays so users' saved grid layouts keep resolving.
       id: "guild",
       node: (
-        <WidgetFrame title="Guild & Friends">
-          <div className="flex h-full flex-col items-center justify-center gap-3 px-3 py-6 text-center">
-            <Users className="h-6 w-6 text-muted-foreground/50" />
-            <p className="text-[12px] text-muted-foreground">
-              Friends &amp; guilds moved to{" "}
-              <span className="font-semibold text-foreground">Social</span>.
-            </p>
-            <Link
-              href="/social"
-              className="inline-flex h-8 items-center rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
-            >
-              Open Social
-            </Link>
-          </div>
+        <WidgetFrame title="Social" flush>
+          <SocialWidget />
         </WidgetFrame>
       ),
     },
