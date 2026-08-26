@@ -73,6 +73,23 @@ export function NewsWidget() {
   const showTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  /**
+   * Phones lay the app out under `html { zoom: 1.15 }` (globals.css, mobile
+   * legibility). window.innerWidth reports UNZOOMED pixels while a fixed card
+   * paints in the zoomed space, so a JS-computed width lands ~15% wider than it
+   * measured and runs off the right edge — owner bug report 2026-08-26. Below
+   * md the card is pinned to both edges in CSS instead and the browser does the
+   * clamping in whatever coordinate space it is actually using.
+   */
+  const [isPhone, setIsPhone] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    const sync = () => setIsPhone(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
   const placeCard = useCallback(() => {
     const rect = stripRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -289,8 +306,15 @@ export function NewsWidget() {
               <div
                 role="dialog"
                 aria-label={`Preview: ${preview.title}`}
-                className="l2-cast fixed z-[80] flex flex-col gap-2.5 rounded-lg border border-border bg-popover p-3.5"
-                style={{ top: cardPos.top, left: cardPos.left, width: cardPos.width }}
+                className="l2-cast fixed z-[80] flex max-md:left-3 max-md:right-3 flex-col gap-2.5 rounded-lg border border-border bg-popover p-3.5"
+                // Phones take their left/right from the classes above; only the
+                // vertical placement needs measuring. Desktop keeps the measured
+                // box so the card lines up with the strip it belongs to.
+                style={
+                  isPhone
+                    ? { top: cardPos.top }
+                    : { top: cardPos.top, left: cardPos.left, width: cardPos.width }
+                }
                 onMouseEnter={() => {
                   if (hideTimer.current) clearTimeout(hideTimer.current);
                 }}

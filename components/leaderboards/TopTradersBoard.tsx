@@ -11,7 +11,7 @@
  * numbers land as em dashes when absent, never invented.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { EM_DASH, formatTimeAgo, formatUsdCompact } from "@/lib/format";
 import { shortenAddress } from "@/lib/explorer/format";
@@ -266,6 +266,25 @@ export function TopTradersBoard() {
   const [followBusy, setFollowBusy] = useState<string | null>(null);
   const [followErrors, setFollowErrors] = useState<Record<string, FollowRefusal>>({});
 
+  /**
+   * Publishes the board's VISIBLE width as --board-visible-w so an expanded
+   * breakdown can size itself to the screen rather than to the sideways-scrolling
+   * table it lives inside. Measured rather than computed from 100vw because
+   * phones render under `html { zoom: 1.15 }` and vw units resolve against the
+   * unzoomed viewport — an element's own clientWidth is in its own coordinate
+   * space, so it stays correct whatever the zoom is doing.
+   */
+  const boardScrollRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = boardScrollRef.current;
+    if (!el) return;
+    const sync = () => el.style.setProperty("--board-visible-w", `${el.clientWidth}px`);
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [payload]);
+
   const onFollowClick = useCallback(
     async (trader: string) => {
       if (!address) {
@@ -353,6 +372,26 @@ export function TopTradersBoard() {
   );
 
   const rows = useMemo(() => payload?.rows ?? [], [payload]);
+
+  /**
+   * The board opens with its top REAL trader already expanded (owner ruling
+   * 2026-08-26), so the first thing a visitor meets is the evidence rather than
+   * a row they have to know to click.
+   *
+   * Deliberately "first non-demo" rather than "row 2": today the demo pin holds
+   * #1 so this lands on #2, and when TRADER_BOARD_DEMO_PIN goes before launch it
+   * follows the real top trader up to #1 with no code change. Fires once — a
+   * reader who collapses it has made a decision worth respecting.
+   */
+  const autoExpandedRef = useRef(false);
+  useEffect(() => {
+    if (autoExpandedRef.current) return;
+    const first = rows.find((r) => !r.demo);
+    if (!first) return;
+    autoExpandedRef.current = true;
+    toggle(first.trader);
+  }, [rows, toggle]);
+
   // Claimed identities for everyone on screen — one batched call, cached a
   // minute (the board itself only moves every ten).
   const traderAddresses = useMemo(() => rows.map((r) => r.trader), [rows]);
@@ -434,7 +473,7 @@ export function TopTradersBoard() {
           The first board computes after the PnL history seed completes.
         </div>
       ) : (
-        <div className="overflow-x-auto rounded border border-border bg-card">
+        <div ref={boardScrollRef} className="overflow-x-auto rounded border border-border bg-card">
           <table className="screener-table w-full text-[length:var(--table-fs)]">
             <thead>
               <tr className="border-b border-border">
@@ -618,16 +657,24 @@ function TraderRowGroup({
       ) : null}
       {isOpen ? (
         <tr>
-          <td colSpan={8} className="bg-background/40 px-4 py-3">
-            {detail === "loading" || detail === undefined ? (
-              <div className="skeleton h-16 rounded" />
-            ) : detail === "error" ? (
-              <p className="text-[11px] text-muted-foreground">
-                Breakdown did not load — reopen to retry.
-              </p>
-            ) : (
-              <TraderDetail detail={detail} trader={row.trader} />
-            )}
+          <td colSpan={8} className="bg-background/40 p-0">
+            {/* Eight columns do not fit a phone, so the table scrolls sideways
+                — and this panel, spanning all of them, inherited that width and
+                hid half its content off-screen (owner bug report 2026-08-26).
+                Sticking it to the scroll container's left edge at viewport width
+                keeps the breakdown readable without scrolling for it. Above md
+                the table already fits, so the cell width is the right width. */}
+            <div className="sticky left-0 w-[var(--board-visible-w,100%)] max-w-full px-4 py-3 md:w-full">
+              {detail === "loading" || detail === undefined ? (
+                <div className="skeleton h-16 rounded" />
+              ) : detail === "error" ? (
+                <p className="text-[11px] text-muted-foreground">
+                  Breakdown did not load — reopen to retry.
+                </p>
+              ) : (
+                <TraderDetail detail={detail} trader={row.trader} />
+              )}
+            </div>
           </td>
         </tr>
       ) : null}

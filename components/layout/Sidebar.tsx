@@ -2,11 +2,17 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { NestWordmark } from "@/components/brand/NestWordmark";
-import { useDrawerDrag } from "@/components/layout/useDrawerDrag";
-import { drawerWidth, overlayOpacity } from "@/lib/gestures";
+import { isDrawerOpenSwipe } from "@/lib/gestures";
 import { NAV_ZONES, SYSTEM_ZONE, type NavItem, type NavZone } from "@/lib/nav-zones";
 
 /**
@@ -608,36 +614,51 @@ export function MobileNavDrawer() {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
 
-  // Owner 2026-08-26: drag from anywhere down the left edge to expand, the same
-  // way to collapse, and it has to feel seamless — so the panel tracks the
-  // finger rather than snapping at a threshold. The gesture lives at the
-  // document level (useDrawerDrag), which supersedes the handle-only swipe: the
-  // handle sits inside the edge zone, so it is still draggable, and one system
-  // owning the gesture means there is nothing for two to fight over.
-  const { contentRef, overlayRef, dragFrom, dragSession } = useDrawerDrag(open, setOpen);
+  // Drag-to-open (owner 2026-08-26: "can a user swipe to expand it?"). The
+  // gesture must START on the handle rather than anywhere along the screen
+  // edge: a bare left-edge zone would fight iOS Safari's back-swipe and every
+  // horizontally scrolling table on the page. The handle is a visible thing to
+  // grab, so the gesture stays discoverable without claiming shared territory.
+  const dragRef = useRef<{ x: number; y: number } | null>(null);
+  const swipedRef = useRef(false);
 
-  // While a drag owns the panel its position is ours, so Radix's slide must sit
-  // out. dragSession keeps the entry animation off after a drag-open settles —
-  // re-adding the class would replay the slide over an already-placed panel.
-  const dragging = dragFrom !== null;
-  const enterAnim =
-    dragging || dragSession
-      ? ""
-      : " motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:slide-in-from-left motion-safe:data-[state=open]:duration-200";
-  const exitAnim = dragging
-    ? ""
-    : " motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:slide-out-to-left motion-safe:data-[state=closed]:duration-200";
-  // Written through `dragFrom` rather than `dragging` so the null check narrows.
-  // These only style the frame a drag STARTS on; every frame after that is
-  // painted straight onto the node, bypassing React.
-  const dragStyle =
-    dragFrom !== null
-      ? { transform: `translate3d(${dragFrom}px,0,0)`, transition: "none" }
-      : undefined;
-  const overlayStyle =
-    dragFrom !== null
-      ? { opacity: overlayOpacity(dragFrom, drawerWidth(window.innerWidth)) }
-      : undefined;
+  const beginDrag = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    dragRef.current = { x: e.clientX, y: e.clientY };
+    // Every fresh press clears the suppression flag, so a swipe that never
+    // produced a click (pointercancel) cannot swallow the NEXT tap.
+    swipedRef.current = false;
+    // The handle is ~20px wide and the gesture travels 40px, so the finger
+    // leaves the element almost immediately — without capture the moves would
+    // stop arriving and the swipe could never complete.
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Capture is an optimisation, not a requirement — tap still works.
+    }
+  };
+
+  const continueDrag = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const start = dragRef.current;
+    if (!start || swipedRef.current) return;
+    if (isDrawerOpenSwipe(e.clientX - start.x, e.clientY - start.y)) {
+      swipedRef.current = true;
+      dragRef.current = null;
+      setOpen(true);
+    }
+  };
+
+  const endDrag = () => {
+    dragRef.current = null;
+  };
+
+  // Lifting the finger after a swipe also fires a click, and Radix's trigger
+  // TOGGLES — so the drawer we just opened would shut again. Radix composes
+  // with checkForDefaultPrevented, so preventing default here drops its handler.
+  const suppressClickAfterSwipe = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (!swipedRef.current) return;
+    swipedRef.current = false;
+    e.preventDefault();
+  };
 
   // Navigating closes the drawer (covers every Link tap that changes route).
   useEffect(() => {
@@ -665,8 +686,13 @@ export function MobileNavDrawer() {
         <button
           type="button"
           aria-label="Open navigation panel"
-          // Horizontal movement belongs to the drawer drag, vertical to the
-          // page — so grabbing the handle never blocks scrolling.
+          onPointerDown={beginDrag}
+          onPointerMove={continueDrag}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onClick={suppressClickAfterSwipe}
+          // Claim horizontal movement for the swipe while leaving vertical
+          // movement to the page, so grabbing the handle never blocks scroll.
           style={{ touchAction: "pan-y" }}
           className="group fixed left-0 top-1/2 z-30 flex h-12 w-5 -translate-y-1/2 items-center justify-center rounded-r-lg border border-l-0 border-btn/40 bg-[hsl(var(--sidebar))] text-btn-ink transition-[height,width,border-color,color] duration-150 ease-out hover:h-16 hover:w-7 hover:border-btn hover:text-primary focus-visible:h-16 focus-visible:w-7 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:h-16 active:w-7 active:border-btn active:text-primary md:hidden after:absolute after:-inset-y-2 after:left-0 after:-right-6"
         >
@@ -682,20 +708,10 @@ export function MobileNavDrawer() {
         </button>
       </DialogPrimitive.Trigger>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay
-          ref={overlayRef}
-          className={`fixed inset-0 z-50 bg-black/60 backdrop-blur-sm md:hidden${
-            dragging
-              ? ""
-              : " motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0"
-          }`}
-          style={overlayStyle}
-        />
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm md:hidden motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0" />
         <DialogPrimitive.Content
-          ref={contentRef}
           aria-describedby={undefined}
-          style={dragStyle}
-          className={`fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col gap-1 overflow-y-auto border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] scrollbar-none focus:outline-none md:hidden${enterAnim}${exitAnim}`}
+          className="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col gap-1 overflow-y-auto border-r border-border bg-[hsl(var(--sidebar))] pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))] scrollbar-none focus:outline-none md:hidden motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:slide-in-from-left motion-safe:data-[state=open]:duration-200 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:slide-out-to-left motion-safe:data-[state=closed]:duration-200"
         >
           <DialogPrimitive.Title className="sr-only">Navigation</DialogPrimitive.Title>
           <div className="flex shrink-0 items-center justify-between pr-2">
