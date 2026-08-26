@@ -42,6 +42,11 @@ import {
 } from "@/components/mynest/LiquidityWidget";
 import { NestChatPanel } from "@/components/chat/NestChatPanel";
 import { NewsWidget } from "@/components/mynest/NewsWidget";
+import {
+  AlertsWidget,
+  ALERTS_WIDGET_BUDGET_MS,
+  getAlertsWidgetLastFetch,
+} from "@/components/mynest/AlertsWidget";
 import { LiveFeedWidget } from "@/components/mynest/LiveFeedWidget";
 import {
   MiniExplorerWidget,
@@ -140,6 +145,7 @@ const WIDGET_CATALOG: WidgetCatalogEntry[] = [
   { id: "live-feed", label: "Live Feed" },
   { id: "hottest-pairs", label: "Market Fan" },
   { id: "explorer", label: "Explorer" },
+  { id: "alerts", label: "Alerts" },
   { id: "liquidity", label: "Liquidity" },
   { id: "guild", label: "Guild & Friends" },
   { id: "chat", label: "Chat" },
@@ -169,6 +175,7 @@ const DEFAULT_LAYOUT: WidgetLayout[] = [
   { i: "hottest-pairs", x: 8, y: 29, w: 4, h: 9, minW: 3, minH: 7, maxH: 12 },
   { i: "nestfolio", x: 8, y: 38, w: 4, h: 9, minW: 3, minH: 6 },
   { i: "nest-tier", x: 8, y: 47, w: 4, h: 6, minW: 3, minH: 4, maxH: 8 },
+  { i: "alerts", x: 8, y: 53, w: 4, h: 9, minW: 3, minH: 6 },
 ];
 
 /** Toast copy for the typed workspace-import rejections (lib/workspaces). */
@@ -535,6 +542,22 @@ export function MyNestClient({
           }}
         >
           <MiniExplorerWidget />
+        </WidgetFrame>
+      ),
+    },
+    {
+      id: "alerts",
+      node: (
+        <WidgetFrame
+          title="Alerts"
+          flush
+          feed={{
+            getLastUpdated: getAlertsWidgetLastFetch,
+            budgetMs: ALERTS_WIDGET_BUDGET_MS,
+            label: "alerts inbox",
+          }}
+        >
+          <AlertsWidget />
         </WidgetFrame>
       ),
     },
