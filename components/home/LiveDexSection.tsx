@@ -54,11 +54,6 @@ export function LiveDexSection({
         <h2 className="terminal-title shrink-0">Live DEX Tokens</h2>
         {/* "Open DEX" external link removed 2026-08-21 (owner): never route
             swappers off Nest — fees only accrue when they swap here. */}
-        <DexStatsWidget
-          tvl={stats.tvl}
-          vol24h={stats.vol24h}
-          ready={displayPools.length > 0 || !loading}
-        />
       </div>
       <PairList
         limit={limit}
@@ -68,6 +63,15 @@ export function LiveDexSection({
         externalLoading={loading && displayPools.length === 0}
         externalError={error}
         lockView="rollup"
+        // TVL / Vol 24h ride the toolbar rail with the sort chips (owner
+        // ruling 2026-08-26), where the row count used to sit.
+        toolbarEnd={
+          <DexStatsWidget
+            tvl={stats.tvl}
+            vol24h={stats.vol24h}
+            ready={displayPools.length > 0 || !loading}
+          />
+        }
       />
     </section>
   );

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useMemo } from "react";
+import { useEffect, useRef, useState, useMemo, type ReactNode } from "react";
 import { PairTable, poolFavoriteKey } from "./PairTable";
 import { markPairListFetched } from "./pair-list-feed";
 import { sortPools, type PoolSortBy } from "@/lib/sort-pools";
@@ -43,6 +43,9 @@ type PairListProps = {
    * "assembling the user's initial My Nest").
    */
   favoritesFirst?: boolean;
+  /** Rendered at the toolbar rail's right end (it carries its own ml-auto) —
+   * Live DEX passes its TVL / Vol 24h chips there. */
+  toolbarEnd?: ReactNode;
 };
 
 const SORT_OPTIONS: { key: PoolSortBy; label: string }[] = [
@@ -70,6 +73,7 @@ export function PairList({
   lockView,
   refreshMs,
   favoritesFirst = false,
+  toolbarEnd,
 }: PairListProps) {
   const [pools, setPools] = useState<Pool[]>(externalPools ?? []);
   const [loading, setLoading] = useState(externalPools == null);
@@ -235,9 +239,10 @@ export function PairList({
             ))}
           </>
         )}
-        <span className="num ml-auto text-[10px] text-muted-foreground/50">
-          {sortedPools.length} {rollupMode ? "tokens" : "pairs"}
-        </span>
+        {/* Owner ruling 2026-08-26: the row count leaves and the caller's
+            end-slot (Live DEX passes its TVL / Vol 24h chips) takes the
+            rail's right end — same h-6 chip grammar as the sort chips. */}
+        {toolbarEnd ?? null}
       </div>
       <PairTable
         pools={sortedPools}
