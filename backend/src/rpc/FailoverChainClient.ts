@@ -306,4 +306,16 @@ export class FailoverChainClient implements IChainClient {
   public getCode(address: string): Promise<string> {
     return this.run("getCode", (c) => (c.getCode ? c.getCode(address) : Promise.resolve("0x")));
   }
+
+  public getTransactionSender(hash: string): Promise<string | null> {
+    return this.run("getTransactionSender", (c) =>
+      c.getTransactionSender ? c.getTransactionSender(hash) : Promise.resolve(null),
+    );
+  }
+
+  public getTransactionInput(hash: string): Promise<string | null> {
+    return this.run("getTransactionInput", (c) =>
+      c.getTransactionInput ? c.getTransactionInput(hash) : Promise.resolve(null),
+    );
+  }
 }
