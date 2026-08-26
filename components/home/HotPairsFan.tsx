@@ -97,10 +97,6 @@ interface FanGeom {
  * strip and the compact Mcap/Liq/Vol/Hodl foot beneath it. */
 const FULL: FanGeom = { cardW: 196, cardH: 316, pitch: 88, lift: 20, topPad: 20 + 44 };
 const COMPACT: FanGeom = { cardW: 150, cardH: 254, pitch: 62, lift: 14, topPad: 14 + 36 };
-/* The launchpads-strip tier (owner ruling 2026-08-26): the fan behavior at
- * the old flat strip's card width — opted into via `small`, never chosen by
- * the width breakpoints. */
-const SMALL: FanGeom = { cardW: 112, cardH: 200, pitch: 46, lift: 10, topPad: 10 + 28 };
 
 /** 4.1K-style holder counts (plain count — formatUsdCompact would add $). */
 const compactCount = (n: number) =>
@@ -158,7 +154,6 @@ export function HotPairsFan({
   pairs,
   ariaLabel,
   fitHeight = false,
-  small = false,
 }: {
   pairs: FanPair[];
   /** Surface-specific carousel label — screener's default kept for callers
@@ -171,8 +166,6 @@ export function HotPairsFan({
    * whole hand scales down uniformly when even compact geometry overflows.
    */
   fitHeight?: boolean;
-  /** Lock the SMALL geometry (launchpads-strip card width) at every stage width. */
-  small?: boolean;
 }) {
   const router = useRouter();
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -215,7 +208,7 @@ export function HotPairsFan({
       const w = el.clientWidth;
       if (w <= 0) return;
       const availH = fitHeight ? el.clientHeight : Number.POSITIVE_INFINITY;
-      let g = small ? SMALL : w < 560 ? COMPACT : FULL;
+      let g = w < 560 ? COMPACT : FULL;
       if (g === FULL && stageHeightFor(w, FULL) > availH) g = COMPACT;
       let s = 1;
       if (stageHeightFor(w, g) > availH) {
@@ -234,7 +227,7 @@ export function HotPairsFan({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [fitHeight, small]);
+  }, [fitHeight]);
 
   const count = Math.min(pairs.length, sideCount * 2 + 1);
   const shown = pairs.slice(0, count);
@@ -310,7 +303,7 @@ export function HotPairsFan({
 
   if (shown.length === 0) return null;
 
-  const compact = geom !== FULL;
+  const compact = geom === COMPACT;
   const stageH = geom.topPad + geom.cardH + DROP * sideCount + 10;
   /** Center the (possibly scaled) stage inside a taller fitHeight box. */
   const topOffset = fitHeight ? Math.max(0, (boxH - stageH * scale) / 2) : 0;

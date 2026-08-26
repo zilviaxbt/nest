@@ -1,11 +1,11 @@
 "use client";
 
 /**
- * Home launchpads strip — the HotPairsFan organism over the graduating
- * launches (owner ruling 2026-08-26: same fan animation as the pair fans,
- * at the flat strip's old card width — the fan's SMALL geometry). Cards are
- * built by the shared launch-fan mapper, so this strip can never drift from
- * the launchpads/trending fans.
+ * Home launchpads strip — renders the shared LaunchCard organism from
+ * components/launches (the app/launchpads reference version). The old local
+ * copy of the card — with its pre-Aurora hover glow, scale transform, and raw
+ * hsl avatar tint — is gone; helpers come from the same shared module so this
+ * strip can never drift from the launchpads page again.
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -13,8 +13,7 @@ import { usePoll } from "@/lib/hooks/usePoll";
 import Link from "next/link";
 import type { Launch } from "@/lib/types";
 import { useTokenImages } from "@/lib/token-image-cache";
-import { HotPairsFan } from "@/components/home/HotPairsFan";
-import { launchToFanPair } from "@/components/launches/launch-fan";
+import { LaunchCard } from "@/components/launches/LaunchCard";
 import {
   graduationProgress,
   launchAssetId,
@@ -117,15 +116,21 @@ export function NewLaunchesSection() {
           View all →
         </Link>
       </div>
-      <HotPairsFan
-        small
-        pairs={hotLaunches
-          .slice(0, 12)
-          .map((l, i) =>
-            launchToFanPair(l, i, images, "graduation", { pad: padChipForLaunch(l) }),
-          )}
-        ariaLabel="Launchpads fan — closest to graduating; arrow keys browse, Enter opens the focused launch"
-      />
+      <div className="flex min-w-0 gap-2 overflow-x-auto py-6 -my-5 px-2 -mx-2 scrollbar-none">
+        {hotLaunches.slice(0, 12).map((launch, i) => (
+          <div
+            key={launchAssetId(launch) ?? launch.vault_address ?? i}
+            className="flex-shrink-0 w-[100px] sm:w-[110px]"
+          >
+            <LaunchCard
+              launch={launch}
+              images={images}
+              rank={i + 1}
+              pad={padChipForLaunch(launch)}
+            />
+          </div>
+        ))}
+      </div>
     </section>
   );
 }
