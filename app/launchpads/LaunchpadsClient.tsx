@@ -30,7 +30,7 @@ import {
   StatCard,
   TokenImg,
 } from "@/components/launches/LaunchCard";
-import { HotPairsFan } from "@/components/home/HotPairsFan";
+import { FAN_CARD_COUNT, HotPairsFan } from "@/components/home/HotPairsFan";
 import { launchToFanPair } from "@/components/launches/launch-fan";
 import {
   deployerChip,
@@ -478,7 +478,7 @@ export function LaunchpadsClient() {
                 </div>
                 <HotPairsFan
                   pairs={hottest.list
-                    .slice(0, 12)
+                    .slice(0, FAN_CARD_COUNT)
                     .map((l, i) =>
                       launchToFanPair(
                         l,
@@ -501,7 +501,7 @@ export function LaunchpadsClient() {
                 </div>
                 <HotPairsFan
                   pairs={recentLaunches
-                    .slice(0, 12)
+                    .slice(0, FAN_CARD_COUNT)
                     .map((l, i) =>
                       launchToFanPair(l, i, images, "age", {
                         pad: padChipForLaunch(l, pads),

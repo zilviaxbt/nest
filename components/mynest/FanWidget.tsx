@@ -13,7 +13,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
-import { HotPairsFan, type FanPair } from "@/components/home/HotPairsFan";
+import { FAN_CARD_COUNT, HotPairsFan, type FanPair } from "@/components/home/HotPairsFan";
 import { useHottestFanPairs } from "@/components/home/HotPairsSection";
 import { pickDisplaySide, poolToFanPair } from "@/components/home/pool-fan";
 import { launchToFanPair } from "@/components/launches/launch-fan";
@@ -33,7 +33,7 @@ import type { Launch } from "@/lib/types";
 const SOURCE_KEY = "mynest-fan-source-v1";
 /** Same freshness budget the old Hottest Pairs frame used. */
 const FEED_BUDGET_MS = 90_000;
-const FAN_SIZE = 12;
+const FAN_SIZE = FAN_CARD_COUNT;
 
 const SOURCES = [
   { id: "hottest", label: "Hottest Pairs" },

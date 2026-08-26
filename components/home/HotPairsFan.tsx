@@ -99,17 +99,39 @@ interface FanGeom {
  * shows a little more of itself and the hand spreads to fill its stage —
  * still six per side on the wide screens that fit them. */
 const FULL: FanGeom = { cardW: 196, cardH: 316, pitch: 96, lift: 20, topPad: 20 + 44 };
-const COMPACT: FanGeom = { cardW: 150, cardH: 254, pitch: 68, lift: 14, topPad: 14 + 36 };
+// COMPACT's pitch is tighter than FULL's proportionally (56 vs 96): phones
+// must show five cards, so the hand overlaps harder there — sanctioned by the
+// same ruling that set MIN_SIDE_COUNT. At 56, five fit honestly from ~375px
+// wide instead of only by clipping.
+const COMPACT: FanGeom = { cardW: 150, cardH: 254, pitch: 56, lift: 14, topPad: 14 + 36 };
 
 /** 4.1K-style holder counts (plain count — formatUsdCompact would add $). */
 const compactCount = (n: number) =>
   new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n);
 
-/** Side cards that fit each side of center at a given stage width. Cap
- * raised 5 → 6 (owner ruling 2026-08-26: one more card each end — wide
- * stages left dead space at the wings). */
+/**
+ * How many cards every fan should hold, whatever the viewport — the RING, not
+ * the visible window (owner ruling 2026-08-26: "at least the top 15 regardless
+ * of view, for any page"). Feeders import this instead of each carrying their
+ * own number; five separate caps had already drifted to 12, 12, 12, 12 and 14.
+ */
+export const FAN_CARD_COUNT = 15;
+
+/**
+ * Side cards VISIBLE each side of center at a given stage width.
+ *
+ * Floor of 2 (five cards total) is deliberate: a 375px phone fits only one by
+ * pure arithmetic, and three cards read as a broken carousel rather than a
+ * hand (owner ruling 2026-08-26 — "at least 5 total on mobile, even if they
+ * have to overlap more"). At that floor the outermost cards run past the stage
+ * edges and clip, which is what a fanned hand should look like anyway.
+ * Ceiling of 6 keeps wide screens from thinning into a strip.
+ */
+const MIN_SIDE_COUNT = 2;
+
 function sideCountFor(width: number, g: FanGeom): number {
-  return Math.max(1, Math.min(6, Math.floor((width - g.cardW) / (2 * g.pitch))));
+  const fits = Math.floor((width - g.cardW) / (2 * g.pitch));
+  return Math.max(MIN_SIDE_COUNT, Math.min(6, fits));
 }
 
 /** Natural stage height for a geometry at a given width. */
