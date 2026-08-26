@@ -89,7 +89,7 @@ export function AlertsPanel({ onClose }: { onClose: () => void }) {
     <div
       role="dialog"
       aria-label="Alerts and requests"
-      className="l2-cast absolute right-0 z-[100] mt-2 w-[min(100vw-1.5rem,22rem)] overflow-hidden rounded border border-border bg-popover"
+      className="l2-cast absolute right-0 z-[100] mt-2 w-[min(calc(var(--screen-w)_-_1.5rem),22rem)] overflow-hidden rounded border border-border bg-popover"
     >
       <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5">
         <div>

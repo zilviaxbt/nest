@@ -966,6 +966,24 @@
   }
 }
 
+/* --screen-w: the visible viewport width in the app's OWN coordinate space.
+   Viewport units resolve against the UNZOOMED viewport, so on a phone `100vw`
+   is about 15% larger than the space actually available and anything sized
+   with it hangs off the right edge (owner bug reports 2026-08-26: the news
+   preview card, the alerts / favorites / settings panels). Clamp to this
+   instead of to 100vw. Keep the divisor in step with the zoom above — they are
+   the same number and they live next to each other for that reason.
+   JS has the identical trap: window.innerWidth is unzoomed too, while an
+   element's own clientWidth is in the zoomed space and stays correct. */
+:root {
+  --screen-w: 100vw;
+}
+@media (max-width: 767px) {
+  :root {
+    --screen-w: calc(100vw / 1.15);
+  }
+}
+
 /* ── Nest Terminal (app-wide skin) ──
    The dApp shares the landing page's command-deck language: a faint grid
    behind everything, translucent hard-edged panels, mono uppercase labels. */
