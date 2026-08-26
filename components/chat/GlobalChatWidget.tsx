@@ -169,13 +169,29 @@ export function GlobalChatWidget() {
             onPointerMove={onGestureMove}
             onPointerUp={endGesture}
             onPointerCancel={endGesture}
-            className="flex h-7 shrink-0 touch-none select-none items-center gap-2 border-b border-border px-2.5 md:cursor-move"
+            className="group flex h-7 shrink-0 touch-none select-none items-center gap-2 border-b border-border pl-6 pr-2.5 md:cursor-move"
             title="Drag to move"
           >
-            <svg className="h-3.5 w-3.5 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            {/* The dashboard's own grip dots — always on here (this box is
+                always movable), brightening under the pointer. */}
+            <span
+              aria-hidden
+              className="hidden shrink-0 text-muted-foreground/70 transition-colors group-hover:text-foreground md:block"
+            >
+              <svg width="6" height="10" viewBox="0 0 6 10" fill="currentColor">
+                <circle cx="1" cy="1" r="1" /><circle cx="5" cy="1" r="1" />
+                <circle cx="1" cy="5" r="1" /><circle cx="5" cy="5" r="1" />
+                <circle cx="1" cy="9" r="1" /><circle cx="5" cy="9" r="1" />
+              </svg>
+            </span>
+            <svg className="h-3.5 w-3.5 shrink-0 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
             </svg>
             <h2 className="terminal-title truncate">Chat</h2>
+            {/* Say it in words too — the affordance nobody has to discover. */}
+            <span className="ml-1 hidden truncate font-mono text-[9px] uppercase tracking-wider text-muted-foreground/50 md:inline">
+              drag to move
+            </span>
             <button
               type="button"
               onClick={() => setOpen(false)}
@@ -192,19 +208,21 @@ export function GlobalChatWidget() {
             <MultiChannelChatPanel embedded />
           </div>
 
-          {/* Resize grip — top-left, where a bottom-right-anchored box grows.
-              Hidden on phones (the sheet is fixed). */}
+          {/* Resize grip — top-left, where a bottom-right-anchored box grows
+              (the header's pl-6 keeps this corner its own). A double-headed
+              diagonal arrow says exactly what it does; it brightens to the
+              brand under the pointer. Hidden on phones (the sheet is fixed). */}
           <div
             onPointerDown={beginGesture("resize")}
             onPointerMove={onGestureMove}
             onPointerUp={endGesture}
             onPointerCancel={endGesture}
-            className="absolute left-0 top-0 z-10 hidden h-4 w-4 cursor-nwse-resize touch-none md:block"
+            className="absolute left-0 top-0 z-10 hidden h-6 w-6 cursor-nwse-resize touch-none items-center justify-center text-muted-foreground transition-colors hover:text-primary md:flex"
             title="Drag to resize"
             aria-hidden
           >
-            <svg className="h-3 w-3 text-muted-foreground/50" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-              <path d="M1 5V1h4" /><path d="M1 9V1h8" />
+            <svg className="h-3.5 w-3.5" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M2 6V2h4" /><path d="M12 8v4H8" /><path d="M2.5 2.5l9 9" />
             </svg>
           </div>
         </div>
