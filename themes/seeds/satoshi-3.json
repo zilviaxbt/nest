@@ -1,6 +1,7 @@
 {
   "id": "satoshi-3",
   "label": "Satoshi 3",
+  "retired": true,
   "description": "Satoshi 2 with button labels resting mid-gray #808080 instead of white — quieter wording inside the same orange borders, igniting on approach.",
   "seeds": {
     "bg": "0 0% 3.5%",

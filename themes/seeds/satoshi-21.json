@@ -1,6 +1,7 @@
 {
   "id": "satoshi-21",
   "label": "Satoshi 21",
+  "retired": true,
   "description": "Satoshi 2 struck in Bitcoin orange #F7931A instead of #FF9900 — button labels rest white inside their orange borders and ignite on approach.",
   "seeds": {
     "bg": "0 0% 3.5%",

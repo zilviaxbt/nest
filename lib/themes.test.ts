@@ -38,19 +38,32 @@ describe("system-auto pairing (Wave 6)", () => {
 });
 
 describe("switcher shelves (docs/AURORA.md §5 curation)", () => {
-  it("Daybreak joins the CORE shelf; FLIGHT DECK holds the rest; retired ids are never listed", () => {
+  it("CORE is the owner's tight four in order; FLIGHT DECK holds the rest; retired ids are never listed", () => {
     const shelves = getThemeShelves();
     const core = shelves.find((s) => s.id === "core");
     const deck = shelves.find((s) => s.id === "flight-deck");
     expect(core?.themes.map((t) => t.id)).toEqual([...CORE_SHELF_IDS]);
-    expect(core?.themes.some((t) => t.id === "daybreak")).toBe(true);
+    // Owner ruling 2026-08-26: Satoshi · Obsidian · Midnight Amber · Flashbang.
+    expect(core?.themes.map((t) => t.label)).toEqual([
+      "Satoshi",
+      "Obsidian",
+      "Midnight Amber",
+      "Flashbang",
+    ]);
     expect(deck?.themes.map((t) => t.id)).toEqual([
       "midnight-emerald",
       "neon-orchid",
       "hood-nest",
       "hood-nest-2",
       "verdant",
+      "golden-night",
+      "modern-tech",
+      "phosphor",
+      "kingfisher",
+      "outrun",
+      "vault",
       "falcon",
+      "obsidian-2",
     ]);
     for (const s of shelves) {
       expect(s.themes.some((t) => t.retired)).toBe(false);

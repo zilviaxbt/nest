@@ -1,6 +1,7 @@
 {
   "id": "obsidian-3",
   "label": "Satoshi",
+  "retired": true,
   "description": "Obsidian's exact graphite, struck in signal orange #FF9800 — buttons, values, highlights burn; everything else untouched.",
   "seeds": {
     "bg": "0 0% 3.5%",

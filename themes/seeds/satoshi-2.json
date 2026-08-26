@@ -1,7 +1,7 @@
 {
   "id": "satoshi-2",
-  "label": "Satoshi 2",
-  "description": "Satoshi with button labels resting white inside their orange borders — the wording ignites to orange under the pointer.",
+  "label": "Satoshi",
+  "description": "Obsidian's graphite struck in signal orange — button labels rest white inside their orange borders and ignite under the pointer.",
   "seeds": {
     "bg": "0 0% 3.5%",
     "brand": "36 100% 50%",

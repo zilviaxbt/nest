@@ -147,42 +147,27 @@ export const THEMES: Theme[] = [
     id: "obsidian-3",
     label: "Satoshi",
     description: "Obsidian's exact graphite, struck in signal orange #FF9800 — buttons, values, highlights burn; everything else untouched.",
+    retired: true,
     swatch: { bg: "#090909", accent: "#ff9900" },
   },
   {
     id: "satoshi-2",
-    label: "Satoshi 2",
-    description: "Satoshi with button labels resting white inside their orange borders — the wording ignites to orange under the pointer.",
+    label: "Satoshi",
+    description: "Obsidian's graphite struck in signal orange — button labels rest white inside their orange borders and ignite under the pointer.",
     swatch: { bg: "#090909", accent: "#ff9900" },
   },
   {
     id: "satoshi-3",
     label: "Satoshi 3",
     description: "Satoshi 2 with button labels resting mid-gray #808080 instead of white — quieter wording inside the same orange borders, igniting on approach.",
+    retired: true,
     swatch: { bg: "#090909", accent: "#ff9900" },
-  },
-  {
-    id: "stak",
-    label: "Stak",
-    description: "The nest logo as a canvas: deep navy ground, sage-green actions, warm cream text.",
-    swatch: { bg: "#0c1522", accent: "#97bb90" },
-  },
-  {
-    id: "stak-2",
-    label: "Stak 2",
-    description: "Stak on a near-black navy canvas: every panel, table and widget sits at #041121, actions in sage #A6C0AB.",
-    swatch: { bg: "#041121", accent: "#a6c0ab" },
-  },
-  {
-    id: "stak-3",
-    label: "Stak 3",
-    description: "Stak 2 exactly — near-black navy canvas, #041121 panels — with the actions struck in the logo's cream white instead of sage.",
-    swatch: { bg: "#041121", accent: "#f4efe6" },
   },
   {
     id: "satoshi-21",
     label: "Satoshi 21",
     description: "Satoshi 2 struck in Bitcoin orange #F7931A instead of #FF9900 — button labels rest white inside their orange borders and ignite on approach.",
+    retired: true,
     swatch: { bg: "#090909", accent: "#f7931a" },
   },
 ];
@@ -282,24 +267,14 @@ export function resolveThemePreference(
  * (test-1) keep working as persisted aliases but are never listed.
  * ──────────────────────────────────────────────────────────────────────── */
 
+/* Owner ruling 2026-08-26: CORE is the tight four, in this order — Satoshi
+ * (the default), Obsidian, Midnight Amber, Flashbang. Everything else
+ * non-retired rides the FLIGHT DECK shelf automatically. */
 export const CORE_SHELF_IDS = [
+  "satoshi-2",
+  "obsidian",
   "midnight-amber",
   "daybreak",
-  "golden-night",
-  "modern-tech",
-  "phosphor",
-  "kingfisher",
-  "outrun",
-  "vault",
-  "obsidian",
-  "obsidian-2",
-  "obsidian-3",
-  "satoshi-2",
-  "satoshi-3",
-  "satoshi-21",
-  "stak",
-  "stak-2",
-  "stak-3",
 ] as const;
 
 export interface ThemeShelf {
