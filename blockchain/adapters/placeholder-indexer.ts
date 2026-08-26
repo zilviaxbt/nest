@@ -43,7 +43,7 @@ export class PlaceholderIndexer implements IndexerPort {
     return [];
   }
 
-  async fetchRecentTrades(_limit?: number, _sinceHours?: number): Promise<Trade[]> {
+  async fetchRecentTrades(_limit?: number, _sinceHours?: number, _minUsd?: number): Promise<Trade[]> {
     todoOnce("fetchRecentTrades");
     return [];
   }

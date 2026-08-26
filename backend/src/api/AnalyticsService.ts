@@ -1453,8 +1453,16 @@ export class AnalyticsService {
     return await this.toTrades(await this.recentSwapsByToken(token, limit));
   }
 
-  public async recentTrades(limit = 50, sinceTs?: number): Promise<TradeDTO[]> {
-    return await this.toTrades(await this.repos.swaps.recent(limit, sinceTs));
+  /**
+   * `minUsd` is a dust floor applied in SQL, so `limit` still returns `limit`
+   * rows that clear it — the Live Feed fetches exactly what it renders.
+   */
+  public async recentTrades(
+    limit = 50,
+    sinceTs?: number,
+    minUsd?: number,
+  ): Promise<TradeDTO[]> {
+    return await this.toTrades(await this.repos.swaps.recent(limit, sinceTs, minUsd));
   }
 
   /**

@@ -159,7 +159,7 @@ export interface ISwapRepository {
   /** Most recent swaps for a pair. */
   recentByPair(pair: string, limit: number): Promise<Swap[]>;
   /** Most recent swaps across all pairs. */
-  recent(limit: number, sinceTs?: number): Promise<Swap[]>;
+  recent(limit: number, sinceTs?: number, minUsd?: number): Promise<Swap[]>;
   /** Most recent swaps involving a wallet as sender or recipient. */
   recentByWallet(wallet: string, limit: number): Promise<Swap[]>;
   /**

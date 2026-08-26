@@ -8,7 +8,7 @@ export class TradesService {
     return this.indexer.fetchPoolTrades(poolId, limit);
   }
 
-  fetchRecentTrades(limit?: number, sinceHours?: number): Promise<Trade[]> {
-    return this.indexer.fetchRecentTrades(limit, sinceHours);
+  fetchRecentTrades(limit?: number, sinceHours?: number, minUsd?: number): Promise<Trade[]> {
+    return this.indexer.fetchRecentTrades(limit, sinceHours, minUsd);
   }
 }

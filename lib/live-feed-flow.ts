@@ -2,6 +2,20 @@
 export const LIVE_FEED_TABLE_LIMIT = 100;
 
 /**
+ * Dust floors offered by the Live Feed's minimum-size filter (owner ruling
+ * 2026-08-26). A closed set, not a free number: the floor reaches SQL and each
+ * distinct value is its own cache entry, so an open field would let a caller
+ * shard the cache one cent at a time.
+ */
+export const MIN_USD_STEPS: readonly number[] = [1, 10, 100, 1000];
+
+/**
+ * Trades under a dollar are ~27% of this chain's flow and mostly noise, so the
+ * feed hides them unless asked otherwise. 0 means "show everything".
+ */
+export const DEFAULT_MIN_USD = 1;
+
+/**
  * Hard fetch cap — mirrors the zod max in `app/api/live-trades/route.ts` and
  * the backend `/trades` limit cap (both 1,000, down from the old 5,000 rows
  * that produced multi-MB payloads every poll).

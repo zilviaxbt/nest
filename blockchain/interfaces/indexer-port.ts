@@ -111,7 +111,11 @@ export interface IndexerPort {
    */
   fetchPoolById(poolId: string, opts?: { noStore?: boolean }): Promise<Pool | null>;
   fetchPoolTrades(poolId: string, limit?: number): Promise<Trade[]>;
-  fetchRecentTrades(limit?: number, sinceHours?: number): Promise<Trade[]>;
+  /**
+   * `minUsd` is a dust floor applied server-side, so `limit` still returns
+   * `limit` rows above it rather than however many survive a client filter.
+   */
+  fetchRecentTrades(limit?: number, sinceHours?: number, minUsd?: number): Promise<Trade[]>;
   fetchCandles(options: FetchCandlesOptions): Promise<Candle[]>;
   fetchLaunches(): Promise<Launch[]>;
   fetchLaunchpadStatus(): Promise<Record<string, string>>;

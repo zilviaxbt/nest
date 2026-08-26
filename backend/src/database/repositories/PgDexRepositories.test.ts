@@ -977,3 +977,49 @@ describe("IRepositories.transaction (Pg)", () => {
     expect(fake.transactions).toBe(2);
   });
 });
+
+/**
+ * The Live Feed's dust floor reaches SQL, and the WHERE clause is assembled at
+ * call time — so the placeholder numbering shifts depending on which filters
+ * are present. That is exactly the kind of thing that silently binds the limit
+ * to the wrong slot, so pin every combination.
+ */
+describe("swaps.recent filters", () => {
+  it("filters on ts alone when no floor is given", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.recent(100, 1700);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("WHERE ts >= $1");
+    expect(statements[0].text).not.toContain("amount_usd");
+    expect(statements[0].params).toEqual([1700, 100]);
+  });
+
+  it("filters on the floor alone when no window is given", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.recent(100, undefined, 10);
+    expect(statements[0].text).toContain("WHERE amount_usd >= $1");
+    expect(statements[0].params).toEqual([10, 100]);
+  });
+
+  it("numbers both placeholders in order, with the limit last", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.recent(250, 1700, 1000);
+    expect(statements[0].text).toContain("WHERE ts >= $1 AND amount_usd >= $2");
+    expect(statements[0].text).toContain("LIMIT $3");
+    expect(statements[0].params).toEqual([1700, 1000, 250]);
+  });
+
+  it("omits the WHERE entirely when neither filter applies", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.recent(50);
+    expect(statements[0].text).not.toContain("WHERE");
+    expect(statements[0].params).toEqual([50]);
+  });
+
+  it("treats a zero or negative floor as no floor, never as `>= 0`", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.recent(50, undefined, 0);
+    expect(statements[0].text).not.toContain("amount_usd");
+    expect(statements[0].params).toEqual([50]);
+  });
+});
