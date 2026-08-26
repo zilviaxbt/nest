@@ -1420,7 +1420,8 @@ tr.row-edge-negative > td:first-child {
     100% { transform: translateX(-33.333%); }
   }
   .animate-marquee {
-    animation: marquee 25s linear infinite;
+    /* 25s → 35s, owner ruling 2026-08-26: "a little slower". */
+    animation: marquee 35s linear infinite;
   }
   .animate-marquee:hover {
     animation-play-state: paused;

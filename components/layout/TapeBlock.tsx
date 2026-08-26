@@ -31,6 +31,10 @@ export interface TapePrint {
   whale: boolean;
   /** Dust print — narrow and muted. */
   dust: boolean;
+  /** Trending mode only: 1-based leaderboard rank (owner ruling 2026-08-26 —
+   * numbered 1–10, the top three wearing the gold halo). Trade prints are a
+   * stream, not a ranking, and leave this unset. */
+  rank?: number;
 }
 
 /** 16px market object: round avatar with the token-accent letter fallback. */
@@ -71,22 +75,47 @@ export function TapeBlock({ print }: { print: TapePrint }) {
   // register at this size: text color + sign only, no chip chrome.
   const cell = deltaCell(print.delta, { density: "pit" });
 
+  const podium = print.rank != null && print.rank <= 3;
+
   const style: CSSProperties = {
     width: `${print.widthPx}px`,
     ["--token-accent" as string]: tokenAccentTriple(print.symbol),
-    ...(print.whale ? { boxShadow: "inset 2px 0 0 hsl(var(--token-accent))" } : null),
+    // The podium halo is the fan's focused-card glow at chip scale (the one
+    // sanctioned gold glow, inline like the whale edge — never a shadow-*
+    // utility); a whale edge composes in front of it via the comma.
+    ...(podium || print.whale
+      ? {
+          boxShadow: [
+            ...(print.whale ? ["inset 2px 0 0 hsl(var(--token-accent))"] : []),
+            ...(podium
+              ? ["0 0 10px 0 hsl(var(--gold) / 0.30)", "0 0 24px 3px hsl(var(--gold) / 0.10)"]
+              : []),
+          ].join(", "),
+        }
+      : null),
   };
 
   const className = `flex h-6 shrink-0 items-center gap-1.5 overflow-hidden rounded px-2 transition-colors duration-150 border ${
-    print.dust
-      ? "border-border/40 bg-card/40"
-      : "border-border/60 bg-card/60"
+    podium
+      ? "border-gold/70 bg-card/60"
+      : print.dust
+        ? "border-border/40 bg-card/40"
+        : "border-border/60 bg-card/60"
   } hover:border-foreground/25 hover:bg-primary/[0.06]`;
 
   const title = `${print.symbol} ${print.usdText} ${cell.text}`;
 
   const inner = (
     <>
+      {print.rank != null ? (
+        <span
+          className={`num shrink-0 text-[9px] font-bold leading-none ${
+            podium ? "text-gold" : "text-muted-foreground/70"
+          }`}
+        >
+          {print.rank}
+        </span>
+      ) : null}
       <TapeTokenIcon symbol={print.symbol} imageUrl={print.imageUrl} />
       <span
         className={`whitespace-nowrap font-mono text-[11px] font-semibold ${

@@ -157,8 +157,11 @@ function buildTrendingPrints(pools: Pool[]): TapePrint[] {
       }));
   }
 
-  const maxVol = seeds.reduce((m, s) => Math.max(m, s.vol ?? 0), 0);
-  return seeds.map((s, idx) => ({
+  // Owner ruling 2026-08-26: the trending strip IS a ranking — exactly ten,
+  // numbered, the top three wearing the gold halo (TapeBlock renders both).
+  const ranked = seeds.slice(0, 10);
+  const maxVol = ranked.reduce((m, s) => Math.max(m, s.vol ?? 0), 0);
+  return ranked.map((s, idx) => ({
     key: `trend-${s.symbol}-${idx}`,
     symbol: s.symbol,
     assetId: s.assetId,
@@ -174,6 +177,7 @@ function buildTrendingPrints(pools: Pool[]): TapePrint[] {
         : TAPE_W_MIN,
     whale: false,
     dust: false,
+    rank: idx + 1,
   }));
 }
 
