@@ -121,7 +121,7 @@ function initializeEvent(over: Partial<DecodedEvent> = {}): DecodedEvent {
       tick: 0,
     },
     ...over,
-  } as DecodedEvent;
+  };
 }
 
 describe("V4PoolIndexer", () => {
@@ -193,7 +193,7 @@ function tokenLaunchedEvent(over: Partial<DecodedEvent> = {}): DecodedEvent {
       },
     },
     ...over,
-  } as DecodedEvent;
+  };
 }
 
 describe("PoolsTradeLaunchIndexer", () => {

@@ -875,7 +875,7 @@ export class AlertsEvaluator implements ILifecycle {
         const tiers = Array.isArray((rule.params as { tiers?: unknown }).tiers)
           ? ((rule.params as { tiers: unknown[] }).tiers.filter(
               (t): t is DeployerTier => typeof t === "string",
-            ) as DeployerTier[])
+            ))
           : [];
         const matched = tiers.find((t) => tierMatchesForAlert(history, t));
         if (!matched) continue;

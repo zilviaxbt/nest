@@ -828,6 +828,7 @@
     --ring: 36 100% 50%;
     --btn: var(--primary); /* outline-button border rest = primary unless pinned */
     --btn-ink: 0 0% 93%; /* override: owner ruling: button borders stay orange but the label rests in the theme's white (fg) and ignites to orange on hover/selection — the recipe's hover classes carry the escalation */
+    --row-add-ink: 0 0% 50%; /* override: owner ruling: the Add-liquidity row action rests mid-gray (#808080, Satoshi 3's label swatch) while every other outline button keeps this theme's white — that is exactly what the narrow --row-add-ink var exists for, so pinning it here never touches --btn-ink's many consumers. Hover is untouched: the recipe's hover:text-primary still ignites it. Moved out of a hand-written globals.css block 2026-08-26 (it tripped the theme-markers gate in CI; the seed is the only sanctioned home for a per-theme token) */
     --sidebar: 44 0% 4.5%;
     --gold: 36 100% 50%;
     --graph-edge: 44 0% 40%;
@@ -931,25 +932,14 @@
   /* @theme:satoshi-21:end */
 }
 
-@layer base {
-  /*
-   * Per-theme control overrides
-   * ---------------------------
-   * Hand-written, deliberately OUTSIDE the generated blocks above: these tune a
-   * single control in a single theme, which is not something a seed can express.
-   * A seed override edits a palette token, and every token here is read by many
-   * controls at once — pinning --btn-ink to quiet one button restyles every
-   * outline button in the app (swap CTA, profile, guild, friends, setup…).
-   *
-   * Satoshi 2: the "Add liquidity" row action rests mid-gray (#808080, the same
-   * swatch Satoshi 3 uses for ALL its button labels) while every other outline
-   * button keeps this theme's white. Hover is untouched — the recipe's
-   * hover:text-primary still ignites it to orange on approach.
-   */
-  [data-theme="satoshi-2"] {
-    --row-add-ink: 0 0% 50%;
-  }
-}
+/*
+ * Per-theme control overrides used to live here, hand-written outside the
+ * generated blocks. They now live in the SEEDS (themes/seeds/*.json →
+ * "overrides"), which is where a per-theme token value belongs: the seed
+ * system already emits arbitrary token pins, and a hand-written
+ * [data-theme] block is a theme-markers lint error precisely because it can
+ * drift from the generator. Satoshi's --row-add-ink moved 2026-08-26.
+ */
 
 @layer base {
   * {

@@ -299,6 +299,9 @@ export const TOKEN_ORDER = [
   "ring",
   "btn",
   "btn-ink",
+  // Emitted only when a seed pins it (tailwind falls back to --btn-ink),
+  // so most theme blocks carry no such line.
+  "row-add-ink",
   "sidebar",
   "gold",
   "graph-edge",
@@ -515,6 +518,16 @@ export function deriveTheme(seed) {
     tok("btn-ink", null);
   } else {
     tokVar("btn-ink", "var(--btn)", "outline-button label rest follows the border unless pinned");
+  }
+  // The Add-liquidity row action's own label slot. Emitted ONLY when a seed
+  // pins it: tailwind.config resolves text-row-add-ink to
+  // var(--row-add-ink, var(--btn-ink)), so an unpinned theme inherits the
+  // outline label and no token is wasted. Pinning it here (rather than in a
+  // hand-written [data-theme] block, which the theme-markers gate rejects and
+  // which can drift from the generator) is how a theme quiets this one
+  // control without touching --btn-ink's many other consumers.
+  if (overrides["row-add-ink"]) {
+    tok("row-add-ink", null);
   }
   {
     const goldRgb =

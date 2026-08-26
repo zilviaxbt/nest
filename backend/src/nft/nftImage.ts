@@ -84,9 +84,11 @@ export function imageFromRawTokenUri(raw: string): string | null {
 /**
  * Decode an on-chain data:application/json tokenURI locally (no network).
  * Returns the parsed document, or null when the URI is not a data-JSON or
- * fails to decode/parse within the size cap.
+ * fails to decode/parse within the size cap. (`unknown` already covers the
+ * null — callers still null-check, and extractImageUrl treats any non-object
+ * as no image.)
  */
-export function decodeDataJsonUri(tokenUri: string): unknown | null {
+export function decodeDataJsonUri(tokenUri: string): unknown {
   const m = /^data:application\/json(;base64)?,(.*)$/is.exec(tokenUri.trim());
   if (!m) return null;
   try {

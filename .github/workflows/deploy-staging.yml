@@ -33,7 +33,7 @@ jobs:
         # must be present here, not just in the droplet's runtime env.
         run: |
           set -a
-          source deploy/droplet/staging.build.env
+          source deploy/droplet/staging.build.config
           set +a
           npm run build
       - name: Pack standalone bundle

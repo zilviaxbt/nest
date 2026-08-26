@@ -33,7 +33,13 @@ describe("generated ops pages", () => {
     const scripts = inlineScripts(html);
     expect(scripts.length).toBeGreaterThan(0);
     for (const src of scripts) {
-      // Throws SyntaxError on invalid JS; never executes the body.
+      // Compiling IS the assertion: `new Function` parses the source and
+      // throws SyntaxError on invalid JS without ever executing the body —
+      // which is exactly how this test catches a broken inline dashboard
+      // script before it ships. The no-implied-eval rule exists to stop
+      // untrusted strings becoming code; this string is our own generated
+      // HTML, and nothing here is ever called.
+      // eslint-disable-next-line @typescript-eslint/no-implied-eval
       expect(() => new Function(src)).not.toThrow();
     }
   });

@@ -30,7 +30,7 @@ jobs:
       - name: Build with production public config
         run: |
           set -a
-          source deploy/droplet/production.build.env
+          source deploy/droplet/production.build.config
           set +a
           npm run build
       - name: Pack standalone bundle

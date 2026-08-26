@@ -19,6 +19,10 @@
       "value": "22 92% 54%",
       "reason": "owner ruling: obsidian-exact — the pending-chip ember must not move. The guard would slide heat to 32° (4° from the orange brand — indistinguishable); pinned to obsidian's emitted heat instead, 14° + S/L split from brand keeps them distinct. Same ruling as obsidian-2/obsidian-3"
     },
+    "row-add-ink": {
+      "value": "0 0% 50%",
+      "reason": "owner ruling: the Add-liquidity row action rests mid-gray (#808080, Satoshi 3's label swatch) while every other outline button keeps this theme's white — that is exactly what the narrow --row-add-ink var exists for, so pinning it here never touches --btn-ink's many consumers. Hover is untouched: the recipe's hover:text-primary still ignites it. Moved out of a hand-written globals.css block 2026-08-26 (it tripped the theme-markers gate in CI; the seed is the only sanctioned home for a per-theme token)"
+    },
     "btn-ink": {
       "value": "0 0% 93%",
       "reason": "owner ruling: button borders stay orange but the label rests in the theme's white (fg) and ignites to orange on hover/selection — the recipe's hover classes carry the escalation"

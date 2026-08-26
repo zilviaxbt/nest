@@ -16,6 +16,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { tokenColor } from "@/lib/canvas-theme";
 import { EM_DASH, formatUsdCompact } from "@/lib/format";
 import { shortenAddress } from "@/lib/explorer/format";
 
@@ -154,9 +155,20 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
       const x = (ts: number) => pad.l + ((ts - t0) / (t1 - t0)) * w;
       const y = (price: number) => pad.t + (1 - (price - lo) / (hi - lo)) * h;
 
+      // Every color below is a THEME TOKEN read at draw time (canvas cannot
+      // inherit classes — see lib/canvas-theme). Market direction speaks
+      // positive/negative, chrome speaks muted-foreground, so the replay
+      // repaints correctly in Satoshi, Flashbang, or anything later.
+      const inkFaint = tokenColor("muted-foreground", 0.2);
+      const inkLabel = tokenColor("muted-foreground", 0.9);
+      const up900 = tokenColor("positive", 0.9);
+      const up850 = tokenColor("positive", 0.85);
+      const down900 = tokenColor("negative", 0.9);
+      const down850 = tokenColor("negative", 0.85);
+
       // Faint grid (3 lines) + right-edge price labels.
-      ctx.strokeStyle = "rgba(128,134,145,0.14)";
-      ctx.fillStyle = "rgba(128,134,145,0.75)";
+      ctx.strokeStyle = inkFaint;
+      ctx.fillStyle = inkLabel;
       ctx.font = "10px ui-monospace, monospace";
       ctx.lineWidth = 1;
       for (let i = 0; i <= 2; i++) {
@@ -179,8 +191,8 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
         if (c.t + data.intervalSec > cutoff) break;
         const cx = x(c.t + data.intervalSec / 2);
         const up = c.c >= c.o;
-        ctx.strokeStyle = up ? "rgba(74,222,128,0.9)" : "rgba(248,113,113,0.9)";
-        ctx.fillStyle = up ? "rgba(74,222,128,0.85)" : "rgba(248,113,113,0.85)";
+        ctx.strokeStyle = up ? up900 : down900;
+        ctx.fillStyle = up ? up850 : down850;
         ctx.beginPath();
         ctx.moveTo(cx, y(c.h));
         ctx.lineTo(cx, y(c.l));
@@ -197,7 +209,7 @@ export function ReplayPlayer({ trader, data }: { trader: string; data: ReplayDat
         const mx = x(t.ts);
         const my = y(t.priceUsd);
         const buy = t.side === "buy";
-        ctx.fillStyle = buy ? "#4ade80" : "#f87171";
+        ctx.fillStyle = buy ? tokenColor("positive") : tokenColor("negative");
         ctx.beginPath();
         if (buy) {
           ctx.moveTo(mx, my + 10);

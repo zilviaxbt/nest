@@ -1,9 +1,21 @@
 # Droplet deploy kit (nestapp.trade)
 
 Everything the DigitalOcean droplet needs to receive frontend deploys from
-GitHub Actions. Owned jointly: the workflows and build-env files are the
+GitHub Actions. Owned jointly: the workflows and build-config files are the
 repo's; the droplet-side script and runtime `.env.local` files are Jolric's
 to install and adjust.
+
+**Two kinds of config, never mixed** (the rename that made this legible:
+`*.build.env` → `*.build.config`, 2026-08-26 — the old names matched
+`.gitignore`'s `*.env` rule, so Actions cloned a repo without them and the
+first staging deploy failed on a missing file):
+
+- `staging.build.config` / `production.build.config` — **committed**,
+  PUBLIC-ONLY `NEXT_PUBLIC_*` values baked into the client bundle at build
+  time in Actions. A secret here would ship inside shipped JavaScript.
+- `env.*.example` → the droplet's `/var/lib/nest/*/shared/.env.local` —
+  runtime secrets, never in git. Anything Actions itself needs (SSH key,
+  host) lives in GitHub Secrets.
 
 ## The shape
 

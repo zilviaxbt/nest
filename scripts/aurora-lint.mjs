@@ -75,6 +75,8 @@ const FONT_DISPLAY_ALLOW = new Set([
   "components/landing/CommandDeckHero.tsx", // SANCTIONED (Wave 6): landing hero headline — Clash 600 at 40/64px, the leash's enumerated landing surface
   "components/landing/RoostStrip.tsx", // SANCTIONED (Wave 6): ProofRow Roost-strip rank numerals — the leaderboard-rank surface at 22px, mirroring RoostClient's PerchRank
   "components/pair/ShareCardDialog.tsx", // SANCTIONED (Wave 6): share-card featured numerals — the P2 spec's "Clash numerals" surface (52/24px, ≥20px floor)
+  "app/trader/[address]/page.tsx", // SANCTIONED (2026-08-26): trader-dossier page MASTHEAD — the leash's enumerated masthead surface (24px, ≥20px floor)
+  "app/trader/[address]/replay/[token]/page.tsx", // SANCTIONED (2026-08-26): trade-replay page MASTHEAD — same enumerated surface (20px, at the floor)
 ]);
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */

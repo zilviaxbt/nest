@@ -2039,7 +2039,7 @@ class PgTraderPnlRepository {
       lossTokens: Number(r.loss_tokens),
       lastTs: Number(r.last_ts),
       computedTs: Number(r.computed_ts),
-      automatedReason: (r.automated_reason as TraderLeaderboardRow["automatedReason"]) ?? null,
+      automatedReason: (r.automated_reason) ?? null,
     }));
   }
 

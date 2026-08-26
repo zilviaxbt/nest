@@ -90,7 +90,7 @@ export class BlockRepository {
         this.upsertStmt.run(b);
       }
       return novel;
-    }) as (blocks: StoredBlock[]) => number[];
+    });
   }
 
   public upsert(block: StoredBlock): void {

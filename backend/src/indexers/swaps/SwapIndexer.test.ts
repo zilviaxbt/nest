@@ -765,7 +765,7 @@ describe("SwapIndexer single-transaction flush", () => {
       { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
       WNATIVE,
       [],
-      { applyMany: noop } as never,
+      { applyMany: noop },
     );
 
     await indexer.handleEvent(buyAt(100, 0));
