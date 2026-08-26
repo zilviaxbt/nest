@@ -137,8 +137,10 @@ const DropletIcon = (
 );
 
 const MoversIcon = (
+  // text-primary/70 like its Spark/Droplet neighbors (owner 2026-08-26) — it
+  // was the one grey icon in the row.
   <svg
-    className="h-3.5 w-3.5 text-muted-foreground/70"
+    className="h-3.5 w-3.5 text-primary/70"
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
