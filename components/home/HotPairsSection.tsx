@@ -6,7 +6,7 @@ import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
 import { toFiniteNumber } from "@/lib/format";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { usePoolsData } from "@/lib/hooks/usePoolsData";
-import { HotPairsFan, type FanPair } from "./HotPairsFan";
+import { FAN_CARD_COUNT, HotPairsFan, type FanPair } from "./HotPairsFan";
 import { useTokenImages } from "@/lib/token-image-cache";
 import type { Pool } from "@/lib/types";
 
@@ -73,8 +73,8 @@ export function useHottestFanPairs(): { pairs: FanPair[]; loading: boolean } {
       const baseId = (reversed ? p.token1_asset_id : p.token0_asset_id)?.toLowerCase();
       const key = baseId || p.pool_name.toLowerCase();
       if (!byBase.has(key)) byBase.set(key, p);
-      // 14 covers the fan's widest hand (6 per side + focus) with a spare.
-      if (byBase.size >= 14) break;
+      // One shared count for every fan (owner ruling): the ring is FAN_CARD_COUNT.
+      if (byBase.size >= FAN_CARD_COUNT) break;
     }
     return [...byBase.values()];
   }, [pools]);

@@ -24,7 +24,7 @@ import {
 } from "@/lib/format";
 import { deltaCell } from "@/lib/market-format";
 import { useEffectiveTableDensity } from "@/lib/hooks/useDensity";
-import { HotPairsFan, type FanPair } from "@/components/home/HotPairsFan";
+import { FAN_CARD_COUNT, HotPairsFan, type FanPair } from "@/components/home/HotPairsFan";
 import { Sparkline } from "@/components/defi/Sparkline";
 import { WhenVisible } from "@/components/home/WhenVisible";
 import { useState } from "react";
@@ -193,8 +193,8 @@ export default function GainersLosersClient() {
     [allTokens]
   );
 
-  const gainerFan = useMemo(() => gainers.slice(0, 12).map(toFanPair), [gainers]);
-  const loserFan = useMemo(() => losers.slice(0, 12).map(toFanPair), [losers]);
+  const gainerFan = useMemo(() => gainers.slice(0, FAN_CARD_COUNT).map(toFanPair), [gainers]);
+  const loserFan = useMemo(() => losers.slice(0, FAN_CARD_COUNT).map(toFanPair), [losers]);
 
   if (loading) {
     // Geometry-matched skeletons (no shimmer, no pulse); numbers land as

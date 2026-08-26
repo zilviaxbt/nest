@@ -26,7 +26,7 @@ import { usePoolsData } from "@/lib/hooks/usePoolsData";
 import { useTokenChanges } from "@/lib/hooks/useTokenChanges";
 import type { Pool, Launch } from "@/lib/types";
 import { TRENDING_TOKENS } from "@/lib/trending";
-import { HotPairsFan, type FanPair } from "@/components/home/HotPairsFan";
+import { FAN_CARD_COUNT, HotPairsFan, type FanPair } from "@/components/home/HotPairsFan";
 import {
   graduationProgress,
   isLaunchLive,
@@ -40,7 +40,7 @@ const premiumSymbol =
   process.env.NEXT_PUBLIC_PREMIUM_TOKEN_SYMBOL || "NEST";
 
 /** How many cards each fan is fed — sideCount caps what's shown per width. */
-const FAN_SIZE = 12;
+const FAN_SIZE = FAN_CARD_COUNT;
 
 /* ─── Helpers now live in components/home/pool-fan (shared with the MyNest
    fan widget) — this file keeps only its page chrome. ─── */
