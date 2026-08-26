@@ -49,15 +49,33 @@ export function getMiniExplorerLastFetch(): number | null {
 /** Poll is 15s against a 3s-TTL BFF cache; two missed rounds reads stale. */
 export const MINI_EXPLORER_BUDGET_MS = 45_000;
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
     <div className="min-w-0">
       <p className="truncate font-mono text-[8px] uppercase tracking-wider text-muted-foreground">
         {label}
       </p>
-      <p className="num truncate text-[12px] font-semibold text-foreground">{value}</p>
+      <p className={`num truncate text-[12px] font-semibold ${tone ?? "text-foreground"}`}>
+        {value}
+      </p>
     </div>
   );
+}
+
+/** Deterministic identity tint for a method/category name — the sanctioned
+ * chart ramp (NewsWidget's category-chip precedent), so every theme re-tints
+ * it and the same method always wears the same color. */
+const METHOD_TINTS = [
+  "text-chart-1",
+  "text-chart-2",
+  "text-chart-3",
+  "text-chart-4",
+  "text-chart-5",
+] as const;
+function methodTint(label: string): string {
+  let h = 0;
+  for (let i = 0; i < label.length; i++) h = (h * 31 + label.charCodeAt(i)) | 0;
+  return METHOD_TINTS[Math.abs(h) % METHOD_TINTS.length]!;
 }
 
 export function MiniExplorerWidget() {
@@ -139,8 +157,11 @@ export function MiniExplorerWidget() {
     <div className="flex h-full flex-col">
       {/* Stat band — the front page's headline numbers, four across. */}
       <div className="grid shrink-0 grid-cols-4 gap-2 border-b border-border px-2.5 py-1.5">
+        {/* Accent voices mirror the full page's StatCards: block in primary,
+            lag speaking health — success calm, heat when it runs behind. */}
         <Stat
           label="Block"
+          tone="text-primary"
           value={network.latestBlock != null ? `#${network.latestBlock.toLocaleString()}` : "—"}
         />
         <Stat
@@ -153,6 +174,9 @@ export function MiniExplorerWidget() {
         />
         <Stat
           label="Lag"
+          tone={
+            network.indexerLag != null && network.indexerLag > 5 ? "text-heat" : "text-success"
+          }
           value={network.indexerLag != null ? `${network.indexerLag} blk` : "—"}
         />
       </div>
@@ -222,6 +246,7 @@ export function MiniExplorerWidget() {
               <div className="grid shrink-0 grid-cols-2 gap-x-3 gap-y-1 px-1 pb-1.5">
                 <Stat
                   label="Balance"
+                  tone="text-primary"
                   value={`${formatNative(lookup.detail.nativeBalance, lookup.detail.nativeSymbol, 4)}${
                     lookup.detail.nativeUsd != null ? ` · ${formatUsd(lookup.detail.nativeUsd)}` : ""
                   }`}
@@ -250,10 +275,17 @@ export function MiniExplorerWidget() {
                       >
                         {shortenHash(t.hash, 5)}
                       </Link>
-                      <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                        {t.methodName ?? t.category ?? "transfer"}
-                        {t.status === 0 ? " · failed" : ""}
-                      </span>
+                      {(() => {
+                        const method = t.methodName ?? t.category ?? "transfer";
+                        return (
+                          <span className={`min-w-0 flex-1 truncate ${methodTint(method)}`}>
+                            {method}
+                            {t.status === 0 ? (
+                              <span className="text-destructive"> · failed</span>
+                            ) : null}
+                          </span>
+                        );
+                      })()}
                       <span className="shrink-0 text-muted-foreground">{timeAgo(t.ts)}</span>
                     </div>
                   ))}
@@ -281,13 +313,15 @@ export function MiniExplorerWidget() {
           >
             <Link
               href={`/explorer/block/${b.number}`}
-              className="rgl-no-drag num shrink-0 rounded font-semibold text-foreground transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="rgl-no-drag num shrink-0 rounded font-semibold text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
               #{b.number.toLocaleString()}
             </Link>
             <span className="min-w-0 flex-1 truncate text-muted-foreground">
               {b.txCount} txs
-              {b.failedTxCount > 0 ? ` · ${b.failedTxCount} failed` : ""}
+              {b.failedTxCount > 0 ? (
+                <span className="text-destructive"> · {b.failedTxCount} failed</span>
+              ) : null}
             </span>
             <span className="shrink-0 text-muted-foreground">{timeAgo(b.ts)}</span>
           </div>
@@ -305,11 +339,21 @@ export function MiniExplorerWidget() {
             >
               {shortenHash(t.hash, 5)}
             </Link>
-            <span className="min-w-0 flex-1 truncate text-muted-foreground">
-              {t.methodName ?? t.category ?? (t.createdContract ? "deploy" : "transfer")}
-              {t.status === 0 ? " · failed" : ""}
-            </span>
-            <span className="num shrink-0 text-foreground/75">
+            {(() => {
+              const method = t.methodName ?? t.category ?? (t.createdContract ? "deploy" : "transfer");
+              return (
+                <span className={`min-w-0 flex-1 truncate ${methodTint(method)}`}>
+                  {method}
+                  {t.status === 0 ? <span className="text-destructive"> · failed</span> : null}
+                </span>
+              );
+            })()}
+            {/* Zero-value prints are dust — they whisper; real value speaks. */}
+            <span
+              className={`num shrink-0 ${
+                t.value === "0" ? "text-muted-foreground/60" : "font-semibold text-foreground"
+              }`}
+            >
               {formatNative(t.value, sym, 3)}
             </span>
             <span className="shrink-0 text-muted-foreground">{timeAgo(t.ts)}</span>

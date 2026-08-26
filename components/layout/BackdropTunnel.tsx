@@ -55,7 +55,9 @@ export function BackdropTunnel() {
             the long slow fade the eye reads as infinity. */}
         <radialGradient id="backdrop-tip-fade" cx="0.5" cy="0.5" r="0.5">
           <stop offset="0" stopColor="black" />
-          <stop offset="0.08" stopColor="#333333" />
+          {/* ≈20% luminance — white at low opacity keeps the gate's no-hex
+              rule honest for what is a mask value, not a color. */}
+          <stop offset="0.08" stopColor="white" stopOpacity={0.2} />
           <stop offset="0.28" stopColor="white" />
           <stop offset="1" stopColor="white" />
         </radialGradient>
