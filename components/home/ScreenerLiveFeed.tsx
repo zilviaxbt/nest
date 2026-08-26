@@ -11,27 +11,31 @@
  * rows pref stays: there it sizes the dashboard grid.)
  */
 
+import Link from "next/link";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
 import { LiveFeedWidget } from "@/components/mynest/LiveFeedWidget";
-import { getLiveTradesLastFetch } from "@/lib/hooks/useLiveTrades";
-
-/** Same freshness budget the MyNest frame gives the trades feed. */
-const LIVE_FEED_BUDGET_MS = 60_000;
 
 export function ScreenerLiveFeed() {
   return (
+    /* Header chrome per owner rulings 2026-08-26: no maximize (the
+       Open-full-feed link takes its slot), no frame tick (the widget's
+       controls rail carries its own age now). */
     <WidgetFrame
       title="Live Feed"
       flush
-      feed={{
-        getLastUpdated: getLiveTradesLastFetch,
-        budgetMs: LIVE_FEED_BUDGET_MS,
-        label: "trades feed",
-      }}
+      hideMaximize
+      actions={
+        <Link
+          href="/live-feed"
+          className="flex items-center gap-1 rounded-sm px-1 text-[10px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          Open full feed
+          <span aria-hidden>→</span>
+        </Link>
+      }
     >
-      {/* Back to 10 visible (owner ruling 2026-08-26, after trying 7) — the
-          30-deep scroll buffer stays. */}
-      <LiveFeedWidget viewport={{ rows: 10, buffer: 30 }} />
+      {/* 9 visible (owner ruling 2026-08-26) — the 30-deep scroll buffer stays. */}
+      <LiveFeedWidget viewport={{ rows: 9, buffer: 30 }} />
     </WidgetFrame>
   );
 }

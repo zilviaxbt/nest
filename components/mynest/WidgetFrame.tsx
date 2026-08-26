@@ -87,6 +87,7 @@ export function WidgetFrame({
   actions,
   contextChip,
   focused = false,
+  hideMaximize = false,
 }: {
   title: string;
   children: ReactNode;
@@ -107,6 +108,9 @@ export function WidgetFrame({
    * edge. Purely visual — focus state lives with the board client.
    */
   focused?: boolean;
+  /** Drop the maximize toggle — for seats where a header action replaces it
+   * (owner ruling 2026-08-26: the screener Live Feed's Open-full-feed link). */
+  hideMaximize?: boolean;
 }) {
   const [maximized, setMaximized] = useState(false);
   const [flashSeq, setFlashSeq] = useState(0);
@@ -192,6 +196,7 @@ export function WidgetFrame({
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {feed ? <WidgetDataAge {...feed} /> : null}
             {actions}
+            {hideMaximize ? null : (
             <button
               type="button"
               onClick={() => setMaximized((m) => !m)}
@@ -205,6 +210,7 @@ export function WidgetFrame({
                 <Maximize2 className="h-3.5 w-3.5" />
               )}
             </button>
+            )}
           </div>
         </header>
 

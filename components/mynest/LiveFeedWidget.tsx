@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Info, Pause, Play } from "lucide-react";
-import { useLiveTrades } from "@/lib/hooks/useLiveTrades";
+import { Info } from "lucide-react";
+import { getLiveTradesLastFetch, useLiveTrades } from "@/lib/hooks/useLiveTrades";
+import { WidgetDataAge } from "./WidgetDataAge";
 import { dedupeTrades, traderWallet, tradeRowKey, tradeSizeTier } from "@/lib/trade-display";
 import { formatTimeAgo, formatUsdCompactCents, toFiniteNumber } from "@/lib/format";
 import { encodePoolNameForUrl, tokenDisplayName } from "@/lib/utils";
@@ -18,6 +19,10 @@ import type { LiveFeedRows } from "@/app/swap/MyNestClient";
 const WHALE_USD = 10_000;
 /** Cap on remembered row keys — resets to the visible set when exceeded. */
 const SEEN_CAP = 500;
+
+/** The trades poll is 15s (useLiveTrades); four missed windows reads stale.
+ * The tick lives here since 2026-08-26 — the widget owns its own age now. */
+const LIVE_FEED_TICK_BUDGET_MS = 60_000;
 
 /** View prefs owned by the widget (rows live in MyNestClient — they size the grid). */
 const VIEW_PREFS_KEY = "mynest-livefeed-v1";
@@ -165,17 +170,16 @@ export function LiveFeedWidget({
   viewport?: { rows: number; buffer: number };
 }) {
   const liveTrades = useLiveTrades();
-  const [paused, setPaused] = useState(false);
   const [minUsd, setMinUsd] = useState<number>(0);
   // Largest by default (owner call): the point of a glanceable feed is the
   // trades worth noticing, and newest-first buries a whale under dust seconds
   // later. A stored preference still wins — this is only the first-run default.
   const [sort, setSort] = useState<SortMode>("top");
   // Community filter: only trades whose wallet has claimed a /social profile.
+  // (Pause retired 2026-08-26, owner ruling: "not needed at all" — the feed
+  // always runs live.)
   const [claimedOnly, setClaimedOnly] = useState(false);
-  const frozenRef = useRef<Trade[]>([]);
-  if (!paused) frozenRef.current = liveTrades;
-  const source = paused ? frozenRef.current : liveTrades;
+  const source = liveTrades;
 
   // Resolved over the WHOLE window (not the visible slice) so the claimed
   // filter can look past what happens to be on screen. Must sit above the
@@ -241,19 +245,18 @@ export function LiveFeedWidget({
   const spark = useWidgetSpark();
   // View-settings signature: rows revealed by a filter/sort/rows change are
   // not market ticks — they must never fire the frame spark.
-  const settingsKey = `${minUsd}|${sort}|${rows}|${paused}|${claimedOnly}`;
+  const settingsKey = `${minUsd}|${sort}|${rows}|${claimedOnly}`;
   const lastSettingsKey = useRef(settingsKey);
 
   // Re-render every 10s so the age column stays honest between polls.
   // Skips hidden tabs — no wasted renders while the dashboard is backgrounded.
   useEffect(() => {
-    if (paused) return;
     const id = window.setInterval(() => {
       if (document.hidden) return;
       forceTick((n) => n + 1);
     }, 10_000);
     return () => window.clearInterval(id);
-  }, [paused]);
+  }, []);
 
   // Track which rows have been seen so only genuinely new rows flash.
   const isNew = (key: string) => {
@@ -274,8 +277,8 @@ export function LiveFeedWidget({
       seenRef.current = new Set(trades.map(tradeRowKey));
     }
     // Live emphasis (Widget chrome): a genuine trade print fires the frame's
-    // one-shot spark — never the first paint, a settings change, or a pause.
-    if (newPrints && !firstBatch && !settingsChanged && !paused) spark();
+    // one-shot spark — never the first paint or a settings change.
+    if (newPrints && !firstBatch && !settingsChanged) spark();
   });
 
   const cycleMinUsd = () => {
@@ -343,6 +346,16 @@ export function LiveFeedWidget({
         >
           Claimed
         </button>
+        {/* The feed's own age tick rides this rail (owner ruling 2026-08-26 —
+            it left the frame header to make room for the Open-full-feed
+            action there). */}
+        <span className="ml-auto">
+          <WidgetDataAge
+            getLastUpdated={getLiveTradesLastFetch}
+            budgetMs={LIVE_FEED_TICK_BUDGET_MS}
+            label="trades feed"
+          />
+        </span>
       </div>
 
       <div
@@ -474,29 +487,8 @@ export function LiveFeedWidget({
         )}
       </div>
 
-      <div className="flex h-7 shrink-0 items-stretch border-t border-border">
-        <button
-          type="button"
-          onClick={() => setPaused((p) => !p)}
-          aria-pressed={paused}
-          className={`rgl-no-drag flex items-center gap-1.5 border-r border-border px-2.5 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 ${
-            paused
-              ? "text-primary"
-              : "text-muted-foreground hover:text-foreground"
-          }`}
-          title={paused ? "Resume the live feed" : "Pause the live feed"}
-        >
-          {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-          {paused ? "Resume" : "Pause"}
-        </button>
-        <Link
-          href="/live-feed"
-          className="rgl-no-drag flex flex-1 items-center justify-between px-2.5 text-[11px] font-medium text-muted-foreground transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 hover:text-foreground"
-        >
-          <span>Open full feed</span>
-          <span aria-hidden>→</span>
-        </Link>
-      </div>
+      {/* Footer retired 2026-08-26 (owner ruling): pause is gone for good
+          and Open-full-feed moved into the frame header's action slot. */}
     </div>
   );
 }

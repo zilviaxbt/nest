@@ -54,7 +54,7 @@ import {
 } from "@/components/mynest/MiniExplorerWidget";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
 import { getPairListLastFetch } from "@/components/pairs/pair-list-feed";
-import { getLiveTradesLastFetch } from "@/lib/hooks/useLiveTrades";
+import Link from "next/link";
 import type { GridWidget, WidgetLayout } from "@/components/mynest/MyNestGrid";
 
 const MyNestGrid = dynamic(
@@ -121,7 +121,6 @@ const MAX_EXTRA_CHARTS = 3;
  * no real feed get NO tick — real or absent. */
 /** Live trades poll every 15s (useLiveTrades) — four missed windows, same as
  * the Tape's telemetry chip. */
-const LIVE_FEED_BUDGET_MS = 60_000;
 /** Pools cache TTL 30s (usePoolsData) — 1.5×, same as the screener header. */
 /** PairList silent refresh cadence and its budget (two missed + slack). */
 const LIVE_DEX_REFRESH_MS = 30_000;
@@ -497,14 +496,21 @@ export function MyNestClient({
     {
       id: "live-feed",
       node: (
+        // The widget's controls rail carries its own age tick since
+        // 2026-08-26; Open-full-feed rides the header action slot (the
+        // footer and pause retired by the same owner ruling).
         <WidgetFrame
           title="Live Feed"
           flush
-          feed={{
-            getLastUpdated: getLiveTradesLastFetch,
-            budgetMs: LIVE_FEED_BUDGET_MS,
-            label: "trades feed",
-          }}
+          actions={
+            <Link
+              href="/live-feed"
+              className="rgl-no-drag flex items-center gap-1 rounded-sm px-1 text-[10px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              Open full feed
+              <span aria-hidden>→</span>
+            </Link>
+          }
         >
           <LiveFeedWidget rows={liveFeedRows} onRowsChange={setLiveFeedRows} />
         </WidgetFrame>
