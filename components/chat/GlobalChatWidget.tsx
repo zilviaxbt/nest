@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 
 import { MultiChannelChatPanel } from "@/components/chat/MultiChannelChatPanel";
@@ -9,10 +9,26 @@ import { useChat } from "@/lib/chat/context";
 /**
  * Floating chat launcher + popup. Aurora chrome (docs/AURORA.md → Shape &
  * elevation): the machine is square — the launcher is a flat 4px-radius
- * primary tile, no glow, no hover scale. The popup is an L3 overlay: solid
- * bg-popover, hairline border, the system's one sanctioned drop shadow.
- * Title is a .terminal-title micro-label. All chat wiring unchanged.
+ * primary tile, no glow, no hover scale. The popup wears the chat WIDGET's
+ * chrome (owner ruling 2026-08-26): WidgetFrame's skeleton — rounded-lg,
+ * hairline border, solid bg-card, the h-7 terminal-title header — plus the
+ * L3 shadow, which stays because this genuinely floats over content.
+ *
+ * Desktop popups DRAG (by the header) and RESIZE (top-left grip — the box
+ * anchors bottom-right, so growth goes up and left) — owner ruling
+ * 2026-08-26, SESSION-ONLY by the same ruling: closing forgets the
+ * arrangement and the next open lands at the default corner again. Phones
+ * keep the fixed full-width sheet; no drag there.
  */
+
+/** Desktop defaults (px): the corner the popup always comes back to. */
+const DEF_RIGHT = 20;
+const DEF_BOTTOM = 80;
+const DEF_W = 384;
+const DEF_H = 560;
+const MIN_W = 320;
+const MIN_H = 360;
+
 export function GlobalChatWidget() {
   const [open, setOpen] = useState(false);
   // The mobile tab bar (h-14 + safe-area pad, <md) exists on every shell
@@ -21,11 +37,80 @@ export function GlobalChatWidget() {
   const isMarketing = usePathname() === "/";
 
   // Phone-size popup fills the page (owner ruling 2026-08-21): full width,
-  // top pinned at the nav-drawer handle's BOTTOM edge (the handle is h-16
-  // centred at 50%, so calc(50% + 2rem) keeps the popup from ever rising
-  // above it -- and keeps the handle itself tappable), bottom just above the
-  // tab bar. Since the widget-chrome rework (2026-08-26) the panel runs its
-  // embedded fill mode at EVERY size, so no media-query state is needed.
+  // top pinned below the nav-drawer handle, bottom just above the tab bar.
+  // The phone sheet is fixed — drag/resize (and their inline styles, which
+  // would beat the max-md classes) exist only off-phone.
+  const [isPhone, setIsPhone] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    const sync = () => setIsPhone(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  /** Session-only arrangement: null = the default corner/size. */
+  const [off, setOff] = useState<{ right: number; bottom: number } | null>(null);
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+  const gesture = useRef<{
+    kind: "move" | "resize";
+    startX: number;
+    startY: number;
+    right: number;
+    bottom: number;
+    w: number;
+    h: number;
+  } | null>(null);
+
+  // Closing forgets the arrangement — reopening lands at the default.
+  useEffect(() => {
+    if (!open) {
+      setOff(null);
+      setSize(null);
+    }
+  }, [open]);
+
+  const currentBox = () => ({
+    right: off?.right ?? DEF_RIGHT,
+    bottom: off?.bottom ?? DEF_BOTTOM,
+    w: size?.w ?? Math.min(DEF_W, window.innerWidth - 40),
+    h: size?.h ?? Math.min(DEF_H, window.innerHeight - 128),
+  });
+
+  const beginGesture = (kind: "move" | "resize") => (e: React.PointerEvent) => {
+    if (isPhone) return;
+    // The close button lives in the drag header — its click must stay a click.
+    if ((e.target as HTMLElement).closest("button")) return;
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    gesture.current = { kind, startX: e.clientX, startY: e.clientY, ...currentBox() };
+  };
+
+  const onGestureMove = (e: React.PointerEvent) => {
+    const g = gesture.current;
+    if (!g) return;
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    if (g.kind === "move") {
+      // Anchored by its bottom-right offsets, so pointer-right shrinks
+      // `right` and pointer-down shrinks `bottom`; clamps keep it on screen.
+      setOff({
+        right: Math.min(Math.max(g.right - dx, 0), Math.max(window.innerWidth - g.w, 0)),
+        bottom: Math.min(Math.max(g.bottom - dy, 0), Math.max(window.innerHeight - g.h, 0)),
+      });
+    } else {
+      // Top-left grip: pointer up/left grows the box away from its anchor.
+      setSize({
+        w: Math.min(Math.max(g.w - dx, MIN_W), window.innerWidth - g.right - 8),
+        h: Math.min(Math.max(g.h - dy, MIN_H), window.innerHeight - g.bottom - 8),
+      });
+    }
+  };
+
+  const endGesture = () => {
+    gesture.current = null;
+  };
+
   const { widgetOpenRequestId } = useChat();
 
   // Honor programmatic open requests (e.g. a profile's "Send message" button):
@@ -33,6 +118,16 @@ export function GlobalChatWidget() {
   useEffect(() => {
     if (widgetOpenRequestId > 0) setOpen(true);
   }, [widgetOpenRequestId]);
+
+  const desktopStyle =
+    isPhone && !isMarketing
+      ? undefined
+      : {
+          right: off?.right ?? DEF_RIGHT,
+          bottom: off?.bottom ?? DEF_BOTTOM,
+          width: size?.w ?? undefined,
+          height: size?.h ?? undefined,
+        };
 
   return (
     <>
@@ -59,19 +154,24 @@ export function GlobalChatWidget() {
       </button>
 
       {open ? (
-        /* The popup wears the CHAT WIDGET's chrome (owner ruling 2026-08-26):
-           WidgetFrame's exact skeleton — rounded-lg, hairline border, solid
-           bg-card, the h-7 terminal-title header — sized like a widget cell
-           and running the panel in its embedded fill mode. The L3 shadow
-           stays: unlike a board cell this genuinely floats over content. */
         <div
-          className={`fixed bottom-20 right-5 z-50 flex w-96 max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-lg border border-border bg-card shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)]${
+          style={desktopStyle}
+          className={`fixed z-50 flex flex-col overflow-hidden rounded-lg border border-border bg-card shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] ${
+            size ? "" : "w-96 max-w-[calc(100vw-2.5rem)] h-[min(560px,calc(100vh-8rem))]"
+          }${
             isMarketing
-              ? " h-[min(560px,calc(100vh-8rem))]"
-              : " h-[min(560px,calc(100vh-8rem))] max-md:inset-x-0 max-md:h-auto max-md:w-auto max-md:max-w-none max-md:top-[calc(50%_+_2rem)] max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_0.5rem)]"
+              ? ""
+              : " max-md:inset-x-0 max-md:h-auto max-md:w-auto max-md:max-w-none max-md:top-[calc(50%_+_2rem)] max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_0.5rem)]"
           }`}
         >
-          <header className="flex h-7 shrink-0 items-center gap-2 border-b border-border px-2.5">
+          <header
+            onPointerDown={beginGesture("move")}
+            onPointerMove={onGestureMove}
+            onPointerUp={endGesture}
+            onPointerCancel={endGesture}
+            className="flex h-7 shrink-0 touch-none select-none items-center gap-2 border-b border-border px-2.5 md:cursor-move"
+            title="Drag to move"
+          >
             <svg className="h-3.5 w-3.5 text-primary" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
             </svg>
@@ -90,6 +190,22 @@ export function GlobalChatWidget() {
 
           <div className="min-h-0 flex-1">
             <MultiChannelChatPanel embedded />
+          </div>
+
+          {/* Resize grip — top-left, where a bottom-right-anchored box grows.
+              Hidden on phones (the sheet is fixed). */}
+          <div
+            onPointerDown={beginGesture("resize")}
+            onPointerMove={onGestureMove}
+            onPointerUp={endGesture}
+            onPointerCancel={endGesture}
+            className="absolute left-0 top-0 z-10 hidden h-4 w-4 cursor-nwse-resize touch-none md:block"
+            title="Drag to resize"
+            aria-hidden
+          >
+            <svg className="h-3 w-3 text-muted-foreground/50" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+              <path d="M1 5V1h4" /><path d="M1 9V1h8" />
+            </svg>
           </div>
         </div>
       ) : null}
