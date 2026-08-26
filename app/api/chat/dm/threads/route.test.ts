@@ -251,9 +251,11 @@ describe("DM message requests", () => {
   it("caps unanswered requests per sender; answering frees a slot", async () => {
     const sender = wallet();
     const recipients = [wallet(), wallet(), wallet(), wallet(), wallet()];
-    for (const recipient of recipients) {
+    // Distinct bodies: the spam guard blocks the same text blasted to many
+    // inboxes (lib/chat/spam-guard.ts), which is not what this test is about.
+    for (const [i, recipient] of recipients.entries()) {
       resetMemoryRateLimits(); // isolate the cap from the request rate bucket
-      expect((await sendDm(sender, recipient, "hello")).status).toBe(201);
+      expect((await sendDm(sender, recipient, `hello ${i}`)).status).toBe(201);
     }
 
     resetMemoryRateLimits();

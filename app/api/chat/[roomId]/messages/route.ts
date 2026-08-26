@@ -4,6 +4,18 @@ import { z } from "zod";
 import { resolveWalletSession } from "@/app/api/_lib/session";
 import { apiError } from "@/lib/api-error";
 import { resolveChatSession } from "@/lib/chat/auth";
+import {
+  LINK_BLOCKED_MESSAGE,
+  findBlockedContent,
+  sanitizeChatBody,
+} from "@/lib/chat/content-filter";
+import {
+  DUPLICATE_BLOCKED_MESSAGE,
+  TEMP_MUTED_MESSAGE,
+  checkDuplicate,
+  isTempMuted,
+  registerSpamStrike,
+} from "@/lib/chat/spam-guard";
 import { canReadDmRoom } from "@/lib/chat/dm-auth";
 import { dmSendUsesRequestBucket } from "@/lib/chat/dm-request-store";
 import { canReadGuildRoomAsMember } from "@/lib/chat/guild-auth";
@@ -141,6 +153,34 @@ export async function POST(request: NextRequest, context: RouteContext) {
       return Response.json({ error: "Chat session expired. Please authorize again." }, { status: 401 });
     }
 
+    // Spam guard — everything below runs AFTER authentication, so strikes and
+    // temp mutes can only ever be earned by the wallet that actually posted.
+    if (await isTempMuted(sessionAddress)) {
+      return Response.json({ error: TEMP_MUTED_MESSAGE }, { status: 403 });
+    }
+
+    const cleanBody = sanitizeChatBody(body);
+    if (!cleanBody) {
+      return Response.json({ error: "Message is empty." }, { status: 400 });
+    }
+
+    const blockedContent = findBlockedContent(cleanBody);
+    if (blockedContent) {
+      const nowMuted = await registerSpamStrike(sessionAddress);
+      return Response.json(
+        { error: nowMuted ? TEMP_MUTED_MESSAGE : LINK_BLOCKED_MESSAGE },
+        { status: nowMuted ? 403 : 400 },
+      );
+    }
+
+    if ((await checkDuplicate(sessionAddress, cleanBody)) === "duplicate") {
+      const nowMuted = await registerSpamStrike(sessionAddress);
+      return Response.json(
+        { error: nowMuted ? TEMP_MUTED_MESSAGE : DUPLICATE_BLOCKED_MESSAGE },
+        { status: nowMuted ? 403 : 400 },
+      );
+    }
+
     // Messages into a not-yet-accepted non-friend thread ride a much tighter
     // bucket than normal DMs: request spam burns out fast without touching
     // friend or accepted conversations. Advisory check here; the authoritative
@@ -155,7 +195,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
       return apiError(new Error("Too many requests"), 429);
     }
 
-    const message = await appendChatMessage(roomId, sessionAddress, body);
+    const message = await appendChatMessage(roomId, sessionAddress, cleanBody);
     const nicknames = await getNicknamesByAddresses([sessionAddress]);
     return Response.json(
       {
