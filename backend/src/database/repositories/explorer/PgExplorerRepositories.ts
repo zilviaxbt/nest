@@ -1075,6 +1075,24 @@ class PgNftRepository {
     return rows.map(toNftToken);
   }
 
+  /** listUriPending scoped to one collection (volume-priority path). */
+  public async listUriPendingForContract(
+    contract: string,
+    nowSec: number,
+    retrySec: number,
+    limit: number,
+  ): Promise<StoredNftToken[]> {
+    const { rows } = await this.exec.query<NftTokenRow>(
+      `SELECT * FROM nft_tokens
+        WHERE contract = $1 AND token_uri IS NULL
+          AND (metadata_fetched_ts IS NULL OR metadata_fetched_ts < $2)
+        ORDER BY last_ts DESC
+        LIMIT $3`,
+      [contract, nowSec - retrySec, Math.max(1, Math.min(200, limit))],
+    );
+    return rows.map(toNftToken);
+  }
+
   /** Store a fetched image (or stamp a failed attempt with imageUrl null). */
   public async setImage(contract: string, tokenId: string, imageUrl: string | null, checkedTs: number): Promise<void> {
     await this.exec.query(

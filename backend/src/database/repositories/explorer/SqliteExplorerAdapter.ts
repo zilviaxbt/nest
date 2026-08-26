@@ -158,6 +158,8 @@ export function createSqliteExplorerAdapter(
       },
       listImagePending: async (now, retry, limit) => sync.nft.listImagePending(now, retry, limit),
       listUriPending: async (now, retry, limit) => sync.nft.listUriPending(now, retry, limit),
+      listUriPendingForContract: async (contract, now, retry, limit) =>
+        sync.nft.listUriPendingForContract(contract, now, retry, limit),
       setImage: async (c, id, img, ts) => {
         sync.nft.setImage(c, id, img, ts);
       },

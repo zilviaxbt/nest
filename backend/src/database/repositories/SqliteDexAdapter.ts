@@ -183,6 +183,10 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       countByFactorySince: async (factories, sinceTs) =>
         sync.launches.countByFactorySince(factories, sinceTs),
       listSince: async (sinceTs, limit) => sync.launches.listSince(sinceTs, limit),
+      listImageScanQueue: async (limit) => sync.launches.listImageScanQueue(limit),
+      markImageScanned: async (token, ts) => {
+        sync.launches.markImageScanned(token, ts);
+      },
       listByDeployer: async (d, limit) => sync.launches.listByDeployer(d, limit),
       listByBlockRange: async (fromBlock, toBlock) =>
         sync.launches.listByBlockRange(fromBlock, toBlock),

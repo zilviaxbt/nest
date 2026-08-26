@@ -259,6 +259,7 @@ export class NftRepository {
   private readonly listImagePendingStmt: Statement;
   private readonly setImageStmt: Statement;
   private readonly listUriPendingStmt: Statement;
+  private readonly listUriPendingForContractStmt: Statement;
   private readonly holderCountStmt: Statement;
   private readonly tokenCountStmt: Statement;
   private readonly transferCountStmt: Statement;
@@ -346,6 +347,13 @@ export class NftRepository {
     this.listUriPendingStmt = db.prepare(`
       SELECT * FROM nft_tokens
       WHERE token_uri IS NULL
+        AND (metadata_fetched_ts IS NULL OR metadata_fetched_ts < @staleBefore)
+      ORDER BY last_ts DESC
+      LIMIT @limit
+    `);
+    this.listUriPendingForContractStmt = db.prepare(`
+      SELECT * FROM nft_tokens
+      WHERE contract = @contract AND token_uri IS NULL
         AND (metadata_fetched_ts IS NULL OR metadata_fetched_ts < @staleBefore)
       ORDER BY last_ts DESC
       LIMIT @limit
@@ -578,6 +586,21 @@ export class NftRepository {
   /** NftImageJob upstream: no tokenURI yet, recently-active tokens first. */
   public listUriPending(nowSec: number, retrySec: number, limit: number): StoredNftToken[] {
     const rows = this.listUriPendingStmt.all({
+      staleBefore: nowSec - retrySec,
+      limit: Math.max(1, Math.min(200, limit)),
+    }) as TokenRow[];
+    return rows.map(toToken);
+  }
+
+  /** listUriPending scoped to one collection (volume-priority path). */
+  public listUriPendingForContract(
+    contract: string,
+    nowSec: number,
+    retrySec: number,
+    limit: number,
+  ): StoredNftToken[] {
+    const rows = this.listUriPendingForContractStmt.all({
+      contract: contract.toLowerCase(),
       staleBefore: nowSec - retrySec,
       limit: Math.max(1, Math.min(200, limit)),
     }) as TokenRow[];

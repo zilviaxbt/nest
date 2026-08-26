@@ -1,6 +1,7 @@
 import { Interface } from "ethers";
 
 import type { IExplorerRepositories } from "../database/repositories/explorer";
+import type { StoredNftToken } from "../types";
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
 import { resolveNftUris } from "../services/ExplorerService";
 import {
@@ -21,20 +22,32 @@ const ERC721 = new Interface(["function tokenURI(uint256) view returns (string)"
  * every safety rule), and store it. The first sane image a collection yields
  * also becomes its cover.
  *
- * Deliberately gentle: the box is CPU-saturated and disk-bound, so this job
- * is a trickle — a small network-bound batch per tick, every fetch bounded by
- * timeout and size, every failure stamped so dead URIs retry weekly instead
- * of hot-looping. No RPC, no candle scans, no lag-gate needed: its cost is a
- * handful of HTTP GETs and single-row UPDATEs.
+ * Network-bound batches, every fetch bounded by timeout and size, every
+ * failure stamped so dead URIs retry weekly instead of hot-looping. No RPC
+ * scans, no candle work, no lag-gate needed: its cost is HTTP GETs and
+ * single-row UPDATEs. (BATCH was 8 while the indexer shared this box; the
+ * 2026-08-25 move freed that constraint and the owner asked for faster
+ * fill, so 32 — still a trickle against 23M tokens, aimed by priority.)
+ *
+ * Priority (owner ruling 2026-08-25): collections people actually trade
+ * fill first — Phase B budgets its URI resolution to the top collections by
+ * 30-day volume before falling back to the global recently-active order. A
+ * top collection with nothing pending is skipped for six hours rather than
+ * re-scanned every tick.
  */
 const TICK_MS = 45_000;
 const KICK_MS = 20_000;
-const BATCH = 8;
+const BATCH = 32;
+const VOLUME_WINDOW_SEC = 30 * 86_400;
+const TOP_COLLECTIONS = 24;
+const EXHAUSTED_RECHECK_SEC = 6 * 3_600;
 
 export class NftImageJob implements ILifecycle {
   private readonly logger: ILogger;
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  /** contract → recheck-not-before (sec): top collections with nothing pending. */
+  private readonly exhausted = new Map<string, number>();
 
   constructor(
     private readonly explorer: IExplorerRepositories,
@@ -83,7 +96,7 @@ export class NftImageJob implements ILifecycle {
       // tokens first) and chases the image in the same pass.
       const uriBudget = BATCH - pending.length;
       if (uriBudget > 0) {
-        const unresolved = await this.explorer.nft.listUriPending(nowSec, NFT_IMAGE_RETRY_SEC, uriBudget);
+        const unresolved = await this.pickUriPending(nowSec, uriBudget);
         for (const token of unresolved) {
           let tokenUri: string | null = null;
           let directImage: string | null = null;
@@ -115,6 +128,51 @@ export class NftImageJob implements ILifecycle {
     } finally {
       this.running = false;
     }
+  }
+
+  /**
+   * Phase B's work list: top-volume collections' pending tokens first, the
+   * global recently-active order for whatever budget remains. A leaderboard
+   * hiccup degrades to the global order rather than skipping the tick.
+   */
+  private async pickUriPending(nowSec: number, budget: number) {
+    const picked: StoredNftToken[] = [];
+    try {
+      const top = await this.explorer.nftMarket.leaderboard(
+        VOLUME_WINDOW_SEC,
+        "volume_native",
+        TOP_COLLECTIONS,
+        0,
+      );
+      for (const row of top) {
+        if (picked.length >= budget) break;
+        const contract = row.stats.contract;
+        const until = this.exhausted.get(contract);
+        if (until !== undefined && until > nowSec) continue;
+        const batch = await this.explorer.nft.listUriPendingForContract(
+          contract,
+          nowSec,
+          NFT_IMAGE_RETRY_SEC,
+          budget - picked.length,
+        );
+        if (batch.length === 0) this.exhausted.set(contract, nowSec + EXHAUSTED_RECHECK_SEC);
+        picked.push(...batch);
+      }
+    } catch (err) {
+      this.logger.debug("volume-priority pick failed; using global order", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (picked.length < budget) {
+      const seen = new Set(picked.map((t) => `${t.contract}:${t.tokenId}`));
+      const global = await this.explorer.nft.listUriPending(
+        nowSec,
+        NFT_IMAGE_RETRY_SEC,
+        budget - picked.length,
+      );
+      for (const t of global) if (!seen.has(`${t.contract}:${t.tokenId}`)) picked.push(t);
+    }
+    return picked;
   }
 
   /** Metadata JSON → sanitized image URL, or null. Never throws. */

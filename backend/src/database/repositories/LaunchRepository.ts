@@ -84,6 +84,26 @@ export class LaunchRepository {
     this.insertIfAbsentStmt.run(this.bind(launch));
   }
 
+  /** LaunchImageJob queue — see ILaunchRepository (Pg is the live twin). */
+  public listImageScanQueue(limit: number): Launch[] {
+    const rows = this.db
+      .prepare(
+        `SELECT l.* FROM launches l
+           JOIN tokens t ON t.address = lower(l.token)
+          WHERE l.image_scan_ts IS NULL
+            AND (t.logo_url IS NULL OR t.logo_url = '')
+          ORDER BY l.block DESC
+          LIMIT ?`,
+      )
+      .all(Math.max(1, Math.min(500, limit))) as LaunchRow[];
+    return rows.map(toLaunch);
+  }
+
+  /** Final calldata-scan verdict stamp. */
+  public markImageScanned(token: string, ts: number): void {
+    this.db.prepare(`UPDATE launches SET image_scan_ts = ? WHERE token = ?`).run(ts, token);
+  }
+
   /** One deployer's launches, newest first. */
   public listByDeployer(deployer: string, limit: number): Launch[] {
     const rows = this.db

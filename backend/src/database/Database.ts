@@ -807,6 +807,9 @@ export class Database {
     // Detection receipt (services/launchReceipts.ts). Nullable, NO default —
     // adding the column must not stamp pre-receipts rows (never backfilled).
     this.addColumnIfMissing("launches", "first_seen_ms", "INTEGER");
+    // LaunchImageJob calldata-scan stamp (final verdict — calldata is
+    // immutable). Nullable, no default.
+    this.addColumnIfMissing("launches", "image_scan_ts", "INTEGER");
     // NFT image job (nft/NftImageJob.ts): its own attempt stamp + the
     // collection cover. Nullable, no default — instant additive ALTERs.
     this.addColumnIfMissing("nft_tokens", "image_checked_ts", "INTEGER");

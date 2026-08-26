@@ -63,4 +63,11 @@ export interface IChainClient {
    * deployer when the explorer transactions store has no row for the hash.
    */
   getTransactionSender?(hash: string): Promise<string | null>;
+
+  /**
+   * Raw calldata (`input`) of a transaction via eth_getTransactionByHash —
+   * null when the tx is unknown. Optional: used by LaunchImageJob to extract
+   * the IPFS image source pads embed in their creation calldata.
+   */
+  getTransactionInput?(hash: string): Promise<string | null>;
 }

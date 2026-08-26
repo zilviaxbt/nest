@@ -106,6 +106,7 @@ import {
   ClampPnlRollupService,
   TraderLeaderboardJob,
   LaunchOutcomeJob,
+  LaunchImageJob,
   LaunchLogoJob,
   V3StateRefresher,
   VolumeRollupService,
@@ -968,8 +969,11 @@ export class Application {
           ),
           // Deployer safety score raw material — per-launch outcomes.
           new LaunchOutcomeJob(this.repositories, this.logger, this.client, this.repositories.meta),
-          // Launch-card images: pad tokens carry logo() on-chain; ask once.
+          // Launch-card images, two sources: GeckoTerminal for what it
+          // indexes (LaunchLogoJob), and the authoritative one — the IPFS
+          // metadata pads embed in the launch tx calldata (LaunchImageJob).
           new LaunchLogoJob(this.repositories, this.client, this.logger),
+          new LaunchImageJob(this.repositories, this.client, this.logger, this.repositories.meta),
         ]
       : [];
     // Derives ALL historical ERC-721 ownership from the logs already stored by

@@ -316,6 +316,16 @@ export interface ILaunchRepository {
    * the alerts evaluator's launch-stream window read (idx_launches_block).
    */
   listByBlockRange(fromBlock: number, toBlock: number): Promise<Launch[]>;
+  /**
+   * LaunchImageJob queue: launches whose token has no logo and whose creation
+   * calldata has not been scanned (image_scan_ts IS NULL), newest first.
+   */
+  listImageScanQueue(limit: number): Promise<Launch[]>;
+  /**
+   * Stamp a launch's calldata scan (verdict is final — calldata is
+   * immutable). Stamped rows leave the listImageScanQueue forever.
+   */
+  markImageScanned(token: string, ts: number): Promise<void>;
 }
 
 /**

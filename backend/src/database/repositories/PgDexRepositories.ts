@@ -2362,6 +2362,29 @@ class PgLaunchRepository {
     return rows.map(toLaunch);
   }
 
+  /**
+   * LaunchImageJob queue: logoless tokens not yet calldata-scanned, newest
+   * first. tokens.address is stored lowercase, so lower(l.token) probes its
+   * primary key; the launches side walks idx_launches_block backward.
+   */
+  async listImageScanQueue(limit: number): Promise<Launch[]> {
+    const { rows } = await this.exec.query<LaunchRow>(
+      `SELECT l.* FROM launches l
+         JOIN tokens t ON t.address = lower(l.token)
+        WHERE l.image_scan_ts IS NULL
+          AND (t.logo_url IS NULL OR t.logo_url = '')
+        ORDER BY l.block DESC
+        LIMIT $1`,
+      [Math.max(1, Math.min(500, limit))],
+    );
+    return rows.map(toLaunch);
+  }
+
+  /** Final calldata-scan verdict stamp (see ILaunchRepository). */
+  async markImageScanned(token: string, ts: number): Promise<void> {
+    await this.exec.query(`UPDATE launches SET image_scan_ts = $2 WHERE token = $1`, [token, ts]);
+  }
+
   /** Recent launches by block time — the detection-receipt stats window. */
   async listSince(sinceTs: number, limit: number): Promise<Launch[]> {
     const { rows } = await this.exec.query<LaunchRow>(

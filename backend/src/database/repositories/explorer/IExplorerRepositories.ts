@@ -243,6 +243,16 @@ export interface INftRepository {
    * recently-active first.
    */
   listUriPending(nowSec: number, retrySec: number, limit: number): Promise<StoredNftToken[]>;
+  /**
+   * listUriPending scoped to ONE collection — the volume-priority path
+   * (owner ruling 2026-08-25: high-volume collections' images fill first).
+   */
+  listUriPendingForContract(
+    contract: string,
+    nowSec: number,
+    retrySec: number,
+    limit: number,
+  ): Promise<StoredNftToken[]>;
   /** Store a fetched image (null = stamp a failed attempt only). */
   setImage(contract: string, tokenId: string, imageUrl: string | null, checkedTs: number): Promise<void>;
   /** Holder/token/transfer counts (holders exclude burn addresses). */

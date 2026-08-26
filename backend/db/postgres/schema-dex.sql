@@ -112,6 +112,10 @@ CREATE TABLE IF NOT EXISTS launches (
 -- backfilled: rows written before this column existed carry no receipt, and a
 -- synthetic value would be a fabricated number.
 ALTER TABLE launches ADD COLUMN IF NOT EXISTS first_seen_ms BIGINT;
+-- LaunchImageJob calldata-scan stamp: non-NULL = this launch's creation
+-- calldata was scanned for an IPFS image source. The verdict is final
+-- (calldata is immutable); NULL rows are the job's queue.
+ALTER TABLE launches ADD COLUMN IF NOT EXISTS image_scan_ts BIGINT;
 CREATE INDEX IF NOT EXISTS idx_launches_ts ON launches(ts DESC);
 -- Alerts evaluator launch-stream tail (listByBlockRange) — block-window scans.
 CREATE INDEX IF NOT EXISTS idx_launches_block ON launches(block);

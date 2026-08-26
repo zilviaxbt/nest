@@ -344,6 +344,15 @@ export class HttpChainClient implements IChainClient {
   }
 
   /**
+   * Raw calldata of a transaction (eth_getTransactionByHash), null when
+   * unknown. Same retry/pacing as the sender read — off the hot path.
+   */
+  public async getTransactionInput(hash: string): Promise<string | null> {
+    const tx = await this.withRetry("getTransaction", () => this.provider.getTransaction(hash));
+    return tx?.data ?? null;
+  }
+
+  /**
    * All receipts for a block via `eth_getBlockReceipts` — one round trip instead
    * of one per transaction. Returns null (so the caller falls back to per-tx
    * receipts) when the endpoint doesn't support it or the call fails transiently.
