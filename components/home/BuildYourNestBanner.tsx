@@ -58,7 +58,7 @@ export function BuildYourNestBanner() {
             Build your nest here
           </h2>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            Create your personal dashboard — swap, track holdings, and watch
+            Create your personal dashboard. Swap, track holdings, and watch
             charts all in one place.
           </p>
         </div>
