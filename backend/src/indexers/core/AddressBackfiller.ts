@@ -59,6 +59,9 @@ const EMPTY_STATUS: AddressBackfillStatus = {
   blocksDone: 0,
 };
 
+/** A pending/running claim older than this belongs to a dead process. */
+const STALE_CLAIM_MS = 60 * 60_000;
+
 function statusKey(address: string): string {
   return `${META_ADDR_BACKFILL_PREFIX}${address.toLowerCase()}`;
 }
@@ -156,7 +159,18 @@ export class AddressBackfiller implements ILifecycle {
     const a = address.toLowerCase();
     const current = await this.getStatus(a);
     if (current.status === "pending" || current.status === "running") {
-      return current;
+      // A process restart mid-job leaves the claim stamped forever (the
+      // queue is not re-seeded from status rows), which would refuse this
+      // address for good — the 0x1492… marker sat "running" for 18 days
+      // (found 2026-08-26). Real jobs finish in minutes: an hour-old claim
+      // belongs to a dead process and falls through to a fresh enqueue.
+      const age = Date.now() - (current.startedAt ?? 0);
+      if (age < STALE_CLAIM_MS) return current;
+      this.logger.warn("Reclaiming stale address-backfill job", {
+        address: a,
+        status: current.status,
+        ageMs: age,
+      });
     }
     if (current.status === "complete" && current.blocksDone > 0) {
       return current;
