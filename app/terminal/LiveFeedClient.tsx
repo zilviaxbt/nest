@@ -275,14 +275,16 @@ export function LiveFeedClient() {
                 {/* USD sits directly after Pair (owner ruling 2026-08-26) on
                     every width: it is the number a reader scans for, and behind
                     two token-denominated amounts it was the last thing they
-                    reached. The four columns that carry the story — Age, Type,
-                    Pair, USD — are the four that survive below md, so a phone
-                    never has to scroll sideways to read a trade. */}
+                    reached. Age/Type/Pair/USD then fit a phone unscrolled — the
+                    Pair cell is width-capped below md to guarantee it — while
+                    the amounts, trader and tx stay one swipe to the right
+                    rather than being hidden (owner ruling: they must remain
+                    reachable). */}
                 <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">USD</th>
-                <th className="terminal-title hidden h-8 px-2 text-right align-middle font-medium whitespace-nowrap md:table-cell">Amount 0</th>
-                <th className="terminal-title hidden h-8 px-2 text-right align-middle font-medium whitespace-nowrap md:table-cell">Amount 1</th>
-                <th className="terminal-title hidden h-8 px-2 text-left align-middle font-medium whitespace-nowrap md:table-cell">Trader</th>
-                <th className="terminal-title hidden h-8 px-2 text-right align-middle font-medium whitespace-nowrap md:table-cell">Tx</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Amount 0</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Amount 1</th>
+                <th className="terminal-title h-8 px-2 text-left align-middle font-medium whitespace-nowrap">Trader</th>
+                <th className="terminal-title h-8 px-2 text-right align-middle font-medium whitespace-nowrap">Tx</th>
               </tr>
             </thead>
             <tbody>
@@ -369,10 +371,10 @@ export function LiveFeedClient() {
                         const inner = (
                           <>
                             <TokenImg image={dImg0} name={sym0} />
-                            <span className="pair-label font-semibold text-foreground transition-colors">{sym0}</span>
+                            <span className="pair-label min-w-0 truncate font-semibold text-foreground transition-colors">{sym0}</span>
                             <span className="text-muted-foreground/60">/</span>
                             <TokenImg image={dImg1} name={sym1} />
-                            <span className="pair-label font-semibold text-foreground transition-colors">{sym1}</span>
+                            <span className="pair-label min-w-0 truncate font-semibold text-foreground transition-colors">{sym1}</span>
                             {trending && (
                               <span className="text-[10px] ml-0.5" title="Trending">🔥</span>
                             )}
@@ -381,12 +383,12 @@ export function LiveFeedClient() {
                         return pairHref ? (
                           <Link
                             href={pairHref}
-                            className="flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            className="flex items-center gap-1.5 transition-colors max-md:max-w-[8.5rem] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                           >
                             {inner}
                           </Link>
                         ) : (
-                          <div className="flex items-center gap-1.5">{inner}</div>
+                          <div className="flex items-center gap-1.5 max-md:max-w-[8.5rem]">{inner}</div>
                         );
                       })()}
                     </td>
@@ -394,11 +396,11 @@ export function LiveFeedClient() {
                       {usd != null ? formatUsdCompactCents(usd) : <Dash />}
                       <TradeSizeIcon usd={usd} />
                     </td>
-                    <td className="num hidden px-2 py-0 text-right text-foreground whitespace-nowrap md:table-cell">
+                    <td className="num px-2 py-0 text-right text-foreground whitespace-nowrap">
                       {amt0 != null ? formatAmt(amt0) : <Dash />}{" "}
                       <span className="text-[10px] text-muted-foreground">{sym0}</span>
                     </td>
-                    <td className="num hidden px-2 py-0 text-right text-foreground whitespace-nowrap md:table-cell">
+                    <td className="num px-2 py-0 text-right text-foreground whitespace-nowrap">
                       {amt1 != null ? formatAmt(amt1) : <Dash />}{" "}
                       <span className="text-[10px] text-muted-foreground">{sym1}</span>
                     </td>
@@ -406,7 +408,7 @@ export function LiveFeedClient() {
                         truncated address. Both unknown-yet and confirmed-
                         unclaimed fall through to the address, so the column
                         never flashes a loading state between 10s polls. */}
-                    <td className="hidden px-2 py-0 whitespace-nowrap md:table-cell">
+                    <td className="px-2 py-0 whitespace-nowrap">
                       {trader ? (
                         <Link
                           href={explorerAddressUrl(trader)}
@@ -427,7 +429,7 @@ export function LiveFeedClient() {
                         <Dash />
                       )}
                     </td>
-                    <td className="hidden px-2 py-0 text-right whitespace-nowrap md:table-cell">
+                    <td className="px-2 py-0 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-0.5 justify-end">
                         {txUrl ? (
                           <a
