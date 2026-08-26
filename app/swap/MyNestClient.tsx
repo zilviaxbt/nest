@@ -43,6 +43,11 @@ import {
 import { NestChatPanel } from "@/components/chat/NestChatPanel";
 import { NewsWidget } from "@/components/mynest/NewsWidget";
 import { LiveFeedWidget } from "@/components/mynest/LiveFeedWidget";
+import {
+  MiniExplorerWidget,
+  MINI_EXPLORER_BUDGET_MS,
+  getMiniExplorerLastFetch,
+} from "@/components/mynest/MiniExplorerWidget";
 import { WidgetFrame } from "@/components/mynest/WidgetFrame";
 import { getPairListLastFetch } from "@/components/pairs/pair-list-feed";
 import { getLiveTradesLastFetch } from "@/lib/hooks/useLiveTrades";
@@ -134,6 +139,7 @@ const WIDGET_CATALOG: WidgetCatalogEntry[] = [
   { id: "nest-tier", label: "Nest Tier" },
   { id: "live-feed", label: "Live Feed" },
   { id: "hottest-pairs", label: "Market Fan" },
+  { id: "explorer", label: "Explorer" },
   { id: "liquidity", label: "Liquidity" },
   { id: "guild", label: "Guild & Friends" },
   { id: "chat", label: "Chat" },
@@ -153,6 +159,8 @@ const DEFAULT_LAYOUT: WidgetLayout[] = [
   // not contain the hand (~400px vs 214-260px) — saved layouts in that band
   // migrate back to this default via reconcile().
   { i: "hottest-pairs", x: 0, y: 19, w: 5, h: 9, minW: 3, minH: 7, maxH: 12 },
+  // Mini explorer rides beside the fan at the fan's size (owner request).
+  { i: "explorer", x: 5, y: 19, w: 5, h: 9, minW: 3, minH: 7, maxH: 12 },
   // min/maxH pin the widget to its content (top-10 list) and migrate any
   // saved height outside the band back to default (see reconcile()).
   { i: "liquidity", x: 0, y: 24, w: 8, h: 10, minW: 4, minH: 8, maxH: 10 },
@@ -511,6 +519,22 @@ export function MyNestClient({
       // The fan widget owns its frame (ScreenerLiveFeed precedent): its
       // title and header select switch between the trending decks.
       node: <FanWidget />,
+    },
+    {
+      id: "explorer",
+      node: (
+        <WidgetFrame
+          title="Explorer"
+          flush
+          feed={{
+            getLastUpdated: getMiniExplorerLastFetch,
+            budgetMs: MINI_EXPLORER_BUDGET_MS,
+            label: "explorer feed",
+          }}
+        >
+          <MiniExplorerWidget />
+        </WidgetFrame>
+      ),
     },
     {
       id: "live-dex-tokens",
