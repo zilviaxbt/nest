@@ -234,8 +234,15 @@ export function HotPairsFan({
     return () => ro.disconnect();
   }, [fitHeight]);
 
-  const count = Math.min(pairs.length, sideCount * 2 + 1);
-  const shown = pairs.slice(0, count);
+  // EVERY pair is in the ring; `sideCount` decides only how many are VISIBLE
+  // at once (the rest sit at opacity 0 and skip their sparkline fetch via
+  // `enabled`). Slicing the ring to the visible window instead — which this
+  // did until 2026-08-26 — silently threw the rest of the hand away: a 375px
+  // phone computes sideCount 1, so the fan held three cards total and
+  // swiping cycled those three forever, while a wide desktop showed thirteen
+  // (Jolric, mobile). Reach must not depend on viewport width.
+  const count = pairs.length;
+  const shown = pairs;
 
   useEffect(() => {
     const el = stageRef.current;
