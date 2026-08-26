@@ -156,7 +156,7 @@ export function GlobalChatWidget() {
       {open ? (
         <div
           style={desktopStyle}
-          className={`fixed z-50 flex flex-col overflow-hidden rounded-lg border border-border bg-card shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] ${
+          className={`fixed z-50 flex flex-col overflow-hidden rounded-lg border border-border bg-card/75 shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] ${
             size ? "" : "w-96 max-w-[calc(100vw-2.5rem)] h-[min(560px,calc(100vh-8rem))]"
           }${
             isMarketing

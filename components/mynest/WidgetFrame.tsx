@@ -170,10 +170,11 @@ export function WidgetFrame({
         className={`flex h-full w-full flex-col overflow-hidden rounded-lg border border-border ${
           maximized
             ? "fixed inset-3 z-[60] bg-card shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] sm:inset-6"
-            : // Solid ground (owner ruling 2026-08-26): half the board read
-              // solid — tables, chart, swap — and half showed the backdrop
-              // through, which read as confusion, not soul. One surface now.
-              "relative bg-card"
+            : // One surface everywhere (owner rulings 2026-08-26, iterated):
+              // first solid to end the half-solid/half-clear confusion, then
+              // eased to the swap ticket's bg-card/75 — near-solid, with the
+              // barest breath of the backdrop, identical on every widget.
+              "relative bg-card/75"
         }${focused ? " heat-edge-primary" : ""}${edgeTick ? " widget-spark-edge" : ""}`}
       >
         {flashSeq > 0 ? (

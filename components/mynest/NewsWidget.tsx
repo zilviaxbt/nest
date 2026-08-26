@@ -178,7 +178,7 @@ export function NewsWidget() {
   return (
     <section
       ref={stripRef}
-      className="flex h-full w-full items-center gap-3 overflow-hidden rounded-lg border border-border bg-card px-3 sm:px-4"
+      className="flex h-full w-full items-center gap-3 overflow-hidden rounded-lg border border-border bg-card/75 px-3 sm:px-4"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
     >
