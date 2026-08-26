@@ -364,9 +364,11 @@ export function CollectionClient({
 function CoverThumb({ url, name }: { url: string | null; name: string }) {
   const [err, setErr] = useState(false);
   if (!url || err) return null;
-  // Plain <img>: external gateway hosts, lazy, no referrer leaked.
-  // eslint-disable-next-line @next/next/no-img-element
+  // Plain <img>: external gateway hosts, lazy, no referrer leaked. The
+  // disable must sit on the ELEMENT line, not above `return (` — one line
+  // off and it suppresses nothing while reporting itself unused.
   return (
+    // eslint-disable-next-line @next/next/no-img-element
     <img
       src={url}
       alt={name}
@@ -384,8 +386,8 @@ function CoverThumb({ url, name }: { url: string | null; name: string }) {
 function TapeThumb({ url }: { url: string | null }) {
   const [err, setErr] = useState(false);
   if (!url || err) return null;
-  // eslint-disable-next-line @next/next/no-img-element
   return (
+    // eslint-disable-next-line @next/next/no-img-element
     <img
       src={url}
       alt=""

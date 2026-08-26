@@ -7,7 +7,7 @@
 import type { Pool } from "@/lib/types";
 import type { FanPair } from "@/components/home/HotPairsFan";
 import type { TokenImgInfo } from "@/lib/token-image-cache";
-import { EM_DASH, formatUsdCompact, toFiniteNumber } from "@/lib/format";
+import { EM_DASH, toFiniteNumber } from "@/lib/format";
 import { shouldReversePair } from "@/lib/pair-reverse";
 import { encodePoolNameForUrl } from "@/lib/utils";
 
