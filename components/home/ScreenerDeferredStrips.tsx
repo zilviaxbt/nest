@@ -32,11 +32,12 @@ export function ScreenerDeferredStrips() {
   return (
     <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
       <div className="min-w-0 flex-1 space-y-4 overflow-hidden">
-        <WhenVisible fallback={<CardStripFallback />} rootMargin="280px 0px">
-          <NewLaunchesSection />
-        </WhenVisible>
+        {/* Hottest pairs above Launchpads — owner ruling 2026-08-26. */}
         <WhenVisible fallback={<CardStripFallback />} rootMargin="280px 0px">
           <HotPairsSection />
+        </WhenVisible>
+        <WhenVisible fallback={<CardStripFallback />} rootMargin="280px 0px">
+          <NewLaunchesSection />
         </WhenVisible>
         {/* TopGainersSection removed 2026-08-21 (owner call) — the /gainers-losers
             page remains the home of that data; the component file stays for it. */}
