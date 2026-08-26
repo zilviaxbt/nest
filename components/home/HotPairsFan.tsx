@@ -95,8 +95,11 @@ interface FanGeom {
 /* Card geometry: the original trading-card portrait (big square art — owner
  * verdict 2026-08-23: the large image IS the card) plus a slim sparkline
  * strip and the compact Mcap/Liq/Vol/Hodl foot beneath it. */
-const FULL: FanGeom = { cardW: 196, cardH: 316, pitch: 88, lift: 20, topPad: 20 + 44 };
-const COMPACT: FanGeom = { cardW: 150, cardH: 254, pitch: 62, lift: 14, topPad: 14 + 36 };
+/* Pitch widened a step (88→96 / 62→68, owner ruling 2026-08-26): each card
+ * shows a little more of itself and the hand spreads to fill its stage —
+ * still six per side on the wide screens that fit them. */
+const FULL: FanGeom = { cardW: 196, cardH: 316, pitch: 96, lift: 20, topPad: 20 + 44 };
+const COMPACT: FanGeom = { cardW: 150, cardH: 254, pitch: 68, lift: 14, topPad: 14 + 36 };
 
 /** 4.1K-style holder counts (plain count — formatUsdCompact would add $). */
 const compactCount = (n: number) =>
