@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { usePathname } from "next/navigation";
 
 import { MultiChannelChatPanel } from "@/components/chat/MultiChannelChatPanel";
 import { useChat } from "@/lib/chat/context";
@@ -31,10 +30,10 @@ const MIN_H = 360;
 
 export function GlobalChatWidget() {
   const [open, setOpen] = useState(false);
-  // The mobile tab bar (h-14 + safe-area pad, <md) exists on every shell
-  // route but not the marketing landing -- mirror AppShell's isMarketing
-  // split so launcher and popup clear the bar exactly where the bar exists.
-  const isMarketing = usePathname() === "/";
+  // The mobile tab bar (h-14 + safe-area pad, <md) exists on every route this
+  // widget renders on, so the launcher and popup always clear it. ChatSocialShell
+  // keeps the widget off the marketing landing entirely, which is the only route
+  // that lacks the bar — so there is no longer a second case to handle here.
 
   // Phone-size popup fills the page (owner ruling 2026-08-21): full width,
   // top pinned below the nav-drawer handle, bottom just above the tab bar.
@@ -119,15 +118,14 @@ export function GlobalChatWidget() {
     if (widgetOpenRequestId > 0) setOpen(true);
   }, [widgetOpenRequestId]);
 
-  const desktopStyle =
-    isPhone && !isMarketing
-      ? undefined
-      : {
-          right: off?.right ?? DEF_RIGHT,
-          bottom: off?.bottom ?? DEF_BOTTOM,
-          width: size?.w ?? undefined,
-          height: size?.h ?? undefined,
-        };
+  const desktopStyle = isPhone
+    ? undefined
+    : {
+        right: off?.right ?? DEF_RIGHT,
+        bottom: off?.bottom ?? DEF_BOTTOM,
+        width: size?.w ?? undefined,
+        height: size?.h ?? undefined,
+      };
 
   return (
     <>
@@ -137,7 +135,7 @@ export function GlobalChatWidget() {
         // Floats over scrolling content, so the hover tint must stay opaque:
         // the ghost-button hover (bg-primary/10) would let the page bleed
         // through — mix the tint over the card color instead.
-        className={`fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded border border-btn/50 bg-card text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-[color-mix(in_srgb,hsl(var(--primary))_10%,hsl(var(--card)))] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px${isMarketing ? "" : " max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_1.25rem)]"}`}
+        className={`fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded border border-btn/50 bg-card text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-[color-mix(in_srgb,hsl(var(--primary))_10%,hsl(var(--card)))] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_1.25rem)]`}
         title="Chat"
         aria-expanded={open}
         aria-label={open ? "Close chat" : "Open chat"}
@@ -156,12 +154,8 @@ export function GlobalChatWidget() {
       {open ? (
         <div
           style={desktopStyle}
-          className={`fixed z-50 flex flex-col overflow-hidden rounded-lg border border-border bg-card/75 shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] ${
+          className={`fixed z-50 flex flex-col overflow-hidden rounded-lg border border-border bg-card/75 shadow-[0_24px_48px_-24px_rgba(0,0,0,0.6)] max-md:inset-x-0 max-md:h-auto max-md:w-auto max-md:max-w-none max-md:top-[calc(50%_+_2rem)] max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_0.5rem)] ${
             size ? "" : "w-96 max-w-[calc(100vw-2.5rem)] h-[min(560px,calc(100vh-8rem))]"
-          }${
-            isMarketing
-              ? ""
-              : " max-md:inset-x-0 max-md:h-auto max-md:w-auto max-md:max-w-none max-md:top-[calc(50%_+_2rem)] max-md:bottom-[calc(3.5rem_+_env(safe-area-inset-bottom)_+_0.5rem)]"
           }`}
         >
           <header
