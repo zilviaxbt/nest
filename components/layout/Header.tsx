@@ -6,6 +6,7 @@ import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { AlertsBell } from "@/components/alerts/AlertsBell";
+import { AlertsPanel } from "@/components/alerts/AlertsPanel";
 import { AppSettingsPanel } from "@/components/layout/AppSettingsPanel";
 import { PaletteTrigger } from "@/components/palette/PaletteTrigger";
 import { WatchlistPanel } from "@/components/layout/WatchlistPanel";
@@ -390,13 +391,15 @@ export function Header() {
   const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const [bellOpen, setBellOpen] = useState(false);
   const settingsRef = useRef<HTMLDivElement>(null);
   const watchlistRef = useRef<HTMLDivElement>(null);
+  const bellRef = useRef<HTMLDivElement>(null);
 
   const crumb = crumbForPathname(pathname);
 
   useEffect(() => {
-    if (!settingsOpen && !watchlistOpen) return;
+    if (!settingsOpen && !watchlistOpen && !bellOpen) return;
     function onClick(e: MouseEvent) {
       const target = e.target as Node;
       if (settingsOpen && settingsRef.current && !settingsRef.current.contains(target)) {
@@ -405,11 +408,15 @@ export function Header() {
       if (watchlistOpen && watchlistRef.current && !watchlistRef.current.contains(target)) {
         setWatchlistOpen(false);
       }
+      if (bellOpen && bellRef.current && !bellRef.current.contains(target)) {
+        setBellOpen(false);
+      }
     }
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setSettingsOpen(false);
         setWatchlistOpen(false);
+        setBellOpen(false);
       }
     }
     document.addEventListener("mousedown", onClick);
@@ -418,7 +425,7 @@ export function Header() {
       document.removeEventListener("mousedown", onClick);
       document.removeEventListener("keydown", onKey);
     };
-  }, [settingsOpen, watchlistOpen]);
+  }, [settingsOpen, watchlistOpen, bellOpen]);
 
   return (
     <>
@@ -468,8 +475,19 @@ export function Header() {
           {/* Egg-dot health instruments → /status (Wave 5). */}
           <HeaderEggs />
 
-          {/* Alerts bell — mono unread count, never a dot (Wave 3). */}
-          <AlertsBell />
+          {/* Alerts bell — mono unread count, never a dot (Wave 3); opens
+              the mini panel, with the Center behind its footer link. */}
+          <div ref={bellRef} className="relative shrink-0">
+            <AlertsBell
+              expanded={bellOpen}
+              onClick={() => {
+                setBellOpen((v) => !v);
+                setWatchlistOpen(false);
+                setSettingsOpen(false);
+              }}
+            />
+            {bellOpen ? <AlertsPanel onClose={() => setBellOpen(false)} /> : null}
+          </div>
 
           <div ref={watchlistRef} className="relative shrink-0">
             <button
@@ -481,6 +499,7 @@ export function Header() {
               onClick={() => {
                 setWatchlistOpen((v) => !v);
                 setSettingsOpen(false);
+                setBellOpen(false);
               }}
               className={`inline-flex h-8 w-8 items-center justify-center rounded transition-colors ${
                 watchlistOpen

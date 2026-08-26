@@ -19,14 +19,22 @@
  * of v1's orphaned localStorage book, for the same reason: it is everywhere.
  */
 
-import Link from "next/link";
 import { useEffect } from "react";
 import { announceFiredAlerts } from "@/components/alerts/fired-toasts";
 import { purgeLegacyAlertsStorage } from "@/lib/alerts/legacy";
 import { subscribeAlertsFired, useAlertsUnread } from "@/lib/alerts/unread";
 import { useWallet } from "@/lib/wallet/context";
 
-export function AlertsBell() {
+export function AlertsBell({
+  onClick,
+  expanded,
+}: {
+  /** Toggles the header's AlertsPanel popover (owner ruling 2026-08-26 —
+   * the bell opens a mini panel like the watchlist star; the Center is one
+   * more click via the panel's footer). */
+  onClick: () => void;
+  expanded: boolean;
+}) {
   const { address } = useWallet();
   const unread = useAlertsUnread(address);
   const label = unread > 0 ? `Alerts — ${unread} unread` : "Alerts";
@@ -40,11 +48,18 @@ export function AlertsBell() {
   useEffect(() => subscribeAlertsFired((event) => void announceFiredAlerts(event)), []);
 
   return (
-    <Link
-      href="/notifications"
+    <button
+      type="button"
+      onClick={onClick}
       title={label}
       aria-label={label}
-      className="relative inline-flex h-8 w-8 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+      aria-haspopup="dialog"
+      aria-expanded={expanded}
+      className={`relative inline-flex h-8 w-8 items-center justify-center rounded-xl transition-colors ${
+        expanded
+          ? "bg-muted/60 text-foreground"
+          : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+      }`}
     >
       <svg
         className="h-4 w-4"
@@ -63,6 +78,6 @@ export function AlertsBell() {
           {unread > 99 ? "99+" : unread}
         </span>
       ) : null}
-    </Link>
+    </button>
   );
 }
