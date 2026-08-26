@@ -146,27 +146,29 @@ const WIDGET_CATALOG: WidgetCatalogEntry[] = [
   { id: "live-dex-tokens", label: "Live DEX Tokens" },
 ];
 
-/** Default 12-column tiling layout for the dashboard widgets. */
+/** Default 12-column tiling layout for the dashboard widgets — the owner's
+ * arranged board, screenshotted and ratified 2026-08-26. Two columns: the
+ * wide left lane (x0, w8) runs chart → Live DEX → guild+chat → liquidity;
+ * the right rail (x8, w4) runs swap → live feed (appended dynamically) →
+ * explorer → fan → nestfolio → nest tier. */
 const DEFAULT_LAYOUT: WidgetLayout[] = [
   { i: "news", x: 0, y: 0, w: 12, h: 1, minW: 4, minH: 1, maxH: 1 },
-  { i: "chart", x: 0, y: 3, w: 8, h: 16, minW: 4, minH: 8 },
-  { i: "swap", x: 8, y: 3, w: 4, h: 11, minW: 3, minH: 8 },
-  { i: "nestfolio", x: 8, y: 14, w: 4, h: 9, minW: 3, minH: 6 },
-  { i: "nest-tier", x: 8, y: 23, w: 4, h: 6, minW: 3, minH: 4, maxH: 8 },
-  // "live-feed" is appended dynamically — its height derives from the rows pref.
-  // The fan scales into whatever box it gets (fitHeight), but default to a
-  // half-width card-friendly size; the old h=5/maxH=6 band physically could
-  // not contain the hand (~400px vs 214-260px) — saved layouts in that band
-  // migrate back to this default via reconcile().
-  { i: "hottest-pairs", x: 0, y: 19, w: 5, h: 9, minW: 3, minH: 7, maxH: 12 },
-  // Mini explorer rides beside the fan at the fan's size (owner request).
-  { i: "explorer", x: 5, y: 19, w: 5, h: 9, minW: 3, minH: 7, maxH: 12 },
+  { i: "chart", x: 0, y: 1, w: 8, h: 16, minW: 4, minH: 8 },
+  { i: "live-dex-tokens", x: 0, y: 17, w: 8, h: 13, minW: 3, minH: 6 },
+  { i: "guild", x: 0, y: 30, w: 4, h: 12, minW: 3, minH: 8 },
+  { i: "chat", x: 4, y: 30, w: 4, h: 12, minW: 3, minH: 8 },
   // min/maxH pin the widget to its content (top-10 list) and migrate any
   // saved height outside the band back to default (see reconcile()).
-  { i: "liquidity", x: 0, y: 24, w: 8, h: 10, minW: 4, minH: 8, maxH: 10 },
-  { i: "guild", x: 0, y: 39, w: 4, h: 12, minW: 3, minH: 8 },
-  { i: "chat", x: 4, y: 39, w: 4, h: 12, minW: 3, minH: 8 },
-  { i: "live-dex-tokens", x: 0, y: 51, w: 8, h: 13, minW: 3, minH: 6 },
+  { i: "liquidity", x: 0, y: 42, w: 8, h: 10, minW: 4, minH: 8, maxH: 10 },
+  { i: "swap", x: 8, y: 1, w: 4, h: 11, minW: 3, minH: 8 },
+  // "live-feed" is appended dynamically at x8 y12 — height from the rows pref.
+  { i: "explorer", x: 8, y: 20, w: 4, h: 9, minW: 3, minH: 7, maxH: 12 },
+  // The fan scales into whatever box it gets (fitHeight); the old h=5/maxH=6
+  // band physically could not contain the hand — saved layouts in that band
+  // migrate back to this default via reconcile().
+  { i: "hottest-pairs", x: 8, y: 29, w: 4, h: 9, minW: 3, minH: 7, maxH: 12 },
+  { i: "nestfolio", x: 8, y: 38, w: 4, h: 9, minW: 3, minH: 6 },
+  { i: "nest-tier", x: 8, y: 47, w: 4, h: 6, minW: 3, minH: 4, maxH: 8 },
 ];
 
 /** Toast copy for the typed workspace-import rejections (lib/workspaces). */
@@ -609,7 +611,7 @@ export function MyNestClient({
       ...DEFAULT_LAYOUT,
       // Exact-fit: min = max = h, so the grid always renders the feed at the
       // height its row count needs (reconcile snaps stale saved heights).
-      { i: "live-feed", x: 8, y: 29, w: 4, h: feedH, minW: 3, minH: feedH, maxH: feedH },
+      { i: "live-feed", x: 8, y: 12, w: 4, h: feedH, minW: 3, minH: feedH, maxH: feedH },
       ...extraCharts.map((id, i) => ({
         i: id,
         x: 0,
