@@ -671,6 +671,50 @@ export class NftMarketRepository {
     return out;
   }
 
+  /** Sqlite mirror of the Pg live-sales feed — rollback-path parity only. */
+  public recentSalesAcrossCollections(limit: number): Array<{
+    txHash: string;
+    ts: number;
+    contract: string;
+    collectionName: string | null;
+    tokenId: string;
+    priceNative: number | null;
+    buyer: string;
+    image: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT s.tx_hash, s.ts, s.contract, c.name, s.token_id,
+                s.price_native, s.buyer, t.image_url
+           FROM nft_sales s
+           LEFT JOIN nft_collections c ON c.contract = s.contract
+           LEFT JOIN nft_tokens t ON t.contract = s.contract AND t.token_id = s.token_id
+          WHERE s.kind = 'sale'
+          ORDER BY s.ts DESC, s.log_index DESC
+          LIMIT ?`,
+      )
+      .all(limit) as Array<{
+      tx_hash: string;
+      ts: number;
+      contract: string;
+      name: string | null;
+      token_id: string;
+      price_native: number | null;
+      buyer: string;
+      image_url: string | null;
+    }>;
+    return rows.map((r) => ({
+      txHash: r.tx_hash,
+      ts: Number(r.ts),
+      contract: r.contract,
+      collectionName: r.name || null,
+      tokenId: r.token_id,
+      priceNative: r.price_native,
+      buyer: r.buyer,
+      image: r.image_url,
+    }));
+  }
+
   /** Sqlite mirror of the Pg gallery page — rollback-path parity only. */
   public tokensPage(
     contract: string,
