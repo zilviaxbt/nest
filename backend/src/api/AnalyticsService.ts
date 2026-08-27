@@ -1698,12 +1698,27 @@ export class AnalyticsService {
       // basis-ordered so a dust-holding whale prices the rows that matter.
       this.repos.traderPnl.openPositionsByTrader(trader.toLowerCase(), 200),
     ]);
-    // One price fetch per token across page + open book (they overlap).
+    // Mark prices come from the token's PRIMARY POOL spot — the same number
+    // the token page shows — never the recursive route walk: a poisoned
+    // intermediary once ranked as "deepest" and marked an $80 dust bag at
+    // $5.7B (found on deploy, 2026-08-27). Unlisted tokens (below the
+    // screener's own listing/liquidity floor) stay unpriced — disclosed via
+    // unpricedPositions, not invented. One batched listing read covers the
+    // page and the open book (they overlap).
+    const tokensToPrice = new Set<string>();
+    for (const r of rows) if (r.positionQty > 0) tokensToPrice.add(r.token);
+    for (const r of open) tokensToPrice.add(r.token);
+    const listings = await this.repos.tokenListings.getMany([...tokensToPrice]);
     const priceByToken = new Map<string, number | null>();
     const priceOf = async (token: string): Promise<number | null> => {
       const cached = priceByToken.get(token);
       if (cached !== undefined) return cached;
-      const p = await this.price.tokenPriceUsd(token);
+      let p: number | null = null;
+      const listing = listings.get(token);
+      if (listing) {
+        const pair = await this.repos.pairs.get(listing.primaryPool);
+        if (pair) p = await this.price.spotPriceUsdFromPair(pair, token);
+      }
       priceByToken.set(token, p);
       return p;
     };
