@@ -82,6 +82,9 @@ const NEXT_IMAGE_HOSTS = new Set([
   "ipfs.io",
   "cloudflare-ipfs.com",
   "gateway.pinata.cloud",
+  // LaunchImageJob's gateway rotation includes dweb.link since 2026-08-27
+  // (cloudflare-ipfs.com died; stored URLs may now point here).
+  "dweb.link",
 ]);
 
 const NEXT_IMAGE_WILDCARD_SUFFIXES = [".blockscout.com", ".ipfs.io"];
