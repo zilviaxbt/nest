@@ -36,6 +36,8 @@ export function CreateAlertDialog({
   poolName,
   initialKind,
   initialWallet,
+  initialNftContract,
+  initialNftName,
 }: {
   open: boolean;
   onClose: () => void;
@@ -46,6 +48,10 @@ export function CreateAlertDialog({
   initialKind?: AlertKind;
   /** Pre-fills the wallet field (Follow buttons: launch-deployer/wallet-trade). */
   initialWallet?: string;
+  /** NFT entry points (the collection page) prefill the watched contract… */
+  initialNftContract?: string;
+  /** …and its display name, which becomes the rule label. */
+  initialNftName?: string;
 }) {
   const { address, signMessage } = useWallet();
   // Same shared cache the Alerts Center picker rides — what you can pick is
@@ -74,7 +80,7 @@ export function CreateAlertDialog({
               // Remount when the prefilled wallet changes — the wallet field
               // seeds from props on mount only (Follow different traders in
               // one session must not reuse stale input).
-              key={initialWallet ?? "no-prefill"}
+              key={initialWallet ?? initialNftContract ?? "no-prefill"}
               chrome="bare"
               pairs={pairs}
               poolsLoading={poolsLoading}
@@ -87,6 +93,8 @@ export function CreateAlertDialog({
               onRequestConnect={() => setWalletModalOpen(true)}
               initialKind={initialKind}
               initialWallet={initialWallet}
+              initialNftContract={initialNftContract}
+              initialNftName={initialNftName}
             />
           </div>
           <div className="flex items-center justify-between gap-3 border-t border-border pt-3">

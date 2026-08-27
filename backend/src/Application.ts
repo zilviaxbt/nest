@@ -1089,6 +1089,8 @@ export class Application {
         this.repositories.meta,
         explorerRepos.tokenTransfers,
         explorerRepos.nativeTransfers,
+        // NFT event + floor conditions read the market repo (2026-08-27).
+        explorerRepos.nftMarket,
         explorerRepos.meta,
         alertsDispatcher,
         config,

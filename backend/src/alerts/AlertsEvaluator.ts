@@ -25,7 +25,11 @@ import {
 import { byLaunchEventFactory, byPoolFactory } from "../launchpads/registry";
 import type { AlertRule, AppConfig, Pair, Swap } from "../types";
 import type { ChannelDispatcher } from "./channels";
-import { META_ALERTS_SNAPSHOT_TS, SnapshotWatcher } from "./SnapshotWatcher";
+import {
+  META_ALERTS_SNAPSHOT_TS,
+  SnapshotWatcher,
+  type IAlertNftFloorSource,
+} from "./SnapshotWatcher";
 
 /**
  * Nest Alerts evaluator (docs/nest-alerts-architecture.md §4–§6, §9).
@@ -75,6 +79,10 @@ export const META_ALERTS_TRANSFERS_BLOCK = "alerts:transfers_block";
 export const META_ALERTS_NATIVE_BLOCK = "alerts:native_block";
 /** Launch stream progress — the key the architecture doc reserved (§2). */
 export const META_ALERTS_LAUNCHES_BLOCK = "alerts:deploys_block";
+/** NFT sale stream progress (2026-08-27; source clock = the normalizer's own watermark). */
+export const META_ALERTS_NFT_SALES_BLOCK = "alerts:nft_sales_block";
+/** The NftSaleNormalizer's live watermark in explorer meta — sales exist up to here. */
+export const META_NFT_SALES_LIVE = "explorer:nft_sales_block";
 /** Ops heartbeat (unix seconds) + per-stream lag in blocks (spec §9). */
 export const META_ALERTS_HEARTBEAT = "alerts:heartbeat";
 export const META_ALERTS_LAG_PREFIX = "alerts:lag_";
@@ -98,6 +106,15 @@ export const CONDITION_LAUNCH_NAME_MATCH = "LAUNCH_NAME_MATCH";
 export const CONDITION_LAUNCH_BY_DEPLOYER = "LAUNCH_BY_DEPLOYER";
 /** GLOBAL: one rule watches EVERY launch, matched by the deployer's judged tier. */
 export const CONDITION_LAUNCH_BY_TIER = "LAUNCH_BY_DEPLOYER_TIER";
+/**
+ * NFT event conditions (owner mandate 2026-08-27): fired from the nft_sales
+ * stream, targeted at a collection CONTRACT. NFT_SALE_OVER fires on any sale
+ * in the collection at or over params.minNative ETH; NFT_TOKEN_SALE fires
+ * when the exact params.tokenId sells, at any price. (NFT_FLOOR_LEVEL is the
+ * third of the family — a snapshot condition, in SnapshotWatcher.)
+ */
+export const CONDITION_NFT_SALE_OVER = "NFT_SALE_OVER";
+export const CONDITION_NFT_TOKEN_SALE = "NFT_TOKEN_SALE";
 
 /**
  * Ceiling for a LAUNCH_NAME_MATCH pattern. The pattern is a case-insensitive
@@ -230,6 +247,29 @@ export class FirePipeline {
 
 // -------------------------------- evaluator ---------------------------------
 
+/**
+ * The nft_sales rows the NFT event conditions read — a narrow seam so the
+ * evaluator depends on a capability, not the whole NFT market repository.
+ */
+export interface IAlertNftSaleSource {
+  salesInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<
+    Array<{
+      contract: string;
+      tokenId: string;
+      priceNative: number | null;
+      buyer: string;
+      seller: string;
+      txHash: string;
+      logIndex: number;
+      blockNumber: number;
+      ts: number;
+    }>
+  >;
+}
+
 export class AlertsEvaluator implements ILifecycle {
   private readonly logger: ILogger;
   private readonly pipeline: FirePipeline;
@@ -269,6 +309,12 @@ export class AlertsEvaluator implements ILifecycle {
     private readonly dexMeta: IMetaRepository,
     private readonly tokenTransfers: ITokenTransferRepository,
     private readonly nativeTransfers: INativeTransferRepository,
+    /**
+     * NFT sales — the NFT_SALE_OVER / NFT_TOKEN_SALE event source. Optional so
+     * the evaluator keeps running against a store that predates the NFT market
+     * tables (and so existing tests stay valid without one).
+     */
+    private readonly nftSales: (IAlertNftSaleSource & IAlertNftFloorSource) | undefined,
     /** Alerts watermarks + heartbeat/lag, AND the explorer live watermark. */
     private readonly explorerMeta: IExplorerMeta,
     dispatcher: ChannelDispatcher,
@@ -282,7 +328,13 @@ export class AlertsEvaluator implements ILifecycle {
       config.alerts.ownerFiresPerMin,
       this.logger,
     );
-    this.snapshot = new SnapshotWatcher(alerts, tokenListings, this.pipeline, this.logger);
+    this.snapshot = new SnapshotWatcher(
+      alerts,
+      tokenListings,
+      this.pipeline,
+      this.logger,
+      this.nftSales,
+    );
     this.wnative = config.dex.wrappedNative.toLowerCase();
   }
 
@@ -370,6 +422,21 @@ export class AlertsEvaluator implements ILifecycle {
       (f, t) => this.evaluateNativeTransferWindow(f, t),
     );
     if (this.stopped) return;
+    // NFT sales ride the NORMALIZER'S OWN watermark, not the explorer's: sale
+    // rows for block N land only once the normalizer has processed N, and the
+    // explorer watermark runs ahead of it — clocking this stream off the
+    // explorer would pass windows whose sales had not landed yet (forward-only
+    // alerting would then miss them forever). No source, no stream.
+    const nftSalesLive = this.nftSales
+      ? await this.explorerMeta.getNumber(META_NFT_SALES_LIVE)
+      : undefined;
+    const nftSalesLag = await this.tryStream(
+      "nft_sales",
+      META_ALERTS_NFT_SALES_BLOCK,
+      nftSalesLive,
+      (f, t) => this.evaluateNftSalesWindow(f, t),
+    );
+    if (this.stopped) return;
 
     // Snapshot conditions, on their own cadence and in their own failure
     // domain — deliberately AFTER the streams so their watermarks are already
@@ -387,6 +454,7 @@ export class AlertsEvaluator implements ILifecycle {
       ["launches", launchesLag],
       ["transfers", transfersLag],
       ["native", nativeLag],
+      ["nft_sales", nftSalesLag],
     ];
     for (const [stream, lag] of lags) {
       if (lag !== undefined) {
@@ -961,6 +1029,66 @@ export class AlertsEvaluator implements ILifecycle {
             },
           });
         }
+      }
+    }
+  }
+
+  /**
+   * NFT_SALE_OVER + NFT_TOKEN_SALE over one nft_sales window. The stream
+   * pattern verbatim: rows → distinct collection contracts → ONE batched
+   * target probe → match in memory. A sale with a NULL price_native (unpriced
+   * currency) can never clear a minNative floor — it is skipped for SALE_OVER
+   * but still fires TOKEN_SALE, whose question is "did it sell", not "for how
+   * much". Dedup rides (rule, tx, log): a multi-fill row (fill_index > 0 on
+   * the same log) fires once per rule, an accepted v1 coarseness.
+   */
+  private async evaluateNftSalesWindow(fromBlock: number, toBlock: number): Promise<void> {
+    if (!this.nftSales) return;
+    const rows = await this.nftSales.salesInBlockRange(fromBlock, toBlock);
+    if (!rows.length) return;
+    const contracts = new Set<string>();
+    for (const s of rows) contracts.add(s.contract.toLowerCase());
+    const rules = byTarget(
+      await this.alerts.rules.findEnabledByTargets(
+        [...contracts],
+        [CONDITION_NFT_SALE_OVER, CONDITION_NFT_TOKEN_SALE],
+      ),
+    );
+    if (!rules.size) return;
+
+    for (const sale of rows) {
+      const contract = sale.contract.toLowerCase();
+      for (const rule of rules.get(contract) ?? []) {
+        if (rule.condition === CONDITION_NFT_SALE_OVER) {
+          const minNative = rule.params.minNative;
+          if (typeof minNative !== "number" || !Number.isFinite(minNative) || minNative <= 0) {
+            continue; // malformed stored rule: skipped, never guessed at
+          }
+          if (sale.priceNative === null || sale.priceNative < minNative) continue;
+        } else {
+          const tokenId = rule.params.tokenId;
+          if (typeof tokenId !== "string" || tokenId !== sale.tokenId) continue;
+        }
+        await this.pipeline.fire(rule, {
+          block: sale.blockNumber,
+          firedAt: sale.ts,
+          txHash: sale.txHash,
+          logIndex: sale.logIndex,
+          payload: {
+            stream: "nft_sales",
+            collection: contract,
+            tokenId: sale.tokenId,
+            priceNative: sale.priceNative,
+            buyer: sale.buyer,
+            seller: sale.seller,
+            ...(rule.condition === CONDITION_NFT_SALE_OVER
+              ? { minNative: rule.params.minNative }
+              : {}),
+            txHash: sale.txHash,
+            block: sale.blockNumber,
+            ts: sale.ts,
+          },
+        });
       }
     }
   }

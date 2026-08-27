@@ -218,6 +218,8 @@ export function createSqliteExplorerAdapter(
       tokensPage: async (c, limit, offset) => sync.nftMarket.tokensPage(c, limit, offset),
       recentSalesAcrossCollections: async (limit) =>
         sync.nftMarket.recentSalesAcrossCollections(limit),
+      salesInBlockRange: async (from, to) => sync.nftMarket.salesInBlockRange(from, to),
+      floorsFor: async (contracts) => sync.nftMarket.floorsFor(contracts),
       topSaleTokens: async (c, limit) => sync.nftMarket.topSaleTokens(c, limit),
       statsForContract: async (c) => sync.nftMarket.statsForContract(c),
       leaderboard: async (windowSec, sort, limit, minSales) =>

@@ -64,6 +64,14 @@ import type { FirePipeline } from "./AlertsEvaluator";
 export const CONDITION_TOKEN_PCT_MOVE = "TOKEN_PCT_MOVE";
 /** Fires when 24h volume USD >= params.minUsd (v1 "Volume"). */
 export const CONDITION_TOKEN_VOLUME = "TOKEN_VOLUME";
+/**
+ * NFT floor level (owner mandate 2026-08-27): the collection's 24h floor
+ * against params.thresholdNative ETH, with a REQUIRED direction — `above`
+ * satisfies at floor >= threshold, `below` at floor <= threshold. Same level
+ * semantics with re-arm as the token snapshots; the metric source is the
+ * nft_collection_stats 24h window instead of token_listings.
+ */
+export const CONDITION_NFT_FLOOR_LEVEL = "NFT_FLOOR_LEVEL";
 
 /** Last SUCCESSFUL snapshot pass (unix seconds) — ops surface beside alerts:heartbeat. */
 export const META_ALERTS_SNAPSHOT_TS = "alerts:snapshot_ts";
@@ -82,22 +90,34 @@ const SIDE_UNSATISFIED = "unsatisfied";
 
 // -------------------------------- watcher -----------------------------------
 
+/**
+ * The 24h floor read the NFT_FLOOR_LEVEL condition needs — a narrow seam so
+ * the watcher depends on a capability, not the NFT market repository.
+ */
+export interface IAlertNftFloorSource {
+  floorsFor(contracts: string[]): Promise<Map<string, number | null>>;
+}
+
 export class SnapshotWatcher {
   constructor(
     private readonly alerts: IAlertsRepositories,
     private readonly tokenListings: ITokenListingRepository,
     private readonly pipeline: FirePipeline,
     private readonly logger: ILogger,
+    /** Optional (stores predating the NFT market, existing tests) — absent
+     *  means NFT floor rules are simply never evaluated. */
+    private readonly nftFloors?: IAlertNftFloorSource,
   ) {}
 
   /**
-   * One snapshot pass over every enabled TOKEN_PCT_MOVE / TOKEN_VOLUME rule.
-   * `headBlock` is the chain position stamped onto fires (a rollup has no block
-   * of its own); pass the DEX live watermark, or 0 when it is unknown.
+   * One snapshot pass over every enabled TOKEN_PCT_MOVE / TOKEN_VOLUME /
+   * NFT_FLOOR_LEVEL rule. `headBlock` is the chain position stamped onto fires
+   * (a rollup has no block of its own); pass the DEX live watermark, or 0 when
+   * it is unknown.
    */
   public async runOnce(headBlock: number): Promise<void> {
     const rules = await this.alerts.rules.findEnabledByConditions(
-      [CONDITION_TOKEN_PCT_MOVE, CONDITION_TOKEN_VOLUME],
+      [CONDITION_TOKEN_PCT_MOVE, CONDITION_TOKEN_VOLUME, CONDITION_NFT_FLOOR_LEVEL],
       SNAPSHOT_RULE_SCAN_LIMIT,
     );
     if (!rules.length) return;
@@ -107,12 +127,77 @@ export class SnapshotWatcher {
       });
     }
 
-    // ONE metric read per pass, keyed by (lowercased) token address.
-    const listings = await this.tokenListings.getMany(rules.map((r) => r.target));
+    const tokenRules = rules.filter((r) => r.condition !== CONDITION_NFT_FLOOR_LEVEL);
+    const floorRules = rules.filter((r) => r.condition === CONDITION_NFT_FLOOR_LEVEL);
+
+    // ONE metric read per pass and per family, keyed by (lowercased) address.
+    const listings = tokenRules.length
+      ? await this.tokenListings.getMany(tokenRules.map((r) => r.target))
+      : new Map<string, TokenListingRow>();
+    const floors =
+      floorRules.length && this.nftFloors
+        ? await this.nftFloors.floorsFor(floorRules.map((r) => r.target))
+        : new Map<string, number | null>();
+
     const nowSec = Math.floor(Date.now() / 1000);
-    for (const rule of rules) {
+    for (const rule of tokenRules) {
       await this.evaluateRule(rule, listings.get(rule.target), headBlock, nowSec);
     }
+    for (const rule of floorRules) {
+      await this.evaluateFloorRule(rule, floors.get(rule.target), headBlock, nowSec);
+    }
+  }
+
+  /**
+   * NFT_FLOOR_LEVEL — the level machinery with a direction. `above` satisfies
+   * at floor >= threshold, `below` at floor <= threshold; every ENTRY into
+   * satisfied fires (arm-and-fire on a satisfied first observation, exactly as
+   * the token levels behave), satisfied→satisfied is silent, and leaving
+   * satisfied re-arms without firing. A missing/NULL floor keeps prior state.
+   */
+  private async evaluateFloorRule(
+    rule: AlertRule,
+    floor: number | null | undefined,
+    headBlock: number,
+    nowSec: number,
+  ): Promise<void> {
+    const threshold = rule.params.thresholdNative;
+    const direction = rule.params.direction;
+    // Malformed stored rules are skipped rather than guessed at.
+    if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold <= 0) return;
+    if (direction !== "above" && direction !== "below") return;
+    if (floor === null || floor === undefined || !Number.isFinite(floor)) return;
+
+    const satisfied = direction === "above" ? floor >= threshold : floor <= threshold;
+    const side = satisfied ? SIDE_SATISFIED : SIDE_UNSATISFIED;
+    const state = await this.alerts.ruleState.get(rule.id);
+    const lastSide = state?.lastSide ?? null;
+    if (lastSide === side && state?.lastValue === floor) return;
+
+    if (side === SIDE_SATISFIED && lastSide !== SIDE_SATISFIED) {
+      await this.pipeline.fire(rule, {
+        block: Math.max(headBlock, rule.createdBlock),
+        firedAt: nowSec,
+        payload: {
+          stream: "nft_collection_stats",
+          collection: rule.target,
+          metric: "floor_native_24h",
+          value: floor,
+          threshold,
+          direction,
+          block: Math.max(headBlock, rule.createdBlock),
+          ts: nowSec,
+        },
+      });
+    }
+
+    await this.alerts.ruleState.upsert({
+      ruleId: rule.id,
+      lastValue: floor,
+      lastSide: side,
+      aux: state?.aux ?? null,
+      updatedAt: nowSec,
+    });
   }
 
   private async evaluateRule(

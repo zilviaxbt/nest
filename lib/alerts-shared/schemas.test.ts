@@ -36,6 +36,10 @@ describe("condition registry", () => {
       "LAUNCH_NAME_MATCH",
       "LAUNCH_BY_DEPLOYER",
       "LAUNCH_BY_DEPLOYER_TIER",
+      // NFT alerts (owner mandate 2026-08-27): floor snapshot + sale events.
+      "NFT_FLOOR_LEVEL",
+      "NFT_SALE_OVER",
+      "NFT_TOKEN_SALE",
     ]);
     for (const condition of ALERT_CONDITIONS) {
       expect(ALERT_CONDITION_TARGET_TYPE[condition]).toMatch(/^(WALLET|TOKEN|GLOBAL)$/);
@@ -51,6 +55,57 @@ describe("condition registry", () => {
     // the deployer's wallet.
     expect(ALERT_CONDITION_TARGET_TYPE.LAUNCH_NAME_MATCH).toBe("GLOBAL");
     expect(ALERT_CONDITION_TARGET_TYPE.LAUNCH_BY_DEPLOYER).toBe("WALLET");
+    // NFT rules watch a collection CONTRACT — an address, so TOKEN type.
+    expect(ALERT_CONDITION_TARGET_TYPE.NFT_FLOOR_LEVEL).toBe("TOKEN");
+    expect(ALERT_CONDITION_TARGET_TYPE.NFT_SALE_OVER).toBe("TOKEN");
+    expect(ALERT_CONDITION_TARGET_TYPE.NFT_TOKEN_SALE).toBe("TOKEN");
+  });
+});
+
+describe("nft condition params (parity fixtures — mirrored in backend params.test.ts)", () => {
+  it("NFT_FLOOR_LEVEL: positive ETH threshold + REQUIRED direction", () => {
+    expect(
+      validateAlertParams("NFT_FLOOR_LEVEL", { thresholdNative: 0.5, direction: "below" }),
+    ).toEqual({ ok: true, params: { thresholdNative: 0.5, direction: "below" } });
+    // Direction is never defaulted — a floor alert without one is a guess.
+    expect(validateAlertParams("NFT_FLOOR_LEVEL", { thresholdNative: 0.5 }).ok).toBe(false);
+    for (const thresholdNative of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        validateAlertParams("NFT_FLOOR_LEVEL", { thresholdNative, direction: "above" }).ok,
+      ).toBe(false);
+    }
+    expect(
+      validateAlertParams("NFT_FLOOR_LEVEL", {
+        thresholdNative: 1,
+        direction: "above",
+        extra: 1,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("NFT_SALE_OVER: one positive minNative, nothing else", () => {
+    expect(validateAlertParams("NFT_SALE_OVER", { minNative: 2 })).toEqual({
+      ok: true,
+      params: { minNative: 2 },
+    });
+    for (const minNative of [0, -0.1, Number.NaN, "2"]) {
+      expect(validateAlertParams("NFT_SALE_OVER", { minNative }).ok).toBe(false);
+    }
+  });
+
+  it("NFT_TOKEN_SALE: decimal digits only, leading zeros stripped", () => {
+    expect(validateAlertParams("NFT_TOKEN_SALE", { tokenId: "007" })).toEqual({
+      ok: true,
+      params: { tokenId: "7" },
+    });
+    // "0" must survive the strip — it is a real token id.
+    expect(validateAlertParams("NFT_TOKEN_SALE", { tokenId: "0" })).toEqual({
+      ok: true,
+      params: { tokenId: "0" },
+    });
+    for (const tokenId of ["", "0x12", "12a", "1 2", 7, "9".repeat(79)]) {
+      expect(validateAlertParams("NFT_TOKEN_SALE", { tokenId }).ok).toBe(false);
+    }
   });
 });
 

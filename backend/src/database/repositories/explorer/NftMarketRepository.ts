@@ -671,6 +671,70 @@ export class NftMarketRepository {
     return out;
   }
 
+  /** Sqlite mirror of the Pg alerts sale stream — rollback-path parity only. */
+  public salesInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+  ): Array<{
+    contract: string;
+    tokenId: string;
+    priceNative: number | null;
+    buyer: string;
+    seller: string;
+    txHash: string;
+    logIndex: number;
+    blockNumber: number;
+    ts: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT contract, token_id, price_native, buyer, seller, tx_hash, log_index, block_number, ts
+           FROM nft_sales
+          WHERE kind = 'sale' AND block_number >= ? AND block_number <= ?
+          ORDER BY block_number, log_index, fill_index`,
+      )
+      .all(fromBlock, toBlock) as Array<{
+      contract: string;
+      token_id: string;
+      price_native: number | null;
+      buyer: string;
+      seller: string;
+      tx_hash: string;
+      log_index: number;
+      block_number: number;
+      ts: number;
+    }>;
+    return rows.map((r) => ({
+      contract: r.contract,
+      tokenId: r.token_id,
+      priceNative: r.price_native,
+      buyer: r.buyer,
+      seller: r.seller,
+      txHash: r.tx_hash,
+      logIndex: Number(r.log_index),
+      blockNumber: Number(r.block_number),
+      ts: Number(r.ts),
+    }));
+  }
+
+  /** Sqlite mirror of the Pg alerts floor read — rollback-path parity only. */
+  public floorsFor(contracts: string[]): Map<string, number | null> {
+    const out = new Map<string, number | null>();
+    if (contracts.length === 0) return out;
+    for (let i = 0; i < contracts.length; i += IN_CHUNK) {
+      const chunk = contracts.slice(i, i + IN_CHUNK).map((c) => c.toLowerCase());
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(
+          `SELECT contract, floor_native FROM nft_collection_stats
+            WHERE window_sec = 86400 AND contract IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{ contract: string; floor_native: number | null }>;
+      for (const r of rows) out.set(r.contract, r.floor_native);
+    }
+    return out;
+  }
+
   /** Sqlite mirror of the Pg live-sales feed — rollback-path parity only. */
   public recentSalesAcrossCollections(limit: number): Array<{
     txHash: string;

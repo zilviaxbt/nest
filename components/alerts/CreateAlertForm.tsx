@@ -21,6 +21,7 @@ import {
   alertParamsFor,
   defaultRepeatFor,
   isEventAlertKind,
+  isNftAlertKind,
   poolMetrics,
   type AlertKind,
   type AlertRepeatMode,
@@ -221,6 +222,8 @@ export function CreateAlertForm({
   chrome = "card",
   initialKind = "price-cross",
   initialWallet,
+  initialNftContract,
+  initialNftName,
 }: {
   pairs: PickerPair[];
   poolsLoading: boolean;
@@ -240,6 +243,10 @@ export function CreateAlertForm({
   initialKind?: AlertKind;
   /** Pre-fills the wallet field (Follow buttons pass the trader/deployer). */
   initialWallet?: string;
+  /** NFT entry points (the collection page) prefill the watched contract… */
+  initialNftContract?: string;
+  /** …and its display name, which becomes the rule's stored label. */
+  initialNftName?: string;
 }) {
   const [query, setQuery] = useState("");
   const [selectedPoolName, setSelectedPoolName] = useState<string | null>(null);
@@ -252,6 +259,12 @@ export function CreateAlertForm({
   const [pattern, setPattern] = useState("");
   const [matchOn, setMatchOn] = useState<LaunchMatchOn>("both");
   const [deployer, setDeployer] = useState(initialWallet ?? "");
+  // NFT-kind inputs: the watched collection contract (prefilled by the
+  // collection page's entry point) and, for the sale kind, an optional exact
+  // token id — set, the rule becomes NFT_TOKEN_SALE ("this token sells, any
+  // price"); empty, it is NFT_SALE_OVER over the ETH floor below.
+  const [nftContract, setNftContract] = useState(initialNftContract ?? "");
+  const [nftTokenId, setNftTokenId] = useState("");
   // Deployer-tier subscription — defaults to the warn-me pair (the
   // collapse-driven tiers), the kind's primary use.
   const [tiers, setTiers] = useState<string[]>(["high-risk", "mixed"]);
@@ -315,13 +328,22 @@ export function CreateAlertForm({
   // own single input: a non-empty pattern, or a checksum-valid wallet.
   // Event kinds (launches + wallet-trade) replace the pair+threshold inputs
   // with their own single input; wallet-trade reuses the wallet field.
-  const isLaunchKind = isEventAlertKind(kind);
+  const isNftKind = isNftAlertKind(kind);
+  const isLaunchKind = isEventAlertKind(kind) || isNftKind;
   const patternTrimmed = pattern.trim();
   const patternError = pattern.length > ALERT_LAUNCH_PATTERN_MAX_LEN;
   const patternValid = patternTrimmed.length > 0 && !patternError;
   const deployerTrimmed = deployer.trim();
   const deployerValid = isChecksumAddress(deployerTrimmed);
   const deployerError = deployerTrimmed !== "" && !deployerValid;
+  const nftContractTrimmed = nftContract.trim();
+  const nftContractValid = isChecksumAddress(nftContractTrimmed);
+  const nftContractError = nftContractTrimmed !== "" && !nftContractValid;
+  const nftTokenIdTrimmed = nftTokenId.trim();
+  const nftTokenIdValid = /^[0-9]{1,78}$/.test(nftTokenIdTrimmed);
+  const nftTokenIdError = nftTokenIdTrimmed !== "" && !nftTokenIdValid;
+  /** Token id set → NFT_TOKEN_SALE, no price floor to fill in. */
+  const nftTokenSale = kind === "nft-sale" && nftTokenIdTrimmed !== "";
 
   const canSubmit =
     kind === "launch-name"
@@ -330,7 +352,11 @@ export function CreateAlertForm({
         ? tiers.length > 0
         : kind === "launch-deployer" || kind === "wallet-trade"
           ? deployerValid
-          : selected != null && thresholdValid;
+          : kind === "nft-floor"
+            ? nftContractValid && thresholdValid
+            : kind === "nft-sale"
+              ? nftContractValid && (nftTokenSale ? nftTokenIdValid : thresholdValid)
+              : selected != null && thresholdValid;
 
   // Honesty hint: an above/below level the price already satisfies only
   // fires on a genuine RE-cross — say so before the user finds out later.
@@ -350,7 +376,10 @@ export function CreateAlertForm({
    */
   const createNow = useCallback(
     async (owner: string) => {
-      const condition = CONDITION_BY_KIND[kind];
+      // One chip, two conditions: an NFT sale rule WITH a token id becomes
+      // NFT_TOKEN_SALE ("this token sells, any price"); without one it is the
+      // registry's NFT_SALE_OVER (ETH price floor).
+      const condition = nftTokenSale ? "NFT_TOKEN_SALE" : CONDITION_BY_KIND[kind];
       // Target + label per kind: the numeric kinds keep the picker's token
       // address; launch-name is a GLOBAL rule (target ''), launch-deployer
       // targets the typed wallet. The label is what the row will read as.
@@ -372,6 +401,16 @@ export function CreateAlertForm({
         if (!deployerValid) return;
         target = deployerTrimmed;
         label = `Trades by ${shortenAddress(deployerTrimmed, 6)}`;
+      } else if (kind === "nft-floor" || kind === "nft-sale") {
+        if (!nftContractValid) return;
+        target = nftContractTrimmed;
+        const name = initialNftName?.trim() || shortenAddress(nftContractTrimmed, 6);
+        label =
+          kind === "nft-floor"
+            ? `${name} floor`
+            : nftTokenSale
+              ? `${name} #${nftTokenIdTrimmed}`
+              : `${name} sales`;
       } else {
         if (!selected || !thresholdValid) return;
         // The picker's pool_name IS the token address — the rule target
@@ -385,7 +424,13 @@ export function CreateAlertForm({
       // exactly what the server accepts — no extra key can slip past .strict().
       const params = validateAlertParams(
         condition,
-        alertParamsFor(kind, thresholdNum, direction, { pattern: patternTrimmed, matchOn, tiers })
+        nftTokenSale
+          ? { tokenId: nftTokenIdTrimmed }
+          : alertParamsFor(kind, thresholdNum, direction, {
+              pattern: patternTrimmed,
+              matchOn,
+              tiers,
+            })
       );
       if (!params.ok) {
         setSubmitError(params.error);
@@ -414,8 +459,13 @@ export function CreateAlertForm({
       deployerTrimmed,
       deployerValid,
       direction,
+      initialNftName,
       kind,
       matchOn,
+      nftContractTrimmed,
+      nftContractValid,
+      nftTokenIdTrimmed,
+      nftTokenSale,
       onCreated,
       patternTrimmed,
       patternValid,
@@ -454,7 +504,7 @@ export function CreateAlertForm({
     void createNow(address);
   };
 
-  const unit = kind === "pct-move" ? "%" : "USD";
+  const unit = kind === "pct-move" ? "%" : isNftKind ? "ETH" : "USD";
 
   const form = (
     <form
@@ -562,12 +612,12 @@ export function CreateAlertForm({
             }}
             ariaLabel="Alert type"
           />
-          {kind === "price-cross" ? (
+          {kind === "price-cross" || kind === "nft-floor" ? (
             <Segmented
               value={direction}
               options={DIRECTION_OPTIONS}
               onChange={setDirection}
-              ariaLabel="Cross direction"
+              ariaLabel={kind === "nft-floor" ? "Floor direction" : "Cross direction"}
             />
           ) : null}
           {kind === "launch-name" ? (
@@ -671,6 +721,109 @@ export function CreateAlertForm({
                 not an identity claim. Hover a tier for what it means.
               </>
             )}
+          </p>
+        </div>
+      ) : isNftKind ? (
+        /* NFT kinds — the collection contract IS the rule's target; the sale
+           kind adds an optional exact token id (set, the rule watches that
+           one token selling at any price; empty, the ETH floor below rules). */
+        <div className="space-y-1.5">
+          <label htmlFor="alert-nft-contract" className="terminal-title block">
+            Collection contract
+          </label>
+          {initialNftName?.trim() && nftContract === (initialNftContract ?? "") ? (
+            <p className="text-[11px] font-semibold text-foreground/80">{initialNftName.trim()}</p>
+          ) : null}
+          <input
+            id="alert-nft-contract"
+            type="text"
+            inputMode="text"
+            value={nftContract}
+            onChange={(e) => setNftContract(e.target.value)}
+            placeholder="0x…"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={nftContractError || undefined}
+            className={`num h-9 w-full rounded border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none ${
+              nftContractError
+                ? "border-destructive/60 focus:border-destructive/60 focus:ring-1 focus:ring-destructive/30"
+                : "border-border focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
+            }`}
+          />
+          {nftContractError ? (
+            <p className="font-mono text-[11px] text-destructive">
+              Enter a valid collection address (0x + 40 hex characters).
+            </p>
+          ) : null}
+          {kind === "nft-sale" ? (
+            <>
+              <label htmlFor="alert-nft-token-id" className="terminal-title block pt-1">
+                Token ID (optional)
+              </label>
+              <input
+                id="alert-nft-token-id"
+                type="text"
+                inputMode="numeric"
+                value={nftTokenId}
+                onChange={(e) => setNftTokenId(e.target.value)}
+                placeholder="e.g. 1234 — empty watches every sale"
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={nftTokenIdError || undefined}
+                className={`num h-9 w-full rounded border bg-input px-3 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none ${
+                  nftTokenIdError
+                    ? "border-destructive/60 focus:border-destructive/60 focus:ring-1 focus:ring-destructive/30"
+                    : "border-border focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
+                }`}
+              />
+              {nftTokenIdError ? (
+                <p className="font-mono text-[11px] text-destructive">
+                  Decimal digits only (the number after # on the token).
+                </p>
+              ) : null}
+            </>
+          ) : null}
+          {!nftTokenSale ? (
+            <>
+              <label htmlFor="alert-nft-threshold" className="terminal-title block pt-1">
+                {kind === "nft-floor" ? "Floor level" : "Min sale price"}
+              </label>
+              <div className="relative">
+                <input
+                  id="alert-nft-threshold"
+                  type="text"
+                  inputMode="decimal"
+                  value={threshold}
+                  onChange={(e) => setThreshold(e.target.value)}
+                  placeholder="0.00"
+                  autoComplete="off"
+                  aria-invalid={thresholdError || undefined}
+                  className={`num h-9 w-full rounded border bg-input px-3 pr-14 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none ${
+                    thresholdError
+                      ? "border-destructive/60 focus:border-destructive/60 focus:ring-1 focus:ring-destructive/30"
+                      : "border-border focus:border-primary/60 focus:ring-1 focus:ring-primary/30"
+                  }`}
+                />
+                <span
+                  aria-hidden
+                  className="num absolute right-1.5 top-1/2 flex h-6 -translate-y-1/2 items-center rounded border border-border bg-card/60 px-1.5 text-[11px] text-muted-foreground"
+                >
+                  ETH
+                </span>
+              </div>
+              {thresholdError ? (
+                <p className="font-mono text-[11px] text-destructive">
+                  Enter a number greater than zero.
+                </p>
+              ) : null}
+            </>
+          ) : null}
+          <p className="text-[11px] text-muted-foreground">
+            {kind === "nft-floor"
+              ? "Fires when the collection's 24h floor crosses your ETH level. The floor comes from live listings, falling back to the lowest recent sale."
+              : nftTokenSale
+                ? "Fires whenever this exact token sells, at any price."
+                : "Fires on every sale in this collection at or over the ETH floor above."}
           </p>
         </div>
       ) : kind === "launch-deployer" || kind === "wallet-trade" ? (

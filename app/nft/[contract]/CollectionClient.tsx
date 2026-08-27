@@ -26,6 +26,7 @@ import {
   WASH_SCORE_THRESHOLD,
 } from "@/lib/nft/leaderboard";
 import { TokenGallery, TopSalesFan } from "@/app/nft/[contract]/CollectionGallery";
+import { CreateAlertDialog } from "@/components/alerts/CreateAlertDialog";
 import {
   displayImageUrl,
   parseTapePage,
@@ -112,6 +113,9 @@ export function CollectionClient({
 
   const name = detail.name || shortAddr(detail.contract) || detail.contract;
 
+  /** The header's "Create alert" dialog, prefilled with this collection. */
+  const [alertOpen, setAlertOpen] = useState(false);
+
   return (
     <div data-surface="solid" className="page-enter space-y-4">
       {/* ── Header ── */}
@@ -125,6 +129,29 @@ export function CollectionClient({
               {detail.standard}
             </span>
           )}
+          {/* NFT alerts (owner mandate 2026-08-27) — same entry-point grammar
+              as /launchpads' header: the dialog opens prefilled with THIS
+              collection, on the floor kind. */}
+          <button
+            type="button"
+            onClick={() => setAlertOpen(true)}
+            className="ml-auto inline-flex items-center gap-1.5 rounded border border-border bg-secondary/50 px-2.5 py-1 text-[10px] font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              className="h-3 w-3"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            Create alert
+          </button>
         </div>
         <p className="break-all font-mono text-[10px] text-muted-foreground/70">
           <Link href={`/explorer/address/${detail.contract}`} className="hover:text-foreground">
@@ -362,6 +389,17 @@ export function CollectionClient({
           </button>
         )}
       </section>
+
+      {/* NFT alerts — the shared dialog, prefilled with this collection.
+          poolName stays null: these kinds never touch the pair picker. */}
+      <CreateAlertDialog
+        open={alertOpen}
+        onClose={() => setAlertOpen(false)}
+        poolName={null}
+        initialKind="nft-floor"
+        initialNftContract={detail.contract}
+        initialNftName={detail.name ?? undefined}
+      />
     </div>
   );
 }

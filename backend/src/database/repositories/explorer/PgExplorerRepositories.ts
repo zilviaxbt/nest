@@ -2292,6 +2292,62 @@ class PgNftMarketRepository {
   }
 
   /** Display images for a page of tokens in one read, keyed by tokenId. */
+  public async salesInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<
+    Array<{
+      contract: string;
+      tokenId: string;
+      priceNative: number | null;
+      buyer: string;
+      seller: string;
+      txHash: string;
+      logIndex: number;
+      blockNumber: number;
+      ts: number;
+    }>
+  > {
+    const { rows } = await this.exec.query<{
+      contract: string;
+      token_id: string;
+      price_native: number | null;
+      buyer: string;
+      seller: string;
+      tx_hash: string;
+      log_index: number;
+      block_number: string;
+      ts: string;
+    }>(
+      `SELECT contract, token_id, price_native, buyer, seller, tx_hash, log_index, block_number, ts
+         FROM nft_sales
+        WHERE kind = 'sale' AND block_number >= $1 AND block_number <= $2
+        ORDER BY block_number, log_index, fill_index`,
+      [fromBlock, toBlock],
+    );
+    return rows.map((r) => ({
+      contract: r.contract,
+      tokenId: r.token_id,
+      priceNative: r.price_native,
+      buyer: r.buyer,
+      seller: r.seller,
+      txHash: r.tx_hash,
+      logIndex: Number(r.log_index),
+      blockNumber: Number(r.block_number),
+      ts: Number(r.ts),
+    }));
+  }
+
+  public async floorsFor(contracts: string[]): Promise<Map<string, number | null>> {
+    if (contracts.length === 0) return new Map();
+    const { rows } = await this.exec.query<{ contract: string; floor_native: number | null }>(
+      `SELECT contract, floor_native FROM nft_collection_stats
+        WHERE window_sec = 86400 AND contract = ANY($1::text[])`,
+      [contracts.map((c) => c.toLowerCase())],
+    );
+    return new Map(rows.map((r) => [r.contract, r.floor_native]));
+  }
+
   public async recentSalesAcrossCollections(limit: number): Promise<
     Array<{
       txHash: string;

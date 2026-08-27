@@ -355,3 +355,56 @@ describe("validateAlertTarget", () => {
     expect(validateAlertTarget("NOPE", LOWER).ok).toBe(false);
   });
 });
+
+describe("nft condition params (parity fixtures — mirrored in lib/alerts-shared/schemas.test.ts)", () => {
+  it("NFT_FLOOR_LEVEL: positive ETH threshold + REQUIRED direction", () => {
+    expect(
+      validateAlertParams("NFT_FLOOR_LEVEL", { thresholdNative: 0.5, direction: "below" }),
+    ).toEqual({ ok: true, params: { thresholdNative: 0.5, direction: "below" } });
+    // Direction is never defaulted — a floor alert without one is a guess.
+    expect(validateAlertParams("NFT_FLOOR_LEVEL", { thresholdNative: 0.5 }).ok).toBe(false);
+    for (const thresholdNative of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        validateAlertParams("NFT_FLOOR_LEVEL", { thresholdNative, direction: "above" }).ok,
+      ).toBe(false);
+    }
+    expect(
+      validateAlertParams("NFT_FLOOR_LEVEL", {
+        thresholdNative: 1,
+        direction: "above",
+        extra: 1,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("NFT_SALE_OVER: one positive minNative, nothing else", () => {
+    expect(validateAlertParams("NFT_SALE_OVER", { minNative: 2 })).toEqual({
+      ok: true,
+      params: { minNative: 2 },
+    });
+    for (const minNative of [0, -0.1, Number.NaN, "2"]) {
+      expect(validateAlertParams("NFT_SALE_OVER", { minNative }).ok).toBe(false);
+    }
+  });
+
+  it("NFT_TOKEN_SALE: decimal digits only, leading zeros stripped", () => {
+    expect(validateAlertParams("NFT_TOKEN_SALE", { tokenId: "007" })).toEqual({
+      ok: true,
+      params: { tokenId: "7" },
+    });
+    // "0" must survive the strip — it is a real token id.
+    expect(validateAlertParams("NFT_TOKEN_SALE", { tokenId: "0" })).toEqual({
+      ok: true,
+      params: { tokenId: "0" },
+    });
+    for (const tokenId of ["", "0x12", "12a", "1 2", 7, "9".repeat(79)]) {
+      expect(validateAlertParams("NFT_TOKEN_SALE", { tokenId }).ok).toBe(false);
+    }
+  });
+
+  it("NFT targets are collection contract addresses (TOKEN type)", () => {
+    const r = validateAlertTarget("NFT_FLOOR_LEVEL", "0x" + "a".repeat(40));
+    expect(r).toEqual({ ok: true, targetType: "TOKEN", target: "0x" + "a".repeat(40) });
+    expect(validateAlertTarget("NFT_SALE_OVER", "").ok).toBe(false);
+  });
+});
