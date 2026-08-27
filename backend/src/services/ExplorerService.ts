@@ -1223,6 +1223,12 @@ export class ExplorerService {
     };
   }
 
+  /** The /nft page's live feed: newest sales across every collection. */
+  public async nftMarketRecentSales(limit: number) {
+    if (!this.nftMarketEnabled) return { items: [] };
+    return { items: await this.explorer.nftMarket.recentSalesAcrossCollections(limit) };
+  }
+
   /**
    * The collection gallery: id-ordered tokens with images, offset-paged with
    * the total so the UI can page honestly ("page 3 of 41", a real Next gate).

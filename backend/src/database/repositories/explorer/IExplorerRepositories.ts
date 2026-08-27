@@ -413,6 +413,24 @@ export interface INftMarketRepository {
   imagesFor(contract: string, tokenIds: string[]): Promise<Map<string, string>>;
 
   /**
+   * The newest sales across EVERY collection — the /nft page's live feed.
+   * One joined read: collection name and token image ride along, so the
+   * widget never fans out into per-row lookups.
+   */
+  recentSalesAcrossCollections(limit: number): Promise<
+    Array<{
+      txHash: string;
+      ts: number;
+      contract: string;
+      collectionName: string | null;
+      tokenId: string;
+      priceNative: number | null;
+      buyer: string;
+      image: string | null;
+    }>
+  >;
+
+  /**
    * A collection's tokens for the gallery, id-ordered (numeric-aware via
    * length-then-value on the TEXT ids), offset-paged with the total so the
    * UI can page honestly. Each row carries its latest sale price when one

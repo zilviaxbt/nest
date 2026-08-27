@@ -54,6 +54,7 @@ import {
 import { FAN_CARD_COUNT, HotPairsFan } from "@/components/home/HotPairsFan";
 import { MiniCardGrid } from "@/components/cards/MiniCardGrid";
 import { heroFanRows, nftRowToFanPair } from "@/lib/nft/fan";
+import { NftLiveSalesWidget } from "@/components/nft/NftLiveSalesWidget";
 
 const PAGE_LIMIT = 100;
 
@@ -444,23 +445,28 @@ export default function NftLeaderboardClient() {
         />
       ) : (
         <>
-          {/* ── Top Collections — the fan, artwork leading (plan 2026-08-26:
-              it's artwork, so the page opens with art). Rows follow the
-              active sort; collections WITH covers deal first because only a
-              few percent of the long tail carry one, and a hand of letter
+          {/* ── Top Collections fan + the live-sales rail beside it (owner
+              ruling 2026-08-26). Fan: artwork leading — rows follow the
+              active sort but collections WITH covers deal first, because only
+              a few percent of the long tail carry one and a hand of letter
               avatars would defeat the point. Wash flags ride the badge. ── */}
-          <section className="min-w-0 overflow-hidden">
-            <div className="mb-2 flex items-center gap-2">
-              <h2 className="terminal-title text-foreground">Top Collections</h2>
-              <span className="num text-[10px] text-muted-foreground/40">
-                by {SORT_LABELS[sort].toLowerCase()} · art first
-              </span>
+          <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
+            <section className="min-w-0 flex-1 overflow-hidden">
+              <div className="mb-2 flex items-center gap-2">
+                <h2 className="terminal-title text-foreground">Top Collections</h2>
+                <span className="num text-[10px] text-muted-foreground/40">
+                  by {SORT_LABELS[sort].toLowerCase()} · art first
+                </span>
+              </div>
+              <HotPairsFan
+                pairs={heroFanRows(rows, FAN_CARD_COUNT).map(nftRowToFanPair)}
+                ariaLabel="Top collections fan — arrow keys browse, Enter opens the focused collection"
+              />
+            </section>
+            <div className="w-full xl:w-[340px] xl:shrink-0">
+              <NftLiveSalesWidget />
             </div>
-            <HotPairsFan
-              pairs={heroFanRows(rows, FAN_CARD_COUNT).map(nftRowToFanPair)}
-              ariaLabel="Top collections fan — arrow keys browse, Enter opens the focused collection"
-            />
-          </section>
+          </div>
 
           {/* ── Gallery — the browse surface, same ranking as the table ── */}
           <section className="min-w-0 overflow-hidden">

@@ -303,6 +303,11 @@ export function createExplorerRouter(
   }));
 
   // Normalized sales tape, cursor-paged by the composite "block:log:fill".
+  // Live feed: the newest sales across every collection (/nft page widget).
+  r.get("/nft/sales/recent", wrap(async (req, res) => {
+    res.json(await service.nftMarketRecentSales(limitOf(req, 10, 50)));
+  }));
+
   // Gallery page: id-ordered tokens with images + latest sale, offset-paged.
   r.get("/nft/collections/:address/tokens", wrap(async (req, res) => {
     const a = String(req.params.address || "").toLowerCase();
