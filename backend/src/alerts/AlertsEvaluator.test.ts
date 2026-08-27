@@ -422,6 +422,9 @@ function harness(opts: HarnessOptions = {}) {
           (t) => t.blockNumber >= fromBlock && t.blockNumber <= toBlock,
         ),
     } as never,
+    // NFT sale/floor source: none in this harness — the NFT stream sees no
+    // source watermark and stays inert, exactly the pre-NFT behavior.
+    undefined,
     {
       getNumber: async (key: string) =>
         key === META_EXPLORER_LAST_BLOCK ? live.explorer : meta.get(key),

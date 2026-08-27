@@ -18,12 +18,21 @@ import {
   CONDITION_LAUNCH_BY_DEPLOYER,
   CONDITION_LAUNCH_BY_TIER,
   CONDITION_LAUNCH_NAME_MATCH,
+  CONDITION_NFT_SALE_OVER,
+  CONDITION_NFT_TOKEN_SALE,
   CONDITION_TOKEN_PRICE_CROSS,
   CONDITION_TOKEN_WHALE_TRADE,
   CONDITION_WALLET_ANY_TX,
   CONDITION_WALLET_TRADE,
 } from "./AlertsEvaluator";
-import { CONDITION_TOKEN_PCT_MOVE, CONDITION_TOKEN_VOLUME } from "./SnapshotWatcher";
+import {
+  CONDITION_NFT_FLOOR_LEVEL,
+  CONDITION_TOKEN_PCT_MOVE,
+  CONDITION_TOKEN_VOLUME,
+} from "./SnapshotWatcher";
+
+/** uint256's decimal form is at most 78 digits (shared-side mirror). */
+export const ALERT_NFT_TOKEN_ID_MAX_LEN = 78;
 
 export { ALERT_LAUNCH_PATTERN_MAX_LEN };
 
@@ -38,6 +47,9 @@ export const ALERT_CONDITIONS = [
   CONDITION_LAUNCH_NAME_MATCH,
   CONDITION_LAUNCH_BY_DEPLOYER,
   CONDITION_LAUNCH_BY_TIER,
+  CONDITION_NFT_FLOOR_LEVEL,
+  CONDITION_NFT_SALE_OVER,
+  CONDITION_NFT_TOKEN_SALE,
 ] as const;
 
 /** What each condition watches — drives target validation. */
@@ -56,6 +68,11 @@ const CONDITION_TARGET_TYPE: Record<string, AlertTargetType> = {
   [CONDITION_LAUNCH_BY_DEPLOYER]: "WALLET",
   // Tier rules watch EVERY launch, matched by judged deployer tier — GLOBAL.
   [CONDITION_LAUNCH_BY_TIER]: "GLOBAL",
+  // NFT rules watch a COLLECTION CONTRACT — an address like any token's, so
+  // they ride the TOKEN target type (the condition key carries the semantics).
+  [CONDITION_NFT_FLOOR_LEVEL]: "TOKEN",
+  [CONDITION_NFT_SALE_OVER]: "TOKEN",
+  [CONDITION_NFT_TOKEN_SALE]: "TOKEN",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The repository clamps the FLOOR. */
@@ -297,6 +314,50 @@ export function validateAlertParams(condition: string, raw: unknown): AlertParam
         }
       }
       return { ok: true, params: { tiers: (tiers as string[]).sort() } };
+    }
+    case CONDITION_NFT_FLOOR_LEVEL: {
+      const unknown = rejectUnknownKeys(params, ["thresholdNative", "direction"]);
+      if (unknown) return invalid(unknown);
+      const thresholdNative = params.thresholdNative;
+      if (
+        typeof thresholdNative !== "number" ||
+        !Number.isFinite(thresholdNative) ||
+        thresholdNative <= 0
+      ) {
+        return invalid("params.thresholdNative: must be a positive number");
+      }
+      // Direction is REQUIRED (no default): a floor alert without one is
+      // ambiguous, and defaulting would guess which move the owner cares
+      // about. The shared zod mirror is identically strict.
+      const direction = params.direction;
+      if (direction !== "above" && direction !== "below") {
+        return invalid("params.direction: must be above or below");
+      }
+      return { ok: true, params: { thresholdNative, direction } };
+    }
+    case CONDITION_NFT_SALE_OVER: {
+      const unknown = rejectUnknownKeys(params, ["minNative"]);
+      if (unknown) return invalid(unknown);
+      const minNative = params.minNative;
+      if (typeof minNative !== "number" || !Number.isFinite(minNative) || minNative <= 0) {
+        return invalid("params.minNative: must be a positive number");
+      }
+      return { ok: true, params: { minNative } };
+    }
+    case CONDITION_NFT_TOKEN_SALE: {
+      // SAFETY (enforced identically in the shared zod mirror): the id is
+      // DECIMAL DIGITS ONLY, non-empty, capped at uint256's 78-digit decimal
+      // form, leading zeros stripped so the stored form matches
+      // nft_sales.token_id exactly ("007" must match "7").
+      const unknown = rejectUnknownKeys(params, ["tokenId"]);
+      if (unknown) return invalid(unknown);
+      const raw = params.tokenId;
+      if (typeof raw !== "string") return invalid("params.tokenId: must be a string");
+      if (raw.length === 0 || raw.length > ALERT_NFT_TOKEN_ID_MAX_LEN) {
+        return invalid(`params.tokenId: 1-${ALERT_NFT_TOKEN_ID_MAX_LEN} decimal digits`);
+      }
+      if (!/^[0-9]+$/.test(raw)) return invalid("params.tokenId: must be a decimal token id");
+      return { ok: true, params: { tokenId: raw.replace(/^0+(?=.)/, "") } };
     }
     default:
       return invalid(`unknown condition: ${condition}`);

@@ -392,6 +392,9 @@ CREATE INDEX IF NOT EXISTS idx_nft_sales_token_ts ON nft_sales(contract, token_i
 CREATE INDEX IF NOT EXISTS idx_nft_sales_buyer_ts ON nft_sales(buyer, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_nft_sales_seller_ts ON nft_sales(seller, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_nft_sales_ts ON nft_sales(ts DESC);
+-- The alerts evaluator's NFT event stream scans small recent block windows
+-- every few seconds (2026-08-27) — without this it would walk the whole table.
+CREATE INDEX IF NOT EXISTS idx_nft_sales_block ON nft_sales(block_number);
 
 -- Rolled-up per-collection stats, one row per (contract, window_sec) with
 -- window_sec in {3600, 86400, 604800, 2592000}. Recomputed by NftStatsJob

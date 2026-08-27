@@ -42,6 +42,8 @@ export const ALERT_KINDS = [
   "launch-deployer",
   "launch-tier",
   "wallet-trade",
+  "nft-floor",
+  "nft-sale",
 ] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
 
@@ -58,9 +60,15 @@ export const ALERT_KIND_LABELS: Record<AlertKind, string> = {
   "launch-deployer": "Launch deployer",
   "launch-tier": "Deployer tier",
   "wallet-trade": "Follow wallet",
+  "nft-floor": "NFT floor",
+  "nft-sale": "NFT sale",
 };
 
-/** The backend condition each kind creates. */
+/**
+ * The backend condition each kind creates. `nft-sale` is the PRIMARY mapping
+ * only: the create form sends NFT_TOKEN_SALE instead when a token id is given
+ * (one chip, two conditions — both render back as "NFT sale").
+ */
 export const CONDITION_BY_KIND: Record<AlertKind, AlertConditionKey> = {
   "price-cross": "TOKEN_PRICE_CROSS",
   "pct-move": "TOKEN_PCT_MOVE",
@@ -69,11 +77,15 @@ export const CONDITION_BY_KIND: Record<AlertKind, AlertConditionKey> = {
   "launch-deployer": "LAUNCH_BY_DEPLOYER",
   "launch-tier": "LAUNCH_BY_DEPLOYER_TIER",
   "wallet-trade": "WALLET_TRADE",
+  "nft-floor": "NFT_FLOOR_LEVEL",
+  "nft-sale": "NFT_SALE_OVER",
 };
 
 const KIND_BY_CONDITION = new Map<string, AlertKind>(
   (Object.keys(CONDITION_BY_KIND) as AlertKind[]).map((kind) => [CONDITION_BY_KIND[kind], kind]),
 );
+// The token-id variant of the NFT sale chip (see CONDITION_BY_KIND's doc).
+KIND_BY_CONDITION.set("NFT_TOKEN_SALE", "nft-sale");
 
 /** The kind a condition key speaks, or null for one this page has no words for. */
 export function alertKindOf(condition: string): AlertKind | null {
@@ -93,8 +105,17 @@ export function isLaunchAlertKind(
  */
 export function isEventAlertKind(
   kind: AlertKind | null,
-): kind is "launch-name" | "launch-deployer" | "launch-tier" | "wallet-trade" {
-  return isLaunchAlertKind(kind) || kind === "wallet-trade";
+): kind is "launch-name" | "launch-deployer" | "launch-tier" | "wallet-trade" | "nft-sale" {
+  return isLaunchAlertKind(kind) || kind === "wallet-trade" || kind === "nft-sale";
+}
+
+/**
+ * The two NFT kinds watch a COLLECTION contract, not a pool — no pair picker,
+ * no pools-cache price chip, no live "now …" reading (the floor is served by
+ * the NFT stats, which this browser's pools cache knows nothing about).
+ */
+export function isNftAlertKind(kind: AlertKind | null): kind is "nft-floor" | "nft-sale" {
+  return kind === "nft-floor" || kind === "nft-sale";
 }
 
 /** Fire once and retire, or stay armed and keep firing. */
@@ -151,6 +172,13 @@ export function alertParamsFor(
       return { tiers: launch?.tiers?.length ? launch.tiers : ["high-risk", "mixed"] };
     case "wallet-trade":
       return {};
+    // NFT kinds: threshold is in NATIVE ETH, not USD. nft-sale here is the
+    // any-token variant (NFT_SALE_OVER); the form sends NFT_TOKEN_SALE params
+    // itself when a token id is given.
+    case "nft-floor":
+      return { thresholdNative: threshold, direction };
+    case "nft-sale":
+      return { minNative: threshold };
   }
 }
 
@@ -259,6 +287,58 @@ function launchRuleSummary(kind: AlertKind, params: Record<string, unknown>): st
   const field =
     matchOn === "name" ? "name" : matchOn === "symbol" ? "symbol" : "name or symbol";
   return `New launch ${field} contains "${pattern}"`;
+}
+
+/** ETH amount for the NFT sentences — trims trailing zeros, never invents precision. */
+function ethText(value: number): string {
+  return `${Number(value.toFixed(4))} ETH`;
+}
+
+/**
+ * An NFT RULE's condition sentence, from its stored condition + params. Null
+ * when the params are unreadable — the row then prints its raw condition key.
+ */
+function nftRuleSummary(condition: string, params: Record<string, unknown>): string | null {
+  if (condition === "NFT_FLOOR_LEVEL") {
+    const t = params.thresholdNative;
+    const d = params.direction;
+    if (typeof t !== "number" || !Number.isFinite(t) || (d !== "above" && d !== "below")) {
+      return null;
+    }
+    return `Floor ${d === "below" ? "≤" : "≥"} ${ethText(t)}`;
+  }
+  if (condition === "NFT_SALE_OVER") {
+    const m = params.minNative;
+    if (typeof m !== "number" || !Number.isFinite(m)) return null;
+    return `Any sale ≥ ${ethText(m)}`;
+  }
+  if (condition === "NFT_TOKEN_SALE") {
+    const id = str(params, "tokenId");
+    return id ? `Token #${id} sells` : null;
+  }
+  return null;
+}
+
+/**
+ * An NFT FIRE's sentence, from the payload the evaluator wrote:
+ * floor — `Floor hit 0.42 ETH (≤ 0.5 ETH)`;
+ * sale — `#123 sold for 2.4 ETH`. Unpriced sales state that rather than a 0.
+ */
+function nftFiredSummary(condition: string, payload: Record<string, unknown>): string | null {
+  if (condition === "NFT_FLOOR_LEVEL") {
+    const value = num(payload, "value");
+    const threshold = num(payload, "threshold");
+    const d = payload.direction;
+    if (value === null || threshold === null || (d !== "above" && d !== "below")) return null;
+    return `Floor hit ${ethText(value)} (${d === "below" ? "≤" : "≥"} ${ethText(threshold)})`;
+  }
+  if (condition === "NFT_SALE_OVER" || condition === "NFT_TOKEN_SALE") {
+    const id = str(payload, "tokenId");
+    const price = num(payload, "priceNative");
+    if (!id) return null;
+    return price !== null ? `#${id} sold for ${ethText(price)}` : `#${id} sold (price unresolved)`;
+  }
+  return null;
 }
 
 /**
@@ -386,6 +466,14 @@ export function firedAlertCta(
     return out;
   }
 
+  // NFT rows lead to their collection page — the fan, the gallery and the
+  // tape are all there, receipts included.
+  const collection = str(payload, "collection");
+  if (collection && kind !== null && isNftAlertKind(kind)) {
+    out.push({ href: `/nft/${collection.toLowerCase()}`, label: "Collection" });
+    return out;
+  }
+
   // Everything else: a fired row that names a coin but hands over no address
   // is a dead end — the reader has to go find it themselves, which is the
   // whole job the alert was supposed to do. Launch and token payloads already
@@ -429,7 +517,12 @@ export function toRuleView(rule: AlertRuleDto): AlertRuleView {
     label: rule.label ?? null,
     threshold: thresholdOf(kind, params),
     direction: kind === "price-cross" ? directionOf(params) : null,
-    summary: kind !== null && isEventAlertKind(kind) ? launchRuleSummary(kind, params) : null,
+    summary:
+      kind !== null && isNftAlertKind(kind)
+        ? nftRuleSummary(rule.condition, params)
+        : kind !== null && isEventAlertKind(kind)
+          ? launchRuleSummary(kind, params)
+          : null,
     enabled: rule.enabled,
     oneShot: rule.oneShot,
     muted: !rule.enabled && !(rule.oneShot && lastFiredAt != null),
@@ -505,23 +598,28 @@ export function toFiredView(notification: AlertNotificationDto): FiredAlertView 
     target:
       kind === "wallet-trade"
         ? (str(payload, "wallet")?.toLowerCase() ?? null)
-        : typeof token === "string" && token
-          ? token.toLowerCase()
-          : null,
+        : kind !== null && isNftAlertKind(kind)
+          ? (str(payload, "collection")?.toLowerCase() ?? null)
+          : typeof token === "string" && token
+            ? token.toLowerCase()
+            : null,
     label: typeof label === "string" && label ? label : null,
     firedAt: notification.firedAt * 1000,
     // The wallet-trade summary already reads "Bought $123 of PEPE"; carrying
     // the same figure in `value` printed it twice, the second time under "at",
-    // which means PRICE on every other kind.
-    value: kind === "wallet-trade" ? null : value,
-    threshold: num(payload, "threshold"),
+    // which means PRICE on every other kind. NFT sentences likewise carry
+    // their whole figure (in ETH — the value column would print it as USD).
+    value: kind === "wallet-trade" || (kind !== null && isNftAlertKind(kind)) ? null : value,
+    threshold: kind !== null && isNftAlertKind(kind) ? null : num(payload, "threshold"),
     direction: crossedTo === "above" || crossedTo === "below" ? crossedTo : null,
     summary:
       kind === "wallet-trade"
         ? walletTradeFiredSummary(payload)
-        : kind !== null && isLaunchAlertKind(kind)
-          ? launchFiredSummary(kind, notification.condition, payload)
-          : null,
+        : kind !== null && isNftAlertKind(kind)
+          ? nftFiredSummary(notification.condition, payload)
+          : kind !== null && isLaunchAlertKind(kind)
+            ? launchFiredSummary(kind, notification.condition, payload)
+            : null,
     read: notification.read,
   };
 }
@@ -577,6 +675,10 @@ export function describeAlertCondition(alert: DescribableAlert): string {
     case "launch-deployer":
     case "launch-tier":
     case "wallet-trade":
+    // NFT kinds carry their whole sentence in summary, so these are equally
+    // unreachable — the cases satisfy exhaustiveness.
+    case "nft-floor":
+    case "nft-sale":
       return alert.condition;
   }
 }
@@ -599,6 +701,11 @@ export function alertValueText(kind: AlertKind, value: number): string {
     // wallet-trade's value is the trade's USD size.
     case "wallet-trade":
       return formatUsdCompact(value);
+    // NFT views keep value null (their sentences carry the ETH figure), so
+    // these are never reached at runtime — plain digits, not an invention.
+    case "nft-floor":
+    case "nft-sale":
+      return String(value);
   }
 }
 
@@ -607,7 +714,16 @@ export function currentValueText(
   alert: DescribableAlert,
   metrics: PoolMetrics | null,
 ): string | null {
-  if (!metrics || alert.kind === null || isEventAlertKind(alert.kind)) return null;
+  // NFT kinds have no reading in the POOLS cache — their floor lives in the
+  // NFT stats, which this browser's pool metrics know nothing about.
+  if (
+    !metrics ||
+    alert.kind === null ||
+    isEventAlertKind(alert.kind) ||
+    isNftAlertKind(alert.kind)
+  ) {
+    return null;
+  }
   const value =
     alert.kind === "price-cross"
       ? metrics.price

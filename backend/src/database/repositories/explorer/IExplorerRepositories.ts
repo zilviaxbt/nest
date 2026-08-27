@@ -413,6 +413,34 @@ export interface INftMarketRepository {
   imagesFor(contract: string, tokenIds: string[]): Promise<Map<string, string>>;
 
   /**
+   * Sales in the inclusive [fromBlock, toBlock] window — the alerts
+   * evaluator's NFT event stream (kind='sale' only, chain order).
+   */
+  salesInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+  ): Promise<
+    Array<{
+      contract: string;
+      tokenId: string;
+      priceNative: number | null;
+      buyer: string;
+      seller: string;
+      txHash: string;
+      logIndex: number;
+      blockNumber: number;
+      ts: number;
+    }>
+  >;
+
+  /**
+   * The 24h floor per collection (nft_collection_stats, window 86400) for the
+   * alerts snapshot pass — one batched read, keyed by lowercased contract;
+   * missing/NULL floors map to null (a rule keeps its prior state).
+   */
+  floorsFor(contracts: string[]): Promise<Map<string, number | null>>;
+
+  /**
    * The newest sales across EVERY collection — the /nft page's live feed.
    * One joined read: collection name and token image ride along, so the
    * widget never fans out into per-row lookups.

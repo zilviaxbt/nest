@@ -27,6 +27,9 @@ export const ALERT_CONDITIONS = [
   "LAUNCH_NAME_MATCH",
   "LAUNCH_BY_DEPLOYER",
   "LAUNCH_BY_DEPLOYER_TIER",
+  "NFT_FLOOR_LEVEL",
+  "NFT_SALE_OVER",
+  "NFT_TOKEN_SALE",
 ] as const;
 
 export type AlertConditionKey = (typeof ALERT_CONDITIONS)[number];
@@ -50,6 +53,12 @@ export const ALERT_CONDITION_TARGET_TYPE: Record<AlertConditionKey, AlertConditi
   LAUNCH_BY_DEPLOYER: "WALLET",
   // Tier rules watch EVERY launch, matched by judged deployer tier — GLOBAL.
   LAUNCH_BY_DEPLOYER_TIER: "GLOBAL",
+  // NFT rules watch a COLLECTION CONTRACT — an address like any token's, so
+  // they ride the TOKEN target type (storage enum unchanged; the condition
+  // key carries the NFT semantics).
+  NFT_FLOOR_LEVEL: "TOKEN",
+  NFT_SALE_OVER: "TOKEN",
+  NFT_TOKEN_SALE: "TOKEN",
 };
 
 /** Ceiling for user-set cooldowns (7 days). The backend clamps the FLOOR. */
@@ -238,6 +247,52 @@ export const launchByTierParamsSchema = z
   })
   .strict();
 
+/** Ceiling for an NFT token id: uint256's decimal form is at most 78 digits. */
+export const ALERT_NFT_TOKEN_ID_MAX_LEN = 78;
+
+/**
+ * NFT_FLOOR_LEVEL — "collection 24h floor above/below X ETH". A LEVEL with
+ * re-arm (SnapshotWatcher semantics), generalized with a direction: `above`
+ * satisfies at floor >= threshold, `below` at floor <= threshold. Direction is
+ * REQUIRED — a floor alert without one is ambiguous, and defaulting would
+ * guess which move the owner cares about.
+ */
+export const nftFloorLevelParamsSchema = z
+  .object({
+    /** Floor threshold in native ETH. */
+    thresholdNative: z.number().finite().positive(),
+    direction: z.enum(["above", "below"]),
+  })
+  .strict();
+
+/** NFT_SALE_OVER — "a sale >= X ETH lands in this collection" (event). */
+export const nftSaleOverParamsSchema = z
+  .object({
+    /** Sale price floor in native ETH. */
+    minNative: z.number().finite().positive(),
+  })
+  .strict();
+
+/**
+ * NFT_TOKEN_SALE — "this exact token sells" (event; any price). SAFETY
+ * (mirrored backend-side): the id is DECIMAL DIGITS ONLY, non-empty, capped at
+ * {@link ALERT_NFT_TOKEN_ID_MAX_LEN} (uint256), leading zeros stripped so the
+ * stored form matches nft_sales.token_id exactly ("007" must match "7").
+ */
+export const nftTokenSaleParamsSchema = z
+  .object({
+    tokenId: z
+      .string()
+      .max(ALERT_NFT_TOKEN_ID_MAX_LEN)
+      .regex(/^[0-9]+$/, "must be a decimal token id")
+      .transform((value) => value.replace(/^0+(?=.)/, "")),
+  })
+  .strict();
+
+export type NftFloorLevelParams = z.infer<typeof nftFloorLevelParamsSchema>;
+export type NftSaleOverParams = z.infer<typeof nftSaleOverParamsSchema>;
+export type NftTokenSaleParams = z.infer<typeof nftTokenSaleParamsSchema>;
+
 export type TokenWhaleTradeParams = z.infer<typeof tokenWhaleTradeParamsSchema>;
 export type TokenPriceCrossParams = z.infer<typeof tokenPriceCrossParamsSchema>;
 export type TokenPctMoveParams = z.infer<typeof tokenPctMoveParamsSchema>;
@@ -256,6 +311,9 @@ const PARAMS_SCHEMA_BY_CONDITION: Record<AlertConditionKey, z.ZodTypeAny> = {
   LAUNCH_NAME_MATCH: launchNameMatchParamsSchema,
   LAUNCH_BY_DEPLOYER: launchByDeployerParamsSchema,
   LAUNCH_BY_DEPLOYER_TIER: launchByTierParamsSchema,
+  NFT_FLOOR_LEVEL: nftFloorLevelParamsSchema,
+  NFT_SALE_OVER: nftSaleOverParamsSchema,
+  NFT_TOKEN_SALE: nftTokenSaleParamsSchema,
 };
 
 export type AlertParamsResult =
