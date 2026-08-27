@@ -13,9 +13,11 @@
  *   rotate(d·anglePerStep)  scale(1 − |d|·scaleStep)  z(60 − |d|)
  *   dim overlay opacity |d|·dimStep
  *
- * Focus auto-advances every few seconds; hovering ANY card pulls it into the
- * center (rotating the whole fan's states) and holds the cycle; leaving the
- * stage resumes it; hidden tabs and off-screen fans pause it. Each mount
+ * Focus auto-advances every few seconds; hovering the stage only PAUSES the
+ * cycle (the 2026-08-23 hover-walk was retired by owner ruling 2026-08-26 —
+ * pointing at a card no longer scrolls toward it); clicking a side slot
+ * centers it, dragging scrubs, arrow keys browse. Leaving the stage resumes
+ * the cycle; hidden tabs and off-screen fans pause it. Each mount
  * starts on its own random phase so surfaces that stack several fans
  * (trending) don't advance in lockstep. Cards stay real links.
  *
@@ -85,8 +87,6 @@ const ANGLE = 0.15;
 const SCALE_STEP = 0.032;
 const DIM_STEP = 0.14;
 const ADVANCE_MS = 5000;
-/** Hover intent: a slot claims focus only after the pointer rests this long. */
-const INTENT_MS = 180;
 /** Walker cadence: one focus step per tick when heading to a distant slot. */
 const WALK_MS = 200;
 
@@ -224,9 +224,6 @@ export function HotPairsFan({
   /** Mirror for event handlers that must read the CURRENT focus (zone click). */
   const focusRef = useRef(0);
   focusRef.current = focus;
-  /** Hover-intent timer: a slot claims focus only after the pointer RESTS
-   * on it (~180ms) — sweeping across the fan no longer churns it. */
-  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Press-and-drag scrubbing (owner request, mobile-first but mouse too):
    * one card per pitch-width of horizontal travel, 1:1 while the pointer is
    * down. A drag that actually moved suppresses the release's tap. */
@@ -331,10 +328,6 @@ export function HotPairsFan({
     if (target >= count) setTarget(0);
   }, [focus, target, count]);
 
-  useEffect(() => () => {
-    if (hoverTimer.current) clearTimeout(hoverTimer.current);
-  }, []);
-
   // Hodl slot: the fan resolves holder counts itself so every deck gets them
   // without per-surface wiring; decks with a stat override never fetch.
   const holderIds = useMemo(
@@ -378,7 +371,6 @@ export function HotPairsFan({
         if (!d.moved && Math.abs(dx) < 8) return;
         if (!d.moved) {
           d.moved = true;
-          if (hoverTimer.current) clearTimeout(hoverTimer.current);
           stageRef.current?.setPointerCapture(e.pointerId);
         }
         // Dragging left brings the next card (to the right) into the center.
@@ -584,13 +576,13 @@ export function HotPairsFan({
         );
       })}
 
-      {/* STATIC slot zones — the interaction layer (owner feedback: hovering
-          the moving cards re-triggered under a stationary cursor and made the
-          fan uncontrollable; zones never move, so pointing at slot d simply
-          brings that slot's occupant to center, once, until the cursor
-          crosses into a different zone). Click on the center slot opens the
-          focused pair; clicking a side slot centers it first (tap-to-center,
-          tap-again-to-open — also the touch contract). */}
+      {/* STATIC slot zones — the interaction layer. Hover does NOTHING here
+          any more (owner ruling 2026-08-26, retiring the 2026-08-23
+          hover-walk: pointing at a side slot no longer scrolls the fan toward
+          it — hovering only pauses the auto-advance, like any carousel).
+          Click on the center slot opens the focused pair; clicking a side
+          slot centers it first (tap-to-center, tap-again-to-open — also the
+          touch contract). Dragging scrubs; keys browse. */}
       {Array.from({ length: sideCount * 2 + 1 }, (_, z) => {
         const d = z - sideCount;
         const isCenter = d === 0;
@@ -602,20 +594,7 @@ export function HotPairsFan({
             aria-hidden
             className="absolute top-0 h-full cursor-pointer"
             style={{ left, width, zIndex: 70 }}
-            onPointerEnter={() => {
-              if (hoverTimer.current) clearTimeout(hoverTimer.current);
-              if (drag.current?.moved) return; // scrubbing owns the pointer
-              if (!isCenter) {
-                hoverTimer.current = setTimeout(() => {
-                  setTarget((((focusRef.current + d) % count) + count) % count);
-                }, INTENT_MS);
-              }
-            }}
-            onPointerLeave={() => {
-              if (hoverTimer.current) clearTimeout(hoverTimer.current);
-            }}
             onClick={() => {
-              if (hoverTimer.current) clearTimeout(hoverTimer.current);
               if (suppressTap.current) return; // that "tap" was a drag's release
               if (isCenter) {
                 const dest = shown[focusRef.current];
