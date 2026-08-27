@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { IRepositories } from "../interfaces";
+import type { IRepositories, TokenListingRow } from "../interfaces";
 import { makeEnv } from "../test/kit";
-import type { DexConfig, LaunchConfig, Token, TraderPnlRow } from "../types";
+import type { DexConfig, LaunchConfig, Pair, Token, TraderPnlRow } from "../types";
 import type { PriceService } from "../pricing";
 import { AnalyticsService } from "./AnalyticsService";
 
@@ -19,6 +19,46 @@ const TKA = "0x00000000000000000000000000000000000000aa";
 const TKB = "0x00000000000000000000000000000000000000bb";
 const TKC = "0x00000000000000000000000000000000000000cc";
 const TRADER = "0x7777777777777777777777777777777777777777";
+const POOL_A = "0x0000000000000000000000000000000000000a0a";
+const POOL_B = "0x0000000000000000000000000000000000000b0b";
+
+function pair(address: string, base: string): Pair {
+  return {
+    address,
+    token0: base,
+    token1: WETH,
+    factory: "0xfac",
+    createdBlock: 1,
+    reserve0: "0",
+    reserve1: "0",
+    version: "v2",
+    sqrtPriceX96: null,
+    feeTier: 3000,
+    lastBlock: 1,
+    lastTs: 1_700_000_000,
+  };
+}
+
+function listing(address: string, primaryPool: string): TokenListingRow {
+  return {
+    address,
+    primaryPool,
+    volume24hUsd: 0,
+    volume24hNative: 0,
+    txns24h: 0,
+    priceChange24h: null,
+    liquidityUsd: 1_000,
+    pairCount: 1,
+    lastTs: 0,
+    updatedAt: 0,
+  };
+}
+
+/** Lists a token + its primary pool so the mark-price path can spot-price it. */
+async function seedListed(repos: IRepositories, entries: Array<{ token: string; pool: string }>): Promise<void> {
+  for (const e of entries) await repos.pairs.upsert(pair(e.pool, e.token));
+  await repos.tokenListings.replaceAll(entries.map((e) => listing(e.token, e.pool)));
+}
 
 function token(address: string, symbol: string): Token {
   return { address, symbol, name: symbol, decimals: 18, totalSupply: "0", firstSeenBlock: 1, logoUrl: null };
@@ -44,9 +84,11 @@ function pnlRow(over: Partial<TraderPnlRow> & { token: string }): TraderPnlRow {
 }
 
 function makeService(repos: IRepositories, priceByToken: Record<string, number | null>): AnalyticsService {
+  // The breakdown marks to market via the PRIMARY-POOL spot (the token
+  // page's own price source) — never the recursive route walk.
   const price = {
     getNativeUsd: async () => 2_000,
-    tokenPriceUsd: async (t: string) => priceByToken[t.toLowerCase()] ?? null,
+    spotPriceUsdFromPair: async (_pair: Pair, t: string) => priceByToken[t.toLowerCase()] ?? null,
   } as unknown as PriceService;
   const dex: DexConfig = {
     factories: [],
@@ -78,6 +120,9 @@ describe("AnalyticsService.traderPnlBreakdown (unrealized PnL)", () => {
   it("marks open positions to market and discloses pricing coverage", async () => {
     const { repos } = makeEnv();
     await repos.tokens.upsert(token(TKA, "TKA"));
+    // TKA is listed (markable via its primary pool); TKB deliberately is NOT
+    // — an unlisted token must stay unpriced no matter what any pool says.
+    await seedListed(repos, [{ token: TKA, pool: POOL_A }]);
     await repos.traderPnl.upsertMany([
       // Open + priced: 100 held at avg cost 0.5, live 0.8 → +30 unrealized.
       pnlRow({ token: TKA, boughtQty: 200, boughtUsd: 100, soldQty: 100, soldUsd: 80, positionQty: 100, realizedPnl: 30 }),
@@ -92,6 +137,8 @@ describe("AnalyticsService.traderPnlBreakdown (unrealized PnL)", () => {
 
     const byToken = new Map(out.tokens.map((t) => [t.token, t]));
     const a = byToken.get(TKA)!;
+    expect(a.primaryPool).toBe(POOL_A); // sparkline anchor rides along
+    expect(byToken.get(TKB)!.primaryPool).toBeNull(); // unlisted → none
     expect(a.positionQty).toBe(100);
     expect(a.avgCostUsd).toBeCloseTo(0.5, 10);
     expect(a.currentPriceUsd).toBeCloseTo(0.8, 10);
@@ -139,6 +186,7 @@ describe("AnalyticsService.traderPnlBreakdown (unrealized PnL)", () => {
 
   it("prices the unrealized total beyond the visible page (open book, not page)", async () => {
     const { repos } = makeEnv();
+    await seedListed(repos, [{ token: TKB, pool: POOL_B }]);
     // Page limit 1 will show only TKA (biggest |realized|); TKB's open
     // position must STILL be counted in the totals' open book.
     await repos.traderPnl.upsertMany([
