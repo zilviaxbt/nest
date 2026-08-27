@@ -189,6 +189,7 @@ export function HotPairsFan({
   pairs,
   ariaLabel,
   fitHeight = false,
+  onOpen,
 }: {
   pairs: FanPair[];
   /** Surface-specific carousel label — screener's default kept for callers
@@ -201,6 +202,12 @@ export function HotPairsFan({
    * whole hand scales down uniformly when even compact geometry overflows.
    */
   fitHeight?: boolean;
+  /**
+   * Set, opening the focused card (center click / Enter) calls this instead
+   * of navigating — the NFT collection page opens its token popup in place.
+   * Side-slot clicks still center; every other behavior is untouched.
+   */
+  onOpen?: (pair: FanPair) => void;
 }) {
   const router = useRouter();
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -408,7 +415,7 @@ export function HotPairsFan({
         } else if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           const dest = shown[focusRef.current];
-          if (dest) router.push(dest.href);
+          if (dest) { if (onOpen) onOpen(dest); else router.push(dest.href); }
         }
       }}
     >
@@ -598,7 +605,7 @@ export function HotPairsFan({
               if (suppressTap.current) return; // that "tap" was a drag's release
               if (isCenter) {
                 const dest = shown[focusRef.current];
-                if (dest) router.push(dest.href);
+                if (dest) { if (onOpen) onOpen(dest); else router.push(dest.href); }
               } else {
                 setTarget((((focusRef.current + d) % count) + count) % count);
               }

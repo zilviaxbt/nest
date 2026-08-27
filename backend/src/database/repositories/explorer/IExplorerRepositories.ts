@@ -434,6 +434,29 @@ export interface INftMarketRepository {
   >;
 
   /**
+   * One token's detail for the collection page's popup: the stored row plus
+   * its full sale history (newest first, idx_nft_sales_token_ts). Null when
+   * the token was never indexed.
+   */
+  tokenDetail(
+    contract: string,
+    tokenId: string,
+    salesLimit: number,
+  ): Promise<{
+    tokenId: string;
+    imageUrl: string | null;
+    owner: string;
+    sales: Array<{
+      txHash: string;
+      ts: number;
+      priceNative: number | null;
+      buyer: string;
+      seller: string;
+      venue: string;
+    }>;
+  } | null>;
+
+  /**
    * The 24h floor per collection (nft_collection_stats, window 86400) for the
    * alerts snapshot pass — one batched read, keyed by lowercased contract;
    * missing/NULL floors map to null (a rule keeps its prior state).

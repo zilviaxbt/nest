@@ -317,6 +317,17 @@ export function createExplorerRouter(
     res.json(await service.nftMarketTokens(a, limitOf(req, 30, 120), offset));
   }));
 
+  // One token's popup detail: image, owner, full sale history.
+  r.get("/nft/collections/:address/tokens/:tokenId", wrap(async (req, res) => {
+    const a = String(req.params.address || "").toLowerCase();
+    if (!ADDRESS_RE.test(a)) return res.status(400).json({ error: "invalid address" });
+    const tokenId = String(req.params.tokenId || "");
+    if (!/^[0-9]{1,78}$/.test(tokenId)) return res.status(400).json({ error: "invalid token id" });
+    const detail = await service.nftMarketTokenDetail(a, tokenId);
+    if (!detail) return res.status(404).json({ error: "token not found" });
+    res.json(detail);
+  }));
+
   // Hero ranking: tokens by highest sale ever (honest stand-in for rarity
   // until trait metadata exists — see nftMarketTopSales).
   r.get("/nft/collections/:address/top-sales", wrap(async (req, res) => {

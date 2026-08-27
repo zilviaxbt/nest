@@ -1223,6 +1223,17 @@ export class ExplorerService {
     };
   }
 
+  /**
+   * One token's popup detail: image, owner, full sale history. Listings and
+   * offers are DELIBERATELY absent from this DTO — nft_listings is empty
+   * chain-wide (nothing ingests it yet) and offers are not indexed at all, so
+   * serving those fields would be claims without data. Additive when real.
+   */
+  public async nftMarketTokenDetail(contract: string, tokenId: string) {
+    if (!this.nftMarketEnabled) return null;
+    return await this.explorer.nftMarket.tokenDetail(contract, tokenId, 25);
+  }
+
   /** The /nft page's live feed: newest sales across every collection. */
   public async nftMarketRecentSales(limit: number) {
     if (!this.nftMarketEnabled) return { items: [] };

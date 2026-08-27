@@ -90,7 +90,16 @@ export function miniCardSlots(pair: FanPair): {
   };
 }
 
-function MiniCard({ pair, rank }: { pair: FanPair; rank: number }) {
+function MiniCard({
+  pair,
+  rank,
+  onOpen,
+}: {
+  pair: FanPair;
+  rank: number;
+  /** Set, the card is a button opening in place (the NFT popup) — no navigation. */
+  onOpen?: (pair: FanPair) => void;
+}) {
   const external = pair.href.startsWith("http");
   const change = pair.change24h;
   const { top: slots, bottom: bottomSlots, showsVolLine } = miniCardSlots(pair);
@@ -178,7 +187,12 @@ function MiniCard({ pair, rank }: { pair: FanPair; rank: number }) {
     "group relative flex w-[100px] flex-col overflow-hidden rounded-lg border border-border bg-card transition-colors duration-300 hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:w-[110px]";
 
   // Launch hrefs can be external pad pages; pools/NFTs are internal routes.
-  return external ? (
+  // An onOpen host owns the click entirely — the card becomes a button.
+  return onOpen ? (
+    <button type="button" onClick={() => onOpen(pair)} className={`${cardClass} text-left`}>
+      {body}
+    </button>
+  ) : external ? (
     <a href={pair.href} target="_blank" rel="noopener noreferrer" className={cardClass}>
       {body}
     </a>
@@ -194,6 +208,7 @@ export function MiniCardGrid({
   rows = 2,
   ariaLabel,
   emptyState = null,
+  onOpen,
 }: {
   pairs: FanPair[];
   /** Guaranteed row count; cards flow into columns and scroll sideways. */
@@ -201,6 +216,8 @@ export function MiniCardGrid({
   ariaLabel?: string;
   /** Rendered instead of the grid when there is nothing to show. */
   emptyState?: ReactNode;
+  /** Set, cards open in place (the NFT popup) instead of navigating. */
+  onOpen?: (pair: FanPair) => void;
 }) {
   if (pairs.length === 0) return <>{emptyState}</>;
   return (
@@ -210,7 +227,7 @@ export function MiniCardGrid({
       style={{ gridTemplateRows: `repeat(${Math.max(1, rows)}, auto)` }}
     >
       {pairs.map((pair, i) => (
-        <MiniCard key={pair.key} pair={pair} rank={i + 1} />
+        <MiniCard key={pair.key} pair={pair} rank={i + 1} onOpen={onOpen} />
       ))}
     </div>
   );
