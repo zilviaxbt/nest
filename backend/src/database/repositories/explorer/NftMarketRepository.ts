@@ -725,7 +725,7 @@ export class NftMarketRepository {
   ): {
     tokenId: string;
     imageUrl: string | null;
-    owner: string;
+    owner: string | null;
     sales: Array<{
       txHash: string;
       ts: number;
@@ -739,7 +739,6 @@ export class NftMarketRepository {
     const token = this.db
       .prepare(`SELECT token_id, image_url, owner FROM nft_tokens WHERE contract = ? AND token_id = ?`)
       .get(a, tokenId) as { token_id: string; image_url: string | null; owner: string } | undefined;
-    if (!token) return null;
     const sales = this.db
       .prepare(
         `SELECT tx_hash, ts, price_native, buyer, seller, venue FROM nft_sales
@@ -754,10 +753,13 @@ export class NftMarketRepository {
       seller: string;
       venue: string;
     }>;
+    // Mirror of the Pg degrade: sales history without an ownership row still
+    // answers (owner null, never guessed from the last buyer).
+    if (!token && sales.length === 0) return null;
     return {
-      tokenId: token.token_id,
-      imageUrl: token.image_url,
-      owner: token.owner,
+      tokenId: token?.token_id ?? tokenId,
+      imageUrl: token?.image_url ?? null,
+      owner: token?.owner ?? null,
       sales: sales.map((s) => ({
         txHash: s.tx_hash,
         ts: Number(s.ts),

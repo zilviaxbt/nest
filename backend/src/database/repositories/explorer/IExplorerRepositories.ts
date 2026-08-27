@@ -445,7 +445,7 @@ export interface INftMarketRepository {
   ): Promise<{
     tokenId: string;
     imageUrl: string | null;
-    owner: string;
+    owner: string | null;
     sales: Array<{
       txHash: string;
       ts: number;

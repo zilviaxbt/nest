@@ -2365,7 +2365,6 @@ class PgNftMarketRepository {
       [a, tokenId],
     );
     const token = rows[0];
-    if (!token) return null;
     const { rows: sales } = await this.exec.query<{
       tx_hash: string;
       ts: string;
@@ -2379,10 +2378,16 @@ class PgNftMarketRepository {
         ORDER BY ts DESC LIMIT $3`,
       [a, tokenId, salesLimit],
     );
+    // nft_tokens covers only tokens transferred since the ownership backfill
+    // floor — a token can hold SALES history without an ownership row (CASHCAT
+    // #6661, found at ship time). History without ownership beats a 404: the
+    // owner is served as null (the last sale's buyer would be a GUESS — later
+    // transfers may have moved it), never invented.
+    if (!token && sales.length === 0) return null;
     return {
-      tokenId: token.token_id,
-      imageUrl: token.image_url,
-      owner: token.owner,
+      tokenId: token?.token_id ?? tokenId,
+      imageUrl: token?.image_url ?? null,
+      owner: token?.owner ?? null,
       sales: sales.map((s) => ({
         txHash: s.tx_hash,
         ts: Number(s.ts),
