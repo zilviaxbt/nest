@@ -1684,6 +1684,8 @@ export class AnalyticsService {
        * price or basis) — NEVER 0, which is reserved for closed positions.
        */
       unrealizedPnl: number | null;
+      /** The token's deepest pool (token_listings) — sparkline/chart anchor. */
+      primaryPool: string | null;
     }>;
   }> {
     // Totals come from an aggregate over ALL of this trader's tokens, not from
@@ -1705,10 +1707,11 @@ export class AnalyticsService {
     // screener's own listing/liquidity floor) stay unpriced — disclosed via
     // unpricedPositions, not invented. One batched listing read covers the
     // page and the open book (they overlap).
-    const tokensToPrice = new Set<string>();
-    for (const r of rows) if (r.positionQty > 0) tokensToPrice.add(r.token);
-    for (const r of open) tokensToPrice.add(r.token);
-    const listings = await this.repos.tokenListings.getMany([...tokensToPrice]);
+    // Every page row rides along too: primaryPool feeds the UI's sparklines.
+    const listingTokens = new Set<string>();
+    for (const r of rows) listingTokens.add(r.token);
+    for (const r of open) listingTokens.add(r.token);
+    const listings = await this.repos.tokenListings.getMany([...listingTokens]);
     const priceByToken = new Map<string, number | null>();
     const priceOf = async (token: string): Promise<number | null> => {
       const cached = priceByToken.get(token);
@@ -1771,6 +1774,7 @@ export class AnalyticsService {
         avgCostUsd: m.avgCostUsd,
         currentPriceUsd: m.currentPriceUsd,
         unrealizedPnl: m.unrealizedPnl,
+        primaryPool: listings.get(r.token)?.primaryPool ?? null,
       });
     }
     return {

@@ -137,6 +137,8 @@ describe("AnalyticsService.traderPnlBreakdown (unrealized PnL)", () => {
 
     const byToken = new Map(out.tokens.map((t) => [t.token, t]));
     const a = byToken.get(TKA)!;
+    expect(a.primaryPool).toBe(POOL_A); // sparkline anchor rides along
+    expect(byToken.get(TKB)!.primaryPool).toBeNull(); // unlisted → none
     expect(a.positionQty).toBe(100);
     expect(a.avgCostUsd).toBeCloseTo(0.5, 10);
     expect(a.currentPriceUsd).toBeCloseTo(0.8, 10);
