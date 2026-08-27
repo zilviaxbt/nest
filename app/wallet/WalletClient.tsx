@@ -2,37 +2,25 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { formatSignedAmount, formatTimeAgo, formatUsdCompactMicro } from "@/lib/format";
 import { formatDelta } from "@/lib/market-format";
 import { useWallet } from "@/lib/wallet/context";
-import { useTokenImages } from "@/lib/token-image-cache";
 import { NestTierWidget } from "@/components/mynest/NestTierWidget";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { WidgetDataAge } from "@/components/mynest/WidgetDataAge";
 import { CopyAckButton } from "@/components/intel/CopyAckButton";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
+import { NumbersStrip } from "@/components/wallet/NumbersStrip";
+import { PortfolioTreemap, buildTreemapTiles } from "@/components/wallet/PortfolioTreemap";
+import { PulseDonut } from "@/components/wallet/PulseDonut";
+import { MoversList } from "@/components/wallet/MoversList";
+import { PositionsTable } from "@/components/wallet/PositionsTable";
+import { CollectionsHeldTable } from "@/components/wallet/CollectionsHeldTable";
+import { useNestfolio, getNestfolioLastFetch } from "@/components/wallet/useNestfolio";
 
-const nativeSymbol =
-  process.env.NEXT_PUBLIC_NATIVE_CURRENCY_SYMBOL || "ETH";
-
-/** One-shot page fetch per address; anything older than 2 minutes is honestly
- * stale (same budget as the /defi one-shot page feed). */
+/** Polled at 60s by useNestfolio; anything older than 2 minutes is honestly
+ * stale (same budget as the /defi page feed). */
 const BALANCES_BUDGET_MS = 120_000;
-
-/** Epoch ms of this page's last successful /api/wallet-balances payload — the
- * module stamp read by the header data-age tick via getter (the DefiClient /
- * LiquidityWidget pattern: stamp lives at the page's OWN fetch site, so the
- * tick can never claim freshness the page didn't earn). */
-let walletBalancesLastFetchMs: number | null = null;
-
-function markWalletBalancesFetched() {
-  walletBalancesLastFetchMs = Date.now();
-}
-
-export function getWalletBalancesLastFetch(): number | null {
-  return walletBalancesLastFetchMs;
-}
 
 /* ===============================================================
    Shared helpers & icons
@@ -62,41 +50,6 @@ function WalletIcon({ src, name, size = 32 }: { src: string; name: string; size?
   );
 }
 
-/* --- Chart colors --- */
-
-/* Allocation series ride the themeable --chart-1…6 registers (docs/AURORA.md
-   → Data-viz rules — series colors are never semantic). */
-const CHART_COLORS = [
-  "hsl(var(--chart-1))",
-  "hsl(var(--chart-2))",
-  "hsl(var(--chart-3))",
-  "hsl(var(--chart-4))",
-  "hsl(var(--chart-5))",
-  "hsl(var(--chart-6))",
-];
-
-/* ===============================================================
-   Types
-   =============================================================== */
-
-interface BalanceEntry {
-  assetId: string;
-  symbol: string;
-  balance: number;
-  locked: number;
-  priceUsd?: number | null;
-  valueUsd?: number | null;
-  image?: string | null;
-}
-
-interface EnrichedBalance extends BalanceEntry {
-  priceUsd: number | null;
-  valueUsd: number | null;
-  img: string | null;
-  pct: number;
-  color: string;
-}
-
 interface RawTx {
   hash?: string;
   createdAt?: string;
@@ -121,129 +74,6 @@ interface RawTx {
   recipient?: string;
   usd_volume?: number | string | null;
   asset_id?: string;
-}
-
-/* ===============================================================
-   SVG Donut Chart (path arcs — true proportions, clean gaps)
-   =============================================================== */
-
-function donutSlicePath(
-  cx: number,
-  cy: number,
-  rOuter: number,
-  rInner: number,
-  startDeg: number,
-  endDeg: number
-): string {
-  const toRad = (d: number) => ((d - 90) * Math.PI) / 180;
-  const large = endDeg - startDeg > 180 ? 1 : 0;
-  const x0 = cx + rOuter * Math.cos(toRad(startDeg));
-  const y0 = cy + rOuter * Math.sin(toRad(startDeg));
-  const x1 = cx + rOuter * Math.cos(toRad(endDeg));
-  const y1 = cy + rOuter * Math.sin(toRad(endDeg));
-  const x2 = cx + rInner * Math.cos(toRad(endDeg));
-  const y2 = cy + rInner * Math.sin(toRad(endDeg));
-  const x3 = cx + rInner * Math.cos(toRad(startDeg));
-  const y3 = cy + rInner * Math.sin(toRad(startDeg));
-  return [
-    `M ${x0} ${y0}`,
-    `A ${rOuter} ${rOuter} 0 ${large} 1 ${x1} ${y1}`,
-    `L ${x2} ${y2}`,
-    `A ${rInner} ${rInner} 0 ${large} 0 ${x3} ${y3}`,
-    "Z",
-  ].join(" ");
-}
-
-function DonutChart({
-  segments,
-  totalLabel,
-  size = 140,
-}: {
-  segments: { pct: number; color: string; label: string }[];
-  totalLabel: string;
-  size?: number;
-}) {
-  const pad = 2;
-  const rOuter = size / 2 - pad;
-  const rInner = rOuter * 0.62;
-  const cx = size / 2;
-  const cy = size / 2;
-
-  const totalPct = segments.reduce((s, seg) => s + Math.max(0, seg.pct), 0);
-  const gapDeg = segments.length > 1 ? 2.2 : 0;
-  const usable = 360 - gapDeg * segments.length;
-  let cursor = 0;
-
-  const slices = segments
-    .filter((seg) => seg.pct > 0)
-    .map((seg) => {
-      const sweep =
-        totalPct > 0 ? (seg.pct / totalPct) * usable : usable / segments.length;
-      const start = cursor;
-      const end = cursor + Math.max(sweep, 0.01);
-      cursor = end + gapDeg;
-      return { ...seg, start, end };
-    });
-
-  return (
-    <div className="relative shrink-0" style={{ width: size, height: size }}>
-      <svg
-        width={size}
-        height={size}
-        viewBox={`0 0 ${size} ${size}`}
-        className="overflow-visible"
-      >
-        <circle
-          cx={cx}
-          cy={cy}
-          r={(rOuter + rInner) / 2}
-          fill="none"
-          stroke="hsl(var(--border) / 0.35)"
-          strokeWidth={rOuter - rInner}
-        />
-        {slices.map((seg) => (
-          <path
-            key={seg.label}
-            d={donutSlicePath(cx, cy, rOuter, rInner, seg.start, seg.end)}
-            fill={seg.color}
-            className="transition-opacity duration-300 hover:opacity-90"
-            style={{ opacity: 0.92 }}
-          />
-        ))}
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-        <span className="terminal-title text-[9px]">Total</span>
-        <span className="num text-[15px] font-bold text-foreground leading-tight">
-          {totalLabel}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-/* ===============================================================
-   PnL types (needed by both chart and PnL section)
-   =============================================================== */
-
-interface TokenPnL {
-  symbol: string;
-  assetId: string;
-  image: string | null;
-  totalBoughtQty: number;
-  totalBoughtUsd: number;
-  totalSoldQty: number;
-  totalSoldUsd: number;
-  avgCostPerToken: number;
-  realizedPnl: number;
-  tradeCount: number;
-  trades: {
-    date: string;
-    side: "buy" | "sell";
-    qty: number;
-    usdValue: number;
-    counterToken: string;
-    txHash: string;
-  }[];
 }
 
 /* ===============================================================
@@ -485,69 +315,6 @@ function PortfolioValueChart({
   );
 }
 
-/** Standalone wrapper that fetches value history + live balances for the chart */
-function PortfolioChartStandalone({ address }: { address: string }) {
-  const [valueHistory, setValueHistory] = useState<
-    { time: number; value: number }[]
-  >([]);
-  const [liveValue, setLiveValue] = useState(0);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const [pnlRes, balRes] = await Promise.all([
-          fetch(`/api/wallet-pnl?address=${encodeURIComponent(address)}`),
-          fetch(`/api/wallet-balances?address=${encodeURIComponent(address)}`),
-        ]);
-
-        if (balRes.ok) {
-          const balData = await balRes.json();
-          const balances: BalanceEntry[] = Array.isArray(balData.balances)
-            ? balData.balances
-            : [];
-          if (Array.isArray(balData.balances)) markWalletBalancesFetched();
-          setLiveValue(
-            balances.reduce((s, b) => s + (b.valueUsd ?? 0), 0)
-          );
-        }
-
-        if (pnlRes.ok) {
-          const data = await pnlRes.json();
-          const series = Array.isArray(data.valueChart)
-            ? data.valueChart
-            : Array.isArray(data.chart)
-              ? data.chart
-              : [];
-          const points = (series as { time: number; value: number }[])
-            .filter((p) => Number.isFinite(p.time) && p.value >= 0)
-            .sort((a, b) => a.time - b.time);
-          setValueHistory(points);
-        }
-      } catch {
-        /* ignore */
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, [address]);
-
-  if (loading) {
-    /* Geometry-matched .skeleton — no pulse, no shimmer (house skeleton). */
-    return (
-      <div className="mt-4 rounded-lg border border-border bg-card/72 p-4">
-        <div className="skeleton h-[280px] rounded" />
-      </div>
-    );
-  }
-
-  return (
-    <div className="mt-4">
-      <PortfolioValueChart valueHistory={valueHistory} liveValue={liveValue} />
-    </div>
-  );
-}
-
 /* ===============================================================
    Recent Activity
    =============================================================== */
@@ -707,590 +474,6 @@ function RecentActivity({ address }: { address: string }) {
             </div>
           );
         })}
-      </div>
-    </div>
-  );
-}
-
-/* ===============================================================
-   PnL helpers
-   =============================================================== */
-
-function PnlBadge({ value, className = "" }: { value: number; className?: string }) {
-  if (!Number.isFinite(value) || Math.abs(value) < 0.005) {
-    return <span className={`text-muted-foreground/60 ${className}`}>$0.00</span>;
-  }
-  const isPositive = value > 0;
-  return (
-    <span className={`${isPositive ? "text-positive" : "text-negative"} ${className}`}>
-      {isPositive ? "+" : ""}
-      {formatUsdCompactMicro(value)}
-    </span>
-  );
-}
-
-function PnlPctBadge({ pct }: { pct: number }) {
-  if (!Number.isFinite(pct) || Math.abs(pct) < 0.05)
-    return <span className="num text-muted-foreground/40 text-[10px]">0%</span>;
-  const isPositive = pct > 0;
-  // ≥1000% engages the ×-multiplier moonshot register — gold's only data role.
-  const color =
-    pct >= 1000 ? "text-gold" : isPositive ? "text-positive" : "text-negative";
-  return (
-    <span className={`num text-[10px] font-medium ${color}`}>
-      {formatDelta(pct)}
-    </span>
-  );
-}
-
-
-/* ===============================================================
-   Portfolio Section (chart + stats + table)
-   =============================================================== */
-
-const DUST_USD = 5;
-
-/** Chart page for a holding — `/token/:address` resolves the primary pair. */
-function holdingChartHref(assetId: string): string | null {
-  if (!assetId || assetId === "native") return null;
-  if (!/^0x[a-fA-F0-9]{40}$/.test(assetId)) return null;
-  return `/token/${encodeURIComponent(assetId)}`;
-}
-
-function PortfolioSection({ address }: { address: string }) {
-  const router = useRouter();
-  const [balances, setBalances] = useState<BalanceEntry[]>([]);
-  const [pnlByAsset, setPnlByAsset] = useState<Map<string, TokenPnL>>(
-    () => new Map()
-  );
-  const [loading, setLoading] = useState(true);
-  const [showUnderFive, setShowUnderFive] = useState(false);
-  const [hidePnl, setHidePnl] = useState(false);
-
-  const fetchBalances = useCallback(async () => {
-    try {
-      const [balRes, pnlRes] = await Promise.all([
-        fetch(`/api/wallet-balances?address=${encodeURIComponent(address)}`),
-        fetch(`/api/wallet-pnl?address=${encodeURIComponent(address)}`),
-      ]);
-      if (balRes.ok) {
-        const data = await balRes.json();
-        if (Array.isArray(data.balances)) {
-          setBalances(data.balances);
-          markWalletBalancesFetched();
-        }
-      }
-      if (pnlRes.ok) {
-        const data = await pnlRes.json();
-        const map = new Map<string, TokenPnL>();
-        if (Array.isArray(data.tokens)) {
-          for (const t of data.tokens as TokenPnL[]) {
-            map.set(t.assetId.toLowerCase(), t);
-          }
-        }
-        setPnlByAsset(map);
-      }
-    } catch {
-      /* ignore */
-    } finally {
-      setLoading(false);
-    }
-  }, [address]);
-
-  useEffect(() => {
-    fetchBalances();
-  }, [fetchBalances]);
-
-  // Collect asset IDs for price/image enrichment
-  const assetIds = balances.map((b) => b.assetId);
-  const images = useTokenImages(assetIds);
-
-  // Enrich with price data, compute totals, assign colors & percentages.
-  // IMPORTANT: only trust prices from /api/wallet-balances. token-images Nest
-  // prices can be wildly wrong (`null ?? badPrice` used to inflate totals).
-  const { enriched, totalValue, totalLocked, largestHolding, nativeBalance } =
-    useMemo(() => {
-      const withPrice = balances.map((b) => {
-        const info = images[b.assetId];
-        const priceUsd =
-          typeof b.priceUsd === "number" && b.priceUsd > 0 ? b.priceUsd : null;
-        const valueUsd =
-          typeof b.valueUsd === "number" && b.valueUsd > 0
-            ? b.valueUsd
-            : priceUsd != null && b.balance > 0
-              ? priceUsd * b.balance
-              : null;
-        const img = b.image ?? info?.image ?? null;
-        return { ...b, priceUsd, valueUsd, img, pct: 0, color: "" };
-      });
-
-      // Sort by value descending (tokens with value first, then by balance)
-      withPrice.sort((a, b) => {
-        if ((b.valueUsd ?? 0) !== (a.valueUsd ?? 0))
-          return (b.valueUsd ?? 0) - (a.valueUsd ?? 0);
-        return b.balance - a.balance;
-      });
-
-      const total = withPrice.reduce((sum, b) => sum + (b.valueUsd ?? 0), 0);
-      const locked = withPrice.reduce((sum, b) => sum + b.locked, 0);
-
-      // Assign colors and percentages
-      const result: EnrichedBalance[] = withPrice.map((b, i) => ({
-        ...b,
-        pct: total > 0 && b.valueUsd ? (b.valueUsd / total) * 100 : 0,
-        color: CHART_COLORS[i % CHART_COLORS.length],
-      }));
-
-      const largest = result.length > 0 ? result[0] : null;
-      const native = result.find(
-        (b) =>
-          b.assetId === "native" ||
-          b.symbol.toUpperCase() === nativeSymbol.toUpperCase()
-      );
-
-      return {
-        enriched: result,
-        totalValue: total,
-        totalLocked: locked,
-        largestHolding: largest,
-        nativeBalance: native,
-      };
-    }, [balances, images]);
-
-  // Compact allocation: top slices + Other (rest kept proportional)
-  const chartSegments = useMemo(() => {
-    const valued = enriched.filter((b) => b.pct > 0 && (b.valueUsd ?? 0) > 0);
-    const top = valued.slice(0, 5);
-    const rest = valued.slice(5);
-    const restPct = rest.reduce((s, b) => s + b.pct, 0);
-    const restValue = rest.reduce((s, b) => s + (b.valueUsd ?? 0), 0);
-    const segs = top.map((b) => ({
-      pct: b.pct,
-      color: b.color,
-      label: b.symbol,
-      valueUsd: b.valueUsd ?? 0,
-    }));
-    if (restPct > 0.05) {
-      segs.push({
-        pct: restPct,
-        color: "hsl(var(--muted-foreground))",
-        label: "Other",
-        valueUsd: restValue,
-      });
-    }
-    return segs;
-  }, [enriched]);
-
-  const visibleHoldings = useMemo(() => {
-    const rows = showUnderFive
-      ? enriched
-      : enriched.filter((b) => b.valueUsd != null && b.valueUsd >= DUST_USD);
-
-    return rows.map((b) => {
-      const pnl = pnlByAsset.get(b.assetId.toLowerCase());
-      let totalPnl: number | null = null;
-      let pnlPct: number | null = null;
-      if (
-        pnl &&
-        pnl.avgCostPerToken > 0 &&
-        b.valueUsd != null &&
-        b.priceUsd != null &&
-        b.priceUsd > 0
-      ) {
-        const bookQty = Math.max(0, pnl.totalBoughtQty - pnl.totalSoldQty);
-        // Only mark the costed inventory — unknown excess (wallet funding)
-        // is excluded so we don't invent free PnL.
-        const costedQty = Math.min(b.balance, bookQty);
-        if (costedQty > 0) {
-          const costBasis = costedQty * pnl.avgCostPerToken;
-          const mark = costedQty * b.priceUsd;
-          const unrealized = mark - costBasis;
-          totalPnl = pnl.realizedPnl + unrealized;
-          if (costBasis > 0) {
-            pnlPct = (unrealized / costBasis) * 100;
-          } else if (pnl.totalBoughtUsd > 0) {
-            pnlPct = (totalPnl / pnl.totalBoughtUsd) * 100;
-          }
-        } else if (Math.abs(pnl.realizedPnl) > 1e-9) {
-          totalPnl = pnl.realizedPnl;
-        }
-      } else if (pnl && Math.abs(pnl.realizedPnl) > 1e-9) {
-        totalPnl = pnl.realizedPnl;
-      }
-      return { ...b, pnl, totalPnl, pnlPct };
-    });
-  }, [enriched, showUnderFive, pnlByAsset]);
-
-  const underFiveCount = useMemo(
-    () =>
-      enriched.filter((b) => b.valueUsd == null || b.valueUsd < DUST_USD)
-        .length,
-    [enriched]
-  );
-
-  if (loading) {
-    /* Geometry-matched .skeleton blocks (no pulse, no shimmer, no spinner
-       panels); numeric slots render em-dashes once real chrome mounts. */
-    return (
-      <div className="mt-6 space-y-4">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          {[...Array(4)].map((_, i) => (
-            <div key={i} className="skeleton h-[76px] rounded-lg" />
-          ))}
-        </div>
-        <div className="skeleton h-64 rounded-lg" />
-      </div>
-    );
-  }
-
-  if (balances.length === 0) {
-    return (
-      <div className="mt-6 rounded-lg border border-border bg-card/72 p-8 text-center">
-        <WalletSvg className="h-8 w-8 text-muted-foreground/20 mx-auto mb-3" />
-        <p className="text-sm text-muted-foreground/70">No token balances found</p>
-        <p className="mt-1 text-[10px] text-muted-foreground/40">
-          This wallet has no token holdings on Robinhood Chain.
-        </p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="mt-5 space-y-4">
-      {/* Stat cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-        <StatCard
-          label="Nestfolio Value"
-          value={totalValue > 0 ? formatUsdCompactMicro(totalValue) : "—"}
-          accent
-        />
-        <StatCard label="Tokens Held" value={String(balances.length)} />
-        <StatCard
-          label="Largest Position"
-          value={largestHolding ? largestHolding.symbol : "—"}
-          sub={
-            largestHolding?.valueUsd
-              ? `${formatUsdCompactMicro(largestHolding.valueUsd)} · ${largestHolding.pct.toFixed(1)}%`
-              : undefined
-          }
-        />
-        <StatCard
-          label={`${nativeSymbol} Balance`}
-          value={nativeBalance ? formatSignedAmount(nativeBalance.balance) : "0"}
-          sub={
-            nativeBalance?.valueUsd
-              ? formatUsdCompactMicro(nativeBalance.valueUsd)
-              : undefined
-          }
-        />
-      </div>
-
-      {/* Allocation */}
-      {totalValue > 0 && chartSegments.length > 0 && (
-        <div className="rounded-lg border border-border bg-card/72 px-4 py-4 sm:px-5">
-          <h2 className="terminal-title mb-3 block">Allocation</h2>
-          <div className="flex flex-col sm:flex-row sm:items-center gap-5 sm:gap-8">
-            <div className="flex justify-center sm:justify-start shrink-0">
-              <DonutChart
-                segments={chartSegments}
-                totalLabel={formatUsdCompactMicro(totalValue)}
-                size={132}
-              />
-            </div>
-            <div className="min-w-0 flex-1 space-y-2">
-              {chartSegments.map((seg) => (
-                <div key={seg.label} className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 items-center">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="h-2 w-2 rounded-full shrink-0"
-                      style={{ backgroundColor: seg.color }}
-                    />
-                    <span className="text-[12px] font-medium text-foreground/90 truncate">
-                      {seg.label}
-                    </span>
-                    <span className="num text-[11px] text-muted-foreground/60 shrink-0">
-                      {formatUsdCompactMicro(seg.valueUsd)}
-                    </span>
-                  </div>
-                  <span className="num text-[11px] font-semibold text-foreground/80 text-right w-12">
-                    {seg.pct.toFixed(1)}%
-                  </span>
-                  <div className="col-span-2 h-1 rounded-full bg-muted/40 overflow-hidden">
-                    <div
-                      className="h-full rounded-full transition-all duration-500"
-                      style={{
-                        width: `${Math.min(100, Math.max(seg.pct, 0))}%`,
-                        backgroundColor: seg.color,
-                        opacity: 0.85,
-                      }}
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Holdings + PnL (single table). Tables always sit on SOLID ground
-          (docs/AURORA.md → Shape & elevation, DECISION D1) — the one opaque
-          surface on this Desk route. */}
-      <div className="rounded-lg border border-border bg-card overflow-hidden">
-        <div className="px-4 py-3 border-b border-border/60 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <h2 className="terminal-title">Holdings</h2>
-            <span className="num text-[10px] text-muted-foreground/60">
-              {visibleHoldings.length}
-              {!showUnderFive && underFiveCount > 0
-                ? ` of ${enriched.length}`
-                : ""}
-            </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            {totalLocked > 0 && (
-              <span className="num text-[10px] text-gold/70">
-                {formatSignedAmount(totalLocked)} tokens locked
-              </span>
-            )}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={hidePnl}
-              onClick={() => setHidePnl((v) => !v)}
-              className="flex items-center gap-2 cursor-pointer select-none group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded"
-            >
-              <span
-                className={`relative h-4 w-7 shrink-0 rounded-full transition-colors ${
-                  hidePnl
-                    ? "bg-primary"
-                    : "bg-muted group-hover:bg-muted/80"
-                }`}
-              >
-                <span
-                  className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full transition-transform ${
-                    hidePnl ? "translate-x-3 bg-primary-foreground" : "translate-x-0 bg-foreground/80"
-                  }`}
-                />
-              </span>
-              <span className="text-[10px] text-muted-foreground/55 group-hover:text-muted-foreground/75 transition-colors">
-                Hide PnL calculations
-              </span>
-            </button>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={showUnderFive}
-              onClick={() => setShowUnderFive((v) => !v)}
-              className="flex items-center gap-2 cursor-pointer select-none group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded"
-            >
-              <span
-                className={`relative h-4 w-7 shrink-0 rounded-full transition-colors ${
-                  showUnderFive
-                    ? "bg-primary"
-                    : "bg-muted group-hover:bg-muted/80"
-                }`}
-              >
-                <span
-                  className={`absolute top-0.5 left-0.5 h-3 w-3 rounded-full transition-transform ${
-                    showUnderFive ? "translate-x-3 bg-primary-foreground" : "translate-x-0 bg-foreground/80"
-                  }`}
-                />
-              </span>
-              <span className="text-[10px] text-muted-foreground/55 group-hover:text-muted-foreground/75 transition-colors">
-                Show tokens under ${DUST_USD}
-                {underFiveCount > 0 && !showUnderFive ? (
-                  <span className="text-muted-foreground/35">
-                    {" "}
-                    ({underFiveCount})
-                  </span>
-                ) : null}
-              </span>
-            </button>
-          </div>
-        </div>
-        {!hidePnl && (
-          <p className="px-4 py-2 text-[10px] text-gold border-b border-border/60 bg-gold/[0.05]">
-            PnL calculations are in beta and may not be fully accurate.
-          </p>
-        )}
-        {/* Wave-1 table organism (.screener-table): sticky solid-card thead,
-            .terminal-title headers, var(--table-fs) cells, var(--row-h) rows,
-            hover = bg-primary/[0.06] + the machined inset heat edge. */}
-        <table className="screener-table w-full text-[length:var(--table-fs)]">
-          <thead>
-            <tr>
-              <th className="terminal-title h-8 px-4 text-left align-middle font-medium whitespace-nowrap">
-                Token
-              </th>
-              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
-                Balance
-              </th>
-              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap hidden sm:table-cell">
-                Price
-              </th>
-              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
-                Value
-              </th>
-              {!hidePnl && (
-                <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap">
-                  PnL
-                </th>
-              )}
-              <th className="terminal-title h-8 px-4 text-right align-middle font-medium whitespace-nowrap w-14 hidden md:table-cell">
-                %
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleHoldings.map((b) => {
-              const chartHref = holdingChartHref(b.assetId);
-              return (
-              <tr
-                key={b.assetId}
-                role={chartHref ? "link" : undefined}
-                tabIndex={chartHref ? 0 : undefined}
-                title={chartHref ? `Open ${b.symbol} chart` : undefined}
-                onClick={() => {
-                  if (chartHref) router.push(chartHref);
-                }}
-                onKeyDown={(e) => {
-                  if (!chartHref) return;
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    router.push(chartHref);
-                  }
-                }}
-                className={
-                  chartHref
-                    ? "h-[var(--row-h)] cursor-pointer group focus-visible:outline-none"
-                    : "h-[var(--row-h)]"
-                }
-              >
-                <td className="px-4 py-1">
-                  <div className="flex items-center gap-2">
-                    <div className="relative shrink-0">
-                      {b.img ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={b.img}
-                          alt={b.symbol}
-                          width={24}
-                          height={24}
-                          className="rounded-full"
-                        />
-                      ) : (
-                        <span
-                          className="inline-flex items-center justify-center rounded-full font-bold text-[9px]"
-                          style={{
-                            width: 24,
-                            height: 24,
-                            backgroundColor: `hsl(${(b.symbol.charCodeAt(0) * 17) % 360} 25% 18%)`,
-                            color: `hsl(${(b.symbol.charCodeAt(0) * 17) % 360} 40% 65%)`,
-                          }}
-                        >
-                          {b.symbol.slice(0, 2)}
-                        </span>
-                      )}
-                      <span
-                        className="absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-card"
-                        style={{ backgroundColor: b.color }}
-                      />
-                    </div>
-                    <div className="min-w-0">
-                      <span className="pair-label font-semibold text-foreground text-[11px] transition-colors">
-                        {b.symbol}
-                      </span>
-                      {!hidePnl && b.pnl && b.pnl.tradeCount > 0 && (
-                        <div className="num text-[9px] text-muted-foreground/50">
-                          {b.pnl.tradeCount} trade
-                          {b.pnl.tradeCount !== 1 ? "s" : ""}
-                          {b.pnl.avgCostPerToken > 0
-                            ? ` · avg ${formatUsdCompactMicro(b.pnl.avgCostPerToken)}`
-                            : ""}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </td>
-                <td className="num px-4 py-1 text-right text-foreground/80">
-                  <div>{formatSignedAmount(b.balance)}</div>
-                  {b.locked > 0 && (
-                    <div
-                      className="text-[9px] text-gold/70"
-                      title="Locked in active swaps or holds"
-                    >
-                      {formatSignedAmount(b.locked)} locked
-                    </div>
-                  )}
-                </td>
-                <td className="num px-4 py-1 text-right text-muted-foreground hidden sm:table-cell">
-                  {b.priceUsd != null && b.priceUsd > 0
-                    ? formatUsdCompactMicro(b.priceUsd)
-                    : "—"}
-                </td>
-                <td className="num px-4 py-1 text-right font-medium text-foreground">
-                  {b.valueUsd != null && b.valueUsd > 0
-                    ? formatUsdCompactMicro(b.valueUsd)
-                    : "—"}
-                </td>
-                {!hidePnl && (
-                  <td className="px-4 py-1 text-right">
-                    {b.totalPnl != null &&
-                    (b.totalPnl !== 0 || (b.pnl && b.pnl.tradeCount > 0)) ? (
-                      <div>
-                        <PnlBadge
-                          value={b.totalPnl}
-                          className="num text-[11px] font-semibold"
-                        />
-                        {b.pnlPct != null && Number.isFinite(b.pnlPct) && (
-                          <div className="mt-0.5 flex justify-end">
-                            <PnlPctBadge pct={b.pnlPct} />
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <span className="num text-muted-foreground/40">—</span>
-                    )}
-                  </td>
-                )}
-                <td className="num px-4 py-1 text-right text-muted-foreground/60 w-14 hidden md:table-cell">
-                  {b.pct > 0 ? `${b.pct.toFixed(1)}%` : "—"}
-                </td>
-              </tr>
-              );
-            })}
-            {visibleHoldings.length === 0 && (
-              <tr>
-                <td
-                  colSpan={hidePnl ? 5 : 6}
-                  className="px-4 py-8 text-center text-[11px] text-muted-foreground/50"
-                >
-                  {underFiveCount > 0 ? (
-                    <>
-                      All holdings are under ${DUST_USD}.{" "}
-                      <button
-                        type="button"
-                        onClick={() => setShowUnderFive(true)}
-                        className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded"
-                      >
-                        Show them
-                      </button>
-                    </>
-                  ) : (
-                    "No holdings to display"
-                  )}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="mt-4">
-        <RecentActivity address={address} />
-      </div>
-      <div className="mt-4">
-        <DexSwapsSection address={address} />
       </div>
     </div>
   );
@@ -1473,38 +656,6 @@ function DexSwapsSection({ address }: { address: string }) {
   );
 }
 
-/* --- Stat card component --- */
-
-function StatCard({
-  label,
-  value,
-  sub,
-  accent,
-}: {
-  label: string;
-  value: string;
-  sub?: string;
-  accent?: boolean;
-}) {
-  return (
-    <div className="rounded-lg border border-border bg-card/72 p-4">
-      <p className="terminal-title mb-1">{label}</p>
-      <p
-        className={`num text-lg font-bold leading-tight ${
-          accent ? "text-primary" : "text-foreground"
-        }`}
-      >
-        {value}
-      </p>
-      {sub && (
-        <p className="num text-[10px] text-muted-foreground/60 mt-0.5">
-          {sub}
-        </p>
-      )}
-    </div>
-  );
-}
-
 /* ===============================================================
    Nestfolio feature cards (disconnected hero) — every one of these is
    free: the premium subscription was retired 2026-08-26 (owner ruling,
@@ -1584,6 +735,120 @@ function WalletButton({
 }
 
 /* ===============================================================
+   The connected dashboard — the layout is the approved Nestfolio rehaul:
+   numbers strip → value chart + treemap hero → pulse + movers →
+   positions table (trader_pnl truth) → collections held → activity,
+   with Nest Tier and the Social pointer demoted to the bottom.
+   =============================================================== */
+
+function NestfolioDashboard({ address }: { address: string }) {
+  const data = useNestfolio(address);
+  const tiles = useMemo(
+    () => buildTreemapTiles(data.positions, data.nfts, data.ethUsd),
+    [data.positions, data.nfts, data.ethUsd],
+  );
+
+  if (data.loading) {
+    /* Geometry-matched .skeleton blocks — no pulse, no shimmer, no spinner
+       panels (house skeleton). */
+    return (
+      <div className="mt-4 space-y-4">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+          {Array.from({ length: 5 }).map((_, i) => (
+            <div key={i} className="skeleton h-[64px] rounded-lg" />
+          ))}
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="skeleton h-[280px] rounded-lg" />
+          <div className="skeleton h-[280px] rounded-lg" />
+        </div>
+        <div className="skeleton h-64 rounded-lg" />
+      </div>
+    );
+  }
+
+  if (data.balancesCount === 0 && data.positions.length === 0) {
+    return (
+      <div className="mt-4 rounded-lg border border-border bg-card/72 p-8 text-center">
+        <WalletSvg className="h-8 w-8 text-muted-foreground/20 mx-auto mb-3" />
+        <p className="text-sm text-muted-foreground/70">No token balances found</p>
+        <p className="mt-1 text-[10px] text-muted-foreground/40">
+          This wallet has no holdings on Robinhood Chain yet.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-4 space-y-4">
+      {/* -- Headline numbers -- */}
+      <NumbersStrip strip={data.strip} />
+
+      {/* -- Value chart + treemap hero -- */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        <PortfolioValueChart
+          valueHistory={data.valueHistory}
+          liveValue={data.strip.tokensValueUsd ?? 0}
+        />
+        <div>
+          <PortfolioTreemap tiles={tiles} height={280} />
+          <p className="mt-1.5 text-[10px] text-muted-foreground/45">
+            Tile area ∝ value · fill deepens with the 24h move · NFT tiles are est. floor × held
+          </p>
+        </div>
+      </div>
+
+      {/* -- Pulse + movers -- */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        <div className="rounded-lg border border-border bg-card/72 px-4 py-4">
+          <h2 className="terminal-title mb-3 block">Pulse check</h2>
+          <PulseDonut pulse={data.pulse} />
+        </div>
+        <div className="rounded-lg border border-border bg-card/72 px-4 py-3">
+          <h2 className="terminal-title mb-1 block">Highest movers · 24h</h2>
+          <MoversList movers={data.movers} />
+        </div>
+      </div>
+
+      {/* -- Positions on leaderboard-grade numbers -- */}
+      <PositionsTable
+        address={address}
+        positions={data.positions}
+        breakdownByToken={data.breakdownByToken}
+      />
+
+      {/* -- NFT collections held -- */}
+      <CollectionsHeldTable nfts={data.nfts} ethUsd={data.ethUsd} />
+
+      {/* -- Activity -- */}
+      <RecentActivity address={address} />
+      <DexSwapsSection address={address} />
+
+      {/* -- Nest Tier + Social pointer (kept, demoted — owner ruling) -- */}
+      <div>
+        <h2 className="terminal-title mb-3 block">Nest Tier</h2>
+        <NestTierWidget />
+      </div>
+      <div>
+        <h2 className="terminal-title mb-3 block">Guild &amp; Friends</h2>
+        <div className="rounded-lg border border-border bg-card/72 p-4 flex items-center justify-between gap-3">
+          <p className="text-[11px] text-muted-foreground">
+            Friends &amp; guilds moved to{" "}
+            <span className="font-semibold text-foreground">Social</span>.
+          </p>
+          <Link
+            href="/social"
+            className="inline-flex h-8 shrink-0 items-center rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
+          >
+            Open Social
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ===============================================================
    Main Component
    =============================================================== */
 
@@ -1616,11 +881,11 @@ export default function WalletClient() {
         {/* Nestfolio is a DESK surface — panels stay translucent; only the
             Holdings table below sits on solid card. */}
         <PageHeader>
-          {/* Data-age tick off this page's own /api/wallet-balances stamp —
-              one-shot fetch, so the tick honestly counts up from page load
-              (trust chrome: the counting tick IS the liveness proof). */}
+          {/* Data-age tick off the dashboard's own balances stamp (the
+              DefiClient pattern: the stamp lives at the fetch site, so the
+              tick can never claim freshness the page didn't earn). */}
           <WidgetDataAge
-            getLastUpdated={getWalletBalancesLastFetch}
+            getLastUpdated={getNestfolioLastFetch}
             budgetMs={BALANCES_BUDGET_MS}
             label="balances feed"
           />
@@ -1679,36 +944,8 @@ export default function WalletClient() {
           />
         </div>
 
-        {/* -- Portfolio Value Chart (full width) -- */}
-        <PortfolioChartStandalone address={address} />
-
-        {/* -- Nest Tier (fees & rewards from $NEST holdings) -- */}
-        <div className="mt-4">
-          <h2 className="terminal-title mb-3 block">Nest Tier</h2>
-          <NestTierWidget />
-        </div>
-
-        {/* -- Guild & Friends pointer — the management UI moved to /social,
-              but a card stays in the old spot so users aren't stranded. -- */}
-        <div className="mt-4">
-          <h2 className="terminal-title mb-3 block">Guild & Friends</h2>
-          <div className="rounded-lg border border-border bg-card/72 p-4 flex items-center justify-between gap-3">
-            <p className="text-[11px] text-muted-foreground">
-              Friends &amp; guilds moved to{" "}
-              <span className="font-semibold text-foreground">Social</span>.
-            </p>
-            <Link
-              href="/social"
-              className="inline-flex h-8 shrink-0 items-center rounded border border-btn/50 bg-transparent px-3 text-[12px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:translate-y-px"
-            >
-              Open Social
-            </Link>
-          </div>
-        </div>
-
-        {/* -- Portfolio (stats + chart + table + activity) -- */}
-        <PortfolioSection address={address} />
-
+        {/* -- The dashboard -- */}
+        <NestfolioDashboard address={address} />
       </div>
     );
   }
