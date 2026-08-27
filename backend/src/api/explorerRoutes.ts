@@ -303,6 +303,23 @@ export function createExplorerRouter(
   }));
 
   // Normalized sales tape, cursor-paged by the composite "block:log:fill".
+  // Gallery page: id-ordered tokens with images + latest sale, offset-paged.
+  r.get("/nft/collections/:address/tokens", wrap(async (req, res) => {
+    const a = String(req.params.address || "").toLowerCase();
+    if (!ADDRESS_RE.test(a)) return res.status(400).json({ error: "invalid address" });
+    const offsetRaw = Number.parseInt(String(req.query.offset ?? "0"), 10);
+    const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.min(offsetRaw, 100_000) : 0;
+    res.json(await service.nftMarketTokens(a, limitOf(req, 30, 120), offset));
+  }));
+
+  // Hero ranking: tokens by highest sale ever (honest stand-in for rarity
+  // until trait metadata exists — see nftMarketTopSales).
+  r.get("/nft/collections/:address/top-sales", wrap(async (req, res) => {
+    const a = String(req.params.address || "").toLowerCase();
+    if (!ADDRESS_RE.test(a)) return res.status(400).json({ error: "invalid address" });
+    res.json(await service.nftMarketTopSales(a, limitOf(req, 15, 30)));
+  }));
+
   r.get("/nft/collections/:address/tape", wrap(async (req, res) => {
     const a = requireAddress(req, res);
     if (!a) return;

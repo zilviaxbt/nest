@@ -411,6 +411,32 @@ export interface INftMarketRepository {
   setCollectionCoverIfEmpty(contract: string, url: string): Promise<void>;
   /** Display images for a page of tokens in one read, keyed by tokenId. */
   imagesFor(contract: string, tokenIds: string[]): Promise<Map<string, string>>;
+
+  /**
+   * A collection's tokens for the gallery, id-ordered (numeric-aware via
+   * length-then-value on the TEXT ids), offset-paged with the total so the
+   * UI can page honestly. Each row carries its latest sale price when one
+   * exists (idx_nft_sales_token_ts makes the correlated read cheap).
+   */
+  tokensPage(
+    contract: string,
+    limit: number,
+    offset: number,
+  ): Promise<{
+    items: Array<{ tokenId: string; imageUrl: string | null; owner: string; lastPriceNative: number | null }>;
+    total: number;
+  }>;
+
+  /**
+   * The collection's tokens ranked by their highest sale ever — the closest
+   * honest stand-in for rarity until trait metadata is ingested (2026-08-26:
+   * nft_tokens.metadata is empty everywhere, so trait-frequency rarity cannot
+   * be computed yet).
+   */
+  topSaleTokens(
+    contract: string,
+    limit: number,
+  ): Promise<Array<{ tokenId: string; topPriceNative: number; saleCount: number; lastTs: number }>>;
   /** All stored windows for one contract (detail endpoint). */
   statsForContract(contract: string): Promise<NftCollectionWindowStats[]>;
   /**

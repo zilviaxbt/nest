@@ -25,6 +25,7 @@ import {
   washReasonExplanation,
   WASH_SCORE_THRESHOLD,
 } from "@/lib/nft/leaderboard";
+import { TokenGallery, TopSalesFan } from "@/app/nft/[contract]/CollectionGallery";
 import {
   displayImageUrl,
   parseTapePage,
@@ -259,8 +260,13 @@ export function CollectionClient({
         </section>
       )}
 
+      {/* ── The art surfaces (owner ruling 2026-08-26): top-sales fan +
+          paged token gallery. Both self-hide if their endpoint is absent. ── */}
+      <TopSalesFan contract={contract} />
+      <TokenGallery contract={contract} />
+
       {/* ── Sales tape — every row has a receipt ── */}
-      <section className="space-y-1.5">
+      <section id="sales-tape" className="space-y-1.5">
         <div className="flex items-baseline justify-between">
           <p className="font-mono text-[9px] font-semibold uppercase tracking-[0.1em] text-muted-foreground/60">
             Sales tape · newest first

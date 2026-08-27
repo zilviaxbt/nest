@@ -671,6 +671,79 @@ export class NftMarketRepository {
     return out;
   }
 
+  /** Sqlite mirror of the Pg gallery page — rollback-path parity only. */
+  public tokensPage(
+    contract: string,
+    limit: number,
+    offset: number,
+  ): {
+    items: Array<{ tokenId: string; imageUrl: string | null; owner: string; lastPriceNative: number | null }>;
+    total: number;
+  } {
+    const a = contract.toLowerCase();
+    const rows = this.db
+      .prepare(
+        `SELECT t.token_id, t.image_url, t.owner,
+                (SELECT s.price_native FROM nft_sales s
+                  WHERE s.contract = t.contract AND s.token_id = t.token_id
+                    AND s.kind = 'sale' AND s.price_native IS NOT NULL
+                  ORDER BY s.ts DESC LIMIT 1) AS last_price
+           FROM nft_tokens t
+          WHERE t.contract = ?
+          ORDER BY length(t.token_id), t.token_id
+          LIMIT ? OFFSET ?`,
+      )
+      .all(a, limit, offset) as Array<{
+      token_id: string;
+      image_url: string | null;
+      owner: string;
+      last_price: number | null;
+    }>;
+    const total = (
+      this.db.prepare(`SELECT COUNT(*) AS n FROM nft_tokens WHERE contract = ?`).get(a) as
+        | { n: number }
+        | undefined
+    )?.n;
+    return {
+      items: rows.map((r) => ({
+        tokenId: r.token_id,
+        imageUrl: r.image_url,
+        owner: r.owner,
+        lastPriceNative: r.last_price,
+      })),
+      total: total ?? 0,
+    };
+  }
+
+  /** Sqlite mirror of the Pg top-sales ranking — rollback-path parity only. */
+  public topSaleTokens(
+    contract: string,
+    limit: number,
+  ): Array<{ tokenId: string; topPriceNative: number; saleCount: number; lastTs: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT token_id, MAX(price_native) AS top_price,
+                COUNT(*) AS sale_count, MAX(ts) AS last_ts
+           FROM nft_sales
+          WHERE contract = ? AND kind = 'sale' AND price_native IS NOT NULL
+          GROUP BY token_id
+          ORDER BY top_price DESC
+          LIMIT ?`,
+      )
+      .all(contract.toLowerCase(), limit) as Array<{
+      token_id: string;
+      top_price: number;
+      sale_count: number;
+      last_ts: number;
+    }>;
+    return rows.map((r) => ({
+      tokenId: r.token_id,
+      topPriceNative: Number(r.top_price),
+      saleCount: Number(r.sale_count),
+      lastTs: Number(r.last_ts),
+    }));
+  }
+
   public statsForContract(contract: string): NftCollectionWindowStats[] {
     return (
       this.statsForContractStmt.all({ contract: contract.toLowerCase() }) as StatsRow[]
