@@ -45,6 +45,7 @@ function toRow(r: PnlDbRow): TraderPnlRow {
  * state; see ITraderPnlRepository). Mirrors PgTraderPnlRepository semantics.
  */
 export class TraderPnlRepository {
+  private readonly db: SqliteDatabase;
   private readonly getStmt: Statement;
   private readonly upsertStmt: Statement;
   private readonly byTraderStmt: Statement;
@@ -61,6 +62,8 @@ export class TraderPnlRepository {
   }) => number;
 
   constructor(db: SqliteDatabase) {
+    // Kept for the rare query built at call time (openPositionsByTrader).
+    this.db = db;
     this.getStmt = db.prepare(`SELECT * FROM trader_pnl WHERE trader = ? AND token = ?`);
     this.upsertStmt = db.prepare(`
       INSERT INTO trader_pnl
@@ -158,6 +161,18 @@ export class TraderPnlRepository {
   public byTrader(trader: string, limit: number): TraderPnlRow[] {
     return (
       this.byTraderStmt.all(trader.toLowerCase(), Math.max(1, Math.min(500, limit))) as PnlDbRow[]
+    ).map(toRow);
+  }
+
+  /** Sqlite mirror of the Pg open-positions read — rollback-path parity only. */
+  public openPositionsByTrader(trader: string, limit: number): TraderPnlRow[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM trader_pnl WHERE trader = ? AND position_qty > 0
+            ORDER BY bought_usd DESC LIMIT ?`,
+        )
+        .all(trader.toLowerCase(), Math.max(1, Math.min(500, limit))) as PnlDbRow[]
     ).map(toRow);
   }
 

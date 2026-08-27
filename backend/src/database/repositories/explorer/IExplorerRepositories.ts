@@ -226,6 +226,16 @@ export interface INftRepository {
   /** A wallet's tokens, newest-acquired first (paged by limit/offset). */
   tokensByOwner(owner: string, limit: number, offset?: number): Promise<StoredNftToken[]>;
   countByOwner(owner: string): Promise<number>;
+  /**
+   * Per-collection held counts for one wallet, biggest holding first — 721
+   * ownership rows counted plus positive 1155 balances summed, dual-standard
+   * contracts merged into one row. ONE grouped read (both owner indexes), so
+   * the Nestfolio Collections Held table + treemap never page a gallery.
+   */
+  holdingsSummaryByOwner(
+    owner: string,
+    limit: number,
+  ): Promise<Array<{ contract: string; heldCount: number; lastTs: number }>>;
   getToken(contract: string, tokenId: string): Promise<StoredNftToken | undefined>;
   /** Cache lazily-resolved metadata (tokenURI + display image) on the token row. */
   setMetadata(
@@ -462,6 +472,17 @@ export interface INftMarketRepository {
    * missing/NULL floors map to null (a rule keeps its prior state).
    */
   floorsFor(contracts: string[]): Promise<Map<string, number | null>>;
+
+  /**
+   * floorsFor with the floor's provenance riding along — the Nestfolio
+   * Collections Held table shows the same source glyph as the /nft
+   * leaderboard, so an "est." value is never presented as a live floor.
+   * (Separate from floorsFor: the alerts SnapshotWatcher duck-types that
+   * exact Map<string, number|null> shape.)
+   */
+  floorDetailsFor(
+    contracts: string[],
+  ): Promise<Map<string, { floorNative: number | null; floorSource: "listing" | "last_sale" | null }>>;
 
   /**
    * The newest sales across EVERY collection — the /nft page's live feed.

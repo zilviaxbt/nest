@@ -609,6 +609,13 @@ export interface ITraderPnlRepository {
   /** Per-trader breakdown, biggest absolute realized PnL first. */
   byTrader(trader: string, limit: number): Promise<TraderPnlRow[]>;
   /**
+   * The trader's OPEN positions (position_qty > 0), biggest basis first —
+   * the unrealized-PnL pass prices exactly these (Nestfolio, 2026-08-27).
+   * Bounded: heavy traders hold hundreds of dust rows; the cap plus the
+   * basis ordering keeps the priced set the ones that matter.
+   */
+  openPositionsByTrader(trader: string, limit: number): Promise<TraderPnlRow[]>;
+  /**
    * Totals across ALL of a trader's tokens. Summing the `byTrader` page
    * instead would silently total only the tokens that fitted on it, and
    * disagree with the board row above — the drill-down exists to corroborate

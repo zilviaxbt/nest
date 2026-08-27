@@ -1023,6 +1023,35 @@ class PgNftRepository {
     );
     return rows.map(toNftToken);
   }
+  public async holdingsSummaryByOwner(
+    owner: string,
+    limit: number,
+  ): Promise<Array<{ contract: string; heldCount: number; lastTs: number }>> {
+    // Both legs ride their owner indexes; dual-standard contracts merge here
+    // (summed — matching nftCollection's accepted display skew).
+    const { rows } = await this.exec.query<{
+      contract: string;
+      held: number;
+      last_ts: number;
+    }>(
+      `SELECT contract, SUM(cnt)::float8 AS held, MAX(last_ts)::float8 AS last_ts FROM (
+         SELECT contract, COUNT(*)::numeric AS cnt, MAX(last_ts) AS last_ts
+           FROM nft_tokens WHERE owner = $1 GROUP BY contract
+         UNION ALL
+         SELECT contract, SUM(amount::numeric) AS cnt, MAX(last_ts) AS last_ts
+           FROM nft_1155_balances WHERE owner = $1 AND amount::numeric > 0 GROUP BY contract
+       ) u
+       GROUP BY contract
+       ORDER BY held DESC
+       LIMIT $2`,
+      [owner.toLowerCase(), Math.max(1, Math.min(200, limit))],
+    );
+    return rows.map((r) => ({
+      contract: r.contract,
+      heldCount: Number(r.held),
+      lastTs: Number(r.last_ts),
+    }));
+  }
   public async countByOwner(owner: string): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(
       `SELECT COUNT(*) AS c FROM nft_tokens WHERE owner=$1`,
@@ -2407,6 +2436,24 @@ class PgNftMarketRepository {
       [contracts.map((c) => c.toLowerCase())],
     );
     return new Map(rows.map((r) => [r.contract, r.floor_native]));
+  }
+
+  public async floorDetailsFor(
+    contracts: string[],
+  ): Promise<Map<string, { floorNative: number | null; floorSource: "listing" | "last_sale" | null }>> {
+    if (contracts.length === 0) return new Map();
+    const { rows } = await this.exec.query<{
+      contract: string;
+      floor_native: number | null;
+      floor_source: "listing" | "last_sale" | null;
+    }>(
+      `SELECT contract, floor_native, floor_source FROM nft_collection_stats
+        WHERE window_sec = 86400 AND contract = ANY($1::text[])`,
+      [contracts.map((c) => c.toLowerCase())],
+    );
+    return new Map(
+      rows.map((r) => [r.contract, { floorNative: r.floor_native, floorSource: r.floor_source }]),
+    );
   }
 
   public async recentSalesAcrossCollections(limit: number): Promise<

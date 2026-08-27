@@ -1923,6 +1923,15 @@ class PgTraderPnlRepository {
     );
     return rows.map(toTraderPnl);
   }
+  async openPositionsByTrader(trader: string, limit: number): Promise<TraderPnlRow[]> {
+    const { rows } = await this.exec.query<TraderPnlDbRow>(
+      `SELECT * FROM trader_pnl WHERE trader = $1 AND position_qty > 0
+       ORDER BY bought_usd DESC
+       LIMIT $2`,
+      [trader.toLowerCase(), Math.max(1, Math.min(500, limit))],
+    );
+    return rows.map(toTraderPnl);
+  }
 
   async totalsByTrader(trader: string): Promise<{
     realizedPnl: number;

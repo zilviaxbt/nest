@@ -461,3 +461,95 @@ describe("resolveNftUris", () => {
     });
   });
 });
+
+describe("ExplorerService.nftHoldingsSummary", () => {
+  const NFT2 = "0x6666666666666666666666666666666666666666";
+
+  it("rolls holdings up per collection with registry meta, floors, and est. value", async () => {
+    const { env, service } = await setup();
+    // WALLET_A: two 721s of NFT, plus a 5-unit 1155 balance of NFT2.
+    await env.explorer.nft.upsertTransfers([
+      transfer({ txHash: "0xa", tokenId: "1", blockNumber: 10, ts: 111 }),
+      transfer({ txHash: "0xb", tokenId: "2", blockNumber: 12, ts: 222 }),
+      transfer({ txHash: "0xc", tokenId: "3", to: WALLET_B, blockNumber: 13, ts: 333 }),
+    ]);
+    await env.explorer.nft.upsert1155Transfers([
+      transfer1155({ txHash: "0xd", contract: NFT2, tokenId: "9", amount: "5", blockNumber: 14, ts: 444 }),
+    ]);
+    // NFT has a registry row (name + cover) and a 24h floor; NFT2 has neither,
+    // so it falls back to on-chain name()/symbol() and an unknown floor.
+    await env.explorer.nftMarket.upsertCollection({
+      contract: NFT,
+      name: "Cash Cats",
+      symbol: "CASHCAT",
+      standard: "erc721",
+      holderCount: 2,
+      lifetimeSales: 10,
+      firstSaleTs: 100,
+      lastActivityTs: 500,
+      updatedTs: 500,
+      coverImage: null, // upsertCollection never writes covers…
+    });
+    // …the image job does, via the first-sane-image-wins setter.
+    await env.explorer.nftMarket.setCollectionCoverIfEmpty(NFT, "https://img/cover.png");
+    await env.explorer.nftMarket.upsertCollectionStats([
+      {
+        contract: NFT,
+        windowSec: 86_400,
+        saleCount: 3,
+        volumeNative: 2,
+        ammCount: 0,
+        ammVolumeNative: 0,
+        uniqueBuyers: 3,
+        uniqueSellers: 2,
+        medianNative: 0.6,
+        floorNative: 0.5,
+        floorSource: "last_sale",
+        holders: 2,
+        top10Share: null,
+        washScore: 0,
+        washReasons: "[]",
+        computedTs: 500,
+      },
+    ]);
+
+    const out = await service.nftHoldingsSummary(WALLET_A);
+    expect(out.holdings.map((h) => h.contract)).toEqual([NFT2, NFT]); // biggest holding first
+    const cats = out.holdings.find((h) => h.contract === NFT)!;
+    expect(cats.name).toBe("Cash Cats");
+    expect(cats.coverImage).toBe("https://img/cover.png");
+    expect(cats.heldCount).toBe(2);
+    expect(cats.floorNative).toBe(0.5);
+    expect(cats.floorSource).toBe("last_sale");
+    expect(cats.estValueNative).toBeCloseTo(1, 10); // 0.5 floor × 2 held
+
+    const other = out.holdings.find((h) => h.contract === NFT2)!;
+    expect(other.heldCount).toBe(5);
+    expect(other.name).toBe("Moon Punks"); // eth_call fallback, no registry row
+    expect(other.coverImage).toBeNull();
+    expect(other.floorNative).toBeNull();
+    expect(other.floorSource).toBeNull();
+    expect(other.estValueNative).toBeNull(); // unknown floor → no invented value
+  });
+
+  it("drops collections spent back to zero and serves empty when disabled", async () => {
+    const { env, service } = await setup();
+    await env.explorer.nft.upsert1155Transfers([
+      transfer1155({ txHash: "0xe", contract: NFT2, tokenId: "9", amount: "5", blockNumber: 14, ts: 444 }),
+      transfer1155({
+        txHash: "0xf",
+        contract: NFT2,
+        tokenId: "9",
+        from: WALLET_A,
+        to: WALLET_B,
+        amount: "5",
+        blockNumber: 15,
+        ts: 555,
+      }),
+    ]);
+    expect((await service.nftHoldingsSummary(WALLET_A)).holdings).toEqual([]);
+
+    const off = await setup({ nft: false });
+    expect(await off.service.nftHoldingsSummary(WALLET_A)).toEqual({ holdings: [] });
+  });
+});

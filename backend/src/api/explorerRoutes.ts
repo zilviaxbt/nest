@@ -157,6 +157,14 @@ export function createExplorerRouter(
     res.json(await service.addressNfts(a, limitOf(req, 24, 100), offset));
   }));
 
+  // Per-collection rollup (held counts + 24h floors) for the Nestfolio
+  // dashboard: { holdings: [...] }. Kill switch serves an empty list.
+  r.get("/addresses/:address/nft-holdings", wrap(async (req, res) => {
+    const a = requireAddress(req, res);
+    if (!a) return;
+    res.json(await service.nftHoldingsSummary(a));
+  }));
+
   r.get("/addresses/:address/graph", wrap(async (req, res) => {
     const a = requireAddress(req, res);
     if (!a) return;

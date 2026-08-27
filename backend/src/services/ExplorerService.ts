@@ -1044,6 +1044,58 @@ export class ExplorerService {
   }
 
   /**
+   * A wallet's NFT holdings rolled up per collection — held counts (721 rows
+   * counted + positive 1155 balances summed), the collection's registry
+   * name/cover, and the 24h floor WITH its provenance so "est. value"
+   * (floor × held) is labeled, never presented as a live quote. One grouped
+   * read + one batched floor read: the Nestfolio Collections Held table and
+   * treemap NFT tiles come from this single call.
+   */
+  public async nftHoldingsSummary(address: string): Promise<{
+    holdings: Array<{
+      contract: string;
+      name: string | null;
+      symbol: string | null;
+      coverImage: string | null;
+      heldCount: number;
+      lastTs: number;
+      floorNative: number | null;
+      floorSource: "listing" | "last_sale" | null;
+      /** floorNative × heldCount; null whenever the floor is unknown. */
+      estValueNative: number | null;
+    }>;
+  }> {
+    if (!this.nftEnabled) return { holdings: [] };
+    const a = address.toLowerCase();
+    const rows = await this.explorer.nft.holdingsSummaryByOwner(a, 60);
+    if (rows.length === 0) return { holdings: [] };
+    const floors = await this.explorer.nftMarket.floorDetailsFor(rows.map((r) => r.contract));
+    const holdings = await Promise.all(
+      rows.map(async (r) => {
+        // Registry row first (name + cover in one PK read); collections that
+        // never sold have no registry row — fall back to the cached
+        // name()/symbol() reads and go coverless rather than guessing.
+        const reg = await this.explorer.nftMarket.getCollection(r.contract);
+        const meta = reg ? null : await this.nftCollectionMeta(r.contract);
+        const floor = floors.get(r.contract);
+        const floorNative = floor?.floorNative ?? null;
+        return {
+          contract: r.contract,
+          name: reg?.name ?? meta?.name ?? null,
+          symbol: reg?.symbol ?? meta?.symbol ?? null,
+          coverImage: reg?.coverImage ?? null,
+          heldCount: r.heldCount,
+          lastTs: r.lastTs,
+          floorNative,
+          floorSource: floorNative !== null ? (floor?.floorSource ?? null) : null,
+          estValueNative: floorNative !== null ? floorNative * r.heldCount : null,
+        };
+      }),
+    );
+    return { holdings };
+  }
+
+  /**
    * Collection overview: counts from the index + name/symbol (cached reads).
    * Covers both standards; `standard` (additive field) reports which one the
    * contract indexes as — ERC-721 wins for the rare dual-standard contract,
