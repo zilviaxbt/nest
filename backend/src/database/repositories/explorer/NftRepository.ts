@@ -249,6 +249,7 @@ function toBalance1155(r: Balance1155Row): StoredNft1155Balance {
  * re-ingest and backfill re-runs over the same logs are safe.
  */
 export class NftRepository {
+  private readonly db: SqliteDatabase;
   private readonly insertTransferStmt: Statement;
   private readonly ownerUpsertStmt: Statement;
   private readonly byContractStmt: Statement;
@@ -284,6 +285,8 @@ export class NftRepository {
   private readonly upsert1155Tx: (rows: StoredNft1155Transfer[]) => Nft1155ApplyResult;
 
   constructor(db: SqliteDatabase) {
+    // Kept for the rare query built at call time (holdingsSummaryByOwner).
+    this.db = db;
     this.insertTransferStmt = db.prepare(`
       INSERT OR IGNORE INTO nft_transfers
         (tx_hash, log_index, block_number, ts, contract, token_id, from_addr, to_addr)
@@ -543,6 +546,29 @@ export class NftRepository {
 
   public countByOwner(owner: string): number {
     return (this.countByOwnerStmt.get({ owner: owner.toLowerCase() }) as { c: number }).c;
+  }
+
+  /** Sqlite mirror of the Pg per-collection holdings read — rollback parity. */
+  public holdingsSummaryByOwner(
+    owner: string,
+    limit: number,
+  ): Array<{ contract: string; heldCount: number; lastTs: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT contract, SUM(cnt) AS held, MAX(last_ts) AS last_ts FROM (
+           SELECT contract, COUNT(*) AS cnt, MAX(last_ts) AS last_ts
+             FROM nft_tokens WHERE owner = ? GROUP BY contract
+           UNION ALL
+           SELECT contract, SUM(CAST(amount AS REAL)) AS cnt, MAX(last_ts) AS last_ts
+             FROM nft_1155_balances WHERE owner = ? AND CAST(amount AS REAL) > 0 GROUP BY contract
+         ) GROUP BY contract ORDER BY held DESC LIMIT ?`,
+      )
+      .all(owner.toLowerCase(), owner.toLowerCase(), Math.max(1, Math.min(200, limit))) as Array<{
+      contract: string;
+      held: number;
+      last_ts: number;
+    }>;
+    return rows.map((r) => ({ contract: r.contract, heldCount: r.held, lastTs: r.last_ts }));
   }
 
   public getToken(contract: string, tokenId: string): StoredNftToken | undefined {

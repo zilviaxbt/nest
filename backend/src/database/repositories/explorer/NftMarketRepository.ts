@@ -789,6 +789,35 @@ export class NftMarketRepository {
     return out;
   }
 
+  /** Sqlite mirror of the Pg floor+source read — rollback-path parity only. */
+  public floorDetailsFor(
+    contracts: string[],
+  ): Map<string, { floorNative: number | null; floorSource: "listing" | "last_sale" | null }> {
+    const out = new Map<
+      string,
+      { floorNative: number | null; floorSource: "listing" | "last_sale" | null }
+    >();
+    if (contracts.length === 0) return out;
+    for (let i = 0; i < contracts.length; i += IN_CHUNK) {
+      const chunk = contracts.slice(i, i + IN_CHUNK).map((c) => c.toLowerCase());
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(
+          `SELECT contract, floor_native, floor_source FROM nft_collection_stats
+            WHERE window_sec = 86400 AND contract IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{
+        contract: string;
+        floor_native: number | null;
+        floor_source: "listing" | "last_sale" | null;
+      }>;
+      for (const r of rows) {
+        out.set(r.contract, { floorNative: r.floor_native, floorSource: r.floor_source });
+      }
+    }
+    return out;
+  }
+
   /** Sqlite mirror of the Pg live-sales feed — rollback-path parity only. */
   public recentSalesAcrossCollections(limit: number): Array<{
     txHash: string;

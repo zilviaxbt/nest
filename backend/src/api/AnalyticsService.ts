@@ -18,7 +18,15 @@ import {
   type LaunchpadStatus,
 } from "../launchpads/registry";
 import type { PriceService } from "../pricing";
-import type { Candle, DexConfig, LaunchConfig, Pair, Swap, Token } from "../types";
+import type {
+  Candle,
+  DexConfig,
+  LaunchConfig,
+  Pair,
+  Swap,
+  Token,
+  TraderPnlRow,
+} from "../types";
 import { rawToNumber } from "../utils";
 
 const DAY = 86400;
@@ -1642,6 +1650,16 @@ export class AnalyticsService {
       /** Lifetime span (unix s) — "trading here since …". */
       firstTs: number;
       lastTs: number;
+      /**
+       * Mark-to-market over the OPEN positions we can price: null when open
+       * positions exist but none are priceable, 0 when nothing is held.
+       * Partial coverage is disclosed by the two counts below, never hidden.
+       */
+      unrealizedPnl: number | null;
+      /** Open positions with both a live price and a seen cost basis. */
+      pricedPositions: number;
+      /** Open positions excluded from unrealizedPnl (no price or no basis). */
+      unpricedPositions: number;
     };
     tokens: Array<{
       token: string;
@@ -1655,21 +1673,74 @@ export class AnalyticsService {
       /** An out-of-order swap was refused here; the row understates. */
       stale: boolean;
       lastTs: number;
+      /** Tokens still held (clamped ≥0 by the PnL engine). */
+      positionQty: number;
+      /** Average cost over SEEN buys; null when no buy was ever priced. */
+      avgCostUsd: number | null;
+      /** Live price for held rows; null when unpriceable or nothing held. */
+      currentPriceUsd: number | null;
+      /**
+       * positionQty × (price − avgCost). null = held but unknowable (missing
+       * price or basis) — NEVER 0, which is reserved for closed positions.
+       */
+      unrealizedPnl: number | null;
     }>;
   }> {
     // Totals come from an aggregate over ALL of this trader's tokens, not from
     // summing the page below. The page is the biggest `limit` positions; a
     // heavy trader holds hundreds more, and totalling only what fitted made
     // the drill-down contradict the board row it is supposed to corroborate.
-    const [rows, totals] = await Promise.all([
+    const [rows, totals, open] = await Promise.all([
       this.repos.traderPnl.byTrader(trader.toLowerCase(), limit),
       this.repos.traderPnl.totalsByTrader(trader.toLowerCase()),
+      // Unrealized totals price the open book, not the page: the page is the
+      // biggest |realized| rows, which skews to CLOSED positions. Capped and
+      // basis-ordered so a dust-holding whale prices the rows that matter.
+      this.repos.traderPnl.openPositionsByTrader(trader.toLowerCase(), 200),
     ]);
+    // One price fetch per token across page + open book (they overlap).
+    const priceByToken = new Map<string, number | null>();
+    const priceOf = async (token: string): Promise<number | null> => {
+      const cached = priceByToken.get(token);
+      if (cached !== undefined) return cached;
+      const p = await this.price.tokenPriceUsd(token);
+      priceByToken.set(token, p);
+      return p;
+    };
+    const markToMarket = async (
+      r: TraderPnlRow,
+    ): Promise<{
+      avgCostUsd: number | null;
+      currentPriceUsd: number | null;
+      unrealizedPnl: number | null;
+    }> => {
+      const avgCostUsd = r.boughtQty > 0 && r.boughtUsd > 0 ? r.boughtUsd / r.boughtQty : null;
+      if (r.positionQty <= 0) {
+        // Closed: unrealized is genuinely zero, not unknown.
+        return { avgCostUsd, currentPriceUsd: null, unrealizedPnl: 0 };
+      }
+      const currentPriceUsd = await priceOf(r.token);
+      const unrealizedPnl =
+        currentPriceUsd !== null && avgCostUsd !== null
+          ? r.positionQty * (currentPriceUsd - avgCostUsd)
+          : null;
+      return { avgCostUsd, currentPriceUsd, unrealizedPnl };
+    };
+    let unrealizedSum = 0;
+    let pricedPositions = 0;
+    for (const r of open) {
+      const m = await markToMarket(r);
+      if (m.unrealizedPnl !== null) {
+        unrealizedSum += m.unrealizedPnl;
+        pricedPositions += 1;
+      }
+    }
+    const unrealizedPnl = open.length > 0 && pricedPositions === 0 ? null : unrealizedSum;
     // Rows ARE per token now, so the panel headed "By token" is literally one
     // row per token — no pool lookup, no grouping, nothing to reconcile.
     const tokens = [];
     for (const r of rows) {
-      const dto = await this.tokenDTO(r.token);
+      const [dto, m] = await Promise.all([this.tokenDTO(r.token), markToMarket(r)]);
       tokens.push({
         token: r.token,
         symbol: dto.symbol || "?",
@@ -1681,9 +1752,22 @@ export class AnalyticsService {
         pricedTradeCount: r.pricedTradeCount,
         stale: r.stale,
         lastTs: r.lastTs,
+        positionQty: r.positionQty,
+        avgCostUsd: m.avgCostUsd,
+        currentPriceUsd: m.currentPriceUsd,
+        unrealizedPnl: m.unrealizedPnl,
       });
     }
-    return { trader: trader.toLowerCase(), totals, tokens };
+    return {
+      trader: trader.toLowerCase(),
+      totals: {
+        ...totals,
+        unrealizedPnl,
+        pricedPositions,
+        unpricedPositions: open.length - pricedPositions,
+      },
+      tokens,
+    };
   }
 
   /**

@@ -152,6 +152,7 @@ export function createSqliteExplorerAdapter(
         sync.nft.transfersByContract(c, limit, before, beforeLog),
       tokensByOwner: async (o, limit, offset) => sync.nft.tokensByOwner(o, limit, offset),
       countByOwner: async (o) => sync.nft.countByOwner(o),
+      holdingsSummaryByOwner: async (o, limit) => sync.nft.holdingsSummaryByOwner(o, limit),
       getToken: async (c, id) => sync.nft.getToken(c, id),
       setMetadata: async (c, id, uri, img, ts) => {
         sync.nft.setMetadata(c, id, uri, img, ts);
@@ -220,6 +221,7 @@ export function createSqliteExplorerAdapter(
         sync.nftMarket.recentSalesAcrossCollections(limit),
       salesInBlockRange: async (from, to) => sync.nftMarket.salesInBlockRange(from, to),
       floorsFor: async (contracts) => sync.nftMarket.floorsFor(contracts),
+      floorDetailsFor: async (contracts) => sync.nftMarket.floorDetailsFor(contracts),
       tokenDetail: async (c, id, limit) => sync.nftMarket.tokenDetail(c, id, limit),
       topSaleTokens: async (c, limit) => sync.nftMarket.topSaleTokens(c, limit),
       statsForContract: async (c) => sync.nftMarket.statsForContract(c),

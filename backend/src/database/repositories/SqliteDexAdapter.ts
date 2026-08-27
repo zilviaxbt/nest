@@ -134,6 +134,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
         sync.traderPnl.upsertMany(rows);
       },
       byTrader: async (t, limit) => sync.traderPnl.byTrader(t, limit),
+      openPositionsByTrader: async (t, limit) => sync.traderPnl.openPositionsByTrader(t, limit),
       totalsByTrader: async (t) => sync.traderPnl.totalsByTrader(t),
       refreshLeaderboard: async (opts) => sync.traderPnl.refreshLeaderboard(opts),
       leaderboard: async (limit, includeAutomated) =>
