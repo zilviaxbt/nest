@@ -129,7 +129,10 @@ function Segmented<T extends string>({
   title?: string;
 }) {
   return (
-    <div role="group" aria-label={ariaLabel} title={title} className="inline-flex items-center rounded border border-border p-0.5">
+    // flex-wrap: the seven-kind Condition row was overflowing the dialog
+    // border on narrow widths (owner report 2026-08-26) — segments flow to a
+    // second row inside the frame instead of escaping it.
+    <div role="group" aria-label={ariaLabel} title={title} className="inline-flex max-w-full flex-wrap items-center rounded border border-border p-0.5">
       {options.map((opt) => {
         const active = opt.id === value;
         return (
@@ -138,7 +141,7 @@ function Segmented<T extends string>({
             type="button"
             aria-pressed={active}
             onClick={() => onChange(opt.id)}
-            className={`h-7 rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
+            className={`h-7 whitespace-nowrap rounded px-3 text-[12px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
               active ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground"
             }`}
           >
