@@ -717,6 +717,58 @@ export class NftMarketRepository {
     }));
   }
 
+  /** Sqlite mirror of the Pg token detail — rollback-path parity only. */
+  public tokenDetail(
+    contract: string,
+    tokenId: string,
+    salesLimit: number,
+  ): {
+    tokenId: string;
+    imageUrl: string | null;
+    owner: string;
+    sales: Array<{
+      txHash: string;
+      ts: number;
+      priceNative: number | null;
+      buyer: string;
+      seller: string;
+      venue: string;
+    }>;
+  } | null {
+    const a = contract.toLowerCase();
+    const token = this.db
+      .prepare(`SELECT token_id, image_url, owner FROM nft_tokens WHERE contract = ? AND token_id = ?`)
+      .get(a, tokenId) as { token_id: string; image_url: string | null; owner: string } | undefined;
+    if (!token) return null;
+    const sales = this.db
+      .prepare(
+        `SELECT tx_hash, ts, price_native, buyer, seller, venue FROM nft_sales
+          WHERE contract = ? AND token_id = ? AND kind = 'sale'
+          ORDER BY ts DESC LIMIT ?`,
+      )
+      .all(a, tokenId, salesLimit) as Array<{
+      tx_hash: string;
+      ts: number;
+      price_native: number | null;
+      buyer: string;
+      seller: string;
+      venue: string;
+    }>;
+    return {
+      tokenId: token.token_id,
+      imageUrl: token.image_url,
+      owner: token.owner,
+      sales: sales.map((s) => ({
+        txHash: s.tx_hash,
+        ts: Number(s.ts),
+        priceNative: s.price_native,
+        buyer: s.buyer,
+        seller: s.seller,
+        venue: s.venue,
+      })),
+    };
+  }
+
   /** Sqlite mirror of the Pg alerts floor read — rollback-path parity only. */
   public floorsFor(contracts: string[]): Map<string, number | null> {
     const out = new Map<string, number | null>();

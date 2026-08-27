@@ -2338,6 +2338,62 @@ class PgNftMarketRepository {
     }));
   }
 
+  public async tokenDetail(
+    contract: string,
+    tokenId: string,
+    salesLimit: number,
+  ): Promise<{
+    tokenId: string;
+    imageUrl: string | null;
+    owner: string;
+    sales: Array<{
+      txHash: string;
+      ts: number;
+      priceNative: number | null;
+      buyer: string;
+      seller: string;
+      venue: string;
+    }>;
+  } | null> {
+    const a = contract.toLowerCase();
+    const { rows } = await this.exec.query<{
+      token_id: string;
+      image_url: string | null;
+      owner: string;
+    }>(
+      `SELECT token_id, image_url, owner FROM nft_tokens WHERE contract = $1 AND token_id = $2`,
+      [a, tokenId],
+    );
+    const token = rows[0];
+    if (!token) return null;
+    const { rows: sales } = await this.exec.query<{
+      tx_hash: string;
+      ts: string;
+      price_native: number | null;
+      buyer: string;
+      seller: string;
+      venue: string;
+    }>(
+      `SELECT tx_hash, ts, price_native, buyer, seller, venue FROM nft_sales
+        WHERE contract = $1 AND token_id = $2 AND kind = 'sale'
+        ORDER BY ts DESC LIMIT $3`,
+      [a, tokenId, salesLimit],
+    );
+    return {
+      tokenId: token.token_id,
+      imageUrl: token.image_url,
+      owner: token.owner,
+      sales: sales.map((s) => ({
+        txHash: s.tx_hash,
+        ts: Number(s.ts),
+        priceNative: s.price_native,
+        buyer: s.buyer,
+        seller: s.seller,
+        venue: s.venue,
+      })),
+    };
+  }
+
   public async floorsFor(contracts: string[]): Promise<Map<string, number | null>> {
     if (contracts.length === 0) return new Map();
     const { rows } = await this.exec.query<{ contract: string; floor_native: number | null }>(
