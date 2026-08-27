@@ -101,7 +101,8 @@ function galleryToFanPair(t: GalleryToken): FanPair {
 type TokenDetail = {
   tokenId: string;
   imageUrl: string | null;
-  owner: string;
+  /** Null when the token predates the ownership backfill floor — see backend. */
+  owner: string | null;
   sales: Array<{
     txHash: string;
     ts: number;
@@ -204,7 +205,7 @@ export function TokenDetailDialog({
                 <p className="font-mono text-[8px] uppercase tracking-[0.1em] text-muted-foreground/60">
                   Owner
                 </p>
-                {detail ? (
+                {detail?.owner ? (
                   <Link
                     href={explorerAddressUrl(detail.owner)}
                     className="num text-[12px] font-semibold text-foreground hover:text-primary"
@@ -212,6 +213,9 @@ export function TokenDetailDialog({
                     {shortAddr(detail.owner) ?? EM_DASH}
                   </Link>
                 ) : (
+                  // Null owner = the token predates the ownership backfill —
+                  // an em dash, never the last buyer (later transfers may
+                  // have moved it; that would be a guess).
                   <span className="text-muted-foreground/50">{EM_DASH}</span>
                 )}
               </div>
