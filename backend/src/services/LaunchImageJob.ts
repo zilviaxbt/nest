@@ -26,7 +26,14 @@ const KICK_MS = 20_000;
 const BATCH = 20;
 /** Queue overshoot so the in-memory backoff can filter without starving a tick. */
 const QUEUE_FETCH = 120;
-const GATEWAYS = ["https://ipfs.io/ipfs/", "https://cloudflare-ipfs.com/ipfs/"] as const;
+// cloudflare-ipfs.com was SUNSET (probed dead from the node VM, 2026-08-27:
+// connection refused) — every fallback attempt ate a 12s timeout and turned
+// definitive verdicts transient. Pinata and dweb.link both answer from here.
+const GATEWAYS = [
+  "https://ipfs.io/ipfs/",
+  "https://gateway.pinata.cloud/ipfs/",
+  "https://dweb.link/ipfs/",
+] as const;
 const FETCH_TIMEOUT_MS = 12_000;
 const METADATA_JSON_MAX_BYTES = 64 * 1024;
 /** Candidates tried per launch — real pads embed one, garbled blobs zero. */

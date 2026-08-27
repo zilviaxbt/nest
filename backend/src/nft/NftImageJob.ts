@@ -41,7 +41,11 @@ const TICK_MS = 45_000;
 const KICK_MS = 20_000;
 const BATCH = 32;
 const VOLUME_WINDOW_SEC = 30 * 86_400;
-const TOP_COLLECTIONS = 24;
+// 24 → 48 (2026-08-27, owner image mandate): the /nft page renders ~50 rows
+// per window plus a 24-card gallery, and Phase B's lane was narrower than the
+// page — collections ranked 25-50 by volume never got proactive URI
+// resolution and sat coverless behind a 24M-token global queue.
+const TOP_COLLECTIONS = 48;
 const EXHAUSTED_RECHECK_SEC = 6 * 3_600;
 
 export class NftImageJob implements ILifecycle {
