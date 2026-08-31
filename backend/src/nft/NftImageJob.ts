@@ -158,12 +158,22 @@ export class NftImageJob implements ILifecycle {
   private async pickUriPending(nowSec: number, budget: number) {
     const picked: StoredNftToken[] = [];
     try {
-      const top = await this.explorer.nftMarket.leaderboard(
-        VOLUME_WINDOW_SEC,
-        "volume_native",
-        TOP_COLLECTIONS,
-        0,
-      );
+      // The 24h board FIRST, then 30d: the /nft front page renders the 24h
+      // window, and a collection hot TODAY can sit outside the 30d top-48 —
+      // exactly how 17 of 30 front-page collections were coverless on
+      // 2026-08-31 while the job ground through last month's list. Owner
+      // mandate: front-page images present at all times.
+      const [day, month] = await Promise.all([
+        this.explorer.nftMarket.leaderboard(86_400, "volume_native", TOP_COLLECTIONS, 0),
+        this.explorer.nftMarket.leaderboard(VOLUME_WINDOW_SEC, "volume_native", TOP_COLLECTIONS, 0),
+      ]);
+      const seen = new Set<string>();
+      const top = [...day, ...month].filter((row) => {
+        const c = row.stats.contract;
+        if (seen.has(c)) return false;
+        seen.add(c);
+        return true;
+      });
       for (const row of top) {
         if (picked.length >= budget) break;
         const contract = row.stats.contract;

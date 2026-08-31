@@ -343,11 +343,17 @@ export class CoreIndexer implements ILifecycle {
         const result = await this.commitWindow(prepared);
         const lagBlocks = target - result.to;
         if (lagBlocks > 1000) {
+          // fetch/persist split at info level WHILE LAGGING — the incident
+          // question "fetch-bound or persist-bound?" must be answerable from
+          // the log without a debug redeploy (audit 2026-08-31).
           this.logger.info("tick", {
             blocks: result.count,
             lagBlocks,
             from: result.from,
             to: result.to,
+            fetchMs: prepared.fetchMs,
+            logsMs: prepared.logsMs,
+            persistMs: result.persistMs,
           });
         } else {
           this.logger.debug("tick", {
@@ -734,7 +740,7 @@ export class CoreIndexer implements ILifecycle {
        */
       backfillFloor?: number;
     },
-  ): Promise<{ from: number; to: number; count: number; novel: number[] }> {
+  ): Promise<{ from: number; to: number; count: number; novel: number[]; persistMs: number }> {
     const tPersist0 = Date.now();
     const count = prepared.decoded.length;
     const live = prepared.advanceLiveWatermark;
@@ -799,7 +805,7 @@ export class CoreIndexer implements ILifecycle {
       persistMs: Date.now() - tPersist0,
       live,
     });
-    return { from: prepared.from, to: prepared.to, count, novel };
+    return { from: prepared.from, to: prepared.to, count, novel, persistMs: Date.now() - tPersist0 };
   }
 
   /**

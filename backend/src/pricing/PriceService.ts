@@ -348,6 +348,12 @@ export class PriceService {
       }
     }
 
+    // Nulls stay UNcached here by design (rule 2 in the memo doc above —
+    // considered again during the 2026-08-31 storm and rejected again: a
+    // null is context-dependent on `visited`, and serving it across contexts
+    // is the demonstrated 100,000x-error class). The DB-side cost of the
+    // re-walks is carried by PgPairRepository's listByToken TTL cache
+    // instead, which is context-free and therefore sound.
     if (best !== null) {
       this.recPriceMemo.set(memoKey, { value: best, deps: bestDeps, at: Date.now() });
       while (this.recPriceMemo.size > REC_PRICE_MEMO_MAX) {

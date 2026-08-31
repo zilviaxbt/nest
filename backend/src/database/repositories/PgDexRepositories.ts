@@ -369,10 +369,31 @@ class PgTokenRepository {
   }
 }
 
+/**
+ * listByToken cache TTL. 5s bounds reserve staleness below the price memo's
+ * own tolerance; a NEW pair still shows instantly because upsert() drops the
+ * affected tokens' entries.
+ */
+const LIST_BY_TOKEN_CACHE_TTL_MS = 5_000;
+const LIST_BY_TOKEN_CACHE_MAX = 4_096;
+
 class PgPairRepository {
+  /**
+   * The pairs-by-token read was the #1 statement in the database — 1.14
+   * BILLION calls, ~30 CPU-days, issued per priced event by the live tail
+   * (2026-08-31 audit). The same handful of hot tokens repeat within any
+   * 5s window, so a tiny TTL cache removes almost all of them. Entries are
+   * treated as immutable by every caller (mutations go through repo methods).
+   */
+  private readonly byTokenCache = new Map<string, { rows: Pair[]; at: number }>();
+
   constructor(private readonly exec: PgExecutor) {}
 
   async upsert(p: Pair): Promise<void> {
+    // Invalidate BEFORE the write returns: the very next listByToken must
+    // see the new/changed pair (callers rely on last_ts DESC ordering).
+    this.byTokenCache.delete(p.token0.toLowerCase());
+    this.byTokenCache.delete(p.token1.toLowerCase());
     await this.exec.query(
       `INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, pool_id, last_block, last_ts)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
@@ -461,11 +482,16 @@ class PgPairRepository {
   }
   async listByToken(token: string): Promise<Pair[]> {
     const t = token.toLowerCase();
+    const hit = this.byTokenCache.get(t);
+    if (hit && Date.now() - hit.at < LIST_BY_TOKEN_CACHE_TTL_MS) return hit.rows;
     const { rows } = await this.exec.query<PairRow>(
       `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT 128`,
       [t],
     );
-    return rows.map(toPair);
+    const pairs = rows.map(toPair);
+    if (this.byTokenCache.size >= LIST_BY_TOKEN_CACHE_MAX) this.byTokenCache.clear();
+    this.byTokenCache.set(t, { rows: pairs, at: Date.now() });
+    return pairs;
   }
   async listByQuote(token: string, limit = LIST_BY_QUOTE_LIMIT): Promise<Pair[]> {
     const { rows } = await this.exec.query<PairRow>(
@@ -1860,7 +1886,10 @@ function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
 
 /** Clamp-PnL accumulators — whole-row upserts only (order-sensitive state). */
 class PgTraderPnlRepository {
-  constructor(private readonly exec: PgExecutor) {}
+  constructor(
+    private readonly exec: PgExecutor,
+    private readonly batch: Batch,
+  ) {}
 
   async getMany(keys: Array<{ trader: string; token: string }>): Promise<TraderPnlRow[]> {
     if (keys.length === 0) return [];
@@ -1991,8 +2020,15 @@ class PgTraderPnlRepository {
     // traders raises duplicate key on every refresh after the first — the
     // board computes once and then freezes silently forever. Verified against
     // Postgres directly; pinned in PgTraderPnlRepository.test.ts.
-    const { rows } = await this.exec.query<{ n: string }>(
-      `WITH agg AS (
+    //
+    // SET LOCAL work_mem: the GROUP BY over all of trader_pnl spilled ~1.3GB
+    // of temp files to the SATA disk on every 10-minute refresh (1,228GB of
+    // the database's lifetime 1,360GB temp spill — 2026-08-31 audit). LOCAL
+    // scopes it to this transaction; the pooled connection reverts on commit.
+    const rows = await this.batch(async (exec) => {
+      await exec.query(`SET LOCAL work_mem = '512MB'`);
+      const { rows } = await exec.query<{ n: string }>(
+        `WITH agg AS (
          SELECT trader,
                 SUM(realized_pnl)           AS realized_pnl,
                 SUM(bought_usd + sold_usd)  AS volume_usd,
@@ -2028,8 +2064,10 @@ class PgTraderPnlRepository {
          RETURNING 1
        )
        SELECT count(*)::text AS n FROM ins`,
-      [opts.minTrades, opts.minVolumeUsd, opts.computedTs],
-    );
+        [opts.minTrades, opts.minVolumeUsd, opts.computedTs],
+      );
+      return rows;
+    });
     return Number(rows[0]?.n ?? 0);
   }
 
@@ -2642,7 +2680,7 @@ export function createPgDexRepositories(pg: PgDatabase, sqliteDb: Database): IRe
     pairHourly: new PgPairHourlyRepository(exec, batch),
     tokenListings: new PgTokenListingRepository(exec, batch),
     traderStats: new PgTraderStatsRepository(exec, batch),
-    traderPnl: new PgTraderPnlRepository(exec),
+    traderPnl: new PgTraderPnlRepository(exec, batch),
     swapArchive: new PgSwapArchiveRepository(exec, batch),
     ingestGaps: new PgIngestGapRepository(exec),
     launches: new PgLaunchRepository(exec),

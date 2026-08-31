@@ -1023,3 +1023,46 @@ describe("swaps.recent filters", () => {
     expect(statements[0].params).toEqual([50]);
   });
 });
+
+describe("PgPairRepository.listByToken TTL cache (the 1.14B-call storm)", () => {
+  const BY_TOKEN_SQL = "token0=$1 OR token1=$1";
+  const pair = {
+    address: "0xpaircache00000000000000000000000000000000",
+    token0: "0xaaa0000000000000000000000000000000000000",
+    token1: "0xbbb0000000000000000000000000000000000000",
+    factory: "0xfac",
+    createdBlock: 1,
+    reserve0: "0",
+    reserve1: "0",
+    version: "v2" as const,
+    sqrtPriceX96: null,
+    feeTier: 3000,
+    lastBlock: 1,
+    lastTs: 1_700_000_000,
+  };
+
+  it("serves a repeat read within the TTL from memory — one query, not two", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairs.listByToken("0xAAA0000000000000000000000000000000000000");
+    await repos.pairs.listByToken("0xaaa0000000000000000000000000000000000000");
+    expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(1);
+  });
+
+  it("upsert invalidates BOTH sides' entries, so a new pair is visible instantly", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairs.listByToken(pair.token0);
+    await repos.pairs.listByToken(pair.token1);
+    await repos.pairs.upsert(pair);
+    await repos.pairs.listByToken(pair.token0);
+    await repos.pairs.listByToken(pair.token1);
+    // 2 before the upsert + 2 re-reads after invalidation.
+    expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(4);
+  });
+
+  it("keys per token — one token's entry never serves another", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.pairs.listByToken(pair.token0);
+    await repos.pairs.listByToken(pair.token1);
+    expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(2);
+  });
+});

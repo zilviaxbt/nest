@@ -104,6 +104,10 @@ export class PgDatabase {
     this.pool = new Pool({
       connectionString,
       max: options.maxConnections ?? 10,
+      // pg_stat_activity attribution: which ROLE owns a hot query stopped
+      // being guesswork during the 2026-08-31 incident. NEST_ROLE matches
+      // the pm2 process split (indexer | explorer | api).
+      application_name: `nest-${process.env.NEST_ROLE ?? "unknown"}`,
     });
     this.exec = wrapExecutor(this.pool);
     const statementTimeoutMs = options.statementTimeoutMs;
