@@ -82,3 +82,33 @@ describe("NftImageJob.pickUriPending", () => {
     expect(picked.map((t) => t.contract)).toEqual([DAY_HOT]);
   });
 });
+
+describe("NftImageJob.pickUriPending breadth-first", () => {
+  it("gives every board collection one attempt before any collection gets two", async () => {
+    const C1 = "0xc1c1000000000000000000000000000000000001";
+    const C2 = "0xc2c2000000000000000000000000000000000002";
+    const explorer = {
+      nft: {
+        listUriPendingForContract: async (contract: string, _n: number, _r: number, limit: number) =>
+          ["1", "2", "3"].slice(0, limit).map((id) => pendingToken(contract, id)),
+        listUriPending: async () => [],
+      },
+      nftMarket: {
+        leaderboard: async (windowSec: number) =>
+          (windowSec === 86_400
+            ? [{ stats: { contract: C1 } }, { stats: { contract: C2 } }]
+            : []) as never,
+      },
+    } as unknown as IExplorerRepositories;
+    const job = new NftImageJob(explorer, {} as IChainClient, logger);
+    const picked = await (
+      job as unknown as { pickUriPending(now: number, budget: number): Promise<StoredNftToken[]> }
+    ).pickUriPending(2_000, 3);
+
+    expect(picked.map((t) => `${t.contract}#${t.tokenId}`)).toEqual([
+      `${C1}#1`, // breadth: one each first
+      `${C2}#1`,
+      `${C1}#2`, // then depth with what remains
+    ]);
+  });
+});

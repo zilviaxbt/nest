@@ -174,20 +174,50 @@ export class NftImageJob implements ILifecycle {
         seen.add(c);
         return true;
       });
-      for (const row of top) {
+      // BREADTH first, depth second. Depth-first let one 8,888-token
+      // collection monopolize every tick for hours while the rest of the
+      // board sat coverless (2026-08-31) — a cover needs exactly ONE sane
+      // image, so pass 1 gives every live board collection one attempt per
+      // tick; pass 2 spends whatever budget remains going deep.
+      const pickedKeys = new Set<string>();
+      const take = (batch: StoredNftToken[]): void => {
+        for (const t of batch) {
+          const key = `${t.contract}:${t.tokenId}`;
+          if (pickedKeys.has(key)) continue;
+          pickedKeys.add(key);
+          picked.push(t);
+        }
+      };
+      const eligible = top
+        .map((row) => row.stats.contract)
+        .filter((contract) => {
+          const until = this.exhausted.get(contract);
+          return until === undefined || until <= nowSec;
+        });
+      for (const contract of eligible) {
         if (picked.length >= budget) break;
-        const contract = row.stats.contract;
-        const until = this.exhausted.get(contract);
-        if (until !== undefined && until > nowSec) continue;
+        const one = await this.explorer.nft.listUriPendingForContract(
+          contract,
+          nowSec,
+          NFT_IMAGE_RETRY_SEC,
+          1,
+        );
+        if (one.length === 0) this.exhausted.set(contract, nowSec + EXHAUSTED_RECHECK_SEC);
+        take(one);
+      }
+      for (const contract of eligible) {
+        if (picked.length >= budget) break;
+        if (this.exhausted.has(contract) && this.exhausted.get(contract)! > nowSec) continue;
+        // Over-fetch by one so the pass-1 token deduping cannot starve depth.
         const batch = await this.explorer.nft.listUriPendingForContract(
           contract,
           nowSec,
           NFT_IMAGE_RETRY_SEC,
-          budget - picked.length,
+          budget - picked.length + 1,
         );
-        if (batch.length === 0) this.exhausted.set(contract, nowSec + EXHAUSTED_RECHECK_SEC);
-        picked.push(...batch);
+        take(batch);
       }
+      if (picked.length > budget) picked.length = budget;
     } catch (err) {
       this.logger.debug("volume-priority pick failed; using global order", {
         error: err instanceof Error ? err.message : String(err),
