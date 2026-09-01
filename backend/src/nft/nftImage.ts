@@ -94,8 +94,17 @@ export function decodeDataJsonUri(tokenUri: string): unknown {
   try {
     const body = m[1] ? Buffer.from(m[2], "base64").toString("utf8") : decodeURIComponent(m[2]);
     if (body.length > NFT_METADATA_JSON_MAX_BYTES) return null;
-    return JSON.parse(body) as unknown;
+    return JSON.parse(stripBom(body)) as unknown;
   } catch {
     return null;
   }
+}
+
+/**
+ * Metadata servers in the wild prefix a UTF-8 BOM before their JSON, and
+ * JSON.parse throws on U+FEFF — 2,222 HASHRIG tokens failed image
+ * extraction on exactly three bytes (2026-09-01). Strip it before parsing.
+ */
+export function stripBom(s: string): string {
+  return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
 }
