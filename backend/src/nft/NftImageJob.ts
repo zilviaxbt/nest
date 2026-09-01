@@ -158,17 +158,19 @@ export class NftImageJob implements ILifecycle {
   private async pickUriPending(nowSec: number, budget: number) {
     const picked: StoredNftToken[] = [];
     try {
-      // The 24h board FIRST, then 30d: the /nft front page renders the 24h
-      // window, and a collection hot TODAY can sit outside the 30d top-48 —
-      // exactly how 17 of 30 front-page collections were coverless on
-      // 2026-08-31 while the job ground through last month's list. Owner
-      // mandate: front-page images present at all times.
-      const [day, month] = await Promise.all([
+      // The boards the lane serves, in page order: the /nft front page sorts
+      // the 24h window by UNIQUE BUYERS (wash-resistant, the product's
+      // deliberate default) — so that board comes first. Volume boards
+      // follow. This sort mismatch was found live on 2026-08-31: the page's
+      // #1 collection by buyers ranked 64th by volume, so a volume-only lane
+      // never reached it and the front page sat coverless.
+      const [dayBuyers, dayVolume, monthVolume] = await Promise.all([
+        this.explorer.nftMarket.leaderboard(86_400, "unique_buyers", TOP_COLLECTIONS, 0),
         this.explorer.nftMarket.leaderboard(86_400, "volume_native", TOP_COLLECTIONS, 0),
         this.explorer.nftMarket.leaderboard(VOLUME_WINDOW_SEC, "volume_native", TOP_COLLECTIONS, 0),
       ]);
       const seen = new Set<string>();
-      const top = [...day, ...month].filter((row) => {
+      const top = [...dayBuyers, ...dayVolume, ...monthVolume].filter((row) => {
         const c = row.stats.contract;
         if (seen.has(c)) return false;
         seen.add(c);
