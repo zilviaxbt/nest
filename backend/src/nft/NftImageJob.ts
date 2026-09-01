@@ -11,6 +11,7 @@ import {
   NFT_IMAGE_FETCH_TIMEOUT_MS,
   NFT_IMAGE_RETRY_SEC,
   NFT_METADATA_JSON_MAX_BYTES,
+  stripBom,
 } from "./nftImage";
 import type { OpenSeaImageService } from "./OpenSeaImageService";
 
@@ -269,7 +270,7 @@ export class NftImageJob implements ILifecycle {
       if (length > NFT_METADATA_JSON_MAX_BYTES) return null;
       const body = await res.arrayBuffer();
       if (body.byteLength > NFT_METADATA_JSON_MAX_BYTES) return null;
-      return extractImageUrl(JSON.parse(Buffer.from(body).toString("utf8")) as unknown);
+      return extractImageUrl(JSON.parse(stripBom(Buffer.from(body).toString("utf8"))) as unknown);
     } catch {
       return null;
     }

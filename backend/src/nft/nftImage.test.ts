@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   decodeDataJsonUri,
   extractImageUrl,
+  stripBom,
   imageFromRawTokenUri,
   NFT_DATA_IMAGE_MAX_CHARS,
   safeImageUrl,
@@ -111,5 +112,14 @@ describe("imageFromRawTokenUri — salvage over the 2KB never-persist cap", () =
 
   it("non-data-JSON raws yield null", () => {
     expect(imageFromRawTokenUri(`https://x/${"a".repeat(3_000)}`)).toBeNull();
+  });
+});
+
+describe("stripBom", () => {
+  it("lets BOM-prefixed metadata JSON parse (the HASHRIG failure)", () => {
+    const body = "\uFEFF" + JSON.stringify({ image: "https://x/1.png" });
+    expect(() => JSON.parse(body)).toThrow();
+    expect(JSON.parse(stripBom(body))).toEqual({ image: "https://x/1.png" });
+    expect(stripBom("plain")).toBe("plain");
   });
 });
