@@ -10,7 +10,7 @@ import {
   META_EXPLORER_LAST_BLOCK,
   type ExplorerIngestCounter,
 } from "./CoreIndexer";
-import { RelationshipAggregator } from "./RelationshipAggregator";
+import { META_REL_BLOCK, RelationshipAggregator } from "./RelationshipAggregator";
 import { TRANSFER_TOPIC, ZERO_ADDRESS } from "./decode";
 
 const WALLET_A = "0x1111111111111111111111111111111111111111";
@@ -120,7 +120,7 @@ function makeIndexer() {
     },
     env.logger,
   );
-  return { env, indexer, block, receipts };
+  return { env, indexer, client, block, receipts };
 }
 
 describe("CoreIndexer.decodeBlock", () => {
@@ -790,12 +790,13 @@ describe("CoreIndexer fast-forward guards (2026-08-12 incident)", () => {
 
 describe("RelationshipAggregator", () => {
   it("builds directional counterparty aggregates from indexed data", async () => {
-    const { env, indexer } = makeIndexer();
+    const { env, indexer, client } = makeIndexer();
     await indexer.ingestBlock(100);
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
 
     const agg = new RelationshipAggregator(
       env.explorer,
+      client,
       { intervalMs: 1000, chunkBlocks: 500 },
       env.logger,
     );
@@ -818,5 +819,41 @@ describe("RelationshipAggregator", () => {
     expect(again).toBe(0);
     const outbound2 = await env.explorer.relationships.outbound(WALLET_A, 10);
     expect(outbound2.find((r) => r.dst === TOKEN)!.txCount).toBe(1);
+  });
+
+  it("defers without touching the watermark while the explorer tail is behind (sticky), then catches up", async () => {
+    const { env, indexer } = makeIndexer();
+    await indexer.ingestBlock(100);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
+
+    // Head is mutable so one aggregator can walk the whole hysteresis cycle.
+    let head = 1_000; // 900 behind — past the 500 pause line
+    const gateClient = { ...fakeClient({}), getBlockNumber: async () => head };
+    const agg = new RelationshipAggregator(
+      env.explorer,
+      gateClient,
+      { intervalMs: 1000, chunkBlocks: 500 },
+      env.logger,
+    );
+
+    // Gated: nothing aggregated, and — the exactly-once contract — the
+    // watermark is NOT moved. The deferred range stays queued behind it.
+    expect(await agg.runOnce()).toBe(0);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBeUndefined();
+    expect(await env.explorer.relationships.outbound(WALLET_A, 10)).toHaveLength(0);
+
+    // Sticky: 300 behind is under the pause line but above the 150 resume
+    // floor — a paused aggregator must stay paused (no flapping).
+    head = 400;
+    expect(await agg.runOnce()).toBe(0);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBeUndefined();
+
+    // Caught up: the very next pass drains the deferred range from last+1 —
+    // deferral was a queue, not a discard.
+    head = 150; // 50 behind — under the resume floor
+    expect(await agg.runOnce()).toBeGreaterThan(0);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBe(100);
+    const outbound = await env.explorer.relationships.outbound(WALLET_A, 10);
+    expect(outbound.find((r) => r.dst === TOKEN)!.txCount).toBe(1);
   });
 });

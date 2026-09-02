@@ -15,6 +15,7 @@ import {
 } from "../services/SwapArchiveBackfiller";
 import {
   META_RECEIPT_BACKFILL_ENABLED,
+  receiptDeactivateLagBlocks,
   resolveReceiptBackfillEnabled,
 } from "../indexers/core/ReceiptEnricher";
 import {
@@ -907,7 +908,7 @@ export class MetricsService {
       gate > 0 &&
       explorer.synced !== true &&
       explorer.blocksBehind != null &&
-      explorer.blocksBehind > gate * 3;
+      explorer.blocksBehind > receiptDeactivateLagBlocks(gate);
 
     const status: BackfillTask["status"] =
       total === 0 ? "pending" : done ? "complete" : paused ? "pending" : "running";

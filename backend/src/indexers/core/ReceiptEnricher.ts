@@ -30,6 +30,19 @@ export function resolveReceiptBackfillEnabled(raw: string | undefined, envDefaul
   return isReceiptBackfillEnabled(raw);
 }
 
+/**
+ * Deactivate boundary of the lag gate, derived from the activate line. Was 3x
+ * (pause only past 15k blocks at the default 5k activate line), which let the
+ * enricher's heavy receipt calls compete with explorer catch-up across a
+ * 10k-block band on the disk-bound box (2026-08-31 audit). 1.5x keeps a real
+ * hysteresis band — no flapping at the line — while yielding much sooner.
+ * 0 stays 0 (gate disabled). Shared with the dashboard's paused-state mirror
+ * in MetricsService so the two can never drift apart again.
+ */
+export function receiptDeactivateLagBlocks(activateLagBlocks: number): number {
+  return activateLagBlocks > 0 ? Math.round(activateLagBlocks * 1.5) : 0;
+}
+
 export interface ReceiptEnricherConfig {
   /** Pause between enrichment passes when work remains (ms). */
   readonly intervalMs: number;

@@ -87,6 +87,26 @@ async function bulkInsert(
   return out;
 }
 
+/**
+ * Deadlock guard: fix ONE shared total order for an aggregated delta batch
+ * before its ON CONFLICT upsert. Postgres takes each row's lock in VALUES
+ * order, and these batches are built in Map-insertion (block-content decode)
+ * order — so a gap-heal replay and the live tail upserting an overlapping key
+ * set lock the same rows in opposite orders and deadlock (~239/5d, clustered
+ * 08:00-11:00Z). The order carries no meaning; every writer agreeing on it is
+ * the whole fix — the second writer queues instead of deadlocking. Plain
+ * string compare on the conflict key; copies, never mutates the caller's
+ * array. Sorting BEFORE bulkInsert also keeps the order consistent across its
+ * parameter-limit chunks, which run as separate statements in one transaction.
+ */
+function sortByConflictKey<T>(rows: T[], key: (row: T) => string): T[] {
+  return [...rows].sort((a, b) => {
+    const ka = key(a);
+    const kb = key(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+}
+
 // --------------------------------- mappers ----------------------------------
 
 interface BlockRow {
@@ -737,7 +757,10 @@ class PgTokenTransferRepository {
         exec,
         "token_balances",
         ["token", "address", "balance"],
-        [...deltas.values()].map((d) => [d.token, d.address, d.delta.toString()]),
+        // Sorted by the (token, address) conflict key — see sortByConflictKey.
+        sortByConflictKey([...deltas.values()], (d) => `${d.token}|${d.address}`).map((d) => [
+          d.token, d.address, d.delta.toString(),
+        ]),
         `ON CONFLICT(token, address) DO UPDATE SET balance = token_balances.balance + excluded.balance`,
       );
     });
@@ -988,9 +1011,10 @@ class PgNftRepository {
         exec,
         "nft_tokens",
         ["contract", "token_id", "owner", "last_block", "last_log_index", "last_ts"],
-        coalesceNftOwnership(rows).map((r) => [
-          r.contract, r.tokenId, r.to, r.blockNumber, r.logIndex, r.ts,
-        ]),
+        // Sorted by the conflict key — see sortByConflictKey.
+        sortByConflictKey(coalesceNftOwnership(rows), (r) => `${r.contract}|${r.tokenId}`).map(
+          (r) => [r.contract, r.tokenId, r.to, r.blockNumber, r.logIndex, r.ts],
+        ),
         `ON CONFLICT(contract, token_id) DO UPDATE SET
           owner = excluded.owner,
           last_block = excluded.last_block,
@@ -1240,7 +1264,7 @@ class PgNftRepository {
         exec,
         "nft_1155_balances",
         ["contract", "token_id", "owner", "amount", "last_block", "last_log_index", "last_ts"],
-        deltas.map((d) => [
+        sortByConflictKey(deltas, (d) => `${d.contract}|${d.tokenId}|${d.owner}`).map((d) => [
           d.contract, d.tokenId, d.owner, d.delta.toString(), d.lastBlock, d.lastLogIndex, d.lastTs,
         ]),
         `ON CONFLICT(contract, token_id, owner) DO UPDATE SET
@@ -1567,7 +1591,7 @@ class PgRelationshipRepository {
           "src", "dst", "first_ts", "last_ts", "tx_count", "success_count", "fail_count",
           "native_value", "token_transfer_count", "contract_calls",
         ],
-        deltas.map((d) => [
+        sortByConflictKey(deltas, (d) => `${d.src}|${d.dst}`).map((d) => [
           d.src, d.dst, d.firstTs, d.lastTs, d.txCount, d.successCount, d.failCount, d.nativeValue,
           d.tokenTransferCount, d.contractCalls,
         ]),
@@ -1707,7 +1731,7 @@ class PgAddressRepository {
           "address", "first_seen_ts", "last_seen_ts", "first_seen_block", "last_seen_block",
           "sent_count", "recv_count", "is_contract", "created_contracts",
         ],
-        touches.map((t) => [
+        sortByConflictKey(touches, (t) => t.address.toLowerCase()).map((t) => [
           t.address.toLowerCase(), t.ts, t.lastTs ?? t.ts, t.block, t.lastBlock ?? t.block,
           t.sent ?? 0, t.recv ?? 0, t.isContract ? 1 : 0, t.createdContracts ?? 0,
         ]),

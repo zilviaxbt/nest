@@ -34,6 +34,13 @@ export interface ReceiptBackfillControl {
 }
 
 /**
+ * Runtime kill-switch for the explorer retention pruner — the same contract,
+ * backed by its own explorer-meta flag (`explorer:prune_enabled`), so an
+ * operator can pause a multi-hour drain without a restart.
+ */
+export type ExplorerPruneControl = ReceiptBackfillControl;
+
+/**
  * Runtime control for the self-tracked RPC usage counter. Lets the operator
  * align the displayed "current total" to the provider's own counter (which
  * includes calls made before self-tracking began) or reset the period. Backed
@@ -77,6 +84,7 @@ export class MonitoringServer implements ILifecycle {
     private readonly rpcUsage?: RpcUsageControl,
     private readonly dbLookup?: DbLookup,
     private readonly sqlConsole?: SqlConsole,
+    private readonly explorerPrune?: ExplorerPruneControl,
   ) {
     this.logger = logger.child("monitor");
     this.app = express();
@@ -151,8 +159,8 @@ export class MonitoringServer implements ILifecycle {
       res.json({ status: "ok", uptime: process.uptime() });
     });
 
-    // Runtime controls (currently just the receipt-backfill kill-switch). Read is
-    // open (loopback dashboard); the mutating POST reuses the ingest token check.
+    // Runtime controls (receipt-backfill + explorer-prune kill-switches). Read is
+    // open (loopback dashboard); the mutating POSTs reuse the ingest token check.
     this.app.get("/controls.json", (_req: Request, res: Response) => {
       this.handleControlsRead(res);
     });
@@ -160,6 +168,11 @@ export class MonitoringServer implements ILifecycle {
       "/controls/receipt-backfill",
       express.json({ limit: "8kb" }),
       (req: Request, res: Response) => this.handleReceiptBackfillToggle(req, res),
+    );
+    this.app.post(
+      "/controls/explorer-prune",
+      express.json({ limit: "8kb" }),
+      (req: Request, res: Response) => this.handleExplorerPruneToggle(req, res),
     );
     this.app.post(
       "/controls/rpc-usage",
@@ -324,8 +337,14 @@ export class MonitoringServer implements ILifecycle {
     const usageRead = usage?.available
       ? usage.currentTotal().then((total) => ({ available: true, total }))
       : Promise.resolve({ available: false, total: 0 });
-    Promise.all([receiptRead, usageRead])
-      .then(([receiptBackfill, rpcUsage]) => res.json({ receiptBackfill, rpcUsage }))
+    const prune = this.explorerPrune;
+    const pruneRead = prune?.available
+      ? prune.isEnabled().then((enabled) => ({ available: true, enabled }))
+      : Promise.resolve({ available: false, enabled: false });
+    Promise.all([receiptRead, usageRead, pruneRead])
+      .then(([receiptBackfill, rpcUsage, explorerPrune]) =>
+        res.json({ receiptBackfill, rpcUsage, explorerPrune }),
+      )
       .catch((err: unknown) => {
         this.logger.error("Failed to read controls", {
           error: err instanceof Error ? err.message : String(err),
@@ -389,6 +408,33 @@ export class MonitoringServer implements ILifecycle {
       })
       .catch((err: unknown) => {
         this.logger.error("Failed to set receipt-backfill control", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        res.status(500).json({ error: "failed to update control" });
+      });
+  }
+
+  private handleExplorerPruneToggle(req: Request, res: Response): void {
+    if (!this.assertIngestAuth(req, res)) return;
+    const ctl = this.explorerPrune;
+    if (!ctl || !ctl.available) {
+      res.status(409).json({ error: "explorer pruning is not enabled in this deployment" });
+      return;
+    }
+    const body = req.body as { enabled?: unknown } | undefined;
+    if (typeof body?.enabled !== "boolean") {
+      res.status(400).json({ error: "expected { enabled: boolean }" });
+      return;
+    }
+    const enabled = body.enabled;
+    ctl
+      .setEnabled(enabled)
+      .then(() => {
+        this.logger.info("Explorer pruning toggled via dashboard", { enabled });
+        res.json({ explorerPrune: { available: true, enabled }, enabled });
+      })
+      .catch((err: unknown) => {
+        this.logger.error("Failed to set explorer-prune control", {
           error: err instanceof Error ? err.message : String(err),
         });
         res.status(500).json({ error: "failed to update control" });

@@ -96,8 +96,13 @@ function makeFixture(blockNumbers: number[], discovered: number[]) {
     },
     env.logger,
   );
+  // The lag gate reads head from the aggregator's own client; keep it near the
+  // explorer watermark these tests set (100-150) so the gate stays open — this
+  // file exercises exactly-once aggregation, not the gate. The main client's
+  // head of 1,000 would read as ~900 behind and pause every sweep.
   const aggregator = new RelationshipAggregator(
     env.explorer,
+    fakeClient({ head: 150 }),
     { intervalMs: 1000, chunkBlocks: 500 },
     env.logger,
   );

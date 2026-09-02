@@ -1,10 +1,14 @@
-import type { ILifecycle, ILogger } from "../../interfaces";
+import type { IChainClient, ILifecycle, ILogger } from "../../interfaces";
 import type { AddressRelationship } from "../../types";
 import type { IExplorerRepositories } from "../../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 
 /** Highest block the relationship aggregator has processed (shared explorer meta). */
 export const META_REL_BLOCK = "explorerRelBlock";
+
+/** Pause aggregation above this explorer live lag; resume under RESUME_LAG_BLOCKS. */
+const PAUSE_LAG_BLOCKS = 500;
+const RESUME_LAG_BLOCKS = 150;
 
 export interface RelationshipAggregatorConfig {
   readonly intervalMs: number;
@@ -23,14 +27,27 @@ export interface RelationshipAggregatorConfig {
  * the history walker and AddressBackfiller by aggregating only the exact blocks
  * they genuinely inserted. Rewinding `explorerRelBlock` is NOT a safe re-run; a
  * rebuild means clearing address_relationships first.
+ *
+ * The watermark sweep yields to the explorer's catch-up on the same sticky
+ * hysteresis as ExplorerGapHealer (pause >PAUSE_LAG_BLOCKS behind head, resume
+ * <=RESUME_LAG_BLOCKS). Deferring is free precisely BECAUSE of the watermark:
+ * a gated pass simply does not advance `explorerRelBlock`, so the deferred
+ * range stays queued and the next permitted pass resumes at exactly last+1 —
+ * nothing is dropped, nothing is rewound. The gate covers runOnce() ONLY:
+ * aggregateRange() must stay ungated — its callers (history walker,
+ * AddressBackfiller) invoke it exactly once for blocks they just inserted,
+ * and a skipped call there would be a permanent undercount.
  */
 export class RelationshipAggregator implements ILifecycle {
   private readonly logger: ILogger;
   private running = false;
   private timer: NodeJS.Timeout | undefined;
+  /** Sticky gate state — true while aggregation is permitted. */
+  private active = true;
 
   constructor(
     private readonly repos: IExplorerRepositories,
+    private readonly client: IChainClient,
     private readonly config: RelationshipAggregatorConfig,
     logger: ILogger,
   ) {
@@ -65,8 +82,32 @@ export class RelationshipAggregator implements ILifecycle {
     }
   }
 
+  /** Sticky lag gate, mirroring ExplorerGapHealer: the live tail always wins. */
+  private async permitted(): Promise<boolean> {
+    try {
+      const last = await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+      if (last === undefined) return false;
+      const head = await this.client.getBlockNumber();
+      const lag = head - last;
+      if (this.active && lag > PAUSE_LAG_BLOCKS) {
+        this.active = false;
+        this.logger.info("Aggregation paused — yielding to the live tail", { lag });
+      } else if (!this.active && lag <= RESUME_LAG_BLOCKS) {
+        this.active = true;
+        this.logger.info("Aggregation resumed — live lag within budget", { lag });
+      }
+      return this.active;
+    } catch {
+      return false;
+    }
+  }
+
   /** Aggregate the next block range (public for tests). Returns blocks processed. */
   public async runOnce(): Promise<number> {
+    // Defer, never discard: return before ANY watermark read/write, so
+    // META_REL_BLOCK is untouched and the deferred range is re-attempted from
+    // last+1 on the next permitted pass (the watermark is the queue).
+    if (!(await this.permitted())) return 0;
     const head = await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
     if (head === undefined) return 0;
     const last = (await this.repos.meta.getNumber(META_REL_BLOCK)) ?? -1;
