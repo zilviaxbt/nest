@@ -1,6 +1,27 @@
 import type { IExplorerRepositories } from "../database/repositories/explorer";
 import { META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
-import type { ILifecycle, ILogger } from "../interfaces";
+import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
+import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
+
+/**
+ * Explorer-meta key holding the runtime on/off switch for the pruner, so an
+ * operator (monitor process) can pause/resume pruning (explorer process)
+ * without an env edit + restart — the ReceiptEnricher kill-switch pattern.
+ * Absent = on: retention stays governed by EXPLORER_RETENTION_DAYS alone until
+ * the flag is first written. The value persists across restarts, so an
+ * operator-off stays off until toggled back on.
+ */
+export const META_EXPLORER_PRUNE_ENABLED = "explorer:prune_enabled";
+
+/** Interpret the runtime flag value; unset/blank means enabled (default on). */
+export function isExplorerPruneEnabled(raw: string | undefined): boolean {
+  if (raw == null || raw.trim() === "") return true;
+  return !["0", "false", "off", "no"].includes(raw.trim().toLowerCase());
+}
+
+/** Pause pruning above this live lag; resume under RESUME_LAG_BLOCKS (ExplorerGapHealer's numbers). */
+const PAUSE_LAG_BLOCKS = 500;
+const RESUME_LAG_BLOCKS = 150;
 
 /**
  * Enforces a retention window on the explorer's append-only history tables:
@@ -36,6 +57,13 @@ import type { ILifecycle, ILogger } from "../interfaces";
  * `stop()` flips the running flag mid-drain. The FIRST enable against a grown
  * deployment drains months of backlog this way — expect it to run for hours in
  * `pruneBatchRows` chunks; that is the designed behavior, not a hang.
+ *
+ * Politeness (2026-08-31 audit): these deletes fight the explorer's catch-up
+ * for the same saturated disk, so every pass — and every chunk inside a drain —
+ * consults the same sticky live-lag gate ExplorerGapHealer uses (pause >500
+ * blocks behind `explorerLastBlock`, resume <=150) plus the runtime operator
+ * kill-switch above. A pass cut short by either gate reports `complete: false`,
+ * so the balance-coverage watermark never advances on a partial drain.
  */
 export class ExplorerPruner implements ILifecycle {
   private readonly logger: ILogger;
@@ -43,9 +71,16 @@ export class ExplorerPruner implements ILifecycle {
   private pruning = false;
   private timer: NodeJS.Timeout | undefined;
   private firstRun: NodeJS.Timeout | undefined;
+  /** Sticky lag-gate state — true while pruning is permitted (GapHealer pattern). */
+  private active = true;
+  /** Last operator on/off state read from the shared flag (for change logging). */
+  private operatorEnabled = true;
+  private lastLoggedOperator: boolean | null = null;
 
   constructor(
     private readonly explorer: IExplorerRepositories,
+    /** Head source for the live-lag gate — the live tail always wins. */
+    private readonly client: IChainClient,
     /** Days to keep logs/token_transfers/native_transfers. 0 disables the pruner. */
     private readonly retentionDays: number,
     /** Transactions keep retentionDays x this (min 1 — never shorter than the base). */
@@ -100,6 +135,10 @@ export class ExplorerPruner implements ILifecycle {
     if (!this.running || this.pruning) return;
     this.pruning = true;
     try {
+      // Operator kill-switch first (one indexed meta read), then the live-lag
+      // gate. A skipped pass costs two meta reads and one head lookup; the
+      // interval simply retries next tick.
+      if (!(await this.operatorAllowsRun()) || !(await this.permitted())) return;
       const nowSec = Math.floor(Date.now() / 1000);
       const baseCutoff = nowSec - this.retentionDays * 86_400;
       // Multiplier may be fractional (e.g. 1.5); floor keeps the cutoff integral.
@@ -146,11 +185,59 @@ export class ExplorerPruner implements ILifecycle {
   }
 
   /**
+   * Runtime operator switch read from the shared explorer-meta flag
+   * (ReceiptEnricher pattern). On a transient read error it keeps the last
+   * known state so a DB blip never silently flips the switch. Logs on change.
+   */
+  private async operatorAllowsRun(): Promise<boolean> {
+    try {
+      const raw = await this.explorer.meta.get(META_EXPLORER_PRUNE_ENABLED);
+      this.operatorEnabled = isExplorerPruneEnabled(raw);
+    } catch {
+      return this.operatorEnabled; // transient — hold current stance
+    }
+    if (this.operatorEnabled !== this.lastLoggedOperator) {
+      this.lastLoggedOperator = this.operatorEnabled;
+      this.logger.info(
+        this.operatorEnabled
+          ? "Explorer pruning enabled by operator"
+          : "Explorer pruning paused by operator (meta flag)",
+      );
+    }
+    return this.operatorEnabled;
+  }
+
+  /** Sticky lag gate: the live tail always wins (ExplorerGapHealer's mechanism). */
+  private async permitted(): Promise<boolean> {
+    try {
+      const last = await this.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+      // No watermark = no live tail in this deployment (core indexer off, or a
+      // brand-new store) — there is nothing to yield to, so retention may run.
+      // Deliberate divergence from GapHealer, which fails closed here: healing
+      // without a watermark is meaningless, pruning is not.
+      if (last === undefined) return true;
+      const head = await this.client.getBlockNumber();
+      const lag = head - last;
+      if (this.active && lag > PAUSE_LAG_BLOCKS) {
+        this.active = false;
+        this.logger.info("Pruning paused — yielding to the live tail", { lag });
+      } else if (!this.active && lag <= RESUME_LAG_BLOCKS) {
+        this.active = true;
+        this.logger.info("Pruning resumed — live lag within budget", { lag });
+      }
+      return this.active;
+    } catch {
+      // Cannot see the lag — fail closed; retention can always wait a tick.
+      return false;
+    }
+  }
+
+  /**
    * Drain one table in bounded chunks, yielding the event loop between
    * transactions so a backlog can never stall live ingest (SwapPruner pattern).
    * `complete` distinguishes "table drained to the cutoff" (short final chunk)
-   * from "stop() cut the pass short" — only the former may advance the
-   * coverage watermark.
+   * from "stop() or a gate cut the pass short" — only the former may advance
+   * the coverage watermark.
    */
   private async drain(
     deleteChunk: (chunkSize: number) => Promise<number>,
@@ -158,6 +245,12 @@ export class ExplorerPruner implements ILifecycle {
     let removed = 0;
     for (;;) {
       if (!this.running) return { removed, complete: false };
+      // Re-checked between chunks: the FIRST-enable drain runs for hours, and
+      // both gates must be able to stop it mid-backlog. Incomplete keeps the
+      // coverage watermark honest, exactly like a stop() cut.
+      if (!(await this.operatorAllowsRun()) || !(await this.permitted())) {
+        return { removed, complete: false };
+      }
       const n = await deleteChunk(this.batchRows);
       removed += n;
       if (n < this.batchRows) return { removed, complete: true };

@@ -83,12 +83,20 @@ function harness(opts: {
   /** Live lag reported to the gate; drops to 0 after `lagClearsAfter` polls. */
   lag?: number;
   lagClearsAfter?: number;
+  /**
+   * Scripted explorer-gate verdicts, consumed one per chunk (absent field =
+   * no gate wired; exhausted array = allow). A false verdict stops the
+   * replayer before returning — mirroring the real gate, which returns false
+   * ONLY when isRunning() went false mid-wait.
+   */
+  explorerAllows?: boolean[];
 }) {
   const store = gapStore(opts.gaps);
   const ranges: Array<[number, number]> = [];
   const failed = new Set<number>();
   const attemptsByFrom = new Map<number, number>();
   let headCalls = 0;
+  let explorerGateCalls = 0;
 
   const replayer = new GapReplayer(
     store.repo,
@@ -118,6 +126,18 @@ function harness(opts: {
     { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? 1_000 : undefined) } as never,
     { indexer: { logChunkSize: CHUNK * 8, gapReplayChunkSize: CHUNK, pollIntervalMs: 5 } } as AppConfig,
     { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never,
+    undefined,
+    opts.explorerAllows === undefined
+      ? undefined
+      : {
+          waitWhileBehind: async () => {
+            explorerGateCalls++;
+            const allow =
+              opts.explorerAllows!.length === 0 ? true : opts.explorerAllows!.shift()!;
+            if (!allow) await replayer.stop();
+            return allow;
+          },
+        },
   );
 
   return {
@@ -126,6 +146,9 @@ function harness(opts: {
     attemptsByFrom,
     get headCalls() {
       return headCalls;
+    },
+    get explorerGateCalls() {
+      return explorerGateCalls;
     },
     run: () => replayer.runOnce(),
   };
@@ -167,6 +190,29 @@ describe("GapReplayer", () => {
 
     expect(h.ranges).toHaveLength(4);
     expect(h.headCalls).toBe(4);
+  });
+
+  it("consults the explorer-lag gate once per chunk, alongside the DEX gate", async () => {
+    // The cross-pipeline gate (2026-08-31): replay writes starved the EXPLORER
+    // process's catch-up on the shared disk. Same cadence rule as the DEX
+    // gate — per chunk, not per block; the gate's own 15s cache keeps the
+    // repeated consultations nearly free.
+    const h = harness({ gaps: [gap(1_000, 1_349)], explorerAllows: [] });
+    await h.run();
+
+    expect(h.ranges).toHaveLength(4);
+    expect(h.explorerGateCalls).toBe(4);
+  });
+
+  it("stops draining when the explorer gate reports a stop, leaving the range owed", async () => {
+    const h = harness({ gaps: [gap(1_000, 1_349)], explorerAllows: [true, false] });
+    await h.run();
+
+    // Chunk 1 ingested; the stop landed before chunk 2. The row's advanced
+    // lower bound keeps the remainder owed for the next process.
+    expect(h.ranges).toEqual([[1_000, 1_099]]);
+    expect(h.store.advances).toEqual([[1_000, 1_349, 1_100]]);
+    expect(h.store.rows).toHaveLength(1);
   });
 
   it("still yields inside a gap SMALLER than the live log chunk", async () => {

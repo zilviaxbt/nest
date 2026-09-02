@@ -73,7 +73,7 @@ async function setup(prices?: import("../pricing").PriceService) {
   await indexer.ingestBlock(50);
   await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 50);
 
-  const agg = new RelationshipAggregator(env.explorer, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+  const agg = new RelationshipAggregator(env.explorer, client, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
   await agg.runOnce();
 
   // Seed a token metadata row so classification returns TOKEN.

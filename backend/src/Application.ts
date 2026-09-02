@@ -29,6 +29,7 @@ import {
   ReceiptEnricher,
   RelationshipAggregator,
   AddressBackfiller,
+  receiptDeactivateLagBlocks,
   resolveReceiptBackfillEnabled,
 } from "./indexers/core";
 import { ExplorerService, LabelService } from "./services";
@@ -39,6 +40,7 @@ import {
   LogPoller,
   registerDefaultAbis,
 } from "./indexer";
+import { ExplorerLagGate } from "./indexer/explorerLagGate";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
 import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
@@ -63,6 +65,7 @@ import {
   MonitoringServer,
   PeakTracker,
   SqlConsole,
+  type ExplorerPruneControl,
   type ReceiptBackfillControl,
   RPC_USAGE_KEY_PREFIX,
   RPC_USAGE_OFFSET,
@@ -90,6 +93,8 @@ import {
   LogoEnrichmentService,
   AlertNotificationPruner,
   ExplorerPruner,
+  isExplorerPruneEnabled,
+  META_EXPLORER_PRUNE_ENABLED,
   GapReplayer,
   PairHourlyBackfiller,
   PairHourlyPruner,
@@ -523,6 +528,13 @@ export class Application {
     // Replays the ranges the live tail skipped over (LogPoller skip-ahead
     // records them in ingest_gaps) through the poller's own pipeline, so
     // skipping keeps the API responsive without permanently losing the trades.
+    // The explorer-lag gate makes replay polite ACROSS pipelines too: on
+    // 2026-08-31 its writes starved the explorer's catch-up on the shared
+    // disk. explorerRepos.meta is wired for every role (the receipt-backfill
+    // toggle already reads it from this process), so the indexer can watch
+    // the explorer watermark without constructing any explorer indexer; the
+    // gate's frozen-watermark valve keeps a missing/parked explorer from
+    // stalling replay forever.
     const gapReplayer = new GapReplayer(
       this.repositories.ingestGaps,
       this.poller,
@@ -531,6 +543,7 @@ export class Application {
       config,
       this.logger,
       backfillTracker,
+      new ExplorerLagGate(this.client, explorerRepos.meta),
     );
 
     // 8. Read API for the frontend.
@@ -591,6 +604,7 @@ export class Application {
     if (config.explorer.coreIndexerEnabled) {
       this.relationshipAggregator = new RelationshipAggregator(
         explorerRepos,
+        this.client,
         { intervalMs: config.explorer.relIntervalMs, chunkBlocks: config.explorer.relChunkBlocks },
         this.logger,
       );
@@ -640,8 +654,9 @@ export class Application {
           batchBlocks: config.explorer.receiptBackfillBatchBlocks,
           concurrency: config.explorer.receiptBackfillConcurrency,
           activateLagBlocks: activateLag,
-          // Resume at `activateLag`, pause once ~3x beyond it (hysteresis).
-          deactivateLagBlocks: activateLag > 0 ? activateLag * 3 : 0,
+          // Resume at `activateLag`, pause once ~1.5x beyond it (hysteresis;
+          // narrowed from 3x per the 2026-08-31 audit — catch-up owns the disk).
+          deactivateLagBlocks: receiptDeactivateLagBlocks(activateLag),
           defaultEnabled: config.explorer.receiptBackfillEnabled,
         },
         this.logger,
@@ -748,6 +763,19 @@ export class Application {
         await explorerRepos.meta.set(META_RECEIPT_BACKFILL_ENABLED, enabled ? "1" : "0");
       },
     };
+    // Same kill-switch pattern for the explorer retention pruner: the pruner
+    // re-reads the flag every pass AND between drain chunks, so an operator can
+    // stop a multi-hour first-enable drain without a restart (2026-08-31 audit).
+    const explorerPruneControl: ExplorerPruneControl = {
+      // Available wherever the explorer store exists; retentionDays=0 keeps the
+      // pruner itself inert regardless of the toggle (it just shows ON).
+      available: config.explorer.enabled,
+      isEnabled: async () =>
+        isExplorerPruneEnabled(await explorerRepos.meta.get(META_EXPLORER_PRUNE_ENABLED)),
+      setEnabled: async (enabled) => {
+        await explorerRepos.meta.set(META_EXPLORER_PRUNE_ENABLED, enabled ? "1" : "0");
+      },
+    };
     // Runtime control to align the self-tracked RPC counter with the provider's
     // own number (calls made before tracking began) or reset the period. Backed
     // by a shared meta offset the aggregator adds to the summed per-role totals.
@@ -795,6 +823,7 @@ export class Application {
       rpcUsageControl,
       new DbLookup(analytics, explorerService),
       new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase),
+      explorerPruneControl,
     );
 
     // Fills in total supply for tokens indexed before supply tracking existed
@@ -1113,6 +1142,7 @@ export class Application {
     const explorerPruner = runExplorer
       ? new ExplorerPruner(
           explorerRepos,
+          this.client,
           config.explorer.retentionDays,
           config.explorer.txRetentionMultiplier,
           config.explorer.pruneBatchRows,

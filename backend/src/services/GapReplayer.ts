@@ -8,6 +8,7 @@ import type {
   IngestGap,
 } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import type { IExplorerLagGate } from "../indexer/explorerLagGate";
 import type { AppConfig } from "../types";
 
 /**
@@ -81,6 +82,12 @@ export class GapReplayer implements ILifecycle {
     private readonly config: AppConfig,
     logger: ILogger,
     private readonly tracker?: IBackfillTracker,
+    /**
+     * Cross-pipeline gate (2026-08-31): replay writes starved the EXPLORER's
+     * catch-up on the shared disk. Optional so existing tests stay unchanged;
+     * production always wires it (Application.ts).
+     */
+    private readonly explorerGate?: IExplorerLagGate,
   ) {
     this.logger = logger.child("gap-replay");
   }
@@ -189,6 +196,21 @@ export class GapReplayer implements ILifecycle {
     let attempts = 0;
     let chunksSinceReport = 0;
     while (this.running && from <= gap.toBlock) {
+      // Cross-pipeline gate FIRST (2026-08-31): replay writes land on the same
+      // saturated disk the explorer's catch-up needs, and they starved it.
+      // Checked before the DEX gate so the DEX check — protecting the live
+      // tail THIS process runs — is the freshest thing before the chunk
+      // ingests. The gate caches its probe (15s), so per-chunk cost is
+      // usually zero.
+      if (this.explorerGate) {
+        const explorerOk = await this.explorerGate.waitWhileBehind(
+          () => this.running,
+          this.logger,
+          this.config.indexer.pollIntervalMs,
+          "Gap replay",
+        );
+        if (!explorerOk) return;
+      }
       // Once per CHUNK, not once per block: the gate calls getBlockNumber(), so
       // a finer check would spend an RPC round trip asking permission for every
       // round trip of actual work (the FeeTierBackfiller lesson).

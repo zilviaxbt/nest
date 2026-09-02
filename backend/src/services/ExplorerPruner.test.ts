@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { IExplorerRepositories } from "../database/repositories/explorer";
 import { META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
+import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
+import type { IChainClient } from "../interfaces";
 import { NoopLogger } from "../test/kit";
-import { ExplorerPruner } from "./ExplorerPruner";
+import { ExplorerPruner, META_EXPLORER_PRUNE_ENABLED } from "./ExplorerPruner";
 
 /**
  * Retention must drain all four history tables in bounded chunks
@@ -22,7 +24,7 @@ function runnable(pruner: ExplorerPruner) {
 
 type Table = "logs" | "tokenTransfers" | "nativeTransfers" | "transactions";
 
-function fakeExplorer(results: Record<Table, number[]>) {
+function fakeExplorer(results: Record<Table, number[]>, onChunk?: (table: Table) => void) {
   const calls = {
     order: [] as Table[],
     cutoffs: {} as Partial<Record<Table, number[]>>,
@@ -34,6 +36,7 @@ function fakeExplorer(results: Record<Table, number[]>) {
       calls.order.push(name);
       (calls.cutoffs[name] ??= []).push(cutoffTs);
       calls.chunks.push(chunk);
+      onChunk?.(name);
       return results[name].shift() ?? 0;
     },
   });
@@ -59,6 +62,18 @@ function fakeExplorer(results: Record<Table, number[]>) {
   return { repos, calls, metaStore };
 }
 
+/**
+ * Head source for the live-lag gate. `state.head` is mutable so a test can move
+ * the chain mid-drain. The pre-existing tests leave META_EXPLORER_LAST_BLOCK
+ * unset — no live tail in that deployment — so the gate deliberately stays
+ * open for them (the documented fail-open case).
+ */
+function fakeClient(head: number) {
+  const state = { head };
+  const client = { getBlockNumber: async () => state.head } as unknown as IChainClient;
+  return { client, state };
+}
+
 describe("ExplorerPruner", () => {
   it("drains each table in chunks until a short chunk, largest table first", async () => {
     // Fake ONLY Date: the drain loop yields via setImmediate between full
@@ -73,7 +88,7 @@ describe("ExplorerPruner", () => {
         nativeTransfers: [4],
         transactions: [7],
       });
-      const pruner = new ExplorerPruner(repos, 7, 2, 50_000, 30_000, new NoopLogger());
+      const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 50_000, 30_000, new NoopLogger());
       runnable(pruner).running = true;
       await runnable(pruner).prune();
 
@@ -104,7 +119,7 @@ describe("ExplorerPruner", () => {
         nativeTransfers: [1],
         transactions: [1],
       });
-      const pruner = new ExplorerPruner(repos, 7, 2, 50_000, 30_000, new NoopLogger());
+      const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 50_000, 30_000, new NoopLogger());
       runnable(pruner).running = true;
       await runnable(pruner).prune();
 
@@ -126,7 +141,7 @@ describe("ExplorerPruner", () => {
       nativeTransfers: [1],
       transactions: [1],
     });
-    const pruner = new ExplorerPruner(repos, 0, 2, 50_000, 30_000, new NoopLogger());
+    const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 0, 2, 50_000, 30_000, new NoopLogger());
     await pruner.start(); // disabled — never flips `running`
     await runnable(pruner).prune();
 
@@ -142,7 +157,7 @@ describe("ExplorerPruner", () => {
       nativeTransfers: [0],
       transactions: [0],
     });
-    const pruner = new ExplorerPruner(repos, 7, 2, 50_000, 30_000, new NoopLogger());
+    const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 50_000, 30_000, new NoopLogger());
     runnable(pruner).running = true;
     const pass = runnable(pruner).prune();
     await pruner.stop();
@@ -168,7 +183,7 @@ describe("ExplorerPruner", () => {
         nativeTransfers: [0],
         transactions: [0],
       });
-      const pruner = new ExplorerPruner(repos, 7, 2, 50_000, 30_000, new NoopLogger());
+      const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 50_000, 30_000, new NoopLogger());
       runnable(pruner).running = true;
       await runnable(pruner).prune();
 
@@ -194,7 +209,7 @@ describe("ExplorerPruner", () => {
       // As if a previous pass (or a longer clock) already covered further.
       const existing = 3_000_000 - 86_400;
       metaStore.set(META_BALANCES_COVERED_FROM, String(existing));
-      const pruner = new ExplorerPruner(repos, 7, 2, 50_000, 30_000, new NoopLogger());
+      const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 50_000, 30_000, new NoopLogger());
       runnable(pruner).running = true;
       await runnable(pruner).prune();
 
@@ -202,5 +217,84 @@ describe("ExplorerPruner", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("skips a pass while the live tail is behind and resumes only under the floor (sticky)", async () => {
+    const { repos, calls, metaStore } = fakeExplorer({
+      logs: [1],
+      tokenTransfers: [1],
+      nativeTransfers: [1],
+      transactions: [1],
+    });
+    const { client } = fakeClient(1_000);
+    metaStore.set(META_EXPLORER_LAST_BLOCK, "100"); // 900 behind: past the 500 pause line
+    const pruner = new ExplorerPruner(repos, client, 7, 2, 50_000, 30_000, new NoopLogger());
+    runnable(pruner).running = true;
+
+    await runnable(pruner).prune();
+    expect(calls.order).toEqual([]); // yielded to the live tail
+
+    // 300 behind: below the ceiling but ABOVE the 150 resume floor — a paused
+    // gate stays shut, which is the whole point of hysteresis (no flapping).
+    metaStore.set(META_EXPLORER_LAST_BLOCK, "700");
+    await runnable(pruner).prune();
+    expect(calls.order).toEqual([]);
+
+    // 100 behind: under the floor — pruning resumes on the same instance.
+    metaStore.set(META_EXPLORER_LAST_BLOCK, "900");
+    await runnable(pruner).prune();
+    expect(calls.order).toEqual(["logs", "tokenTransfers", "nativeTransfers", "transactions"]);
+
+    // A FRESH pruner 300 behind is open — only crossing 500 closes the gate
+    // (mirrors ExplorerGapHealer.test.ts's hysteresis scenario).
+    const mid = fakeExplorer({ logs: [1], tokenTransfers: [1], nativeTransfers: [1], transactions: [1] });
+    mid.metaStore.set(META_EXPLORER_LAST_BLOCK, "700");
+    const midPruner = new ExplorerPruner(mid.repos, fakeClient(1_000).client, 7, 2, 50_000, 30_000, new NoopLogger());
+    runnable(midPruner).running = true;
+    await runnable(midPruner).prune();
+    expect(mid.calls.order).toHaveLength(4);
+  });
+
+  it("a gate close mid-drain cuts the pass and never claims coverage", async () => {
+    const { client, state } = fakeClient(200);
+    const { repos, calls, metaStore } = fakeExplorer(
+      {
+        logs: [50_000, 50_000, 3],
+        tokenTransfers: [1],
+        nativeTransfers: [1],
+        transactions: [1],
+      },
+      () => {
+        state.head = 10_000; // the chain runs away after the first chunk
+      },
+    );
+    metaStore.set(META_EXPLORER_LAST_BLOCK, "100"); // 100 behind: permitted at pass start
+    const pruner = new ExplorerPruner(repos, client, 7, 2, 50_000, 30_000, new NoopLogger());
+    runnable(pruner).running = true;
+    await runnable(pruner).prune();
+
+    // One chunk landed, then the between-chunk gate check saw 9,900 lag and cut
+    // the pass — the remaining tables were never touched, and an incomplete
+    // drain must NOT advance the balance-coverage watermark.
+    expect(calls.order).toEqual(["logs"]);
+    expect(metaStore.get(META_BALANCES_COVERED_FROM)).toBeUndefined();
+  });
+
+  it("operator meta flag pauses and resumes pruning without a restart", async () => {
+    const { repos, calls, metaStore } = fakeExplorer({
+      logs: [1],
+      tokenTransfers: [1],
+      nativeTransfers: [1],
+      transactions: [1],
+    });
+    metaStore.set(META_EXPLORER_PRUNE_ENABLED, "0");
+    const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 50_000, 30_000, new NoopLogger());
+    runnable(pruner).running = true;
+    await runnable(pruner).prune();
+    expect(calls.order).toEqual([]); // paused by operator
+
+    metaStore.set(META_EXPLORER_PRUNE_ENABLED, "1"); // toggled back on — same instance, no restart
+    await runnable(pruner).prune();
+    expect(calls.order).toEqual(["logs", "tokenTransfers", "nativeTransfers", "transactions"]);
   });
 });

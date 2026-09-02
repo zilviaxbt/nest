@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  EXPLORER_LAG_PROBE_TTL_MS,
+  EXPLORER_LAG_RESUME_BLOCKS,
+  EXPLORER_LAG_YIELD_BLOCKS,
+  EXPLORER_WATERMARK_FROZEN_MS,
+  ExplorerLagGate,
+} from "./explorerLagGate";
+
+const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never;
+
+function harness(opts: { head?: number; watermark?: number | undefined }) {
+  let head = opts.head ?? 10_000;
+  let watermark = opts.watermark;
+  let clock = 0;
+  let metaReads = 0;
+  let headReads = 0;
+  const gate = new ExplorerLagGate(
+    { getBlockNumber: async () => { headReads++; return head; } } as never,
+    { getNumber: async () => { metaReads++; return watermark; } },
+    () => clock,
+  );
+  return {
+    gate,
+    get metaReads() { return metaReads; },
+    get headReads() { return headReads; },
+    setWatermark: (n: number | undefined) => { watermark = n; },
+    setHead: (n: number) => { head = n; },
+    tick: (ms: number) => { clock += ms; },
+    wait: (running: () => boolean = () => true) =>
+      gate.waitWhileBehind(running, logger, 1, "Gap replay"),
+  };
+}
+
+describe("ExplorerLagGate", () => {
+  it("does not gate when no explorer watermark exists", async () => {
+    const h = harness({ watermark: undefined });
+    expect(await h.wait()).toBe(true);
+  });
+
+  it("pauses above the yield line and resumes only at the resume line (sticky)", async () => {
+    const h = harness({ head: 10_000, watermark: 10_000 - (EXPLORER_LAG_YIELD_BLOCKS + 1) });
+    let polls = 0;
+    const proceeded = await h.gate.waitWhileBehind(
+      () => {
+        polls++;
+        if (polls === 2) {
+          // Just above the resume line: hysteresis must keep holding.
+          h.setWatermark(10_000 - (EXPLORER_LAG_RESUME_BLOCKS + 1));
+          h.tick(EXPLORER_LAG_PROBE_TTL_MS);
+        }
+        if (polls === 4) {
+          // The resume line itself releases the gate.
+          h.setWatermark(10_000 - EXPLORER_LAG_RESUME_BLOCKS);
+          h.tick(EXPLORER_LAG_PROBE_TTL_MS);
+        }
+        return polls < 10;
+      },
+      logger, 1, "Gap replay",
+    );
+    expect(proceeded).toBe(true);
+    expect(polls).toBe(4);
+  });
+
+  it("caches the probe so per-chunk consultation is nearly free", async () => {
+    const h = harness({ head: 10_000, watermark: 10_000 });
+    await h.wait();
+    await h.wait();
+    await h.wait();
+    expect(h.metaReads).toBe(1);
+    expect(h.headReads).toBe(1);
+    h.tick(EXPLORER_LAG_PROBE_TTL_MS);
+    await h.wait();
+    expect(h.metaReads).toBe(2);
+  });
+
+  it("stands down when the watermark freezes — never gates on a dead explorer", async () => {
+    const h = harness({ head: 10_000, watermark: 2_000 });
+    let polls = 0;
+    // Gated at first: behind, and the watermark was only just observed.
+    expect(await h.wait(() => ++polls <= 3)).toBe(false);
+    // Same watermark 10+ minutes later: the explorer is down, not behind.
+    h.tick(EXPLORER_WATERMARK_FROZEN_MS + EXPLORER_LAG_PROBE_TTL_MS);
+    expect(await h.wait()).toBe(true);
+  });
+
+  it("fails open when the probe errors with no cached picture", async () => {
+    const gate = new ExplorerLagGate(
+      { getBlockNumber: async () => 10_000 } as never,
+      { getNumber: async () => { throw new Error("pg down"); } },
+      () => 0,
+    );
+    expect(await gate.waitWhileBehind(() => true, logger, 1, "Gap replay")).toBe(true);
+  });
+
+  it("holds the last picture across a probe blip instead of flapping open", async () => {
+    let fail = false;
+    let clock = 0;
+    const gate = new ExplorerLagGate(
+      { getBlockNumber: async () => 10_000 } as never,
+      { getNumber: async () => {
+          if (fail) throw new Error("pg blip");
+          return 10_000 - (EXPLORER_LAG_YIELD_BLOCKS + 1);
+        } },
+      () => clock,
+    );
+    let polls = 0;
+    const done = await gate.waitWhileBehind(() => {
+      polls++;
+      if (polls === 2) { fail = true; clock += EXPLORER_LAG_PROBE_TTL_MS; }
+      return polls < 4;
+    }, logger, 1, "Gap replay");
+    expect(done).toBe(false); // still gated — the blip did not open the gate
+  });
+});

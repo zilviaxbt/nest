@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { makeEnv } from "../../../test/kit";
 import type { PgExecutor } from "../../PgDatabase";
-import type { StoredTransaction } from "../../../types";
+import type { AddressRelationship, StoredNft1155Transfer, StoredNftTransfer, StoredTokenTransfer, StoredTransaction } from "../../../types";
 import { createPgExplorerRepositories } from "./PgExplorerRepositories";
 
 /**
@@ -269,7 +269,8 @@ describe("PgTokenTransferRepository.upsertMany balance-coverage gate", () => {
     // Only the in-coverage row's delta reached token_balances.
     expect(statements).toHaveLength(3);
     expect(statements[2].text).toContain("INSERT INTO token_balances");
-    expect(statements[2].params).toEqual(["0xtok", "0xt", "7", "0xtok", "0xf", "-7"]);
+    // Ascending (token, address) — the deadlock-guard sort ("0xf" < "0xt").
+    expect(statements[2].params).toEqual(["0xtok", "0xf", "-7", "0xtok", "0xt", "7"]);
   });
 
   it("applies no delta at all when every fresh row predates coverage", async () => {
@@ -292,7 +293,8 @@ describe("PgTokenTransferRepository.upsertMany balance-coverage gate", () => {
 
     expect(statements).toHaveLength(3);
     expect(statements[2].text).toContain("INSERT INTO token_balances");
-    expect(statements[2].params).toEqual(["0xtok", "0xt", "5", "0xtok", "0xf", "-5"]);
+    // Ascending (token, address) — the deadlock-guard sort ("0xf" < "0xt").
+    expect(statements[2].params).toEqual(["0xtok", "0xf", "-5", "0xtok", "0xt", "5"]);
   });
 });
 
@@ -402,5 +404,87 @@ describe("explorer retention prunes (Pg)", () => {
       [1_000, 50_000],
       [2_000, 50_000],
     ]);
+  });
+});
+
+describe("conflict-key ordering (deadlock guard)", () => {
+  // Two concurrent transactions (gap-heal replay vs the live tail) upserting an
+  // overlapping key set deadlock when their VALUES lists order shared keys
+  // differently. Feed each aggregated-delta write its input in DESCENDING key
+  // order and assert the captured VALUES params come out ASCENDING — the
+  // shared total order sortByConflictKey imposes.
+  const A = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const B = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const W1 = "0x0100000000000000000000000000000000000001";
+  const W2 = "0x0200000000000000000000000000000000000002";
+  const W3 = "0x0300000000000000000000000000000000000003";
+  const ZERO = "0x0000000000000000000000000000000000000000";
+
+  const erc20 = (token: string, to: string, amount: string): StoredTokenTransfer => ({
+    chainId: 4663, txHash: "0xt" + token.slice(2, 6), logIndex: 0, blockNumber: 1, ts: 100,
+    token, from: W3, to, amount, decimals: 18, symbol: null, name: null, isMint: 0, isBurn: 0,
+  });
+
+  it("token_balances deltas arrive sorted by (token, address)", async () => {
+    const { statements, results, repos } = fakeRepos();
+    // RETURNING rows for the transfers insert — deliberately token B first.
+    results.push([
+      { token: B, from_addr: W3, to_addr: W2, amount: "5", ts: 100 },
+      { token: A, from_addr: W3, to_addr: W1, amount: "7", ts: 100 },
+    ]);
+    await repos.tokenTransfers.upsertMany([erc20(B, W2, "5"), erc20(A, W1, "7")]);
+    const bal = statements.find((s) => s.text.includes("INSERT INTO token_balances"));
+    // 3 params/row; ascending (token, address) — recipients sort before W3.
+    expect(bal!.params).toEqual([A, W1, "7", A, W3, "-7", B, W2, "5", B, W3, "-5"]);
+  });
+
+  it("address touches arrive sorted by lowercased address", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.addresses.touchMany([
+      { address: B.toUpperCase(), ts: 2, block: 2 },
+      { address: A, ts: 1, block: 1 },
+    ]);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].params[0]).toBe(A); // 9 params per row
+    expect(statements[0].params[9]).toBe(B.toLowerCase());
+  });
+
+  it("relationship deltas arrive sorted by (src, dst)", async () => {
+    const { statements, repos } = fakeRepos();
+    const rel = (src: string, dst: string): AddressRelationship => ({
+      src, dst, firstTs: 1, lastTs: 2, txCount: 1, successCount: 1, failCount: 0,
+      nativeValue: "0", tokenTransferCount: 0, contractCalls: 0,
+    });
+    await repos.relationships.applyDeltas([rel(B, W1), rel(A, W2)]);
+    expect(statements[0].params[0]).toBe(A); // 10 params per row
+    expect(statements[0].params[10]).toBe(B);
+  });
+
+  it("nft ownership rows arrive sorted by (contract, token_id)", async () => {
+    const { statements, repos } = fakeRepos();
+    const nft = (contract: string, tokenId: string): StoredNftTransfer => ({
+      txHash: "0xn", logIndex: 1, blockNumber: 1, ts: 1, contract, tokenId, from: ZERO, to: W1,
+    });
+    await repos.nft.upsertTransfers([nft(B, "2"), nft(A, "1")]);
+    const tokens = statements.find((s) => s.text.includes("INSERT INTO nft_tokens"));
+    expect(tokens!.params[0]).toBe(A); // 6 params per row
+    expect(tokens!.params[6]).toBe(B);
+  });
+
+  it("1155 balance deltas arrive sorted by (contract, token_id, owner)", async () => {
+    const { statements, results, repos } = fakeRepos();
+    const t1155 = (contract: string, logIndex: number): StoredNft1155Transfer => ({
+      txHash: "0xm", logIndex, transferIndex: 0, blockNumber: 1, ts: 1, contract,
+      tokenId: "1", from: ZERO, to: W1, amount: "2", // mint: one delta per leg
+    });
+    // RETURNING keys for the transfer insert — both legs genuinely new.
+    results.push([
+      { tx_hash: "0xm", log_index: 1, transfer_index: 0 },
+      { tx_hash: "0xm", log_index: 2, transfer_index: 0 },
+    ]);
+    await repos.nft.upsert1155Transfers([t1155(B, 1), t1155(A, 2)]);
+    const bal = statements.find((s) => s.text.includes("INSERT INTO nft_1155_balances"));
+    expect(bal!.params[0]).toBe(A); // 7 params per row
+    expect(bal!.params[7]).toBe(B);
   });
 });
