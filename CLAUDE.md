@@ -1,5 +1,13 @@
 # CLAUDE.md — working on Nest
 
+> **Resuming after 2026-09-03?** Read
+> [docs/HANDOFF-2026-09-03.md](docs/HANDOFF-2026-09-03.md) **first** — the
+> 08-31 incident (traffic wave + two daily disk-contention windows), the
+> fixes shipped as PRs #30–#38 (Nestfolio, the pair-read cache, lag gates on
+> every deferrable writer incl. the cross-pipeline ExplorerLagGate, the
+> deadlock sort), the current runtime state (no temporary knobs left; un-park
+> draining 428 ranges under the gates), and the owner decision list.
+>
 > **Resuming after 2026-08-25?** Read
 > [docs/HANDOFF-2026-08-25.md](docs/HANDOFF-2026-08-25.md) **first** — it
 > carries the full session state: mandate #5 complete, the five owner-found
