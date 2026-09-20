@@ -95,6 +95,20 @@ const META_LAUNCH = "launchBackfillFor";
 /** How long to reuse a cached chain head before asking the RPC again (ms). */
 const CHAIN_HEAD_TTL_MS = 5000;
 /**
+ * Head-timestamp age past which the chain head is declared STALE (critical).
+ * ~10 blocks/s means even a quiet chain seals blocks every second or two;
+ * five minutes of silence is never routine jitter. Generous enough that a
+ * brief sequencer hiccup or RPC blip self-clears without a page.
+ */
+export const CHAIN_HEAD_STALE_SEC = 300;
+
+/** "2d 3h" / "4h 12m" / "7m" — the stale-head alert's age, human-sized. */
+export function formatHeadAge(sec: number): string {
+  if (sec >= 86_400) return `${Math.floor(sec / 86_400)}d ${Math.floor((sec % 86_400) / 3_600)}h`;
+  if (sec >= 3_600) return `${Math.floor(sec / 3_600)}h ${Math.floor((sec % 3_600) / 60)}m`;
+  return `${Math.floor(sec / 60)}m`;
+}
+/**
  * Max wait for the *first* metrics.json after process start. Beyond this we
  * return a cheap bootstrap snapshot so Nest Ops isn't stuck on "connecting…".
  */
@@ -133,6 +147,8 @@ export class MetricsService {
   private readonly logger: ILogger;
   private cachedHead: number | null = null;
   private cachedHeadAt = 0;
+  /** Chain timestamp (unix s) of the cached head block — the stale-head check. */
+  private cachedHeadTs: number | null = null;
   /** Coalesce overlapping dashboard polls so COUNT(*) storms can't wedge the pool. */
   private snapshotInflight: Promise<MetricsSnapshot> | null = null;
   /** When the in-flight build started — the wedge watchdog's clock. */
@@ -1147,6 +1163,31 @@ export class MetricsService {
     const alerts: Alert[] = [];
     let score = 100;
 
+    // THE HEAD CAN LIE (2026-09-15 incident): the parent-chain RPC balance ran
+    // out, the nitro node froze at its last block, and — because a frozen node
+    // still answers RPC perfectly — every lag rule below read "synced, lag 40"
+    // against a FIVE-DAY-OLD head. Nobody noticed until the owner saw stale
+    // pages. Wall clock is the one reference that cannot freeze with the node:
+    // this chain seals a block every ~1-2s, so a head timestamp minutes old
+    // means the node stopped following the chain (dead parent RPC / dead feed)
+    // or the chain itself halted — either way the product is serving aging
+    // data and someone must look NOW. Deliberately independent of the
+    // fallback RPC, which can itself be unconfigured or expired.
+    if (this.cachedHeadTs !== null) {
+      const headAgeSec = Math.floor(Date.now() / 1000) - this.cachedHeadTs;
+      if (headAgeSec > CHAIN_HEAD_STALE_SEC) {
+        alerts.push({
+          level: "critical",
+          component: "rpc",
+          message:
+            `CHAIN HEAD IS STALE — the node's newest block is ${formatHeadAge(headAgeSec)} old. ` +
+            `The node has stopped following the chain (check the parent-chain RPC balance/key ` +
+            `and the sequencer feed) or the chain halted. Lag figures are meaningless until this clears.`,
+        });
+        score -= 40;
+      }
+    }
+
     // Failover is the loudest RPC signal: the primary endpoint is down but the
     // product is still up on the secondary. Warn (not critical) — service is
     // degraded-by-redundancy, and `critical` is reserved for user-visible loss.
@@ -1832,6 +1873,16 @@ export class MetricsService {
     try {
       this.cachedHead = await this.client.getBlockNumber();
       this.cachedHeadAt = now;
+      // The head NUMBER can lie (2026-09-15: a frozen node answers RPC
+      // perfectly, so every lag rule read "synced" against a five-day-old
+      // head). The head's chain TIMESTAMP against wall clock is the one
+      // reference that cannot freeze with the node — fetched under the same
+      // TTL, fail-soft so a timestamp hiccup never costs the head itself.
+      try {
+        this.cachedHeadTs = await this.client.getBlockTimestamp(this.cachedHead);
+      } catch {
+        this.cachedHeadTs = null;
+      }
     } catch (err) {
       this.logger.debug("Could not fetch chain head for metrics", {
         error: err instanceof Error ? err.message : String(err),
