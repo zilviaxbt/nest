@@ -78,6 +78,19 @@ async function setup(prices?: import("../pricing").PriceService) {
 
   // Seed a token metadata row so classification returns TOKEN.
   await env.repos.tokens.upsert({ address: TOKEN, symbol: "TKN", name: "Test Token", decimals: 18, totalSupply: "1000", firstSeenBlock: 50 });
+  // List TOKEN with a primary pool: wallet-balance pricing goes through the
+  // screener's trust boundary (primary-pool spot), so an unlisted token is
+  // deliberately unpriced no matter what the price service could say.
+  const POOL = "0x9999000000000000000000000000000000009999";
+  await env.repos.pairs.upsert({
+    address: POOL, token0: TOKEN, token1: "0x000000000000000000000000000000000000beef",
+    factory: "0xfac", createdBlock: 1, reserve0: "0", reserve1: "0", version: "v2",
+    sqrtPriceX96: null, feeTier: 3000, lastBlock: 1, lastTs: 1_700_000_000,
+  });
+  await env.repos.tokenListings.replaceAll([{
+    address: TOKEN, primaryPool: POOL, volume24hUsd: 0, volume24hNative: 0, txns24h: 0,
+    priceChange24h: null, liquidityUsd: 1_000, pairCount: 1, lastTs: 0, updatedAt: 0,
+  }]);
 
   const labels = new LabelService(env.explorer, env.repos.tokens, env.repos.pairs, env.repos.launches, 4663);
   const service = new ExplorerService(
@@ -90,6 +103,7 @@ async function setup(prices?: import("../pricing").PriceService) {
     { chainId: 4663, nativeSymbol: "ETH", maxGraphNodes: 50, flags: { explorer: true } },
     env.logger,
     prices,
+    env.repos.tokenListings,
   );
   return { env, service };
 }
@@ -274,8 +288,10 @@ describe("ExplorerService", () => {
   it("joins wallet holdings with token metadata and an awaited USD price", async () => {
     // A fake async price source proves the value is awaited: the old code
     // assigned the bare Promise, which JSON-serializes as {} and broke the UI.
+    // Priced via the PRIMARY-POOL spot (the mark-price law) — the recursive
+    // walk once valued a wallet token at $492 against a $0.005 token page.
     const prices = {
-      tokenPriceUsd: async (t: string) => (t === TOKEN ? 0.25 : null),
+      spotPriceUsdFromPair: async (_pair: unknown, t: string) => (t === TOKEN ? 0.25 : null),
     } as unknown as import("../pricing").PriceService;
     const { service } = await setup(prices);
 
@@ -292,7 +308,7 @@ describe("ExplorerService", () => {
 
   it("degrades holdings priceUsd to null when the price source throws", async () => {
     const prices = {
-      tokenPriceUsd: async () => {
+      spotPriceUsdFromPair: async () => {
         throw new Error("rpc down");
       },
     } as unknown as import("../pricing").PriceService;

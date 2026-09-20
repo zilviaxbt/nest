@@ -5,6 +5,7 @@ import type {
   ILaunchRepository,
   ILogger,
   IPairRepository,
+  ITokenListingRepository,
   ITokenRepository,
 } from "../interfaces";
 import type {
@@ -192,6 +193,15 @@ export class ExplorerService {
     private readonly config: ExplorerServiceConfig,
     _logger: ILogger,
     private readonly prices?: PriceService,
+    /**
+     * The screener's trust boundary for wallet-balance pricing (2026-09-20,
+     * same law as the Nestfolio mark price): a token is priced by its
+     * primary-pool SPOT, never the recursive route walk — the walk once
+     * valued HOODRAT at $492 against the token page's $0.005, so
+     * wallet-balances silently dropped such prices and holdings showed
+     * unvalued. Unlisted tokens stay honestly unpriced.
+     */
+    private readonly tokenListings?: ITokenListingRepository,
   ) {}
 
   // Bubble maps derive top-holder balances by scanning every token_transfer for the
@@ -598,16 +608,29 @@ export class ExplorerService {
   public async addressTokens(address: string, limit: number) {
     const a = address.toLowerCase();
     const rows = await this.explorer.tokenTransfers.walletTokens(a, limit);
+    // One batched listing read prices the whole wallet: primary-pool SPOT is
+    // the token page's own price (the mark-price law) — the old recursive
+    // tokenPriceUsd walk produced poisoned-route prices here (HOODRAT at
+    // $492), which downstream trust filters dropped, leaving real holdings
+    // unvalued. Unlisted tokens are honestly unpriced, never guessed.
+    const listings = this.tokenListings
+      ? await this.tokenListings.getMany(rows.map((r) => r.address)).catch(
+          () => new Map<string, never>(),
+        )
+      : new Map<string, never>();
     const tokens = await Promise.all(
       rows.map(async (row) => {
         const meta = await this.tokens.get(row.address);
-        // tokenPriceUsd is async — the await matters: without it the DTO field
-        // holds a Promise, which JSON-serializes as {} and breaks USD display.
         // Pricing is garnish; a throwing price source must never 500 holdings.
         // No initializer: try and catch both assign, so one here would be dead.
         let priceUsd: number | null;
         try {
-          priceUsd = (await this.prices?.tokenPriceUsd(row.address)) ?? null;
+          const listing = listings.get(row.address.toLowerCase());
+          const pair = listing ? await this.pairs.get(listing.primaryPool) : undefined;
+          priceUsd =
+            pair && this.prices
+              ? await this.prices.spotPriceUsdFromPair(pair, row.address)
+              : null;
         } catch {
           priceUsd = null;
         }

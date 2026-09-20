@@ -1,11 +1,37 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { EM_DASH, formatUsdCompactMicro } from "@/lib/format";
 import { floorSourceMeta, formatNativeAmount } from "@/lib/nft/leaderboard";
 import type { NftHoldingInput } from "@/lib/portfolio/dashboard";
 
 const nativeSymbol = process.env.NEXT_PUBLIC_NATIVE_CURRENCY_SYMBOL || "ETH";
+
+/** Cover thumb that degrades to the letter badge on a broken URL — never
+ * the browser's torn-image glyph (owner feedback 2026-08-29). */
+function CoverThumb({ cover, label }: { cover: string | null; label: string }) {
+  const [broken, setBroken] = useState(false);
+  if (cover && !broken) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={cover}
+        alt=""
+        width={24}
+        height={24}
+        className="rounded shrink-0 object-cover"
+        loading="lazy"
+        onError={() => setBroken(true)}
+      />
+    );
+  }
+  return (
+    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-muted/50 text-[9px] font-bold text-muted-foreground/70">
+      {label.slice(0, 2).toUpperCase()}
+    </span>
+  );
+}
 
 /** Floor value + its provenance glyph — the pair is inseparable by design. */
 function FloorValue({ value, source }: { value: number; source: "listing" | "last_sale" }) {
@@ -77,21 +103,7 @@ export function CollectionsHeldTable({
                     href={`/nft/${n.contract}`}
                     className="flex items-center gap-2 min-w-0 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 rounded"
                   >
-                    {n.coverImage ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        src={n.coverImage}
-                        alt=""
-                        width={24}
-                        height={24}
-                        className="rounded shrink-0 object-cover"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-muted/50 text-[9px] font-bold text-muted-foreground/70">
-                        {(n.name ?? n.contract.slice(2, 4)).slice(0, 2).toUpperCase()}
-                      </span>
-                    )}
+                    <CoverThumb cover={n.coverImage} label={n.name ?? n.contract.slice(2, 4)} />
                     <span className="pair-label truncate text-[11px] font-semibold text-foreground group-hover:text-primary transition-colors">
                       {n.name ?? `${n.contract.slice(0, 8)}…`}
                     </span>

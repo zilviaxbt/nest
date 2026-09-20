@@ -597,6 +597,7 @@ export class Application {
         },
         this.logger,
         priceService,
+        this.repositories.tokenListings,
       );
     }
 
