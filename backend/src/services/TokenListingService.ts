@@ -45,6 +45,19 @@ export class TokenListingService {
     await this.repos.pairHourly.replaceMaterialized24h(stats.values());
 
     const ethUsd = await this.price.getNativeUsd();
+    // DEGRADED-PRICING GUARD (2026-09-20): when the ETH/USD reference is
+    // unavailable — every reference pool stale, e.g. the node frozen or deep
+    // in catch-up — wethLiquidityUsd() reads 0 for EVERY pair, the liquidity
+    // floor filters all of them, and the "empty market" write below would
+    // wipe token_listings entirely (found live: the screener deleted itself
+    // every 30s for days). No rate = no rebuild; the last-good listing keeps
+    // serving until pricing returns.
+    if (ethUsd === null && this.minListingLiquidityUsd > 0) {
+      this.logger?.warn(
+        "ETH/USD reference unavailable — skipping listings rebuild, keeping last-good rows",
+      );
+      return -1;
+    }
     const pairs = await this.listablePairs();
     const tokenAddrs = new Set<string>();
     for (const pair of pairs) {
@@ -137,6 +150,15 @@ export class TokenListingService {
       });
     }
 
+    // Belt to the guard above: whatever future degradation zeroes out a
+    // NONEMPTY market must also refuse the wipe — an empty write is only
+    // legitimate when there are genuinely no pairs (fresh deployment).
+    if (rows.length === 0 && pairs.length > 0) {
+      this.logger?.warn(
+        "Listings rebuild produced zero rows from a nonempty market — refusing to wipe token_listings",
+      );
+      return -1;
+    }
     await this.repos.tokenListings.replaceAll(rows);
     return rows.length;
   }
