@@ -199,6 +199,15 @@ describe("pickMovers", () => {
     const positions = mergePositions([bal({ assetId: TKA, balance: 10 })], [], {});
     expect(pickMovers(positions)).toEqual([]);
   });
+
+  it("never lists dust below the movers floor, whatever its swing", () => {
+    const positions = mergePositions(
+      [bal({ assetId: TKA, symbol: "DUST", balance: 1, valueUsd: 0.5, priceUsd: 0.5 })],
+      [],
+      { [TKA]: 5 }, // +500% on fifty cents — still noise
+    );
+    expect(pickMovers(positions)).toEqual([]);
+  });
 });
 
 describe("buildPulseSplit", () => {

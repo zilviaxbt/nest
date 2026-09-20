@@ -212,14 +212,25 @@ export function buildNumbersStrip(
   };
 }
 
+/** Movers ignore positions under this — a swinging $0.000034 bag is noise. */
+export const MOVERS_MIN_VALUE_USD = 1;
+
 /**
  * Highest 24h movers among HELD assets: ranked by |change| × value, so a
  * ±2% swing on the biggest bag can outrank a ±80% swing on dust. Only
- * positions with BOTH a value and a known change qualify.
+ * positions with BOTH a value and a known change qualify, and dust under
+ * {@link MOVERS_MIN_VALUE_USD} never lists (owner feedback 2026-08-29:
+ * "$0.000034 held" rows cluttered the panel).
  */
 export function pickMovers(positions: DashboardPosition[], limit = 6): DashboardPosition[] {
   return positions
-    .filter((p) => p.valueUsd !== null && p.valueUsd > 0 && p.change24h !== null && p.change24h !== 0)
+    .filter(
+      (p) =>
+        p.valueUsd !== null &&
+        p.valueUsd >= MOVERS_MIN_VALUE_USD &&
+        p.change24h !== null &&
+        p.change24h !== 0,
+    )
     .sort(
       (a, b) =>
         Math.abs(b.change24h ?? 0) * (b.valueUsd ?? 0) - Math.abs(a.change24h ?? 0) * (a.valueUsd ?? 0),

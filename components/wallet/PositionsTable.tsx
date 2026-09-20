@@ -1,11 +1,12 @@
 "use client";
 
-import { Fragment, useMemo, useState, type CSSProperties } from "react";
+import { Fragment, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { EM_DASH, formatSignedAmount, formatUsdCompactMicro, tokenAccentTriple, tokenAvatarLetter } from "@/lib/format";
+import { EM_DASH, formatSignedAmount, formatUsdCompactMicro } from "@/lib/format";
 import { formatDelta } from "@/lib/market-format";
 import { Sparkline } from "@/components/defi/Sparkline";
+import { TokenAvatar } from "./TokenAvatar";
 import type { DashboardPosition } from "@/lib/portfolio/dashboard";
 import type { BreakdownRow } from "./useNestfolio";
 
@@ -20,27 +21,6 @@ function pnlCell(v: number | null): { text: string; cls: string } {
     text: `${v > 0 ? "+" : "−"}${formatUsdCompactMicro(Math.abs(v))}`,
     cls: v > 0 ? "text-positive" : "text-negative",
   };
-}
-
-function Avatar({ symbol, image }: { symbol: string; image: string | null }) {
-  if (image) {
-    // eslint-disable-next-line @next/next/no-img-element
-    return <img src={image} alt={symbol} width={24} height={24} className="rounded-full shrink-0" />;
-  }
-  return (
-    <span
-      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[9px] font-bold"
-      style={
-        {
-          "--token-accent": tokenAccentTriple(symbol),
-          backgroundColor: "hsl(var(--token-accent) / 0.18)",
-          color: "hsl(var(--token-accent))",
-        } as CSSProperties
-      }
-    >
-      {tokenAvatarLetter(symbol)}
-    </span>
-  );
 }
 
 function SortHeader({
@@ -209,7 +189,7 @@ export function PositionsTable({
                   >
                     <td className="px-4 py-1">
                       <div className="flex items-center gap-2 min-w-0">
-                        <Avatar symbol={p.symbol} image={p.image} />
+                        <TokenAvatar symbol={p.symbol} image={p.image} />
                         <div className="min-w-0">
                           <span className="pair-label font-semibold text-foreground text-[11px]">
                             {p.symbol}

@@ -2,31 +2,9 @@
 
 import Link from "next/link";
 import { formatUsdCompactMicro } from "@/lib/format";
+import { TokenAvatar } from "./TokenAvatar";
 import { formatDelta } from "@/lib/market-format";
-import { tokenAccentTriple, tokenAvatarLetter } from "@/lib/format";
-import type { CSSProperties } from "react";
 import type { DashboardPosition } from "@/lib/portfolio/dashboard";
-
-function Avatar({ symbol, image }: { symbol: string; image: string | null }) {
-  if (image) {
-    // eslint-disable-next-line @next/next/no-img-element
-    return <img src={image} alt={symbol} width={24} height={24} className="rounded-full shrink-0" />;
-  }
-  return (
-    <span
-      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[9px] font-bold"
-      style={
-        {
-          "--token-accent": tokenAccentTriple(symbol),
-          backgroundColor: "hsl(var(--token-accent) / 0.18)",
-          color: "hsl(var(--token-accent))",
-        } as CSSProperties
-      }
-    >
-      {tokenAvatarLetter(symbol)}
-    </span>
-  );
-}
 
 /**
  * Highest 24h movers among HELD assets — ranked by |change| × value
@@ -52,7 +30,7 @@ export function MoversList({ movers }: { movers: DashboardPosition[] }) {
             : null;
         const inner = (
           <>
-            <Avatar symbol={m.symbol} image={m.image} />
+            <TokenAvatar symbol={m.symbol} image={m.image} />
             <div className="min-w-0 flex-1">
               <span className="text-[11px] font-semibold text-foreground truncate block">{m.symbol}</span>
               <span className="num text-[9px] text-muted-foreground/50">

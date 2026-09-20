@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { formatUsdCompactMicro } from "@/lib/format";
+import { formatUsdCompactMicro, tokenAccentTriple } from "@/lib/format";
 import { formatDelta } from "@/lib/market-format";
 import { foldSmall, squarify } from "@/lib/portfolio/treemap";
 import type { DashboardPosition, NftHoldingInput } from "@/lib/portfolio/dashboard";
@@ -59,14 +59,21 @@ export function buildTreemapTiles(
   return tiles;
 }
 
-/** Tile fill depth scales with |24h change|; direction picks the register. */
+/**
+ * Every tile gets a VISIBLE fill from its own token accent — the owner's
+ * 2026-08-29 screenshot showed near-invisible tiles because a muted/0.25
+ * wash disappears into the page ground. The 24h direction rides on top as a
+ * deepening market-register tint, so movement still reads at a glance.
+ */
 function tileBackground(t: TreemapTileSource): string {
-  if (t.kind === "other") return "hsl(var(--muted) / 0.35)";
-  if (t.change24h == null || t.change24h === 0) return "hsl(var(--muted) / 0.25)";
-  const depth = Math.min(0.28, 0.08 + Math.abs(t.change24h) * 0.6);
-  return t.change24h > 0
-    ? `hsl(var(--positive) / ${depth.toFixed(3)})`
-    : `hsl(var(--negative) / ${depth.toFixed(3)})`;
+  if (t.kind === "other") return "hsl(var(--muted) / 0.5)";
+  if (t.change24h == null || t.change24h === 0) {
+    return `hsl(${tokenAccentTriple(t.label)} / 0.2)`;
+  }
+  const depth = Math.min(0.32, 0.12 + Math.abs(t.change24h) * 0.6);
+  const register = t.change24h > 0 ? "--positive" : "--negative";
+  // Accent base + direction tint layered in one background.
+  return `linear-gradient(hsl(var(${register}) / ${depth.toFixed(3)}), hsl(var(${register}) / ${depth.toFixed(3)})), hsl(${tokenAccentTriple(t.label)} / 0.14)`;
 }
 
 /**
@@ -148,7 +155,7 @@ export function PortfolioTreemap({
                 router.push(tile.href);
               }
             }}
-            className={`absolute overflow-hidden border border-background/60 p-1.5 transition-colors duration-150 ${
+            className={`absolute overflow-hidden border border-border/70 p-1.5 transition-colors duration-150 ${
               clickable
                 ? "cursor-pointer hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
                 : ""
@@ -170,6 +177,11 @@ export function PortfolioTreemap({
                 height={20}
                 className={tile.kind === "nft" ? "rounded" : "rounded-full"}
                 loading="lazy"
+                onError={(e) => {
+                  // A dead logo URL must not render the torn-image glyph —
+                  // the tile's accent fill + label already identify it.
+                  e.currentTarget.hidden = true;
+                }}
               />
             ) : null}
             {showLabel ? (
