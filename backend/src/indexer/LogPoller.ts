@@ -62,7 +62,14 @@ const HEAD_REFRESH_WINDOWS = 10;
  * loop is invalidated by generation, so a late wake-up can never fight the
  * replacement over the cursor or drag the watermark backward.
  */
-export const LIVE_STALL_RELAUNCH_MS = 5 * 60_000;
+// Tuned 5 → 15 min after the first live firing (2026-09-21 07:40Z): during
+// the daily 07:00-07:50Z host-snapshot window, WAL-saturated flushes ran
+// 5.4-11.5 minutes while making real progress — slow, not parked. With the
+// pool acquire timeout in place a true park can no longer be silent (it
+// throws, the loop backs off, the heartbeat resumes), so multi-minute
+// silence almost always means a slow in-flight write. 15 minutes clears the
+// worst observed persist while still catching unknown non-DB hangs fast.
+export const LIVE_STALL_RELAUNCH_MS = 15 * 60_000;
 /** How often the watchdog looks at the heartbeat. */
 const WATCHDOG_TICK_MS = 60_000;
 
