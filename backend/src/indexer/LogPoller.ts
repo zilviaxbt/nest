@@ -50,6 +50,21 @@ const LIVE_LOG_CHUNK_BLOCKS = 100;
  * drifting too far behind a chain producing ~10 blk/s.
  */
 const HEAD_REFRESH_WINDOWS = 10;
+/**
+ * If the live loop completes no iteration for this long, it is presumed parked
+ * on an await that will never settle and is relaunched from the persisted
+ * watermark. 2026-09-20: the box's hypervisor reboot killed every pooled PG
+ * connection at once and the loop's in-flight gap write waited forever in
+ * pg-pool's acquire queue — two hours of zero ingestion inside a process whose
+ * every OTHER lifecycle ran normally. The pool now bounds acquisition waits
+ * (PgDatabase); this watchdog is the belt over that suspender: whatever
+ * unknown await parks next, ingestion returns within minutes. The abandoned
+ * loop is invalidated by generation, so a late wake-up can never fight the
+ * replacement over the cursor or drag the watermark backward.
+ */
+export const LIVE_STALL_RELAUNCH_MS = 5 * 60_000;
+/** How often the watchdog looks at the heartbeat. */
+const WATCHDOG_TICK_MS = 60_000;
 
 interface ProcessRangeOptions {
   backfill?: boolean;
@@ -87,6 +102,11 @@ export class LogPoller implements ILifecycle {
   private timer: NodeJS.Timeout | undefined;
   /** Deferred-start timer used when the initial chain-head fetch is rate-limited. */
   private startTimer: NodeJS.Timeout | undefined;
+  /** Monotonic token: only the newest live loop may move the cursor/watermark. */
+  private liveGen = 0;
+  /** Wall clock of the current live loop's last completed iteration start. */
+  private lastLiveBeatMs = 0;
+  private watchdogTimer: NodeJS.Timeout | undefined;
 
   constructor(
     private readonly client: IChainClient,
@@ -119,6 +139,8 @@ export class LogPoller implements ILifecycle {
       return;
     }
 
+    this.watchdogTimer = setInterval(() => this.checkLiveHeartbeat(), WATCHDOG_TICK_MS);
+    this.watchdogTimer.unref?.();
     await this.beginIngestion();
   }
 
@@ -134,22 +156,30 @@ export class LogPoller implements ILifecycle {
     if (!this.running) return;
 
     let head: number;
+    let resumeFrom: number | undefined;
     try {
       head = await this.client.getBlockNumber();
+      // The resume watermark is a Postgres read, and the DB can lag a booting
+      // process by minutes (box reboot, WG tunnel re-forming). Before this sat
+      // inside the guard, a throw here killed ingestion for the LIFE of the
+      // process while every other lifecycle ran on — same defer-and-retry as
+      // a rate-limited RPC.
+      resumeFrom = await this.meta.getNumber(META_LAST_BLOCK);
     } catch (err) {
       const delayMs = Math.min(60_000, 5_000 * attempt);
-      this.logger.warn("Chain head unavailable on startup (RPC rate-limited?); deferring ingestion", {
-        attempt,
-        retryInMs: delayMs,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      this.logger.warn(
+        "Startup dependency unavailable (RPC rate-limited, or DB still coming up?); deferring ingestion",
+        {
+          attempt,
+          retryInMs: delayMs,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      );
       this.startTimer = setTimeout(() => {
         void this.beginIngestion(attempt + 1);
       }, delayMs);
       return;
     }
-
-    const resumeFrom = await this.meta.getNumber(META_LAST_BLOCK);
     let liveStart =
       resumeFrom !== undefined ? resumeFrom + 1 : Math.max(0, head - LIVE_WARMUP_BLOCKS);
 
@@ -197,7 +227,9 @@ export class LogPoller implements ILifecycle {
       backfillDispatchConcurrency: this.config.indexer.backfillDispatchConcurrency,
     });
 
-    void this.liveLoop(liveStart);
+    const gen = ++this.liveGen;
+    this.lastLiveBeatMs = Date.now();
+    void this.liveLoop(liveStart, gen);
     void this.backfillLoop(head);
   }
 
@@ -211,11 +243,60 @@ export class LogPoller implements ILifecycle {
       clearTimeout(this.startTimer);
       this.startTimer = undefined;
     }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = undefined;
+    }
     this.logger.info("Stopped");
   }
 
+  /**
+   * Dead-man switch for the live loop. An iteration normally completes in
+   * seconds (a 100-block window, or a poll-interval sleep at the tip), so a
+   * multi-minute silence means the loop is parked on an await that will never
+   * settle — not merely slow. Relaunch from the persisted watermark; the
+   * abandoned loop is invalidated via {@link liveGen} and, if its stuck
+   * promise ever resolves, exits at the generation guard without touching the
+   * watermark (its in-flight window's data dedupes on the swaps PK like any
+   * replay).
+   */
+  private checkLiveHeartbeat(): void {
+    if (!this.running || this.lastLiveBeatMs === 0) return; // ingestion paused or not begun
+    const silentMs = Date.now() - this.lastLiveBeatMs;
+    if (silentMs < LIVE_STALL_RELAUNCH_MS) return;
+    // Reset the beat first: one relaunch per stall window, even if the
+    // relaunch itself fails and has to wait for the next window to retry.
+    this.lastLiveBeatMs = Date.now();
+    this.logger.error("Live loop heartbeat lost — relaunching from the persisted watermark", {
+      silentMs,
+      abandonedGen: this.liveGen,
+    });
+    void this.relaunchLive();
+  }
+
+  private async relaunchLive(): Promise<void> {
+    // Invalidate the parked loop BEFORE any await, so if its stuck promise
+    // settles mid-relaunch it exits at the generation guard instead of racing
+    // the replacement over the cursor.
+    const gen = ++this.liveGen;
+    try {
+      const resumeFrom = await this.meta.getNumber(META_LAST_BLOCK);
+      const head = await this.client.getBlockNumber();
+      const liveStart =
+        resumeFrom !== undefined ? resumeFrom + 1 : Math.max(0, head - LIVE_WARMUP_BLOCKS);
+      this.lastLiveBeatMs = Date.now();
+      // If the stall left us far behind, the loop's own skip-ahead valve
+      // records the gap and jumps — the exact path the completeness tests pin.
+      void this.liveLoop(liveStart, gen);
+    } catch (err) {
+      this.logger.error("Live loop relaunch failed; the watchdog will retry", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   /** Live tail: process forward from `cursor`, then poll for new blocks. */
-  private async liveLoop(startBlock: number): Promise<void> {
+  private async liveLoop(startBlock: number, gen: number): Promise<void> {
     // Brief delay so Express can bind and serve before catch-up work begins.
     await this.sleep(750);
     let cursor = startBlock;
@@ -235,7 +316,8 @@ export class LogPoller implements ILifecycle {
     // the hottest loop in the backend instead of running them back to back.
     let prefetch: { from: number; to: number; logs: Promise<Log[]> } | undefined;
 
-    while (this.running) {
+    while (this.running && gen === this.liveGen) {
+      this.lastLiveBeatMs = Date.now();
       try {
         if (cursor > head - this.config.indexer.confirmations || windowsSinceHead >= HEAD_REFRESH_WINDOWS) {
           head = await this.client.getBlockNumber();
@@ -263,6 +345,9 @@ export class LogPoller implements ILifecycle {
             skippedTo,
             gapRecorded: true,
           });
+          // Superseded while awaiting the gap write? The replacement loop owns
+          // the watermark now; the extra gap record collapses on its key.
+          if (gen !== this.liveGen) return;
           await this.meta.setNumber(META_LAST_BLOCK, Math.max(0, skippedTo - 1));
           cursor = skippedTo;
           prefetch = undefined; // the prefetched window is now behind the cursor
@@ -311,6 +396,10 @@ export class LogPoller implements ILifecycle {
         // never keep a watermark whose data vanished. Skip-ahead is the one
         // deliberate exception, and it records the gap first.
         await this.processRange(cursor, to, { backfill: false, prefetchedLogs });
+        // A loop revived from a years-long park must never write a watermark
+        // BEHIND the replacement's progress; the window it just processed
+        // dedupes on the swaps PK like any replay.
+        if (gen !== this.liveGen) return;
         await this.meta.setNumber(META_LAST_BLOCK, to);
         cursor = to + 1;
         windowsSinceHead++;

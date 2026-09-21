@@ -82,6 +82,13 @@ export interface PgDatabaseOptions {
  *
  * SEAM RULE (same as SQLite): the raw pool never escapes the repository layer.
  */
+/**
+ * Upper bound on waiting for a pooled connection. Generous on purpose: it only
+ * exists to make "the database is gone" a thrown error instead of an eternal
+ * park (exported for the regression test).
+ */
+export const PG_ACQUIRE_TIMEOUT_MS = 30_000;
+
 /** How long one schema statement may WAIT for a relation lock before retrying. */
 const SCHEMA_LOCK_TIMEOUT_MS = 4_000;
 /** Lock-contention retries per schema file before giving up loudly. */
@@ -108,6 +115,19 @@ export class PgDatabase {
       // being guesswork during the 2026-08-31 incident. NEST_ROLE matches
       // the pm2 process split (indexer | explorer | api).
       application_name: `nest-${process.env.NEST_ROLE ?? "unknown"}`,
+      // pg-pool has NO default acquisition timeout: a caller queued for a
+      // client while the server vanishes can wait FOREVER. 2026-09-20: the
+      // box's hypervisor reboot killed every pooled connection at once and
+      // the DEX live loop's in-flight write parked in the acquire queue —
+      // two hours of zero ingestion inside a process whose other lifecycles
+      // (on fresh clients) ran normally. Bounding the wait turns that park
+      // into a thrown error, which every ingest loop already catches and
+      // retries with backoff.
+      connectionTimeoutMillis: PG_ACQUIRE_TIMEOUT_MS,
+      // TCP keepalive so a connection over the WireGuard tunnel notices a
+      // dead peer in seconds instead of the kernel's read-timeout minutes
+      // (the 23:33 "read ETIMEDOUT" storms were exactly that discovery lag).
+      keepAlive: true,
     });
     this.exec = wrapExecutor(this.pool);
     const statementTimeoutMs = options.statementTimeoutMs;

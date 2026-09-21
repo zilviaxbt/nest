@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type {
   IChainClient,
@@ -18,7 +18,12 @@ import {
   META_DEX_BACKFILL_FLOOR,
   META_DEX_LAST_BLOCK,
 } from "./dexLivePriority";
-import { LIVE_WARMUP_BLOCKS, LogPoller, MAX_LIVE_CATCHUP_BLOCKS } from "./LogPoller";
+import {
+  LIVE_STALL_RELAUNCH_MS,
+  LIVE_WARMUP_BLOCKS,
+  LogPoller,
+  MAX_LIVE_CATCHUP_BLOCKS,
+} from "./LogPoller";
 
 /** Private-method seam: the live pipeline hands prefetched fetches to processRange. */
 interface ProcessRangeSeam {
@@ -443,6 +448,124 @@ describe("LogPoller watermark vs flush failure", () => {
     const failAt = events.indexOf("meta:fail");
     expect(failAt).toBeGreaterThan(events.indexOf("flush:ok"));
     expect(events.indexOf(writes[0])).toBeGreaterThan(failAt);
+  });
+});
+
+describe("LogPoller live-loop watchdog", () => {
+  /** Private seam for driving the watchdog without waiting out real minutes. */
+  interface WatchdogSeam {
+    lastLiveBeatMs: number;
+    checkLiveHeartbeat(): void;
+  }
+
+  /**
+   * The 2026-09-20 freeze: the box's hypervisor reboot killed every pooled PG
+   * connection at once and the live loop's in-flight await parked forever —
+   * two hours of zero ingestion inside a process whose other lifecycles ran
+   * normally. The watchdog must notice the silent heartbeat, relaunch from the
+   * persisted watermark, and the abandoned loop — if its stuck promise ever
+   * settles — must exit at the generation guard without touching the
+   * watermark.
+   */
+  it("relaunches a parked live loop from the watermark; a late-waking abandoned loop cannot write", async () => {
+    const writes: number[] = [];
+    let last = 100;
+    let resolve200!: () => void;
+    const wrote200 = new Promise<void>((r) => (resolve200 = r));
+    let resolve300!: () => void;
+    const wrote300 = new Promise<void>((r) => (resolve300 = r));
+    const meta: IMetaRepository = {
+      get: async () => undefined,
+      set: async () => {},
+      // Backfill floor at target keeps backfillLoop out of the test.
+      getNumber: async (key) => (key === META_DEX_BACKFILL_FLOOR ? 0 : last),
+      setNumber: async (key, value) => {
+        if (key !== META_DEX_LAST_BLOCK) return;
+        last = value;
+        writes.push(value);
+        if (value === 200) resolve200();
+        if (value === 300) resolve300();
+      },
+    };
+
+    // Head 302, watermark 100: the loop prefetches [201, 300] (call 1) before
+    // processing [101, 200] (call 2). Parking call 1 parks the SECOND window
+    // mid-await — after one successful watermark write, exactly the prod shape.
+    let parkedResolve!: (logs: Log[]) => void;
+    let calls = 0;
+    const client = makeClient(
+      (filter) => {
+        calls++;
+        void filter;
+        if (calls === 1) return new Promise<Log[]>((r) => (parkedResolve = r));
+        return Promise.resolve([]);
+      },
+      async () => 302,
+    );
+
+    const poller = makePoller(client, { meta });
+    await poller.start();
+    await wrote200; // window [101, 200] landed; the loop is now parked on [201, 300]
+
+    // Drive the watchdog as if LIVE_STALL_RELAUNCH_MS of silence had passed.
+    const seam = poller as unknown as WatchdogSeam;
+    seam.lastLiveBeatMs = Date.now() - LIVE_STALL_RELAUNCH_MS - 1;
+    seam.checkLiveHeartbeat();
+
+    // The relaunched loop resumes at 201 and lands the stalled window.
+    await wrote300;
+
+    // The parked promise finally settles: the abandoned loop wakes, hits the
+    // generation guard, and exits WITHOUT writing its own watermark.
+    parkedResolve([]);
+    for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r));
+
+    expect(writes).toEqual([200, 300]);
+    await poller.stop();
+  });
+});
+
+describe("LogPoller startup resilience", () => {
+  /**
+   * The resume watermark is Postgres-backed, and only the head fetch used to
+   * sit inside beginIngestion's defer-and-retry guard. Booting into a DB that
+   * was still coming up (the box reboot) threw on the bare read and killed
+   * ingestion for the LIFE of the process while every other lifecycle ran on.
+   */
+  it("defers ingestion when the watermark read fails at boot, then retries into a working start", async () => {
+    vi.useFakeTimers();
+    try {
+      let watermarkReads = 0;
+      let started = false;
+      const meta: IMetaRepository = {
+        get: async () => undefined,
+        set: async () => {},
+        getNumber: async (key) => {
+          if (key === META_DEX_LAST_BLOCK) {
+            watermarkReads++;
+            if (watermarkReads === 1) throw new Error("connect ECONNREFUSED 10.203.77.3:5432");
+            return 100;
+          }
+          return 0; // backfill floor at target
+        },
+        setNumber: async () => {
+          started = true;
+        },
+      };
+      const poller = makePoller(makeClient(async () => [], async () => 302), { meta });
+
+      await poller.start(); // must survive the throw and arm a retry
+      expect(watermarkReads).toBe(1);
+      expect(started).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(5_000); // first retry window
+      await vi.advanceTimersByTimeAsync(1_000); // 750ms live warmup + first window
+      expect(watermarkReads).toBe(2);
+      expect(started).toBe(true);
+      await poller.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
