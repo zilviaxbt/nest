@@ -87,7 +87,16 @@ export class TokenListingService {
       }
     >();
 
+    // EVENT-LOOP YIELDS (2026-09-22): with ~1M pairs post-spam-wave, this loop
+    // runs for MINUTES. Its per-pair awaits resolve on the microtask queue, so
+    // they never let timers or I/O run — on the indexer role that starved the
+    // live poller into a permanent skip-ahead sawtooth (lag never reached the
+    // ≤150 gate line, so gap replay could not open after the 09-22 sync). A
+    // macrotask yield every 2,048 pairs lets the poller breathe at a cost of
+    // ~500 setImmediate hops per refresh.
+    let scanned = 0;
     for (const pair of pairs) {
+      if ((++scanned & 0x7ff) === 0) await new Promise<void>((r) => setImmediate(r));
       if (!(await this.isListable(pair))) continue;
 
       const liquidityUsd = this.wethLiquidityUsd(pair, tokens, ethUsd);
@@ -134,7 +143,9 @@ export class TokenListingService {
 
     const now = Math.floor(Date.now() / 1000);
     const rows: TokenListingRow[] = [];
+    let assembled = 0;
     for (const [address, agg] of byBase) {
+      if ((++assembled & 0x7ff) === 0) await new Promise<void>((r) => setImmediate(r));
       if (!tokens.has(address) && !(await this.repos.tokens.get(address))) continue;
       rows.push({
         address,
