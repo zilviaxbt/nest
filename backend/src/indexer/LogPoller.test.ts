@@ -582,11 +582,11 @@ describe("waitWhileDexLiveLagHigh sticky hysteresis", () => {
 
   it("pauses at the yield line and resumes only at the (lower) resume line", async () => {
     resetLiveLagGateForTests();
-    const lags = [600, 300, 100]; // pre-fix, 300 would have resumed (≤500)
+    const lags = [600, 400, 100]; // 400 sits in the hysteresis band (350..500]
     const { client, calls } = clientOf(lags);
     const ok = await waitWhileDexLiveLagHigh(() => true, client, meta, logger, 1, "test");
     expect(ok).toBe(true);
-    expect(calls()).toBe(3); // 600 pause · 300 still paused · 100 resume
+    expect(calls()).toBe(3); // 600 pause · 400 still paused · 100 resume
   });
 
   it("suppression is sticky ACROSS calls — a post-skip lag under the yield line cannot wake a fresh gate call", async () => {

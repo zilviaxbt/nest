@@ -16,15 +16,23 @@ export const META_DEX_BACKFILL_FLOOR = "backfillFloorReached";
  */
 export const DEX_LIVE_LAG_YIELD_BLOCKS = 500;
 /**
- * Hysteresis: a paused job resumes only when lag falls to this level — well
- * BELOW both the yield line and LogPoller's post-skip warmup (~400). With a
- * single 500 threshold the system thrashed: every skip-ahead landed the tail
- * at ~440, instantly waking every gated job, whose combined I/O re-buried the
- * tail before it ever reached the tip (observed 2026-08-22 on the disk-bound
- * box: burst → freeze → skip → burst). Now a skip leaves the gated jobs
- * asleep until the tail has genuinely caught up.
+ * Hysteresis: a paused job resumes only when lag falls to this level — BELOW
+ * both the yield line (500) and LogPoller's post-skip warmup (~400), so a
+ * skip-ahead can never instantly wake the gated jobs whose I/O buried the
+ * tail (the 2026-08-22 burst → freeze → skip thrash). Ordering invariant:
+ * YIELD (500) > WARMUP (~400) > RESUME (350), pinned by the LogPoller floor
+ * test.
+ *
+ * Raised 150 → 350 (2026-09-23): at the live tip, lag ≤150 is only true for
+ * ~15 seconds after a perfect catch-up (the chain adds ~10 blk/s), and with
+ * the post-spam-wave per-block cost the tail's NATURAL at-tip band is
+ * ~280-700 with only momentary dips to zero — so a 150 resume line sat below
+ * the tail's physics and the sticky gate released almost never. After the
+ * 09-22 resync that starved gap replay outright: the drain waited hours for
+ * a release window while 5.7M skipped blocks sat owed. 350 sits inside the
+ * healthy band while keeping the skip floor (~440) above it.
  */
-export const DEX_LIVE_LAG_RESUME_BLOCKS = 150;
+export const DEX_LIVE_LAG_RESUME_BLOCKS = 350;
 
 /** Current DEX live lag in blocks, or null if the watermark is missing. */
 export async function dexLiveLagBlocks(
