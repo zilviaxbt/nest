@@ -307,7 +307,16 @@ export function loadConfig(): LoadConfigResult {
       // sync better-sqlite3 share one Node thread with Express).
       backfillDispatchConcurrency: Math.max(1, parseInteger("BACKFILL_DISPATCH_CONCURRENCY", 8)),
       liveDispatchConcurrency: Math.max(1, parseInteger("LIVE_DISPATCH_CONCURRENCY", 4)),
-      tokenListingRefreshMs: Math.max(5000, parseInteger("TOKEN_LISTING_REFRESH_MS", 30000)),
+      // Default raised 30s → 5min (2026-09-23): against ~1M pairs a single
+      // refresh RUNS 3-5 minutes, so a 30s interval meant back-to-back grinds
+      // that owned the indexer's event loop around the clock — the live tail
+      // could never hold a sub-150 trough, the gap-replay gate never opened,
+      // and the skip-ahead valve minted a new ~1,500-block gap every ~7
+      // minutes forever. The interval must exceed the refresh duration; 5min
+      // restores real idle windows between grinds. Retune (or restore) via
+      // TOKEN_LISTING_REFRESH_MS once the LIST_BY_QUOTE_LIMIT saturation is
+      // fixed properly (SQL-side aggregation or a listing-recency policy).
+      tokenListingRefreshMs: Math.max(5000, parseInteger("TOKEN_LISTING_REFRESH_MS", 300000)),
     },
     monitor: {
       enabled: parseBoolean("MONITOR_ENABLED", true),
