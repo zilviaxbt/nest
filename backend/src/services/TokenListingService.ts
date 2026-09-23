@@ -244,11 +244,24 @@ export class TokenListingService {
   }
 }
 
+/**
+ * Cadence invariant (2026-09-23): the delay until the NEXT refresh must never
+ * be shorter than the time the LAST refresh took. Against ~1M pairs a rebuild
+ * runs for minutes; with a fixed interval below that, refreshes ran
+ * back-to-back and owned the indexer's event loop around the clock — the live
+ * tail never held a sub-150 trough and the gap-replay gate never opened. The
+ * configured interval is a FLOOR, not a metronome. Exported for the pin test.
+ */
+export function nextRefreshDelayMs(intervalMs: number, lastDurationMs: number): number {
+  return Math.max(intervalMs, lastDurationMs);
+}
+
 /** Periodic refresh of token_listings so the screener stays current. */
 export class TokenListingRefresher implements ILifecycle {
   private readonly logger: ILogger;
   private timer: NodeJS.Timeout | undefined;
   private running: Promise<void> | null = null;
+  private stopped = false;
 
   constructor(
     private readonly service: TokenListingService,
@@ -266,18 +279,39 @@ export class TokenListingRefresher implements ILifecycle {
 
   public async start(): Promise<void> {
     this.logger.info("started", { intervalMs: this.intervalMs });
-    this.timer = setInterval(() => void this.runOnce(), this.intervalMs);
-    // Short delay so /health and /tokens respond first; WETH liquidity fast-path
-    // keeps this rebuild cheap enough for ~5s after boot.
-    setTimeout(() => void this.runOnce(), 5_000);
+    // Short delay so /health and /tokens respond first; each run then
+    // schedules its own successor (see nextRefreshDelayMs — a fixed
+    // setInterval below the refresh duration meant back-to-back grinds).
+    this.stopped = false;
+    this.timer = setTimeout(() => void this.cycle(), 5_000);
+    this.timer.unref?.();
   }
 
   public async stop(): Promise<void> {
+    this.stopped = true;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = undefined;
     }
     if (this.running) await this.running.catch(() => undefined);
+  }
+
+  /** Run one refresh, then self-schedule the next no sooner than it took. */
+  private async cycle(): Promise<void> {
+    const startedAt = Date.now();
+    await this.runOnce();
+    if (this.stopped) return;
+    const durationMs = Date.now() - startedAt;
+    const delayMs = nextRefreshDelayMs(this.intervalMs, durationMs);
+    if (delayMs > this.intervalMs) {
+      this.logger.warn("Refresh outlasted its interval — stretching the next delay to match", {
+        intervalMs: this.intervalMs,
+        durationMs,
+        nextInMs: delayMs,
+      });
+    }
+    this.timer = setTimeout(() => void this.cycle(), delayMs);
+    this.timer.unref?.();
   }
 
   private async runOnce(): Promise<void> {

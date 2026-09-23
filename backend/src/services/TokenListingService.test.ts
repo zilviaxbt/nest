@@ -4,7 +4,7 @@ import type { IRepositories } from "../interfaces";
 import type { PriceService } from "../pricing";
 import type { DexConfig, Pair, Token } from "../types";
 import { makeEnv } from "../test/kit";
-import { TokenListingService } from "./TokenListingService";
+import { nextRefreshDelayMs, TokenListingService } from "./TokenListingService";
 
 /**
  * The degraded-pricing wipe guards (2026-09-20): with the node frozen five
@@ -60,6 +60,17 @@ async function seed(repos: IRepositories): Promise<void> {
     priceChange24h: null, liquidityUsd: 4_000, pairCount: 1, lastTs: 10, updatedAt: 10,
   }]);
 }
+
+describe("refresh cadence invariant", () => {
+  it("never schedules the next refresh sooner than the last one took", () => {
+    // 2026-09-23: against ~1M pairs a refresh runs minutes; a 30s interval
+    // meant back-to-back grinds that starved the live poller and kept the
+    // gap-replay gate shut. The interval is a floor, not a metronome.
+    expect(nextRefreshDelayMs(30_000, 240_000)).toBe(240_000);
+    expect(nextRefreshDelayMs(300_000, 240_000)).toBe(300_000);
+    expect(nextRefreshDelayMs(30_000, 500)).toBe(30_000);
+  });
+});
 
 describe("TokenListingService degraded-pricing guards", () => {
   it("keeps the last-good listing when the ETH/USD reference is unavailable", async () => {
