@@ -9,7 +9,14 @@
  * How a failed delivery attempt should be treated by whoever retries:
  * - `terminal`     — the destination is gone or refuses us for good (deleted
  *                    webhook, bad token, bot blocked). Suspend, never retry.
- * - `rate-limited` — the platform said 429; wait `retryAfterMs`, then retry.
+ *                    Only the PLATFORM's own error (a Discord JSON `code`, a
+ *                    Telegram envelope) earns this; a bare 401/403/404 with no
+ *                    such body is an edge/WAF/proxy page and is `transient`,
+ *                    because suspending a contact over a five-minute Cloudflare
+ *                    block costs the user a re-link.
+ * - `rate-limited` — the platform said 429; wait `retryAfterMs` when it is
+ *                    set, else your own backoff curve. It is never invented:
+ *                    a 429 with no usable `retry_after` leaves it undefined.
  * - `rejected`     — the platform rejected OUR request (400: malformed body,
  *                    too long). A programming error: log and drop, do not
  *                    penalise the destination.

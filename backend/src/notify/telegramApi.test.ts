@@ -5,8 +5,10 @@ import {
   TELEGRAM_CHAT_ID_RE,
   TELEGRAM_TEXT_MAX,
   TelegramBotApi,
+  type TelegramResult,
   buildTelegramSendMessageBody,
   classifyTelegramFailure,
+  classifyTelegramHttpFailure,
   describeTelegramFailure,
   interpretTelegramResponse,
   parseTelegramBotToken,
@@ -37,6 +39,12 @@ function fakeFetch(respond: (c: Captured) => Response | Promise<Response>): { fe
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+}
+
+/** Narrow a result to its failure arm, failing the test if it succeeded. */
+function failed<T>(result: TelegramResult<T>): Extract<TelegramResult<T>, { ok: false }> {
+  if (result.ok) throw new Error("expected a failed result");
+  return result;
 }
 
 describe("token and chat id shapes", () => {
@@ -138,6 +146,18 @@ describe("retry_after and classification", () => {
   ])("error_code %s %j → %s", (code, description, expected) => {
     expect(classifyTelegramFailure(code, description)).toBe(expected);
   });
+
+  it.each([
+    [429, "rate-limited"],
+    [403, "transient"], // an edge 403 page is not "bot was blocked by the user"
+    [401, "transient"],
+    [404, "transient"],
+    [400, "transient"],
+    [502, "transient"],
+    [0, "transient"],
+  ])("non-envelope http %s → %s (never terminal)", (status, expected) => {
+    expect(classifyTelegramHttpFailure(status)).toBe(expected);
+  });
 });
 
 describe("redaction", () => {
@@ -179,6 +199,36 @@ describe("interpretTelegramResponse", () => {
     expect(describeTelegramFailure(result)).toBe("http 502");
     const okNoBody = await interpretTelegramResponse(new Response(null, { status: 200 }), TOKEN);
     expect(okNoBody.ok).toBe(true);
+  });
+
+  it.each([401, 403, 404])("treats a non-envelope %s as transient with no errorCode, never terminal", async (status) => {
+    // Regression: an HTML 403 from the edge used to classify as "terminal" and
+    // would have suspended + purged the contact under the worker's 403 rule.
+    const result = failed(await interpretTelegramResponse(new Response("<html>blocked</html>", { status }), TOKEN));
+    expect(result).toMatchObject({ status, failure: "transient" });
+    expect(result.errorCode).toBeUndefined();
+    expect(describeTelegramFailure(result)).toBe(`http ${status}`);
+  });
+
+  it("leaves retryAfterMs undefined on a non-envelope 429 with no Retry-After (never 0)", async () => {
+    const result = failed(await interpretTelegramResponse(new Response("<html>429</html>", { status: 429 }), TOKEN));
+    expect(result).toMatchObject({ status: 429, failure: "rate-limited" });
+    expect(result.retryAfterMs).toBeUndefined();
+    expect("retryAfterMs" in result).toBe(false);
+    expect(describeTelegramFailure(result)).toBe("http 429");
+  });
+
+  it("honours a Retry-After header on a non-envelope 429", async () => {
+    const result = failed(await interpretTelegramResponse(new Response("", { status: 429, headers: { "retry-after": "30" } }), TOKEN));
+    expect(result).toMatchObject({ failure: "rate-limited", retryAfterMs: 30_000 });
+    expect(describeTelegramFailure(result)).toBe("http 429 — retry after 30s");
+  });
+
+  it("leaves retryAfterMs undefined on an envelope 429 that carries no parameters.retry_after", async () => {
+    const result = failed(await interpretTelegramResponse(json({ ok: false, error_code: 429, description: "Too Many Requests" }, 429), TOKEN));
+    expect(result).toMatchObject({ errorCode: 429, failure: "rate-limited" });
+    expect(result.retryAfterMs).toBeUndefined();
+    expect(describeTelegramFailure(result)).toBe("http 429 — Too Many Requests");
   });
 
   it("redacts the token from a description", async () => {

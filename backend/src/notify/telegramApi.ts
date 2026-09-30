@@ -20,7 +20,9 @@ import {
  * responses are `{ ok, result }` or `{ ok:false, error_code, description,
  * parameters?: { retry_after?, migrate_to_chat_id? } }` — on 4xx too;
  * `retry_after` is in seconds; 403 = blocked / deactivated / never started;
- * 400 "chat not found" = wrong or deleted chat id.
+ * 400 "chat not found" = wrong or deleted chat id. Every Bot API error carries
+ * the envelope, so a 4xx WITHOUT one is a proxy or edge page (Cloudflare in
+ * front of api.telegram.org) and never a verdict on the chat or the token.
  */
 
 export const TELEGRAM_API_ORIGIN = "https://api.telegram.org";
@@ -73,7 +75,11 @@ export type TelegramResult<T> =
       /** Telegram's description, already token-redacted. */
       readonly description?: string;
       readonly failure: NotifyFailureClass;
-      /** Set only for `rate-limited`: `parameters.retry_after` seconds → ms. */
+      /**
+       * For `rate-limited`: `parameters.retry_after` seconds → ms (or a
+       * `Retry-After` header on a non-envelope 429). Undefined when Telegram
+       * gave nothing usable — the caller must use its own backoff, never 0.
+       */
       readonly retryAfterMs?: number;
       /** Set when Telegram reports the group moved to a supergroup. */
       readonly migrateToChatId?: string;
@@ -149,9 +155,12 @@ export function buildTelegramSendMessageBody(
 }
 
 /**
- * Classify a Bot API failure. Branch on `error_code` first; descriptions are
- * not an enumerated contract, so they are matched loosely and only to split
- * the 400 family (our bug vs. a dead chat id).
+ * Classify a Bot API failure FROM ITS ENVELOPE. Branch on `error_code` first;
+ * descriptions are not an enumerated contract, so they are matched loosely and
+ * only to split the 400 family (our bug vs. a dead chat id). Only call this
+ * with an `error_code` Telegram sent: a bare HTTP status from a non-envelope
+ * response goes through `classifyTelegramHttpFailure`, because a 403 page from
+ * the edge must not read as "bot blocked by the user".
  */
 export function classifyTelegramFailure(errorCode: number | undefined, description = ""): NotifyFailureClass {
   const d = description.toLowerCase();
@@ -170,10 +179,31 @@ export function classifyTelegramFailure(errorCode: number | undefined, descripti
   return "rejected";
 }
 
+/**
+ * Classify a response that carried NO envelope. Telegram always sends one, so
+ * this is a proxy/edge page or an empty body: 429 is still a rate limit (the
+ * edge is throttling us), 5xx/network is transient, and every other 4xx is
+ * transient too — it says nothing about the chat or the token, and suspending
+ * or purging a contact on it would cost the user a re-link over a block that
+ * clears in minutes.
+ */
+export function classifyTelegramHttpFailure(status: number): NotifyFailureClass {
+  return status === 429 ? "rate-limited" : "transient";
+}
+
 /** `parameters.retry_after` (seconds) → ms, or undefined when absent. */
 export function parseTelegramRetryAfterMs(envelope: unknown): number | undefined {
   if (!isRecord(envelope) || !isRecord(envelope.parameters)) return undefined;
   return secondsToMs(envelope.parameters.retry_after);
+}
+
+/**
+ * The wait Telegram actually asked for on a 429, in ms: the envelope's
+ * `retry_after`, else a standard `Retry-After` header (what an edge sends),
+ * else undefined so the caller falls back to its own curve. Never 0 by default.
+ */
+function telegramRetryAfterMs(res: Response, envelope: unknown): number | undefined {
+  return parseTelegramRetryAfterMs(envelope) ?? secondsToMs(res.headers.get("retry-after") ?? undefined);
 }
 
 /** Type guard for the envelope shape; anything else is treated as "no envelope". */
@@ -195,24 +225,29 @@ export async function interpretTelegramResponse<T>(res: Response, token: string 
     const description = redactTelegramToken(typeof body.description === "string" ? body.description : "", token);
     const failure = classifyTelegramFailure(errorCode, description);
     const migrate = body.parameters?.migrate_to_chat_id;
+    const retryAfterMs = failure === "rate-limited" ? telegramRetryAfterMs(res, body) : undefined;
     return {
       ok: false,
       status: res.status,
       errorCode,
       description,
       failure,
-      ...(failure === "rate-limited" ? { retryAfterMs: parseTelegramRetryAfterMs(body) ?? 0 } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       ...(typeof migrate === "number" ? { migrateToChatId: String(migrate) } : {}),
     };
   }
   if (res.ok) return { ok: true, status: res.status, result: undefined as T };
+  // No envelope: the edge or a proxy answered, not the Bot API. No errorCode
+  // is reported — there is none — so nobody downstream can mistake the HTTP
+  // status for Telegram's verdict.
+  const failure = classifyTelegramHttpFailure(res.status);
+  const retryAfterMs = failure === "rate-limited" ? telegramRetryAfterMs(res, undefined) : undefined;
   return {
     ok: false,
     status: res.status,
-    errorCode: res.status,
     description: `http ${res.status}`,
-    failure: classifyTelegramFailure(res.status),
-    ...(res.status === 429 ? { retryAfterMs: secondsToMs(res.headers.get("retry-after")) ?? 0 } : {}),
+    failure,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
   };
 }
 

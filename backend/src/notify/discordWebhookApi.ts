@@ -21,8 +21,11 @@ import {
  * the same URL needs no auth and returns the webhook object (id, guild_id,
  * channel_id, name) without posting anything. 401/50027 = token invalid,
  * 404/10015 = webhook deleted, 404/10003 = channel gone, 403/50013 = missing
- * permissions — all terminal. Per-webhook limits are not documented; drive off
- * the headers, never a constant.
+ * permissions — all terminal, and only as those status+code PAIRS: Discord's
+ * API always answers with a JSON `code`, so a 401/403/404 without one is the
+ * edge (Cloudflare's 1015/WAF page in front of discord.com) and must not
+ * suspend anybody. Per-webhook limits are not documented; drive off the
+ * headers, never a constant.
  */
 
 /**
@@ -152,28 +155,33 @@ export function parseDiscordRetryAfterMs(headers: Headers, body: unknown): numbe
   return secondsToMs(headers.get("x-ratelimit-reset-after") ?? undefined) ?? secondsToMs(headers.get("retry-after") ?? undefined);
 }
 
+/** The status+code pairs that mean the webhook is dead. Design of record, BUILDPLAN §3. */
+const DISCORD_TERMINAL_PAIRS: ReadonlySet<string> = new Set([
+  `401/${DISCORD_CODE_INVALID_WEBHOOK_TOKEN}`,
+  `404/${DISCORD_CODE_UNKNOWN_WEBHOOK}`,
+  `404/${DISCORD_CODE_UNKNOWN_CHANNEL}`,
+  `403/${DISCORD_CODE_MISSING_PERMISSIONS}`,
+  `403/${DISCORD_CODE_MISSING_ACCESS}`,
+]);
+
 /**
- * Classify a failed execute/probe. Status first, JSON `code` to confirm; a
- * missing code falls back to the status family. Terminal means the contact
- * must be SUSPENDED, not retried: failed 401/403/404s also count toward
- * Discord's invalid-request IP ban.
+ * Classify a failed execute/probe. Terminal means the contact must be
+ * SUSPENDED, not retried, so it is earned only by a status+code pair Discord
+ * itself documents for a dead webhook. Discord's API never answers 4xx without
+ * a JSON `code`; a code-less 401/403/404 is therefore the edge speaking (a
+ * Cloudflare challenge or the 1015 IP-ban page, both HTML) and is `transient`
+ * — it clears in minutes, and the retry budget plus the fail-streak cap bound
+ * the damage. A 4xx that does carry a code but is not a dead-webhook pair is
+ * `rejected`: Discord refused this request, so drop it without penalising the
+ * destination and without retrying it into the invalid-request IP ban.
  */
 export function classifyDiscordFailure(status: number, code?: number): NotifyFailureClass {
   if (status === 429) return "rate-limited";
-  if (status === 401) return "terminal"; // 50027 invalid webhook token
-  if (status === 404) return "terminal"; // 10015 unknown webhook, 10003 unknown channel
-  if (status === 403) return "terminal"; // 50013 missing permissions, 50001 missing access
-  if (
-    code === DISCORD_CODE_INVALID_WEBHOOK_TOKEN ||
-    code === DISCORD_CODE_UNKNOWN_WEBHOOK ||
-    code === DISCORD_CODE_UNKNOWN_CHANNEL ||
-    code === DISCORD_CODE_MISSING_PERMISSIONS ||
-    code === DISCORD_CODE_MISSING_ACCESS
-  ) {
-    return "terminal";
-  }
-  if (status === 400) return "rejected";
   if (status === 0 || status >= 500) return "transient";
+  if (code === undefined) {
+    return status === 401 || status === 403 || status === 404 ? "transient" : "rejected";
+  }
+  if (DISCORD_TERMINAL_PAIRS.has(`${status}/${code}`)) return "terminal";
   return "rejected";
 }
 
@@ -196,7 +204,11 @@ export type DiscordResult<T> =
       /** Discord's message, already token-redacted. */
       readonly message?: string;
       readonly failure: NotifyFailureClass;
-      /** Set for `rate-limited`. */
+      /**
+       * For `rate-limited`: Discord's `retry_after` (or the reset/Retry-After
+       * headers) in ms. Undefined when the 429 carried nothing usable — an
+       * HTML edge page — and the caller must use its own backoff, never 0.
+       */
       readonly retryAfterMs?: number;
       readonly rateLimit: DiscordRateLimitInfo;
     };
@@ -215,13 +227,14 @@ export async function interpretDiscordResponse<T>(res: Response, token: string |
   const code = isRecord(body) && typeof body.code === "number" ? body.code : undefined;
   const message = isRecord(body) && typeof body.message === "string" ? redactDiscordWebhookToken(body.message, token) : undefined;
   const failure = classifyDiscordFailure(res.status, code);
+  const retryAfterMs = failure === "rate-limited" ? parseDiscordRetryAfterMs(res.headers, body) : undefined;
   return {
     ok: false,
     status: res.status,
     ...(code !== undefined ? { code } : {}),
     ...(message !== undefined ? { message } : {}),
     failure,
-    ...(failure === "rate-limited" ? { retryAfterMs: parseDiscordRetryAfterMs(res.headers, body) ?? 0 } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     rateLimit,
   };
 }
@@ -306,7 +319,8 @@ export class DiscordWebhookClient {
   /**
    * Side-effect-free validity check: GET the webhook object. Posts nothing to
    * the channel. 200 = live (with guild/channel ids and the webhook's name for
-   * display); 401/404 = dead.
+   * display); 401/50027 or 404/10015 = dead (`failure: "terminal"`); a
+   * code-less 4xx is the edge, not a verdict on the webhook.
    */
   public async probe(): Promise<DiscordResult<DiscordProbeInfo>> {
     try {

@@ -246,6 +246,13 @@ describe("WebhookTransport failure handling and secrecy", () => {
     expect(result.detail).toContain("retry after 5s");
     expect(result.detail).not.toContain("AAHxyz_secretpart");
   });
+
+  it("discord: an HTML 429 from the edge never reads as 'retry after 0s'", async () => {
+    const { fetchImpl } = fakeFetch(() => new Response("<html>error 1015</html>", { status: 429 }));
+    const { logger } = recordingLogger();
+    const transport = new WebhookTransport(SECRET_URL, "discord", undefined, logger, fetchImpl);
+    await expect(transport.send(MSG)).resolves.toEqual({ ok: false, status: 429, detail: "http 429" });
+  });
 });
 
 describe("LogTransport (dry run)", () => {

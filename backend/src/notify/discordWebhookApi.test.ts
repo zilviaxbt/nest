@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 
 import {
   DISCORD_CODE_INVALID_WEBHOOK_TOKEN,
+  DISCORD_CODE_MISSING_ACCESS,
   DISCORD_CODE_MISSING_PERMISSIONS,
   DISCORD_CODE_UNKNOWN_CHANNEL,
   DISCORD_CODE_UNKNOWN_WEBHOOK,
   DISCORD_CONTENT_MAX,
   DISCORD_WEBHOOK_URL_RE,
+  type DiscordResult,
   DiscordWebhookClient,
   buildDiscordExecuteBody,
   canonicalDiscordWebhookUrl,
@@ -41,6 +43,12 @@ function fakeFetch(respond: (c: Captured) => Response | Promise<Response>): { fe
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+}
+
+/** Narrow a result to its failure arm, failing the test if it succeeded. */
+function failed<T>(result: DiscordResult<T>): Extract<DiscordResult<T>, { ok: false }> {
+  if (result.ok) throw new Error("expected a failed result");
+  return result;
 }
 
 describe("webhook URL regex", () => {
@@ -164,10 +172,18 @@ describe("classification", () => {
     [404, DISCORD_CODE_UNKNOWN_WEBHOOK, "terminal"],
     [404, DISCORD_CODE_UNKNOWN_CHANNEL, "terminal"],
     [403, DISCORD_CODE_MISSING_PERMISSIONS, "terminal"],
-    [401, undefined, "terminal"],
-    [404, undefined, "terminal"],
-    [403, undefined, "terminal"],
+    [403, DISCORD_CODE_MISSING_ACCESS, "terminal"],
+    // No JSON code = not Discord speaking (Cloudflare challenge / 1015 page): never suspend.
+    [401, undefined, "transient"],
+    [404, undefined, "transient"],
+    [403, undefined, "transient"],
+    // A Discord code that is not a dead-webhook pair: refused, dropped, not suspended.
+    [401, 0, "rejected"], // "401: Unauthorized" generic envelope
+    [404, 10004, "rejected"], // unknown guild — not a pinned pair
+    [404, 0, "rejected"], // "404: Not Found" — wrong route, our bug
+    [403, DISCORD_CODE_UNKNOWN_WEBHOOK, "rejected"], // code from another status family
     [429, undefined, "rate-limited"],
+    [429, 0, "rate-limited"],
     [400, 50006, "rejected"], // empty message — our bug
     [400, 50035, "rejected"], // invalid form body — our bug
     [400, undefined, "rejected"],
@@ -207,6 +223,37 @@ describe("interpretDiscordResponse", () => {
   it("describes a bare non-JSON failure as http <status>", async () => {
     const result = await interpretDiscordResponse(new Response("nope", { status: 500 }), TOKEN);
     expect(describeDiscordFailure(result)).toBe("http 500");
+  });
+
+  it("leaves retryAfterMs undefined on a 429 that carried no retry value (Cloudflare 1015 page)", async () => {
+    // Regression: this used to come back as retryAfterMs: 0, which a worker
+    // honouring the contract would sleep for and re-send at once, in a loop.
+    const result = failed(await interpretDiscordResponse(new Response("<html>error 1015</html>", { status: 429 }), TOKEN));
+    expect(result).toMatchObject({ status: 429, failure: "rate-limited" });
+    expect(result.retryAfterMs).toBeUndefined();
+    expect("retryAfterMs" in result).toBe(false);
+    expect(describeDiscordFailure(result)).toBe("http 429");
+  });
+
+  it("honours a standard Retry-After header on a 429 with no JSON body", async () => {
+    const result = await interpretDiscordResponse(new Response("", { status: 429, headers: { "retry-after": "12" } }), TOKEN);
+    expect(result).toMatchObject({ ok: false, failure: "rate-limited", retryAfterMs: 12_000 });
+    expect(describeDiscordFailure(result)).toBe("http 429 — retry after 12s");
+  });
+
+  it.each([401, 403, 404])("classifies a code-less HTML %s as transient, never terminal", async (status) => {
+    // Regression: an edge/WAF page in front of discord.com used to suspend the contact.
+    const result = failed(await interpretDiscordResponse(new Response("<html>blocked</html>", { status }), TOKEN));
+    expect(result).toMatchObject({ status, failure: "transient" });
+    expect(result.code).toBeUndefined();
+    expect(describeDiscordFailure(result)).toBe(`http ${status}`);
+  });
+
+  it("still suspends on the documented status+code pairs, and only on those", async () => {
+    const dead = await interpretDiscordResponse(json({ message: "Invalid Webhook Token", code: 50027 }, 401), TOKEN);
+    expect(dead).toMatchObject({ failure: "terminal", code: 50027 });
+    const generic = await interpretDiscordResponse(json({ message: "401: Unauthorized", code: 0 }, 401), TOKEN);
+    expect(generic).toMatchObject({ failure: "rejected", code: 0 });
   });
 
   it("redacts the token from Discord's message", async () => {
