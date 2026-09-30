@@ -180,6 +180,17 @@ export const DB_LOOKUP_HTML = `<!doctype html>
   .sql-empty {
     padding: 36px 16px; text-align: center; color: var(--dim); font-size: 13px; line-height: 1.5;
   }
+  #opsTokenChip { margin-bottom: 10px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; cursor: pointer;
+    border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border);
+    background: var(--surface3);
+  }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; }
+  .pill.good { border-color: rgba(16,185,129,.3); color: var(--good2); }
+  .pill.good .dot { background: var(--good2); }
+  .pill.info { border-color: rgba(99,102,241,.3); color: var(--accent2); }
+  .pill.info .dot { background: var(--accent); }
 </style>
 </head>
 <body>
@@ -195,6 +206,9 @@ export const DB_LOOKUP_HTML = `<!doctype html>
       <a href="/db" class="active"><span class="icon">⌕</span> DB lookup</a>
     </nav>
     <div class="sidebar-foot">
+      <!-- Same ops token chip as the main dashboard: POST /db/sql is gated
+           exactly like the controls (token, or loopback bind; 403 otherwise). -->
+      <div id="opsTokenChip" title="x-nest-ops-token for this tab — click to set or clear"></div>
       Read-only SQL + entity search<br />
       localhost only · SELECT only
     </div>
@@ -303,6 +317,60 @@ export const DB_LOOKUP_HTML = `<!doctype html>
   var dbSearchBusy = false;
   var sqlBusy = false;
   var sqlActiveTable = "";
+
+  // --- Ops token (x-nest-ops-token) -----------------------------------------
+  // Mirror of the dashboard helper: sessionStorage-only token, attached to every
+  // mutating POST; on a 401 prompt once, store, retry once; a cancelled prompt
+  // returns the 401 unchanged. Storage access is wrapped because a private
+  // window or blocked site data can throw.
+  var OPS_TOKEN_KEY = "nestOpsToken";
+  function readOpsToken() {
+    try { return window.sessionStorage.getItem(OPS_TOKEN_KEY) || ""; } catch (e) { return ""; }
+  }
+  function writeOpsToken(value) {
+    try {
+      if (value) window.sessionStorage.setItem(OPS_TOKEN_KEY, value);
+      else window.sessionStorage.removeItem(OPS_TOKEN_KEY);
+    } catch (e) { /* storage blocked: the token is simply not remembered */ }
+    renderOpsTokenChip();
+  }
+  function promptOpsToken() {
+    var has = !!readOpsToken();
+    var entered = window.prompt(has
+      ? "Replace the ops token (x-nest-ops-token) for this tab. Empty clears it."
+      : "Ops token (x-nest-ops-token). Stored for this tab only.", "");
+    if (entered === null) return false;
+    writeOpsToken(entered.trim());
+    return true;
+  }
+  function opsFetch(path, init, retried) {
+    var opts = init || {};
+    var headers = {};
+    var k;
+    if (opts.headers) {
+      for (k in opts.headers) if (Object.prototype.hasOwnProperty.call(opts.headers, k)) headers[k] = opts.headers[k];
+    }
+    var token = readOpsToken();
+    if (token) headers["x-nest-ops-token"] = token;
+    var merged = {};
+    for (k in opts) if (Object.prototype.hasOwnProperty.call(opts, k)) merged[k] = opts[k];
+    merged.headers = headers;
+    if (!merged.cache) merged.cache = "no-store";
+    return fetch(path, merged).then(function (r) {
+      if (r.status !== 401 || retried) return r;
+      if (!promptOpsToken()) return r;
+      return opsFetch(path, init, true);
+    });
+  }
+  function renderOpsTokenChip() {
+    var box = $("opsTokenChip");
+    if (!box) return;
+    var has = !!readOpsToken();
+    box.innerHTML = '<span class="pill ' + (has ? "good" : "info") + '"><span class="dot"></span>token · ' +
+      (has ? "set" : "unset") + "</span>";
+    var chip = box.querySelector(".pill");
+    if (chip) chip.onclick = function () { promptOpsToken(); };
+  }
 
   function dbEmptyRow(cols, text) {
     return '<tr><td colspan="' + cols + '" style="color:var(--dim)">' + esc(text) + "</td></tr>";
@@ -571,7 +639,7 @@ export const DB_LOOKUP_HTML = `<!doctype html>
     sqlBusy = true;
     btn.disabled = true;
     status.textContent = "Running query…";
-    fetch("/db/sql", {
+    opsFetch("/db/sql", {
       method: "POST",
       cache: "no-store",
       headers: { "content-type": "application/json" },
@@ -612,6 +680,7 @@ export const DB_LOOKUP_HTML = `<!doctype html>
     }
   });
 
+  renderOpsTokenChip();
   loadSqlSources();
 })();
 </script>

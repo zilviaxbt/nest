@@ -74,6 +74,9 @@ export const DASHBOARD_HTML = `<!doctype html>
     margin-top: auto; padding: 16px 20px; border-top: 1px solid var(--border);
     color: var(--dim); font-size: 11px; line-height: 1.5;
   }
+  #opsTokenChip { margin-bottom: 10px; }
+  #opsTokenChip .pill { cursor: pointer; }
+  #opsTokenChip .lock { color: var(--dim); font-size: 11px; margin-top: 6px; line-height: 1.4; }
   .main { flex: 1; min-width: 0; }
   .topbar {
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -467,6 +470,9 @@ export const DASHBOARD_HTML = `<!doctype html>
       <a href="#capacity"><span class="icon">▣</span> Capacity</a>
     </nav>
     <div class="sidebar-foot">
+      <!-- Ops token chip: set/unset for this tab; click to enter or clear. Sidebar
+           footer placement is the owner-ruling default (O3, 2026-09-30). -->
+      <div id="opsTokenChip" title="x-nest-ops-token for this tab — click to set or clear"></div>
       Private ops dashboard<br />
       WG-private · 3s refresh · two-box fleet
     </div>
@@ -1180,9 +1186,84 @@ export const DASHBOARD_HTML = `<!doctype html>
     }
   }
 
+  // --- Ops token (x-nest-ops-token) -----------------------------------------
+  // Every mutating POST from this page goes through opsFetch, which attaches the
+  // shared ops secret when the operator has entered one. The token lives in
+  // sessionStorage only (this tab, gone on close), is never rendered, and every
+  // storage access is wrapped because a private window or blocked site data can
+  // throw. On a 401 the helper prompts once, stores the answer and retries the
+  // request a single time; a cancelled prompt hands the 401 back unchanged. A
+  // 403 means the server refuses writes outright (no MONITOR_INGEST_TOKEN on an
+  // off-box bind) and is never retried — the reason is shown under the chip.
+  var OPS_TOKEN_KEY = "nestOpsToken";
+  var controlsEditable = null;
+  var controlsEditableReason = "";
+  var lastChipKey = "";
+
+  function readOpsToken() {
+    try { return window.sessionStorage.getItem(OPS_TOKEN_KEY) || ""; } catch (e) { return ""; }
+  }
+  function writeOpsToken(value) {
+    try {
+      if (value) window.sessionStorage.setItem(OPS_TOKEN_KEY, value);
+      else window.sessionStorage.removeItem(OPS_TOKEN_KEY);
+    } catch (e) { /* storage blocked: the token is simply not remembered */ }
+    lastChipKey = "";
+    renderOpsTokenChip();
+  }
+  function promptOpsToken() {
+    var has = !!readOpsToken();
+    var entered = window.prompt(has
+      ? "Replace the ops token (x-nest-ops-token) for this tab. Empty clears it."
+      : "Ops token (x-nest-ops-token). Stored for this tab only.", "");
+    if (entered === null) return false;
+    writeOpsToken(entered.trim());
+    return true;
+  }
+  function opsFetch(path, init, retried) {
+    var opts = init || {};
+    var headers = {};
+    var k;
+    if (opts.headers) {
+      for (k in opts.headers) if (Object.prototype.hasOwnProperty.call(opts.headers, k)) headers[k] = opts.headers[k];
+    }
+    var token = readOpsToken();
+    if (token) headers["x-nest-ops-token"] = token;
+    var merged = {};
+    for (k in opts) if (Object.prototype.hasOwnProperty.call(opts, k)) merged[k] = opts[k];
+    merged.headers = headers;
+    if (!merged.cache) merged.cache = "no-store";
+    return fetch(path, merged).then(function (r) {
+      if (r.status !== 401 || retried) return r;
+      if (!promptOpsToken()) return r;
+      return opsFetch(path, init, true);
+    });
+  }
+  function renderOpsTokenChip() {
+    var box = $("opsTokenChip");
+    if (!box) return;
+    var has = !!readOpsToken();
+    var key = (has ? "set" : "unset") + "|" + String(controlsEditable) + "|" + controlsEditableReason;
+    if (key === lastChipKey) return;
+    lastChipKey = key;
+    var html = pill(has ? "good" : "info", "token · " + (has ? "set" : "unset"));
+    if (controlsEditable === false) html += '<div class="lock">' + esc(controlsEditableReason) + "</div>";
+    box.innerHTML = html;
+    var chip = box.querySelector(".pill");
+    if (chip) chip.onclick = function () { promptOpsToken(); };
+  }
+  // Read the editability the server reports on /controls.json (fixed per process:
+  // token set, or loopback bind). Drives the lock line under the chip.
+  function noteControlsEditability(j) {
+    if (!j || typeof j.editable !== "boolean") return;
+    controlsEditable = j.editable;
+    controlsEditableReason = j.editableReason || "";
+    renderOpsTokenChip();
+  }
+
   function postRpcUsage(body, okMsg) {
     var msg = $("rpcUsageMsg");
-    fetch("controls/rpc-usage", {
+    opsFetch("controls/rpc-usage", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body)
@@ -2313,7 +2394,7 @@ export const DASHBOARD_HTML = `<!doctype html>
 
   // --- Receipt backfill kill-switch -----------------------------------------
   // Opens OFF and is corrected from /controls.json (reflects meta/env) on first poll.
-  var rcState = { available: false, enabled: false, busy: false };
+  var rcState = { available: false, enabled: false, busy: false, lastError: "" };
 
   function renderReceiptControl() {
     var box = $("receiptControl");
@@ -2324,6 +2405,7 @@ export const DASHBOARD_HTML = `<!doctype html>
     var sub = rcState.enabled
       ? "Backfilling gas / fee / status for indexed transactions. Turn off to immediately stop all eth_getBlockReceipts calls (halves RPC usage). Existing data is kept."
       : "Off — saves RPC budget by making no eth_getBlockReceipts calls. Block/tx/log/transfer indexing is unaffected. Turn on before production once the RPC budget allows; stays off across restarts until then.";
+    if (rcState.lastError) sub += ' <span style="color:#fca5a5">· ' + esc(rcState.lastError) + "</span>";
     box.innerHTML =
       '<div class="rc-info"><div class="rc-title">Receipt backfill ' +
         (rcState.enabled
@@ -2342,7 +2424,9 @@ export const DASHBOARD_HTML = `<!doctype html>
     fetch("controls.json", { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (j) {
-        if (!j || !j.receiptBackfill) return;
+        if (!j) return;
+        noteControlsEditability(j);
+        if (!j.receiptBackfill) return;
         rcState.available = !!j.receiptBackfill.available;
         if (!rcState.busy) rcState.enabled = !!j.receiptBackfill.enabled;
         renderReceiptControl();
@@ -2352,14 +2436,24 @@ export const DASHBOARD_HTML = `<!doctype html>
 
   function setReceiptEnabled(enabled) {
     rcState.busy = true; rcState.enabled = enabled; renderReceiptControl();
-    fetch("controls/receipt-backfill", {
+    opsFetch("controls/receipt-backfill", {
       method: "POST", cache: "no-store",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ enabled: enabled })
     })
-      .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)); })
-      .then(function (j) { rcState.enabled = !!(j.receiptBackfill ? j.receiptBackfill.enabled : j.enabled); })
-      .catch(function () { rcState.enabled = !enabled; }) // revert optimistic flip on failure
+      .then(function (r) {
+        if (r.ok) return r.json();
+        // Surface the server's own sentence (401 unauthorized / 403 reason) next
+        // to the switch instead of a bare status code.
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          throw new Error((j && j.error) || ("HTTP " + r.status));
+        });
+      })
+      .then(function (j) {
+        rcState.enabled = !!(j.receiptBackfill ? j.receiptBackfill.enabled : j.enabled);
+        rcState.lastError = "";
+      })
+      .catch(function (e) { rcState.enabled = !enabled; rcState.lastError = e.message || String(e); }) // revert optimistic flip on failure
       .then(function () { rcState.busy = false; renderReceiptControl(); });
   }
 
@@ -2429,6 +2523,7 @@ export const DASHBOARD_HTML = `<!doctype html>
     fetchReceiptControl();
     wireRpcUsageControls();
   }
+  renderOpsTokenChip();
   boot();
   window.addEventListener("resize", function () { if (prev) renderCharts(prev); });
 })();
