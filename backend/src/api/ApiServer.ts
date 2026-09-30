@@ -1,6 +1,5 @@
 import cors, { type CorsOptions } from "cors";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
-import { timingSafeEqual } from "node:crypto";
 import type { Server } from "node:http";
 
 import type { IChainClient, ILifecycle, ILogger, IMetrics } from "../interfaces";
@@ -13,6 +12,7 @@ import type { ExplorerService } from "../services/ExplorerService";
 import type { AddressBackfiller } from "../indexers/core/AddressBackfiller";
 import { createAlertsRouter, type AlertsApiDeps } from "./alertsRoutes";
 import { createExplorerRouter } from "./explorerRoutes";
+import { secretsMatch } from "../shared/secretsMatch";
 
 /**
  * REST API the frontend consumes. All data is served from our own database, so
@@ -903,13 +903,6 @@ function readAuthPolicy(): AuthPolicy {
     token: token || undefined,
     allowLoopback: rawLoopback ? ["1", "true", "yes", "on"].includes(rawLoopback) : false,
   };
-}
-
-/** Constant-time, so response timing can't be used to guess the secret byte by byte. */
-function secretsMatch(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export function apiAuthAllowed(req: Request, policy: AuthPolicy): boolean {
