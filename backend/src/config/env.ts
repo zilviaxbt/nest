@@ -1,5 +1,5 @@
 import { config as loadDotenv } from "dotenv";
-import type { AppConfig, LogLevel, NestRole } from "../types";
+import type { AppConfig, LogLevel, NestRole, OpsNotifyFormat } from "../types";
 
 /**
  * Loads and validates configuration from the environment exactly once.
@@ -67,6 +67,34 @@ function parseBoolean(name: string, fallback: boolean): boolean {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
+
+const OPS_NOTIFY_FORMATS: readonly OpsNotifyFormat[] = [
+  "discord",
+  "slack",
+  "telegram",
+  "ntfy",
+  "generic",
+  "log",
+];
+
+/** The ops-page wire format, or undefined when unset/unknown (warned at boot, never guessed). */
+function parseOpsNotifyFormat(): OpsNotifyFormat | undefined {
+  const raw = optionalString("OPS_NOTIFY_FORMAT")?.toLowerCase();
+  return raw && (OPS_NOTIFY_FORMATS as readonly string[]).includes(raw)
+    ? (raw as OpsNotifyFormat)
+    : undefined;
+}
+
+/** True for an absolute http(s) URL — the only kind fetch() will deliver a page to. */
+function isHttpUrl(value: string | undefined): boolean {
+  if (!value) return false;
+  try {
+    const u = new URL(value);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 /** Parse a comma-separated list of addresses into a lowercased, de-duped array. */
@@ -461,6 +489,18 @@ export function loadConfig(): LoadConfigResult {
       smsProviderUrl: optionalString("ALERTS_SMS_PROVIDER_URL"),
       smsProviderKey: optionalString("ALERTS_SMS_PROVIDER_KEY"),
     },
+    opsNotify: {
+      // OFF by default: a page is a real interruption to a real person, so the
+      // destination must be an explicit decision on the box that runs the
+      // indexer role (the notifier lives beside the monitor, nowhere else).
+      enabled: parseBoolean("OPS_NOTIFY_ENABLED", false),
+      webhookUrl: optionalString("OPS_NOTIFY_WEBHOOK_URL"),
+      format: parseOpsNotifyFormat(),
+      telegramChatId: optionalString("OPS_NOTIFY_TELEGRAM_CHAT_ID"),
+      // Min-clamped: 0 would re-page a persisting critical every pass.
+      remindHours: Math.max(1, parseInteger("OPS_NOTIFY_REMIND_HOURS", 24)),
+      heartbeatUrl: optionalString("OPS_NOTIFY_HEARTBEAT_URL"),
+    },
   };
 
   // TRIPWIRE (2026-08-12 incident): the fast-forward valve parks the watermark
@@ -518,6 +558,42 @@ export function loadConfig(): LoadConfigResult {
       "ALERTS_SMS_ENABLED is set but ALERTS_SMS_PROVIDER_URL/ALERTS_SMS_PROVIDER_KEY are not — " +
         "the SMS channel will report disabled and deliver nothing.",
     );
+  }
+
+  // Ops pages follow the same refuse-to-guess rule: any gap between "enabled"
+  // and "deliverable" is a boot warning and the notifier builds with no
+  // transport (reports disabled, pages nobody). Warnings name variables only —
+  // the webhook URL is a secret and never appears in a log line.
+  const ops = config.opsNotify;
+  if (ops.enabled) {
+    const needsUrl = ops.format !== "log";
+    if (needsUrl && !ops.webhookUrl) {
+      warnings.push(
+        "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_WEBHOOK_URL is not — ops pages will not be delivered.",
+      );
+    }
+    if (!ops.format) {
+      warnings.push(
+        "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_FORMAT is missing or unrecognised — it must be one of " +
+          "discord|slack|telegram|ntfy|generic|log; ops pages will not be delivered.",
+      );
+    }
+    if (ops.format === "telegram" && !ops.telegramChatId) {
+      warnings.push(
+        "OPS_NOTIFY_FORMAT is telegram but OPS_NOTIFY_TELEGRAM_CHAT_ID is not set — " +
+          "ops pages will not be delivered.",
+      );
+    }
+    if (needsUrl && ops.webhookUrl && !isHttpUrl(ops.webhookUrl)) {
+      warnings.push(
+        "OPS_NOTIFY_WEBHOOK_URL is not an absolute http(s) URL — ops pages will not be delivered.",
+      );
+    }
+    if (ops.heartbeatUrl && !isHttpUrl(ops.heartbeatUrl)) {
+      warnings.push(
+        "OPS_NOTIFY_HEARTBEAT_URL is not an absolute http(s) URL — the dead-man ping is disabled.",
+      );
+    }
   }
 
   // API_CORS_ORIGINS naming browser origins is the one signal we have that :PORT

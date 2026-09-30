@@ -15,6 +15,8 @@ export * from "./MetricsService";
 export * from "./BackfillTracker";
 export * from "./MetricsHistory";
 export * from "./MonitoringServer";
+export * from "./OpsNotifier";
+export * from "./opsNotifyTransport";
 export * from "./DbLookup";
 export * from "./SqlConsole";
 export * from "./dbLookupPage";

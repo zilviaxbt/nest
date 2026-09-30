@@ -8,6 +8,8 @@ import type { DbLookup, DbLookupKind } from "./DbLookup";
 import { DB_LOOKUP_HTML } from "./dbLookupPage";
 import type { MetricsHistory } from "./MetricsHistory";
 import type { MetricsService } from "./MetricsService";
+import type { OpsNotifyStatus } from "./OpsNotifier";
+import type { OpsSendResult } from "./opsNotifyTransport";
 import { parseSqlSourceId, type SqlConsole } from "./SqlConsole";
 import type { SwapOpsCollector } from "./SwapOpsCollector";
 import type { TrafficOpsCollector } from "./TrafficOpsCollector";
@@ -39,6 +41,17 @@ export interface ReceiptBackfillControl {
  * operator can pause a multi-hour drain without a restart.
  */
 export type ExplorerPruneControl = ReceiptBackfillControl;
+
+/**
+ * Read-only status plus a test-page trigger for the ops-critical owner
+ * notifier. `available` is false when the notifier is disabled or has no
+ * deliverable destination, and the status never carries the webhook URL.
+ */
+export interface OpsNotifyControl {
+  readonly available: boolean;
+  status(): OpsNotifyStatus;
+  sendTest(): Promise<OpsSendResult>;
+}
 
 /**
  * Runtime control for the self-tracked RPC usage counter. Lets the operator
@@ -85,6 +98,7 @@ export class MonitoringServer implements ILifecycle {
     private readonly dbLookup?: DbLookup,
     private readonly sqlConsole?: SqlConsole,
     private readonly explorerPrune?: ExplorerPruneControl,
+    private readonly opsNotify?: OpsNotifyControl,
   ) {
     this.logger = logger.child("monitor");
     this.app = express();
@@ -178,6 +192,11 @@ export class MonitoringServer implements ILifecycle {
       "/controls/rpc-usage",
       express.json({ limit: "8kb" }),
       (req: Request, res: Response) => this.handleRpcUsageAdjust(req, res),
+    );
+    // Sends a TEST page through the ops notifier's destination — an operator
+    // checking that the phone actually buzzes. No body; same auth as the toggles.
+    this.app.post("/controls/ops-notify/test", (req: Request, res: Response) =>
+      this.handleOpsNotifyTest(req, res),
     );
 
     // Curated DB entity lookup (tokens / pairs / explorer). Read-only; loopback
@@ -341,9 +360,12 @@ export class MonitoringServer implements ILifecycle {
     const pruneRead = prune?.available
       ? prune.isEnabled().then((enabled) => ({ available: true, enabled }))
       : Promise.resolve({ available: false, enabled: false });
+    const opsNotify: OpsNotifyStatus | { enabled: false } = this.opsNotify
+      ? this.opsNotify.status()
+      : { enabled: false };
     Promise.all([receiptRead, usageRead, pruneRead])
       .then(([receiptBackfill, rpcUsage, explorerPrune]) =>
-        res.json({ receiptBackfill, rpcUsage, explorerPrune }),
+        res.json({ receiptBackfill, rpcUsage, explorerPrune, opsNotify }),
       )
       .catch((err: unknown) => {
         this.logger.error("Failed to read controls", {
@@ -438,6 +460,32 @@ export class MonitoringServer implements ILifecycle {
           error: err instanceof Error ? err.message : String(err),
         });
         res.status(500).json({ error: "failed to update control" });
+      });
+  }
+
+  private handleOpsNotifyTest(req: Request, res: Response): void {
+    if (!this.assertIngestAuth(req, res)) return;
+    const ctl = this.opsNotify;
+    if (!ctl || !ctl.available) {
+      res.status(409).json({ error: "ops notifications are not enabled in this deployment" });
+      return;
+    }
+    ctl
+      .sendTest()
+      .then((result) => {
+        if (result.ok) {
+          this.logger.info("Ops test page sent via dashboard");
+          res.json({ ok: true });
+        } else {
+          this.logger.warn("Ops test page failed", { status: result.status, detail: result.detail });
+          res.status(502).json({ ok: false, detail: result.detail ?? "send failed" });
+        }
+      })
+      .catch((err: unknown) => {
+        this.logger.error("Failed to send ops test page", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        res.status(500).json({ ok: false, detail: "failed to send test page" });
       });
   }
 
