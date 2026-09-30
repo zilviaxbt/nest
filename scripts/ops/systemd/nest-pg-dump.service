@@ -1,0 +1,23 @@
+[Unit]
+Description=Project Nest PostgreSQL application-consistent dump (pre-snapshot, -Fd -j zstd)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nest-pg-dump
+# RuntimeMaxSec= is ignored for Type=oneshot (journal 09-17, 09-23). TimeoutStartSec=
+# is the backstop; the script's own 05:45Z clock deadline fires first.
+TimeoutStartSec=3h50m
+# Stop path (systemctl stop, and the TimeoutStartSec backstop, which takes the
+# same SIGTERM-then-SIGKILL route): KillMode=mixed delivers the SIGTERM to the
+# script alone; its trap `docker stop`s the named dump container (30s grace for
+# pg_dump to cancel its backends) and writes the failed marker. TimeoutStopSec
+# is how long systemd waits for that before SIGKILLing the cgroup — and a
+# SIGKILLed docker CLI leaves the container and its backends running past the
+# window, which is exactly what the trap prevents. Keep it above the trap's
+# worst case (60s bounded stop + 20s bounded rm + the marker write).
+TimeoutStopSec=120
+KillMode=mixed
+# Nice/IOSchedulingClass removed: they only ever applied to the docker CLI, the reads
+# are postgres backends inside nest-pg, and sda's scheduler is 'none'.

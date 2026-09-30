@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly Project Nest PostgreSQL dump, 02:00Z, finished before the 06:00-10:00Z heal + host-snapshot band
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC
+RandomizedDelaySec=300
+Persistent=true
+Unit=nest-pg-dump.service
+
+[Install]
+WantedBy=timers.target
