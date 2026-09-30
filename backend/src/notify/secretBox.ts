@@ -6,7 +6,9 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } f
  * explorer meta by the :9090 dashboard, and a user's Discord webhook URL in
  * `alert_contacts`. One primitive, two keys, two machines, no shared state.
  *
- * AES-256-GCM, 12-byte random IV, 16-byte tag, AAD = `<scope>|<field>` so a
+ * AES-256-GCM, 12-byte random IV, 16-byte tag, AAD = `<len>:<scope>|<len>:<field>`
+ * (each component prefixed with its UTF-8 byte length, so the encoding stays
+ * injective when a scope such as `<owner>|DISCORD` itself contains `|`) so a
  * sealed value copied from one row/field to another fails to open instead of
  * quietly resolving to somebody else's secret. Sealed format:
  *
@@ -81,11 +83,23 @@ export function deriveSecretBoxKey(secret: string, info: string): Buffer {
   return Buffer.from(hkdfSync("sha256", Buffer.from(secret, "utf8"), Buffer.alloc(0), info, SECRET_BOX_KEY_BYTES));
 }
 
+/**
+ * AAD bytes for `scope` and `field`, each length-prefixed so the encoding is
+ * injective: `<len>:<scope>|<len>:<field>`, where each `<len>` is the decimal
+ * count of that component's UTF-8 BYTES (the encoding the AAD itself is in,
+ * so a decoder can take exactly that many bytes). A bare `scope|field` join
+ * was not injective — the design's own scopes contain `|` (`<owner>|DISCORD`),
+ * so `{scope:"0xabc|DISCORD", field:"destination"}` and
+ * `{scope:"0xabc", field:"DISCORD|destination"}` produced identical bytes and
+ * a value sealed under one opened under the other.
+ */
 function aadBytes(aad: SecretBoxAad): Buffer {
   if (!aad.scope || !aad.field) {
     throw new SecretBoxError("bad_aad", "secretBox: scope and field are both required");
   }
-  return Buffer.from(`${aad.scope}|${aad.field}`, "utf8");
+  const scopeLen = Buffer.byteLength(aad.scope, "utf8");
+  const fieldLen = Buffer.byteLength(aad.field, "utf8");
+  return Buffer.from(`${scopeLen}:${aad.scope}|${fieldLen}:${aad.field}`, "utf8");
 }
 
 export class SecretBox {

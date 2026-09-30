@@ -1,5 +1,5 @@
 import type { ILogger } from "../interfaces";
-import { errorMessage, redactUrlSecret } from "../notify/common";
+import { clampUtf16, errorMessage, redactUrlSecret } from "../notify/common";
 import {
   buildDiscordExecuteBody,
   describeDiscordFailure,
@@ -63,10 +63,12 @@ export const OPS_NOTIFY_TEXT_CAPS: Readonly<Record<OpsNotifyFormat, number>> = {
   log: 8000,
 };
 
-/** Truncate to `cap` characters with a trailing "…" when anything was cut. */
+/**
+ * Truncate to `cap` UTF-16 units with a trailing "…" when anything was cut,
+ * never splitting a surrogate pair (a lone half in the JSON body is a 400).
+ */
 export function truncateText(text: string, cap: number): string {
-  if (text.length <= cap) return text;
-  return `${text.slice(0, Math.max(0, cap - 1))}…`;
+  return clampUtf16(text, cap);
 }
 
 const NTFY_TAGS: Readonly<Record<OpsNotifyKind, string>> = {

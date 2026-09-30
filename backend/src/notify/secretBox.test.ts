@@ -56,6 +56,21 @@ describe("SecretBox seal / unseal", () => {
     }
   });
 
+  it("length-prefixes the AAD components: a `|` inside the scope cannot be re-split into the field", () => {
+    // Regression: the bare `scope|field` join made these two byte-identical, so a
+    // value sealed under the first pair opened under the second.
+    const ownerScoped = { scope: "0xabc|DISCORD", field: "destination" };
+    const fieldShifted = { scope: "0xabc", field: "DISCORD|destination" };
+    const sealed = box.seal(SECRET, ownerScoped);
+    expect(box.unseal(sealed, ownerScoped)).toBe(SECRET);
+    expect(() => box.unseal(sealed, fieldShifted)).toThrow(SecretBoxError);
+    expect(() => box.unseal(box.seal(SECRET, fieldShifted), ownerScoped)).toThrow(SecretBoxError);
+    // Multi-byte components round-trip (lengths are UTF-8 byte counts).
+    const unicode = { scope: "ünï|DISCORD", field: "déstination" };
+    expect(box.unseal(box.seal(SECRET, unicode), unicode)).toBe(SECRET);
+    expect(() => box.unseal(box.seal(SECRET, unicode), { scope: "ünï", field: "DISCORD|déstination" })).toThrow(SecretBoxError);
+  });
+
   it("rejects an empty scope or field rather than sealing under a shared AAD", () => {
     expect(() => box.seal(SECRET, { scope: "", field: "x" })).toThrow(SecretBoxError);
     expect(() => box.seal(SECRET, { scope: "x", field: "" })).toThrow(SecretBoxError);
