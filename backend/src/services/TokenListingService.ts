@@ -1,10 +1,24 @@
 import { LIST_BY_QUOTE_LIMIT } from "../database/repositories/PgDexRepositories";
-import type { IBackfillTracker, ILifecycle, ILogger, IRepositories, TokenListingRow } from "../interfaces";
-import type { PriceService } from "../pricing";
+import type { IBackfillTracker, ILifecycle, ILogger, IRepositories, PairWindowStats } from "../interfaces";
+import { STABLE_SYMBOLS, type PriceService } from "../pricing";
 import type { DexConfig, Pair } from "../types";
-import { rawToNumber } from "../utils";
+import { legacyListingRows } from "./tokenListingLegacy";
 
 const DAY = 86400;
+
+/**
+ * Where the S6–S13 fold of {@link TokenListingService.refresh} runs.
+ *
+ * ROLLBACK SWITCH (same idiom as DEX_META_BACKEND): flip to "in-process" and
+ * deploy to route the rebuild back through the reference JS loop
+ * (tokenListingLegacy.ts). Safe in both directions — the table shape is
+ * unchanged and there is no migration — but "in-process" brings back the
+ * LIST_BY_QUOTE_LIMIT cap (500k of 1,024,871 WETH pairs seen; ~478k dormant
+ * pairs silently delisted) and the minutes-long loop on the indexer role.
+ * No env knob on purpose: the choice is a deploy, not a runtime toggle.
+ * Delete the switch and the legacy module after one clean production week.
+ */
+export const TOKEN_LISTING_REBUILD: "sql" | "in-process" = "sql";
 
 /**
  * Rebuilds pre-aggregated screener rows from pair_hourly + live pool liquidity.
@@ -15,20 +29,24 @@ export class TokenListingService {
   private readonly listedQuotes: Set<string>;
   private readonly excludeStableBases: boolean;
   private readonly minListingLiquidityUsd: number;
+  /** dex.stablecoins, lowercase — the address half of PriceService.isStablecoin. */
+  private readonly stableAddresses: readonly string[];
   // Handed over by TokenListingRefresher (the only production driver) so the
-  // truncation warning below lands in the indexer log under its scope; bare
-  // instances (tests, scripts) simply stay silent.
+  // warnings and the per-cycle info line below land in the indexer log under
+  // its scope; bare instances (tests, scripts) simply stay silent.
   private logger: ILogger | null = null;
 
   constructor(
     private readonly repos: IRepositories,
     private readonly price: PriceService,
     dex: DexConfig,
+    private readonly rebuildMode: "sql" | "in-process" = TOKEN_LISTING_REBUILD,
   ) {
     this.wnative = dex.wrappedNative.toLowerCase();
     this.listedQuotes = new Set(dex.listedQuotes.map((q) => q.toLowerCase()));
     this.excludeStableBases = dex.excludeStableBases;
     this.minListingLiquidityUsd = dex.minListingLiquidityUsd;
+    this.stableAddresses = dex.stablecoins.map((s) => s.toLowerCase());
   }
 
   public attachLogger(logger: ILogger): void {
@@ -41,7 +59,10 @@ export class TokenListingService {
     // Prefer hourly rollups. Falling back to swaps.windowStats scans millions
     // of rows synchronously and freezes the Nest API / event loop.
     const stats = await this.repos.pairHourly.rolling24h(since);
-    // Materialize for /pairs / movers cold paths so they skip full pair_hourly scans.
+    // Materialize for /pairs / movers cold paths so they skip full pair_hourly
+    // scans — and, since 2026-09-30, because the SQL rebuild below reads
+    // pair_stats_24h: token_listings and pair_stats_24h therefore always
+    // reflect the same window snapshot.
     await this.repos.pairHourly.replaceMaterialized24h(stats.values());
 
     const ethUsd = await this.price.getNativeUsd();
@@ -58,6 +79,56 @@ export class TokenListingService {
       );
       return -1;
     }
+
+    if (this.rebuildMode === "in-process") return this.refreshInProcess(ethUsd, stats);
+
+    // SQL path (2026-09-30): the whole fold runs server-side in one statement
+    // (listingRebuildSql.ts) — every pair quoted in a listed asset, no cap, no
+    // ~1M-row transfer, no minutes-long loop on the indexer's event loop. USD
+    // enters only through ethUsd (mark-price law: no token prices, no route
+    // walk); the WETH decimals come from its tokens row exactly as the JS did.
+    const quotes = this.listedQuotes.size > 0 ? [...this.listedQuotes] : [this.wnative];
+    const wethDecimals = (await this.repos.tokens.get(this.wnative))?.decimals ?? 18;
+    const startedAt = Date.now();
+    const r = await this.repos.tokenListings.rebuild({
+      wrappedNative: this.wnative,
+      listedQuotes: quotes,
+      excludeStableBases: this.excludeStableBases,
+      stableAddresses: this.stableAddresses,
+      stableSymbols: [...STABLE_SYMBOLS],
+      ethUsd,
+      minLiquidityUsd: this.minListingLiquidityUsd,
+      wethDecimals,
+      now: Math.floor(Date.now() / 1000),
+    });
+    // Guard #2 mirror: the statement already refuses to sweep when zero rows
+    // come out of a nonempty market (structurally — the DELETE is gated on
+    // EXISTS(fresh) OR empty market), so the table is untouched here; the
+    // service reports it the same way the in-process path always has.
+    if (r.rows === 0 && r.hadCandidates) {
+      this.logger?.warn(
+        "Listings rebuild produced zero rows from a nonempty market — refusing to wipe token_listings",
+      );
+      return -1;
+    }
+    this.logger?.info("Rebuilt token listings", {
+      rows: r.rows,
+      changed: r.changed,
+      deleted: r.deleted,
+      durationMs: Date.now() - startedAt,
+    });
+    return r.rows;
+  }
+
+  /**
+   * The pre-2026-09-30 in-process fold (rollback path; see
+   * TOKEN_LISTING_REBUILD). S6–S13 exactly: capped candidate load, batch
+   * token load, memo priming, the reference JS loop, guard #2, replaceAll.
+   */
+  private async refreshInProcess(
+    ethUsd: number | null,
+    stats: Map<string, PairWindowStats>,
+  ): Promise<number> {
     const pairs = await this.listablePairs();
     const tokenAddrs = new Set<string>();
     for (const pair of pairs) {
@@ -65,101 +136,26 @@ export class TokenListingService {
       tokenAddrs.add(pair.token1);
     }
     const tokens = await this.repos.tokens.getMany([...tokenAddrs]);
-    // The isListable filter below reaches PriceService.isStablecoin, which keeps
+    // The isListable filter reaches PriceService.isStablecoin, which keeps
     // its OWN memo and on a miss issues one SELECT per token — so this refresh
     // used to batch-load every token and then pay for them a second time, one
-    // row at a time. This runs on the indexer role every 30s against the same
-    // Postgres it is writing to. Hand the batch over instead.
+    // row at a time. Hand the batch over instead.
     this.price.primeTokens(tokens.values());
 
-    const byBase = new Map<
-      string,
-      {
-        volume24hUsd: number;
-        volume24hNative: number;
-        txns24h: number;
-        liquidityUsd: number;
-        lastTs: number;
-        primaryPool: string;
-        deepestLiq: number;
-        priceChange24h: number | null;
-        pairCount: number;
-      }
-    >();
-
-    // EVENT-LOOP YIELDS (2026-09-22): with ~1M pairs post-spam-wave, this loop
-    // runs for MINUTES. Its per-pair awaits resolve on the microtask queue, so
-    // they never let timers or I/O run — on the indexer role that starved the
-    // live poller into a permanent skip-ahead sawtooth (lag never reached the
-    // ≤150 gate line, so gap replay could not open after the 09-22 sync). A
-    // macrotask yield every 2,048 pairs lets the poller breathe at a cost of
-    // ~500 setImmediate hops per refresh.
-    let scanned = 0;
-    for (const pair of pairs) {
-      if ((++scanned & 0x7ff) === 0) await new Promise<void>((r) => setImmediate(r));
-      if (!(await this.isListable(pair))) continue;
-
-      const liquidityUsd = this.wethLiquidityUsd(pair, tokens, ethUsd);
-      if (liquidityUsd < this.minListingLiquidityUsd) continue;
-
-      const pairStats = stats.get(pair.address);
-      const base = this.baseToken(pair);
-      const volNative = pairStats?.volumeNative ?? 0;
-      const volUsd = ethUsd !== null ? volNative * ethUsd : (pairStats?.volumeUsd ?? 0);
-
-      let priceChange24h: number | null = null;
-      if (pairStats?.priceOpen && pairStats.priceClose && pairStats.priceOpen > 0) {
-        priceChange24h = (pairStats.priceClose - pairStats.priceOpen) / pairStats.priceOpen;
-      }
-
-      const existing = byBase.get(base) ?? {
-        volume24hUsd: 0,
-        volume24hNative: 0,
-        txns24h: 0,
-        liquidityUsd: 0,
-        lastTs: 0,
-        primaryPool: pair.address,
-        deepestLiq: -1,
-        priceChange24h: null as number | null,
-        pairCount: 0,
-      };
-
-      existing.volume24hUsd += volUsd;
-      existing.volume24hNative += volNative;
-      existing.txns24h += pairStats?.txCount ?? 0;
-      existing.liquidityUsd += liquidityUsd;
-      existing.pairCount += 1;
-      if (pair.lastTs > existing.lastTs) existing.lastTs = pair.lastTs;
-
-      const liqRank = liquidityUsd;
-      if (liqRank > existing.deepestLiq) {
-        existing.deepestLiq = liqRank;
-        existing.primaryPool = pair.address;
-        existing.priceChange24h = priceChange24h;
-      }
-
-      byBase.set(base, existing);
-    }
-
     const now = Math.floor(Date.now() / 1000);
-    const rows: TokenListingRow[] = [];
-    let assembled = 0;
-    for (const [address, agg] of byBase) {
-      if ((++assembled & 0x7ff) === 0) await new Promise<void>((r) => setImmediate(r));
-      if (!tokens.has(address) && !(await this.repos.tokens.get(address))) continue;
-      rows.push({
-        address,
-        primaryPool: agg.primaryPool,
-        volume24hUsd: agg.volume24hUsd,
-        volume24hNative: agg.volume24hNative,
-        txns24h: agg.txns24h,
-        priceChange24h: agg.priceChange24h,
-        liquidityUsd: agg.liquidityUsd > 0 ? agg.liquidityUsd : null,
-        pairCount: agg.pairCount,
-        lastTs: agg.lastTs,
-        updatedAt: now,
-      });
-    }
+    const rows = await legacyListingRows({
+      pairs,
+      tokens,
+      stats,
+      ethUsd,
+      now,
+      wnative: this.wnative,
+      listedQuotes: this.listedQuotes,
+      excludeStableBases: this.excludeStableBases,
+      isStablecoin: (a) => this.price.isStablecoin(a),
+      getToken: (a) => this.repos.tokens.get(a),
+      minListingLiquidityUsd: this.minListingLiquidityUsd,
+    });
 
     // Belt to the guard above: whatever future degradation zeroes out a
     // NONEMPTY market must also refuse the wipe — an empty write is only
@@ -174,30 +170,15 @@ export class TokenListingService {
     return rows.length;
   }
 
-  /** WETH TVL = 2 × WETH reserve — no graph walk. */
-  private wethLiquidityUsd(
-    pair: Pair,
-    tokens: Map<string, { decimals: number }>,
-    ethUsd: number | null,
-  ): number {
-    if (pair.token0 !== this.wnative && pair.token1 !== this.wnative) {
-      // Non-WETH listed quotes: fall back to 0 here (rare); listing filter prefers WETH.
-      return 0;
-    }
-    const weth = tokens.get(this.wnative);
-    const decimals = weth?.decimals ?? 18;
-    const wethReserve =
-      pair.token0 === this.wnative
-        ? rawToNumber(pair.reserve0, decimals)
-        : rawToNumber(pair.reserve1, decimals);
-    const native = wethReserve * 2;
-    return ethUsd !== null ? native * ethUsd : 0;
-  }
-
   /**
    * Every pool quoted in a listed asset (default: WETH), across the whole DB —
    * NOT just the most-recently-created ones. Limiting to recent pairs silently
    * dropped established tokens (and mispriced them from thin new pools).
+   *
+   * Rollback path only: the SQL rebuild reads pairs directly with no cap, so
+   * the LIST_BY_QUOTE_LIMIT truncation (and its warning) exist only while
+   * TOKEN_LISTING_REBUILD = "in-process". AnalyticsService.listablePairs (the
+   * /pairs cold path) still uses listByQuote with the same cap — follow-up.
    */
   private async listablePairs(): Promise<Pair[]> {
     const quotes = this.listedQuotes.size > 0 ? [...this.listedQuotes] : [this.wnative];
@@ -223,24 +204,6 @@ export class TokenListingService {
       }
     }
     return out;
-  }
-
-  private async isListable(pair: Pair): Promise<boolean> {
-    if (this.listedQuotes.size > 0 && !this.listedQuotes.has(this.quoteToken(pair))) return false;
-    if (this.excludeStableBases && (await this.price.isStablecoin(this.baseToken(pair)))) {
-      return false;
-    }
-    return true;
-  }
-
-  private baseToken(pair: Pair): string {
-    if (pair.token1 === this.wnative) return pair.token0;
-    if (pair.token0 === this.wnative) return pair.token1;
-    return pair.token0;
-  }
-
-  private quoteToken(pair: Pair): string {
-    return this.baseToken(pair) === pair.token0 ? pair.token1 : pair.token0;
   }
 }
 

@@ -12,8 +12,12 @@ function isConcentrated(version: PairVersion): boolean {
   return version === "v3" || version === "v4";
 }
 
-/** Symbols we treat as ~$1 stablecoins when auto-detecting a USD reference. */
-const STABLE_SYMBOLS = new Set([
+/**
+ * Symbols we treat as ~$1 stablecoins when auto-detecting a USD reference.
+ * Exported so the SQL-side listing rebuild binds the SAME list the in-process
+ * isStablecoin() decision uses (one source of truth, no drift).
+ */
+export const STABLE_SYMBOLS = new Set([
   "USDC",
   "USDT",
   "DAI",
