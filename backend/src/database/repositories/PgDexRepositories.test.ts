@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import type { CandleBucketDelta, PairHourlyDelta, TokenListingRow } from "../../interfaces";
+import type {
+  CandleBucketDelta,
+  PairHourlyDelta,
+  TokenListingRebuildParams,
+  TokenListingRow,
+} from "../../interfaces";
 import { makeEnv } from "../../test/kit";
 import type { PgExecutor } from "../PgDatabase";
 import type { Swap } from "../../types";
@@ -628,6 +633,213 @@ describe("PgTokenListingRepository.replaceAll", () => {
     // Ensure-guard + upsert + sweep all rode the one transaction.
     expect(inTx.some((t) => t.includes("INSERT INTO token_listings"))).toBe(true);
     expect(inTx.some((t) => t.includes("DELETE FROM token_listings"))).toBe(true);
+  });
+});
+
+describe("PgTokenListingRepository.rebuild (SQL-side listing fold)", () => {
+  const params = (over: Partial<TokenListingRebuildParams> = {}): TokenListingRebuildParams => ({
+    wrappedNative: "0xWETH",
+    listedQuotes: ["0xWETH"],
+    excludeStableBases: true,
+    stableAddresses: ["0xDAI"],
+    stableSymbols: ["usdc", "USDT"],
+    ethUsd: 2500,
+    minLiquidityUsd: 50,
+    wethDecimals: 18,
+    now: 1_700_000_000,
+    ...over,
+  });
+
+  /** The one big statement of a rebuild call (after the SET LOCALs). */
+  const rebuildStatement = (statements: Array<{ text: string; params: unknown[] }>) => {
+    const big = statements.filter((s) => s.text.includes("INSERT INTO token_listings"));
+    expect(big).toHaveLength(1);
+    return big[0];
+  };
+
+  it("runs ensure once, then SET LOCAL timeout + work_mem, then exactly ONE statement, all in one transaction", async () => {
+    const inTx: Array<{ text: string; params: unknown[] }> = [];
+    const onPool: string[] = [];
+    let transactions = 0;
+    const pg = {
+      exec: {
+        query: async <T>(text: string) => {
+          onPool.push(text);
+          return { rows: [] as T[], rowCount: 0 };
+        },
+      },
+      withTransaction: async (fn: (e: PgExecutor) => Promise<unknown>) => {
+        transactions++;
+        return fn({
+          query: async <T>(text: string, p?: readonly unknown[]) => {
+            inTx.push({ text, params: [...(p ?? [])] });
+            return { rows: [] as T[], rowCount: 0 };
+          },
+        });
+      },
+    };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+
+    await repos.tokenListings.rebuild(params());
+    expect(transactions).toBe(1);
+    expect(onPool).toHaveLength(0);
+    // First call: the fresh-DB guard (CREATE TABLE/INDEX IF NOT EXISTS)…
+    expect(inTx.some((s) => s.text.includes("CREATE TABLE IF NOT EXISTS token_listings"))).toBe(true);
+    const dml = inTx.filter((s) => !/CREATE (TABLE|INDEX) IF NOT EXISTS/.test(s.text));
+    // …then the two transaction-scoped settings (SET LOCAL — a bare SET would
+    // leak onto the pooled connection and hit every later query on it)…
+    expect(dml[0].text).toMatch(/^\s*SET LOCAL statement_timeout = 180000\s*$/);
+    expect(dml[1].text).toMatch(/^\s*SET LOCAL work_mem = '128MB'\s*$/);
+    for (const s of dml) expect(s.text).not.toMatch(/(^|\s)SET (?!LOCAL)/);
+    // …then exactly one statement doing the whole fold + write.
+    expect(dml).toHaveLength(3);
+    expect(dml[2].text).toContain("INSERT INTO token_listings");
+
+    inTx.length = 0;
+    await repos.tokenListings.rebuild(params());
+    // Second call: pure DML — no DDL of any kind (steady state runs every 5 min).
+    expect(inTx.length).toBeGreaterThan(0);
+    for (const s of inTx) expect(s.text).not.toMatch(/CREATE|DROP|ALTER|TRUNCATE/);
+    expect(transactions).toBe(2);
+  });
+
+  it("pins the statement shape: guarded upsert, structurally guarded sweep, planner laws", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.rebuild(params());
+    const { text } = rebuildStatement(statements);
+    const code = text.replace(/--[^\n]*/g, "");
+
+    expect(text).toContain("INSERT INTO token_listings");
+    expect(text).toContain("ON CONFLICT (address) DO UPDATE");
+    // The change guard is replaceAll's verbatim: every data column on both
+    // sides, and NEVER updated_at (which would force the write every cycle).
+    // (comment-stripped: the agg CTE's prose mentions the guard by name)
+    const guard = code.split("IS DISTINCT FROM")[1].split("RETURNING")[0];
+    const before = code.split("ON CONFLICT (address) DO UPDATE")[1].split("IS DISTINCT FROM")[0];
+    const dataColumns = [
+      "primary_pool",
+      "volume_24h_usd",
+      "volume_24h_native",
+      "txns_24h",
+      "price_change_24h",
+      "liquidity_usd",
+      "pair_count",
+      "last_ts",
+    ];
+    for (const col of dataColumns) {
+      expect(before.split("WHERE")[1]).toContain(`token_listings.${col}`);
+      expect(guard).toContain(`EXCLUDED.${col}`);
+    }
+    expect(before.split("WHERE")[1]).not.toContain("updated_at");
+    expect(guard).not.toContain("updated_at");
+
+    // Guard #2 inside the statement: the sweep is gated on fresh rows existing
+    // or the market being genuinely empty, and deletes only departed keys.
+    expect(text).toContain("DELETE FROM token_listings");
+    expect(text).toContain("NOT EXISTS (SELECT 1 FROM fresh");
+    expect(text).toContain("has_candidates");
+    expect(code).toContain("EXISTS (SELECT 1 FROM fresh) OR NOT (SELECT has_candidates FROM market)");
+
+    // Primary pool + ordered sums: the JS strict '>' over last_ts DESC.
+    expect(text).toContain(
+      "row_number() OVER (PARTITION BY k.base ORDER BY k.liq DESC, k.last_ts DESC, k.address)",
+    );
+    expect(text).toContain("ORDER BY r.last_ts DESC, r.address");
+    // Exact conversion path: digit check without a regex, lpad only on the
+    // short branch, optimizer fence, materialized fresh set, indexed symbol shape.
+    expect(text).toContain("translate(c.weth_raw, '0123456789', '')");
+    expect(text).toContain("OFFSET 0");
+    expect(text).toContain("MATERIALIZED");
+    expect(text).toContain("upper(left(t.symbol, 32)) = ANY($6::text[])");
+    expect(text).not.toContain("lpad(c.weth_raw, $9::int + 1");
+
+    // Planner laws: no cap, no lower() on join/group keys, no DDL, and the
+    // pairs filter stays on plain columns (a CASE qual gets 0.5% selectivity).
+    expect(text).not.toMatch(/\bLIMIT\b/);
+    expect(text).not.toContain("lower(");
+    expect(text).not.toMatch(/DROP|ALTER|TRUNCATE/);
+    const pairsWhere = code.split("FROM pairs p")[1].split(") c")[0].split("WHERE")[1];
+    expect(pairsWhere).not.toContain("CASE");
+    expect(code).toContain("GROUP BY r.base");
+  });
+
+  it("binds $1..$11 in order — lowercased addresses, uppercased symbols, sanitized decimals", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.rebuild(params());
+    expect(rebuildStatement(statements).params).toEqual([
+      "0xweth",
+      ["0xweth"],
+      true,
+      true,
+      ["0xdai"],
+      ["USDC", "USDT"],
+      2500,
+      50,
+      18,
+      15, // lengthPrefilterDigits(50, 2500, 18): t = 1e16 → floor(16) − 1
+      1_700_000_000,
+    ]);
+
+    statements.length = 0;
+    await repos.tokenListings.rebuild(
+      params({ listedQuotes: ["0xUSDG"], excludeStableBases: false, ethUsd: null, wethDecimals: 81 }),
+    );
+    expect(rebuildStatement(statements).params).toEqual([
+      "0xweth",
+      ["0xusdg"],
+      false, // WETH is not a listed quote → its F1 branch is off
+      false,
+      ["0xdai"],
+      ["USDC", "USDT"],
+      null, // no rate passes through as SQL NULL (floor 0 callers only)
+      50,
+      null, // decimals outside 0..80 → liquidity 0 everywhere, as rawToNumber throws→0
+      0, // and the pre-filter switches off
+      1_700_000_000,
+    ]);
+  });
+
+  it("maps the statement's counts onto the result", async () => {
+    const { repos } = fakeReposWithRows([{ rows: 3, had_candidates: true, changed: 2, deleted: 1 }]);
+    expect(await repos.tokenListings.rebuild(params())).toEqual({
+      rows: 3,
+      hadCandidates: true,
+      changed: 2,
+      deleted: 1,
+    });
+  });
+
+  it("computeRows is one SELECT-only statement on the pool executor with the row aliases", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.computeRows(params());
+    expect(statements).toHaveLength(1);
+    const { text, params: p } = statements[0];
+    expect(text.trimStart().startsWith("WITH")).toBe(true);
+    expect(text).not.toContain("INSERT");
+    expect(text).not.toContain("DELETE");
+    for (const alias of ["primaryPool", "volume24hUsd", "volume24hNative", "txns24h",
+      "priceChange24h", "liquidityUsd", "pairCount", "lastTs", "updatedAt"]) {
+      expect(text).toContain(`AS "${alias}"`);
+    }
+    expect(p).toHaveLength(11);
+  });
+
+  it("propagates a failing statement and leaves the ensure flag unset", async () => {
+    let calls = 0;
+    const exec: PgExecutor = {
+      query: async <T>(text: string) => {
+        calls++;
+        if (text.includes("INSERT INTO token_listings")) throw new Error("boom");
+        return { rows: [] as T[], rowCount: 0 };
+      },
+    };
+    const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+    await expect(repos.tokenListings.rebuild(params())).rejects.toThrow("boom");
+    const firstCalls = calls;
+    // A rolled-back ensure must retry: the second call runs the DDL again.
+    await expect(repos.tokenListings.rebuild(params())).rejects.toThrow("boom");
+    expect(calls).toBe(firstCalls * 2);
   });
 });
 

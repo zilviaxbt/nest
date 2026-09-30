@@ -117,6 +117,8 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       replaceAll: async (rows) => {
         sync.tokenListings.replaceAll(rows);
       },
+      computeRows: async (p) => sync.tokenListings.computeRows(p),
+      rebuild: async (p) => sync.tokenListings.rebuild(p),
       list: async (limit, sort) => sync.tokenListings.list(limit, sort),
       getMany: async (addrs) => sync.tokenListings.getMany(addrs),
       count: async () => sync.tokenListings.count(),

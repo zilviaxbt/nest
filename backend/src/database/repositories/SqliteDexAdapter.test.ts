@@ -370,3 +370,65 @@ describe("launches.listByBlockRange (SQLite)", () => {
     expect(await repos.launches.listByBlockRange(152, 500)).toEqual([]);
   });
 });
+
+describe("tokenListings.rebuild (SQLite)", () => {
+  it("forwards through the adapter and registers the UDFs on a fresh :memory: handle", async () => {
+    // Smoke for the SQL-side rebuild twin: a two-pair market (one clears the
+    // floor, one is dust) folds into exactly one listing row, and the row
+    // reads back through getMany. Proves adapter forwarding + the three
+    // nest_* functions the statement needs (raw→number, JS upper, seq sum).
+    const { repos } = makeEnv();
+    const W = "0x000000000000000000000000000000000000beef";
+    const A = "0x00000000000000000000000000000000000000aa";
+    const B = "0x00000000000000000000000000000000000000bb";
+    const tok = (address: string, symbol: string) => ({
+      address, symbol, name: symbol, decimals: 18, totalSupply: "0", firstSeenBlock: 1, logoUrl: null,
+    });
+    await repos.tokens.upsert(tok(W, "WETH"));
+    await repos.tokens.upsert(tok(A, "AAA"));
+    await repos.tokens.upsert(tok(B, "BBB"));
+    const pr = (address: string, base: string, wethReserve: string, lastTs: number) => ({
+      address, token0: base, token1: W, factory: "0xfac", createdBlock: 1,
+      reserve0: "1", reserve1: wethReserve, version: "v2" as const, sqrtPriceX96: null,
+      feeTier: 3000, lastBlock: 1, lastTs,
+    });
+    await repos.pairs.upsert(pr("0x0000000000000000000000000000000000000a0a", A, "1000000000000000000", 100));
+    await repos.pairs.upsert(pr("0x0000000000000000000000000000000000000b0b", B, "1000", 200)); // dust
+
+    const result = await repos.tokenListings.rebuild({
+      wrappedNative: W,
+      listedQuotes: [W],
+      excludeStableBases: true,
+      stableAddresses: [],
+      stableSymbols: ["USDC"],
+      ethUsd: 2000,
+      minLiquidityUsd: 50,
+      wethDecimals: 18,
+      now: 1_700_000_000,
+    });
+    expect(result).toEqual({ rows: 1, hadCandidates: true, changed: 1, deleted: 0 });
+
+    const row = (await repos.tokenListings.getMany([A])).get(A);
+    expect(row).toEqual({
+      address: A,
+      primaryPool: "0x0000000000000000000000000000000000000a0a",
+      volume24hUsd: 0,
+      volume24hNative: 0,
+      txns24h: 0,
+      priceChange24h: null,
+      liquidityUsd: 4000,
+      pairCount: 1,
+      lastTs: 100,
+      updatedAt: 1_700_000_000,
+    });
+    expect((await repos.tokenListings.getMany([B])).size).toBe(0);
+    // computeRows is the SELECT-only twin: same rows, nothing written.
+    const before = await repos.tokenListings.count();
+    const computed = await repos.tokenListings.computeRows({
+      wrappedNative: W, listedQuotes: [W], excludeStableBases: true, stableAddresses: [],
+      stableSymbols: ["USDC"], ethUsd: 2000, minLiquidityUsd: 50, wethDecimals: 18, now: 1_700_000_000,
+    });
+    expect(computed).toEqual([row]);
+    expect(await repos.tokenListings.count()).toBe(before);
+  });
+});

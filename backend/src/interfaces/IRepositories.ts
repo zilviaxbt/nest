@@ -559,9 +559,61 @@ export interface TokenListingRow {
   updatedAt: number;
 }
 
+/**
+ * Everything the server-side listing rebuild needs from the caller. The
+ * statement computes NO token prices and walks NO routes (mark-price law):
+ * USD enters only through `ethUsd`, which the caller takes from
+ * PriceService.getNativeUsd() and has already run through the degraded-pricing
+ * guard (#42: null rate + positive floor = no rebuild at all).
+ */
+export interface TokenListingRebuildParams {
+  /** Lowercase WRAPPED_NATIVE_ADDRESS. */
+  wrappedNative: string;
+  /** Effective listed quotes, lowercase, NEVER empty ([wrappedNative] when the whitelist is empty). */
+  listedQuotes: readonly string[];
+  excludeStableBases: boolean;
+  /** dex.stablecoins, lowercase (may be empty). */
+  stableAddresses: readonly string[];
+  /** [...STABLE_SYMBOLS] (upper-case). */
+  stableSymbols: readonly string[];
+  /** PriceService.getNativeUsd(); the caller already applied guard #1. */
+  ethUsd: number | null;
+  /** Per-PAIR liquidity floor, applied before aggregation. */
+  minLiquidityUsd: number;
+  /** tokens.get(wrappedNative)?.decimals ?? 18 — raw; the bind helper sanitizes. */
+  wethDecimals: number;
+  /** floor(Date.now()/1000) → updated_at. */
+  now: number;
+}
+
+export interface TokenListingRebuildResult {
+  /** Fresh listing rows (= refresh() return when not refused). */
+  rows: number;
+  /** Any pair quoted in a listed asset existed (the JS `pairs.length > 0`). */
+  hadCandidates: boolean;
+  /** Rows inserted or actually updated (Pg: after the IS DISTINCT FROM guard; SQLite: = rows). */
+  changed: number;
+  /** Departed keys swept. */
+  deleted: number;
+}
+
 /** Persistence for pre-aggregated token screener rows. */
 export interface ITokenListingRepository {
   replaceAll(rows: TokenListingRow[]): Promise<void>;
+  /**
+   * SELECT-only twin of {@link rebuild}: the rows the rebuild WOULD write,
+   * sorted by address. For parity tooling and tests; touches nothing.
+   */
+  computeRows(params: TokenListingRebuildParams): Promise<TokenListingRow[]>;
+  /**
+   * Server-side rebuild of token_listings in ONE transaction: candidates →
+   * listability filters → per-pair liquidity/stats → per-base aggregation →
+   * upsert (data-column change guard) → key-set sweep. Never wipes a nonempty
+   * market: zero fresh rows from a market that has candidate pairs leaves the
+   * table untouched (guard #2, enforced inside the statement and mirrored by
+   * the service).
+   */
+  rebuild(params: TokenListingRebuildParams): Promise<TokenListingRebuildResult>;
   list(limit: number, sort?: "volume" | "liquidity" | "recent"): Promise<TokenListingRow[]>;
   /** Batch point-get — one query, keyed by (lowercased) token address. */
   getMany(addresses: string[]): Promise<Map<string, TokenListingRow>>;

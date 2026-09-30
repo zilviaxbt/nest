@@ -2,6 +2,11 @@ import type { Database } from "../Database";
 import { approxPgCount } from "./pgCount";
 import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
+import {
+  bindPgListingRebuild,
+  LISTING_REBUILD_PG_SELECT,
+  LISTING_REBUILD_PG_WRITE,
+} from "./listingRebuildSql";
 import { AUTOMATED_REASON_SQL } from "../../services/automatedTrader";
 import { OUTCOME_MATURITY_SEC } from "../../services/deployerScore";
 import type {
@@ -16,6 +21,8 @@ import type {
   IRepositories,
   PairHourlyDelta,
   PairWindowStats,
+  TokenListingRebuildParams,
+  TokenListingRebuildResult,
   TokenListingRow,
   TraderStatsRow,
 } from "../../interfaces";
@@ -1681,6 +1688,61 @@ class PgTokenListingRepository {
     // Only after COMMIT — a rolled-back ensure must retry on the next refresh.
     this.ensured = true;
   }
+
+  /**
+   * Server-side rebuild (2026-09-30): the whole S6–S13 fold of
+   * TokenListingService — candidates → listability → per-pair liquidity and
+   * 24h stats → per-base aggregation → upsert with replaceAll's data-column
+   * change guard → key-set sweep — as ONE statement on ONE client, so readers
+   * keep the same old-or-new snapshot guarantee replaceAll documents and
+   * nothing about the ~1M-pair candidate set ever crosses the wire.
+   *
+   * MUST run on the indexer role: SET LOCAL statement_timeout caps a wedged
+   * refresh at 180 s (it rolls back and the last-good rows keep serving), and
+   * the api role's 8 s per-connection timeout would kill it. work_mem is
+   * raised for the transaction only: data-modifying CTEs force a serial
+   * plan, and at the 24 MB default the 307k-row sort + 984k-row tokens hash
+   * spilled ~65-144 MB of temp files per cycle on the I/O-bound SATA box; at
+   * 128 MB it measured 0 temp bytes. Revisit only if durationMs climbs.
+   *
+   * Guard #2 lives INSIDE the statement (the sweep runs only when fresh rows
+   * exist or the market is genuinely empty), so zero rows from a nonempty
+   * market cannot touch the table even if a caller forgot to check.
+   */
+  async rebuild(p: TokenListingRebuildParams): Promise<TokenListingRebuildResult> {
+    const params = bindPgListingRebuild(p);
+    const out = await this.batch(async (exec) => {
+      if (!this.ensured) await this.ensureTokenListings(exec);
+      await exec.query(`SET LOCAL statement_timeout = 180000`);
+      await exec.query(`SET LOCAL work_mem = '128MB'`);
+      const { rows } = await exec.query<{
+        rows: number;
+        had_candidates: boolean;
+        changed: number;
+        deleted: number;
+      }>(LISTING_REBUILD_PG_WRITE, params);
+      const r = rows[0];
+      return {
+        rows: Number(r?.rows ?? 0),
+        hadCandidates: r?.had_candidates === true,
+        changed: Number(r?.changed ?? 0),
+        deleted: Number(r?.deleted ?? 0),
+      };
+    });
+    // Only after COMMIT, as replaceAll does.
+    this.ensured = true;
+    return out;
+  }
+
+  /** SELECT-only twin of {@link rebuild} (parity tooling); pool executor, no writes. */
+  async computeRows(p: TokenListingRebuildParams): Promise<TokenListingRow[]> {
+    const { rows } = await this.exec.query<TokenListingRow>(
+      LISTING_REBUILD_PG_SELECT,
+      bindPgListingRebuild(p),
+    );
+    return rows;
+  }
+
   async list(limit: number, sort: "volume" | "liquidity" | "recent" = "volume"): Promise<TokenListingRow[]> {
     const order =
       sort === "liquidity"

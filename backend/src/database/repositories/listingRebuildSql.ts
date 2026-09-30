@@ -1,0 +1,360 @@
+import type { TokenListingRebuildParams } from "../../interfaces";
+
+/**
+ * The token_listings rebuild as ONE server-side statement — the Postgres text
+ * (write + SELECT-only twin) and the SQLite twin (rollback path + CI harness),
+ * plus the parameter binders both repositories share so the dialects can never
+ * drift in what they are handed.
+ *
+ * WHY THIS EXISTS (2026-09-30): the in-process rebuild pulled every WETH-quoted
+ * pair over the wire (capped at LIST_BY_QUOTE_LIMIT = 500k, ordered last_ts
+ * DESC) and folded them in a JS loop that ran for MINUTES on the indexer role.
+ * With 1,024,871 WETH pairs post-spam-wave the cap silently dropped ~478k
+ * dormant pairs — delisting exactly the established-but-quiet tokens the
+ * screener promises to keep — and the loop starved the live tail. The same
+ * fold in SQL is ~10 s serial, sees EVERY pair, and never leaves the database.
+ *
+ * PLANNER LAWS (each one was measured; do not "clean up" past them):
+ *  - F1 (the pairs filter) MUST stay on plain columns. A CASE-expression qual
+ *    gets the 0.5% default selectivity → a 308k-probe nested loop, 8-14 s.
+ *  - The GROUP BY / PARTITION key MUST be tokens.address (a real column with
+ *    statistics). A CASE key gets the 200-group default estimate.
+ *  - Never lpad a string longer than the pad width: Postgres lpad TRUNCATES —
+ *    the first draft lost the leading digit of every 20+-digit reserve.
+ *  - Do not "simplify" the conversion to raw::float8 / 10^d: 1-ULP drift flips
+ *    floor and primary-pool decisions on near-ties. The splice-then-float8in
+ *    form is bit-identical to Number(formatUnits(raw, d)).
+ *  - `OFFSET 0` on the `valued` subquery is an optimizer fence so the liquidity
+ *    CASE is evaluated once per row instead of being duplicated into the outer
+ *    WHERE (Postgres has no common-subexpression elimination).
+ *
+ * MARK-PRICE LAW: the statement computes no token prices and walks no routes.
+ * USD enters only through the ethUsd parameter; primary_pool is chosen by the
+ * deepest WETH reserve. Nothing here memoizes nulls.
+ */
+
+// ---------------------------------------------------------------------------
+// Postgres
+// ---------------------------------------------------------------------------
+
+/**
+ * $1  weth text (lowercase)
+ * $2  quotes text[] (lowercase, never empty)
+ * $3  w_in_quotes bool
+ * $4  exclude_stable bool
+ * $5  stable_addrs text[] (lowercase)
+ * $6  stable_symbols text[] (upper)
+ * $7  eth_usd float8 or NULL
+ * $8  min_liq float8
+ * $9  weth_decimals int or NULL
+ * $10 min_len int (0 = disabled)
+ * $11 now bigint
+ */
+export const LISTING_REBUILD_PG_PREFIX = `
+WITH valued AS (
+  -- Per-pair projection computed ONCE per row: OFFSET 0 is an optimizer fence so the liquidity
+  -- CASE is not duplicated into the outer WHERE (Postgres has no common-subexpression elimination).
+  SELECT c.address, c.base, c.last_ts,
+         CASE
+           -- wethLiquidityUsd(): 0 when not WETH-quoted, no rate, or unusable WETH decimals
+           WHEN c.weth_raw IS NULL OR $7::float8 IS NULL OR $9::int IS NULL THEN 0::float8
+           -- '0' fast path (43% of WETH pairs) + conservative length pre-filter (proof in lengthPrefilterDigits)
+           WHEN c.weth_raw = '0' OR length(c.weth_raw) < $10::int THEN 0::float8
+           -- rawToNumber throw paths → 0: non-decimal strings (translate = ^[0-9]+$ without a regex)
+           WHEN c.weth_raw = '' OR translate(c.weth_raw, '0123456789', '') <> '' THEN 0::float8
+           -- formatUnits overflow (>= 2^512) → 0; exact compare, only reached for 155+-digit strings
+           WHEN length(c.weth_raw) >= 155
+            AND c.weth_raw::numeric >= 13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096::numeric
+             THEN 0::float8
+           -- EXACT: splice the decimal point into the digit string and let float8in (strtod, correctly
+           -- rounded) parse it once — bit-identical to Number(formatUnits(raw, d)). Verified 0/556,544
+           -- production reserves and 1..78-digit synthetics. NEVER lpad the long branch (lpad truncates).
+           ELSE ((CASE WHEN $9::int = 0 THEN c.weth_raw
+                       WHEN length(c.weth_raw) > $9::int
+                         THEN left(c.weth_raw, -($9::int)) || '.' || right(c.weth_raw, $9::int)
+                       ELSE '0.' || lpad(c.weth_raw, $9::int, '0')
+                  END)::float8 * 2::float8) * $7::float8
+         END AS liq
+  FROM (
+    SELECT p.address, p.last_ts,
+           -- baseToken(): token0 when token1 is WETH; token1 when token0 is WETH; else token0
+           CASE WHEN p.token1 = $1::text THEN p.token0
+                WHEN p.token0 = $1::text THEN p.token1
+                ELSE p.token0 END AS base,
+           CASE WHEN p.token0 = $1::text THEN p.reserve0
+                WHEN p.token1 = $1::text THEN p.reserve1 END AS weth_raw
+    FROM pairs p
+    -- listablePairs() ∘ isListable() F1 on PLAIN columns (planner-estimable), no row cap:
+    --   WETH-quoted pair → listable iff WETH is a listed quote; pair without WETH → base = token0,
+    --   quote = token1 → listable iff token1 is listed. listable ⊆ candidates, so the separate
+    --   candidate filter and the \`seen\` dedupe are subsumed.
+    WHERE (   ((p.token0 = $1::text OR p.token1 = $1::text) AND $3::bool)
+           OR (p.token0 <> $1::text AND p.token1 <> $1::text AND p.token1 = ANY($2::text[])) )
+  ) c
+  OFFSET 0
+),
+kept AS (
+  SELECT v.address,
+         t.address AS base,            -- real column with statistics: the GROUP BY / PARTITION key
+         v.last_ts, v.liq,
+         COALESCE(s.volume_native, 0::float8) AS vol_native,
+         CASE WHEN $7::float8 IS NOT NULL THEN COALESCE(s.volume_native, 0::float8) * $7::float8
+              ELSE COALESCE(s.volume_usd, 0::float8) END AS vol_usd,
+         COALESCE(s.tx_count, 0)::bigint AS txns,   -- pair_stats_24h already holds the <1e9 re-guarded value
+         -- priceChange24h with JS truthiness (open > 0, close non-null/non-zero; negative close passes).
+         -- Bounds keep float8 arithmetic from RAISING (Postgres errors on overflow; JS yields ±Infinity/NaN,
+         -- which sanitizeChange and the alerts non-finite check already treat as "no metric"). NaN fails
+         -- the <= 1e300 bounds (NaN > 0 is TRUE in Postgres, so \`> 0\` alone would pass it). The inner
+         -- CASE guarantees evaluation order — an OR could be reordered and overflow on open * 1e308.
+         CASE WHEN s.price_open > 0 AND s.price_open <= 1e300
+               AND s.price_close IS NOT NULL AND s.price_close <> 0 AND abs(s.price_close) <= 1e300
+               AND (CASE WHEN s.price_open >= 1e-8 THEN TRUE
+                         ELSE abs(s.price_close - s.price_open) <= s.price_open * 1e308 END)
+              THEN (s.price_close - s.price_open) / s.price_open END AS chg
+  FROM valued v
+  JOIN tokens t ON t.address = v.base                 -- S11 token-row requirement (INNER)
+  LEFT JOIN pair_stats_24h s ON s.pair = v.address    -- the window S3 wrote moments earlier
+  WHERE v.liq >= $8::float8                           -- per-PAIR floor before aggregation (equal passes)
+    -- isListable() F2: excludeStableBases && isStablecoin(base) — configured address OR symbol match;
+    -- upper(left(symbol,32)) == JS symbol.toUpperCase() for every <=5-char target (idx_tokens_upper_symbol shape)
+    AND NOT ($4::bool AND (t.address = ANY($5::text[])
+                           OR upper(left(t.symbol, 32)) = ANY($6::text[])))
+),
+ranked AS (
+  -- Primary pool = deepest liquidity; JS strict '>' while iterating last_ts DESC ⇒ ties go to the most
+  -- recently active pair; address breaks the remaining (JS-arbitrary) ties deterministically.
+  SELECT k.*, row_number() OVER (PARTITION BY k.base ORDER BY k.liq DESC, k.last_ts DESC, k.address) AS rn
+  FROM kept k
+),
+agg AS (
+  -- Ordered SUMs reproduce the JS sequential += in its scan order (last_ts DESC); bit-identical whenever
+  -- last_ts is a total order, and DETERMINISTIC across cycles so the IS DISTINCT FROM guard never sees
+  -- ULP noise from a different summation order. Groups are tiny (max pair_count ~200): negligible cost.
+  SELECT r.base AS address,
+         MAX(CASE WHEN r.rn = 1 THEN r.address END)                 AS primary_pool,
+         SUM(r.vol_usd    ORDER BY r.last_ts DESC, r.address)        AS volume_24h_usd,
+         SUM(r.vol_native ORDER BY r.last_ts DESC, r.address)        AS volume_24h_native,
+         SUM(r.txns)::bigint                                         AS txns_24h,
+         MAX(CASE WHEN r.rn = 1 THEN r.chg END)                     AS price_change_24h,  -- NULL iff the primary pool is unpriced
+         SUM(r.liq        ORDER BY r.last_ts DESC, r.address)        AS liq_sum,
+         COUNT(*)::bigint                                            AS pair_count,
+         GREATEST(MAX(r.last_ts), 0)::bigint                         AS last_ts
+  FROM ranked r
+  GROUP BY r.base
+),
+fresh AS MATERIALIZED (
+  SELECT a.address, a.primary_pool, a.volume_24h_usd, a.volume_24h_native, a.txns_24h, a.price_change_24h,
+         CASE WHEN a.liq_sum > 0 THEN a.liq_sum END AS liquidity_usd,   -- NULL iff the sum is not > 0
+         a.pair_count, a.last_ts, $11::bigint AS updated_at
+  FROM agg a
+)`;
+
+/** computeRows: the rows the rebuild would write, sorted by address. SELECT-only. */
+export const LISTING_REBUILD_PG_SELECT = `${LISTING_REBUILD_PG_PREFIX}
+SELECT f.address, f.primary_pool AS "primaryPool", f.volume_24h_usd AS "volume24hUsd",
+       f.volume_24h_native AS "volume24hNative", f.txns_24h AS "txns24h",
+       f.price_change_24h AS "priceChange24h", f.liquidity_usd AS "liquidityUsd",
+       f.pair_count AS "pairCount", f.last_ts AS "lastTs", f.updated_at AS "updatedAt"
+FROM fresh f ORDER BY f.address`;
+
+/** rebuild: upsert + structurally guarded key-set sweep, returning the four counts. */
+export const LISTING_REBUILD_PG_WRITE = `${LISTING_REBUILD_PG_PREFIX}
+, market AS (
+  -- guard #2 input: "nonempty market" = at least one pair quoted in a listed asset.
+  -- Two EXISTS (not OR inside one) so each stops at its first hit (idx_pairs_token0/token1) instead of a BitmapOr.
+  SELECT (EXISTS (SELECT 1 FROM pairs WHERE token0 = ANY($2::text[]))
+       OR EXISTS (SELECT 1 FROM pairs WHERE token1 = ANY($2::text[]))) AS has_candidates
+),
+ins AS (
+  INSERT INTO token_listings (address, primary_pool, volume_24h_usd, volume_24h_native, txns_24h,
+                              price_change_24h, liquidity_usd, pair_count, last_ts, updated_at)
+  SELECT f.address, f.primary_pool, f.volume_24h_usd, f.volume_24h_native, f.txns_24h,
+         f.price_change_24h, f.liquidity_usd, f.pair_count, f.last_ts, f.updated_at
+  FROM fresh f
+  ON CONFLICT (address) DO UPDATE SET
+     primary_pool      = EXCLUDED.primary_pool,
+     volume_24h_usd    = EXCLUDED.volume_24h_usd,
+     volume_24h_native = EXCLUDED.volume_24h_native,
+     txns_24h          = EXCLUDED.txns_24h,
+     price_change_24h  = EXCLUDED.price_change_24h,
+     liquidity_usd     = EXCLUDED.liquidity_usd,
+     pair_count        = EXCLUDED.pair_count,
+     last_ts           = EXCLUDED.last_ts,
+     updated_at        = EXCLUDED.updated_at
+   -- replaceAll's guard verbatim: every data column, never updated_at (updated_at = "last change")
+   WHERE ROW(token_listings.primary_pool, token_listings.volume_24h_usd,
+             token_listings.volume_24h_native, token_listings.txns_24h,
+             token_listings.price_change_24h, token_listings.liquidity_usd,
+             token_listings.pair_count, token_listings.last_ts)
+     IS DISTINCT FROM
+         ROW(EXCLUDED.primary_pool, EXCLUDED.volume_24h_usd,
+             EXCLUDED.volume_24h_native, EXCLUDED.txns_24h,
+             EXCLUDED.price_change_24h, EXCLUDED.liquidity_usd,
+             EXCLUDED.pair_count, EXCLUDED.last_ts)
+  RETURNING 1
+),
+del AS (
+  -- Key-set sweep, STRUCTURALLY guarded: runs only when fresh rows exist, or when the market is genuinely
+  -- empty (the one legitimate empty write = today's replaceAll([])). Zero fresh rows from a nonempty market
+  -- therefore cannot touch the table (guard #2 inside the statement; the 09-20 wipe cannot recur here).
+  -- ins and del touch disjoint key sets, which is what makes them legal in one statement.
+  DELETE FROM token_listings tl
+  WHERE (EXISTS (SELECT 1 FROM fresh) OR NOT (SELECT has_candidates FROM market))
+    AND NOT EXISTS (SELECT 1 FROM fresh f WHERE f.address = tl.address)
+  RETURNING 1
+)
+SELECT (SELECT count(*) FROM fresh)::int    AS rows,
+       (SELECT has_candidates FROM market)  AS had_candidates,
+       (SELECT count(*) FROM ins)::int      AS changed,
+       (SELECT count(*) FROM del)::int      AS deleted`;
+
+// ---------------------------------------------------------------------------
+// SQLite (rollback path + CI harness)
+// ---------------------------------------------------------------------------
+
+/**
+ * Same CTE skeleton as a pure SELECT (SQLite CTEs cannot modify data); the
+ * write reuses the tested replaceAllTx. Named @params; arrays arrive as JSON
+ * and are unpacked with json_each; booleans MUST be 1/0. Three UDFs registered
+ * by TokenListingRepository make the twin BIT-identical to the JS:
+ *   nest_raw_to_number(raw, dec) — rawToNumber, every throw→0 path included;
+ *   nest_js_upper(s)             — JS toUpperCase (SQLite upper() is ASCII-only);
+ *   nest_seq_sum(x ORDER BY …)   — sequential += (SQLite 3.53's SUM is
+ *                                  Kahan-Babuska: sum(1e16,1,1,-1e16) = 2 vs JS 0).
+ * Dialect notes: no NaN/Infinity guards (SQLite stores NaN as NULL; REAL
+ * division never raises); no regex/2^512/digit guards (rawToNumber handles
+ * them exactly); json_each is re-evaluated per reference (arrays are tiny).
+ */
+export const LISTING_REBUILD_SQLITE_SELECT = `
+WITH cand AS (
+  SELECT p.address, p.last_ts,
+         CASE WHEN p.token1 = @weth THEN p.token0 WHEN p.token0 = @weth THEN p.token1 ELSE p.token0 END AS base,
+         CASE WHEN p.token0 = @weth THEN p.reserve0 WHEN p.token1 = @weth THEN p.reserve1 END AS weth_raw
+  FROM pairs p
+  WHERE (   ((p.token0 = @weth OR p.token1 = @weth) AND @wInQuotes)
+         OR (p.token0 <> @weth AND p.token1 <> @weth AND p.token1 IN (SELECT value FROM json_each(@quotes))) )
+),
+valued AS (
+  SELECT c.address, c.base, c.last_ts,
+         CASE WHEN c.weth_raw IS NULL OR @ethUsd IS NULL OR @wethDecimals IS NULL THEN 0.0
+              WHEN c.weth_raw = '0' OR length(c.weth_raw) < @minLen THEN 0.0
+              ELSE (nest_raw_to_number(c.weth_raw, @wethDecimals) * 2.0) * @ethUsd END AS liq
+  FROM cand c
+),
+kept AS (
+  SELECT v.address, t.address AS base, v.last_ts, v.liq,
+         COALESCE(s.volume_native, 0.0) AS vol_native,
+         CASE WHEN @ethUsd IS NOT NULL THEN COALESCE(s.volume_native, 0.0) * @ethUsd ELSE COALESCE(s.volume_usd, 0.0) END AS vol_usd,
+         COALESCE(s.tx_count, 0) AS txns,
+         CASE WHEN s.price_open > 0 AND s.price_close IS NOT NULL AND s.price_close <> 0
+              THEN (s.price_close - s.price_open) / s.price_open END AS chg
+  FROM valued v
+  JOIN tokens t ON t.address = v.base
+  LEFT JOIN pair_stats_24h s ON s.pair = v.address
+  WHERE v.liq >= @minLiq
+    AND NOT (@excludeStable AND (t.address IN (SELECT value FROM json_each(@stableAddrs))
+             OR nest_js_upper(substr(t.symbol, 1, 32)) IN (SELECT value FROM json_each(@stableSymbols))))
+),
+ranked AS (
+  SELECT k.*, row_number() OVER (PARTITION BY k.base ORDER BY k.liq DESC, k.last_ts DESC, k.address) AS rn FROM kept k
+),
+agg AS (
+  SELECT r.base AS address,
+         MAX(CASE WHEN r.rn = 1 THEN r.address END) AS primary_pool,
+         nest_seq_sum(r.vol_usd ORDER BY r.last_ts DESC, r.address) AS volume_24h_usd,
+         nest_seq_sum(r.vol_native ORDER BY r.last_ts DESC, r.address) AS volume_24h_native,
+         CAST(SUM(r.txns) AS INTEGER) AS txns_24h,
+         MAX(CASE WHEN r.rn = 1 THEN r.chg END) AS price_change_24h,
+         nest_seq_sum(r.liq ORDER BY r.last_ts DESC, r.address) AS liq_sum,
+         COUNT(*) AS pair_count,
+         CASE WHEN MAX(r.last_ts) > 0 THEN MAX(r.last_ts) ELSE 0 END AS last_ts
+  FROM ranked r GROUP BY r.base
+)
+SELECT address, primary_pool AS primaryPool, volume_24h_usd AS volume24hUsd, volume_24h_native AS volume24hNative,
+       txns_24h AS txns24h, price_change_24h AS priceChange24h,
+       CASE WHEN liq_sum > 0 THEN liq_sum END AS liquidityUsd, pair_count AS pairCount, last_ts AS lastTs, @now AS updatedAt
+FROM agg ORDER BY address`;
+
+/** guard #2 input on SQLite: any pair quoted in a listed asset? (@quotes = JSON array) */
+export const SQLITE_HAS_CANDIDATES = `SELECT EXISTS (SELECT 1 FROM pairs WHERE token0 IN (SELECT value FROM json_each(@quotes)) OR token1 IN (SELECT value FROM json_each(@quotes))) AS h`;
+
+// ---------------------------------------------------------------------------
+// Parameter helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * rawToNumber throws (→ 0) for decimals that are not an integer in 0..80
+ * (ethers: 'underflow' / 'invalid FixedNumber decimals'). null here makes the
+ * SQL's liquidity CASE yield 0 everywhere — the same outcome for every pair.
+ */
+export function sanitizeWethDecimals(d: number): number | null {
+  return Number.isInteger(d) && d >= 0 && d <= 80 ? d : null;
+}
+
+/**
+ * Conservative digit-count pre-filter: a WETH reserve string with fewer than
+ * the returned number of digits can NEVER clear the liquidity floor, so the
+ * statement may skip its conversion (liquidity 0, which the floor drops —
+ * exactly what the real value would have done).
+ *
+ * PROOF. Let t = (minLiq / (2·ethUsd)) · 10^dec be the raw value whose
+ * liquidity is exactly minLiq, and n = floor(log10 t) − 1. A raw with fewer
+ * than n digits is < 10^(n−1) = 10^(floor(log10 t) − 2) ≤ t/100, so its
+ * liquidity ≤ minLiq/100 < minLiq — strictly conservative. The 100× margin
+ * absorbs every float rounding in the conversion and the two products, so
+ * the result set never changes; the filter only saves work. 0 disables it
+ * (a floor of 0 keeps zero-liquidity pairs exactly like the JS does).
+ *
+ * Production value 14 (floor 50, rate ~2695, 18 decimals): skips 468,578 of
+ * 1,025,122 conversions (436,648 of them the literal '0').
+ */
+export function lengthPrefilterDigits(minLiq: number, ethUsd: number | null, dec: number | null): number {
+  if (ethUsd === null || !(ethUsd > 0) || !(minLiq > 0) || dec === null) return 0;
+  const t = (minLiq / (2 * ethUsd)) * 10 ** dec;
+  if (!Number.isFinite(t) || t < 100) return 0;
+  return Math.max(0, Math.floor(Math.log10(t)) - 1);
+}
+
+/** Postgres positional parameters, $1..$11 in the order the texts document. */
+export function bindPgListingRebuild(p: TokenListingRebuildParams): unknown[] {
+  const weth = p.wrappedNative.toLowerCase();
+  const quotes = p.listedQuotes.map((q) => q.toLowerCase());
+  const dec = sanitizeWethDecimals(p.wethDecimals);
+  return [
+    weth,
+    quotes,
+    quotes.includes(weth),
+    p.excludeStableBases,
+    p.stableAddresses.map((a) => a.toLowerCase()),
+    p.stableSymbols.map((s) => s.toUpperCase()),
+    p.ethUsd,
+    p.minLiquidityUsd,
+    dec,
+    lengthPrefilterDigits(p.minLiquidityUsd, p.ethUsd, dec),
+    p.now,
+  ];
+}
+
+/**
+ * SQLite named parameters. Arrays travel as JSON text (json_each unpacks
+ * them); booleans MUST be 1/0; every @name in the text must be bound or
+ * better-sqlite3 throws.
+ */
+export function bindSqliteListingRebuild(p: TokenListingRebuildParams): Record<string, unknown> {
+  const weth = p.wrappedNative.toLowerCase();
+  const quotes = p.listedQuotes.map((q) => q.toLowerCase());
+  const dec = sanitizeWethDecimals(p.wethDecimals);
+  return {
+    weth,
+    quotes: JSON.stringify(quotes),
+    wInQuotes: quotes.includes(weth) ? 1 : 0,
+    excludeStable: p.excludeStableBases ? 1 : 0,
+    stableAddrs: JSON.stringify(p.stableAddresses.map((a) => a.toLowerCase())),
+    stableSymbols: JSON.stringify(p.stableSymbols.map((s) => s.toUpperCase())),
+    ethUsd: p.ethUsd,
+    minLiq: p.minLiquidityUsd,
+    wethDecimals: dec,
+    minLen: lengthPrefilterDigits(p.minLiquidityUsd, p.ethUsd, dec),
+    now: p.now,
+  };
+}
