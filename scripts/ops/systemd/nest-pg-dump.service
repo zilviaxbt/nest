@@ -1,0 +1,14 @@
+[Unit]
+Description=Project Nest PostgreSQL application-consistent dump (pre-snapshot, -Fd -j zstd)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nest-pg-dump
+# RuntimeMaxSec= is ignored for Type=oneshot (journal 09-17, 09-23). TimeoutStartSec=
+# is the backstop; the script's own 05:45Z clock deadline fires first.
+TimeoutStartSec=3h50m
+KillMode=mixed
+# Nice/IOSchedulingClass removed: they only ever applied to the docker CLI, the reads
+# are postgres backends inside nest-pg, and sda's scheduler is 'none'.
