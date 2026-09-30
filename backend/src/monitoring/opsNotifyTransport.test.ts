@@ -94,16 +94,18 @@ describe("WebhookTransport payloads", () => {
     expect(jsonBody(calls[0])).toEqual({ text: `${MSG.title}\n${MSG.body}` });
   });
 
-  it("telegram: chat_id + text, previews off, no parse_mode", async () => {
+  it("telegram: chat_id + text, previews off via link_preview_options, no parse_mode", async () => {
     const { transport, calls } = make("telegram", "https://api.telegram.org/botTOKEN/sendMessage", "-100123");
     await transport.send(MSG);
     const body = jsonBody(calls[0]);
     expect(body).toEqual({
       chat_id: "-100123",
       text: `${MSG.title}\n${MSG.body}`,
-      disable_web_page_preview: true,
+      link_preview_options: { is_disabled: true },
     });
     expect(body).not.toHaveProperty("parse_mode");
+    // Bot API 7.0 retired this field; libraries treat it as deprecated.
+    expect(body).not.toHaveProperty("disable_web_page_preview");
   });
 
   it("ntfy: raw text body with Title / Priority / Tags headers per kind", async () => {
@@ -190,6 +192,59 @@ describe("WebhookTransport failure handling and secrecy", () => {
     const { transport } = make("discord");
     expect(transport.targetHost).toBe("discord.com");
     expect(JSON.stringify({ host: transport.targetHost, format: transport.format })).not.toContain("secret");
+  });
+
+  it("scrubs the URL and its token out of a thrown message before it becomes detail", async () => {
+    const discordUrl = `https://discord.com/api/webhooks/123456789012345678/${"T".repeat(68)}`;
+    const telegramUrl = "https://api.telegram.org/bot7123456789:AAHxyz_secretpart-0123456789abcdefghij/sendMessage";
+    for (const [format, url, secret] of [
+      ["discord", discordUrl, "T".repeat(68)],
+      ["telegram", telegramUrl, "AAHxyz_secretpart-0123456789abcdefghij"],
+      ["slack", "https://hooks.slack.com/services/T0/B0/slack-secret-path", "slack-secret-path"],
+    ] as const) {
+      const { fetchImpl } = fakeFetch(() => {
+        throw new Error(`request to ${url} failed, reason: ECONNRESET; also saw ${secret} alone`);
+      });
+      const { logger, calls: logs } = recordingLogger();
+      const transport = new WebhookTransport(url, format, "1", logger, fetchImpl);
+      const result = await transport.send(MSG);
+      expect(result.ok).toBe(false);
+      expect(result.detail).not.toContain(secret);
+      expect(result.detail).toContain("failed, reason: ECONNRESET");
+      expect(result.detail).toContain("[redacted]");
+      expect(JSON.stringify(logs)).not.toContain(secret);
+    }
+  });
+
+  it("discord: a dead webhook reads as Discord's code, not just http 404", async () => {
+    const { fetchImpl } = fakeFetch(
+      () => new Response(JSON.stringify({ message: "Unknown Webhook", code: 10015 }), { status: 404, headers: { "content-type": "application/json" } }),
+    );
+    const { logger } = recordingLogger();
+    const transport = new WebhookTransport(SECRET_URL, "discord", undefined, logger, fetchImpl);
+    await expect(transport.send(MSG)).resolves.toEqual({
+      ok: false,
+      status: 404,
+      detail: "http 404 — discord 10015 — Unknown Webhook",
+    });
+  });
+
+  it("telegram: a 429 reads with retry_after in seconds and never the token", async () => {
+    const token = "7123456789:AAHxyz_secretpart-0123456789abcdefghij";
+    const { fetchImpl } = fakeFetch(
+      () =>
+        new Response(
+          JSON.stringify({ ok: false, error_code: 429, description: `Too Many Requests: retry after 5 (${token})`, parameters: { retry_after: 5 } }),
+          { status: 429, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const { logger } = recordingLogger();
+    const transport = new WebhookTransport(`https://api.telegram.org/bot${token}/sendMessage`, "telegram", "42", logger, fetchImpl);
+    const result = await transport.send(MSG);
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe(429);
+    expect(result.detail).toContain("retry after 5s");
+    expect(result.detail).not.toContain("AAHxyz_secretpart");
   });
 });
 
