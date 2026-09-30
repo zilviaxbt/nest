@@ -3,6 +3,7 @@ import os from "node:os";
 import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { ILifecycle, ILogger } from "../interfaces";
 import type { OpsNotifyConfig, OpsNotifyFormat } from "../types";
+import { INGEST_STALL_MS } from "./ingestOutcome";
 import { formatHeadAge } from "./MetricsService";
 import type { OpsNotifyKind, OpsNotifyMessage, OpsNotifyTransport, OpsSendResult } from "./opsNotifyTransport";
 import type { Alert, HealthSummary } from "./types";
@@ -11,15 +12,20 @@ import type { Alert, HealthSummary } from "./types";
 // values below are what make a page trustworthy (a confirmed condition, a
 // confirmed recovery), and a knob would invite tuning them into noise.
 
-/** Same cadence as MetricsHistory — the snapshot it reads is cached at that rhythm anyway. */
+/** Same cadence as MetricsHistory — the snapshot it reads is refreshed at that rhythm. */
 export const OPS_NOTIFY_POLL_MS = 30_000;
-/** First pass lands after MetricsHistory's 15s first sample has warmed the cache. */
+/** First pass lands after MetricsHistory's 15s first sample has filled the cache. */
 export const OPS_NOTIFY_START_DELAY_MS = 20_000;
-/** ~60s of continuous critical before an onset page. */
+/** ~60s of CONSECUTIVE critical before an onset page; one absence resets the count. */
 export const OPS_NOTIFY_CONFIRM_PASSES = 2;
 /** ~2min of continuous absence before a clear page. */
 export const OPS_NOTIFY_CLEAR_PASSES = 4;
-/** Rail against a flapping rule; drops are counted and confessed, never silent. */
+/**
+ * Rail against a flapping rule: clears, reminders and re-onsets of a rule that
+ * cleared within the hour are held back past this many sends; the FIRST onset
+ * of a rule is never railed (a noisy hour must not silence the page that
+ * matters). Drops are counted and confessed, never silent.
+ */
 export const OPS_NOTIFY_MAX_SENDS_PER_HOUR = 6;
 export const OPS_NOTIFY_BACKOFF_MIN_MS = 30_000;
 export const OPS_NOTIFY_BACKOFF_MAX_MS = 600_000;
@@ -27,8 +33,24 @@ export const OPS_NOTIFY_BACKOFF_MAX_MS = 600_000;
 export const OPS_NOTIFY_HEARTBEAT_MIN_MS = 60_000;
 /** Memory bound on tracked fingerprints; MetricsService has ~12 critical sites. */
 export const OPS_NOTIFY_MAX_ACTIVE = 50;
+/**
+ * Boot grace for RESTORED entries, measured on snapshot time from the first
+ * snapshot this process's notifier read: until it has elapsed, a restored
+ * entry that has not been re-sighted neither accumulates misses nor reminds.
+ * The ingestion-stall criticals come from process-local OutcomeStallTrackers
+ * whose first observation seeds the clock (ingestOutcome.ts), so after a
+ * restart they are structurally absent for INGEST_STALL_MS regardless of
+ * whether ingestion moves; counting those absences paged a false CLEARED at
+ * ~110s and then re-paged the same rule as NEW. Two polls of slack cover the
+ * seed landing mid-build and the pass/build phase offset.
+ */
+export const OPS_NOTIFY_RESTORE_GRACE_MS = INGEST_STALL_MS + 2 * OPS_NOTIFY_POLL_MS;
+/** Passes without any cached snapshot before one warn line names the likely cause. */
+export const OPS_NOTIFY_NO_SNAPSHOT_WARN_PASSES = 4;
 /** Explorer-meta key holding the announced set (survives restarts). */
 export const META_OPS_NOTIFY_STATE = "ops:notify:state";
+/** Persisted-state schema; bumped whenever a restore must not trust older records. */
+export const OPS_NOTIFY_STATE_VERSION = 2;
 /** Longest alert line quoted in a page body. */
 const MAX_ALERT_LINE_CHARS = 300;
 const HOUR_MS = 3_600_000;
@@ -52,9 +74,20 @@ export function alertHeadline(message: string): string {
   return (message.split(" — ")[0] ?? message).trim();
 }
 
-/** The narrow slice of MetricsService the notifier reads; tests need no full MetricsSnapshot. */
+/** The cached-snapshot slice the notifier reads; tests need no full MetricsSnapshot. */
+export interface OpsNotifyCachedSnapshot {
+  readonly timestamp: number;
+  readonly stale?: boolean;
+  readonly health: HealthSummary;
+}
+
+/**
+ * The narrow slice of MetricsService the notifier reads. `cachedSnapshot()` is
+ * a CACHE READ: it must return the last built snapshot (age-stamped) or null,
+ * and must never start a build — the notifier adds no DB/RPC load of its own.
+ */
 export interface OpsNotifySource {
-  snapshot(): Promise<{ timestamp: number; stale?: boolean; health: HealthSummary }>;
+  cachedSnapshot(): OpsNotifyCachedSnapshot | null;
 }
 
 export interface OpsNotifyIdentity {
@@ -85,13 +118,25 @@ interface ActiveCritical {
   notifiedAt: number | null;
   /** Onset or last reminder. */
   lastNotifiedAt: number | null;
+  /**
+   * Restored from persisted state and not yet re-sighted by this process. Such
+   * an entry is exempt from misses and reminders until the boot grace elapses.
+   */
+  restoredUnseen: boolean;
 }
 
-/** Persisted shape under META_OPS_NOTIFY_STATE — announced entries only. */
+/**
+ * Persisted shape under META_OPS_NOTIFY_STATE — announced entries only, tagged
+ * with the destination they were announced TO: a record written by the log
+ * dry run, or by a different webhook, must not make a new destination inherit
+ * "already announced" for an incident it has never heard of.
+ */
 interface PersistedState {
-  v: 1;
+  v: typeof OPS_NOTIFY_STATE_VERSION;
   box: string;
   role: string;
+  format: OpsNotifyFormat;
+  targetHost: string;
   updatedAt: number;
   active: Array<{
     fingerprint: string;
@@ -128,19 +173,21 @@ interface Transitions {
 
 /**
  * Pages the owner when the health summary's critical tier changes. Reads the
- * same cached `MetricsService.snapshot()` the dashboard and MetricsHistory
- * already make every 30s (coalesced — no new DB/RPC load), fingerprints the
- * critical alerts, and sends ONE message per pass covering every transition:
- * onset after {@link OPS_NOTIFY_CONFIRM_PASSES} consecutive sightings, clear
- * after {@link OPS_NOTIFY_CLEAR_PASSES} consecutive absences, and a reminder
- * once per `remindHours` while a critical persists.
+ * snapshot MetricsService already holds for the dashboard and MetricsHistory
+ * — a cache read that never starts a build, so it adds no DB/RPC load —
+ * fingerprints the critical alerts, and sends ONE message per pass covering
+ * every transition: onset after {@link OPS_NOTIFY_CONFIRM_PASSES} consecutive
+ * sightings, clear after {@link OPS_NOTIFY_CLEAR_PASSES} consecutive
+ * absences, and a reminder once per `remindHours` while a critical persists.
  *
  * The ingestion guarantee: it shares nothing with the live tail — no poller,
- * no watermark, no gate, one meta key written only on transitions. Every pass
- * is wrapped, `send()` never throws, delivery has a hard timeout, timers are
- * unref'd, a dead destination backs off to one attempt per 10 minutes, a
- * flapping rule is railed at {@link OPS_NOTIFY_MAX_SENDS_PER_HOUR} pages, and
- * memory is bounded. Each failure mode degrades to "no page + one warn line".
+ * no watermark, no gate, no snapshot build, one meta key written only on
+ * transitions. Every pass is wrapped, `send()` never throws, delivery has a
+ * hard timeout, timers are unref'd, a dead destination backs off to one
+ * attempt per 10 minutes, flaps are railed at
+ * {@link OPS_NOTIFY_MAX_SENDS_PER_HOUR} pages while a first onset always gets
+ * through, and memory is bounded. Each failure mode degrades to "no page +
+ * one warn line".
  */
 export class OpsNotifier implements ILifecycle {
   private readonly logger: ILogger;
@@ -152,6 +199,8 @@ export class OpsNotifier implements ILifecycle {
   private readonly role: string;
 
   private readonly active = new Map<string, ActiveCritical>();
+  /** Fingerprints whose CLEARED went out within the trailing hour: their next onset is a flap. */
+  private readonly recentClears = new Map<string, number>();
   private sentTimes: number[] = [];
   private suppressed = 0;
   private backoffMs = 0;
@@ -161,6 +210,10 @@ export class OpsNotifier implements ILifecycle {
   private lastSendError: string | null = null;
   private lastHeartbeatAt = 0;
   private warnedCapacity = false;
+  /** Snapshot time of the first snapshot this notifier read — the boot-grace origin. */
+  private firstSnapshotTs: number | null = null;
+  private emptyPasses = 0;
+  private warnedNoSnapshot = false;
 
   private firstTimer: NodeJS.Timeout | undefined;
   private timer: NodeJS.Timeout | undefined;
@@ -287,18 +340,34 @@ export class OpsNotifier implements ILifecycle {
   public async runOnce(now: number = this.clock()): Promise<void> {
     if (!this.config.enabled || !this.transport) return;
 
-    let snap: { timestamp: number; stale?: boolean; health: HealthSummary };
+    let snap: OpsNotifyCachedSnapshot | null;
     try {
-      snap = await this.source.snapshot();
+      snap = this.source.cachedSnapshot();
     } catch (err) {
-      // State untouched: a wedged builder must not read as "everything cleared".
-      this.logger.debug("Ops notifier could not read the metrics snapshot", {
+      // State untouched: a broken reader must not read as "everything cleared".
+      this.logger.debug("Ops notifier could not read the cached metrics snapshot", {
         error: err instanceof Error ? err.message : String(err),
       });
       return;
     }
+    if (!snap) {
+      // Nothing has built a snapshot yet (boot), or nothing ever will (monitor
+      // off, so neither the dashboard nor MetricsHistory drives builds). The
+      // notifier never builds one itself; say so once instead of paging nobody
+      // in silence.
+      this.emptyPasses += 1;
+      if (this.emptyPasses >= OPS_NOTIFY_NO_SNAPSHOT_WARN_PASSES && !this.warnedNoSnapshot) {
+        this.warnedNoSnapshot = true;
+        this.logger.warn("Ops notifier has found no cached metrics snapshot to read — nothing is building one (is MONITOR_ENABLED off?)", {
+          passes: this.emptyPasses,
+        });
+      }
+      return;
+    }
+    this.emptyPasses = 0;
+    if (this.firstSnapshotTs === null) this.firstSnapshotTs = snap.timestamp;
 
-    this.observe(snap.health.alerts, now);
+    this.observe(snap.health.alerts, now, snap.timestamp);
     const transitions = this.collectTransitions(now);
 
     if (transitions.onset.length || transitions.reminder.length || transitions.clear.length) {
@@ -309,7 +378,15 @@ export class OpsNotifier implements ILifecycle {
     this.sweep(now);
   }
 
-  private observe(alerts: Alert[], now: number): void {
+  /**
+   * True once the snapshot being observed was built past the boot grace —
+   * i.e. every process-local stall tracker has had a full window on its watch.
+   */
+  private graceElapsed(snapshotTs: number): boolean {
+    return this.firstSnapshotTs !== null && snapshotTs - this.firstSnapshotTs >= OPS_NOTIFY_RESTORE_GRACE_MS;
+  }
+
+  private observe(alerts: Alert[], now: number, snapshotTs: number): void {
     const present = new Map<string, Alert>();
     for (const a of alerts) {
       if (a.level !== "critical") continue;
@@ -324,6 +401,7 @@ export class OpsNotifier implements ILifecycle {
         existing.missedPasses = 0;
         existing.lastSeenAt = now;
         existing.message = alert.message;
+        existing.restoredUnseen = false;
         continue;
       }
       if (this.active.size >= OPS_NOTIFY_MAX_ACTIVE) {
@@ -345,27 +423,39 @@ export class OpsNotifier implements ILifecycle {
         missedPasses: 0,
         notifiedAt: null,
         lastNotifiedAt: null,
+        restoredUnseen: false,
       });
     }
 
-    for (const entry of this.active.values()) {
-      if (!present.has(entry.fingerprint)) entry.missedPasses += 1;
+    const graceOver = this.graceElapsed(snapshotTs);
+    for (const entry of [...this.active.values()]) {
+      if (present.has(entry.fingerprint)) continue;
+      if (entry.notifiedAt === null) {
+        // Confirmation is CONSECUTIVE: one absence forgets an unannounced
+        // sighting outright. Otherwise two isolated 2-second event-loop
+        // blips minutes apart would add up to an onset page.
+        this.active.delete(entry.fingerprint);
+        continue;
+      }
+      if (entry.restoredUnseen) {
+        if (!graceOver) continue; // structurally absent after a restart: not a miss
+        entry.restoredUnseen = false;
+      }
+      entry.missedPasses += 1;
     }
   }
 
   private collectTransitions(now: number): Transitions {
     const out: Transitions = { onset: [], reminder: [], clear: [] };
     const remindMs = this.config.remindHours * HOUR_MS;
-    for (const entry of [...this.active.values()]) {
+    for (const entry of this.active.values()) {
       if (entry.notifiedAt === null) {
-        if (entry.missedPasses >= OPS_NOTIFY_CLEAR_PASSES) {
-          // A blip that never confirmed: forget it silently.
-          this.active.delete(entry.fingerprint);
-        } else if (entry.seenPasses >= OPS_NOTIFY_CONFIRM_PASSES && entry.missedPasses === 0) {
-          out.onset.push(entry);
-        }
+        if (entry.seenPasses >= OPS_NOTIFY_CONFIRM_PASSES) out.onset.push(entry);
         continue;
       }
+      // Restored and not yet re-observed: nothing can be said about it yet —
+      // neither that it cleared nor that it is still critical.
+      if (entry.restoredUnseen) continue;
       if (entry.missedPasses >= OPS_NOTIFY_CLEAR_PASSES) {
         out.clear.push(entry);
       } else if (
@@ -386,13 +476,21 @@ export class OpsNotifier implements ILifecycle {
     // retry next pass; an unannounced clear stays in the map with missedPasses
     // growing, so it is announced when the rail frees — and if the condition
     // returns meanwhile, missedPasses resets and the flap is absorbed unpaged.
+    let toSend = transitions;
     if (this.sentTimes.length >= OPS_NOTIFY_MAX_SENDS_PER_HOUR) {
-      this.suppressed += 1;
-      return;
+      // The rail holds back what a noisy hour produces (clears, reminders and
+      // re-onsets of a rule that just cleared); a rule's FIRST onset is the
+      // page the whole thing exists for and always goes out.
+      const firstOnsets = transitions.onset.filter((e) => !this.recentClears.has(e.fingerprint));
+      const dropped =
+        transitions.onset.length - firstOnsets.length + transitions.reminder.length + transitions.clear.length;
+      if (dropped > 0) this.suppressed += 1;
+      if (firstOnsets.length === 0) return;
+      toSend = { onset: firstOnsets, reminder: [], clear: [] };
     }
     if (now < this.nextAttemptAt) return;
 
-    const message = this.buildMessage(transitions, health, now);
+    const message = this.buildMessage(toSend, health, now);
     const result = await this.transport.send(message);
     if (!result.ok) {
       this.lastSendError = result.detail ?? (result.status ? `http ${result.status}` : "send failed");
@@ -416,12 +514,15 @@ export class OpsNotifier implements ILifecycle {
       return;
     }
 
-    for (const entry of transitions.onset) {
+    for (const entry of toSend.onset) {
       entry.notifiedAt = now;
       entry.lastNotifiedAt = now;
     }
-    for (const entry of transitions.reminder) entry.lastNotifiedAt = now;
-    for (const entry of transitions.clear) this.active.delete(entry.fingerprint);
+    for (const entry of toSend.reminder) entry.lastNotifiedAt = now;
+    for (const entry of toSend.clear) {
+      this.active.delete(entry.fingerprint);
+      this.recentClears.set(entry.fingerprint, now);
+    }
     this.sentTimes.push(now);
     this.lastSentAt = now;
     this.lastSendError = null;
@@ -434,9 +535,9 @@ export class OpsNotifier implements ILifecycle {
     }
     this.logger.info("Ops page sent", {
       kind: message.kind,
-      onset: transitions.onset.length,
-      reminder: transitions.reminder.length,
-      cleared: transitions.clear.length,
+      onset: toSend.onset.length,
+      reminder: toSend.reminder.length,
+      cleared: toSend.clear.length,
     });
     await this.persistState(now);
   }
@@ -494,23 +595,29 @@ export class OpsNotifier implements ILifecycle {
     });
   }
 
-  /** Drop rail entries older than the trailing hour. */
+  /** Drop rail entries and recent clears older than the trailing hour. */
   private sweep(now: number): void {
-    if (this.sentTimes.length === 0) return;
     const cutoff = now - HOUR_MS;
-    this.sentTimes = this.sentTimes.filter((t) => t > cutoff);
+    if (this.sentTimes.length > 0) this.sentTimes = this.sentTimes.filter((t) => t > cutoff);
+    for (const [fp, at] of this.recentClears) {
+      if (at <= cutoff) this.recentClears.delete(fp);
+    }
   }
 
   /**
    * Written only on successful sends — a few hundred bytes a few times per
    * incident, never per pass (the box is disk-I/O-bound). Announced entries
-   * only: an unconfirmed sighting is not worth surviving a restart.
+   * only: an unconfirmed sighting is not worth surviving a restart. Tagged
+   * with the destination so a later destination does not inherit it.
    */
   private async persistState(now: number): Promise<void> {
+    if (!this.transport) return;
     const state: PersistedState = {
-      v: 1,
+      v: OPS_NOTIFY_STATE_VERSION,
       box: this.box,
       role: this.role,
+      format: this.transport.format,
+      targetHost: this.transport.targetHost,
       updatedAt: now,
       active: [...this.active.values()]
         .filter((e): e is ActiveCritical & { notifiedAt: number; lastNotifiedAt: number } =>
@@ -537,12 +644,18 @@ export class OpsNotifier implements ILifecycle {
   }
 
   /**
-   * Restored entries count as confirmed and present, so a restart during a
-   * long incident does not re-page the onset, while an incident the restart
-   * FIXED reads as absent from pass one and is announced CLEARED after
-   * {@link OPS_NOTIFY_CLEAR_PASSES}.
+   * Restored entries count as confirmed and announced, so a restart during a
+   * long incident does not re-page the onset. They are NOT counted as present
+   * or absent until re-sighted or until {@link OPS_NOTIFY_RESTORE_GRACE_MS}
+   * has elapsed on snapshot time: an incident the restart FIXED is announced
+   * CLEARED after the grace plus {@link OPS_NOTIFY_CLEAR_PASSES} absences,
+   * while a stall critical that is merely re-arming after the restart is not
+   * mistaken for a recovery. State announced to a different destination
+   * (format or host) is discarded: that destination never heard the onset, so
+   * a still-burning critical re-confirms and pages it within two passes.
    */
   private async restoreState(): Promise<void> {
+    if (!this.transport) return;
     let raw: string | undefined;
     try {
       raw = await this.meta.get(META_OPS_NOTIFY_STATE);
@@ -555,7 +668,19 @@ export class OpsNotifier implements ILifecycle {
     if (!raw) return;
     try {
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
-      if (parsed.v !== 1 || !Array.isArray(parsed.active)) return;
+      if (parsed.v !== OPS_NOTIFY_STATE_VERSION || !Array.isArray(parsed.active)) return;
+      if (parsed.format !== this.transport.format || parsed.targetHost !== this.transport.targetHost) {
+        if (parsed.active.length > 0) {
+          this.logger.info("Ignoring ops notifier state announced to a different destination — active criticals will be re-paged here", {
+            persistedFormat: parsed.format,
+            persistedHost: parsed.targetHost,
+            format: this.transport.format,
+            host: this.transport.targetHost,
+            entries: parsed.active.length,
+          });
+        }
+        return;
+      }
       const now = this.clock();
       for (const e of parsed.active.slice(0, OPS_NOTIFY_MAX_ACTIVE)) {
         if (typeof e.fingerprint !== "string" || typeof e.notifiedAt !== "number") continue;
@@ -569,6 +694,7 @@ export class OpsNotifier implements ILifecycle {
           missedPasses: 0,
           notifiedAt: e.notifiedAt,
           lastNotifiedAt: typeof e.lastNotifiedAt === "number" ? e.lastNotifiedAt : e.notifiedAt,
+          restoredUnseen: true,
         });
       }
     } catch (err) {

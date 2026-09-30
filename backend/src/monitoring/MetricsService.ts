@@ -252,6 +252,18 @@ export class MetricsService {
   }
 
   /**
+   * The last built snapshot, age-stamped exactly as {@link snapshot} would
+   * serve it, WITHOUT starting a build — null until the first build lands.
+   * For readers that must add no DB/RPC load of their own (OpsNotifier): the
+   * dashboard and MetricsHistory already drive builds at their own cadence,
+   * and a second builder on the indexer host would double the steady-state
+   * metrics churn on the process that owns the live tail.
+   */
+  public cachedSnapshot(): MetricsSnapshot | null {
+    return this.lastSnapshot ? this.withServeAge(this.lastSnapshot) : null;
+  }
+
+  /**
    * Stamp a served (cached) snapshot with its age; past the staleness budget,
    * inject a loud critical alert and demote health. Shallow copies only —
    * mutating `lastSnapshot.health.alerts` in place would stack a duplicate

@@ -753,10 +753,11 @@ export class Application {
       config.explorer.enabled ? explorerRepos : null,
     );
     this.metricsHistory = new MetricsHistory(this.database, metricsService, config.monitor, this.logger);
-    // Ops-critical owner pages: reads the same cached snapshot the dashboard
-    // and MetricsHistory read, pages a config-gated webhook on confirmed
-    // critical onset/clear/persist. The transport is null whenever the config
-    // cannot deliver (loadConfig warned at boot) — reports disabled, pages nobody.
+    // Ops-critical owner pages: reads the snapshot MetricsHistory and the
+    // dashboard already build (a cache read — it never starts a build of its
+    // own), pages a config-gated webhook on confirmed critical
+    // onset/clear/persist. The transport is null whenever the config cannot
+    // deliver (loadConfig warned at boot) — reports disabled, pages nobody.
     this.opsNotifier = new OpsNotifier(
       config.opsNotify,
       metricsService,

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { ILogger } from "../interfaces";
 import type { OpsNotifyConfig } from "../types";
+import { INGEST_STALL_MS } from "./ingestOutcome";
 import {
   META_OPS_NOTIFY_STATE,
   OPS_NOTIFY_BACKOFF_MAX_MS,
@@ -11,7 +12,10 @@ import {
   OPS_NOTIFY_CONFIRM_PASSES,
   OPS_NOTIFY_HEARTBEAT_MIN_MS,
   OPS_NOTIFY_MAX_SENDS_PER_HOUR,
+  OPS_NOTIFY_NO_SNAPSHOT_WARN_PASSES,
   OPS_NOTIFY_POLL_MS,
+  OPS_NOTIFY_RESTORE_GRACE_MS,
+  OPS_NOTIFY_STATE_VERSION,
   OpsNotifier,
   alertFingerprint,
 } from "./OpsNotifier";
@@ -73,6 +77,8 @@ class RecordingTransport implements OpsNotifyTransport {
 const T0 = 1_760_000_000_000;
 const STEP = OPS_NOTIFY_POLL_MS;
 const HOUR = 3_600_000;
+/** Passes from the first snapshot until a restored entry's absence starts to count. */
+const GRACE_PASSES = Math.ceil(OPS_NOTIFY_RESTORE_GRACE_MS / STEP);
 
 const STALE_HEAD: Alert = {
   level: "critical",
@@ -85,6 +91,16 @@ const EXPLORER_STOPPED: Alert = {
   component: "explorer",
   message:
     "Explorer ingestion stopped — no blocks committed in 4m while 5,000 blocks behind head (watermark motion is not ingestion)",
+};
+const DEX_STOPPED: Alert = {
+  level: "critical",
+  component: "indexer",
+  message: "DEX ingestion stopped — 0 blocks/min for 3m while 2,000 blocks behind head",
+};
+const LOOP_P99: Alert = {
+  level: "critical",
+  component: "process",
+  message: "Event-loop p99 delay is 612ms — ingestion may stall",
 };
 const FALLBACK_WARN: Alert = {
   level: "warn",
@@ -107,7 +123,7 @@ interface Harness {
   transport: RecordingTransport;
   meta: ReturnType<typeof memoryMeta>;
   logs: LogCall[];
-  /** Alerts the next snapshot() returns; mutate between passes. */
+  /** Alerts the next cachedSnapshot() returns; mutate between passes. */
   alerts: Alert[];
   snapshotCalls: number;
   heartbeatCalls: number[];
@@ -124,7 +140,10 @@ function makeHarness(
     meta: ReturnType<typeof memoryMeta>;
     alerts: Alert[];
     stale: boolean;
-    snapshotRejects: boolean;
+    /** cachedSnapshot() throws (a broken reader). */
+    snapshotThrows: boolean;
+    /** cachedSnapshot() returns null (nothing has built a snapshot). */
+    noSnapshot: boolean;
     heartbeatRejects: boolean;
   }> = {},
 ): Harness {
@@ -163,9 +182,10 @@ function makeHarness(
   };
   let clockNow = T0;
   const source = {
-    snapshot: async () => {
+    cachedSnapshot: () => {
       h.snapshotCalls += 1;
-      if (overrides.snapshotRejects) throw new Error("snapshot builder wedged");
+      if (overrides.snapshotThrows) throw new Error("snapshot reader broken");
+      if (overrides.noSnapshot) return null;
       return { timestamp: clockNow, stale: overrides.stale ?? false, health: health(h.alerts) };
     },
   };
@@ -186,6 +206,30 @@ function makeHarness(
   return h;
 }
 
+/** A persisted record as THIS harness's transport would have written it. */
+function persistedFor(
+  entries: Array<{ alert: Alert; firstSeenAt: number; notifiedAt: number; lastNotifiedAt?: number }>,
+  identity: Partial<{ v: number; format: string; targetHost: string }> = {},
+): string {
+  return JSON.stringify({
+    v: OPS_NOTIFY_STATE_VERSION,
+    box: "node VM",
+    role: "indexer",
+    format: "generic",
+    targetHost: "hooks.example.test",
+    updatedAt: T0 - HOUR,
+    ...identity,
+    active: entries.map((e) => ({
+      fingerprint: alertFingerprint(e.alert),
+      component: e.alert.component,
+      message: e.alert.message,
+      firstSeenAt: e.firstSeenAt,
+      notifiedAt: e.notifiedAt,
+      lastNotifiedAt: e.lastNotifiedAt ?? e.notifiedAt,
+    })),
+  });
+}
+
 // ---------------------------------------------------------------- tests -----
 
 describe("OpsNotifier onset / persistence / reminder / clear", () => {
@@ -203,6 +247,33 @@ describe("OpsNotifier onset / persistence / reminder / clear", () => {
     expect(msg.body).toContain("Health: unhealthy (score 60)");
     expect(msg.body).not.toContain("suppressed");
     expect(OPS_NOTIFY_CONFIRM_PASSES).toBe(2);
+  });
+
+  it("requires the sightings to be CONSECUTIVE — two isolated blips never add up to a page", async () => {
+    // The 'process' critical is the p99 of a 2s probe window: one GC pause
+    // caught at snapshot time. Present/absent/present must not confirm.
+    const h = makeHarness({ alerts: [LOOP_P99] });
+    let now = T0;
+    for (let i = 0; i < 12; i++) {
+      h.alerts = i % 2 === 0 ? [LOOP_P99] : [];
+      await h.pass(now);
+      now += STEP;
+    }
+    expect(h.transport.sent).toHaveLength(0);
+    expect(h.notifier.status().active).toHaveLength(0);
+
+    // present, absent, present, present: the count restarts at the absence, so
+    // the onset lands on the fourth pass and dates from the third.
+    const h2 = makeHarness({ alerts: [LOOP_P99] });
+    await h2.pass(T0);
+    h2.alerts = [];
+    await h2.pass(T0 + STEP);
+    h2.alerts = [LOOP_P99];
+    await h2.pass(T0 + 2 * STEP);
+    expect(h2.transport.sent).toHaveLength(0);
+    await h2.pass(T0 + 3 * STEP);
+    expect(h2.transport.sent).toHaveLength(1);
+    expect(h2.notifier.status().active[0]).toMatchObject({ component: "process", since: T0 + 2 * STEP });
   });
 
   it("pages a persisting condition once, however its detail text changes", async () => {
@@ -269,9 +340,14 @@ describe("OpsNotifier onset / persistence / reminder / clear", () => {
     expect(cleared.body).toContain(" - rpc: CHAIN HEAD IS STALE");
     expect(cleared.body).toContain("Health: healthy (score 100)");
     expect(h.notifier.status().active).toHaveLength(0);
-    // The persisted announced set is now empty.
-    const persisted = JSON.parse(h.meta.store.get(META_OPS_NOTIFY_STATE)!) as { active: unknown[] };
-    expect(persisted.active).toHaveLength(0);
+    // The persisted announced set is now empty and tagged with the destination.
+    const persisted = JSON.parse(h.meta.store.get(META_OPS_NOTIFY_STATE)!) as Record<string, unknown>;
+    expect(persisted).toMatchObject({
+      v: OPS_NOTIFY_STATE_VERSION,
+      format: "generic",
+      targetHost: "hooks.example.test",
+      active: [],
+    });
   });
 
   it("absorbs a short flap (absent < CLEAR_PASSES) with no page and a reset miss counter", async () => {
@@ -407,41 +483,76 @@ describe("OpsNotifier delivery failure, rail and backoff", () => {
     expect(h.transport.sent).toHaveLength(1);
   });
 
-  it("swallows a rejecting snapshot(): no send, state untouched, next pass proceeds", async () => {
-    const h = makeHarness({ alerts: [STALE_HEAD], snapshotRejects: true });
+  it("swallows a throwing cachedSnapshot(): no send, state untouched, next pass proceeds", async () => {
+    const h = makeHarness({ alerts: [STALE_HEAD], snapshotThrows: true });
     await h.passes(T0, 3);
     expect(h.transport.sent).toHaveLength(0);
     expect(h.snapshotCalls).toBe(3);
     expect(h.logs.filter((l) => l.level === "warn" || l.level === "error")).toHaveLength(0);
-    // Same notifier, builder recovers: the confirmation window starts fresh.
+    // Same notifier, reader recovers: the confirmation window starts fresh.
     const h2 = makeHarness({ alerts: [STALE_HEAD] });
     await h2.passes(T0, 2);
     expect(h2.transport.sent).toHaveLength(1);
   });
 
-  it("rails at MAX_SENDS_PER_HOUR, defers the excess, confesses the count, and releases after the window", async () => {
-    const h = makeHarness();
-    const criticals: Alert[] = Array.from({ length: OPS_NOTIFY_MAX_SENDS_PER_HOUR + 1 }, (_, i) => ({
-      level: "critical" as const,
-      component: `comp${i}`,
-      message: `Rule ${i} tripped — detail`,
-    }));
-    // Introduce one critical every two passes so each confirms in its own pass.
+  it("rails flaps at MAX_SENDS_PER_HOUR but lets a rule's FIRST onset through, confessing the count", async () => {
+    // One rule flapping: onset / clear / onset / clear ... burns the hourly rail
+    // in nine minutes (each cycle is CONFIRM + CLEAR passes).
+    const h = makeHarness({ alerts: [STALE_HEAD] });
     let now = T0;
-    for (let i = 0; i < criticals.length; i++) {
-      h.alerts = criticals.slice(0, i + 1);
-      now = await h.passes(now, 2);
-      now += STEP;
+    for (let cycle = 0; cycle < OPS_NOTIFY_MAX_SENDS_PER_HOUR / 2; cycle++) {
+      h.alerts = [STALE_HEAD];
+      now = await h.passes(now, OPS_NOTIFY_CONFIRM_PASSES) + STEP;
+      h.alerts = [];
+      now = await h.passes(now, OPS_NOTIFY_CLEAR_PASSES) + STEP;
     }
     expect(h.transport.sent).toHaveLength(OPS_NOTIFY_MAX_SENDS_PER_HOUR);
-    expect(h.notifier.status().suppressedThisHour).toBe(1);
-    expect(h.transport.sent.some((m) => m.body.includes(`comp${OPS_NOTIFY_MAX_SENDS_PER_HOUR}:`))).toBe(false);
-    // Once the first send ages out of the trailing hour, the deferred onset goes out.
-    await h.pass(T0 + HOUR + 2 * STEP);
+    expect(h.transport.sent.map((m) => m.kind)).toEqual(
+      Array.from({ length: OPS_NOTIFY_MAX_SENDS_PER_HOUR }, (_, i) => (i % 2 === 0 ? "critical" : "cleared")),
+    );
+
+    // The flapper comes back: its re-onset (it cleared within the hour) is
+    // held by the rail.
+    h.alerts = [STALE_HEAD];
+    now = await h.passes(now, OPS_NOTIFY_CONFIRM_PASSES + 1) + STEP;
+    expect(h.transport.sent).toHaveLength(OPS_NOTIFY_MAX_SENDS_PER_HOUR);
+    expect(h.notifier.status().suppressedThisHour).toBeGreaterThan(0);
+
+    // A NEVER-announced rule confirms while the rail is full: the page the
+    // notifier exists for goes out anyway, carrying only that onset plus the
+    // confession — the flapper's re-onset stays deferred.
+    h.alerts = [STALE_HEAD, EXPLORER_STOPPED];
+    now = await h.passes(now, OPS_NOTIFY_CONFIRM_PASSES) + STEP;
     expect(h.transport.sent).toHaveLength(OPS_NOTIFY_MAX_SENDS_PER_HOUR + 1);
+    const firstOnset = h.transport.sent.at(-1)!;
+    expect(firstOnset.kind).toBe("critical");
+    expect(firstOnset.body).toContain(" - explorer: Explorer ingestion stopped");
+    expect(firstOnset.body).not.toContain("CHAIN HEAD IS STALE");
+    expect(firstOnset.body).toMatch(/\d+ pages? suppressed by the hourly rail\./);
+    expect(h.notifier.status().suppressedThisHour).toBe(0);
+    expect(h.notifier.status().active.map((a) => a.component)).toEqual(["explorer"]);
+
+    // The explorer stall then clears: a clear is railed too (state kept, misses
+    // still counting), so nothing more goes out inside the hour...
+    h.alerts = [STALE_HEAD];
+    const lastInHour = await h.passes(now, OPS_NOTIFY_CLEAR_PASSES + 2);
+    expect(lastInHour).toBeLessThan(T0 + HOUR);
+    expect(h.transport.sent).toHaveLength(OPS_NOTIFY_MAX_SENDS_PER_HOUR + 1);
+    expect(h.notifier.status().suppressedThisHour).toBeGreaterThan(0);
+
+    // ...and the exempt send counted against the hour too: one send ageing out
+    // still leaves the rail full...
+    await h.pass(T0 + HOUR + STEP);
+    expect(h.transport.sent).toHaveLength(OPS_NOTIFY_MAX_SENDS_PER_HOUR + 1);
+    // ...until enough of the flap's sends age out of the trailing hour; then the
+    // deferred re-onset and the deferred clear go out together, still confessing.
+    await h.pass(T0 + HOUR + 6 * STEP);
+    expect(h.transport.sent).toHaveLength(OPS_NOTIFY_MAX_SENDS_PER_HOUR + 2);
     const released = h.transport.sent.at(-1)!;
-    expect(released.body).toContain(` - comp${OPS_NOTIFY_MAX_SENDS_PER_HOUR}: Rule ${OPS_NOTIFY_MAX_SENDS_PER_HOUR} tripped`);
-    expect(released.body).toContain("1 page suppressed by the hourly rail.");
+    expect(released.kind).toBe("critical");
+    expect(released.body).toMatch(/NEW:\n - rpc: CHAIN HEAD IS STALE/);
+    expect(released.body).toMatch(/CLEARED \(after [^)]+\):\n - explorer: Explorer ingestion stopped/);
+    expect(released.body).toMatch(/\d+ pages? suppressed by the hourly rail\./);
     expect(h.notifier.status().suppressedThisHour).toBe(0);
   });
 
@@ -463,22 +574,9 @@ describe("OpsNotifier delivery failure, rail and backoff", () => {
 });
 
 describe("OpsNotifier restart persistence", () => {
-  const persisted = JSON.stringify({
-    v: 1,
-    box: "node VM",
-    role: "indexer",
-    updatedAt: T0 - HOUR,
-    active: [
-      {
-        fingerprint: alertFingerprint(STALE_HEAD),
-        component: "rpc",
-        message: STALE_HEAD.message,
-        firstSeenAt: T0 - 5 * HOUR,
-        notifiedAt: T0 - 5 * HOUR,
-        lastNotifiedAt: T0 - 5 * HOUR,
-      },
-    ],
-  });
+  const persisted = persistedFor([
+    { alert: STALE_HEAD, firstSeenAt: T0 - 5 * HOUR, notifiedAt: T0 - 5 * HOUR },
+  ]);
 
   it("restores an announced critical and does not re-page it when still present", async () => {
     const h = makeHarness({ alerts: [STALE_HEAD], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: persisted }) });
@@ -491,16 +589,143 @@ describe("OpsNotifier restart persistence", () => {
     expect(h.transport.sent).toHaveLength(0);
   });
 
-  it("announces CLEARED after CLEAR_PASSES when the restart fixed the incident", async () => {
+  it("announces CLEARED after the boot grace plus CLEAR_PASSES when the restart fixed the incident", async () => {
     const h = makeHarness({ alerts: [], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: persisted }) });
     await h.notifier.start();
     await h.notifier.stop();
-    await h.passes(T0, OPS_NOTIFY_CLEAR_PASSES - 1);
+    // Absent from pass one, but absences inside the grace do not count.
+    let now = await h.passes(T0, GRACE_PASSES);
     expect(h.transport.sent).toHaveLength(0);
-    await h.pass(T0 + (OPS_NOTIFY_CLEAR_PASSES - 1) * STEP);
+    // The first snapshot built past the grace starts the CLEAR_PASSES count.
+    now = await h.passes(now + STEP, OPS_NOTIFY_CLEAR_PASSES - 1);
+    expect(h.transport.sent).toHaveLength(0);
+    await h.pass(now + STEP);
     expect(h.transport.sent).toHaveLength(1);
     expect(h.transport.sent[0].kind).toBe("cleared");
     expect(h.transport.sent[0].body).toMatch(/CLEARED \(after 5h \d+m\):/);
+    expect(OPS_NOTIFY_RESTORE_GRACE_MS).toBe(INGEST_STALL_MS + 2 * OPS_NOTIFY_POLL_MS);
+  });
+
+  it("restart during an ingestion stall: the re-arming stall critical is neither CLEARED nor re-paged", async () => {
+    // The 08-12 outcome rules come from process-local OutcomeStallTrackers
+    // whose first observation seeds the clock, so after a restart the alert is
+    // structurally absent for INGEST_STALL_MS even though ingestion is still
+    // stopped. Four early absences must not read as a recovery.
+    const h = makeHarness({
+      alerts: [],
+      meta: memoryMeta({
+        [META_OPS_NOTIFY_STATE]: persistedFor([
+          { alert: DEX_STOPPED, firstSeenAt: T0 - 2 * HOUR, notifiedAt: T0 - 2 * HOUR },
+        ]),
+      }),
+    });
+    await h.notifier.start();
+    await h.notifier.stop();
+    // Absent while the tracker re-arms — well past CLEAR_PASSES worth of passes.
+    const rearmPasses = Math.floor(INGEST_STALL_MS / STEP) + 1;
+    expect(rearmPasses).toBeGreaterThan(OPS_NOTIFY_CLEAR_PASSES);
+    let now = await h.passes(T0, rearmPasses);
+    expect(h.transport.sent).toHaveLength(0);
+    // The tracker crosses INGEST_STALL_MS and the identical rule returns.
+    h.alerts = [DEX_STOPPED];
+    now = await h.passes(now + STEP, 10);
+    expect(h.transport.sent).toHaveLength(0);
+    expect(h.notifier.status().active).toEqual([
+      expect.objectContaining({ component: "indexer", headline: "DEX ingestion stopped", since: T0 - 2 * HOUR }),
+    ]);
+    // And once re-sighted it is an ordinary tracked entry: a real recovery
+    // clears on the normal schedule with the original onset as its start.
+    h.alerts = [];
+    now = await h.passes(now + STEP, OPS_NOTIFY_CLEAR_PASSES - 1);
+    expect(h.transport.sent).toHaveLength(0);
+    await h.pass(now + STEP);
+    expect(h.transport.sent).toHaveLength(1);
+    expect(h.transport.sent[0].kind).toBe("cleared");
+    expect(h.transport.sent[0].body).toMatch(/CLEARED \(after 2h \d+m\):\n - indexer: DEX ingestion stopped/);
+  });
+
+  it("a restored entry re-sighted inside the grace clears on the normal schedule when it vanishes", async () => {
+    const h = makeHarness({ alerts: [STALE_HEAD], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: persisted }) });
+    await h.notifier.start();
+    await h.notifier.stop();
+    let now = await h.passes(T0, 2);
+    h.alerts = [];
+    now = await h.passes(now + STEP, OPS_NOTIFY_CLEAR_PASSES - 1);
+    expect(h.transport.sent).toHaveLength(0);
+    await h.pass(now + STEP);
+    expect(h.transport.sent).toHaveLength(1);
+    expect(h.transport.sent[0].kind).toBe("cleared");
+    expect(now + STEP).toBeLessThan(T0 + OPS_NOTIFY_RESTORE_GRACE_MS);
+  });
+
+  it("holds an overdue reminder for a restored entry until it is re-sighted", async () => {
+    const overdue = persistedFor([
+      { alert: STALE_HEAD, firstSeenAt: T0 - 30 * HOUR, notifiedAt: T0 - 30 * HOUR },
+    ]);
+    // Not re-sighted: no STILL CRITICAL for a condition this process has never
+    // seen — it is CLEARED after the grace like any other absent restored entry.
+    const gone = makeHarness({ alerts: [], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: overdue }) });
+    await gone.notifier.start();
+    await gone.notifier.stop();
+    await gone.passes(T0, GRACE_PASSES + OPS_NOTIFY_CLEAR_PASSES + 2);
+    expect(gone.transport.sent.map((m) => m.kind)).toEqual(["cleared"]);
+
+    // Re-sighted on the third pass: the overdue reminder goes out right then.
+    const back = makeHarness({ alerts: [], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: overdue }) });
+    await back.notifier.start();
+    await back.notifier.stop();
+    await back.passes(T0, 2);
+    expect(back.transport.sent).toHaveLength(0);
+    back.alerts = [STALE_HEAD];
+    await back.pass(T0 + 2 * STEP);
+    expect(back.transport.sent.map((m) => m.kind)).toEqual(["reminder"]);
+    expect(back.transport.sent[0].body).toMatch(/STILL CRITICAL \(since 1d 6h\):/);
+  });
+
+  it("discards state announced to a different destination so the new one gets the onset", async () => {
+    // The documented rollout: watch the state machine with OPS_NOTIFY_FORMAT=log
+    // first, then point it at a real channel. The dry run's "sent" record must
+    // not silence the real destination for an incident it never heard of.
+    const dryRun = persistedFor(
+      [{ alert: STALE_HEAD, firstSeenAt: T0 - 5 * HOUR, notifiedAt: T0 - HOUR }],
+      { format: "log", targetHost: "(log only)" },
+    );
+    const h = makeHarness({ alerts: [STALE_HEAD], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: dryRun }) });
+    await h.notifier.start();
+    await h.notifier.stop();
+    expect(h.notifier.status().active).toHaveLength(0);
+    expect(h.logs.some((l) => l.level === "info" && /different destination/.test(l.message))).toBe(true);
+    await h.passes(T0, OPS_NOTIFY_CONFIRM_PASSES);
+    expect(h.transport.sent).toHaveLength(1);
+    expect(h.transport.sent[0].kind).toBe("critical");
+    expect(h.transport.sent[0].body).toContain(" - rpc: CHAIN HEAD IS STALE");
+    // The record is now this destination's.
+    expect(JSON.parse(h.meta.store.get(META_OPS_NOTIFY_STATE)!)).toMatchObject({
+      format: "generic",
+      targetHost: "hooks.example.test",
+    });
+
+    // Same format, different webhook host (test channel → real channel): same rule.
+    const otherHost = persistedFor(
+      [{ alert: STALE_HEAD, firstSeenAt: T0 - 5 * HOUR, notifiedAt: T0 - HOUR }],
+      { targetHost: "hooks.other.test" },
+    );
+    const h2 = makeHarness({ alerts: [STALE_HEAD], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: otherHost }) });
+    await h2.notifier.start();
+    await h2.notifier.stop();
+    expect(h2.notifier.status().active).toHaveLength(0);
+    await h2.passes(T0, OPS_NOTIFY_CONFIRM_PASSES);
+    expect(h2.transport.sent).toHaveLength(1);
+
+    // A record from before the destination tag existed (v1) is not trusted either.
+    const untagged = persistedFor(
+      [{ alert: STALE_HEAD, firstSeenAt: T0 - 5 * HOUR, notifiedAt: T0 - HOUR }],
+      { v: 1 },
+    );
+    const h3 = makeHarness({ alerts: [STALE_HEAD], meta: memoryMeta({ [META_OPS_NOTIFY_STATE]: untagged }) });
+    await h3.notifier.start();
+    await h3.notifier.stop();
+    expect(h3.notifier.status().active).toHaveLength(0);
   });
 
   it("ignores malformed or foreign persisted state and a failing meta store", async () => {
@@ -528,8 +753,8 @@ describe("OpsNotifier restart persistence", () => {
   });
 });
 
-describe("OpsNotifier disabled and heartbeat", () => {
-  it("never calls snapshot() when disabled or when there is no transport", async () => {
+describe("OpsNotifier disabled, no snapshot and heartbeat", () => {
+  it("never reads the cache when disabled or when there is no transport", async () => {
     const off = makeHarness({ alerts: [STALE_HEAD], config: { enabled: false } });
     await off.notifier.start();
     await off.passes(T0, 3);
@@ -547,7 +772,25 @@ describe("OpsNotifier disabled and heartbeat", () => {
     expect((await noTransport.notifier.sendTest()).ok).toBe(false);
   });
 
-  it("pings the heartbeat at most once per HEARTBEAT_MIN_MS, only after a good snapshot, swallowing rejections", async () => {
+  it("does nothing while no snapshot has been built — no page, no heartbeat, one warn line", async () => {
+    // The notifier is a cache reader only: it must never start a build, so
+    // with nothing else building (monitor off) it can only say so.
+    const h = makeHarness({
+      alerts: [STALE_HEAD],
+      noSnapshot: true,
+      config: { heartbeatUrl: "https://hc.example.test/ping/abc" },
+    });
+    await h.passes(T0, OPS_NOTIFY_NO_SNAPSHOT_WARN_PASSES + 4);
+    expect(h.snapshotCalls).toBe(OPS_NOTIFY_NO_SNAPSHOT_WARN_PASSES + 4);
+    expect(h.transport.sent).toHaveLength(0);
+    expect(h.heartbeatCalls).toEqual([]);
+    expect(h.notifier.status().active).toHaveLength(0);
+    const warns = h.logs.filter((l) => l.level === "warn");
+    expect(warns).toHaveLength(1);
+    expect(warns[0].message).toMatch(/no cached metrics snapshot/);
+  });
+
+  it("pings the heartbeat at most once per HEARTBEAT_MIN_MS, only after a readable snapshot, swallowing rejections", async () => {
     const h = makeHarness({
       alerts: [],
       config: { heartbeatUrl: "https://hc.example.test/ping/abc" },
@@ -560,13 +803,13 @@ describe("OpsNotifier disabled and heartbeat", () => {
     await Promise.resolve();
     expect(h.logs.filter((l) => l.level === "warn" || l.level === "error")).toHaveLength(0);
 
-    const wedged = makeHarness({
+    const broken = makeHarness({
       alerts: [],
       config: { heartbeatUrl: "https://hc.example.test/ping/abc" },
-      snapshotRejects: true,
+      snapshotThrows: true,
     });
-    await wedged.passes(T0, 5);
-    expect(wedged.heartbeatCalls).toEqual([]);
+    await broken.passes(T0, 5);
+    expect(broken.heartbeatCalls).toEqual([]);
 
     const disabled = makeHarness({
       alerts: [],
