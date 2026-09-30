@@ -126,6 +126,29 @@ Endpoints:
 - REST API (api role): `http://localhost:4000/api` (+ `/api/explorer`).
 - Monitoring dashboard (indexer role): `http://127.0.0.1:9090` +
   `http://127.0.0.1:9090/metrics.json` (health/lag/RPC checks).
+- **Ops pages (owner notifications):** the indexer role also runs `OpsNotifier`
+  (`backend/src/monitoring/OpsNotifier.ts`), which reads the health snapshot
+  the dashboard/MetricsHistory already build every 30s (a cache read via
+  `MetricsService.cachedSnapshot()` — it never starts a build, so it adds no
+  DB/RPC load) and pages ONE webhook when a **critical** alert is present on
+  two consecutive passes, has cleared for ~2min, or persists past
+  `OPS_NOTIFY_REMIND_HOURS`. Off unless `OPS_NOTIFY_ENABLED=true` +
+  `OPS_NOTIFY_WEBHOOK_URL` + `OPS_NOTIFY_FORMAT` (discord | slack | telegram |
+  ntfy | generic | `log` for a dry run) are set **in the `.env` of the box that
+  runs the indexer role** — the node VM today; setting them on box B is inert.
+  `OPS_NOTIFY_HEARTBEAT_URL` adds a dead-man ping for the process/VM-down case.
+  Verify with `GET /controls.json → opsNotify` (host only, never the URL) and
+  `POST /controls/ops-notify/test`. Announced state lives in explorer meta
+  `ops:notify:state`, tagged with the destination (format + host), so a
+  restart mid-incident does not re-page the same destination; a restored entry
+  is given a ~4min boot grace before its absence counts (the ingestion-stall
+  criticals re-arm from a fresh process-local clock, so a restart during a
+  stall must not read as CLEARED), and a destination change — including
+  `log` dry run → real channel — discards the record so a still-burning
+  critical pages the new destination within ~80s of boot. The 6/hour rail
+  holds clears, reminders and flaps only; a rule's first onset always goes
+  out. All env names are documented in `backend/.env.example` (OPS
+  NOTIFICATIONS section).
 
 Requires `backend/.env` (already present; see §4). `data/nest.db` is created on
 first run by the indexer and backfilled from the chain — a cold start takes a

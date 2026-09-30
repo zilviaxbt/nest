@@ -1,0 +1,240 @@
+import { describe, expect, it } from "vitest";
+
+import type { ILogger } from "../interfaces";
+import type { OpsNotifyConfig } from "../types";
+import {
+  LogTransport,
+  OPS_NOTIFY_TEXT_CAPS,
+  WebhookTransport,
+  buildOpsNotifyTransport,
+  truncateText,
+  type OpsNotifyFormat,
+  type OpsNotifyMessage,
+} from "./opsNotifyTransport";
+
+interface LogCall {
+  level: string;
+  message: string;
+  meta?: Record<string, unknown>;
+}
+
+function recordingLogger(): { logger: ILogger; calls: LogCall[] } {
+  const calls: LogCall[] = [];
+  const mk = (level: string) => (message: string, meta?: Record<string, unknown>) => {
+    calls.push({ level, message, meta });
+  };
+  const logger = {
+    debug: mk("debug"),
+    info: mk("info"),
+    warn: mk("warn"),
+    error: mk("error"),
+    child: () => logger,
+    level: "debug",
+  } as unknown as ILogger;
+  return { logger, calls };
+}
+
+interface Captured {
+  url: string;
+  init: RequestInit;
+}
+
+function fakeFetch(
+  respond: () => Response | Promise<Response>,
+): { fetchImpl: typeof fetch; calls: Captured[] } {
+  const calls: Captured[] = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), init: init ?? {} });
+    return respond();
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+const SECRET_URL = "https://discord.com/api/webhooks/123456/AbC-secret-TOKEN";
+const MSG: OpsNotifyMessage = {
+  kind: "critical",
+  title: "[NEST OPS] CRITICAL on node VM (indexer)",
+  body: "NEW:\n - rpc: CHAIN HEAD IS STALE — the node's newest block is 5d 19h old.\nHealth: unhealthy (score 60)",
+};
+
+function make(format: Exclude<OpsNotifyFormat, "log">, url = SECRET_URL, chatId?: string) {
+  const { fetchImpl, calls } = fakeFetch(() => new Response("ok", { status: 200 }));
+  const { logger, calls: logs } = recordingLogger();
+  const transport = new WebhookTransport(url, format, chatId, logger, fetchImpl, 1_000);
+  return { transport, calls, logs };
+}
+
+function jsonBody(c: Captured): Record<string, unknown> {
+  return JSON.parse(String(c.init.body)) as Record<string, unknown>;
+}
+
+function header(c: Captured, name: string): string | undefined {
+  return (c.init.headers as Record<string, string>)[name];
+}
+
+describe("WebhookTransport payloads", () => {
+  it("discord: JSON content with mentions disabled", async () => {
+    const { transport, calls } = make("discord");
+    const result = await transport.send(MSG);
+    expect(result).toEqual({ ok: true, status: 200 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(SECRET_URL);
+    expect(calls[0].init.method).toBe("POST");
+    expect(header(calls[0], "content-type")).toBe("application/json");
+    expect(jsonBody(calls[0])).toEqual({
+      content: `${MSG.title}\n${MSG.body}`,
+      allowed_mentions: { parse: [] },
+    });
+    expect(calls[0].init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("slack: JSON text", async () => {
+    const { transport, calls } = make("slack", "https://hooks.slack.com/services/T0/B0/xyz");
+    await transport.send(MSG);
+    expect(jsonBody(calls[0])).toEqual({ text: `${MSG.title}\n${MSG.body}` });
+  });
+
+  it("telegram: chat_id + text, previews off, no parse_mode", async () => {
+    const { transport, calls } = make("telegram", "https://api.telegram.org/botTOKEN/sendMessage", "-100123");
+    await transport.send(MSG);
+    const body = jsonBody(calls[0]);
+    expect(body).toEqual({
+      chat_id: "-100123",
+      text: `${MSG.title}\n${MSG.body}`,
+      disable_web_page_preview: true,
+    });
+    expect(body).not.toHaveProperty("parse_mode");
+  });
+
+  it("ntfy: raw text body with Title / Priority / Tags headers per kind", async () => {
+    const { transport, calls } = make("ntfy", "https://ntfy.sh/nest-ops-topic");
+    await transport.send(MSG);
+    await transport.send({ ...MSG, kind: "reminder" });
+    await transport.send({ ...MSG, kind: "cleared" });
+    await transport.send({ ...MSG, kind: "test" });
+    expect(String(calls[0].init.body)).toBe(MSG.body);
+    expect(header(calls[0], "content-type")).toMatch(/^text\/plain/);
+    expect(header(calls[0], "Title")).toBe(MSG.title);
+    expect([header(calls[0], "Priority"), header(calls[0], "Tags")]).toEqual(["5", "rotating_light"]);
+    expect([header(calls[1], "Priority"), header(calls[1], "Tags")]).toEqual(["5", "rotating_light"]);
+    expect([header(calls[2], "Priority"), header(calls[2], "Tags")]).toEqual(["3", "white_check_mark"]);
+    expect([header(calls[3], "Priority"), header(calls[3], "Tags")]).toEqual(["3", "test_tube"]);
+  });
+
+  it("generic: a nest-ops envelope with kind, title, body and sentAt", async () => {
+    const { transport, calls } = make("generic", "https://receiver.example.test/hook");
+    await transport.send(MSG);
+    const body = jsonBody(calls[0]);
+    expect(body).toMatchObject({ source: "nest-ops", kind: "critical", title: MSG.title, body: MSG.body });
+    expect(typeof body.sentAt).toBe("string");
+    expect(Number.isNaN(Date.parse(body.sentAt as string))).toBe(false);
+  });
+});
+
+describe("WebhookTransport truncation", () => {
+  const long: OpsNotifyMessage = { kind: "critical", title: "T", body: "x".repeat(10_000) };
+
+  it("caps the text per platform with a trailing ellipsis", async () => {
+    for (const format of ["discord", "slack", "telegram"] as const) {
+      const { transport, calls } = make(format, "https://h.example.test/x", "1");
+      await transport.send(long);
+      const body = jsonBody(calls[0]);
+      const text = String(format === "discord" ? body.content : body.text);
+      expect(text).toHaveLength(OPS_NOTIFY_TEXT_CAPS[format]);
+      expect(text.endsWith("…")).toBe(true);
+    }
+    const ntfy = make("ntfy", "https://ntfy.sh/t");
+    await ntfy.transport.send(long);
+    expect(String(ntfy.calls[0].init.body)).toHaveLength(OPS_NOTIFY_TEXT_CAPS.ntfy);
+    const generic = make("generic", "https://g.example.test/h");
+    await generic.transport.send(long);
+    expect(String(jsonBody(generic.calls[0]).body)).toHaveLength(OPS_NOTIFY_TEXT_CAPS.generic);
+  });
+
+  it("truncateText leaves short text untouched and never exceeds the cap", () => {
+    expect(truncateText("abc", 10)).toBe("abc");
+    expect(truncateText("abcdef", 6)).toBe("abcdef");
+    expect(truncateText("abcdefg", 6)).toBe("abcde…");
+    expect(OPS_NOTIFY_TEXT_CAPS.discord).toBeLessThan(2000);
+    expect(OPS_NOTIFY_TEXT_CAPS.telegram).toBeLessThan(4096);
+  });
+});
+
+describe("WebhookTransport failure handling and secrecy", () => {
+  it("returns ok:false with the status on a non-2xx and never throws", async () => {
+    const { fetchImpl } = fakeFetch(() => new Response("nope", { status: 500 }));
+    const { logger, calls: logs } = recordingLogger();
+    const transport = new WebhookTransport(SECRET_URL, "discord", undefined, logger, fetchImpl);
+    await expect(transport.send(MSG)).resolves.toEqual({ ok: false, status: 500, detail: "http 500" });
+    expect(logs.length).toBeGreaterThan(0);
+    for (const l of logs) {
+      expect(JSON.stringify(l)).not.toContain("secret-TOKEN");
+      expect(JSON.stringify(l)).not.toContain(SECRET_URL);
+      expect(l.meta).toMatchObject({ format: "discord", host: "discord.com", status: 500 });
+    }
+  });
+
+  it("turns a thrown AbortError (timeout) into ok:false with a detail", async () => {
+    const { fetchImpl } = fakeFetch(() => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    });
+    const { logger, calls: logs } = recordingLogger();
+    const transport = new WebhookTransport(SECRET_URL, "discord", undefined, logger, fetchImpl);
+    const result = await transport.send(MSG);
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/timeout/i);
+    expect(JSON.stringify(logs)).not.toContain("secret-TOKEN");
+  });
+
+  it("exposes only the host of the destination", () => {
+    const { transport } = make("discord");
+    expect(transport.targetHost).toBe("discord.com");
+    expect(JSON.stringify({ host: transport.targetHost, format: transport.format })).not.toContain("secret");
+  });
+});
+
+describe("LogTransport (dry run)", () => {
+  it("logs the page at info level and reports success", async () => {
+    const { logger, calls } = recordingLogger();
+    const transport = new LogTransport(logger);
+    await expect(transport.send(MSG)).resolves.toEqual({ ok: true });
+    expect(transport.format).toBe("log");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].level).toBe("info");
+    expect(calls[0].meta).toMatchObject({ kind: "critical", title: MSG.title, body: MSG.body });
+  });
+});
+
+describe("buildOpsNotifyTransport", () => {
+  const base: OpsNotifyConfig = {
+    enabled: true,
+    webhookUrl: SECRET_URL,
+    format: "discord",
+    telegramChatId: undefined,
+    remindHours: 24,
+    heartbeatUrl: undefined,
+  };
+  const { logger } = recordingLogger();
+
+  it("builds a webhook transport for a complete config", () => {
+    const t = buildOpsNotifyTransport(base, logger);
+    expect(t).toBeInstanceOf(WebhookTransport);
+    expect(t?.format).toBe("discord");
+    expect(t?.targetHost).toBe("discord.com");
+  });
+
+  it("returns null whenever the config cannot deliver — refuse to guess", () => {
+    expect(buildOpsNotifyTransport({ ...base, enabled: false }, logger)).toBeNull();
+    expect(buildOpsNotifyTransport({ ...base, webhookUrl: undefined }, logger)).toBeNull();
+    expect(buildOpsNotifyTransport({ ...base, format: undefined }, logger)).toBeNull();
+    expect(buildOpsNotifyTransport({ ...base, webhookUrl: "ftp://x.test/hook" }, logger)).toBeNull();
+    expect(buildOpsNotifyTransport({ ...base, webhookUrl: "not a url" }, logger)).toBeNull();
+    expect(buildOpsNotifyTransport({ ...base, format: "telegram", telegramChatId: undefined }, logger)).toBeNull();
+    expect(buildOpsNotifyTransport({ ...base, format: "telegram", telegramChatId: "42" }, logger)).not.toBeNull();
+  });
+
+  it("builds the dry-run log transport without needing a URL", () => {
+    const t = buildOpsNotifyTransport({ ...base, format: "log", webhookUrl: undefined }, logger);
+    expect(t).toBeInstanceOf(LogTransport);
+  });
+});

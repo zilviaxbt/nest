@@ -63,9 +63,12 @@ import {
   DbLookup,
   MetricsService,
   MonitoringServer,
+  OpsNotifier,
   PeakTracker,
   SqlConsole,
+  buildOpsNotifyTransport,
   type ExplorerPruneControl,
+  type OpsNotifyControl,
   type ReceiptBackfillControl,
   RPC_USAGE_KEY_PREFIX,
   RPC_USAGE_OFFSET,
@@ -159,6 +162,7 @@ export class Application {
   private readonly systemProbe: SystemProbe;
   private readonly peakTracker: PeakTracker;
   private readonly metricsHistory: MetricsHistory;
+  private readonly opsNotifier: OpsNotifier;
   private readonly monitoringServer: MonitoringServer;
 
   private readonly startables: ILifecycle[];
@@ -749,6 +753,27 @@ export class Application {
       config.explorer.enabled ? explorerRepos : null,
     );
     this.metricsHistory = new MetricsHistory(this.database, metricsService, config.monitor, this.logger);
+    // Ops-critical owner pages: reads the snapshot MetricsHistory and the
+    // dashboard already build (a cache read — it never starts a build of its
+    // own), pages a config-gated webhook on confirmed critical
+    // onset/clear/persist. The transport is null whenever the config cannot
+    // deliver (loadConfig warned at boot) — reports disabled, pages nobody.
+    this.opsNotifier = new OpsNotifier(
+      config.opsNotify,
+      metricsService,
+      buildOpsNotifyTransport(config.opsNotify, this.logger),
+      explorerRepos.meta,
+      { role: config.role, box: config.monitor.boxLabel },
+      this.logger,
+    );
+    const opsNotifier = this.opsNotifier;
+    const opsNotifyControl: OpsNotifyControl = {
+      get available() {
+        return opsNotifier.available;
+      },
+      status: () => opsNotifier.status(),
+      sendTest: () => opsNotifier.sendTest(),
+    };
     // Dashboard kill-switch for receipt backfill, backed by the shared explorer-meta
     // flag so the toggle (indexer process) reaches the enricher (explorer process).
     const receiptBackfillControl: ReceiptBackfillControl = {
@@ -825,6 +850,7 @@ export class Application {
       new DbLookup(analytics, explorerService),
       new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase),
       explorerPruneControl,
+      opsNotifyControl,
     );
 
     // Fills in total supply for tokens indexed before supply tracking existed
@@ -978,6 +1004,7 @@ export class Application {
           ...this.featureIndexers,
           this.monitoringServer,
           this.metricsHistory,
+          this.opsNotifier,
           this.poller,
           gapReplayer,
           supplyBackfiller,
@@ -1218,6 +1245,8 @@ export class Application {
       explorerTxRetentionMultiplier: this.config.explorer.txRetentionMultiplier,
       dexDbBackend: this.config.dexDbBackend,
       explorerDbBackend: this.config.explorer.dbBackend,
+      // Switch + format only; the destination URL is a secret.
+      opsNotify: this.config.opsNotify.enabled ? (this.config.opsNotify.format ?? "unconfigured") : "off",
     });
 
     // Sanity-check the chain connection (non-fatal).

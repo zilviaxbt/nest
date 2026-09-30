@@ -29,6 +29,12 @@ const TOUCHED = [
   "LOG_CHUNK_SIZE",
   "CONFIRMATIONS",
   "MAX_MARKET_CAP_USD",
+  "OPS_NOTIFY_ENABLED",
+  "OPS_NOTIFY_WEBHOOK_URL",
+  "OPS_NOTIFY_FORMAT",
+  "OPS_NOTIFY_TELEGRAM_CHAT_ID",
+  "OPS_NOTIFY_REMIND_HOURS",
+  "OPS_NOTIFY_HEARTBEAT_URL",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -63,6 +69,12 @@ function setEnv(overrides: Record<string, string> = {}): void {
     LOG_CHUNK_SIZE: "",
     CONFIRMATIONS: "",
     MAX_MARKET_CAP_USD: "",
+    OPS_NOTIFY_ENABLED: "",
+    OPS_NOTIFY_WEBHOOK_URL: "",
+    OPS_NOTIFY_FORMAT: "",
+    OPS_NOTIFY_TELEGRAM_CHAT_ID: "",
+    OPS_NOTIFY_REMIND_HOURS: "",
+    OPS_NOTIFY_HEARTBEAT_URL: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -225,6 +237,119 @@ describe("CONFIRMATIONS (loadConfig)", () => {
     setEnv({ CONFIRMATIONS: "12" });
     const { config } = loadConfig();
     expect(config.indexer.confirmations).toBe(12);
+  });
+});
+
+describe("OPS_NOTIFY_* (loadConfig)", () => {
+  const opsWarnings = (warnings: string[]) => warnings.filter((w) => w.includes("OPS_NOTIFY"));
+
+  it("defaults to disabled with a 24h reminder cadence and no warnings", () => {
+    setEnv();
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify).toEqual({
+      enabled: false,
+      webhookUrl: undefined,
+      format: undefined,
+      telegramChatId: undefined,
+      remindHours: 24,
+      heartbeatUrl: undefined,
+    });
+    expect(opsWarnings(warnings)).toEqual([]);
+  });
+
+  it("stays silent about a half-set config while the switch is off", () => {
+    setEnv({ OPS_NOTIFY_FORMAT: "bogus", OPS_NOTIFY_HEARTBEAT_URL: "nope" });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify.enabled).toBe(false);
+    expect(config.opsNotify.format).toBeUndefined();
+    expect(opsWarnings(warnings)).toEqual([]);
+  });
+
+  it("plumbs a complete config through with no warnings", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_WEBHOOK_URL: "https://ntfy.sh/some-long-topic",
+      OPS_NOTIFY_FORMAT: "NTFY",
+      OPS_NOTIFY_REMIND_HOURS: "6",
+      OPS_NOTIFY_HEARTBEAT_URL: "https://hc-ping.com/abc",
+    });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify).toEqual({
+      enabled: true,
+      webhookUrl: "https://ntfy.sh/some-long-topic",
+      format: "ntfy",
+      telegramChatId: undefined,
+      remindHours: 6,
+      heartbeatUrl: "https://hc-ping.com/abc",
+    });
+    expect(opsWarnings(warnings)).toEqual([]);
+  });
+
+  it("warns when enabled without a webhook URL", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_FORMAT: "discord" });
+    const { warnings } = loadConfig();
+    expect(opsWarnings(warnings)).toHaveLength(1);
+    expect(opsWarnings(warnings)[0]).toMatch(/OPS_NOTIFY_WEBHOOK_URL is not/);
+  });
+
+  it("warns on an unknown format and leaves it undefined", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_WEBHOOK_URL: "https://hooks.example.test/x",
+      OPS_NOTIFY_FORMAT: "pager",
+    });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify.format).toBeUndefined();
+    expect(opsWarnings(warnings)).toHaveLength(1);
+    expect(opsWarnings(warnings)[0]).toMatch(/discord\|slack\|telegram\|ntfy\|generic\|log/);
+  });
+
+  it("warns on telegram without a chat id", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_WEBHOOK_URL: "https://api.telegram.org/botTOKEN/sendMessage",
+      OPS_NOTIFY_FORMAT: "telegram",
+    });
+    const { warnings } = loadConfig();
+    expect(opsWarnings(warnings)).toHaveLength(1);
+    expect(opsWarnings(warnings)[0]).toMatch(/OPS_NOTIFY_TELEGRAM_CHAT_ID/);
+  });
+
+  it("warns on non-http(s) webhook and heartbeat URLs", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_WEBHOOK_URL: "ftp://hooks.example.test/x",
+      OPS_NOTIFY_FORMAT: "generic",
+      OPS_NOTIFY_HEARTBEAT_URL: "hc-ping.com/abc",
+    });
+    const { warnings } = loadConfig();
+    expect(opsWarnings(warnings)).toHaveLength(2);
+    expect(opsWarnings(warnings)[0]).toMatch(/OPS_NOTIFY_WEBHOOK_URL is not an absolute http/);
+    expect(opsWarnings(warnings)[1]).toMatch(/OPS_NOTIFY_HEARTBEAT_URL is not an absolute http/);
+  });
+
+  it("never echoes the webhook URL value into a warning", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_WEBHOOK_URL: "ftp://hooks.example.test/SECRET-VALUE",
+      OPS_NOTIFY_FORMAT: "telegram",
+    });
+    const { warnings } = loadConfig();
+    expect(warnings.join("\n")).not.toContain("SECRET-VALUE");
+  });
+
+  it("needs no URL for the dry-run log format", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_FORMAT: "log" });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify.format).toBe("log");
+    expect(opsWarnings(warnings)).toEqual([]);
+  });
+
+  it("clamps OPS_NOTIFY_REMIND_HOURS=0 to 1", () => {
+    setEnv({ OPS_NOTIFY_REMIND_HOURS: "0" });
+    expect(loadConfig().config.opsNotify.remindHours).toBe(1);
+    setEnv({ OPS_NOTIFY_REMIND_HOURS: "-5" });
+    expect(loadConfig().config.opsNotify.remindHours).toBe(1);
   });
 });
 
