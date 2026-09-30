@@ -6,6 +6,7 @@ import { NoopLogger } from "../test/kit";
 import type { MonitorConfig } from "../types";
 import type { MetricsHistory } from "./MetricsHistory";
 import type { MetricsService } from "./MetricsService";
+import type { SqlConsole, SqlQueryResult } from "./SqlConsole";
 import {
   type ExplorerPruneControl,
   isLoopbackHost,
@@ -23,7 +24,9 @@ import type { TrafficOpsCollector } from "./TrafficOpsCollector";
  * metrics/history collaborators are never reached by the routes exercised here,
  * so they are inert stubs; the four controls are in-memory fakes that record
  * the last write so a test can prove the 200 path really mutated something and
- * the 401/403 paths really did not.
+ * the 401/403 paths really did not. The SQL console fake records every
+ * statement it is asked to run for the same reason: a rejected POST /db/sql
+ * must never reach the pools.
  */
 
 const TOKEN = "correct-horse-battery-staple-0123456789";
@@ -38,6 +41,7 @@ interface Harness {
     rpcTotal: number;
     testPages: number;
     swapBatches: number;
+    sqlRuns: string[];
   };
 }
 
@@ -53,7 +57,14 @@ function makeConfig(host: string, ingestToken: string | undefined): MonitorConfi
 }
 
 async function boot(host: string, ingestToken: string | undefined): Promise<Harness> {
-  const state = { receipt: true, prune: true, rpcTotal: 100, testPages: 0, swapBatches: 0 };
+  const state = {
+    receipt: true,
+    prune: true,
+    rpcTotal: 100,
+    testPages: 0,
+    swapBatches: 0,
+    sqlRuns: [] as string[],
+  };
   const receipt: ReceiptBackfillControl = {
     available: true,
     isEnabled: async () => state.receipt,
@@ -101,6 +112,15 @@ async function boot(host: string, ingestToken: string | undefined): Promise<Harn
       return events.length;
     },
   } as unknown as SwapOpsCollector;
+  const sqlConsole = {
+    listSources: () => [{ id: "dex-pg", label: "DEX (pg)", available: true }],
+    listTables: async () => [],
+    describeTable: async () => [],
+    query: async (_source: unknown, sql: string): Promise<SqlQueryResult> => {
+      state.sqlRuns.push(sql);
+      return { columns: ["n"], rows: [{ n: 1 }], rowCount: 1, truncated: false, elapsedMs: 0, sql };
+    },
+  } as unknown as SqlConsole;
   const server = new MonitoringServer(
     makeConfig(host, ingestToken),
     {} as unknown as MetricsService,
@@ -111,7 +131,7 @@ async function boot(host: string, ingestToken: string | undefined): Promise<Harn
     receipt,
     rpc,
     undefined,
-    undefined,
+    sqlConsole,
     prune,
     opsNotify,
   );
@@ -138,12 +158,22 @@ async function controls(base: string): Promise<Record<string, unknown>> {
   return (await res.json()) as Record<string, unknown>;
 }
 
-/** Every mutating control route with a body that the 200 path accepts. */
+/**
+ * The reviewer's scenario: syntactically a SELECT, passes the console's keyword
+ * guard, and kills every other backend of the indexer's own pg role.
+ */
+const TERMINATE_SQL = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid()";
+
+/**
+ * Every route that must sit behind assertControlWrite, with a body that the
+ * 200 path accepts. POST /db/sql is in the list on purpose: it is not a read.
+ */
 const MUTATING_ROUTES: Array<[string, unknown]> = [
   ["/controls/receipt-backfill", { enabled: false }],
   ["/controls/explorer-prune", { enabled: false }],
   ["/controls/rpc-usage", { total: 42 }],
   ["/controls/ops-notify/test", {}],
+  ["/db/sql", { source: "dex-pg", sql: TERMINATE_SQL }],
 ];
 
 describe("resolveControlsEditability", () => {
@@ -191,7 +221,7 @@ describe("MonitoringServer controls auth", () => {
 
     it.each(MUTATING_ROUTES)("%s answers 401 to a wrong token and touches nothing", async (path, body) => {
       h = await boot("0.0.0.0", TOKEN);
-      const before = { ...h.state };
+      const before = structuredClone(h.state);
       const wrong = await post(h.base, path, body, TOKEN.slice(0, -1) + "x");
       expect(wrong.status).toBe(401);
       expect(wrong.json).toEqual({ error: "unauthorized" });
@@ -231,6 +261,11 @@ describe("MonitoringServer controls auth", () => {
       expect(test.status).toBe(200);
       expect(test.json).toEqual({ ok: true });
       expect(h.state.testPages).toBe(1);
+
+      const sql = await post(h.base, "/db/sql", { source: "dex-pg", sql: "SELECT 1 AS n" }, TOKEN);
+      expect(sql.status).toBe(200);
+      expect(sql.json).toMatchObject({ columns: ["n"], rows: [{ n: 1 }], rowCount: 1 });
+      expect(h.state.sqlRuns).toEqual(["SELECT 1 AS n"]);
     });
 
     it("still validates the body after auth (400 on a bad payload)", async () => {
@@ -255,7 +290,7 @@ describe("MonitoringServer controls auth", () => {
 
     it.each(MUTATING_ROUTES)("%s answers 403 with the reason and touches nothing", async (path, body) => {
       h = await boot("0.0.0.0", undefined);
-      const before = { ...h.state };
+      const before = structuredClone(h.state);
       const r = await post(h.base, path, body);
       expect(r.status).toBe(403);
       expect(r.json).toEqual({
@@ -265,6 +300,22 @@ describe("MonitoringServer controls auth", () => {
       const withHeader = await post(h.base, path, body, TOKEN);
       expect(withHeader.status).toBe(403);
       expect(h.state).toEqual(before);
+    });
+
+    it("never lets an unauthenticated SELECT reach the indexer's pools (pg_terminate_backend regression)", async () => {
+      h = await boot("0.0.0.0", undefined);
+      const r = await post(h.base, "/db/sql", { source: "dex-pg", sql: TERMINATE_SQL });
+      expect(r.status).toBe(403);
+      expect(r.json).toEqual({
+        error: "Set MONITOR_INGEST_TOKEN on the indexer box to edit here; env-only until then.",
+      });
+      // Not even the harmless one: the gate is on the route, not on the statement.
+      const benign = await post(h.base, "/db/sql", { source: "dex-pg", sql: "SELECT 1" }, TOKEN);
+      expect(benign.status).toBe(403);
+      expect(h.state.sqlRuns).toEqual([]);
+      // Metadata GETs stay open, as documented — they are reads.
+      const sources = await fetch(`${h.base}/db/sources`);
+      expect(sources.status).toBe(200);
     });
 
     it("does NOT gate ingest — the web app keeps landing events (boot warning covers this case)", async () => {
@@ -284,6 +335,10 @@ describe("MonitoringServer controls auth", () => {
       expect(r.status).toBe(200);
       expect(r.json).toEqual({ explorerPrune: { available: true, enabled: false }, enabled: false });
       expect(h.state.prune).toBe(false);
+      // The SQL console keeps working through the SSH tunnel without a token.
+      const sql = await post(h.base, "/db/sql", { source: "dex-pg", sql: "SELECT 1" });
+      expect(sql.status).toBe(200);
+      expect(h.state.sqlRuns).toEqual(["SELECT 1"]);
     });
   });
 });

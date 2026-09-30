@@ -130,15 +130,17 @@ export class MonitoringServer implements ILifecycle {
   private server: Server | undefined;
 
   /**
-   * Whether the mutating `/controls/*` routes accept writes at all. Fixed for
-   * the process lifetime: it depends only on the bind host and the token.
+   * Whether the mutating `/controls/*` routes and the SQL console accept
+   * requests at all. Fixed for the process lifetime: it depends only on the
+   * bind host and the token.
    *
    * The rule (owner ruling O3, 2026-09-30): a control that can change runtime
    * behaviour — and, from the next PR on, store a paging credential — must sit
    * behind a token unless only this machine can reach the port. Without it, the
    * nodebox monitor (bound 0.0.0.0 on the WG segment, bridged from box B) would
-   * let anything on that network flip the receipt backfill or the pruner.
-   * Reads stay open; `/ingest/*` is NOT gated by this (a missing token there is
+   * let anything on that network flip the receipt backfill or the pruner, or
+   * run SQL against the indexer's own pools. Metadata reads stay open;
+   * `/ingest/*` is NOT gated by this (a missing token there is
    * the pre-existing boot warning, and gating it would blackhole warroom
    * traffic on a box that has not set the token yet).
    */
@@ -266,7 +268,8 @@ export class MonitoringServer implements ILifecycle {
     });
 
     // Redash-lite SQL explorer (read-only SELECT). Metadata GETs are open on
-    // loopback; POST /db/sql reuses the ingest token when configured.
+    // loopback; POST /db/sql sits behind the same editability gate as the
+    // controls (token, or loopback bind) — see handleDbSql for why.
     this.app.get("/db/sources", (_req: Request, res: Response) => {
       this.handleDbSources(res);
     });
@@ -344,7 +347,12 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private handleDbSql(req: Request, res: Response): void {
-    if (!this.assertIngestAuth(req, res)) return;
+    // Same gate as the toggles, not the ingest-only check: the console runs the
+    // statement on the indexer's OWN pg pools with a keyword regex as the only
+    // guard, so a "SELECT" can still terminate every other backend of the role
+    // (pg_terminate_backend) or hold a pooled connection for the full
+    // statement_timeout — a disruptive surface, not a read.
+    if (!this.assertControlWrite(req, res)) return;
     const console = this.requireSqlConsole(res);
     if (!console) return;
     const body = req.body as { source?: unknown; sql?: unknown; limit?: unknown } | undefined;
@@ -567,11 +575,12 @@ export class MonitoringServer implements ILifecycle {
   }
 
   /**
-   * Gate for every `/controls/*` write: the token check first (401 on a wrong
-   * one), then the editability rule (403 with the reason when the monitor is
-   * reachable off-box and no token exists). Order matters only for the body:
-   * when the controls are not editable there is no token, so the 401 branch is
-   * unreachable and the caller always sees the 403 with its fix sentence.
+   * Gate for every `/controls/*` write and for `POST /db/sql`: the token check
+   * first (401 on a wrong one), then the editability rule (403 with the reason
+   * when the monitor is reachable off-box and no token exists). Order matters
+   * only for the body: when the controls are not editable there is no token, so
+   * the 401 branch is unreachable and the caller always sees the 403 with its
+   * fix sentence.
    */
   private assertControlWrite(req: Request, res: Response): boolean {
     if (!this.assertIngestAuth(req, res)) return false;

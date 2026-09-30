@@ -206,8 +206,8 @@ export const DB_LOOKUP_HTML = `<!doctype html>
       <a href="/db" class="active"><span class="icon">⌕</span> DB lookup</a>
     </nav>
     <div class="sidebar-foot">
-      <!-- Same ops token chip as the main dashboard: POST /db/sql reuses the
-           ingest token once MONITOR_INGEST_TOKEN is set. -->
+      <!-- Same ops token chip as the main dashboard: POST /db/sql is gated
+           exactly like the controls (token, or loopback bind; 403 otherwise). -->
       <div id="opsTokenChip" title="x-nest-ops-token for this tab — click to set or clear"></div>
       Read-only SQL + entity search<br />
       localhost only · SELECT only
