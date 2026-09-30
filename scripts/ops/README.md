@@ -11,7 +11,7 @@ comment of each script.
 |---|---|---|
 | `backup-postgres.sh` | `/usr/local/sbin/nest-pg-dump` (root:root 0755) | Nightly parallel directory-format dump, clock-deadlined, atomic `last-dump.json` marker, retention |
 | `backup-postgres-mini.sh` | `/usr/local/sbin/nest-pg-minidump` (root:root 0755) | Optional hourly dump of the un-rederivable tables (alerts, labels, meta, gap ledgers) |
-| `systemd/nest-pg-dump.service` | `/etc/systemd/system/nest-pg-dump.service` | Oneshot unit (replaces the v1 unit) |
+| `systemd/nest-pg-dump.service` | `/etc/systemd/system/nest-pg-dump.service` | Oneshot unit (replaces the v1 unit); `TimeoutStopSec=120` so the script's trap can stop the dump container before systemd's SIGKILL |
 | `systemd/nest-pg-dump.timer` | `/etc/systemd/system/nest-pg-dump.timer` | 02:00Z UTC timer (replaces the v1 22:30 America/New_York timer) |
 
 ## Why the nightly dump was restructured
@@ -35,6 +35,18 @@ v2 changes, all in `backup-postgres.sh`:
   pipe, `nest-pg` untouched, `--pull never` (no 02:00Z registry fetch),
   `--cpus 3`, `--init` so a deadline SIGTERM reaches pg_dump and cancels the
   worker backends. Client and server majors are compared at run time.
+- **Stop path:** the container is named `nest-pg-dump-run` and the
+  `timeout … docker run …` runs as a background job under `wait`, because
+  bash defers a trapped signal until a foreground child exits. With the dump
+  in the foreground, a `systemctl stop` (KillMode=mixed: SIGTERM to the
+  script only) did nothing until systemd SIGKILLed the cgroup after its stop
+  timeout — and the container, which lives under dockerd rather than in the
+  unit's cgroup, kept dumping past the window. Now the trap fires at once,
+  `docker stop`s the named container (SIGTERM, 30 s grace, then SIGKILL),
+  removes the partial directory and writes the failed marker (`exitCode`
+  143). The unit's `TimeoutStopSec=120` covers the trap's worst case (both
+  docker calls are bounded). The pre-run cleanup stops a leftover container
+  of that name too, so a SIGKILLed previous run cannot survive into the next.
 - **Window:** start 02:00Z (+ up to 5 min jitter), refuse to start before
   00:30Z, hard **clock deadline 05:45Z** enforced by the script (timeout =
   deadline − now, not a fixed duration). A `Persistent=` catch-up after a
@@ -51,6 +63,63 @@ v2 changes, all in `backup-postgres.sh`:
 - **Retention:** `NEST_DUMP_RETAIN=2` (≈ +75 GB over v1's single copy; the
   newest could be corrupt and the PBS restore is unproven). Prunes legacy
   `nest-*.dump` files and new `nest-*.dir` directories alike by mtime.
+
+## The dump and deploys — no schema-file change may deploy during the window
+
+`pg_dump -Fd -j` locks in two layers. The leader opens one transaction,
+exports its snapshot and takes `ACCESS SHARE` on every table it will dump,
+holding all of them until the run ends. Each worker is a separate backend
+that imports that snapshot and, before it starts on a table, takes its own
+`LOCK TABLE … IN ACCESS SHARE MODE NOWAIT`. `ACCESS SHARE` conflicts with
+exactly one mode, `ACCESS EXCLUSIVE` — and Postgres queues every new request
+behind an already-waiting conflicting one, so the moment anything queues an
+`ACCESS EXCLUSIVE` request on a table the dump has not finished, the next
+worker to reach that table fails its `NOWAIT` lock and pg_dump aborts the
+whole run:
+
+```
+pg_dump: error: could not obtain lock on relation "public.swaps"
+This usually means that someone requested an ACCESS EXCLUSIVE lock on the table
+after the pg_dump parent process had gotten the initial ACCESS SHARE lock on the table.
+pg_dump: error: a worker process died unexpectedly
+```
+
+What queues those requests here is a **deploy that changes a schema file**.
+Boot-time DDL is fingerprint-gated (`backend/src/database/PgDatabase.ts`
+`init()`, since 2026-08-25): a role hashes its schema files and runs the
+idempotent DDL only when the digest differs from `schema_state` — i.e. on the
+first restart after a change to `backend/db/postgres/schema-dex.sql` (every
+role migrates the DEX store) or `schema-explorer.sql` / `schema-alerts.sql`
+(the explorer role), or after a manual `DELETE FROM schema_state`. That pass
+contains about two dozen `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements,
+and each requests `ACCESS EXCLUSIVE` on its table before it discovers there is
+nothing to do (the other `ALTER TABLE`s in the files are storage-parameter
+`SET`s, which take only `SHARE UPDATE EXCLUSIVE` and do not conflict, and
+renames guarded by `DO` blocks that run once). Its `lock_timeout` is 4 s with 8
+attempts per file, after which the role exits and pm2 restarts it — so a
+schema-changing deploy launched into a running dump both kills the dump and
+crash-loops the role until the dump is gone. A deploy that touches no schema
+file is harmless at any hour: boot logs `Postgres schema current — DDL
+skipped` and takes no lock at all. So is a bare `pm2 restart`.
+
+**Rule:** no deploy that changes `backend/db/postgres/schema-*.sql`, and no
+`DELETE FROM schema_state`, while `nest-pg-dump.service` is active. The
+window is **00:30–05:45Z** (earliest permitted start through the clock
+deadline); the timer fires 02:00–02:05Z, so in practice it is 02:00Z until
+the run has recorded its result. Check before such a deploy:
+`systemctl is-active nest-pg-dump.service` must print `inactive` (a running
+oneshot prints `activating`) and `docker ps -q -f name=nest-pg-dump-run` must
+print nothing. `last-dump.json` cannot tell you a run is in progress — it is
+written only when a run ends.
+
+**Failure is loud, not a hang.** pg_dump exits 1, the script records
+`status: "failed"`, `exitCode: 1` and `detail: "pg_dump exited 1 (…)"` in
+`last-dump.json` and `history.log`, deletes the partial directory and ends the
+unit failed (`journalctl -u nest-pg-dump` has pg_dump's stderr with the
+relation name). The two retained dumps are untouched; re-run by hand only
+inside the window. The opposite order — a dump starting while a DDL pass
+already holds `ACCESS EXCLUSIVE` — is bounded by `--lock-wait-timeout=120s`
+on the leader's initial locks and is recorded the same way.
 
 ## Install (box, as root via `sudo`) — the box is NOT changed by merging this
 

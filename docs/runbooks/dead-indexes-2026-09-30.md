@@ -6,8 +6,10 @@ definitions in §5 were fetched from `pg_indexes` on the box the same day.
 
 Bottom line: 11 plain indexes totalling **33.6 GB** have no reader anywhere in
 `backend/src` and zero scans in 27.6 days of stats. Dropping them is safe once
-the schema files stop re-creating them at boot (§3, step 1 — the order is
-load-bearing). Three more (16 GB + 3 GB + 7.8 GB) need an owner decision (§4).
+the schema files stop describing them (§3, step 1 — the order is
+load-bearing: boot DDL is fingerprint-gated, so definitions left in place
+would not bite at the next restart but at the next unrelated schema change,
+silently). Three more (16 GB + 3 GB + 7.8 GB) need an owner decision (§4).
 Everything else with zero scans is a PK, a unique key, a dormant job's index or
 a tiny table, and stays.
 
@@ -106,10 +108,41 @@ ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30
 
 ### Procedure (order is load-bearing)
 
-1. **Code first.** Boot applies the schema files with
-   `CREATE INDEX IF NOT EXISTS` (Application.ts:223
-   `schemaFile: "schema-dex.sql"`, explorer likewise). Remove the eleven
-   definitions — verified line numbers on `staging` at ce3fd19:
+1. **Code first — because of how boot DDL is gated.** Since 2026-08-25
+   (commit 890f482, HANDOFF-2026-08-25 §1) `PgDatabase.init()`
+   (`backend/src/database/PgDatabase.ts`, the FINGERPRINT GATE block) does
+   not simply re-apply the schema files on every start. Each migrating store
+   hashes its files — sha256 over file name + contents, in order; the DEX
+   store is `schema-dex.sql` and **every role** migrates it
+   (Application.ts:216-223), the explorer store is
+   `schema-explorer.sql` + `schema-alerts.sql` and only the explorer role
+   migrates it (:246-251; for that store the api role is DDL-free) — and
+   compares the digest
+   with `schema_state.fingerprint` for that store key under an advisory
+   lock. Equal → `Postgres schema current — DDL skipped`: not one statement
+   runs. Different → every file of the store is executed in full (idempotent
+   DDL under `lock_timeout` 4 s, up to 8 attempts per file), then the new
+   digest is stored. `DELETE FROM schema_state` forces the same full pass.
+
+   Consequence for the drops: an ordinary `pm2 restart` after
+   `DROP INDEX` rebuilds **nothing** — the files are unchanged, the gate
+   skips. The rebuild arrives with the **first deploy that changes any
+   schema file of the same store for an unrelated reason** (a new column,
+   the `idx_nft_tr_block` addition in §7.1, even a comment edit): the
+   mismatch runs the whole file, the eleven `CREATE INDEX IF NOT EXISTS`
+   lines find nothing and build every dropped index again with a plain
+   `CREATE INDEX` — SHARE lock, inserts on that table stall for the whole
+   build (HANDOFF-2026-08-23 §2 measured 1m44s for a 1.4 GB archive index,
+   so the 15 GB swap_archive one is tens of minutes of frozen ingest) —
+   weeks later, inside a deploy nobody associates with indexes. Removing the
+   definitions BEFORE dropping closes that path. The removal itself changes
+   both fingerprints, so its deploy is one full DDL pass per store: harmless
+   (deleting lines creates nothing, every remaining statement no-ops) but it
+   does take the no-op ALTERs' ACCESS EXCLUSIVE requests, so ship it outside
+   the dump window (scripts/ops/README.md, "The dump and deploys").
+
+   Remove the eleven definitions — verified line numbers on `staging` at
+   ce3fd19:
    - `backend/db/postgres/schema-explorer.sql` :182-184 (idx_nft_tr_token,
      idx_nft_tr_to, idx_nft_tr_from), :221 (idx_nft1155_tr_token),
      :262-263 (idx_nt_from_block, idx_nt_to_block), :277 (idx_cc_creator),
@@ -117,9 +150,11 @@ ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30
      idx_nft_sales_seller_ts)
    - `backend/db/postgres/schema-dex.sql` :368 (idx_swap_archive_pair_ts)
    - `backend/db/postgres/schema.sql` :313-314, :328, :374 (the combined
-     legacy file; same four explorer indexes)
+     legacy file; same four explorer indexes; no role applies it — only the
+     local docker-compose initdb does — so it is consistency, not safety)
    - SQLite mirror `backend/src/database/Database.ts` :308, :500-502, :540,
-     :581-582, :595, :643, :702-703
+     :581-582, :595, :643, :702-703 (not fingerprint-gated, but SQLite is
+     the rollback path only; same reason: consistency)
 
    Delete the dead methods with a note in the style of
    IExplorerRepositories.ts:140-145:
@@ -132,9 +167,14 @@ ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30
      PgExplorerRepositories.ts:1573, ContractCreationRepository.ts:109,
      SqliteExplorerAdapter.ts:255)
 
-   Deploy explorer + indexer. **Without this the next `pm2 restart`
-   re-creates every dropped index with a plain `CREATE INDEX`** (SHARE lock →
-   inserts on that table stall for the whole build; HANDOFF-2026-08-23 §2
+   Deploy explorer (box) and indexer (nodebox) and confirm the gate actually
+   ran the new files: both boot logs show `Postgres schema applied` (not
+   `DDL skipped`) and
+   `SELECT store, applied_at FROM schema_state` carries a fresh stamp for
+   both store keys (`schema-dex.sql`, `schema-explorer.sql+schema-alerts.sql`).
+   Only then drop. **With the definitions still in the files, the drops
+   would hold until the next unrelated schema change and then be undone by
+   a plain `CREATE INDEX` under the SHARE lock** (HANDOFF-2026-08-23 §2
    documents the same trap for the archive).
 2. **Timing.** Never during the dump (pg_dump holds ACCESS SHARE on every
    table for its whole run; `DROP INDEX CONCURRENTLY` waits for every
@@ -193,12 +233,17 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_block_logi ON public.sw
 ```
 
 Rollback also means restoring the schema-file lines and the repository
-methods removed in §3 step 1 — `git revert` of that commit — before the next
-deploy, otherwise boot and the live DB disagree about what exists (harmless
-for `IF NOT EXISTS`, but the plain `CREATE INDEX` at boot would then take the
-SHARE lock the CONCURRENTLY statements above avoid). A failed
-`CREATE INDEX CONCURRENTLY` leaves an invalid index (`indisvalid = false` in
-`pg_index`); drop it with the §3 statement and re-run.
+methods removed in §3 step 1 — `git revert` of that commit — and the order is
+the mirror image of §3: **build first, revert second.** The revert changes
+the fingerprint, so its first boot runs the full DDL pass (§3 step 1); if the
+index is already back (built CONCURRENTLY above) the
+`CREATE INDEX IF NOT EXISTS` line no-ops, if it is not, the line builds it
+with a plain `CREATE INDEX` under exactly the SHARE lock the statements above
+exist to avoid. Two things a rollback must therefore never rely on: a plain
+restart (unchanged files → the gate skips, nothing is built) and the revert
+alone (it builds, but blocking). A failed `CREATE INDEX CONCURRENTLY` leaves
+an invalid index (`indisvalid = false` in `pg_index`) that `IF NOT EXISTS`
+counts as existing; drop it with the §3 statement and re-run.
 
 ## 6. Keep list (reasons)
 
@@ -236,9 +281,11 @@ SHARE lock the CONCURRENTLY statements above avoid). A failed
    (PgExplorerRepositories.ts:2038) = 178,075 calls × 2.27 s = **112 h** in
    27 d; idx_nft_tr_contract_block's scan count (178,076) equals the call
    count, i.e. the planner walks that 1.65 GB index end to end each call.
-   Same shape on nft_1155_transfers (:2061). Add the definition to
-   `schema-explorer.sql` (and the SQLite mirror) in the same code change as
-   the drops so boot knows about it.
+   Same shape on nft_1155_transfers (:2061). Build it CONCURRENTLY by hand
+   first, then add the definition to `schema-explorer.sql` (and the SQLite
+   mirror) in the same code change as the drops: that deploy's DDL pass
+   (§3 step 1) then finds it present and no-ops instead of building a 48.6M-row
+   index with a plain `CREATE INDEX` under the SHARE lock.
 2. **listByToken storm:**
    `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT $2`
    = **5.365 billion calls, 1,796 h** since 09-03; live rate **2,301 calls/s**

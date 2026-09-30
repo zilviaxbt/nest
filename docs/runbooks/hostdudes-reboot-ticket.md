@@ -4,24 +4,29 @@ Status: READY TO SEND (2026-09-30). Copy the block below into the ticket.
 Fill in the two bracketed placeholders from the HostDudes panel before
 sending; do not paste any credentials or `.env` contents.
 
-Context for us (not part of the ticket): the box journal records six
+Context for us (not part of the ticket): the box journal records seven
 host-side power events with nothing on-box scheduling them (memory:
-box-hypervisor-reboots) — five are clean `System is powering down
-(hypervisor initiated shutdown)` sequences, and the 09-03 one is a hard stop
-with no shutdown line at all (journal ends 06:06:46Z, resumes 06:14:53Z,
-Postgres crash-recovered — which is also what wiped every cumulative
-`pg_stat` counter, see dead-indexes-2026-09-30.md §1). Each one kills
-long-running jobs unless they were launched with `setsid`, and reboot #6 on
-09-20 orphaned a pg-pool waiter that parked the DEX live loop for two hours
-(incident-2026-09-20-ingestion-freeze). Separately the nitro node VM has now
-frozen twice (09-15, 09-25) and sits at 25.6 GB RSS on a 32 GB VM during the
-execution halt. Times below were read from
-`journalctl --list-boots` and `journalctl -g "hypervisor initiated shutdown"`
-on 2026-09-30 21:54Z.
+box-hypervisor-reboots) — six are clean `System is powering down
+(hypervisor initiated shutdown)` sequences logged by systemd-logind, and the
+09-03 one is a hard stop with no shutdown line at all (journal ends
+06:06:46Z, resumes 06:14:53Z, Postgres crash-recovered — which is also what
+wiped every cumulative `pg_stat` counter, see dead-indexes-2026-09-30.md §1).
+Each one kills long-running jobs unless they were launched with `setsid`,
+and the 09-20 reboot (#7 below; the incident notes written before the 08-21
+line was found call it #6) orphaned a pg-pool waiter that parked the DEX
+live loop for two hours (incident-2026-09-20-ingestion-freeze). Separately
+the nitro node VM has now frozen twice (09-15, 09-25) and sits at 25.6 GB
+RSS on a 32 GB VM during the execution halt. Times below were read from
+`sudo journalctl --list-boots` and
+`sudo journalctl -g "hypervisor initiated shutdown" _COMM=systemd-logind`
+on 2026-09-30 (21:54Z, re-read 22:45Z). The first draft listed six events;
+the re-read surfaced the 2026-08-21 line, and the boot list (readable
+without sudo) shows the same seven boot boundaries, all accounted for below.
+The journal begins 2026-08-14, so nothing older is visible.
 
 ---
 
-**Subject:** R940 [SERVER ID] — six unscheduled hypervisor-initiated reboots since 2026-08-23, and a memory question on the node VM
+**Subject:** R940 [SERVER ID] — seven unscheduled hypervisor-initiated reboots since 2026-08-21, and a memory question on the node VM
 
 Hello,
 
@@ -29,21 +34,23 @@ We have two questions about our server [SERVER ID / hostname as shown in your pa
 
 **1. Unscheduled reboots**
 
-Our journal shows six power events that nobody scheduled from inside the
-guest — no cron entry, timer or user session requested them. Five are
+Our journal shows seven power events that nobody scheduled from inside the
+guest — no cron entry, timer or user session requested them. Six are
 logged by systemd-logind as `System is powering down (hypervisor initiated
-shutdown)` followed by a normal shutdown sequence; the sixth (2026-09-03)
-has no shutdown at all — the journal simply stops and resumes eight minutes
-later, and our database came back in crash recovery. Times (UTC):
+shutdown)` followed by a normal shutdown sequence; the remaining one
+(2026-09-03) has no shutdown at all — the journal simply stops and resumes
+eight minutes later, and our database came back in crash recovery. Times
+(UTC):
 
 | # | Powered down | Back up | Note |
 |---|---|---|---|
-| 1 | 2026-08-23 16:00:13 | 16:01:28 | hypervisor initiated shutdown |
-| 2 | 2026-08-23 22:00:13 | 22:01:19 | hypervisor initiated shutdown, exactly six hours after #1 |
-| 3 | 2026-09-03 06:06:46 (last journal entry) | 06:14:53 | **hard stop**, no shutdown logged; PostgreSQL "database system was not properly shut down; automatic recovery in progress" |
-| 4 | 2026-09-19 05:31:41 | 05:39:55 | hypervisor initiated shutdown |
-| 5 | 2026-09-19 06:32:19 | 06:40:00 | hypervisor initiated shutdown, one hour after #4 |
-| 6 | 2026-09-20 23:17:19 | 23:26:23 | hypervisor initiated shutdown |
+| 1 | 2026-08-21 23:32:43 | 23:33:40 | hypervisor initiated shutdown |
+| 2 | 2026-08-23 16:00:13 | 16:01:28 | hypervisor initiated shutdown |
+| 3 | 2026-08-23 22:00:13 | 22:01:19 | hypervisor initiated shutdown, exactly six hours after #2 |
+| 4 | 2026-09-03 06:06:46 (last journal entry) | 06:14:53 | **hard stop**, no shutdown logged; PostgreSQL "database system was not properly shut down; automatic recovery in progress" |
+| 5 | 2026-09-19 05:31:41 | 05:39:55 | hypervisor initiated shutdown |
+| 6 | 2026-09-19 06:32:19 | 06:40:00 | hypervisor initiated shutdown, one hour after #5 |
+| 7 | 2026-09-20 23:17:19 | 23:26:23 | hypervisor initiated shutdown |
 
 Could you tell us what initiated each of these on the host side (host
 maintenance, hypervisor update, migration, power event, watchdog, or an

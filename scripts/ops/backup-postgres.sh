@@ -15,6 +15,16 @@
 #    network namespace: it connects to 127.0.0.1 (pg_hba: trust) and writes
 #    straight to the host directory through a bind mount. No secrets, no stdout
 #    pipe, nest-pg itself is untouched. The image major must equal the server's.
+#  * The container has a fixed name (nest-pg-dump-run) and the dump runs as a
+#    background job under `wait`. bash defers a trapped signal until a
+#    FOREGROUND child exits, so with `timeout ... docker run ...` in the
+#    foreground a systemd SIGTERM (KillMode=mixed: the script alone gets it) sat
+#    unhandled until the dump ended, systemd SIGKILLed the cgroup after its stop
+#    timeout, and the container -- which lives under dockerd, not in the unit's
+#    cgroup -- kept dumping past the window. Now the trap fires at once, stops
+#    the named container (docker stop: SIGTERM -> pg_dump cancels its backends,
+#    SIGKILL after a grace) and only then records the failure. The unit's
+#    TimeoutStopSec=120 gives it the room.
 #  * A CLOCK deadline (default 05:45Z), not a fixed 6h: the run is killed before
 #    the 06:00-10:00Z band (morning heal window + host snapshot, measured
 #    07:10-09:30Z on 09-27..09-30) no matter when it started, and a late
@@ -45,7 +55,8 @@ LAG_URL=${NEST_DUMP_LAG_URL:-http://127.0.0.1:9090/warroom.json}
 MAX_EXPLORER_LAG=${NEST_DUMP_MAX_EXPLORER_LAG:-5000}
 LAG_WAIT_MAX=${NEST_DUMP_LAG_WAIT_MAX:-1800}   # seconds to wait for the tail, fail-open
 LOCK=${NEST_DUMP_LOCK:-/run/lock/nest-pg-dump.lock}
-RUN_NAME=nest-pg-dump-run
+RUN_NAME=nest-pg-dump-run                      # the handle every cleanup path uses to reach the container
+STOP_GRACE=30                                  # seconds `docker stop` gives pg_dump to cancel its backends before SIGKILL
 
 STAMP="$DEST/last-dump.json"
 HISTORY="$DEST/history.log"
@@ -99,14 +110,35 @@ JSON
   printf '%s %s rc=%s seconds=%s bytes=%s %s\n' "$(date -u -Is)" "$1" "$2" "$(( now_s - started_s ))" "${4:-0}" "$detail" >> "$HISTORY"
 }
 
+# The docker CLI is only a client: when it dies (timeout's --kill-after, a
+# systemd SIGKILL) the container and its pg_dump backends keep running. Every
+# exit path therefore stops the container BY NAME. docker stop = SIGTERM to
+# PID 1 (tini, --init) -> pg_dump cancels its worker backends and exits;
+# SIGKILL after STOP_GRACE. Both calls are bounded so a wedged daemon cannot
+# eat the unit's TimeoutStopSec.
+stop_run() {
+  timeout 60 docker stop -t "$STOP_GRACE" "$RUN_NAME" >/dev/null 2>&1 || true
+  timeout 20 docker rm -f "$RUN_NAME" >/dev/null 2>&1 || true
+}
 cleanup_partial() {
-  docker rm -f "$RUN_NAME" >/dev/null 2>&1 || true
+  stop_run
   [ -d "$partial" ] && rm -rf -- "$partial"
   return 0
 }
 fail() { echo "nest-pg-dump FAIL: $1" >&2; cleanup_partial; record failed 1 "$1"; exit 1; }
 skip() { echo "nest-pg-dump SKIP: $1" >&2; record skipped 0 "$1"; exit 0; }
-trap 'echo "nest-pg-dump: terminated" >&2; cleanup_partial; record failed 143 "terminated by signal"; exit 143' TERM INT
+# Fires promptly on SIGTERM/SIGINT because the long children below are started
+# with & and awaited with `wait` (bash defers traps while a foreground child
+# runs). Order: stop the container, drop the partial, record, exit.
+dump_pid=""
+on_signal() {
+  echo "nest-pg-dump: terminated — stopping $RUN_NAME" >&2
+  cleanup_partial
+  [ -n "$dump_pid" ] && wait "$dump_pid" 2>/dev/null   # timeout/docker-run collapse once the container is gone
+  record failed 143 "terminated by signal"
+  exit 143
+}
+trap on_signal TERM INT
 
 # Single instance: the timer and a manual run must never overlap.
 exec 9>"$LOCK"
@@ -141,7 +173,7 @@ except Exception:
   if [ "$lag" -lt 0 ] || [ "$lag" -le "$MAX_EXPLORER_LAG" ]; then break; fi
   [ $(( deadline_s - $(date -u +%s) )) -gt 5400 ] || break   # keep >= 90 min of budget
   echo "nest-pg-dump: explorer lag $lag > $MAX_EXPLORER_LAG — waiting 300s (waited ${waited}s)" >&2
-  sleep 300; waited=$(( waited + 300 ))
+  sleep 300 & wait $!; waited=$(( waited + 300 ))   # background + wait: a SIGTERM here is not deferred for five minutes
 done
 
 # Space guard: 1.3x the newest dump, or 40G on a first run.
@@ -160,15 +192,19 @@ budget=$(( deadline_s - $(date -u +%s) - 60 ))
 [ "$budget" -gt 600 ] || skip "less than 10 minutes left before the ${DEADLINE}Z deadline"
 echo "nest-pg-dump: start $(date -u -Is) jobs=$JOBS compress=$COMPRESS cpus=$CPUS budget=${budget}s deadline=$deadline_iso"
 
+# Background + wait, not a foreground child (see on_signal); --name is how the
+# trap and cleanup_partial reach the container once the CLI is gone.
 timeout --signal=TERM --kill-after=60 "$budget" \
   docker run --rm --init --pull never --name "$RUN_NAME" \
     --network "container:$CONTAINER" --cpus "$CPUS" \
     -v "$DEST:/backup" \
     "$IMAGE" pg_dump -h 127.0.0.1 -U "$DBUSER" -d "$DB" \
       -Fd -j "$JOBS" --compress="$COMPRESS" --lock-wait-timeout=120s \
-      -f "/backup/$(basename "$partial")"
-rc=$?
-[ $rc -eq 0 ] || fail "pg_dump exited $rc (124 = hit the ${DEADLINE}Z clock deadline; see journalctl -u nest-pg-dump)"
+      -f "/backup/$(basename "$partial")" &
+dump_pid=$!
+wait "$dump_pid"; rc=$?
+dump_pid=""
+[ $rc -eq 0 ] || fail "pg_dump exited $rc (124 = hit the ${DEADLINE}Z clock deadline; 1 after 'could not obtain lock on relation' = a schema-changing deploy ran during the dump, see scripts/ops/README.md; journalctl -u nest-pg-dump has pg_dump's stderr)"
 [ -s "$partial/toc.dat" ] || fail "no toc.dat in the dump directory"
 
 # Validate: pg_restore -l reads only the TOC. Then promote atomically.
