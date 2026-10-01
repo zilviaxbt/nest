@@ -1,4 +1,5 @@
 import type {
+  BlockSource,
   IAbiRegistry,
   IChainClient,
   IEventDispatcher,
@@ -75,6 +76,12 @@ const WATCHDOG_TICK_MS = 60_000;
 
 interface ProcessRangeOptions {
   backfill?: boolean;
+  /**
+   * Which meter the committed blocks count toward. Defaults from `backfill`
+   * (true = gap replay, false = live tail); the backward history loop also
+   * runs with backfill:true and must say "history" explicitly.
+   */
+  source?: BlockSource;
   /**
    * An already-issued getLogs fetch covering EXACTLY [from, to] (live pipeline
    * prefetch). On rejection the normal split path takes over with fresh fetches.
@@ -470,7 +477,7 @@ export class LogPoller implements ILifecycle {
 
       const from = Math.max(targetFloor, top - chunk + 1);
       try {
-        await this.processRange(from, top, { backfill: true });
+        await this.processRange(from, top, { backfill: true, source: "history" });
         await this.meta.setNumber(META_BACKFILL_FLOOR, from);
         const remaining = from - targetFloor;
         if (remaining > 0 && (from % (chunk * 20) < chunk)) {
@@ -521,14 +528,15 @@ export class LogPoller implements ILifecycle {
       // Sub-ranges must refetch: a prefetched promise belongs to the ORIGINAL
       // range and has already failed if we got here — passing it down would
       // just replay the rejection all the way to single-block ranges.
-      const splitOpts: ProcessRangeOptions = { backfill: opts.backfill };
+      const splitOpts: ProcessRangeOptions = { backfill: opts.backfill, source: opts.source };
       await this.processRange(from, mid, splitOpts);
       await this.processRange(mid + 1, to, splitOpts);
       return;
     }
 
+    const source: BlockSource = opts.source ?? (opts.backfill ? "replay" : "live");
     if (logs.length === 0) {
-      this.metrics?.recordBlocksProcessed?.(to - from + 1);
+      this.metrics?.recordBlocksProcessed?.(to - from + 1, source);
       return;
     }
 
@@ -579,7 +587,7 @@ export class LogPoller implements ILifecycle {
     await mapWithConcurrency(rest, concurrency, (event) => this.dispatcher.dispatch(event));
 
     await this.dispatcher.flush();
-    this.metrics?.recordBlocksProcessed?.(to - from + 1);
+    this.metrics?.recordBlocksProcessed?.(to - from + 1, source);
   }
 
   /** Sample the batch's block range endpoints and interpolate between them. */

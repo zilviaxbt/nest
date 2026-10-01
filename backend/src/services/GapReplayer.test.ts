@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
-import type { IngestGap } from "../interfaces";
-import { META_DEX_LAST_BLOCK } from "../indexer/dexLivePriority";
+import type { BackfillUpdate, IBackfillTracker, IngestGap } from "../interfaces";
+import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../indexer/dexLivePriority";
+import type { ExplorerLagGateStatus } from "../indexer/explorerLagGate";
+import type { ReplayStatusMetrics } from "../monitoring/types";
 import type { AppConfig } from "../types";
 import { GapReplayer, MAX_CHUNK_ATTEMPTS } from "./GapReplayer";
 
@@ -59,17 +61,41 @@ function gapStore(initial: IngestGap[]) {
       count: async () => rows.length,
       summary: async () => {
         const pending = rows.filter((r) => r.status === "pending");
+        const parked = rows.filter((r) => r.status === "parked");
+        const blocks = (rs: Row[]) => rs.reduce((a, r) => a + (r.toBlock - r.fromBlock + 1), 0);
         return {
           pending: pending.length,
-          parked: rows.length - pending.length,
-          pendingBlocks: pending.reduce((a, r) => a + (r.toBlock - r.fromBlock + 1), 0),
-          oldestPendingFrom: pending.length
-            ? Math.min(...pending.map((r) => r.fromBlock))
-            : null,
+          parked: parked.length,
+          pendingBlocks: blocks(pending),
+          parkedBlocks: blocks(parked),
+          oldestPendingFrom: pending.length ? Math.min(...pending.map((r) => r.fromBlock)) : null,
+          newestPendingTo: pending.length ? Math.max(...pending.map((r) => r.toBlock)) : null,
+          drainableBlocks: blocks(pending),
+          blockedBlocks: 0,
         };
       },
     },
   };
+}
+
+/** Tracker fake keeping the last update per task id. */
+function trackerFake() {
+  const updates = new Map<string, BackfillUpdate>();
+  const completed = new Map<string, string | undefined>();
+  const tracker: IBackfillTracker = {
+    update: (id, update) => {
+      updates.set(id, update);
+    },
+    start: () => {},
+    complete: (id, detail) => {
+      completed.set(id, detail);
+    },
+    skip: () => {},
+    fail: () => {},
+    markComplete: () => {},
+    snapshot: () => [],
+  };
+  return { tracker, updates, completed };
 }
 
 function harness(opts: {
@@ -90,6 +116,15 @@ function harness(opts: {
    * ONLY when isRunning() went false mid-wait.
    */
   explorerAllows?: boolean[];
+  /** status() the explorer gate stub reports (absent = stub has no status()). */
+  explorerStatus?: ExplorerLagGateStatus;
+  tracker?: IBackfillTracker;
+  /** Called at the top of every ingestRange (before any scripted failure). */
+  onIngest?: (from: number, to: number) => void;
+  /** Called on every head read the DEX gate makes. */
+  onHead?: (call: number) => void;
+  /** Error message thrown by failAlways chunks. */
+  failMessage?: string;
 }) {
   const store = gapStore(opts.gaps);
   const ranges: Array<[number, number]> = [];
@@ -97,14 +132,16 @@ function harness(opts: {
   const attemptsByFrom = new Map<number, number>();
   let headCalls = 0;
   let explorerGateCalls = 0;
+  let clock = 1_790_000_000_000;
 
-  const replayer = new GapReplayer(
+  const replayer: GapReplayer = new GapReplayer(
     store.repo,
     {
       ingestRange: async (from: number, to: number) => {
+        opts.onIngest?.(from, to);
         const attempt = (attemptsByFrom.get(from) ?? 0) + 1;
         attemptsByFrom.set(from, attempt);
-        if (opts.failAlways?.has(from)) throw new Error("node cannot serve this range");
+        if (opts.failAlways?.has(from)) throw new Error(opts.failMessage ?? "node cannot serve this range");
         if (opts.failTimes && attempt <= (opts.failTimes.get(from) ?? 0)) {
           throw new Error("getLogs blew up");
         }
@@ -118,6 +155,7 @@ function harness(opts: {
     {
       getBlockNumber: async () => {
         headCalls++;
+        opts.onHead?.(headCalls);
         const lagged =
           opts.lagClearsAfter !== undefined && headCalls > opts.lagClearsAfter ? 0 : (opts.lag ?? 0);
         return 1_000 + lagged;
@@ -126,7 +164,7 @@ function harness(opts: {
     { getNumber: (key: string) => (key === META_DEX_LAST_BLOCK ? 1_000 : undefined) } as never,
     { indexer: { logChunkSize: CHUNK * 8, gapReplayChunkSize: CHUNK, pollIntervalMs: 5 } } as AppConfig,
     { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) } as never,
-    undefined,
+    opts.tracker,
     opts.explorerAllows === undefined
       ? undefined
       : {
@@ -137,18 +175,27 @@ function harness(opts: {
             if (!allow) await replayer.stop();
             return allow;
           },
+          ...(opts.explorerStatus ? { status: () => opts.explorerStatus! } : {}),
         },
+    () => clock,
   );
 
   return {
     store,
     ranges,
     attemptsByFrom,
+    replayer,
     get headCalls() {
       return headCalls;
     },
     get explorerGateCalls() {
       return explorerGateCalls;
+    },
+    tick: (ms: number) => {
+      clock += ms;
+    },
+    get now() {
+      return clock;
     },
     run: () => replayer.runOnce(),
   };
@@ -342,5 +389,196 @@ describe("GapReplayer", () => {
     expect(h.store.parks).toEqual([]);
     expect(h.ranges).toEqual([[1_000, 1_049]]);
     expect(h.store.rows).toEqual([]);
+  });
+});
+
+describe("GapReplayer gap-backlog task", () => {
+  it("publishes no progress fraction and no session baseline (the ledger owns rate and ETA)", async () => {
+    // 2026-09-30: a per-process baseline showed 0.06% and a 29-day ETA thirty
+    // minutes after a deploy — both artefacts of when the process booted.
+    const t = trackerFake();
+    let seen: BackfillUpdate | undefined;
+    const h = harness({
+      gaps: [gap(1_000, 1_349)],
+      tracker: t.tracker,
+      onIngest: () => {
+        seen ??= t.updates.get("gap-backlog");
+      },
+    });
+    await h.run();
+    expect(seen).toEqual({
+      status: "running",
+      progressPercent: null,
+      current: null,
+      total: null,
+      detail: "1 ranges · 350 blocks owed",
+    });
+    // Drained: the task completes as before.
+    expect(t.completed.get("gap-backlog")).toBe("backlog clear");
+  });
+});
+
+describe("GapReplayer.status()", () => {
+  beforeEach(() => {
+    resetLiveLagGateForTests();
+  });
+
+  it("starts empty, with the gate thresholds attached", () => {
+    const h = harness({ gaps: [] });
+    const s = h.replayer.status();
+    expect(s).toEqual<ReplayStatusMetrics>({
+      startedAt: h.now,
+      activeRange: null,
+      chunkFrom: null,
+      chunkSize: CHUNK,
+      lastChunkAt: null,
+      chunksPerMin: 0,
+      gate: {
+        dex: "pass",
+        dexLag: null,
+        dexYield: 500,
+        dexResume: 350,
+        explorer: null,
+        explorerLag: null,
+        explorerYield: 2_000,
+        explorerResume: 500,
+        waitingOn: null,
+        waitingSince: null,
+        at: null,
+      },
+      lastParkAt: null,
+      lastParkReason: null,
+      backlog: null,
+    });
+  });
+
+  it("is safe to hand over unbound as a thunk", () => {
+    const h = harness({ gaps: [] });
+    const thunk = h.replayer.status;
+    expect(thunk().chunkSize).toBe(CHUNK);
+  });
+
+  it("shows the range and chunk in hand while ingesting, re-keyed as the row advances", async () => {
+    const seen: Array<Pick<ReplayStatusMetrics, "activeRange" | "chunkFrom">> = [];
+    const h = harness({
+      gaps: [gap(1_000, 1_249)],
+      onIngest: () => {
+        const s = h.replayer.status();
+        seen.push({ activeRange: s.activeRange, chunkFrom: s.chunkFrom });
+      },
+    });
+    await h.run();
+    expect(seen).toEqual([
+      { activeRange: { from: 1_000, to: 1_249 }, chunkFrom: 1_000 },
+      { activeRange: { from: 1_100, to: 1_249 }, chunkFrom: 1_100 },
+      { activeRange: { from: 1_200, to: 1_249 }, chunkFrom: 1_200 },
+    ]);
+    // Drained: nothing in hand any more.
+    const after = h.replayer.status();
+    expect(after.activeRange).toBeNull();
+    expect(after.chunkFrom).toBeNull();
+  });
+
+  it("stamps chunk commits and measures chunks/min over a 5-minute window", async () => {
+    const h = harness({ gaps: [gap(1_000, 1_349)] });
+    await h.run();
+    let s = h.replayer.status();
+    expect(s.lastChunkAt).toBe(h.now);
+    expect(s.chunksPerMin).toBeCloseTo(4 / 5, 10);
+
+    // Five quiet minutes later the cadence reads zero; the last stamp stays.
+    const committedAt = h.now;
+    h.tick(5 * 60_000 + 1);
+    s = h.replayer.status();
+    expect(s.chunksPerMin).toBe(0);
+    expect(s.lastChunkAt).toBe(committedAt);
+  });
+
+  it("does not stamp a chunk that failed", async () => {
+    const h = harness({
+      gaps: [gap(1_000, 1_099)],
+      failAlways: new Set([1_000]),
+    });
+    await h.run();
+    expect(h.replayer.status().lastChunkAt).toBeNull();
+  });
+
+  it("reports the DEX gate holding the replayer, with the lag that set the hold", async () => {
+    let held: ReplayStatusMetrics | undefined;
+    const h = harness({
+      gaps: [gap(1_000, 1_049)],
+      lag: 900,
+      lagClearsAfter: 3,
+      onHead: (call) => {
+        // Second poll inside the gate: the first already set the sticky hold.
+        if (call === 2) held = h.replayer.status();
+      },
+    });
+    await h.run();
+    expect(held?.gate).toMatchObject({ dex: "hold", dexLag: 900, waitingOn: "dex" });
+    expect(held?.gate.waitingSince).toBe(h.now);
+    // Released and drained: no longer waiting, gate passes.
+    const after = h.replayer.status();
+    expect(after.gate).toMatchObject({ dex: "pass", dexLag: 0, waitingOn: null, waitingSince: null });
+    expect(after.gate.at).not.toBeNull();
+  });
+
+  it("reads the explorer gate's own status: hold, stood-down and pass", () => {
+    const cases: Array<[ExplorerLagGateStatus, ReplayStatusMetrics["gate"]["explorer"]]> = [
+      [{ suppressed: true, lag: 5_124, cachedAt: 1, frozen: false }, "hold"],
+      // Frozen wins over a stale sticky flag: the gate passes everything then.
+      [{ suppressed: true, lag: null, cachedAt: 1, frozen: true }, "stood-down"],
+      [{ suppressed: false, lag: 120, cachedAt: 1, frozen: false }, "pass"],
+    ];
+    for (const [status, expected] of cases) {
+      const h = harness({ gaps: [], explorerAllows: [], explorerStatus: status });
+      const g = h.replayer.status().gate;
+      expect(g.explorer).toBe(expected);
+      expect(g.explorerLag).toBe(status.lag);
+    }
+  });
+
+  it("falls back to 'is the replayer inside the explorer gate' when the gate has no status()", async () => {
+    let inside: ReplayStatusMetrics["gate"] | undefined;
+    const h = harness({
+      gaps: [gap(1_000, 1_049)],
+      explorerAllows: [],
+      onIngest: () => {
+        inside = h.replayer.status().gate;
+      },
+    });
+    await h.run();
+    // Past the gate (ingesting) it reads pass.
+    expect(inside?.explorer).toBe("pass");
+    expect(inside?.waitingOn).toBeNull();
+  });
+
+  it("records a park with its time and (bounded) reason", async () => {
+    const long = "eth_getLogs failed: " + "x".repeat(1_000);
+    const h = harness({
+      gaps: [gap(1_000, 1_099)],
+      failAlways: new Set([1_000]),
+      failMessage: long,
+    });
+    await h.run();
+    const s = h.replayer.status();
+    expect(s.lastParkAt).toBe(h.now);
+    expect(s.lastParkReason).toBe(long.slice(0, 300));
+    expect(s.activeRange).toBeNull();
+  });
+
+  it("keeps the backlog picture it reported to the tracker", async () => {
+    const t = trackerFake();
+    const seen: Array<ReplayStatusMetrics["backlog"]> = [];
+    const h = harness({
+      gaps: [gap(1_000, 1_049), gap(5_000, 5_009)],
+      tracker: t.tracker,
+      onIngest: () => {
+        seen.push(h.replayer.status().backlog);
+      },
+    });
+    await h.run();
+    expect(seen[0]).toEqual({ pendingRanges: 2, pendingBlocks: 60, parkedRanges: 0, at: h.now });
+    expect(h.replayer.status().backlog).toMatchObject({ pendingRanges: 0, pendingBlocks: 0 });
   });
 });

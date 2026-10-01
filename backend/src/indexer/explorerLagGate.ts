@@ -39,7 +39,19 @@ export const EXPLORER_LAG_PROBE_TTL_MS = 15_000;
  */
 export const EXPLORER_WATERMARK_FROZEN_MS = 10 * 60_000;
 
-/** What GapReplayer depends on — one method, so tests stub it in a line. */
+/** The gate's last picture, for the ops snapshot. */
+export interface ExplorerLagGateStatus {
+  /** Sticky hold flag. Meaningless while `frozen` (the gate passes everything then). */
+  suppressed: boolean;
+  /** Last measured explorer lag; null = not gating (no watermark, frozen, or no picture). */
+  lag: number | null;
+  /** When the probe picture was taken (unix ms), null before the first probe. */
+  cachedAt: number | null;
+  /** True while the fail-open valve has the gate stood down (explorer watermark not moving). */
+  frozen: boolean;
+}
+
+/** What GapReplayer depends on — one method (plus an optional reader), so tests stub it in a line. */
 export interface IExplorerLagGate {
   waitWhileBehind(
     isRunning: () => boolean,
@@ -47,6 +59,7 @@ export interface IExplorerLagGate {
     sleepMs: number,
     label: string,
   ): Promise<boolean>;
+  status?(): ExplorerLagGateStatus;
 }
 
 export class ExplorerLagGate implements IExplorerLagGate {
@@ -64,6 +77,16 @@ export class ExplorerLagGate implements IExplorerLagGate {
     /** Injectable clock for the cache/freeze tests. */
     private readonly now: () => number = Date.now,
   ) {}
+
+  /** In-memory read of the gate's last decision inputs; never probes. */
+  public status(): ExplorerLagGateStatus {
+    return {
+      suppressed: this.suppressed,
+      lag: this.cache?.lag ?? null,
+      cachedAt: this.cache?.at ?? null,
+      frozen: this.frozenAnnounced,
+    };
+  }
 
   /**
    * Explorer live lag in blocks, cached for {@link EXPLORER_LAG_PROBE_TTL_MS}.

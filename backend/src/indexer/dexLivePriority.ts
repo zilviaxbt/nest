@@ -59,10 +59,29 @@ export async function dexLiveLagBlocks(
  * cannot wake the jobs; only genuinely reaching the tip can.
  */
 let liveLagSuppressed = false;
+/** Last lag a gate call measured, and when (the flag is only as fresh as this). */
+let lastGateLag: number | null = null;
+let lastGateAt: number | null = null;
+
+/** The sticky gate as the last gate call left it, for the ops snapshot. */
+export interface DexLiveLagGateStatus {
+  suppressed: boolean;
+  /** Lag the last gate call measured; null before any call or when no watermark exists. */
+  lastLag: number | null;
+  /** When that measurement was taken (unix ms), null before any call. */
+  at: number | null;
+}
+
+/** Read-only view of the process-global gate; costs nothing (no RPC, no DB). */
+export function dexLiveLagGateStatus(): DexLiveLagGateStatus {
+  return { suppressed: liveLagSuppressed, lastLag: lastGateLag, at: lastGateAt };
+}
 
 /** Test hook: clear the sticky suppression between cases. */
 export function resetLiveLagGateForTests(): void {
   liveLagSuppressed = false;
+  lastGateLag = null;
+  lastGateAt = null;
 }
 
 export async function waitWhileDexLiveLagHigh(
@@ -76,6 +95,8 @@ export async function waitWhileDexLiveLagHigh(
   let announced = false;
   while (isRunning()) {
     const lag = await dexLiveLagBlocks(client, meta);
+    lastGateLag = lag;
+    lastGateAt = Date.now();
     if (lag === null) return true; // no watermark yet — nothing to protect
     if (lag > DEX_LIVE_LAG_YIELD_BLOCKS) liveLagSuppressed = true;
     else if (lag <= DEX_LIVE_LAG_RESUME_BLOCKS) liveLagSuppressed = false;

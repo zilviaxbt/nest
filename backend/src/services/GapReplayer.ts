@@ -7,8 +7,18 @@ import type {
   IMetaRepository,
   IngestGap,
 } from "../interfaces";
-import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
-import type { IExplorerLagGate } from "../indexer/explorerLagGate";
+import {
+  DEX_LIVE_LAG_RESUME_BLOCKS,
+  DEX_LIVE_LAG_YIELD_BLOCKS,
+  dexLiveLagGateStatus,
+  waitWhileDexLiveLagHigh,
+} from "../indexer/dexLivePriority";
+import {
+  EXPLORER_LAG_RESUME_BLOCKS,
+  EXPLORER_LAG_YIELD_BLOCKS,
+  type IExplorerLagGate,
+} from "../indexer/explorerLagGate";
+import type { ReplayGateMetrics, ReplayStatusMetrics } from "../monitoring/types";
 import type { AppConfig } from "../types";
 
 /**
@@ -32,6 +42,133 @@ const IDLE_POLL_MS = 60_000;
  * every gap behind it silently stops replaying. Exported for the parking test.
  */
 export const MAX_CHUNK_ATTEMPTS = 10;
+
+/** Window over which ReplayStatus.chunksPerMin is measured. */
+const CHUNK_RATE_WINDOW_MS = 5 * 60_000;
+/** Longest stretch a park reason may run in the status (error strings can be huge). */
+const PARK_REASON_MAX_CHARS = 300;
+
+/**
+ * In-memory picture of what the replayer is doing, for the ops snapshot: the
+ * range and chunk in hand, chunk cadence, which gate (if any) it is blocked
+ * in, and the last park. Pure bookkeeping — no I/O, no timers.
+ */
+export class ReplayStatus {
+  private readonly startedAt: number;
+  private activeRange: { from: number; to: number } | null = null;
+  private chunkFrom: number | null = null;
+  private lastChunkAt: number | null = null;
+  private chunkTimes: number[] = [];
+  private waitingOn: "dex" | "explorer" | null = null;
+  private waitingSince: number | null = null;
+  private lastGateAt: number | null = null;
+  private lastParkAt: number | null = null;
+  private lastParkReason: string | null = null;
+  private backlog: ReplayStatusMetrics["backlog"] = null;
+
+  constructor(
+    private readonly chunkSize: number,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.startedAt = now();
+  }
+
+  public rangeStarted(from: number, to: number): void {
+    this.activeRange = { from, to };
+  }
+
+  /** The row's lower bound moved (advance() re-keyed it). */
+  public rangeAdvanced(from: number): void {
+    if (this.activeRange) this.activeRange = { from, to: this.activeRange.to };
+  }
+
+  public rangeEnded(): void {
+    this.activeRange = null;
+    this.chunkFrom = null;
+  }
+
+  public gateEntered(gate: "dex" | "explorer"): void {
+    this.waitingOn = gate;
+    this.waitingSince = this.now();
+  }
+
+  public gateLeft(): void {
+    this.waitingOn = null;
+    this.waitingSince = null;
+    this.lastGateAt = this.now();
+  }
+
+  public chunkStarted(from: number): void {
+    this.chunkFrom = from;
+  }
+
+  public chunkCommitted(): void {
+    const at = this.now();
+    this.lastChunkAt = at;
+    this.chunkTimes.push(at);
+    this.pruneChunkTimes(at);
+  }
+
+  public parked(reason: string): void {
+    this.lastParkAt = this.now();
+    this.lastParkReason = reason.slice(0, PARK_REASON_MAX_CHARS);
+  }
+
+  public backlogReported(pendingRanges: number, pendingBlocks: number, parkedRanges: number): void {
+    this.backlog = { pendingRanges, pendingBlocks, parkedRanges, at: this.now() };
+  }
+
+  /**
+   * Snapshot, with the gate verdicts read LIVE from the gates themselves: a
+   * hold happens inside the gate's own wait loop, which this class only sees
+   * as "entered, not yet left".
+   */
+  public snapshot(explorerGate: IExplorerLagGate | undefined): ReplayStatusMetrics {
+    const now = this.now();
+    this.pruneChunkTimes(now);
+    const dex = dexLiveLagGateStatus();
+    const ex = explorerGate?.status?.() ?? null;
+    let explorer: ReplayGateMetrics["explorer"];
+    if (!explorerGate) explorer = null;
+    else if (!ex) explorer = this.waitingOn === "explorer" ? "hold" : "pass";
+    else if (ex.frozen) explorer = "stood-down";
+    else explorer = ex.suppressed ? "hold" : "pass";
+    const observed = [this.lastGateAt, this.waitingSince, dex.at, ex?.cachedAt ?? null].filter(
+      (v): v is number => v !== null,
+    );
+    return {
+      startedAt: this.startedAt,
+      activeRange: this.activeRange ? { ...this.activeRange } : null,
+      chunkFrom: this.chunkFrom,
+      chunkSize: this.chunkSize,
+      lastChunkAt: this.lastChunkAt,
+      chunksPerMin: this.chunkTimes.length / (CHUNK_RATE_WINDOW_MS / 60_000),
+      gate: {
+        dex: dex.suppressed ? "hold" : "pass",
+        dexLag: dex.lastLag,
+        dexYield: DEX_LIVE_LAG_YIELD_BLOCKS,
+        dexResume: DEX_LIVE_LAG_RESUME_BLOCKS,
+        explorer,
+        explorerLag: ex?.lag ?? null,
+        explorerYield: EXPLORER_LAG_YIELD_BLOCKS,
+        explorerResume: EXPLORER_LAG_RESUME_BLOCKS,
+        waitingOn: this.waitingOn,
+        waitingSince: this.waitingSince,
+        at: observed.length > 0 ? Math.max(...observed) : null,
+      },
+      lastParkAt: this.lastParkAt,
+      lastParkReason: this.lastParkReason,
+      backlog: this.backlog ? { ...this.backlog } : null,
+    };
+  }
+
+  private pruneChunkTimes(now: number): void {
+    const cutoff = now - CHUNK_RATE_WINDOW_MS;
+    let drop = 0;
+    while (drop < this.chunkTimes.length && this.chunkTimes[drop] <= cutoff) drop++;
+    if (drop > 0) this.chunkTimes = this.chunkTimes.slice(drop);
+  }
+}
 
 /**
  * Replays the block ranges the live tail skipped over, making skip-ahead
@@ -64,15 +201,7 @@ export class GapReplayer implements ILifecycle {
    */
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
-
-  /**
-   * Session-relative drain baseline: the largest pending-blocks figure this
-   * process has seen. Progress % is measured against it, so the bar shows
-   * "how much of what I found have I cleared" and re-anchors upward when new
-   * gaps are minted (or a parked batch is released) mid-drain. The tracker
-   * derives its own ETA from how current/total move over time.
-   */
-  private baselineBlocks = 0;
+  private readonly replay: ReplayStatus;
 
   constructor(
     private readonly gaps: IIngestGapRepository,
@@ -88,9 +217,15 @@ export class GapReplayer implements ILifecycle {
      * production always wires it (Application.ts).
      */
     private readonly explorerGate?: IExplorerLagGate,
+    /** Injectable clock for the status tests. */
+    now: () => number = Date.now,
   ) {
     this.logger = logger.child("gap-replay");
+    this.replay = new ReplayStatus(Math.max(1, config.indexer.gapReplayChunkSize), now);
   }
+
+  /** What the replayer is doing right now. An arrow so it can be handed over as a thunk. */
+  public readonly status = (): ReplayStatusMetrics => this.replay.snapshot(this.explorerGate);
 
   public async start(): Promise<void> {
     this.running = true;
@@ -134,7 +269,11 @@ export class GapReplayer implements ILifecycle {
       await this.reportBacklog();
       const gap = (await this.gaps.list())[0];
       if (!gap) return;
-      await this.drain(gap);
+      try {
+        await this.drain(gap);
+      } finally {
+        this.replay.rangeEnded();
+      }
     }
   }
 
@@ -147,23 +286,23 @@ export class GapReplayer implements ILifecycle {
     if (!this.tracker) return;
     try {
       const s = await this.gaps.summary();
-      if (s.pendingBlocks > this.baselineBlocks) this.baselineBlocks = s.pendingBlocks;
+      this.replay.backlogReported(s.pending, s.pendingBlocks, s.parked);
 
       const parkedNote = s.parked > 0 ? ` · ${s.parked.toLocaleString("en-US")} parked` : "";
       if (s.pending === 0) {
-        this.baselineBlocks = 0;
         this.tracker.complete("gap-backlog", `backlog clear${parkedNote}`);
         return;
       }
 
+      // progressPercent/current/total stay null: anything measured in this
+      // process resets on restart (and the tracker would extrapolate an ETA
+      // from it). Rate and ETA belong to the ledger's pending-blocks slope over
+      // metrics history.
       this.tracker.update("gap-backlog", {
         status: "running",
-        progressPercent:
-          this.baselineBlocks > 0
-            ? Math.max(0, Math.min(100, (1 - s.pendingBlocks / this.baselineBlocks) * 100))
-            : null,
-        current: this.baselineBlocks - s.pendingBlocks,
-        total: this.baselineBlocks,
+        progressPercent: null,
+        current: null,
+        total: null,
         detail:
           `${s.pending.toLocaleString("en-US")} ranges · ` +
           `${s.pendingBlocks.toLocaleString("en-US")} blocks owed${parkedNote}`,
@@ -195,6 +334,7 @@ export class GapReplayer implements ILifecycle {
     let rowFrom = gap.fromBlock;
     let attempts = 0;
     let chunksSinceReport = 0;
+    this.replay.rangeStarted(gap.fromBlock, gap.toBlock);
     while (this.running && from <= gap.toBlock) {
       // Cross-pipeline gate FIRST (2026-08-31): replay writes land on the same
       // saturated disk the explorer's catch-up needs, and they starved it.
@@ -203,28 +343,41 @@ export class GapReplayer implements ILifecycle {
       // ingests. The gate caches its probe (15s), so per-chunk cost is
       // usually zero.
       if (this.explorerGate) {
-        const explorerOk = await this.explorerGate.waitWhileBehind(
-          () => this.running,
-          this.logger,
-          this.config.indexer.pollIntervalMs,
-          "Gap replay",
-        );
+        this.replay.gateEntered("explorer");
+        let explorerOk: boolean;
+        try {
+          explorerOk = await this.explorerGate.waitWhileBehind(
+            () => this.running,
+            this.logger,
+            this.config.indexer.pollIntervalMs,
+            "Gap replay",
+          );
+        } finally {
+          this.replay.gateLeft();
+        }
         if (!explorerOk) return;
       }
       // Once per CHUNK, not once per block: the gate calls getBlockNumber(), so
       // a finer check would spend an RPC round trip asking permission for every
       // round trip of actual work (the FeeTierBackfiller lesson).
-      const ok = await waitWhileDexLiveLagHigh(
-        () => this.running,
-        this.client,
-        this.meta,
-        this.logger,
-        this.config.indexer.pollIntervalMs,
-        "Gap replay",
-      );
+      this.replay.gateEntered("dex");
+      let ok: boolean;
+      try {
+        ok = await waitWhileDexLiveLagHigh(
+          () => this.running,
+          this.client,
+          this.meta,
+          this.logger,
+          this.config.indexer.pollIntervalMs,
+          "Gap replay",
+        );
+      } finally {
+        this.replay.gateLeft();
+      }
       if (!ok) return;
 
       const to = Math.min(gap.toBlock, from + chunk - 1);
+      this.replay.chunkStarted(from);
       try {
         await this.ingester.ingestRange(from, to);
       } catch (err) {
@@ -234,13 +387,15 @@ export class GapReplayer implements ILifecycle {
           // deleting would be the silent loss this ledger exists to prevent).
           // Loud on purpose: parked means "an operator must look at this".
           await this.gaps.park(rowFrom, gap.toBlock);
+          const error = err instanceof Error ? err.message : String(err);
+          this.replay.parked(error);
           this.logger.error("Gap PARKED after repeated chunk failures — needs operator attention", {
             gapFrom: gap.fromBlock,
             gapTo: gap.toBlock,
             failedChunkFrom: from,
             failedChunkTo: to,
             attempts,
-            error: err instanceof Error ? err.message : String(err),
+            error,
           });
           return;
         }
@@ -254,6 +409,7 @@ export class GapReplayer implements ILifecycle {
         continue; // retry the same chunk — progress below only moves on success
       }
       attempts = 0;
+      this.replay.chunkCommitted();
 
       if (to >= gap.toBlock) {
         // Fully drained — restarts owe nothing for this range.
@@ -262,6 +418,7 @@ export class GapReplayer implements ILifecycle {
       } else {
         await this.gaps.advance(rowFrom, gap.toBlock, to + 1);
         rowFrom = to + 1;
+        this.replay.rangeAdvanced(rowFrom);
       }
       from = to + 1;
       // Keep the dashboard bar moving through LONG ranges (an un-parked

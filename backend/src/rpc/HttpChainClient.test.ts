@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { IMetrics } from "../interfaces";
 import { NoopLogger } from "../test/kit";
-import { HttpChainClient, type HttpChainClientOptions } from "./HttpChainClient";
+import { HttpChainClient, parseSyncStatus, type HttpChainClientOptions } from "./HttpChainClient";
 
 /** The slice of ethers' JsonRpcProvider these tests exercise. */
 interface FakeProvider {
@@ -394,5 +394,182 @@ describe("HttpChainClient failure metrics classification", () => {
     expect(await client.call("0xdead", "0x01")).toBe("0x01");
     expect(seen.rpc).toEqual([{ op: "call", ok: true }]);
     expect(seen.reverts).toEqual([]);
+  });
+});
+
+describe("HttpChainClient.getSyncStatus (eth_syncing)", () => {
+  // The live node's answer at 2026-09-30 23:11:57Z, re-executing after the
+  // 09-25 execution halt.
+  const NITRO_SYNCING = {
+    blockNum: 71_981_746,
+    consensusMaxMessageCount: 76_900_015,
+    executionSyncTarget: 76_900_006,
+    messageOfLastBlock: 71_981_746,
+  };
+
+  it("asks the endpoint with eth_syncing and no params", async () => {
+    const seen: Array<{ method: string; params: unknown[] }> = [];
+    const client = makeClient({
+      send: async (method, params) => {
+        seen.push({ method, params });
+        return NITRO_SYNCING;
+      },
+    });
+    expect(await client.getSyncStatus()).toEqual(NITRO_SYNCING);
+    expect(seen).toEqual([{ method: "eth_syncing", params: [] }]);
+  });
+
+  it("decodes hex quantities the way a JSON-RPC server may encode them", async () => {
+    const client = makeClient({
+      send: async () => ({
+        blockNum: "0x44a5ab2",
+        consensusMaxMessageCount: "0x4956a0f",
+        executionSyncTarget: "0x4956a06",
+        messageOfLastBlock: "0x44a5ab2",
+      }),
+    });
+    expect(await client.getSyncStatus()).toEqual({
+      blockNum: 71_981_746,
+      consensusMaxMessageCount: 76_900_879,
+      executionSyncTarget: 76_900_870,
+      messageOfLastBlock: 71_981_746,
+    });
+  });
+
+  it("passes false through as false (the node reports itself synced)", async () => {
+    const client = makeClient({ send: async () => false });
+    expect(await client.getSyncStatus()).toBe(false);
+  });
+
+  it("returns null for anything that is not false or a full Nitro object", async () => {
+    const garbage: unknown[] = [
+      null,
+      undefined,
+      true,
+      0,
+      "false",
+      [],
+      {},
+      // geth's shape: syncing, but none of the Nitro fields.
+      { startingBlock: "0x0", currentBlock: "0x10", highestBlock: "0x20" },
+      // One field missing.
+      { blockNum: 1, consensusMaxMessageCount: 2, executionSyncTarget: 2 },
+      // Unparseable / negative / fractional / unsafe values.
+      { ...NITRO_SYNCING, blockNum: "seventy" },
+      { ...NITRO_SYNCING, blockNum: -1 },
+      { ...NITRO_SYNCING, blockNum: 1.5 },
+      { ...NITRO_SYNCING, executionSyncTarget: Number.MAX_SAFE_INTEGER + 2 },
+      { ...NITRO_SYNCING, messageOfLastBlock: null },
+    ];
+    for (const raw of garbage) {
+      const client = makeClient({ send: async () => raw });
+      expect(await client.getSyncStatus(), JSON.stringify(raw ?? "undefined")).toBeNull();
+    }
+  });
+
+  it("never throws: a transport failure resolves to null", async () => {
+    const client = makeClient({
+      send: async () => {
+        throw new Error("socket hang up");
+      },
+    });
+    await expect(client.getSyncStatus()).resolves.toBeNull();
+  });
+
+  it("makes one attempt per call — no retry loop behind a sample", async () => {
+    let calls = 0;
+    const client = makeClient(
+      {
+        send: async () => {
+          calls++;
+          throw new Error("read ECONNRESET");
+        },
+      },
+      { maxRetries: 8 },
+    );
+    expect(await client.getSyncStatus()).toBeNull();
+    expect(calls).toBe(1);
+  });
+
+  it("stops asking an endpoint that does not support the method", async () => {
+    let calls = 0;
+    const client = makeClient({
+      send: async () => {
+        calls++;
+        throw Object.assign(new Error("the method eth_syncing does not exist/is not available"), {
+          code: -32601,
+        });
+      },
+    });
+    expect(await client.getSyncStatus()).toBeNull();
+    expect(await client.getSyncStatus()).toBeNull();
+    expect(calls).toBe(1);
+  });
+
+  it("keeps asking after a transient failure (only method-not-found is remembered)", async () => {
+    let calls = 0;
+    const client = makeClient({
+      send: async () => {
+        calls++;
+        if (calls === 1) throw new Error("socket hang up");
+        return false;
+      },
+    });
+    expect(await client.getSyncStatus()).toBeNull();
+    expect(await client.getSyncStatus()).toBe(false);
+    expect(calls).toBe(2);
+  });
+
+  it("records the call on the metrics sink under its own op label", async () => {
+    const seen: Array<{ op: string; ok: boolean }> = [];
+    const metrics: IMetrics = {
+      recordRpc: (op, ok) => {
+        seen.push({ op, ok });
+      },
+      recordRpcRateLimit: () => {},
+      recordApiRequest: () => {},
+    };
+    const ok = makeClient({ send: async () => false }, {}, metrics);
+    await ok.getSyncStatus();
+    const bad = makeClient(
+      {
+        send: async () => {
+          throw new Error("boom");
+        },
+      },
+      {},
+      metrics,
+    );
+    await bad.getSyncStatus();
+    expect(seen).toEqual([
+      { op: "getSyncStatus", ok: true },
+      { op: "getSyncStatus", ok: false },
+    ]);
+  });
+});
+
+describe("parseSyncStatus", () => {
+  it("accepts decimal strings as well as numbers and hex", () => {
+    expect(
+      parseSyncStatus({
+        blockNum: "100",
+        consensusMaxMessageCount: 209,
+        executionSyncTarget: "0xc8",
+        messageOfLastBlock: "100",
+      }),
+    ).toEqual({ blockNum: 100, consensusMaxMessageCount: 209, executionSyncTarget: 200, messageOfLastBlock: 100 });
+  });
+
+  it("ignores extra Nitro fields it does not model", () => {
+    expect(
+      parseSyncStatus({
+        blockNum: 5,
+        consensusMaxMessageCount: 9,
+        executionSyncTarget: 8,
+        messageOfLastBlock: 6,
+        batchSeen: 123,
+        broadcasterQueuedMessagesPos: 0,
+      }),
+    ).toEqual({ blockNum: 5, consensusMaxMessageCount: 9, executionSyncTarget: 8, messageOfLastBlock: 6 });
   });
 });

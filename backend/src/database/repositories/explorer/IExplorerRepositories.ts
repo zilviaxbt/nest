@@ -656,8 +656,17 @@ export interface IExplorerGapRepository {
   advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void>;
   /** Drop a fully healed range. */
   remove(fromBlock: number, toBlock: number): Promise<void>;
-  /** Owed ranges and the total blocks they cover — ops surface. */
-  summary(): Promise<{ ranges: number; blocks: number }>;
+  /** Owed ranges, the total blocks they cover and their span — ops surface. */
+  summary(): Promise<ExplorerGapSummary>;
+}
+
+export interface ExplorerGapSummary {
+  ranges: number;
+  blocks: number;
+  /** Lowest owed block, or null when nothing is owed. */
+  oldestFrom: number | null;
+  /** Highest owed block, or null when nothing is owed. */
+  newestTo: number | null;
 }
 
 export interface IExplorerRepositories {

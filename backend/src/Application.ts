@@ -41,6 +41,7 @@ import {
   registerDefaultAbis,
 } from "./indexer";
 import { ExplorerLagGate } from "./indexer/explorerLagGate";
+import { dexLiveLagGateStatus } from "./indexer/dexLivePriority";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
 import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
@@ -539,6 +540,7 @@ export class Application {
     // the explorer watermark without constructing any explorer indexer; the
     // gate's frozen-watermark valve keeps a missing/parked explorer from
     // stalling replay forever.
+    const explorerLagGate = new ExplorerLagGate(this.client, explorerRepos.meta);
     const gapReplayer = new GapReplayer(
       this.repositories.ingestGaps,
       this.poller,
@@ -547,7 +549,7 @@ export class Application {
       config,
       this.logger,
       backfillTracker,
-      new ExplorerLagGate(this.client, explorerRepos.meta),
+      explorerLagGate,
     );
 
     // 8. Read API for the frontend.
@@ -751,6 +753,13 @@ export class Application {
       config,
       this.logger,
       config.explorer.enabled ? explorerRepos : null,
+      // The node probe must be the PRIMARY client, never the failover wrapper.
+      {
+        nodeProbe: primaryClient,
+        replayStatus: gapReplayer.status,
+        dexGateStatus: dexLiveLagGateStatus,
+        explorerGateStatus: () => explorerLagGate.status(),
+      },
     );
     this.metricsHistory = new MetricsHistory(this.database, metricsService, config.monitor, this.logger);
     // Ops-critical owner pages: reads the snapshot MetricsHistory and the

@@ -913,6 +913,72 @@ describe("PgIngestGapRepository", () => {
     expect(statements[0].params).toEqual([100, 200]);
     expect(statements[1].text).toContain("WHERE status='pending'");
   });
+
+  it("summary is one aggregate that splits pending blocks at the bound with LEAST/GREATEST", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.ingestGaps.summary(71_981_746);
+
+    expect(statements).toHaveLength(1);
+    const sql = statements[0].text.replace(/\s+/g, " ");
+    expect(sql).toContain("FROM ingest_gaps");
+    // A range straddling the node's head is split at it, not counted whole.
+    expect(sql).toContain(
+      "SUM(LEAST(to_block, $1::bigint) - from_block + 1) FILTER (WHERE status='pending' AND from_block <= $1::bigint)",
+    );
+    expect(sql).toContain(
+      "SUM(to_block - GREATEST(from_block, $1::bigint + 1) + 1) FILTER (WHERE status='pending' AND to_block > $1::bigint)",
+    );
+    expect(sql).toContain("SUM(to_block - from_block + 1) FILTER (WHERE status='parked')");
+    expect(sql).toContain("MAX(to_block) FILTER (WHERE status='pending')");
+    expect(statements[0].params).toEqual([71_981_746]);
+  });
+
+  it("summary without a bound passes MAX_SAFE_INTEGER so every pending block is drainable and $1 + 1 cannot overflow", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.ingestGaps.summary();
+    await repos.ingestGaps.summary(Number.NaN);
+    expect(statements.map((s) => s.params)).toEqual([[Number.MAX_SAFE_INTEGER], [Number.MAX_SAFE_INTEGER]]);
+  });
+
+  it("summary maps the aggregate row, and an empty result to zeros", async () => {
+    const row = {
+      pending: 1_165,
+      parked: 428,
+      pending_blocks: 8_445_145,
+      parked_blocks: 1_703_816,
+      oldest: 66_580_093,
+      newest: 76_875_262,
+      drainable_blocks: 3_551_629,
+      blocked_blocks: 4_893_516,
+    };
+    let rows: unknown[] = [row];
+    const exec: PgExecutor = { query: async () => ({ rows, rowCount: rows.length }) } as never;
+    const repos = createPgDexRepositories(
+      { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) } as never,
+      makeEnv().db,
+    );
+    expect(await repos.ingestGaps.summary(71_981_746)).toEqual({
+      pending: 1_165,
+      parked: 428,
+      pendingBlocks: 8_445_145,
+      parkedBlocks: 1_703_816,
+      oldestPendingFrom: 66_580_093,
+      newestPendingTo: 76_875_262,
+      drainableBlocks: 3_551_629,
+      blockedBlocks: 4_893_516,
+    });
+    rows = [];
+    expect(await repos.ingestGaps.summary(1)).toEqual({
+      pending: 0,
+      parked: 0,
+      pendingBlocks: 0,
+      parkedBlocks: 0,
+      oldestPendingFrom: null,
+      newestPendingTo: null,
+      drainableBlocks: 0,
+      blockedBlocks: 0,
+    });
+  });
 });
 
 describe("PgSwapArchiveRepository.insertMany", () => {

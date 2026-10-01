@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { IChainClient } from "../interfaces";
 import type { AppConfig } from "../types";
 import { NoopLogger } from "../test/kit";
 import {
@@ -10,10 +11,12 @@ import {
 import { MetricsService } from "./MetricsService";
 import type {
   ApiMetrics,
+  ChainCatchUpMetrics,
   ExplorerMetrics,
   HealthSummary,
   IndexerMetrics,
   IngestionMetrics,
+  IngestionRateSnapshot,
   ProcessMetrics,
   RpcFailoverMetrics,
   RpcMetrics,
@@ -49,8 +52,18 @@ describe("OutcomeStallTracker", () => {
   });
 });
 
-/** Private seam: healthSummary is what the dashboard's hero banner renders. */
+/** Private seams: healthSummary is what the dashboard's hero banner renders. */
 interface HealthSeam {
+  refreshNodeProbe(): Promise<void>;
+  buildChain(i: {
+    nowMs: number;
+    dexWatermark: number | null;
+    explorer: ExplorerMetrics;
+    ingestion: IngestionRateSnapshot;
+    rpcFailover: RpcFailoverMetrics;
+    dexGaps: null;
+    explorerGaps: null;
+  }): ChainCatchUpMetrics;
   healthSummary(
     indexer: IndexerMetrics,
     ingestion: IngestionMetrics,
@@ -61,8 +74,12 @@ interface HealthSeam {
     trafficOps: TrafficOpsMetrics,
     rpcFailover: RpcFailoverMetrics,
     explorer: ExplorerMetrics,
+    chain?: ChainCatchUpMetrics | null,
   ): HealthSummary;
 }
+
+/** The node every fixture is measured against: following, head 100,000, fresh. */
+const NODE_HEAD = 100_000;
 
 function makeService(): HealthSeam {
   // The incident configuration: maxLag == backfill. (loadConfig now refuses it
@@ -70,7 +87,13 @@ function makeService(): HealthSeam {
   // production shape.)
   const config = {
     explorer: { maxLagBlocks: 5000, backfillBlocks: 5000 },
+    indexer: { confirmations: 40 },
   } as unknown as AppConfig;
+  const nodeProbe = {
+    getSyncStatus: () => Promise.resolve(false),
+    getBlockNumber: () => Promise.resolve(NODE_HEAD),
+    getBlockTimestamp: () => Promise.resolve(Math.floor(Date.now() / 1000) - 1),
+  } as unknown as IChainClient;
   const svc = new MetricsService(
     {} as never,
     {} as never,
@@ -85,8 +108,47 @@ function makeService(): HealthSeam {
     config,
     new NoopLogger(),
     null,
+    { nodeProbe },
   );
   return svc as unknown as HealthSeam;
+}
+
+/** Probe the node, derive the chain block, then the health summary — one snapshot's worth. */
+async function evaluate(
+  svc: HealthSeam,
+  indexer: IndexerMetrics,
+  ing: IngestionMetrics,
+  explorer: ExplorerMetrics,
+): Promise<HealthSummary> {
+  await svc.refreshNodeProbe();
+  const chain = svc.buildChain({
+    nowMs: Date.now(),
+    dexWatermark: indexer.lastProcessedBlock,
+    explorer,
+    ingestion: {
+      swapsPerMin: ing.swapsPerMin,
+      blocksPerMin: ing.blocksPerMin,
+      liveBlocksPerMin: ing.liveBlocksPerMin ?? ing.blocksPerMin,
+      replayBlocksPerMin: ing.replayBlocksPerMin ?? 0,
+      historyBlocksPerMin: 0,
+      lastLiveCommitAt: null,
+    },
+    rpcFailover: noFailover(),
+    dexGaps: null,
+    explorerGaps: null,
+  });
+  return svc.healthSummary(
+    indexer,
+    ing,
+    quietRpc(),
+    quietApi(),
+    calmProcess(),
+    quietSwapOps(),
+    quietTraffic(),
+    noFailover(),
+    explorer,
+    chain,
+  );
 }
 
 function healthyIndexer(overrides: Partial<IndexerMetrics> = {}): IndexerMetrics {
@@ -277,34 +339,24 @@ describe("healthSummary ingestion-outcome rules (2026-08-12 incident)", () => {
     vi.useRealTimers();
   });
 
-  function callHealth(svc: HealthSeam, explorer: ExplorerMetrics): HealthSummary {
-    return svc.healthSummary(
-      healthyIndexer(),
-      ingestion(),
-      quietRpc(),
-      quietApi(),
-      calmProcess(),
-      quietSwapOps(),
-      quietTraffic(),
-      noFailover(),
-      explorer,
-    );
+  function callHealth(svc: HealthSeam, explorer: ExplorerMetrics): Promise<HealthSummary> {
+    return evaluate(svc, healthyIndexer(), ingestion(), explorer);
   }
 
-  it("goes CRITICAL when the outcome counter freezes while the watermark looks alive (the incident shape)", () => {
+  it("goes CRITICAL when the outcome counter freezes while the watermark looks alive (the incident shape)", async () => {
     const svc = makeService();
     // The exact incident: lag riding maxLagBlocks (~5300 with confirmations),
     // watermark-derived rate healthy, counter frozen. Lag alerting alone reads
     // this as green — 5300 is comfortably inside the designed catch-up band.
     const frozen = () =>
-      explorerFixture({ ingestBlocksFlushedTotal: 1_000, blocksBehind: 5_300, blocksPerMin: 600 });
+      explorerFixture({ ingestBlocksFlushedTotal: 1_000, indexedBlock: NODE_HEAD - 5_300, blocksPerMin: 600 });
 
-    const first = callHealth(svc, frozen());
+    const first = await callHealth(svc, frozen());
     expect(first.status).toBe("healthy"); // exactly how the incident looked
     expect(first.alerts.some((a) => a.level === "critical")).toBe(false);
 
     vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
-    const second = callHealth(svc, frozen());
+    const second = await callHealth(svc, frozen());
     const crit = second.alerts.find((a) => a.component === "explorer" && a.level === "critical");
     expect(crit).toBeDefined();
     expect(crit!.message).toContain("Explorer ingestion stopped");
@@ -312,98 +364,104 @@ describe("healthSummary ingestion-outcome rules (2026-08-12 incident)", () => {
     expect(second.status).toBe("unhealthy");
   });
 
-  it("stays quiet while committed blocks keep flowing, even with the same lag", () => {
+  it("stays quiet while committed blocks keep flowing, even with the same lag", async () => {
     const svc = makeService();
-    callHealth(svc, explorerFixture({ ingestBlocksFlushedTotal: 1_000 }));
+    await callHealth(svc, explorerFixture({ ingestBlocksFlushedTotal: 1_000 }));
     vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
-    const result = callHealth(svc, explorerFixture({ ingestBlocksFlushedTotal: 3_400 }));
+    const result = await callHealth(svc, explorerFixture({ ingestBlocksFlushedTotal: 3_400 }));
     expect(result.alerts.some((a) => a.component === "explorer" && a.level === "critical")).toBe(
       false,
     );
   });
 
-  it("requires real work to do: a frozen counter with a small head-gap is not an incident", () => {
+  it("requires real work to do: a frozen counter with a small head-gap is not an incident", async () => {
     const svc = makeService();
     const caughtUp = () =>
       explorerFixture({
         ingestBlocksFlushedTotal: 1_000,
-        blocksBehind: INGEST_STALL_MIN_GAP_BLOCKS - 100,
-        synced: true,
+        indexedBlock: NODE_HEAD - (INGEST_STALL_MIN_GAP_BLOCKS - 100),
       });
-    callHealth(svc, caughtUp());
+    await callHealth(svc, caughtUp());
     vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
-    const result = callHealth(svc, caughtUp());
+    const result = await callHealth(svc, caughtUp());
     expect(result.alerts.some((a) => a.component === "explorer" && a.level === "critical")).toBe(
       false,
     );
   });
 
-  it("never fires without an outcome counter (older explorer build / meta blip)", () => {
+  it("never fires without an outcome counter (older explorer build / meta blip)", async () => {
     const svc = makeService();
     const noCounter = () => explorerFixture({ ingestBlocksFlushedTotal: null });
-    callHealth(svc, noCounter());
+    await callHealth(svc, noCounter());
     vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
-    const result = callHealth(svc, noCounter());
+    const result = await callHealth(svc, noCounter());
     expect(result.alerts.some((a) => a.component === "explorer" && a.level === "critical")).toBe(
       false,
     );
   });
 
-  // The symmetric DEX-side rule: ingestion.blocksPerMin is outcome-based
-  // already (LogPoller counts blocks it actually processed), but nothing
-  // alerted when it flatlined while the indexer sat behind head.
+  // The symmetric DEX-side rule reads the LIVE meter: gap replay shares the
+  // total meter and used to keep this rule structurally unfireable.
   function callDexHealth(
     svc: HealthSeam,
     indexer: IndexerMetrics,
     ing: IngestionMetrics,
-  ): HealthSummary {
-    return svc.healthSummary(
+  ): Promise<HealthSummary> {
+    // Explorer engine off: its rules stay out of the DEX assertions.
+    return evaluate(
+      svc,
       indexer,
       ing,
-      quietRpc(),
-      quietApi(),
-      calmProcess(),
-      quietSwapOps(),
-      quietTraffic(),
-      noFailover(),
-      // Explorer engine off: its rules stay out of the DEX assertions.
-      explorerFixture({
-        coreIndexerEnabled: false,
-        ingestBlocksFlushedTotal: null,
-        blocksBehind: null,
-        synced: null,
-      }),
+      explorerFixture({ coreIndexerEnabled: false, ingestBlocksFlushedTotal: null }),
     );
   }
 
-  it("goes CRITICAL when DEX blocks/min flatlines while the indexer is behind head", () => {
+  it("goes CRITICAL when DEX blocks/min flatlines while the indexer is behind head", async () => {
     const svc = makeService();
     // 2000 behind: inside the skip-ahead valve's warn band (no lag alert), so
     // only the outcome rule can catch the stall — same lesson as the explorer.
-    const behind = () =>
-      healthyIndexer({ synced: false, blocksBehind: 2_000, lastProcessedBlock: 98_000 });
+    const behind = () => healthyIndexer({ lastProcessedBlock: NODE_HEAD - 2_000 });
 
-    const first = callDexHealth(svc, behind(), ingestion({ blocksPerMin: 0 }));
+    const first = await callDexHealth(svc, behind(), ingestion({ blocksPerMin: 0 }));
     expect(first.alerts.some((a) => a.level === "critical")).toBe(false);
 
     vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
-    const second = callDexHealth(svc, behind(), ingestion({ blocksPerMin: 0 }));
+    const second = await callDexHealth(svc, behind(), ingestion({ blocksPerMin: 0 }));
     const crit = second.alerts.find((a) => a.component === "indexer" && a.level === "critical");
     expect(crit).toBeDefined();
     expect(crit!.message).toContain("DEX ingestion stopped");
     expect(second.status).toBe("unhealthy");
   });
 
-  it("stays quiet while the DEX poller lands blocks, even when behind", () => {
+  it("stays quiet while the DEX live tail lands blocks, even when behind", async () => {
     const svc = makeService();
-    const behind = () =>
-      healthyIndexer({ synced: false, blocksBehind: 2_000, lastProcessedBlock: 98_000 });
-    callDexHealth(svc, behind(), ingestion({ blocksPerMin: 500 }));
+    const behind = () => healthyIndexer({ lastProcessedBlock: NODE_HEAD - 2_000 });
+    await callDexHealth(svc, behind(), ingestion({ blocksPerMin: 500 }));
     vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
-    const result = callDexHealth(svc, behind(), ingestion({ blocksPerMin: 500 }));
+    const result = await callDexHealth(svc, behind(), ingestion({ blocksPerMin: 500 }));
     expect(result.alerts.some((a) => a.component === "indexer" && a.level === "critical")).toBe(
       false,
     );
+  });
+
+  it("fires while REPLAY keeps the total meter moving and the live tail is frozen", async () => {
+    const svc = makeService();
+    const behind = () => healthyIndexer({ lastProcessedBlock: NODE_HEAD - 2_000 });
+    const replayOnly = () => ingestion({ blocksPerMin: 250, liveBlocksPerMin: 0, replayBlocksPerMin: 250 });
+    await callDexHealth(svc, behind(), replayOnly());
+    vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
+    const result = await callDexHealth(svc, behind(), replayOnly());
+    expect(result.alerts.some((a) => a.message.startsWith("DEX ingestion stopped"))).toBe(true);
+  });
+
+  it("does not fire for a tail parked ABOVE the node (nothing to ingest is not a stall)", async () => {
+    const svc = makeService();
+    const parked = () => healthyIndexer({ lastProcessedBlock: NODE_HEAD + 4_000_000 });
+    await callDexHealth(svc, parked(), ingestion({ blocksPerMin: 0 }));
+    vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
+    const result = await callDexHealth(svc, parked(), ingestion({ blocksPerMin: 0 }));
+    expect(result.alerts.some((a) => a.level === "critical")).toBe(false);
+    expect(result.alerts.find((a) => a.message.startsWith("DEX tail parked"))?.level).toBe("warn");
   });
 });
 

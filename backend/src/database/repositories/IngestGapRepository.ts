@@ -46,12 +46,20 @@ export class IngestGapRepository {
       `UPDATE ingest_gaps SET status = 'parked' WHERE from_block = ? AND to_block = ?`,
     );
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM ingest_gaps`);
+    // Same shape as the Postgres summary; two-argument MIN/MAX are SQLite's
+    // scalar LEAST/GREATEST.
     this.summaryStmt = db.prepare(`
       SELECT
         COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
         COALESCE(SUM(CASE WHEN status = 'parked' THEN 1 ELSE 0 END), 0) AS parked,
         COALESCE(SUM(CASE WHEN status = 'pending' THEN to_block - from_block + 1 ELSE 0 END), 0) AS pending_blocks,
-        MIN(CASE WHEN status = 'pending' THEN from_block END) AS oldest
+        COALESCE(SUM(CASE WHEN status = 'parked' THEN to_block - from_block + 1 ELSE 0 END), 0) AS parked_blocks,
+        MIN(CASE WHEN status = 'pending' THEN from_block END) AS oldest,
+        MAX(CASE WHEN status = 'pending' THEN to_block END) AS newest,
+        COALESCE(SUM(CASE WHEN status = 'pending' AND from_block <= @above
+                          THEN MIN(to_block, @above) - from_block + 1 ELSE 0 END), 0) AS drainable_blocks,
+        COALESCE(SUM(CASE WHEN status = 'pending' AND to_block > @above
+                          THEN to_block - MAX(from_block, @above + 1) + 1 ELSE 0 END), 0) AS blocked_blocks
       FROM ingest_gaps
     `);
   }
@@ -80,18 +88,29 @@ export class IngestGapRepository {
     return (this.countStmt.get() as { c: number }).c;
   }
 
-  public summary(): IngestGapSummary {
-    const r = this.summaryStmt.get() as {
+  /** See IIngestGapRepository.summary; omitting `aboveBlock` counts every pending block as drainable. */
+  public summary(aboveBlock?: number): IngestGapSummary {
+    const above =
+      aboveBlock !== undefined && Number.isSafeInteger(aboveBlock) ? aboveBlock : Number.MAX_SAFE_INTEGER;
+    const r = this.summaryStmt.get({ above }) as {
       pending: number;
       parked: number;
       pending_blocks: number;
+      parked_blocks: number;
       oldest: number | null;
+      newest: number | null;
+      drainable_blocks: number;
+      blocked_blocks: number;
     };
     return {
       pending: r.pending,
       parked: r.parked,
       pendingBlocks: r.pending_blocks,
+      parkedBlocks: r.parked_blocks,
       oldestPendingFrom: r.oldest,
+      newestPendingTo: r.newest,
+      drainableBlocks: r.drainable_blocks,
+      blockedBlocks: r.blocked_blocks,
     };
   }
 }

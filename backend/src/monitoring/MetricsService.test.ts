@@ -1,0 +1,517 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  DEX_WATERMARK,
+  EXPLORER_WATERMARK,
+  failoverRecord,
+  makeHarness,
+  NODE_HEAD,
+  T0,
+} from "../test/metricsHarness";
+import { INGEST_STALL_MS } from "./ingestOutcome";
+import { FALLBACK_CRITICAL_AFTER_MS, NODE_SYNC_TTL_MS, REPLAY_STARVED_MS } from "./MetricsService";
+import type { MetricsSnapshot, ReplayStatusMetrics } from "./types";
+function alertsOf(s: MetricsSnapshot, needle: string) {
+  return s.health.alerts.filter((a) => a.message.includes(needle));
+}
+
+describe("MetricsService chain state", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("builds `chain` in BOTH the full and the bootstrap builder (the 09-30 parked state)", async () => {
+    const h = makeHarness();
+    const boot = await h.seam.buildBootstrapSnapshot();
+    expect(boot.chain).toBeDefined();
+    expect(boot.chain!.node.state).toBe("catching-up");
+    expect(boot.chain!.pipelines.dex.state).toBe("parked-above-node");
+    // The cold bootstrap reads no explorer meta: its watermark is not known yet.
+    expect(boot.chain!.pipelines.explorer?.state).toBe("unknown");
+    // Bootstrap starts no aggregate of its own: no ledger read yet → unknown.
+    expect(boot.chain!.gaps.dex.state).toBe("unknown");
+    expect(h.gapSummary).not.toHaveBeenCalled();
+
+    const full = await h.seam.buildSnapshot();
+    const c = full.chain!;
+    expect(c.node).toMatchObject({
+      executedHead: NODE_HEAD,
+      consensusTip: 76_900_006,
+      tipRaw: 76_900_015,
+      tipKnown: true,
+      syncing: true,
+      behindTip: 76_900_006 - NODE_HEAD,
+    });
+    expect(c.pipelines.dex).toMatchObject({
+      state: "parked-above-node",
+      vsNode: NODE_HEAD - DEX_WATERMARK,
+      vsTip: 76_900_006 - DEX_WATERMARK,
+      vsSource: 0,
+      resumesAtBlock: DEX_WATERMARK + 1,
+    });
+    // The ledger is split at the node's executed head.
+    expect(h.gapSummary).toHaveBeenCalledWith(NODE_HEAD);
+    expect(c.gaps.dex).toMatchObject({ pendingBlocks: 8_444_395, drainableBlocks: 3_550_879, blockedBlocks: 4_893_516 });
+    expect(c.gaps.explorer).toMatchObject({ pendingBlocks: 5_010_981, pendingRanges: 1 });
+    expect(c.windows.map((w) => w.id)).toEqual(["host-snapshot", "pg-dump"]);
+    expect(c.sources.roles.map((r) => `${r.role}:${r.state}`)).toEqual(["indexer:primary", "explorer:primary"]);
+
+    // Legacy fields keep compatible meanings: synced is live-only, blocksBehind is vsSource.
+    expect(full.indexer).toMatchObject({ synced: false, blocksBehind: 0, state: "parked-above-node" });
+    expect(full.explorer).toMatchObject({ synced: false, blocksBehind: 0, state: "parked-above-node" });
+
+    // Parked is a WARN per tail, never a lag or ingestion-stopped critical;
+    // the stale-head critical says the node is re-executing.
+    expect(alertsOf(full, "DEX tail parked")).toEqual([
+      expect.objectContaining({ level: "warn", component: "indexer" }),
+    ]);
+    expect(alertsOf(full, "Explorer tail parked")).toEqual([
+      expect.objectContaining({ level: "warn", component: "explorer" }),
+    ]);
+    expect(alertsOf(full, "ingestion stopped")).toEqual([]);
+    expect(alertsOf(full, "blocks behind head")).toEqual([]);
+    const stale = alertsOf(full, "CHAIN HEAD IS STALE");
+    expect(stale).toHaveLength(1);
+    expect(stale[0].level).toBe("critical");
+    expect(stale[0].message).toContain("re-executing history");
+    expect(stale[0].message).toContain("Lag figures below are vs the node");
+
+    // A bootstrap built after a full build reads the cached ledger, no new query.
+    const calls = h.gapSummary.mock.calls.length;
+    const boot2 = await h.seam.buildBootstrapSnapshot();
+    expect(boot2.chain!.gaps.dex.pendingBlocks).toBe(8_444_395);
+    expect(h.gapSummary.mock.calls.length).toBe(calls);
+  });
+
+  it("asks the PRIMARY node probe for eth_syncing — never the failover wrapper — at most once per TTL", async () => {
+    const h = makeHarness();
+    await h.seam.buildSnapshot();
+    await h.seam.buildSnapshot();
+    expect(h.wrapperSync).not.toHaveBeenCalled();
+    expect(h.nodeSync).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(T0 + NODE_SYNC_TTL_MS + 1);
+    await h.seam.buildSnapshot();
+    expect(h.nodeSync).toHaveBeenCalledTimes(2);
+    expect(h.wrapperSync).not.toHaveBeenCalled();
+  });
+
+  it("measures the execution and chain rates from the sample ring and shows an ETA", async () => {
+    const h = makeHarness();
+    await h.seam.buildSnapshot();
+    vi.setSystemTime(T0 + 134_000);
+    h.node.sync = {
+      blockNum: 71_988_199,
+      consensusMaxMessageCount: 76_901_368,
+      executionSyncTarget: 76_901_359,
+      messageOfLastBlock: 71_988_199,
+    };
+    const s = await h.seam.buildSnapshot();
+    const n = s.chain!.node;
+    expect(n.state).toBe("catching-up");
+    expect(n.execBlocksPerSec).toBeCloseTo((71_988_199 - NODE_HEAD) / 134, 1);
+    expect(n.chainBlocksPerSec).toBeCloseTo((76_901_359 - 76_900_006) / 134, 1);
+    expect(n.etaToTipSec).not.toBeNull();
+    expect(n.numbers).toContain("ETA");
+  });
+
+  it("eth_syncing false: the head comes from eth_blockNumber and the tip is not invented", async () => {
+    const h = makeHarness({ dexWatermark: NODE_HEAD - 10, explorerWatermark: NODE_HEAD - 12 });
+    h.node.sync = false;
+    h.node.ts = Math.floor(T0 / 1000) - 2; // fresh head
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.node).toMatchObject({ state: "following", syncing: false, tipKnown: false, executedHead: NODE_HEAD });
+    expect(s.chain!.pipelines.dex.state).toBe("live");
+    expect(s.indexer.synced).toBe(true);
+  });
+
+  it("a probe that throws keeps the last values, scrubs the error, and reads unreachable after a minute", async () => {
+    const h = makeHarness();
+    await h.seam.buildSnapshot();
+    h.node.sync = "throw";
+    h.node.blockNumber = "throw";
+    vi.setSystemTime(T0 + NODE_SYNC_TTL_MS + 1);
+    const s1 = await h.seam.buildSnapshot();
+    expect(s1.chain!.node.state).toBe("catching-up");
+    expect(s1.chain!.node.executedHead).toBe(NODE_HEAD);
+    expect(s1.chain!.node.consensusTip).toBe(76_900_006);
+    expect(s1.chain!.node.probeError).toContain("eth_blockNumber");
+    expect(JSON.stringify(s1)).not.toContain("sk-live-abc123def456xyz");
+    expect(JSON.stringify(s1)).not.toContain("rpc.fallback-example.com");
+
+    vi.setSystemTime(T0 + NODE_SYNC_TTL_MS + 1 + 61_000);
+    const s2 = await h.seam.buildSnapshot();
+    expect(s2.chain!.node.state).toBe("unreachable");
+    expect(alertsOf(s2, "CHAIN HEAD IS STALE")[0].message).toContain("not answering RPC");
+  });
+
+  it("a probe that hangs never holds the build past its budget; last values are served", async () => {
+    const h = makeHarness();
+    await h.seam.buildSnapshot();
+    h.node.sync = "hang";
+    h.node.blockNumber = "hang";
+    vi.setSystemTime(T0 + NODE_SYNC_TTL_MS + 1);
+    const pending = h.seam.buildSnapshot();
+    await vi.advanceTimersByTimeAsync(2_500);
+    const s = await pending;
+    expect(s.chain!.node.state).toBe("catching-up");
+    expect(s.chain!.node.executedHead).toBe(NODE_HEAD);
+    expect(s.chain!.pipelines.dex.state).toBe("parked-above-node");
+  });
+
+  it("DEX ingestion stopped FIRES on a frozen live meter while gap replay keeps the total meter busy", async () => {
+    const head = 72_000_000;
+    const h = makeHarness({ dexWatermark: head - 12_000, explorerWatermark: head - 20 });
+    h.node.sync = false;
+    h.node.blockNumber = head;
+    h.node.ts = Math.floor(T0 / 1000) - 1;
+    h.metrics.recordBlocksProcessed(250, "replay");
+    const first = await h.seam.buildSnapshot();
+    expect(alertsOf(first, "DEX ingestion stopped")).toEqual([]);
+
+    vi.setSystemTime(T0 + INGEST_STALL_MS + 60_000);
+    h.node.ts = Math.floor(Date.now() / 1000) - 1;
+    h.metrics.recordBlocksProcessed(250, "replay");
+    const s = await h.seam.buildSnapshot();
+    expect(s.ingestion.blocksPerMin).toBeGreaterThan(0); // the old meter: replay looked like ingestion
+    expect(s.ingestion.replayBlocksPerMin).toBeGreaterThan(0);
+    expect(s.ingestion.liveBlocksPerMin).toBe(0);
+    expect(s.chain!.pipelines.dex.state).toBe("stalled");
+    const crit = alertsOf(s, "DEX ingestion stopped");
+    expect(crit).toHaveLength(1);
+    expect(crit[0].level).toBe("critical");
+    expect(crit[0].message).toContain("12,000 blocks behind its source");
+    // Stalled is behind its source, so the lag rule evaluates too (12k: warn band).
+    expect(alertsOf(s, "Indexer is 12,000 blocks behind head")[0].level).toBe("warn");
+  });
+
+  it("inside an active known window (07:30Z) the critical is annotated and its level never changes", async () => {
+    const at0730 = Date.UTC(2026, 9, 1, 7, 30, 0);
+    vi.setSystemTime(at0730);
+    const head = 72_000_000;
+    const h = makeHarness({ dexWatermark: head - 12_000, explorerWatermark: head - 20 });
+    h.node.sync = false;
+    h.node.blockNumber = head;
+    h.node.ts = Math.floor(at0730 / 1000) - 1;
+    await h.seam.buildSnapshot();
+    vi.setSystemTime(at0730 + INGEST_STALL_MS + 60_000);
+    h.node.ts = Math.floor(Date.now() / 1000) - 1;
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.windows.find((w) => w.id === "host-snapshot")?.active).toBe(true);
+    const crit = alertsOf(s, "DEX ingestion stopped");
+    expect(crit).toHaveLength(1);
+    expect(crit[0].level).toBe("critical");
+    expect(crit[0].message).toContain("[inside the host-snapshot window 07:00–07:50Z");
+    // The headline the notifier fingerprints is untouched by the annotation.
+    expect(crit[0].message.split(" — ")[0]).toBe("DEX ingestion stopped");
+  });
+
+  it("O6: fallback mode past 15 minutes is CRITICAL; a short stint stays a warn", async () => {
+    const h = makeHarness();
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 5 * 60_000));
+    const short = await h.seam.buildSnapshot();
+    expect(alertsOf(short, "RPC FALLBACK MODE")).toEqual([expect.objectContaining({ level: "warn" })]);
+
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - FALLBACK_CRITICAL_AFTER_MS - 60_000));
+    const long = await h.seam.buildSnapshot();
+    const crit = alertsOf(long, "RPC FALLBACK MODE");
+    expect(crit).toHaveLength(1);
+    expect(crit[0].level).toBe("critical");
+    expect(crit[0].message).toContain("16m");
+    // The trip reason quoted the keyed URL; nothing in the snapshot may carry it.
+    expect(JSON.stringify(long)).not.toContain("sk-live-abc123def456xyz");
+  });
+
+  it("O6: the fallback provider failing its own calls is CRITICAL; one stray failure is not", async () => {
+    const h = makeHarness();
+    h.metrics.recordRpc("fallback:getTransactionInput", false, 20);
+    const stray = await h.seam.buildSnapshot();
+    expect(alertsOf(stray, "FALLBACK RPC FAILING")).toEqual([]);
+
+    for (let i = 0; i < 6; i++) h.metrics.recordRpc("fallback:getLogs", false, 20);
+    h.metrics.recordRpc("fallback:getLogs", true, 20);
+    // A failing primary call is not the fallback's failure.
+    for (let i = 0; i < 20; i++) h.metrics.recordRpc("getLogs", false, 20);
+    const failing = await h.seam.buildSnapshot();
+    const crit = alertsOf(failing, "FALLBACK RPC FAILING");
+    expect(crit).toHaveLength(1);
+    expect(crit[0]).toMatchObject({ level: "critical", component: "rpc" });
+  });
+
+  it("names a stood-down explorer gate, a starved replay and an idle replay", async () => {
+    const h = makeHarness();
+    h.explorerGate.current = { suppressed: false, lag: null, cachedAt: T0, frozen: true };
+    h.replay.current = replayStatus({
+      startedAt: T0 - 3 * 3_600_000,
+      lastChunkAt: T0 - 2 * 3_600_000,
+      waitingOn: "dex",
+      waitingSince: T0 - REPLAY_STARVED_MS - 60_000,
+      dex: "hold",
+    });
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "Explorer-lag gate stood down")[0].level).toBe("warn");
+    const starved = alertsOf(s, "Gap replay starved");
+    expect(starved).toHaveLength(1);
+    expect(starved[0].message).toContain("DEX live-lag gate");
+    expect(s.chain!.gaps.dex.state).toBe("held");
+
+    h.replay.current = replayStatus({ startedAt: T0 - 3 * 3_600_000, lastChunkAt: T0 - 20 * 60_000 });
+    vi.setSystemTime(T0 + 61_000); // the ledger cache expires; a fresh aggregate is read
+    const idle = await h.seam.buildSnapshot();
+    expect(idle.chain!.gaps.dex.state).toBe("idle");
+    expect(alertsOf(idle, "Gap replay idle")[0].level).toBe("warn");
+  });
+
+  it("explorer-ingestion and token-listings tasks follow the state, current never above total", async () => {
+    const h = makeHarness();
+    const s = await h.seam.buildSnapshot();
+    const ex = s.backfill.tasks.find((t) => t.id === "explorer-ingestion")!;
+    expect(ex.status).toBe("pending");
+    expect(ex.detail).toContain("Parked");
+    expect(ex.current).toBe(EXPLORER_WATERMARK);
+    expect(ex.total!).toBeGreaterThanOrEqual(ex.current!);
+    const listings = s.backfill.tasks.find((t) => t.id === "token-listings")!;
+    expect(listings.detail).toContain("no new trades land while the DEX tail is parked above node");
+    const chainTask = s.backfill.tasks.find((t) => t.id === "chain-ingestion")!;
+    expect(chainTask.status).not.toBe("complete");
+  });
+});
+
+/*
+ * Time alignment: H is a probe sample (one per NODE_SYNC_TTL_MS) and the
+ * fallback head a 5s-cached read, while W is read fresh every build. These
+ * drive the real builder at the open dashboard's 3s cadence with heads that
+ * MOVE — every fixture above holds the node head constant.
+ */
+describe("MetricsService chain state — moving heads", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const BASE = 72_000_000;
+  const C = 40;
+
+  it("a healthy fleet on a following node reads live on every build — never parked, never catching up", async () => {
+    const headAt = (t: number) => BASE + Math.floor((10 * (t - T0)) / 1000); // 10 blk/s
+    const h = makeHarness({ dexWatermark: headAt(T0) - C, explorerWatermark: headAt(T0) - C });
+    h.node.sync = false;
+    let flushed = 26_288_365;
+    const seen: string[] = [];
+    let parkedOrLag = 0;
+    let synced = 0;
+    let builds = 0;
+    for (let t = T0; t <= T0 + 90_000; t += 1_000) {
+      vi.setSystemTime(t);
+      h.node.blockNumber = headAt(t);
+      h.node.ts = Math.floor(t / 1000) - 1;
+      // The DEX tail commits once per 3s poll; the explorer tail commits 1s behind the head.
+      const lastPoll = T0 + Math.floor((t - T0) / 3_000) * 3_000;
+      h.dexMeta.set("lastProcessedBlock", String(headAt(lastPoll) - C));
+      h.exMeta.set("explorerLastBlock", String(headAt(t - 1_000) - C));
+      flushed += 10;
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: flushed, updatedAt: t }));
+      if ((t - T0) % 3_000 !== 0) continue;
+      h.metrics.recordBlocksProcessed(30, "live");
+      h.exMeta.set("rpc:failover:indexer", failoverRecord("primary", T0 - 60_000));
+      h.exMeta.set("rpc:failover:explorer", failoverRecord("primary", T0 - 60_000));
+      const s = await h.seam.buildSnapshot();
+      builds++;
+      const dex = s.chain!.pipelines.dex;
+      const ex = s.chain!.pipelines.explorer!;
+      seen.push(`${dex.state}/${ex.state}`);
+      parkedOrLag += alertsOf(s, "parked").length + alertsOf(s, "behind head").length;
+      if (s.indexer.synced === true && s.explorer.synced === true) synced++;
+      // The signed distances are as of the build instant: a healthy tail sits c..c+one poll below the node.
+      expect(dex.vsNode!).toBeGreaterThanOrEqual(C);
+      expect(dex.vsNode!).toBeLessThanOrEqual(C + 30);
+      expect(ex.vsNode!).toBeGreaterThanOrEqual(C);
+    }
+    expect(new Set(seen)).toEqual(new Set(["live/live"]));
+    expect(parkedOrLag).toBe(0);
+    expect(synced).toBe(builds);
+  });
+
+  it("tails at a re-executing node's head read waiting-on-node on every build — the allowance follows the node's rate", async () => {
+    const headAt = (t: number) => BASE + Math.floor((45 * (t - T0)) / 1000); // 45 blk/s re-execution
+    const sync = (t: number) => ({
+      blockNum: headAt(t),
+      consensusMaxMessageCount: 76_900_015 + Math.floor((10 * (t - T0)) / 1000),
+      executionSyncTarget: 76_900_006 + Math.floor((10 * (t - T0)) / 1000),
+      messageOfLastBlock: headAt(t),
+    });
+    const h = makeHarness({ dexWatermark: headAt(T0) - C, explorerWatermark: headAt(T0) - C });
+    const seen: string[] = [];
+    for (let t = T0; t <= T0 + 90_000; t += 3_000) {
+      vi.setSystemTime(t);
+      h.node.sync = sync(t);
+      h.node.ts = Math.floor(t / 1000) - 5 * 86_400; // re-executing five-day-old blocks
+      h.dexMeta.set("lastProcessedBlock", String(headAt(t - 3_000) - C));
+      h.exMeta.set("explorerLastBlock", String(headAt(t - 1_000) - C));
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: t, updatedAt: t }));
+      h.metrics.recordBlocksProcessed(135, "live");
+      h.exMeta.set("rpc:failover:indexer", failoverRecord("primary", T0 - 60_000));
+      h.exMeta.set("rpc:failover:explorer", failoverRecord("primary", T0 - 60_000));
+      const s = await h.seam.buildSnapshot();
+      expect(alertsOf(s, "parked")).toEqual([]);
+      // The node's own rate needs two probes; until then the allowance assumes the chain rate.
+      if (t >= T0 + NODE_SYNC_TTL_MS) {
+        seen.push(`${s.chain!.pipelines.dex.state}/${s.chain!.pipelines.explorer!.state}`);
+      }
+    }
+    expect(new Set(seen)).toEqual(new Set(["waiting-on-node/waiting-on-node"]));
+  });
+
+  it("node down, both roles on the fallback: judged against this process's fallback head; a wedged DEX tail pages", async () => {
+    const fbHeadAt = (t: number) => BASE + Math.floor((10 * (t - T0)) / 1000);
+    const h = makeHarness({ dexWatermark: fbHeadAt(T0) - C, explorerWatermark: fbHeadAt(T0) - C });
+    h.node.sync = false;
+    h.node.blockNumber = fbHeadAt(T0);
+    h.node.ts = Math.floor(T0 / 1000) - 1;
+    await h.seam.buildSnapshot();
+
+    // The Nitro container goes down: eth_syncing resolves null and eth_blockNumber throws
+    // (HttpChainClient's shapes). Both breakers trip; this indexer process reads the fallback.
+    h.node.sync = null;
+    h.node.blockNumber = "throw";
+    const wedgeAt = T0 + 300_000;
+    const states: Record<string, Set<string>> = { before: new Set(), after: new Set() };
+    let parked = 0;
+    let stoppedCrit = 0;
+    let lastDex = h.dexMeta.get("lastProcessedBlock")!;
+    for (let t = T0 + 3_000; t <= T0 + 900_000; t += 3_000) {
+      vi.setSystemTime(t);
+      h.wrapperHead.blockNumber = fbHeadAt(t);
+      h.wrapperHead.ts = Math.floor(t / 1000) - 1;
+      if ((t - T0) % 15_000 === 0 || t === T0 + 3_000) {
+        h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 + 1_000));
+        h.exMeta.set("rpc:failover:explorer", failoverRecord("fallback", T0 + 1_000));
+      }
+      if (t < wedgeAt) {
+        lastDex = String(fbHeadAt(t - 3_000) - C);
+        h.metrics.recordBlocksProcessed(30, "live");
+      }
+      h.dexMeta.set("lastProcessedBlock", lastDex);
+      h.exMeta.set("explorerLastBlock", String(fbHeadAt(t - 1_000) - C));
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: t, updatedAt: t }));
+      const s = await h.seam.buildSnapshot();
+      const dex = s.chain!.pipelines.dex;
+      if (t > T0 + 20_000 && t < wedgeAt) states.before.add(dex.state);
+      if (t > wedgeAt + 240_000) states.after.add(dex.state);
+      parked += alertsOf(s, "parked").length;
+      if (t > T0 + 20_000) {
+        expect(dex.sourceKind).toBe("fallback");
+        expect(s.chain!.pipelines.explorer!.state).toBe("live");
+      }
+      stoppedCrit += alertsOf(s, "DEX ingestion stopped").filter((a) => a.level === "critical").length;
+    }
+    expect(s0(states.before)).toEqual(["live"]);
+    expect(s0(states.after)).toEqual(["stalled"]);
+    expect(parked).toBe(0);
+    expect(stoppedCrit).toBeGreaterThan(0);
+    const last = await h.seam.buildSnapshot();
+    expect(alertsOf(last, "DEX ingestion stopped")[0].message).toMatch(/[\d,]+ blocks behind its source/);
+    expect(last.indexer.blocksBehind!).toBeGreaterThan(5_000);
+  });
+
+  it("09-15 shape on the fallback (eth_syncing false, head five days old): a frozen DEX tail still pages", async () => {
+    const frozenHead = 71_000_000;
+    const fbHeadAt = (t: number) => BASE + Math.floor((10 * (t - T0)) / 1000);
+    const dexWm = fbHeadAt(T0) - 4_510;
+    const h = makeHarness({ dexWatermark: dexWm, explorerWatermark: fbHeadAt(T0) - C });
+    h.node.sync = false;
+    h.node.blockNumber = frozenHead;
+    h.node.ts = Math.floor(T0 / 1000) - 5 * 86_400;
+    let crit = 0;
+    let unknown = 0;
+    for (let t = T0; t <= T0 + 450_000; t += 3_000) {
+      vi.setSystemTime(t);
+      h.wrapperHead.blockNumber = fbHeadAt(t);
+      h.wrapperHead.ts = Math.floor(t / 1000) - 1;
+      if ((t - T0) % 15_000 === 0) {
+        h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 60_000));
+        h.exMeta.set("rpc:failover:explorer", failoverRecord("fallback", T0 - 60_000));
+      }
+      h.exMeta.set("explorerLastBlock", String(fbHeadAt(t - 1_000) - C));
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: t, updatedAt: t }));
+      const s = await h.seam.buildSnapshot();
+      if (s.chain!.pipelines.dex.state === "unknown") unknown++;
+      crit += alertsOf(s, "DEX ingestion stopped").filter((a) => a.level === "critical").length;
+    }
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.node.state).toBe("frozen");
+    expect(s.chain!.node.consensusTip).toBeNull();
+    expect(unknown).toBe(0);
+    expect(s.chain!.pipelines.dex).toMatchObject({ state: "stalled", sourceKind: "fallback" });
+    expect(s.chain!.pipelines.explorer).toMatchObject({ state: "live", sourceKind: "fallback" });
+    expect(crit).toBeGreaterThan(0);
+  });
+
+  it("a role on the fallback that this process does not read through reads unknown once the tip is stale — never the stale tip", async () => {
+    // This explorer-role process stays on the primary; the indexer role tripped to the fallback.
+    const h = makeHarness({ role: "explorer", dexWatermark: 72_000_000, explorerWatermark: 71_999_960 });
+    h.node.sync = false;
+    h.node.blockNumber = 72_000_000;
+    h.node.ts = Math.floor(T0 / 1000) - 1;
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 60_000));
+    const fresh = await h.seam.buildSnapshot();
+    // A fresh tip (T := H, eth_syncing false) stands in for the indexer's fallback head.
+    expect(fresh.chain!.pipelines.dex).toMatchObject({ sourceKind: "fallback", state: "live" });
+
+    h.node.blockNumber = "throw";
+    h.node.sync = null;
+    for (let t = T0 + 15_000; t <= T0 + 120_000; t += 15_000) {
+      vi.setSystemTime(t);
+      h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 60_000));
+      h.exMeta.set("rpc:failover:explorer", failoverRecord("primary", T0 - 60_000));
+      await h.seam.buildSnapshot();
+    }
+    const stale = await h.seam.buildSnapshot();
+    expect(stale.chain!.node.state).toBe("unreachable");
+    expect(stale.chain!.pipelines.dex).toMatchObject({ state: "unknown", sourceHead: null });
+    expect(alertsOf(stale, "DEX tail parked")).toEqual([]);
+  });
+});
+
+function s0(set: Set<string>): string[] {
+  return [...set].sort();
+}
+
+function replayStatus(over: {
+  startedAt: number;
+  lastChunkAt: number | null;
+  waitingOn?: "dex" | "explorer" | null;
+  waitingSince?: number | null;
+  dex?: "pass" | "hold";
+}): ReplayStatusMetrics {
+  return {
+    startedAt: over.startedAt,
+    activeRange: { from: 66_580_843, to: 66_583_000 },
+    chunkFrom: 66_580_843,
+    chunkSize: 250,
+    lastChunkAt: over.lastChunkAt,
+    chunksPerMin: 0,
+    gate: {
+      dex: over.dex ?? "pass",
+      dexLag: over.dex === "hold" ? 900 : 40,
+      dexYield: 500,
+      dexResume: 350,
+      explorer: "pass",
+      explorerLag: 100,
+      explorerYield: 2_000,
+      explorerResume: 500,
+      waitingOn: over.waitingOn ?? null,
+      waitingSince: over.waitingSince ?? null,
+      at: T0,
+    },
+    lastParkAt: null,
+    lastParkReason: null,
+    backlog: null,
+  };
+}

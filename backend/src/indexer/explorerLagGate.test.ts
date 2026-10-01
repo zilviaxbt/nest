@@ -114,3 +114,58 @@ describe("ExplorerLagGate", () => {
     expect(done).toBe(false); // still gated — the blip did not open the gate
   });
 });
+
+describe("ExplorerLagGate.status()", () => {
+  it("reports an empty picture before the first probe", () => {
+    const h = harness({ watermark: 1_000 });
+    expect(h.gate.status()).toEqual({ suppressed: false, lag: null, cachedAt: null, frozen: false });
+  });
+
+  it("reports the sticky hold, the measured lag and the probe time while gated", async () => {
+    const h = harness({ head: 10_000, watermark: 10_000 - (EXPLORER_LAG_YIELD_BLOCKS + 1) });
+    h.tick(1_234);
+    let polls = 0;
+    expect(await h.wait(() => ++polls <= 2)).toBe(false);
+    expect(h.gate.status()).toEqual({
+      suppressed: true,
+      lag: EXPLORER_LAG_YIELD_BLOCKS + 1,
+      cachedAt: 1_234,
+      frozen: false,
+    });
+  });
+
+  it("drops the hold at the resume line", async () => {
+    const h = harness({ head: 10_000, watermark: 10_000 - (EXPLORER_LAG_YIELD_BLOCKS + 1) });
+    let polls = 0;
+    await h.wait(() => ++polls <= 2);
+    h.setWatermark(10_000 - EXPLORER_LAG_RESUME_BLOCKS);
+    h.tick(EXPLORER_LAG_PROBE_TTL_MS);
+    expect(await h.wait()).toBe(true);
+    expect(h.gate.status()).toMatchObject({ suppressed: false, lag: EXPLORER_LAG_RESUME_BLOCKS, frozen: false });
+  });
+
+  it("reports frozen while the fail-open valve has the gate stood down, and clears it on movement", async () => {
+    // The 2026-09-30 22:57Z shape: explorer watermark parked above the node's
+    // head, the gate stood down, every deferrable DEX writer ungated.
+    const h = harness({ head: 10_000, watermark: 2_000 });
+    let polls = 0;
+    await h.wait(() => ++polls <= 2);
+    h.tick(EXPLORER_WATERMARK_FROZEN_MS + EXPLORER_LAG_PROBE_TTL_MS);
+    expect(await h.wait()).toBe(true);
+    expect(h.gate.status()).toMatchObject({ frozen: true, lag: null });
+
+    h.setWatermark(9_900);
+    h.tick(EXPLORER_LAG_PROBE_TTL_MS);
+    await h.wait();
+    expect(h.gate.status()).toMatchObject({ frozen: false, lag: 100, suppressed: false });
+  });
+
+  it("never probes: reading status costs no meta or head read", async () => {
+    const h = harness({ head: 10_000, watermark: 10_000 });
+    await h.wait();
+    const reads = [h.metaReads, h.headReads];
+    h.gate.status();
+    h.gate.status();
+    expect([h.metaReads, h.headReads]).toEqual(reads);
+  });
+});

@@ -488,3 +488,29 @@ describe("conflict-key ordering (deadlock guard)", () => {
     expect(bal!.params[7]).toBe(B);
   });
 });
+
+describe("PgExplorerGapRepository.summary", () => {
+  it("adds the owed span to the count and block total in the same aggregate", async () => {
+    const { statements, results, repos } = fakeRepos();
+    // node-pg hands COUNT/SUM back as strings; the 2026-09-30 healer range.
+    results.push([{ ranges: "1", blocks: "5009189", oldest_from: "71852407", newest_to: "76861595" }]);
+    expect(await repos.gaps.summary()).toEqual({
+      ranges: 1,
+      blocks: 5_009_189,
+      oldestFrom: 71_852_407,
+      newestTo: 76_861_595,
+    });
+    expect(statements).toHaveLength(1);
+    const sql = statements[0].text.replace(/\s+/g, " ");
+    expect(sql).toContain("MIN(from_block) AS oldest_from");
+    expect(sql).toContain("MAX(to_block) AS newest_to");
+    expect(sql).toContain("FROM explorer_gaps");
+  });
+
+  it("reports nothing owed as zeros and null bounds", async () => {
+    const { results, repos } = fakeRepos();
+    results.push([{ ranges: "0", blocks: "0", oldest_from: null, newest_to: null }]);
+    expect(await repos.gaps.summary()).toEqual({ ranges: 0, blocks: 0, oldestFrom: null, newestTo: null });
+    expect(await repos.gaps.summary()).toEqual({ ranges: 0, blocks: 0, oldestFrom: null, newestTo: null });
+  });
+});

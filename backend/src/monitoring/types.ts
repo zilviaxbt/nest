@@ -39,6 +39,10 @@ export interface RpcMetrics {
   callsPerMin: number;
   /** Mean duration across all RPC calls, ms. */
   avgMs: number;
+  /** Calls the FALLBACK endpoint served per minute (rolling 60s; this process only). */
+  fallbackCallsPerMin?: number;
+  /** Of those, failed calls per minute — the "fallback provider erroring" signal. */
+  fallbackErrorsPerMin?: number;
   byOp: OpStats[];
 }
 
@@ -220,10 +224,34 @@ export interface DatabaseMetrics {
 export interface IngestionMetrics {
   /** Smoothed swaps/min over a rolling 60s window. */
   swapsPerMin: number;
-  /** Smoothed blocks/min over a rolling 60s window. */
+  /**
+   * Smoothed blocks/min over a rolling 60s window — ALL LogPoller loops (live
+   * tail + gap replay + history backfill). Not a live-tail signal; see the
+   * split rates below.
+   */
   blocksPerMin: number;
+  /** Live-tail share of blocksPerMin. Optional until the snapshot builder fills it. */
+  liveBlocksPerMin?: number;
+  /** Gap-replay share of blocksPerMin. */
+  replayBlocksPerMin?: number;
+  /** Backward history-backfill share of blocksPerMin. */
+  historyBlocksPerMin?: number;
+  /** When the live tail last committed a range (unix ms), null since boot. */
+  lastLiveCommitAt?: number | null;
   /** How much of the last 24h is covered by retained swap data (0–100). */
   swapCoverage24hPercent: number | null;
+}
+
+/** What Metrics.ingestionSnapshot() returns: the in-process rolling rates. */
+export interface IngestionRateSnapshot {
+  swapsPerMin: number;
+  /** Sum of the three per-source rates (unchanged meaning from before the split). */
+  blocksPerMin: number;
+  liveBlocksPerMin: number;
+  replayBlocksPerMin: number;
+  historyBlocksPerMin: number;
+  /** When the live tail last committed a non-empty range (unix ms), null since boot. */
+  lastLiveCommitAt: number | null;
 }
 
 export interface IndexerMetrics {
@@ -248,6 +276,12 @@ export interface IndexerMetrics {
   backfillProgressPercent: number | null;
   /** Blocks remaining until backfill reaches target floor. */
   backfillBlocksRemaining: number | null;
+  /** Mirror of chain.pipelines.dex.state (optional until the builder fills it). */
+  state?: PipelineState | null;
+  /** Signed: node executed head − watermark (negative = watermark ahead of the node). */
+  vsNode?: number | null;
+  /** Signed: consensus tip − watermark. */
+  vsTip?: number | null;
 }
 
 /**
@@ -370,6 +404,210 @@ export interface ExplorerMetrics {
     contractCreations: number;
     relationships: number;
   };
+  /** Mirror of chain.pipelines.explorer.state (optional until the builder fills it). */
+  state?: PipelineState | null;
+  /** Signed: node executed head − watermark (negative = watermark ahead of the node). */
+  vsNode?: number | null;
+  /** Signed: consensus tip − watermark. */
+  vsTip?: number | null;
+}
+
+/* ------------------------------------------------------------------------- */
+/*  Chain & catch-up: truthful node / pipeline / ledger / source state        */
+/* ------------------------------------------------------------------------- */
+
+/** The self-hosted node's own sync state (eth_syncing on the PRIMARY client). */
+export type NodeSyncState = "following" | "catching-up" | "frozen" | "unreachable" | "unknown";
+
+/** One ingestion pipeline's position against its source and the tip. */
+export type PipelineState =
+  | "live"
+  | "waiting-on-node"
+  | "catching-up"
+  | "parked-above-node"
+  | "stalled"
+  | "off"
+  | "unknown";
+
+/** A gap ledger's drain state. */
+export type GapLedgerState = "clear" | "draining" | "held" | "blocked-by-node" | "idle" | "unknown";
+
+/** One role's RPC source as its breaker record describes it. */
+export type SourceState = "primary" | "fallback" | "reset-by-restart" | "stale";
+
+/** Display tone for a state word ("dim" = no data / not applicable). */
+export type ChainTone = "good" | "info" | "warn" | "bad" | "dim";
+
+export interface NodeSyncMetrics {
+  state: NodeSyncState;
+  /** One plain sentence: what is happening. Shared by alerts, dashboard and warroom. */
+  sentence: string;
+  /** The numbers behind the sentence, or null when there are none. */
+  numbers: string | null;
+  /** eth_syncing answered with an object (true), false (false), or not at all (null). */
+  syncing: boolean | null;
+  /** H — the node's executed head. */
+  executedHead: number | null;
+  /** T — executionSyncTarget − messageOffset while syncing; H when the node reports synced and its head is fresh; null when unknown. */
+  consensusTip: number | null;
+  /** consensusMaxMessageCount as reported (sits a constant few above the target). */
+  tipRaw: number | null;
+  /** True only when T came from an eth_syncing object. */
+  tipKnown: boolean;
+  /** messageOfLastBlock − blockNum (0 on this chain so far). */
+  messageOffset: number | null;
+  /** Signed T − H. */
+  behindTip: number | null;
+  /** Unix seconds of the executed head's block. */
+  headTs: number | null;
+  headAgeSec: number | null;
+  execBlocksPerSec: number | null;
+  chainBlocksPerSec: number | null;
+  netBlocksPerSec: number | null;
+  /** (T − H) / net while net > 0; null when not closing. */
+  etaToTipSec: number | null;
+  /** When the probe last ran (unix ms). */
+  sampledAt: number | null;
+  /** Last probe error (must be scrubbed of endpoint URLs before it reaches a snapshot). */
+  probeError: string | null;
+}
+
+export interface PipelineSyncMetrics {
+  id: "dex" | "explorer";
+  role: "indexer" | "explorer";
+  state: PipelineState;
+  sentence: string;
+  numbers: string | null;
+  /** W — the pipeline's live watermark. */
+  watermark: number | null;
+  /**
+   * S — the head of the endpoint this role reads (node, or the fallback).
+   * S, vsNode, vsTip and vsSource are as of the snapshot instant: H and T are
+   * the node probe's sample projected at their measured rates, so they can
+   * differ from `node.executedHead` / `node.consensusTip` by one probe interval.
+   */
+  sourceHead: number | null;
+  sourceKind: "node" | "fallback" | null;
+  /** Signed H − W: negative means the watermark is AHEAD of the node's executed head. */
+  vsNode: number | null;
+  /** Signed T − W. */
+  vsTip: number | null;
+  /** max(0, S − W): what the legacy `blocksBehind` now means. */
+  vsSource: number | null;
+  /** Live-tail commit rate (explorer: the blocks_flushed outcome counter). */
+  committedBlocksPerMin: number | null;
+  lastCommitAt: number | null;
+  /** W + 1 while parked above the node. */
+  resumesAtBlock: number | null;
+  /** (W − H) / execBlocksPerSec while parked above the node. */
+  resumeEtaSec: number | null;
+  /** Best evidence of when the watermark was set ahead (the breaker's last trip). */
+  parkedSince: number | null;
+  /** Breaker trip reason (scrubbed). */
+  parkedReason: string | null;
+}
+
+export interface GapLedgerMetrics {
+  state: GapLedgerState;
+  sentence: string;
+  numbers: string | null;
+  pendingRanges: number | null;
+  pendingBlocks: number | null;
+  parkedRanges: number | null;
+  parkedBlocks: number | null;
+  oldestPendingFrom: number | null;
+  newestPendingTo: number | null;
+  /** Pending blocks at or below the node's executed head. */
+  drainableBlocks: number | null;
+  /** Pending blocks above the node's executed head — approximate (the aggregate is cached). */
+  blockedBlocks: number | null;
+  drainBlocksPerMin: number | null;
+  etaSec: number | null;
+  updatedAt: number | null;
+}
+
+/** One replay gate as GapReplayer last saw it. */
+export interface ReplayGateMetrics {
+  dex: "pass" | "hold";
+  dexLag: number | null;
+  dexYield: number;
+  dexResume: number;
+  /** null when no explorer gate is wired into this process. */
+  explorer: "pass" | "hold" | "stood-down" | null;
+  explorerLag: number | null;
+  explorerYield: number;
+  explorerResume: number;
+  /** Which gate the replayer is blocked in right now, if any. */
+  waitingOn: "dex" | "explorer" | null;
+  /** Since when it has been blocked in that gate (unix ms). */
+  waitingSince: number | null;
+  /** Newest gate observation (unix ms). */
+  at: number | null;
+}
+
+export interface ReplayStatusMetrics {
+  /** When this replayer was constructed (unix ms) — the idle clock's origin before any chunk. */
+  startedAt: number;
+  activeRange: { from: number; to: number } | null;
+  chunkFrom: number | null;
+  chunkSize: number;
+  lastChunkAt: number | null;
+  chunksPerMin: number;
+  gate: ReplayGateMetrics;
+  lastParkAt: number | null;
+  /** Raw chunk error that parked a gap — scrub before it leaves the process. */
+  lastParkReason: string | null;
+  /** The ledger summary the replayer itself last read (each pass and every 5 chunks). */
+  backlog: { pendingRanges: number; pendingBlocks: number; parkedRanges: number; at: number } | null;
+}
+
+export interface SourceRoleMetrics {
+  role: string;
+  state: SourceState;
+  text: string;
+  mode: "primary" | "fallback" | null;
+  since: number | null;
+  primaryKind: "self-hosted-node" | "hosted" | null;
+  primaryHead: number | null;
+  fallbackHead: number | null;
+  headLagBlocks: number | null;
+  probedAt: number | null;
+  priorFallback: { since: number; reason: string | null; resetAt: number } | null;
+  stale: boolean;
+}
+
+/** A recurring UTC window that explains otherwise-alarming shapes. */
+export interface KnownWindow {
+  id: string;
+  /** "HH:MM" UTC, inclusive. */
+  fromUtc: string;
+  /** "HH:MM" UTC, exclusive. */
+  toUtc: string;
+  active: boolean;
+  note: string;
+}
+
+export interface ChainListingsMetrics {
+  lastRunAt: number | null;
+  lastOutcome: "ok" | "skipped-no-rate" | "refused-empty" | "error" | null;
+  lastOkAt: number | null;
+  rows: number | null;
+  consecutiveSkips: number;
+  nextDueAt: number | null;
+}
+
+export interface ChainCatchUpMetrics {
+  node: NodeSyncMetrics;
+  pipelines: { dex: PipelineSyncMetrics; explorer: PipelineSyncMetrics | null };
+  gaps: {
+    dex: GapLedgerMetrics;
+    explorer: GapLedgerMetrics | null;
+    replay: ReplayStatusMetrics | null;
+  };
+  sources: { roles: SourceRoleMetrics[]; anyFallback: boolean; anyReset: boolean };
+  listings: ChainListingsMetrics | null;
+  windows: KnownWindow[];
+  summary: { headline: string; worst: "good" | "info" | "warn" | "bad" };
 }
 
 export type BackfillCategory = "ingestion" | "aggregates" | "metadata" | "launches";
@@ -775,6 +1013,24 @@ export interface MetricsHistoryPoint {
   treasuryNativeUsd: number | null;
   /** Treasury $NEST value (USD) at sample time, or null. */
   treasuryNestUsd: number | null;
+  /** Node executed head H (null before the chain-state columns existed or when unsampled). */
+  nodeExecHead: number | null;
+  /** Consensus tip T. */
+  chainTip: number | null;
+  /** Age of the node's newest block, seconds. */
+  headAgeSec: number | null;
+  dexWatermark: number | null;
+  explorerWatermark: number | null;
+  /** Signed T − H. */
+  behindTip: number | null;
+  /** DEX gap ledger: pending blocks owed. */
+  gapPendingBlocks: number | null;
+  /** Explorer gap ledger: blocks owed. */
+  explorerGapBlocks: number | null;
+  /** Live-tail share of blocksPerMin. */
+  liveBlocksPerMin: number | null;
+  /** Gap-replay share of blocksPerMin. */
+  replayBlocksPerMin: number | null;
 }
 
 export interface MetricsHistoryResponse {
@@ -782,6 +1038,8 @@ export interface MetricsHistoryResponse {
   intervalSec: number;
   retentionDays: number;
   points: MetricsHistoryPoint[];
+  /** The recurring known windows (static definitions) for chart shading. */
+  windows: Array<Pick<KnownWindow, "id" | "fromUtc" | "toUtc" | "note">>;
 }
 
 /** One asset held by the treasury, valued in USD. */
@@ -844,6 +1102,12 @@ export interface MetricsSnapshot {
   backfill: BackfillMetrics;
   /** Nest Explorer / Nest Maps normalized-data indexing health. */
   explorer: ExplorerMetrics;
+  /**
+   * Node / pipeline / gap-ledger / source state against the node's executed
+   * head and the consensus tip. Optional: builds before the chain-state
+   * snapshot work (and older cached snapshots) carry none.
+   */
+  chain?: ChainCatchUpMetrics;
   rpc: RpcMetrics;
   /** Self-tracked upstream RPC usage vs the monthly provider cap. */
   rpcUsage: RpcUsageMetrics;

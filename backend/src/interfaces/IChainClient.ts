@@ -14,6 +14,23 @@ export interface LogFilter {
 }
 
 /**
+ * Nitro's `eth_syncing` progress object, decoded to numbers. Message indices
+ * have equalled block numbers on this chain (messageOfLastBlock == blockNum),
+ * but consumers must apply `messageOfLastBlock - blockNum` as an offset rather
+ * than assume it is zero.
+ */
+export interface SyncStatus {
+  /** Highest block the node has EXECUTED. */
+  readonly blockNum: number;
+  /** Highest message index the consensus side has seen (sits a few above the target). */
+  readonly consensusMaxMessageCount: number;
+  /** Message index execution is syncing toward. */
+  readonly executionSyncTarget: number;
+  /** Message index of `blockNum`. */
+  readonly messageOfLastBlock: number;
+}
+
+/**
  * Read-only view of the chain used by the indexer and services.
  *
  * This is intentionally small and transport-agnostic: an HTTP polling client and
@@ -70,4 +87,16 @@ export interface IChainClient {
    * the IPFS image source pads embed in their creation calldata.
    */
   getTransactionInput?(hash: string): Promise<string | null>;
+
+  /**
+   * The endpoint's own `eth_syncing` answer: the progress object while the node
+   * is catching up, `false` when it reports itself synced, null when the call
+   * failed or the answer was not a recognisable Nitro object. Never throws.
+   *
+   * Only meaningful on a direct client for ONE endpoint: a wrapper that can
+   * route to a different endpoint (FailoverChainClient) must not implement it,
+   * or a fallback-mode call would report the hosted provider's state as the
+   * node's.
+   */
+  getSyncStatus?(): Promise<SyncStatus | false | null>;
 }

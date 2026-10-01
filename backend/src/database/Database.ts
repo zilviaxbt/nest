@@ -344,7 +344,17 @@ export class Database {
         traffic_top_ip_share      REAL NOT NULL DEFAULT 0,
         treasury_total_usd        REAL,
         treasury_native_usd       REAL,
-        treasury_nest_usd         REAL
+        treasury_nest_usd         REAL,
+        node_exec_head            INTEGER,
+        chain_tip                 INTEGER,
+        head_age_sec              INTEGER,
+        dex_watermark             INTEGER,
+        explorer_watermark        INTEGER,
+        behind_tip                INTEGER,
+        gap_pending_blocks        INTEGER,
+        explorer_gap_blocks       INTEGER,
+        live_blocks_per_min       REAL,
+        replay_blocks_per_min     REAL
       );
       CREATE INDEX IF NOT EXISTS idx_metrics_history_ts ON metrics_history(ts);
 
@@ -786,6 +796,22 @@ export class Database {
     this.addColumnIfMissing("metrics_history", "treasury_total_usd", "REAL");
     this.addColumnIfMissing("metrics_history", "treasury_native_usd", "REAL");
     this.addColumnIfMissing("metrics_history", "treasury_nest_usd", "REAL");
+    // Chain-state history (head vs tip, watermarks, ledgers, live vs replay).
+    // Nullable, no default — instant additive ALTERs; null = not sampled.
+    for (const col of [
+      "node_exec_head",
+      "chain_tip",
+      "head_age_sec",
+      "dex_watermark",
+      "explorer_watermark",
+      "behind_tip",
+      "gap_pending_blocks",
+      "explorer_gap_blocks",
+    ]) {
+      this.addColumnIfMissing("metrics_history", col, "INTEGER");
+    }
+    this.addColumnIfMissing("metrics_history", "live_blocks_per_min", "REAL");
+    this.addColumnIfMissing("metrics_history", "replay_blocks_per_min", "REAL");
     // Existing gap rows predate the attempt cap; they are all still pending.
     this.addColumnIfMissing("ingest_gaps", "status", "TEXT NOT NULL DEFAULT 'pending'");
     // Out-of-order guards on the OHLC/hourly rollups (see the candles DDL

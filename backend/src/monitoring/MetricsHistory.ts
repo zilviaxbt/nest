@@ -1,6 +1,7 @@
 import type { Database } from "../database";
 import type { ILifecycle, ILogger } from "../interfaces";
 import type { MonitorConfig } from "../types";
+import { KNOWN_WINDOWS } from "./knownWindows";
 import type { MetricsService } from "./MetricsService";
 import type { MetricsHistoryPoint, MetricsHistoryResponse } from "./types";
 
@@ -33,7 +34,31 @@ interface HistoryRow {
   treasury_total_usd: number | null;
   treasury_native_usd: number | null;
   treasury_nest_usd: number | null;
+  node_exec_head: number | null;
+  chain_tip: number | null;
+  head_age_sec: number | null;
+  dex_watermark: number | null;
+  explorer_watermark: number | null;
+  behind_tip: number | null;
+  gap_pending_blocks: number | null;
+  explorer_gap_blocks: number | null;
+  live_blocks_per_min: number | null;
+  replay_blocks_per_min: number | null;
 }
+
+/** Chain-state columns, in INSERT/SELECT order (all nullable). */
+const CHAIN_COLUMNS = [
+  "node_exec_head",
+  "chain_tip",
+  "head_age_sec",
+  "dex_watermark",
+  "explorer_watermark",
+  "behind_tip",
+  "gap_pending_blocks",
+  "explorer_gap_blocks",
+  "live_blocks_per_min",
+  "replay_blocks_per_min",
+] as const;
 
 /**
  * Persists condensed metrics snapshots to SQLite so dashboard charts survive
@@ -51,6 +76,8 @@ export class MetricsHistory implements ILifecycle {
   private timer: NodeJS.Timeout | undefined;
   private samplesSincePrune = 0;
   private recording = false;
+  /** The chain-state columns this file's table actually has. */
+  private readonly chainCols: ReadonlyArray<(typeof CHAIN_COLUMNS)[number]>;
 
   constructor(
     database: Database,
@@ -60,6 +87,15 @@ export class MetricsHistory implements ILifecycle {
   ) {
     this.logger = logger.child("metrics-history");
     const db = database.db;
+    // Roles that open the file without migrating (explorer / api since the
+    // indexer left box B) still construct this class: naming a column their
+    // table lacks would make prepare() throw at boot. Use what the table has.
+    const present = new Set(
+      (db.prepare("PRAGMA table_info(metrics_history)").all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const chainCols = CHAIN_COLUMNS.filter((c) => present.has(c));
+    const chainInsertCols = chainCols.map((c) => `, ${c}`).join("");
+    const chainInsertVals = chainCols.map((c) => `, @${c}`).join("");
 
     this.insertStmt = db.prepare(`
       INSERT OR REPLACE INTO metrics_history (
@@ -68,16 +104,17 @@ export class MetricsHistory implements ILifecycle {
         db_bytes, blocks_behind,
         swap_attempts_per_min, swap_failures_per_min, swap_rate_limited_per_min,
         traffic_req_per_min, traffic_err_per_min, traffic_unique_ips_per_min, traffic_top_ip_share,
-        treasury_total_usd, treasury_native_usd, treasury_nest_usd
+        treasury_total_usd, treasury_native_usd, treasury_nest_usd${chainInsertCols}
       ) VALUES (
         @ts, @health_score, @cpu_percent, @rss_bytes, @loop_p99_ms,
         @rpc_per_min, @api_per_min, @swaps_per_min, @blocks_per_min,
         @db_bytes, @blocks_behind,
         @swap_attempts_per_min, @swap_failures_per_min, @swap_rate_limited_per_min,
         @traffic_req_per_min, @traffic_err_per_min, @traffic_unique_ips_per_min, @traffic_top_ip_share,
-        @treasury_total_usd, @treasury_native_usd, @treasury_nest_usd
+        @treasury_total_usd, @treasury_native_usd, @treasury_nest_usd${chainInsertVals}
       )
     `);
+    this.chainCols = chainCols;
 
     this.queryStmt = db.prepare(`
       SELECT ts, health_score, cpu_percent, rss_bytes, loop_p99_ms,
@@ -85,7 +122,7 @@ export class MetricsHistory implements ILifecycle {
              db_bytes, blocks_behind,
              swap_attempts_per_min, swap_failures_per_min, swap_rate_limited_per_min,
              traffic_req_per_min, traffic_err_per_min, traffic_unique_ips_per_min, traffic_top_ip_share,
-             treasury_total_usd, treasury_native_usd, treasury_nest_usd
+             treasury_total_usd, treasury_native_usd, treasury_nest_usd${chainInsertCols}
       FROM metrics_history
       WHERE ts >= @since
       ORDER BY ts ASC
@@ -125,6 +162,7 @@ export class MetricsHistory implements ILifecycle {
       intervalSec: SAMPLE_INTERVAL_MS / 1000,
       retentionDays: RETENTION_DAYS,
       points: rows.map(toPoint),
+      windows: KNOWN_WINDOWS.map((w) => ({ id: w.id, fromUtc: w.fromUtc, toUtc: w.toUtc, note: w.note })),
     };
   }
 
@@ -134,7 +172,21 @@ export class MetricsHistory implements ILifecycle {
     try {
       const snap = await this.metrics.snapshot();
       const ts = snap.timestamp;
+      const chain = snap.chain;
+      const chainValues: Record<(typeof CHAIN_COLUMNS)[number], number | null> = {
+        node_exec_head: intOrNull(chain?.node.executedHead),
+        chain_tip: intOrNull(chain?.node.consensusTip),
+        head_age_sec: intOrNull(chain?.node.headAgeSec),
+        dex_watermark: intOrNull(snap.indexer.lastProcessedBlock),
+        explorer_watermark: intOrNull(snap.explorer.indexedBlock),
+        behind_tip: intOrNull(chain?.node.behindTip),
+        gap_pending_blocks: intOrNull(chain?.gaps.dex.pendingBlocks),
+        explorer_gap_blocks: intOrNull(chain?.gaps.explorer?.pendingBlocks),
+        live_blocks_per_min: numOrNull(snap.ingestion.liveBlocksPerMin),
+        replay_blocks_per_min: numOrNull(snap.ingestion.replayBlocksPerMin),
+      };
       this.insertStmt.run({
+        ...Object.fromEntries(this.chainCols.map((c) => [c, chainValues[c]])),
         ts,
         health_score: snap.health.score,
         cpu_percent: snap.process.cpuPercent,
@@ -200,5 +252,23 @@ function toPoint(row: HistoryRow): MetricsHistoryPoint {
     treasuryTotalUsd: row.treasury_total_usd ?? null,
     treasuryNativeUsd: row.treasury_native_usd ?? null,
     treasuryNestUsd: row.treasury_nest_usd ?? null,
+    nodeExecHead: row.node_exec_head ?? null,
+    chainTip: row.chain_tip ?? null,
+    headAgeSec: row.head_age_sec ?? null,
+    dexWatermark: row.dex_watermark ?? null,
+    explorerWatermark: row.explorer_watermark ?? null,
+    behindTip: row.behind_tip ?? null,
+    gapPendingBlocks: row.gap_pending_blocks ?? null,
+    explorerGapBlocks: row.explorer_gap_blocks ?? null,
+    liveBlocksPerMin: row.live_blocks_per_min ?? null,
+    replayBlocksPerMin: row.replay_blocks_per_min ?? null,
   };
+}
+
+function intOrNull(v: number | null | undefined): number | null {
+  return v == null || !Number.isFinite(v) ? null : Math.round(v);
+}
+
+function numOrNull(v: number | null | undefined): number | null {
+  return v == null || !Number.isFinite(v) ? null : v;
 }

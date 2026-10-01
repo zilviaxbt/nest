@@ -158,13 +158,14 @@ export const DASHBOARD_HTML = `<!doctype html>
   .g2 { grid-template-columns: repeat(2, 1fr); }
   .g3 { grid-template-columns: repeat(3, 1fr); }
   .g4 { grid-template-columns: repeat(4, 1fr); }
+  .g5 { grid-template-columns: repeat(5, 1fr); }
   .g-auto { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
-  @media (max-width: 1100px) { .g4,.g3 { grid-template-columns: repeat(2,1fr); } .g2 { grid-template-columns: 1fr; } }
+  @media (max-width: 1100px) { .g5,.g4,.g3 { grid-template-columns: repeat(2,1fr); } .g2 { grid-template-columns: 1fr; } }
   @media (max-width: 700px) {
     .sidebar { display: none; } .content { padding: 16px; }
     .hero { grid-template-columns: 1fr; text-align: center; }
     .pills { justify-content: center; }
-    .g4,.g3,.g-auto { grid-template-columns: 1fr; }
+    .g5,.g4,.g3,.g-auto { grid-template-columns: 1fr; }
   }
   .card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
@@ -515,7 +516,7 @@ export const DASHBOARD_HTML = `<!doctype html>
             <div class="chart-legend" id="legendLoop"></div>
           </div>
         </div>
-        <div class="grid g4" style="margin-top:16px" id="kpiRow"></div>
+        <div class="grid g5" style="margin-top:16px" id="kpiRow"></div>
       </section>
 
       <section id="rpcUsage">
@@ -569,7 +570,7 @@ export const DASHBOARD_HTML = `<!doctype html>
           <div class="foot" style="margin-top:0;margin-bottom:14px" id="backfillSummary"></div>
           <div id="backfillGroups"></div>
         </div>
-        <div class="grid g3" style="margin-top:16px" id="ingestionRow"></div>
+        <div class="grid g4" style="margin-top:16px" id="ingestionRow"></div>
       </section>
 
       <section id="swaps">
@@ -807,6 +808,49 @@ export const DASHBOARD_HTML = `<!doctype html>
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
     });
   }
+  // Chain-state words (the server computes the state; these only name it).
+  // Owner-ruling default copy: the node reads re-executing while it catches up.
+  var PIPE_WORDS = {
+    'live': 'live', 'waiting-on-node': 'waiting on node', 'catching-up': 'catching up',
+    'parked-above-node': 'parked above node', 'stalled': 'stalled', 'off': 'off', 'unknown': 'unknown'
+  };
+  var NODE_WORDS = {
+    'following': 'following', 'catching-up': 're-executing', 'frozen': 'frozen',
+    'unreachable': 'unreachable', 'unknown': 'unknown'
+  };
+  function chainOf(m) { return m && m.chain && m.chain.node ? m.chain : null; }
+  function pipeOf(m, id) {
+    var c = chainOf(m);
+    return c && c.pipelines && c.pipelines[id] ? c.pipelines[id] : null;
+  }
+  function pipeWord(p) {
+    if (!p || !p.state) return 'unknown';
+    return PIPE_WORDS[p.state] || String(p.state);
+  }
+  function pipeTone(p) {
+    var s = p && p.state;
+    if (s === 'live') return 'good';
+    if (s === 'waiting-on-node') return 'info';
+    if (s === 'catching-up' || s === 'parked-above-node') return 'warn';
+    if (s === 'stalled') return 'bad';
+    return '';
+  }
+  function nodeWord(n) {
+    if (!n || !n.state) return 'unknown';
+    return NODE_WORDS[n.state] || String(n.state);
+  }
+  function nodeTone(n) {
+    var s = n && n.state;
+    if (s === 'following') return 'good';
+    if (s === 'catching-up') return 'warn';
+    if (s === 'frozen' || s === 'unreachable') return 'bad';
+    return '';
+  }
+  function fmtSignedNum(n) {
+    if (n == null || !isFinite(n)) return '—';
+    if (n === 0) return '0';
+    return (n > 0 ? '+' : '-') + fmtNum(Math.abs(n));
+  }
   function fmtClock(ts) {
     if (!ts) return "—";
     var d = new Date(ts);
@@ -1008,10 +1052,20 @@ export const DASHBOARD_HTML = `<!doctype html>
     var statusLabel = h.status === "healthy" ? "All systems operational" :
       h.status === "degraded" ? "Degraded performance" : "Attention required";
     var pills = [];
-    pills.push(pill(ix.synced ? "good" : "warn", ix.synced ? "Indexer synced" : "Indexer catching up"));
+    var heroChain = chainOf(m);
+    if (heroChain) {
+      // Owner-ruling default: three state pills replace the single sync pill.
+      pills.push(pill(nodeTone(heroChain.node), 'Node ' + esc(nodeWord(heroChain.node))));
+      var heroDex = pipeOf(m, 'dex');
+      if (heroDex) pills.push(pill(pipeTone(heroDex), 'DEX ' + esc(pipeWord(heroDex))));
+      var heroEx = pipeOf(m, 'explorer');
+      if (heroEx) pills.push(pill(pipeTone(heroEx), 'Explorer ' + esc(pipeWord(heroEx))));
+    } else {
+      pills.push(pill('', 'Chain state not in this snapshot'));
+    }
     var rpcTrouble = (m.rpc.rateLimitHitsPerMin || 0) > 0 || (m.rpc.errorsPerMin || 0) > 0;
     pills.push(pill(rpcTrouble ? "warn" : "good",
-      "RPC " + ((m.rpc.rateLimitHitsPerMin || 0) > 0 ? "rate-limited" : rpcTrouble ? "errors" : "healthy")));
+      "RPC calls " + ((m.rpc.rateLimitHitsPerMin || 0) > 0 ? "rate-limited" : rpcTrouble ? "failing" : "healthy")));
     pills.push(pill((m.api.errorsPerMin || 0) > 0 ? "warn" : "good", "API " + ((m.api.errorsPerMin || 0) > 0 ? "errors" : "healthy")));
     if (m.trafficOps && m.trafficOps.connected) {
       var tp = m.trafficOps.pressure || "normal";
@@ -1104,13 +1158,26 @@ export const DASHBOARD_HTML = `<!doctype html>
       '</div>';
   }
 
+  /** The live tail's own rate; gap replay is a separate card so it can never pass for the tail. */
+  function liveBlocksKpi(m) {
+    var dex = pipeOf(m, 'dex');
+    var foot = 'live tail commits';
+    if (dex && (dex.state === 'catching-up' || dex.state === 'stalled')) {
+      foot = fmtNum(dex.vsSource) + ' behind source';
+    } else if (dex) {
+      foot = 'tail ' + esc(pipeWord(dex));
+    }
+    return { lbl: 'Live blocks / min', val: fmtNum(m.ingestion.liveBlocksPerMin), foot: foot };
+  }
+
   function renderKpis(m) {
     var row = $("kpiRow"); row.innerHTML = "";
     var items = [
       { lbl: "RPC / min", val: fmtNum(m.rpc.callsPerMin), foot: m.rpc.avgMs.toFixed(0) + "ms avg · " + fmtNum(m.rpc.totalCalls) + " total" },
       { lbl: "API / min", val: fmtNum(m.api.requestsPerMin), foot: m.api.avgLatencyMs.toFixed(0) + "ms avg · " + fmtNum(m.api.totalRequests) + " total" },
       { lbl: "Swaps / min", val: fmtNum(m.ingestion.swapsPerMin), foot: fmtNum(m.database.swaps) + " indexed" },
-      { lbl: "Blocks / min", val: fmtNum(m.ingestion.blocksPerMin), foot: (m.indexer.blocksBehind != null ? fmtNum(m.indexer.blocksBehind) + " behind" : "live") }
+      liveBlocksKpi(m),
+      { lbl: 'Replay blocks / min', val: fmtNum(m.ingestion.replayBlocksPerMin), foot: 'gap drain' }
     ];
     items.forEach(function (it) {
       var c = el("div", "card");
@@ -1820,22 +1887,32 @@ export const DASHBOARD_HTML = `<!doctype html>
   function renderPipeline(m) {
     var ix = m.indexer;
     var ing = m.ingestion;
-    $("pipelineHint").textContent = "DEX LogPoller (swaps/pairs) · " + (ix.synced ? "live tail active" : "catching up to chain head");
+    var dexPipe = pipeOf(m, 'dex');
+    var dexLive = !!dexPipe && dexPipe.state === 'live';
+    $("pipelineHint").textContent = 'DEX LogPoller (swaps/pairs) · tail ' + pipeWord(dexPipe);
 
     var syncPct = 100;
     if (ix.chainHead && ix.lastProcessedBlock && ix.chainHead > ix.lastProcessedBlock) {
       var span = ix.chainHead - (ix.backfillTargetFloor || 0);
       syncPct = span > 0 ? Math.min(100, ((ix.lastProcessedBlock - (ix.backfillTargetFloor || 0)) / span) * 100) : 100;
     }
-    var syncCls = ix.synced ? "good" : "warn";
-    var syncEta = ix.backfillComplete === false ? ix.backfillEtaSec : ix.syncEtaSec;
-    var eta = syncEta ? fmtEta(syncEta) : (ix.synced ? "Caught up" : "Estimating…");
+    if (!dexLive) syncPct = Math.min(syncPct, dexPipe && dexPipe.state === 'parked-above-node' ? 100 : 99);
+    var syncCls = dexLive ? "good" : "warn";
+    var syncEta = ix.backfillComplete === false ? ix.backfillEtaSec
+      : (dexPipe && dexPipe.state === 'parked-above-node' ? dexPipe.resumeEtaSec : ix.syncEtaSec);
+    var eta = syncEta ? fmtEta(syncEta) : '';
+    var syncChain = chainOf(m);
+    // vsNode is as of the build instant (the probe sample projected), so the head printed beside it is too.
+    var syncNodeHead = dexPipe && dexPipe.watermark != null && dexPipe.vsNode != null ? dexPipe.watermark + dexPipe.vsNode
+      : (syncChain && syncChain.node.executedHead != null ? syncChain.node.executedHead : ix.chainHead);
+    var syncNums = 'node ' + fmtNum(syncNodeHead) +
+      ' · processed ' + fmtNum(ix.lastProcessedBlock) +
+      ' · vs node ' + fmtSignedNum(ix.vsNode) + ' · vs tip ' + fmtSignedNum(ix.vsTip);
     $("syncCard").innerHTML =
       '<div class="lbl">DEX chain sync <span style="color:var(--dim);font-weight:400">(swap/pair log ingestion — separate from the Explorer)</span></div>' +
-      '<div class="val sm">' + (ix.synced ? pill("good", "Synced")
-        : pill(ix.blocksBehind > ((m.config && m.config.indexerSkipAheadBlocks) || 1500) * 2 ? "warn" : "info",
-          fmtNum(ix.blocksBehind) + " behind")) + '</div>' +
-      '<div class="foot">' + eta + ' · head ' + fmtNum(ix.chainHead) + ' · processed ' + fmtNum(ix.lastProcessedBlock) + '</div>' +
+      '<div class="val sm">' + pill(pipeTone(dexPipe), esc(pipeWord(dexPipe))) + '</div>' +
+      '<div class="foot">' + (dexPipe ? esc(dexPipe.sentence) : 'Chain state not in this snapshot') + '</div>' +
+      '<div class="foot">' + (eta ? eta + ' · ' : '') + syncNums + '</div>' +
       '<div class="pipeline-viz">' +
       '<div class="node">Floor<div><strong>' + fmtNum(ix.backfillTargetFloor) + '</strong></div></div>' +
       '<div class="arrow">→</div>' +
@@ -1845,8 +1922,8 @@ export const DASHBOARD_HTML = `<!doctype html>
       '<div class="progress-block">' +
       '<div class="progress-row">' +
       '<div class="progress"><div class="track"><div class="fill ' + syncCls + '" style="width:' + syncPct + '%"></div></div></div>' +
-      '<div class="bf-pct-col"><span class="bf-pct ' + (ix.synced ? "good" : "warn") + '">' + Math.round(syncPct) + '%</span>' +
-      etaHtml(ix.synced ? null : syncEta) + '</div></div>' +
+      '<div class="bf-pct-col"><span class="bf-pct ' + (dexLive ? "good" : "warn") + '">' + Math.round(syncPct) + '%</span>' +
+      etaHtml(dexLive ? null : syncEta) + '</div></div>' +
       '<div class="labels"><span>Backfill floor</span><span>Chain head</span></div></div>';
 
     renderBackfillJobs(m);
@@ -1854,7 +1931,8 @@ export const DASHBOARD_HTML = `<!doctype html>
     var row = $("ingestionRow"); row.innerHTML = "";
     [
       { lbl: "Swaps / min", val: fmtNum(ing.swapsPerMin), foot: "ingestion throughput" },
-      { lbl: "Blocks / min", val: fmtNum(ing.blocksPerMin), foot: "poller throughput" },
+      { lbl: 'Live blocks / min', val: fmtNum(ing.liveBlocksPerMin), foot: 'live tail · ' + esc(pipeWord(dexPipe)) },
+      { lbl: 'Replay blocks / min', val: fmtNum(ing.replayBlocksPerMin), foot: 'gap drain' },
       { lbl: "24h coverage", val: ing.swapCoverage24hPercent != null ? Math.round(ing.swapCoverage24hPercent) + "%" : "—",
         foot: "swap history window" }
     ].forEach(function (it) {
@@ -1885,22 +1963,30 @@ export const DASHBOARD_HTML = `<!doctype html>
     var exWarnAt = Math.round(exBand * 1.25);
     var exBadAt = exBand * 3;
 
+    var exPipe = pipeOf(m, 'explorer');
+    var exLive = !!exPipe && exPipe.state === 'live';
     if (hint) {
       if (!ex.coreIndexerEnabled) hint.innerHTML = 'Read API on · ' + pill("warn", "Ingestion engine off");
-      else if (ex.synced) hint.innerHTML = pill("good", "Live tail synced");
       else if (ex.indexedBlock == null) hint.innerHTML = pill("info", "Waiting for first block");
-      else hint.innerHTML = pill(ex.blocksBehind > exWarnAt ? "warn" : "info", fmtNum(ex.blocksBehind) + " behind head");
+      else hint.innerHTML = pill(pipeTone(exPipe), 'Live tail ' + esc(pipeWord(exPipe)));
     }
 
+    var exBehindCls = '';
+    if (exPipe && (exPipe.state === 'catching-up' || exPipe.state === 'stalled')) {
+      exBehindCls = exPipe.state === 'stalled' || ex.blocksBehind > exBadAt ? 'bad' : ex.blocksBehind > exWarnAt ? 'warn' : '';
+    } else if (exPipe) {
+      exBehindCls = pipeTone(exPipe) === 'good' ? 'good' : pipeTone(exPipe) === 'warn' ? 'warn' : '';
+    }
     var kpis = [
       {
         lbl: "Live watermark", val: ex.indexedBlock != null ? fmtNum(ex.indexedBlock) : "—",
-        foot: "chain head " + (ex.chainHead != null ? fmtNum(ex.chainHead) : "—")
+        foot: exPipe ? 'vs node ' + fmtSignedNum(exPipe.vsNode) + ' · vs tip ' + fmtSignedNum(exPipe.vsTip)
+          : "chain head " + (ex.chainHead != null ? fmtNum(ex.chainHead) : "—")
       },
       {
         lbl: "Blocks behind", val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : "—",
-        foot: !ex.coreIndexerEnabled ? "engine off" : ex.synced ? "synced" : "catching up",
-        cls: !ex.coreIndexerEnabled ? "" : ex.synced ? "good" : ex.blocksBehind > exBadAt ? "bad" : ex.blocksBehind > exWarnAt ? "warn" : ""
+        foot: !ex.coreIndexerEnabled ? "engine off" : 'behind its source · ' + esc(pipeWord(exPipe)),
+        cls: !ex.coreIndexerEnabled ? "" : exBehindCls
       },
       {
         // Prefer the OUTCOME rate (blocks actually committed) over the
@@ -1934,16 +2020,28 @@ export const DASHBOARD_HTML = `<!doctype html>
         pct: 0, fillCls: "idle"
       });
     } else {
-      var livePct = ex.synced ? 100 : (ex.backfillProgressPercent != null ? ex.backfillProgressPercent : 0);
+      // Never 100% unless live; parked is drawn full in warn (the watermark
+      // is past the node, not caught up to anything).
+      var exParked = !!exPipe && exPipe.state === 'parked-above-node';
+      var livePct = exLive || exParked ? 100
+        : Math.min(99, ex.backfillProgressPercent != null ? ex.backfillProgressPercent : 0);
+      var liveStatus;
+      if (!exPipe) liveStatus = 'Chain state not in this snapshot';
+      else if (exLive) liveStatus = 'Live · ' + fmtNum(exPipe.vsTip) + ' behind tip';
+      else if (exParked) liveStatus = 'Parked above node head';
+      else if (exPipe.state === 'waiting-on-node') liveStatus = 'Waiting on node · ' + fmtNum(exPipe.vsTip) + ' behind tip';
+      else {
+        liveStatus = esc(pipeWord(exPipe)) + ' · ' + fmtNum(ex.blocksBehind) + ' behind source' +
+          (ex.blocksPerMin != null ? ' · ' + fmtNum(ex.blocksPerMin) + ' blk/min' : '') +
+          (ex.backfillEtaSec ? ' · ' + fmtEta(ex.backfillEtaSec) : '');
+      }
+      var exNodeHead = exPipe && exPipe.watermark != null && exPipe.vsNode != null ? exPipe.watermark + exPipe.vsNode : ex.chainHead;
       liveLines += waterlineHtml({
-        title: "Live tail", tag: "forward → head",
-        status: ex.synced ? "Synced to head"
-          : (ex.blocksBehind != null ? fmtNum(ex.blocksBehind) + " behind" : "catching up") +
-            (ex.blocksPerMin != null ? " · " + fmtNum(ex.blocksPerMin) + " blk/min" : "") +
-            (ex.backfillEtaSec ? " · " + fmtEta(ex.backfillEtaSec) : ""),
+        title: "Live tail", tag: "forward → node head",
+        status: liveStatus,
         fromLabel: "indexed", fromVal: ex.indexedBlock != null ? fmtNum(ex.indexedBlock) : "—",
-        toLabel: "head", toVal: ex.chainHead != null ? fmtNum(ex.chainHead) : "—",
-        pct: livePct, fillCls: ex.synced ? "good" : "warn"
+        toLabel: 'node', toVal: exNodeHead != null ? fmtNum(exNodeHead) : "—",
+        pct: livePct, fillCls: exLive ? "good" : "warn"
       });
     }
 
@@ -1974,11 +2072,14 @@ export const DASHBOARD_HTML = `<!doctype html>
     if (rel.block != null && ex.indexedBlock) {
       relPct = Math.max(0, Math.min(100, (rel.block / ex.indexedBlock) * 100));
     }
+    // The live watermark itself can sit ahead of the node: say so beside
+    // "caught up", signed against the node's executed head.
+    var relVsNode = exPipe && !exLive && exPipe.vsNode != null ? ' · wm vs node ' + fmtSignedNum(exPipe.vsNode) : '';
     var relLine = waterlineHtml({
       title: "Relationship graph", tag: "counterparty aggregates",
       status: rel.block == null ? "Idle — no passes yet"
-        : rel.blocksBehind === 0 ? "Caught up to live watermark"
-        : (rel.blocksBehind != null ? fmtNum(rel.blocksBehind) + " blocks behind live" : ""),
+        : rel.blocksBehind === 0 ? 'Caught up to live watermark' + relVsNode
+        : (rel.blocksBehind != null ? fmtNum(rel.blocksBehind) + " blocks behind live" + relVsNode : ""),
       fromLabel: "rel", fromVal: rel.block != null ? fmtNum(rel.block) : "—",
       toLabel: "live", toVal: ex.indexedBlock != null ? fmtNum(ex.indexedBlock) : "—",
       pct: relPct,

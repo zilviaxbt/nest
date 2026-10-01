@@ -1,5 +1,8 @@
-import type { IMetrics } from "../interfaces";
-import type { ApiMetrics, OpStats, RpcMetrics } from "./types";
+import type { BlockSource, IMetrics } from "../interfaces";
+import type { ApiMetrics, IngestionRateSnapshot, OpStats, RpcMetrics } from "./types";
+
+/** Op-label prefix of every call the fallback endpoint served (Application.ts fallbackMetrics). */
+export const FALLBACK_OP_PREFIX = "fallback:";
 
 /**
  * A fixed-memory, per-second rolling counter over a time window.
@@ -68,6 +71,12 @@ export class Metrics implements IMetrics {
   private readonly apiRate = new RollingRate();
   private readonly swapRate = new RollingRate();
   private readonly blockRate = new RollingRate();
+  // Per-source shares of blockRate. blockRate keeps its own window (not a sum
+  // of these) so every existing reader of blocksPerMin sees the same number.
+  private readonly liveBlockRate = new RollingRate();
+  private readonly replayBlockRate = new RollingRate();
+  private readonly historyBlockRate = new RollingRate();
+  private lastLiveCommitAt: number | null = null;
   // Rolling error windows alongside the cumulative counters: alerting keys off
   // "failing NOW" (window rate) while the totals remain as info-level context,
   // so a recovered system returns to green without a process restart.
@@ -75,6 +84,10 @@ export class Metrics implements IMetrics {
   private readonly rpcRateLimitRate = new RollingRate();
   private readonly rpcRevertRate = new RollingRate();
   private readonly apiErrorRate = new RollingRate();
+  // The secondary endpoint's own share (Application prefixes its ops with
+  // FALLBACK_OP_PREFIX): its failures are the "fallback provider erroring" page.
+  private readonly fallbackRate = new RollingRate();
+  private readonly fallbackErrorRate = new RollingRate();
   private rpcRateLimitHits = 0;
   private rpcReverts = 0;
 
@@ -82,6 +95,10 @@ export class Metrics implements IMetrics {
     this.bump(this.rpcOps, op, ok, durationMs);
     this.rpcRate.increment();
     if (!ok) this.rpcErrorRate.increment();
+    if (op.startsWith(FALLBACK_OP_PREFIX)) {
+      this.fallbackRate.increment();
+      if (!ok) this.fallbackErrorRate.increment();
+    }
   }
 
   public recordRpcRateLimit(_op: string): void {
@@ -114,14 +131,27 @@ export class Metrics implements IMetrics {
     if (count > 0) this.swapRate.increment(count);
   }
 
-  public recordBlocksProcessed(count: number): void {
-    if (count > 0) this.blockRate.increment(count);
+  public recordBlocksProcessed(count: number, source: BlockSource): void {
+    if (!(count > 0)) return;
+    this.blockRate.increment(count);
+    if (source === "live") {
+      this.liveBlockRate.increment(count);
+      this.lastLiveCommitAt = Date.now();
+    } else if (source === "replay") {
+      this.replayBlockRate.increment(count);
+    } else {
+      this.historyBlockRate.increment(count);
+    }
   }
 
-  public ingestionSnapshot(): { swapsPerMin: number; blocksPerMin: number } {
+  public ingestionSnapshot(): IngestionRateSnapshot {
     return {
       swapsPerMin: this.swapRate.perMinute(),
       blocksPerMin: this.blockRate.perMinute(),
+      liveBlocksPerMin: this.liveBlockRate.perMinute(),
+      replayBlocksPerMin: this.replayBlockRate.perMinute(),
+      historyBlocksPerMin: this.historyBlockRate.perMinute(),
+      lastLiveCommitAt: this.lastLiveCommitAt,
     };
   }
 
@@ -148,6 +178,8 @@ export class Metrics implements IMetrics {
       revertsPerMin: this.rpcRevertRate.perMinute(),
       callsPerMin: this.rpcRate.perMinute(),
       avgMs: totalCalls > 0 ? totalMs / totalCalls : 0,
+      fallbackCallsPerMin: this.fallbackRate.perMinute(),
+      fallbackErrorsPerMin: this.fallbackErrorRate.perMinute(),
       byOp,
     };
   }

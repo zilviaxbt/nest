@@ -2333,6 +2333,11 @@ class PgSwapArchiveRepository {
   }
 }
 
+/** The summary's split bound: "no bound" (or a non-integer) counts every pending block as drainable. */
+function summaryBound(aboveBlock: number | undefined): number {
+  return aboveBlock !== undefined && Number.isSafeInteger(aboveBlock) ? aboveBlock : Number.MAX_SAFE_INTEGER;
+}
+
 /**
  * Skipped live-tail block ranges awaiting replay (see IIngestGapRepository).
  * ON CONFLICT DO NOTHING on the (from_block, to_block) key collapses the
@@ -2378,26 +2383,43 @@ class PgIngestGapRepository {
     const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM ingest_gaps`);
     return rows[0]?.c ?? 0;
   }
-  async summary(): Promise<IngestGapSummary> {
+  async summary(aboveBlock?: number): Promise<IngestGapSummary> {
     const { rows } = await this.exec.query<{
       pending: number;
       parked: number;
       pending_blocks: number;
+      parked_blocks: number;
       oldest: number | null;
+      newest: number | null;
+      drainable_blocks: number;
+      blocked_blocks: number;
     }>(
+      // One pass over a ~1.6k-row table. $1 + 1 must stay below the bigint
+      // ceiling, hence MAX_SAFE_INTEGER (not the bigint max) for "no bound".
       `SELECT
          COUNT(*) FILTER (WHERE status='pending')::int AS pending,
          COUNT(*) FILTER (WHERE status='parked')::int AS parked,
          COALESCE(SUM(to_block - from_block + 1) FILTER (WHERE status='pending'), 0)::bigint AS pending_blocks,
-         MIN(from_block) FILTER (WHERE status='pending') AS oldest
+         COALESCE(SUM(to_block - from_block + 1) FILTER (WHERE status='parked'), 0)::bigint AS parked_blocks,
+         MIN(from_block) FILTER (WHERE status='pending') AS oldest,
+         MAX(to_block) FILTER (WHERE status='pending') AS newest,
+         COALESCE(SUM(LEAST(to_block, $1::bigint) - from_block + 1)
+           FILTER (WHERE status='pending' AND from_block <= $1::bigint), 0)::bigint AS drainable_blocks,
+         COALESCE(SUM(to_block - GREATEST(from_block, $1::bigint + 1) + 1)
+           FILTER (WHERE status='pending' AND to_block > $1::bigint), 0)::bigint AS blocked_blocks
        FROM ingest_gaps`,
+      [summaryBound(aboveBlock)],
     );
     const r = rows[0];
     return {
       pending: r?.pending ?? 0,
       parked: r?.parked ?? 0,
       pendingBlocks: r?.pending_blocks ?? 0,
+      parkedBlocks: r?.parked_blocks ?? 0,
       oldestPendingFrom: r?.oldest ?? null,
+      newestPendingTo: r?.newest ?? null,
+      drainableBlocks: r?.drainable_blocks ?? 0,
+      blockedBlocks: r?.blocked_blocks ?? 0,
     };
   }
 }

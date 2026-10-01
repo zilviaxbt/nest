@@ -24,6 +24,14 @@ export interface IMetrics {
   recordApiRequest(route: string, statusCode: number, durationMs: number): void;
   /** Record swaps persisted during indexer flush (optional — no-op in tests). */
   recordSwapsIngested?(count: number): void;
-  /** Record blocks processed by the log poller (optional — no-op in tests). */
-  recordBlocksProcessed?(count: number): void;
+  /**
+   * Record blocks processed by the log poller (optional — no-op in tests).
+   * `source` separates the live tail from gap replay and the backward history
+   * loop: all three share one processRange, and a single meter let replay keep
+   * the DEX "ingestion stopped" rule unfireable while the live tail slept.
+   */
+  recordBlocksProcessed?(count: number, source: BlockSource): void;
 }
+
+/** Which LogPoller loop committed a range. */
+export type BlockSource = "live" | "replay" | "history";
