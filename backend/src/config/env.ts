@@ -1,5 +1,8 @@
 import { config as loadDotenv } from "dotenv";
-import type { AppConfig, LogLevel, NestRole, OpsNotifyFormat } from "../types";
+import { parseDiscordWebhookUrl } from "../notify/discordWebhookApi";
+import { decodeSecretBoxKey } from "../notify/secretBox";
+import { TELEGRAM_CHAT_ID_RE, parseTelegramBotToken } from "../notify/telegramApi";
+import type { AppConfig, LogLevel, NestRole, OpsNotifyWireFormat } from "../types";
 
 /**
  * Loads and validates configuration from the environment exactly once.
@@ -69,7 +72,9 @@ function parseBoolean(name: string, fallback: boolean): boolean {
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
 }
 
-const OPS_NOTIFY_FORMATS: readonly OpsNotifyFormat[] = [
+// The runtime-only fan-out format "multi" is deliberately absent: one env
+// variable names one wire format.
+const OPS_NOTIFY_FORMATS: readonly OpsNotifyWireFormat[] = [
   "discord",
   "slack",
   "telegram",
@@ -79,10 +84,10 @@ const OPS_NOTIFY_FORMATS: readonly OpsNotifyFormat[] = [
 ];
 
 /** The ops-page wire format, or undefined when unset/unknown (warned at boot, never guessed). */
-function parseOpsNotifyFormat(): OpsNotifyFormat | undefined {
+function parseOpsNotifyFormat(): OpsNotifyWireFormat | undefined {
   const raw = optionalString("OPS_NOTIFY_FORMAT")?.toLowerCase();
   return raw && (OPS_NOTIFY_FORMATS as readonly string[]).includes(raw)
-    ? (raw as OpsNotifyFormat)
+    ? (raw as OpsNotifyWireFormat)
     : undefined;
 }
 
@@ -500,6 +505,14 @@ export function loadConfig(): LoadConfigResult {
       // Min-clamped: 0 would re-page a persisting critical every pass.
       remindHours: Math.max(1, parseInteger("OPS_NOTIFY_REMIND_HOURS", 24)),
       heartbeatUrl: optionalString("OPS_NOTIFY_HEARTBEAT_URL"),
+      // Dedicated channels, so env alone can page Discord AND Telegram at once.
+      discordWebhookUrl: optionalString("OPS_NOTIFY_DISCORD_WEBHOOK_URL"),
+      telegramBotToken: optionalString("OPS_NOTIFY_TELEGRAM_BOT_TOKEN"),
+      // Seals the secrets the :9090 dashboard stores; derived from
+      // MONITOR_INGEST_TOKEN when unset, so a token rotation would force
+      // re-entry — set a dedicated key to avoid that.
+      configKey: optionalString("OPS_NOTIFY_CONFIG_KEY"),
+      configKeyPrev: optionalString("OPS_NOTIFY_CONFIG_KEY_PREV"),
     },
   };
 
@@ -566,34 +579,78 @@ export function loadConfig(): LoadConfigResult {
   // the webhook URL is a secret and never appears in a log line.
   const ops = config.opsNotify;
   if (ops.enabled) {
-    const needsUrl = ops.format !== "log";
-    if (needsUrl && !ops.webhookUrl) {
+    const hasDedicatedChannel = Boolean(ops.discordWebhookUrl || ops.telegramBotToken);
+    // With a dedicated channel set, the OPS_NOTIFY_WEBHOOK_URL leg is optional
+    // and only a half-set leg is worth a warning.
+    const webhookLegInUse = !hasDedicatedChannel || ops.webhookUrl !== undefined || ops.format !== undefined;
+    if (webhookLegInUse) {
+      const needsUrl = ops.format !== "log";
+      if (needsUrl && !ops.webhookUrl) {
+        warnings.push(
+          "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_WEBHOOK_URL is not — ops pages will not be delivered.",
+        );
+      }
+      if (!ops.format) {
+        warnings.push(
+          "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_FORMAT is missing or unrecognised — it must be one of " +
+            "discord|slack|telegram|ntfy|generic|log; ops pages will not be delivered.",
+        );
+      }
+      if (ops.format === "telegram" && !ops.telegramChatId) {
+        warnings.push(
+          "OPS_NOTIFY_FORMAT is telegram but OPS_NOTIFY_TELEGRAM_CHAT_ID is not set — " +
+            "ops pages will not be delivered.",
+        );
+      }
+      if (needsUrl && ops.webhookUrl && !isHttpUrl(ops.webhookUrl)) {
+        warnings.push(
+          "OPS_NOTIFY_WEBHOOK_URL is not an absolute http(s) URL — ops pages will not be delivered.",
+        );
+      }
+    }
+    if (ops.format === "log" && hasDedicatedChannel) {
       warnings.push(
-        "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_WEBHOOK_URL is not — ops pages will not be delivered.",
+        "OPS_NOTIFY_FORMAT is log (dry run) — OPS_NOTIFY_DISCORD_WEBHOOK_URL and OPS_NOTIFY_TELEGRAM_BOT_TOKEN " +
+          "are ignored while it is set; nothing leaves the box.",
       );
     }
-    if (!ops.format) {
+    if (ops.discordWebhookUrl && !parseDiscordWebhookUrl(ops.discordWebhookUrl)) {
       warnings.push(
-        "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_FORMAT is missing or unrecognised — it must be one of " +
-          "discord|slack|telegram|ntfy|generic|log; ops pages will not be delivered.",
+        "OPS_NOTIFY_DISCORD_WEBHOOK_URL is not a Discord webhook URL " +
+          "(https://discord.com/api/webhooks/<id>/<token>) — that channel is skipped.",
       );
     }
-    if (ops.format === "telegram" && !ops.telegramChatId) {
-      warnings.push(
-        "OPS_NOTIFY_FORMAT is telegram but OPS_NOTIFY_TELEGRAM_CHAT_ID is not set — " +
-          "ops pages will not be delivered.",
-      );
-    }
-    if (needsUrl && ops.webhookUrl && !isHttpUrl(ops.webhookUrl)) {
-      warnings.push(
-        "OPS_NOTIFY_WEBHOOK_URL is not an absolute http(s) URL — ops pages will not be delivered.",
-      );
+    if (ops.telegramBotToken) {
+      if (!parseTelegramBotToken(ops.telegramBotToken)) {
+        warnings.push(
+          "OPS_NOTIFY_TELEGRAM_BOT_TOKEN is not a BotFather token (<bot id>:<secret>) — that channel is skipped.",
+        );
+      }
+      if (!ops.telegramChatId) {
+        warnings.push(
+          "OPS_NOTIFY_TELEGRAM_BOT_TOKEN is set but OPS_NOTIFY_TELEGRAM_CHAT_ID is not — that channel is skipped.",
+        );
+      } else if (!TELEGRAM_CHAT_ID_RE.test(ops.telegramChatId)) {
+        warnings.push(
+          "OPS_NOTIFY_TELEGRAM_CHAT_ID is not a numeric chat id — the OPS_NOTIFY_TELEGRAM_BOT_TOKEN channel is skipped.",
+        );
+      }
     }
     if (ops.heartbeatUrl && !isHttpUrl(ops.heartbeatUrl)) {
       warnings.push(
         "OPS_NOTIFY_HEARTBEAT_URL is not an absolute http(s) URL — the dead-man ping is disabled.",
       );
     }
+  }
+  // Independent of OPS_NOTIFY_ENABLED: the dashboard store reads these keys.
+  if (ops.configKey && !decodeSecretBoxKey(ops.configKey)) {
+    warnings.push(
+      "OPS_NOTIFY_CONFIG_KEY is set but is not 32 bytes of base64 — the dashboard refuses to store ops-notify " +
+        "secrets (it does not fall back to MONITOR_INGEST_TOKEN while this is set).",
+    );
+  }
+  if (ops.configKeyPrev && !decodeSecretBoxKey(ops.configKeyPrev)) {
+    warnings.push("OPS_NOTIFY_CONFIG_KEY_PREV is set but is not 32 bytes of base64 — it is ignored.");
   }
 
   // API_CORS_ORIGINS naming browser origins is the one signal we have that :PORT

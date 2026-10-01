@@ -35,6 +35,10 @@ const TOUCHED = [
   "OPS_NOTIFY_TELEGRAM_CHAT_ID",
   "OPS_NOTIFY_REMIND_HOURS",
   "OPS_NOTIFY_HEARTBEAT_URL",
+  "OPS_NOTIFY_DISCORD_WEBHOOK_URL",
+  "OPS_NOTIFY_TELEGRAM_BOT_TOKEN",
+  "OPS_NOTIFY_CONFIG_KEY",
+  "OPS_NOTIFY_CONFIG_KEY_PREV",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -75,6 +79,10 @@ function setEnv(overrides: Record<string, string> = {}): void {
     OPS_NOTIFY_TELEGRAM_CHAT_ID: "",
     OPS_NOTIFY_REMIND_HOURS: "",
     OPS_NOTIFY_HEARTBEAT_URL: "",
+    OPS_NOTIFY_DISCORD_WEBHOOK_URL: "",
+    OPS_NOTIFY_TELEGRAM_BOT_TOKEN: "",
+    OPS_NOTIFY_CONFIG_KEY: "",
+    OPS_NOTIFY_CONFIG_KEY_PREV: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -350,6 +358,82 @@ describe("OPS_NOTIFY_* (loadConfig)", () => {
     expect(loadConfig().config.opsNotify.remindHours).toBe(1);
     setEnv({ OPS_NOTIFY_REMIND_HOURS: "-5" });
     expect(loadConfig().config.opsNotify.remindHours).toBe(1);
+  });
+
+  const DISCORD_URL = `https://discord.com/api/webhooks/112233445566778899/${"Zq7Kx2Lm9Pw4Rt6Yb1Nc8Vd3Hs5Jf0Ga".repeat(2)}`;
+  const BOT_TOKEN = "7123456789:AAHq9Zr2Xw7Lm4Kp1Nv8Bt3Yc6Js5Df0Ge-Hu_Io";
+  const CONFIG_KEY = Buffer.alloc(32, 7).toString("base64");
+
+  it("plumbs the dedicated channels and the sealing keys through, with no webhook leg and no warnings", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_DISCORD_WEBHOOK_URL: DISCORD_URL,
+      OPS_NOTIFY_TELEGRAM_BOT_TOKEN: BOT_TOKEN,
+      OPS_NOTIFY_TELEGRAM_CHAT_ID: "-1001234567890",
+      OPS_NOTIFY_CONFIG_KEY: CONFIG_KEY,
+      OPS_NOTIFY_CONFIG_KEY_PREV: Buffer.alloc(32, 9).toString("base64"),
+    });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify).toMatchObject({
+      enabled: true,
+      webhookUrl: undefined,
+      format: undefined,
+      discordWebhookUrl: DISCORD_URL,
+      telegramBotToken: BOT_TOKEN,
+      telegramChatId: "-1001234567890",
+      configKey: CONFIG_KEY,
+    });
+    expect(config.opsNotify.configKeyPrev).toBeDefined();
+    expect(opsWarnings(warnings)).toEqual([]);
+  });
+
+  it("still warns about a half-set webhook leg beside a dedicated channel", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_DISCORD_WEBHOOK_URL: DISCORD_URL, OPS_NOTIFY_FORMAT: "slack" });
+    const { warnings } = loadConfig();
+    expect(opsWarnings(warnings)).toHaveLength(1);
+    expect(opsWarnings(warnings)[0]).toMatch(/OPS_NOTIFY_WEBHOOK_URL is not/);
+  });
+
+  it("warns, by name only, about dedicated channels that cannot deliver", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_DISCORD_WEBHOOK_URL: "https://evil.example.test/SECRET-DISCORD",
+      OPS_NOTIFY_TELEGRAM_BOT_TOKEN: "SECRET-TELEGRAM",
+    });
+    const { warnings } = loadConfig();
+    const ops = opsWarnings(warnings);
+    expect(ops).toEqual([
+      expect.stringMatching(/OPS_NOTIFY_DISCORD_WEBHOOK_URL is not a Discord webhook URL/),
+      expect.stringMatching(/OPS_NOTIFY_TELEGRAM_BOT_TOKEN is not a BotFather token/),
+      expect.stringMatching(/OPS_NOTIFY_TELEGRAM_CHAT_ID is not/),
+    ]);
+    expect(warnings.join("\n")).not.toMatch(/SECRET-(DISCORD|TELEGRAM)/);
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_TELEGRAM_BOT_TOKEN: BOT_TOKEN, OPS_NOTIFY_TELEGRAM_CHAT_ID: "@ops" });
+    expect(opsWarnings(loadConfig().warnings)).toEqual([expect.stringMatching(/OPS_NOTIFY_TELEGRAM_CHAT_ID is not a numeric chat id/)]);
+  });
+
+  it("says the dedicated channels are ignored while the log dry run is selected", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_FORMAT: "log", OPS_NOTIFY_DISCORD_WEBHOOK_URL: DISCORD_URL });
+    expect(opsWarnings(loadConfig().warnings)).toEqual([expect.stringMatching(/OPS_NOTIFY_FORMAT is log \(dry run\)/)]);
+  });
+
+  it("never lets OPS_NOTIFY_FORMAT select the runtime-only fan-out format", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_WEBHOOK_URL: "https://hooks.example.test/x", OPS_NOTIFY_FORMAT: "multi" });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify.format).toBeUndefined();
+    expect(opsWarnings(warnings)[0]).toMatch(/OPS_NOTIFY_FORMAT is missing or unrecognised/);
+  });
+
+  it("warns about a malformed sealing key even while paging is off, never echoing it", () => {
+    setEnv({ OPS_NOTIFY_CONFIG_KEY: "SECRET-KEY-VALUE", OPS_NOTIFY_CONFIG_KEY_PREV: "SECRET-PREV-VALUE" });
+    const { warnings } = loadConfig();
+    expect(opsWarnings(warnings)).toEqual([
+      expect.stringMatching(/OPS_NOTIFY_CONFIG_KEY is set but is not 32 bytes/),
+      expect.stringMatching(/OPS_NOTIFY_CONFIG_KEY_PREV is set but is not 32 bytes/),
+    ]);
+    expect(warnings.join("\n")).not.toMatch(/SECRET-(KEY|PREV)-VALUE/);
+    setEnv({ OPS_NOTIFY_CONFIG_KEY: CONFIG_KEY });
+    expect(opsWarnings(loadConfig().warnings)).toEqual([]);
   });
 });
 
