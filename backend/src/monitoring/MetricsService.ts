@@ -108,6 +108,71 @@ export function formatHeadAge(sec: number): string {
   if (sec >= 3_600) return `${Math.floor(sec / 3_600)}h ${Math.floor((sec % 3_600) / 60)}m`;
   return `${Math.floor(sec / 60)}m`;
 }
+
+/**
+ * Time in fallback mode past which RPC FALLBACK MODE stops being a warn and
+ * pages (owner ruling O6, bracketed default "15 min"): paging is critical-only,
+ * and a primary that stays down spends the hosted provider's monthly quota.
+ */
+export const RPC_FALLBACK_PERSIST_MS = 15 * 60_000;
+
+/**
+ * The RPC failover rules over the per-role breaker reports. Stale reports are
+ * ignored (a dead process says nothing about its endpoints); `since` is the
+ * reporting process's clock and restarts with that process. Alert wording is
+ * an owner-ruling default — O6 fixes the tiers and the 15 min, not the copy.
+ */
+export function rpcFailoverAlerts(
+  failover: RpcFailoverMetrics,
+  nowMs: number,
+): { alerts: Alert[]; penalty: number } {
+  const alerts: Alert[] = [];
+  let penalty = 0;
+  const live = failover.roles.filter((r) => !r.stale);
+
+  const onFallback = live.filter((r) => r.mode === "fallback");
+  if (onFallback.length > 0) {
+    const affected = onFallback.map((r) => r.role).join(", ");
+    const longestMs = Math.max(...onFallback.map((r) => nowMs - r.since));
+    if (longestMs >= RPC_FALLBACK_PERSIST_MS) {
+      alerts.push({
+        level: "critical",
+        component: "rpc",
+        message:
+          `RPC FALLBACK MODE PERSISTING — ${affected} serving from the secondary endpoint for ` +
+          `${formatHeadAge(longestMs / 1000)} (primary unhealthy past ${RPC_FALLBACK_PERSIST_MS / 60_000} min; ` +
+          `the hosted provider's quota is being spent)`,
+      });
+    } else {
+      // Degraded-by-redundancy while the trip is fresh: the product is up on the secondary.
+      alerts.push({
+        level: "warn",
+        component: "rpc",
+        message: `RPC FALLBACK MODE — ${affected} serving from the secondary endpoint (primary unhealthy)`,
+      });
+    }
+    penalty += 25;
+  }
+
+  const erroring = live.filter((r) => r.fallbackErroring);
+  if (erroring.length > 0) {
+    const affected = erroring.map((r) => r.role).join(", ");
+    const failures = Math.max(...erroring.map((r) => r.consecutiveFallbackFailures));
+    const stranded = erroring.some((r) => r.mode === "fallback");
+    alerts.push({
+      level: "critical",
+      component: "rpc",
+      message:
+        `RPC FALLBACK PROVIDER ERRORING — ${affected}: ${failures.toLocaleString()} consecutive failed calls ` +
+        `on the secondary endpoint, ${stranded ? "which is the only one serving" : "so a failover would not hold"} ` +
+        `(check the fallback key, plan and quota)`,
+    });
+    penalty += 25;
+  }
+
+  return { alerts, penalty };
+}
+
 /**
  * Max wait for the *first* metrics.json after process start. Beyond this we
  * return a cheap bootstrap snapshot so Nest Ops isn't stuck on "connecting…".
@@ -1200,21 +1265,9 @@ export class MetricsService {
       }
     }
 
-    // Failover is the loudest RPC signal: the primary endpoint is down but the
-    // product is still up on the secondary. Warn (not critical) — service is
-    // degraded-by-redundancy, and `critical` is reserved for user-visible loss.
-    if (rpcFailover.fallbackActive) {
-      const affected = rpcFailover.roles
-        .filter((r) => r.mode === "fallback" && !r.stale)
-        .map((r) => r.role)
-        .join(", ");
-      alerts.push({
-        level: "warn",
-        component: "rpc",
-        message: `RPC FALLBACK MODE — ${affected} serving from the secondary endpoint (primary unhealthy)`,
-      });
-      score -= 25;
-    }
+    const failover = rpcFailoverAlerts(rpcFailover, Date.now());
+    alerts.push(...failover.alerts);
+    score -= failover.penalty;
 
     // Lag alerting is CONFIG-RELATIVE (see lagPolicy.ts): lag inside the band
     // the skip-ahead valve is designed to hold is healthy, warn means outside
@@ -1731,6 +1784,11 @@ export class MetricsService {
         lastRecoveryAt: rec.lastRecoveryAt ?? null,
         updatedAt: rec.updatedAt,
         stale: now - rec.updatedAt > RPC_FAILOVER_STALE_MS,
+        fallbackErroring: rec.fallbackErroring === true,
+        consecutiveFallbackFailures:
+          typeof rec.consecutiveFallbackFailures === "number" ? rec.consecutiveFallbackFailures : 0,
+        lastFallbackFailureAt:
+          typeof rec.lastFallbackFailureAt === "number" ? rec.lastFallbackFailureAt : null,
       });
     }
 

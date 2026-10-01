@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { IChainClient } from "../interfaces";
 import { NoopLogger } from "../test/kit";
@@ -221,6 +221,163 @@ describe("FailoverChainClient recovery", () => {
 
     await trip(primary, client);
     expect(client.getStatus().failoverCount).toBe(2);
+    client.stop();
+  });
+});
+
+describe("FailoverChainClient fallback health (owner ruling O6)", () => {
+  /** A breaker that never trips, so the primary-mode path stays under test. */
+  const primaryOnly = { failureThreshold: 1_000 };
+
+  async function failBoth(client: FailoverChainClient, n: number): Promise<void> {
+    for (let i = 0; i < n; i++) {
+      await expect(client.getBlockNumber()).rejects.toThrow(/ECONNREFUSED/);
+    }
+  }
+
+  it("marks the fallback erroring after the threshold of consecutive failed calls in primary mode", async () => {
+    const { primary, fallback, client } = makeClient(primaryOnly);
+    primary.healthy = false;
+    fallback.healthy = false;
+
+    await failBoth(client, 2);
+    expect(client.getStatus()).toMatchObject({ consecutiveFallbackFailures: 2, fallbackErroring: false });
+    await failBoth(client, 1);
+    const status = client.getStatus();
+    expect(status.mode).toBe("primary");
+    expect(status.consecutiveFallbackFailures).toBe(3);
+    expect(status.fallbackErroring).toBe(true);
+    expect(status.lastFallbackFailureAt).toBeDefined();
+    client.stop();
+  });
+
+  it("is never erroring while the fallback is unused or answering", async () => {
+    const { primary, client } = makeClient(primaryOnly);
+    await client.getBlockNumber();
+    expect(client.getStatus()).toMatchObject({ consecutiveFallbackFailures: 0, fallbackErroring: false });
+    primary.healthy = false;
+    await client.getBlockNumber(); // served by the healthy fallback
+    const status = client.getStatus();
+    expect(status.fallbackErroring).toBe(false);
+    expect(status.lastFallbackSuccessAt).toBeDefined();
+    client.stop();
+  });
+
+  it("one fallback answer resets the streak, and a revert counts as an answer", async () => {
+    const { primary, fallback, client } = makeClient(primaryOnly);
+    primary.healthy = false;
+    fallback.healthy = false;
+    await failBoth(client, 2);
+
+    fallback.healthy = true;
+    fallback.nextCallError = new Error('RPC "call" failed after 1 attempt(s): execution reverted');
+    await expect(client.call("0xdead", "0x01")).rejects.toThrow(/execution reverted/);
+    expect(client.getStatus()).toMatchObject({ consecutiveFallbackFailures: 0, fallbackErroring: false });
+    client.stop();
+  });
+
+  it("honours a custom fallbackFailureThreshold", async () => {
+    const { primary, fallback, client } = makeClient({ ...primaryOnly, fallbackFailureThreshold: 1 });
+    primary.healthy = false;
+    fallback.healthy = false;
+    await failBoth(client, 1);
+    expect(client.getStatus().fallbackErroring).toBe(true);
+    client.stop();
+  });
+
+  it("counts failures while the fallback carries all traffic, and clears on its next answer", async () => {
+    const { primary, fallback, client } = makeClient();
+    primary.healthy = false;
+    await client.getBlockNumber();
+    await client.getBlockNumber();
+    await client.getBlockNumber();
+    expect(client.getStatus().mode).toBe("fallback");
+
+    fallback.healthy = false;
+    await failBoth(client, 3);
+    expect(client.getStatus()).toMatchObject({ mode: "fallback", fallbackErroring: true });
+
+    fallback.healthy = true;
+    await client.getBlockNumber();
+    expect(client.getStatus()).toMatchObject({ mode: "fallback", fallbackErroring: false });
+    client.stop();
+  });
+
+  it("re-probes an erroring fallback in primary mode so the mark clears once it answers", async () => {
+    const { primary, fallback, client } = makeClient(primaryOnly);
+    primary.healthy = false;
+    fallback.healthy = false;
+    await failBoth(client, 3);
+    primary.healthy = true; // real traffic stops reaching the fallback
+
+    const before = fallback.calls.length;
+    await client.probeFallback();
+    expect(fallback.calls.length).toBe(before + 1);
+    expect(client.getStatus()).toMatchObject({ consecutiveFallbackFailures: 4, fallbackErroring: true });
+
+    fallback.healthy = true;
+    await client.probeFallback();
+    expect(client.getStatus()).toMatchObject({ consecutiveFallbackFailures: 0, fallbackErroring: false });
+
+    // Not erroring any more: the probe is a no-op and spends no request.
+    const after = fallback.calls.length;
+    await client.probeFallback();
+    expect(fallback.calls.length).toBe(after);
+    client.stop();
+  });
+
+  it("arms the fallback probe on the interval only while erroring, and stop() disarms it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { primary, fallback, client } = makeClient({ ...primaryOnly, probeIntervalMs: 5_000 });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(fallback.calls).toHaveLength(0); // healthy fallback: never probed
+
+      primary.healthy = false;
+      fallback.healthy = false;
+      await failBoth(client, 3);
+      primary.healthy = true;
+      const marked = fallback.calls.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fallback.calls.length).toBe(marked + 2);
+
+      fallback.healthy = true;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(client.getStatus().fallbackErroring).toBe(false);
+      const cleared = fallback.calls.length;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fallback.calls.length).toBe(cleared); // disarmed once it answered
+
+      primary.healthy = false;
+      fallback.healthy = false;
+      await failBoth(client, 3);
+      client.stop();
+      const stopped = fallback.calls.length;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fallback.calls.length).toBe(stopped);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a primary recovery while the fallback is erroring keeps re-probing the fallback", async () => {
+    const { primary, fallback, client } = makeClient();
+    primary.healthy = false;
+    await client.getBlockNumber();
+    await client.getBlockNumber();
+    await client.getBlockNumber();
+    fallback.healthy = false;
+    await failBoth(client, 3);
+    expect(client.getStatus()).toMatchObject({ mode: "fallback", fallbackErroring: true });
+
+    primary.healthy = true;
+    await client.probePrimary();
+    await client.probePrimary();
+    expect(client.getStatus()).toMatchObject({ mode: "primary", fallbackErroring: true });
+
+    fallback.healthy = true;
+    await client.probeFallback();
+    expect(client.getStatus().fallbackErroring).toBe(false);
     client.stop();
   });
 });

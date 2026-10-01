@@ -7,7 +7,7 @@ import {
   INGEST_STALL_MS,
   OutcomeStallTracker,
 } from "./ingestOutcome";
-import { MetricsService } from "./MetricsService";
+import { MetricsService, RPC_FALLBACK_PERSIST_MS } from "./MetricsService";
 import type {
   ApiMetrics,
   ExplorerMetrics,
@@ -16,6 +16,7 @@ import type {
   IngestionMetrics,
   ProcessMetrics,
   RpcFailoverMetrics,
+  RpcFailoverRoleStat,
   RpcMetrics,
   SwapOpsMetrics,
   TrafficOpsMetrics,
@@ -465,5 +466,73 @@ describe("healthSummary RPC error-rate calibration (reverts are not failures)", 
     expect(info).toBeDefined();
     expect(info!.level).toBe("info");
     expect(info!.message).toContain("none in the last minute");
+  });
+});
+
+describe("healthSummary RPC failover tiers (owner ruling O6)", () => {
+  const T0 = 1_754_000_000_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function foRole(overrides: Partial<RpcFailoverRoleStat>): RpcFailoverRoleStat {
+    return {
+      role: "indexer",
+      mode: "fallback",
+      since: T0,
+      failoverCount: 1,
+      lastFailoverAt: T0,
+      lastFailoverReason: "getLogs: connect ETIMEDOUT",
+      lastRecoveryAt: null,
+      updatedAt: T0,
+      stale: false,
+      fallbackErroring: false,
+      consecutiveFallbackFailures: 0,
+      lastFallbackFailureAt: null,
+      ...overrides,
+    };
+  }
+
+  function callHealth(svc: HealthSeam, role: RpcFailoverRoleStat): HealthSummary {
+    return svc.healthSummary(
+      healthyIndexer(),
+      ingestion(),
+      quietRpc(),
+      quietApi(),
+      calmProcess(),
+      quietSwapOps(),
+      quietTraffic(),
+      { configured: true, fallbackActive: role.mode === "fallback" && !role.stale, roles: [role] },
+      explorerFixture({ synced: true, blocksBehind: 0, ingestBlocksFlushedTotal: null }),
+    );
+  }
+
+  it("a fresh failover degrades; the same failover past 15 minutes is critical and unhealthy", () => {
+    const svc = makeService();
+    const fresh = callHealth(svc, foRole({}));
+    expect(fresh.status).toBe("degraded");
+    expect(fresh.alerts.filter((a) => a.component === "rpc").map((a) => a.level)).toEqual(["warn"]);
+
+    vi.setSystemTime(T0 + RPC_FALLBACK_PERSIST_MS);
+    const persisting = callHealth(svc, foRole({ updatedAt: T0 + RPC_FALLBACK_PERSIST_MS - 5_000 }));
+    const rpc = persisting.alerts.filter((a) => a.component === "rpc");
+    expect(rpc.map((a) => a.level)).toEqual(["critical"]);
+    expect(rpc[0].message).toContain("RPC FALLBACK MODE PERSISTING");
+    expect(persisting.status).toBe("unhealthy");
+  });
+
+  it("an erroring fallback behind a healthy primary is critical", () => {
+    const result = callHealth(
+      makeService(),
+      foRole({ mode: "primary", fallbackErroring: true, consecutiveFallbackFailures: 5, lastFallbackFailureAt: T0 }),
+    );
+    const crit = result.alerts.find((a) => a.component === "rpc" && a.level === "critical");
+    expect(crit?.message).toContain("RPC FALLBACK PROVIDER ERRORING");
+    expect(result.status).toBe("unhealthy");
   });
 });

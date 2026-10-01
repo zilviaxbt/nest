@@ -4,6 +4,7 @@ import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { ILogger } from "../interfaces";
 import type { OpsNotifyConfig, OpsNotifyFormat } from "../types";
 import { INGEST_STALL_MS } from "./ingestOutcome";
+import { RPC_FALLBACK_PERSIST_MS, rpcFailoverAlerts } from "./MetricsService";
 import {
   META_OPS_NOTIFY_STATE,
   OPS_NOTIFY_BACKOFF_MAX_MS,
@@ -471,6 +472,46 @@ describe("OpsNotifier batching and filtering", () => {
     await h.passes(T0, 10);
     expect(h.transport.sent).toHaveLength(0);
     expect(h.notifier.status().active).toHaveLength(0);
+  });
+
+  it("pages an RPC failover persisting past 15 minutes and an erroring fallback (owner ruling O6)", async () => {
+    const report = (mode: "primary" | "fallback", sinceAgoMs: number, fallbackErroring = false) =>
+      rpcFailoverAlerts(
+        {
+          configured: true,
+          fallbackActive: mode === "fallback",
+          roles: [
+            {
+              role: "indexer",
+              mode,
+              since: T0 - sinceAgoMs,
+              failoverCount: 1,
+              lastFailoverAt: T0 - sinceAgoMs,
+              lastFailoverReason: null,
+              lastRecoveryAt: null,
+              updatedAt: T0,
+              stale: false,
+              fallbackErroring,
+              consecutiveFallbackFailures: fallbackErroring ? 3 : 0,
+              lastFallbackFailureAt: fallbackErroring ? T0 : null,
+            },
+          ],
+        },
+        T0,
+      ).alerts;
+
+    const h = makeHarness({ alerts: report("fallback", 60_000) });
+    await h.passes(T0, 4);
+    expect(h.transport.sent).toHaveLength(0); // the fresh trip is a warn
+    h.alerts = report("fallback", RPC_FALLBACK_PERSIST_MS);
+    await h.passes(T0 + 4 * STEP, OPS_NOTIFY_CONFIRM_PASSES);
+    expect(h.transport.sent).toHaveLength(1);
+    expect(h.transport.sent[0].body).toContain(" - rpc: RPC FALLBACK MODE PERSISTING");
+
+    const h2 = makeHarness({ alerts: report("primary", HOUR, true) });
+    await h2.passes(T0, OPS_NOTIFY_CONFIRM_PASSES);
+    expect(h2.transport.sent).toHaveLength(1);
+    expect(h2.transport.sent[0].body).toContain(" - rpc: RPC FALLBACK PROVIDER ERRORING");
   });
 
   it("treats the serve-time injected stale-snapshot critical like any other", async () => {
