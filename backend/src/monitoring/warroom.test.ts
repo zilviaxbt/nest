@@ -341,6 +341,9 @@ function foRole(
     lastRecoveryAt: null,
     updatedAt: T0,
     stale: false,
+    fallbackErroring: false,
+    consecutiveFallbackFailures: 0,
+    lastFallbackFailureAt: null,
     ...extra,
   };
 }

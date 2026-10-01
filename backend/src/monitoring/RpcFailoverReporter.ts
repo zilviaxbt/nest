@@ -18,6 +18,14 @@ export interface RpcFailoverRecord {
   readonly lastRecoveryAt: number | null;
   /** When this record was written (unix ms). */
   readonly updatedAt: number;
+  /**
+   * Fallback-endpoint health. Optional: a role still running a build from
+   * before these fields reports without them, and readers treat that as
+   * "not erroring".
+   */
+  readonly fallbackErroring?: boolean;
+  readonly consecutiveFallbackFailures?: number;
+  readonly lastFallbackFailureAt?: number | null;
 }
 
 /**
@@ -81,6 +89,9 @@ export class RpcFailoverReporter implements ILifecycle {
       lastFailoverReason: s.lastFailoverReason ?? null,
       lastRecoveryAt: s.lastRecoveryAt ?? null,
       updatedAt: Date.now(),
+      fallbackErroring: s.fallbackErroring,
+      consecutiveFallbackFailures: s.consecutiveFallbackFailures,
+      lastFallbackFailureAt: s.lastFallbackFailureAt ?? null,
     };
     try {
       await this.meta.set(this.key, JSON.stringify(record));

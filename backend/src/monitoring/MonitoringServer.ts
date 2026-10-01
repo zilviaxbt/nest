@@ -1,7 +1,8 @@
-import express, { type Express, type Request, type Response } from "express";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import type { Server } from "node:http";
 
 import type { ILifecycle, ILogger } from "../interfaces";
+import { isRecord } from "../notify/common";
 import { secretsMatch } from "../shared/secretsMatch";
 import type { MonitorConfig } from "../types";
 import { DASHBOARD_HTML } from "./dashboard";
@@ -9,8 +10,9 @@ import type { DbLookup, DbLookupKind } from "./DbLookup";
 import { DB_LOOKUP_HTML } from "./dbLookupPage";
 import type { MetricsHistory } from "./MetricsHistory";
 import type { MetricsService } from "./MetricsService";
-import type { OpsNotifyStatus } from "./OpsNotifier";
-import type { OpsSendResult } from "./opsNotifyTransport";
+import type { OpsNotifyStatus, OpsNotifyTestChannel, OpsNotifyTestResult } from "./OpsNotifier";
+import type { MaskedOpsNotifyConfig, OpsNotifyConfigSource, OpsNotifyKeyStatus } from "./opsNotifyConfig";
+import type { OpsNotifyWriteResult } from "./opsNotifyStore";
 import { parseSqlSourceId, type SqlConsole } from "./SqlConsole";
 import type { SwapOpsCollector } from "./SwapOpsCollector";
 import type { TrafficOpsCollector } from "./TrafficOpsCollector";
@@ -25,6 +27,74 @@ const MAX_INGEST_BATCH = 500;
 
 /** Header the dashboard and the web app send the shared ops secret in. */
 const OPS_TOKEN_HEADER = "x-nest-ops-token";
+
+/** Process-wide floor between two operator test pages (Discord's webhook buckets are ~5 per 2s). */
+export const OPS_NOTIFY_TEST_INTERVAL_MS = 10_000;
+
+/** Ceiling on `opsNotify` in GET /controls.json, which the dashboard polls every 3s. */
+export const OPS_NOTIFY_VIEW_MAX_BYTES = 2048;
+
+/** What GET /controls.json serves under `opsNotify`: runtime status plus the masked stored config. */
+export type OpsNotifyView = OpsNotifyStatus & {
+  readonly source: OpsNotifyConfigSource;
+  readonly keyStatus: OpsNotifyKeyStatus;
+  readonly editable: boolean;
+  readonly editableReason: string;
+  readonly config: MaskedOpsNotifyConfig;
+  /** Active criticals left out to stay under {@link OPS_NOTIFY_VIEW_MAX_BYTES}. */
+  readonly activeOmitted?: number;
+};
+
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/**
+ * Keep the view under `maxBytes`: the oldest delivery records go first, then
+ * (only in a pathological incident) trailing active criticals, counted in
+ * `activeOmitted`. The config and the status fields are never cut.
+ */
+export function fitOpsNotifyView(view: OpsNotifyView, maxBytes: number = OPS_NOTIFY_VIEW_MAX_BYTES): OpsNotifyView {
+  let out = view;
+  while (jsonBytes(out) > maxBytes && out.deliveries.length > 0) {
+    out = { ...out, deliveries: out.deliveries.slice(0, -1) };
+  }
+  while (jsonBytes(out) > maxBytes && out.active.length > 1) {
+    out = { ...out, active: out.active.slice(0, -1), activeOmitted: (out.activeOmitted ?? 0) + 1 };
+  }
+  return out;
+}
+
+/**
+ * A browser can POST a form or text/plain cross-site with no preflight, but
+ * neither a JSON body nor a custom header. Requiring one of them keeps a page
+ * in the operator's browser from firing these routes through a loopback-bound
+ * monitor, where there is no token to stop it.
+ */
+function isCrossSiteSafe(req: Request): boolean {
+  if (req.get(OPS_TOKEN_HEADER) !== undefined) return true;
+  const type = (req.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  return type === "application/json";
+}
+
+const opsNotifyJsonParser = express.json({ limit: "8kb" });
+
+/**
+ * Body parsing for the ops-notify routes. The parser's SyntaxError quotes the
+ * start of the body (V8 includes an input excerpt), and the body may carry a
+ * webhook URL or bot token: it must neither be echoed nor reach Express's
+ * default error handler, which writes the error to the process log.
+ */
+function parseOpsNotifyBody(req: Request, res: Response, next: NextFunction): void {
+  opsNotifyJsonParser(req, res, (err?: unknown) => {
+    if (err === undefined || err === null) {
+      next();
+      return;
+    }
+    const tooLarge = isRecord(err) && err.type === "entity.too.large";
+    res
+      .status(tooLarge ? 413 : 400)
+      .json({ error: tooLarge ? "request body too large (max 8kb)" : "the request body must be valid JSON" });
+  });
+}
 
 /**
  * Bind addresses that only this machine can reach. Mirrors the boot warning
@@ -85,15 +155,28 @@ export interface ReceiptBackfillControl {
  */
 export type ExplorerPruneControl = ReceiptBackfillControl;
 
+export interface OpsNotifyConfigView {
+  readonly source: OpsNotifyConfigSource;
+  readonly keyStatus: OpsNotifyKeyStatus;
+  readonly config: MaskedOpsNotifyConfig;
+}
+
 /**
- * Read-only status plus a test-page trigger for the ops-critical owner
- * notifier. `available` is false when the notifier is disabled or has no
- * deliverable destination, and the status never carries the webhook URL.
+ * The ops-critical owner notifier as the dashboard sees it: runtime status,
+ * the masked stored config, test pages, and saving / resetting the stored
+ * config. `available` is false when the notifier is disabled or has no
+ * deliverable destination. Nothing it returns carries a URL, token or sealed
+ * value.
  */
 export interface OpsNotifyControl {
   readonly available: boolean;
   status(): OpsNotifyStatus;
-  sendTest(): Promise<OpsSendResult>;
+  configView(): OpsNotifyConfigView;
+  sendTest(channel?: OpsNotifyTestChannel): Promise<OpsNotifyTestResult>;
+  /** Apply a POST body (omit = keep, "" = clear, string = replace); probes new secrets before writing. */
+  saveConfig(body: unknown): Promise<OpsNotifyWriteResult>;
+  /** Blank the stored record so env applies again. */
+  resetConfig(): Promise<OpsNotifyWriteResult>;
 }
 
 /**
@@ -145,6 +228,8 @@ export class MonitoringServer implements ILifecycle {
    * traffic on a box that has not set the token yet).
    */
   private readonly editability: ControlsEditability;
+  /** When the last test page went out; one per {@link OPS_NOTIFY_TEST_INTERVAL_MS} for the whole process. */
+  private lastOpsTestAt: number | null = null;
 
   constructor(
     private readonly config: MonitorConfig,
@@ -255,9 +340,25 @@ export class MonitoringServer implements ILifecycle {
       express.json({ limit: "8kb" }),
       (req: Request, res: Response) => this.handleRpcUsageAdjust(req, res),
     );
-    // Sends a TEST page through the ops notifier's destination — an operator
-    // checking that the phone actually buzzes. No body; same auth as the toggles.
-    this.app.post("/controls/ops-notify/test", (req: Request, res: Response) =>
+    // Ops paging configured from the dashboard: save (POST /controls/ops-notify),
+    // reset to env, and a TEST page (optionally to one channel) — an operator
+    // checking that the phone actually buzzes. Same gate as the toggles, then
+    // the cross-site rule, and only then is the body parsed.
+    const opsNotifyGate = (req: Request, res: Response, next: NextFunction): void => {
+      if (!this.assertControlWrite(req, res)) return;
+      if (!isCrossSiteSafe(req)) {
+        res.status(415).json({ error: "send Content-Type: application/json (or the x-nest-ops-token header)" });
+        return;
+      }
+      next();
+    };
+    this.app.post("/controls/ops-notify", opsNotifyGate, parseOpsNotifyBody, (req: Request, res: Response) =>
+      this.handleOpsNotifySave(req, res),
+    );
+    this.app.post("/controls/ops-notify/reset", opsNotifyGate, parseOpsNotifyBody, (_req: Request, res: Response) =>
+      this.handleOpsNotifyReset(res),
+    );
+    this.app.post("/controls/ops-notify/test", opsNotifyGate, parseOpsNotifyBody, (req: Request, res: Response) =>
       this.handleOpsNotifyTest(req, res),
     );
 
@@ -428,8 +529,8 @@ export class MonitoringServer implements ILifecycle {
     const pruneRead = prune?.available
       ? prune.isEnabled().then((enabled) => ({ available: true, enabled }))
       : Promise.resolve({ available: false, enabled: false });
-    const opsNotify: OpsNotifyStatus | { enabled: false } = this.opsNotify
-      ? this.opsNotify.status()
+    const opsNotify: OpsNotifyView | { enabled: false } = this.opsNotify
+      ? this.opsNotifyView(this.opsNotify)
       : { enabled: false };
     const { editable, editableReason } = this.editability;
     Promise.all([receiptRead, usageRead, pruneRead])
@@ -532,22 +633,93 @@ export class MonitoringServer implements ILifecycle {
       });
   }
 
+  private opsNotifyView(ctl: OpsNotifyControl): OpsNotifyView {
+    const { source, keyStatus, config } = ctl.configView();
+    const { editable, editableReason } = this.editability;
+    return fitOpsNotifyView({ ...ctl.status(), source, keyStatus, editable, editableReason, config });
+  }
+
+  private sendOpsNotifyWrite(res: Response, ctl: OpsNotifyControl, result: OpsNotifyWriteResult): void {
+    if (!result.ok) {
+      res.status(result.status).json({
+        error: result.error,
+        ...(result.field !== undefined ? { field: result.field } : {}),
+        ...(result.platformCode !== undefined ? { platformCode: result.platformCode } : {}),
+        ...(result.failure !== undefined ? { failure: result.failure } : {}),
+      });
+      return;
+    }
+    res.json({ ok: true, changed: result.changed, opsNotify: this.opsNotifyView(ctl) });
+  }
+
+  /** A throw here is a bug in the store; its message is not logged in case it quotes the body. */
+  private failOpsNotifyWrite(res: Response, what: string, err: unknown): void {
+    this.logger.error(`Failed to ${what} ops-notify config`, { error: err instanceof Error ? err.name : "unknown" });
+    res.status(500).json({ error: `failed to ${what} the ops-notify config` });
+  }
+
+  private handleOpsNotifySave(req: Request, res: Response): void {
+    const ctl = this.opsNotify;
+    if (!ctl) {
+      res.status(409).json({ error: "ops notifications are not wired in this process" });
+      return;
+    }
+    ctl
+      .saveConfig(req.body)
+      .then((result) => this.sendOpsNotifyWrite(res, ctl, result))
+      .catch((err: unknown) => this.failOpsNotifyWrite(res, "save", err));
+  }
+
+  private handleOpsNotifyReset(res: Response): void {
+    const ctl = this.opsNotify;
+    if (!ctl) {
+      res.status(409).json({ error: "ops notifications are not wired in this process" });
+      return;
+    }
+    ctl
+      .resetConfig()
+      .then((result) => this.sendOpsNotifyWrite(res, ctl, result))
+      .catch((err: unknown) => this.failOpsNotifyWrite(res, "reset", err));
+  }
+
   private handleOpsNotifyTest(req: Request, res: Response): void {
-    if (!this.assertControlWrite(req, res)) return;
     const ctl = this.opsNotify;
     if (!ctl || !ctl.available) {
       res.status(409).json({ error: "ops notifications are not enabled in this deployment" });
       return;
     }
+    const body: unknown = req.body ?? {};
+    if (!isRecord(body)) {
+      res.status(400).json({ error: "expected a JSON object", field: "body" });
+      return;
+    }
+    const channel = body.channel;
+    if (channel !== undefined && channel !== "discord" && channel !== "telegram") {
+      res.status(400).json({ error: "channel must be discord or telegram (or omitted for every channel)", field: "channel" });
+      return;
+    }
+    const now = Date.now();
+    const previous = this.lastOpsTestAt;
+    if (previous !== null && now - previous < OPS_NOTIFY_TEST_INTERVAL_MS) {
+      const retryAfterMs = OPS_NOTIFY_TEST_INTERVAL_MS - (now - previous);
+      res.set("Retry-After", String(Math.ceil(retryAfterMs / 1000)));
+      res.status(429).json({ ok: false, error: "one test page per 10 seconds", retryAfterMs });
+      return;
+    }
+    this.lastOpsTestAt = now;
     ctl
-      .sendTest()
+      .sendTest(channel)
       .then((result) => {
-        if (result.ok) {
-          this.logger.info("Ops test page sent via dashboard");
-          res.json({ ok: true });
+        if (result.refused) {
+          // Nothing was sent, so nothing is owed to the destination's rate limit.
+          this.lastOpsTestAt = previous;
+          res.status(409).json({ ok: false, error: result.detail ?? "ops notifications are not enabled", channels: [] });
+        } else if (result.ok) {
+          this.logger.info("Ops test page sent via dashboard", { channel: channel ?? "all" });
+          res.json({ ok: true, channels: result.channels });
         } else {
-          this.logger.warn("Ops test page failed", { status: result.status, detail: result.detail });
-          res.status(502).json({ ok: false, detail: result.detail ?? "send failed" });
+          this.logger.warn("Ops test page failed", { channel: channel ?? "all", detail: result.detail });
+          res.status(502).json({ ok: false, detail: result.detail ?? "send failed", channels: result.channels });
         }
       })
       .catch((err: unknown) => {
