@@ -1,12 +1,16 @@
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { AbiCoder } from "ethers";
-import { afterEach, describe, expect, it } from "vitest";
+import { AbiCoder, JsonRpcProvider, Network } from "ethers";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Contracts } from "../chain/Contracts";
-import type { ILogger, LogMeta } from "../interfaces";
-import { HttpChainClient, isDeterministicRevert } from "./HttpChainClient";
+import type { ILogger, IMetrics, LogMeta } from "../interfaces";
+import { PairService } from "../services/PairService";
+import { TokenMetadataService } from "../services/TokenMetadataService";
+import type { Pair, Token } from "../types";
+import { FailoverChainClient } from "./FailoverChainClient";
+import { HttpChainClient, isDeterministicRevert, RpcCallError } from "./HttpChainClient";
 
 /**
  * Real ethers transport against a local JSON-RPC server: these replies are
@@ -49,6 +53,7 @@ type Handler = (req: RpcRequest, headers: IncomingHttpHeaders) => Reply;
 const servers: Server[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -100,10 +105,19 @@ const silentLogger: ILogger = {
   child: () => silentLogger,
 };
 
-function clientFor(url: string): HttpChainClient {
+function clientFor(url: string, opts: { maxRetries?: number; metrics?: IMetrics } = {}): HttpChainClient {
   return new HttpChainClient(
-    { url, chainId: 4663, maxRetries: 0, retryDelayMs: 1, rateLimitDelayMs: 1, maxRps: 0, requestTimeoutMs: 5_000 },
+    {
+      url,
+      chainId: 4663,
+      maxRetries: opts.maxRetries ?? 0,
+      retryDelayMs: 1,
+      rateLimitDelayMs: 1,
+      maxRps: 0,
+      requestTimeoutMs: 5_000,
+    },
     silentLogger,
+    opts.metrics,
   );
 }
 
@@ -221,5 +235,353 @@ describe("URL userinfo never escapes as the Basic credential Node derives from i
       expect(message).not.toContain(secret);
       expect(String((err as Error).stack)).not.toContain(secret);
     }
+  });
+});
+
+/**
+ * ethers 6.17 turns ANY JSON-RPC error answer to eth_call into a
+ * CALL_EXCEPTION ("missing revert data" when the answer has no data), so a
+ * provider quota, an internal error or a node with on-disk state damage read
+ * as the contract reverting: no retry, and PairService / TokenMetadataService
+ * stored the contract as fake or its metadata as the decimals-18 fallback.
+ */
+
+const OTHER = "0xcccc000000000000000000000000000000000003";
+const FACTORY = "0xdddd000000000000000000000000000000000004";
+const METADATA_SELECTORS: ReadonlySet<string> = new Set([SEL.symbol, SEL.name, SEL.decimals, SEL.totalSupply]);
+
+/** Error(string) revert data, as a contract's require(cond, reason) produces it. */
+const revertData = (reason: string): string => `0x08c379a0${abi.encode(["string"], [reason]).slice(2)}`;
+
+type Answer = (req: RpcRequest) => Reply;
+
+const rpcError =
+  (error: Record<string, unknown>): Answer =>
+  (req) => ({ body: JSON.stringify({ jsonrpc: "2.0", id: req.id, error }) });
+
+const codeThreeRevert = rpcError({ code: 3, message: "execution reverted: nope", data: revertData("nope") });
+
+/** `tokenServer` with no failing selector. */
+const healthyToken: Handler = tokenServer("none", (req) => result(req, "0x"));
+
+function countingMetrics() {
+  const failures: string[] = [];
+  const reverts: string[] = [];
+  const rateLimited: string[] = [];
+  const metrics: IMetrics = {
+    recordRpc: (op, ok) => {
+      if (!ok) failures.push(op);
+    },
+    recordRpcRateLimit: (op) => rateLimited.push(op),
+    recordRpcRevert: (op) => reverts.push(op),
+    recordApiRequest: () => {},
+  };
+  return { metrics, failures, reverts, rateLimited };
+}
+
+/** The error a bare ethers JsonRpcProvider rejects eth_call with, before any wrapping. */
+async function rawEthersCallError(port: number): Promise<unknown> {
+  const network = Network.from(4663);
+  const provider = new JsonRpcProvider(`http://127.0.0.1:${port}/${KEY}`, network, { staticNetwork: network });
+  try {
+    return await rejection(provider.call({ to: TOKEN, data: SEL.decimals }));
+  } finally {
+    provider.destroy();
+  }
+}
+
+const urlOf = (port: number): string => `http://127.0.0.1:${port}/${KEY}`;
+
+describe("a JSON-RPC error answer to eth_call is a revert only when it says so", () => {
+  const transientAnswers: Record<string, Answer> = {
+    '-32005 "limit exceeded" (provider quota)': rpcError({ code: -32005, message: "limit exceeded" }),
+    "-32005 carrying revert-shaped data": rpcError({
+      code: -32005,
+      message: "daily request count exceeded",
+      data: revertData("nope"),
+    }),
+    "-32603 internal error": rpcError({ code: -32603, message: "internal error" }),
+    '-32000 "header not found"': rpcError({ code: -32000, message: "header not found" }),
+    '-32000 "missing trie node" (on-disk state damage)': rpcError({
+      code: -32000,
+      message: "missing trie node 0xabc (owner 0xdef)",
+    }),
+    '-32000 "rate limit exceeded" carrying revert-shaped data': rpcError({
+      code: -32000,
+      message: "rate limit exceeded",
+      data: revertData("nope"),
+    }),
+    "error: null beside a result": (req) => ({
+      body: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: abi.encode(["uint8"], [6]), error: null }),
+    }),
+  };
+
+  for (const [shape, reply] of Object.entries(transientAnswers)) {
+    it(`retries, then throws a transient error counted as an RPC error: ${shape}`, async () => {
+      let requests = 0;
+      const port = await startRpcServer((req) => {
+        requests++;
+        return reply(req);
+      });
+      // Precondition: ethers itself labels this answer a revert.
+      const raw = await rawEthersCallError(port);
+      expect((raw as { code?: unknown }).code).toBe("CALL_EXCEPTION");
+      expect(isDeterministicRevert(raw)).toBe(false);
+
+      requests = 0;
+      const { metrics, failures, reverts } = countingMetrics();
+      const client = clientFor(urlOf(port), { maxRetries: 2, metrics });
+      const err = await rejection(client.call(TOKEN, SEL.decimals));
+
+      expect(requests).toBe(3);
+      expect((err as { code?: unknown }).code).toBeUndefined();
+      expect(isDeterministicRevert(err)).toBe(false);
+      // A consumer that only sees the text must not read a revert into it either.
+      expect(isDeterministicRevert(new Error((err as Error).message))).toBe(false);
+      expect((err as Error).message).toMatch(/failed after 3 attempt\(s\): JSON-RPC error/);
+      expect(failures).toEqual(["call"]);
+      expect(reverts).toEqual([]);
+    });
+  }
+
+  it("reads the answer where ethers attaches it for other methods (UNKNOWN_ERROR's error)", async () => {
+    const port = await startRpcServer(rpcError({ code: -32603, message: "internal error: execution reverted" }));
+    const err = await rejection(clientFor(urlOf(port)).getBlockNumber());
+    expect((err as { code?: unknown }).code).toBeUndefined();
+    expect(isDeterministicRevert(err)).toBe(false);
+    expect((err as Error).message).toMatch(/failed after 1 attempt\(s\): JSON-RPC error -32603: internal error/);
+  });
+
+  it("reads an RpcCallError by its code, never by its text", () => {
+    const text = 'RPC "call" failed after 3 attempt(s): execution reverted';
+    expect(isDeterministicRevert(new RpcCallError(text, undefined))).toBe(false);
+    expect(isDeterministicRevert(new RpcCallError(text, "CALL_EXCEPTION"))).toBe(true);
+  });
+
+  it("reads a rate limit from the answer's own message and cools down on it", async () => {
+    const port = await startRpcServer(rpcError({ code: -32005, message: "rate limit exceeded" }));
+    const { metrics, rateLimited } = countingMetrics();
+    const err = await rejection(clientFor(urlOf(port), { maxRetries: 2, metrics }).call(TOKEN, SEL.decimals));
+    expect(rateLimited).toEqual(["call", "call"]);
+    expect((err as Error).message).toMatch(/JSON-RPC error -32005: rate limit exceeded/);
+  });
+
+  const revertAnswers: Record<string, Answer> = {
+    "code 3 with revert data": codeThreeRevert,
+    '-32000 "execution reverted" with no data': rpcError({ code: -32000, message: "execution reverted" }),
+    "code 3 whose contract-chosen reason reads like a quota": rpcError({
+      code: 3,
+      message: "execution reverted: rate limit exceeded",
+      data: revertData("rate limit exceeded"),
+    }),
+  };
+
+  for (const [shape, reply] of Object.entries(revertAnswers)) {
+    it(`fails fast as a deterministic revert: ${shape}`, async () => {
+      let requests = 0;
+      const port = await startRpcServer((req) => {
+        requests++;
+        return reply(req);
+      });
+      const { metrics, failures, reverts } = countingMetrics();
+      const client = clientFor(urlOf(port), { maxRetries: 4, metrics });
+      const err = await rejection(client.call(TOKEN, SEL.decimals));
+
+      expect(requests).toBe(1);
+      expect((err as { code?: unknown }).code).toBe("CALL_EXCEPTION");
+      expect(isDeterministicRevert(err)).toBe(true);
+      expect((err as Error).message).toMatch(/failed after 1 attempt\(s\): (execution reverted|missing revert data)/);
+      expect(reverts).toEqual(["call"]);
+      expect(failures).toEqual([]);
+    });
+  }
+
+  it('keeps a "0x" answer decoded by Contracts deterministic: decimals 18 and supply "0", one request each', async () => {
+    const seen: string[] = [];
+    const port = await startRpcServer((req, headers) => {
+      const sel = selectorOf(req);
+      seen.push(sel);
+      if (sel === SEL.decimals || sel === SEL.totalSupply) return result(req, "0x");
+      return healthyToken(req, headers);
+    });
+    const contracts = new Contracts(clientFor(urlOf(port), { maxRetries: 4 }));
+    expect(await contracts.getTokenMetadata(TOKEN)).toEqual({
+      symbol: "USDC",
+      name: "USD Coin",
+      decimals: 18,
+      totalSupply: "0",
+    });
+    expect(seen.filter((s) => s === SEL.decimals)).toHaveLength(1);
+    expect(seen.filter((s) => s === SEL.totalSupply)).toHaveLength(1);
+  });
+
+  it("lets FailoverChainClient serve a damaged-trie answer from the fallback", async () => {
+    const primaryPort = await startRpcServer(
+      tokenServer(SEL.decimals, rpcError({ code: -32000, message: "missing trie node 0xabc (owner 0xdef)" })),
+    );
+    let fallbackRequests = 0;
+    const fallbackPort = await startRpcServer((req, headers) => {
+      fallbackRequests++;
+      return healthyToken(req, headers);
+    });
+    const client = new FailoverChainClient(
+      clientFor(urlOf(primaryPort)),
+      clientFor(urlOf(fallbackPort)),
+      { failureThreshold: 3 },
+      silentLogger,
+    );
+    try {
+      const answer = await client.call(TOKEN, SEL.decimals);
+      expect(abi.decode(["uint8"], answer)[0]).toBe(6n);
+      expect(fallbackRequests).toBe(1);
+      expect(client.getStatus().consecutivePrimaryFailures).toBe(1);
+    } finally {
+      client.stop();
+    }
+  });
+
+  it("lets FailoverChainClient rethrow a code-3 revert without asking the fallback (control)", async () => {
+    const primaryPort = await startRpcServer(tokenServer(SEL.decimals, codeThreeRevert));
+    let fallbackRequests = 0;
+    const fallbackPort = await startRpcServer((req) => {
+      fallbackRequests++;
+      return codeThreeRevert(req);
+    });
+    const client = new FailoverChainClient(
+      clientFor(urlOf(primaryPort)),
+      clientFor(urlOf(fallbackPort)),
+      { failureThreshold: 3 },
+      silentLogger,
+    );
+    try {
+      const err = await rejection(client.call(TOKEN, SEL.decimals));
+      expect(isDeterministicRevert(err)).toBe(true);
+      expect(fallbackRequests).toBe(0);
+      expect(client.getStatus().consecutivePrimaryFailures).toBe(0);
+    } finally {
+      client.stop();
+    }
+  });
+});
+
+describe("the negative caches stay empty when the provider, not the contract, failed", () => {
+  const T0 = 1_700_000_000_000;
+
+  function clock() {
+    let now = T0;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    return { advance: (ms: number) => (now += ms) };
+  }
+
+  /** A V2 pool whose every read past token0/token1/factory answers `failure` while it is set. */
+  function poolServer(state: { failure: Answer | undefined }, seen: string[]): Handler {
+    return (req) => {
+      const sel = selectorOf(req);
+      seen.push(sel);
+      if (sel === SEL.token0) return result(req, abi.encode(["address"], [TOKEN]));
+      if (sel === SEL.token1) return result(req, abi.encode(["address"], [OTHER]));
+      if (sel === SEL.factory) return result(req, abi.encode(["address"], [FACTORY]));
+      if (state.failure) return state.failure(req);
+      if (sel === SEL.getReserves) return result(req, abi.encode(["uint112", "uint112", "uint32"], [10n, 20n, 1n]));
+      return codeThreeRevert(req);
+    };
+  }
+
+  function pairHarness(port: number) {
+    const store = new Map<string, Pair>();
+    const service = new PairService(
+      {
+        get: async (a: string) => store.get(a),
+        upsert: async (p: Pair) => {
+          store.set(p.address, p);
+        },
+      } as never,
+      { ensure: async () => {} } as never,
+      new Contracts(clientFor(urlOf(port), { maxRetries: 1 })),
+      silentLogger,
+    );
+    return { service, store };
+  }
+
+  it("PairService cools a pool down on a quota answer instead of marking it not-a-pair, then resolves it", async () => {
+    const { advance } = clock();
+    const state: { failure: Answer | undefined } = { failure: rpcError({ code: -32005, message: "limit exceeded" }) };
+    const seen: string[] = [];
+    const port = await startRpcServer(poolServer(state, seen));
+    const { service, store } = pairHarness(port);
+
+    expect(await service.ensure(POOL, 100, 1)).toBeUndefined();
+    expect(seen).not.toContain(SEL.slot0);
+    expect(store.size).toBe(0);
+
+    state.failure = undefined; // the quota window resets
+    advance(31_000); // past PairService's first transient cooldown
+    const pair = await service.ensure(POOL, 101, 2);
+    expect(pair?.version).toBe("v2");
+    expect(store.get(POOL)?.reserve0).toBe("10");
+  });
+
+  it("PairService still marks a pool whose getReserves and slot0 both revert as not-a-pair (control)", async () => {
+    const { advance } = clock();
+    const state: { failure: Answer | undefined } = { failure: codeThreeRevert };
+    const seen: string[] = [];
+    const port = await startRpcServer(poolServer(state, seen));
+    const { service, store } = pairHarness(port);
+
+    expect(await service.ensure(POOL, 100, 1)).toBeUndefined();
+    expect(seen).toContain(SEL.slot0);
+
+    state.failure = undefined;
+    advance(24 * 60 * 60_000);
+    expect(await service.ensure(POOL, 101, 2)).toBeUndefined();
+    // Permanent: resolution (which always starts at token0) never ran again.
+    expect(seen.filter((s) => s === SEL.token0)).toHaveLength(1);
+    expect(store.size).toBe(0);
+  });
+
+  /** Token reads from `tokenServer`; the cosmetic logo() read reverts. */
+  async function metadataHarness(handler: Handler) {
+    const port = await startRpcServer((req, headers) =>
+      req.method === "eth_call" && !METADATA_SELECTORS.has(selectorOf(req)) ? codeThreeRevert(req) : handler(req, headers),
+    );
+    const store = new Map<string, Token>();
+    const service = new TokenMetadataService(
+      {
+        get: async (a: string) => store.get(a),
+        upsert: async (t: Token) => {
+          store.set(t.address, t);
+        },
+      } as never,
+      new Contracts(clientFor(urlOf(port), { maxRetries: 1 })),
+      null,
+      silentLogger,
+    );
+    return { service, store };
+  }
+
+  it("TokenMetadataService persists nothing when decimals() hits a quota answer", async () => {
+    clock();
+    const { service, store } = await metadataHarness(
+      tokenServer(SEL.decimals, rpcError({ code: -32005, message: "limit exceeded" })),
+    );
+    const token = await service.ensure(TOKEN, 100);
+    expect(token.decimals).toBe(18); // the in-memory fallback this sighting indexes with
+    expect(store.size).toBe(0);
+  });
+
+  it("TokenMetadataService persists nothing when decimals() hits missing trie nodes", async () => {
+    clock();
+    const { service, store } = await metadataHarness(
+      tokenServer(SEL.decimals, rpcError({ code: -32000, message: "missing trie node 0xabc (owner 0xdef)" })),
+    );
+    await service.ensure(TOKEN, 100);
+    expect(store.size).toBe(0);
+  });
+
+  it("TokenMetadataService persists the decimals-18 fallback when decimals() really reverts (control)", async () => {
+    clock();
+    const { service, store } = await metadataHarness(tokenServer(SEL.decimals, codeThreeRevert));
+    await service.ensure(TOKEN, 100);
+    expect(store.get(TOKEN)).toMatchObject({ symbol: "USDC", decimals: 18, totalSupply: "1000000" });
   });
 });
