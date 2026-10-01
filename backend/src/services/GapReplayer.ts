@@ -294,10 +294,10 @@ export class GapReplayer implements ILifecycle {
         return;
       }
 
-      // No progress fraction and no current/total: a per-process baseline made
-      // both restart from ~0% after every deploy and the tracker extrapolated a
-      // weeks-long ETA from them. The drain rate and ETA belong to the ledger
-      // (pending-blocks slope over history), which survives restarts.
+      // progressPercent/current/total stay null: anything measured in this
+      // process resets on restart (and the tracker would extrapolate an ETA
+      // from it). Rate and ETA belong to the ledger's pending-blocks slope over
+      // metrics history.
       this.tracker.update("gap-backlog", {
         status: "running",
         progressPercent: null,

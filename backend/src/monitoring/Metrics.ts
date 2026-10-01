@@ -68,8 +68,8 @@ export class Metrics implements IMetrics {
   private readonly apiRate = new RollingRate();
   private readonly swapRate = new RollingRate();
   private readonly blockRate = new RollingRate();
-  // Per-source shares of blockRate. The total stays its own window rather than
-  // a sum of these so its value is bit-for-bit what it was before the split.
+  // Per-source shares of blockRate. blockRate keeps its own window (not a sum
+  // of these) so every existing reader of blocksPerMin sees the same number.
   private readonly liveBlockRate = new RollingRate();
   private readonly replayBlockRate = new RollingRate();
   private readonly historyBlockRate = new RollingRate();
