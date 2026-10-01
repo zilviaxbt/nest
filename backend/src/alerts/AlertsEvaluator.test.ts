@@ -37,7 +37,7 @@ import {
   META_ALERTS_SWAPS_BLOCK,
   META_ALERTS_TRANSFERS_BLOCK,
 } from "./AlertsEvaluator";
-import { ChannelDispatcher } from "./channels";
+import { ChannelDispatcher, TelegramChannel } from "./channels";
 import {
   CONDITION_TOKEN_PCT_MOVE,
   CONDITION_TOKEN_VOLUME,
@@ -312,6 +312,8 @@ interface HarnessOptions {
   explorerLive?: number;
   batchBlocks?: number;
   snapshotPollMs?: number;
+  /** The channel dispatcher; default: inbox-only, no external delivery. */
+  dispatcher?: ChannelDispatcher;
   /** Judged-record probe backing the launch-fire deployer stamp. */
   outcomes?: {
     summaries?: Array<{ deployer: string; launches: number; active: number; inactive: number; collapsed: number }>;
@@ -432,7 +434,7 @@ function harness(opts: HarnessOptions = {}) {
         meta.set(key, value);
       },
     } as never,
-    new ChannelDispatcher([], noopLogger()),
+    opts.dispatcher ?? new ChannelDispatcher([], noopLogger()),
     {
       alerts: {
         enabled: true,
@@ -1046,6 +1048,73 @@ describe("TOKEN_WHALE_TRADE matching (§5)", () => {
       side: "buy",
       amountUsd: 1_000,
     });
+  });
+
+  it("external delivery: one contact lookup at the END of the pass, replayed fires age-gated", async () => {
+    const nowSec = 2_000_000;
+    const lookups: string[][] = [];
+    const enqueued: Array<{ notificationId?: number | null; channel: string }> = [];
+    const outbox = {
+      enqueue: async (item: { notificationId?: number | null; channel: string }) => {
+        enqueued.push(item);
+        return enqueued.length;
+      },
+    };
+    const contact = {
+      owner: OWNER,
+      channel: "TELEGRAM" as const,
+      destination: "42",
+      destinationHash: "h",
+      verified: true,
+      createdAt: 0,
+      label: null,
+      enabled: true,
+      suspendedAt: null,
+      suspendReason: null,
+      lastDeliveredAt: null,
+      failStreak: 0,
+      verifyCodeHash: null,
+      verifyExpiresAt: null,
+      verifyAttempts: 0,
+      meta: {},
+    };
+    const dispatcher = new ChannelDispatcher(
+      [new TelegramChannel(outbox, { externalMaxAgeSec: 600 } as never, () => nowSec * 1000)],
+      noopLogger(),
+      {
+        contacts: {
+          listActiveByOwners: async (owners: readonly string[]) => {
+            // Nothing is enqueued before the pass's single lookup.
+            expect(enqueued).toHaveLength(0);
+            lookups.push([...owners]);
+            return [contact];
+          },
+        },
+        maxAgeSec: 600,
+        nowMs: () => nowSec * 1000,
+      },
+    );
+    const h = harness({
+      rules: [whaleRule()],
+      pairs: [pairRow()],
+      swaps: [
+        // A replayed fire from days ago, then a live one.
+        buySwap({ block: 101, amountUsd: 5_000, ts: nowSec - 86_400 }),
+        buySwap({ block: 102, amountUsd: 5_000, ts: nowSec - 30 }),
+      ],
+      dexLive: 110,
+      dispatcher,
+    });
+    h.meta.set(META_ALERTS_SWAPS_BLOCK, 100);
+    await h.run();
+
+    // Both fires are inbox rows; only the live one goes external.
+    expect(h.notifications).toHaveLength(2);
+    expect(lookups).toEqual([[OWNER]]);
+    expect(enqueued).toEqual([
+      { notificationId: h.notifications[1].id, owner: OWNER, channel: "TELEGRAM", kind: "fire", now: nowSec },
+    ]);
+    expect(dispatcher.stats()).toMatchObject({ ageGated: 1, queued: 1, lookups: 1 });
   });
 
   it("side is relative to the watched token — one swap is a buy of one side and a sell of the other", async () => {

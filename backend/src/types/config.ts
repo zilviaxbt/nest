@@ -394,7 +394,8 @@ export interface ExplorerConfig {
  * the explorer role; every knob is env-tunable so the owner can retune cadence,
  * caps and retention without code changes. Email/SMS are config-gated stubs
  * until a provider exists — absent credentials mean the channel reports
- * disabled and the dispatcher skips it without error.
+ * disabled and the dispatcher skips it without error. Telegram/Discord follow
+ * the same rule, per role (see alerts/externalChannels.ts).
  */
 export interface AlertsConfig {
   /** Master kill switch for the evaluator + fire pipeline. */
@@ -427,22 +428,77 @@ export interface AlertsConfig {
   readonly smsEnabled: boolean;
   readonly smsProviderUrl: string | undefined;
   readonly smsProviderKey: string | undefined;
+
+  // External channels (Telegram / Discord). Both OFF by default; a flag on
+  // without what its role needs reports the channel unavailable
+  // (alerts/externalChannels.ts) and is warned at boot by NAME only.
+
+  /** ALERTS_TELEGRAM_ENABLED. */
+  readonly telegramEnabled: boolean;
+  /**
+   * The USER bot's BotFather token — a SECRET, never logged or served. Needed
+   * where the explorer role runs (sends + the getUpdates link poller); the api
+   * role must not carry it.
+   */
+  readonly telegramBotToken: string | undefined;
+  /** Public bot username for the t.me deep link, without "@"; undefined when unset or malformed. */
+  readonly telegramBotUsername: string | undefined;
+  /** Lifetime of a Telegram link code, seconds (60..3600). */
+  readonly telegramLinkTtlSec: number;
+  /** ALERTS_DISCORD_ENABLED. */
+  readonly discordEnabled: boolean;
+  /** Sender display name on every Discord message (Discord refuses "discord"/"clyde" in it). */
+  readonly discordUsername: string;
+  /** Optional https avatar override for Discord messages. */
+  readonly discordAvatarUrl: string | undefined;
+  /** Box-wide ceiling on Discord sends per minute — keeps the one egress IP far from the invalid-request ban. */
+  readonly discordGlobalPerMin: number;
+  /** ALERTS_CONTACT_KEY: 32-byte base64 key sealing Discord webhook URLs at rest. SECRET. */
+  readonly contactKey: string | undefined;
+  /** ALERTS_CONTACT_KEY_PREV: the previous key, accepted for unseal only during a rotation. SECRET. */
+  readonly contactKeyPrev: string | undefined;
+  /**
+   * Age gate: a fire older than this (seconds) never goes to an external
+   * channel (the inbox keeps it) — checked at enqueue and again at send.
+   */
+  readonly externalMaxAgeSec: number;
+  /** External messages per wallet per hour; the overflow is counted into the next message. */
+  readonly externalPerOwnerPerHour: number;
+  /** Consecutive transient failures that suspend a contact as unreachable. */
+  readonly externalSuspendAfterFails: number;
+  /** Render and log external sends instead of making them (Stage 1 of the flip). */
+  readonly externalDryRun: boolean;
+  /** Site origin for links inside external messages (no trailing slash); undefined when unset or malformed. */
+  readonly publicBaseUrl: string | undefined;
 }
 
 /**
- * Wire format of the ops-page destination. Chosen explicitly — never inferred
- * from the URL's host — so a mis-set format is a boot warning, not a guess.
- * `log` is the dry-run mode: every page that WOULD have gone out is written to
- * the process log at info level instead, so the state machine can be watched
- * in production before a real destination exists.
+ * Wire format of ONE ops-page destination (OPS_NOTIFY_FORMAT). Chosen
+ * explicitly — never inferred from the URL's host — so a mis-set format is a
+ * boot warning, not a guess. `log` is the dry-run mode: every page that WOULD
+ * have gone out is written to the process log at info level instead, so the
+ * state machine can be watched in production before a real destination exists.
  */
-export type OpsNotifyFormat = "discord" | "slack" | "telegram" | "ntfy" | "generic" | "log";
+export type OpsNotifyWireFormat = "discord" | "slack" | "telegram" | "ntfy" | "generic" | "log";
+
+/**
+ * Format tag a transport reports and the notifier persists with its announced
+ * state. `multi` is the fan-out over two or more wire destinations; it exists
+ * at runtime only and OPS_NOTIFY_FORMAT can never select it.
+ */
+export type OpsNotifyFormat = OpsNotifyWireFormat | "multi";
 
 /**
  * Ops-critical owner notifications: pages the operator from the indexer role
  * when a critical-tier health alert confirms, clears, or persists. Lives beside
  * the dashboard (same cached snapshot), never inside the user-alerts subsystem.
  * Off by default; inert on any role that does not run the monitor.
+ *
+ * Destinations: the OPS_NOTIFY_WEBHOOK_URL + OPS_NOTIFY_FORMAT leg, plus the
+ * optional dedicated Discord and Telegram channels; every one that is set and
+ * valid receives each page (fan-out). The same shape is the EFFECTIVE config
+ * when a dashboard record wins (`monitoring/opsNotifyConfig.ts`): then only the
+ * dedicated channel fields are set and the webhook leg is absent.
  */
 export interface OpsNotifyConfig {
   /** Master switch (OPS_NOTIFY_ENABLED). */
@@ -452,14 +508,34 @@ export interface OpsNotifyConfig {
    * their token): never logged, never served — only its host may surface.
    */
   readonly webhookUrl: string | undefined;
-  /** Wire format; undefined when unset or not one of the known values. */
-  readonly format: OpsNotifyFormat | undefined;
-  /** Telegram chat id, required only for the telegram format. */
+  /** Wire format of `webhookUrl`; undefined when unset or not one of the known values. */
+  readonly format: OpsNotifyWireFormat | undefined;
+  /**
+   * Telegram chat id: for the telegram format of `webhookUrl`, and for the
+   * dedicated `telegramBotToken` channel. An identifier, not a credential.
+   */
   readonly telegramChatId: string | undefined;
   /** Hours between reminder pages while a critical persists (min 1). */
   readonly remindHours: number;
   /** Optional dead-man ping URL (healthchecks.io-style), GET ~every 60s while alive. */
   readonly heartbeatUrl: string | undefined;
+  /**
+   * OPS_NOTIFY_DISCORD_WEBHOOK_URL — a dedicated Discord channel. SECRET (the
+   * token is in the path). Must match the strict Discord webhook URL shape.
+   */
+  readonly discordWebhookUrl?: string | undefined;
+  /**
+   * OPS_NOTIFY_TELEGRAM_BOT_TOKEN — a dedicated Telegram channel posting to
+   * `telegramChatId`. SECRET: the half after the colon is the credential.
+   */
+  readonly telegramBotToken?: string | undefined;
+  /**
+   * OPS_NOTIFY_CONFIG_KEY — 32-byte base64 key sealing the dashboard-stored
+   * secrets. SECRET. When absent the key is derived from MONITOR_INGEST_TOKEN.
+   */
+  readonly configKey?: string | undefined;
+  /** OPS_NOTIFY_CONFIG_KEY_PREV — previous key, accepted for unseal only. SECRET. */
+  readonly configKeyPrev?: string | undefined;
 }
 
 export interface AppConfig {

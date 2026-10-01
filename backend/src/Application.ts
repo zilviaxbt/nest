@@ -4,6 +4,9 @@ import {
   EmailChannel,
   InboxChannel,
   SmsChannel,
+  buildExternalDelivery,
+  resolveExternalChannels,
+  type AlertOutboxWorker,
 } from "./alerts";
 import { AnalyticsService, ApiServer } from "./api";
 import { Contracts } from "./chain";
@@ -65,11 +68,13 @@ import {
   MetricsService,
   MonitoringServer,
   OpsNotifier,
+  OpsNotifyConfigStore,
   PeakTracker,
   SqlConsole,
+  bindOpsNotifyControl,
   buildOpsNotifyTransport,
+  resolveOpsNotifyKeys,
   type ExplorerPruneControl,
-  type OpsNotifyControl,
   type ReceiptBackfillControl,
   RPC_USAGE_KEY_PREFIX,
   RPC_USAGE_OFFSET,
@@ -164,6 +169,7 @@ export class Application {
   private readonly peakTracker: PeakTracker;
   private readonly metricsHistory: MetricsHistory;
   private readonly opsNotifier: OpsNotifier;
+  private readonly opsNotifyStore: OpsNotifyConfigStore;
   private readonly monitoringServer: MonitoringServer;
 
   private readonly startables: ILifecycle[];
@@ -721,6 +727,7 @@ export class Application {
             explorerMeta: explorerRepos.meta,
             dexMeta: this.repositories.meta,
             config: config.alerts,
+            externalChannels: resolveExternalChannels(config.alerts, config.role),
           }
         : undefined,
     );
@@ -767,22 +774,26 @@ export class Application {
     // own), pages a config-gated webhook on confirmed critical
     // onset/clear/persist. The transport is null whenever the config cannot
     // deliver (loadConfig warned at boot) — reports disabled, pages nobody.
-    this.opsNotifier = new OpsNotifier(
+    // Starts on env; a dashboard-saved record (explorer meta) replaces it
+    // wholesale at boot (start()) and whenever the store sees it change.
+    this.opsNotifyStore = new OpsNotifyConfigStore(
+      explorerRepos.meta,
       config.opsNotify,
+      resolveOpsNotifyKeys(config.opsNotify, config.monitor.ingestToken),
+      this.logger,
+    );
+    const opsNotifyStore = this.opsNotifyStore;
+    const envOpsNotify = opsNotifyStore.current.effective;
+    this.opsNotifier = new OpsNotifier(
+      envOpsNotify,
       metricsService,
-      buildOpsNotifyTransport(config.opsNotify, this.logger),
+      buildOpsNotifyTransport(envOpsNotify, this.logger),
       explorerRepos.meta,
       { role: config.role, box: config.monitor.boxLabel },
       this.logger,
+      { refreshConfig: () => opsNotifyStore.refresh() },
     );
-    const opsNotifier = this.opsNotifier;
-    const opsNotifyControl: OpsNotifyControl = {
-      get available() {
-        return opsNotifier.available;
-      },
-      status: () => opsNotifier.status(),
-      sendTest: () => opsNotifier.sendTest(),
-    };
+    const opsNotifyControl = bindOpsNotifyControl(this.opsNotifier, opsNotifyStore);
     // Dashboard kill-switch for receipt backfill, backed by the shared explorer-meta
     // flag so the toggle (indexer process) reaches the enricher (explorer process).
     const receiptBackfillControl: ReceiptBackfillControl = {
@@ -1135,14 +1146,28 @@ export class Application {
     // the DEX meta store (read-only).
     let alertsEvaluator: AlertsEvaluator | undefined;
     let alertsPruner: AlertNotificationPruner | undefined;
+    let alertsOutboxWorker: AlertOutboxWorker | undefined;
     if (runExplorer && alertsRepos) {
+      // Telegram/Discord: enqueue-only channels plus the outbox worker, both
+      // absent unless a channel's flag is on and this role holds its config.
+      const externalDelivery = buildExternalDelivery({
+        config: config.alerts,
+        role: config.role,
+        repos: alertsRepos,
+        client: this.client,
+        dexMeta: this.repositories.meta,
+        logger: this.logger,
+      });
+      alertsOutboxWorker = externalDelivery.worker;
       const alertsDispatcher = new ChannelDispatcher(
         [
           new InboxChannel(),
           new EmailChannel(config.alerts, this.logger),
           new SmsChannel(config.alerts, this.logger),
+          ...externalDelivery.channels,
         ],
         this.logger,
+        externalDelivery.dispatch,
       );
       alertsEvaluator = new AlertsEvaluator(
         alertsRepos,
@@ -1169,6 +1194,11 @@ export class Application {
         config.alerts.retentionDays,
         config.alerts.retentionPerOwner,
         this.logger,
+        {
+          linkCodes: alertsRepos.linkCodes,
+          outbox: alertsRepos.outbox,
+          liveTailBehind: externalDelivery.liveTailBehind,
+        },
       );
     }
 
@@ -1202,6 +1232,7 @@ export class Application {
           ...(nftStatsJob ? [nftStatsJob] : []),
           ...(nftImageJob ? [nftImageJob] : []),
           ...(alertsEvaluator ? [alertsEvaluator] : []),
+          ...(alertsOutboxWorker ? [alertsOutboxWorker] : []),
           ...(alertsPruner ? [alertsPruner] : []),
           ...(explorerPruner ? [explorerPruner] : []),
         ]
@@ -1254,8 +1285,9 @@ export class Application {
       explorerTxRetentionMultiplier: this.config.explorer.txRetentionMultiplier,
       dexDbBackend: this.config.dexDbBackend,
       explorerDbBackend: this.config.explorer.dbBackend,
-      // Switch + format only; the destination URL is a secret.
-      opsNotify: this.config.opsNotify.enabled ? (this.config.opsNotify.format ?? "unconfigured") : "off",
+      // Switch + format of the env leg only; the destination URL is a secret.
+      // What actually pages is the "Ops notify config" line logged before startables.
+      opsNotifyEnv: this.config.opsNotify.enabled ? (this.config.opsNotify.format ?? "unconfigured") : "off",
     });
 
     // Sanity-check the chain connection (non-fatal).
@@ -1294,6 +1326,10 @@ export class Application {
     // plus the one-time token_balances seed) before any explorer component starts.
     await this.initExplorerStore();
 
+    if (this.config.role === "all" || this.config.role === "indexer") {
+      await this.resolveOpsNotifyConfigAtBoot();
+    }
+
     for (const startable of this.startables) {
       await startable.start();
     }
@@ -1308,6 +1344,27 @@ export class Application {
         runIndexer && this.config.monitor.enabled
           ? `http://${this.config.monitor.host}:${this.config.monitor.port}`
           : "disabled",
+    });
+  }
+
+  /**
+   * The dashboard-saved ops-notify record, read once before the notifier
+   * starts so its restored state is matched against the right destination.
+   * Bounded: a starved pool leaves env in force and the notifier's first pass
+   * re-reads the record. The log line carries names and switches only.
+   */
+  private async resolveOpsNotifyConfigAtBoot(): Promise<void> {
+    const read = await this.opsNotifyStore.boot();
+    const { source, recordState, keyStatus, masked } = this.opsNotifyStore.current;
+    this.logger.info("Ops notify config", {
+      source,
+      read,
+      recordState,
+      keyStatus,
+      enabled: masked.enabled,
+      discord: masked.channels.discord.enabled,
+      telegram: masked.channels.telegram.enabled,
+      webhook: masked.webhook?.format ?? null,
     });
   }
 

@@ -2069,6 +2069,11 @@ export class MetricsService {
         lastRecoveryAt: rec.lastRecoveryAt ?? null,
         updatedAt: rec.updatedAt,
         stale: now - rec.updatedAt > RPC_FAILOVER_STALE_MS,
+        fallbackErroring: rec.fallbackErroring === true,
+        consecutiveFallbackFailures:
+          typeof rec.consecutiveFallbackFailures === "number" ? rec.consecutiveFallbackFailures : 0,
+        lastFallbackFailureAt:
+          typeof rec.lastFallbackFailureAt === "number" ? rec.lastFallbackFailureAt : null,
       });
     }
 

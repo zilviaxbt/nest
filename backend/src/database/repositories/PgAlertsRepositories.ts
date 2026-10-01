@@ -1,23 +1,33 @@
+import { clampUtf16 } from "../../notify/common";
 import type {
   AlertChannel,
   AlertContact,
   AlertContactChannel,
+  AlertContactLink,
+  AlertContactSuspendReason,
+  AlertExternalChannel,
+  AlertLinkCode,
   AlertNotification,
+  AlertOutboxItem,
+  AlertOutboxKind,
+  AlertOutboxStatus,
   AlertRule,
   AlertRulePatch,
   AlertRuleState,
   AlertTargetType,
   NewAlertNotification,
+  NewAlertOutboxItem,
   NewAlertRule,
 } from "../../types";
 import type { PgDatabase, PgExecutor } from "../PgDatabase";
 
 /**
  * Postgres repositories for the alerts subsystem (schema-alerts.sql): rules,
- * crossing state, inbox notifications (+ event-fire dedup) and delivery
- * contacts. Same conventions as PgExplorerRepositories — executor-injected
- * classes, one factory, snake_case rows mapped to camelCase domain types,
- * unix-second BIGINT timestamps.
+ * crossing state, inbox notifications (+ event-fire dedup), delivery
+ * contacts, Telegram link codes and the external-delivery outbox. Same
+ * conventions as PgExplorerRepositories — executor-injected classes, one
+ * factory, snake_case rows mapped to camelCase domain types, unix-second
+ * BIGINT timestamps.
  *
  * Correctness lives here, not in callers:
  *   - the per-owner rule cap is enforced INSIDE the create transaction;
@@ -25,7 +35,14 @@ import type { PgDatabase, PgExecutor } from "../PgDatabase";
  *     + inbox insert) — a re-visited window can never double-fire;
  *   - cooldown_sec is clamped to the config floor (ALERTS_COOLDOWN_FLOOR_SEC)
  *     on every write path (create AND patch) — a rule below the floor cannot
- *     exist, however it was submitted.
+ *     exist, however it was submitted;
+ *   - one contact per (owner, channel): every contact write names
+ *     ux_alert_contacts_owner_channel as its ON CONFLICT arbiter, and a link
+ *     never silently replaces an existing destination unless asked to;
+ *   - a link code is consumed at most once, and only before it expires, in the
+ *     same transaction that writes the contact it links;
+ *   - an outbox claim is FOR UPDATE SKIP LOCKED and leases the row, so two
+ *     claimers never hold one send and a crash mid-send re-delivers.
  */
 
 /** Runs `fn` in a transaction (a fresh client on the pool, or the current one if nested). */
@@ -38,6 +55,26 @@ type Batch = <T>(fn: (exec: PgExecutor) => Promise<T>) => Promise<T>;
  * advisory lock on the owner key closes that race without a table lock.
  */
 const OWNER_CAP_LOCK_NS = 0x4e_45_53_54; // "NEST"
+
+/**
+ * How long a claimed outbox row stays invisible to further claims. Sends time
+ * out at 10s (NOTIFY_HTTP_TIMEOUT_MS), so a worker that settles each row right
+ * after its one attempt stays well inside it — a row that must wait (rate
+ * limit, backoff) is settled with markRetry, never held. A worker that dies
+ * mid-send leaves the row to come due again when the lease runs out:
+ * at-least-once, never lost.
+ */
+export const OUTBOX_CLAIM_LEASE_SEC = 60;
+
+/**
+ * last_delivered_at is written at most once per this many seconds per contact
+ * (unless a fail streak needs resetting): a chatty rule must not turn every
+ * send into a second UPDATE on alert_contacts.
+ */
+export const CONTACT_DELIVERED_GRANULARITY_SEC = 60;
+
+/** Stored failure summaries are capped; callers pass redacted text only. */
+const OUTBOX_ERROR_MAX = 500;
 
 // --------------------------------- results ----------------------------------
 
@@ -58,6 +95,30 @@ export interface AlertFireOptions {
   readonly txHash?: string;
   readonly logIndex?: number;
 }
+
+/** Outcome of {@link IAlertContactsRepository.upsertLinked}. */
+export interface AlertContactLinkResult {
+  /**
+   * created  — the owner had no contact on this channel;
+   * replaced — one existed and `replace` overwrote it wholesale;
+   * conflict — one existed and `replace` was false: nothing was written (the
+   *            route's 409 "already linked").
+   */
+  readonly outcome: "created" | "replaced" | "conflict";
+  /** The row as stored now — the EXISTING row on conflict; undefined only if it vanished mid-call. */
+  readonly contact: AlertContact | undefined;
+}
+
+/** Outcome of {@link IAlertLinkCodeRepository.consume}. */
+export type AlertLinkConsumeResult =
+  /** Consumed now; `link` is the contact write when one was asked for. */
+  | { readonly ok: true; readonly owner: string; readonly link?: AlertContactLinkResult }
+  /**
+   * unknown — no such code for this channel;
+   * used    — consumed before (a replayed update lands here);
+   * expired — past its TTL, never consumed.
+   */
+  | { readonly ok: false; readonly reason: "unknown" | "used" | "expired"; readonly owner?: string };
 
 // -------------------------------- interfaces --------------------------------
 
@@ -112,6 +173,8 @@ export interface IAlertNotificationRepository {
   fire(ruleId: number, notification: NewAlertNotification, opts?: AlertFireOptions): Promise<AlertFireResult>;
   /** Newest-first inbox page; pass the last row's id as `beforeId` to continue. */
   listByOwner(owner: string, limit: number, beforeId?: number): Promise<AlertNotification[]>;
+  /** The rows with these ids that still exist (any owner) — the outbox worker's render read. No SQL for none. */
+  getByIds(ids: readonly number[]): Promise<AlertNotification[]>;
   /** Mark the owner's listed notifications read; returns rows changed. */
   markRead(owner: string, ids: number[]): Promise<number>;
   /** Mark every unread notification of the owner read; returns rows changed. */
@@ -156,10 +219,128 @@ export interface IAlertNotificationRepository {
   pruneSpentOneShotRulesChunk(chunkSize: number): Promise<number>;
 }
 
+/**
+ * Delivery contacts — at most one per (owner, channel). A contact is
+ * DELIVERABLE when `verified AND enabled AND suspended_at IS NULL`; only
+ * deliverable contacts come back from findActive / listActiveByOwners.
+ * `destination` is the stored form (sealed for DISCORD — contactCrypto);
+ * nothing here ever looks a row up by it.
+ */
 export interface IAlertContactsRepository {
+  /** Every contact the owner holds, any state (the owner's own contacts page). */
   list(owner: string): Promise<AlertContact[]>;
-  upsert(contact: AlertContact): Promise<void>;
-  delete(owner: string, channel: AlertContactChannel, destination: string): Promise<boolean>;
+  /** The owner's contact on `channel` if it is deliverable now. */
+  findActive(owner: string, channel: AlertContactChannel): Promise<AlertContact | undefined>;
+  /**
+   * Deliverable contacts of many owners in ONE probe — the dispatcher's
+   * per-pass lookup over the owners that fired. No SQL for an empty list.
+   */
+  listActiveByOwners(owners: readonly string[]): Promise<AlertContact[]>;
+  /**
+   * Write the owner's contact on `link.channel`. With `replace: false` an
+   * existing contact wins (`conflict`, nothing written). With `replace: true`
+   * it is overwritten wholesale: new destination and verification state,
+   * enabled again, suspension cleared, fail streak and attempts reset.
+   */
+  upsertLinked(link: AlertContactLink, opts: { replace: boolean }): Promise<AlertContactLinkResult>;
+  /** The owner's On/Off; never clears a suspension. Null when there is no such contact. */
+  setEnabled(owner: string, channel: AlertContactChannel, enabled: boolean): Promise<AlertContact | null>;
+  /**
+   * Pause delivery and drop the contact's queued sends, in one transaction.
+   * Keeps the first reason: false when already suspended (or absent).
+   */
+  suspend(
+    owner: string,
+    channel: AlertContactChannel,
+    reason: AlertContactSuspendReason,
+    now: number,
+  ): Promise<boolean>;
+  /**
+   * {@link suspend} every not-yet-suspended contact whose plaintext
+   * destination hashes to `destinationHash` (one Telegram chat may serve
+   * several wallets). Returns the contacts it suspended.
+   */
+  suspendByDestination(
+    destinationHash: string,
+    reason: AlertContactSuspendReason,
+    now: number,
+  ): Promise<Array<{ owner: string; channel: AlertContactChannel }>>;
+  /**
+   * A send succeeded: reset the fail streak and stamp last_delivered_at.
+   * Change-gated — no write while the streak is already 0 and the stamp is
+   * younger than CONTACT_DELIVERED_GRANULARITY_SEC. Returns whether it wrote.
+   */
+  recordDelivered(owner: string, channel: AlertContactChannel, now: number): Promise<boolean>;
+  /**
+   * A send failed transiently: bump the streak, and on reaching
+   * `suspendAfter` suspend as `unreachable` (dropping queued sends) in the
+   * same transaction. Null when the contact is absent or already suspended.
+   */
+  bumpFailStreak(
+    owner: string,
+    channel: AlertContactChannel,
+    now: number,
+    suspendAfter: number,
+  ): Promise<{ failStreak: number; suspended: boolean } | null>;
+  /**
+   * Remove the owner's contact on `channel`, strip that channel from the
+   * owner's rules and drop its queued sends — one transaction, so no rule
+   * ever names a channel with no destination behind it.
+   */
+  delete(owner: string, channel: AlertContactChannel): Promise<boolean>;
+  /** Contacts per channel, any state — the ops health count. Never a destination. */
+  countByChannel(): Promise<Partial<Record<AlertContactChannel, number>>>;
+}
+
+/** One-time Telegram deep-link codes (single use, TTL). */
+export interface IAlertLinkCodeRepository {
+  create(code: Omit<AlertLinkCode, "consumedAt">): Promise<AlertLinkCode>;
+  /**
+   * Consume `code` for `channel` if it is unconsumed and `now` is before its
+   * expiry. With `link`, the owner's contact is written (replace: true — a
+   * fresh link supersedes any prior destination) in the SAME transaction, so
+   * a code is never spent without its contact or vice versa.
+   */
+  consume(
+    code: string,
+    channel: AlertExternalChannel,
+    now: number,
+    link?: Omit<AlertContactLink, "owner" | "channel">,
+  ): Promise<AlertLinkConsumeResult>;
+  /** Delete up to `chunkSize` codes that expired, or were consumed, before `cutoffTs`. */
+  pruneExpiredChunk(cutoffTs: number, chunkSize: number): Promise<number>;
+}
+
+/** Durable outbox for the external channels. */
+export interface IAlertOutboxRepository {
+  /** Queue one send; returns its id. */
+  enqueue(item: NewAlertOutboxItem): Promise<number>;
+  /** Whether any queued row is due at `now` — the worker's idle probe (a read, never a lease). */
+  hasDue(now: number): Promise<boolean>;
+  /** Queued rows, due or not — the ops health count. */
+  countQueued(): Promise<number>;
+  /**
+   * Claim up to `limit` due rows (queued, next_attempt_at <= now), oldest
+   * first, FOR UPDATE SKIP LOCKED: a row another claimer holds is skipped, not
+   * waited on. Each claimed row's attempts goes up by one and its
+   * next_attempt_at moves to now + leaseSec, so it cannot be claimed again
+   * until the caller settles it (markSent / markDropped / markRetry) or the
+   * lease runs out. Returned in id order.
+   */
+  claimDue(limit: number, now: number, leaseSec?: number): Promise<AlertOutboxItem[]>;
+  /** Settle as sent; `note` (e.g. a dry run) lands in last_error, else it is cleared. */
+  markSent(id: number, note?: string | null): Promise<boolean>;
+  markDropped(id: number, lastError: string): Promise<boolean>;
+  /**
+   * Put a claimed row back to come due at `nextAttemptAt`. `failed` counts it
+   * against the row's retry budget (`failures`); a rate-limit or pacing wait
+   * passes false.
+   */
+  markRetry(id: number, nextAttemptAt: number, lastError: string, failed?: boolean): Promise<boolean>;
+  /** Drop every queued send of the owner on `channel`; returns rows dropped. */
+  dropQueued(owner: string, channel: AlertContactChannel, lastError: string): Promise<number>;
+  /** Delete up to `chunkSize` sent/dropped rows created before `cutoffTs`. */
+  pruneFinishedChunk(cutoffTs: number, chunkSize: number): Promise<number>;
 }
 
 export interface IAlertsRepositories {
@@ -167,6 +348,8 @@ export interface IAlertsRepositories {
   readonly ruleState: IAlertRuleStateRepository;
   readonly notifications: IAlertNotificationRepository;
   readonly contacts: IAlertContactsRepository;
+  readonly linkCodes: IAlertLinkCodeRepository;
+  readonly outbox: IAlertOutboxRepository;
 }
 
 // --------------------------------- mappers ----------------------------------
@@ -257,17 +440,103 @@ interface ContactRow {
   owner: string;
   channel: string;
   destination: string;
+  destination_hash: string | null;
   verified: boolean;
   created_at: number;
+  label: string | null;
+  enabled: boolean;
+  suspended_at: number | null;
+  suspend_reason: string | null;
+  last_delivered_at: number | null;
+  fail_streak: number;
+  verify_code_hash: string | null;
+  verify_expires_at: number | null;
+  verify_attempts: number;
+  meta: Record<string, unknown> | null;
 }
+
+const SUSPEND_REASONS: ReadonlySet<string> = new Set<AlertContactSuspendReason>([
+  "blocked",
+  "revoked",
+  "unreachable",
+]);
+
 function toContact(r: ContactRow): AlertContact {
   return {
     owner: r.owner,
     channel: r.channel as AlertContactChannel,
     destination: r.destination,
+    destinationHash: r.destination_hash ?? null,
     verified: r.verified,
     createdAt: r.created_at,
+    label: r.label ?? null,
+    enabled: r.enabled ?? true,
+    suspendedAt: r.suspended_at ?? null,
+    // An unrecognised stored reason reads as null rather than as a guess; the
+    // suspension itself still shows through suspendedAt.
+    suspendReason:
+      r.suspend_reason != null && SUSPEND_REASONS.has(r.suspend_reason)
+        ? (r.suspend_reason as AlertContactSuspendReason)
+        : null,
+    lastDeliveredAt: r.last_delivered_at ?? null,
+    failStreak: r.fail_streak ?? 0,
+    verifyCodeHash: r.verify_code_hash ?? null,
+    verifyExpiresAt: r.verify_expires_at ?? null,
+    verifyAttempts: r.verify_attempts ?? 0,
+    meta: r.meta ?? {},
   };
+}
+
+interface LinkCodeRow {
+  code: string;
+  owner: string;
+  channel: string;
+  created_at: number;
+  expires_at: number;
+  consumed_at: number | null;
+}
+function toLinkCode(r: LinkCodeRow): AlertLinkCode {
+  return {
+    code: r.code,
+    owner: r.owner,
+    channel: r.channel as AlertExternalChannel,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+    consumedAt: r.consumed_at ?? null,
+  };
+}
+
+interface OutboxRow {
+  id: number;
+  notification_id: number | null;
+  owner: string;
+  channel: string;
+  kind: string;
+  status: string;
+  attempts: number;
+  failures?: number;
+  next_attempt_at: number;
+  created_at: number;
+  last_error: string | null;
+}
+function toOutboxItem(r: OutboxRow): AlertOutboxItem {
+  return {
+    id: r.id,
+    notificationId: r.notification_id ?? null,
+    owner: r.owner,
+    channel: r.channel as AlertExternalChannel,
+    kind: r.kind as AlertOutboxKind,
+    status: r.status as AlertOutboxStatus,
+    attempts: r.attempts,
+    failures: r.failures ?? 0,
+    nextAttemptAt: r.next_attempt_at,
+    createdAt: r.created_at,
+    lastError: r.last_error ?? null,
+  };
+}
+
+function clampOutboxError(text: string): string {
+  return clampUtf16(text, OUTBOX_ERROR_MAX);
 }
 
 // ------------------------------- repositories --------------------------------
@@ -501,6 +770,17 @@ class PgAlertNotificationRepository implements IAlertNotificationRepository {
     return rows.map(toNotification);
   }
 
+  public async getByIds(ids: readonly number[]): Promise<AlertNotification[]> {
+    const unique = [...new Set(ids)];
+    if (!unique.length) return [];
+    // PK probe per id; the caller's batch is bounded by its claim size.
+    const { rows } = await this.exec.query<NotificationRow>(
+      `SELECT * FROM alert_notifications WHERE id = ANY($1)`,
+      [unique],
+    );
+    return rows.map(toNotification);
+  }
+
   public async markRead(owner: string, ids: number[]): Promise<number> {
     if (!ids.length) return 0;
     const { rowCount } = await this.exec.query(
@@ -648,38 +928,420 @@ class PgAlertNotificationRepository implements IAlertNotificationRepository {
   }
 }
 
+/** The predicate every delivery read shares. */
+const CONTACT_DELIVERABLE = `verified AND enabled AND suspended_at IS NULL`;
+
+/**
+ * Insert one contact, arbitrating on ux_alert_contacts_owner_channel. Shared by
+ * upsertLinked and link-code consumption so both run the identical statement,
+ * on whichever executor (pool or transaction) the caller holds.
+ */
+async function writeContact(
+  exec: PgExecutor,
+  link: AlertContactLink,
+  replace: boolean,
+): Promise<AlertContactLinkResult> {
+  const params = [
+    link.owner,
+    link.channel,
+    link.destination,
+    link.destinationHash,
+    link.verified,
+    link.linkedAt,
+    link.label,
+    link.verifyCodeHash ?? null,
+    link.verifyExpiresAt ?? null,
+    link.meta ?? {},
+  ];
+  const insert = `INSERT INTO alert_contacts
+       (owner, channel, destination, destination_hash, verified, created_at, label,
+        enabled, suspended_at, suspend_reason, last_delivered_at, fail_streak,
+        verify_code_hash, verify_expires_at, verify_attempts, meta)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE,NULL,NULL,NULL,0,$8,$9,0,$10)`;
+
+  if (!replace) {
+    const { rows } = await exec.query<ContactRow>(
+      `${insert}
+     ON CONFLICT (owner, channel) DO NOTHING
+     RETURNING *`,
+      params,
+    );
+    if (rows[0]) return { outcome: "created", contact: toContact(rows[0]) };
+    const existing = await exec.query<ContactRow>(
+      `SELECT * FROM alert_contacts WHERE owner=$1 AND channel=$2`,
+      [link.owner, link.channel],
+    );
+    return { outcome: "conflict", contact: existing.rows[0] ? toContact(existing.rows[0]) : undefined };
+  }
+
+  // The row lock makes created-vs-replaced exact against a concurrent writer
+  // of the same pair; the upsert itself is correct either way.
+  const prior = await exec.query(
+    `SELECT 1 FROM alert_contacts WHERE owner=$1 AND channel=$2 FOR UPDATE`,
+    [link.owner, link.channel],
+  );
+  const { rows } = await exec.query<ContactRow>(
+    `${insert}
+     ON CONFLICT (owner, channel) DO UPDATE SET
+       destination = excluded.destination,
+       destination_hash = excluded.destination_hash,
+       verified = excluded.verified,
+       created_at = excluded.created_at,
+       label = excluded.label,
+       enabled = TRUE,
+       suspended_at = NULL,
+       suspend_reason = NULL,
+       last_delivered_at = NULL,
+       fail_streak = 0,
+       verify_code_hash = excluded.verify_code_hash,
+       verify_expires_at = excluded.verify_expires_at,
+       verify_attempts = 0,
+       meta = excluded.meta
+     RETURNING *`,
+    params,
+  );
+  return {
+    outcome: prior.rows.length > 0 ? "replaced" : "created",
+    contact: rows[0] ? toContact(rows[0]) : undefined,
+  };
+}
+
+/** Drop an owner's queued sends on one channel (contact removed or suspended). */
+async function dropQueuedSends(
+  exec: PgExecutor,
+  owner: string,
+  channel: AlertContactChannel,
+  lastError: string,
+): Promise<number> {
+  const { rowCount } = await exec.query(
+    `UPDATE alert_outbox SET status='dropped', last_error=$3
+      WHERE owner=$1 AND channel=$2 AND status='queued'`,
+    [owner, channel, clampOutboxError(lastError)],
+  );
+  return rowCount ?? 0;
+}
+
 class PgAlertContactsRepository implements IAlertContactsRepository {
-  constructor(private readonly exec: PgExecutor) {}
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
 
   public async list(owner: string): Promise<AlertContact[]> {
     const { rows } = await this.exec.query<ContactRow>(
-      `SELECT * FROM alert_contacts WHERE owner=$1 ORDER BY channel ASC, destination ASC`,
+      `SELECT * FROM alert_contacts WHERE owner=$1 ORDER BY channel ASC`,
       [owner],
     );
     return rows.map(toContact);
   }
 
-  public async upsert(contact: AlertContact): Promise<void> {
-    // Re-adding an existing destination updates verification only; created_at
-    // keeps the original row's value.
-    await this.exec.query(
-      `INSERT INTO alert_contacts (owner, channel, destination, verified, created_at)
-       VALUES ($1,$2,$3,$4,$5)
-       ON CONFLICT(owner, channel, destination) DO UPDATE SET verified=excluded.verified`,
-      [contact.owner, contact.channel, contact.destination, contact.verified, contact.createdAt],
+  public async findActive(owner: string, channel: AlertContactChannel): Promise<AlertContact | undefined> {
+    const { rows } = await this.exec.query<ContactRow>(
+      `SELECT * FROM alert_contacts WHERE owner=$1 AND channel=$2 AND ${CONTACT_DELIVERABLE}`,
+      [owner, channel],
     );
+    return rows[0] ? toContact(rows[0]) : undefined;
   }
 
-  public async delete(
+  public async listActiveByOwners(owners: readonly string[]): Promise<AlertContact[]> {
+    const unique = [...new Set(owners)];
+    if (!unique.length) return [];
+    // ux_alert_contacts_owner_channel has owner leading, so this is one index
+    // probe per owner however many fired in the pass.
+    const { rows } = await this.exec.query<ContactRow>(
+      `SELECT * FROM alert_contacts WHERE owner = ANY($1) AND ${CONTACT_DELIVERABLE}`,
+      [unique],
+    );
+    return rows.map(toContact);
+  }
+
+  public async upsertLinked(link: AlertContactLink, opts: { replace: boolean }): Promise<AlertContactLinkResult> {
+    return opts.replace
+      ? this.batch((exec) => writeContact(exec, link, true))
+      : writeContact(this.exec, link, false);
+  }
+
+  public async setEnabled(
     owner: string,
     channel: AlertContactChannel,
-    destination: string,
+    enabled: boolean,
+  ): Promise<AlertContact | null> {
+    const { rows } = await this.exec.query<ContactRow>(
+      `UPDATE alert_contacts SET enabled=$3 WHERE owner=$1 AND channel=$2 RETURNING *`,
+      [owner, channel, enabled],
+    );
+    return rows[0] ? toContact(rows[0]) : null;
+  }
+
+  public async suspend(
+    owner: string,
+    channel: AlertContactChannel,
+    reason: AlertContactSuspendReason,
+    now: number,
   ): Promise<boolean> {
+    return this.batch(async (exec) => {
+      const { rowCount } = await exec.query(
+        `UPDATE alert_contacts SET suspended_at=$4, suspend_reason=$3
+          WHERE owner=$1 AND channel=$2 AND suspended_at IS NULL`,
+        [owner, channel, reason, now],
+      );
+      if ((rowCount ?? 0) === 0) return false;
+      await dropQueuedSends(exec, owner, channel, `contact suspended: ${reason}`);
+      return true;
+    });
+  }
+
+  public async suspendByDestination(
+    destinationHash: string,
+    reason: AlertContactSuspendReason,
+    now: number,
+  ): Promise<Array<{ owner: string; channel: AlertContactChannel }>> {
+    return this.batch(async (exec) => {
+      // A rare event (a Telegram user blocking the bot) over a table bounded
+      // by two rows per wallet: filtering it beats an index written on every
+      // link.
+      const { rows } = await exec.query<{ owner: string; channel: string }>(
+        `UPDATE alert_contacts SET suspended_at=$3, suspend_reason=$2
+          WHERE destination_hash=$1 AND suspended_at IS NULL
+          RETURNING owner, channel`,
+        [destinationHash, reason, now],
+      );
+      const hit = rows.map((r) => ({ owner: r.owner, channel: r.channel as AlertContactChannel }));
+      for (const { owner, channel } of hit) {
+        await dropQueuedSends(exec, owner, channel, `contact suspended: ${reason}`);
+      }
+      return hit;
+    });
+  }
+
+  public async recordDelivered(owner: string, channel: AlertContactChannel, now: number): Promise<boolean> {
     const { rowCount } = await this.exec.query(
-      `DELETE FROM alert_contacts WHERE owner=$1 AND channel=$2 AND destination=$3`,
-      [owner, channel, destination],
+      `UPDATE alert_contacts SET last_delivered_at=$3, fail_streak=0
+        WHERE owner=$1 AND channel=$2
+          AND (fail_streak <> 0 OR last_delivered_at IS NULL OR last_delivered_at <= $4)`,
+      [owner, channel, now, now - CONTACT_DELIVERED_GRANULARITY_SEC],
     );
     return (rowCount ?? 0) > 0;
+  }
+
+  public async bumpFailStreak(
+    owner: string,
+    channel: AlertContactChannel,
+    now: number,
+    suspendAfter: number,
+  ): Promise<{ failStreak: number; suspended: boolean } | null> {
+    const threshold = Math.max(1, Math.floor(suspendAfter));
+    return this.batch(async (exec) => {
+      // SET expressions read the OLD row, so `fail_streak + 1` is the new
+      // streak in all three; the WHERE keeps a suspended contact untouched.
+      const { rows } = await exec.query<{ fail_streak: number; suspended_at: number | null }>(
+        `UPDATE alert_contacts SET
+           fail_streak = fail_streak + 1,
+           suspended_at = CASE WHEN fail_streak + 1 >= $4 THEN $3 ELSE suspended_at END,
+           suspend_reason = CASE WHEN fail_streak + 1 >= $4 THEN 'unreachable' ELSE suspend_reason END
+          WHERE owner=$1 AND channel=$2 AND suspended_at IS NULL
+          RETURNING fail_streak, suspended_at`,
+        [owner, channel, now, threshold],
+      );
+      const row = rows[0];
+      if (!row) return null;
+      const suspended = row.suspended_at !== null;
+      if (suspended) await dropQueuedSends(exec, owner, channel, "contact suspended: unreachable");
+      return { failStreak: row.fail_streak, suspended };
+    });
+  }
+
+  public async delete(owner: string, channel: AlertContactChannel): Promise<boolean> {
+    return this.batch(async (exec) => {
+      const { rowCount } = await exec.query(
+        `DELETE FROM alert_contacts WHERE owner=$1 AND channel=$2`,
+        [owner, channel],
+      );
+      if ((rowCount ?? 0) === 0) return false;
+      // Change-gated: only rules that actually name the channel are written.
+      await exec.query(
+        `UPDATE alert_rules SET channels = array_remove(channels, $2)
+          WHERE owner=$1 AND $2 = ANY(channels)`,
+        [owner, channel],
+      );
+      await dropQueuedSends(exec, owner, channel, "contact removed");
+      return true;
+    });
+  }
+
+  public async countByChannel(): Promise<Partial<Record<AlertContactChannel, number>>> {
+    // At most one row per (owner, channel): the scan is bounded by wallets × 4.
+    const { rows } = await this.exec.query<{ channel: string; c: number | string }>(
+      `SELECT channel, COUNT(*)::bigint AS c FROM alert_contacts GROUP BY channel`,
+    );
+    const out: Partial<Record<AlertContactChannel, number>> = {};
+    for (const row of rows) out[row.channel as AlertContactChannel] = Number(row.c);
+    return out;
+  }
+}
+
+class PgAlertLinkCodeRepository implements IAlertLinkCodeRepository {
+  constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
+
+  public async create(code: Omit<AlertLinkCode, "consumedAt">): Promise<AlertLinkCode> {
+    const { rows } = await this.exec.query<LinkCodeRow>(
+      `INSERT INTO alert_link_codes (code, owner, channel, created_at, expires_at)
+       VALUES ($1,$2,$3,$4,$5)
+       RETURNING *`,
+      [code.code, code.owner, code.channel, code.createdAt, code.expiresAt],
+    );
+    return toLinkCode(rows[0]);
+  }
+
+  public async consume(
+    code: string,
+    channel: AlertExternalChannel,
+    now: number,
+    link?: Omit<AlertContactLink, "owner" | "channel">,
+  ): Promise<AlertLinkConsumeResult> {
+    return this.batch(async (exec) => {
+      // The guarded UPDATE is the single-use gate: of two concurrent consumes
+      // the second blocks on the row, re-reads consumed_at, and matches nothing.
+      const { rows } = await exec.query<{ owner: string }>(
+        `UPDATE alert_link_codes SET consumed_at=$3
+          WHERE code=$1 AND channel=$2 AND consumed_at IS NULL AND expires_at > $3
+          RETURNING owner`,
+        [code, channel, now],
+      );
+      const owner = rows[0]?.owner;
+      if (owner === undefined) {
+        const seen = await exec.query<{ owner: string; consumed_at: number | null }>(
+          `SELECT owner, consumed_at FROM alert_link_codes WHERE code=$1 AND channel=$2`,
+          [code, channel],
+        );
+        const row = seen.rows[0];
+        if (!row) return { ok: false, reason: "unknown" };
+        return { ok: false, reason: row.consumed_at !== null ? "used" : "expired", owner: row.owner };
+      }
+      if (!link) return { ok: true, owner };
+      const written = await writeContact(exec, { ...link, owner, channel }, true);
+      return { ok: true, owner, link: written };
+    });
+  }
+
+  public async pruneExpiredChunk(cutoffTs: number, chunkSize: number): Promise<number> {
+    // Consumed codes go on the same horizon as expired ones. The OR cannot use
+    // idx_alert_link_codes_expires alone; the table holds minutes of codes per
+    // wallet, so the scan stays small.
+    const { rowCount } = await this.exec.query(
+      `DELETE FROM alert_link_codes WHERE code IN (
+         SELECT code FROM alert_link_codes
+          WHERE expires_at < $1 OR consumed_at < $1
+          LIMIT $2
+       )`,
+      [cutoffTs, chunkSize],
+    );
+    return rowCount ?? 0;
+  }
+}
+
+class PgAlertOutboxRepository implements IAlertOutboxRepository {
+  constructor(private readonly exec: PgExecutor) {}
+
+  public async enqueue(item: NewAlertOutboxItem): Promise<number> {
+    const { rows } = await this.exec.query<{ id: number }>(
+      `INSERT INTO alert_outbox
+         (notification_id, owner, channel, kind, status, attempts, next_attempt_at, created_at)
+       VALUES ($1,$2,$3,$4,'queued',0,$5,$6)
+       RETURNING id`,
+      [item.notificationId ?? null, item.owner, item.channel, item.kind, item.nextAttemptAt ?? item.now, item.now],
+    );
+    return rows[0].id;
+  }
+
+  public async hasDue(now: number): Promise<boolean> {
+    // One probe of the partial idx_alert_outbox_due; an idle outbox reads an empty index.
+    const { rows } = await this.exec.query<{ due: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM alert_outbox WHERE status = 'queued' AND next_attempt_at <= $1
+       ) AS due`,
+      [now],
+    );
+    return rows[0]?.due === true;
+  }
+
+  public async countQueued(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number | string }>(
+      `SELECT COUNT(*)::bigint AS c FROM alert_outbox WHERE status = 'queued'`,
+    );
+    return Number(rows[0]?.c ?? 0);
+  }
+
+  public async claimDue(
+    limit: number,
+    now: number,
+    leaseSec: number = OUTBOX_CLAIM_LEASE_SEC,
+  ): Promise<AlertOutboxItem[]> {
+    if (limit <= 0) return [];
+    // ARRAY(subquery) is an uncorrelated InitPlan: evaluated exactly once, so
+    // the LIMIT and the row locks apply to one set (an IN-subquery may be
+    // re-scanned by a nested loop and lock past its LIMIT). One autocommit
+    // statement: an idle poll is a single probe of the partial
+    // idx_alert_outbox_due, and the lease outlives the row lock.
+    const { rows } = await this.exec.query<OutboxRow>(
+      `UPDATE alert_outbox
+          SET attempts = attempts + 1, next_attempt_at = $3
+        WHERE status = 'queued'
+          AND id = ANY(ARRAY(
+            SELECT id FROM alert_outbox
+             WHERE status = 'queued' AND next_attempt_at <= $1
+             ORDER BY next_attempt_at, id
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED))
+        RETURNING *`,
+      [now, limit, now + Math.max(1, leaseSec)],
+    );
+    return rows.map(toOutboxItem).sort((a, b) => a.id - b.id);
+  }
+
+  public async markSent(id: number, note: string | null = null): Promise<boolean> {
+    const { rowCount } = await this.exec.query(
+      `UPDATE alert_outbox SET status='sent', last_error=$2 WHERE id=$1 AND status='queued'`,
+      [id, note === null ? null : clampOutboxError(note)],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  public async markDropped(id: number, lastError: string): Promise<boolean> {
+    const { rowCount } = await this.exec.query(
+      `UPDATE alert_outbox SET status='dropped', last_error=$2 WHERE id=$1 AND status='queued'`,
+      [id, clampOutboxError(lastError)],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  public async markRetry(
+    id: number,
+    nextAttemptAt: number,
+    lastError: string,
+    failed = false,
+  ): Promise<boolean> {
+    const { rowCount } = await this.exec.query(
+      `UPDATE alert_outbox SET next_attempt_at=$2, last_error=$3, failures=failures + $4
+        WHERE id=$1 AND status='queued'`,
+      [id, nextAttemptAt, clampOutboxError(lastError), failed ? 1 : 0],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  public async dropQueued(owner: string, channel: AlertContactChannel, lastError: string): Promise<number> {
+    return dropQueuedSends(this.exec, owner, channel, lastError);
+  }
+
+  public async pruneFinishedChunk(cutoffTs: number, chunkSize: number): Promise<number> {
+    // Oldest first along the PK (ids are enqueue-ordered), chunk-bounded like
+    // every prune here; queued rows are never pruned.
+    const { rowCount } = await this.exec.query(
+      `DELETE FROM alert_outbox WHERE id IN (
+         SELECT id FROM alert_outbox
+          WHERE status <> 'queued' AND created_at < $1
+          ORDER BY id ASC LIMIT $2
+       )`,
+      [cutoffTs, chunkSize],
+    );
+    return rowCount ?? 0;
   }
 }
 
@@ -697,6 +1359,8 @@ export function createPgAlertsRepositories(
     rules: new PgAlertRuleRepository(pg.exec, batch, cooldownFloorSec),
     ruleState: new PgAlertRuleStateRepository(pg.exec),
     notifications: new PgAlertNotificationRepository(pg.exec, batch),
-    contacts: new PgAlertContactsRepository(pg.exec),
+    contacts: new PgAlertContactsRepository(pg.exec, batch),
+    linkCodes: new PgAlertLinkCodeRepository(pg.exec, batch),
+    outbox: new PgAlertOutboxRepository(pg.exec),
   };
 }

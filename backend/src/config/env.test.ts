@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { loadConfig } from "./env";
+import { resolveExternalChannels } from "../alerts/externalChannels";
+import { ALERTS_DISCORD_USERNAME_DEFAULT, MIN_SHARED_SECRET_LENGTH, loadConfig } from "./env";
 
 /**
  * Every env var these tests touch. Each is snapshotted on first write and
@@ -35,6 +36,26 @@ const TOUCHED = [
   "OPS_NOTIFY_TELEGRAM_CHAT_ID",
   "OPS_NOTIFY_REMIND_HOURS",
   "OPS_NOTIFY_HEARTBEAT_URL",
+  "OPS_NOTIFY_DISCORD_WEBHOOK_URL",
+  "OPS_NOTIFY_TELEGRAM_BOT_TOKEN",
+  "OPS_NOTIFY_CONFIG_KEY",
+  "OPS_NOTIFY_CONFIG_KEY_PREV",
+  "MONITOR_INGEST_TOKEN",
+  "ALERTS_TELEGRAM_ENABLED",
+  "ALERTS_TELEGRAM_BOT_TOKEN",
+  "ALERTS_TELEGRAM_BOT_USERNAME",
+  "ALERTS_TELEGRAM_LINK_TTL_SEC",
+  "ALERTS_DISCORD_ENABLED",
+  "ALERTS_DISCORD_USERNAME",
+  "ALERTS_DISCORD_AVATAR_URL",
+  "ALERTS_DISCORD_GLOBAL_PER_MIN",
+  "ALERTS_CONTACT_KEY",
+  "ALERTS_CONTACT_KEY_PREV",
+  "ALERTS_EXTERNAL_MAX_AGE_SEC",
+  "ALERTS_EXTERNAL_PER_OWNER_PER_HOUR",
+  "ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS",
+  "ALERTS_EXTERNAL_DRY_RUN",
+  "ALERTS_PUBLIC_BASE_URL",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -75,6 +96,26 @@ function setEnv(overrides: Record<string, string> = {}): void {
     OPS_NOTIFY_TELEGRAM_CHAT_ID: "",
     OPS_NOTIFY_REMIND_HOURS: "",
     OPS_NOTIFY_HEARTBEAT_URL: "",
+    OPS_NOTIFY_DISCORD_WEBHOOK_URL: "",
+    OPS_NOTIFY_TELEGRAM_BOT_TOKEN: "",
+    OPS_NOTIFY_CONFIG_KEY: "",
+    OPS_NOTIFY_CONFIG_KEY_PREV: "",
+    MONITOR_INGEST_TOKEN: "",
+    ALERTS_TELEGRAM_ENABLED: "",
+    ALERTS_TELEGRAM_BOT_TOKEN: "",
+    ALERTS_TELEGRAM_BOT_USERNAME: "",
+    ALERTS_TELEGRAM_LINK_TTL_SEC: "",
+    ALERTS_DISCORD_ENABLED: "",
+    ALERTS_DISCORD_USERNAME: "",
+    ALERTS_DISCORD_AVATAR_URL: "",
+    ALERTS_DISCORD_GLOBAL_PER_MIN: "",
+    ALERTS_CONTACT_KEY: "",
+    ALERTS_CONTACT_KEY_PREV: "",
+    ALERTS_EXTERNAL_MAX_AGE_SEC: "",
+    ALERTS_EXTERNAL_PER_OWNER_PER_HOUR: "",
+    ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS: "",
+    ALERTS_EXTERNAL_DRY_RUN: "",
+    ALERTS_PUBLIC_BASE_URL: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -350,6 +391,338 @@ describe("OPS_NOTIFY_* (loadConfig)", () => {
     expect(loadConfig().config.opsNotify.remindHours).toBe(1);
     setEnv({ OPS_NOTIFY_REMIND_HOURS: "-5" });
     expect(loadConfig().config.opsNotify.remindHours).toBe(1);
+  });
+
+  const DISCORD_URL = `https://discord.com/api/webhooks/112233445566778899/${"Zq7Kx2Lm9Pw4Rt6Yb1Nc8Vd3Hs5Jf0Ga".repeat(2)}`;
+  const BOT_TOKEN = "7123456789:AAHq9Zr2Xw7Lm4Kp1Nv8Bt3Yc6Js5Df0Ge-Hu_Io";
+  const CONFIG_KEY = Buffer.alloc(32, 7).toString("base64");
+
+  it("plumbs the dedicated channels and the sealing keys through, with no webhook leg and no warnings", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_DISCORD_WEBHOOK_URL: DISCORD_URL,
+      OPS_NOTIFY_TELEGRAM_BOT_TOKEN: BOT_TOKEN,
+      OPS_NOTIFY_TELEGRAM_CHAT_ID: "-1001234567890",
+      OPS_NOTIFY_CONFIG_KEY: CONFIG_KEY,
+      OPS_NOTIFY_CONFIG_KEY_PREV: Buffer.alloc(32, 9).toString("base64"),
+    });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify).toMatchObject({
+      enabled: true,
+      webhookUrl: undefined,
+      format: undefined,
+      discordWebhookUrl: DISCORD_URL,
+      telegramBotToken: BOT_TOKEN,
+      telegramChatId: "-1001234567890",
+      configKey: CONFIG_KEY,
+    });
+    expect(config.opsNotify.configKeyPrev).toBeDefined();
+    expect(opsWarnings(warnings)).toEqual([]);
+  });
+
+  it("still warns about a half-set webhook leg beside a dedicated channel", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_DISCORD_WEBHOOK_URL: DISCORD_URL, OPS_NOTIFY_FORMAT: "slack" });
+    const { warnings } = loadConfig();
+    expect(opsWarnings(warnings)).toHaveLength(1);
+    expect(opsWarnings(warnings)[0]).toMatch(/OPS_NOTIFY_WEBHOOK_URL is not/);
+  });
+
+  it("warns, by name only, about dedicated channels that cannot deliver", () => {
+    setEnv({
+      OPS_NOTIFY_ENABLED: "true",
+      OPS_NOTIFY_DISCORD_WEBHOOK_URL: "https://evil.example.test/SECRET-DISCORD",
+      OPS_NOTIFY_TELEGRAM_BOT_TOKEN: "SECRET-TELEGRAM",
+    });
+    const { warnings } = loadConfig();
+    const ops = opsWarnings(warnings);
+    expect(ops).toEqual([
+      expect.stringMatching(/OPS_NOTIFY_DISCORD_WEBHOOK_URL is not a Discord webhook URL/),
+      expect.stringMatching(/OPS_NOTIFY_TELEGRAM_BOT_TOKEN is not a BotFather token/),
+      expect.stringMatching(/OPS_NOTIFY_TELEGRAM_CHAT_ID is not/),
+    ]);
+    expect(warnings.join("\n")).not.toMatch(/SECRET-(DISCORD|TELEGRAM)/);
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_TELEGRAM_BOT_TOKEN: BOT_TOKEN, OPS_NOTIFY_TELEGRAM_CHAT_ID: "@ops" });
+    expect(opsWarnings(loadConfig().warnings)).toEqual([expect.stringMatching(/OPS_NOTIFY_TELEGRAM_CHAT_ID is not a numeric chat id/)]);
+  });
+
+  it("says the dedicated channels are ignored while the log dry run is selected", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_FORMAT: "log", OPS_NOTIFY_DISCORD_WEBHOOK_URL: DISCORD_URL });
+    expect(opsWarnings(loadConfig().warnings)).toEqual([expect.stringMatching(/OPS_NOTIFY_FORMAT is log \(dry run\)/)]);
+  });
+
+  it("never lets OPS_NOTIFY_FORMAT select the runtime-only fan-out format", () => {
+    setEnv({ OPS_NOTIFY_ENABLED: "true", OPS_NOTIFY_WEBHOOK_URL: "https://hooks.example.test/x", OPS_NOTIFY_FORMAT: "multi" });
+    const { config, warnings } = loadConfig();
+    expect(config.opsNotify.format).toBeUndefined();
+    expect(opsWarnings(warnings)[0]).toMatch(/OPS_NOTIFY_FORMAT is missing or unrecognised/);
+  });
+
+  it("warns about a malformed sealing key even while paging is off, never echoing it", () => {
+    setEnv({ OPS_NOTIFY_CONFIG_KEY: "SECRET-KEY-VALUE", OPS_NOTIFY_CONFIG_KEY_PREV: "SECRET-PREV-VALUE" });
+    const { warnings } = loadConfig();
+    expect(opsWarnings(warnings)).toEqual([
+      expect.stringMatching(/OPS_NOTIFY_CONFIG_KEY is set but is not 32 bytes/),
+      expect.stringMatching(/OPS_NOTIFY_CONFIG_KEY_PREV is set but is not 32 bytes/),
+    ]);
+    expect(warnings.join("\n")).not.toMatch(/SECRET-(KEY|PREV)-VALUE/);
+    setEnv({ OPS_NOTIFY_CONFIG_KEY: CONFIG_KEY });
+    expect(opsWarnings(loadConfig().warnings)).toEqual([]);
+  });
+});
+
+describe("ALERTS_* external channels (loadConfig)", () => {
+  // Fixture credentials in the right SHAPES, not real ones.
+  const TOKEN = `123456789:${"A".repeat(35)}`;
+  const KEY = Buffer.alloc(32, 7).toString("base64");
+  const BASE = "https://nest.example.test";
+  const channelWarnings = (warnings: string[]) =>
+    warnings.filter((w) => /ALERTS_(TELEGRAM|DISCORD|CONTACT|PUBLIC)/.test(w));
+
+  it("defaults to both channels OFF with the owner-ruling rails and no warnings", () => {
+    setEnv();
+    const { config, warnings } = loadConfig();
+    expect(config.alerts).toMatchObject({
+      telegramEnabled: false,
+      telegramBotToken: undefined,
+      telegramBotUsername: undefined,
+      telegramLinkTtlSec: 600,
+      discordEnabled: false,
+      discordUsername: "Nest Alerts",
+      discordAvatarUrl: undefined,
+      discordGlobalPerMin: 300,
+      contactKey: undefined,
+      contactKeyPrev: undefined,
+      externalMaxAgeSec: 600,
+      externalPerOwnerPerHour: 60,
+      externalSuspendAfterFails: 24,
+      externalDryRun: false,
+      publicBaseUrl: undefined,
+    });
+    expect(ALERTS_DISCORD_USERNAME_DEFAULT).toBe("Nest Alerts");
+    expect(channelWarnings(warnings)).toEqual([]);
+    const availability = resolveExternalChannels(config.alerts, config.role);
+    expect(availability.TELEGRAM).toEqual({ enabled: false, available: false, missing: [] });
+    expect(availability.DISCORD).toEqual({ enabled: false, available: false, missing: [] });
+  });
+
+  it("stays silent about half-set or malformed values while both flags are off", () => {
+    setEnv({
+      ALERTS_TELEGRAM_BOT_TOKEN: "nope",
+      ALERTS_CONTACT_KEY: "short",
+      ALERTS_CONTACT_KEY_PREV: "short",
+      ALERTS_DISCORD_USERNAME: "Discord bot",
+      ALERTS_DISCORD_AVATAR_URL: "http://x.test/a.png",
+    });
+    expect(channelWarnings(loadConfig().warnings)).toEqual([]);
+  });
+
+  it("Telegram on the explorer role needs the token — one warning, channel unavailable", () => {
+    setEnv({ NEST_ROLE: "explorer", ALERTS_TELEGRAM_ENABLED: "true", ALERTS_PUBLIC_BASE_URL: BASE });
+    const { config, warnings } = loadConfig();
+    expect(channelWarnings(warnings)).toHaveLength(1);
+    expect(channelWarnings(warnings)[0]).toMatch(
+      /^ALERTS_TELEGRAM_ENABLED is set but ALERTS_TELEGRAM_BOT_TOKEN is missing or malformed on the explorer role/,
+    );
+    expect(channelWarnings(warnings)[0]).not.toMatch(/USERNAME/);
+    expect(resolveExternalChannels(config.alerts, "explorer").TELEGRAM).toEqual({
+      enabled: true,
+      available: false,
+      missing: ["ALERTS_TELEGRAM_BOT_TOKEN"],
+    });
+  });
+
+  it("Telegram on the api role needs the username, never the token", () => {
+    setEnv({ NEST_ROLE: "api", ALERTS_TELEGRAM_ENABLED: "true" });
+    const { warnings } = loadConfig();
+    expect(channelWarnings(warnings)).toHaveLength(1);
+    expect(channelWarnings(warnings)[0]).toMatch(/ALERTS_TELEGRAM_BOT_USERNAME is missing or malformed on the api role/);
+    expect(channelWarnings(warnings)[0]).not.toMatch(/BOT_TOKEN/);
+  });
+
+  it("names everything a single 'all' process lacks in ONE line per channel", () => {
+    setEnv({
+      NEST_ROLE: "all",
+      ALERTS_TELEGRAM_ENABLED: "true",
+      ALERTS_DISCORD_ENABLED: "true",
+      ALERTS_PUBLIC_BASE_URL: BASE,
+    });
+    const lines = channelWarnings(loadConfig().warnings);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/ALERTS_TELEGRAM_BOT_TOKEN and ALERTS_TELEGRAM_BOT_USERNAME are missing/);
+    expect(lines[1]).toMatch(/^ALERTS_DISCORD_ENABLED is set but ALERTS_CONTACT_KEY is missing or malformed/);
+    expect(lines[1]).toMatch(/32 random bytes, base64-encoded/);
+  });
+
+  it("a malformed token or key counts as missing, and its value never reaches a warning", () => {
+    const badToken = "123:SECRET-TOKEN-VALUE";
+    const badKey = "SECRET-KEY-VALUE";
+    setEnv({
+      NEST_ROLE: "all",
+      ALERTS_TELEGRAM_ENABLED: "true",
+      ALERTS_TELEGRAM_BOT_TOKEN: badToken,
+      ALERTS_TELEGRAM_BOT_USERNAME: "NestAlertsBot",
+      ALERTS_DISCORD_ENABLED: "true",
+      ALERTS_CONTACT_KEY: badKey,
+      ALERTS_CONTACT_KEY_PREV: "SECRET-PREV-VALUE",
+      ALERTS_PUBLIC_BASE_URL: BASE,
+    });
+    const { config, warnings } = loadConfig();
+    const text = warnings.join("\n");
+    expect(text).toContain("ALERTS_TELEGRAM_BOT_TOKEN is missing or malformed");
+    expect(text).toContain("ALERTS_CONTACT_KEY is missing or malformed");
+    expect(text).toContain("ALERTS_CONTACT_KEY_PREV is set but is not 32 bytes of base64");
+    for (const secret of ["SECRET-TOKEN-VALUE", "SECRET-KEY-VALUE", "SECRET-PREV-VALUE"]) {
+      expect(text).not.toContain(secret);
+    }
+    const availability = resolveExternalChannels(config.alerts, "all");
+    expect(availability.TELEGRAM.available).toBe(false);
+    expect(availability.DISCORD.available).toBe(false);
+  });
+
+  it("a complete configuration is available with no warnings, and the username loses its '@'", () => {
+    setEnv({
+      NEST_ROLE: "all",
+      ALERTS_TELEGRAM_ENABLED: "true",
+      ALERTS_TELEGRAM_BOT_TOKEN: TOKEN,
+      ALERTS_TELEGRAM_BOT_USERNAME: "@NestAlertsBot",
+      ALERTS_DISCORD_ENABLED: "yes",
+      ALERTS_CONTACT_KEY: KEY,
+      ALERTS_PUBLIC_BASE_URL: `${BASE}/`,
+      ALERTS_EXTERNAL_DRY_RUN: "true",
+    });
+    const { config, warnings } = loadConfig();
+    expect(channelWarnings(warnings)).toEqual([]);
+    expect(config.alerts.telegramBotUsername).toBe("NestAlertsBot");
+    expect(config.alerts.publicBaseUrl).toBe(BASE);
+    expect(config.alerts.externalDryRun).toBe(true);
+    const availability = resolveExternalChannels(config.alerts, "all");
+    expect(availability.TELEGRAM).toEqual({ enabled: true, available: true, missing: [] });
+    expect(availability.DISCORD).toEqual({ enabled: true, available: true, missing: [] });
+  });
+
+  it("the api role needs no token and the explorer role no username", () => {
+    setEnv({
+      NEST_ROLE: "api",
+      ALERTS_TELEGRAM_ENABLED: "true",
+      ALERTS_TELEGRAM_BOT_USERNAME: "NestAlertsBot",
+    });
+    expect(channelWarnings(loadConfig().warnings)).toEqual([]);
+    setEnv({
+      NEST_ROLE: "explorer",
+      ALERTS_TELEGRAM_ENABLED: "true",
+      ALERTS_TELEGRAM_BOT_TOKEN: TOKEN,
+      ALERTS_PUBLIC_BASE_URL: BASE,
+    });
+    expect(channelWarnings(loadConfig().warnings)).toEqual([]);
+  });
+
+  it("the indexer role runs neither half: flags on, nothing set, nothing warned", () => {
+    setEnv({ NEST_ROLE: "indexer", ALERTS_TELEGRAM_ENABLED: "true", ALERTS_DISCORD_ENABLED: "true" });
+    const { config, warnings } = loadConfig();
+    expect(channelWarnings(warnings)).toEqual([]);
+    expect(resolveExternalChannels(config.alerts, "indexer").DISCORD).toEqual({
+      enabled: true,
+      available: false,
+      missing: [],
+    });
+  });
+
+  it("drops a Discord sender name or avatar Discord would refuse, with a warning", () => {
+    setEnv({
+      NEST_ROLE: "api",
+      ALERTS_DISCORD_ENABLED: "true",
+      ALERTS_CONTACT_KEY: KEY,
+      ALERTS_DISCORD_USERNAME: "Discord Alerts",
+      ALERTS_DISCORD_AVATAR_URL: "http://cdn.example.test/a.png",
+    });
+    const { config, warnings } = loadConfig();
+    expect(config.alerts.discordUsername).toBe("Nest Alerts");
+    expect(config.alerts.discordAvatarUrl).toBeUndefined();
+    const lines = channelWarnings(warnings);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/ALERTS_DISCORD_USERNAME is not a name Discord accepts/);
+    expect(lines[1]).toMatch(/ALERTS_DISCORD_AVATAR_URL is not an absolute https URL/);
+  });
+
+  it("keeps a valid sender name and avatar", () => {
+    setEnv({
+      ALERTS_DISCORD_USERNAME: "Nest Pings",
+      ALERTS_DISCORD_AVATAR_URL: "https://cdn.example.test/a.png",
+    });
+    const { config } = loadConfig();
+    expect(config.alerts.discordUsername).toBe("Nest Pings");
+    expect(config.alerts.discordAvatarUrl).toBe("https://cdn.example.test/a.png");
+  });
+
+  it("warns on a missing or unusable public base URL only where messages are rendered", () => {
+    setEnv({ NEST_ROLE: "explorer", ALERTS_DISCORD_ENABLED: "true", ALERTS_CONTACT_KEY: KEY });
+    expect(channelWarnings(loadConfig().warnings)).toEqual([
+      "ALERTS_PUBLIC_BASE_URL is not set — external alert messages will carry no link to Nest.",
+    ]);
+    setEnv({
+      NEST_ROLE: "explorer",
+      ALERTS_DISCORD_ENABLED: "true",
+      ALERTS_CONTACT_KEY: KEY,
+      ALERTS_PUBLIC_BASE_URL: `${BASE}/?ref=alert`,
+    });
+    const { config, warnings } = loadConfig();
+    expect(config.alerts.publicBaseUrl).toBeUndefined();
+    expect(channelWarnings(warnings)[0]).toMatch(/ALERTS_PUBLIC_BASE_URL is not an absolute http\(s\) URL/);
+    // The api role renders nothing, so it has no use for the base URL.
+    setEnv({ NEST_ROLE: "api", ALERTS_DISCORD_ENABLED: "true", ALERTS_CONTACT_KEY: KEY });
+    expect(channelWarnings(loadConfig().warnings)).toEqual([]);
+  });
+
+  it("clamps the rails into their sane ranges", () => {
+    setEnv({
+      ALERTS_TELEGRAM_LINK_TTL_SEC: "5",
+      ALERTS_DISCORD_GLOBAL_PER_MIN: "0",
+      ALERTS_EXTERNAL_MAX_AGE_SEC: "-1",
+      ALERTS_EXTERNAL_PER_OWNER_PER_HOUR: "0",
+      ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS: "0",
+    });
+    expect(loadConfig().config.alerts).toMatchObject({
+      telegramLinkTtlSec: 60,
+      discordGlobalPerMin: 1,
+      externalMaxAgeSec: 1,
+      externalPerOwnerPerHour: 1,
+      externalSuspendAfterFails: 1,
+    });
+    setEnv({ ALERTS_TELEGRAM_LINK_TTL_SEC: "999999" });
+    expect(loadConfig().config.alerts.telegramLinkTtlSec).toBe(3600);
+  });
+
+  it("refuses a non-integer rail like every other integer knob", () => {
+    setEnv({ ALERTS_EXTERNAL_MAX_AGE_SEC: "600s" });
+    expect(() => loadConfig()).toThrow(/ALERTS_EXTERNAL_MAX_AGE_SEC must be an integer/);
+  });
+});
+
+describe("MONITOR_INGEST_TOKEN floor (loadConfig)", () => {
+  it("refuses to start with a token shorter than 16 characters, like API_AUTH_TOKEN, without echoing it", () => {
+    expect(MIN_SHARED_SECRET_LENGTH).toBe(16);
+    setEnv({ MONITOR_INGEST_TOKEN: "SECRET-15-chars" });
+    expect("SECRET-15-chars").toHaveLength(15);
+    let message = "";
+    try {
+      loadConfig();
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toBe("Environment variable MONITOR_INGEST_TOKEN must be at least 16 characters, got 15");
+    expect(message).not.toContain("SECRET");
+  });
+
+  it("measures the trimmed value, and accepts 16 characters or an unset token", () => {
+    // 18 characters raw, 12 once the padding is gone.
+    setEnv({ MONITOR_INGEST_TOKEN: "   padded-short   " });
+    expect(() => loadConfig()).toThrow("Environment variable MONITOR_INGEST_TOKEN must be at least 16 characters, got 12");
+    setEnv({ MONITOR_INGEST_TOKEN: "0123456789abcdef" });
+    expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
+    setEnv({ MONITOR_INGEST_TOKEN: "  0123456789abcdef  " });
+    expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
+    setEnv({ MONITOR_INGEST_TOKEN: "" });
+    expect(loadConfig().config.monitor.ingestToken).toBeUndefined();
   });
 });
 

@@ -1,5 +1,35 @@
-import type { IAlertNotificationRepository } from "../database/repositories/PgAlertsRepositories";
+import type {
+  IAlertLinkCodeRepository,
+  IAlertNotificationRepository,
+  IAlertOutboxRepository,
+} from "../database/repositories/PgAlertsRepositories";
 import type { ILifecycle, ILogger } from "../interfaces";
+
+/**
+ * Link codes (expired or consumed) are kept this long past that point, so a
+ * Telegram update the poller re-reads after a restart still finds its code
+ * and answers "expired"/"used" rather than "unknown".
+ */
+export const LINK_CODE_KEEP_PAST_EXPIRY_SEC = 86_400;
+
+/**
+ * Settled (sent/dropped) outbox rows are kept a week — the window an operator
+ * reads `last_error` in after a flip or an incident. The inbox row is the
+ * durable record of a fire; this table is a queue, not a log.
+ */
+export const OUTBOX_FINISHED_RETENTION_SEC = 7 * 86_400;
+
+/** The delivery tables the pruner also drains (link codes, settled outbox rows). */
+export interface AlertDeliveryPruneTargets {
+  readonly linkCodes: Pick<IAlertLinkCodeRepository, "pruneExpiredChunk">;
+  readonly outbox: Pick<IAlertOutboxRepository, "pruneFinishedChunk">;
+  /**
+   * The DEX live-lag gate (indexer/dexLivePriority isDexLiveTailBehind):
+   * true ⇒ skip the delivery drains this pass; they are retried next pass.
+   * A gate that throws counts as behind.
+   */
+  readonly liveTailBehind?: () => Promise<boolean>;
+}
 
 /**
  * Enforces alert-inbox retention (docs/nest-alerts-architecture.md §3): a hard
@@ -23,6 +53,11 @@ import type { ILifecycle, ILogger } from "../interfaces";
  * SwapPruner pattern: rolling interval, chunked deletes that yield the event
  * loop between bounded transactions, staggered first run, unref'd timers,
  * `stop()` flips the running flag mid-drain.
+ *
+ * With `delivery` it also drains expired/consumed Telegram link codes and
+ * settled outbox rows on their own fixed horizons (above), in the same bounded
+ * chunks, and only while the DEX live-lag gate passes. Those run whenever the
+ * pruner runs; with both retention knobs at 0 the pruner — and they — are off.
  */
 export class AlertNotificationPruner implements ILifecycle {
   private readonly logger: ILogger;
@@ -40,6 +75,7 @@ export class AlertNotificationPruner implements ILifecycle {
     private readonly retentionDays: number,
     private readonly retentionPerOwner: number,
     logger: ILogger,
+    private readonly delivery?: AlertDeliveryPruneTargets,
   ) {
     this.logger = logger.child("alert-pruner");
   }
@@ -97,12 +133,23 @@ export class AlertNotificationPruner implements ILifecycle {
       const spentRules = await this.drain((chunk) =>
         this.notifications.pruneSpentOneShotRulesChunk(chunk),
       );
-      if (byAge + dedup + byCap + spentRules > 0) {
+      let linkCodes = 0;
+      let outbox = 0;
+      if (this.delivery && !(await this.deliveryGated())) {
+        const { linkCodes: codes, outbox: queue } = this.delivery;
+        const codeCutoff = nowSec - LINK_CODE_KEEP_PAST_EXPIRY_SEC;
+        linkCodes = await this.drain((chunk) => codes.pruneExpiredChunk(codeCutoff, chunk));
+        const outboxCutoff = nowSec - OUTBOX_FINISHED_RETENTION_SEC;
+        outbox = await this.drain((chunk) => queue.pruneFinishedChunk(outboxCutoff, chunk));
+      }
+      if (byAge + dedup + byCap + spentRules + linkCodes + outbox > 0) {
         this.logger.info("Pruned alert retention overflow", {
           byAge,
           byOwnerCap: byCap,
           dedup,
           spentRules,
+          linkCodes,
+          outbox,
           retentionDays: this.retentionDays,
           retentionPerOwner: this.retentionPerOwner,
         });
@@ -113,6 +160,20 @@ export class AlertNotificationPruner implements ILifecycle {
       });
     } finally {
       this.pruning = false;
+    }
+  }
+
+  /** True when the delivery drains must yield to the DEX live tail this pass. */
+  private async deliveryGated(): Promise<boolean> {
+    const gate = this.delivery?.liveTailBehind;
+    if (!gate) return false;
+    try {
+      return await gate();
+    } catch (err) {
+      this.logger.debug("Live-lag probe failed — delivery drains wait a pass", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return true;
     }
   }
 

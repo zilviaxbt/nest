@@ -24,8 +24,24 @@ export {
 } from "./SnapshotWatcher";
 export {
   ChannelDispatcher,
+  DiscordChannel,
   EmailChannel,
   InboxChannel,
   SmsChannel,
+  TelegramChannel,
+  externalOutboxChannels,
 } from "./channels";
-export type { DeliveryResult, DeliveryStatus, NotificationChannel } from "./channels";
+export type { DeliveryResult, DeliveryStatus, ExternalDispatchOptions, NotificationChannel } from "./channels";
+export { AlertOutboxWorker, buildExternalDelivery } from "./AlertOutboxWorker";
+export type { ExternalDelivery } from "./AlertOutboxWorker";
+export {
+  ContactCrypto,
+  ContactCryptoError,
+  contactDestinationHash,
+  isSealedContactChannel,
+  resolveContactCrypto,
+} from "./contactCrypto";
+export type { ContactCryptoResolution, EncodedContactDestination } from "./contactCrypto";
+export { toAlertContactView } from "./contactView";
+export { resolveExternalChannels, TELEGRAM_BOT_USERNAME_RE } from "./externalChannels";
+export type { ExternalChannelAvailability, ExternalChannelStatus } from "./externalChannels";

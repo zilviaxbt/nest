@@ -7,8 +7,10 @@
  * no zod dependency); the two must move together, and the backend's tests pin
  * the same accept/reject fixtures so drift breaks a gate, not production.
  *
- * Deliberately absent: any `channels` field. v1 delivery is inbox-only
- * ("every control is real or absent"); email/SMS arrive as an additive change.
+ * Deliberately absent: any `channels` field on a rule. External delivery
+ * (Telegram/Discord) is contact-driven — a linked, enabled contact receives
+ * every fire of its wallet — so no rule control exists for it in v1. The
+ * contact schemas at the bottom of this file validate the linking requests.
  */
 
 import { getAddress } from "viem";
@@ -435,3 +437,68 @@ export const alertInboxReadSchema = z
   });
 
 export type AlertInboxReadBody = z.infer<typeof alertInboxReadSchema>;
+
+// ------------------------------ delivery contacts ------------------------------
+//
+// MIRRORED by the contact validators in backend/src/alerts/params.ts. Both
+// sides run the one fixture table in ./contact-parity-fixtures.json
+// (contactParity.test.ts in each package), so a drift in either copy fails a
+// gate rather than a request.
+
+/** The channels a wallet links for itself (Telegram deep link, pasted Discord webhook). */
+export const ALERT_EXTERNAL_CHANNELS = ["TELEGRAM", "DISCORD"] as const;
+
+export type AlertExternalChannelKey = (typeof ALERT_EXTERNAL_CHANNELS)[number];
+
+/** Exact and case-sensitive — "telegram" is a refusal, never folded. */
+export const alertExternalChannelSchema = z.enum(ALERT_EXTERNAL_CHANNELS);
+
+/** Raw ceiling for a typed verification code, applied before normalisation. */
+export const ALERT_VERIFY_CODE_RAW_MAX_LEN = 16;
+
+/**
+ * The 6-digit Discord channel-ownership code as a person types it back:
+ * whitespace and hyphens are dropped ("482-913", "482 913"), then exactly six
+ * ASCII digits must remain. Yields the bare digits.
+ */
+export const alertVerifyCodeSchema = z
+  .string()
+  .max(ALERT_VERIFY_CODE_RAW_MAX_LEN)
+  .transform((value, ctx) => {
+    const digits = value.replace(/[\s-]/g, "");
+    if (!/^[0-9]{6}$/.test(digits)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be the 6-digit code" });
+      return z.NEVER;
+    }
+    return digits;
+  });
+
+/** Raw ceiling for a pasted webhook URL, applied before the trim. */
+export const ALERT_DISCORD_WEBHOOK_URL_MAX_LEN = 256;
+
+/**
+ * MIRROR of DISCORD_WEBHOOK_URL_RE in backend/src/notify/discordWebhookApi.ts:
+ * the canonical host plus the discordapp.com / ptb. / canary. / `/api/vN`
+ * variants; id = 17–20 digit snowflake, token = 60–80 url-safe characters; no
+ * query string, no fragment. Linear (no nested quantifiers).
+ */
+export const DISCORD_WEBHOOK_URL_RE =
+  /^https:\/\/(?:(?:canary|ptb)\.)?discord(?:app)?\.com\/api(?:\/v\d+)?\/webhooks\/(\d{17,20})\/([A-Za-z0-9_-]{60,80})\/?$/;
+
+/**
+ * A pasted Discord webhook URL, trimmed, held to the four Discord hosts, and
+ * canonicalised to `https://discord.com/api/webhooks/{id}/{token}` — the form
+ * the backend probes and seals. The issue message never echoes the input: the
+ * URL is a bearer secret.
+ */
+export const alertDiscordWebhookUrlSchema = z
+  .string()
+  .max(ALERT_DISCORD_WEBHOOK_URL_MAX_LEN)
+  .transform((value, ctx) => {
+    const match = DISCORD_WEBHOOK_URL_RE.exec(value.trim());
+    if (!match) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be a Discord webhook URL" });
+      return z.NEVER;
+    }
+    return `https://discord.com/api/webhooks/${match[1]}/${match[2]}`;
+  });

@@ -1,5 +1,10 @@
 import { config as loadDotenv } from "dotenv";
-import type { AppConfig, LogLevel, NestRole, OpsNotifyFormat } from "../types";
+
+import { TELEGRAM_BOT_USERNAME_RE, resolveExternalChannels } from "../alerts/externalChannels";
+import { parseDiscordWebhookUrl } from "../notify/discordWebhookApi";
+import { decodeSecretBoxKey } from "../notify/secretBox";
+import { TELEGRAM_CHAT_ID_RE, parseTelegramBotToken } from "../notify/telegramApi";
+import type { AppConfig, LogLevel, NestRole, OpsNotifyWireFormat } from "../types";
 
 /**
  * Loads and validates configuration from the environment exactly once.
@@ -36,6 +41,24 @@ function optionalString(name: string): string | undefined {
   return value === undefined || value.trim() === "" ? undefined : value.trim();
 }
 
+/**
+ * Same floor, and the same refusal to start, as API_AUTH_TOKEN
+ * (ApiServer.readAuthPolicy): a guessable secret is worse than none — it
+ * only looks shut. MONITOR_INGEST_TOKEN also keys the ops-notify seal when
+ * OPS_NOTIFY_CONFIG_KEY is unset.
+ */
+export const MIN_SHARED_SECRET_LENGTH = 16;
+
+function optionalSecret(name: string): string | undefined {
+  const value = optionalString(name);
+  if (value !== undefined && value.length < MIN_SHARED_SECRET_LENGTH) {
+    throw new Error(
+      `Environment variable ${name} must be at least ${MIN_SHARED_SECRET_LENGTH} characters, got ${value.length}`,
+    );
+  }
+  return value;
+}
+
 function parseInteger(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -69,7 +92,9 @@ function parseBoolean(name: string, fallback: boolean): boolean {
   return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
 }
 
-const OPS_NOTIFY_FORMATS: readonly OpsNotifyFormat[] = [
+// The runtime-only fan-out format "multi" is deliberately absent: one env
+// variable names one wire format.
+const OPS_NOTIFY_FORMATS: readonly OpsNotifyWireFormat[] = [
   "discord",
   "slack",
   "telegram",
@@ -79,10 +104,10 @@ const OPS_NOTIFY_FORMATS: readonly OpsNotifyFormat[] = [
 ];
 
 /** The ops-page wire format, or undefined when unset/unknown (warned at boot, never guessed). */
-function parseOpsNotifyFormat(): OpsNotifyFormat | undefined {
+function parseOpsNotifyFormat(): OpsNotifyWireFormat | undefined {
   const raw = optionalString("OPS_NOTIFY_FORMAT")?.toLowerCase();
   return raw && (OPS_NOTIFY_FORMATS as readonly string[]).includes(raw)
-    ? (raw as OpsNotifyFormat)
+    ? (raw as OpsNotifyWireFormat)
     : undefined;
 }
 
@@ -95,6 +120,43 @@ function isHttpUrl(value: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Discord sender name for user alerts. Owner-ruling default (U6, "Nest
+ * Alerts") — the owner may rename it through ALERTS_DISCORD_USERNAME.
+ */
+export const ALERTS_DISCORD_USERNAME_DEFAULT = "Nest Alerts";
+
+/**
+ * Discord answers 400 to EVERY send whose `username` override is 0 or >80
+ * chars or contains "discord"/"clyde" — a bad name would read as a dead
+ * webhook on every contact, so it falls back to the default instead.
+ */
+function isValidDiscordUsername(value: string): boolean {
+  if (value.length < 1 || value.length > 80 || /discord|clyde/i.test(value)) return false;
+  return [...value].every((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code > 0x1f && (code < 0x7f || code > 0x9f);
+  });
+}
+
+/** An absolute https URL — what Discord will fetch an avatar from. */
+function isHttpsUrl(value: string | undefined): boolean {
+  if (!value) return false;
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** An http(s) origin(+path) links can be appended to: no query, no fragment. */
+function parsePublicBaseUrl(value: string | undefined): string | undefined {
+  if (!value || !isHttpUrl(value)) return undefined;
+  const u = new URL(value);
+  if (u.search || u.hash) return undefined;
+  return value.replace(/\/+$/, "");
 }
 
 /** Parse a comma-separated list of addresses into a lowercased, de-duped array. */
@@ -259,6 +321,14 @@ export function loadConfig(): LoadConfigResult {
     "RPC_FALLBACK_MAX_CONCURRENCY",
   );
 
+  // External alert channels: display/URL values are validated here so a bad
+  // one is dropped (and warned below by NAME) rather than sent to a platform
+  // that would refuse every message carrying it.
+  const telegramUsernameRaw = optionalString("ALERTS_TELEGRAM_BOT_USERNAME")?.replace(/^@/, "");
+  const discordUsernameRaw = optionalString("ALERTS_DISCORD_USERNAME");
+  const discordAvatarRaw = optionalString("ALERTS_DISCORD_AVATAR_URL");
+  const publicBaseRaw = optionalString("ALERTS_PUBLIC_BASE_URL");
+
   const config: AppConfig = {
     role,
     rpcUrl,
@@ -351,7 +421,7 @@ export function loadConfig(): LoadConfigResult {
       port: parseInteger("MONITOR_PORT", 9090),
       // Bind to loopback by default so the dashboard is never exposed publicly.
       host: optionalString("MONITOR_HOST") ?? "127.0.0.1",
-      ingestToken: optionalString("MONITOR_INGEST_TOKEN"),
+      ingestToken: optionalSecret("MONITOR_INGEST_TOKEN"),
       // Operator-friendly machine name for the fleet roster ("box B", "node
       // VM"). Per-BOX, so it lives in each box's .env; hostname when unset.
       boxLabel: optionalString("NEST_BOX_LABEL"),
@@ -488,6 +558,32 @@ export function loadConfig(): LoadConfigResult {
       smsEnabled: parseBoolean("ALERTS_SMS_ENABLED", false),
       smsProviderUrl: optionalString("ALERTS_SMS_PROVIDER_URL"),
       smsProviderKey: optionalString("ALERTS_SMS_PROVIDER_KEY"),
+      // OFF by default, each: a message on someone's phone is the product's
+      // loudest act, so a channel goes live by an explicit flip per box.
+      telegramEnabled: parseBoolean("ALERTS_TELEGRAM_ENABLED", false),
+      telegramBotToken: optionalString("ALERTS_TELEGRAM_BOT_TOKEN"),
+      telegramBotUsername:
+        telegramUsernameRaw && TELEGRAM_BOT_USERNAME_RE.test(telegramUsernameRaw)
+          ? telegramUsernameRaw
+          : undefined,
+      // Owner ruling U7 default: 10 minutes.
+      telegramLinkTtlSec: Math.min(3600, Math.max(60, parseInteger("ALERTS_TELEGRAM_LINK_TTL_SEC", 600))),
+      discordEnabled: parseBoolean("ALERTS_DISCORD_ENABLED", false),
+      discordUsername:
+        discordUsernameRaw && isValidDiscordUsername(discordUsernameRaw)
+          ? discordUsernameRaw
+          : ALERTS_DISCORD_USERNAME_DEFAULT,
+      discordAvatarUrl: isHttpsUrl(discordAvatarRaw) ? discordAvatarRaw : undefined,
+      // Owner ruling U7 defaults from here down: 300/min box-wide, 600s age
+      // gate, 60 messages/hour/wallet, suspend after 24 straight failures.
+      discordGlobalPerMin: Math.max(1, parseInteger("ALERTS_DISCORD_GLOBAL_PER_MIN", 300)),
+      contactKey: optionalString("ALERTS_CONTACT_KEY"),
+      contactKeyPrev: optionalString("ALERTS_CONTACT_KEY_PREV"),
+      externalMaxAgeSec: Math.max(1, parseInteger("ALERTS_EXTERNAL_MAX_AGE_SEC", 600)),
+      externalPerOwnerPerHour: Math.max(1, parseInteger("ALERTS_EXTERNAL_PER_OWNER_PER_HOUR", 60)),
+      externalSuspendAfterFails: Math.max(1, parseInteger("ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS", 24)),
+      externalDryRun: parseBoolean("ALERTS_EXTERNAL_DRY_RUN", false),
+      publicBaseUrl: parsePublicBaseUrl(publicBaseRaw),
     },
     opsNotify: {
       // OFF by default: a page is a real interruption to a real person, so the
@@ -500,6 +596,14 @@ export function loadConfig(): LoadConfigResult {
       // Min-clamped: 0 would re-page a persisting critical every pass.
       remindHours: Math.max(1, parseInteger("OPS_NOTIFY_REMIND_HOURS", 24)),
       heartbeatUrl: optionalString("OPS_NOTIFY_HEARTBEAT_URL"),
+      // Dedicated channels, so env alone can page Discord AND Telegram at once.
+      discordWebhookUrl: optionalString("OPS_NOTIFY_DISCORD_WEBHOOK_URL"),
+      telegramBotToken: optionalString("OPS_NOTIFY_TELEGRAM_BOT_TOKEN"),
+      // Seals the secrets the :9090 dashboard stores; derived from
+      // MONITOR_INGEST_TOKEN when unset, so a token rotation would force
+      // re-entry — set a dedicated key to avoid that.
+      configKey: optionalString("OPS_NOTIFY_CONFIG_KEY"),
+      configKeyPrev: optionalString("OPS_NOTIFY_CONFIG_KEY_PREV"),
     },
   };
 
@@ -560,40 +664,130 @@ export function loadConfig(): LoadConfigResult {
     );
   }
 
+  // Telegram/Discord: same rule, per role — ONE line per channel naming every
+  // variable this role lacks. Names only: the token and the key are secrets.
+  const external = resolveExternalChannels(config.alerts, role);
+  const channelFlags = [
+    ["TELEGRAM", "Telegram", "ALERTS_TELEGRAM_ENABLED"],
+    ["DISCORD", "Discord", "ALERTS_DISCORD_ENABLED"],
+  ] as const;
+  for (const [channel, label, flag] of channelFlags) {
+    const { enabled, missing } = external[channel];
+    if (!enabled || missing.length === 0) continue;
+    const names = missing.join(" and ");
+    const keyHint = missing.includes("ALERTS_CONTACT_KEY")
+      ? " ALERTS_CONTACT_KEY must be 32 random bytes, base64-encoded."
+      : "";
+    warnings.push(
+      `${flag} is set but ${names} ${missing.length === 1 ? "is" : "are"} missing or malformed on the ` +
+        `${role} role — the ${label} channel reports unavailable and delivers nothing.${keyHint}`,
+    );
+  }
+  const alerts = config.alerts;
+  if (alerts.discordEnabled) {
+    if (discordUsernameRaw && alerts.discordUsername !== discordUsernameRaw) {
+      warnings.push(
+        'ALERTS_DISCORD_USERNAME is not a name Discord accepts (1-80 characters, no "discord" or "clyde") — ' +
+          `posting as "${ALERTS_DISCORD_USERNAME_DEFAULT}".`,
+      );
+    }
+    if (discordAvatarRaw && !alerts.discordAvatarUrl) {
+      warnings.push(
+        "ALERTS_DISCORD_AVATAR_URL is not an absolute https URL — Discord messages keep the webhook's own avatar.",
+      );
+    }
+    if (alerts.contactKeyPrev && !decodeSecretBoxKey(alerts.contactKeyPrev)) {
+      warnings.push("ALERTS_CONTACT_KEY_PREV is set but is not 32 bytes of base64 — ignored.");
+    }
+  }
+  const rendersExternal = role === "explorer" || role === "all";
+  if (rendersExternal && (alerts.telegramEnabled || alerts.discordEnabled) && !alerts.publicBaseUrl) {
+    warnings.push(
+      publicBaseRaw
+        ? "ALERTS_PUBLIC_BASE_URL is not an absolute http(s) URL without a query or fragment — " +
+            "external alert messages will carry no link to Nest."
+        : "ALERTS_PUBLIC_BASE_URL is not set — external alert messages will carry no link to Nest.",
+    );
+  }
+
   // Ops pages follow the same refuse-to-guess rule: any gap between "enabled"
   // and "deliverable" is a boot warning and the notifier builds with no
   // transport (reports disabled, pages nobody). Warnings name variables only —
   // the webhook URL is a secret and never appears in a log line.
   const ops = config.opsNotify;
   if (ops.enabled) {
-    const needsUrl = ops.format !== "log";
-    if (needsUrl && !ops.webhookUrl) {
+    const hasDedicatedChannel = Boolean(ops.discordWebhookUrl || ops.telegramBotToken);
+    // With a dedicated channel set, the OPS_NOTIFY_WEBHOOK_URL leg is optional
+    // and only a half-set leg is worth a warning.
+    const webhookLegInUse = !hasDedicatedChannel || ops.webhookUrl !== undefined || ops.format !== undefined;
+    if (webhookLegInUse) {
+      const needsUrl = ops.format !== "log";
+      if (needsUrl && !ops.webhookUrl) {
+        warnings.push(
+          "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_WEBHOOK_URL is not — ops pages will not be delivered.",
+        );
+      }
+      if (!ops.format) {
+        warnings.push(
+          "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_FORMAT is missing or unrecognised — it must be one of " +
+            "discord|slack|telegram|ntfy|generic|log; ops pages will not be delivered.",
+        );
+      }
+      if (ops.format === "telegram" && !ops.telegramChatId) {
+        warnings.push(
+          "OPS_NOTIFY_FORMAT is telegram but OPS_NOTIFY_TELEGRAM_CHAT_ID is not set — " +
+            "ops pages will not be delivered.",
+        );
+      }
+      if (needsUrl && ops.webhookUrl && !isHttpUrl(ops.webhookUrl)) {
+        warnings.push(
+          "OPS_NOTIFY_WEBHOOK_URL is not an absolute http(s) URL — ops pages will not be delivered.",
+        );
+      }
+    }
+    if (ops.format === "log" && hasDedicatedChannel) {
       warnings.push(
-        "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_WEBHOOK_URL is not — ops pages will not be delivered.",
+        "OPS_NOTIFY_FORMAT is log (dry run) — OPS_NOTIFY_DISCORD_WEBHOOK_URL and OPS_NOTIFY_TELEGRAM_BOT_TOKEN " +
+          "are ignored while it is set; nothing leaves the box.",
       );
     }
-    if (!ops.format) {
+    if (ops.discordWebhookUrl && !parseDiscordWebhookUrl(ops.discordWebhookUrl)) {
       warnings.push(
-        "OPS_NOTIFY_ENABLED is set but OPS_NOTIFY_FORMAT is missing or unrecognised — it must be one of " +
-          "discord|slack|telegram|ntfy|generic|log; ops pages will not be delivered.",
+        "OPS_NOTIFY_DISCORD_WEBHOOK_URL is not a Discord webhook URL " +
+          "(https://discord.com/api/webhooks/<id>/<token>) — that channel is skipped.",
       );
     }
-    if (ops.format === "telegram" && !ops.telegramChatId) {
-      warnings.push(
-        "OPS_NOTIFY_FORMAT is telegram but OPS_NOTIFY_TELEGRAM_CHAT_ID is not set — " +
-          "ops pages will not be delivered.",
-      );
-    }
-    if (needsUrl && ops.webhookUrl && !isHttpUrl(ops.webhookUrl)) {
-      warnings.push(
-        "OPS_NOTIFY_WEBHOOK_URL is not an absolute http(s) URL — ops pages will not be delivered.",
-      );
+    if (ops.telegramBotToken) {
+      if (!parseTelegramBotToken(ops.telegramBotToken)) {
+        warnings.push(
+          "OPS_NOTIFY_TELEGRAM_BOT_TOKEN is not a BotFather token (<bot id>:<secret>) — that channel is skipped.",
+        );
+      }
+      if (!ops.telegramChatId) {
+        warnings.push(
+          "OPS_NOTIFY_TELEGRAM_BOT_TOKEN is set but OPS_NOTIFY_TELEGRAM_CHAT_ID is not — that channel is skipped.",
+        );
+      } else if (!TELEGRAM_CHAT_ID_RE.test(ops.telegramChatId)) {
+        warnings.push(
+          "OPS_NOTIFY_TELEGRAM_CHAT_ID is not a numeric chat id — the OPS_NOTIFY_TELEGRAM_BOT_TOKEN channel is skipped.",
+        );
+      }
     }
     if (ops.heartbeatUrl && !isHttpUrl(ops.heartbeatUrl)) {
       warnings.push(
         "OPS_NOTIFY_HEARTBEAT_URL is not an absolute http(s) URL — the dead-man ping is disabled.",
       );
     }
+  }
+  // Independent of OPS_NOTIFY_ENABLED: the dashboard store reads these keys.
+  if (ops.configKey && !decodeSecretBoxKey(ops.configKey)) {
+    warnings.push(
+      "OPS_NOTIFY_CONFIG_KEY is set but is not 32 bytes of base64 — the dashboard refuses to store ops-notify " +
+        "secrets (it does not fall back to MONITOR_INGEST_TOKEN while this is set).",
+    );
+  }
+  if (ops.configKeyPrev && !decodeSecretBoxKey(ops.configKeyPrev)) {
+    warnings.push("OPS_NOTIFY_CONFIG_KEY_PREV is set but is not 32 bytes of base64 — it is ignored.");
   }
 
   // API_CORS_ORIGINS naming browser origins is the one signal we have that :PORT

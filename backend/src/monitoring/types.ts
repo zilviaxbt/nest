@@ -109,6 +109,11 @@ export interface RpcFailoverRoleStat {
   updatedAt: number;
   /** True when the role hasn't reported recently (process likely down). */
   stale: boolean;
+  /** The role's fallback calls are failing in a row: it has no working failover. */
+  fallbackErroring: boolean;
+  /** Fallback calls failed in a row (0 for a role reporting without the field). */
+  consecutiveFallbackFailures: number;
+  lastFallbackFailureAt: number | null;
 }
 
 /**

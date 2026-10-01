@@ -105,6 +105,67 @@ export interface AlertUnreadResponse {
   unread: number;
 }
 
+/** The channels a wallet links for itself. */
+export type AlertExternalChannel = "TELEGRAM" | "DISCORD";
+
+/**
+ * Why delivery to a contact paused. `blocked`: the Telegram user blocked the
+ * bot. `revoked`: the destination is gone (Discord webhook deleted or its
+ * token reset, lost channel permissions, Telegram chat not found).
+ * `unreachable`: the platform kept failing. Only a re-link clears one.
+ */
+export type AlertContactSuspendReason = "blocked" | "revoked" | "unreachable";
+
+/**
+ * One linked delivery destination, MASKED. It never carries the destination
+ * itself — no webhook URL (a bearer secret), no token, no full Telegram chat
+ * id (for a DM that is the Telegram user's own id, and the wallet that minted
+ * the link code need not be the person who pressed Start).
+ * Display only, per owner ruling U3 (row copy "Telegram · @name · On" /
+ * "Discord · webhook ‹name› · #…4821 · On"):
+ *   - Telegram: `name` is "@username" when the chat has one, else "…" plus the
+ *     last 4 digits of the chat id (owner-ruling default), or null when even
+ *     that is unavailable; `hint` is null.
+ *   - Discord: `name` is the webhook's own name as Discord reported it (null
+ *     when it had none); `hint` is "#…" plus the last 4 digits of the webhook
+ *     id.
+ */
+export interface AlertContactDto {
+  channel: AlertExternalChannel;
+  name: string | null;
+  hint: string | null;
+  /** Discord: false until the 6-digit code posted to the channel is entered back. */
+  verified: boolean;
+  /** The owner's On/Off. */
+  enabled: boolean;
+  /** Null while deliverable. */
+  suspendReason: AlertContactSuspendReason | null;
+  suspendedAt: number | null;
+  /** When this destination was linked. */
+  createdAt: number;
+  /** Last successful send, accurate to about a minute; null before the first. */
+  lastDeliveredAt: number | null;
+  /** Pending Discord verification: unix seconds the code expires. Null otherwise. */
+  verifyExpiresAt: number | null;
+}
+
+/** GET /api/alerts/contacts */
+export interface AlertContactsResponse {
+  contacts: AlertContactDto[];
+}
+
+/**
+ * GET /api/alerts/channels — which external channels this deployment offers.
+ * Config only: no wallet, no session, no destination. A channel that is not
+ * `available` is ABSENT from the UI (never a disabled control). `botUsername`
+ * is the public Telegram bot name for the t.me deep link, null unless
+ * Telegram is available.
+ */
+export interface AlertChannelsResponse {
+  telegram: { available: boolean; botUsername: string | null };
+  discord: { available: boolean };
+}
+
 /** GET /api/alerts/health (ops surface — watermarks + lag from explorer meta). */
 export interface AlertsHealthResponse {
   enabled: boolean;
@@ -113,4 +174,6 @@ export interface AlertsHealthResponse {
   watermarks: { swaps: number | null; transfers: number | null; native: number | null };
   lag: { swaps: number | null; transfers: number | null; native: number | null };
   sources: { dexLive: number | null; explorerLive: number | null };
+  /** External delivery COUNTS only — never a destination. Null when the counts could not be read. */
+  channels?: { contacts: Record<AlertExternalChannel, number>; outboxQueued: number } | null;
 }
