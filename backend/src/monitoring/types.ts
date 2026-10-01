@@ -114,6 +114,13 @@ export interface RpcFailoverRoleStat {
   /** Fallback calls failed in a row (0 for a role reporting without the field). */
   consecutiveFallbackFailures: number;
   lastFallbackFailureAt: number | null;
+  /** When the role last read both heads for a lag comparison (null: never, or an older build). */
+  lastLagProbeAt: number | null;
+  /** The heads of that comparison, as one pair. */
+  primaryHead: number | null;
+  fallbackHead: number | null;
+  /** Trips caused by the primary lagging the fallback (0 for a role reporting without the field). */
+  lagTripsTotal: number;
 }
 
 /**

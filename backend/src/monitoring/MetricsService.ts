@@ -2074,6 +2074,10 @@ export class MetricsService {
           typeof rec.consecutiveFallbackFailures === "number" ? rec.consecutiveFallbackFailures : 0,
         lastFallbackFailureAt:
           typeof rec.lastFallbackFailureAt === "number" ? rec.lastFallbackFailureAt : null,
+        lastLagProbeAt: typeof rec.lastLagProbeAt === "number" ? rec.lastLagProbeAt : null,
+        primaryHead: typeof rec.primaryHead === "number" ? rec.primaryHead : null,
+        fallbackHead: typeof rec.fallbackHead === "number" ? rec.fallbackHead : null,
+        lagTripsTotal: typeof rec.lagTripsTotal === "number" ? rec.lagTripsTotal : 0,
       });
     }
 
@@ -2498,6 +2502,10 @@ export class MetricsService {
 
     const primaryKind = this.primaryKind();
     const roles = i.rpcFailover.roles.map((rec) => {
+      // The role's own last lag sample: both heads from one probe of its
+      // breaker. A primary momentarily ahead of the fallback reads as 0.
+      const headLagBlocks =
+        rec.primaryHead !== null && rec.fallbackHead !== null ? Math.max(0, rec.fallbackHead - rec.primaryHead) : null;
       const s = deriveSourceState({
         nowMs: now,
         role: rec.role,
@@ -2507,6 +2515,10 @@ export class MetricsService {
         stale: rec.stale,
         lastFailoverReason: this.scrub(rec.lastFailoverReason),
         primaryKind,
+        primaryHead: rec.primaryHead,
+        fallbackHead: rec.fallbackHead,
+        headLagBlocks,
+        probedAt: rec.lastLagProbeAt,
         nodeState: node.state,
         nodeBehindTip: node.behindTip,
       });

@@ -1330,6 +1330,11 @@ export class Application {
       await this.resolveOpsNotifyConfigAtBoot();
     }
 
+    // Before any tail polls: one bounded head comparison, so a process
+    // restarted while the node lags begins on the fallback instead of
+    // re-parking every tail behind the stuck node (2026-09-30 22:44Z).
+    await this.failoverClient?.start();
+
     for (const startable of this.startables) {
       await startable.start();
     }
@@ -1383,7 +1388,7 @@ export class Application {
       }
     }
 
-    // Not a startable (it has no start step) — just halt its recovery probe.
+    // Not a startable (its stop is synchronous) — just halt its probes.
     this.failoverClient?.stop();
 
     for (const pool of [this.pgDatabase, this.pgDexDatabase]) {

@@ -552,6 +552,10 @@ describe("healthSummary RPC failover tiers (owner ruling O6)", () => {
       fallbackErroring: false,
       consecutiveFallbackFailures: 0,
       lastFallbackFailureAt: null,
+      lastLagProbeAt: null,
+      primaryHead: null,
+      fallbackHead: null,
+      lagTripsTotal: 0,
       ...overrides,
     };
   }

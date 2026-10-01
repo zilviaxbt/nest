@@ -26,6 +26,15 @@ export interface RpcFailoverRecord {
   readonly fallbackErroring?: boolean;
   readonly consecutiveFallbackFailures?: number;
   readonly lastFallbackFailureAt?: number | null;
+  /**
+   * Head-lag probe sample and lag-trip count. Optional for the same reason:
+   * a role on an older build reports without them, and readers show "no
+   * sample" and 0 trips.
+   */
+  readonly lastLagProbeAt?: number | null;
+  readonly primaryHead?: number | null;
+  readonly fallbackHead?: number | null;
+  readonly lagTripsTotal?: number;
 }
 
 /**
@@ -92,6 +101,10 @@ export class RpcFailoverReporter implements ILifecycle {
       fallbackErroring: s.fallbackErroring,
       consecutiveFallbackFailures: s.consecutiveFallbackFailures,
       lastFallbackFailureAt: s.lastFallbackFailureAt ?? null,
+      lastLagProbeAt: s.lastLagProbeAt ?? null,
+      primaryHead: s.primaryHead ?? null,
+      fallbackHead: s.fallbackHead ?? null,
+      lagTripsTotal: s.lagTripsTotal,
     };
     try {
       await this.meta.set(this.key, JSON.stringify(record));

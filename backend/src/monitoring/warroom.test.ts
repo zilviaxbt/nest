@@ -344,6 +344,10 @@ function foRole(
     fallbackErroring: false,
     consecutiveFallbackFailures: 0,
     lastFallbackFailureAt: null,
+    lastLagProbeAt: null,
+    primaryHead: null,
+    fallbackHead: null,
+    lagTripsTotal: 0,
     ...extra,
   };
 }

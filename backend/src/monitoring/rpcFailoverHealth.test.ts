@@ -197,6 +197,29 @@ class DeadEndpoint implements IChainClient {
   }
 }
 
+/** An endpoint that answers every call, with a fixed head. */
+class HeadEndpoint implements IChainClient {
+  constructor(private readonly head: number) {}
+  getBlockNumber(): Promise<number> {
+    return Promise.resolve(this.head);
+  }
+  getLogs(): Promise<[]> {
+    return Promise.resolve([]);
+  }
+  getBlockTimestamp(): Promise<number> {
+    return Promise.resolve(1_700_000_000);
+  }
+  call(): Promise<string> {
+    return Promise.resolve("0x");
+  }
+  getBalance(): Promise<bigint> {
+    return Promise.resolve(0n);
+  }
+  getNetwork(): Promise<{ chainId: number; name: string }> {
+    return Promise.resolve({ chainId: 4663, name: "robinhood" });
+  }
+}
+
 describe("fallback health reaches the dashboard process through meta", () => {
   it("a dead fallback key behind a healthy-mode breaker reaches the snapshot as that role's erroring mark", async () => {
     const h = makeHarness();
@@ -246,7 +269,69 @@ describe("fallback health reaches the dashboard process through meta", () => {
       fallbackErroring: false,
       consecutiveFallbackFailures: 0,
       lastFallbackFailureAt: null,
+      lastLagProbeAt: null,
+      primaryHead: null,
+      fallbackHead: null,
+      lagTripsTotal: 0,
     });
+    const rail = s.chain!.sources.roles.find((r) => r.role === "api");
+    expect(rail).toMatchObject({ primaryHead: null, fallbackHead: null, headLagBlocks: null, probedAt: null });
     expect(failoverAlerts(s)).toEqual([]);
+  });
+
+  it("a lag trip's heads, sample time and trip count round-trip through the reporter to the Sources rail", async () => {
+    const h = makeHarness();
+    const client = new FailoverChainClient(
+      new HeadEndpoint(1_000),
+      new HeadEndpoint(50_000),
+      { maxHeadLagBlocks: 1_000 },
+      new NoopLogger(),
+    );
+    await client.start();
+    expect(client.getStatus().mode).toBe("fallback");
+    const reporter = new RpcFailoverReporter("explorer", () => client.getStatus(), metaOver(h.exMeta), new NoopLogger());
+    await reporter.start();
+    await reporter.stop();
+    client.stop();
+
+    const s = await h.seam.buildSnapshot();
+    const explorer = s.rpcFailover.roles.find((r) => r.role === "explorer");
+    expect(explorer).toMatchObject({
+      mode: "fallback",
+      stale: false,
+      lastFailoverReason: "primary lagging 49000 blocks behind fallback",
+      primaryHead: 1_000,
+      fallbackHead: 50_000,
+      lagTripsTotal: 1,
+      failoverCount: 1,
+    });
+    expect(explorer?.lastLagProbeAt).toEqual(expect.any(Number));
+
+    const rail = s.chain!.sources.roles.find((r) => r.role === "explorer");
+    expect(rail).toMatchObject({
+      state: "fallback",
+      primaryHead: 1_000,
+      fallbackHead: 50_000,
+      headLagBlocks: 49_000,
+      probedAt: explorer?.lastLagProbeAt,
+    });
+    expect(rail?.text).toContain("primary lagging 49000 blocks behind fallback");
+    expect(rail?.text).toContain("· primary lagging 49,000");
+    expect(s.rpcFailover.fallbackActive).toBe(true);
+  });
+
+  it("a primary momentarily ahead of the fallback reads as a lag of 0 on the rail", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      `${RPC_FAILOVER_KEY_PREFIX}explorer`,
+      failoverRecord("fallback", T0 - MIN, { primaryHead: 76_900_010, fallbackHead: 76_900_004, lastLagProbeAt: T0 }),
+    );
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.sources.roles.find((r) => r.role === "explorer")).toMatchObject({
+      primaryHead: 76_900_010,
+      fallbackHead: 76_900_004,
+      headLagBlocks: 0,
+      probedAt: T0,
+    });
   });
 });
