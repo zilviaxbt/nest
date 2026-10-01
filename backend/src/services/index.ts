@@ -7,6 +7,7 @@
  */
 export * from "./TokenMetadataService";
 export * from "./TokenMetadataRefresher";
+export * from "./TokenMetadataSweep";
 export * from "./PairService";
 export * from "./FeeTierBackfiller";
 export * from "./GapReplayer";

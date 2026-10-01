@@ -116,6 +116,7 @@ import {
   TokenListingService,
   TokenMetadataRefresher,
   TokenMetadataService,
+  TokenMetadataSweep,
   TraderBackfiller,
   TraderRollupService,
   ClampPnlRollupService,
@@ -914,6 +915,18 @@ export class Application {
       this.repositories.meta,
       this.logger,
     );
+    // The only path that reaches tokens outside the two healers' newest-row
+    // windows; operator opt-in because it re-reads decimals() for every
+    // decimals-18 row.
+    const tokenMetadataSweep = config.tokenMetadataSweep
+      ? new TokenMetadataSweep(
+          this.repositories.tokens,
+          contracts,
+          this.client,
+          this.repositories.meta,
+          this.logger,
+        )
+      : undefined;
     // Background write loop — indexer-side only (the API just reads logos).
     // No live-lag gate anymore: the sweep talks to DexScreener, not our RPC
     // (see LogoEnrichmentService's 2026-08-21 rework note).
@@ -1031,6 +1044,7 @@ export class Application {
           feeTierBackfiller,
           logoBackfiller,
           tokenMetadataRefresher,
+          ...(tokenMetadataSweep ? [tokenMetadataSweep] : []),
           v3Refresher,
           swapPruner,
           candlePruner,

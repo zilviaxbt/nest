@@ -290,6 +290,13 @@ class PgTokenRepository {
     );
     return rows.map(toToken);
   }
+  async listAfter(afterAddress: string, limit: number): Promise<Token[]> {
+    const { rows } = await this.exec.query<TokenRow>(
+      `SELECT * FROM tokens WHERE address > $1 ORDER BY address LIMIT $2`,
+      [afterAddress.toLowerCase(), limit],
+    );
+    return rows.map(toToken);
+  }
   async count(): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(`SELECT COUNT(*) AS c FROM tokens`);
     return rows[0]?.c ?? 0;

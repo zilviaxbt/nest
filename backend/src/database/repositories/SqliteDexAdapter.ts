@@ -24,6 +24,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       get: async (a) => sync.tokens.get(a),
       getMany: async (addrs) => sync.tokens.getMany(addrs),
       list: async (limit) => sync.tokens.list(limit),
+      listAfter: async (after, limit) => sync.tokens.listAfter(after, limit),
       count: async () => sync.tokens.count(),
       search: async (q, limit) => sync.tokens.search(q, limit),
       listUncheckedLogos: async (limit) => sync.tokens.listUncheckedLogos(limit),

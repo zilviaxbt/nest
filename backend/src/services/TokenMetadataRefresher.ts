@@ -10,6 +10,13 @@ import { isFallbackTokenMetadata, type TokenMetadataService } from "./TokenMetad
 
 /** Re-resolutions per lag check (mirrors the other metadata backfill loops). */
 const BATCH_SIZE = 10;
+/**
+ * Newest rows by first_seen_block considered per pass. first_seen_block is the
+ * sighting event's block, so a fallback row first resolved by gap replay or a
+ * backfill can sit below this window forever; TokenMetadataSweep covers the
+ * whole table.
+ */
+export const METADATA_REFRESH_WINDOW = 200_000;
 /** Bound one pass — the marker set is expected to be tiny (bug-era residue). */
 const MAX_TOKENS_PER_PASS = 2_000;
 /** First pass staggered behind the startup backfills contending for RPC. */
@@ -36,11 +43,10 @@ const PASS_INTERVAL_MS = 6 * 60 * 60 * 1_000;
  * loop's steady-state RPC cost trends to zero. Transport failures leave the
  * row untouched for the next pass.
  *
- * KNOWN LIMIT (documented, not solved here): bug-era rows where only
- * decimals() failed — real symbol/name, silently defaulted decimals:18 —
- * carry no marker and are indistinguishable from honest 18-decimal tokens.
- * Healing those needs a one-off script that re-reads decimals() for every
- * token; a metadata_source column is not warranted for that.
+ * KNOWN LIMITS: only the newest {@link METADATA_REFRESH_WINDOW} rows are
+ * considered, and rows where only decimals() failed (real symbol/name,
+ * decimals defaulted to 18) carry no marker. TokenMetadataSweep, opt-in,
+ * re-reads both across the whole table.
  */
 export class TokenMetadataRefresher implements ILifecycle {
   private readonly logger: ILogger;
@@ -91,7 +97,7 @@ export class TokenMetadataRefresher implements ILifecycle {
     // (running starts true; stop() clears it to abandon a pass mid-flight.)
     this.inFlight = true;
     try {
-      const marked = (await this.tokens.list(200_000))
+      const marked = (await this.tokens.list(METADATA_REFRESH_WINDOW))
         .filter((t) => isFallbackTokenMetadata(t))
         .filter((t) => !this.permanentFallback.has(t.address))
         .slice(0, MAX_TOKENS_PER_PASS);
