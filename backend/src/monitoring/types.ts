@@ -39,6 +39,10 @@ export interface RpcMetrics {
   callsPerMin: number;
   /** Mean duration across all RPC calls, ms. */
   avgMs: number;
+  /** Calls the FALLBACK endpoint served per minute (rolling 60s; this process only). */
+  fallbackCallsPerMin?: number;
+  /** Of those, failed calls per minute — the "fallback provider erroring" signal. */
+  fallbackErrorsPerMin?: number;
   byOp: OpStats[];
 }
 
@@ -1004,6 +1008,24 @@ export interface MetricsHistoryPoint {
   treasuryNativeUsd: number | null;
   /** Treasury $NEST value (USD) at sample time, or null. */
   treasuryNestUsd: number | null;
+  /** Node executed head H (null before the chain-state columns existed or when unsampled). */
+  nodeExecHead: number | null;
+  /** Consensus tip T. */
+  chainTip: number | null;
+  /** Age of the node's newest block, seconds. */
+  headAgeSec: number | null;
+  dexWatermark: number | null;
+  explorerWatermark: number | null;
+  /** Signed T − H. */
+  behindTip: number | null;
+  /** DEX gap ledger: pending blocks owed. */
+  gapPendingBlocks: number | null;
+  /** Explorer gap ledger: blocks owed. */
+  explorerGapBlocks: number | null;
+  /** Live-tail share of blocksPerMin. */
+  liveBlocksPerMin: number | null;
+  /** Gap-replay share of blocksPerMin. */
+  replayBlocksPerMin: number | null;
 }
 
 export interface MetricsHistoryResponse {
@@ -1011,6 +1033,8 @@ export interface MetricsHistoryResponse {
   intervalSec: number;
   retentionDays: number;
   points: MetricsHistoryPoint[];
+  /** The recurring known windows (static definitions) for chart shading. */
+  windows: Array<Pick<KnownWindow, "id" | "fromUtc" | "toUtc" | "note">>;
 }
 
 /** One asset held by the treasury, valued in USD. */

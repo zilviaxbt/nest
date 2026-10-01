@@ -711,6 +711,61 @@ export function deriveGapLedgerState(i: GapLedgerInput): GapLedgerMetrics {
   return { ...withRate, state: "unknown", sentence: "Replay has not committed a chunk since this process started." };
 }
 
+export interface ExplorerLedgerInput {
+  nowMs: number;
+  summary: GapLedgerSummaryInput | null;
+  summaryAt: number | null;
+  /** Ledger slope (positive = shrinking). */
+  drainBlocksPerMin: number | null;
+}
+
+/**
+ * The explorer's owed ranges. Its healer runs in the explorer process and
+ * reports nothing to this one yet, so the only drain evidence is the ledger's
+ * own slope: clear, draining, or unknown — never idle or held on a guess.
+ */
+export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetrics {
+  const draining = i.drainBlocksPerMin !== null && i.drainBlocksPerMin > 0;
+  const g = deriveGapLedgerState({
+    nowMs: i.nowMs,
+    summary: i.summary,
+    summaryAt: i.summaryAt,
+    drainBlocksPerMin: i.drainBlocksPerMin,
+    replayBlocksPerMin: draining ? i.drainBlocksPerMin : null,
+    lastChunkAt: null,
+    replayStartedAt: null,
+    hold: null,
+  });
+  if (g.state !== "unknown" || i.summary === null) return g;
+  return {
+    ...g,
+    // Owner-ruling default copy.
+    sentence:
+      `${fmtBlocks(i.summary.pendingBlocks)} blocks owed in ${fmtBlocks(i.summary.pendingRanges)} ` +
+      "ranges — not measurably draining; the explorer healer does not report its state to this process yet.",
+  };
+}
+
+/** Pipeline state words for pills and status text (the design's copy). */
+export const PIPELINE_WORDS: Record<PipelineState, string> = {
+  live: "live",
+  "waiting-on-node": "waiting on node",
+  "catching-up": "catching up",
+  "parked-above-node": "parked above node",
+  stalled: "stalled",
+  off: "off",
+  unknown: "unknown",
+};
+
+/** Node state words; the archive card says "re-executing" for catching-up. */
+export const NODE_WORDS: Record<NodeSyncState, string> = {
+  following: "following",
+  "catching-up": "re-executing",
+  frozen: "frozen",
+  unreachable: "unreachable",
+  unknown: "unknown",
+};
+
 /* ----------------------------------------------------------------- sources */
 
 export interface SourceRoleInput {

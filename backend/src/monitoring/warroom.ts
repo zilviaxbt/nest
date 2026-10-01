@@ -21,8 +21,19 @@
  * every secret-adjacent term. Teammates' browsers must never cache credentials.
  */
 
+import { NODE_WORDS, PIPELINE_WORDS } from "./chainState";
 import { explorerLagThresholds, indexerLagThresholds, type LagThresholds } from "./lagPolicy";
-import type { AlertLevel, BackfillStatus, MetricsSnapshot } from "./types";
+import type {
+  AlertLevel,
+  BackfillStatus,
+  GapLedgerMetrics,
+  GapLedgerState,
+  MetricsSnapshot,
+  NodeSyncState,
+  PipelineState,
+  PipelineSyncMetrics,
+  SourceState,
+} from "./types";
 
 /* ------------------------- shared schematic definition ----------------------- */
 
@@ -260,6 +271,66 @@ export interface WarRoomSources {
   lastFailoverReason: string | null;
 }
 
+/** One ingest pipeline as the map shows it (whitelisted from chain.pipelines). */
+export interface WarRoomPipeline {
+  state: PipelineState;
+  /** "live" / "waiting on node" / "catching up" / "parked above node" / "stalled". */
+  word: string;
+  sentence: string;
+  numbers: string | null;
+  watermark: number | null;
+  sourceKind: "node" | "fallback" | null;
+  vsNode: number | null;
+  vsTip: number | null;
+  vsSource: number | null;
+  committedBlocksPerMin: number | null;
+  lastCommitAt: number | null;
+  resumesAtBlock: number | null;
+  resumeEtaSec: number | null;
+}
+
+/** One gap ledger (whitelisted from chain.gaps). */
+export interface WarRoomLedger {
+  state: GapLedgerState;
+  sentence: string;
+  numbers: string | null;
+  pendingRanges: number | null;
+  pendingBlocks: number | null;
+  parkedRanges: number | null;
+  parkedBlocks: number | null;
+  drainableBlocks: number | null;
+  blockedBlocks: number | null;
+  drainBlocksPerMin: number | null;
+  etaSec: number | null;
+}
+
+/** The chain-state block of the payload: four sentences plus their numbers. */
+export interface WarRoomChain {
+  node: {
+    state: NodeSyncState;
+    /** "following" / "re-executing" / "frozen" / "unreachable" / "unknown". */
+    word: string;
+    sentence: string;
+    numbers: string | null;
+    executedHead: number | null;
+    consensusTip: number | null;
+    tipKnown: boolean;
+    behindTip: number | null;
+    headAgeSec: number | null;
+    execBlocksPerSec: number | null;
+    chainBlocksPerSec: number | null;
+    etaToTipSec: number | null;
+    probeError: string | null;
+  };
+  pipelines: { dex: WarRoomPipeline; explorer: WarRoomPipeline | null };
+  gaps: { dex: WarRoomLedger; explorer: WarRoomLedger | null };
+  sources: Array<{ role: string; state: SourceState; text: string }>;
+  windows: Array<{ id: string; fromUtc: string; toUtc: string; active: boolean; note: string }>;
+  summary: { headline: string; worst: "good" | "info" | "warn" | "bad" };
+  /** The archive card's two stat slots: "executed {H}" / "tip {T} · {exec} blk/s". */
+  archiveSlots: { executed: string; tip: string };
+}
+
 /** The data half of the payload — numbers for the cards and the detail panel. */
 export interface WarRoomData {
   chainId: number | null;
@@ -289,12 +360,18 @@ export interface WarRoomData {
     projected30dPercent: number | null;
     byOp: WarRoomOpStat[];
   };
+  /** Node / pipeline / ledger / source state; null for snapshots built without it. */
+  chain: WarRoomChain | null;
   indexer: {
     chainHead: number | null;
     lastProcessedBlock: number | null;
     blocksBehind: number | null;
     synced: boolean | null;
     blocksPerMin: number;
+    /** Live-tail share of blocksPerMin (null on older snapshots). */
+    liveBlocksPerMin: number | null;
+    /** Gap-replay share of blocksPerMin. */
+    replayBlocksPerMin: number | null;
     swapsPerMin: number;
     backfillActive: number;
     backfillTasks: WarRoomTask[];
@@ -370,6 +447,11 @@ export interface WarRoomNodeState {
 export interface WarRoomEdgeFlag {
   id: string;
   active: boolean;
+  /**
+   * indexer-postgres only: which loop is writing. Gap replay writes look
+   * exactly like a flowing live tail otherwise; the page draws replay static.
+   */
+  mode?: "live" | "replay" | null;
 }
 
 /** The complete shape GET /warroom.json returns. */
@@ -496,6 +578,36 @@ function fromAlerts(level: "critical" | "warn" | null): NodeStatus {
   return level === "critical" ? "alert" : level === "warn" ? "warn" : "ok";
 }
 
+/** The ingest role's pipeline when the snapshot carries a known state. */
+function knownPipeline(data: WarRoomData, nodeId: "indexer" | "explorer"): WarRoomPipeline | null {
+  const p = nodeId === "indexer" ? data.chain?.pipelines.dex : data.chain?.pipelines.explorer;
+  return p && p.state !== "unknown" ? p : null;
+}
+
+/**
+ * An ingest role's tint from its pipeline state: live and waiting-on-node are
+ * fine (nothing to ingest is not a fault), catching-up is judged by the
+ * config-relative lag against its own source, parked warns, stalled alerts.
+ */
+function pipelineStatus(p: WarRoomPipeline, t: LagThresholds): NodeStatus {
+  switch (p.state) {
+    case "catching-up":
+      return lagStatus(p.vsSource, t);
+    case "parked-above-node":
+      return "warn";
+    case "stalled":
+      return "alert";
+    default:
+      return "ok";
+  }
+}
+
+function nodeSyncStatus(state: NodeSyncState): NodeStatus {
+  if (state === "frozen" || state === "unreachable") return "alert";
+  if (state === "catching-up") return "warn";
+  return "ok";
+}
+
 /**
  * Derive one node's status from real signals only. Unlike the web-app version
  * this runs in the monitored process itself, so "unreachable" only exists for
@@ -503,15 +615,18 @@ function fromAlerts(level: "critical" | "warn" | null): NodeStatus {
  */
 export function nodeStatus(data: WarRoomData, nodeId: WarRoomNodeId): NodeStatus {
   switch (nodeId) {
-    case "indexer":
+    case "indexer": {
+      const p = knownPipeline(data, "indexer");
       return merge(
-        lagStatus(data.indexer.blocksBehind, data.thresholds.indexer),
+        p ? pipelineStatus(p, data.thresholds.indexer) : lagStatus(data.indexer.blocksBehind, data.thresholds.indexer),
         fromAlerts(worstLevel(alertsForNode(data, "indexer"))),
       );
+    }
     case "explorer": {
       if (!data.explorer.enabled && !data.explorer.coreIndexerEnabled) return "down";
+      const p = knownPipeline(data, "explorer");
       return merge(
-        lagStatus(data.explorer.lag, data.thresholds.explorer),
+        p ? pipelineStatus(p, data.thresholds.explorer) : lagStatus(data.explorer.lag, data.thresholds.explorer),
         fromAlerts(worstLevel(alertsForNode(data, "explorer"))),
       );
     }
@@ -542,7 +657,10 @@ export function nodeStatus(data: WarRoomData, nodeId: WarRoomNodeId): NodeStatus
       if (data.provider !== "self-hosted-node") return "standby";
       if (data.sources.fullFallback) return "alert"; // primary lost — everything failed over
       if (data.sources.mixed) return "warn"; // some roles failed over
-      return fromAlerts(worstLevel(alertsForNode(data, "archive")));
+      return merge(
+        nodeSyncStatus(data.chain?.node.state ?? "unknown"),
+        fromAlerts(worstLevel(alertsForNode(data, "archive"))),
+      );
     }
     case "api":
       return fromAlerts(worstLevel(alertsForNode(data, "api")));
@@ -585,6 +703,8 @@ export function sourceStatusText(data: WarRoomData, nodeId: WarRoomNodeId, statu
   if (nodeId === "archive" && data.provider === "self-hosted-node") {
     if (src.fullFallback) return "failed over";
     if (src.mixed) return "partial failover";
+    const node = data.chain?.node.state;
+    if (node !== undefined && node !== "unknown") return NODE_WORDS[node];
     return status === "ok" ? "primary" : statusLabel(status);
   }
   if (nodeId === "rpc" && data.provider === "self-hosted-node") {
@@ -592,6 +712,19 @@ export function sourceStatusText(data: WarRoomData, nodeId: WarRoomNodeId, statu
     return src.fallbackConfigured ? "on retainer" : "not configured";
   }
   return statusLabel(status);
+}
+
+/**
+ * The ingest roles say what their pipeline is doing instead of "nominal":
+ * "live" / "waiting on node" / "catching up" / "parked above node" /
+ * "stalled". When a routed alert makes the card worse than its pipeline
+ * state alone, the generic word leads so the tint and the text agree.
+ */
+export function ingestStatusText(data: WarRoomData, nodeId: "indexer" | "explorer", status: NodeStatus): string {
+  const p = knownPipeline(data, nodeId);
+  if (!p || status === "down") return statusLabel(status);
+  const own = pipelineStatus(p, nodeId === "indexer" ? data.thresholds.indexer : data.thresholds.explorer);
+  return status === own ? p.word : `${statusLabel(status)} · ${p.word}`;
 }
 
 /**
@@ -623,7 +756,14 @@ export function edgeActivity(data: WarRoomData): WarRoomEdgeFlag[] {
     "redis-web": false,
     "web-browser": webServing,
   };
-  return WARROOM_EDGES.map((e) => ({ id: e.id, active: activity[e.id] }));
+  const live = (data.indexer.liveBlocksPerMin ?? 0) > 0;
+  const replay = (data.indexer.replayBlocksPerMin ?? 0) > 0;
+  const writeMode: WarRoomEdgeFlag["mode"] = live ? "live" : replay ? "replay" : null;
+  return WARROOM_EDGES.map((e) =>
+    e.id === "indexer-postgres"
+      ? { id: e.id, active: activity[e.id], mode: writeMode }
+      : { id: e.id, active: activity[e.id] },
+  );
 }
 
 /* --------------------------------- builder ---------------------------------- */
@@ -700,6 +840,108 @@ function deriveSources(
   };
 }
 
+const MAX_SENTENCE = 400;
+const MAX_NUMBERS = 240;
+const MAX_CHAIN_ROLES = 8;
+const MAX_WINDOWS = 8;
+
+function grouped(n: number): string {
+  return Math.round(n).toLocaleString("en-US");
+}
+
+/** Field-by-field copy of chain.pipelines.* — every string scrubbed. */
+function pipelineData(
+  p: PipelineSyncMetrics,
+  scrub: (s: string, max: number) => string,
+): WarRoomPipeline {
+  return {
+    state: p.state,
+    word: PIPELINE_WORDS[p.state] ?? p.state,
+    sentence: scrub(p.sentence, MAX_SENTENCE),
+    numbers: p.numbers == null ? null : scrub(p.numbers, MAX_NUMBERS),
+    watermark: p.watermark,
+    sourceKind: p.sourceKind,
+    vsNode: p.vsNode,
+    vsTip: p.vsTip,
+    vsSource: p.vsSource,
+    committedBlocksPerMin: p.committedBlocksPerMin,
+    lastCommitAt: p.lastCommitAt,
+    resumesAtBlock: p.resumesAtBlock,
+    resumeEtaSec: p.resumeEtaSec,
+  };
+}
+
+function ledgerData(g: GapLedgerMetrics, scrub: (s: string, max: number) => string): WarRoomLedger {
+  return {
+    state: g.state,
+    sentence: scrub(g.sentence, MAX_SENTENCE),
+    numbers: g.numbers == null ? null : scrub(g.numbers, MAX_NUMBERS),
+    pendingRanges: g.pendingRanges,
+    pendingBlocks: g.pendingBlocks,
+    parkedRanges: g.parkedRanges,
+    parkedBlocks: g.parkedBlocks,
+    drainableBlocks: g.drainableBlocks,
+    blockedBlocks: g.blockedBlocks,
+    drainBlocksPerMin: g.drainBlocksPerMin,
+    etaSec: g.etaSec,
+  };
+}
+
+/** Whitelisted chain-state block; null when the snapshot predates it. */
+function chainData(
+  snap: MetricsSnapshot,
+  scrub: (s: string, max: number) => string,
+): WarRoomChain | null {
+  const c = snap.chain;
+  if (!c) return null;
+  const n = c.node;
+  const exec = n.execBlocksPerSec;
+  return {
+    node: {
+      state: n.state,
+      word: NODE_WORDS[n.state] ?? n.state,
+      sentence: scrub(n.sentence, MAX_SENTENCE),
+      numbers: n.numbers == null ? null : scrub(n.numbers, MAX_NUMBERS),
+      executedHead: n.executedHead,
+      consensusTip: n.consensusTip,
+      tipKnown: n.tipKnown,
+      behindTip: n.behindTip,
+      headAgeSec: n.headAgeSec,
+      execBlocksPerSec: exec,
+      chainBlocksPerSec: n.chainBlocksPerSec,
+      etaToTipSec: n.etaToTipSec,
+      probeError: n.probeError == null ? null : scrub(n.probeError, 200),
+    },
+    pipelines: {
+      dex: pipelineData(c.pipelines.dex, scrub),
+      explorer: c.pipelines.explorer ? pipelineData(c.pipelines.explorer, scrub) : null,
+    },
+    gaps: {
+      dex: ledgerData(c.gaps.dex, scrub),
+      explorer: c.gaps.explorer ? ledgerData(c.gaps.explorer, scrub) : null,
+    },
+    sources: c.sources.roles.slice(0, MAX_CHAIN_ROLES).map((r) => ({
+      role: scrub(r.role, 16),
+      state: r.state,
+      text: scrub(r.text, 300),
+    })),
+    windows: c.windows.slice(0, MAX_WINDOWS).map((w) => ({
+      id: scrub(w.id, 32),
+      fromUtc: scrub(w.fromUtc, 5),
+      toUtc: scrub(w.toUtc, 5),
+      active: w.active,
+      note: scrub(w.note, 160),
+    })),
+    summary: { headline: scrub(c.summary.headline, MAX_SENTENCE), worst: c.summary.worst },
+    archiveSlots: {
+      executed: n.executedHead !== null ? `executed ${grouped(n.executedHead)}` : "executed —",
+      tip:
+        (n.consensusTip !== null ? `tip ${grouped(n.consensusTip)}` : "tip unknown") +
+        (exec !== null ? ` · ${exec.toFixed(1)} blk/s` : ""),
+    },
+  };
+}
+
 /** Whitelist-construct the data half of the payload from the typed snapshot. */
 export function buildWarRoomData(snap: MetricsSnapshot): WarRoomData {
   const redact = redactTermsFor(snap.config.rpcHost);
@@ -710,6 +952,7 @@ export function buildWarRoomData(snap: MetricsSnapshot): WarRoomData {
     chainId: snap.config.chainId,
     provider: sources.primary,
     sources,
+    chain: chainData(snap, scrub),
     thresholds: {
       indexer: indexerLagThresholds(snap.config.indexerSkipAheadBlocks),
       explorer: explorerLagThresholds(
@@ -747,6 +990,8 @@ export function buildWarRoomData(snap: MetricsSnapshot): WarRoomData {
       blocksBehind: snap.indexer.blocksBehind,
       synced: snap.indexer.synced,
       blocksPerMin: snap.ingestion.blocksPerMin,
+      liveBlocksPerMin: snap.ingestion.liveBlocksPerMin ?? null,
+      replayBlocksPerMin: snap.ingestion.replayBlocksPerMin ?? null,
       swapsPerMin: snap.ingestion.swapsPerMin,
       backfillActive: snap.backfill.activeCount,
       backfillTasks: snap.backfill.tasks.slice(0, MAX_TASKS).map((t) => ({
@@ -839,7 +1084,9 @@ export function buildWarRoomPayload(snap: MetricsSnapshot, now = Date.now()): Wa
       statusText:
         id === "rpc" || id === "archive"
           ? sourceStatusText(data, id, status)
-          : statusLabel(status),
+          : id === "indexer" || id === "explorer"
+            ? ingestStatusText(data, id, status)
+            : statusLabel(status),
       alerts: alertsForNode(data, id).map((a) => ({ level: a.level, message: a.message })),
     };
   }

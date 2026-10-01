@@ -1,6 +1,9 @@
 import type { BlockSource, IMetrics } from "../interfaces";
 import type { ApiMetrics, IngestionRateSnapshot, OpStats, RpcMetrics } from "./types";
 
+/** Op-label prefix of every call the fallback endpoint served (Application.ts fallbackMetrics). */
+export const FALLBACK_OP_PREFIX = "fallback:";
+
 /**
  * A fixed-memory, per-second rolling counter over a time window.
  *
@@ -81,6 +84,10 @@ export class Metrics implements IMetrics {
   private readonly rpcRateLimitRate = new RollingRate();
   private readonly rpcRevertRate = new RollingRate();
   private readonly apiErrorRate = new RollingRate();
+  // The secondary endpoint's own share (Application prefixes its ops with
+  // FALLBACK_OP_PREFIX): its failures are the "fallback provider erroring" page.
+  private readonly fallbackRate = new RollingRate();
+  private readonly fallbackErrorRate = new RollingRate();
   private rpcRateLimitHits = 0;
   private rpcReverts = 0;
 
@@ -88,6 +95,10 @@ export class Metrics implements IMetrics {
     this.bump(this.rpcOps, op, ok, durationMs);
     this.rpcRate.increment();
     if (!ok) this.rpcErrorRate.increment();
+    if (op.startsWith(FALLBACK_OP_PREFIX)) {
+      this.fallbackRate.increment();
+      if (!ok) this.fallbackErrorRate.increment();
+    }
   }
 
   public recordRpcRateLimit(_op: string): void {
@@ -167,6 +178,8 @@ export class Metrics implements IMetrics {
       revertsPerMin: this.rpcRevertRate.perMinute(),
       callsPerMin: this.rpcRate.perMinute(),
       avgMs: totalCalls > 0 ? totalMs / totalCalls : 0,
+      fallbackCallsPerMin: this.fallbackRate.perMinute(),
+      fallbackErrorsPerMin: this.fallbackErrorRate.perMinute(),
       byOp,
     };
   }

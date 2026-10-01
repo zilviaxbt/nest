@@ -1,5 +1,11 @@
-import type { IChainClient, ILogger, IRepositories } from "../interfaces";
+import type { IChainClient, ILogger, IRepositories, SyncStatus } from "../interfaces";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
+import {
+  DEX_LIVE_LAG_RESUME_BLOCKS,
+  DEX_LIVE_LAG_YIELD_BLOCKS,
+  type DexLiveLagGateStatus,
+} from "../indexer/dexLivePriority";
+import type { ExplorerLagGateStatus } from "../indexer/explorerLagGate";
 import {
   EXPLORER_DECODER_VERSION,
   META_EXPLORER_BACKFILL_FLOOR,
@@ -27,13 +33,33 @@ import type { PriceService } from "../pricing";
 import type { AppConfig } from "../types";
 import { MAX_LIVE_CATCHUP_BLOCKS } from "../indexer/LogPoller";
 import type { BackfillTracker } from "./BackfillTracker";
-import { CounterRateTracker } from "./counterRate";
 import {
-  INGEST_STALL_MIN_GAP_BLOCKS,
-  INGEST_STALL_MS,
-  OutcomeStallTracker,
-} from "./ingestOutcome";
+  appendChainSample,
+  deriveExplorerLedgerState,
+  deriveGapLedgerState,
+  deriveNodeState,
+  derivePipelineState,
+  deriveSourceState,
+  drainRatePerMin,
+  DRAIN_SLOPE_WINDOW_MS,
+  execRate,
+  fmtBlocks,
+  fmtDuration,
+  fmtPerSec,
+  NODE_HEAD_STALE_SEC,
+  PIPELINE_WORDS,
+  pipelineCompat,
+  replayHold,
+  summarizeChain,
+  tipRate,
+  type ChainSample,
+  type GapLedgerSummaryInput,
+} from "./chainState";
+import { CounterRateTracker } from "./counterRate";
+import { OutcomeStallTracker } from "./ingestOutcome";
+import { annotateWithWindows, knownWindowsAt } from "./knownWindows";
 import { explorerLagThresholds, indexerLagThresholds } from "./lagPolicy";
+import { deriveRpcProvider, redactTermsFor, scrubText } from "./warroom";
 import { TASK_DEFS } from "./BackfillTracker";
 import { suggestVcpu, VCPU_ELEVATED_THRESHOLD, VCPU_MODERATE_THRESHOLD } from "./capacity";
 import type { Metrics } from "./Metrics";
@@ -66,16 +92,22 @@ import type {
   BackfillMetrics,
   BackfillTask,
   CapacityHints,
+  ChainCatchUpMetrics,
   ConfigSummary,
   DatabaseMetrics,
   ExplorerAddressBackfill,
   ExplorerHistoryBackfill,
   ExplorerMetrics,
   ExplorerRelationshipStatus,
+  GapLedgerMetrics,
   HealthStatus,
   HealthSummary,
   IndexerMetrics,
+  IngestionRateSnapshot,
   MetricsSnapshot,
+  NodeSyncMetrics,
+  PipelineSyncMetrics,
+  ReplayStatusMetrics,
   RoleRosterEntry,
   RoleRosterMetrics,
   RpcFailoverMetrics,
@@ -138,6 +170,65 @@ const COUNT_CACHE_MS = 60_000;
 const SNAPSHOT_STALE_MS = 90_000;
 const SNAPSHOT_WEDGE_MS = 120_000;
 
+/** Minimum spacing between node probes (eth_syncing + head on the PRIMARY client). */
+export const NODE_SYNC_TTL_MS = 15_000;
+/** Budget for each node-probe call, and for a snapshot build's wait on the probe. */
+const NODE_PROBE_BUDGET_MS = 2_000;
+/** A probe still unsettled after this is abandoned so a fresh one can start. */
+const NODE_PROBE_WEDGE_MS = 30_000;
+/**
+ * O6 (owner ruling, alerts program): fallback mode lasting longer than this is
+ * CRITICAL — the hosted key and quota have become the only data path, and a
+ * dying key would otherwise never page under the critical-only page policy.
+ */
+export const FALLBACK_CRITICAL_AFTER_MS = 15 * 60_000;
+/**
+ * O6: the fallback endpoint itself is "erroring" at this many failed calls per
+ * minute AND this share of its calls. Owner-ruling defaults: the floor keeps a
+ * lone deterministic bad call (the empty-hash getTransactionInput every ~2m)
+ * from paging.
+ */
+export const FALLBACK_ERRORS_PER_MIN = 5;
+export const FALLBACK_ERROR_SHARE = 0.5;
+/** Replay held inside one gate continuously for this long is starved. */
+export const REPLAY_STARVED_MS = 60 * 60_000;
+
+/** What the chain-state block reads beyond the repositories (Application wires these). */
+export interface ChainProbes {
+  /**
+   * The PRIMARY HttpChainClient — the node itself. Never the failover wrapper:
+   * in fallback mode it would report the hosted provider's head as the node's.
+   */
+  nodeProbe?: IChainClient | null;
+  /** GapReplayer.status — in-memory, never does I/O. */
+  replayStatus?: (() => ReplayStatusMetrics | null) | null;
+  /** dexLiveLagGateStatus — the process-global DEX live-lag gate. */
+  dexGateStatus?: (() => DexLiveLagGateStatus) | null;
+  /** The cross-pipeline ExplorerLagGate's status(). */
+  explorerGateStatus?: (() => ExplorerLagGateStatus | null) | null;
+}
+
+/** The node probe's last picture (all reads of the PRIMARY client). */
+interface NodeReading {
+  sync: SyncStatus | false | null;
+  blockNumber: number | null;
+  sampledAt: number | null;
+  /** Since when no call has answered; null once any call answers. */
+  failingSince: number | null;
+  lastGood: { head: number; at: number } | null;
+  /** Block timestamp (unix s) of `headTsBlock`. */
+  headTs: number | null;
+  headTsBlock: number | null;
+  /** Scrubbed. */
+  probeError: string | null;
+}
+
+/** A gap-ledger aggregate and when it was read. */
+interface CachedLedger {
+  summary: GapLedgerSummaryInput;
+  at: number;
+}
+
 /**
  * Assembles the full {@link MetricsSnapshot} from every source: the system
  * probe (host/process), the metrics collector (RPC/API), the repositories (row
@@ -162,7 +253,7 @@ export class MetricsService {
    * stacking unbounded table scans when a prior COUNT is still running after
    * we already returned a timed-out fallback.
    */
-  private readonly countJobs = new Map<string, CountJob>();
+  private readonly countJobs = new Map<string, CountJob<unknown>>();
   /** Last observed explorer watermark, used to derive an ingestion rate. */
   private explorerRateState: { block: number | null; atMs: number } = { block: null, atMs: 0 };
   /**
@@ -178,6 +269,36 @@ export class MetricsService {
    */
   private readonly explorerIngestStall = new OutcomeStallTracker();
   private readonly dexIngestStall = new OutcomeStallTracker();
+  /** How long each pipeline's live commit counter had sat frozen at the last chain build. */
+  private lastStallMs: { dex: number | null; explorer: number | null } = { dex: null, explorer: null };
+  /** The node's executed head H, as a counter: frozen = unchanged (09-15 and 09-25 shapes alike). */
+  private readonly nodeHeadStall = new OutcomeStallTracker();
+  private lastHeadUnchangedMs: number | null = null;
+  private nodeReading: NodeReading = {
+    sync: null,
+    blockNumber: null,
+    sampledAt: null,
+    failingSince: null,
+    lastGood: null,
+    headTs: null,
+    headTsBlock: null,
+    probeError: null,
+  };
+  /** Start time of the probe that wrote `nodeReading` — an abandoned older probe must not overwrite it. */
+  private nodeReadingFrom = 0;
+  private nodeProbeStartedAt = 0;
+  private nodeProbeInflight: Promise<void> | null = null;
+  /** (ts, H, T) ring for the execution / chain rates. */
+  private chainSamples: ChainSample[] = [];
+  /** (readAt, pendingBlocks) per fresh ledger aggregate, for the drain slope. */
+  private dexLedgerRing: Array<readonly [number, number]> = [];
+  private explorerLedgerRing: Array<readonly [number, number]> = [];
+  private readonly nodeProbe: IChainClient | null;
+  private readonly replayStatus: (() => ReplayStatusMetrics | null) | null;
+  private readonly dexGateStatus: (() => DexLiveLagGateStatus) | null;
+  private readonly explorerGateStatus: (() => ExplorerLagGateStatus | null) | null;
+  /** Endpoint-derived terms every snapshot string is scrubbed of (an RPC error can quote its URL). */
+  private readonly redactTerms: string[];
 
   constructor(
     private readonly repositories: IRepositories,
@@ -194,8 +315,25 @@ export class MetricsService {
     logger: ILogger,
     /** Normalized explorer repos — null when EXPLORER_ENABLED is off. */
     private readonly explorerRepos: IExplorerRepositories | null = null,
+    probes: ChainProbes = {},
   ) {
     this.logger = logger.child("metrics");
+    this.nodeProbe = probes.nodeProbe ?? null;
+    this.replayStatus = probes.replayStatus ?? null;
+    this.dexGateStatus = probes.dexGateStatus ?? null;
+    this.explorerGateStatus = probes.explorerGateStatus ?? null;
+    const endpoints = [config.rpcUrl, config.rpcFallback?.url].filter(
+      (u): u is string => typeof u === "string" && u !== "",
+    );
+    this.redactTerms = endpoints.flatMap((u) => {
+      let host = "";
+      try {
+        host = new URL(u).host;
+      } catch {
+        // not a URL — the raw string and its segments still redact
+      }
+      return [...redactTermsFor(u), host].filter((t) => t.length >= 8);
+    });
   }
 
   public async snapshot(): Promise<MetricsSnapshot> {
@@ -315,21 +453,13 @@ export class MetricsService {
       traderStats: prevDb?.traderStats ?? 0,
       swapArchive: prevDb?.swapArchive ?? 0,
     };
-    const indexer = await this.indexerMetrics(chainHead, ingestion.blocksPerMin);
+    const indexer = await this.indexerMetrics(chainHead, ingestion.historyBlocksPerMin);
     const rpc = this.metrics.rpcSnapshot();
     const api = this.metrics.apiSnapshot();
-    const ingestionMetrics = {
-      swapsPerMin: ingestion.swapsPerMin,
-      blocksPerMin: ingestion.blocksPerMin,
-      swapCoverage24hPercent: this.lastSnapshot?.ingestion.swapCoverage24hPercent ?? null,
-    };
-    const explorer = this.emptyExplorerMetrics(chainHead);
-    const config = this.configSummary();
-    const capacity = this.capacityHints(process, system, storage, database.swaps);
-    const peaks = this.peakTracker.snapshot();
-    const swapOps = this.swapOps.snapshot();
-    const trafficOps = this.trafficOps.snapshot();
-    const treasury = this.treasury.snapshot();
+    const ingestionMetrics = this.ingestionMetrics(
+      ingestion,
+      this.lastSnapshot?.ingestion.swapCoverage24hPercent ?? null,
+    );
     const rpcFailover =
       this.lastSnapshot?.rpcFailover ??
       ({
@@ -337,8 +467,29 @@ export class MetricsService {
         fallbackActive: false,
         roles: [],
       } satisfies RpcFailoverMetrics);
+    const explorerRaw = this.emptyExplorerMetrics(chainHead);
+    // Cached aggregates only: the bootstrap path starts no query of its own.
+    const prevGaps = this.lastSnapshot?.chain?.gaps;
+    const chain = this.buildChain({
+      nowMs: Date.now(),
+      dexWatermark: indexer.lastProcessedBlock,
+      explorer: explorerRaw,
+      ingestion,
+      rpcFailover,
+      dexGaps: this.peekCached<CachedLedger | null>("gaps.dex") ?? ledgerFromMetrics(prevGaps?.dex),
+      explorerGaps:
+        this.peekCached<CachedLedger | null>("gaps.explorer") ?? ledgerFromMetrics(prevGaps?.explorer),
+    });
+    this.applyIndexerPipeline(indexer, chain.pipelines.dex, ingestion.liveBlocksPerMin);
+    const explorer = this.applyExplorerPipeline(explorerRaw, chain.pipelines.explorer);
+    const config = this.configSummary();
+    const capacity = this.capacityHints(process, system, storage, database.swaps);
+    const peaks = this.peakTracker.snapshot();
+    const swapOps = this.swapOps.snapshot();
+    const trafficOps = this.trafficOps.snapshot();
+    const treasury = this.treasury.snapshot();
     const roster = this.lastSnapshot?.roster ?? { roles: [] };
-    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer);
+    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer, chain);
     health.alerts = [
       {
         level: "info",
@@ -348,7 +499,7 @@ export class MetricsService {
       ...health.alerts,
     ];
     if (health.status === "healthy") health.status = "degraded";
-    const backfill = await this.backfillMetrics(indexer, database, explorer);
+    const backfill = await this.backfillMetrics(indexer, database, explorer, chain);
     const rpcUsage =
       this.lastSnapshot?.rpcUsage ??
       ({
@@ -379,6 +530,7 @@ export class MetricsService {
       ingestion: ingestionMetrics,
       backfill,
       explorer,
+      chain,
       rpc,
       rpcUsage,
       rpcFailover,
@@ -493,22 +645,40 @@ export class MetricsService {
       traderStats,
       swapArchive,
     };
-    const indexer = await this.indexerMetrics(chainHead, ingestion.blocksPerMin);
+    const indexer = await this.indexerMetrics(chainHead, ingestion.historyBlocksPerMin);
     const rpc = this.metrics.rpcSnapshot();
     const api = this.metrics.apiSnapshot();
-    const [rpcUsage, rpcFailover, roster, swapCoverage24hPercent, nativeUsd, explorer] = await Promise.all([
+    const [
+      rpcUsage,
+      rpcFailover,
+      roster,
+      swapCoverage24hPercent,
+      nativeUsd,
+      explorerRaw,
+      dexGaps,
+      explorerGaps,
+    ] = await Promise.all([
       this.rpcUsage(),
       this.rpcFailover(),
       this.roleRoster(),
       this.swapCoverage24hPercent(),
       withTimeout(this.price.getNativeUsd(), COUNT_TIMEOUT_MS, this.lastSnapshot?.market.nativeUsd ?? null),
       this.explorerMetrics(chainHead),
+      this.dexGapLedger(),
+      this.explorerGapLedger(),
     ]);
-    const ingestionMetrics = {
-      swapsPerMin: ingestion.swapsPerMin,
-      blocksPerMin: ingestion.blocksPerMin,
-      swapCoverage24hPercent,
-    };
+    const chain = this.buildChain({
+      nowMs: Date.now(),
+      dexWatermark: indexer.lastProcessedBlock,
+      explorer: explorerRaw,
+      ingestion,
+      rpcFailover,
+      dexGaps,
+      explorerGaps,
+    });
+    this.applyIndexerPipeline(indexer, chain.pipelines.dex, ingestion.liveBlocksPerMin);
+    const explorer = this.applyExplorerPipeline(explorerRaw, chain.pipelines.explorer);
+    const ingestionMetrics = this.ingestionMetrics(ingestion, swapCoverage24hPercent);
     const market = { nativeUsd };
     const config = this.configSummary();
     const capacity = this.capacityHints(process, system, storage, database.swaps);
@@ -516,8 +686,8 @@ export class MetricsService {
     const swapOps = this.swapOps.snapshot();
     const trafficOps = this.trafficOps.snapshot();
     const treasury = this.treasury.snapshot();
-    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer);
-    const backfill = await this.backfillMetrics(indexer, database, explorer);
+    const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer, chain);
+    const backfill = await this.backfillMetrics(indexer, database, explorer, chain);
 
     return {
       timestamp: Date.now(),
@@ -534,6 +704,7 @@ export class MetricsService {
       ingestion: ingestionMetrics,
       backfill,
       explorer,
+      chain,
       rpc,
       rpcUsage,
       rpcFailover,
@@ -551,12 +722,17 @@ export class MetricsService {
    * budget expires. The underlying query may still finish later and refresh the
    * cache — we just refuse to start another one on top of it.
    */
-  private async timedCount(
-    key: string,
-    fn: () => Promise<number>,
-    fallback: number,
-  ): Promise<number> {
-    const existing = this.countJobs.get(key);
+  private timedCount(key: string, fn: () => Promise<number>, fallback: number): Promise<number> {
+    return this.timedCached(key, fn, fallback);
+  }
+
+  /**
+   * {@link timedCount} for any value: one query in flight per key, a 60s reuse
+   * window, the 2s budget, and the last known value (else `fallback`) when the
+   * budget expires or the query fails.
+   */
+  private async timedCached<T>(key: string, fn: () => Promise<T>, fallback: T): Promise<T> {
+    const existing = this.countJobs.get(key) as CountJob<T> | undefined;
     if (existing?.inflight) {
       return withTimeout(existing.inflight, COUNT_TIMEOUT_MS, existing.value ?? fallback);
     }
@@ -583,6 +759,67 @@ export class MetricsService {
       }
     });
     return withTimeout(inflight, COUNT_TIMEOUT_MS, seed);
+  }
+
+  /** The cached value for `key` without starting a query (bootstrap path). */
+  private peekCached<T>(key: string): T | undefined {
+    return (this.countJobs.get(key) as CountJob<T> | undefined)?.value;
+  }
+
+  /**
+   * The DEX gap ledger split at the node's executed head. Cached 60s, so
+   * `blockedBlocks` lags a moving head by up to a minute (labelled approximate).
+   */
+  private dexGapLedger(): Promise<CachedLedger | null> {
+    const prev = ledgerFromMetrics(this.lastSnapshot?.chain?.gaps.dex);
+    return this.timedCached<CachedLedger | null>(
+      "gaps.dex",
+      async () => {
+        const head = this.nodeHead();
+        const s = await this.repositories.ingestGaps.summary(head ?? undefined);
+        return {
+          summary: {
+            pendingRanges: s.pending,
+            pendingBlocks: s.pendingBlocks,
+            parkedRanges: s.parked,
+            parkedBlocks: s.parkedBlocks,
+            oldestPendingFrom: s.oldestPendingFrom,
+            newestPendingTo: s.newestPendingTo,
+            drainableBlocks: head !== null ? s.drainableBlocks : null,
+            blockedBlocks: head !== null ? s.blockedBlocks : null,
+          },
+          at: Date.now(),
+        };
+      },
+      prev,
+    );
+  }
+
+  /** The explorer gap ledger (no node split — the healer replays from its own source). */
+  private explorerGapLedger(): Promise<CachedLedger | null> {
+    const repos = this.explorerRepos;
+    if (!repos) return Promise.resolve(null);
+    const prev = ledgerFromMetrics(this.lastSnapshot?.chain?.gaps.explorer);
+    return this.timedCached<CachedLedger | null>(
+      "gaps.explorer",
+      async () => {
+        const s = await repos.gaps.summary();
+        return {
+          summary: {
+            pendingRanges: s.ranges,
+            pendingBlocks: s.blocks,
+            parkedRanges: 0,
+            parkedBlocks: 0,
+            oldestPendingFrom: s.oldestFrom,
+            newestPendingTo: s.newestTo,
+            drainableBlocks: null,
+            blockedBlocks: null,
+          },
+          at: Date.now(),
+        };
+      },
+      prev,
+    );
   }
 
   /**
@@ -689,15 +926,6 @@ export class MetricsService {
       cfg.receiptBackfillEnabled,
     );
     const lastIndexedTs = repos ? ((await repos.blocks.latest(1))[0]?.ts ?? null) : null;
-    const confirmations = this.config.indexer.confirmations;
-    const target = chainHead != null ? Math.max(0, chainHead - confirmations) : null;
-
-    let blocksBehind: number | null = null;
-    let synced: boolean | null = null;
-    if (chainHead != null && indexedBlock != null) {
-      blocksBehind = Math.max(0, chainHead - indexedBlock);
-      synced = blocksBehind <= confirmations + 5;
-    }
 
     // Derive an ingestion rate from the movement of the watermark between polls.
     // MECHANISM signal only (the 2026-08-12 jump-loop kept this alive while
@@ -739,37 +967,6 @@ export class MetricsService {
     // the dashboard shows a dash/watermark fallback only in that genuine case.
     const ingestBlocksPerMin = this.explorerIngestRate.observe(ingestBlocksFlushedTotal, now);
 
-    let backfillProgressPercent: number | null = null;
-    let backfillBlocksRemaining: number | null = null;
-    let backfillComplete: boolean | null = null;
-    let backfillEtaSec: number | null = null;
-    if (cfg.coreIndexerEnabled && chainHead != null && target != null) {
-      if (indexedBlock == null) {
-        backfillComplete = false;
-        backfillProgressPercent = 0;
-        backfillBlocksRemaining = Math.min(cfg.backfillBlocks, target);
-      } else if (synced === true) {
-        backfillComplete = true;
-        backfillProgressPercent = 100;
-        backfillBlocksRemaining = 0;
-      } else {
-        backfillComplete = false;
-        backfillBlocksRemaining = Math.max(0, target - indexedBlock);
-        // Progress across the operational catch-up band the indexer lives within:
-        // [head - band, head]. Being `band` behind head = 0%, caught up = 100%.
-        // The band is the lag tolerance (maxLagBlocks) beyond which the safety
-        // valve fast-forwards, falling back to the cold-start window. The old
-        // formula measured only the last `backfillBlocks` and so pinned at 0%
-        // whenever the indexer fell further behind than that window.
-        const band = Math.max(1, cfg.maxLagBlocks > 0 ? cfg.maxLagBlocks : cfg.backfillBlocks);
-        const behind = Math.max(0, target - indexedBlock);
-        backfillProgressPercent = Math.max(0, Math.min(100, ((band - behind) / band) * 100));
-        if (backfillBlocksRemaining > 0 && blocksPerMin != null && blocksPerMin > 0.1) {
-          backfillEtaSec = Math.round((backfillBlocksRemaining / blocksPerMin) * 60);
-        }
-      }
-    }
-
     const history = this.explorerHistoryBackfill(cfg.historyBackfillBlocks, chainHead, historyFloor);
     const relationships: ExplorerRelationshipStatus = {
       block: relBlock,
@@ -784,18 +981,21 @@ export class MetricsService {
       chainId: this.config.chainId ?? null,
       chainHead,
       indexedBlock,
-      blocksBehind,
-      synced,
+      // Filled from the chain-state pipeline (applyExplorerPipeline): the
+      // distance must be signed against the node, never clamped against
+      // whichever head this process's breaker happens to read.
+      blocksBehind: null,
+      synced: null,
       lastIndexedTs,
       decoderVersion: EXPLORER_DECODER_VERSION,
       blocksPerMin,
       ingestBlocksFlushedTotal,
       ingestBlocksFlushedAt,
       ingestBlocksPerMin,
-      backfillProgressPercent,
-      backfillBlocksRemaining,
-      backfillComplete,
-      backfillEtaSec,
+      backfillProgressPercent: null,
+      backfillBlocksRemaining: null,
+      backfillComplete: null,
+      backfillEtaSec: null,
       receiptBackfillEnabled,
       receiptsMissing,
       receiptsEnrichedPercent,
@@ -900,25 +1100,38 @@ export class MetricsService {
   }
 
   /** The explorer's full-block ingestion, surfaced as a chain-pipeline task. */
-  private explorerBackfillTask(explorer: ExplorerMetrics): BackfillTask {
-    const status: BackfillTask["status"] =
-      explorer.indexedBlock == null ? "pending" : explorer.synced ? "complete" : "running";
+  private explorerBackfillTask(
+    explorer: ExplorerMetrics,
+    pipe: PipelineSyncMetrics | null,
+  ): BackfillTask {
+    const def = { ...TASK_DEFS["explorer-ingestion"], id: "explorer-ingestion" };
+    const W = explorer.indexedBlock;
+    if (W == null || pipe === null || pipe.state === "unknown" || pipe.state === "off") {
+      return {
+        ...def,
+        status: "pending",
+        progressPercent: null,
+        current: W,
+        total: null,
+        detail: W == null ? "Waiting for first indexed block" : (pipe?.sentence ?? null),
+        etaSec: null,
+      };
+    }
+    const status = pipelineTaskStatus(pipe);
     return {
-      ...TASK_DEFS["explorer-ingestion"],
-      id: "explorer-ingestion",
+      ...def,
       status,
-      progressPercent: explorer.synced ? 100 : explorer.backfillProgressPercent,
-      current: explorer.indexedBlock,
-      total: explorer.chainHead,
-      detail:
-        explorer.indexedBlock == null
-          ? "Waiting for first indexed block"
-          : explorer.synced
-            ? "Caught up to chain head"
-            : explorer.blocksBehind != null
-              ? `${explorer.blocksBehind.toLocaleString()} blocks behind head`
-              : null,
-      etaSec: explorer.backfillEtaSec,
+      progressPercent:
+        status === "complete" ? 100 : status === "running" ? explorer.backfillProgressPercent : null,
+      current: W,
+      total: pipelineTaskTotal(pipe, W),
+      detail: pipe.sentence,
+      etaSec:
+        status === "running"
+          ? explorer.backfillEtaSec
+          : pipe.state === "parked-above-node"
+            ? pipe.resumeEtaSec
+            : null,
     };
   }
 
@@ -963,36 +1176,35 @@ export class MetricsService {
     indexer: IndexerMetrics,
     database: DatabaseMetrics,
     explorer: ExplorerMetrics,
+    chain: ChainCatchUpMetrics,
   ): Promise<BackfillMetrics> {
     await this.seedCompletedFromMeta(database);
 
-    const chainEta = this.chainIngestionEtaSec(indexer);
+    const dex = chain.pipelines.dex;
+    const live = dex.state === "live";
+    const tailStatus = dex.state === "unknown" ? null : pipelineTaskStatus(dex);
+    const chainEta =
+      dex.state === "parked-above-node" ? dex.resumeEtaSec : this.chainIngestionEtaSec(indexer);
     const chainTask: BackfillTask = {
       ...TASK_DEFS["chain-ingestion"],
       id: "chain-ingestion",
-      status:
-        indexer.backfillComplete && indexer.synced
-          ? "complete"
-          : indexer.backfillProgressPercent != null || indexer.synced === false
-            ? "running"
-            : "pending",
-      progressPercent: indexer.backfillComplete
-        ? indexer.synced
-          ? 100
-          : null
-        : indexer.backfillProgressPercent,
+      status: indexer.backfillComplete
+        ? (tailStatus ?? "pending")
+        : indexer.backfillProgressPercent != null || tailStatus === "running"
+          ? "running"
+          : "pending",
+      progressPercent: indexer.backfillComplete ? (live ? 100 : null) : indexer.backfillProgressPercent,
       current: indexer.backfillFloorReached,
       total: indexer.chainHead,
-      detail:
-        indexer.backfillComplete
-          ? indexer.synced
-            ? "History window fully indexed"
-            : indexer.blocksBehind != null
-              ? `${indexer.blocksBehind.toLocaleString()} blocks behind head`
-              : "Catching up to chain head"
-          : indexer.backfillBlocksRemaining != null
-            ? `${indexer.backfillBlocksRemaining.toLocaleString()} blocks remaining`
-            : null,
+      detail: indexer.backfillComplete
+        ? live
+          ? "History window fully indexed"
+          : dex.state === "unknown"
+            ? "History window fully indexed · tail state unknown"
+            : `History window fully indexed · ${dex.sentence}`
+        : indexer.backfillBlocksRemaining != null
+          ? `${indexer.backfillBlocksRemaining.toLocaleString()} blocks remaining`
+          : null,
       etaSec: chainEta,
     };
 
@@ -1000,12 +1212,12 @@ export class MetricsService {
     // engine is enabled — otherwise there is genuinely no backfill to show.
     const extras: BackfillTask[] = [chainTask];
     if (explorer.coreIndexerEnabled) {
-      extras.push(this.explorerBackfillTask(explorer));
+      extras.push(this.explorerBackfillTask(explorer, chain.pipelines.explorer));
       if (explorer.receiptBackfillEnabled) extras.push(this.receiptBackfillTask(explorer));
     }
 
-    const tasks = this.backfillTracker.snapshot(extras);
-    this.ensureDerivedTasks(tasks, database);
+    const tasks = this.backfillTracker.snapshot(extras).map((t) => this.chainAwareTask(t, database, chain));
+    this.ensureDerivedTasks(tasks, database, chain);
 
     const activeCount = tasks.filter((t) => t.status === "running" || t.status === "pending").length;
     const allComplete = tasks.every((t) => t.status === "complete" || t.status === "skipped");
@@ -1047,7 +1259,11 @@ export class MetricsService {
   }
 
   /** Add tasks that are inferred from DB state when not yet reported by a backfiller. */
-  private ensureDerivedTasks(tasks: BackfillTask[], database: DatabaseMetrics): void {
+  private ensureDerivedTasks(
+    tasks: BackfillTask[],
+    database: DatabaseMetrics,
+    chain: ChainCatchUpMetrics,
+  ): void {
     const byId = new Map(tasks.map((t) => [t.id, t]));
 
     if (!byId.has("token-listings")) {
@@ -1061,19 +1277,62 @@ export class MetricsService {
         status = "skipped";
         detail = "No tokens indexed yet";
       }
-      tasks.push({
-        id: "token-listings",
-        ...def,
-        status,
-        progressPercent: status === "complete" ? 100 : null,
-        current: null,
-        total: null,
-        detail,
-        etaSec: null,
-      });
+      tasks.push(
+        this.chainAwareTask(
+          {
+            id: "token-listings",
+            ...def,
+            status,
+            progressPercent: status === "complete" ? 100 : null,
+            current: null,
+            total: null,
+            detail,
+            etaSec: null,
+          },
+          database,
+          chain,
+        ),
+      );
     }
 
     sortBackfillTasks(tasks);
+  }
+
+  /**
+   * Task copy that must follow the chain state rather than a process-local
+   * picture: the listings rebuild cannot show fresh rows while the DEX tail
+   * commits nothing, a guard-held rebuild returns -1 (never a row count), and
+   * the gap backlog's ETA is the ledger's, not one extrapolated since boot.
+   */
+  private chainAwareTask(
+    task: BackfillTask,
+    database: DatabaseMetrics,
+    chain: ChainCatchUpMetrics,
+  ): BackfillTask {
+    if (task.id === "token-listings") {
+      let detail = task.detail;
+      if (detail !== null && /^\s*-\d/.test(detail)) {
+        // Owner-ruling default copy.
+        detail =
+          `Rebuild guard held (no ETH/USD reference) — screener keeps ` +
+          `${database.tokenListings.toLocaleString()} last-good rows`;
+      }
+      const dex = chain.pipelines.dex;
+      if (task.status === "complete" && dex.state !== "live" && dex.state !== "unknown") {
+        // Owner-ruling default copy.
+        detail = `${detail ?? "Listings built"} · no new trades land while the DEX tail is ${PIPELINE_WORDS[dex.state]}`;
+      }
+      return detail === task.detail ? task : { ...task, detail };
+    }
+    if (task.id === "gap-backlog" && task.status === "running") {
+      const g = chain.gaps.dex;
+      const blocked =
+        g.blockedBlocks !== null && g.blockedBlocks > 0
+          ? ` · ${g.blockedBlocks.toLocaleString("en-US")} above node head`
+          : "";
+      return { ...task, detail: `${task.detail ?? ""}${blocked}`, etaSec: g.etaSec };
+    }
+    return task;
   }
 
   /** Best ETA for the chain ingestion task (history backfill takes priority over live lag). */
@@ -1171,9 +1430,16 @@ export class MetricsService {
     trafficOps: TrafficOpsMetrics,
     rpcFailover: RpcFailoverMetrics,
     explorer: ExplorerMetrics,
+    chainIn: ChainCatchUpMetrics | null = null,
   ): HealthSummary {
     const alerts: Alert[] = [];
     let score = 100;
+    const chain = chainIn ?? null;
+    const nowMs = Date.now();
+    // Inside a known window an alert is ANNOTATED, never downgraded: a
+    // downgrade would hide a real crash for the window's length.
+    const activeWindowList = (chain?.windows ?? knownWindowsAt(nowMs)).filter((w) => w.active);
+    const annotate = (message: string): string => annotateWithWindows(message, activeWindowList);
 
     // THE HEAD CAN LIE (2026-09-15 incident): the parent-chain RPC balance ran
     // out, the nitro node froze at its last block, and — because a frozen node
@@ -1186,59 +1452,92 @@ export class MetricsService {
     // data and someone must look NOW. Deliberately independent of the
     // fallback RPC, which can itself be unconfigured or expired.
     if (this.cachedHeadTs !== null) {
-      const headAgeSec = Math.floor(Date.now() / 1000) - this.cachedHeadTs;
+      const headAgeSec = Math.floor(nowMs / 1000) - this.cachedHeadTs;
       if (headAgeSec > CHAIN_HEAD_STALE_SEC) {
         alerts.push({
           level: "critical",
           component: "rpc",
           message:
-            `CHAIN HEAD IS STALE — the node's newest block is ${formatHeadAge(headAgeSec)} old. ` +
-            `The node has stopped following the chain (check the parent-chain RPC balance/key ` +
-            `and the sequencer feed) or the chain halted. Lag figures are meaningless until this clears.`,
+            this.scrub(staleHeadMessage(headAgeSec, chain?.node ?? null, nowMs, this.lastHeadUnchangedMs), 600) ??
+            "",
         });
         score -= 40;
       }
     }
 
-    // Failover is the loudest RPC signal: the primary endpoint is down but the
-    // product is still up on the secondary. Warn (not critical) — service is
-    // degraded-by-redundancy, and `critical` is reserved for user-visible loss.
+    // Failover keeps the product up on the secondary, so a short stint is a
+    // warn. O6 (owner ruling): past 15 minutes it is CRITICAL — the hosted key
+    // and quota are then the only data path, and only criticals page.
     if (rpcFailover.fallbackActive) {
-      const affected = rpcFailover.roles
-        .filter((r) => r.mode === "fallback" && !r.stale)
-        .map((r) => r.role)
-        .join(", ");
-      alerts.push({
-        level: "warn",
-        component: "rpc",
-        message: `RPC FALLBACK MODE — ${affected} serving from the secondary endpoint (primary unhealthy)`,
-      });
+      const onFallback = rpcFailover.roles.filter((r) => r.mode === "fallback" && !r.stale);
+      const affected = onFallback.map((r) => r.role).join(", ");
+      const longestMs = onFallback.reduce((max, r) => Math.max(max, nowMs - r.since), 0);
+      if (longestMs > FALLBACK_CRITICAL_AFTER_MS) {
+        alerts.push({
+          level: "critical",
+          component: "rpc",
+          message:
+            `RPC FALLBACK MODE — ${affected} serving from the secondary endpoint for ` +
+            `${fmtDuration(longestMs / 1000)} (primary unhealthy longer than ` +
+            `${Math.round(FALLBACK_CRITICAL_AFTER_MS / 60_000)} min; the hosted provider is now the only data path)`,
+        });
+      } else {
+        alerts.push({
+          level: "warn",
+          component: "rpc",
+          message: `RPC FALLBACK MODE — ${affected} serving from the secondary endpoint (primary unhealthy)`,
+        });
+      }
       score -= 25;
     }
 
-    // Lag alerting is CONFIG-RELATIVE (see lagPolicy.ts): lag inside the band
-    // the skip-ahead valve is designed to hold is healthy, warn means outside
-    // the band, and critical means the valve is demonstrably losing — not that
-    // one dense window peaked the sawtooth.
+    // O6: the fallback endpoint failing its own calls (dead key, exhausted
+    // quota, provider outage) — the armed redundancy is gone.
+    const fbErrors = rpc.fallbackErrorsPerMin ?? 0;
+    const fbCalls = rpc.fallbackCallsPerMin ?? 0;
+    if (fbErrors >= FALLBACK_ERRORS_PER_MIN && fbCalls > 0 && fbErrors / fbCalls >= FALLBACK_ERROR_SHARE) {
+      alerts.push({
+        level: "critical",
+        component: "rpc",
+        message:
+          `FALLBACK RPC FAILING — ${formatPerMin(fbErrors)} of ${formatPerMin(fbCalls)} calls/min to the ` +
+          `secondary endpoint are failing (hosted key, quota or provider outage)` +
+          (rpcFailover.fallbackActive
+            ? "; roles in fallback mode are losing data"
+            : "; a primary outage now would have no fallback"),
+      });
+      score -= 20;
+    }
+
+    // Lag rules judge vsSource, and only while the pipeline is genuinely
+    // behind its source: parked / waiting-on-node / live have nothing the
+    // valve could close (thresholds stay config-relative, see lagPolicy.ts).
+    const dexPipe = chain?.pipelines.dex ?? null;
+    const exPipe = chain?.pipelines.explorer ?? null;
+    const behindSource = (p: PipelineSyncMetrics | null): number | null =>
+      p !== null && (p.state === "catching-up" || p.state === "stalled") ? p.vsSource : null;
+
     const ixLag = indexerLagThresholds(MAX_LIVE_CATCHUP_BLOCKS);
-    if (indexer.synced === false) {
-      const behind = indexer.blocksBehind ?? 0;
-      if (behind > ixLag.alertBlocks) {
+    const ixBehind = behindSource(dexPipe);
+    if (ixBehind !== null) {
+      if (ixBehind > ixLag.alertBlocks) {
         alerts.push({
           level: "critical",
           component: "indexer",
-          message:
-            `Indexer is ${behind.toLocaleString()} blocks behind head — ` +
-            `far past the ${MAX_LIVE_CATCHUP_BLOCKS.toLocaleString()}-block skip-ahead valve (self-healing is losing)`,
+          message: annotate(
+            `Indexer is ${ixBehind.toLocaleString()} blocks behind head — ` +
+              `far past the ${MAX_LIVE_CATCHUP_BLOCKS.toLocaleString()}-block skip-ahead valve (self-healing is losing)`,
+          ),
         });
         score -= 35;
-      } else if (behind > ixLag.warnBlocks) {
+      } else if (ixBehind > ixLag.warnBlocks) {
         alerts.push({
           level: "warn",
           component: "indexer",
-          message:
-            `Indexer is ${behind.toLocaleString()} blocks behind head ` +
-            `(skip-ahead valve fires at ${MAX_LIVE_CATCHUP_BLOCKS.toLocaleString()})`,
+          message: annotate(
+            `Indexer is ${ixBehind.toLocaleString()} blocks behind head ` +
+              `(skip-ahead valve fires at ${MAX_LIVE_CATCHUP_BLOCKS.toLocaleString()})`,
+          ),
         });
         score -= 15;
       }
@@ -1246,75 +1545,110 @@ export class MetricsService {
 
     // Explorer lag, same philosophy: after a fast-forward the designed band is
     // maxLagBlocks + backfillBlocks behind — sitting in it is healthy.
-    if (explorer.coreIndexerEnabled && explorer.synced === false && explorer.blocksBehind != null) {
+    const exBehind = explorer.coreIndexerEnabled ? behindSource(exPipe) : null;
+    if (exBehind !== null) {
       const exLag = explorerLagThresholds(
         this.config.explorer.maxLagBlocks,
         this.config.explorer.backfillBlocks,
       );
-      if (explorer.blocksBehind > exLag.alertBlocks) {
+      if (exBehind > exLag.alertBlocks) {
         alerts.push({
           level: "critical",
           component: "explorer",
-          message:
-            `Explorer is ${explorer.blocksBehind.toLocaleString()} blocks behind head — ` +
-            `multiples past its fast-forward band (self-healing is losing)`,
+          message: annotate(
+            `Explorer is ${exBehind.toLocaleString()} blocks behind head — ` +
+              `multiples past its fast-forward band (self-healing is losing)`,
+          ),
         });
         score -= 25;
-      } else if (explorer.blocksBehind > exLag.warnBlocks) {
+      } else if (exBehind > exLag.warnBlocks) {
         alerts.push({
           level: "warn",
           component: "explorer",
-          message:
-            `Explorer is ${explorer.blocksBehind.toLocaleString()} blocks behind head — ` +
-            `outside its designed catch-up band`,
+          message: annotate(
+            `Explorer is ${exBehind.toLocaleString()} blocks behind head — ` +
+              `outside its designed catch-up band`,
+          ),
         });
         score -= 10;
       }
     }
 
-    // INGESTION-OUTCOME rules (2026-08-12 incident). Lag alerting above judges
-    // the WATERMARK, and the watermark can lie: the jump-loop rode head−5000
-    // for ~a day with zero rows landing and everything green. These rules
-    // require the outcome — blocks actually committed — and go critical when
-    // the outcome counter sits frozen while the head-gap says there is work.
-    const nowMs = Date.now();
-    const exStalledMs = this.explorerIngestStall.observeCounter(
-      explorer.coreIndexerEnabled ? explorer.ingestBlocksFlushedTotal : null,
-      nowMs,
-    );
-    if (
-      exStalledMs != null &&
-      exStalledMs >= INGEST_STALL_MS &&
-      explorer.blocksBehind != null &&
-      explorer.blocksBehind > INGEST_STALL_MIN_GAP_BLOCKS
-    ) {
+    // INGESTION-OUTCOME rules (2026-08-12 incident): watermark motion is not
+    // ingestion. "stalled" already requires the OUTCOME counter frozen for
+    // INGEST_STALL_MS with more than INGEST_STALL_MIN_GAP_BLOCKS available
+    // from the role's own source; the DEX side counts the LIVE tail only, so
+    // gap replay can no longer keep the rule unfireable.
+    if (exPipe !== null && exPipe.state === "stalled") {
       alerts.push({
         level: "critical",
         component: "explorer",
-        message:
-          `Explorer ingestion stopped — no blocks committed in ${formatStallMinutes(exStalledMs)} ` +
-          `while ${explorer.blocksBehind.toLocaleString()} blocks behind head ` +
-          `(watermark motion is not ingestion)`,
+        message: annotate(
+          `Explorer ingestion stopped — no blocks committed in ${formatStallMinutes(this.lastStallMs.explorer ?? 0)} ` +
+            `while ${(exPipe.vsSource ?? 0).toLocaleString()} blocks behind its source ` +
+            `(watermark motion is not ingestion)`,
+        ),
       });
       score -= 35;
     }
-    // Symmetric rule for the DEX pipeline: ingestion.blocksPerMin is already
-    // outcome-based (LogPoller records blocks it actually processed, in this
-    // process), but nothing alerted when it flatlined while lag grew.
-    const dexStalledMs = this.dexIngestStall.observeMovement(ingestion.blocksPerMin > 0, nowMs);
-    if (
-      dexStalledMs >= INGEST_STALL_MS &&
-      indexer.blocksBehind != null &&
-      indexer.blocksBehind > INGEST_STALL_MIN_GAP_BLOCKS
-    ) {
+    if (dexPipe !== null && dexPipe.state === "stalled") {
       alerts.push({
         level: "critical",
         component: "indexer",
-        message:
-          `DEX ingestion stopped — 0 blocks/min for ${formatStallMinutes(dexStalledMs)} ` +
-          `while ${indexer.blocksBehind.toLocaleString()} blocks behind head`,
+        message: annotate(
+          `DEX ingestion stopped — the live tail committed 0 blocks for ${formatStallMinutes(this.lastStallMs.dex ?? 0)} ` +
+            `while ${(dexPipe.vsSource ?? 0).toLocaleString()} blocks behind its source (gap replay does not count)`,
+        ),
       });
       score -= 35;
+    }
+
+    // A parked tail is WARN: the node's own stale-head critical already pages
+    // for the cause, and two pages for one cause is the notifier anti-pattern.
+    for (const [label, component, p] of [
+      ["DEX tail", "indexer", dexPipe],
+      ["Explorer tail", "explorer", exPipe],
+    ] as const) {
+      if (p === null) continue;
+      if (p.state === "parked-above-node") {
+        alerts.push({ level: "warn", component, message: pipelineAlertText(label, p) });
+        score -= 15;
+      } else if (p.state === "waiting-on-node") {
+        alerts.push({ level: "info", component, message: pipelineAlertText(label, p) });
+      }
+    }
+
+    const ledger = chain?.gaps.dex ?? null;
+    if (ledger !== null && ledger.state === "idle") {
+      alerts.push({ level: "warn", component: "indexer", message: annotate(`Gap replay idle — ${ledger.sentence}`) });
+      score -= 10;
+    }
+    const gate = chain?.gaps.replay?.gate ?? null;
+    if (
+      gate !== null &&
+      gate.waitingOn !== null &&
+      gate.waitingSince !== null &&
+      nowMs - gate.waitingSince > REPLAY_STARVED_MS
+    ) {
+      const who = gate.waitingOn === "dex" ? "DEX live-lag" : "explorer-lag";
+      alerts.push({
+        level: "warn",
+        component: "indexer",
+        message: annotate(
+          `Gap replay starved — held by the ${who} gate for ${fmtDuration((nowMs - gate.waitingSince) / 1000)}` +
+            (ledger?.pendingBlocks != null ? `; ${fmtBlocks(ledger.pendingBlocks)} blocks owed are not draining` : ""),
+        ),
+      });
+      score -= 10;
+    }
+    if (this.readExplorerGate()?.frozen === true) {
+      alerts.push({
+        level: "warn",
+        component: "indexer",
+        message:
+          "Explorer-lag gate stood down — the explorer watermark is frozen, so deferrable DEX writers are running ungated",
+      });
+      score -= 5;
     }
 
     if (indexer.backfillComplete === false) {
@@ -1627,23 +1961,20 @@ export class MetricsService {
     return Math.min(100, (covered / 86400) * 100);
   }
 
+  /**
+   * The DEX watermark and the history-floor walk. blocksBehind / synced /
+   * syncEtaSec stay null here: they are the chain-state pipeline's to fill
+   * ({@link applyIndexerPipeline}). `blocksPerMin` is the HISTORY loop's rate.
+   */
   private async indexerMetrics(chainHead: number | null, blocksPerMin: number): Promise<IndexerMetrics> {
     const lastProcessedBlock = (await this.repositories.meta.getNumber(META_LAST_BLOCK)) ?? null;
     const backfillFloorReached = (await this.repositories.meta.getNumber(META_BACKFILL_FLOOR)) ?? null;
     const backfillTargetFloor =
       chainHead !== null ? Math.max(0, chainHead - this.config.indexer.backfillBlocks) : null;
 
-    let blocksBehind: number | null = null;
-    let synced: boolean | null = null;
-    let syncEtaSec: number | null = null;
-
-    if (chainHead !== null && lastProcessedBlock !== null) {
-      blocksBehind = Math.max(0, chainHead - lastProcessedBlock);
-      synced = blocksBehind <= this.config.indexer.confirmations + 5;
-      if (!synced && blocksBehind > 0 && blocksPerMin > 0.1) {
-        syncEtaSec = Math.round((blocksBehind / blocksPerMin) * 60);
-      }
-    }
+    const blocksBehind: number | null = null;
+    const synced: boolean | null = null;
+    const syncEtaSec: number | null = null;
 
     let backfillComplete: boolean | null = null;
     let backfillProgressPercent: number | null = null;
@@ -1727,7 +2058,7 @@ export class MetricsService {
         since: rec.since,
         failoverCount: rec.failoverCount,
         lastFailoverAt: rec.lastFailoverAt ?? null,
-        lastFailoverReason: rec.lastFailoverReason ?? null,
+        lastFailoverReason: this.scrub(rec.lastFailoverReason ?? null, 300),
         lastRecoveryAt: rec.lastRecoveryAt ?? null,
         updatedAt: rec.updatedAt,
         stale: now - rec.updatedAt > RPC_FAILOVER_STALE_MS,
@@ -1878,6 +2209,12 @@ export class MetricsService {
   }
 
   private async chainHead(): Promise<number | null> {
+    const [head] = await Promise.all([this.legacyChainHead(), this.refreshNodeProbe()]);
+    return head;
+  }
+
+  /** The head of whichever endpoint THIS role's breaker reads (failover wrapper). */
+  private async legacyChainHead(): Promise<number | null> {
     const now = Date.now();
     if (this.cachedHead !== null && now - this.cachedHeadAt < CHAIN_HEAD_TTL_MS) {
       return this.cachedHead;
@@ -1902,12 +2239,551 @@ export class MetricsService {
     }
     return this.cachedHead;
   }
+
+  /* ------------------------------------------------------------ chain state */
+
+  /**
+   * Sample the node through the PRIMARY client at most once per
+   * NODE_SYNC_TTL_MS: one in flight, a 2s wait, last values otherwise (the
+   * 2026-09-20 lesson: no unbounded await may sit inside a snapshot build).
+   */
+  private async refreshNodeProbe(): Promise<void> {
+    const probe = this.nodeProbe;
+    if (!probe) return;
+    const now = Date.now();
+    if (this.nodeProbeInflight && now - this.nodeProbeStartedAt > NODE_PROBE_WEDGE_MS) {
+      this.nodeProbeInflight = null;
+    }
+    if (!this.nodeProbeInflight) {
+      if (this.nodeProbeStartedAt !== 0 && now - this.nodeProbeStartedAt < NODE_SYNC_TTL_MS) return;
+      this.nodeProbeStartedAt = now;
+      const inflight: Promise<void> = this.runNodeProbe(probe, now).finally(() => {
+        if (this.nodeProbeInflight === inflight) this.nodeProbeInflight = null;
+      });
+      this.nodeProbeInflight = inflight;
+    }
+    await withTimeout(this.nodeProbeInflight, NODE_PROBE_BUDGET_MS, undefined);
+  }
+
+  /**
+   * eth_syncing, then eth_blockNumber when the node reports no progress
+   * object, then the head block's timestamp only when the head moved — all on
+   * the primary, each call bounded. Never throws.
+   */
+  private async runNodeProbe(probe: IChainClient, startedAt: number): Promise<void> {
+    try {
+      const errors: string[] = [];
+      const getSync = probe.getSyncStatus?.bind(probe);
+      const rawSync = getSync ? await boundedCall(getSync, "eth_syncing", errors) : null;
+      const syncFailed = errors.length > 0;
+      let blockNumber: number | null = null;
+      if (rawSync === false || rawSync === null) {
+        blockNumber = await boundedCall(() => probe.getBlockNumber(), "eth_blockNumber", errors);
+      }
+      const prev = this.nodeReading;
+      const answered = rawSync !== null || blockNumber !== null;
+      let sync = rawSync;
+      if (!answered) {
+        // Nothing answered: the last picture stands until the unreachable clock says otherwise.
+        sync = prev.sync;
+        blockNumber = prev.blockNumber;
+      } else if (sync === null && syncFailed && prev.sync) {
+        // eth_syncing itself failed: keep the last known tip, re-based on the fresh head.
+        const offset = prev.sync.messageOfLastBlock - prev.sync.blockNum;
+        sync =
+          blockNumber !== null
+            ? { ...prev.sync, blockNum: blockNumber, messageOfLastBlock: blockNumber + offset }
+            : prev.sync;
+      }
+      const head = answered ? (sync ? sync.blockNum : blockNumber) : null;
+      let headTs = prev.headTs;
+      let headTsBlock = prev.headTsBlock;
+      if (head !== null && head !== prev.headTsBlock) {
+        const ts = await boundedCall(() => probe.getBlockTimestamp(head), "eth_getBlockByNumber", errors);
+        if (ts !== null) {
+          headTs = ts;
+          headTsBlock = head;
+        }
+      }
+      if (startedAt < this.nodeReadingFrom) return; // an abandoned probe settling late
+      this.nodeReadingFrom = startedAt;
+      const at = Date.now();
+      this.nodeReading = {
+        sync,
+        blockNumber,
+        sampledAt: at,
+        failingSince: answered ? null : (prev.failingSince ?? startedAt),
+        lastGood: head !== null ? { head, at } : prev.lastGood,
+        headTs,
+        headTsBlock,
+        probeError: errors.length > 0 ? this.scrub(errors.join("; "), 300) : null,
+      };
+      if (head !== null) {
+        const fresh = headTs !== null && at / 1000 - headTs <= NODE_HEAD_STALE_SEC;
+        const tip = sync
+          ? sync.executionSyncTarget - (sync.messageOfLastBlock - sync.blockNum)
+          : fresh
+            ? head
+            : null;
+        this.chainSamples = appendChainSample(this.chainSamples, { at, head, tip });
+      }
+    } catch (err) {
+      this.logger.debug("Node probe failed", { error: this.scrub(errMessage(err), 300) });
+    }
+  }
+
+  /** H — the node's executed head as last answered (null before any answer). */
+  private nodeHead(): number | null {
+    const r = this.nodeReading;
+    if (r.sync) return r.sync.blockNum;
+    return r.blockNumber ?? r.lastGood?.head ?? null;
+  }
+
+  /**
+   * Node / pipelines / ledgers / sources / windows from what the builder
+   * already read. Synchronous and I/O-free; it advances the stall trackers and
+   * ledger rings, so it runs exactly once per build.
+   */
+  private buildChain(i: {
+    nowMs: number;
+    dexWatermark: number | null;
+    explorer: ExplorerMetrics;
+    ingestion: IngestionRateSnapshot;
+    rpcFailover: RpcFailoverMetrics;
+    dexGaps: CachedLedger | null;
+    explorerGaps: CachedLedger | null;
+  }): ChainCatchUpMetrics {
+    const now = i.nowMs;
+    const confirmations = this.config.indexer.confirmations;
+    const r = this.nodeReading;
+    this.lastHeadUnchangedMs = this.nodeHeadStall.observeCounter(this.nodeHead(), now);
+    const node = this.scrubNode(
+      deriveNodeState({
+        nowMs: now,
+        sync: r.sync,
+        blockNumber: r.blockNumber,
+        sampledAt: r.sampledAt,
+        failingSince: r.failingSince,
+        lastGood: r.lastGood,
+        headTs: r.headTs,
+        headUnchangedMs: this.lastHeadUnchangedMs,
+        execBlocksPerSec: execRate(this.chainSamples),
+        chainBlocksPerSec: tipRate(this.chainSamples),
+        probeError: r.probeError,
+      }),
+    );
+
+    const record = (role: string) =>
+      i.rpcFailover.roles.find((x) => x.role === role) ??
+      i.rpcFailover.roles.find((x) => x.role === "all") ??
+      null;
+
+    const dexRec = record("indexer");
+    const dexStall = this.dexIngestStall.observeMovement(i.ingestion.liveBlocksPerMin > 0, now);
+    const dex = this.scrubPipeline(
+      derivePipelineState({
+        id: "dex",
+        nowMs: now,
+        watermark: i.dexWatermark,
+        node,
+        sourceMode: dexRec && !dexRec.stale ? dexRec.mode : null,
+        confirmations,
+        commitStalledMs: dexStall,
+        committedBlocksPerMin: i.ingestion.liveBlocksPerMin,
+        lastCommitAt: i.ingestion.lastLiveCommitAt,
+        lastFailoverAt: dexRec?.lastFailoverAt ?? null,
+        lastFailoverReason: this.scrub(dexRec?.lastFailoverReason ?? null),
+      }),
+    );
+
+    let explorer: PipelineSyncMetrics | null = null;
+    let exStall: number | null = null;
+    if (i.explorer.enabled) {
+      const exRec = record("explorer");
+      exStall = this.explorerIngestStall.observeCounter(
+        i.explorer.coreIndexerEnabled ? i.explorer.ingestBlocksFlushedTotal : null,
+        now,
+      );
+      explorer = this.scrubPipeline(
+        derivePipelineState({
+          id: "explorer",
+          nowMs: now,
+          watermark: i.explorer.indexedBlock,
+          node,
+          sourceMode: exRec && !exRec.stale ? exRec.mode : null,
+          confirmations,
+          coreIndexerEnabled: i.explorer.coreIndexerEnabled,
+          commitStalledMs: exStall,
+          committedBlocksPerMin: i.explorer.ingestBlocksPerMin,
+          lastCommitAt: i.explorer.ingestBlocksFlushedAt,
+          lastFailoverAt: exRec?.lastFailoverAt ?? null,
+          lastFailoverReason: this.scrub(exRec?.lastFailoverReason ?? null),
+        }),
+      );
+    }
+    this.lastStallMs = { dex: dexStall, explorer: exStall };
+
+    const replay = this.readReplayStatus();
+    const dexGate = replay === null ? this.readDexGate() : null;
+    const hold =
+      replay !== null
+        ? replayHold(replay.gate)
+        : dexGate?.suppressed
+          ? {
+              by: "dex" as const,
+              lag: dexGate.lastLag,
+              yieldAt: DEX_LIVE_LAG_YIELD_BLOCKS,
+              resumeAt: DEX_LIVE_LAG_RESUME_BLOCKS,
+              since: null,
+            }
+          : null;
+    noteLedger(this.dexLedgerRing, i.dexGaps, now);
+    noteLedger(this.explorerLedgerRing, i.explorerGaps, now);
+    const dexLedger = this.scrubLedger(
+      deriveGapLedgerState({
+        nowMs: now,
+        summary: i.dexGaps?.summary ?? null,
+        summaryAt: i.dexGaps?.at ?? null,
+        drainBlocksPerMin: drainRatePerMin(this.dexLedgerRing, now),
+        replayBlocksPerMin: i.ingestion.replayBlocksPerMin,
+        lastChunkAt: replay?.lastChunkAt ?? null,
+        replayStartedAt: replay?.startedAt ?? null,
+        hold,
+      }),
+    );
+    const explorerLedger =
+      this.explorerRepos && i.explorer.enabled
+        ? this.scrubLedger(
+            deriveExplorerLedgerState({
+              nowMs: now,
+              summary: i.explorerGaps?.summary ?? null,
+              summaryAt: i.explorerGaps?.at ?? null,
+              drainBlocksPerMin: drainRatePerMin(this.explorerLedgerRing, now),
+            }),
+          )
+        : null;
+
+    const primaryKind = this.primaryKind();
+    const roles = i.rpcFailover.roles.map((rec) => {
+      const s = deriveSourceState({
+        nowMs: now,
+        role: rec.role,
+        mode: rec.mode,
+        since: rec.since,
+        updatedAt: rec.updatedAt,
+        stale: rec.stale,
+        lastFailoverReason: this.scrub(rec.lastFailoverReason),
+        primaryKind,
+        nodeState: node.state,
+        nodeBehindTip: node.behindTip,
+      });
+      return { ...s, text: this.scrub(s.text) ?? "" };
+    });
+
+    const summary = summarizeChain({
+      node,
+      pipelines: [dex, explorer],
+      gaps: [dexLedger, explorerLedger],
+      sources: roles,
+    });
+    return {
+      node,
+      pipelines: { dex, explorer },
+      gaps: { dex: dexLedger, explorer: explorerLedger, replay },
+      sources: {
+        roles,
+        anyFallback: roles.some((x) => x.state === "fallback"),
+        anyReset: roles.some((x) => x.state === "reset-by-restart"),
+      },
+      listings: null,
+      windows: knownWindowsAt(now),
+      summary: { headline: this.scrub(summary.headline) ?? "", worst: summary.worst },
+    };
+  }
+
+  /** Legacy fields from the DEX pipeline: synced = live; blocksBehind = vsSource. */
+  private applyIndexerPipeline(ix: IndexerMetrics, p: PipelineSyncMetrics, liveBlocksPerMin: number): void {
+    const c = pipelineCompat(p);
+    ix.blocksBehind = c.blocksBehind;
+    ix.synced = c.synced;
+    ix.state = p.state;
+    ix.vsNode = p.vsNode;
+    ix.vsTip = p.vsTip;
+    const behind = c.blocksBehind ?? 0;
+    ix.syncEtaSec =
+      (p.state === "catching-up" || p.state === "stalled") && behind > 0 && liveBlocksPerMin > 0.1
+        ? Math.round((behind / liveBlocksPerMin) * 60)
+        : null;
+  }
+
+  /**
+   * Legacy explorer fields from its pipeline. The band progress spans the
+   * fast-forward band behind the role's own source (maxLagBlocks, else the
+   * cold-start window): `band` behind = 0%, at the source = 100%.
+   */
+  private applyExplorerPipeline(ex: ExplorerMetrics, p: PipelineSyncMetrics | null): ExplorerMetrics {
+    if (p === null) return ex;
+    const cfg = this.config.explorer;
+    const confirmations = this.config.indexer.confirmations;
+    const c = pipelineCompat(p);
+    let backfillProgressPercent: number | null = null;
+    let backfillBlocksRemaining: number | null = null;
+    let backfillComplete: boolean | null = null;
+    let backfillEtaSec: number | null = null;
+    if (cfg.coreIndexerEnabled && p.sourceHead !== null) {
+      if (ex.indexedBlock == null) {
+        backfillComplete = false;
+        backfillProgressPercent = 0;
+        backfillBlocksRemaining = Math.min(cfg.backfillBlocks, Math.max(0, p.sourceHead - confirmations));
+      } else if (p.state === "live") {
+        backfillComplete = true;
+        backfillProgressPercent = 100;
+        backfillBlocksRemaining = 0;
+      } else {
+        backfillComplete = false;
+        const behind = Math.max(0, (p.vsSource ?? 0) - confirmations);
+        backfillBlocksRemaining = behind;
+        const band = Math.max(1, cfg.maxLagBlocks > 0 ? cfg.maxLagBlocks : cfg.backfillBlocks);
+        backfillProgressPercent = Math.max(0, Math.min(100, ((band - behind) / band) * 100));
+        if (behind > 0 && ex.blocksPerMin != null && ex.blocksPerMin > 0.1) {
+          backfillEtaSec = Math.round((behind / ex.blocksPerMin) * 60);
+        }
+      }
+    }
+    return {
+      ...ex,
+      blocksBehind: c.blocksBehind,
+      synced: c.synced,
+      state: p.state,
+      vsNode: p.vsNode,
+      vsTip: p.vsTip,
+      backfillProgressPercent,
+      backfillBlocksRemaining,
+      backfillComplete,
+      backfillEtaSec,
+    };
+  }
+
+  private ingestionMetrics(
+    ingestion: IngestionRateSnapshot,
+    swapCoverage24hPercent: number | null,
+  ): MetricsSnapshot["ingestion"] {
+    return {
+      swapsPerMin: ingestion.swapsPerMin,
+      blocksPerMin: ingestion.blocksPerMin,
+      liveBlocksPerMin: ingestion.liveBlocksPerMin,
+      replayBlocksPerMin: ingestion.replayBlocksPerMin,
+      historyBlocksPerMin: ingestion.historyBlocksPerMin,
+      lastLiveCommitAt: ingestion.lastLiveCommitAt,
+      swapCoverage24hPercent,
+    };
+  }
+
+  /** GapReplayer's in-memory status with its free-text field scrubbed; null when unwired or throwing. */
+  private readReplayStatus(): ReplayStatusMetrics | null {
+    if (!this.replayStatus) return null;
+    try {
+      const s = this.replayStatus();
+      return s ? { ...s, lastParkReason: this.scrub(s.lastParkReason) } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private readDexGate(): DexLiveLagGateStatus | null {
+    try {
+      return this.dexGateStatus ? this.dexGateStatus() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private readExplorerGate(): ExplorerLagGateStatus | null {
+    try {
+      return this.explorerGateStatus ? this.explorerGateStatus() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Every role reads the same kind of primary (the node, over localhost or the tunnel). */
+  private primaryKind(): "self-hosted-node" | "hosted" | null {
+    const url = this.config.rpcUrl;
+    if (typeof url !== "string" || url === "") return null;
+    let host = url;
+    try {
+      host = new URL(url).host;
+    } catch {
+      // keep the raw string; only the derived label is used
+    }
+    return deriveRpcProvider(host);
+  }
+
+  /** scrubText against this process's RPC endpoints; null stays null. */
+  private scrub(value: string | null, max = 600): string | null {
+    if (value === null) return null;
+    return scrubText(value, this.redactTerms, max);
+  }
+
+  private scrubNode(n: NodeSyncMetrics): NodeSyncMetrics {
+    return {
+      ...n,
+      sentence: this.scrub(n.sentence) ?? "",
+      numbers: this.scrub(n.numbers),
+      probeError: this.scrub(n.probeError, 300),
+    };
+  }
+
+  private scrubPipeline(p: PipelineSyncMetrics): PipelineSyncMetrics {
+    return {
+      ...p,
+      sentence: this.scrub(p.sentence) ?? "",
+      numbers: this.scrub(p.numbers),
+      parkedReason: this.scrub(p.parkedReason, 300),
+    };
+  }
+
+  private scrubLedger(g: GapLedgerMetrics): GapLedgerMetrics {
+    return { ...g, sentence: this.scrub(g.sentence) ?? "", numbers: this.scrub(g.numbers) };
+  }
 }
 
-interface CountJob {
+interface CountJob<T = number> {
   at: number;
-  value: number;
-  inflight?: Promise<number>;
+  value: T;
+  inflight?: Promise<T>;
+}
+
+/** Rebuild a ledger cache entry from a previous snapshot's ledger block. */
+function ledgerFromMetrics(g: GapLedgerMetrics | null | undefined): CachedLedger | null {
+  if (!g || g.pendingBlocks === null || g.pendingRanges === null || g.updatedAt === null) return null;
+  return {
+    summary: {
+      pendingRanges: g.pendingRanges,
+      pendingBlocks: g.pendingBlocks,
+      parkedRanges: g.parkedRanges ?? 0,
+      parkedBlocks: g.parkedBlocks ?? 0,
+      oldestPendingFrom: g.oldestPendingFrom,
+      newestPendingTo: g.newestPendingTo,
+      drainableBlocks: g.drainableBlocks,
+      blockedBlocks: g.blockedBlocks,
+    },
+    at: g.updatedAt,
+  };
+}
+
+/** One (readAt, pendingBlocks) point per FRESH aggregate, kept for the drain-slope window. */
+function noteLedger(ring: Array<readonly [number, number]>, gaps: CachedLedger | null, nowMs: number): void {
+  if (gaps !== null && (ring.length === 0 || ring[ring.length - 1][0] < gaps.at)) {
+    ring.push([gaps.at, gaps.summary.pendingBlocks]);
+  }
+  const cutoff = nowMs - DRAIN_SLOPE_WINDOW_MS;
+  let drop = 0;
+  while (drop < ring.length && ring[drop][0] < cutoff) drop++;
+  if (drop > 0) ring.splice(0, drop);
+}
+
+const PROBE_FAILED = Symbol("probe-failed");
+const PROBE_TIMED_OUT = Symbol("probe-timed-out");
+
+/** One bounded node-probe call: its value, or null with the failure noted in `errors`. */
+async function boundedCall<T>(fn: () => Promise<T>, label: string, errors: string[]): Promise<T | null> {
+  const r = await withTimeout<T | typeof PROBE_FAILED | typeof PROBE_TIMED_OUT>(
+    Promise.resolve()
+      .then(fn)
+      .catch((err: unknown) => {
+        errors.push(`${label}: ${errMessage(err)}`);
+        return PROBE_FAILED;
+      }),
+    NODE_PROBE_BUDGET_MS,
+    PROBE_TIMED_OUT,
+  );
+  if (r === PROBE_TIMED_OUT) {
+    errors.push(`${label}: no answer within ${NODE_PROBE_BUDGET_MS / 1000}s`);
+    return null;
+  }
+  if (r === PROBE_FAILED) return null;
+  return r;
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Task status for a pipeline: done only when live; waiting states are pending, not running. */
+function pipelineTaskStatus(p: PipelineSyncMetrics): BackfillTask["status"] {
+  if (p.state === "live") return "complete";
+  if (p.state === "catching-up" || p.state === "stalled") return "running";
+  return "pending";
+}
+
+/** A task's total is the tip (else the source head), never below the watermark it is measured against. */
+function pipelineTaskTotal(p: PipelineSyncMetrics, watermark: number): number {
+  const tip = p.vsTip !== null ? watermark + p.vsTip : p.sourceHead;
+  return Math.max(watermark, tip ?? watermark);
+}
+
+/**
+ * "DEX tail parked — watermark is …" from a pipeline sentence of the form
+ * "Parked — …": the label + lower-cased state phrase is the stable headline the
+ * ops notifier fingerprints; the numbers follow the dash.
+ */
+export function pipelineAlertText(label: string, p: PipelineSyncMetrics): string {
+  const cut = p.sentence.indexOf(" — ");
+  const head = cut >= 0 ? p.sentence.slice(0, cut) : p.sentence;
+  const rest = cut >= 0 ? p.sentence.slice(cut + 3) : "";
+  const phrase = head.charAt(0).toLowerCase() + head.slice(1);
+  const tail = [rest, p.numbers].filter((s): s is string => s !== null && s !== "").join(" · ");
+  return tail !== "" ? `${label} ${phrase} — ${tail}` : `${label} ${phrase}`;
+}
+
+/**
+ * The stale-head critical. The predicate is wall clock alone (the one page
+ * that must fire even if state derivation is wrong); the body says what the
+ * node itself reports, so a re-executing node reads differently from a dead one.
+ */
+export function staleHeadMessage(
+  headAgeSec: number,
+  node: NodeSyncMetrics | null,
+  nowMs: number,
+  headUnchangedMs: number | null = null,
+): string {
+  const age = formatHeadAge(headAgeSec);
+  const base =
+    `CHAIN HEAD IS STALE — the node's newest block is ${age} old. ` +
+    `The node has stopped following the chain (check the parent-chain RPC balance/key ` +
+    `and the sequencer feed) or the chain halted. Lag figures are meaningless until this clears.`;
+  if (node === null) return base;
+  if (node.state === "catching-up") {
+    const H = node.executedHead !== null ? fmtBlocks(node.executedHead) : "?";
+    const T = node.consensusTip !== null ? fmtBlocks(node.consensusTip) : "?";
+    let progress: string;
+    if (node.netBlocksPerSec !== null && node.netBlocksPerSec > 0 && node.etaToTipSec !== null) {
+      progress =
+        `at ${fmtPerSec(node.netBlocksPerSec)} blk/s net, ETA ${fmtDuration(node.etaToTipSec)} → ` +
+        `${new Date(nowMs + node.etaToTipSec * 1000).toISOString().slice(0, 16).replace("T", " ")}Z`;
+    } else if (node.execBlocksPerSec !== null) {
+      progress = `executing ${fmtPerSec(node.execBlocksPerSec)} blk/s, not closing on the tip`;
+    } else {
+      progress = "execution rate not measured yet";
+    }
+    return (
+      `CHAIN HEAD IS STALE — the node's newest block is ${age} old. ` +
+      `The node is re-executing history (${H} → ${T} ${progress}). ` +
+      `Lag figures below are vs the node, not the chain.`
+    );
+  }
+  if (node.state === "frozen") {
+    const unmoved = headUnchangedMs !== null ? ` for ${fmtDuration(headUnchangedMs / 1000)}` : "";
+    return `${base} Its executed head has not moved${unmoved} — execution halted.`;
+  }
+  if (node.state === "unreachable") {
+    return (
+      `CHAIN HEAD IS STALE — the node's newest block is ${age} old and the node is not answering RPC ` +
+      `(check the node process and the tunnel). Lag figures are meaningless until this clears.`
+    );
+  }
+  return base;
 }
 
 function sleep(ms: number): Promise<void> {
