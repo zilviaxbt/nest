@@ -125,6 +125,8 @@ export function isExternalChannel(name: AlertChannel): name is AlertExternalChan
  * wall clock never leaves for an external channel. After a node freeze the
  * evaluator replays millions of blocks; every replayed fire still lands in the
  * inbox, but none of them may reach a phone. Exactly `maxAgeSec` old is fresh.
+ * Checked at enqueue here and again at send (AlertOutboxWorker), so a fire
+ * that ages while queued is dropped, not sent late.
  */
 export function isStaleForExternal(firedAtSec: number, nowSec: number, maxAgeSec: number): boolean {
   return nowSec - firedAtSec > maxAgeSec;
