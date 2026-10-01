@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { ILogger } from "../interfaces";
+import { failoverRecord, makeHarness as makeMetricsHarness } from "../test/metricsHarness";
 import type { OpsNotifyConfig, OpsNotifyFormat } from "../types";
 import { INGEST_STALL_MS } from "./ingestOutcome";
-import { RPC_FALLBACK_PERSIST_MS, rpcFailoverAlerts } from "./MetricsService";
+import { FALLBACK_CRITICAL_AFTER_MS } from "./MetricsService";
 import {
   META_OPS_NOTIFY_STATE,
   OPS_NOTIFY_BACKOFF_MAX_MS,
@@ -475,43 +476,35 @@ describe("OpsNotifier batching and filtering", () => {
   });
 
   it("pages an RPC failover persisting past 15 minutes and an erroring fallback (owner ruling O6)", async () => {
-    const report = (mode: "primary" | "fallback", sinceAgoMs: number, fallbackErroring = false) =>
-      rpcFailoverAlerts(
-        {
-          configured: true,
-          fallbackActive: mode === "fallback",
-          roles: [
-            {
-              role: "indexer",
-              mode,
-              since: T0 - sinceAgoMs,
-              failoverCount: 1,
-              lastFailoverAt: T0 - sinceAgoMs,
-              lastFailoverReason: null,
-              lastRecoveryAt: null,
-              updatedAt: T0,
-              stale: false,
-              fallbackErroring,
-              consecutiveFallbackFailures: fallbackErroring ? 3 : 0,
-              lastFallbackFailureAt: fallbackErroring ? T0 : null,
-            },
-          ],
-        },
-        T0,
-      ).alerts;
+    // The alerts are the real healthSummary's, built through the shared snapshot
+    // harness, so this test follows the rule's wording instead of restating it.
+    const failoverAlerts = async (tripAgoMs: number | null, fallbackFailures: number): Promise<Alert[]> => {
+      const m = makeMetricsHarness();
+      if (tripAgoMs !== null) {
+        m.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", Date.now() - tripAgoMs));
+      }
+      for (let i = 0; i < fallbackFailures; i++) m.metrics.recordRpc("fallback:getLogs", false, 20);
+      const s = await m.seam.buildSnapshot();
+      return s.health.alerts.filter(
+        (a) => a.component === "rpc" && /^(RPC FALLBACK MODE|FALLBACK RPC FAILING)/.test(a.message),
+      );
+    };
 
-    const h = makeHarness({ alerts: report("fallback", 60_000) });
+    const h = makeHarness({ alerts: await failoverAlerts(60_000, 0) });
+    expect(h.alerts.map((a) => a.level)).toEqual(["warn"]);
     await h.passes(T0, 4);
     expect(h.transport.sent).toHaveLength(0); // the fresh trip is a warn
-    h.alerts = report("fallback", RPC_FALLBACK_PERSIST_MS);
+    h.alerts = await failoverAlerts(FALLBACK_CRITICAL_AFTER_MS + 60_000, 0);
+    expect(h.alerts.map((a) => a.level)).toEqual(["critical"]);
     await h.passes(T0 + 4 * STEP, OPS_NOTIFY_CONFIRM_PASSES);
     expect(h.transport.sent).toHaveLength(1);
-    expect(h.transport.sent[0].body).toContain(" - rpc: RPC FALLBACK MODE PERSISTING");
+    expect(h.transport.sent[0].body).toContain(" - rpc: RPC FALLBACK MODE");
 
-    const h2 = makeHarness({ alerts: report("primary", HOUR, true) });
+    const h2 = makeHarness({ alerts: await failoverAlerts(null, 6) });
+    expect(h2.alerts.map((a) => a.level)).toEqual(["critical"]);
     await h2.passes(T0, OPS_NOTIFY_CONFIRM_PASSES);
     expect(h2.transport.sent).toHaveLength(1);
-    expect(h2.transport.sent[0].body).toContain(" - rpc: RPC FALLBACK PROVIDER ERRORING");
+    expect(h2.transport.sent[0].body).toContain(" - rpc: FALLBACK RPC FAILING");
   });
 
   it("treats the serve-time injected stale-snapshot critical like any other", async () => {

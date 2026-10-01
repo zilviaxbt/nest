@@ -1,162 +1,164 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { IChainClient } from "../interfaces";
 import { FailoverChainClient } from "../rpc/FailoverChainClient";
 import { NoopLogger } from "../test/kit";
-import type { AppConfig } from "../types";
-import { MetricsService, RPC_FALLBACK_PERSIST_MS, rpcFailoverAlerts } from "./MetricsService";
+import { failoverRecord, makeHarness, T0 } from "../test/metricsHarness";
+import { FALLBACK_CRITICAL_AFTER_MS, FALLBACK_ERRORS_PER_MIN } from "./MetricsService";
 import { alertFingerprint } from "./OpsNotifier";
 import { RPC_FAILOVER_KEY_PREFIX, RpcFailoverReporter } from "./RpcFailoverReporter";
-import type { RpcFailoverMetrics, RpcFailoverRoleStat } from "./types";
+import type { Alert, MetricsSnapshot } from "./types";
 
-const NOW = 1_760_000_000_000;
 const MIN = 60_000;
+const HOUR = 3_600_000;
 
-function role(
-  name: string,
-  mode: "primary" | "fallback",
-  extra: Partial<RpcFailoverRoleStat> = {},
-): RpcFailoverRoleStat {
-  return {
-    role: name,
-    mode,
-    since: NOW - MIN,
-    failoverCount: mode === "fallback" ? 1 : 0,
-    lastFailoverAt: mode === "fallback" ? NOW - MIN : null,
-    lastFailoverReason: mode === "fallback" ? "getLogs: connect ETIMEDOUT" : null,
-    lastRecoveryAt: null,
-    updatedAt: NOW - 5_000,
-    stale: false,
-    fallbackErroring: false,
-    consecutiveFallbackFailures: 0,
-    lastFallbackFailureAt: null,
-    ...extra,
-  };
+/**
+ * Owner ruling O6 through the real healthSummary. The rule reads the per-role
+ * breaker records in explorer meta and this process's own fallback meter, so
+ * every case goes in through those and out through a built snapshot. The
+ * stale-head critical shares the rpc component, hence the headline filter.
+ */
+function failoverAlerts(s: MetricsSnapshot): Alert[] {
+  return s.health.alerts.filter(
+    (a) => a.component === "rpc" && /^(RPC FALLBACK MODE|FALLBACK RPC FAILING)/.test(a.message),
+  );
 }
 
-function failover(...roles: RpcFailoverRoleStat[]): RpcFailoverMetrics {
-  return {
-    configured: true,
-    fallbackActive: roles.some((r) => r.mode === "fallback" && !r.stale),
-    roles,
-  };
-}
+const tiers = (alerts: Alert[]) => alerts.map((a) => `${a.level}:${a.message.split(" — ")[0]}`);
 
-describe("rpcFailoverAlerts — fallback mode persisting (owner ruling O6)", () => {
+describe("healthSummary — fallback mode persisting (owner ruling O6)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("pins the ruling's 15 minutes", () => {
-    expect(RPC_FALLBACK_PERSIST_MS).toBe(15 * MIN);
+    expect(FALLBACK_CRITICAL_AFTER_MS).toBe(15 * MIN);
   });
 
-  it("a fresh trip stays a warn — degraded by redundancy, never paged", () => {
-    const { alerts, penalty } = rpcFailoverAlerts(
-      failover(role("indexer", "fallback", { since: NOW - (RPC_FALLBACK_PERSIST_MS - 1) })),
-      NOW,
+  it("a trip is a warn through its 15th minute and the critical from the first second past it", async () => {
+    const h = makeHarness();
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - FALLBACK_CRITICAL_AFTER_MS));
+    const boundary = failoverAlerts(await h.seam.buildSnapshot());
+    expect(boundary).toHaveLength(1);
+    expect(boundary[0]).toMatchObject({
+      level: "warn",
+      component: "rpc",
+      message: "RPC FALLBACK MODE — indexer serving from the secondary endpoint (primary unhealthy)",
+    });
+
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - FALLBACK_CRITICAL_AFTER_MS - 1_000));
+    const past = failoverAlerts(await h.seam.buildSnapshot());
+    expect(past).toHaveLength(1);
+    expect(past[0]).toMatchObject({ level: "critical", component: "rpc" });
+    expect(past[0].message).toMatch(/^RPC FALLBACK MODE — indexer serving from the secondary endpoint for 15m /);
+    expect(past[0].message).toContain(
+      "primary unhealthy longer than 15 min; the hosted provider is now the only data path",
     );
-    expect(alerts).toEqual([
-      {
-        level: "warn",
-        component: "rpc",
-        message: "RPC FALLBACK MODE — indexer serving from the secondary endpoint (primary unhealthy)",
-      },
-    ]);
-    expect(penalty).toBe(25);
   });
 
-  it("at 15 minutes the same condition is a critical, replacing the warn", () => {
-    const { alerts } = rpcFailoverAlerts(
-      failover(role("indexer", "fallback", { since: NOW - RPC_FALLBACK_PERSIST_MS })),
-      NOW,
-    );
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].level).toBe("critical");
-    expect(alerts[0].component).toBe("rpc");
-    expect(alerts[0].message).toMatch(/^RPC FALLBACK MODE PERSISTING — indexer serving from the secondary endpoint for 15m /);
-  });
-
-  it("names every role on the fallback and dates the critical from the longest trip", () => {
-    const { alerts } = rpcFailoverAlerts(
-      failover(
-        role("indexer", "fallback", { since: NOW - 2 * 3_600_000 - 5 * MIN }),
-        role("explorer", "fallback", { since: NOW - MIN }),
-        role("api", "primary"),
-      ),
-      NOW,
-    );
-    expect(alerts.map((a) => a.level)).toEqual(["critical"]);
+  it("names every role on the fallback and dates the critical from the longest trip", async () => {
+    const h = makeHarness();
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 2 * HOUR - 5 * MIN));
+    h.exMeta.set("rpc:failover:explorer", failoverRecord("fallback", T0 - MIN));
+    h.exMeta.set("rpc:failover:api", failoverRecord("primary", T0 - HOUR));
+    const alerts = failoverAlerts(await h.seam.buildSnapshot());
+    expect(tiers(alerts)).toEqual(["critical:RPC FALLBACK MODE"]);
     expect(alerts[0].message).toContain("indexer, explorer serving from the secondary endpoint for 2h 5m");
   });
 
-  it("ignores stale reports: a dead process's last word never pages", () => {
-    const { alerts, penalty } = rpcFailoverAlerts(
-      failover(
-        role("explorer", "fallback", { since: NOW - 10 * 3_600_000, stale: true, fallbackErroring: true, consecutiveFallbackFailures: 40 }),
-      ),
-      NOW,
+  it("ignores stale reports: a dead process's last word never pages", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "rpc:failover:explorer",
+      failoverRecord("fallback", T0 - 10 * HOUR, {
+        updatedAt: T0 - 10 * HOUR,
+        fallbackErroring: true,
+        consecutiveFallbackFailures: 40,
+      }),
     );
-    expect(alerts).toEqual([]);
-    expect(penalty).toBe(0);
+    const s = await h.seam.buildSnapshot();
+    expect(s.rpcFailover.fallbackActive).toBe(false);
+    expect(s.rpcFailover.roles.find((r) => r.role === "explorer")).toMatchObject({
+      stale: true,
+      fallbackErroring: true,
+    });
+    expect(failoverAlerts(s)).toEqual([]);
   });
 
-  it("is silent with no fallback configured or every role on the primary", () => {
-    expect(rpcFailoverAlerts({ configured: false, fallbackActive: false, roles: [] }, NOW).alerts).toEqual([]);
-    expect(rpcFailoverAlerts(failover(role("indexer", "primary"), role("explorer", "primary")), NOW).alerts).toEqual([]);
+  it("is silent while every role is on the primary", async () => {
+    expect(failoverAlerts(await makeHarness().seam.buildSnapshot())).toEqual([]);
   });
 
-  it("keeps one fingerprint while the duration and roles move, so it pages once and clears once", () => {
-    const at20 = rpcFailoverAlerts(failover(role("indexer", "fallback", { since: NOW - 20 * MIN })), NOW).alerts[0];
-    const at3h = rpcFailoverAlerts(
-      failover(role("indexer", "fallback", { since: NOW - 3 * 3_600_000 }), role("api", "fallback", { since: NOW - 16 * MIN })),
-      NOW,
-    ).alerts[0];
+  it("keeps one fingerprint while the duration and the roles move, so it pages once and clears once", async () => {
+    const h = makeHarness();
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 20 * MIN));
+    const [at20] = failoverAlerts(await h.seam.buildSnapshot());
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 3 * HOUR));
+    h.exMeta.set("rpc:failover:explorer", failoverRecord("fallback", T0 - 16 * MIN));
+    const [at3h] = failoverAlerts(await h.seam.buildSnapshot());
+    expect(at20.message).not.toBe(at3h.message);
     expect(alertFingerprint(at20)).toBe(alertFingerprint(at3h));
-    const warn = rpcFailoverAlerts(failover(role("indexer", "fallback", { since: NOW - MIN })), NOW).alerts[0];
+
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - MIN));
+    h.exMeta.set("rpc:failover:explorer", failoverRecord("primary", T0 - MIN));
+    const [warn] = failoverAlerts(await h.seam.buildSnapshot());
+    expect(warn.level).toBe("warn");
     expect(alertFingerprint(warn)).not.toBe(alertFingerprint(at20));
   });
 });
 
-describe("rpcFailoverAlerts — fallback provider erroring (owner ruling O6)", () => {
-  it("pages when the fallback fails behind a healthy primary: the safety net is gone", () => {
-    const { alerts, penalty } = rpcFailoverAlerts(
-      failover(role("indexer", "primary", { fallbackErroring: true, consecutiveFallbackFailures: 3, lastFallbackFailureAt: NOW - 1_000 })),
-      NOW,
-    );
-    expect(alerts).toHaveLength(1);
-    expect(alerts[0].level).toBe("critical");
-    expect(alerts[0].message).toMatch(/^RPC FALLBACK PROVIDER ERRORING — indexer: 3 consecutive failed calls/);
-    expect(alerts[0].message).toContain("so a failover would not hold");
-    expect(penalty).toBe(25);
+describe("healthSummary — fallback provider erroring (owner ruling O6)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  it("says so when the erroring fallback is the only endpoint serving, beside the mode alert", () => {
-    const { alerts } = rpcFailoverAlerts(
-      failover(role("explorer", "fallback", { since: NOW - MIN, fallbackErroring: true, consecutiveFallbackFailures: 12 })),
-      NOW,
-    );
-    expect(alerts.map((a) => `${a.level}:${a.message.split(" — ")[0]}`)).toEqual([
-      "warn:RPC FALLBACK MODE",
-      "critical:RPC FALLBACK PROVIDER ERRORING",
-    ]);
-    expect(alerts[1].message).toContain("which is the only one serving");
+  /** This process's own calls to the fallback endpoint failing (Application.ts labels them `fallback:`). */
+  function failFallbackCalls(h: ReturnType<typeof makeHarness>, n: number): void {
+    for (let i = 0; i < n; i++) h.metrics.recordRpc("fallback:getLogs", false, 20);
+  }
+
+  it("pages when the fallback fails behind a healthy primary: the safety net is gone", async () => {
+    const h = makeHarness();
+    failFallbackCalls(h, FALLBACK_ERRORS_PER_MIN);
+    const alerts = failoverAlerts(await h.seam.buildSnapshot());
+    expect(tiers(alerts)).toEqual(["critical:FALLBACK RPC FAILING"]);
+    expect(alerts[0].message).toContain("a primary outage now would have no fallback");
   });
 
-  it("a role reporting without the new fields (an older build) reads as not erroring", () => {
-    expect(rpcFailoverAlerts(failover(role("explorer", "primary")), NOW).alerts).toEqual([]);
+  it("says the roles on it are losing data when the erroring fallback is the only endpoint serving", async () => {
+    const h = makeHarness();
+    h.exMeta.set("rpc:failover:explorer", failoverRecord("fallback", T0 - MIN));
+    failFallbackCalls(h, 12);
+    const alerts = failoverAlerts(await h.seam.buildSnapshot());
+    expect(tiers(alerts)).toEqual(["warn:RPC FALLBACK MODE", "critical:FALLBACK RPC FAILING"]);
+    expect(alerts[1].message).toContain("roles in fallback mode are losing data");
   });
 
-  it("keeps one fingerprint while the failure count climbs", () => {
-    const a = rpcFailoverAlerts(failover(role("indexer", "primary", { fallbackErroring: true, consecutiveFallbackFailures: 3 })), NOW).alerts[0];
-    const b = rpcFailoverAlerts(failover(role("indexer", "primary", { fallbackErroring: true, consecutiveFallbackFailures: 1_204 })), NOW).alerts[0];
+  it("keeps one fingerprint while the failure count climbs", async () => {
+    const h = makeHarness();
+    failFallbackCalls(h, 6);
+    const [a] = failoverAlerts(await h.seam.buildSnapshot());
+    failFallbackCalls(h, 600);
+    const [b] = failoverAlerts(await h.seam.buildSnapshot());
+    expect(a.message).not.toBe(b.message);
     expect(alertFingerprint(a)).toBe(alertFingerprint(b));
   });
 });
 
 // ------------------------------------------------- breaker → meta → health --
 
-function memoryMeta(): IExplorerMeta & { store: Map<string, string> } {
-  const store = new Map<string, string>();
+/** The harness's explorer meta Map as the IExplorerMeta a reporter writes through. */
+function metaOver(store: Map<string, string>): IExplorerMeta {
   return {
-    store,
     get: async (key) => store.get(key),
     set: async (key, value) => {
       store.set(key, value);
@@ -195,51 +197,39 @@ class DeadEndpoint implements IChainClient {
   }
 }
 
-interface FailoverSeam {
-  rpcFailover(): Promise<RpcFailoverMetrics>;
-}
-
-function metricsOver(meta: IExplorerMeta): FailoverSeam {
-  const config = { rpcFallback: { url: "https://fallback.example.test/key" } } as unknown as AppConfig;
-  const svc = new MetricsService(
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    config,
-    new NoopLogger(),
-    { meta } as never,
-  );
-  return svc as unknown as FailoverSeam;
-}
-
 describe("fallback health reaches the dashboard process through meta", () => {
-  it("a dead fallback key behind a healthy-mode breaker becomes the critical on the indexer's snapshot", async () => {
-    const meta = memoryMeta();
-    const client = new FailoverChainClient(new DeadEndpoint(), new DeadEndpoint(), { failureThreshold: 1_000 }, new NoopLogger());
+  it("a dead fallback key behind a healthy-mode breaker reaches the snapshot as that role's erroring mark", async () => {
+    const h = makeHarness();
+    const client = new FailoverChainClient(
+      new DeadEndpoint(),
+      new DeadEndpoint(),
+      { failureThreshold: 1_000 },
+      new NoopLogger(),
+    );
     for (let i = 0; i < 3; i++) await expect(client.getBlockNumber()).rejects.toThrow();
-    const reporter = new RpcFailoverReporter("explorer", () => client.getStatus(), meta, new NoopLogger());
+    const reporter = new RpcFailoverReporter("explorer", () => client.getStatus(), metaOver(h.exMeta), new NoopLogger());
     await reporter.start();
     await reporter.stop();
     client.stop();
 
-    const fo = await metricsOver(meta).rpcFailover();
-    expect(fo.roles).toHaveLength(1);
-    expect(fo.roles[0]).toMatchObject({ role: "explorer", mode: "primary", fallbackErroring: true, consecutiveFallbackFailures: 3 });
-    expect(fo.roles[0].lastFallbackFailureAt).toEqual(expect.any(Number));
-    const { alerts } = rpcFailoverAlerts(fo, Date.now());
-    expect(alerts.map((a) => `${a.level}:${a.message.split(" — ")[0]}`)).toEqual(["critical:RPC FALLBACK PROVIDER ERRORING"]);
+    const s = await h.seam.buildSnapshot();
+    const explorer = s.rpcFailover.roles.find((r) => r.role === "explorer");
+    expect(explorer).toMatchObject({
+      mode: "primary",
+      stale: false,
+      fallbackErroring: true,
+      consecutiveFallbackFailures: 3,
+    });
+    expect(explorer?.lastFallbackFailureAt).toEqual(expect.any(Number));
+    // The page for a failing fallback is the rate rule over THIS process's own
+    // fallback traffic (FALLBACK RPC FAILING, above). Another role's breaker
+    // mark travels through meta for the dashboard and does not page by itself.
+    expect(failoverAlerts(s)).toEqual([]);
   });
 
   it("reads a record written by an older build (no fallback-health fields) as not erroring", async () => {
-    const meta = memoryMeta();
-    meta.store.set(
+    const h = makeHarness();
+    h.exMeta.set(
       `${RPC_FAILOVER_KEY_PREFIX}api`,
       JSON.stringify({
         mode: "primary",
@@ -251,8 +241,12 @@ describe("fallback health reaches the dashboard process through meta", () => {
         updatedAt: Date.now(),
       }),
     );
-    const fo = await metricsOver(meta).rpcFailover();
-    expect(fo.roles[0]).toMatchObject({ role: "api", fallbackErroring: false, consecutiveFallbackFailures: 0, lastFallbackFailureAt: null });
-    expect(rpcFailoverAlerts(fo, Date.now()).alerts).toEqual([]);
+    const s = await h.seam.buildSnapshot();
+    expect(s.rpcFailover.roles.find((r) => r.role === "api")).toMatchObject({
+      fallbackErroring: false,
+      consecutiveFallbackFailures: 0,
+      lastFallbackFailureAt: null,
+    });
+    expect(failoverAlerts(s)).toEqual([]);
   });
 });

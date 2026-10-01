@@ -133,16 +133,20 @@ Endpoints:
   DB/RPC load) and pages when a **critical** alert is present on
   two consecutive passes, has cleared for ~2min, or persists past
   `OPS_NOTIFY_REMIND_HOURS`. Warns never page, so the RPC failover is
-  promoted instead (owner ruling O6): `RPC FALLBACK MODE` is a warn for its
-  first 15 min and then the critical `RPC FALLBACK MODE PERSISTING`; a
-  fallback endpoint that fails 3 calls in a row is the critical `RPC FALLBACK
-  PROVIDER ERRORING` whether or not it is serving (the dead-hosted-key case),
-  and while it is marked erroring behind a healthy primary the breaker
-  re-probes it (`eth_blockNumber` every `RPC_FAILOVER_PROBE_INTERVAL_MS`,
-  default 15s) so
-  the page clears once it answers. A healthy primary sends the fallback no
-  traffic at all, so a key that dies during a quiet week is first seen at the
-  next primary failure. Destinations come from ONE of two sources:
+  promoted instead (owner ruling O6, implemented in
+  `MetricsService.healthSummary`, see docs/warroom-chain-state.md): `RPC
+  FALLBACK MODE` is a warn for its first 15 min and then, under the same
+  headline, a critical; the fallback endpoint's own calls failing (≥ 5/min and
+  ≥ 50 % of this process's `fallback:`-labelled calls) is the critical
+  `FALLBACK RPC FAILING` whether or not it is serving (the dead-hosted-key
+  case). Separately, the breaker marks a fallback erroring after 3 failed calls
+  in a row (`fallbackErroring` in the role's failover record,
+  `rpcFailover.roles[]` on the snapshot) and, while that mark stands behind a
+  healthy primary, re-probes it (`eth_blockNumber` every
+  `RPC_FAILOVER_PROBE_INTERVAL_MS`, default 15s) so the mark clears once it
+  answers. A healthy primary sends the fallback no traffic at all, so a key
+  that dies during a quiet week is first seen at the next primary failure.
+  Destinations come from ONE of two sources:
   - **Dashboard (source `meta`)** — the :9090 dashboard saves a Discord
     webhook and/or a Telegram bot token + chat id (`POST /controls/ops-notify`)
     into explorer meta `ops:notify:config`, secrets sealed with AES-256-GCM.

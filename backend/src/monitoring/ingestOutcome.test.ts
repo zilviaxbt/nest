@@ -8,7 +8,7 @@ import {
   INGEST_STALL_MS,
   OutcomeStallTracker,
 } from "./ingestOutcome";
-import { MetricsService, RPC_FALLBACK_PERSIST_MS } from "./MetricsService";
+import { FALLBACK_CRITICAL_AFTER_MS, MetricsService } from "./MetricsService";
 import type {
   ApiMetrics,
   ChainCatchUpMetrics,
@@ -556,11 +556,11 @@ describe("healthSummary RPC failover tiers (owner ruling O6)", () => {
     };
   }
 
-  function callHealth(svc: HealthSeam, role: RpcFailoverRoleStat): HealthSummary {
+  function callHealth(svc: HealthSeam, role: RpcFailoverRoleStat, rpc: RpcMetrics = quietRpc()): HealthSummary {
     return svc.healthSummary(
       healthyIndexer(),
       ingestion(),
-      quietRpc(),
+      rpc,
       quietApi(),
       calmProcess(),
       quietSwapOps(),
@@ -576,21 +576,38 @@ describe("healthSummary RPC failover tiers (owner ruling O6)", () => {
     expect(fresh.status).toBe("degraded");
     expect(fresh.alerts.filter((a) => a.component === "rpc").map((a) => a.level)).toEqual(["warn"]);
 
-    vi.setSystemTime(T0 + RPC_FALLBACK_PERSIST_MS);
-    const persisting = callHealth(svc, foRole({ updatedAt: T0 + RPC_FALLBACK_PERSIST_MS - 5_000 }));
+    // "Longer than 15 minutes": at the boundary itself the trip is still the warn.
+    vi.setSystemTime(T0 + FALLBACK_CRITICAL_AFTER_MS);
+    const boundary = callHealth(svc, foRole({ updatedAt: T0 + FALLBACK_CRITICAL_AFTER_MS - 5_000 }));
+    expect(boundary.alerts.filter((a) => a.component === "rpc").map((a) => a.level)).toEqual(["warn"]);
+    expect(boundary.status).toBe("degraded");
+
+    vi.setSystemTime(T0 + FALLBACK_CRITICAL_AFTER_MS + 1_000);
+    const persisting = callHealth(svc, foRole({ updatedAt: T0 + FALLBACK_CRITICAL_AFTER_MS - 4_000 }));
     const rpc = persisting.alerts.filter((a) => a.component === "rpc");
     expect(rpc.map((a) => a.level)).toEqual(["critical"]);
-    expect(rpc[0].message).toContain("RPC FALLBACK MODE PERSISTING");
+    expect(rpc[0].message).toMatch(/^RPC FALLBACK MODE — indexer serving from the secondary endpoint for /);
+    expect(rpc[0].message).toContain("the hosted provider is now the only data path");
     expect(persisting.status).toBe("unhealthy");
   });
 
-  it("an erroring fallback behind a healthy primary is critical", () => {
-    const result = callHealth(
-      makeService(),
-      foRole({ mode: "primary", fallbackErroring: true, consecutiveFallbackFailures: 5, lastFallbackFailureAt: T0 }),
-    );
-    const crit = result.alerts.find((a) => a.component === "rpc" && a.level === "critical");
-    expect(crit?.message).toContain("RPC FALLBACK PROVIDER ERRORING");
-    expect(result.status).toBe("unhealthy");
+  it("the fallback provider failing its own calls is critical and unhealthy, whichever endpoint is serving", () => {
+    // ≥ 5 failures/min that are ≥ 50% of this process's fallback calls (the `fallback:` meter).
+    const failing = quietRpc({ fallbackCallsPerMin: 6, fallbackErrorsPerMin: 6 });
+
+    const armed = callHealth(makeService(), foRole({ mode: "primary" }), failing);
+    const crit = armed.alerts.find((a) => a.component === "rpc" && a.level === "critical");
+    expect(crit?.message).toMatch(/^FALLBACK RPC FAILING — /);
+    expect(crit?.message).toContain("a primary outage now would have no fallback");
+    expect(armed.status).toBe("unhealthy");
+
+    const stranded = callHealth(makeService(), foRole({}), failing);
+    const rpc = stranded.alerts.filter((a) => a.component === "rpc");
+    expect(rpc.map((a) => `${a.level}:${a.message.split(" — ")[0]}`)).toEqual([
+      "warn:RPC FALLBACK MODE",
+      "critical:FALLBACK RPC FAILING",
+    ]);
+    expect(rpc[1].message).toContain("roles in fallback mode are losing data");
+    expect(stranded.status).toBe("unhealthy");
   });
 });
