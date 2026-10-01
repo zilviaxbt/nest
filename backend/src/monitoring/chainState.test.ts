@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 
-import type { SyncStatus } from "../interfaces";
 import {
   CHAIN_SAMPLE_MAX,
   DEFAULT_CHAIN_BLOCKS_PER_SEC,
@@ -34,150 +33,24 @@ import {
   tipRate,
   type ChainSample,
   type GapLedgerInput,
-  type NodeStateInput,
   type PipelineStateInput,
   type SourceRoleInput,
 } from "./chainState";
 import { INGEST_STALL_MS } from "./ingestOutcome";
 import { CHAIN_HEAD_STALE_SEC } from "./MetricsService";
-import type { NodeSyncMetrics, PipelineState, ReplayGateMetrics } from "./types";
-
-/* -------------------------------------------------------------------------- */
-/*  Fixtures — the three incidents this month, with the live numbers read      */
-/*  read-only on 2026-09-30 (eth_syncing on the node, dex_meta, explorer meta, */
-/*  ingest_gaps / explorer_gaps aggregates).                                   */
-/* -------------------------------------------------------------------------- */
-
-const MIN = 60_000;
-const CONFIRMATIONS = 40;
-
-function nodeInput(over: Partial<NodeStateInput>): NodeStateInput {
-  return {
-    nowMs: 0,
-    sync: false,
-    blockNumber: null,
-    sampledAt: null,
-    failingSince: null,
-    lastGood: null,
-    headTs: null,
-    headUnchangedMs: null,
-    execBlocksPerSec: null,
-    chainBlocksPerSec: null,
-    probeError: null,
-    ...over,
-  };
-}
-
-/** 2026-09-30 23:11:57Z: the node re-executing after the 09-25 halt; both watermarks set on Dwellir. */
-const F0930 = (() => {
-  const nowMs = Date.parse("2026-09-30T23:11:57Z");
-  const sync: SyncStatus = {
-    blockNum: 71_981_746,
-    consensusMaxMessageCount: 76_900_015,
-    executionSyncTarget: 76_900_006,
-    messageOfLastBlock: 71_981_746,
-  };
-  const node = deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync,
-      blockNumber: 71_981_746,
-      sampledAt: nowMs,
-      lastGood: { head: 71_981_746, at: nowMs },
-      headTs: Date.parse("2026-09-25T05:35:39Z") / 1000,
-      headUnchangedMs: 0,
-      execBlocksPerSec: 45.8,
-      chainBlocksPerSec: 10,
-    }),
-  );
-  return {
-    nowMs,
-    node,
-    dexWatermark: 76_875_262,
-    explorerWatermark: 76_884_269,
-    explorerFlushedAt: 1_790_808_347_936,
-    // The 22:15:57Z trip the 22:44/22:46Z restarts erased.
-    tripAt: Date.parse("2026-09-30T22:15:57.336Z"),
-    tripReason: "call: RPC \"call\" failed after 3 attempt(s): read ECONNRESET",
-  };
-})();
-
-/** 2026-09-20 (found): the 09-15 freeze — eth_syncing false, head 5d 3h old, both tails "synced, lag 40". */
-const F0915 = (() => {
-  const nowMs = Date.parse("2026-09-20T12:00:00Z");
-  const head = 70_000_000; // illustrative height; the shape is what matters
-  const node = deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync: false,
-      blockNumber: head,
-      sampledAt: nowMs,
-      lastGood: { head, at: nowMs },
-      headTs: nowMs / 1000 - (5 * 86_400 + 3 * 3_600),
-      headUnchangedMs: 10 * MIN,
-      execBlocksPerSec: 0,
-      chainBlocksPerSec: 0,
-    }),
-  );
-  return { nowMs, head, node };
-})();
-
-/** 2026-09-30 06:00Z: the 09-25 execution halt — eth_syncing an object, consensus current, blockNum frozen. */
-function f0925(unchangedMs: number): NodeSyncMetrics {
-  const nowMs = Date.parse("2026-09-30T06:00:00Z");
-  return deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync: {
-        blockNum: 71_826_526,
-        consensusMaxMessageCount: 76_790_009,
-        executionSyncTarget: 76_790_000,
-        messageOfLastBlock: 71_826_526,
-      },
-      blockNumber: 71_826_526,
-      sampledAt: nowMs,
-      lastGood: { head: 71_826_526, at: nowMs },
-      headTs: Date.parse("2026-09-25T01:00:00Z") / 1000,
-      headUnchangedMs: unchangedMs,
-      execBlocksPerSec: 0,
-      chainBlocksPerSec: 10,
-    }),
-  );
-}
-const F0925_NOW = Date.parse("2026-09-30T06:00:00Z");
-
-function pipelineInput(over: Partial<PipelineStateInput> & Pick<PipelineStateInput, "node">): PipelineStateInput {
-  return {
-    id: "dex",
-    nowMs: F0930.nowMs,
-    watermark: null,
-    sourceMode: "primary",
-    confirmations: CONFIRMATIONS,
-    commitStalledMs: 0,
-    committedBlocksPerMin: null,
-    lastCommitAt: null,
-    lastFailoverAt: null,
-    lastFailoverReason: null,
-    ...over,
-  };
-}
-
-/** A node following the chain at `head` with a fresh head (tip = head). */
-function followingNode(head: number, nowMs = F0930.nowMs): NodeSyncMetrics {
-  return deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync: false,
-      blockNumber: head,
-      sampledAt: nowMs,
-      lastGood: { head, at: nowMs },
-      headTs: nowMs / 1000 - 2,
-      headUnchangedMs: 0,
-      execBlocksPerSec: 10,
-      chainBlocksPerSec: 10,
-    }),
-  );
-}
+import type { PipelineState, ReplayGateMetrics } from "./types";
+import {
+  CONFIRMATIONS,
+  F0915,
+  F0925_NOW,
+  F0930,
+  LEDGER_0930,
+  MIN,
+  f0925,
+  followingNode,
+  nodeInput,
+  pipelineInput,
+} from "../test/chainFixtures";
 
 /* ------------------------------------------------------------------ node --- */
 
@@ -809,16 +682,6 @@ describe("state words", () => {
 
 describe("deriveGapLedgerState", () => {
   const now = F0930.nowMs;
-  const LEDGER_0930 = {
-    pendingRanges: 1_165,
-    pendingBlocks: 8_445_145,
-    parkedRanges: 428,
-    parkedBlocks: 1_703_816,
-    oldestPendingFrom: 66_580_093,
-    newestPendingTo: 76_875_262,
-    drainableBlocks: 3_551_629,
-    blockedBlocks: 4_893_516,
-  };
   const ledger = (over: Partial<GapLedgerInput>) =>
     deriveGapLedgerState({
       nowMs: now,
