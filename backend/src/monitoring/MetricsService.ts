@@ -2760,16 +2760,16 @@ export function staleHeadMessage(
     let progress: string;
     if (node.netBlocksPerSec !== null && node.netBlocksPerSec > 0 && node.etaToTipSec !== null) {
       progress =
-        `at ${fmtPerSec(node.netBlocksPerSec)} blk/s net, ETA ${fmtDuration(node.etaToTipSec)} → ` +
+        ` at ${fmtPerSec(node.netBlocksPerSec)} blk/s net, ETA ${fmtDuration(node.etaToTipSec)} → ` +
         `${new Date(nowMs + node.etaToTipSec * 1000).toISOString().slice(0, 16).replace("T", " ")}Z`;
     } else if (node.execBlocksPerSec !== null) {
-      progress = `executing ${fmtPerSec(node.execBlocksPerSec)} blk/s, not closing on the tip`;
+      progress = `, executing ${fmtPerSec(node.execBlocksPerSec)} blk/s — not closing on the tip`;
     } else {
-      progress = "execution rate not measured yet";
+      progress = ", execution rate not measured yet";
     }
     return (
       `CHAIN HEAD IS STALE — the node's newest block is ${age} old. ` +
-      `The node is re-executing history (${H} → ${T} ${progress}). ` +
+      `The node is re-executing history (${H} → ${T}${progress}). ` +
       `Lag figures below are vs the node, not the chain.`
     );
   }

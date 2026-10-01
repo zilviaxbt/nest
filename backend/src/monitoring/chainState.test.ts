@@ -5,7 +5,10 @@ import {
   CHAIN_SAMPLE_MAX,
   DEFAULT_CHAIN_BLOCKS_PER_SEC,
   NODE_HEAD_STALE_SEC,
+  NODE_WORDS,
+  PIPELINE_WORDS,
   appendChainSample,
+  deriveExplorerLedgerState,
   deriveGapLedgerState,
   deriveNodeState,
   derivePipelineState,
@@ -573,6 +576,63 @@ describe("derivePipelineState — precedence table", () => {
 });
 
 /* ----------------------------------------------------------- gap ledger --- */
+
+describe("deriveExplorerLedgerState", () => {
+  const now = F0930.nowMs;
+  const EXPLORER_0930 = {
+    pendingRanges: 1,
+    pendingBlocks: 5_010_981,
+    parkedRanges: 0,
+    parkedBlocks: 0,
+    oldestPendingFrom: 71_850_615,
+    newestPendingTo: 76_861_595,
+    drainableBlocks: null,
+    blockedBlocks: null,
+  };
+
+  it("drains on a positive ledger slope, says unknown (never idle or held) without one", () => {
+    const draining = deriveExplorerLedgerState({
+      nowMs: now,
+      summary: EXPLORER_0930,
+      summaryAt: now,
+      drainBlocksPerMin: 52,
+    });
+    expect(draining.state).toBe("draining");
+    expect(draining.sentence).toBe("5,010,981 blocks owed in 1 ranges. Draining 52 blk/min.");
+    const flat = deriveExplorerLedgerState({ nowMs: now, summary: EXPLORER_0930, summaryAt: now, drainBlocksPerMin: 0 });
+    expect(flat.state).toBe("unknown");
+    expect(flat.sentence).toContain("not measurably draining");
+    expect(flat.numbers).toContain("owed 71,850,615 → 76,861,595");
+  });
+
+  it("clear and absent ledgers", () => {
+    const clear = deriveExplorerLedgerState({
+      nowMs: now,
+      summary: { ...EXPLORER_0930, pendingRanges: 0, pendingBlocks: 0 },
+      summaryAt: now,
+      drainBlocksPerMin: null,
+    });
+    expect(clear.state).toBe("clear");
+    const none = deriveExplorerLedgerState({ nowMs: now, summary: null, summaryAt: null, drainBlocksPerMin: null });
+    expect(none).toMatchObject({ state: "unknown", sentence: "Gap ledger not available." });
+  });
+});
+
+describe("state words", () => {
+  it("names every pipeline and node state, as the map and the dashboard print them", () => {
+    expect(PIPELINE_WORDS).toEqual({
+      live: "live",
+      "waiting-on-node": "waiting on node",
+      "catching-up": "catching up",
+      "parked-above-node": "parked above node",
+      stalled: "stalled",
+      off: "off",
+      unknown: "unknown",
+    });
+    expect(NODE_WORDS["catching-up"]).toBe("re-executing");
+    expect(NODE_WORDS.following).toBe("following");
+  });
+});
 
 describe("deriveGapLedgerState", () => {
   const now = F0930.nowMs;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { Metrics } from "./Metrics";
+import { FALLBACK_OP_PREFIX, Metrics } from "./Metrics";
 
 /**
  * Accounting rules for the revert channel (alert-calibration fix): pair
@@ -115,5 +115,19 @@ describe("Metrics block-rate source split", () => {
     expect(s.replayBlocksPerMin).toBe(0);
     expect(s.historyBlocksPerMin).toBe(0);
     expect(s.lastLiveCommitAt).toBeNull();
+  });
+});
+
+describe("Metrics fallback-endpoint rates", () => {
+  it("counts only fallback-prefixed ops, failures separately", () => {
+    const m = new Metrics();
+    m.recordRpc(`${FALLBACK_OP_PREFIX}getLogs`, false, 10);
+    m.recordRpc(`${FALLBACK_OP_PREFIX}getLogs`, false, 10);
+    m.recordRpc(`${FALLBACK_OP_PREFIX}getBlockNumber`, true, 10);
+    m.recordRpc("getLogs", false, 10); // the primary failing is not the fallback failing
+    const s = m.rpcSnapshot();
+    expect(s.fallbackCallsPerMin).toBe(3);
+    expect(s.fallbackErrorsPerMin).toBe(2);
+    expect(s.errorsPerMin).toBe(3); // the total error rate is unchanged
   });
 });

@@ -1,6 +1,21 @@
 import { describe, expect, it } from "vitest";
 
-import type { MetricsSnapshot, RpcFailoverRoleStat } from "./types";
+import type { SyncStatus } from "../interfaces";
+import type {
+  ChainCatchUpMetrics,
+  MetricsSnapshot,
+  PipelineState,
+  PipelineSyncMetrics,
+  RpcFailoverRoleStat,
+} from "./types";
+import {
+  deriveGapLedgerState,
+  deriveNodeState,
+  derivePipelineState,
+  deriveSourceState,
+  summarizeChain,
+} from "./chainState";
+import { knownWindowsAt } from "./knownWindows";
 import { explorerLagThresholds, indexerLagThresholds } from "./lagPolicy";
 import {
   activeSourceNode,
@@ -9,6 +24,7 @@ import {
   buildWarRoomPayload,
   deriveRpcProvider,
   edgeActivity,
+  ingestStatusText,
   nodeStatus,
   redactTermsFor,
   scrubText,
@@ -889,5 +905,245 @@ describe("buildWarRoomPayload", () => {
     expect(payload.nodes.rpc.alerts[0].message).toContain("[url]");
     expect(payload.indexer.backfillTasks[0].detail).toContain("[url]");
     expect(payload.sources.lastFailoverReason).toContain("[url]");
+  });
+});
+
+/* ------------------------------ chain state --------------------------------- */
+
+/** 2026-09-30 ~23:12Z, the live numbers: node re-executing, both tails parked above it. */
+const NOW_0930 = 1_790_809_917_000;
+const SYNC_0930: SyncStatus = {
+  blockNum: 71_981_746,
+  consensusMaxMessageCount: 76_900_015,
+  executionSyncTarget: 76_900_006,
+  messageOfLastBlock: 71_981_746,
+};
+
+function chainFixture(opts: {
+  dexWatermark?: number;
+  explorerWatermark?: number;
+  sync?: SyncStatus | false;
+  headTs?: number;
+  headUnchangedMs?: number;
+  dexStalledMs?: number | null;
+  failoverReason?: string | null;
+  probeError?: string | null;
+} = {}): ChainCatchUpMetrics {
+  const node = deriveNodeState({
+    nowMs: NOW_0930,
+    sync: opts.sync ?? SYNC_0930,
+    blockNumber: opts.sync === false ? SYNC_0930.blockNum : null,
+    sampledAt: NOW_0930,
+    failingSince: null,
+    lastGood: null,
+    headTs: opts.headTs ?? 1_790_314_539,
+    headUnchangedMs: opts.headUnchangedMs ?? 15_000,
+    execBlocksPerSec: 45.8,
+    chainBlocksPerSec: 10,
+    probeError: opts.probeError ?? null,
+  });
+  const pipe = (id: "dex" | "explorer", watermark: number, stalledMs: number | null): PipelineSyncMetrics =>
+    derivePipelineState({
+      id,
+      nowMs: NOW_0930,
+      watermark,
+      node,
+      sourceMode: "primary",
+      confirmations: 40,
+      coreIndexerEnabled: true,
+      commitStalledMs: stalledMs,
+      committedBlocksPerMin: 0,
+      lastCommitAt: NOW_0930 - 26 * 60_000,
+      lastFailoverAt: opts.failoverReason ? NOW_0930 - 56 * 60_000 : null,
+      lastFailoverReason: opts.failoverReason ?? null,
+    });
+  const dex = pipe("dex", opts.dexWatermark ?? 76_875_262, opts.dexStalledMs ?? 0);
+  const explorer = pipe("explorer", opts.explorerWatermark ?? 76_884_269, 0);
+  const ledger = deriveGapLedgerState({
+    nowMs: NOW_0930,
+    summary: {
+      pendingRanges: 1_165,
+      pendingBlocks: 8_444_395,
+      parkedRanges: 428,
+      parkedBlocks: 1_703_816,
+      oldestPendingFrom: 66_580_843,
+      newestPendingTo: 76_875_262,
+      drainableBlocks: 3_550_879,
+      blockedBlocks: 4_893_516,
+    },
+    summaryAt: NOW_0930,
+    drainBlocksPerMin: 250,
+    replayBlocksPerMin: 250,
+    lastChunkAt: NOW_0930 - 10_000,
+    replayStartedAt: NOW_0930 - 25 * 60_000,
+    hold: null,
+  });
+  const roles = [
+    deriveSourceState({
+      nowMs: NOW_0930,
+      role: "indexer",
+      mode: "primary",
+      since: NOW_0930 - 25 * 60_000,
+      updatedAt: NOW_0930,
+      stale: false,
+      lastFailoverReason: opts.failoverReason ?? null,
+      primaryKind: "self-hosted-node",
+      nodeState: node.state,
+      nodeBehindTip: node.behindTip,
+    }),
+  ];
+  return {
+    node,
+    pipelines: { dex, explorer },
+    gaps: { dex: ledger, explorer: null, replay: null },
+    sources: { roles, anyFallback: false, anyReset: false },
+    listings: null,
+    windows: knownWindowsAt(NOW_0930),
+    summary: summarizeChain({ node, pipelines: [dex, explorer], gaps: [ledger], sources: roles }),
+  };
+}
+
+function chainPayload(chain: ChainCatchUpMetrics, mutate?: (s: MetricsSnapshot) => void) {
+  return buildWarRoomPayload(
+    makeSnapshot((s) => {
+      s.config.rpcHost = WG_HOST;
+      s.chain = chain;
+      mutate?.(s);
+    }),
+  );
+}
+
+describe("chain state on the map", () => {
+  it("whitelists the chain block field by field — sentences, numbers, words, no extras", () => {
+    const p = chainPayload(chainFixture());
+    expect(p.chain).not.toBeNull();
+    const c = p.chain!;
+    expect(Object.keys(c).sort()).toEqual(
+      ["archiveSlots", "gaps", "node", "pipelines", "sources", "summary", "windows"].sort(),
+    );
+    expect(c.node).toMatchObject({ state: "catching-up", word: "re-executing", executedHead: 71_981_746 });
+    expect(c.node).not.toHaveProperty("tipRaw");
+    expect(c.pipelines.dex).toMatchObject({ state: "parked-above-node", word: "parked above node" });
+    expect(c.pipelines.dex.sentence).toContain("AHEAD of the node's executed head");
+    expect(c.pipelines.dex).not.toHaveProperty("parkedReason");
+    expect(c.gaps.dex).toMatchObject({ state: "draining", pendingBlocks: 8_444_395, blockedBlocks: 4_893_516 });
+    expect(c.sources).toEqual([
+      { role: "indexer", state: "primary", text: "indexer — node (primary)" },
+    ]);
+    expect(c.windows.map((w) => w.id)).toEqual(["host-snapshot", "pg-dump"]);
+    expect(c.summary.headline).toBe(chainFixture().summary.headline);
+  });
+
+  it("archive card: node words for status text and the two stat strings", () => {
+    const reexec = chainPayload(chainFixture());
+    expect(reexec.nodes.archive).toMatchObject({ status: "warn", statusText: "re-executing" });
+    expect(reexec.chain!.archiveSlots).toEqual({
+      executed: "executed 71,981,746",
+      tip: "tip 76,900,006 · 45.8 blk/s",
+    });
+    const frozen = chainPayload(chainFixture({ headUnchangedMs: 5 * 60_000 }));
+    expect(frozen.nodes.archive).toMatchObject({ status: "alert", statusText: "frozen" });
+    const following = chainPayload(
+      chainFixture({ sync: false, headTs: Math.floor(NOW_0930 / 1000) - 2, dexWatermark: 71_981_740 }),
+    );
+    expect(following.nodes.archive).toMatchObject({ status: "ok", statusText: "following" });
+    // A failover still outranks the node word.
+    const failedOver = chainPayload(chainFixture(), (s) => {
+      s.rpcFailover = { configured: true, fallbackActive: true, roles: [foRole("indexer", "fallback")] };
+    });
+    expect(failedOver.nodes.archive.statusText).toBe("failed over");
+  });
+
+  it("ingest roles say what the pipeline is doing instead of nominal", () => {
+    const H = 71_981_746;
+    const fresh = Math.floor(NOW_0930 / 1000) - 2;
+    const cases: Array<[string, ChainCatchUpMetrics, PipelineState, string, string]> = [
+      ["parked", chainFixture(), "parked-above-node", "warn", "parked above node"],
+      [
+        "live",
+        chainFixture({ sync: false, headTs: fresh, dexWatermark: H - 10 }),
+        "live",
+        "ok",
+        "live",
+      ],
+      ["waiting on node", chainFixture({ dexWatermark: H - 10 }), "waiting-on-node", "ok", "waiting on node"],
+      ["catching up in band", chainFixture({ dexWatermark: H - 2_000 }), "catching-up", "ok", "catching up"],
+      ["catching up past warn", chainFixture({ dexWatermark: H - 5_000 }), "catching-up", "warn", "catching up"],
+      [
+        "stalled",
+        chainFixture({ dexWatermark: H - 5_000, dexStalledMs: 4 * 60_000 }),
+        "stalled",
+        "alert",
+        "stalled",
+      ],
+    ];
+    for (const [name, chain, state, status, text] of cases) {
+      const p = chainPayload(chain);
+      expect(p.chain!.pipelines.dex.state, name).toBe(state);
+      expect(p.nodes.indexer.status, name).toBe(status);
+      expect(p.nodes.indexer.statusText, name).toBe(text);
+    }
+    // The explorer card follows its own pipeline.
+    expect(chainPayload(chainFixture()).nodes.explorer.statusText).toBe("parked above node");
+  });
+
+  it("a routed alert worse than the pipeline state leads the status text", () => {
+    const fresh = Math.floor(NOW_0930 / 1000) - 2;
+    const d = buildWarRoomData(
+      makeSnapshot((s) => {
+        s.config.rpcHost = WG_HOST;
+        s.chain = chainFixture({ sync: false, headTs: fresh, dexWatermark: 71_981_740 });
+        s.health.alerts = [{ level: "critical", component: "process", message: "event loop stalled" }];
+      }),
+    );
+    expect(nodeStatus(d, "indexer")).toBe("alert");
+    expect(ingestStatusText(d, "indexer", "alert")).toBe("critical · live");
+  });
+
+  it("snapshots without a chain block keep the legacy lag tints and words", () => {
+    const p = buildWarRoomPayload(makeSnapshot());
+    expect(p.chain).toBeNull();
+    expect(p.nodes.indexer.statusText).toBe("nominal");
+  });
+
+  it("flags whether indexer writes are the live tail or gap replay", () => {
+    const mode = (live: number | undefined, replay: number | undefined) =>
+      edgeActivity(
+        data((x) => {
+          x.indexer.blocksPerMin = (live ?? 0) + (replay ?? 0);
+          x.indexer.liveBlocksPerMin = live ?? null;
+          x.indexer.replayBlocksPerMin = replay ?? null;
+        }),
+      );
+    const ip = (flags: ReturnType<typeof edgeActivity>) => flags.find((e) => e.id === "indexer-postgres");
+    expect(ip(mode(600, 250))).toMatchObject({ active: true, mode: "live" });
+    expect(ip(mode(0, 250))).toMatchObject({ active: true, mode: "replay" });
+    expect(ip(mode(0, 0))).toMatchObject({ active: false, mode: null });
+    expect(ip(mode(undefined, undefined))?.mode).toBeNull();
+    // Only that edge carries a mode.
+    expect(mode(600, 0).filter((e) => "mode" in e).map((e) => e.id)).toEqual(["indexer-postgres"]);
+  });
+
+  it("NEVER forwards an endpoint URL through the chain block", () => {
+    const keyedUrl = "https://rpc.dwellir-example.com/sk-live-abc123def456xyz";
+    const chain = chainFixture({
+      failoverReason: `call: read ECONNRESET at ${keyedUrl}`,
+      probeError: `eth_blockNumber: connect ECONNREFUSED rpc.dwellir-example.com/sk-live-abc123def456xyz`,
+    });
+    // Hostile copy in every free-text field the block forwards.
+    chain.summary.headline = `headline via ${keyedUrl}`;
+    chain.gaps.dex.sentence = `${chain.gaps.dex.sentence} ${keyedUrl}`;
+    chain.sources.roles[0].text = `indexer — ${keyedUrl}`;
+    const p = buildWarRoomPayload(
+      makeSnapshot((s) => {
+        s.config.rpcHost = keyedUrl;
+        s.chain = chain;
+      }),
+    );
+    const json = JSON.stringify(p.chain);
+    expect(json).not.toContain("sk-live-abc123def456xyz");
+    expect(json).not.toContain("dwellir-example.com");
+    expect(p.chain!.pipelines.dex.sentence).toContain("[url]");
+    expect(p.chain!.node.probeError).toContain("[redacted]");
   });
 });
