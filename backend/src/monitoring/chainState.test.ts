@@ -4,8 +4,12 @@ import type { SyncStatus } from "../interfaces";
 import {
   CHAIN_SAMPLE_MAX,
   DEFAULT_CHAIN_BLOCKS_PER_SEC,
+  HEAD_RATE_MIN_SPAN_MS,
+  HEAD_SAMPLE_MAX_AGE_MS,
   NODE_HEAD_STALE_SEC,
   NODE_WORDS,
+  PARKED_COMMIT_GRACE_MS,
+  PIPELINE_TOLERANCE_POLLS,
   PIPELINE_WORDS,
   appendChainSample,
   deriveExplorerLedgerState,
@@ -20,7 +24,9 @@ import {
   fmtDuration,
   fmtSigned,
   fmtUtc,
+  latestHeadRate,
   pipelineCompat,
+  projectHead,
   replayHold,
   slopePerSec,
   summarizeChain,
@@ -572,6 +578,173 @@ describe("derivePipelineState — precedence table", () => {
         "No new DEX rows until the node executes past 70,005,000 — the node is not executing.",
     );
     expect(p.resumeEtaSec).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------- time alignment --- */
+
+describe("latestHeadRate / projectHead", () => {
+  const s = (at: number, head: number): ChainSample => ({ at, head, tip: null });
+
+  it("reads the newest probe interval, skips samples closer than the minimum span, and is never negative", () => {
+    expect(latestHeadRate([])).toBeNull();
+    expect(latestHeadRate([s(0, 1_000)])).toBeNull();
+    expect(latestHeadRate([s(0, 1_000), s(HEAD_RATE_MIN_SPAN_MS - 1, 1_100)])).toBeNull();
+    expect(latestHeadRate([s(0, 1_000), s(15_000, 1_150)])).toBe(10);
+    // The newest sample against the newest one at least the span older, not the oldest.
+    expect(latestHeadRate([s(0, 0), s(15_000, 1_000), s(30_000, 1_150), s(32_000, 1_170)])).toBe(10);
+    // A node that halted reads 0 one probe later, though its 10-minute slope is still ~10.
+    const halted = [s(0, 1_000), s(15_000, 1_150), s(30_000, 1_300), s(45_000, 1_300)];
+    expect(latestHeadRate(halted)).toBe(0);
+    expect(execRate(halted)).toBeGreaterThan(5);
+    expect(latestHeadRate([s(0, 1_000), s(15_000, 990)])).toBe(0);
+  });
+
+  it("projects to now at the rate given, and no further than the sample age cap", () => {
+    expect(projectHead(1_000, null, 10, 60_000)).toBe(1_000);
+    expect(projectHead(1_000, 0, 0, 60_000)).toBe(1_000);
+    expect(projectHead(1_000, 0, 10, 15_000)).toBe(1_150);
+    expect(projectHead(1_000, 0, 10, 10 * MIN)).toBe(1_000 + 10 * (HEAD_SAMPLE_MAX_AGE_MS / 1000));
+    expect(projectHead(1_000, 5_000, 10, 0)).toBe(1_000); // a read "from the future" never subtracts
+  });
+});
+
+describe("derivePipelineState — references projected to the build instant", () => {
+  // A following node sampled 14s ago at 1,000,000, advancing 10 blk/s: its head is ~1,000,140 now.
+  const now = F0930.nowMs;
+  const H0 = 1_000_000;
+  const node = followingNode(H0, now - 14_000);
+  const reads = { headAt: now - 14_000, tipAt: now - 14_000, headBlocksPerSec: 10 };
+  const POLL = 3_000;
+  const ALLOWANCE = Math.ceil((10 * POLL * PIPELINE_TOLERANCE_POLLS) / 1000); // 60
+  const aligned = (over: Partial<PipelineStateInput>) =>
+    derivePipelineState(pipelineInput({ nowMs: now, node, reads, pollIntervalMs: POLL, ...over }));
+
+  it("a tail c below the true head is live, with signed distances as of now", () => {
+    const p = aligned({ watermark: H0 + 140 - CONFIRMATIONS, lastCommitAt: now - 1_000 });
+    expect(p.state).toBe("live");
+    expect(p).toMatchObject({ sourceHead: H0 + 140, vsNode: CONFIRMATIONS, vsTip: CONFIRMATIONS, vsSource: CONFIRMATIONS });
+    // The same fresh watermark against the 14s-old sample, unprojected, reads parked.
+    const asRead = derivePipelineState(pipelineInput({ nowMs: now, node, watermark: H0 + 140 - CONFIRMATIONS }));
+    expect(asRead.state).toBe("parked-above-node");
+  });
+
+  const table: Array<[string, number, number | null, PipelineState]> = [
+    ["one poll behind (c + 30) is live", H0 + 140 - CONFIRMATIONS - 30, now - 1_000, "live"],
+    ["at the tolerance edge (c + 5 + two polls) is live", H0 + 140 - (CONFIRMATIONS + 5 + ALLOWANCE), now - 1_000, "live"],
+    ["one block past it is catching up", H0 + 140 - (CONFIRMATIONS + 6 + ALLOWANCE), now - 1_000, "catching-up"],
+    ["above the projected head by c + two polls is not parked", H0 + 140 + CONFIRMATIONS + ALLOWANCE, null, "live"],
+    ["one block more is parked", H0 + 140 + CONFIRMATIONS + ALLOWANCE + 1, null, "parked-above-node"],
+    ["far above but committed 10s ago is not parked", H0 + 140 + 5_000, now - 10_000, "live"],
+    ["far above with the last commit past the grace is parked", H0 + 140 + 5_000, now - PARKED_COMMIT_GRACE_MS - 1, "parked-above-node"],
+  ];
+  it.each(table)("%s", (_label, watermark, lastCommitAt, expected) => {
+    expect(aligned({ watermark, lastCommitAt }).state).toBe(expected);
+  });
+
+  it("a head that did not move over the latest interval is not projected (a node that just halted)", () => {
+    const p = aligned({ watermark: H0 - CONFIRMATIONS, reads: { ...reads, headBlocksPerSec: 0 } });
+    expect(p.sourceHead).toBe(H0);
+    expect(p.vsNode).toBe(CONFIRMATIONS);
+    // No source advance → no poll allowance: tolerance is c + 5 again.
+    expect(aligned({ watermark: H0 - CONFIRMATIONS - 6, reads: { ...reads, headBlocksPerSec: 0 } }).state).toBe(
+      "catching-up",
+    );
+  });
+
+  it("a stopped node is never projected, whatever rate is passed", () => {
+    const p = derivePipelineState(
+      pipelineInput({
+        nowMs: F0915.nowMs,
+        node: F0915.node,
+        watermark: F0915.head - CONFIRMATIONS,
+        reads: { headAt: F0915.nowMs - 14_000, tipAt: null, headBlocksPerSec: 10 },
+        pollIntervalMs: POLL,
+      }),
+    );
+    expect(p.sourceHead).toBe(F0915.head);
+    expect(p.state).toBe("waiting-on-node");
+  });
+});
+
+describe("derivePipelineState — a role on the fallback", () => {
+  const now = F0930.nowMs;
+  const POLL = 3_000;
+  const onFallback = (over: Partial<PipelineStateInput> & Pick<PipelineStateInput, "node">) =>
+    derivePipelineState(pipelineInput({ nowMs: now, sourceMode: "fallback", pollIntervalMs: POLL, ...over }));
+
+  it("this process's own fallback read is the source, projected at the chain rate from when it was read", () => {
+    const p = onFallback({
+      node: F0930.node,
+      watermark: 76_900_000 - CONFIRMATIONS,
+      fallbackHead: 76_900_000 - 50,
+      reads: { headAt: now, tipAt: now, headBlocksPerSec: 45.8, fallbackHeadAt: now - 5_000 },
+      lastCommitAt: now - 2_000,
+    });
+    expect(p).toMatchObject({ sourceKind: "fallback", sourceHead: 76_900_000, state: "live" });
+  });
+
+  it("a fallback head older than the sample cap gives way to a fresh tip", () => {
+    const p = onFallback({
+      node: F0930.node,
+      watermark: 76_900_006 - CONFIRMATIONS,
+      fallbackHead: 76_000_000,
+      reads: { headAt: now, tipAt: now, headBlocksPerSec: 45.8, fallbackHeadAt: now - HEAD_SAMPLE_MAX_AGE_MS - 1 },
+    });
+    expect(p.sourceHead).toBe(76_900_006);
+    expect(p.state).toBe("live");
+  });
+
+  it("the node unreachable and no fallback read: the stale tip never stands in — the source is unknown", () => {
+    const unreachable = deriveNodeState(
+      nodeInput({
+        nowMs: now,
+        sync: {
+          blockNum: 71_981_746,
+          consensusMaxMessageCount: 76_900_015,
+          executionSyncTarget: 76_900_006,
+          messageOfLastBlock: 71_981_746,
+        },
+        failingSince: now - 2 * MIN,
+        lastGood: { head: 71_981_746, at: now - 2 * MIN },
+        headTs: Date.parse("2026-09-25T05:35:39Z") / 1000,
+        headUnchangedMs: 2 * MIN,
+      }),
+    );
+    expect(unreachable.state).toBe("unreachable");
+    expect(unreachable.consensusTip).toBe(76_900_006);
+    const p = onFallback({
+      node: unreachable,
+      watermark: 76_900_100,
+      reads: { headAt: now - 2 * MIN, tipAt: now - 2 * MIN, headBlocksPerSec: 45.8 },
+    });
+    expect(p).toMatchObject({ state: "unknown", sourceHead: null, sourceKind: null, vsSource: null });
+  });
+
+  it("a tip older than the sample cap does not stand in either, even before the node reads unreachable", () => {
+    const p = onFallback({
+      node: F0930.node,
+      watermark: 76_900_006 - CONFIRMATIONS,
+      reads: { headAt: now, tipAt: now - HEAD_SAMPLE_MAX_AGE_MS - 1, headBlocksPerSec: 45.8 },
+    });
+    expect(p.state).toBe("unknown");
+  });
+
+  it("09-15 on the fallback (no tip at all): the fallback read makes a frozen DEX counter stalled, not unknown", () => {
+    expect(F0915.node.consensusTip).toBeNull();
+    const fb = 70_500_000;
+    const p = onFallback({
+      nowMs: F0915.nowMs,
+      node: F0915.node,
+      watermark: fb - 4_510,
+      fallbackHead: fb,
+      reads: { headAt: F0915.nowMs, tipAt: null, headBlocksPerSec: 0, fallbackHeadAt: F0915.nowMs },
+      commitStalledMs: 7 * MIN,
+    });
+    expect(p).toMatchObject({ state: "stalled", sourceKind: "fallback", vsSource: 4_510 });
+    expect(p.sentence).toBe(
+      "Stalled — 4,510 blocks are available from its source and nothing has been committed for 7m.",
+    );
   });
 });
 

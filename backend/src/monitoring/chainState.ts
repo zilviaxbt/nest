@@ -38,6 +38,31 @@ export const NODE_CATCHING_UP_BLOCKS = 1_000;
 export const DEFAULT_CHAIN_BLOCKS_PER_SEC = 10;
 /** Slack above the confirmations depth before a pipeline counts as behind its source. */
 export const PIPELINE_TOLERANCE_EXTRA_BLOCKS = 5;
+/**
+ * A tail that commits once per poll sits up to one poll of source blocks
+ * below c at the instant W is read, plus the poll's own fetch and commit
+ * time; the tolerance on both sides of the source adds this many polls of
+ * source advance.
+ */
+export const PIPELINE_TOLERANCE_POLLS = 2;
+/**
+ * H and T are probe samples (one per NODE_SYNC_TTL_MS) and the fallback head
+ * a 5s-cached read, while W is read fresh every build, so each head is
+ * projected to the build instant at its measured rate. Past this age a
+ * sample is projected no further, and a tip or fallback head that old is
+ * stale: it never stands in as a role's source head.
+ */
+export const HEAD_SAMPLE_MAX_AGE_MS = NODE_UNREACHABLE_MS;
+/** The latest-interval head rate needs two samples at least this far apart. */
+export const HEAD_RATE_MIN_SPAN_MS = 10_000;
+/**
+ * A tail commits only up to (its source head − c), so one that committed
+ * this recently is reading a head at or above W + c and cannot be parked,
+ * whatever the projected head says (the projection is a guess until the
+ * node's rate is measured, and a breaker can recover onto a lagging node
+ * mid-poll). The parked verdict waits this long after the last live commit.
+ */
+export const PARKED_COMMIT_GRACE_MS = 30_000;
 /** A replay chunk this recent means the ledger is draining. */
 export const GAP_DRAINING_WINDOW_MS = 5 * 60_000;
 /** No replay chunk for this long, with nothing holding it, means the replayer is not running. */
@@ -176,6 +201,29 @@ export function tipRate(ring: readonly ChainSample[]): number | null {
   const pts: Array<readonly [number, number]> = [];
   for (const s of ring) if (s.tip !== null) pts.push([s.at, s.tip]);
   return slopePerSec(pts);
+}
+
+/**
+ * H's advance over the latest probe interval (blk/s, never negative): the
+ * newest sample against the newest one at least HEAD_RATE_MIN_SPAN_MS older.
+ * Unlike the 10-minute slope it reads 0 one probe after the node halts, so a
+ * projection never credits a stopped node with blocks it did not execute.
+ */
+export function latestHeadRate(ring: readonly ChainSample[]): number | null {
+  const last = ring[ring.length - 1];
+  if (!last) return null;
+  for (let k = ring.length - 2; k >= 0; k--) {
+    const span = last.at - ring[k].at;
+    if (span >= HEAD_RATE_MIN_SPAN_MS) return Math.max(0, (last.head - ring[k].head) / (span / 1000));
+  }
+  return null;
+}
+
+/** `value` read at `readAt`, advanced at `perSec` to `nowMs` (at most HEAD_SAMPLE_MAX_AGE_MS of advance). */
+export function projectHead(value: number, readAt: number | null, perSec: number, nowMs: number): number {
+  if (readAt === null || !(perSec > 0)) return value;
+  const ageMs = Math.min(Math.max(0, nowMs - readAt), HEAD_SAMPLE_MAX_AGE_MS);
+  return Math.round(value + (perSec * ageMs) / 1000);
 }
 
 /**
@@ -342,12 +390,38 @@ export interface PipelineStateInput {
   watermark: number | null;
   node: Pick<
     NodeSyncMetrics,
-    "state" | "executedHead" | "consensusTip" | "headAgeSec" | "execBlocksPerSec" | "chainBlocksPerSec"
+    | "state"
+    | "executedHead"
+    | "consensusTip"
+    | "tipKnown"
+    | "headAgeSec"
+    | "execBlocksPerSec"
+    | "chainBlocksPerSec"
   >;
   /** This role's breaker mode; null (no record) reads as primary. */
   sourceMode: "primary" | "fallback" | null;
-  /** The fallback's own head when the failover record carries it; T stands in otherwise. */
+  /**
+   * The fallback's own head, when this process reads it (its own breaker is
+   * on the fallback) or the failover record carries it. Absent or stale, a
+   * fresh T stands in; with neither the source head is unknown.
+   */
   fallbackHead?: number | null;
+  /**
+   * When each head reference was read, so it can be projected to `nowMs`
+   * (see HEAD_SAMPLE_MAX_AGE_MS). Omitted, every head is taken as read now.
+   */
+  reads?: {
+    /** When H was last answered (unix ms). */
+    headAt: number | null;
+    /** When T was last derived from an answer (unix ms). */
+    tipAt: number | null;
+    /** latestHeadRate over the probe ring; null while unmeasured. */
+    headBlocksPerSec: number | null;
+    /** When `fallbackHead` was read (unix ms). */
+    fallbackHeadAt?: number | null;
+  };
+  /** The tail's poll interval (ms); 0 / omitted adds no poll allowance to the tolerance. */
+  pollIntervalMs?: number;
   confirmations: number;
   /** Explorer only: false when the ingestion engine is switched off. */
   coreIndexerEnabled?: boolean;
@@ -368,18 +442,43 @@ export interface PipelineStateInput {
  * available is never excused by a lagging node). Waiting-on-node is arithmetic
  * on the source: T − S beyond tolerance, or — when the source is the node — a
  * stale head, which proves newer blocks exist even when no tip is known.
+ *
+ * W is read fresh on every build while H, T and the fallback head are
+ * samples (see HEAD_SAMPLE_MAX_AGE_MS), so each head is projected to `nowMs`
+ * first — H at its latest-interval rate while the node is following or
+ * catching up, T and the fallback head at the chain rate — and the tolerance
+ * on both sides of the source adds PIPELINE_TOLERANCE_POLLS polls of source
+ * advance. sourceHead, vsNode, vsTip and vsSource are all as of `nowMs`.
+ * Parked also needs no live commit within PARKED_COMMIT_GRACE_MS.
  */
 export function derivePipelineState(i: PipelineStateInput): PipelineSyncMetrics {
   const now = i.nowMs;
   const role = i.id === "dex" ? "indexer" : "explorer";
   const kindWord = i.id === "dex" ? "DEX" : "explorer";
-  const H = i.node.executedHead;
-  const T = i.node.consensusTip;
+  const reads = i.reads ?? null;
+  const chainRate = i.node.chainBlocksPerSec ?? DEFAULT_CHAIN_BLOCKS_PER_SEC;
+  const moving = i.node.state === "following" || i.node.state === "catching-up";
+  const headRate = moving ? (reads?.headBlocksPerSec ?? i.node.execBlocksPerSec ?? chainRate) : 0;
+  const H0 = i.node.executedHead;
+  const H = H0 !== null ? projectHead(H0, reads?.headAt ?? null, headRate, now) : null;
+  // With no progress object T is H itself (tipKnown false) and moves with it.
+  const tipAt = reads?.tipAt ?? null;
+  const T0 = i.node.consensusTip;
+  const T = T0 !== null ? projectHead(T0, tipAt, i.node.tipKnown ? chainRate : headRate, now) : null;
+  const tipFresh =
+    T !== null && i.node.state !== "unreachable" && (tipAt === null || now - tipAt <= HEAD_SAMPLE_MAX_AGE_MS);
+  const fbAt = reads?.fallbackHeadAt ?? null;
+  const fb = i.fallbackHead ?? null;
+  const fbFresh = fb !== null && (fbAt === null || now - fbAt <= HEAD_SAMPLE_MAX_AGE_MS);
   const onFallback = i.sourceMode === "fallback";
-  const S = onFallback ? (i.fallbackHead ?? T) : H;
+  const S = !onFallback ? H : fbFresh ? projectHead(fb, fbAt, chainRate, now) : tipFresh ? T : null;
   const sourceKind: PipelineSyncMetrics["sourceKind"] = S === null ? null : onFallback ? "fallback" : "node";
   const W = i.watermark;
-  const tol = i.confirmations + PIPELINE_TOLERANCE_EXTRA_BLOCKS;
+  const sourceRate = onFallback ? chainRate : headRate;
+  const pollAllowance = Math.ceil(
+    (sourceRate * Math.max(0, i.pollIntervalMs ?? 0) * PIPELINE_TOLERANCE_POLLS) / 1000,
+  );
+  const tol = i.confirmations + PIPELINE_TOLERANCE_EXTRA_BLOCKS + pollAllowance;
   const vsNode = W !== null && H !== null ? H - W : null;
   const vsTip = W !== null && T !== null ? T - W : null;
   const vsSource = W !== null && S !== null ? Math.max(0, S - W) : null;
@@ -423,7 +522,8 @@ export function derivePipelineState(i: PipelineStateInput): PipelineSyncMetrics 
   const behindSource = S - W;
   const sourceName = sourceKind === "fallback" ? "the fallback" : "the node";
 
-  if (W > S + i.confirmations) {
+  const committedRecently = i.lastCommitAt !== null && now - i.lastCommitAt <= PARKED_COMMIT_GRACE_MS;
+  if (W > S + i.confirmations + pollAllowance && !committedRecently) {
     const ahead = W - S;
     const exec = i.node.execBlocksPerSec;
     const resumeEta = sourceKind === "node" && H !== null && exec !== null && exec > 0 ? (W - H) / exec : null;

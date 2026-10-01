@@ -17,13 +17,31 @@ happened in September unrepresentable — the node itself behind the chain
 | **H** | the node's EXECUTED head | `eth_syncing.blockNum` while syncing, else `eth_blockNumber` — always on the PRIMARY `HttpChainClient`, never the failover wrapper |
 | **T** | the consensus tip | `executionSyncTarget − (messageOfLastBlock − blockNum)` while syncing; H when the node reports synced AND its head is fresh; unknown when it reports synced with a stale head (the 09-15 node said `false` for five days) |
 | **W** | a pipeline's watermark | dex_meta `lastProcessedBlock` (DEX), explorer meta `explorerLastBlock` (explorer) |
-| **S** | the head the role's own source can serve | H when its breaker is primary; T when it is on the fallback (PR-2 carries the fallback's real head) |
+| **S** | the head the role's own source can serve | H when its breaker is primary. On the fallback: this process's own wrapper head while THIS process's breaker is also on the fallback (one fallback endpoint fleet-wide); else T if it is fresh; else unknown — a stale or unknown T never stands in (PR-2 carries every role's fallback head in its record) |
 | headAge | now − timestamp(H) | the node's own block timestamp |
 
 Signed exports: `vsNode = H − W` (negative = watermark ahead of the node),
 `vsTip = T − W`; `vsSource = max(0, S − W)` is what the legacy `blocksBehind`
 now means ("behind the head this role's source can serve"), and `synced` is
-true only when the pipeline is `live`. Tolerance = confirmations (40) + 5.
+true only when the pipeline is `live`.
+
+**Time alignment.** H and T are probe samples up to 15 s old and the fallback
+head a 5 s-cached read, while W is read fresh on every build; at ~10 blk/s a
+raw comparison read a healthy tail as parked or catching up every probe cycle.
+So before any pipeline comparison each head is projected to the build instant:
+H at its rate over the latest probe interval while the node is following or
+re-executing (a head that did not move between the last two probes, or a
+frozen / unreachable node, is not projected), T at the chain rate (with no
+progress object T is H and moves with it), the fallback head at the chain
+rate; no sample is projected more than 60 s, and a tip or fallback head older
+than that is stale. S, `vsNode`, `vsTip` and `vsSource` are all as of the
+build instant. **Tolerance** = confirmations (40) + 5 + two poll intervals of
+source advance (`indexer.pollIntervalMs`; 60 blocks at 10 blk/s and 3 s polls):
+a tail that commits once per poll sits up to one poll of blocks below c when
+it is read, plus the poll's own fetch and commit time. Until the node's rate is
+measured (two probes, the first ~15 s after a boot) the chain rate stands in,
+so a node re-executing faster than the chain can read `catching-up` for that
+window.
 
 The probe costs one localhost `eth_syncing` per 15 s, plus `eth_blockNumber`
 when the node reports no progress object and the head block's timestamp only
@@ -54,7 +72,7 @@ does not beat the chain rate.
 |---|---|---|
 | unknown | `unknown` | W or S not available |
 | off | `off` | explorer only: the ingestion engine is switched off |
-| parked above node | `parked-above-node` | W > S + confirmations — nothing newer exists to ingest until the source passes W |
+| parked above node | `parked-above-node` | W > S + confirmations + two polls of source advance AND no live commit in the last 30 s — nothing newer exists to ingest until the source passes W. A tail commits only up to its source head − c, so one that committed in the last 30 s is reading a head at or above W + c, whatever the projection says |
 | stalled | `stalled` | S − W > 500 AND the LIVE commit counter frozen ≥ 3 min |
 | catching up | `catching-up` | S − W > tolerance and committing |
 | waiting on node | `waiting-on-node` | at its source, but the source is behind the tip (or the node's head is stale) |

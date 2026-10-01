@@ -1902,7 +1902,9 @@ export const DASHBOARD_HTML = `<!doctype html>
       : (dexPipe && dexPipe.state === 'parked-above-node' ? dexPipe.resumeEtaSec : ix.syncEtaSec);
     var eta = syncEta ? fmtEta(syncEta) : '';
     var syncChain = chainOf(m);
-    var syncNodeHead = syncChain && syncChain.node.executedHead != null ? syncChain.node.executedHead : ix.chainHead;
+    // vsNode is as of the build instant (the probe sample projected), so the head printed beside it is too.
+    var syncNodeHead = dexPipe && dexPipe.watermark != null && dexPipe.vsNode != null ? dexPipe.watermark + dexPipe.vsNode
+      : (syncChain && syncChain.node.executedHead != null ? syncChain.node.executedHead : ix.chainHead);
     var syncNums = 'node ' + fmtNum(syncNodeHead) +
       ' · processed ' + fmtNum(ix.lastProcessedBlock) +
       ' · vs node ' + fmtSignedNum(ix.vsNode) + ' · vs tip ' + fmtSignedNum(ix.vsTip);

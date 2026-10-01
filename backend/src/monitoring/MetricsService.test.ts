@@ -280,6 +280,209 @@ describe("MetricsService chain state", () => {
   });
 });
 
+/*
+ * Time alignment: H is a probe sample (one per NODE_SYNC_TTL_MS) and the
+ * fallback head a 5s-cached read, while W is read fresh every build. These
+ * drive the real builder at the open dashboard's 3s cadence with heads that
+ * MOVE — every fixture above holds the node head constant.
+ */
+describe("MetricsService chain state — moving heads", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const BASE = 72_000_000;
+  const C = 40;
+
+  it("a healthy fleet on a following node reads live on every build — never parked, never catching up", async () => {
+    const headAt = (t: number) => BASE + Math.floor((10 * (t - T0)) / 1000); // 10 blk/s
+    const h = makeHarness({ dexWatermark: headAt(T0) - C, explorerWatermark: headAt(T0) - C });
+    h.node.sync = false;
+    let flushed = 26_288_365;
+    const seen: string[] = [];
+    let parkedOrLag = 0;
+    let synced = 0;
+    let builds = 0;
+    for (let t = T0; t <= T0 + 90_000; t += 1_000) {
+      vi.setSystemTime(t);
+      h.node.blockNumber = headAt(t);
+      h.node.ts = Math.floor(t / 1000) - 1;
+      // The DEX tail commits once per 3s poll; the explorer tail commits 1s behind the head.
+      const lastPoll = T0 + Math.floor((t - T0) / 3_000) * 3_000;
+      h.dexMeta.set("lastProcessedBlock", String(headAt(lastPoll) - C));
+      h.exMeta.set("explorerLastBlock", String(headAt(t - 1_000) - C));
+      flushed += 10;
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: flushed, updatedAt: t }));
+      if ((t - T0) % 3_000 !== 0) continue;
+      h.metrics.recordBlocksProcessed(30, "live");
+      h.exMeta.set("rpc:failover:indexer", failoverRecord("primary", T0 - 60_000));
+      h.exMeta.set("rpc:failover:explorer", failoverRecord("primary", T0 - 60_000));
+      const s = await h.seam.buildSnapshot();
+      builds++;
+      const dex = s.chain!.pipelines.dex;
+      const ex = s.chain!.pipelines.explorer!;
+      seen.push(`${dex.state}/${ex.state}`);
+      parkedOrLag += alertsOf(s, "parked").length + alertsOf(s, "behind head").length;
+      if (s.indexer.synced === true && s.explorer.synced === true) synced++;
+      // The signed distances are as of the build instant: a healthy tail sits c..c+one poll below the node.
+      expect(dex.vsNode!).toBeGreaterThanOrEqual(C);
+      expect(dex.vsNode!).toBeLessThanOrEqual(C + 30);
+      expect(ex.vsNode!).toBeGreaterThanOrEqual(C);
+    }
+    expect(new Set(seen)).toEqual(new Set(["live/live"]));
+    expect(parkedOrLag).toBe(0);
+    expect(synced).toBe(builds);
+  });
+
+  it("tails at a re-executing node's head read waiting-on-node on every build — the allowance follows the node's rate", async () => {
+    const headAt = (t: number) => BASE + Math.floor((45 * (t - T0)) / 1000); // 45 blk/s re-execution
+    const sync = (t: number) => ({
+      blockNum: headAt(t),
+      consensusMaxMessageCount: 76_900_015 + Math.floor((10 * (t - T0)) / 1000),
+      executionSyncTarget: 76_900_006 + Math.floor((10 * (t - T0)) / 1000),
+      messageOfLastBlock: headAt(t),
+    });
+    const h = makeHarness({ dexWatermark: headAt(T0) - C, explorerWatermark: headAt(T0) - C });
+    const seen: string[] = [];
+    for (let t = T0; t <= T0 + 90_000; t += 3_000) {
+      vi.setSystemTime(t);
+      h.node.sync = sync(t);
+      h.node.ts = Math.floor(t / 1000) - 5 * 86_400; // re-executing five-day-old blocks
+      h.dexMeta.set("lastProcessedBlock", String(headAt(t - 3_000) - C));
+      h.exMeta.set("explorerLastBlock", String(headAt(t - 1_000) - C));
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: t, updatedAt: t }));
+      h.metrics.recordBlocksProcessed(135, "live");
+      h.exMeta.set("rpc:failover:indexer", failoverRecord("primary", T0 - 60_000));
+      h.exMeta.set("rpc:failover:explorer", failoverRecord("primary", T0 - 60_000));
+      const s = await h.seam.buildSnapshot();
+      expect(alertsOf(s, "parked")).toEqual([]);
+      // The node's own rate needs two probes; until then the allowance assumes the chain rate.
+      if (t >= T0 + NODE_SYNC_TTL_MS) {
+        seen.push(`${s.chain!.pipelines.dex.state}/${s.chain!.pipelines.explorer!.state}`);
+      }
+    }
+    expect(new Set(seen)).toEqual(new Set(["waiting-on-node/waiting-on-node"]));
+  });
+
+  it("node down, both roles on the fallback: judged against this process's fallback head; a wedged DEX tail pages", async () => {
+    const fbHeadAt = (t: number) => BASE + Math.floor((10 * (t - T0)) / 1000);
+    const h = makeHarness({ dexWatermark: fbHeadAt(T0) - C, explorerWatermark: fbHeadAt(T0) - C });
+    h.node.sync = false;
+    h.node.blockNumber = fbHeadAt(T0);
+    h.node.ts = Math.floor(T0 / 1000) - 1;
+    await h.seam.buildSnapshot();
+
+    // The Nitro container goes down: eth_syncing resolves null and eth_blockNumber throws
+    // (HttpChainClient's shapes). Both breakers trip; this indexer process reads the fallback.
+    h.node.sync = null;
+    h.node.blockNumber = "throw";
+    const wedgeAt = T0 + 300_000;
+    const states: Record<string, Set<string>> = { before: new Set(), after: new Set() };
+    let parked = 0;
+    let stoppedCrit = 0;
+    let lastDex = h.dexMeta.get("lastProcessedBlock")!;
+    for (let t = T0 + 3_000; t <= T0 + 900_000; t += 3_000) {
+      vi.setSystemTime(t);
+      h.wrapperHead.blockNumber = fbHeadAt(t);
+      h.wrapperHead.ts = Math.floor(t / 1000) - 1;
+      if ((t - T0) % 15_000 === 0 || t === T0 + 3_000) {
+        h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 + 1_000));
+        h.exMeta.set("rpc:failover:explorer", failoverRecord("fallback", T0 + 1_000));
+      }
+      if (t < wedgeAt) {
+        lastDex = String(fbHeadAt(t - 3_000) - C);
+        h.metrics.recordBlocksProcessed(30, "live");
+      }
+      h.dexMeta.set("lastProcessedBlock", lastDex);
+      h.exMeta.set("explorerLastBlock", String(fbHeadAt(t - 1_000) - C));
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: t, updatedAt: t }));
+      const s = await h.seam.buildSnapshot();
+      const dex = s.chain!.pipelines.dex;
+      if (t > T0 + 20_000 && t < wedgeAt) states.before.add(dex.state);
+      if (t > wedgeAt + 240_000) states.after.add(dex.state);
+      parked += alertsOf(s, "parked").length;
+      if (t > T0 + 20_000) {
+        expect(dex.sourceKind).toBe("fallback");
+        expect(s.chain!.pipelines.explorer!.state).toBe("live");
+      }
+      stoppedCrit += alertsOf(s, "DEX ingestion stopped").filter((a) => a.level === "critical").length;
+    }
+    expect(s0(states.before)).toEqual(["live"]);
+    expect(s0(states.after)).toEqual(["stalled"]);
+    expect(parked).toBe(0);
+    expect(stoppedCrit).toBeGreaterThan(0);
+    const last = await h.seam.buildSnapshot();
+    expect(alertsOf(last, "DEX ingestion stopped")[0].message).toMatch(/[\d,]+ blocks behind its source/);
+    expect(last.indexer.blocksBehind!).toBeGreaterThan(5_000);
+  });
+
+  it("09-15 shape on the fallback (eth_syncing false, head five days old): a frozen DEX tail still pages", async () => {
+    const frozenHead = 71_000_000;
+    const fbHeadAt = (t: number) => BASE + Math.floor((10 * (t - T0)) / 1000);
+    const dexWm = fbHeadAt(T0) - 4_510;
+    const h = makeHarness({ dexWatermark: dexWm, explorerWatermark: fbHeadAt(T0) - C });
+    h.node.sync = false;
+    h.node.blockNumber = frozenHead;
+    h.node.ts = Math.floor(T0 / 1000) - 5 * 86_400;
+    let crit = 0;
+    let unknown = 0;
+    for (let t = T0; t <= T0 + 450_000; t += 3_000) {
+      vi.setSystemTime(t);
+      h.wrapperHead.blockNumber = fbHeadAt(t);
+      h.wrapperHead.ts = Math.floor(t / 1000) - 1;
+      if ((t - T0) % 15_000 === 0) {
+        h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 60_000));
+        h.exMeta.set("rpc:failover:explorer", failoverRecord("fallback", T0 - 60_000));
+      }
+      h.exMeta.set("explorerLastBlock", String(fbHeadAt(t - 1_000) - C));
+      h.exMeta.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: t, updatedAt: t }));
+      const s = await h.seam.buildSnapshot();
+      if (s.chain!.pipelines.dex.state === "unknown") unknown++;
+      crit += alertsOf(s, "DEX ingestion stopped").filter((a) => a.level === "critical").length;
+    }
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.node.state).toBe("frozen");
+    expect(s.chain!.node.consensusTip).toBeNull();
+    expect(unknown).toBe(0);
+    expect(s.chain!.pipelines.dex).toMatchObject({ state: "stalled", sourceKind: "fallback" });
+    expect(s.chain!.pipelines.explorer).toMatchObject({ state: "live", sourceKind: "fallback" });
+    expect(crit).toBeGreaterThan(0);
+  });
+
+  it("a role on the fallback that this process does not read through reads unknown once the tip is stale — never the stale tip", async () => {
+    // This explorer-role process stays on the primary; the indexer role tripped to the fallback.
+    const h = makeHarness({ role: "explorer", dexWatermark: 72_000_000, explorerWatermark: 71_999_960 });
+    h.node.sync = false;
+    h.node.blockNumber = 72_000_000;
+    h.node.ts = Math.floor(T0 / 1000) - 1;
+    h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 60_000));
+    const fresh = await h.seam.buildSnapshot();
+    // A fresh tip (T := H, eth_syncing false) stands in for the indexer's fallback head.
+    expect(fresh.chain!.pipelines.dex).toMatchObject({ sourceKind: "fallback", state: "live" });
+
+    h.node.blockNumber = "throw";
+    h.node.sync = null;
+    for (let t = T0 + 15_000; t <= T0 + 120_000; t += 15_000) {
+      vi.setSystemTime(t);
+      h.exMeta.set("rpc:failover:indexer", failoverRecord("fallback", T0 - 60_000));
+      h.exMeta.set("rpc:failover:explorer", failoverRecord("primary", T0 - 60_000));
+      await h.seam.buildSnapshot();
+    }
+    const stale = await h.seam.buildSnapshot();
+    expect(stale.chain!.node.state).toBe("unreachable");
+    expect(stale.chain!.pipelines.dex).toMatchObject({ state: "unknown", sourceHead: null });
+    expect(alertsOf(stale, "DEX tail parked")).toEqual([]);
+  });
+});
+
+function s0(set: Set<string>): string[] {
+  return [...set].sort();
+}
+
 function replayStatus(over: {
   startedAt: number;
   lastChunkAt: number | null;

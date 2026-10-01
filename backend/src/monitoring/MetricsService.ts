@@ -46,6 +46,7 @@ import {
   fmtBlocks,
   fmtDuration,
   fmtPerSec,
+  latestHeadRate,
   NODE_HEAD_STALE_SEC,
   PIPELINE_WORDS,
   pipelineCompat,
@@ -216,6 +217,11 @@ interface NodeReading {
   /** Since when no call has answered; null once any call answers. */
   failingSince: number | null;
   lastGood: { head: number; at: number } | null;
+  /**
+   * When the tip in `sync` (or T := H with no progress object) was last
+   * derived from an answer. A re-based or unanswered probe keeps the older time.
+   */
+  tipAt: number | null;
   /** Block timestamp (unix s) of `headTsBlock`. */
   headTs: number | null;
   headTsBlock: number | null;
@@ -280,6 +286,7 @@ export class MetricsService {
     sampledAt: null,
     failingSince: null,
     lastGood: null,
+    tipAt: null,
     headTs: null,
     headTsBlock: null,
     probeError: null,
@@ -2283,12 +2290,14 @@ export class MetricsService {
       const prev = this.nodeReading;
       const answered = rawSync !== null || blockNumber !== null;
       let sync = rawSync;
+      let tipFromThisProbe = answered;
       if (!answered) {
         // Nothing answered: the last picture stands until the unreachable clock says otherwise.
         sync = prev.sync;
         blockNumber = prev.blockNumber;
       } else if (sync === null && syncFailed && prev.sync) {
         // eth_syncing itself failed: keep the last known tip, re-based on the fresh head.
+        tipFromThisProbe = false;
         const offset = prev.sync.messageOfLastBlock - prev.sync.blockNum;
         sync =
           blockNumber !== null
@@ -2314,6 +2323,7 @@ export class MetricsService {
         sampledAt: at,
         failingSince: answered ? null : (prev.failingSince ?? startedAt),
         lastGood: head !== null ? { head, at } : prev.lastGood,
+        tipAt: tipFromThisProbe ? at : prev.tipAt,
         headTs,
         headTsBlock,
         probeError: errors.length > 0 ? this.scrub(errors.join("; "), 300) : null,
@@ -2377,6 +2387,22 @@ export class MetricsService {
       i.rpcFailover.roles.find((x) => x.role === role) ??
       i.rpcFailover.roles.find((x) => x.role === "all") ??
       null;
+    // While THIS process's own breaker is on the fallback, its wrapper head is
+    // the fallback's real head; it stands in for every role on the fallback
+    // (one fallback endpoint is configured fleet-wide). On the primary it is
+    // the node's head, never a fallback's, so it is not passed.
+    const own = i.rpcFailover.roles.find((x) => x.role === this.config.role && !x.stale) ?? null;
+    const ownFallback = own?.mode === "fallback" && this.cachedHead !== null;
+    const sourceReads = {
+      fallbackHead: ownFallback ? this.cachedHead : null,
+      reads: {
+        headAt: r.lastGood?.at ?? null,
+        tipAt: r.tipAt,
+        headBlocksPerSec: latestHeadRate(this.chainSamples),
+        fallbackHeadAt: ownFallback ? this.cachedHeadAt : null,
+      },
+      pollIntervalMs: this.config.indexer.pollIntervalMs,
+    };
 
     const dexRec = record("indexer");
     const dexStall = this.dexIngestStall.observeMovement(i.ingestion.liveBlocksPerMin > 0, now);
@@ -2387,6 +2413,7 @@ export class MetricsService {
         watermark: i.dexWatermark,
         node,
         sourceMode: dexRec && !dexRec.stale ? dexRec.mode : null,
+        ...sourceReads,
         confirmations,
         commitStalledMs: dexStall,
         committedBlocksPerMin: i.ingestion.liveBlocksPerMin,
@@ -2411,6 +2438,7 @@ export class MetricsService {
           watermark: i.explorer.indexedBlock,
           node,
           sourceMode: exRec && !exRec.stale ? exRec.mode : null,
+          ...sourceReads,
           confirmations,
           coreIndexerEnabled: i.explorer.coreIndexerEnabled,
           commitStalledMs: exStall,

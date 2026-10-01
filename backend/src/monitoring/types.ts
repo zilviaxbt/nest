@@ -480,7 +480,12 @@ export interface PipelineSyncMetrics {
   numbers: string | null;
   /** W — the pipeline's live watermark. */
   watermark: number | null;
-  /** S — the head of the endpoint this role reads (node, or the fallback). */
+  /**
+   * S — the head of the endpoint this role reads (node, or the fallback).
+   * S, vsNode, vsTip and vsSource are as of the snapshot instant: H and T are
+   * the node probe's sample projected at their measured rates, so they can
+   * differ from `node.executedHead` / `node.consensusTip` by one probe interval.
+   */
   sourceHead: number | null;
   sourceKind: "node" | "fallback" | null;
   /** Signed H − W: negative means the watermark is AHEAD of the node's executed head. */

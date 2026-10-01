@@ -55,6 +55,8 @@ export interface Harness {
   svc: MetricsService;
   seam: Seam;
   node: NodeFake;
+  /** What the failover wrapper's eth_blockNumber / block timestamp answer; null mirrors the node. */
+  wrapperHead: { blockNumber: Answer<number> | null; ts: number | null };
   nodeSync: ReturnType<typeof vi.fn>;
   wrapperSync: ReturnType<typeof vi.fn>;
   gapSummary: ReturnType<typeof vi.fn>;
@@ -78,7 +80,9 @@ export function failoverRecord(mode: "primary" | "fallback", since: number, extr
   });
 }
 
-export function makeHarness(opts: { dexWatermark?: number; explorerWatermark?: number } = {}): Harness {
+export function makeHarness(
+  opts: { dexWatermark?: number; explorerWatermark?: number; role?: AppConfig["role"] } = {},
+): Harness {
   const node: NodeFake = { sync: SYNC_0930, blockNumber: NODE_HEAD, ts: NODE_HEAD_TS };
   const nodeSync = vi.fn(() => answer(node.sync, "eth_syncing"));
   const nodeProbe = {
@@ -89,9 +93,10 @@ export function makeHarness(opts: { dexWatermark?: number; explorerWatermark?: n
   // The failover wrapper: it must never be asked for eth_syncing (in fallback
   // mode it would describe the hosted provider as if it were the node).
   const wrapperSync = vi.fn(() => Promise.resolve(false));
+  const wrapperHead: Harness["wrapperHead"] = { blockNumber: null, ts: null };
   const wrapper = {
-    getBlockNumber: vi.fn(() => answer(node.blockNumber, "eth_blockNumber")),
-    getBlockTimestamp: vi.fn(() => Promise.resolve(node.ts)),
+    getBlockNumber: vi.fn(() => answer(wrapperHead.blockNumber ?? node.blockNumber, "eth_blockNumber")),
+    getBlockTimestamp: vi.fn(() => Promise.resolve(wrapperHead.ts ?? node.ts)),
     getSyncStatus: wrapperSync,
   } as unknown as IChainClient;
 
@@ -146,6 +151,7 @@ export function makeHarness(opts: { dexWatermark?: number; explorerWatermark?: n
     },
   };
   const config = {
+    role: opts.role ?? "indexer",
     chainId: 4663,
     rpcUrl: "http://127.0.0.1:8547",
     rpcFallback: { url: KEYED_FALLBACK },
@@ -233,6 +239,7 @@ export function makeHarness(opts: { dexWatermark?: number; explorerWatermark?: n
     svc,
     seam: svc as unknown as Seam,
     node,
+    wrapperHead,
     nodeSync,
     wrapperSync,
     gapSummary,
