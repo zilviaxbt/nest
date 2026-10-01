@@ -13,6 +13,7 @@ import type {
   AlertOutboxKind,
 } from "../types";
 import {
+  AGE_GATE_DROP_REASON,
   AlertOutboxWorker,
   DIGEST_AFTER,
   RATE_LIMIT_BACKOFF_BASE_MS,
@@ -267,6 +268,7 @@ function contactRow(owner: string, channel: AlertExternalChannel, over: Partial<
 
 function rig(opts: {
   dryRun?: boolean;
+  maxAgeSec?: number;
   perHour?: number;
   suspendAfter?: number;
   discordPerMin?: number;
@@ -289,6 +291,7 @@ function rig(opts: {
     liveTailBehind: gate,
     config: {
       externalDryRun: opts.dryRun ?? false,
+      externalMaxAgeSec: opts.maxAgeSec ?? 600,
       externalPerOwnerPerHour: opts.perHour ?? 60,
       externalSuspendAfterFails: opts.suspendAfter ?? 24,
       discordGlobalPerMin: opts.discordPerMin ?? 300,
@@ -884,6 +887,90 @@ describe("the DEX live-lag gate", () => {
     r.tgFetch.respond(tgOk);
     await r.worker.tick();
     expect(r.row(id).status).toBe("sent");
+  });
+});
+
+describe("the age gate at send", () => {
+  it("a fire held behind the DEX gate for 2 h is dropped when the gate opens — never sent late", async () => {
+    let behind = true;
+    const r = rig({ liveTailBehind: async () => behind });
+    r.linkTelegram();
+    const id = r.queueFire();
+    for (let i = 0; i < 5; i += 1) {
+      await r.worker.tick();
+      r.advance(1_000);
+    }
+    expect(r.row(id)).toMatchObject({ status: "queued", attempts: 0 });
+    r.advance(2 * 3_600_000);
+    behind = false;
+    await r.worker.tick();
+    expect(r.row(id)).toMatchObject({ status: "dropped", lastError: AGE_GATE_DROP_REASON });
+    expect(r.tgFetch.calls).toHaveLength(0);
+    expect(r.worker.stats()).toMatchObject({ sent: 0, dropped: 1, ageGated: 1 });
+    // No contact read for a row that is only being dropped, and nobody penalised.
+    expect(r.deps.contacts.findActive).not.toHaveBeenCalled();
+    expect(r.contact(OWNER, "TELEGRAM")).toMatchObject({ suspendedAt: null, failStreak: 0 });
+    expect(r.delivered).toEqual([]);
+    const line = r.lines.find((l) => l.msg.startsWith("Queued fires aged past the external age gate"));
+    expect(line?.meta).toMatchObject({ dropped: 1, totalDropped: 1, maxAgeSec: 600 });
+    expect((line?.meta as { oldestAgeSec: number }).oldestAgeSec).toBeGreaterThan(7_200);
+  });
+
+  it("measured from the fire's chain time: exactly the max age is sent, one second more is dropped", async () => {
+    const r = rig({ maxAgeSec: 600 });
+    r.linkTelegram();
+    r.linkTelegram(OTHER, "777");
+    const older = r.queueFire(OWNER);
+    r.advance(1_000);
+    const atLimit = r.queueFire(OTHER);
+    r.advance(600_000);
+    r.tgFetch.respond(tgOk);
+    await r.worker.tick();
+    expect(r.row(older)).toMatchObject({ status: "dropped", lastError: AGE_GATE_DROP_REASON });
+    expect(r.row(atLimit).status).toBe("sent");
+    expect(r.tgFetch.calls).toHaveLength(1);
+    expect(r.tgFetch.calls[0].body.chat_id).toBe("777");
+  });
+
+  it("a fire left queued by a flag rollback is dropped when delivery comes back days later; a fresh one still goes", async () => {
+    const r = rig();
+    r.linkTelegram();
+    const stranded = r.queueFire();
+    r.advance(3 * 86_400_000);
+    const fresh = r.queueFire();
+    r.tgFetch.respond(tgOk);
+    await r.worker.tick();
+    expect(r.row(stranded)).toMatchObject({ status: "dropped", lastError: AGE_GATE_DROP_REASON });
+    expect(r.row(fresh).status).toBe("sent");
+    expect(r.tgFetch.calls).toHaveLength(1);
+  });
+
+  it("aged fires never count toward a digest: 3 aged + 6 fresh is a digest of 6", async () => {
+    const r = rig();
+    r.linkTelegram();
+    const aged = Array.from({ length: 3 }, () => r.queueFire());
+    r.advance(601_000);
+    const fresh = Array.from({ length: 6 }, () => r.queueFire());
+    r.tgFetch.respond(tgOk);
+    await r.worker.tick();
+    expect(aged.every((id) => r.row(id).status === "dropped" && r.row(id).lastError === AGE_GATE_DROP_REASON)).toBe(true);
+    expect(fresh.every((id) => r.row(id).status === "sent")).toBe(true);
+    expect(r.tgFetch.calls).toHaveLength(1);
+    expect(String(r.tgFetch.calls[0].body.text)).toMatch(/^6 alerts fired/);
+    expect(r.worker.stats()).toMatchObject({ digests: 1, ageGated: 3 });
+  });
+
+  it("a fire a 429 hold keeps past the max age is dropped when the hold ends", async () => {
+    const r = rig();
+    r.linkTelegram();
+    const id = r.queueFire();
+    r.tgFetch.respond(tgErr(429, "Too Many Requests: retry after 700", { retry_after: 700 }));
+    await r.worker.tick();
+    expect(r.row(id)).toMatchObject({ status: "queued", nextAttemptAt: r.nowSec() + 700 });
+    r.advance(700_000);
+    await r.worker.tick();
+    expect(r.row(id)).toMatchObject({ status: "dropped", lastError: AGE_GATE_DROP_REASON });
+    expect(r.tgFetch.calls).toHaveLength(1);
   });
 });
 

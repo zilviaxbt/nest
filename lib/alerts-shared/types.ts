@@ -118,11 +118,14 @@ export type AlertContactSuspendReason = "blocked" | "revoked" | "unreachable";
 
 /**
  * One linked delivery destination, MASKED. It never carries the destination
- * itself — no webhook URL (a bearer secret), no token, nothing to reveal.
+ * itself — no webhook URL (a bearer secret), no token, no full Telegram chat
+ * id (for a DM that is the Telegram user's own id, and the wallet that minted
+ * the link code need not be the person who pressed Start).
  * Display only, per owner ruling U3 (row copy "Telegram · @name · On" /
  * "Discord · webhook ‹name› · #…4821 · On"):
- *   - Telegram: `name` is "@username" when the chat has one, else the numeric
- *     chat id (an identifier, not a credential); `hint` is null.
+ *   - Telegram: `name` is "@username" when the chat has one, else "…" plus the
+ *     last 4 digits of the chat id (owner-ruling default), or null when even
+ *     that is unavailable; `hint` is null.
  *   - Discord: `name` is the webhook's own name as Discord reported it (null
  *     when it had none); `hint` is "#…" plus the last 4 digits of the webhook
  *     id.

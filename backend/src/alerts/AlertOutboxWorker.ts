@@ -25,7 +25,12 @@ import type {
   AlertsConfig,
   NestRole,
 } from "../types";
-import { externalOutboxChannels, type ExternalDispatchOptions, type NotificationChannel } from "./channels";
+import {
+  externalOutboxChannels,
+  isStaleForExternal,
+  type ExternalDispatchOptions,
+  type NotificationChannel,
+} from "./channels";
 import { ContactCrypto, ContactCryptoError, contactDestinationHash, resolveContactCrypto } from "./contactCrypto";
 import { resolveExternalChannels } from "./externalChannels";
 import { renderDigestText, renderFireText, renderTestText, type RenderFlavor } from "./render";
@@ -39,6 +44,12 @@ import { renderDigestText, renderFireText, renderTestText, type RenderFlavor } f
  * render (render.ts) and send through the shared notify clients.
  *
  * Rails (owner rulings U6/U7, design SURFACE 2 item 3):
+ *  - The age gate again, at send: a fire whose chain time is more than
+ *    ALERTS_EXTERNAL_MAX_AGE_SEC behind this tick's clock is dropped, however
+ *    it aged in the queue (the DEX gate held, the explorer crash-looped, a flag
+ *    was rolled back and re-enabled). The outbox's durability covers only an
+ *    outage that fits inside that window. Tests carry no fire time and are not
+ *    age-gated.
  *  - Telegram: 1 message/s per chat, 25/s for the bot; a 429 pauses every
  *    Telegram send for `retryAfterMs`, or for this worker's own backoff when
  *    the platform gave no usable value (never 0).
@@ -90,6 +101,9 @@ export const RATE_LIMIT_BACKOFF_MAX_MS = 5 * 60_000;
 export const TELEGRAM_BOT_REJECTED_PAUSE_MS = 10 * 60_000;
 const OWNER_WINDOW_MS = 3_600_000;
 const GATE_ERROR_LOG_INTERVAL_MS = 60_000;
+/** At most one age-gate summary line per this interval (a held queue drains in one burst). */
+const AGE_GATE_LOG_INTERVAL_MS = 60_000;
+export const AGE_GATE_DROP_REASON = "older than the external age gate";
 
 export interface TelegramSender {
   sendMessage(chatId: string, text: string): Promise<TelegramResult<unknown>>;
@@ -116,6 +130,7 @@ export interface AlertOutboxWorkerDeps {
   readonly config: Pick<
     AlertsConfig,
     | "externalDryRun"
+    | "externalMaxAgeSec"
     | "externalPerOwnerPerHour"
     | "externalSuspendAfterFails"
     | "discordGlobalPerMin"
@@ -131,6 +146,8 @@ export interface AlertOutboxStats {
   readonly sent: number;
   readonly digests: number;
   readonly dropped: number;
+  /** Of `dropped`: fires that aged past ALERTS_EXTERNAL_MAX_AGE_SEC while queued. */
+  readonly ageGated: number;
   readonly retried: number;
   readonly capped: number;
   readonly suspended: number;
@@ -214,7 +231,10 @@ export class AlertOutboxWorker implements ILifecycle {
   private readonly ownerWindow = new Map<string, number[]>();
   /** Messages the hourly cap dropped per destination since its last send. */
   private readonly folded = new Map<string, number>();
-  private counters = { sent: 0, digests: 0, dropped: 0, retried: 0, capped: 0, suspended: 0, yielded: 0 };
+  private counters = { sent: 0, digests: 0, dropped: 0, ageGated: 0, retried: 0, capped: 0, suspended: 0, yielded: 0 };
+  private ageGatedSinceLog = 0;
+  private oldestAgeGatedSec = 0;
+  private lastAgeGateLogAt = 0;
 
   constructor(private readonly deps: AlertOutboxWorkerDeps) {
     this.logger = deps.logger.child("alert-outbox");
@@ -316,6 +336,7 @@ export class AlertOutboxWorker implements ILifecycle {
       const job = await this.plan(destKey, group, notifications, now);
       if (job) jobs.push(job);
     }
+    this.logAgeGate(now);
     await Promise.all([
       runLimited(
         jobs.filter((j) => j.channel === "TELEGRAM"),
@@ -345,25 +366,20 @@ export class AlertOutboxWorker implements ILifecycle {
       await this.dropAll(group, `${channel} is not served by this process`);
       return null;
     }
-    if (this.pausedUntil[channel] > now) {
-      await this.deferAll(group, this.pausedUntil[channel], `waiting: ${channel} paused`);
-      return null;
-    }
-    const contact = await this.deps.contacts.findActive(owner, channel);
-    if (!contact) {
-      this.folded.delete(destKey);
-      await this.dropAll(group, "no deliverable contact");
-      return null;
-    }
 
+    // Before the pause and the contact read: a queue held for hours drains as
+    // drops without a contact lookup per destination.
+    const nowSec = Math.floor(now / 1000);
     const fires: Array<{ row: AlertOutboxItem; notification: AlertNotification }> = [];
     const tests: AlertOutboxItem[] = [];
     for (const row of group) {
       if (row.kind === "test") tests.push(row);
       else if (row.kind === "fire") {
         const notification = row.notificationId === null ? undefined : notifications.get(row.notificationId);
-        if (notification) fires.push({ row, notification });
-        else await this.drop(row, "notification no longer exists");
+        if (!notification) await this.drop(row, "notification no longer exists");
+        else if (isStaleForExternal(notification.firedAt, nowSec, this.deps.config.externalMaxAgeSec)) {
+          await this.dropAgeGated(row, nowSec - notification.firedAt);
+        } else fires.push({ row, notification });
       } else {
         // Verification codes are stored hashed; the outbox row carries no
         // plaintext to render, so a verify row is our own request and is refused.
@@ -371,11 +387,23 @@ export class AlertOutboxWorker implements ILifecycle {
       }
     }
     if (!fires.length && !tests.length) return null;
+    const live = [...fires.map((f) => f.row), ...tests];
+
+    if (this.pausedUntil[channel] > now) {
+      await this.deferAll(live, this.pausedUntil[channel], `waiting: ${channel} paused`);
+      return null;
+    }
+    const contact = await this.deps.contacts.findActive(owner, channel);
+    if (!contact) {
+      this.folded.delete(destKey);
+      await this.dropAll(live, "no deliverable contact");
+      return null;
+    }
 
     const paceKey = paceKeyOf(contact);
     const slot = this.destNext.get(paceKey) ?? 0;
     if (slot > now) {
-      await this.deferAll([...fires.map((f) => f.row), ...tests], slot, "waiting: destination pacing");
+      await this.deferAll(live, slot, "waiting: destination pacing");
       return null;
     }
 
@@ -670,8 +698,30 @@ export class AlertOutboxWorker implements ILifecycle {
     for (const owner of [...this.ownerWindow.keys()]) this.ownerBudgetLeft(owner, now);
   }
 
-  private async drop(row: AlertOutboxItem, reason: string): Promise<void> {
-    if (await this.deps.outbox.markDropped(row.id, reason)) this.counters.dropped += 1;
+  private async drop(row: AlertOutboxItem, reason: string): Promise<boolean> {
+    const dropped = await this.deps.outbox.markDropped(row.id, reason);
+    if (dropped) this.counters.dropped += 1;
+    return dropped;
+  }
+
+  private async dropAgeGated(row: AlertOutboxItem, ageSec: number): Promise<void> {
+    if (!(await this.drop(row, AGE_GATE_DROP_REASON))) return;
+    this.counters.ageGated += 1;
+    this.ageGatedSinceLog += 1;
+    this.oldestAgeGatedSec = Math.max(this.oldestAgeGatedSec, ageSec);
+  }
+
+  private logAgeGate(now: number): void {
+    if (this.ageGatedSinceLog === 0 || now - this.lastAgeGateLogAt < AGE_GATE_LOG_INTERVAL_MS) return;
+    this.logger.info("Queued fires aged past the external age gate — dropped, not sent (inbox unaffected)", {
+      dropped: this.ageGatedSinceLog,
+      totalDropped: this.counters.ageGated,
+      oldestAgeSec: this.oldestAgeGatedSec,
+      maxAgeSec: this.deps.config.externalMaxAgeSec,
+    });
+    this.ageGatedSinceLog = 0;
+    this.oldestAgeGatedSec = 0;
+    this.lastAgeGateLogAt = now;
   }
 
   private async dropAll(rows: readonly AlertOutboxItem[], reason: string): Promise<void> {

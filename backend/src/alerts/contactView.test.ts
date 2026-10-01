@@ -55,9 +55,25 @@ describe("toAlertContactView", () => {
     });
   });
 
-  it("Telegram falls back to the chat id (an identifier, not a credential)", () => {
-    expect(toAlertContactView(contact({}))?.name).toBe("987654321");
-    expect(toAlertContactView(contact({ destination: "-1001234567890" }))?.name).toBe("-1001234567890");
+  it("Telegram with no name falls back to … and the chat id's last 4 digits — never the full id", () => {
+    expect(toAlertContactView(contact({}))?.name).toBe("…4321");
+    expect(toAlertContactView(contact({ destination: "-1001234567890" }))?.name).toBe("…7890");
+    // An id no longer than the tail would be shown whole: shown not at all.
+    expect(toAlertContactView(contact({ destination: "4321" }))?.name).toBeNull();
+    expect(toAlertContactView(contact({ destination: "-321" }))?.name).toBeNull();
+  });
+
+  it("a Telegram row never serialises its chat id, whatever the label scrubs down to", () => {
+    const bidiOnly = [0x202e, 0x2066, 0x200f].map((c) => String.fromCharCode(c)).join("");
+    for (const label of [null, "", "   ", bidiOnly, "\u0000\u0007"]) {
+      for (const destination of ["987654321", "-1001234567890", "5550001234567"]) {
+        const view = toAlertContactView(contact({ label, destination }));
+        const serialised = JSON.stringify(view);
+        expect(serialised).not.toContain(destination);
+        expect(serialised).not.toContain(destination.replace(/^-/, "").slice(0, -4));
+        expect(view?.name).toBe(`…${destination.slice(-4)}`);
+      }
+    }
   });
 
   it("Discord reads the webhook name plus #… and the last 4 of the webhook id", () => {

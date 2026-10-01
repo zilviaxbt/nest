@@ -457,7 +457,10 @@ export interface AlertsConfig {
   readonly contactKey: string | undefined;
   /** ALERTS_CONTACT_KEY_PREV: the previous key, accepted for unseal only during a rotation. SECRET. */
   readonly contactKeyPrev: string | undefined;
-  /** Age gate: a fire older than this (seconds) never goes to an external channel (the inbox keeps it). */
+  /**
+   * Age gate: a fire older than this (seconds) never goes to an external
+   * channel (the inbox keeps it) — checked at enqueue and again at send.
+   */
   readonly externalMaxAgeSec: number;
   /** External messages per wallet per hour; the overflow is counted into the next message. */
   readonly externalPerOwnerPerHour: number;

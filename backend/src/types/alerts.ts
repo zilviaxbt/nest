@@ -203,7 +203,10 @@ export interface AlertContactLink {
 /** Masked, display-only view of a contact — carries no destination. Mirrors lib/alerts-shared AlertContactDto. */
 export interface AlertContactView {
   channel: AlertExternalChannel;
-  /** Telegram: "@username", else the chat id. Discord: the webhook's own name, or null. */
+  /**
+   * Telegram: "@username", else "…" plus the chat id's last 4 digits (never the
+   * full id). Discord: the webhook's own name, or null.
+   */
   name: string | null;
   /** Discord: "#…" plus the last 4 digits of the webhook id. Telegram: null. */
   hint: string | null;
