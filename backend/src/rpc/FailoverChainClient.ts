@@ -22,6 +22,12 @@ export interface RpcFailoverStatus {
   /** Op + error message that tripped the breaker (already key-free). */
   readonly lastFailoverReason: string | undefined;
   readonly lastRecoveryAt: number | undefined;
+  /** Fallback calls failed in a row; a deterministic revert counts as an answer. */
+  readonly consecutiveFallbackFailures: number;
+  /** True once `consecutiveFallbackFailures` reaches the fallback threshold: there is no working failover. */
+  readonly fallbackErroring: boolean;
+  readonly lastFallbackFailureAt: number | undefined;
+  readonly lastFallbackSuccessAt: number | undefined;
 }
 
 export interface FailoverChainClientOptions {
@@ -38,6 +44,13 @@ export interface FailoverChainClientOptions {
    * comparison (probe success alone recovers).
    */
   readonly maxHeadLagBlocks?: number;
+  /**
+   * Consecutive failed fallback calls that mark the fallback as erroring.
+   * While it is erroring in primary mode the fallback is re-probed every
+   * `probeIntervalMs` (real traffic only reaches it on a primary failure), so
+   * the mark clears once the provider answers again.
+   */
+  readonly fallbackFailureThreshold?: number;
   /** Notified on every mode transition (used to raise/clear the ops alert). */
   readonly onModeChange?: (status: RpcFailoverStatus) => void;
 }
@@ -68,6 +81,7 @@ export class FailoverChainClient implements IChainClient {
   private readonly probeIntervalMs: number;
   private readonly recoveryProbes: number;
   private readonly maxHeadLagBlocks: number;
+  private readonly fallbackFailureThreshold: number;
   private readonly onModeChange: ((status: RpcFailoverStatus) => void) | undefined;
 
   private mode: RpcMode = "primary";
@@ -78,10 +92,16 @@ export class FailoverChainClient implements IChainClient {
   private lastFailoverReason: string | undefined;
   private lastRecoveryAt: number | undefined;
 
+  private consecutiveFallbackFailures = 0;
+  private lastFallbackFailureAt: number | undefined;
+  private lastFallbackSuccessAt: number | undefined;
+
   private probeTimer: NodeJS.Timeout | undefined;
   private probeSuccesses = 0;
   /** Guards against probes stacking when one runs longer than the interval. */
   private probeInFlight = false;
+  private fallbackProbeTimer: NodeJS.Timeout | undefined;
+  private fallbackProbeInFlight = false;
   private stopped = false;
 
   constructor(
@@ -95,6 +115,7 @@ export class FailoverChainClient implements IChainClient {
     this.probeIntervalMs = Math.max(1_000, options.probeIntervalMs ?? 15_000);
     this.recoveryProbes = Math.max(1, options.recoveryProbes ?? 3);
     this.maxHeadLagBlocks = Math.max(0, options.maxHeadLagBlocks ?? 1_000);
+    this.fallbackFailureThreshold = Math.max(1, options.fallbackFailureThreshold ?? 3);
     this.onModeChange = options.onModeChange;
   }
 
@@ -107,7 +128,7 @@ export class FailoverChainClient implements IChainClient {
    */
   private async run<T>(op: string, exec: (client: IChainClient) => Promise<T>): Promise<T> {
     if (this.mode === "fallback") {
-      return exec(this.fallback);
+      return this.viaFallback(exec);
     }
     try {
       const result = await exec(this.primary);
@@ -116,7 +137,45 @@ export class FailoverChainClient implements IChainClient {
     } catch (err) {
       if (isDeterministicRevert(err)) throw err;
       this.recordPrimaryFailure(op, err);
-      return exec(this.fallback);
+      return this.viaFallback(exec);
+    }
+  }
+
+  /** Every fallback request goes through here so its health is measured on the traffic it carries. */
+  private async viaFallback<T>(exec: (client: IChainClient) => Promise<T>): Promise<T> {
+    try {
+      const result = await exec(this.fallback);
+      this.recordFallbackOutcome(true);
+      return result;
+    } catch (err) {
+      this.recordFallbackOutcome(isDeterministicRevert(err));
+      throw err;
+    }
+  }
+
+  private get fallbackErroring(): boolean {
+    return this.consecutiveFallbackFailures >= this.fallbackFailureThreshold;
+  }
+
+  private recordFallbackOutcome(answered: boolean): void {
+    const wasErroring = this.fallbackErroring;
+    if (answered) {
+      this.consecutiveFallbackFailures = 0;
+      this.lastFallbackSuccessAt = Date.now();
+      if (wasErroring) {
+        this.stopFallbackProbing();
+        this.logger.info("Fallback RPC answering again; failover restored");
+      }
+      return;
+    }
+    this.consecutiveFallbackFailures++;
+    this.lastFallbackFailureAt = Date.now();
+    if (!wasErroring && this.fallbackErroring) {
+      this.logger.error("RPC FALLBACK ERRORING: the secondary endpoint is failing; there is no working failover", {
+        consecutiveFallbackFailures: this.consecutiveFallbackFailures,
+        mode: this.mode,
+      });
+      if (this.mode === "primary") this.startFallbackProbing();
     }
   }
 
@@ -145,6 +204,8 @@ export class FailoverChainClient implements IChainClient {
       failoverCount: this.failoverCount,
       probeIntervalMs: this.probeIntervalMs,
     });
+    // All traffic now measures the fallback.
+    this.stopFallbackProbing();
     this.startProbing();
     this.notifyModeChange();
   }
@@ -156,6 +217,7 @@ export class FailoverChainClient implements IChainClient {
     this.consecutiveFailures = 0;
     this.probeSuccesses = 0;
     this.stopProbing();
+    if (this.fallbackErroring) this.startFallbackProbing();
     this.logger.info("Primary RPC recovered; traffic switched back from fallback");
     this.notifyModeChange();
   }
@@ -189,6 +251,40 @@ export class FailoverChainClient implements IChainClient {
     this.probeInFlight = false;
   }
 
+  private startFallbackProbing(): void {
+    if (this.fallbackProbeTimer !== undefined || this.stopped) return;
+    const timer = setInterval(() => void this.probeFallback(), this.probeIntervalMs);
+    timer.unref?.();
+    this.fallbackProbeTimer = timer;
+  }
+
+  private stopFallbackProbing(): void {
+    if (this.fallbackProbeTimer !== undefined) {
+      clearInterval(this.fallbackProbeTimer);
+      this.fallbackProbeTimer = undefined;
+    }
+  }
+
+  /**
+   * One fallback health probe, armed only while the fallback is erroring in
+   * primary mode. Exposed for tests (drives it without fake timers).
+   */
+  public async probeFallback(): Promise<void> {
+    if (this.mode !== "primary" || !this.fallbackErroring || this.stopped) {
+      this.stopFallbackProbing();
+      return;
+    }
+    if (this.fallbackProbeInFlight) return;
+    this.fallbackProbeInFlight = true;
+    try {
+      await this.viaFallback((c) => c.getBlockNumber());
+    } catch {
+      // Counted by viaFallback; the mark stays until the provider answers.
+    } finally {
+      this.fallbackProbeInFlight = false;
+    }
+  }
+
   /** One recovery probe. Exposed for tests (drives it without fake timers). */
   public async probePrimary(): Promise<void> {
     if (this.mode !== "fallback" || this.stopped || this.probeInFlight) return;
@@ -199,7 +295,7 @@ export class FailoverChainClient implements IChainClient {
       if (this.maxHeadLagBlocks > 0) {
         let fallbackHead: number | undefined;
         try {
-          fallbackHead = await this.fallback.getBlockNumber();
+          fallbackHead = await this.viaFallback((c) => c.getBlockNumber());
         } catch {
           // Fallback itself flaky — judge the primary on reachability alone.
         }
@@ -238,6 +334,7 @@ export class FailoverChainClient implements IChainClient {
   public stop(): void {
     this.stopped = true;
     this.stopProbing();
+    this.stopFallbackProbing();
   }
 
   /** Current failover state for the ops dashboard / health endpoint. */
@@ -251,6 +348,10 @@ export class FailoverChainClient implements IChainClient {
       lastFailoverAt: this.lastFailoverAt,
       lastFailoverReason: this.lastFailoverReason,
       lastRecoveryAt: this.lastRecoveryAt,
+      consecutiveFallbackFailures: this.consecutiveFallbackFailures,
+      fallbackErroring: this.fallbackErroring,
+      lastFallbackFailureAt: this.lastFallbackFailureAt,
+      lastFallbackSuccessAt: this.lastFallbackSuccessAt,
     };
   }
 

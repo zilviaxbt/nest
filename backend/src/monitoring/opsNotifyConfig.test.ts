@@ -3,7 +3,16 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import type { ILogger } from "../interfaces";
-import { SECRET_BOX_PREFIX, SecretBox, decodeSecretBoxKey, deriveSecretBoxKey, SECRET_BOX_HKDF_INFO_OPS, secretBoxKeyId } from "../notify/secretBox";
+import {
+  SECRET_BOX_HKDF_INFO_OPS,
+  SECRET_BOX_IV_BYTES,
+  SECRET_BOX_PREFIX,
+  SECRET_BOX_TAG_BYTES,
+  SecretBox,
+  decodeSecretBoxKey,
+  deriveSecretBoxKey,
+  secretBoxKeyId,
+} from "../notify/secretBox";
 import type { OpsNotifyConfig } from "../types";
 import {
   OPS_NOTIFY_REMIND_HOURS_MAX,
@@ -91,6 +100,17 @@ function patchError(result: OpsNotifyPatchResult): { status: number; field: stri
 /** A stored record holding both channels, sealed under `keys`. */
 function storedFull(keys: OpsNotifyKeys = KEYS_A, env: OpsNotifyConfig = ENV_DISCORD): string {
   return saved(applyOpsNotifyPatch(undefined, FULL_BODY, env, keys, STAMP)).raw;
+}
+
+function sealedBytes(sealed: string): Buffer {
+  return Buffer.from(sealed.slice(SECRET_BOX_PREFIX.length), "base64");
+}
+
+/** Flips one bit of the decoded payload, never a base64 character, so the tamper cannot fall in padding bits. */
+function flipSealedByte(sealed: string, index: number): string {
+  const raw = sealedBytes(sealed);
+  raw[index] = raw[index] ^ 0x01;
+  return `${SECRET_BOX_PREFIX}${raw.toString("base64")}`;
 }
 
 /** Every 5-character window of every secret: none may appear in a served or stored string. */
@@ -268,11 +288,28 @@ describe("resolveOpsNotifyConfig — whole-record precedence", () => {
       },
     };
     const sealed = good.channels.discord.sealed as string;
-    const flipped = `${sealed.slice(0, -3)}${sealed.slice(-3, -2) === "A" ? "B" : "A"}${sealed.slice(-2)}`;
-    const tampered = { ...good, channels: { ...good.channels, discord: { ...good.channels.discord, sealed: flipped } } };
-    for (const record of [swapped, tampered]) {
+    const ctStart = SECRET_BOX_IV_BYTES + SECRET_BOX_TAG_BYTES;
+    const lastByte = sealedBytes(sealed).length - 1;
+    const tampered = [0, SECRET_BOX_IV_BYTES + 3, ctStart + 5, lastByte].map((index) => {
+      const flipped = flipSealedByte(sealed, index);
+      expect(sealedBytes(flipped).equals(sealedBytes(sealed))).toBe(false);
+      return { ...good, channels: { ...good.channels, discord: { ...good.channels.discord, sealed: flipped } } };
+    });
+    for (const record of [swapped, ...tampered]) {
       const r = resolveOpsNotifyConfig(JSON.stringify(record), ENV_DISCORD, KEYS_A);
       expect([r.source, r.keyStatus]).toEqual(["env", "mismatch"]);
+    }
+  });
+
+  it("the tamper helper changes the decoded payload on every seal, including the base64 tail", () => {
+    // A character flip near the '==' tail can land in padding bits the decoder
+    // discards: 148 sealed bytes end in a character carrying only 2 data bits.
+    for (let i = 0; i < 64; i += 1) {
+      const sealed = (JSON.parse(storedFull()) as OpsNotifyConfigRecordV1).channels.discord.sealed as string;
+      const raw = sealedBytes(sealed);
+      expect(sealed.endsWith("==")).toBe(raw.length % 3 === 1);
+      const flipped = flipSealedByte(sealed, raw.length - 1);
+      expect(sealedBytes(flipped).equals(raw)).toBe(false);
     }
   });
 
