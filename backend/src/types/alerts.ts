@@ -12,10 +12,32 @@
 export type AlertTargetType = "WALLET" | "TOKEN" | "PAIR" | "GLOBAL";
 
 /** Delivery channels. WEB_PUSH is reserved by the design, not implemented. */
-export type AlertChannel = "INBOX" | "EMAIL" | "SMS";
+export type AlertChannel = "INBOX" | "EMAIL" | "SMS" | "TELEGRAM" | "DISCORD";
 
 /** Channels that need a stored contact (INBOX is implicit — the wallet itself). */
-export type AlertContactChannel = "EMAIL" | "SMS";
+export type AlertContactChannel = "EMAIL" | "SMS" | "TELEGRAM" | "DISCORD";
+
+/**
+ * The channels a wallet links for itself (Telegram deep link, pasted Discord
+ * webhook). Delivery on them is contact-driven: a deliverable contact receives
+ * every fire of its owner, whatever `rule.channels` says.
+ */
+export type AlertExternalChannel = "TELEGRAM" | "DISCORD";
+
+/**
+ * Why delivery to a contact paused. `blocked`: the Telegram user blocked or
+ * removed the bot. `revoked`: the platform says the destination is gone for
+ * good (Discord webhook deleted or its token reset, lost channel permissions,
+ * Telegram chat not found). `unreachable`: transient failures reached
+ * ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS in a row. Only a re-link clears one.
+ */
+export type AlertContactSuspendReason = "blocked" | "revoked" | "unreachable";
+
+/**
+ * Outcome of one channel for one fire. `queued`: handed to the durable outbox
+ * (the external channels never send on the fire path).
+ */
+export type DeliveryStatus = "delivered" | "queued" | "disabled" | "skipped" | "failed";
 
 export interface AlertRule {
   id: number;
@@ -133,7 +155,108 @@ export interface NewAlertNotification {
 export interface AlertContact {
   owner: string;
   channel: AlertContactChannel;
+  /**
+   * STORED form, never served: the plain chat id for TELEGRAM,
+   * `enc:v1:<sealed>` for DISCORD (open it with contactCrypto). Display goes
+   * through `label` / `meta` (see backend/src/alerts/contactView.ts).
+   */
   destination: string;
+  /** sha256 hex of the plaintext destination — the only destination lookup key. */
+  destinationHash: string | null;
   verified: boolean;
+  /** When this destination was linked (a re-link restamps it). */
   createdAt: number;
+  /** Platform display name: Telegram "@username", Discord webhook name. Scrubbed text. */
+  label: string | null;
+  /** The owner's On/Off (Telegram /stop clears it). */
+  enabled: boolean;
+  suspendedAt: number | null;
+  suspendReason: AlertContactSuspendReason | null;
+  /** Last successful send, accurate to a minute (the write is change-gated). */
+  lastDeliveredAt: number | null;
+  /** Consecutive transient failures since the last success. */
+  failStreak: number;
+  /** Hash of the pending Discord verification code; null once verified. */
+  verifyCodeHash: string | null;
+  verifyExpiresAt: number | null;
+  verifyAttempts: number;
+  /** Non-secret platform ids/names (Discord webhookId/guildId/channelId/name). */
+  meta: Record<string, unknown>;
+}
+
+/** Write shape for linking a destination (Telegram /start, Discord paste). */
+export interface AlertContactLink {
+  owner: string;
+  channel: AlertExternalChannel;
+  /** Stored form — see {@link AlertContact.destination}. */
+  destination: string;
+  destinationHash: string;
+  label: string | null;
+  meta?: Record<string, unknown>;
+  verified: boolean;
+  verifyCodeHash?: string | null;
+  verifyExpiresAt?: number | null;
+  /** Stamped onto created_at. */
+  linkedAt: number;
+}
+
+/** Masked, display-only view of a contact — carries no destination. Mirrors lib/alerts-shared AlertContactDto. */
+export interface AlertContactView {
+  channel: AlertExternalChannel;
+  /** Telegram: "@username", else the chat id. Discord: the webhook's own name, or null. */
+  name: string | null;
+  /** Discord: "#…" plus the last 4 digits of the webhook id. Telegram: null. */
+  hint: string | null;
+  verified: boolean;
+  enabled: boolean;
+  suspendReason: AlertContactSuspendReason | null;
+  suspendedAt: number | null;
+  createdAt: number;
+  lastDeliveredAt: number | null;
+  /** Pending Discord verification: when the code expires. Null otherwise. */
+  verifyExpiresAt: number | null;
+}
+
+/** One-time Telegram deep-link code (alert_link_codes). */
+export interface AlertLinkCode {
+  /** 43-char base64url (32 random bytes). */
+  code: string;
+  owner: string;
+  channel: AlertExternalChannel;
+  createdAt: number;
+  expiresAt: number;
+  consumedAt: number | null;
+}
+
+/** What an outbox row sends: a rule fire, a user-requested test, or a Discord verification code. */
+export type AlertOutboxKind = "fire" | "test" | "verify";
+
+export type AlertOutboxStatus = "queued" | "sent" | "dropped";
+
+export interface AlertOutboxItem {
+  id: number;
+  /** Set for `fire` rows only. */
+  notificationId: number | null;
+  owner: string;
+  channel: AlertExternalChannel;
+  kind: AlertOutboxKind;
+  status: AlertOutboxStatus;
+  /** Claims so far (a claim is one send attempt). */
+  attempts: number;
+  nextAttemptAt: number;
+  createdAt: number;
+  /** Redacted failure summary — never a URL, token or full chat id. */
+  lastError: string | null;
+}
+
+/** Insert shape for {@link AlertOutboxItem}. */
+export interface NewAlertOutboxItem {
+  notificationId?: number | null;
+  owner: string;
+  channel: AlertExternalChannel;
+  kind: AlertOutboxKind;
+  /** Stamped onto created_at. */
+  now: number;
+  /** Defaults to `now` (due immediately). */
+  nextAttemptAt?: number;
 }

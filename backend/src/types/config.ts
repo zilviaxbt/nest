@@ -394,7 +394,8 @@ export interface ExplorerConfig {
  * the explorer role; every knob is env-tunable so the owner can retune cadence,
  * caps and retention without code changes. Email/SMS are config-gated stubs
  * until a provider exists — absent credentials mean the channel reports
- * disabled and the dispatcher skips it without error.
+ * disabled and the dispatcher skips it without error. Telegram/Discord follow
+ * the same rule, per role (see alerts/externalChannels.ts).
  */
 export interface AlertsConfig {
   /** Master kill switch for the evaluator + fire pipeline. */
@@ -427,6 +428,45 @@ export interface AlertsConfig {
   readonly smsEnabled: boolean;
   readonly smsProviderUrl: string | undefined;
   readonly smsProviderKey: string | undefined;
+
+  // External channels (Telegram / Discord). Both OFF by default; a flag on
+  // without what its role needs reports the channel unavailable
+  // (alerts/externalChannels.ts) and is warned at boot by NAME only.
+
+  /** ALERTS_TELEGRAM_ENABLED. */
+  readonly telegramEnabled: boolean;
+  /**
+   * The USER bot's BotFather token — a SECRET, never logged or served. Needed
+   * where the explorer role runs (sends + the getUpdates link poller); the api
+   * role must not carry it.
+   */
+  readonly telegramBotToken: string | undefined;
+  /** Public bot username for the t.me deep link, without "@"; undefined when unset or malformed. */
+  readonly telegramBotUsername: string | undefined;
+  /** Lifetime of a Telegram link code, seconds (60..3600). */
+  readonly telegramLinkTtlSec: number;
+  /** ALERTS_DISCORD_ENABLED. */
+  readonly discordEnabled: boolean;
+  /** Sender display name on every Discord message (Discord refuses "discord"/"clyde" in it). */
+  readonly discordUsername: string;
+  /** Optional https avatar override for Discord messages. */
+  readonly discordAvatarUrl: string | undefined;
+  /** Box-wide ceiling on Discord sends per minute — keeps the one egress IP far from the invalid-request ban. */
+  readonly discordGlobalPerMin: number;
+  /** ALERTS_CONTACT_KEY: 32-byte base64 key sealing Discord webhook URLs at rest. SECRET. */
+  readonly contactKey: string | undefined;
+  /** ALERTS_CONTACT_KEY_PREV: the previous key, accepted for unseal only during a rotation. SECRET. */
+  readonly contactKeyPrev: string | undefined;
+  /** Age gate: a fire older than this (seconds) never goes to an external channel (the inbox keeps it). */
+  readonly externalMaxAgeSec: number;
+  /** External messages per wallet per hour; the overflow is counted into the next message. */
+  readonly externalPerOwnerPerHour: number;
+  /** Consecutive transient failures that suspend a contact as unreachable. */
+  readonly externalSuspendAfterFails: number;
+  /** Render and log external sends instead of making them (Stage 1 of the flip). */
+  readonly externalDryRun: boolean;
+  /** Site origin for links inside external messages (no trailing slash); undefined when unset or malformed. */
+  readonly publicBaseUrl: string | undefined;
 }
 
 /**

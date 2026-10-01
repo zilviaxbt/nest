@@ -1160,6 +1160,7 @@ export class Application {
         config.alerts.retentionDays,
         config.alerts.retentionPerOwner,
         this.logger,
+        { linkCodes: alertsRepos.linkCodes, outbox: alertsRepos.outbox },
       );
     }
 

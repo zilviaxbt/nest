@@ -29,3 +29,14 @@ export {
   SmsChannel,
 } from "./channels";
 export type { DeliveryResult, DeliveryStatus, NotificationChannel } from "./channels";
+export {
+  ContactCrypto,
+  ContactCryptoError,
+  contactDestinationHash,
+  isSealedContactChannel,
+  resolveContactCrypto,
+} from "./contactCrypto";
+export type { ContactCryptoResolution, EncodedContactDestination } from "./contactCrypto";
+export { toAlertContactView } from "./contactView";
+export { resolveExternalChannels, TELEGRAM_BOT_USERNAME_RE } from "./externalChannels";
+export type { ExternalChannelAvailability, ExternalChannelStatus } from "./externalChannels";

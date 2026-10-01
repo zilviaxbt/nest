@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { IAlertNotificationRepository } from "../database/repositories/PgAlertsRepositories";
 import { NoopLogger } from "../test/kit";
-import { AlertNotificationPruner } from "./AlertNotificationPruner";
+import {
+  AlertNotificationPruner,
+  LINK_CODE_KEEP_PAST_EXPIRY_SEC,
+  OUTBOX_FINISHED_RETENTION_SEC,
+} from "./AlertNotificationPruner";
 
 /**
  * Retention must drain every shape — age cap, dedup age cap, per-owner cap, and
@@ -139,5 +143,53 @@ describe("AlertNotificationPruner", () => {
 
     // Including the rule sweep: a pruner that never runs never deletes a rule.
     expect(calls.age + calls.dedup + calls.cap + calls.spent).toBe(0);
+  });
+
+  it("drains expired link codes and settled outbox rows on their own horizons, after the inbox shapes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(3_000_000 * 1000);
+    try {
+      const { repo, calls } = fakeNotifications({ age: [0], dedup: [0], cap: [0] });
+      const codeCalls: number[] = [];
+      const outboxCalls: number[] = [];
+      const codeResults = [5_000, 1];
+      const delivery = {
+        linkCodes: {
+          pruneExpiredChunk: async (cutoffTs: number, _chunk: number) => {
+            calls.order.push("codes");
+            codeCalls.push(cutoffTs);
+            return codeResults.shift() ?? 0;
+          },
+        },
+        outbox: {
+          pruneFinishedChunk: async (cutoffTs: number, _chunk: number) => {
+            calls.order.push("outbox");
+            outboxCalls.push(cutoffTs);
+            return 0;
+          },
+        },
+      };
+      const pruner = new AlertNotificationPruner(repo, 30, 500, new NoopLogger(), delivery);
+      runnable(pruner).running = true;
+      await runnable(pruner).prune();
+
+      // Chunked like every shape: one full chunk, then a short one.
+      expect(codeCalls).toEqual([
+        3_000_000 - LINK_CODE_KEEP_PAST_EXPIRY_SEC,
+        3_000_000 - LINK_CODE_KEEP_PAST_EXPIRY_SEC,
+      ]);
+      expect(outboxCalls).toEqual([3_000_000 - OUTBOX_FINISHED_RETENTION_SEC]);
+      expect(calls.order.slice(-3)).toEqual(["codes", "codes", "outbox"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("without delivery targets it drains only the inbox shapes (pre-outbox wiring)", async () => {
+    const { repo, calls } = fakeNotifications({ age: [0], dedup: [0], cap: [0] });
+    const pruner = new AlertNotificationPruner(repo, 30, 500, new NoopLogger());
+    runnable(pruner).running = true;
+    await runnable(pruner).prune();
+    expect(calls.order).toEqual(["age", "dedup", "cap", "spent"]);
   });
 });
