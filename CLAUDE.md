@@ -1,5 +1,13 @@
 # CLAUDE.md — working on Nest
 
+> **Resuming after 2026-10-01?** Read
+> [docs/HANDOFF-2026-10-01.md](docs/HANDOFF-2026-10-01.md) **first** — the
+> node's two execution stalls traced to SSD resets in the host's storage pool
+> (node stopped pending relocation + a Sept 24 restore), the owner's ruling
+> that Dwellir is no longer a fallback (DEX indexer temporarily on the public
+> RPC, explorer paused), PRs #49–#62 and their merge order, and the post-sync
+> audit that is owed.
+>
 > **Resuming after 2026-09-03?** Read
 > [docs/HANDOFF-2026-09-03.md](docs/HANDOFF-2026-09-03.md) **first** — the
 > 08-31 incident (traffic wave + two daily disk-contention windows), the
