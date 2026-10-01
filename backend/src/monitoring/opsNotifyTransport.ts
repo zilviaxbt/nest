@@ -1,4 +1,19 @@
 import type { ILogger } from "../interfaces";
+import { clampUtf16, errorMessage, redactUrlSecret } from "../notify/common";
+import {
+  buildDiscordExecuteBody,
+  describeDiscordFailure,
+  discordTokenFromUrl,
+  interpretDiscordResponse,
+  redactDiscordWebhookToken,
+} from "../notify/discordWebhookApi";
+import {
+  buildTelegramSendMessageBody,
+  describeTelegramFailure,
+  interpretTelegramResponse,
+  parseTelegramBotUrl,
+  redactTelegramToken,
+} from "../notify/telegramApi";
 import type { OpsNotifyConfig, OpsNotifyFormat } from "../types";
 
 export type { OpsNotifyFormat } from "../types";
@@ -48,10 +63,12 @@ export const OPS_NOTIFY_TEXT_CAPS: Readonly<Record<OpsNotifyFormat, number>> = {
   log: 8000,
 };
 
-/** Truncate to `cap` characters with a trailing "…" when anything was cut. */
+/**
+ * Truncate to `cap` UTF-16 units with a trailing "…" when anything was cut,
+ * never splitting a surrogate pair (a lone half in the JSON body is a 400).
+ */
 export function truncateText(text: string, cap: number): string {
-  if (text.length <= cap) return text;
-  return `${text.slice(0, Math.max(0, cap - 1))}…`;
+  return clampUtf16(text, cap);
 }
 
 const NTFY_TAGS: Readonly<Record<OpsNotifyKind, string>> = {
@@ -80,13 +97,23 @@ export function urlHost(url: string): string {
 
 /**
  * One HTTP delivery path for every webhook-style destination. The URL is a
- * private field and is never logged: meta is `{ format, host, status }` only.
+ * private field and is never logged: meta is `{ format, host, status }` only,
+ * and every `detail` string is scrubbed of the URL and of the platform token
+ * embedded in it before it can reach `lastSendError` or the dashboard.
  * Same idiom as BlockscoutClient — `fetch` with an `AbortSignal.timeout`, and
  * non-2xx or a throw both become a logged failure result.
+ *
+ * Discord and Telegram bodies and rejection readings come from the shared
+ * `notify/*` helpers the user alert channels use too; the transport keeps
+ * posting to whatever URL it was given (an operator may point the telegram
+ * format at a local Bot API server, or any format at a relay), so the strict
+ * platform URL regexes are not enforced here.
  */
 export class WebhookTransport implements OpsNotifyTransport {
   public readonly targetHost: string;
   private readonly logger: ILogger;
+  /** Platform token recovered from the URL, for redaction only. */
+  private readonly embeddedToken: string | undefined;
 
   constructor(
     private readonly url: string,
@@ -98,6 +125,8 @@ export class WebhookTransport implements OpsNotifyTransport {
   ) {
     this.logger = logger.child("ops-notify");
     this.targetHost = urlHost(url);
+    this.embeddedToken =
+      format === "discord" ? discordTokenFromUrl(url) : format === "telegram" ? parseTelegramBotUrl(url)?.token : undefined;
   }
 
   public async send(message: OpsNotifyMessage): Promise<OpsSendResult> {
@@ -108,22 +137,52 @@ export class WebhookTransport implements OpsNotifyTransport {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       if (!res.ok) {
+        const detail = this.redact(await this.describeRejection(res));
         this.logger.debug("Ops page rejected by destination", {
           format: this.format,
           host: this.targetHost,
           status: res.status,
         });
-        return { ok: false, status: res.status, detail: `http ${res.status}` };
+        return { ok: false, status: res.status, detail };
       }
       return { ok: true, status: res.status };
     } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = this.redact(errorMessage(err));
       this.logger.debug("Ops page delivery threw", {
         format: this.format,
         host: this.targetHost,
         error: detail,
       });
       return { ok: false, detail };
+    }
+  }
+
+  /** Scrub the destination URL and its embedded token out of any string. */
+  private redact(text: string): string {
+    let out = redactUrlSecret(text, this.url);
+    if (this.format === "discord") out = redactDiscordWebhookToken(out, this.embeddedToken);
+    if (this.format === "telegram") out = redactTelegramToken(out, this.embeddedToken);
+    return out;
+  }
+
+  /**
+   * `http <status>` plus whatever the platform said, when it said anything
+   * readable: Discord's `{ code, message }` (10015 = the webhook was deleted)
+   * and Telegram's `{ error_code, description, parameters.retry_after }`. A
+   * dead destination and a rate limit must read differently on the dashboard.
+   */
+  private async describeRejection(res: Response): Promise<string> {
+    switch (this.format) {
+      case "discord": {
+        const result = await interpretDiscordResponse<unknown>(res, this.embeddedToken);
+        return describeDiscordFailure(result);
+      }
+      case "telegram": {
+        const result = await interpretTelegramResponse<unknown>(res, this.embeddedToken);
+        return describeTelegramFailure(result);
+      }
+      default:
+        return `http ${res.status}`;
     }
   }
 
@@ -138,12 +197,14 @@ export class WebhookTransport implements OpsNotifyTransport {
     switch (this.format) {
       case "discord":
         // allowed_mentions: [] — alert text can never @-ping anyone by accident.
-        return json({ content: text, allowed_mentions: { parse: [] } });
+        return json(buildDiscordExecuteBody({ content: text }));
       case "slack":
         return json({ text });
       case "telegram":
         // No parse_mode: the messages carry "—", "(", "%" that Markdown mangles.
-        return json({ chat_id: this.telegramChatId, text, disable_web_page_preview: true });
+        // Previews off via link_preview_options (Bot API 7.0 retired
+        // disable_web_page_preview).
+        return json(buildTelegramSendMessageBody(this.telegramChatId ?? "", text));
       case "ntfy":
         return {
           method: "POST",
