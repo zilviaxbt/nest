@@ -24,6 +24,7 @@ import type {
   AddressTouch,
   BlockWindowCounts,
   HolderBalance,
+  ExplorerGapSummary,
   IExplorerGapRepository,
   IExplorerMeta,
   IExplorerRepositories,
@@ -2758,12 +2759,24 @@ class PgExplorerGapRepository implements IExplorerGapRepository {
     ]);
   }
 
-  public async summary(): Promise<{ ranges: number; blocks: number }> {
-    const { rows } = await this.exec.query<{ ranges: string | number; blocks: string | number | null }>(
-      `SELECT COUNT(*) AS ranges, COALESCE(SUM(to_block - from_block + 1), 0) AS blocks
+  public async summary(): Promise<ExplorerGapSummary> {
+    const { rows } = await this.exec.query<{
+      ranges: string | number;
+      blocks: string | number | null;
+      oldest_from: string | number | null;
+      newest_to: string | number | null;
+    }>(
+      `SELECT COUNT(*) AS ranges, COALESCE(SUM(to_block - from_block + 1), 0) AS blocks,
+              MIN(from_block) AS oldest_from, MAX(to_block) AS newest_to
          FROM explorer_gaps`,
     );
-    return { ranges: Number(rows[0]?.ranges ?? 0), blocks: Number(rows[0]?.blocks ?? 0) };
+    const r = rows[0];
+    return {
+      ranges: Number(r?.ranges ?? 0),
+      blocks: Number(r?.blocks ?? 0),
+      oldestFrom: r?.oldest_from == null ? null : Number(r.oldest_from),
+      newestTo: r?.newest_to == null ? null : Number(r.newest_to),
+    };
   }
 }
 

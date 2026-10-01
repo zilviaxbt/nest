@@ -1,5 +1,5 @@
-import type { IMetrics } from "../interfaces";
-import type { ApiMetrics, OpStats, RpcMetrics } from "./types";
+import type { BlockSource, IMetrics } from "../interfaces";
+import type { ApiMetrics, IngestionRateSnapshot, OpStats, RpcMetrics } from "./types";
 
 /**
  * A fixed-memory, per-second rolling counter over a time window.
@@ -68,6 +68,12 @@ export class Metrics implements IMetrics {
   private readonly apiRate = new RollingRate();
   private readonly swapRate = new RollingRate();
   private readonly blockRate = new RollingRate();
+  // Per-source shares of blockRate. The total stays its own window rather than
+  // a sum of these so its value is bit-for-bit what it was before the split.
+  private readonly liveBlockRate = new RollingRate();
+  private readonly replayBlockRate = new RollingRate();
+  private readonly historyBlockRate = new RollingRate();
+  private lastLiveCommitAt: number | null = null;
   // Rolling error windows alongside the cumulative counters: alerting keys off
   // "failing NOW" (window rate) while the totals remain as info-level context,
   // so a recovered system returns to green without a process restart.
@@ -114,14 +120,27 @@ export class Metrics implements IMetrics {
     if (count > 0) this.swapRate.increment(count);
   }
 
-  public recordBlocksProcessed(count: number): void {
-    if (count > 0) this.blockRate.increment(count);
+  public recordBlocksProcessed(count: number, source: BlockSource): void {
+    if (!(count > 0)) return;
+    this.blockRate.increment(count);
+    if (source === "live") {
+      this.liveBlockRate.increment(count);
+      this.lastLiveCommitAt = Date.now();
+    } else if (source === "replay") {
+      this.replayBlockRate.increment(count);
+    } else {
+      this.historyBlockRate.increment(count);
+    }
   }
 
-  public ingestionSnapshot(): { swapsPerMin: number; blocksPerMin: number } {
+  public ingestionSnapshot(): IngestionRateSnapshot {
     return {
       swapsPerMin: this.swapRate.perMinute(),
       blocksPerMin: this.blockRate.perMinute(),
+      liveBlocksPerMin: this.liveBlockRate.perMinute(),
+      replayBlocksPerMin: this.replayBlockRate.perMinute(),
+      historyBlocksPerMin: this.historyBlockRate.perMinute(),
+      lastLiveCommitAt: this.lastLiveCommitAt,
     };
   }
 

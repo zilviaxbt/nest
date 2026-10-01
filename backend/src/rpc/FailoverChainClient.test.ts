@@ -137,6 +137,22 @@ describe("FailoverChainClient routing", () => {
   });
 });
 
+describe("FailoverChainClient node sync probe", () => {
+  it("does not expose getSyncStatus even when both endpoints implement it", () => {
+    // In fallback mode a forwarded eth_syncing would describe the hosted
+    // provider, not the node; the node probe must hold the primary directly.
+    const primary = Object.assign(new FakeEndpoint(), {
+      getSyncStatus: async () => false as const,
+    });
+    const fallback = Object.assign(new FakeEndpoint(), {
+      getSyncStatus: async () => false as const,
+    });
+    const client: IChainClient = new FailoverChainClient(primary, fallback, {}, new NoopLogger());
+    expect(client.getSyncStatus).toBeUndefined();
+    expect("getSyncStatus" in client).toBe(false);
+  });
+});
+
 describe("FailoverChainClient recovery", () => {
   /** Drive the client into fallback mode with three failed calls. */
   async function trip(primary: FakeEndpoint, client: FailoverChainClient): Promise<void> {

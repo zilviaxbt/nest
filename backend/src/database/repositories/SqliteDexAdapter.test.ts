@@ -343,6 +343,100 @@ describe("ingestGaps (SQLite)", () => {
   });
 });
 
+describe("ingestGaps.summary (SQLite rollback path, same shape as Postgres)", () => {
+  /**
+   * The 2026-09-30 ledger in miniature: one old pending range below the
+   * node's executed head, the 5.04M-block skip that straddles it, the 9,045
+   * block skip wholly above it, and one August parked range.
+   */
+  const NODE_HEAD = 71_981_746;
+  async function seed() {
+    const { repos } = makeEnv();
+    await repos.ingestGaps.record({ fromBlock: 66_580_093, toBlock: 66_590_000, createdTs: 1 });
+    await repos.ingestGaps.record({ fromBlock: 71_826_487, toBlock: 76_866_217, createdTs: 2 });
+    await repos.ingestGaps.record({ fromBlock: 76_866_218, toBlock: 76_875_262, createdTs: 3 });
+    await repos.ingestGaps.record({ fromBlock: 41_257_676, toBlock: 41_260_000, createdTs: 4 });
+    await repos.ingestGaps.park(41_257_676, 41_260_000);
+    return repos;
+  }
+
+  it("splits pending blocks at the node head, a straddling range at the boundary", async () => {
+    const repos = await seed();
+    expect(await repos.ingestGaps.summary(NODE_HEAD)).toEqual({
+      pending: 3,
+      parked: 1,
+      pendingBlocks: 9_908 + 5_039_731 + 9_045,
+      parkedBlocks: 2_325,
+      oldestPendingFrom: 66_580_093,
+      newestPendingTo: 76_875_262,
+      // 9,908 from the old range + 71,826,487..71,981,746 of the straddler.
+      drainableBlocks: 9_908 + 155_260,
+      // 71,981,747..76,866,217 of the straddler + the whole 9,045 range.
+      blockedBlocks: 4_884_471 + 9_045,
+    });
+  });
+
+  it("drainable + blocked always equals pendingBlocks", async () => {
+    const repos = await seed();
+    for (const head of [0, 66_580_092, 66_580_093, 71_826_486, 71_826_487, NODE_HEAD, 76_866_217, 76_866_218, 80_000_000]) {
+      const s = await repos.ingestGaps.summary(head);
+      expect(s.drainableBlocks + s.blockedBlocks, `head ${head}`).toBe(s.pendingBlocks);
+      expect(s.drainableBlocks, `head ${head}`).toBeGreaterThanOrEqual(0);
+      expect(s.blockedBlocks, `head ${head}`).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("treats the head block itself as executed (to_block <= head drains, from_block > head waits)", async () => {
+    const { repos } = makeEnv();
+    await repos.ingestGaps.record({ fromBlock: 100, toBlock: 200, createdTs: 1 });
+    await repos.ingestGaps.record({ fromBlock: 201, toBlock: 300, createdTs: 1 });
+    const s = await repos.ingestGaps.summary(200);
+    expect(s.drainableBlocks).toBe(101);
+    expect(s.blockedBlocks).toBe(100);
+    // A range starting exactly at the head contributes one drainable block.
+    const t = await repos.ingestGaps.summary(201);
+    expect(t.drainableBlocks).toBe(102);
+    expect(t.blockedBlocks).toBe(99);
+  });
+
+  it("without a bound counts every pending block as drainable", async () => {
+    const repos = await seed();
+    const s = await repos.ingestGaps.summary();
+    expect(s.drainableBlocks).toBe(s.pendingBlocks);
+    expect(s.blockedBlocks).toBe(0);
+  });
+
+  it("never counts parked blocks as drainable or blocked", async () => {
+    const { repos } = makeEnv();
+    await repos.ingestGaps.record({ fromBlock: 100, toBlock: 199, createdTs: 1 });
+    await repos.ingestGaps.park(100, 199);
+    expect(await repos.ingestGaps.summary(150)).toEqual({
+      pending: 0,
+      parked: 1,
+      pendingBlocks: 0,
+      parkedBlocks: 100,
+      oldestPendingFrom: null,
+      newestPendingTo: null,
+      drainableBlocks: 0,
+      blockedBlocks: 0,
+    });
+  });
+
+  it("reports an empty ledger as zeros and nulls", async () => {
+    const { repos } = makeEnv();
+    expect(await repos.ingestGaps.summary(1_000)).toEqual({
+      pending: 0,
+      parked: 0,
+      pendingBlocks: 0,
+      parkedBlocks: 0,
+      oldestPendingFrom: null,
+      newestPendingTo: null,
+      drainableBlocks: 0,
+      blockedBlocks: 0,
+    });
+  });
+});
+
 describe("launches.listByBlockRange (SQLite)", () => {
   const launch = (token: string, block: number, ts: number) => ({
     token,

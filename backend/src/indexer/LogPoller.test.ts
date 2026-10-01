@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type {
+  BlockSource,
   IChainClient,
   IIngestGapRepository,
   IMetaRepository,
+  IMetrics,
   IngestGap,
   LogFilter,
 } from "../interfaces";
@@ -13,6 +15,7 @@ import type { AppConfig, Log } from "../types";
 import {
   DEX_LIVE_LAG_RESUME_BLOCKS,
   DEX_LIVE_LAG_YIELD_BLOCKS,
+  dexLiveLagGateStatus,
   resetLiveLagGateForTests,
   waitWhileDexLiveLagHigh,
   META_DEX_BACKFILL_FLOOR,
@@ -30,8 +33,26 @@ interface ProcessRangeSeam {
   processRange(
     from: number,
     to: number,
-    opts?: { backfill?: boolean; prefetchedLogs?: Promise<Log[]> },
+    opts?: { backfill?: boolean; source?: BlockSource; prefetchedLogs?: Promise<Log[]> },
   ): Promise<void>;
+  backfillLoop(head: number): Promise<void>;
+  running: boolean;
+}
+
+/** Metrics sink that records every recordBlocksProcessed call. */
+function blockMeter(): { metrics: IMetrics; calls: Array<[number, BlockSource]> } {
+  const calls: Array<[number, BlockSource]> = [];
+  return {
+    calls,
+    metrics: {
+      recordRpc: () => {},
+      recordRpcRateLimit: () => {},
+      recordApiRequest: () => {},
+      recordBlocksProcessed: (count, source) => {
+        calls.push([count, source]);
+      },
+    },
+  };
 }
 
 function makeClient(
@@ -57,6 +78,8 @@ function makePoller(
     decode?: (log: Log) => unknown;
     dispatcher?: { register: () => void; dispatch: (e: unknown) => Promise<void>; flush: () => Promise<void> };
     pairService?: unknown;
+    metrics?: IMetrics;
+    indexer?: Record<string, number>;
   } = {},
 ): LogPoller {
   const config = {
@@ -68,6 +91,7 @@ function makePoller(
       backfillDispatchConcurrency: 2,
       liveDispatchConcurrency: 2,
       rpcMaxConcurrency: 2,
+      ...opts.indexer,
     },
   } as AppConfig;
   return new LogPoller(
@@ -96,13 +120,17 @@ function makePoller(
           pending: 0,
           parked: 0,
           pendingBlocks: 0,
+          parkedBlocks: 0,
           oldestPendingFrom: null,
+          newestPendingTo: null,
+          drainableBlocks: 0,
+          blockedBlocks: 0,
         }),
       },
     { register: () => {}, getByTopic: () => undefined, topicsForEvents: () => ["0xdeadbeef"], size: () => 1 },
     config,
     ["Swap"],
-    undefined,
+    opts.metrics,
     new NoopLogger(),
   );
 }
@@ -138,14 +166,19 @@ function recordingGaps(
     delete: async () => {},
     park: async () => {},
     count: async () => recorded.length,
-    summary: async () => ({
-      pending: recorded.length,
-      parked: 0,
-      pendingBlocks: recorded.reduce((a, g) => a + (g.toBlock - g.fromBlock + 1), 0),
-      oldestPendingFrom: recorded.length
-        ? Math.min(...recorded.map((g) => g.fromBlock))
-        : null,
-    }),
+    summary: async () => {
+      const pendingBlocks = recorded.reduce((a, g) => a + (g.toBlock - g.fromBlock + 1), 0);
+      return {
+        pending: recorded.length,
+        parked: 0,
+        pendingBlocks,
+        parkedBlocks: 0,
+        oldestPendingFrom: recorded.length ? Math.min(...recorded.map((g) => g.fromBlock)) : null,
+        newestPendingTo: recorded.length ? Math.max(...recorded.map((g) => g.toBlock)) : null,
+        drainableBlocks: pendingBlocks,
+        blockedBlocks: 0,
+      };
+    },
   };
   return { repo, recorded };
 }
@@ -202,6 +235,103 @@ describe("LogPoller.processRange prefetch handling", () => {
       [0, 4],
       [5, 9],
     ]);
+  });
+});
+
+describe("LogPoller block meter source", () => {
+  /**
+   * Live tail, gap replay and the backward history loop all run through one
+   * processRange; the meter must say which one committed, or replay masks a
+   * sleeping live tail (2026-09-30: 250 blk/min of replay read as "live").
+   */
+  it("meters a live window as live", async () => {
+    const meter = blockMeter();
+    const poller = makePoller(makeClient(async () => []), { metrics: meter.metrics }) as unknown as ProcessRangeSeam;
+    await poller.processRange(0, 99, { backfill: false });
+    expect(meter.calls).toEqual([[100, "live"]]);
+  });
+
+  it("meters GapReplayer's ingestRange as replay", async () => {
+    const meter = blockMeter();
+    const poller = makePoller(makeClient(async () => []), { metrics: meter.metrics });
+    await poller.ingestRange(1_000, 1_249);
+    expect(meter.calls).toEqual([[250, "replay"]]);
+  });
+
+  it("meters the backward history loop as history, not replay", async () => {
+    const meter = blockMeter();
+    const poller = makePoller(makeClient(async () => []), {
+      metrics: meter.metrics,
+      indexer: { backfillBlocks: 150, gapReplayChunkSize: 100 },
+    }) as unknown as ProcessRangeSeam;
+    poller.running = true;
+    await poller.backfillLoop(1_000);
+    expect(meter.calls).toEqual([
+      [100, "history"],
+      [51, "history"],
+    ]);
+  });
+
+  it("keeps the source through the getLogs split path", async () => {
+    const meter = blockMeter();
+    let first = true;
+    const poller = makePoller(
+      makeClient(async () => {
+        if (first) {
+          first = false;
+          throw new Error("query returned more than 10000 results");
+        }
+        return [];
+      }),
+      { metrics: meter.metrics },
+    ) as unknown as ProcessRangeSeam;
+    await poller.processRange(0, 9, { backfill: true, source: "history" });
+    expect(meter.calls).toEqual([
+      [5, "history"],
+      [5, "history"],
+    ]);
+  });
+
+  it("meters a window with decoded events after the flush, with its source", async () => {
+    const meter = blockMeter();
+    const order: string[] = [];
+    const log = {
+      blockNumber: 5,
+      index: 0,
+      address: "0xpool",
+      topics: ["0xdeadbeef"],
+      data: "0x",
+      transactionHash: "0xtx",
+    } as unknown as Log;
+    const poller = makePoller(makeClient(async () => [log]), {
+      metrics: {
+        ...meter.metrics,
+        recordBlocksProcessed: (count, source) => {
+          order.push("meter");
+          meter.calls.push([count, source]);
+        },
+      },
+      decode: () => ({
+        event: "Swap",
+        contract: "0xpool",
+        block: 5,
+        txHash: "0xtx",
+        logIndex: 0,
+        abi: "UniswapV2Pair",
+        args: {},
+      }),
+      dispatcher: {
+        register: () => {},
+        dispatch: async () => {},
+        flush: async () => {
+          order.push("flush");
+        },
+      },
+      pairService: { ensureMany: async () => {} },
+    }) as unknown as ProcessRangeSeam;
+    await poller.processRange(0, 9, { backfill: true });
+    expect(meter.calls).toEqual([[10, "replay"]]);
+    expect(order).toEqual(["flush", "meter"]);
   });
 });
 
@@ -609,5 +739,47 @@ describe("waitWhileDexLiveLagHigh sticky hysteresis", () => {
     const ok = await waitWhileDexLiveLagHigh(() => true, client, meta, logger, 1, "t");
     expect(ok).toBe(true);
     expect(calls()).toBe(1);
+  });
+});
+
+describe("dexLiveLagGateStatus", () => {
+  const logger = { info: () => undefined, child: () => undefined } as never;
+  const meta = { getNumber: async () => 1000 } as never;
+
+  it("is empty before any gate call", () => {
+    resetLiveLagGateForTests();
+    expect(dexLiveLagGateStatus()).toEqual({ suppressed: false, lastLag: null, at: null });
+  });
+
+  it("reports the sticky hold and the lag that set it while a caller is held", async () => {
+    resetLiveLagGateForTests();
+    const before = Date.now();
+    let polls = 0;
+    const client = { getBlockNumber: async () => 1000 + 900 } as never;
+    expect(await waitWhileDexLiveLagHigh(() => ++polls <= 2, client, meta, logger, 1, "t")).toBe(false);
+    const s = dexLiveLagGateStatus();
+    expect(s.suppressed).toBe(true);
+    expect(s.lastLag).toBe(900);
+    expect(s.at).not.toBeNull();
+    expect(s.at!).toBeGreaterThanOrEqual(before);
+  });
+
+  it("clears the hold once a call reaches the resume line", async () => {
+    resetLiveLagGateForTests();
+    const lags = [600, DEX_LIVE_LAG_RESUME_BLOCKS];
+    let i = 0;
+    const client = { getBlockNumber: async () => 1000 + lags[Math.min(i++, lags.length - 1)] } as never;
+    expect(await waitWhileDexLiveLagHigh(() => true, client, meta, logger, 1, "t")).toBe(true);
+    expect(dexLiveLagGateStatus()).toMatchObject({ suppressed: false, lastLag: DEX_LIVE_LAG_RESUME_BLOCKS });
+  });
+
+  it("records a missing watermark as no measured lag", async () => {
+    resetLiveLagGateForTests();
+    const noWatermark = { getNumber: async () => undefined } as never;
+    const client = { getBlockNumber: async () => 5_000 } as never;
+    expect(await waitWhileDexLiveLagHigh(() => true, client, noWatermark, logger, 1, "t")).toBe(true);
+    const s = dexLiveLagGateStatus();
+    expect(s).toMatchObject({ suppressed: false, lastLag: null });
+    expect(s.at).not.toBeNull();
   });
 });

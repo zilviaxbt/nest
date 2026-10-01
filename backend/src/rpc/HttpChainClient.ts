@@ -3,7 +3,7 @@ import { Agent as HttpsAgent } from "node:https";
 
 import { FetchRequest, JsonRpcProvider, Network, toQuantity } from "ethers";
 
-import type { IChainClient, ILogger, IMetrics, LogFilter } from "../interfaces";
+import type { IChainClient, ILogger, IMetrics, LogFilter, SyncStatus } from "../interfaces";
 import type { ChainNetwork, Log, RpcBlock, RpcReceipt, RpcTransaction } from "../types";
 import { RateLimiter, Semaphore } from "../utils";
 
@@ -107,6 +107,8 @@ export class HttpChainClient implements IChainClient {
 
   /** Tri-state support flag for eth_getBlockReceipts (probed on first use). */
   private blockReceiptsSupported: boolean | undefined;
+  /** Tri-state support flag for eth_syncing (probed on first use). */
+  private syncStatusSupported: boolean | undefined;
 
   /** Optional metrics sink; when absent, calls are simply not recorded. */
   private readonly metrics: IMetrics | undefined;
@@ -386,6 +388,34 @@ export class HttpChainClient implements IChainClient {
   }
 
   /**
+   * The node's `eth_syncing` answer (see IChainClient.getSyncStatus). One
+   * attempt, no retry loop: the caller samples on its own cadence and a miss
+   * just means "unknown this round". A method-not-found answer is remembered
+   * so an endpoint without the method is not asked again every sample.
+   */
+  public async getSyncStatus(): Promise<SyncStatus | false | null> {
+    if (this.syncStatusSupported === false) return null;
+    if (this.paced) await this.rateLimiter.acquire();
+    const release = await this.semaphore.acquire();
+    const startedAt = Date.now();
+    try {
+      const raw: unknown = await this.provider.send("eth_syncing", []);
+      this.metrics?.recordRpc("getSyncStatus", true, Date.now() - startedAt);
+      this.syncStatusSupported = true;
+      return parseSyncStatus(raw);
+    } catch (err) {
+      this.metrics?.recordRpc("getSyncStatus", false, Date.now() - startedAt);
+      if (this.syncStatusSupported === undefined && isMethodUnsupported(err)) {
+        this.syncStatusSupported = false;
+        this.logger.warn("eth_syncing not supported by RPC; node sync state will read unknown");
+      }
+      return null;
+    } finally {
+      release();
+    }
+  }
+
+  /**
    * Run an async RPC op through the concurrency limiter with bounded backoff.
    * HTTP 429 responses get a longer, dedicated cooldown so we respect the
    * endpoint's rate limit instead of hammering it.
@@ -489,6 +519,46 @@ function mapRawReceipt(r: RawReceipt): RpcReceipt {
       index: Number(BigInt(l.logIndex)),
     })),
   };
+}
+
+/**
+ * Decode an `eth_syncing` result. `false` stays false; an object must carry all
+ * four Nitro fields as non-negative integers (JSON number, 0x-hex or decimal
+ * string) — anything else, including geth's currentBlock/highestBlock shape,
+ * is null so a caller can never mistake an unrecognised answer for progress.
+ * Exported for the parser tests.
+ */
+export function parseSyncStatus(raw: unknown): SyncStatus | false | null {
+  if (raw === false) return false;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const blockNum = toQuantityNumber(o.blockNum);
+  const consensusMaxMessageCount = toQuantityNumber(o.consensusMaxMessageCount);
+  const executionSyncTarget = toQuantityNumber(o.executionSyncTarget);
+  const messageOfLastBlock = toQuantityNumber(o.messageOfLastBlock);
+  if (
+    blockNum === null ||
+    consensusMaxMessageCount === null ||
+    executionSyncTarget === null ||
+    messageOfLastBlock === null
+  ) {
+    return null;
+  }
+  return { blockNum, consensusMaxMessageCount, executionSyncTarget, messageOfLastBlock };
+}
+
+function toQuantityNumber(v: unknown): number | null {
+  let n: number;
+  if (typeof v === "number") {
+    n = v;
+  } else if (typeof v === "string" && /^0x[0-9a-f]+$/i.test(v)) {
+    n = parseInt(v, 16);
+  } else if (typeof v === "string" && /^\d+$/.test(v)) {
+    n = parseInt(v, 10);
+  } else {
+    return null;
+  }
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
 /** Detect a "method not found / unsupported" JSON-RPC error (code -32601). */

@@ -318,4 +318,9 @@ export class FailoverChainClient implements IChainClient {
       c.getTransactionInput ? c.getTransactionInput(hash) : Promise.resolve(null),
     );
   }
+
+  // getSyncStatus is deliberately NOT implemented: routed through run(), a
+  // fallback-mode (or failed-primary) call would return the hosted provider's
+  // eth_syncing as if it were the node's. The node probe holds the primary
+  // HttpChainClient directly.
 }
