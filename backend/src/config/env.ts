@@ -1,4 +1,7 @@
 import { config as loadDotenv } from "dotenv";
+
+import { TELEGRAM_BOT_USERNAME_RE, resolveExternalChannels } from "../alerts/externalChannels";
+import { decodeSecretBoxKey } from "../notify/secretBox";
 import type { AppConfig, LogLevel, NestRole, OpsNotifyFormat } from "../types";
 
 /**
@@ -95,6 +98,43 @@ function isHttpUrl(value: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Discord sender name for user alerts. Owner-ruling default (U6, "Nest
+ * Alerts") — the owner may rename it through ALERTS_DISCORD_USERNAME.
+ */
+export const ALERTS_DISCORD_USERNAME_DEFAULT = "Nest Alerts";
+
+/**
+ * Discord answers 400 to EVERY send whose `username` override is 0 or >80
+ * chars or contains "discord"/"clyde" — a bad name would read as a dead
+ * webhook on every contact, so it falls back to the default instead.
+ */
+function isValidDiscordUsername(value: string): boolean {
+  if (value.length < 1 || value.length > 80 || /discord|clyde/i.test(value)) return false;
+  return [...value].every((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code > 0x1f && (code < 0x7f || code > 0x9f);
+  });
+}
+
+/** An absolute https URL — what Discord will fetch an avatar from. */
+function isHttpsUrl(value: string | undefined): boolean {
+  if (!value) return false;
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** An http(s) origin(+path) links can be appended to: no query, no fragment. */
+function parsePublicBaseUrl(value: string | undefined): string | undefined {
+  if (!value || !isHttpUrl(value)) return undefined;
+  const u = new URL(value);
+  if (u.search || u.hash) return undefined;
+  return value.replace(/\/+$/, "");
 }
 
 /** Parse a comma-separated list of addresses into a lowercased, de-duped array. */
@@ -258,6 +298,14 @@ export function loadConfig(): LoadConfigResult {
     "RPC_FALLBACK_MAX_RPS",
     "RPC_FALLBACK_MAX_CONCURRENCY",
   );
+
+  // External alert channels: display/URL values are validated here so a bad
+  // one is dropped (and warned below by NAME) rather than sent to a platform
+  // that would refuse every message carrying it.
+  const telegramUsernameRaw = optionalString("ALERTS_TELEGRAM_BOT_USERNAME")?.replace(/^@/, "");
+  const discordUsernameRaw = optionalString("ALERTS_DISCORD_USERNAME");
+  const discordAvatarRaw = optionalString("ALERTS_DISCORD_AVATAR_URL");
+  const publicBaseRaw = optionalString("ALERTS_PUBLIC_BASE_URL");
 
   const config: AppConfig = {
     role,
@@ -488,6 +536,32 @@ export function loadConfig(): LoadConfigResult {
       smsEnabled: parseBoolean("ALERTS_SMS_ENABLED", false),
       smsProviderUrl: optionalString("ALERTS_SMS_PROVIDER_URL"),
       smsProviderKey: optionalString("ALERTS_SMS_PROVIDER_KEY"),
+      // OFF by default, each: a message on someone's phone is the product's
+      // loudest act, so a channel goes live by an explicit flip per box.
+      telegramEnabled: parseBoolean("ALERTS_TELEGRAM_ENABLED", false),
+      telegramBotToken: optionalString("ALERTS_TELEGRAM_BOT_TOKEN"),
+      telegramBotUsername:
+        telegramUsernameRaw && TELEGRAM_BOT_USERNAME_RE.test(telegramUsernameRaw)
+          ? telegramUsernameRaw
+          : undefined,
+      // Owner ruling U7 default: 10 minutes.
+      telegramLinkTtlSec: Math.min(3600, Math.max(60, parseInteger("ALERTS_TELEGRAM_LINK_TTL_SEC", 600))),
+      discordEnabled: parseBoolean("ALERTS_DISCORD_ENABLED", false),
+      discordUsername:
+        discordUsernameRaw && isValidDiscordUsername(discordUsernameRaw)
+          ? discordUsernameRaw
+          : ALERTS_DISCORD_USERNAME_DEFAULT,
+      discordAvatarUrl: isHttpsUrl(discordAvatarRaw) ? discordAvatarRaw : undefined,
+      // Owner ruling U7 defaults from here down: 300/min box-wide, 600s age
+      // gate, 60 messages/hour/wallet, suspend after 24 straight failures.
+      discordGlobalPerMin: Math.max(1, parseInteger("ALERTS_DISCORD_GLOBAL_PER_MIN", 300)),
+      contactKey: optionalString("ALERTS_CONTACT_KEY"),
+      contactKeyPrev: optionalString("ALERTS_CONTACT_KEY_PREV"),
+      externalMaxAgeSec: Math.max(1, parseInteger("ALERTS_EXTERNAL_MAX_AGE_SEC", 600)),
+      externalPerOwnerPerHour: Math.max(1, parseInteger("ALERTS_EXTERNAL_PER_OWNER_PER_HOUR", 60)),
+      externalSuspendAfterFails: Math.max(1, parseInteger("ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS", 24)),
+      externalDryRun: parseBoolean("ALERTS_EXTERNAL_DRY_RUN", false),
+      publicBaseUrl: parsePublicBaseUrl(publicBaseRaw),
     },
     opsNotify: {
       // OFF by default: a page is a real interruption to a real person, so the
@@ -557,6 +631,52 @@ export function loadConfig(): LoadConfigResult {
     warnings.push(
       "ALERTS_SMS_ENABLED is set but ALERTS_SMS_PROVIDER_URL/ALERTS_SMS_PROVIDER_KEY are not — " +
         "the SMS channel will report disabled and deliver nothing.",
+    );
+  }
+
+  // Telegram/Discord: same rule, per role — ONE line per channel naming every
+  // variable this role lacks. Names only: the token and the key are secrets.
+  const external = resolveExternalChannels(config.alerts, role);
+  const channelFlags = [
+    ["TELEGRAM", "Telegram", "ALERTS_TELEGRAM_ENABLED"],
+    ["DISCORD", "Discord", "ALERTS_DISCORD_ENABLED"],
+  ] as const;
+  for (const [channel, label, flag] of channelFlags) {
+    const { enabled, missing } = external[channel];
+    if (!enabled || missing.length === 0) continue;
+    const names = missing.join(" and ");
+    const keyHint = missing.includes("ALERTS_CONTACT_KEY")
+      ? " ALERTS_CONTACT_KEY must be 32 random bytes, base64-encoded."
+      : "";
+    warnings.push(
+      `${flag} is set but ${names} ${missing.length === 1 ? "is" : "are"} missing or malformed on the ` +
+        `${role} role — the ${label} channel reports unavailable and delivers nothing.${keyHint}`,
+    );
+  }
+  const alerts = config.alerts;
+  if (alerts.discordEnabled) {
+    if (discordUsernameRaw && alerts.discordUsername !== discordUsernameRaw) {
+      warnings.push(
+        'ALERTS_DISCORD_USERNAME is not a name Discord accepts (1-80 characters, no "discord" or "clyde") — ' +
+          `posting as "${ALERTS_DISCORD_USERNAME_DEFAULT}".`,
+      );
+    }
+    if (discordAvatarRaw && !alerts.discordAvatarUrl) {
+      warnings.push(
+        "ALERTS_DISCORD_AVATAR_URL is not an absolute https URL — Discord messages keep the webhook's own avatar.",
+      );
+    }
+    if (alerts.contactKeyPrev && !decodeSecretBoxKey(alerts.contactKeyPrev)) {
+      warnings.push("ALERTS_CONTACT_KEY_PREV is set but is not 32 bytes of base64 — ignored.");
+    }
+  }
+  const rendersExternal = role === "explorer" || role === "all";
+  if (rendersExternal && (alerts.telegramEnabled || alerts.discordEnabled) && !alerts.publicBaseUrl) {
+    warnings.push(
+      publicBaseRaw
+        ? "ALERTS_PUBLIC_BASE_URL is not an absolute http(s) URL without a query or fragment — " +
+            "external alert messages will carry no link to Nest."
+        : "ALERTS_PUBLIC_BASE_URL is not set — external alert messages will carry no link to Nest.",
     );
   }
 

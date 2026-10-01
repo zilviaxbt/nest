@@ -105,6 +105,52 @@ export interface AlertUnreadResponse {
   unread: number;
 }
 
+/** The channels a wallet links for itself. */
+export type AlertExternalChannel = "TELEGRAM" | "DISCORD";
+
+/**
+ * Why delivery to a contact paused. `blocked`: the Telegram user blocked the
+ * bot. `revoked`: the destination is gone (Discord webhook deleted or its
+ * token reset, lost channel permissions, Telegram chat not found).
+ * `unreachable`: the platform kept failing. Only a re-link clears one.
+ */
+export type AlertContactSuspendReason = "blocked" | "revoked" | "unreachable";
+
+/**
+ * One linked delivery destination, MASKED. It never carries the destination
+ * itself — no webhook URL (a bearer secret), no token, nothing to reveal.
+ * Display only, per owner ruling U3 (row copy "Telegram · @name · On" /
+ * "Discord · webhook ‹name› · #…4821 · On"):
+ *   - Telegram: `name` is "@username" when the chat has one, else the numeric
+ *     chat id (an identifier, not a credential); `hint` is null.
+ *   - Discord: `name` is the webhook's own name as Discord reported it (null
+ *     when it had none); `hint` is "#…" plus the last 4 digits of the webhook
+ *     id.
+ */
+export interface AlertContactDto {
+  channel: AlertExternalChannel;
+  name: string | null;
+  hint: string | null;
+  /** Discord: false until the 6-digit code posted to the channel is entered back. */
+  verified: boolean;
+  /** The owner's On/Off. */
+  enabled: boolean;
+  /** Null while deliverable. */
+  suspendReason: AlertContactSuspendReason | null;
+  suspendedAt: number | null;
+  /** When this destination was linked. */
+  createdAt: number;
+  /** Last successful send, accurate to about a minute; null before the first. */
+  lastDeliveredAt: number | null;
+  /** Pending Discord verification: unix seconds the code expires. Null otherwise. */
+  verifyExpiresAt: number | null;
+}
+
+/** GET /api/alerts/contacts */
+export interface AlertContactsResponse {
+  contacts: AlertContactDto[];
+}
+
 /** GET /api/alerts/health (ops surface — watermarks + lag from explorer meta). */
 export interface AlertsHealthResponse {
   enabled: boolean;

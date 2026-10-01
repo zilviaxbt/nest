@@ -1,5 +1,12 @@
 import type { ILogger } from "../interfaces";
-import type { AlertChannel, AlertContact, AlertNotification, AlertRule, AlertsConfig } from "../types";
+import type {
+  AlertChannel,
+  AlertContact,
+  AlertNotification,
+  AlertRule,
+  AlertsConfig,
+  DeliveryStatus,
+} from "../types";
 
 /**
  * Delivery channels for fired alerts (docs/nest-alerts-architecture.md §6).
@@ -14,7 +21,7 @@ import type { AlertChannel, AlertContact, AlertNotification, AlertRule, AlertsCo
  * contact UI. Nothing else moves.
  */
 
-export type DeliveryStatus = "delivered" | "disabled" | "skipped" | "failed";
+export type { DeliveryStatus };
 
 export interface DeliveryResult {
   readonly channel: AlertChannel;

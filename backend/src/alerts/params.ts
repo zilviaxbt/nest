@@ -10,9 +10,12 @@
  * between the two breaks a test gate, not production.
  */
 
+import { randomBytes } from "node:crypto";
+
 import { getAddress } from "ethers";
 
-import type { AlertTargetType } from "../types";
+import { parseDiscordWebhookUrl } from "../notify/discordWebhookApi";
+import type { AlertExternalChannel, AlertTargetType } from "../types";
 import {
   ALERT_LAUNCH_PATTERN_MAX_LEN,
   CONDITION_LAUNCH_BY_DEPLOYER,
@@ -388,4 +391,86 @@ export function validateAlertTarget(condition: string, target: unknown): AlertTa
     return invalid(`target must be a valid ${targetType.toLowerCase()} address (bad checksum?)`);
   }
   return { ok: true, targetType, target: target.toLowerCase() };
+}
+
+// ------------------------------ delivery contacts ------------------------------
+//
+// MIRROR of the contact schemas in lib/alerts-shared/schemas.ts. Both sides run
+// the one fixture table in lib/alerts-shared/contact-parity-fixtures.json
+// (contactParity.test.ts in each package), so a drift in either copy fails a
+// gate.
+
+/** The channels a wallet links for itself. MIRROR of ALERT_EXTERNAL_CHANNELS (shared). */
+export const ALERT_EXTERNAL_CHANNELS: readonly AlertExternalChannel[] = ["TELEGRAM", "DISCORD"];
+
+export type AlertExternalChannelResult =
+  | { ok: true; channel: AlertExternalChannel }
+  | { ok: false; error: string };
+
+/** Exact and case-sensitive: the shared side is a `z.enum`, which never folds case or trims. */
+export function validateAlertExternalChannel(raw: unknown): AlertExternalChannelResult {
+  if (typeof raw === "string" && (ALERT_EXTERNAL_CHANNELS as readonly string[]).includes(raw)) {
+    return { ok: true, channel: raw as AlertExternalChannel };
+  }
+  return invalid("channel: must be TELEGRAM or DISCORD");
+}
+
+/**
+ * Raw ceiling for a typed verification code, checked BEFORE normalisation
+ * (the shared zod `.max()` runs before its transform).
+ */
+export const ALERT_VERIFY_CODE_RAW_MAX_LEN = 16;
+
+export type AlertVerifyCodeResult = { ok: true; code: string } | { ok: false; error: string };
+
+/**
+ * The 6-digit Discord channel-ownership code as a person types it back:
+ * whitespace and hyphens are dropped ("482-913", "482 913"), then exactly six
+ * ASCII digits must remain. `[0-9]` on both sides, so fullwidth digits refuse.
+ */
+export function validateAlertVerifyCode(raw: unknown): AlertVerifyCodeResult {
+  if (typeof raw !== "string") return invalid("code: must be a string");
+  if (raw.length > ALERT_VERIFY_CODE_RAW_MAX_LEN) {
+    return invalid(`code: at most ${ALERT_VERIFY_CODE_RAW_MAX_LEN} characters`);
+  }
+  const digits = raw.replace(/[\s-]/g, "");
+  if (!/^[0-9]{6}$/.test(digits)) return invalid("code: must be the 6-digit code");
+  return { ok: true, code: digits };
+}
+
+/** Raw ceiling for a pasted webhook URL, checked before the trim (shared zod `.max()` parity). */
+export const ALERT_DISCORD_WEBHOOK_URL_MAX_LEN = 256;
+
+export type AlertDiscordWebhookUrlResult =
+  | { ok: true; url: string; webhookId: string }
+  | { ok: false; error: string };
+
+/**
+ * A pasted Discord webhook URL, held to the notify primitive's host allow-list
+ * (the SSRF rail: nothing outside the four Discord hosts is ever fetched) and
+ * canonicalised to `https://discord.com/api/webhooks/{id}/{token}`. Error text
+ * never echoes the input — it is a bearer secret.
+ */
+export function validateDiscordWebhookUrl(raw: unknown): AlertDiscordWebhookUrlResult {
+  if (typeof raw !== "string") return invalid("webhookUrl: must be a string");
+  if (raw.length > ALERT_DISCORD_WEBHOOK_URL_MAX_LEN) {
+    return invalid(`webhookUrl: at most ${ALERT_DISCORD_WEBHOOK_URL_MAX_LEN} characters`);
+  }
+  const ref = parseDiscordWebhookUrl(raw);
+  if (!ref) return invalid("webhookUrl: must be a Discord webhook URL");
+  return { ok: true, url: ref.url, webhookId: ref.webhookId };
+}
+
+/**
+ * Telegram deep-link codes: 32 random bytes as base64url — 43 characters,
+ * inside Telegram's 64-char `[A-Za-z0-9_-]` start-parameter rule.
+ */
+export const ALERT_LINK_CODE_RE = /^[A-Za-z0-9_-]{43}$/;
+
+export function generateAlertLinkCode(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export function isAlertLinkCode(value: unknown): value is string {
+  return typeof value === "string" && ALERT_LINK_CODE_RE.test(value);
 }
