@@ -1081,6 +1081,13 @@ describe("dashboard chain panel renders", () => {
     return to === null ? html.slice(a) : html.slice(a, html.indexOf(`>${to}<`, a));
   };
   const json = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+  /** The axis labels as drawn: side, centre (% of the axis) and text without the per-mark colour spans. */
+  const axisLabels = (axis: string) =>
+    [...axis.matchAll(/<div class="tl-lbl (above|below)" style="left:([\d.]+)%">(.*?)<\/div>/g)].map((m) => ({
+      side: m[1],
+      at: Number(m[2]),
+      text: m[3].replace(/<[^>]+>/g, ""),
+    }));
 
   async function fullSnapshot(): Promise<Record<string, unknown>> {
     return json(await makeHarness().seam.buildSnapshot()) as unknown as Record<string, unknown>;
@@ -1190,7 +1197,14 @@ describe("dashboard chain panel renders", () => {
     // The block axis: header, bands, merged watermark label, off-scale parked ranges.
     expect(page.text("chainTimelineSpan")).toBe("· oldest owed 66.58M → tip 76.90M · 10.32M blocks · node at 52%");
     const axis = page.html("chainTimeline");
-    expect(axis).toContain("DEX 76.88M · EXP 76.88M");
+    expect(axisLabels(axis)).toEqual([
+      { side: "above", at: expect.any(Number), text: "node 71.98M" },
+      { side: "above", at: expect.any(Number), text: "tip 76.90M" },
+      { side: "below", at: expect.any(Number), text: "oldest owed 66.58M" },
+      { side: "below", at: expect.any(Number), text: "DEX 76.88M · EXP 76.88M" },
+    ]);
+    // A merged label keeps each mark's own colour.
+    expect(axis).toContain('<span style="color:var(--warn)">DEX 76.88M</span> · <span style="color:var(--warn)">EXP 76.88M</span>');
     expect(axis).toContain(">4.89M owed above node<");
     expect(axis).toContain(">oldest owed 66.58M<");
     expect(page.text("chainTimelineFoot")).toBe("◂ 428 parked · 1.70M blocks (off scale)");
@@ -1222,6 +1236,70 @@ describe("dashboard chain panel renders", () => {
     expect(page.text("chainTimelineSpan")).toBe("· all marks within 40 blocks of the tip");
     expect(page.html("chainTimeline")).toContain('<div class="tl-band good" style="left:0.00%;width:100.00%"></div>');
     expect(page.html("chainTimeline")).not.toContain("tl-band warn");
+  });
+
+  /*
+   * Review finding: a merge at a fixed 1.5% of the width let the tip's and a
+   * closing node's labels, both above the axis and both past 90%, draw on top
+   * of each other ("node 76.6076.90M") for the hours the node spends 155k-690k
+   * blocks behind the tip — on a desktop, and longer on a phone.
+   */
+  const GLYPH_PX = 6; // JetBrains Mono's advance at 10px
+  async function axisAt(chain: ChainCatchUpMetrics, widthPx: number, base: Record<string, unknown>) {
+    const el = stub();
+    el.clientWidth = widthPx;
+    const page = await renderDashboard({ ...base, chain }, { elements: { chainTimeline: el } });
+    expect(page.html("chainStrip")).not.toContain(FAILED);
+    return axisLabels(page.html("chainTimeline"));
+  }
+  /** Same-side labels as the browser lays them out (centred at `at`, 6px a glyph) never touch. */
+  function expectApart(labels: ReturnType<typeof axisLabels>, widthPx: number, what: string) {
+    for (const side of ["above", "below"]) {
+      const boxes = labels
+        .filter((l) => l.side === side)
+        .map((l) => {
+          const c = (l.at / 100) * widthPx;
+          const w = l.text.length * GLYPH_PX;
+          return { from: c - w / 2, to: c + w / 2, text: l.text };
+        })
+        .sort((a, b) => a.from - b.from);
+      for (let i = 1; i < boxes.length; i++) {
+        expect(boxes[i].from, `${what} ${side}: "${boxes[i - 1].text}" vs "${boxes[i].text}"`).toBeGreaterThan(boxes[i - 1].to);
+      }
+    }
+  }
+  const closing = (behind: number) => {
+    const chain = json(incidentChain("0930"));
+    chain.node.executedHead = chain.node.consensusTip! - behind;
+    return chain;
+  };
+
+  it("merges the node's label into the tip's while it closes on the tip, at desktop and phone widths", async () => {
+    const base = await fullSnapshot();
+    for (const width of [1300, 340]) {
+      const labels = await axisAt(closing(300_000), width, base);
+      expect(labels.filter((l) => l.side === "above").map((l) => l.text), String(width)).toEqual([
+        "node 76.60M · tip 76.90M",
+      ]);
+      expectApart(labels, width, String(width));
+    }
+    // Far apart, they keep a label each.
+    const parked = await axisAt(closing(4_918_260), 1300, base);
+    expect(parked.filter((l) => l.side === "above").map((l) => l.text)).toEqual(["node 71.98M", "tip 76.90M"]);
+  });
+
+  it("never draws two labels over each other, and names every mark once, across the node's approach and widths", async () => {
+    const base = await fullSnapshot();
+    const marks = ["tip", "node", "DEX", "EXP", "oldest owed"];
+    for (const behind of [20_000, 150_000, 700_000, 1_500_000, 3_000_000, 4_918_260]) {
+      for (const width of [340, 720, 1300, 1900]) {
+        const what = `${behind} behind @ ${width}px`;
+        const labels = await axisAt(closing(behind), width, base);
+        expectApart(labels, width, what);
+        const named = labels.flatMap((l) => l.text.split(" · ").map((t) => t.replace(/ [\d.]+[KMB]?$/, "")));
+        expect(named.sort(), what).toEqual([...marks].sort());
+      }
+    }
   });
 
   it("shows the windows strip only while a known window is active", async () => {

@@ -624,7 +624,7 @@ describe("MetricsService — healer and listings records", () => {
       {
         level: "warn",
         component: "explorer",
-        message: "Explorer gap healer not reporting — its last record is 5m old while 5,010,981 explorer blocks are owed",
+        message: "Explorer gap healer not reporting — silent for 5m while 5,010,981 explorer blocks are owed",
       },
     ]);
 
@@ -634,6 +634,113 @@ describe("MetricsService — healer and listings records", () => {
     const c = await clear.seam.buildSnapshot();
     expect(c.chain!.gaps.explorer!.state).toBe("clear");
     expect(alertsOf(c, "gap healer")).toEqual([]);
+  });
+
+  /*
+   * Review finding (both reports): with nothing owed the healer writes nothing
+   * and sleeps 60 s, so when a fast-forward records a range the record the
+   * reader holds is as old as the last clear write — hours, or days.
+   */
+  const NONE = { ranges: 0, blocks: 0, oldestFrom: null, newestTo: null };
+  const FAST_FORWARD = { ranges: 1, blocks: 20_109, oldestFrom: 76_800_000, newestTo: 76_820_108 };
+
+  const ONSET_AT = T0 + CACHE;
+  /** Clear at T0 under an idle record `age` old; the fast-forward is first read at ONSET_AT. */
+  async function atOnset(age: number, total: number) {
+    const h = makeHarness();
+    h.explorerGapSummary.mockResolvedValue(NONE);
+    h.exMeta.set("monitor:healer:explorer", healerRecord({ range: null, healedBlocksTotal: total, updatedAt: T0 - age }));
+    const before = await h.seam.buildSnapshot();
+    expect(before.chain!.gaps.explorer!.state).toBe("clear");
+    expect(alertsOf(before, "gap healer")).toEqual([]);
+    // The healer is still in its 60 s idle sleep: the record is unchanged.
+    h.explorerGapSummary.mockResolvedValue(FAST_FORWARD);
+    vi.setSystemTime(ONSET_AT);
+    return { h, onset: await h.seam.buildSnapshot() };
+  }
+
+  it.each([
+    ["3h", 3 * 60 * MIN, 9_000],
+    ["3d", 3 * 24 * 60 * MIN, 0],
+  ])("a gap onset under a %s-old idle record is neither a warn nor 'has not reported'", async (_label, age, total) => {
+    const { h, onset } = await atOnset(age, total);
+    expect(onset.chain!.gaps.healer).toMatchObject({ stale: false, silentMs: 0, ageMs: age + CACHE });
+    expect(onset.chain!.gaps.explorer).toMatchObject({
+      state: "unknown",
+      sentence:
+        "20,109 blocks owed in 1 ranges — not measurably draining; the explorer gap healer has not picked these ranges up yet.",
+    });
+    expect(alertsOf(onset, "gap healer")).toEqual([]);
+
+    // The healer's next pass writes the range and its first chunk: draining, still no warn.
+    vi.setSystemTime(ONSET_AT + CACHE);
+    h.exMeta.set(
+      "monitor:healer:explorer",
+      healerRecord({ range: { from: 76_800_064, to: 76_820_108 }, healedBlocksTotal: total + 64, updatedAt: ONSET_AT + 20_000 }),
+    );
+    const picked = await h.seam.buildSnapshot();
+    expect(picked.chain!.gaps.explorer!.state).toBe("draining");
+    expect(alertsOf(picked, "gap healer")).toEqual([]);
+  });
+
+  it("a healer that never picks the onset up is still caught: stale past 90 s of silence, warned past 5 min", async () => {
+    const { h } = await atOnset(3 * 60 * MIN, 9_000);
+    vi.setSystemTime(ONSET_AT + 2 * CACHE);
+    const stale = await h.seam.buildSnapshot();
+    expect(stale.chain!.gaps.healer).toMatchObject({ stale: true, silentMs: 2 * CACHE });
+    expect(stale.chain!.gaps.explorer!.sentence).toContain("the explorer gap healer has not reported for 2m");
+    expect(alertsOf(stale, "gap healer")).toEqual([]);
+
+    vi.setSystemTime(ONSET_AT + 5 * MIN + 1_000);
+    const silent = await h.seam.buildSnapshot();
+    expect(alertsOf(silent, "Explorer gap healer not reporting")).toEqual([
+      {
+        level: "warn",
+        component: "explorer",
+        message: "Explorer gap healer not reporting — silent for 5m while 20,109 explorer blocks are owed",
+      },
+    ]);
+  });
+
+  it("a heal from the previous run is not this run's: no 'idle' at the onset of the next one", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:healer:explorer", healerRecord());
+    await h.seam.buildSnapshot();
+    vi.setSystemTime(T0 + CACHE);
+    h.exMeta.set("monitor:healer:explorer", healerRecord({ healedBlocksTotal: 4_480 }));
+    expect((await h.seam.buildSnapshot()).chain!.gaps.explorer!.state).toBe("draining");
+    // The run heals out; the healer's last write names no range.
+    vi.setSystemTime(T0 + 2 * CACHE);
+    h.explorerGapSummary.mockResolvedValue(NONE);
+    h.exMeta.set("monitor:healer:explorer", healerRecord({ range: null, healedBlocksTotal: 4_480 }));
+    expect((await h.seam.buildSnapshot()).chain!.gaps.explorer!.state).toBe("clear");
+
+    // Hours later a new run: the healer has picked it up, but its first chunk failed (RPC hiccup).
+    const later = T0 + 3 * 60 * MIN;
+    vi.setSystemTime(later);
+    h.explorerGapSummary.mockResolvedValue(FAST_FORWARD);
+    h.exMeta.set(
+      "monitor:healer:explorer",
+      healerRecord({ range: { from: 76_800_000, to: 76_820_108 }, healedBlocksTotal: 4_480, updatedAt: later - 5_000 }),
+    );
+    const onset = await h.seam.buildSnapshot();
+    expect(onset.chain!.gaps.explorer).toMatchObject({
+      state: "unknown",
+      sentence: "The explorer gap healer has not healed a chunk since these ranges became owed.",
+    });
+    expect(alertsOf(onset, "gap healer")).toEqual([]);
+
+    // Ten quiet minutes into this run it is idle, measured from the run's onset.
+    vi.setSystemTime(later + 11 * MIN);
+    h.exMeta.set(
+      "monitor:healer:explorer",
+      healerRecord({ range: { from: 76_800_000, to: 76_820_108 }, healedBlocksTotal: 4_480 }),
+    );
+    const idle = await h.seam.buildSnapshot();
+    expect(idle.chain!.gaps.explorer).toMatchObject({
+      state: "idle",
+      sentence: "Healer is not healing — no chunk in 11m and its lag gate is open. Check the explorer process.",
+    });
   });
 
   it("fills chain.listings from the dex_meta record", async () => {
