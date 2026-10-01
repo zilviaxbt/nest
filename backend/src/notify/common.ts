@@ -71,6 +71,29 @@ export function redactUrlSecret(text: string, url: string): string {
   return out;
 }
 
+/**
+ * Cut `text` to at most `cap` UTF-16 code units (the unit every platform cap
+ * and `String.prototype.length` count in), appending `ellipsis` when anything
+ * was cut — without ever splitting a surrogate pair. A cut that lands inside
+ * an astral character (an emoji is two code units) would leave a lone high
+ * surrogate before the ellipsis; `JSON.stringify` emits that as `\ud83d` and
+ * Discord/Telegram answer the body with a 400, which reads as a dead
+ * destination. When the last kept unit is a high surrogate (0xD800–0xDBFF) one
+ * more unit is dropped, so the result is well-formed whenever the input was
+ * and `result.length <= cap` always holds; a cap too small to hold the
+ * ellipsis cuts bare. Text within the cap is returned untouched.
+ */
+export function clampUtf16(text: string, cap: number, ellipsis = "…"): string {
+  if (text.length <= cap) return text;
+  const tail = ellipsis.length <= cap ? ellipsis : "";
+  let keep = Math.max(0, cap - tail.length);
+  if (keep > 0) {
+    const last = text.charCodeAt(keep - 1);
+    if (last >= 0xd800 && last <= 0xdbff) keep -= 1;
+  }
+  return `${text.slice(0, keep)}${tail}`;
+}
+
 /** `Error.message` or a stringified value — the caller redacts the result. */
 export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

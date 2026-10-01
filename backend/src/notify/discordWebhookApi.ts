@@ -1,5 +1,6 @@
 import {
   NOTIFY_HTTP_TIMEOUT_MS,
+  clampUtf16,
   errorMessage,
   isRecord,
   readJsonBody,
@@ -84,10 +85,12 @@ export function redactDiscordWebhookToken(text: string, token: string | undefine
   return redactAll(text, [token]);
 }
 
-/** Cut to the execute cap with a trailing ellipsis; never sends a 400-able length. */
+/**
+ * Cut to the execute cap with a trailing ellipsis, never splitting a surrogate
+ * pair (a lone half is a 400 too); never sends a 400-able length.
+ */
 export function clampDiscordContent(text: string, cap: number = DISCORD_CONTENT_MAX): string {
-  if (text.length <= cap) return text;
-  return `${text.slice(0, Math.max(0, cap - 1))}…`;
+  return clampUtf16(text, cap);
 }
 
 export interface DiscordExecutePayload {

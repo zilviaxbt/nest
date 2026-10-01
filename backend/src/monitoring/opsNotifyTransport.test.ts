@@ -160,6 +160,33 @@ describe("WebhookTransport truncation", () => {
     expect(OPS_NOTIFY_TEXT_CAPS.discord).toBeLessThan(2000);
     expect(OPS_NOTIFY_TEXT_CAPS.telegram).toBeLessThan(4096);
   });
+
+  it("truncateText never splits a surrogate pair at the cut", () => {
+    // Regression: an emoji straddling the cap left a lone high surrogate before
+    // the ellipsis; JSON.stringify emitted "\ud83d" and Discord 400ed the body.
+    const cap = OPS_NOTIFY_TEXT_CAPS.discord;
+    const out = truncateText(`${"a".repeat(cap - 2)}😀${"b".repeat(50)}`, cap);
+    expect(out).toBe(`${"a".repeat(cap - 2)}…`);
+    expect(out.length).toBeLessThanOrEqual(cap);
+    expect(JSON.stringify(out)).not.toContain("\\ud83d");
+    expect(truncateText("short 😀", cap)).toBe("short 😀");
+  });
+
+  it("the serialised discord and telegram bodies carry no lone surrogate when an emoji straddles the cap", async () => {
+    for (const format of ["discord", "telegram"] as const) {
+      const cap = OPS_NOTIFY_TEXT_CAPS[format];
+      // title + "\n" is 2 units; the emoji then lands on units cap-2..cap-1 and the cut at cap-1 splits it.
+      const msg: OpsNotifyMessage = { kind: "critical", title: "T", body: `${"a".repeat(cap - 4)}😀${"b".repeat(50)}` };
+      const { transport, calls } = make(format, "https://h.example.test/x", "1");
+      await transport.send(msg);
+      const raw = String(calls[0].init.body);
+      expect(raw).not.toContain("\\ud83d");
+      const body = jsonBody(calls[0]);
+      const text = String(format === "discord" ? body.content : body.text);
+      expect(text).toBe(`T\n${"a".repeat(cap - 4)}…`);
+      expect(text.length).toBeLessThanOrEqual(cap);
+    }
+  });
 });
 
 describe("WebhookTransport failure handling and secrecy", () => {
@@ -245,6 +272,17 @@ describe("WebhookTransport failure handling and secrecy", () => {
     expect(result.status).toBe(429);
     expect(result.detail).toContain("retry after 5s");
     expect(result.detail).not.toContain("AAHxyz_secretpart");
+  });
+
+  it("telegram: a malformed URL's one-character token is not scrubbed out of every detail string", async () => {
+    // Regression: https://api.telegram.org/botX/sendMessage made the transport turn
+    // "request to X failed: EXAMPLE" into "request to [redacted] failed: E[redacted]AMPLE".
+    const { fetchImpl } = fakeFetch(() => {
+      throw new Error("request to X failed: EXAMPLE");
+    });
+    const { logger } = recordingLogger();
+    const transport = new WebhookTransport("https://api.telegram.org/botX/sendMessage", "telegram", "42", logger, fetchImpl);
+    await expect(transport.send(MSG)).resolves.toEqual({ ok: false, detail: "request to X failed: EXAMPLE" });
   });
 
   it("discord: an HTML 429 from the edge never reads as 'retry after 0s'", async () => {

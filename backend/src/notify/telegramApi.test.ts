@@ -7,6 +7,7 @@ import {
   TelegramBotApi,
   type TelegramResult,
   buildTelegramSendMessageBody,
+  clampTelegramText,
   classifyTelegramFailure,
   classifyTelegramHttpFailure,
   describeTelegramFailure,
@@ -118,6 +119,24 @@ describe("sendMessage body", () => {
     expect(String(body.text)).toHaveLength(TELEGRAM_TEXT_MAX);
     expect(String(body.text).endsWith("…")).toBe(true);
   });
+
+  it("clamps without splitting a surrogate pair: an emoji straddling the 4096 cut is dropped whole", () => {
+    // Regression: slice() cut between the two UTF-16 units of "😀" at 4095,
+    // leaving a lone high surrogate before the ellipsis; JSON.stringify emitted
+    // "\ud83d" in the body and the Bot API answered 400.
+    const out = clampTelegramText(`${"a".repeat(4094)}😀zzz`);
+    expect(out).toBe(`${"a".repeat(4094)}…`);
+    expect(out.length).toBeLessThanOrEqual(TELEGRAM_TEXT_MAX);
+    expect(JSON.stringify(out)).not.toContain("\\ud83d");
+    const body = buildTelegramSendMessageBody("42", `${"a".repeat(4094)}😀zzz`);
+    expect(JSON.stringify(body)).not.toContain("\\ud83d");
+    expect(String(body.text).length).toBeLessThanOrEqual(TELEGRAM_TEXT_MAX);
+    // Short text is untouched; plain over-long ASCII still ends with the ellipsis at the cap.
+    expect(clampTelegramText("short 😀")).toBe("short 😀");
+    const ascii = clampTelegramText("x".repeat(5000));
+    expect(ascii).toHaveLength(TELEGRAM_TEXT_MAX);
+    expect(ascii.endsWith("…")).toBe(true);
+  });
 });
 
 describe("retry_after and classification", () => {
@@ -173,6 +192,20 @@ describe("redaction", () => {
 
   it("still redacts a token that does not match the strict shape", () => {
     expect(redactTelegramToken("saw weird-token-shape-1234 once", "weird-token-shape-1234")).toBe("saw [redacted] once");
+  });
+
+  it("does not replace a malformed token shorter than 8 chars — the redactAll floor applies to the whole token too", () => {
+    // Regression: a WebhookTransport built from https://api.telegram.org/botX/sendMessage
+    // turned "request to X failed: EXAMPLE" into "request to [redacted] failed: E[redacted]AMPLE".
+    expect(redactTelegramToken("request to X failed: EXAMPLE", "X")).toBe("request to X failed: EXAMPLE");
+    expect(redactTelegramToken("saw 1234567 here", "1234567")).toBe("saw 1234567 here");
+    expect(redactTelegramToken("saw 12345678 here", "12345678")).toBe("saw [redacted] here");
+  });
+
+  it("still fully redacts a well-formed token, bare and embedded in a URL", () => {
+    const out = redactTelegramToken(`GET https://api.telegram.org/bot${TOKEN}/getMe then ${TOKEN} again`, TOKEN);
+    expect(out).toBe(`GET https://api.telegram.org/bot${BOT_ID}:[redacted]/getMe then ${BOT_ID}:[redacted] again`);
+    expect(out).not.toContain(SECRET);
   });
 });
 

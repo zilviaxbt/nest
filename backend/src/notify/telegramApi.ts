@@ -1,5 +1,7 @@
 import {
   NOTIFY_HTTP_TIMEOUT_MS,
+  REDACTED,
+  clampUtf16,
   errorMessage,
   isRecord,
   readJsonBody,
@@ -116,19 +118,25 @@ export function parseTelegramBotUrl(url: string): { token: string; method: strin
 /**
  * Replace the token wherever it appears with `<bot id>:[redacted]`, and the
  * secret half on its own too. The bot id is public (it is in every `from.id`).
+ * A token that does not parse is replaced whole only when it is 8+ characters
+ * — the floor `redactAll` applies — because a malformed ops URL such as
+ * `/botX/sendMessage` would otherwise turn every literal `X` in a detail string
+ * into `[redacted]`, and nothing that short is a credential we hold.
  */
 export function redactTelegramToken(text: string, token: string | undefined): string {
   if (!token) return text;
   const parsed = parseTelegramBotToken(token);
-  let out = text.split(token).join(parsed ? `${parsed.botId}:[redacted]` : "[redacted]");
-  if (parsed) out = redactAll(out, [parsed.secret]);
-  return out;
+  if (!parsed) return redactAll(text, [token]);
+  // A token that parses is 37+ chars, so the whole-token replacement needs no floor.
+  return redactAll(text.split(token).join(`${parsed.botId}:${REDACTED}`), [parsed.secret]);
 }
 
-/** Cut to the Bot API cap with a trailing ellipsis; never sends a 400-able length. */
+/**
+ * Cut to the Bot API cap with a trailing ellipsis, never splitting a surrogate
+ * pair (a lone half is a 400 too); never sends a 400-able length.
+ */
 export function clampTelegramText(text: string, cap: number = TELEGRAM_TEXT_MAX): string {
-  if (text.length <= cap) return text;
-  return `${text.slice(0, Math.max(0, cap - 1))}…`;
+  return clampUtf16(text, cap);
 }
 
 export interface TelegramSendMessageOptions {

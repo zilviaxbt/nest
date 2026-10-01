@@ -12,6 +12,7 @@ import {
   DiscordWebhookClient,
   buildDiscordExecuteBody,
   canonicalDiscordWebhookUrl,
+  clampDiscordContent,
   classifyDiscordFailure,
   describeDiscordFailure,
   discordTokenFromUrl,
@@ -125,6 +126,25 @@ describe("execute body", () => {
     expect(long.username).toBe("Nest Alerts");
     expect(long.flags).toBe(4);
     expect(long).not.toHaveProperty("avatar_url");
+  });
+
+  it("clamps without splitting a surrogate pair: an emoji straddling the cut is dropped whole", () => {
+    // Regression: slice() cut between the two UTF-16 units of "😀" at 1999,
+    // leaving a lone high surrogate before the ellipsis; JSON.stringify emitted
+    // "\ud83d" in the body and Discord answered 400.
+    const out = clampDiscordContent(`${"a".repeat(1998)}😀${"b".repeat(50)}`);
+    expect(out).toBe(`${"a".repeat(1998)}…`);
+    expect(out.length).toBeLessThanOrEqual(DISCORD_CONTENT_MAX);
+    expect(JSON.stringify(out)).not.toContain("\\ud83d");
+    // Through the body builder too, which is what execute() actually serialises.
+    const body = buildDiscordExecuteBody({ content: `${"a".repeat(1998)}😀${"b".repeat(50)}` });
+    expect(JSON.stringify(body)).not.toContain("\\ud83d");
+    expect(String(body.content).length).toBeLessThanOrEqual(DISCORD_CONTENT_MAX);
+    // Short text is untouched; plain over-long ASCII still ends with the ellipsis at the cap.
+    expect(clampDiscordContent("short 😀")).toBe("short 😀");
+    const ascii = clampDiscordContent("x".repeat(2500));
+    expect(ascii).toHaveLength(DISCORD_CONTENT_MAX);
+    expect(ascii.endsWith("…")).toBe(true);
   });
 });
 
