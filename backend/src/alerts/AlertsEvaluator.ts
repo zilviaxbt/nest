@@ -228,6 +228,14 @@ export class FirePipeline {
   }
 
   /**
+   * Hand the pass's fires to the external channels: the dispatcher's one
+   * contact lookup per pass happens here. Never throws.
+   */
+  public async flushDeliveries(): Promise<void> {
+    await this.dispatcher.flush();
+  }
+
+  /**
    * Drop owners whose rolling window has fully expired (bounded memory). The
    * drop counter goes with the window: an owner can only hold a count after
    * hitting the cap (a non-empty window), so once the window expires with no
@@ -387,8 +395,19 @@ export class AlertsEvaluator implements ILifecycle {
    * stream's watermark stays put for a clean retry next tick, and tx dedup
    * absorbs any partial fires. A stop() landing mid-pass halts before the next
    * stream (and before the meta writes) touches the closing pool.
+   *
+   * Whatever the pass fired — every stream and the snapshot pass — reaches the
+   * external channels once, at the end, however the pass ended.
    */
   public async runOnce(): Promise<void> {
+    try {
+      await this.runPass();
+    } finally {
+      await this.pipeline.flushDeliveries();
+    }
+  }
+
+  private async runPass(): Promise<void> {
     if (this.stopped) return;
     // DEX live watermark from the DEX meta store — a repo read, no RPC.
     const dexLive = await this.dexMeta.getNumber(META_DEX_LAST_BLOCK);

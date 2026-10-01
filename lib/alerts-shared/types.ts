@@ -151,6 +151,18 @@ export interface AlertContactsResponse {
   contacts: AlertContactDto[];
 }
 
+/**
+ * GET /api/alerts/channels — which external channels this deployment offers.
+ * Config only: no wallet, no session, no destination. A channel that is not
+ * `available` is ABSENT from the UI (never a disabled control). `botUsername`
+ * is the public Telegram bot name for the t.me deep link, null unless
+ * Telegram is available.
+ */
+export interface AlertChannelsResponse {
+  telegram: { available: boolean; botUsername: string | null };
+  discord: { available: boolean };
+}
+
 /** GET /api/alerts/health (ops surface — watermarks + lag from explorer meta). */
 export interface AlertsHealthResponse {
   enabled: boolean;
@@ -159,4 +171,6 @@ export interface AlertsHealthResponse {
   watermarks: { swaps: number | null; transfers: number | null; native: number | null };
   lag: { swaps: number | null; transfers: number | null; native: number | null };
   sources: { dexLive: number | null; explorerLive: number | null };
+  /** External delivery COUNTS only — never a destination. Null when the counts could not be read. */
+  channels?: { contacts: Record<AlertExternalChannel, number>; outboxQueued: number } | null;
 }

@@ -470,6 +470,14 @@ describe("PgAlertContactsRepository state writes", () => {
     expect(statements[2].params).toEqual([OWNER, "DISCORD", "contact removed"]);
   });
 
+  it("countByChannel is one GROUP BY that returns counts, never a destination", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push({ rows: [{ channel: "TELEGRAM", c: "3" }, { channel: "DISCORD", c: 1 }] });
+    expect(await repos.contacts.countByChannel()).toEqual({ TELEGRAM: 3, DISCORD: 1 });
+    expect(statements[0].text).toContain("SELECT channel, COUNT(*)::bigint AS c FROM alert_contacts GROUP BY channel");
+    expect(statements[0].text).not.toContain("destination");
+  });
+
   it("delete of an absent contact touches nothing else", async () => {
     const { statements, results, repos } = fakeRepos();
     results.push({ rowCount: 0 });
@@ -569,8 +577,31 @@ describe("PgAlertLinkCodeRepository", () => {
     const { statements, results, repos } = fakeRepos();
     results.push({ rowCount: 12 });
     expect(await repos.linkCodes.pruneExpiredChunk(1000, 500)).toBe(12);
-    expect(statements[0].text).toContain("expires_at < $1 LIMIT $2");
+    expect(statements[0].text).toContain("WHERE expires_at < $1 OR consumed_at < $1");
+    expect(statements[0].text).toContain("LIMIT $2");
     expect(statements[0].params).toEqual([1000, 500]);
+  });
+
+  it("prunes codes that expired OR were consumed before the cutoff, nothing live — replayed", async () => {
+    const db = new BetterSqlite3(":memory:");
+    try {
+      db.exec(`CREATE TABLE alert_link_codes (code TEXT PRIMARY KEY, owner TEXT NOT NULL, channel TEXT NOT NULL,
+                 created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER);
+               INSERT INTO alert_link_codes VALUES
+                 ('expired',  'w', 'TELEGRAM', 0, 900, NULL),
+                 ('consumed', 'w', 'TELEGRAM', 0, 5000, 950),
+                 ('fresh',    'w', 'TELEGRAM', 0, 5000, NULL),
+                 ('justused', 'w', 'TELEGRAM', 0, 5000, 1000);`);
+      const { statements, repos } = fakeRepos();
+      await repos.linkCodes.pruneExpiredChunk(1000, 10);
+      db.prepare(inline(statements[0].text, statements[0].params)).run();
+      expect(db.prepare("SELECT code FROM alert_link_codes ORDER BY code").all()).toEqual([
+        { code: "fresh" },
+        { code: "justused" },
+      ]);
+    } finally {
+      db.close();
+    }
   });
 });
 
@@ -669,6 +700,7 @@ describe("PgAlertOutboxRepository", () => {
       kind: "verify",
       status: "queued",
       attempts: 1,
+      failures: 2,
       next_attempt_at: 60,
       created_at: 1,
       last_error: null,
@@ -684,22 +716,122 @@ describe("PgAlertOutboxRepository", () => {
       kind: "verify",
       status: "queued",
       attempts: 1,
+      failures: 2,
       nextAttemptAt: 60,
       createdAt: 1,
       lastError: null,
     });
   });
 
+  it("a row read before `failures` existed maps to zero failures", async () => {
+    const { results, repos } = fakeRepos();
+    results.push({
+      rows: [
+        {
+          id: 1,
+          notification_id: 5,
+          owner: OWNER,
+          channel: "TELEGRAM",
+          kind: "fire",
+          status: "queued",
+          attempts: 1,
+          next_attempt_at: 60,
+          created_at: 1,
+          last_error: null,
+        },
+      ],
+    });
+    expect((await repos.outbox.claimDue(5, 0))[0].failures).toBe(0);
+  });
+
   it("settles only queued rows, and caps the stored error", async () => {
     const { statements, results, repos } = fakeRepos();
-    results.push({ rowCount: 1 }, { rowCount: 0 }, { rowCount: 1 });
+    results.push({ rowCount: 1 }, { rowCount: 0 }, { rowCount: 1 }, { rowCount: 1 }, { rowCount: 1 });
     expect(await repos.outbox.markSent(1)).toBe(true);
     expect(await repos.outbox.markDropped(2, "x".repeat(2000))).toBe(false);
     expect(await repos.outbox.markRetry(3, 1234, "http 503")).toBe(true);
+    expect(await repos.outbox.markRetry(4, 1234, "http 503", true)).toBe(true);
+    expect(await repos.outbox.markSent(5, "dry run — not sent")).toBe(true);
     for (const s of statements) expect(s.text).toContain("AND status='queued'");
-    expect(statements[0].text).toContain("status='sent', last_error=NULL");
+    expect(statements[0].text).toContain("status='sent', last_error=$2");
+    expect(statements[0].params).toEqual([1, null]);
     expect((statements[1].params[1] as string).length).toBeLessThanOrEqual(500);
-    expect(statements[2].params).toEqual([3, 1234, "http 503"]);
+    expect(statements[2].text).toContain("failures=failures + $4");
+    // A wait spends nothing; a transient failure spends one unit of the retry budget.
+    expect(statements[2].params).toEqual([3, 1234, "http 503", 0]);
+    expect(statements[3].params).toEqual([4, 1234, "http 503", 1]);
+    expect(statements[4].params).toEqual([5, "dry run — not sent"]);
+  });
+
+  it("markRetry moves the due time and counts only failed attempts — replayed", async () => {
+    const db = new BetterSqlite3(":memory:");
+    try {
+      db.exec(`${OUTBOX_DDL.replace("attempts INTEGER NOT NULL DEFAULT 0,", "attempts INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,")}
+        INSERT INTO alert_outbox (id, owner, channel, kind, status, attempts, next_attempt_at, created_at) VALUES
+          (1, 'w', 'DISCORD', 'fire', 'queued', 1, 60, 0),
+          (2, 'w', 'DISCORD', 'fire', 'sent', 1, 60, 0);`);
+      const apply = async (fn: (r: ReturnType<typeof fakeRepos>["repos"]) => Promise<unknown>) => {
+        const { statements, repos } = fakeRepos();
+        await fn(repos);
+        db.prepare(inline(statements[0].text, statements[0].params)).run();
+      };
+      await apply((r) => r.outbox.markRetry(1, 100, "waiting", false));
+      await apply((r) => r.outbox.markRetry(1, 104, "transient: http 502", true));
+      await apply((r) => r.outbox.markRetry(2, 999, "x", true));
+      expect(db.prepare("SELECT id, failures, next_attempt_at, last_error FROM alert_outbox ORDER BY id").all()).toEqual([
+        { id: 1, failures: 1, next_attempt_at: 104, last_error: "transient: http 502" },
+        { id: 2, failures: 0, next_attempt_at: 60, last_error: null },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("hasDue is one EXISTS probe on the due predicate — replayed", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push({ rows: [{ due: true }] }, { rows: [{ due: false }] });
+    expect(await repos.outbox.hasDue(1000)).toBe(true);
+    expect(await repos.outbox.hasDue(1000)).toBe(false);
+    expect(statements[0].text).toContain("status = 'queued' AND next_attempt_at <= $1");
+    expect(statements[0].params).toEqual([1000]);
+
+    const db = new BetterSqlite3(":memory:");
+    try {
+      db.exec(`${OUTBOX_DDL}
+        INSERT INTO alert_outbox (id, owner, channel, kind, status, attempts, next_attempt_at, created_at) VALUES
+          (1, 'w', 'DISCORD', 'fire', 'queued', 0, 1500, 900),
+          (2, 'w', 'DISCORD', 'fire', 'sent', 1, 100, 900);`);
+      const probe = (now: number) =>
+        (db.prepare(inline(statements[0].text, [now])).get() as { due: number }).due;
+      expect(probe(1000)).toBe(0); // queued but not due; the sent row never counts
+      expect(probe(1500)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("countQueued counts queued rows only", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push({ rows: [{ c: "4" }] });
+    expect(await repos.outbox.countQueued()).toBe(4);
+    expect(statements[0].text).toContain("WHERE status = 'queued'");
+  });
+
+  it("the outbox worker's render read: one ANY probe over deduped ids, no SQL for none", async () => {
+    const { statements, results, repos } = fakeRepos();
+    expect(await repos.notifications.getByIds([])).toEqual([]);
+    expect(statements).toHaveLength(0);
+    results.push({
+      rows: [
+        { id: 7, rule_id: 1, owner: OWNER, condition: "TOKEN_VOLUME", fired_at: 5, block_number: 9, payload: { value: 1 }, read: false },
+      ],
+    });
+    const got = await repos.notifications.getByIds([7, 7, 8]);
+    expect(statements[0].text).toContain("WHERE id = ANY($1)");
+    expect(statements[0].params).toEqual([[7, 8]]);
+    expect(got).toEqual([
+      { id: 7, ruleId: 1, owner: OWNER, condition: "TOKEN_VOLUME", firedAt: 5, blockNumber: 9, payload: { value: 1 }, read: false },
+    ]);
   });
 
   it("dropQueued and the finished-row prune are bounded and never touch queued sends", async () => {
@@ -745,6 +877,9 @@ describe("schema-alerts.sql stays re-runnable", () => {
     expect(ddl).toMatch(
       /CREATE INDEX IF NOT EXISTS idx_alert_outbox_due\s+ON alert_outbox \(status, next_attempt_at\) WHERE status = 'queued';/,
     );
+    // The retry budget column, in the CREATE and as an upgrade for an older table.
+    expect(ddl).toMatch(/failures\s+INTEGER NOT NULL DEFAULT 0,/);
+    expect(ddl).toMatch(/ALTER TABLE alert_outbox ADD COLUMN IF NOT EXISTS failures INTEGER NOT NULL DEFAULT 0;/);
     for (const column of [
       "label",
       "enabled",

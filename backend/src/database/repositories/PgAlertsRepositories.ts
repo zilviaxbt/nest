@@ -173,6 +173,8 @@ export interface IAlertNotificationRepository {
   fire(ruleId: number, notification: NewAlertNotification, opts?: AlertFireOptions): Promise<AlertFireResult>;
   /** Newest-first inbox page; pass the last row's id as `beforeId` to continue. */
   listByOwner(owner: string, limit: number, beforeId?: number): Promise<AlertNotification[]>;
+  /** The rows with these ids that still exist (any owner) — the outbox worker's render read. No SQL for none. */
+  getByIds(ids: readonly number[]): Promise<AlertNotification[]>;
   /** Mark the owner's listed notifications read; returns rows changed. */
   markRead(owner: string, ids: number[]): Promise<number>;
   /** Mark every unread notification of the owner read; returns rows changed. */
@@ -286,6 +288,8 @@ export interface IAlertContactsRepository {
    * ever names a channel with no destination behind it.
    */
   delete(owner: string, channel: AlertContactChannel): Promise<boolean>;
+  /** Contacts per channel, any state — the ops health count. Never a destination. */
+  countByChannel(): Promise<Partial<Record<AlertContactChannel, number>>>;
 }
 
 /** One-time Telegram deep-link codes (single use, TTL). */
@@ -303,7 +307,7 @@ export interface IAlertLinkCodeRepository {
     now: number,
     link?: Omit<AlertContactLink, "owner" | "channel">,
   ): Promise<AlertLinkConsumeResult>;
-  /** Delete up to `chunkSize` codes that expired before `cutoffTs`. */
+  /** Delete up to `chunkSize` codes that expired, or were consumed, before `cutoffTs`. */
   pruneExpiredChunk(cutoffTs: number, chunkSize: number): Promise<number>;
 }
 
@@ -311,6 +315,10 @@ export interface IAlertLinkCodeRepository {
 export interface IAlertOutboxRepository {
   /** Queue one send; returns its id. */
   enqueue(item: NewAlertOutboxItem): Promise<number>;
+  /** Whether any queued row is due at `now` — the worker's idle probe (a read, never a lease). */
+  hasDue(now: number): Promise<boolean>;
+  /** Queued rows, due or not — the ops health count. */
+  countQueued(): Promise<number>;
   /**
    * Claim up to `limit` due rows (queued, next_attempt_at <= now), oldest
    * first, FOR UPDATE SKIP LOCKED: a row another claimer holds is skipped, not
@@ -320,9 +328,15 @@ export interface IAlertOutboxRepository {
    * lease runs out. Returned in id order.
    */
   claimDue(limit: number, now: number, leaseSec?: number): Promise<AlertOutboxItem[]>;
-  markSent(id: number): Promise<boolean>;
+  /** Settle as sent; `note` (e.g. a dry run) lands in last_error, else it is cleared. */
+  markSent(id: number, note?: string | null): Promise<boolean>;
   markDropped(id: number, lastError: string): Promise<boolean>;
-  markRetry(id: number, nextAttemptAt: number, lastError: string): Promise<boolean>;
+  /**
+   * Put a claimed row back to come due at `nextAttemptAt`. `failed` counts it
+   * against the row's retry budget (`failures`); a rate-limit or pacing wait
+   * passes false.
+   */
+  markRetry(id: number, nextAttemptAt: number, lastError: string, failed?: boolean): Promise<boolean>;
   /** Drop every queued send of the owner on `channel`; returns rows dropped. */
   dropQueued(owner: string, channel: AlertContactChannel, lastError: string): Promise<number>;
   /** Delete up to `chunkSize` sent/dropped rows created before `cutoffTs`. */
@@ -500,6 +514,7 @@ interface OutboxRow {
   kind: string;
   status: string;
   attempts: number;
+  failures?: number;
   next_attempt_at: number;
   created_at: number;
   last_error: string | null;
@@ -513,6 +528,7 @@ function toOutboxItem(r: OutboxRow): AlertOutboxItem {
     kind: r.kind as AlertOutboxKind,
     status: r.status as AlertOutboxStatus,
     attempts: r.attempts,
+    failures: r.failures ?? 0,
     nextAttemptAt: r.next_attempt_at,
     createdAt: r.created_at,
     lastError: r.last_error ?? null,
@@ -751,6 +767,17 @@ class PgAlertNotificationRepository implements IAlertNotificationRepository {
             `SELECT * FROM alert_notifications WHERE owner=$1 ORDER BY id DESC LIMIT $2`,
             [owner, limit],
           );
+    return rows.map(toNotification);
+  }
+
+  public async getByIds(ids: readonly number[]): Promise<AlertNotification[]> {
+    const unique = [...new Set(ids)];
+    if (!unique.length) return [];
+    // PK probe per id; the caller's batch is bounded by its claim size.
+    const { rows } = await this.exec.query<NotificationRow>(
+      `SELECT * FROM alert_notifications WHERE id = ANY($1)`,
+      [unique],
+    );
     return rows.map(toNotification);
   }
 
@@ -1138,6 +1165,16 @@ class PgAlertContactsRepository implements IAlertContactsRepository {
       return true;
     });
   }
+
+  public async countByChannel(): Promise<Partial<Record<AlertContactChannel, number>>> {
+    // At most one row per (owner, channel): the scan is bounded by wallets × 4.
+    const { rows } = await this.exec.query<{ channel: string; c: number | string }>(
+      `SELECT channel, COUNT(*)::bigint AS c FROM alert_contacts GROUP BY channel`,
+    );
+    const out: Partial<Record<AlertContactChannel, number>> = {};
+    for (const row of rows) out[row.channel as AlertContactChannel] = Number(row.c);
+    return out;
+  }
 }
 
 class PgAlertLinkCodeRepository implements IAlertLinkCodeRepository {
@@ -1185,9 +1222,14 @@ class PgAlertLinkCodeRepository implements IAlertLinkCodeRepository {
   }
 
   public async pruneExpiredChunk(cutoffTs: number, chunkSize: number): Promise<number> {
+    // Consumed codes go on the same horizon as expired ones. The OR cannot use
+    // idx_alert_link_codes_expires alone; the table holds minutes of codes per
+    // wallet, so the scan stays small.
     const { rowCount } = await this.exec.query(
       `DELETE FROM alert_link_codes WHERE code IN (
-         SELECT code FROM alert_link_codes WHERE expires_at < $1 LIMIT $2
+         SELECT code FROM alert_link_codes
+          WHERE expires_at < $1 OR consumed_at < $1
+          LIMIT $2
        )`,
       [cutoffTs, chunkSize],
     );
@@ -1207,6 +1249,24 @@ class PgAlertOutboxRepository implements IAlertOutboxRepository {
       [item.notificationId ?? null, item.owner, item.channel, item.kind, item.nextAttemptAt ?? item.now, item.now],
     );
     return rows[0].id;
+  }
+
+  public async hasDue(now: number): Promise<boolean> {
+    // One probe of the partial idx_alert_outbox_due; an idle outbox reads an empty index.
+    const { rows } = await this.exec.query<{ due: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM alert_outbox WHERE status = 'queued' AND next_attempt_at <= $1
+       ) AS due`,
+      [now],
+    );
+    return rows[0]?.due === true;
+  }
+
+  public async countQueued(): Promise<number> {
+    const { rows } = await this.exec.query<{ c: number | string }>(
+      `SELECT COUNT(*)::bigint AS c FROM alert_outbox WHERE status = 'queued'`,
+    );
+    return Number(rows[0]?.c ?? 0);
   }
 
   public async claimDue(
@@ -1236,10 +1296,10 @@ class PgAlertOutboxRepository implements IAlertOutboxRepository {
     return rows.map(toOutboxItem).sort((a, b) => a.id - b.id);
   }
 
-  public async markSent(id: number): Promise<boolean> {
+  public async markSent(id: number, note: string | null = null): Promise<boolean> {
     const { rowCount } = await this.exec.query(
-      `UPDATE alert_outbox SET status='sent', last_error=NULL WHERE id=$1 AND status='queued'`,
-      [id],
+      `UPDATE alert_outbox SET status='sent', last_error=$2 WHERE id=$1 AND status='queued'`,
+      [id, note === null ? null : clampOutboxError(note)],
     );
     return (rowCount ?? 0) > 0;
   }
@@ -1252,10 +1312,16 @@ class PgAlertOutboxRepository implements IAlertOutboxRepository {
     return (rowCount ?? 0) > 0;
   }
 
-  public async markRetry(id: number, nextAttemptAt: number, lastError: string): Promise<boolean> {
+  public async markRetry(
+    id: number,
+    nextAttemptAt: number,
+    lastError: string,
+    failed = false,
+  ): Promise<boolean> {
     const { rowCount } = await this.exec.query(
-      `UPDATE alert_outbox SET next_attempt_at=$2, last_error=$3 WHERE id=$1 AND status='queued'`,
-      [id, nextAttemptAt, clampOutboxError(lastError)],
+      `UPDATE alert_outbox SET next_attempt_at=$2, last_error=$3, failures=failures + $4
+        WHERE id=$1 AND status='queued'`,
+      [id, nextAttemptAt, clampOutboxError(lastError), failed ? 1 : 0],
     );
     return (rowCount ?? 0) > 0;
   }

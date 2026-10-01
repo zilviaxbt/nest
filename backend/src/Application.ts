@@ -4,6 +4,9 @@ import {
   EmailChannel,
   InboxChannel,
   SmsChannel,
+  buildExternalDelivery,
+  resolveExternalChannels,
+  type AlertOutboxWorker,
 } from "./alerts";
 import { AnalyticsService, ApiServer } from "./api";
 import { Contracts } from "./chain";
@@ -719,6 +722,7 @@ export class Application {
             explorerMeta: explorerRepos.meta,
             dexMeta: this.repositories.meta,
             config: config.alerts,
+            externalChannels: resolveExternalChannels(config.alerts, config.role),
           }
         : undefined,
     );
@@ -1126,14 +1130,28 @@ export class Application {
     // the DEX meta store (read-only).
     let alertsEvaluator: AlertsEvaluator | undefined;
     let alertsPruner: AlertNotificationPruner | undefined;
+    let alertsOutboxWorker: AlertOutboxWorker | undefined;
     if (runExplorer && alertsRepos) {
+      // Telegram/Discord: enqueue-only channels plus the outbox worker, both
+      // absent unless a channel's flag is on and this role holds its config.
+      const externalDelivery = buildExternalDelivery({
+        config: config.alerts,
+        role: config.role,
+        repos: alertsRepos,
+        client: this.client,
+        dexMeta: this.repositories.meta,
+        logger: this.logger,
+      });
+      alertsOutboxWorker = externalDelivery.worker;
       const alertsDispatcher = new ChannelDispatcher(
         [
           new InboxChannel(),
           new EmailChannel(config.alerts, this.logger),
           new SmsChannel(config.alerts, this.logger),
+          ...externalDelivery.channels,
         ],
         this.logger,
+        externalDelivery.dispatch,
       );
       alertsEvaluator = new AlertsEvaluator(
         alertsRepos,
@@ -1160,7 +1178,11 @@ export class Application {
         config.alerts.retentionDays,
         config.alerts.retentionPerOwner,
         this.logger,
-        { linkCodes: alertsRepos.linkCodes, outbox: alertsRepos.outbox },
+        {
+          linkCodes: alertsRepos.linkCodes,
+          outbox: alertsRepos.outbox,
+          liveTailBehind: externalDelivery.liveTailBehind,
+        },
       );
     }
 
@@ -1194,6 +1216,7 @@ export class Application {
           ...(nftStatsJob ? [nftStatsJob] : []),
           ...(nftImageJob ? [nftImageJob] : []),
           ...(alertsEvaluator ? [alertsEvaluator] : []),
+          ...(alertsOutboxWorker ? [alertsOutboxWorker] : []),
           ...(alertsPruner ? [alertsPruner] : []),
           ...(explorerPruner ? [explorerPruner] : []),
         ]
