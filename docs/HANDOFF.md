@@ -130,22 +130,50 @@ Endpoints:
   (`backend/src/monitoring/OpsNotifier.ts`), which reads the health snapshot
   the dashboard/MetricsHistory already build every 30s (a cache read via
   `MetricsService.cachedSnapshot()` — it never starts a build, so it adds no
-  DB/RPC load) and pages ONE webhook when a **critical** alert is present on
+  DB/RPC load) and pages when a **critical** alert is present on
   two consecutive passes, has cleared for ~2min, or persists past
-  `OPS_NOTIFY_REMIND_HOURS`. Off unless `OPS_NOTIFY_ENABLED=true` +
-  `OPS_NOTIFY_WEBHOOK_URL` + `OPS_NOTIFY_FORMAT` (discord | slack | telegram |
-  ntfy | generic | `log` for a dry run) are set **in the `.env` of the box that
-  runs the indexer role** — the node VM today; setting them on box B is inert.
-  `OPS_NOTIFY_HEARTBEAT_URL` adds a dead-man ping for the process/VM-down case.
-  Verify with `GET /controls.json → opsNotify` (host only, never the URL) and
-  `POST /controls/ops-notify/test`. Announced state lives in explorer meta
+  `OPS_NOTIFY_REMIND_HOURS`. Destinations come from ONE of two sources:
+  - **Dashboard (source `meta`)** — the :9090 dashboard saves a Discord
+    webhook and/or a Telegram bot token + chat id (`POST /controls/ops-notify`)
+    into explorer meta `ops:notify:config`, secrets sealed with AES-256-GCM.
+    Each new secret is checked before the write (Discord GET on the webhook,
+    Telegram `getMe`; a refusal is a 422 naming the field and the platform's
+    code) and the change takes effect at the notifier's next pass, no restart;
+    both channels page at once and each shows its own last result.
+  - **Env (source `env`)** — `OPS_NOTIFY_ENABLED=true` with
+    `OPS_NOTIFY_WEBHOOK_URL` + `OPS_NOTIFY_FORMAT` (discord | slack | telegram
+    | ntfy | generic | `log` for a dry run), and/or `OPS_NOTIFY_DISCORD_WEBHOOK_URL` /
+    `OPS_NOTIFY_TELEGRAM_BOT_TOKEN` + `OPS_NOTIFY_TELEGRAM_CHAT_ID`, **in the
+    `.env` of the box that runs the indexer role** — the node VM today;
+    setting them on box B is inert.
+  A saved dashboard record wins as a **whole record** — never merged with env
+  halves — until **Reset to env** (`POST /controls/ops-notify/reset`) blanks
+  it. `opsNotify.keyStatus` says whether this box can open what is stored:
+  `ok`; `none` (neither `OPS_NOTIFY_CONFIG_KEY` nor `MONITOR_INGEST_TOKEN` is
+  set — nothing can be saved, env pages); `mismatch` (sealed under a key this
+  box no longer holds — env pages until the secrets are re-entered). Saving
+  needs the controls to be editable (token set, or a loopback bind) and a
+  JSON body or the token header. `OPS_NOTIFY_HEARTBEAT_URL` (env-only) adds a
+  dead-man ping for the process/VM-down case.
+  Verify with `GET /controls.json → opsNotify` (source, keyStatus, masked
+  config: host + last 4 + webhook/bot id, chat id in full — never a URL or
+  token) and `POST /controls/ops-notify/test` (JSON body, optional
+  `{"channel":"discord"|"telegram"}`, one per 10s). **Owner actions:** (1) set
+  `MONITOR_INGEST_TOKEN` (≥16 chars, mirrored as `NEST_OPS_INGEST_TOKEN` in
+  the web envs) and `OPS_NOTIFY_CONFIG_KEY` (`openssl rand -base64 32`) on the
+  node VM via the secure side channel; (2) create the ops Discord webhook and
+  the ops Telegram bot (push-only, never the user bot; press Start, read the
+  chat id with one `getUpdates`), then paste them into the dashboard (until
+  its panel lands, the same JSON POST over the SSH tunnel) and send a test
+  per channel. Announced state lives in explorer meta
   `ops:notify:state`, tagged with the destination (format + host), so a
   restart mid-incident does not re-page the same destination; a restored entry
   is given a ~4min boot grace before its absence counts (the ingestion-stall
   criticals re-arm from a fresh process-local clock, so a restart during a
   stall must not read as CLEARED), and a destination change — including
-  `log` dry run → real channel — discards the record so a still-burning
-  critical pages the new destination within ~80s of boot. The 6/hour rail
+  `log` dry run → real channel, or adding/removing a channel on the
+  dashboard — discards the record so a still-burning critical pages the new
+  destination within ~80s of boot (about a minute after a save). The 6/hour rail
   holds clears, reminders and flaps only; a rule's first onset always goes
   out. All env names are documented in `backend/.env.example` (OPS
   NOTIFICATIONS section).

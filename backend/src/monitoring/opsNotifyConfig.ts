@@ -41,7 +41,8 @@ export const OPS_NOTIFY_REMIND_HOURS_MAX = 168;
 export const OPS_NOTIFY_UPDATED_BY_DASHBOARD = "dashboard";
 
 export type OpsNotifyKeyStatus = "ok" | "mismatch" | "none";
-export type OpsNotifyConfigSource = "dashboard" | "env";
+/** `meta`: the dashboard-saved record in explorer meta won; `env`: the OPS_NOTIFY_* leg applies. */
+export type OpsNotifyConfigSource = "meta" | "env";
 /**
  * What happened to the stored record: none stored, stored but not a valid v1
  * record, valid but a secret would not open, or applied.
@@ -351,7 +352,7 @@ export function maskOpsNotifyRecord(
 ): MaskedOpsNotifyConfig {
   const { discord, telegram } = record.channels;
   return {
-    source: "dashboard",
+    source: "meta",
     keyStatus: status.keyStatus,
     recordState: status.recordState,
     keyId: status.keyId,
@@ -509,7 +510,7 @@ export function resolveOpsNotifyConfig(
   const opened = openRecord(record, keys.box);
   if (!opened.ok) return fromEnv(opened.recordState, opened.keyStatus, record);
   return {
-    source: "dashboard",
+    source: "meta",
     keyStatus: baseKeyStatus,
     recordState: "applied",
     effective: recordEffective(record, opened, env),

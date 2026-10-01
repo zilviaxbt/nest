@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { ILogger } from "../interfaces";
-import type { OpsNotifyConfig } from "../types";
+import type { OpsNotifyConfig, OpsNotifyFormat } from "../types";
 import { INGEST_STALL_MS } from "./ingestOutcome";
 import {
   META_OPS_NOTIFY_STATE,
@@ -10,6 +10,7 @@ import {
   OPS_NOTIFY_BACKOFF_MIN_MS,
   OPS_NOTIFY_CLEAR_PASSES,
   OPS_NOTIFY_CONFIRM_PASSES,
+  OPS_NOTIFY_DELIVERY_RING,
   OPS_NOTIFY_HEARTBEAT_MIN_MS,
   OPS_NOTIFY_MAX_SENDS_PER_HOUR,
   OPS_NOTIFY_NO_SNAPSHOT_WARN_PASSES,
@@ -18,8 +19,19 @@ import {
   OPS_NOTIFY_STATE_VERSION,
   OpsNotifier,
   alertFingerprint,
+  type OpsNotifierOptions,
 } from "./OpsNotifier";
-import type { OpsNotifyMessage, OpsNotifyTransport, OpsSendResult } from "./opsNotifyTransport";
+import { META_OPS_NOTIFY_CONFIG, applyOpsNotifyPatch, resolveOpsNotifyKeys } from "./opsNotifyConfig";
+import { OpsNotifyConfigStore, bindOpsNotifyControl, type OpsNotifyProbes } from "./opsNotifyStore";
+import {
+  FanoutTransport,
+  buildOpsNotifyTransport,
+  type OpsNotifyChannelTransport,
+  type OpsNotifyMessage,
+  type OpsNotifyTransport,
+  type OpsNotifyWireFormat,
+  type OpsSendResult,
+} from "./opsNotifyTransport";
 import type { Alert, HealthSummary } from "./types";
 
 // ---------------------------------------------------------------- fakes -----
@@ -61,18 +73,57 @@ function memoryMeta(seed: Record<string, string> = {}): IExplorerMeta & { store:
 }
 
 class RecordingTransport implements OpsNotifyTransport {
-  public readonly format = "generic" as const;
-  public readonly targetHost = "hooks.example.test";
   public readonly sent: OpsNotifyMessage[] = [];
   /** Results consumed in order; the last one repeats once exhausted. */
   public results: OpsSendResult[] = [{ ok: true }];
+  /** When set, every send waits for it — a pass held open mid-delivery. */
+  public gate: Promise<void> | undefined;
+
+  constructor(
+    public readonly targetHost: string = "hooks.example.test",
+    public readonly format: OpsNotifyFormat = "generic",
+  ) {}
 
   public async send(message: OpsNotifyMessage): Promise<OpsSendResult> {
+    if (this.gate) await this.gate;
     const result = this.results.length > 1 ? this.results.shift()! : this.results[0];
     if (result.ok) this.sent.push(message);
     return result;
   }
 }
+
+/**
+ * Runtime transport factory for applyConfig tests: one RecordingTransport per
+ * webhook host, so "the same destination" and "a different destination" are
+ * just two URLs, and every transport built is kept for inspection.
+ */
+function transportFactory(): {
+  build: (config: OpsNotifyConfig) => RecordingTransport | null;
+  built: RecordingTransport[];
+  latest: (host: string) => RecordingTransport | undefined;
+} {
+  const built: RecordingTransport[] = [];
+  return {
+    built,
+    build: (config) => {
+      if (!config.enabled || !config.webhookUrl) return null;
+      const t = new RecordingTransport(new URL(config.webhookUrl).host);
+      built.push(t);
+      return t;
+    },
+    latest: (host) => [...built].reverse().find((t) => t.targetHost === host),
+  };
+}
+
+const CONFIG_A: OpsNotifyConfig = {
+  enabled: true,
+  webhookUrl: "https://hooks.example.test/secret-token",
+  format: "generic",
+  telegramChatId: undefined,
+  remindHours: 24,
+  heartbeatUrl: undefined,
+};
+const CONFIG_B: OpsNotifyConfig = { ...CONFIG_A, webhookUrl: "https://hooks.other.test/another-secret" };
 
 const T0 = 1_760_000_000_000;
 const STEP = OPS_NOTIFY_POLL_MS;
@@ -145,6 +196,8 @@ function makeHarness(
     /** cachedSnapshot() returns null (nothing has built a snapshot). */
     noSnapshot: boolean;
     heartbeatRejects: boolean;
+    /** Extra notifier options (buildTransport, refreshConfig, timers). */
+    options: OpsNotifierOptions;
   }> = {},
 ): Harness {
   const config: OpsNotifyConfig = {
@@ -195,6 +248,7 @@ function makeHarness(
       h.heartbeatCalls.push(clockNow);
       if (overrides.heartbeatRejects) throw new Error(`unreachable ${url}`);
     },
+    ...overrides.options,
   });
   // Keep the fake clock in step with the `now` each pass is driven with, so
   // sendTest()/status() see the same time the state machine does.
@@ -824,6 +878,285 @@ describe("OpsNotifier disabled, no snapshot and heartbeat", () => {
     const json = JSON.stringify(h.notifier.status());
     expect(json).not.toContain("secret-token");
     expect(json).toContain("hooks.example.test");
+  });
+});
+
+/** Let queued promise chains (a held pass, a queued swap) run. */
+const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+class FakeChannel implements OpsNotifyChannelTransport {
+  public readonly sent: OpsNotifyMessage[] = [];
+  constructor(
+    public readonly channelId: string,
+    public readonly format: OpsNotifyWireFormat,
+    public readonly targetHost: string,
+    public result: OpsSendResult = { ok: true },
+  ) {}
+  public async send(message: OpsNotifyMessage): Promise<OpsSendResult> {
+    this.sent.push(message);
+    return this.result;
+  }
+}
+
+const NO_PROBES: OpsNotifyProbes = {
+  discord: async () => ({ ok: true }),
+  telegram: async () => ({ ok: true }),
+};
+
+describe("OpsNotifier runtime config (applyConfig and the per-pass re-read)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("arms its timers while disabled, so an enable found by the per-pass re-read pages without a restart", async () => {
+    vi.useFakeTimers();
+    const f = transportFactory();
+    let refreshes = 0;
+    const h: Harness = makeHarness({
+      alerts: [STALE_HEAD],
+      config: { enabled: false },
+      transport: null,
+      options: {
+        buildTransport: f.build,
+        startDelayMs: 1_000,
+        pollMs: 1_000,
+        refreshConfig: async () => {
+          refreshes += 1;
+          if (refreshes === 2) void h.notifier.applyConfig(CONFIG_A);
+        },
+      },
+    });
+    await h.notifier.start();
+    expect(h.notifier.available).toBe(false);
+    expect(h.logs.some((l) => /disabled/.test(l.message))).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1_000); // pass 1: still off, but the re-read ran
+    expect(refreshes).toBe(1);
+    expect(h.snapshotCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000); // pass 2: the re-read enables it — first sighting
+    expect(h.notifier.available).toBe(true);
+    const t = f.latest("hooks.example.test")!;
+    expect(t.sent).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1_000); // pass 3: CONFIRM_PASSES consecutive sightings
+    expect(t.sent.map((m) => m.kind)).toEqual(["critical"]);
+    expect(OPS_NOTIFY_CONFIRM_PASSES).toBe(2);
+    await h.notifier.stop();
+  });
+
+  it("a destination change drops the announced set and re-pages a still-burning critical there within CONFIRM_PASSES", async () => {
+    const f = transportFactory();
+    const h = makeHarness({ alerts: [STALE_HEAD], options: { buildTransport: f.build } });
+    await h.notifier.start();
+    await h.notifier.stop();
+    let now = await h.passes(T0, OPS_NOTIFY_CONFIRM_PASSES);
+    expect(h.transport.sent.map((m) => m.kind)).toEqual(["critical"]);
+    expect(h.notifier.status().active).toHaveLength(1);
+
+    await h.notifier.applyConfig(CONFIG_B);
+    expect(h.notifier.status()).toMatchObject({ targetHost: "hooks.other.test", active: [], configPending: false });
+    // The persisted record is tagged with the old destination, so it is not inherited.
+    expect(h.logs.some((l) => /different destination/.test(l.message))).toBe(true);
+    const b = f.latest("hooks.other.test")!;
+    now = await h.passes(now + STEP, OPS_NOTIFY_CONFIRM_PASSES - 1);
+    expect(b.sent).toHaveLength(0);
+    await h.pass(now + STEP);
+    expect(b.sent.map((m) => m.kind)).toEqual(["critical"]);
+    expect(b.sent[0].body).toContain(" - rpc: CHAIN HEAD IS STALE");
+    expect(h.transport.sent).toHaveLength(1);
+    expect(JSON.parse(h.meta.store.get(META_OPS_NOTIFY_STATE)!)).toMatchObject({ targetHost: "hooks.other.test" });
+
+    // Disabling and re-enabling the SAME destination restores its announced set: no re-page.
+    await h.notifier.applyConfig({ ...CONFIG_B, enabled: false });
+    expect(h.notifier.status()).toMatchObject({ enabled: false, active: [] });
+    await h.notifier.applyConfig(CONFIG_B);
+    expect(h.notifier.status().active).toEqual([expect.objectContaining({ component: "rpc" })]);
+    const again = f.latest("hooks.other.test")!;
+    await h.passes(now + 2 * STEP, 5);
+    expect(again.sent).toHaveLength(0);
+  });
+
+  it("keeps the announced state when the destination is unchanged (a remindHours edit)", async () => {
+    const f = transportFactory();
+    const h = makeHarness({ alerts: [STALE_HEAD], options: { buildTransport: f.build } });
+    await h.notifier.start();
+    await h.notifier.stop();
+    let now = await h.passes(T0, 2);
+    expect(h.transport.sent).toHaveLength(1);
+
+    await h.notifier.applyConfig({ ...CONFIG_A, remindHours: 2 });
+    const rebuilt = f.latest("hooks.example.test")!;
+    expect(rebuilt).not.toBe(h.transport);
+    expect(h.notifier.status().active).toEqual([expect.objectContaining({ since: T0 })]);
+    expect(h.logs.some((l) => /different destination/.test(l.message))).toBe(false);
+    now = await h.passes(now + STEP, 10);
+    expect(rebuilt.sent).toHaveLength(0);
+    // The new remindHours is live: STILL CRITICAL two hours after the onset.
+    await h.pass(T0 + STEP + 2 * HOUR);
+    expect(rebuilt.sent.map((m) => m.kind)).toEqual(["reminder"]);
+    expect(now).toBeLessThan(T0 + STEP + 2 * HOUR);
+  });
+
+  it("never swaps inside a pass: a change arriving mid-delivery applies right after that pass", async () => {
+    const f = transportFactory();
+    const h = makeHarness({ alerts: [STALE_HEAD], options: { buildTransport: f.build } });
+    await h.pass(T0);
+    let release!: () => void;
+    h.transport.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inFlight = h.pass(T0 + STEP); // the onset page, held open inside send()
+    await flush();
+    const applied = h.notifier.applyConfig(CONFIG_B);
+    await flush();
+    expect(h.notifier.status()).toMatchObject({ targetHost: "hooks.example.test", configPending: true });
+    expect(f.built).toHaveLength(0);
+
+    release();
+    await inFlight;
+    await applied;
+    // The page in flight completed on the destination it started on...
+    expect(h.transport.sent.map((m) => m.kind)).toEqual(["critical"]);
+    // ...and the swap landed after it.
+    expect(h.notifier.status()).toMatchObject({ targetHost: "hooks.other.test", configPending: false, active: [] });
+  });
+
+  it("a destination change resets the backoff, so the new destination is tried at once", async () => {
+    const f = transportFactory();
+    const h = makeHarness({ alerts: [STALE_HEAD], options: { buildTransport: f.build } });
+    h.transport.results = [{ ok: false, status: 404, detail: "http 404" }];
+    let now = await h.passes(T0, 2); // first attempt fails → 30s
+    for (const wait of [30_000, 60_000, 120_000, 240_000]) {
+      now += wait;
+      await h.pass(now); // each attempt fails and doubles: next attempt 480s out
+    }
+    expect(h.notifier.status().lastSendError).toBe("http 404");
+
+    await h.notifier.applyConfig(CONFIG_B);
+    expect(h.notifier.status().lastSendError).toBeNull();
+    const b = f.latest("hooks.other.test")!;
+    await h.passes(now + STEP, OPS_NOTIFY_CONFIRM_PASSES);
+    expect(b.sent.map((m) => m.kind)).toEqual(["critical"]);
+  });
+
+  it("re-reads the stored record every pass: applies a change written elsewhere, holds its stance while meta errors", async () => {
+    const dcUrl = `https://discord.com/api/webhooks/112233445566778899/${"Zq7Kx2Lm9Pw4Rt6Yb1Nc8Vd3Hs5Jf0Ga".repeat(2)}`;
+    const env: OpsNotifyConfig = { ...CONFIG_A };
+    const keys = resolveOpsNotifyKeys({ ...env, configKey: Buffer.alloc(32, 3).toString("base64") }, undefined);
+    const shared = memoryMeta();
+    let metaDown = false;
+    const flaky: IExplorerMeta = {
+      ...shared,
+      get: async (key) => {
+        if (metaDown) throw new Error("pg down");
+        return shared.get(key);
+      },
+    };
+    const posts: string[] = [];
+    const fetchImpl = (async (url: string | URL) => {
+      posts.push(String(url));
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch;
+    const { logger } = recordingLogger();
+    const store = new OpsNotifyConfigStore(flaky, env, keys, logger, { probes: NO_PROBES });
+    const h = makeHarness({
+      alerts: [STALE_HEAD],
+      options: {
+        buildTransport: (c) => buildOpsNotifyTransport(c, logger, fetchImpl),
+        refreshConfig: () => store.refresh(),
+      },
+    });
+    bindOpsNotifyControl(h.notifier, store);
+
+    // Another process saves a Discord-only record.
+    const stamp = { now: T0, updatedBy: "dashboard" };
+    const saved = applyOpsNotifyPatch(undefined, { enabled: true, discord: { enabled: true, webhookUrl: dcUrl } }, env, keys, stamp);
+    if (!saved.ok) throw new Error("fixture record did not build");
+    await shared.set(META_OPS_NOTIFY_CONFIG, saved.raw);
+    await h.pass(T0);
+    expect(h.notifier.status()).toMatchObject({ enabled: true, format: "discord", targetHost: "discord.com" });
+    expect(store.current.source).toBe("meta");
+
+    // Meta starts failing and, meanwhile, the record is switched off: the
+    // notifier holds the stance it has and keeps paging.
+    metaDown = true;
+    const off = applyOpsNotifyPatch(saved.raw, { enabled: false }, env, keys, stamp);
+    if (!off.ok) throw new Error("fixture record did not build");
+    await shared.set(META_OPS_NOTIFY_CONFIG, off.raw);
+    const now = await h.passes(T0 + STEP, 3);
+    expect(h.notifier.status()).toMatchObject({ enabled: true, format: "discord" });
+    expect(posts.filter((u) => u === dcUrl)).toHaveLength(1);
+    expect(h.transport.sent).toHaveLength(0);
+
+    // Meta recovers: the next pass applies the change.
+    metaDown = false;
+    await h.pass(now + STEP);
+    expect(h.notifier.status()).toMatchObject({ enabled: false, format: null });
+  });
+});
+
+describe("OpsNotifier test pages, delivery ring and heartbeat-only", () => {
+  it("sends a test page to one named channel of a fan-out and records it per channel and in the ring", async () => {
+    const discord = new FakeChannel("112233445566778899@discord.com", "discord", "discord.com");
+    const telegram = new FakeChannel("7123456789/-1001234567890@api.telegram.org", "telegram", "api.telegram.org");
+    const fanout = new FanoutTransport([discord, telegram], () => T0);
+    const h = makeHarness({ alerts: [], options: { buildTransport: () => fanout } });
+    await h.notifier.applyConfig(CONFIG_A);
+
+    const r = await h.notifier.sendTest("telegram");
+    expect(r).toEqual({ ok: true, channels: [{ channelId: telegram.channelId, format: "telegram", ok: true }] });
+    expect(discord.sent).toHaveLength(0);
+    expect(telegram.sent.map((m) => m.kind)).toEqual(["test"]);
+    const st = h.notifier.status();
+    expect(st.channels.find((c) => c.format === "telegram")!.lastResult).toMatchObject({ ok: true, at: T0 });
+    expect(st.channels.find((c) => c.format === "discord")!.lastResult).toBeNull();
+    expect(st.deliveries).toEqual([{ at: T0, kind: "test", ok: true }]);
+
+    // Every channel, one failing: per-channel rows and an overall failure.
+    discord.result = { ok: false, status: 404, detail: "http 404 — discord 10015 — Unknown Webhook" };
+    const all = await h.notifier.sendTest();
+    expect(all.ok).toBe(false);
+    expect(all.channels.map((c) => [c.format, c.ok])).toEqual([
+      ["discord", false],
+      ["telegram", true],
+    ]);
+    expect(all.detail).toContain("112233445566778899@discord.com: http 404");
+    // Paging state untouched by tests.
+    expect(h.notifier.status()).toMatchObject({ lastSentAt: null, lastSendError: null });
+  });
+
+  it("refuses a test page to a channel that is not configured, and any test while disabled", async () => {
+    const h = makeHarness({ alerts: [] });
+    expect(await h.notifier.sendTest("discord")).toMatchObject({ ok: false, refused: "no-such-channel", channels: [] });
+    expect(h.transport.sent).toHaveLength(0);
+    const off = makeHarness({ alerts: [], config: { enabled: false } });
+    expect(await off.notifier.sendTest()).toMatchObject({ ok: false, refused: "disabled" });
+  });
+
+  it("keeps the last DELIVERY_RING attempts newest first, with details clamped", async () => {
+    const h = makeHarness({ alerts: [] });
+    h.transport.results = [{ ok: false, status: 500, detail: `upstream said ${"x".repeat(500)}` }];
+    for (let i = 0; i < OPS_NOTIFY_DELIVERY_RING + 5; i++) await h.notifier.sendTest();
+    const { deliveries } = h.notifier.status();
+    expect(deliveries).toHaveLength(OPS_NOTIFY_DELIVERY_RING);
+    for (const d of deliveries) {
+      expect(d).toMatchObject({ kind: "test", ok: false });
+      expect(d.detail!.length).toBeLessThanOrEqual(120);
+    }
+    // Pages land in the ring too.
+    const p = makeHarness({ alerts: [STALE_HEAD] });
+    await p.passes(T0, 2);
+    expect(p.notifier.status().deliveries).toEqual([{ at: T0 + STEP, kind: "critical", ok: true }]);
+  });
+
+  it("pings the heartbeat with the switch on and no destination (a heartbeat-only setup)", async () => {
+    const h = makeHarness({
+      alerts: [STALE_HEAD],
+      transport: null,
+      config: { webhookUrl: undefined, format: undefined, heartbeatUrl: "https://hc.example.test/ping/abc" },
+    });
+    await h.passes(T0, 3);
+    expect(h.heartbeatCalls).toEqual([T0, T0 + 2 * STEP]);
+    expect(h.notifier.status()).toMatchObject({ enabled: false, heartbeat: true, active: [] });
   });
 });
 

@@ -195,7 +195,7 @@ describe("resolveOpsNotifyConfig — whole-record precedence", () => {
 
   it("a valid record wins outright: nothing from the env destinations survives", () => {
     const r = resolveOpsNotifyConfig(storedFull(), ENV_DISCORD, KEYS_A);
-    expect(r.source).toBe("dashboard");
+    expect(r.source).toBe("meta");
     expect(r.recordState).toBe("applied");
     expect(r.keyStatus).toBe("ok");
     expect(r.effective).toEqual({
@@ -253,7 +253,7 @@ describe("resolveOpsNotifyConfig — whole-record precedence", () => {
   it("a record holding no secrets applies without key material (a dashboard pause)", () => {
     const raw = saved(applyOpsNotifyPatch(undefined, { enabled: false }, ENV_DISCORD, KEYS_NONE, STAMP)).raw;
     const r = resolveOpsNotifyConfig(raw, ENV_DISCORD, KEYS_NONE);
-    expect([r.source, r.keyStatus, r.recordState]).toEqual(["dashboard", "none", "applied"]);
+    expect([r.source, r.keyStatus, r.recordState]).toEqual(["meta", "none", "applied"]);
     expect(r.effective.enabled).toBe(false);
     expect(buildOpsNotifyTransport(r.effective, silentLogger)).toBeNull();
   });
@@ -294,12 +294,12 @@ describe("resolveOpsNotifyConfig — whole-record precedence", () => {
     const raw = storedFull(KEYS_A);
     const rotated = keysFor(KEY_B, KEY_A);
     const r = resolveOpsNotifyConfig(raw, ENV_DISCORD, rotated);
-    expect(r.source).toBe("dashboard");
+    expect(r.source).toBe("meta");
     expect(r.resealRecommended).toBe(true);
     const resaved = saved(applyOpsNotifyPatch(raw, { remindHours: 12 }, ENV_DISCORD, rotated, STAMP));
     expect(resaved.record.keyId).toBe(KEYS_B.box?.keyId);
     const after = resolveOpsNotifyConfig(resaved.raw, ENV_DISCORD, KEYS_B);
-    expect(after.source).toBe("dashboard");
+    expect(after.source).toBe("meta");
     expect(after.resealRecommended).toBe(false);
     expect(after.effective.discordWebhookUrl).toBe(DC_URL);
   });
@@ -473,13 +473,13 @@ describe("applyOpsNotifyPatch — semantics", () => {
       applyOpsNotifyPatch(raw, { discord: { webhookUrl: DC_URL }, telegram: { botToken: TG2_TOKEN } }, ENV_DISCORD, KEYS_B, STAMP),
     );
     const r = resolveOpsNotifyConfig(healed.raw, ENV_DISCORD, KEYS_B);
-    expect([r.source, r.keyStatus]).toEqual(["dashboard", "ok"]);
+    expect([r.source, r.keyStatus]).toEqual(["meta", "ok"]);
     expect(r.effective.telegramBotToken).toBe(TG2_TOKEN);
   });
 
   it("a malformed stored value is replaced from a fresh base", () => {
     const result = saved(applyOpsNotifyPatch("{broken", FULL_BODY, ENV_DISCORD, KEYS_A, STAMP));
-    expect(resolveOpsNotifyConfig(result.raw, ENV_DISCORD, KEYS_A).source).toBe("dashboard");
+    expect(resolveOpsNotifyConfig(result.raw, ENV_DISCORD, KEYS_A).source).toBe("meta");
   });
 });
 
@@ -538,7 +538,7 @@ describe("masking (ruling O5): last 4 + host + public ids, chat id in full", () 
 
   it("dashboard: the masked view comes from the record's display metadata", () => {
     const m = resolveOpsNotifyConfig(storedFull(), ENV_DISCORD, KEYS_A).masked;
-    expect(m).toMatchObject({ source: "dashboard", recordState: "applied", enabled: true, remindHours: 6, heartbeat: true, webhook: null });
+    expect(m).toMatchObject({ source: "meta", recordState: "applied", enabled: true, remindHours: 6, heartbeat: true, webhook: null });
     expect(m.channels.discord).toEqual({ enabled: true, set: true, host: "discord.com", webhookId: DC_ID, last4: DC_TOKEN.slice(-4) });
     expect(m.channels.telegram).toEqual({ enabled: true, set: true, botId: TG_BOT_ID, last4: TG_SECRET.slice(-4), chatId: TG_CHAT });
     expect(m.record).toEqual({ updatedAt: STAMP.now, updatedBy: "dashboard", keyId: KEYS_A.box?.keyId });

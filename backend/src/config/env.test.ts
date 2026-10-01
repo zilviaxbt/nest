@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { resolveExternalChannels } from "../alerts/externalChannels";
-import { ALERTS_DISCORD_USERNAME_DEFAULT, loadConfig } from "./env";
+import { ALERTS_DISCORD_USERNAME_DEFAULT, MIN_SHARED_SECRET_LENGTH, loadConfig } from "./env";
 
 /**
  * Every env var these tests touch. Each is snapshotted on first write and
@@ -40,6 +40,7 @@ const TOUCHED = [
   "OPS_NOTIFY_TELEGRAM_BOT_TOKEN",
   "OPS_NOTIFY_CONFIG_KEY",
   "OPS_NOTIFY_CONFIG_KEY_PREV",
+  "MONITOR_INGEST_TOKEN",
   "ALERTS_TELEGRAM_ENABLED",
   "ALERTS_TELEGRAM_BOT_TOKEN",
   "ALERTS_TELEGRAM_BOT_USERNAME",
@@ -99,6 +100,7 @@ function setEnv(overrides: Record<string, string> = {}): void {
     OPS_NOTIFY_TELEGRAM_BOT_TOKEN: "",
     OPS_NOTIFY_CONFIG_KEY: "",
     OPS_NOTIFY_CONFIG_KEY_PREV: "",
+    MONITOR_INGEST_TOKEN: "",
     ALERTS_TELEGRAM_ENABLED: "",
     ALERTS_TELEGRAM_BOT_TOKEN: "",
     ALERTS_TELEGRAM_BOT_USERNAME: "",
@@ -693,6 +695,34 @@ describe("ALERTS_* external channels (loadConfig)", () => {
   it("refuses a non-integer rail like every other integer knob", () => {
     setEnv({ ALERTS_EXTERNAL_MAX_AGE_SEC: "600s" });
     expect(() => loadConfig()).toThrow(/ALERTS_EXTERNAL_MAX_AGE_SEC must be an integer/);
+  });
+});
+
+describe("MONITOR_INGEST_TOKEN floor (loadConfig)", () => {
+  it("refuses to start with a token shorter than 16 characters, like API_AUTH_TOKEN, without echoing it", () => {
+    expect(MIN_SHARED_SECRET_LENGTH).toBe(16);
+    setEnv({ MONITOR_INGEST_TOKEN: "SECRET-15-chars" });
+    expect("SECRET-15-chars").toHaveLength(15);
+    let message = "";
+    try {
+      loadConfig();
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toBe("Environment variable MONITOR_INGEST_TOKEN must be at least 16 characters, got 15");
+    expect(message).not.toContain("SECRET");
+  });
+
+  it("measures the trimmed value, and accepts 16 characters or an unset token", () => {
+    // 18 characters raw, 12 once the padding is gone.
+    setEnv({ MONITOR_INGEST_TOKEN: "   padded-short   " });
+    expect(() => loadConfig()).toThrow("Environment variable MONITOR_INGEST_TOKEN must be at least 16 characters, got 12");
+    setEnv({ MONITOR_INGEST_TOKEN: "0123456789abcdef" });
+    expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
+    setEnv({ MONITOR_INGEST_TOKEN: "  0123456789abcdef  " });
+    expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
+    setEnv({ MONITOR_INGEST_TOKEN: "" });
+    expect(loadConfig().config.monitor.ingestToken).toBeUndefined();
   });
 });
 

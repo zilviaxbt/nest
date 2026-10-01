@@ -17,6 +17,8 @@ export * from "./MetricsHistory";
 export * from "./MonitoringServer";
 export * from "./OpsNotifier";
 export * from "./opsNotifyTransport";
+export * from "./opsNotifyConfig";
+export * from "./opsNotifyStore";
 export * from "./DbLookup";
 export * from "./SqlConsole";
 export * from "./dbLookupPage";

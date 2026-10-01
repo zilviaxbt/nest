@@ -2,20 +2,28 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { IExplorerMeta } from "../database/repositories/explorer";
 import { NoopLogger } from "../test/kit";
-import type { MonitorConfig } from "../types";
+import type { MonitorConfig, OpsNotifyConfig } from "../types";
 import type { MetricsHistory } from "./MetricsHistory";
 import type { MetricsService } from "./MetricsService";
 import type { SqlConsole, SqlQueryResult } from "./SqlConsole";
 import {
   type ExplorerPruneControl,
+  fitOpsNotifyView,
   isLoopbackHost,
   MonitoringServer,
+  OPS_NOTIFY_VIEW_MAX_BYTES,
   type OpsNotifyControl,
+  type OpsNotifyView,
   type ReceiptBackfillControl,
   resolveControlsEditability,
   type RpcUsageControl,
 } from "./MonitoringServer";
+import { OpsNotifier } from "./OpsNotifier";
+import { META_OPS_NOTIFY_CONFIG, resolveOpsNotifyConfig, resolveOpsNotifyKeys } from "./opsNotifyConfig";
+import { OpsNotifyConfigStore, bindOpsNotifyControl, type OpsNotifyProbeOutcome } from "./opsNotifyStore";
+import { buildOpsNotifyTransport } from "./opsNotifyTransport";
 import type { SwapOpsCollector } from "./SwapOpsCollector";
 import type { TrafficOpsCollector } from "./TrafficOpsCollector";
 
@@ -40,10 +48,23 @@ interface Harness {
     prune: boolean;
     rpcTotal: number;
     testPages: number;
+    configWrites: number;
+    configResets: number;
     swapBatches: number;
     sqlRuns: string[];
   };
 }
+
+/** Env with nothing configured: what the fake control serves as its masked config. */
+const ENV_OFF: OpsNotifyConfig = {
+  enabled: false,
+  webhookUrl: undefined,
+  format: undefined,
+  telegramChatId: undefined,
+  remindHours: 24,
+  heartbeatUrl: undefined,
+};
+const RESOLVED_OFF = resolveOpsNotifyConfig("", ENV_OFF, resolveOpsNotifyKeys(ENV_OFF, undefined));
 
 function makeConfig(host: string, ingestToken: string | undefined): MonitorConfig {
   return {
@@ -56,12 +77,14 @@ function makeConfig(host: string, ingestToken: string | undefined): MonitorConfi
   };
 }
 
-async function boot(host: string, ingestToken: string | undefined): Promise<Harness> {
+async function boot(host: string, ingestToken: string | undefined, opsNotifyOverride?: OpsNotifyControl): Promise<Harness> {
   const state = {
     receipt: true,
     prune: true,
     rpcTotal: 100,
     testPages: 0,
+    configWrites: 0,
+    configResets: 0,
     swapBatches: 0,
     sqlRuns: [] as string[],
   };
@@ -89,7 +112,7 @@ async function boot(host: string, ingestToken: string | undefined): Promise<Harn
       state.rpcTotal = 0;
     },
   };
-  const opsNotify: OpsNotifyControl = {
+  const opsNotify: OpsNotifyControl = opsNotifyOverride ?? {
     available: true,
     status: () => ({
       enabled: true,
@@ -100,10 +123,22 @@ async function boot(host: string, ingestToken: string | undefined): Promise<Harn
       lastSentAt: null,
       lastSendError: null,
       suppressedThisHour: 0,
+      channels: [],
+      deliveries: [],
+      configPending: false,
     }),
+    configView: () => ({ source: "env", keyStatus: "none", config: RESOLVED_OFF.masked }),
     sendTest: async () => {
       state.testPages += 1;
-      return { ok: true, status: 200 };
+      return { ok: true, channels: [{ channelId: "(log only)", format: "log", ok: true }] };
+    },
+    saveConfig: async () => {
+      state.configWrites += 1;
+      return { ok: true, resolved: RESOLVED_OFF, changed: ["enabled"] };
+    },
+    resetConfig: async () => {
+      state.configResets += 1;
+      return { ok: true, resolved: RESOLVED_OFF, changed: [] };
     },
   };
   const swapOps = {
@@ -172,6 +207,8 @@ const MUTATING_ROUTES: Array<[string, unknown]> = [
   ["/controls/receipt-backfill", { enabled: false }],
   ["/controls/explorer-prune", { enabled: false }],
   ["/controls/rpc-usage", { total: 42 }],
+  ["/controls/ops-notify", { enabled: false }],
+  ["/controls/ops-notify/reset", {}],
   ["/controls/ops-notify/test", {}],
   ["/db/sql", { source: "dex-pg", sql: TERMINATE_SQL }],
 ];
@@ -259,8 +296,17 @@ describe("MonitoringServer controls auth", () => {
 
       const test = await post(h.base, "/controls/ops-notify/test", {}, TOKEN);
       expect(test.status).toBe(200);
-      expect(test.json).toEqual({ ok: true });
+      expect(test.json).toEqual({ ok: true, channels: [{ channelId: "(log only)", format: "log", ok: true }] });
       expect(h.state.testPages).toBe(1);
+
+      const save = await post(h.base, "/controls/ops-notify", { enabled: false }, TOKEN);
+      expect(save.status).toBe(200);
+      expect(save.json).toMatchObject({ ok: true, changed: ["enabled"], opsNotify: { source: "env", editable: true } });
+      expect(h.state.configWrites).toBe(1);
+
+      const reset = await post(h.base, "/controls/ops-notify/reset", {}, TOKEN);
+      expect(reset.status).toBe(200);
+      expect(h.state.configResets).toBe(1);
 
       const sql = await post(h.base, "/db/sql", { source: "dex-pg", sql: "SELECT 1 AS n" }, TOKEN);
       expect(sql.status).toBe(200);
@@ -340,5 +386,376 @@ describe("MonitoringServer controls auth", () => {
       expect(sql.status).toBe(200);
       expect(h.state.sqlRuns).toEqual(["SELECT 1"]);
     });
+  });
+});
+
+// ------------------------------------------------- ops-notify config routes --
+
+const DC_ID = "112233445566778899";
+const DC_TOKEN = "Zq7Kx2Lm9Pw4Rt6Yb1Nc8Vd3Hs5Jf0Ga-Ue_Io2Ty7Re4Wq9Lk3Mn6Bv1Cx8Zs5Ad0Fg";
+const DC_URL = `https://discord.com/api/webhooks/${DC_ID}/${DC_TOKEN}`;
+const TG_BOT_ID = "7123456789";
+const TG_SECRET = "AAHq9Zr2Xw7Lm4Kp1Nv8Bt3Yc6Js5Df0Ge-Hu_Io";
+const TG_TOKEN = `${TG_BOT_ID}:${TG_SECRET}`;
+const TG_CHAT = "-1001234567890";
+const BOTH_CHANNELS = {
+  enabled: true,
+  discord: { enabled: true, webhookUrl: DC_URL },
+  telegram: { enabled: true, botToken: TG_TOKEN, chatId: TG_CHAT },
+};
+
+function memoryMeta(): IExplorerMeta & { store: Map<string, string> } {
+  const store = new Map<string, string>();
+  return {
+    store,
+    get: async (key) => store.get(key),
+    set: async (key, value) => {
+      store.set(key, value);
+    },
+    getNumber: async (key) => (store.has(key) ? Number(store.get(key)) : undefined),
+    setNumber: async (key, value) => {
+      store.set(key, String(value));
+    },
+  };
+}
+
+/** Let the store's publish reach the notifier's queue and run. */
+const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+interface OpsRig {
+  readonly meta: ReturnType<typeof memoryMeta>;
+  readonly store: OpsNotifyConfigStore;
+  readonly notifier: OpsNotifier;
+  readonly control: OpsNotifyControl;
+  /** Which secrets were probed, by field. */
+  readonly probed: string[];
+  probeResults: { discord?: OpsNotifyProbeOutcome; telegram?: OpsNotifyProbeOutcome };
+  /** URLs the transports posted to. */
+  readonly posts: string[];
+  fetchStatus: number;
+  fetchBody: string | null;
+}
+
+/** The real store, notifier and control over an in-memory meta; transports post to a fake fetch. */
+function opsRig(): OpsRig {
+  const env: OpsNotifyConfig = { ...ENV_OFF, configKey: Buffer.alloc(32, 5).toString("base64") };
+  const logger = new NoopLogger();
+  const rig = {
+    meta: memoryMeta(),
+    probed: [] as string[],
+    probeResults: {} as OpsRig["probeResults"],
+    posts: [] as string[],
+    fetchStatus: 204,
+    fetchBody: null as string | null,
+  };
+  const fetchImpl = (async (url: string | URL) => {
+    rig.posts.push(String(url));
+    return new Response(rig.fetchBody, { status: rig.fetchStatus });
+  }) as unknown as typeof fetch;
+  const store = new OpsNotifyConfigStore(rig.meta, env, resolveOpsNotifyKeys(env, undefined), logger, {
+    probes: {
+      discord: async () => {
+        rig.probed.push("discord.webhookUrl");
+        return rig.probeResults.discord ?? { ok: true };
+      },
+      telegram: async () => {
+        rig.probed.push("telegram.botToken");
+        return rig.probeResults.telegram ?? { ok: true };
+      },
+    },
+  });
+  const notifier = new OpsNotifier(
+    store.current.effective,
+    { cachedSnapshot: () => null },
+    null,
+    rig.meta,
+    { role: "indexer", box: "test box" },
+    logger,
+    {
+      buildTransport: (c) => buildOpsNotifyTransport(c, logger, fetchImpl),
+      refreshConfig: () => store.refresh(),
+    },
+  );
+  return Object.assign(rig, { store, notifier, control: bindOpsNotifyControl(notifier, store) });
+}
+
+async function rawPost(base: string, path: string, init: { contentType?: string; body?: string; token?: string }): Promise<{ status: number; text: string }> {
+  const headers: Record<string, string> = {};
+  if (init.contentType) headers["content-type"] = init.contentType;
+  if (init.token) headers[HEADER] = init.token;
+  const res = await fetch(`${base}${path}`, { method: "POST", headers, body: init.body });
+  return { status: res.status, text: await res.text() };
+}
+
+/** Every 5-character window of a secret — showing last4 is allowed, anything longer is a leak. */
+function expectNoSecretIn(text: string): void {
+  for (const secret of [DC_TOKEN, TG_SECRET]) {
+    for (let i = 0; i + 5 <= secret.length; i++) expect(text).not.toContain(secret.slice(i, i + 5));
+  }
+  expect(text).not.toContain("enc:v1:");
+}
+
+describe("MonitoringServer ops-notify config routes (real store and notifier)", () => {
+  let h: Harness | undefined;
+
+  afterEach(async () => {
+    await h?.server.stop();
+    h = undefined;
+  });
+
+  it("POST stores a sealed record; GET serves it masked with source meta; the notifier applies it", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    const r = await post(h.base, "/controls/ops-notify", BOTH_CHANNELS, TOKEN);
+    expect(r.status).toBe(200);
+    expect(r.json.ok).toBe(true);
+    expect(r.json.changed).toEqual(expect.arrayContaining(["enabled", "discord.webhookUrl", "telegram.botToken", "telegram.chatId"]));
+    // Both new secrets were checked before anything was written.
+    expect(rig.probed).toEqual(["discord.webhookUrl", "telegram.botToken"]);
+    const stored = JSON.parse(rig.meta.store.get(META_OPS_NOTIFY_CONFIG)!) as {
+      v: number;
+      channels: { discord: { sealed: string }; telegram: { sealed: string } };
+    };
+    expect(stored).toMatchObject({
+      v: 1,
+      enabled: true,
+      channels: {
+        discord: { enabled: true, webhookId: DC_ID, last4: DC_TOKEN.slice(-4) },
+        telegram: { enabled: true, botId: TG_BOT_ID, chatId: TG_CHAT },
+      },
+    });
+    expect(stored.channels.discord.sealed).toMatch(/^enc:v1:/);
+    expect(stored.channels.telegram.sealed).toMatch(/^enc:v1:/);
+
+    await flush();
+    const ops = (await controls(h.base)).opsNotify as Record<string, unknown>;
+    expect(ops).toMatchObject({
+      source: "meta",
+      keyStatus: "ok",
+      editable: true,
+      enabled: true,
+      format: "multi",
+      configPending: false,
+      config: {
+        source: "meta",
+        recordState: "applied",
+        channels: {
+          discord: { enabled: true, set: true, host: "discord.com", webhookId: DC_ID, last4: DC_TOKEN.slice(-4) },
+          telegram: { enabled: true, set: true, botId: TG_BOT_ID, last4: TG_SECRET.slice(-4), chatId: TG_CHAT },
+        },
+      },
+    });
+    expect((ops.channels as Array<{ format: string }>).map((c) => c.format)).toEqual(["discord", "telegram"]);
+  });
+
+  it("GET /controls.json and the save response never carry a stored secret substring longer than 4 characters", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    const saved = await rawPost(h.base, "/controls/ops-notify", {
+      contentType: "application/json",
+      body: JSON.stringify(BOTH_CHANNELS),
+      token: TOKEN,
+    });
+    expect(saved.status).toBe(200);
+    expectNoSecretIn(saved.text);
+    await flush();
+    await rig.notifier.sendTest();
+    const res = await fetch(`${h.base}/controls.json`);
+    const text = await res.text();
+    expect(text).toContain(DC_TOKEN.slice(-4));
+    expectNoSecretIn(text);
+  });
+
+  it("reset blanks the record so env applies again (source env)", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    expect((await post(h.base, "/controls/ops-notify", BOTH_CHANNELS, TOKEN)).status).toBe(200);
+    await flush();
+    expect(rig.notifier.available).toBe(true);
+
+    const reset = await post(h.base, "/controls/ops-notify/reset", {}, TOKEN);
+    expect(reset.status).toBe(200);
+    expect(reset.json).toMatchObject({ ok: true, opsNotify: { source: "env" } });
+    expect(rig.meta.store.get(META_OPS_NOTIFY_CONFIG)).toBe("");
+    await flush();
+    const ops = (await controls(h.base)).opsNotify as Record<string, unknown>;
+    expect(ops).toMatchObject({
+      source: "env",
+      enabled: false,
+      config: { source: "env", recordState: "absent", channels: { discord: { set: false }, telegram: { set: false } } },
+    });
+    expect(rig.notifier.available).toBe(false);
+  });
+
+  it("a failed destination check answers 422 with the field and the platform code, and writes nothing", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    rig.probeResults.discord = {
+      ok: false,
+      platformCode: 10015,
+      failure: "terminal",
+      detail: "http 404 — discord 10015 — Unknown Webhook",
+    };
+    const dc = await post(h.base, "/controls/ops-notify", { enabled: true, discord: { enabled: true, webhookUrl: DC_URL } }, TOKEN);
+    expect(dc.status).toBe(422);
+    expect(dc.json).toMatchObject({ field: "discord.webhookUrl", platformCode: 10015, failure: "terminal" });
+    expectNoSecretIn(JSON.stringify(dc.json));
+    expect(rig.meta.store.has(META_OPS_NOTIFY_CONFIG)).toBe(false);
+
+    rig.probeResults = { telegram: { ok: false, platformCode: 401, failure: "terminal", detail: "http 401 — Unauthorized" } };
+    const tg = await post(
+      h.base,
+      "/controls/ops-notify",
+      { enabled: true, telegram: { enabled: true, botToken: TG_TOKEN, chatId: TG_CHAT } },
+      TOKEN,
+    );
+    expect(tg.status).toBe(422);
+    expect(tg.json).toMatchObject({ field: "telegram.botToken", platformCode: 401 });
+    expect(rig.meta.store.has(META_OPS_NOTIFY_CONFIG)).toBe(false);
+  });
+
+  it("bad input is a 400 naming the field; a malformed body never echoes what it carried", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    const masked = await post(h.base, "/controls/ops-notify", { discord: { webhookUrl: { set: true, last4: "abcd" } } }, TOKEN);
+    expect(masked.status).toBe(400);
+    expect(masked.json).toMatchObject({ field: "discord.webhookUrl" });
+
+    const truncated = await rawPost(h.base, "/controls/ops-notify", {
+      contentType: "application/json",
+      body: `{"discord":{"webhookUrl":"${DC_URL}"`,
+      token: TOKEN,
+    });
+    expect(truncated.status).toBe(400);
+    expect(JSON.parse(truncated.text)).toEqual({ error: "the request body must be valid JSON" });
+    expectNoSecretIn(truncated.text);
+    expect(rig.probed).toEqual([]);
+    expect(rig.meta.store.has(META_OPS_NOTIFY_CONFIG)).toBe(false);
+  });
+
+  it("test page: per-channel response, then 429 inside 10 seconds", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    expect((await post(h.base, "/controls/ops-notify", BOTH_CHANNELS, TOKEN)).status).toBe(200);
+    await flush();
+
+    const first = await post(h.base, "/controls/ops-notify/test", { channel: "telegram" }, TOKEN);
+    expect(first.status).toBe(200);
+    expect(first.json).toEqual({
+      ok: true,
+      channels: [{ channelId: `${TG_BOT_ID}/${TG_CHAT}@api.telegram.org`, format: "telegram", ok: true, status: 204 }],
+    });
+    expect(rig.posts).toHaveLength(1);
+    expect(rig.posts[0].startsWith("https://api.telegram.org/")).toBe(true);
+
+    const second = await post(h.base, "/controls/ops-notify/test", {}, TOKEN);
+    expect(second.status).toBe(429);
+    expect(second.json.retryAfterMs).toBeGreaterThan(0);
+    expect(rig.posts).toHaveLength(1);
+  });
+
+  it("test page: an unknown channel is a 400, an unconfigured one a 409 that does not use up the limiter", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    const save = await post(h.base, "/controls/ops-notify", { enabled: true, discord: { enabled: true, webhookUrl: DC_URL } }, TOKEN);
+    expect(save.status).toBe(200);
+    await flush();
+
+    const slack = await post(h.base, "/controls/ops-notify/test", { channel: "slack" }, TOKEN);
+    expect(slack.status).toBe(400);
+    expect(slack.json).toMatchObject({ field: "channel" });
+    const telegram = await post(h.base, "/controls/ops-notify/test", { channel: "telegram" }, TOKEN);
+    expect(telegram.status).toBe(409);
+    expect(rig.posts).toHaveLength(0);
+    const discord = await post(h.base, "/controls/ops-notify/test", { channel: "discord" }, TOKEN);
+    expect(discord.status).toBe(200);
+    expect(rig.posts).toEqual([DC_URL]);
+  });
+
+  it("rejects a cross-site form or text POST with a 4xx on a loopback bind with no token (CSRF)", async () => {
+    const rig = opsRig();
+    expect((await rig.store.save({ enabled: true, discord: { enabled: true, webhookUrl: DC_URL } })).ok).toBe(true);
+    await flush();
+    const storedBefore = rig.meta.store.get(META_OPS_NOTIFY_CONFIG);
+    h = await boot("127.0.0.1", undefined, rig.control);
+
+    const form = await rawPost(h.base, "/controls/ops-notify/test", {
+      contentType: "application/x-www-form-urlencoded",
+      body: "channel=discord",
+    });
+    expect(form.status).toBe(415);
+    const plain = await rawPost(h.base, "/controls/ops-notify/test", { contentType: "text/plain", body: "{}" });
+    expect(plain.status).toBe(415);
+    const bare = await rawPost(h.base, "/controls/ops-notify/test", {});
+    expect(bare.status).toBe(415);
+    expect(rig.posts).toEqual([]);
+
+    // Same rule on the config writes.
+    const formSave = await rawPost(h.base, "/controls/ops-notify", {
+      contentType: "application/x-www-form-urlencoded",
+      body: "enabled=false",
+    });
+    expect(formSave.status).toBe(415);
+    const formReset = await rawPost(h.base, "/controls/ops-notify/reset", { contentType: "text/plain" });
+    expect(formReset.status).toBe(415);
+    expect(rig.meta.store.get(META_OPS_NOTIFY_CONFIG)).toBe(storedBefore);
+
+    // What the dashboard sends — a JSON body — still works through the tunnel.
+    const json = await post(h.base, "/controls/ops-notify/test", { channel: "discord" });
+    expect(json.status).toBe(200);
+    expect(rig.posts).toEqual([DC_URL]);
+  });
+
+  it("keeps opsNotify under 2 KB with a full delivery ring of long failures", async () => {
+    const rig = opsRig();
+    h = await boot("0.0.0.0", TOKEN, rig.control);
+    expect((await post(h.base, "/controls/ops-notify", BOTH_CHANNELS, TOKEN)).status).toBe(200);
+    await flush();
+    rig.fetchStatus = 404;
+    rig.fetchBody = JSON.stringify({ code: 10015, message: `Unknown Webhook ${"padding ".repeat(40)}` });
+    for (let i = 0; i < 25; i++) await rig.notifier.sendTest();
+    expect(rig.notifier.status().deliveries).toHaveLength(20);
+
+    const ops = (await controls(h.base)).opsNotify as OpsNotifyView;
+    expect(Buffer.byteLength(JSON.stringify(ops), "utf8")).toBeLessThanOrEqual(OPS_NOTIFY_VIEW_MAX_BYTES);
+    expect(ops.deliveries.length).toBeGreaterThan(0);
+    expect(ops.deliveries.length).toBeLessThan(20);
+    expect(ops.config.channels.discord.set).toBe(true);
+  });
+});
+
+describe("fitOpsNotifyView", () => {
+  it("drops the oldest deliveries first, then trailing active criticals, counting what it left out", () => {
+    const base: OpsNotifyView = {
+      enabled: true,
+      format: "discord",
+      targetHost: "discord.com",
+      heartbeat: false,
+      active: Array.from({ length: 30 }, (_, i) => ({
+        component: "rpc",
+        headline: `Critical headline number ${i} ${"x".repeat(60)}`,
+        since: i,
+        lastNotifiedAt: i,
+      })),
+      lastSentAt: null,
+      lastSendError: null,
+      suppressedThisHour: 0,
+      channels: [],
+      deliveries: Array.from({ length: 20 }, (_, i) => ({ at: 20 - i, kind: "critical" as const, ok: true })),
+      configPending: false,
+      source: "env",
+      keyStatus: "none",
+      editable: true,
+      editableReason: "loopback",
+      config: RESOLVED_OFF.masked,
+    };
+    const fitted = fitOpsNotifyView(base);
+    expect(Buffer.byteLength(JSON.stringify(fitted), "utf8")).toBeLessThanOrEqual(OPS_NOTIFY_VIEW_MAX_BYTES);
+    expect(fitted.deliveries).toEqual([]);
+    expect(fitted.active.length + (fitted.activeOmitted ?? 0)).toBe(30);
+    expect(fitted.active[0].since).toBe(0);
+    // A view that already fits is returned untouched.
+    const small = { ...base, active: [], deliveries: base.deliveries.slice(0, 3) };
+    expect(fitOpsNotifyView(small)).toBe(small);
   });
 });
