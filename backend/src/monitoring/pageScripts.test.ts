@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { incidentChain, type Incident } from "../test/chainFixtures";
 import { makeHarness, T0 } from "../test/metricsHarness";
+import { renderWarroom } from "../test/warroomPageHarness";
+import { buildWarRoomPayload, WARROOM_NODE_IDS } from "./warroom";
 import {
   NODE_CATCHING_UP_BLOCKS,
   NODE_HEAD_STALE_SEC,
@@ -1338,5 +1340,80 @@ describe("dashboard chain panel renders", () => {
     const page = await withChain(json(incidentChain(which)));
     expect(page.live).toMatch(/^Live/);
     expect(page.html("hero")).toContain("Node ");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*  The War Room page                                                          */
+/* -------------------------------------------------------------------------- */
+
+describe("war room script source", () => {
+  const source = readFileSync(join(__dirname, "warroomPage.ts"), "utf8");
+  const start = source.indexOf("<script>");
+  const body = source.slice(start, source.indexOf("</script>", start));
+
+  it("keeps the inline script free of backticks, backslash escapes and all but its one interpolation", () => {
+    // tsc compiles any of these silently into different JavaScript than was written.
+    expect(start).toBeGreaterThan(0);
+    expect(body).not.toContain("`");
+    expect(body).not.toContain("\\");
+    expect(body.match(/\$\{[^}]*\}/g)).toEqual(["${NODE_TITLES_JSON}"]);
+  });
+});
+
+describe("war room script renders real payloads", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const json = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+  /** Same shape, every leaf null: the worst a half-written block can look. */
+  function nullLeaves(v: unknown): unknown {
+    if (Array.isArray(v)) return v.map(nullLeaves);
+    if (v !== null && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, nullLeaves(x)]));
+    }
+    return null;
+  }
+  async function renderEveryPanel(payload: unknown): Promise<void> {
+    const page = await renderWarroom(payload);
+    expect(page.failed()).toBe(false);
+    for (const id of WARROOM_NODE_IDS) expect(() => page.open(id), id).not.toThrow();
+  }
+
+  it("renders the bootstrap and the full snapshot's payloads, every panel included", async () => {
+    const h = makeHarness();
+    await renderEveryPanel(json(buildWarRoomPayload(await h.seam.buildBootstrapSnapshot(), T0)));
+    await renderEveryPanel(json(buildWarRoomPayload(await h.seam.buildSnapshot(), T0)));
+  });
+
+  it("survives a payload from an older build, an all-null chain block and a node-only one", async () => {
+    const full = json(buildWarRoomPayload(await makeHarness().seam.buildSnapshot(), T0));
+    await renderEveryPanel({ ...full, chain: null });
+    await renderEveryPanel({ ...full, chain: undefined });
+    await renderEveryPanel({ ...full, chain: nullLeaves(full.chain) });
+    await renderEveryPanel({ ...full, chain: { node: { state: "frozen" } } });
+    const page = await renderWarroom({ ...full, chain: { node: { state: "frozen" } } });
+    expect(page.open("indexer")).toContain("This snapshot carries no DEX tail state.");
+  });
+
+  it("escapes every chain string it prints", async () => {
+    const full = json(buildWarRoomPayload(await makeHarness().seam.buildSnapshot(), T0));
+    full.chain!.node.sentence = '<img src=x onerror="alert(1)">';
+    full.chain!.pipelines.dex.numbers = "<b>bold</b>";
+    const page = await renderWarroom(full);
+    const panel = page.open("indexer");
+    expect(panel).not.toContain("<img");
+    expect(panel).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
+    expect(panel).toContain("&lt;b&gt;bold&lt;/b&gt;");
+  });
+
+  it("the harness itself catches a render-time TypeError", async () => {
+    const full = json(buildWarRoomPayload(await makeHarness().seam.buildSnapshot(), T0));
+    expect((await renderWarroom({ ...full, rpc: null })).failed()).toBe(true);
   });
 });

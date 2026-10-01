@@ -1,6 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SyncStatus } from "../interfaces";
+import {
+  DEX_WATERMARK,
+  EXPLORER_WATERMARK,
+  makeHarness,
+  NODE_HEAD,
+  T0 as HARNESS_T0,
+} from "../test/metricsHarness";
+import { escHtml, renderWarroom } from "../test/warroomPageHarness";
 import type {
   ChainCatchUpMetrics,
   MetricsSnapshot,
@@ -1148,5 +1156,147 @@ describe("chain state on the map", () => {
     expect(json).not.toContain("dwellir-example.com");
     expect(p.chain!.pipelines.dex.sentence).toContain("[url]");
     expect(p.chain!.node.probeError).toContain("[redacted]");
+  });
+});
+
+/* ------------------------- the page renders the chain ------------------------ */
+
+/*
+ * The page's inline script run for real (test/warroomPageHarness.ts) against
+ * the payload of a real snapshot build — the 09-30 shape: the node
+ * re-executing, both tails parked ~4.9M blocks above it.
+ */
+describe("war room page — chain state", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(HARNESS_T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function payload0930(mutate?: (p: ReturnType<typeof buildWarRoomPayload>) => void) {
+    const p = buildWarRoomPayload(await makeHarness().seam.buildSnapshot(), HARNESS_T0);
+    mutate?.(p);
+    return JSON.parse(JSON.stringify(p)) as ReturnType<typeof buildWarRoomPayload>;
+  }
+
+  it("the ingest panels print the node, pipeline, history-owed and source sentences verbatim", async () => {
+    const p = await payload0930();
+    const c = p.chain!;
+    const page = await renderWarroom(p);
+    expect(page.failed()).toBe(false);
+    const ix = page.open("indexer");
+    for (const s of [
+      c.node.sentence,
+      c.pipelines.dex.sentence,
+      c.gaps.dex.sentence,
+      c.sources.find((r) => r.role === "indexer")!.text,
+    ]) {
+      expect(s.length).toBeGreaterThan(0);
+      expect(ix).toContain(`<p class="pnote">${escHtml(s)}</p>`);
+    }
+    expect(ix).toContain(escHtml(c.node.numbers!));
+    expect(ix).toContain('<b class="warn">parked above node</b>');
+    const ex = page.open("explorer");
+    for (const s of [
+      c.node.sentence,
+      c.pipelines.explorer!.sentence,
+      c.gaps.explorer!.sentence,
+      c.sources.find((r) => r.role === "explorer")!.text,
+    ]) {
+      expect(ex).toContain(`<p class="pnote">${escHtml(s)}</p>`);
+    }
+    // The archive panel: the node and every role's source.
+    const arc = page.open("archive");
+    expect(arc).toContain(escHtml(c.node.sentence));
+    for (const r of c.sources) expect(arc).toContain(escHtml(r.text));
+  });
+
+  it("a payload without the chain block says so in the panel and keeps the legacy card numbers", async () => {
+    const p = await payload0930((x) => {
+      x.chain = null;
+      x.indexer.blocksBehind = 1_234;
+    });
+    const page = await renderWarroom(p);
+    expect(page.failed()).toBe(false);
+    expect(page.open("indexer")).toContain("Chain state not in this snapshot (older build).");
+    expect(page.el("v-ix-behind").textContent).toBe("1,234");
+    expect(page.el("l-ix-behind").textContent).toBe("behind");
+    expect(page.el("v-arc-exec").textContent).toBe("—");
+  });
+
+  it("draws gap-replay writes on indexer-postgres static, and the live tail flowing", async () => {
+    expect(WARROOM_HTML).toMatch(/\.flow\.on\.replay \{[^}]*animation: none;/);
+    const withMode = async (active: boolean, mode: "live" | "replay" | null) => {
+      const p = await payload0930((x) => {
+        x.edges = x.edges.map((e) => (e.id === "indexer-postgres" ? { id: e.id, active, mode } : e));
+      });
+      return (await renderWarroom(p)).edge("indexer-postgres").classes;
+    };
+    const replay = await withMode(true, "replay");
+    expect(replay.has("on") && replay.has("replay")).toBe(true);
+    const live = await withMode(true, "live");
+    expect(live.has("on")).toBe(true);
+    expect(live.has("replay")).toBe(false);
+    const idle = await withMode(false, null);
+    expect(idle.has("on") || idle.has("replay")).toBe(false);
+  });
+
+  it("the archive card shows the node word and both archive slots", async () => {
+    const p = await payload0930();
+    const page = await renderWarroom(p);
+    expect(page.el("v-arc-exec").textContent).toBe(p.chain!.archiveSlots.executed);
+    expect(page.el("v-arc-exec").textContent).toBe(`executed ${NODE_HEAD.toLocaleString("en-US")}`);
+    expect(page.el("v-arc-tip").textContent).toBe(p.chain!.archiveSlots.tip);
+    expect(page.el("v-arc-tip").textContent).toMatch(/^tip 76,900,006/);
+    expect(page.el("v-arc-node").textContent).toBe("re-executing");
+    expect(page.el("v-arc-node").className).toBe("warn");
+    // The page markup carries the slots, and the hosted-primary map leaves them blank.
+    expect(WARROOM_HTML).toContain('id="v-arc-exec"');
+    const hosted = await renderWarroom(await payload0930((x) => (x.provider = "hosted")));
+    expect(hosted.el("v-arc-exec").textContent).toBe("—");
+    expect(hosted.el("v-arc-node").textContent).toBe("—");
+  });
+
+  it("never shows the vsSource clamp's bare 0 for a parked or waiting tail", async () => {
+    const p = await payload0930();
+    expect(p.indexer.blocksBehind).toBe(0);
+    expect(p.explorer.lag).toBe(0);
+    const page = await renderWarroom(p);
+    expect(page.el("l-ix-behind").textContent).toBe("vs node");
+    expect(page.el("v-ix-behind").textContent).toBe(`-${(DEX_WATERMARK - NODE_HEAD).toLocaleString("en-US")}`);
+    expect(page.el("v-ix-behind").className).toBe("warn");
+    expect(page.el("l-ex-lag").textContent).toBe("vs node");
+    expect(page.el("v-ex-lag").textContent).toBe(`-${(EXPLORER_WATERMARK - NODE_HEAD).toLocaleString("en-US")}`);
+    expect(page.open("indexer")).toContain(
+      `<span>Vs node head</span><b class="warn">-${(DEX_WATERMARK - NODE_HEAD).toLocaleString("en-US")}</b>`,
+    );
+
+    const waiting = await renderWarroom(
+      await payload0930((x) => {
+        x.chain!.pipelines.dex = { ...x.chain!.pipelines.dex, state: "waiting-on-node", word: "waiting on node", vsNode: 3 };
+      }),
+    );
+    expect(waiting.el("v-ix-behind").textContent).toBe("+3");
+    expect(waiting.el("l-ix-behind").textContent).toBe("vs node");
+
+    // A live or catching-up tail keeps the lag against its source.
+    const live = await renderWarroom(
+      await payload0930((x) => {
+        x.chain!.pipelines.dex = { ...x.chain!.pipelines.dex, state: "live", word: "live" };
+        x.indexer.blocksBehind = 12;
+      }),
+    );
+    expect(live.el("l-ix-behind").textContent).toBe("behind");
+    expect(live.el("v-ix-behind").textContent).toBe("12");
+
+    // With no distance to the node known, the state word stands in.
+    const off = await renderWarroom(
+      await payload0930((x) => {
+        x.chain!.pipelines.explorer = { ...x.chain!.pipelines.explorer!, state: "off", word: "off", vsNode: null };
+      }),
+    );
+    expect(off.el("v-ex-lag").textContent).toBe("off");
   });
 });

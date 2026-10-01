@@ -811,23 +811,84 @@ export function deriveGapLedgerState(i: GapLedgerInput): GapLedgerMetrics {
   return { ...withRate, state: "unknown", sentence: "Replay has not committed a chunk since this process started." };
 }
 
+/** The explorer gap healer's record as the ledger reads it. */
+export interface ExplorerHealerInput {
+  active: boolean;
+  lastLag: number | null;
+  range: { from: number; to: number } | null;
+  /** Inside the stale line when read. */
+  fresh: boolean;
+  /** Snapshot time − the record's write time. */
+  ageMs: number;
+  /** When healedBlocksTotal was last seen to advance; null when not seen since this process began reading. */
+  lastHealAt: number | null;
+  /** When this process first read a healer record — the idle clock's origin. */
+  seenSince: number;
+  /** The healer's own gate lines (pause above, resume at or under). */
+  pauseAt: number;
+  resumeAt: number;
+}
+
 export interface ExplorerLedgerInput {
   nowMs: number;
   summary: GapLedgerSummaryInput | null;
   summaryAt: number | null;
   /** Ledger slope (positive = shrinking). */
   drainBlocksPerMin: number | null;
+  /** Null / absent: no healer record (an explorer build from before it). */
+  healer?: ExplorerHealerInput | null;
 }
 
 /**
- * The explorer's owed ranges. Its healer runs in the explorer process and
- * reports nothing to this one yet, so the only drain evidence is the ledger's
- * own slope: clear, draining, or unknown — never idle or held on a guess.
+ * The explorer's owed ranges. With a fresh healer record the state follows
+ * the healer — draining (a chunk healed in the last 5 min), held (its lag
+ * gate yields to the explorer live tail), idle (gate open, no chunk for 10
+ * min) — on the DEX ledger's precedence. Without one (older explorer build,
+ * or a record past its stale line) the only evidence is the ledger's own
+ * slope: clear, draining, or unknown — never idle or held on a guess.
  */
 export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetrics {
+  const now = i.nowMs;
+  const h = i.healer ?? null;
+  if (h !== null && h.fresh && i.summary !== null) {
+    const g = deriveGapLedgerState({
+      nowMs: now,
+      summary: i.summary,
+      summaryAt: i.summaryAt,
+      drainBlocksPerMin: i.drainBlocksPerMin,
+      replayBlocksPerMin: null,
+      lastChunkAt: h.lastHealAt,
+      replayStartedAt: h.seenSince,
+      hold: h.active
+        ? null
+        : { by: "explorer", lag: h.lastLag, yieldAt: h.pauseAt, resumeAt: h.resumeAt, since: null },
+    });
+    const numbers =
+      g.state === "clear" ? g.numbers : joinParts([g.numbers, h.range !== null ? `healer at ${fmtBlocks(h.range.from)}` : null]);
+    let sentence = g.sentence;
+    // Owner-ruling default copy (held / idle / unknown).
+    if (g.state === "held") {
+      const lag =
+        h.lastLag === null
+          ? ""
+          : h.lastLag > h.pauseAt
+            ? ` (lag ${fmtBlocks(h.lastLag)} > ${fmtBlocks(h.pauseAt)})`
+            : ` (lag ${fmtBlocks(h.lastLag)}, resumes at ≤ ${fmtBlocks(h.resumeAt)})`;
+      sentence = `Healing paused — yielding to the explorer live tail${lag}.`;
+    } else if (g.state === "idle") {
+      const quiet = (now - (h.lastHealAt ?? h.seenSince)) / 1000;
+      sentence =
+        `Healer is not healing — no chunk in ${fmtDuration(quiet)} and its lag gate is open. ` +
+        "Check the explorer process.";
+    } else if (g.state === "unknown") {
+      sentence = "The explorer gap healer has not healed a chunk since this process began reading its record.";
+    }
+    return { ...g, sentence, numbers };
+  }
+
   const draining = i.drainBlocksPerMin !== null && i.drainBlocksPerMin > 0;
   const g = deriveGapLedgerState({
-    nowMs: i.nowMs,
+    nowMs: now,
     summary: i.summary,
     summaryAt: i.summaryAt,
     drainBlocksPerMin: i.drainBlocksPerMin,
@@ -837,12 +898,16 @@ export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetr
     hold: null,
   });
   if (g.state !== "unknown" || i.summary === null) return g;
+  // Owner-ruling default copy.
+  const why =
+    h !== null
+      ? `the explorer gap healer has not reported for ${fmtDuration(h.ageMs / 1000)}`
+      : "no state record from the explorer gap healer (older explorer build)";
   return {
     ...g,
-    // Owner-ruling default copy.
     sentence:
       `${fmtBlocks(i.summary.pendingBlocks)} blocks owed in ${fmtBlocks(i.summary.pendingRanges)} ` +
-      "ranges — not measurably draining; the explorer healer does not report its state to this process yet.",
+      `ranges — not measurably draining; ${why}.`,
   };
 }
 

@@ -8,6 +8,9 @@ import {
   NODE_HEAD,
   T0,
 } from "../test/metricsHarness";
+import type { IMetaRepository } from "../interfaces";
+import { TokenListingRefresher, type TokenListingService } from "../services/TokenListingService";
+import { NoopLogger } from "../test/kit";
 import { INGEST_STALL_MS } from "./ingestOutcome";
 import { FALLBACK_CRITICAL_AFTER_MS, NODE_SYNC_TTL_MS, REPLAY_STARVED_MS } from "./MetricsService";
 import type { MetricsSnapshot, ReplayStatusMetrics } from "./types";
@@ -515,3 +518,192 @@ function replayStatus(over: {
     backlog: null,
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/*  Cross-role records: the explorer gap healer and the listings rebuild       */
+/* -------------------------------------------------------------------------- */
+
+describe("MetricsService — healer and listings records", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const MIN = 60_000;
+  /** Past the 60 s record cache, so the next build reads the meta row again. */
+  const CACHE = 61_000;
+  const healerRecord = (over: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      active: true,
+      lastLag: 40,
+      range: { from: 71_850_615, to: 76_861_595 },
+      healedBlocksTotal: 640,
+      updatedAt: Date.now() - 10_000,
+      ...over,
+    });
+  const listingsRecord = (over: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      lastRunAt: Date.now() - 30_000,
+      lastOutcome: "ok",
+      lastOkAt: Date.now() - 30_000,
+      rows: 129_393,
+      consecutiveSkips: 0,
+      ...over,
+    });
+
+  it("older builds wrote neither record: the explorer ledger keeps the slope-only reading, listings stays null", async () => {
+    const h = makeHarness();
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.listings).toBeNull();
+    expect(s.chain!.gaps.healer).toBeNull();
+    expect(s.chain!.gaps.explorer!.state).toBe("unknown");
+    expect(s.chain!.gaps.explorer!.sentence).toContain("older explorer build");
+    expect(alertsOf(s, "gap healer")).toEqual([]);
+    expect(alertsOf(s, "Token listings")).toEqual([]);
+    // The bootstrap builder reads the cached records only — no query of its own.
+    const boot = await h.seam.buildBootstrapSnapshot();
+    expect(boot.chain!.listings).toBeNull();
+  });
+
+  it("draining once the healer's counter is seen to move; held while its gate yields", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:healer:explorer", healerRecord());
+    const first = await h.seam.buildSnapshot();
+    expect(first.chain!.gaps.healer).toMatchObject({ active: true, healedBlocksTotal: 640, stale: false });
+    // First sight: no movement observed yet, inside the boot grace.
+    expect(first.chain!.gaps.explorer!.state).toBe("unknown");
+
+    vi.setSystemTime(T0 + CACHE);
+    h.exMeta.set("monitor:healer:explorer", healerRecord({ healedBlocksTotal: 4_480 }));
+    const moving = await h.seam.buildSnapshot();
+    expect(moving.chain!.gaps.explorer!.state).toBe("draining");
+    expect(moving.chain!.gaps.explorer!.numbers).toContain("healer at 71,850,615");
+
+    vi.setSystemTime(T0 + 2 * CACHE);
+    h.exMeta.set("monitor:healer:explorer", healerRecord({ active: false, lastLag: 812, healedBlocksTotal: 4_480 }));
+    const held = await h.seam.buildSnapshot();
+    expect(held.chain!.gaps.explorer).toMatchObject({
+      state: "held",
+      sentence: "Healing paused — yielding to the explorer live tail (lag 812 > 500).",
+    });
+  });
+
+  it("idle when the gate is open and the counter has not moved for 10 min", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:healer:explorer", healerRecord());
+    await h.seam.buildSnapshot();
+    vi.setSystemTime(T0 + 11 * MIN);
+    h.exMeta.set("monitor:healer:explorer", healerRecord()); // re-stamped, counter unchanged
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.gaps.explorer!.state).toBe("idle");
+    expect(s.chain!.gaps.explorer!.sentence).toContain("Check the explorer process");
+  });
+
+  it("a record older than 90 s at read is stale: the slope-only reading, and no warn before 5 min", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:healer:explorer", healerRecord({ updatedAt: T0 - 91_000, active: false }));
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.gaps.healer).toMatchObject({ stale: true, ageMs: 91_000 });
+    expect(s.chain!.gaps.explorer!.state).toBe("unknown");
+    expect(s.chain!.gaps.explorer!.sentence).toContain("has not reported for 1m");
+    expect(alertsOf(s, "gap healer")).toEqual([]);
+
+    const fresh = makeHarness();
+    fresh.exMeta.set("monitor:healer:explorer", healerRecord({ updatedAt: T0 - 89_000 }));
+    expect((await fresh.seam.buildSnapshot()).chain!.gaps.healer!.stale).toBe(false);
+  });
+
+  it("warns (-10, explorer) once the record is 5 min old while explorer gaps are owed — never when the ledger is clear", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:healer:explorer", healerRecord({ updatedAt: T0 - 5 * MIN - 1_000 }));
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "Explorer gap healer not reporting")).toEqual([
+      {
+        level: "warn",
+        component: "explorer",
+        message: "Explorer gap healer not reporting — its last record is 5m old while 5,010,981 explorer blocks are owed",
+      },
+    ]);
+
+    const clear = makeHarness();
+    clear.explorerGapSummary.mockResolvedValue({ ranges: 0, blocks: 0, oldestFrom: null, newestTo: null });
+    clear.exMeta.set("monitor:healer:explorer", healerRecord({ updatedAt: T0 - 30 * MIN, range: null }));
+    const c = await clear.seam.buildSnapshot();
+    expect(c.chain!.gaps.explorer!.state).toBe("clear");
+    expect(alertsOf(c, "gap healer")).toEqual([]);
+  });
+
+  it("fills chain.listings from the dex_meta record", async () => {
+    const h = makeHarness();
+    h.dexMeta.set("listings:last_refresh", listingsRecord());
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.listings).toEqual({
+      lastRunAt: T0 - 30_000,
+      lastOutcome: "ok",
+      lastOkAt: T0 - 30_000,
+      rows: 129_393,
+      consecutiveSkips: 0,
+      nextDueAt: null,
+    });
+    expect(alertsOf(s, "Token listings")).toEqual([]);
+  });
+
+  it("warns (-10, indexer) at 10 skips, or with skips once the last good rebuild is 30 min old", async () => {
+    const at = async (over: Record<string, unknown>) => {
+      const h = makeHarness();
+      h.dexMeta.set("listings:last_refresh", listingsRecord(over));
+      return (await h.seam.buildSnapshot()).health;
+    };
+    const quiet = await at({});
+    const ten = await at({ lastOutcome: "skipped-no-rate", consecutiveSkips: 10, lastOkAt: T0 - 5 * MIN });
+    expect(ten.alerts.filter((a) => a.message.startsWith("Token listings"))).toEqual([
+      {
+        level: "warn",
+        component: "indexer",
+        message: "Token listings rebuild skipped 10× (skipped-no-rate) — screener frozen on rows from 23:06Z",
+      },
+    ]);
+    expect(quiet.score - ten.score).toBe(10);
+    const count = async (over: Record<string, unknown>) =>
+      (await at(over)).alerts.filter((a) => a.message.startsWith("Token listings")).length;
+    expect(await count({ lastOutcome: "refused-empty", consecutiveSkips: 3, lastOkAt: T0 - 31 * MIN })).toBe(1);
+    expect(await count({ lastOutcome: "skipped-no-rate", consecutiveSkips: 3, lastOkAt: T0 - 10 * MIN })).toBe(0);
+    expect(await count({ lastOutcome: "error", consecutiveSkips: 9, lastOkAt: null })).toBe(0);
+    const never = await at({ lastOutcome: "error", consecutiveSkips: 10, lastOkAt: null });
+    expect(never.alerts.find((a) => a.message.startsWith("Token listings"))!.message).toContain(
+      "no good rebuild on record",
+    );
+    // A good rebuild clears it however old the previous one was.
+    expect(await count({ lastOutcome: "ok", consecutiveSkips: 0, lastOkAt: T0 - 1_000 })).toBe(0);
+  });
+
+  it("end to end: a guard-held refresher writes the record the dashboard reads; the task line is never -1", async () => {
+    const h = makeHarness();
+    const store = {
+      get: async (k: string) => h.dexMeta.get(k),
+      set: async (k: string, v: string) => void h.dexMeta.set(k, v),
+      getNumber: async () => undefined,
+      setNumber: async () => {},
+    } as unknown as IMetaRepository;
+    const service = {
+      attachLogger: () => {},
+      refreshOutcome: async () => ({ outcome: "skipped-no-rate" as const, rows: null }),
+    } as unknown as TokenListingService;
+    h.dexMeta.set(
+      "listings:last_refresh",
+      listingsRecord({ lastOutcome: "skipped-no-rate", consecutiveSkips: 9, lastOkAt: T0 - 40 * MIN }),
+    );
+    const refresher = new TokenListingRefresher(service, 30_000, new NoopLogger(), h.tracker, store);
+    await refresher.runOnce();
+    const s = await h.seam.buildSnapshot();
+    expect(s.chain!.listings).toMatchObject({ consecutiveSkips: 10, lastOutcome: "skipped-no-rate" });
+    expect(alertsOf(s, "Token listings rebuild skipped 10×")).toHaveLength(1);
+    const task = s.backfill.tasks.find((t) => t.id === "token-listings")!;
+    expect(task.detail).toContain("guard held (no ETH/USD reference)");
+    expect(task.detail).toContain("no new trades land while the DEX tail is parked above node");
+    expect(task.detail).not.toMatch(/-1\b/);
+  });
+});
