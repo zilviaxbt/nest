@@ -816,14 +816,28 @@ export interface ExplorerHealerInput {
   active: boolean;
   lastLag: number | null;
   range: { from: number; to: number } | null;
-  /** Inside the stale line when read. */
+  /** Inside the stale line when read, judged on `silentMs`'s origin. */
   fresh: boolean;
-  /** Snapshot time − the record's write time. */
-  ageMs: number;
-  /** When healedBlocksTotal was last seen to advance; null when not seen since this process began reading. */
+  /**
+   * How long the healer has gone without a write while blocks were owed:
+   * from its write time, or from `owedSince` when the record predates the
+   * owed ranges (it names no range, and is re-stamped only while it holds one).
+   */
+  silentMs: number;
+  /**
+   * When healedBlocksTotal was last seen to advance in the current run of
+   * owed blocks; null when not seen since this process began reading, or only
+   * before the ledger last read clear.
+   */
   lastHealAt: number | null;
-  /** When this process first read a healer record — the idle clock's origin. */
+  /** When this process first read a healer record. */
   seenSince: number;
+  /**
+   * When this process first read the current run of owed blocks; null while
+   * it has not. With `seenSince`, the later of the two is the idle clock's
+   * origin, since a heal from an earlier run says nothing about this one.
+   */
+  owedSince: number | null;
   /** The healer's own gate lines (pause above, resume at or under). */
   pauseAt: number;
   resumeAt: number;
@@ -844,13 +858,19 @@ export interface ExplorerLedgerInput {
  * the healer — draining (a chunk healed in the last 5 min), held (its lag
  * gate yields to the explorer live tail), idle (gate open, no chunk for 10
  * min) — on the DEX ledger's precedence. Without one (older explorer build,
- * or a record past its stale line) the only evidence is the ledger's own
- * slope: clear, draining, or unknown — never idle or held on a guess.
+ * a record past its stale line, or one written before the owed ranges
+ * appeared) the only evidence is the ledger's own slope: clear, draining, or
+ * unknown — never idle or held on a guess.
  */
 export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetrics {
   const now = i.nowMs;
   const h = i.healer ?? null;
-  if (h !== null && h.fresh && i.summary !== null) {
+  // The healer names its next range in every write while one is owed; a
+  // record without one was written before these ranges, and its gate and
+  // counter describe the previous run.
+  const predates = h !== null && h.range === null && i.summary !== null && i.summary.pendingBlocks > 0;
+  if (h !== null && h.fresh && !predates && i.summary !== null) {
+    const runStart = Math.max(h.seenSince, h.owedSince ?? h.seenSince);
     const g = deriveGapLedgerState({
       nowMs: now,
       summary: i.summary,
@@ -858,7 +878,7 @@ export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetr
       drainBlocksPerMin: i.drainBlocksPerMin,
       replayBlocksPerMin: null,
       lastChunkAt: h.lastHealAt,
-      replayStartedAt: h.seenSince,
+      replayStartedAt: runStart,
       hold: h.active
         ? null
         : { by: "explorer", lag: h.lastLag, yieldAt: h.pauseAt, resumeAt: h.resumeAt, since: null },
@@ -876,12 +896,15 @@ export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetr
             : ` (lag ${fmtBlocks(h.lastLag)}, resumes at ≤ ${fmtBlocks(h.resumeAt)})`;
       sentence = `Healing paused — yielding to the explorer live tail${lag}.`;
     } else if (g.state === "idle") {
-      const quiet = (now - (h.lastHealAt ?? h.seenSince)) / 1000;
+      const quiet = (now - (h.lastHealAt ?? runStart)) / 1000;
       sentence =
         `Healer is not healing — no chunk in ${fmtDuration(quiet)} and its lag gate is open. ` +
         "Check the explorer process.";
     } else if (g.state === "unknown") {
-      sentence = "The explorer gap healer has not healed a chunk since this process began reading its record.";
+      sentence =
+        h.owedSince !== null && h.owedSince > h.seenSince
+          ? "The explorer gap healer has not healed a chunk since these ranges became owed."
+          : "The explorer gap healer has not healed a chunk since this process began reading its record.";
     }
     return { ...g, sentence, numbers };
   }
@@ -900,9 +923,11 @@ export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetr
   if (g.state !== "unknown" || i.summary === null) return g;
   // Owner-ruling default copy.
   const why =
-    h !== null
-      ? `the explorer gap healer has not reported for ${fmtDuration(h.ageMs / 1000)}`
-      : "no state record from the explorer gap healer (older explorer build)";
+    h === null
+      ? "no state record from the explorer gap healer (older explorer build)"
+      : h.fresh
+        ? "the explorer gap healer has not picked these ranges up yet"
+        : `the explorer gap healer has not reported for ${fmtDuration(h.silentMs / 1000)}`;
   return {
     ...g,
     sentence:

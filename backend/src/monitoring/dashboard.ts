@@ -473,11 +473,12 @@ export const DASHBOARD_HTML = `<!doctype html>
   .timeline .tl-lead { position: absolute; width: 1px; height: 6px; background: var(--border2); }
   .timeline .tl-lead.above { top: 14px; }
   .timeline .tl-lead.below { top: 44px; }
-  .timeline .tl-lbl { position: absolute; font: 500 10px/14px var(--mono); white-space: nowrap; transform: translateX(-50%); }
+  .timeline .tl-lbl {
+    position: absolute; font: 500 10px/14px var(--mono); white-space: nowrap; transform: translateX(-50%);
+    color: var(--dim);
+  }
   .timeline .tl-lbl.above { top: 0; }
   .timeline .tl-lbl.below { top: 50px; }
-  .timeline .tl-lbl.start { transform: none; }
-  .timeline .tl-lbl.end { transform: translateX(-100%); }
   .timeline .tl-empty { padding-top: 22px; color: var(--dim); font-size: 12px; }
   .tl-foot { margin-top: 6px; font: 500 11px var(--mono); color: var(--dim); }
   .chain-windows { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
@@ -1188,7 +1189,12 @@ export const DASHBOARD_HTML = `<!doctype html>
   var TL_MIN_SPAN = 100000;
   var CHAIN_STALE_SEC = 300;
   var CHAIN_CATCHUP_BLOCKS = 1000;
-  var TL_MERGE_PCT = 1.5;
+  // Axis labels are 10px mono: JetBrains Mono advances 6px a glyph, and the
+  // estimate runs high so a fallback face cannot make two labels touch.
+  var TL_CHAR_PX = 6.6;
+  var TL_LABEL_GAP_PX = 12;
+  // An axis not laid out yet (hidden section) is taken as phone-narrow, which can only over-merge.
+  var TL_FALLBACK_PX = 340;
 
   function hasKey(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   function chainCls(kind, state) {
@@ -1308,28 +1314,44 @@ export const DASHBOARD_HTML = `<!doctype html>
   function tlBand(cls, from, to) {
     return '<div class="tl-band ' + cls + '" style="left:' + pctCss(from) + ';width:' + pctCss(Math.max(0, to - from)) + '"></div>';
   }
-  /** One label per run of marks closer than TL_MERGE_PCT of the width, with a 1px leader. */
-  function tlLabels(marks, side) {
+  function tlMarkText(k) { return k.label + ' ' + fmtNum(k.block); }
+  /** A group's label as estimated on the axis: centred on its marks, kept inside the axis (px). */
+  function tlLabelBox(items, widthPx) {
+    var w = items.map(tlMarkText).join(' · ').length * TL_CHAR_PX;
+    var want = ((items[0].pct + items[items.length - 1].pct) / 200) * widthPx;
+    var centre = Math.max(w / 2, Math.min(widthPx - w / 2, want));
+    return { centre: centre, left: centre - w / 2, right: centre + w / 2 };
+  }
+  /**
+   * One label per run of marks whose labels would otherwise come within
+   * TL_LABEL_GAP_PX of each other, each mark keeping its own leader and
+   * colour. The test is in pixels because a label is 60-150px wide whatever
+   * the axis width: a share of the width cannot separate the tip and a node
+   * a few percent behind it on a desktop, nor most marks on a phone.
+   */
+  function tlLabels(marks, side, widthPx) {
     var list = marks.filter(function (k) { return k.side === side; });
     list.sort(function (a, b) { return a.pct - b.pct; });
     var groups = [];
-    var g = null;
     list.forEach(function (k) {
-      if (g && k.pct - g.last <= TL_MERGE_PCT) {
-        g.items.push(k);
-        g.last = k.pct;
-      } else {
-        g = { items: [k], first: k.pct, last: k.pct };
-        groups.push(g);
+      groups.push([k]);
+      // A merged label is wider, so it can reach the group before it in turn.
+      while (groups.length > 1) {
+        var a = groups[groups.length - 2];
+        var b = groups[groups.length - 1];
+        if (tlLabelBox(b, widthPx).left >= tlLabelBox(a, widthPx).right + TL_LABEL_GAP_PX) break;
+        groups.splice(groups.length - 2, 2, a.concat(b));
       }
     });
-    return groups.map(function (gr) {
-      var at = (gr.first + gr.last) / 2;
-      var edge = at < 10 ? ' start' : at > 90 ? ' end' : '';
-      var text = gr.items.map(function (k) { return k.label + ' ' + fmtNum(k.block); }).join(' · ');
-      return '<div class="tl-lead ' + side + '" style="left:' + pctCss(at) + '"></div>' +
-        '<div class="tl-lbl ' + side + edge + '" style="left:' + pctCss(at) + ';color:' + gr.items[0].color + '">' +
-        esc(text) + '</div>';
+    return groups.map(function (items) {
+      var leads = items.map(function (k) {
+        return '<div class="tl-lead ' + side + '" style="left:' + pctCss(k.pct) + '"></div>';
+      }).join('');
+      var text = items.map(function (k) {
+        return '<span style="color:' + k.color + '">' + esc(tlMarkText(k)) + '</span>';
+      }).join(' · ');
+      var at = (tlLabelBox(items, widthPx).centre / widthPx) * 100;
+      return leads + '<div class="tl-lbl ' + side + '" style="left:' + pctCss(at) + '">' + text + '</div>';
     }).join('');
   }
 
@@ -1396,7 +1418,8 @@ export const DASHBOARD_HTML = `<!doctype html>
     marks.forEach(function (k) {
       html += '<div class="tl-mark" style="left:' + pctCss(k.pct) + ';background:' + k.color + '"></div>';
     });
-    box.innerHTML = html + tlLabels(marks, 'above') + tlLabels(marks, 'below');
+    var widthPx = isNum(box.clientWidth) && box.clientWidth > 0 ? box.clientWidth : TL_FALLBACK_PX;
+    box.innerHTML = html + tlLabels(marks, 'above', widthPx) + tlLabels(marks, 'below', widthPx);
 
     var header;
     if (caughtUp) {

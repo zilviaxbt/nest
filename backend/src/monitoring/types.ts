@@ -601,10 +601,17 @@ export interface ExplorerHealerMetrics {
   /** Blocks healed since the explorer process started. */
   healedBlocksTotal: number;
   updatedAt: number;
-  /** The record was already older than the stale line when it was read. */
+  /** The healer had been silent past the stale line when the record was read (see silentMs). */
   stale: boolean;
   /** Snapshot time − updatedAt. */
   ageMs: number;
+  /**
+   * Snapshot time − the later of updatedAt and this process's first read of
+   * the current run of owed explorer blocks, when the record names no range
+   * (the healer re-stamps only while it holds one); otherwise ageMs. The
+   * stale line and the "not reporting" warn are judged on it.
+   */
+  silentMs: number;
 }
 
 export interface ChainListingsMetrics {

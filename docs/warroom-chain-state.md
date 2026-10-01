@@ -105,9 +105,21 @@ The explorer ledger follows the healer's own record (below) while it is
 fresh: `draining` (its counter moved in the last 5 min), `held` (its lag gate
 — pause above 500, resume at ≤ 150 — yields to the explorer live tail),
 `idle` (gate open, no chunk for 10 min), `clear`. Without a fresh record (an
-explorer build from before it, or one older than 90 s when read) it falls back
-to the ledger slope alone: `clear`, `draining` or `unknown`, and the sentence
-says which ("older explorer build" / "has not reported for 7m").
+explorer build from before it, one silent for more than 90 s when read, or one
+written before the owed ranges appeared) it falls back to the ledger slope
+alone: `clear`, `draining` or `unknown`, and the sentence says which ("older
+explorer build" / "has not reported for 7m" / "has not picked these ranges up
+yet").
+
+Silence is not the record's age. The healer writes nothing while nothing is
+owed, and with nothing owed it looks again only once a minute, so at the onset
+of every run of owed ranges (each explorer fast-forward) its record can be
+hours old while the healer is healthy. A record naming no range therefore
+counts its silence from the later of its write and this process's first read
+of the current owed run; a record naming a range counts it from its write
+(the healer re-stamps every 60 s while it holds one). The idle clock likewise
+starts no earlier than that first read, and a heal seen before the ledger last
+read clear is not a heal of the current run.
 
 ## Cross-role records (meta rows, no DDL)
 
@@ -120,7 +132,8 @@ Both are written through `ChangeGatedRecord` (`monitoring/metaRecords.ts`):
 only when the content changed, never more than once per 30 s (a failing store
 is retried at the same floor). The healer re-stamps an unchanged state every
 60 s while a range is owed, so the reader's 90 s stale line means "stopped
-reporting", not "nothing changed"; with nothing owed it writes nothing. The
+reporting", not "nothing changed"; with nothing owed it writes nothing, which
+is why a run's onset counts silence from its first read (above). The
 refresher reads its record once at its first run, so a restart mid-streak keeps
 `consecutiveSkips` and `lastOkAt`. MetricsService reads each with one PK get
 behind the 60 s count cache; `chain.gaps.healer` and `chain.listings` carry
@@ -161,7 +174,7 @@ digits collapsed); annotations and numbers come after the first ` — `.
 | warn (−10) | indexer | Gap replay idle | ledger `idle` |
 | warn (−10) | indexer | Gap replay starved | the replayer has sat inside one gate for more than 60 min |
 | warn (−5) | indexer | Explorer-lag gate stood down | the gate's frozen-watermark valve is open: deferrable DEX writers run ungated |
-| warn (−10) | explorer | Explorer gap healer not reporting | the healer record is more than 5 min old while explorer gaps are owed (no record at all = older build, never a warn; suppressed while the explorer pipeline is off) |
+| warn (−10) | explorer | Explorer gap healer not reporting | the healer has been silent (`chain.gaps.healer.silentMs`, above) for more than 5 min while explorer gaps are owed — "… — silent for 5m while 20,109 explorer blocks are owed" (no record at all = older build, never a warn; suppressed while the explorer pipeline is off) |
 | warn (−10) | indexer | Token listings rebuild skipped N× (outcome) | `consecutiveSkips` ≥ 10, or any skip once `lastOkAt` is older than 30 min — "screener frozen on rows from 22:15Z" |
 
 Every string that enters the snapshot passes `scrubText` against the
@@ -193,8 +206,12 @@ scrubs again.
   mirrors `timelineDomain` (oldest owed and every mark, 1% padding, 100,000
   minimum span centred on the tip), an executed band up to H and a
   still-to-execute band H → T labelled with the blocks owed above the node,
-  marks for tip / node / DEX / EXP / oldest owed with marks closer than 1.5%
-  sharing a label, and parked gap ranges named beside the axis (the ledger
+  marks for tip / node / DEX / EXP / oldest owed (labels on the same side
+  that would come within 12px of each other at the axis's rendered width
+  merge into one, estimated at 6.6px a glyph, each mark keeping its own
+  leader and colour — so the node closing on the tip reads "node 76.60M ·
+  tip 76.90M", never two labels drawn over each other), and parked gap
+  ranges named beside the axis (the ledger
   aggregate carries no bounds for them). A caught-up fleet is one full-width
   executed bar captioned "all marks within N blocks of the tip". Then six KPI
   cards (node executed head, consensus tip, node behind tip with ETA, both

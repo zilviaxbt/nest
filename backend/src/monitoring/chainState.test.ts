@@ -670,9 +670,10 @@ describe("deriveExplorerLedgerState", () => {
     lastLag: 40,
     range: { from: 71_850_615, to: 76_861_595 },
     fresh: true,
-    ageMs: 20_000,
+    silentMs: 20_000,
     lastHealAt: now - 60_000,
     seenSince: now - 30 * MIN,
+    owedSince: null,
     pauseAt: 500,
     resumeAt: 150,
     ...over,
@@ -721,12 +722,44 @@ describe("deriveExplorerLedgerState", () => {
   });
 
   it("a stale record falls back to the slope reading and says how long the healer has been silent", () => {
-    const stale = withHealer(healer({ fresh: false, ageMs: 7 * MIN, active: false }));
+    const stale = withHealer(healer({ fresh: false, silentMs: 7 * MIN, active: false }));
     expect(stale.state).toBe("unknown");
     expect(stale.sentence).toContain("the explorer gap healer has not reported for 7m");
-    expect(withHealer(healer({ fresh: false, ageMs: 7 * MIN }), 52).state).toBe("draining");
+    expect(withHealer(healer({ fresh: false, silentMs: 7 * MIN }), 52).state).toBe("draining");
     // No record at all: an explorer build from before it.
     expect(withHealer(null).sentence).toContain("no state record from the explorer gap healer (older explorer build)");
+  });
+
+  /*
+   * Onset of a run (review finding): the healer writes nothing while nothing
+   * is owed, so the record the reader holds when ranges appear is the one it
+   * wrote as the ledger went clear, hours ago, with its previous run's gate
+   * and last heal.
+   */
+  it("a fresh record that names no range predates the owed ranges: slope reading, 'not picked up yet'", () => {
+    const onset = withHealer(
+      healer({ range: null, active: false, lastLag: 812, lastHealAt: now - 3 * 60 * MIN, owedSince: now - 30_000 }),
+    );
+    expect(onset.state).toBe("unknown");
+    expect(onset.sentence).toBe(
+      "5,010,981 blocks owed in 1 ranges — not measurably draining; the explorer gap healer has not picked these ranges up yet.",
+    );
+    // Its old gate is not this run's: never "held" (or "idle") on it.
+    expect(onset.sentence).not.toContain("paused");
+    expect(withHealer(healer({ range: null, owedSince: now - 30_000 }), 52).state).toBe("draining");
+  });
+
+  it("the idle clock starts at the run's first sighting, not at a heal from the previous run", () => {
+    // The healer has picked the range up but healed nothing yet (an RPC hiccup at onset).
+    const early = withHealer(healer({ lastHealAt: null, owedSince: now - 2 * MIN }));
+    expect(early.state).toBe("unknown");
+    expect(early.sentence).toBe("The explorer gap healer has not healed a chunk since these ranges became owed.");
+    const late = withHealer(healer({ lastHealAt: null, owedSince: now - 11 * MIN }));
+    expect(late.state).toBe("idle");
+    expect(late.sentence).toBe("Healer is not healing — no chunk in 11m and its lag gate is open. Check the explorer process.");
+    // A process that booted into an owed run keeps the boot-grace wording.
+    const boot = withHealer(healer({ lastHealAt: null, seenSince: now - 2 * MIN, owedSince: now - 2 * MIN }));
+    expect(boot.sentence).toContain("since this process began reading its record");
   });
 });
 

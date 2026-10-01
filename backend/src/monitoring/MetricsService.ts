@@ -328,6 +328,17 @@ export class MetricsService {
   /** The healer's counter as last read, and when it last advanced (on the record's clock). */
   private healerProgress: { total: number; updatedAt: number; movedAt: number | null; seenSince: number } | null =
     null;
+  /**
+   * The explorer ledger as this process has read it, on aggregate read times:
+   * the newest clear read, and the first owed read after it (or the first
+   * read of all, when that was already owed). The healer writes nothing while
+   * nothing is owed, so its silence at a run's onset counts from here.
+   */
+  private explorerOwedRun: { lastAt: number | null; clearAt: number | null; owedSince: number | null } = {
+    lastAt: null,
+    clearAt: null,
+    owedSince: null,
+  };
   private readonly nodeProbe: IChainClient | null;
   private readonly replayStatus: (() => ReplayStatusMetrics | null) | null;
   private readonly dexGateStatus: (() => DexLiveLagGateStatus) | null;
@@ -1713,7 +1724,7 @@ export class MetricsService {
     const exOwed = chain?.gaps.explorer?.pendingBlocks ?? null;
     if (
       healer !== null &&
-      healer.ageMs > EXPLORER_HEALER_SILENT_WARN_MS &&
+      healer.silentMs > EXPLORER_HEALER_SILENT_WARN_MS &&
       exOwed !== null &&
       exOwed > 0 &&
       exPipe?.state !== "off"
@@ -1721,9 +1732,10 @@ export class MetricsService {
       alerts.push({
         level: "warn",
         component: "explorer",
+        // Owner-ruling default copy.
         message:
           this.scrub(
-            `Explorer gap healer not reporting — its last record is ${fmtDuration(healer.ageMs / 1000)} old ` +
+            `Explorer gap healer not reporting — silent for ${fmtDuration(healer.silentMs / 1000)} ` +
               `while ${fmtBlocks(exOwed)} explorer blocks are owed`,
           ) ?? "",
       });
@@ -2583,7 +2595,8 @@ export class MetricsService {
         hold,
       }),
     );
-    const healer = this.readHealer(i.healer, now);
+    const run = this.noteExplorerOwedRun(i.explorerGaps);
+    const healer = this.readHealer(i.healer, now, run.owedSince);
     const healerProgress = this.healerProgress;
     const explorerLedger =
       this.explorerRepos && i.explorer.enabled
@@ -2600,9 +2613,15 @@ export class MetricsService {
                       lastLag: healer.lastLag,
                       range: healer.range,
                       fresh: !healer.stale,
-                      ageMs: healer.ageMs,
-                      lastHealAt: healerProgress.movedAt,
+                      silentMs: healer.silentMs,
+                      // A heal seen before the ledger last read clear belongs to an earlier run.
+                      lastHealAt:
+                        healerProgress.movedAt !== null &&
+                        (run.clearAt === null || healerProgress.movedAt > run.clearAt)
+                          ? healerProgress.movedAt
+                          : null,
                       seenSince: healerProgress.seenSince,
+                      owedSince: run.owedSince,
                       pauseAt: EXPLORER_HEAL_PAUSE_LAG_BLOCKS,
                       resumeAt: EXPLORER_HEAL_RESUME_LAG_BLOCKS,
                     }
@@ -2727,11 +2746,31 @@ export class MetricsService {
     };
   }
 
+  /** Advances {@link explorerOwedRun} from this build's explorer ledger aggregate. */
+  private noteExplorerOwedRun(gaps: CachedLedger | null): MetricsService["explorerOwedRun"] {
+    const run = this.explorerOwedRun;
+    // A fallback aggregate older than one already noted would reorder the run.
+    if (gaps === null || (run.lastAt !== null && gaps.at < run.lastAt)) return run;
+    run.lastAt = gaps.at;
+    if (gaps.summary.pendingBlocks <= 0) {
+      run.clearAt = gaps.at;
+      run.owedSince = null;
+    } else if (run.owedSince === null) {
+      run.owedSince = gaps.at;
+    }
+    return run;
+  }
+
   /**
    * This build's view of the healer record, advancing the progress clock:
    * "last healed" is the write time of the first record whose counter moved.
+   * `owedSince` is the current owed run's first read, or null while clear.
    */
-  private readHealer(cached: CachedRecord<ExplorerHealerRecord> | null, now: number): ExplorerHealerMetrics | null {
+  private readHealer(
+    cached: CachedRecord<ExplorerHealerRecord> | null,
+    now: number,
+    owedSince: number | null,
+  ): ExplorerHealerMetrics | null {
     const rec = cached?.record ?? null;
     if (cached === null || rec === null) return null;
     const p = this.healerProgress;
@@ -2743,6 +2782,10 @@ export class MetricsService {
       p.total = rec.healedBlocksTotal;
       p.updatedAt = rec.updatedAt;
     }
+    // A record naming no range was written while nothing was owed, when the
+    // healer neither re-stamps nor looks again for up to a minute: it owes a
+    // write only from the moment ranges are owed, not from its last one.
+    const silentFrom = rec.range === null && owedSince !== null ? Math.max(rec.updatedAt, owedSince) : rec.updatedAt;
     return {
       active: rec.active,
       lastLag: rec.lastLag,
@@ -2753,9 +2796,10 @@ export class MetricsService {
       // after it; a copy older than one more cache window means reads stopped
       // landing (the explorer store is unreachable) and is stale too.
       stale:
-        cached.at - rec.updatedAt > EXPLORER_HEALER_STALE_MS ||
-        now - rec.updatedAt > EXPLORER_HEALER_STALE_MS + COUNT_CACHE_MS,
+        cached.at - silentFrom > EXPLORER_HEALER_STALE_MS ||
+        now - silentFrom > EXPLORER_HEALER_STALE_MS + COUNT_CACHE_MS,
       ageMs: Math.max(0, now - rec.updatedAt),
+      silentMs: Math.max(0, now - silentFrom),
     };
   }
 
