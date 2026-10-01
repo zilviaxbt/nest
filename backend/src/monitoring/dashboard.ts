@@ -2578,6 +2578,7 @@ export const DASHBOARD_HTML = `<!doctype html>
   }
 
   function fetchReceiptControl() {
+    var opsStamp = opsPollStamp();
     fetch("controls.json", { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (j) {
@@ -2585,7 +2586,7 @@ export const DASHBOARD_HTML = `<!doctype html>
         noteControlsEditability(j);
         notePruneControl(j);
         // A panel bug must not take the kill-switches down with it.
-        try { noteOpsNotify(j); } catch (e) { renderOpsNotifyBroken(e); }
+        try { if (opsPollCurrent(opsStamp)) noteOpsNotify(j); } catch (e) { renderOpsNotifyBroken(e); }
         if (!j.receiptBackfill) return;
         rcState.available = !!j.receiptBackfill.available;
         if (!rcState.busy) rcState.enabled = !!j.receiptBackfill.enabled;
@@ -2690,13 +2691,20 @@ export const DASHBOARD_HTML = `<!doctype html>
   var OPS_TEST_LIMITED = 'One test per 10 seconds — try again shortly.';
   var OPS_ABSENT = 'This monitor build does not report ops paging (no opsNotify in /controls.json). Paging, if any, follows backend/.env.';
   var OPS_UNWIRED = 'Ops paging is not wired in this process.';
+  // The second click of a double-click on Reset lands where Confirm is drawn,
+  // and a reset deletes the only copy of a dashboard-saved secret. Confirm is
+  // inert for OPS_RESET_ARM_MS after arming (longer than a double-click), never
+  // takes a click that is part of a multi-click run, and the arm lapses.
+  var OPS_RESET_ARM_MS = 800;
+  var OPS_RESET_LAPSE_MS = 10000;
   var onState = {
     kind: '', view: null, editable: false, editableReason: '',
     base: null, dirty: false, busy: '',
     clear: { discord: false, telegram: false },
     typed: { discord: false, telegram: false },
     placeholders: { discord: '', telegram: '' },
-    resetArmed: false,
+    resetArmed: false, resetReady: false, resetArmedAt: 0, resetGen: 0,
+    writeEpoch: 0, pollSeq: 0, pollApplied: 0,
     msg: '', msgTone: '', testMsg: '', testTone: '',
     fieldsKey: '', actionsKey: ''
   };
@@ -2719,6 +2727,34 @@ export const DASHBOARD_HTML = `<!doctype html>
   function opsKeyStatus(v) {
     var c = v.config || {};
     return v.keyStatus || c.keyStatus || '';
+  }
+
+  // The server builds the opsNotify view of /controls.json before it awaits the
+  // reply's other reads, so a poll sent before a save or reset landed can be
+  // answered after it with the pre-write config; a clean form would re-base on
+  // that and the next save would send the old switches. writeEpoch moves when
+  // a write is sent and again when its reply lands, and a poll's reply counts
+  // only if no write moved it since the poll went out and no later poll's reply
+  // has already been applied.
+  function opsPollStamp() {
+    onState.pollSeq += 1;
+    return { seq: onState.pollSeq, epoch: onState.writeEpoch };
+  }
+  function opsPollCurrent(stamp) {
+    if (!stamp || stamp.epoch !== onState.writeEpoch || stamp.seq < onState.pollApplied) return false;
+    onState.pollApplied = stamp.seq;
+    return true;
+  }
+  function opsWritePost(path, body) {
+    onState.writeEpoch += 1;
+    return opsFetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body
+    }).then(
+      function (r) { onState.writeEpoch += 1; return opsReadJson(r); },
+      function (e) { onState.writeEpoch += 1; throw e; }
+    );
   }
 
   function noteOpsNotify(j) {
@@ -2930,8 +2966,9 @@ export const DASHBOARD_HTML = `<!doctype html>
     if (!v || !box) return;
     var tests = opsTestChannels(v);
     var hasRecord = opsHasRecord(v);
+    if (!hasRecord && onState.resetArmed && onState.busy !== 'reset') opsDisarmReset();
     var key = JSON.stringify([tests, v.enabled === true, hasRecord, onState.editable, onState.busy, onState.resetArmed,
-      onState.dirty, onState.msg, onState.msgTone, onState.testMsg, onState.testTone]);
+      onState.resetReady, onState.dirty, onState.msg, onState.msgTone, onState.testMsg, onState.testTone]);
     if (key === onState.actionsKey) return;
     onState.actionsKey = key;
     var locked = !onState.editable || !!onState.busy;
@@ -2945,7 +2982,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       html += '<button type="button" class="ops-btn ghost" id="onTest"' + testDis + '>Send test</button>';
     }
     if (hasRecord && onState.resetArmed) {
-      html += '<button type="button" class="ops-btn danger" id="onResetConfirm"' + dis + '>Confirm reset</button>' +
+      html += '<button type="button" class="ops-btn danger" id="onResetConfirm"' + (locked || !onState.resetReady ? ' disabled' : '') + '>Confirm reset</button>' +
         '<button type="button" class="ops-btn ghost" id="onResetCancel"' + (onState.busy ? ' disabled' : '') + '>Cancel</button>';
     } else if (hasRecord) {
       html += '<button type="button" class="ops-btn ghost" id="onReset"' + dis + '>Reset to env</button>';
@@ -2964,10 +3001,37 @@ export const DASHBOARD_HTML = `<!doctype html>
     }
     if (hasRecord && onState.resetArmed) {
       wire('onResetConfirm', opsConfirmReset);
-      wire('onResetCancel', function () { onState.resetArmed = false; renderOpsActions(); });
+      wire('onResetCancel', function () { opsDisarmReset(); renderOpsActions(); });
     } else if (hasRecord) {
-      wire('onReset', function () { onState.resetArmed = true; onState.msg = ''; renderOpsActions(); });
+      wire('onReset', opsArmReset);
     }
+  }
+
+  function opsArmReset() {
+    if (onState.busy || !onState.editable) return;
+    onState.resetGen += 1;
+    var gen = onState.resetGen;
+    onState.resetArmed = true;
+    onState.resetReady = false;
+    onState.resetArmedAt = Date.now();
+    onState.msg = '';
+    setTimeout(function () {
+      if (onState.resetGen !== gen || !onState.resetArmed) return;
+      onState.resetReady = true;
+      renderOpsActions();
+    }, OPS_RESET_ARM_MS);
+    setTimeout(function () {
+      if (onState.resetGen !== gen || !onState.resetArmed || onState.busy) return;
+      opsDisarmReset();
+      renderOpsActions();
+    }, OPS_RESET_LAPSE_MS);
+    renderOpsActions();
+  }
+  function opsDisarmReset() {
+    onState.resetGen += 1;
+    onState.resetArmed = false;
+    onState.resetReady = false;
+    onState.resetArmedAt = 0;
   }
 
   function opsFormDirty() {
@@ -3118,15 +3182,11 @@ export const DASHBOARD_HTML = `<!doctype html>
     if (!built.any) { opsSetMsg('Nothing to save.', ''); return; }
     var payload = JSON.stringify(built.body);
     built = null;
+    opsDisarmReset();
     onState.busy = 'save';
     onState.msg = ''; onState.msgTone = '';
     renderOpsActions();
-    opsFetch('controls/ops-notify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payload
-    })
-      .then(opsReadJson)
+    opsWritePost('controls/ops-notify', payload)
       .then(function (res) {
         if (res.ok && res.j.ok === true) {
           opsAdopt(res.j);
@@ -3142,18 +3202,15 @@ export const DASHBOARD_HTML = `<!doctype html>
     payload = null;
   }
 
-  function opsConfirmReset() {
-    if (onState.busy || !onState.editable) return;
+  function opsConfirmReset(ev) {
+    if (onState.busy || !onState.editable || !onState.resetArmed || !onState.resetReady) return;
+    if (Date.now() - onState.resetArmedAt < OPS_RESET_ARM_MS) return;
+    if (ev && typeof ev.detail === 'number' && ev.detail > 1) return;
     opsClearErrors();
     onState.busy = 'reset';
     onState.msg = ''; onState.msgTone = '';
     renderOpsActions();
-    opsFetch('controls/ops-notify/reset', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}'
-    })
-      .then(opsReadJson)
+    opsWritePost('controls/ops-notify/reset', '{}')
       .then(function (res) {
         if (res.ok && res.j.ok === true) {
           opsAdopt(res.j);
@@ -3164,7 +3221,7 @@ export const DASHBOARD_HTML = `<!doctype html>
         }
       })
       .catch(function (e) { onState.msg = e && e.message ? e.message : String(e); onState.msgTone = 'bad'; })
-      .then(function () { onState.busy = ''; onState.resetArmed = false; renderOpsNotify(); renderOpsActions(); });
+      .then(function () { onState.busy = ''; opsDisarmReset(); renderOpsNotify(); renderOpsActions(); });
   }
 
   function opsDescribeTest(channels) {
@@ -3178,6 +3235,7 @@ export const DASHBOARD_HTML = `<!doctype html>
 
   function opsSendTest(channel) {
     if (onState.busy || !onState.editable) return;
+    opsDisarmReset();
     onState.busy = 'test';
     onState.testMsg = 'Sending test page…'; onState.testTone = '';
     renderOpsActions();
