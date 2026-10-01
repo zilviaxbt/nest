@@ -3,6 +3,12 @@ import type { IExplorerRepositories } from "../../database/repositories/explorer
 import type { CoreIndexer } from "./CoreIndexer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import type { IChainClient } from "../../interfaces";
+import {
+  ChangeGatedRecord,
+  EXPLORER_HEALER_KEEPALIVE_MS,
+  EXPLORER_HEALER_KEY,
+  type ExplorerHealerRecord,
+} from "../../monitoring/metaRecords";
 
 /**
  * Heals the block ranges the explorer's live tail skipped.
@@ -30,8 +36,10 @@ import type { IChainClient } from "../../interfaces";
  */
 
 /** Pause healing above this live lag; resume under RESUME_LAG_BLOCKS. */
-const PAUSE_LAG_BLOCKS = 500;
-const RESUME_LAG_BLOCKS = 150;
+export const EXPLORER_HEAL_PAUSE_LAG_BLOCKS = 500;
+export const EXPLORER_HEAL_RESUME_LAG_BLOCKS = 150;
+const PAUSE_LAG_BLOCKS = EXPLORER_HEAL_PAUSE_LAG_BLOCKS;
+const RESUME_LAG_BLOCKS = EXPLORER_HEAL_RESUME_LAG_BLOCKS;
 /** Blocks per healed chunk — the same order as a live window. */
 const CHUNK_BLOCKS = 64;
 /** Sleep between chunks; long sleep when there is nothing owed. */
@@ -45,6 +53,14 @@ export class ExplorerGapHealer implements ILifecycle {
   private running = false;
   /** Sticky gate state — true while healing is permitted. */
   private active = true;
+  private lastLag: number | null = null;
+  private range: { from: number; to: number } | null = null;
+  private healedBlocksTotal = 0;
+  /**
+   * Healer state for the ops dashboard, which runs in the indexer process on
+   * another machine and cannot see this one's memory.
+   */
+  private readonly record: ChangeGatedRecord<Omit<ExplorerHealerRecord, "updatedAt">>;
 
   constructor(
     private readonly repos: IExplorerRepositories,
@@ -53,6 +69,14 @@ export class ExplorerGapHealer implements ILifecycle {
     logger: ILogger,
   ) {
     this.logger = logger.child("explorer-gap-heal");
+    this.record = new ChangeGatedRecord(repos.meta, EXPLORER_HEALER_KEY, {
+      keepaliveMs: EXPLORER_HEALER_KEEPALIVE_MS,
+      stampField: "updatedAt",
+      onError: (err) =>
+        this.logger.debug("Could not persist healer state", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+    });
   }
 
   public async start(): Promise<void> {
@@ -72,6 +96,7 @@ export class ExplorerGapHealer implements ILifecycle {
       if (last === undefined) return false;
       const head = await this.client.getBlockNumber();
       const lag = head - last;
+      this.lastLag = lag;
       if (this.active && lag > PAUSE_LAG_BLOCKS) {
         this.active = false;
         this.logger.info("Healing paused — yielding to the live tail", { lag });
@@ -86,18 +111,40 @@ export class ExplorerGapHealer implements ILifecycle {
   }
 
   /**
-   * One pass: heal at most one chunk of the lowest owed range. Returns how
-   * long the caller should wait before the next pass — so the loop owns only
-   * timing, and every decision here is testable without timers.
+   * One pass: heal at most one chunk of the lowest owed range, then offer the
+   * state record. Returns how long the caller should wait before the next
+   * pass — so the loop owns only timing, and every decision here is testable
+   * without timers.
    */
   public async healOnce(): Promise<number> {
+    try {
+      return await this.pass();
+    } finally {
+      await this.record.offer(
+        {
+          active: this.active,
+          lastLag: this.lastLag,
+          range: this.range,
+          healedBlocksTotal: this.healedBlocksTotal,
+        },
+        Date.now(),
+        // Unchanged state is re-stamped only while a range is owed: with
+        // nothing owed the reader judges the ledger clear and ignores age.
+        { keepalive: this.range !== null },
+      );
+    }
+  }
+
+  private async pass(): Promise<number> {
     const owed = await this.repos.gaps.list();
+    this.range = owed.length > 0 ? { from: owed[0].fromBlock, to: owed[0].toBlock } : null;
     if (owed.length === 0) return IDLE_SLEEP_MS;
     if (!(await this.permitted())) return GATE_SLEEP_MS;
 
     const gap = owed[0];
-    const to = Math.min(gap.toBlock, gap.fromBlock + CHUNK_BLOCKS - 1);
-    const healed = await this.indexer.healRange(gap.fromBlock, to);
+    const from = gap.fromBlock;
+    const to = Math.min(gap.toBlock, from + CHUNK_BLOCKS - 1);
+    const healed = await this.indexer.healRange(from, to);
     if (!healed) {
       // The window could not be prepared (RPC hiccup) — back off and retry the
       // same chunk; the range stays owed, which is the point.
@@ -107,9 +154,13 @@ export class ExplorerGapHealer implements ILifecycle {
     if (to >= gap.toBlock) {
       await this.repos.gaps.remove(gap.fromBlock, gap.toBlock);
       this.logger.info("Gap healed", { from: gap.fromBlock, to: gap.toBlock });
+      const next = owed[1];
+      this.range = next ? { from: next.fromBlock, to: next.toBlock } : null;
     } else {
       await this.repos.gaps.advance(gap.fromBlock, gap.toBlock, to + 1);
+      this.range = { from: to + 1, to: gap.toBlock };
     }
+    this.healedBlocksTotal += to - from + 1;
     return CHUNK_SLEEP_MS;
   }
 

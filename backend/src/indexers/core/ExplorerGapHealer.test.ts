@@ -1,7 +1,13 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { IExplorerRepositories } from "../../database/repositories/explorer";
 import type { IChainClient, ILogger } from "../../interfaces";
+import {
+  EXPLORER_HEALER_KEEPALIVE_MS,
+  EXPLORER_HEALER_KEY,
+  META_RECORD_MIN_INTERVAL_MS,
+  parseExplorerHealerRecord,
+} from "../../monitoring/metaRecords";
 import type { CoreIndexer } from "./CoreIndexer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { ExplorerGapHealer } from "./ExplorerGapHealer";
@@ -24,6 +30,7 @@ const logger: ILogger = {
 /** In-memory gap book + meta, enough for the healer's whole surface. */
 function makeRepos(gaps: Array<{ fromBlock: number; toBlock: number; createdTs: number }>, lastBlock: number) {
   const book = [...gaps];
+  const writes: Array<[string, string]> = [];
   const repos = {
     gaps: {
       record: vi.fn(async () => {}),
@@ -38,9 +45,14 @@ function makeRepos(gaps: Array<{ fromBlock: number; toBlock: number; createdTs: 
       }),
       summary: async () => ({ ranges: book.length, blocks: 0 }),
     },
-    meta: { getNumber: async (k: string) => (k === META_EXPLORER_LAST_BLOCK ? lastBlock : undefined) },
+    meta: {
+      getNumber: async (k: string) => (k === META_EXPLORER_LAST_BLOCK ? lastBlock : undefined),
+      set: vi.fn(async (k: string, v: string) => {
+        writes.push([k, v]);
+      }),
+    },
   } as unknown as IExplorerRepositories;
-  return { repos, book };
+  return { repos, book, writes };
 }
 
 function makeHealer(opts: {
@@ -49,12 +61,13 @@ function makeHealer(opts: {
   head: number;
   healed?: boolean;
 }) {
-  const { repos, book } = makeRepos(opts.gaps, opts.lastBlock);
+  const { repos, book, writes } = makeRepos(opts.gaps, opts.lastBlock);
   const healRange = vi.fn(async () => opts.healed ?? true);
   const indexer = { healRange } as unknown as CoreIndexer;
-  const client = { getBlockNumber: async () => opts.head } as unknown as IChainClient;
+  const chain = { head: opts.head };
+  const client = { getBlockNumber: async () => chain.head } as unknown as IChainClient;
   const healer = new ExplorerGapHealer(repos, indexer, client, logger);
-  return { healer, repos, book, healRange };
+  return { healer, repos, book, healRange, writes, chain };
 }
 
 /** healOnce is public; the gate is the one private seam worth reaching. */
@@ -126,5 +139,113 @@ describe("ExplorerGapHealer — chunked draining", () => {
     await healer.healOnce();
     expect(healRange).not.toHaveBeenCalled();
     expect(book).toHaveLength(1);
+  });
+});
+
+/*
+ * The healer's state record (explorer meta `monitor:healer:explorer`) is the
+ * indexer-side dashboard's only view of a process on another machine. The box
+ * is disk-bound: the row changes only when the state does, never more than
+ * once per 30 s — but while a range is owed an unchanged state is re-stamped
+ * inside the reader's 90 s stale line, so "quiet" never reads as "gone".
+ */
+describe("ExplorerGapHealer — state record", () => {
+  const T = 1_790_809_917_000;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const records = (writes: Array<[string, string]>) =>
+    writes.map(([k, v]) => {
+      expect(k).toBe(EXPLORER_HEALER_KEY);
+      return parseExplorerHealerRecord(v)!;
+    });
+
+  it("two identical passes write once; a change inside 30 s waits for the floor", async () => {
+    // 4,900 behind: the gate holds, so nothing moves between passes.
+    const { healer, writes, chain } = makeHealer({
+      gaps: [{ fromBlock: 1_000, toBlock: 1_100, createdTs: 1 }],
+      lastBlock: 100,
+      head: 5_000,
+    });
+    await healer.healOnce();
+    vi.setSystemTime(T + 31_000);
+    await healer.healOnce();
+    expect(records(writes)).toEqual([
+      { active: false, lastLag: 4_900, range: { from: 1_000, to: 1_100 }, healedBlocksTotal: 0, updatedAt: T },
+    ]);
+
+    // The lag moves 9 s after a write: held back until the 30 s floor.
+    vi.setSystemTime(T + EXPLORER_HEALER_KEEPALIVE_MS + 1_000);
+    await healer.healOnce(); // keepalive: unchanged, but a range is owed
+    expect(writes).toHaveLength(2);
+    chain.head = 5_200;
+    vi.setSystemTime(T + EXPLORER_HEALER_KEEPALIVE_MS + 10_000);
+    await healer.healOnce();
+    expect(writes).toHaveLength(2);
+    vi.setSystemTime(T + EXPLORER_HEALER_KEEPALIVE_MS + 1_000 + META_RECORD_MIN_INTERVAL_MS);
+    await healer.healOnce();
+    const recs = records(writes);
+    expect(recs).toHaveLength(3);
+    expect(recs[1]).toMatchObject({ lastLag: 4_900, updatedAt: T + EXPLORER_HEALER_KEEPALIVE_MS + 1_000 });
+    expect(recs[2].lastLag).toBe(5_100);
+  });
+
+  it("re-stamps an unchanged state only while a range is owed", async () => {
+    const { healer, writes } = makeHealer({ gaps: [], lastBlock: 5_000, head: 5_010 });
+    await healer.healOnce();
+    vi.setSystemTime(T + 5 * EXPLORER_HEALER_KEEPALIVE_MS);
+    await healer.healOnce();
+    // Nothing owed: the ledger reads clear whatever the record's age, so no churn.
+    expect(records(writes)).toEqual([
+      { active: true, lastLag: null, range: null, healedBlocksTotal: 0, updatedAt: T },
+    ]);
+  });
+
+  it("reports the range it works next and the blocks it has healed", async () => {
+    const { healer, writes } = makeHealer({
+      gaps: [
+        { fromBlock: 1_000, toBlock: 1_100, createdTs: 1 },
+        { fromBlock: 3_000, toBlock: 3_009, createdTs: 2 },
+      ],
+      lastBlock: 5_000,
+      head: 5_010,
+    });
+    await healer.healOnce();
+    vi.setSystemTime(T + META_RECORD_MIN_INTERVAL_MS);
+    await healer.healOnce(); // finishes the first range
+    expect(records(writes)).toEqual([
+      { active: true, lastLag: 10, range: { from: 1_064, to: 1_100 }, healedBlocksTotal: 64, updatedAt: T },
+      {
+        active: true,
+        lastLag: 10,
+        range: { from: 3_000, to: 3_009 },
+        healedBlocksTotal: 101,
+        updatedAt: T + META_RECORD_MIN_INTERVAL_MS,
+      },
+    ]);
+  });
+
+  it("a failing store is retried at the floor, not on every pass, and never breaks healing", async () => {
+    const { healer, repos, book } = makeHealer({
+      gaps: [{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }],
+      lastBlock: 5_000,
+      head: 5_010,
+    });
+    const set = vi.fn(async () => {
+      throw new Error("explorer meta unreachable");
+    });
+    (repos.meta as unknown as { set: typeof set }).set = set;
+    await healer.healOnce();
+    vi.setSystemTime(T + 1_000);
+    await healer.healOnce();
+    expect(set).toHaveBeenCalledTimes(1);
+    expect(book[0].fromBlock).toBe(1_128); // two chunks healed regardless
+    vi.setSystemTime(T + META_RECORD_MIN_INTERVAL_MS);
+    await healer.healOnce();
+    expect(set).toHaveBeenCalledTimes(2);
   });
 });

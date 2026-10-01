@@ -32,6 +32,7 @@ import {
   timelineDomain,
   tipRate,
   type ChainSample,
+  type ExplorerHealerInput,
   type GapLedgerInput,
   type PipelineStateInput,
   type SourceRoleInput,
@@ -661,6 +662,71 @@ describe("deriveExplorerLedgerState", () => {
     expect(clear.state).toBe("clear");
     const none = deriveExplorerLedgerState({ nowMs: now, summary: null, summaryAt: null, drainBlocksPerMin: null });
     expect(none).toMatchObject({ state: "unknown", sentence: "Gap ledger not available." });
+  });
+
+  /* With the healer's record (PR-2): the state follows the healer. */
+  const healer = (over: Partial<ExplorerHealerInput> = {}): ExplorerHealerInput => ({
+    active: true,
+    lastLag: 40,
+    range: { from: 71_850_615, to: 76_861_595 },
+    fresh: true,
+    ageMs: 20_000,
+    lastHealAt: now - 60_000,
+    seenSince: now - 30 * MIN,
+    pauseAt: 500,
+    resumeAt: 150,
+    ...over,
+  });
+  const withHealer = (h: ExplorerHealerInput | null, drain: number | null = null) =>
+    deriveExplorerLedgerState({ nowMs: now, summary: EXPLORER_0930, summaryAt: now, drainBlocksPerMin: drain, healer: h });
+
+  it("draining while the healer healed a chunk in the last 5 min, with where it is in the numbers", () => {
+    const g = withHealer(healer(), 3_000);
+    expect(g.state).toBe("draining");
+    expect(g.sentence).toBe("5,010,981 blocks owed in 1 ranges. Draining 3000 blk/min.");
+    expect(g.numbers).toContain("healer at 71,850,615");
+  });
+
+  it("held while its lag gate yields to the explorer live tail — even with a recent chunk", () => {
+    const over = withHealer(healer({ active: false, lastLag: 812 }));
+    expect(over.state).toBe("held");
+    expect(over.sentence).toBe("Healing paused — yielding to the explorer live tail (lag 812 > 500).");
+    // Sticky hysteresis: below the pause line but still above the resume line.
+    const sticky = withHealer(healer({ active: false, lastLag: 300 }));
+    expect(sticky.sentence).toBe("Healing paused — yielding to the explorer live tail (lag 300, resumes at ≤ 150).");
+  });
+
+  it("idle once the gate is open and no chunk landed for 10 min; unknown inside the boot grace", () => {
+    const idle = withHealer(healer({ lastHealAt: now - 12 * MIN }));
+    expect(idle.state).toBe("idle");
+    expect(idle.sentence).toBe(
+      "Healer is not healing — no chunk in 12m and its lag gate is open. Check the explorer process.",
+    );
+    const neverSeen = withHealer(healer({ lastHealAt: null, seenSince: now - 11 * MIN }));
+    expect(neverSeen.state).toBe("idle");
+    const booting = withHealer(healer({ lastHealAt: null, seenSince: now - 2 * MIN }));
+    expect(booting.state).toBe("unknown");
+    expect(booting.sentence).toContain("has not healed a chunk since this process began reading its record");
+  });
+
+  it("clear whatever the healer says when nothing is owed", () => {
+    const g = deriveExplorerLedgerState({
+      nowMs: now,
+      summary: { ...EXPLORER_0930, pendingRanges: 0, pendingBlocks: 0 },
+      summaryAt: now,
+      drainBlocksPerMin: null,
+      healer: healer({ active: false, range: null }),
+    });
+    expect(g).toMatchObject({ state: "clear", sentence: "No history owed." });
+  });
+
+  it("a stale record falls back to the slope reading and says how long the healer has been silent", () => {
+    const stale = withHealer(healer({ fresh: false, ageMs: 7 * MIN, active: false }));
+    expect(stale.state).toBe("unknown");
+    expect(stale.sentence).toContain("the explorer gap healer has not reported for 7m");
+    expect(withHealer(healer({ fresh: false, ageMs: 7 * MIN }), 52).state).toBe("draining");
+    // No record at all: an explorer build from before it.
+    expect(withHealer(null).sentence).toContain("no state record from the explorer gap healer (older explorer build)");
   });
 });
 
