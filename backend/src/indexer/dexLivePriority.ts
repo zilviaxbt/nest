@@ -84,6 +84,26 @@ export function resetLiveLagGateForTests(): void {
   lastGateAt = null;
 }
 
+/** Fold one lag reading into the shared sticky suppression; returns it. */
+function observeLiveLag(lag: number): boolean {
+  if (lag > DEX_LIVE_LAG_YIELD_BLOCKS) liveLagSuppressed = true;
+  else if (lag <= DEX_LIVE_LAG_RESUME_BLOCKS) liveLagSuppressed = false;
+  return liveLagSuppressed;
+}
+
+/**
+ * One NON-blocking look at the same sticky gate, for a job that would rather
+ * skip a tick than sleep inside it: folds the current lag into the shared
+ * suppression (so this caller can trip or release it for every other gated
+ * job, exactly like a waitWhileDexLiveLagHigh call) and returns true when the
+ * caller should yield now. No watermark yet ⇒ false, as in the blocking form.
+ */
+export async function isDexLiveTailBehind(client: IChainClient, meta: IMetaRepository): Promise<boolean> {
+  const lag = await dexLiveLagBlocks(client, meta);
+  if (lag === null) return false;
+  return observeLiveLag(lag);
+}
+
 export async function waitWhileDexLiveLagHigh(
   isRunning: () => boolean,
   client: IChainClient,
@@ -98,8 +118,7 @@ export async function waitWhileDexLiveLagHigh(
     lastGateLag = lag;
     lastGateAt = Date.now();
     if (lag === null) return true; // no watermark yet — nothing to protect
-    if (lag > DEX_LIVE_LAG_YIELD_BLOCKS) liveLagSuppressed = true;
-    else if (lag <= DEX_LIVE_LAG_RESUME_BLOCKS) liveLagSuppressed = false;
+    observeLiveLag(lag);
     if (!liveLagSuppressed) {
       if (announced) {
         logger.info(`${label} resuming — live lag within budget`, { lag });

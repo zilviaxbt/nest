@@ -1,0 +1,540 @@
+{
+  "description": "Fired-alert wording parity. Each row is one notification (condition + payload) and what the Fired row prints for it: name = alertTargetName, sentence = describeAlertCondition, value = alertValueText (null when the row shows none), path = the first firedAlertCta href. lib/alerts/renderParity.test.ts checks lib/alerts/display.ts against it; backend/src/alerts/render.test.ts checks the backend renderer against the same rows.",
+  "fires": [
+    {
+      "note": "price cross above, labelled",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "stream": "swaps",
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "pair": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "crossedTo": "above",
+        "threshold": 0.0042,
+        "priceUsd": 0.004312,
+        "label": "CASHCAT / WETH"
+      },
+      "name": "CASHCAT / WETH",
+      "sentence": "Price ≥ $0.004200",
+      "value": "$0.004312",
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8"
+    },
+    {
+      "note": "price cross below, unlabelled, checksummed token",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "token": "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984",
+        "pair": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "crossedTo": "below",
+        "threshold": 3,
+        "priceUsd": 2.5
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Price ≤ $3.00",
+      "value": "$2.50",
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8"
+    },
+    {
+      "note": "price cross, grouped thousands band",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "crossedTo": "above",
+        "threshold": 3400,
+        "priceUsd": 3401.5
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Price ≥ $3,400.00",
+      "value": "$3,401.50",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "price cross, millions band",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "crossedTo": "above",
+        "threshold": 1000000,
+        "priceUsd": 1234567.891
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Price ≥ $1,000,000.00",
+      "value": "$1,234,567.89",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "price cross, long-tail decimals",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "crossedTo": "above",
+        "threshold": 0.000001,
+        "priceUsd": 0.00000123
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Price ≥ $0.00000100",
+      "value": "$0.00000123",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "price cross, 0.01-1 band",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "crossedTo": "below",
+        "threshold": 0.5,
+        "priceUsd": 0.0123
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Price ≤ $0.5000",
+      "value": "$0.0123",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "price cross without crossedTo reads >= (never a defaulted below)",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "threshold": 1.5,
+        "priceUsd": 1.75
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Price ≥ $1.50",
+      "value": "$1.75",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "price cross without a threshold prints the raw key",
+      "condition": "TOKEN_PRICE_CROSS",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "crossedTo": "above",
+        "priceUsd": 1.75
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "TOKEN_PRICE_CROSS",
+      "value": "$1.75",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "24h move, signed dump",
+      "condition": "TOKEN_PCT_MOVE",
+      "payload": {
+        "stream": "token_listings",
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "metric": "pct_move_24h",
+        "value": 40.2,
+        "threshold": 25,
+        "changePct": -40.2,
+        "label": "UNI / WETH"
+      },
+      "name": "UNI / WETH",
+      "sentence": "24h move ≥ 25%",
+      "value": "−40%",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "24h move, no signed change: falls back to the matched value",
+      "condition": "TOKEN_PCT_MOVE",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "value": 7.25,
+        "threshold": 5,
+        "changePct": null
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "24h move ≥ 5.0%",
+      "value": "+7.3%",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "24h move, multiplier band",
+      "condition": "TOKEN_PCT_MOVE",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "value": 1500,
+        "threshold": 100,
+        "changePct": 1500
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "24h move ≥ 100%",
+      "value": "×16.0",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "24h volume",
+      "condition": "TOKEN_VOLUME",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "metric": "volume_24h_usd",
+        "value": 72500,
+        "threshold": 50000
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "24h volume ≥ $50.0K",
+      "value": "$72.5K",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "24h volume, billions",
+      "condition": "TOKEN_VOLUME",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "value": 2345678901,
+        "threshold": 1000000000
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "24h volume ≥ $1.00B",
+      "value": "$2.35B",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "24h volume of zero is a dash",
+      "condition": "TOKEN_VOLUME",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "value": 0,
+        "threshold": 50000
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "24h volume ≥ $50.0K",
+      "value": "—",
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "launch name match, symbol + pad + covered record",
+      "condition": "LAUNCH_NAME_MATCH",
+      "payload": {
+        "stream": "launches",
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenSymbol": "MOON",
+        "tokenName": "Moon Coin",
+        "deployer": "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad",
+        "pool": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "padName": "Pons",
+        "pattern": "moon",
+        "matchOn": "both",
+        "deployerJudged": 5,
+        "deployerCollapsed": 2,
+        "deployerTotalPrior": 5,
+        "deployerRawPrior": 6
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Launch: MOON 0x1f9840…01f984 matched \"moon\" on Pons — deployer record: 2/5 prior collapsed",
+      "value": null,
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8"
+    },
+    {
+      "note": "launch name match, unresolved symbol, no pad, no record",
+      "condition": "LAUNCH_NAME_MATCH",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "deployer": "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad",
+        "pool": null,
+        "padName": null,
+        "pattern": "pepe"
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Launch: 0x1f9840…01f984 matched \"pepe\"",
+      "value": null,
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "launch name match without a pattern prints the raw key",
+      "condition": "LAUNCH_NAME_MATCH",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenSymbol": "MOON"
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "LAUNCH_NAME_MATCH",
+      "value": null,
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "deployer launch, name only, first launch",
+      "condition": "LAUNCH_BY_DEPLOYER",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenName": "Second Try",
+        "deployer": "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad",
+        "pool": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "padName": "Pons",
+        "deployerJudged": 0,
+        "deployerCollapsed": 0,
+        "deployerTotalPrior": 0,
+        "deployerRawPrior": 0
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "New launch by 0x3fc91a…2b7fad: Second Try 0x1f9840…01f984 on Pons — deployer's first launch",
+      "value": null,
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8"
+    },
+    {
+      "note": "deployer launch, no deployer, no names, no pool",
+      "condition": "LAUNCH_BY_DEPLOYER",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "New launch: 0x1f9840…01f984",
+      "value": null,
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "deployer launch with nothing but a deployer links the record page",
+      "condition": "LAUNCH_BY_DEPLOYER",
+      "payload": {
+        "deployer": "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad",
+        "deployerJudged": 4,
+        "deployerCollapsed": 1,
+        "deployerTotalPrior": 4
+      },
+      "name": "—",
+      "sentence": "New launch by 0x3fc91a…2b7fad: a token — deployer record: 1/4 prior collapsed",
+      "value": null,
+      "path": "/deployer/0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"
+    },
+    {
+      "note": "tier launch, matched tier, young priors unjudged",
+      "condition": "LAUNCH_BY_DEPLOYER_TIER",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenSymbol": "RUG",
+        "deployer": "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad",
+        "pool": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "padName": "Pons",
+        "matchedTier": "high-risk",
+        "deployerJudged": 0,
+        "deployerCollapsed": 0,
+        "deployerTotalPrior": 0,
+        "deployerRawPrior": 3
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "High-risk deployer launched RUG 0x1f9840…01f984 on Pons — deployer has 3 tokens under 7 days old, unjudged",
+      "value": null,
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8"
+    },
+    {
+      "note": "tier launch, one young prior (singular)",
+      "condition": "LAUNCH_BY_DEPLOYER_TIER",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenSymbol": "RUG",
+        "matchedTier": "mixed",
+        "deployerJudged": 0,
+        "deployerCollapsed": 0,
+        "deployerTotalPrior": 0,
+        "deployerRawPrior": 1
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Mixed-record deployer launched RUG 0x1f9840…01f984 — deployer has 1 token under 7 days old, unjudged",
+      "value": null,
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "tier launch, unknown tier, partial scoring",
+      "condition": "LAUNCH_BY_DEPLOYER_TIER",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenName": "Half Known",
+        "matchedTier": "legendary",
+        "deployerJudged": 2,
+        "deployerCollapsed": 2,
+        "deployerTotalPrior": 6
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Launch by watched tier: Half Known 0x1f9840…01f984 — deployer record: ≥2 collapsed (scoring incomplete)",
+      "value": null,
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "tier launch, partial scoring with no collapse says nothing",
+      "condition": "LAUNCH_BY_DEPLOYER_TIER",
+      "payload": {
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "matchedTier": "established",
+        "deployerJudged": 2,
+        "deployerCollapsed": 0,
+        "deployerTotalPrior": 6
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "Established deployer launched 0x1f9840…01f984",
+      "value": null,
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "follow wallet, buy with size and symbol",
+      "condition": "WALLET_TRADE",
+      "payload": {
+        "stream": "swaps",
+        "wallet": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+        "side": "buy",
+        "pair": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenSymbol": "PEPE",
+        "amountUsd": 1234.5,
+        "priceUsd": 0.0001,
+        "label": "vitalik.eth"
+      },
+      "name": "vitalik.eth",
+      "sentence": "Bought $1.2K of PEPE",
+      "value": null,
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8?swap=buy"
+    },
+    {
+      "note": "follow wallet, sell, unresolved symbol, unpriced",
+      "condition": "WALLET_TRADE",
+      "payload": {
+        "wallet": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+        "side": "sell",
+        "pair": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "tokenSymbol": null,
+        "amountUsd": null
+      },
+      "name": "0xd8da6b…a96045",
+      "sentence": "Sold of 0x1f9840…01f984",
+      "value": null,
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8?swap=sell"
+    },
+    {
+      "note": "follow wallet, unknown side, no pair: wallet link, wallet name",
+      "condition": "WALLET_TRADE",
+      "payload": {
+        "wallet": "0xD8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+        "side": null,
+        "token": null,
+        "amountUsd": 87
+      },
+      "name": "0xd8da6b…a96045",
+      "sentence": "Traded $87.00",
+      "value": null,
+      "path": "/explorer/address/0xd8da6bf26964af9d7eed9e03e53415d37aa96045"
+    },
+    {
+      "note": "NFT floor below",
+      "condition": "NFT_FLOOR_LEVEL",
+      "payload": {
+        "stream": "nft_collection_stats",
+        "collection": "0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d",
+        "metric": "floor_native_24h",
+        "value": 0.42,
+        "threshold": 0.5,
+        "direction": "below",
+        "label": "Apes"
+      },
+      "name": "Apes",
+      "sentence": "Floor hit 0.42 ETH (≤ 0.5 ETH)",
+      "value": null,
+      "path": "/nft/0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d"
+    },
+    {
+      "note": "NFT floor above, trailing zeros trimmed",
+      "condition": "NFT_FLOOR_LEVEL",
+      "payload": {
+        "collection": "0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d",
+        "value": 1.23456789,
+        "threshold": 1,
+        "direction": "above"
+      },
+      "name": "0xbc4ca0…36f13d",
+      "sentence": "Floor hit 1.2346 ETH (≥ 1 ETH)",
+      "value": null,
+      "path": "/nft/0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d"
+    },
+    {
+      "note": "NFT floor without a direction prints the raw key",
+      "condition": "NFT_FLOOR_LEVEL",
+      "payload": {
+        "collection": "0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d",
+        "value": 0.42,
+        "threshold": 0.5
+      },
+      "name": "0xbc4ca0…36f13d",
+      "sentence": "NFT_FLOOR_LEVEL",
+      "value": null,
+      "path": "/nft/0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d"
+    },
+    {
+      "note": "NFT sale over",
+      "condition": "NFT_SALE_OVER",
+      "payload": {
+        "stream": "nft_sales",
+        "collection": "0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d",
+        "tokenId": "123",
+        "priceNative": 2.4,
+        "minNative": 2
+      },
+      "name": "0xbc4ca0…36f13d",
+      "sentence": "#123 sold for 2.4 ETH",
+      "value": null,
+      "path": "/nft/0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d"
+    },
+    {
+      "note": "NFT token sale, unpriced",
+      "condition": "NFT_TOKEN_SALE",
+      "payload": {
+        "collection": "0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d",
+        "tokenId": "7",
+        "priceNative": null
+      },
+      "name": "0xbc4ca0…36f13d",
+      "sentence": "#7 sold (price unresolved)",
+      "value": null,
+      "path": "/nft/0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d"
+    },
+    {
+      "note": "wallet any tx: no vocabulary, labelled",
+      "condition": "WALLET_ANY_TX",
+      "payload": {
+        "stream": "native_transfers",
+        "wallet": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+        "direction": "in",
+        "value": "1000000000000000000",
+        "label": "Treasury"
+      },
+      "name": "Treasury",
+      "sentence": "WALLET_ANY_TX",
+      "value": null,
+      "path": null
+    },
+    {
+      "note": "wallet any tx: no vocabulary, no label, no token",
+      "condition": "WALLET_ANY_TX",
+      "payload": {
+        "stream": "token_transfers",
+        "wallet": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045",
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "WALLET_ANY_TX",
+      "value": null,
+      "path": "/token/0x1f9840a85d5af5bf1d1762f925bdaddc4201f984"
+    },
+    {
+      "note": "whale trade: no vocabulary, links its pair",
+      "condition": "TOKEN_WHALE_TRADE",
+      "payload": {
+        "stream": "swaps",
+        "token": "0x1f9840a85d5af5bf1d1762f925bdaddc4201f984",
+        "pair": "0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8",
+        "side": "buy",
+        "amountUsd": 25000,
+        "priceUsd": 0.5
+      },
+      "name": "0x1f9840…01f984",
+      "sentence": "TOKEN_WHALE_TRADE",
+      "value": null,
+      "path": "/pair/0x8ad599c3a0ff1de082011efddc58f1908eb6e6d8"
+    },
+    {
+      "note": "unknown condition, empty payload",
+      "condition": "SOMETHING_NEW",
+      "payload": {},
+      "name": "—",
+      "sentence": "SOMETHING_NEW",
+      "value": null,
+      "path": null
+    }
+  ]
+}

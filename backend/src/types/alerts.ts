@@ -241,8 +241,10 @@ export interface AlertOutboxItem {
   channel: AlertExternalChannel;
   kind: AlertOutboxKind;
   status: AlertOutboxStatus;
-  /** Claims so far (a claim is one send attempt). */
+  /** Claims so far — rate-limit and pacing waits are claims too, so never a retry budget. */
   attempts: number;
+  /** Transient send failures so far: the retry budget (waits do not count). */
+  failures: number;
   nextAttemptAt: number;
   createdAt: number;
   /** Redacted failure summary — never a URL, token or full chat id. */

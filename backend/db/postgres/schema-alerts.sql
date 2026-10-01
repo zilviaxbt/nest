@@ -226,7 +226,9 @@ CREATE INDEX IF NOT EXISTS idx_alert_link_codes_expires
 -- a host power-cycle delays a message instead of dropping it. `kind` is
 -- 'fire' | 'test' | 'verify'; `notification_id` is set for fires only (an
 -- inbox row cascades its pending sends away when retention deletes it).
--- `status` is 'queued' | 'sent' | 'dropped'; `attempts` counts claims.
+-- `status` is 'queued' | 'sent' | 'dropped'; `attempts` counts claims (a
+-- rate-limit or pacing wait is a claim too); `failures` counts transient send
+-- failures only and is the retry budget.
 CREATE TABLE IF NOT EXISTS alert_outbox (
   id               BIGSERIAL PRIMARY KEY,
   notification_id  BIGINT REFERENCES alert_notifications(id) ON DELETE CASCADE,
@@ -235,10 +237,13 @@ CREATE TABLE IF NOT EXISTS alert_outbox (
   kind             TEXT NOT NULL,
   status           TEXT NOT NULL DEFAULT 'queued',
   attempts         INTEGER NOT NULL DEFAULT 0,
+  failures         INTEGER NOT NULL DEFAULT 0,
   next_attempt_at  BIGINT NOT NULL,
   created_at       BIGINT NOT NULL,
   last_error       TEXT
 );
+-- For a database that created the table before `failures` existed.
+ALTER TABLE alert_outbox ADD COLUMN IF NOT EXISTS failures INTEGER NOT NULL DEFAULT 0;
 -- The worker's claim probe. Partial: sent/dropped rows (the bulk, until the
 -- pruner drains them) never enter it, so an idle poll touches an empty index.
 -- It also serves dropping one owner's queued sends on contact removal or

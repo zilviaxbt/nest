@@ -14,6 +14,7 @@ import {
   META_ALERTS_SWAPS_BLOCK,
   META_ALERTS_TRANSFERS_BLOCK,
 } from "../alerts";
+import type { ExternalChannelAvailability } from "../alerts/externalChannels";
 import {
   ALERT_COOLDOWN_MAX_SEC,
   normalizeOwner,
@@ -45,6 +46,11 @@ export interface AlertsApiDeps {
   /** Sync SQLite DEX meta — the DEX live watermark (created_block stamping). */
   readonly dexMeta: IMetaRepository;
   readonly config: AlertsConfig;
+  /**
+   * What THIS (api) role can serve per external channel — alerts/externalChannels
+   * resolveExternalChannels for the process's role. Absent ⇒ both unavailable.
+   */
+  readonly externalChannels?: ExternalChannelAvailability;
 }
 
 function wrap(fn: (req: Request, res: Response) => unknown) {
@@ -296,10 +302,27 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
     res.json({ unread: await repos.notifications.unreadCount(owner) });
   }));
 
+  // ------------------------------- channels ----------------------------------
+
+  // Config-only capability, no owner: which external channels the UI may
+  // offer. A channel absent here is absent in the UI, never shown disabled.
+  // The bot username is public (it is in every t.me link); nothing else from
+  // the channel config leaves this route.
+  r.get("/channels", (_req, res) => {
+    const telegram = deps.externalChannels?.TELEGRAM.available === true;
+    const discord = deps.externalChannels?.DISCORD.available === true;
+    res.json({
+      telegram: { available: telegram, botUsername: telegram ? (config.telegramBotUsername ?? null) : null },
+      discord: { available: discord },
+    });
+  });
+
   // -------------------------------- health -----------------------------------
 
   // Ops surface (spec §9): the evaluator's heartbeat, per-stream watermarks and
-  // lag from explorer meta, plus the source live watermarks it clamps to.
+  // lag from explorer meta, plus the source live watermarks it clamps to, and
+  // external-delivery COUNTS (contacts per channel, queued outbox rows) —
+  // never a destination.
   r.get("/health", wrap(async (_req, res) => {
     const meta = deps.explorerMeta;
     const [
@@ -325,6 +348,24 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
       meta.getNumber(`${META_ALERTS_LAG_PREFIX}native`),
       meta.getNumber(META_EXPLORER_LAST_BLOCK),
     ]);
+    // Best-effort: the api role is DDL-free, so on a deploy that restarts it
+    // before the explorer role has applied schema-alerts.sql the outbox table
+    // may not exist yet — the counts read null rather than failing the probe.
+    let channels: { contacts: { TELEGRAM: number; DISCORD: number }; outboxQueued: number } | null = null;
+    try {
+      const [contactsByChannel, outboxQueued] = await Promise.all([
+        repos.contacts.countByChannel(),
+        repos.outbox.countQueued(),
+      ]);
+      channels = {
+        contacts: { TELEGRAM: contactsByChannel.TELEGRAM ?? 0, DISCORD: contactsByChannel.DISCORD ?? 0 },
+        outboxQueued,
+      };
+    } catch (err) {
+      log.warn("Alerts health: channel counts unavailable", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     res.json({
       enabled: config.enabled,
       heartbeat: heartbeat ?? null,
@@ -344,6 +385,7 @@ export function createAlertsRouter(deps: AlertsApiDeps, logger: ILogger): Router
         dexLive: (await deps.dexMeta.getNumber(META_DEX_LAST_BLOCK)) ?? null,
         explorerLive: explorerLive ?? null,
       },
+      channels,
     });
   }));
 

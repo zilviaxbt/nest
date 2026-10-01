@@ -24,11 +24,16 @@ export {
 } from "./SnapshotWatcher";
 export {
   ChannelDispatcher,
+  DiscordChannel,
   EmailChannel,
   InboxChannel,
   SmsChannel,
+  TelegramChannel,
+  externalOutboxChannels,
 } from "./channels";
-export type { DeliveryResult, DeliveryStatus, NotificationChannel } from "./channels";
+export type { DeliveryResult, DeliveryStatus, ExternalDispatchOptions, NotificationChannel } from "./channels";
+export { AlertOutboxWorker, buildExternalDelivery } from "./AlertOutboxWorker";
+export type { ExternalDelivery } from "./AlertOutboxWorker";
 export {
   ContactCrypto,
   ContactCryptoError,
