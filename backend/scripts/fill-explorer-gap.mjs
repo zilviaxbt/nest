@@ -106,6 +106,16 @@ if (!Number.isInteger(CHUNK) || CHUNK < 1) usage("--chunk must be a positive int
 if (!RPC_URL) usage("no --rpc given and RPC_URL not set in backend/.env");
 if (WRITE && !DB_URL) usage("--write requires EXPLORER_DATABASE_URL in backend/.env");
 
+// A hosted provider's URL carries its API key as a path segment: only the
+// host is ever printed.
+const RPC_HOST = (() => {
+  try {
+    return new URL(RPC_URL).host || "(no host)";
+  } catch {
+    return "(unparseable --rpc / RPC_URL)";
+  }
+})();
+
 // chain_id: the indexer writes config.chainId, which is CHAIN_ID from .env
 // with the same fallback Application.ts:221 uses (`config.chainId ?? 4663`;
 // env.ts:236 maps a NaN parse to undefined).
@@ -144,7 +154,7 @@ async function rpc(method, params = [], timeoutMs = RPC_TIMEOUT_MS) {
     body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${RPC_URL}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${RPC_HOST}`);
   const body = await res.json();
   if (body.error) throw new Error(`${method}: ${JSON.stringify(body.error)}`);
   return body.result;
@@ -418,7 +428,7 @@ async function applyChunk(client, rows) {
 const maskedDb = DB_URL ? DB_URL.replace(/\/\/([^:/@]+):[^@]+@/, "//$1:***@") : "(not set)";
 console.log(`fill-explorer-gap  ${WRITE ? "WRITE" : "DRY-RUN (no database connection)"}`);
 console.log(`  range: ${FROM}..${TO} (${TO - FROM + 1} blocks), chunk=${CHUNK}, chain_id=${CHAIN_ID}`);
-console.log(`  rpc:   ${RPC_URL}`);
+console.log(`  rpc:   ${RPC_HOST}`);
 console.log(`  db:    ${WRITE ? maskedDb : "(dry-run, untouched)"}\n`);
 
 const startedAt = Date.now();

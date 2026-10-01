@@ -1354,11 +1354,11 @@ export class MetricsService {
   }
 
   private configSummary(): ConfigSummary {
-    let rpcHost = this.config.rpcUrl;
+    let rpcHost = "(unparseable RPC_URL)";
     try {
       rpcHost = new URL(this.config.rpcUrl).host;
     } catch {
-      // keep raw string if not a valid URL
+      // The raw value may carry the provider key; it never reaches the dashboard.
     }
     return {
       chainId: this.config.chainId ?? null,

@@ -198,7 +198,7 @@ function parseArgs(argv) {
     }
   }
   if (!args.rpc || !/^https?:\/\//i.test(args.rpc)) {
-    console.error(`--rpc must be an http(s) URL, got "${args.rpc}"`);
+    console.error("--rpc must be an http(s) URL (the value is not printed: it may carry an API key).");
     process.exit(1);
   }
   if (!Number.isInteger(args.chunk) || args.chunk < 1) {
@@ -296,6 +296,14 @@ function getLogs(rpc, fromBlock, toBlock) {
 
 const fmt = (n) => n.toLocaleString("en-US");
 const redact = (url) => url.replace(/\/\/([^:@/]+):[^@/]+@/, "//$1:***@");
+// A hosted provider's URL carries its API key as a path segment: only the host is printed.
+const hostOf = (url) => {
+  try {
+    return new URL(url).host || "(no host)";
+  } catch {
+    return "(unparseable)";
+  }
+};
 
 function backupTableName(now = new Date()) {
   const y = now.getUTCFullYear();
@@ -338,7 +346,7 @@ async function main() {
   }
 
   console.log(`rederive-archive-sides — ${args.write ? "WRITE MODE" : "DRY RUN (no writes)"}`);
-  console.log(`  rpc     : ${args.rpc}`);
+  console.log(`  rpc     : ${hostOf(args.rpc)}`);
   console.log(`  db      : ${redact(databaseUrl)}`);
   console.log(`  wnative : ${wnative}`);
   console.log(`  chunk   : ${args.chunk} blocks  |  era end: block ${fmt(ERA_END_BLOCK)}`);

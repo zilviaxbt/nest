@@ -13,9 +13,11 @@
  * its layout from them — one definition, no hand-sync between the data's ids
  * and the page's markup.
  *
- * SECURITY, ABSOLUTE: the snapshot's `config.rpcHost` normally carries just the
- * RPC host, but it falls back to the RAW (keyed) RPC URL when URL parsing fails
- * upstream. This payload is whitelist-constructed field by field — no snapshot
+ * SECURITY, ABSOLUTE: the snapshot's `config.rpcHost` carries just the RPC host
+ * (or a placeholder when RPC_URL does not parse), but this module still treats
+ * it as possibly the RAW (keyed) RPC URL: the browser-bound scrub must not
+ * depend on every snapshot producer getting that right. This payload is
+ * whitelist-constructed field by field — no snapshot
  * object is ever spread — the RPC endpoint is reduced to a derived provider
  * label, and every forwarded string is scrubbed of URL-shaped substrings plus
  * every secret-adjacent term. Teammates' browsers must never cache credentials.
