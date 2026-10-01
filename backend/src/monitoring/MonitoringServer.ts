@@ -2,6 +2,7 @@ import express, { type Express, type Request, type Response } from "express";
 import type { Server } from "node:http";
 
 import type { ILifecycle, ILogger } from "../interfaces";
+import { secretsMatch } from "../shared/secretsMatch";
 import type { MonitorConfig } from "../types";
 import { DASHBOARD_HTML } from "./dashboard";
 import type { DbLookup, DbLookupKind } from "./DbLookup";
@@ -21,6 +22,48 @@ const DB_LOOKUP_KINDS = new Set<DbLookupKind>(["all", "dex", "explorer"]);
 
 /** Max events accepted in one ingest batch (protects memory + parse time). */
 const MAX_INGEST_BATCH = 500;
+
+/** Header the dashboard and the web app send the shared ops secret in. */
+const OPS_TOKEN_HEADER = "x-nest-ops-token";
+
+/**
+ * Bind addresses that only this machine can reach. Mirrors the boot warning
+ * in `config/env.ts` (non-loopback host without a token) — the two must agree
+ * on what "loopback" means, or the warning and the 403 would disagree.
+ */
+export function isLoopbackHost(host: string): boolean {
+  return ["127.0.0.1", "localhost", "::1"].includes(host);
+}
+
+/**
+ * Why the dashboard's mutating controls are, or are not, usable right now.
+ * Surfaced verbatim in `/controls.json` and in the 403 body, so the dashboard
+ * can show the operator the exact fix instead of a bare "forbidden". The
+ * not-editable sentence is the owner-ruling default copy (O1/O3, 2026-09-30).
+ */
+export interface ControlsEditability {
+  readonly editable: boolean;
+  readonly editableReason: string;
+}
+
+export function resolveControlsEditability(config: Pick<MonitorConfig, "host" | "ingestToken">): ControlsEditability {
+  if (config.ingestToken) {
+    return {
+      editable: true,
+      editableReason: "MONITOR_INGEST_TOKEN is set; controls accept writes carrying x-nest-ops-token.",
+    };
+  }
+  if (isLoopbackHost(config.host)) {
+    return {
+      editable: true,
+      editableReason: "Monitor is loopback-bound; controls are editable from this machine without a token.",
+    };
+  }
+  return {
+    editable: false,
+    editableReason: "Set MONITOR_INGEST_TOKEN on the indexer box to edit here; env-only until then.",
+  };
+}
 
 /**
  * Runtime control for the receipt backfill kill-switch surfaced on the dashboard.
@@ -86,6 +129,23 @@ export class MonitoringServer implements ILifecycle {
   private readonly logger: ILogger;
   private server: Server | undefined;
 
+  /**
+   * Whether the mutating `/controls/*` routes and the SQL console accept
+   * requests at all. Fixed for the process lifetime: it depends only on the
+   * bind host and the token.
+   *
+   * The rule (owner ruling O3, 2026-09-30): a control that can change runtime
+   * behaviour — and, from the next PR on, store a paging credential — must sit
+   * behind a token unless only this machine can reach the port. Without it, the
+   * nodebox monitor (bound 0.0.0.0 on the WG segment, bridged from box B) would
+   * let anything on that network flip the receipt backfill or the pruner, or
+   * run SQL against the indexer's own pools. Metadata reads stay open;
+   * `/ingest/*` is NOT gated by this (a missing token there is
+   * the pre-existing boot warning, and gating it would blackhole warroom
+   * traffic on a box that has not set the token yet).
+   */
+  private readonly editability: ControlsEditability;
+
   constructor(
     private readonly config: MonitorConfig,
     private readonly metrics: MetricsService,
@@ -101,6 +161,7 @@ export class MonitoringServer implements ILifecycle {
     private readonly opsNotify?: OpsNotifyControl,
   ) {
     this.logger = logger.child("monitor");
+    this.editability = resolveControlsEditability(config);
     this.app = express();
     this.registerRoutes();
   }
@@ -174,7 +235,8 @@ export class MonitoringServer implements ILifecycle {
     });
 
     // Runtime controls (receipt-backfill + explorer-prune kill-switches). Read is
-    // open (loopback dashboard); the mutating POSTs reuse the ingest token check.
+    // open (loopback dashboard); the mutating POSTs reuse the ingest token check
+    // AND require the controls to be editable (token set, or loopback bind).
     this.app.get("/controls.json", (_req: Request, res: Response) => {
       this.handleControlsRead(res);
     });
@@ -206,7 +268,8 @@ export class MonitoringServer implements ILifecycle {
     });
 
     // Redash-lite SQL explorer (read-only SELECT). Metadata GETs are open on
-    // loopback; POST /db/sql reuses the ingest token when configured.
+    // loopback; POST /db/sql sits behind the same editability gate as the
+    // controls (token, or loopback bind) — see handleDbSql for why.
     this.app.get("/db/sources", (_req: Request, res: Response) => {
       this.handleDbSources(res);
     });
@@ -284,7 +347,12 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private handleDbSql(req: Request, res: Response): void {
-    if (!this.assertIngestAuth(req, res)) return;
+    // Same gate as the toggles, not the ingest-only check: the console runs the
+    // statement on the indexer's OWN pg pools with a keyword regex as the only
+    // guard, so a "SELECT" can still terminate every other backend of the role
+    // (pg_terminate_backend) or hold a pooled connection for the full
+    // statement_timeout — a disruptive surface, not a read.
+    if (!this.assertControlWrite(req, res)) return;
     const console = this.requireSqlConsole(res);
     if (!console) return;
     const body = req.body as { source?: unknown; sql?: unknown; limit?: unknown } | undefined;
@@ -363,9 +431,10 @@ export class MonitoringServer implements ILifecycle {
     const opsNotify: OpsNotifyStatus | { enabled: false } = this.opsNotify
       ? this.opsNotify.status()
       : { enabled: false };
+    const { editable, editableReason } = this.editability;
     Promise.all([receiptRead, usageRead, pruneRead])
       .then(([receiptBackfill, rpcUsage, explorerPrune]) =>
-        res.json({ receiptBackfill, rpcUsage, explorerPrune, opsNotify }),
+        res.json({ receiptBackfill, rpcUsage, explorerPrune, opsNotify, editable, editableReason }),
       )
       .catch((err: unknown) => {
         this.logger.error("Failed to read controls", {
@@ -376,7 +445,7 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private handleRpcUsageAdjust(req: Request, res: Response): void {
-    if (!this.assertIngestAuth(req, res)) return;
+    if (!this.assertControlWrite(req, res)) return;
     const ctl = this.rpcUsage;
     if (!ctl || !ctl.available) {
       res.status(409).json({ error: "rpc usage tracking is not enabled in this deployment" });
@@ -410,7 +479,7 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private handleReceiptBackfillToggle(req: Request, res: Response): void {
-    if (!this.assertIngestAuth(req, res)) return;
+    if (!this.assertControlWrite(req, res)) return;
     const ctl = this.receiptBackfill;
     if (!ctl || !ctl.available) {
       res.status(409).json({ error: "receipt backfill is not enabled in this deployment" });
@@ -437,7 +506,7 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private handleExplorerPruneToggle(req: Request, res: Response): void {
-    if (!this.assertIngestAuth(req, res)) return;
+    if (!this.assertControlWrite(req, res)) return;
     const ctl = this.explorerPrune;
     if (!ctl || !ctl.available) {
       res.status(409).json({ error: "explorer pruning is not enabled in this deployment" });
@@ -464,7 +533,7 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private handleOpsNotifyTest(req: Request, res: Response): void {
-    if (!this.assertIngestAuth(req, res)) return;
+    if (!this.assertControlWrite(req, res)) return;
     const ctl = this.opsNotify;
     if (!ctl || !ctl.available) {
       res.status(409).json({ error: "ops notifications are not enabled in this deployment" });
@@ -489,12 +558,34 @@ export class MonitoringServer implements ILifecycle {
       });
   }
 
+  /**
+   * Token check shared by ingest and every mutating route. No token configured
+   * ⇒ passes (the loopback / same-host deployment); otherwise the header must
+   * match in constant time. A missing header is a plain 401 like a wrong one.
+   */
   private assertIngestAuth(req: Request, res: Response): boolean {
     const token = this.config.ingestToken;
     if (!token) return true;
-    const provided = req.get("x-nest-ops-token");
-    if (provided !== token) {
+    const provided = req.get(OPS_TOKEN_HEADER);
+    if (!provided || !secretsMatch(provided, token)) {
       res.status(401).json({ error: "unauthorized" });
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Gate for every `/controls/*` write and for `POST /db/sql`: the token check
+   * first (401 on a wrong one), then the editability rule (403 with the reason
+   * when the monitor is reachable off-box and no token exists). Order matters
+   * only for the body: when the controls are not editable there is no token, so
+   * the 401 branch is unreachable and the caller always sees the 403 with its
+   * fix sentence.
+   */
+  private assertControlWrite(req: Request, res: Response): boolean {
+    if (!this.assertIngestAuth(req, res)) return false;
+    if (!this.editability.editable) {
+      res.status(403).json({ error: this.editability.editableReason });
       return false;
     }
     return true;
