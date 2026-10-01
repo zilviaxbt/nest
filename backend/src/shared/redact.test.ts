@@ -59,6 +59,25 @@ describe("urlRedactor", () => {
     expect(out).toBe(`apikey ${REDACTED} for ops ${REDACTED} on rpc v 1`);
   });
 
+  it("redacts the Basic credential userinfo travels as, decoded or raw, in every escaping", () => {
+    const password = "p4ss/w0rd+not real";
+    const s = urlRedactor(`https://ops:${encodeURIComponent(password)}@rpc.example.test/`);
+    const decoded = Buffer.from(`ops:${password}`, "utf8").toString("base64");
+    const raw = Buffer.from(`ops:${encodeURIComponent(password)}`, "utf8").toString("base64");
+    expect(decoded).not.toBe(raw);
+    for (const b64 of [decoded, raw]) {
+      for (const spelled of [b64, b64.replace(/\//g, "\\/"), encodeURIComponent(b64)]) {
+        expect(s(`Authorization: Basic ${spelled}\r\n`)).toBe(`Authorization: Basic ${REDACTED}\r\n`);
+      }
+    }
+  });
+
+  it("redacts the Basic credential of a username-only key", () => {
+    const s = urlRedactor(`https://${KEY}@rpc.example.test/`);
+    const b64 = Buffer.from(`${KEY}:`, "utf8").toString("base64");
+    expect(s(`"_header": "Authorization: Basic ${b64}"`)).toBe(`"_header": "Authorization: Basic ${REDACTED}"`);
+  });
+
   it("leaves a URL with nothing secret-bearing verbatim", () => {
     const s = urlRedactor("http://10.0.0.1:8547");
     expect(s("connect ECONNREFUSED http://10.0.0.1:8547")).toBe("connect ECONNREFUSED http://10.0.0.1:8547");

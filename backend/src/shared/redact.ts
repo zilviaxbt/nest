@@ -39,6 +39,8 @@ export function redactUrlSecret(text: string, url: string): string {
  *    (the host stays: it is what tells an operator WHICH endpoint failed);
  *  - the bare path+query, and every path segment, query value and userinfo
  *    part of 8+ characters, with `[redacted]`, wherever it appears alone;
+ *  - the base64 `user:password` that userinfo travels as in an
+ *    `Authorization: Basic` header, with `[redacted]`;
  *  - each of those as it is spelled once it has been JSON-escaped (one to
  *    three levels deep, with or without `\/` slash escaping), percent-encoded
  *    or percent-decoded. ethers embeds the request URL in a JSON-ish `info=`
@@ -108,6 +110,7 @@ function buildRules(url: string): Rule[] {
       add(`${parsed.pathname}${parsed.search}`, REDACTED);
       add(parsed.pathname, REDACTED);
       for (const part of secretParts) add(part, REDACTED);
+      for (const credential of basicCredentials(parsed)) add(credential, REDACTED);
     }
   }
 
@@ -116,6 +119,24 @@ function buildRules(url: string): Rule[] {
   return [...candidates.entries()]
     .sort((a, b) => b[0].length - a[0].length)
     .map(([term, replacement]) => ({ pattern: new RegExp(escapeRegExp(term), "gi"), replacement }));
+}
+
+/**
+ * The `Authorization: Basic` payloads URL userinfo turns into. Node's http
+ * client derives the header from the percent-DECODED username and password,
+ * and ethers' "bad response data" error stringifies the whole response, whose
+ * `req._header` holds that header line. The raw-component form covers a client
+ * that skips the decode.
+ */
+function basicCredentials(parsed: URL): string[] {
+  if (parsed.username === "" && parsed.password === "") return [];
+  const pairs = new Set([`${parsed.username}:${parsed.password}`]);
+  try {
+    pairs.add(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`);
+  } catch {
+    // A malformed percent-escape has no decoded form.
+  }
+  return [...pairs].map((pair) => Buffer.from(pair, "utf8").toString("base64"));
 }
 
 /** Every form `term` takes after the encodings an error message may apply to it. */

@@ -143,7 +143,7 @@ describe("HttpChainClient never lets its endpoint URL's key escape", () => {
     });
   }
 
-  it("scrubs a timeout (FetchRequest's TIMEOUT shape, plus the URL in info) and keeps its code", async () => {
+  it("scrubs a timeout (FetchRequest's TIMEOUT shape, plus the URL in info)", async () => {
     const raw = makeError("timeout", "TIMEOUT", {
       operation: "request.send",
       reason: "timeout",
@@ -153,9 +153,29 @@ describe("HttpChainClient never lets its endpoint URL's key escape", () => {
     expect(raw.message).toContain(KEY);
     const client = makeHttpClient(KEYED_URL, { getBlockNumber: () => Promise.reject(raw) }, new RecordingLogger());
     const err = await rejection(client.getBlockNumber());
-    expect((err as { code?: unknown }).code).toBe("TIMEOUT");
     expect((err as Error).message).toMatch(/failed after 1 attempt\(s\): timeout/);
     expect(everythingVisible(err)).not.toContain(KEY);
+  });
+
+  it("carries no ethers code but CALL_EXCEPTION, so a provider-layer decode code never reaches Contracts", async () => {
+    const shapes = [
+      makeError("missing response for request", "BAD_DATA", { value: [], info: { requestUrl: KEYED_URL } }),
+      makeError("invalid BytesLike value", "INVALID_ARGUMENT", {
+        argument: "value",
+        value: null,
+        info: { requestUrl: KEYED_URL },
+      }),
+      makeError("data out-of-bounds", "BUFFER_OVERRUN", { buffer: new Uint8Array(), length: 32, offset: 0 }),
+      makeError("overflow", "NUMERIC_FAULT", { fault: "overflow", operation: "toNumber", value: 2n ** 64n }),
+      makeError("too many arguments", "UNEXPECTED_ARGUMENT", { count: 2, expectedCount: 1 }),
+      makeError("timeout", "TIMEOUT", { operation: "request.send", reason: "timeout" }),
+    ];
+    for (const raw of shapes) {
+      const client = makeHttpClient(KEYED_URL, { call: () => Promise.reject(raw) }, new RecordingLogger());
+      const err = await rejection(client.call("0xdead", "0x01"));
+      expect((err as { code?: unknown }).code, raw.code).toBeUndefined();
+      expect(everythingVisible(err)).not.toContain(KEY);
+    }
   });
 
   it("still detects a 429 on the raw error: cooldown metric per retry, scrubbed final error", async () => {

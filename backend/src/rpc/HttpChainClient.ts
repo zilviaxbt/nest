@@ -12,14 +12,15 @@ import { RateLimiter, Semaphore } from "../utils";
  * The only error {@link HttpChainClient} lets escape. Its message has been
  * scrubbed of the client's endpoint URL (a hosted provider's API key is a path
  * segment), and it deliberately carries no `cause`: an ethers error holds the
- * URL in its own message, in `info.requestUrl` and behind its `request`. The
- * ethers error `code` (e.g. "CALL_EXCEPTION") is the one field copied across,
- * so classifiers such as {@link isDeterministicRevert} still see it.
+ * URL in its own message, in `info.requestUrl` and behind its `request`.
+ *
+ * `code` is "CALL_EXCEPTION" or nothing; see {@link wrappedCode} for why no
+ * other ethers code may cross.
  */
 export class RpcCallError extends Error {
-  public readonly code: string | undefined;
+  public readonly code: "CALL_EXCEPTION" | undefined;
 
-  constructor(message: string, code: string | undefined) {
+  constructor(message: string, code: "CALL_EXCEPTION" | undefined) {
     super(message);
     this.name = "RpcCallError";
     this.code = code;
@@ -513,15 +514,23 @@ export class HttpChainClient implements IChainClient {
     const detail = lastErr instanceof Error ? lastErr.message : String(lastErr);
     throw new RpcCallError(
       this.redact(`RPC "${label}" failed after ${attemptsMade} attempt(s): ${detail}`),
-      errorCode(lastErr),
+      wrappedCode(lastErr),
     );
   }
 }
 
-/** An ethers error code ("CALL_EXCEPTION", "TIMEOUT", ...) — never anything that can hold a URL. */
-function errorCode(err: unknown): string | undefined {
-  const code = (err as { code?: unknown } | null)?.code;
-  return typeof code === "string" && /^[A-Z][A-Z_]{0,63}$/.test(code) ? code : undefined;
+/**
+ * The only ethers code an {@link RpcCallError} carries. Contracts reads the
+ * decode-layer codes (BAD_DATA, BUFFER_OVERRUN, NUMERIC_FAULT, INVALID_ARGUMENT,
+ * UNEXPECTED_ARGUMENT) as "the contract answered bytes that do not decode" and
+ * persists a fallback such as decimals 18, but ethers raises those same codes
+ * for a provider reply that never reached a contract: a gateway rejection with
+ * `id: null` is BAD_DATA "missing response", a `result: null` is
+ * INVALID_ARGUMENT. Only a revert's code means the same thing on both sides of
+ * this wrapper.
+ */
+function wrappedCode(err: unknown): "CALL_EXCEPTION" | undefined {
+  return (err as { code?: unknown } | null)?.code === "CALL_EXCEPTION" ? "CALL_EXCEPTION" : undefined;
 }
 
 /** Raw JSON-RPC receipt shape returned by eth_getBlockReceipts (hex-encoded). */
@@ -612,8 +621,8 @@ function isRateLimit(err: unknown): boolean {
  * Exported for the failover wrapper: a revert would fail identically on the
  * fallback endpoint, so it must be rethrown — not treated as primary ill-health.
  * Works on errors already wrapped by {@link HttpChainClient}'s retry loop:
- * the {@link RpcCallError} keeps the ethers `code` and the original message,
- * minus only the endpoint URL's secrets (the regex path).
+ * the {@link RpcCallError} keeps a CALL_EXCEPTION code and the original
+ * message, minus only the endpoint URL's secrets (the regex path).
  */
 export function isDeterministicRevert(err: unknown): boolean {
   let current: unknown = err;

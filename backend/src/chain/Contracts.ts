@@ -104,6 +104,9 @@ function isDeterministicCallFailure(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   // ethers decode-layer failures: the call SUCCEEDED but the answer does not
   // match the ABI — deterministic per contract, retrying cannot change it.
+  // These codes must only ever come from this class's own decodeFunctionResult:
+  // ethers raises them for malformed provider replies too, which is why the
+  // chain client's errors carry no code but CALL_EXCEPTION (HttpChainClient).
   return (
     code === "BAD_DATA" ||
     code === "BUFFER_OVERRUN" ||
