@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { loadConfig } from "./env";
+import { MIN_SHARED_SECRET_LENGTH, loadConfig } from "./env";
 
 /**
  * Every env var these tests touch. Each is snapshotted on first write and
@@ -39,6 +39,7 @@ const TOUCHED = [
   "OPS_NOTIFY_TELEGRAM_BOT_TOKEN",
   "OPS_NOTIFY_CONFIG_KEY",
   "OPS_NOTIFY_CONFIG_KEY_PREV",
+  "MONITOR_INGEST_TOKEN",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -83,6 +84,7 @@ function setEnv(overrides: Record<string, string> = {}): void {
     OPS_NOTIFY_TELEGRAM_BOT_TOKEN: "",
     OPS_NOTIFY_CONFIG_KEY: "",
     OPS_NOTIFY_CONFIG_KEY_PREV: "",
+    MONITOR_INGEST_TOKEN: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -434,6 +436,34 @@ describe("OPS_NOTIFY_* (loadConfig)", () => {
     expect(warnings.join("\n")).not.toMatch(/SECRET-(KEY|PREV)-VALUE/);
     setEnv({ OPS_NOTIFY_CONFIG_KEY: CONFIG_KEY });
     expect(opsWarnings(loadConfig().warnings)).toEqual([]);
+  });
+});
+
+describe("MONITOR_INGEST_TOKEN floor (loadConfig)", () => {
+  it("refuses to start with a token shorter than 16 characters, like API_AUTH_TOKEN, without echoing it", () => {
+    expect(MIN_SHARED_SECRET_LENGTH).toBe(16);
+    setEnv({ MONITOR_INGEST_TOKEN: "SECRET-15-chars" });
+    expect("SECRET-15-chars").toHaveLength(15);
+    let message = "";
+    try {
+      loadConfig();
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    expect(message).toBe("Environment variable MONITOR_INGEST_TOKEN must be at least 16 characters, got 15");
+    expect(message).not.toContain("SECRET");
+  });
+
+  it("measures the trimmed value, and accepts 16 characters or an unset token", () => {
+    // 18 characters raw, 12 once the padding is gone.
+    setEnv({ MONITOR_INGEST_TOKEN: "   padded-short   " });
+    expect(() => loadConfig()).toThrow("Environment variable MONITOR_INGEST_TOKEN must be at least 16 characters, got 12");
+    setEnv({ MONITOR_INGEST_TOKEN: "0123456789abcdef" });
+    expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
+    setEnv({ MONITOR_INGEST_TOKEN: "  0123456789abcdef  " });
+    expect(loadConfig().config.monitor.ingestToken).toBe("0123456789abcdef");
+    setEnv({ MONITOR_INGEST_TOKEN: "" });
+    expect(loadConfig().config.monitor.ingestToken).toBeUndefined();
   });
 });
 

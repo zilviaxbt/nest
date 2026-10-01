@@ -327,6 +327,18 @@ export class LogTransport implements OpsNotifyTransport {
 /** What a fan-out records for a child whose send() broke its never-throws contract. */
 const FANOUT_CHILD_THREW = "transport threw";
 
+/** One child's result from a fan-out dispatch. */
+export interface OpsNotifyChannelOutcome {
+  readonly channelId: string;
+  readonly format: OpsNotifyWireFormat;
+  readonly result: OpsSendResult;
+}
+
+/** `detail`, else `http <status>`, else a generic phrase — never empty. */
+export function describeSendFailure(result: OpsSendResult): string {
+  return result.detail ?? (result.status ? `http ${result.status}` : "send failed");
+}
+
 /**
  * Sends every page to two or more wire destinations at once. A page counts as
  * delivered when ANY child delivered it: the notifier's state then advances,
@@ -361,24 +373,50 @@ export class FanoutTransport implements OpsNotifyTransport {
   }
 
   public async send(message: OpsNotifyMessage): Promise<OpsSendResult> {
-    const settled = await Promise.allSettled(this.children.map((child) => child.send(message)));
-    const at = this.clock();
+    const outcomes = await this.dispatch(this.children, message);
     const failures: string[] = [];
     let delivered = false;
-    settled.forEach((outcome, i) => {
-      const child = this.children[i];
+    for (const outcome of outcomes) {
+      if (outcome.result.ok) {
+        delivered = true;
+      } else {
+        failures.push(`${outcome.channelId}: ${describeSendFailure(outcome.result)}`);
+      }
+    }
+    return failures.length > 0 ? { ok: delivered, detail: failures.join("; ") } : { ok: true };
+  }
+
+  /** The children's public identities, in channel-id order. */
+  public channels(): Array<{ readonly channelId: string; readonly format: OpsNotifyWireFormat }> {
+    return this.children.map((child) => ({ channelId: child.channelId, format: child.format }));
+  }
+
+  /**
+   * Send to the named children only (an operator's per-channel test page),
+   * recording each result exactly as {@link send} does. Unknown ids are ignored.
+   */
+  public async sendTo(message: OpsNotifyMessage, channelIds: readonly string[]): Promise<OpsNotifyChannelOutcome[]> {
+    return this.dispatch(
+      this.children.filter((child) => channelIds.includes(child.channelId)),
+      message,
+    );
+  }
+
+  private async dispatch(
+    children: readonly OpsNotifyChannelTransport[],
+    message: OpsNotifyMessage,
+  ): Promise<OpsNotifyChannelOutcome[]> {
+    const settled = await Promise.allSettled(children.map((child) => child.send(message)));
+    const at = this.clock();
+    return settled.map((outcome, i) => {
+      const child = children[i];
       // A rejection's reason is not passed through: only the child can redact
       // its own URL/token, and a throw means it never got the chance.
       const result: OpsSendResult =
         outcome.status === "fulfilled" ? outcome.value : { ok: false, detail: FANOUT_CHILD_THREW };
       this.lastResults.set(child.channelId, { ...result, at });
-      if (result.ok) {
-        delivered = true;
-      } else {
-        failures.push(`${child.channelId}: ${result.detail ?? (result.status ? `http ${result.status}` : "send failed")}`);
-      }
+      return { channelId: child.channelId, format: child.format, result };
     });
-    return failures.length > 0 ? { ok: delivered, detail: failures.join("; ") } : { ok: true };
   }
 
   /** Per-channel rows in channel-id order; `lastResult` is null until a send. */

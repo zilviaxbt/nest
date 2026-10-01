@@ -39,6 +39,24 @@ function optionalString(name: string): string | undefined {
   return value === undefined || value.trim() === "" ? undefined : value.trim();
 }
 
+/**
+ * Same floor, and the same refusal to start, as API_AUTH_TOKEN
+ * (ApiServer.readAuthPolicy): a guessable secret is worse than none — it
+ * only looks shut. MONITOR_INGEST_TOKEN also keys the ops-notify seal when
+ * OPS_NOTIFY_CONFIG_KEY is unset.
+ */
+export const MIN_SHARED_SECRET_LENGTH = 16;
+
+function optionalSecret(name: string): string | undefined {
+  const value = optionalString(name);
+  if (value !== undefined && value.length < MIN_SHARED_SECRET_LENGTH) {
+    throw new Error(
+      `Environment variable ${name} must be at least ${MIN_SHARED_SECRET_LENGTH} characters, got ${value.length}`,
+    );
+  }
+  return value;
+}
+
 function parseInteger(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -356,7 +374,7 @@ export function loadConfig(): LoadConfigResult {
       port: parseInteger("MONITOR_PORT", 9090),
       // Bind to loopback by default so the dashboard is never exposed publicly.
       host: optionalString("MONITOR_HOST") ?? "127.0.0.1",
-      ingestToken: optionalString("MONITOR_INGEST_TOKEN"),
+      ingestToken: optionalSecret("MONITOR_INGEST_TOKEN"),
       // Operator-friendly machine name for the fleet roster ("box B", "node
       // VM"). Per-BOX, so it lives in each box's .env; hostname when unset.
       boxLabel: optionalString("NEST_BOX_LABEL"),

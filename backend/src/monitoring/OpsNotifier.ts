@@ -2,10 +2,22 @@ import os from "node:os";
 
 import type { IExplorerMeta } from "../database/repositories/explorer";
 import type { ILifecycle, ILogger } from "../interfaces";
+import { clampUtf16 } from "../notify/common";
 import type { OpsNotifyConfig, OpsNotifyFormat } from "../types";
 import { INGEST_STALL_MS } from "./ingestOutcome";
 import { formatHeadAge } from "./MetricsService";
-import type { OpsNotifyKind, OpsNotifyMessage, OpsNotifyTransport, OpsSendResult } from "./opsNotifyTransport";
+import {
+  FanoutTransport,
+  buildOpsNotifyTransport,
+  describeSendFailure,
+  opsNotifyChannelStatuses,
+  type OpsNotifyChannelStatus,
+  type OpsNotifyChannelTransport,
+  type OpsNotifyKind,
+  type OpsNotifyMessage,
+  type OpsNotifyTransport,
+  type OpsSendResult,
+} from "./opsNotifyTransport";
 import type { Alert, HealthSummary } from "./types";
 
 // Cadence and hysteresis are pinned constants, deliberately NOT env knobs: the
@@ -51,6 +63,10 @@ export const OPS_NOTIFY_NO_SNAPSHOT_WARN_PASSES = 4;
 export const META_OPS_NOTIFY_STATE = "ops:notify:state";
 /** Persisted-state schema; bumped whenever a restore must not trust older records. */
 export const OPS_NOTIFY_STATE_VERSION = 2;
+/** Delivery attempts (pages and tests) kept in memory for the status surface. Never persisted. */
+export const OPS_NOTIFY_DELIVERY_RING = 20;
+/** Longest `detail` kept per delivery record or channel row — the GET serves them on every 3s poll. */
+const STATUS_DETAIL_MAX_CHARS = 120;
 /** Longest alert line quoted in a page body. */
 const MAX_ALERT_LINE_CHARS = 300;
 const HOUR_MS = 3_600_000;
@@ -103,6 +119,39 @@ export interface OpsNotifierOptions {
   readonly heartbeat?: (url: string) => Promise<void>;
   readonly pollMs?: number;
   readonly startDelayMs?: number;
+  /** Transport for a config applied at runtime; defaults to {@link buildOpsNotifyTransport}. */
+  readonly buildTransport?: (config: OpsNotifyConfig) => OpsNotifyTransport | null;
+  /**
+   * Re-read of the stored config at the start of every pass — enabled or not —
+   * so a record written by another process still takes effect. Any change it
+   * finds must reach {@link OpsNotifier.applyConfig} before it resolves, and
+   * must NOT await it (it runs on the pass queue, so awaiting deadlocks); a
+   * read failure must resolve with nothing applied (hold the current stance).
+   */
+  readonly refreshConfig?: () => Promise<void>;
+}
+
+/** One delivery attempt, newest first in {@link OpsNotifyStatus.deliveries}. */
+export interface OpsNotifyDeliveryRecord {
+  readonly at: number;
+  readonly kind: OpsNotifyKind;
+  readonly ok: boolean;
+  readonly status?: number;
+  readonly detail?: string;
+}
+
+/** A dashboard test page may target one named channel. */
+export type OpsNotifyTestChannel = "discord" | "telegram";
+
+export interface OpsNotifyTestChannelResult extends OpsSendResult {
+  readonly channelId: string;
+  readonly format: OpsNotifyFormat;
+}
+
+export interface OpsNotifyTestResult extends OpsSendResult {
+  /** Set when nothing was sent: paging is off, or the named channel is not configured. */
+  readonly refused?: "disabled" | "no-such-channel";
+  readonly channels: readonly OpsNotifyTestChannelResult[];
 }
 
 interface ActiveCritical {
@@ -163,6 +212,12 @@ export interface OpsNotifyStatus {
   readonly lastSentAt: number | null;
   readonly lastSendError: string | null;
   readonly suppressedThisHour: number;
+  /** Per-destination rows with each one's last result; empty for the log dry run. */
+  readonly channels: readonly OpsNotifyChannelStatus[];
+  /** Last {@link OPS_NOTIFY_DELIVERY_RING} delivery attempts, newest first. */
+  readonly deliveries: readonly OpsNotifyDeliveryRecord[];
+  /** A config change is queued behind the pass in flight. */
+  readonly configPending: boolean;
 }
 
 interface Transitions {
@@ -188,6 +243,11 @@ interface Transitions {
  * {@link OPS_NOTIFY_MAX_SENDS_PER_HOUR} pages while a first onset always gets
  * through, and memory is bounded. Each failure mode degrades to "no page +
  * one warn line".
+ *
+ * Config and transport are hot-swappable ({@link applyConfig}, fed by the
+ * :9090 dashboard and a per-pass re-read of the stored record). Passes and
+ * swaps run one at a time on a single queue, so a swap never lands inside a
+ * pass: a change arriving mid-pass is applied after it.
  */
 export class OpsNotifier implements ILifecycle {
   private readonly logger: ILogger;
@@ -197,6 +257,18 @@ export class OpsNotifier implements ILifecycle {
   private readonly startDelayMs: number;
   private readonly box: string;
   private readonly role: string;
+  private readonly buildTransport: (config: OpsNotifyConfig) => OpsNotifyTransport | null;
+  private readonly refreshConfig: (() => Promise<void>) | undefined;
+
+  private config: OpsNotifyConfig;
+  private transport: OpsNotifyTransport | null;
+  /** Latest config handed to applyConfig and not yet swapped in. */
+  private pendingConfig: OpsNotifyConfig | null = null;
+  /** Tail of the queue every pass and every swap runs on. */
+  private queue: Promise<void> = Promise.resolve();
+  /** restoreState() has run once; until then a swap leaves restoring to start(). */
+  private started = false;
+  private deliveries: OpsNotifyDeliveryRecord[] = [];
 
   private readonly active = new Map<string, ActiveCritical>();
   /** Fingerprints whose CLEARED went out within the trailing hour: their next onset is a flap. */
@@ -221,14 +293,16 @@ export class OpsNotifier implements ILifecycle {
   private running = false;
 
   constructor(
-    private readonly config: OpsNotifyConfig,
+    config: OpsNotifyConfig,
     private readonly source: OpsNotifySource,
-    private readonly transport: OpsNotifyTransport | null,
+    transport: OpsNotifyTransport | null,
     private readonly meta: IExplorerMeta,
     identity: OpsNotifyIdentity,
     logger: ILogger,
     options: OpsNotifierOptions = {},
   ) {
+    this.config = config;
+    this.transport = transport;
     this.logger = logger.child("ops-notify");
     this.clock = options.clock ?? (() => Date.now());
     this.heartbeat = options.heartbeat ?? defaultHeartbeat;
@@ -236,6 +310,8 @@ export class OpsNotifier implements ILifecycle {
     this.startDelayMs = options.startDelayMs ?? OPS_NOTIFY_START_DELAY_MS;
     this.box = identity.box?.trim() || os.hostname();
     this.role = identity.role;
+    this.buildTransport = options.buildTransport ?? ((next) => buildOpsNotifyTransport(next, logger));
+    this.refreshConfig = options.refreshConfig;
   }
 
   /** True when a transport exists and the switch is on — the only state that pages. */
@@ -243,20 +319,29 @@ export class OpsNotifier implements ILifecycle {
     return this.config.enabled && this.transport !== null;
   }
 
+  /**
+   * Arms the timers whether or not paging is on: a disabled notifier still
+   * re-reads the stored config every pass, so an enable from the dashboard (or
+   * from another process) pages from the next pass without a restart.
+   */
   public async start(): Promise<void> {
-    if (!this.available) {
-      this.logger.info("Ops notifications disabled (OPS_NOTIFY_ENABLED=false or no destination)");
-      return;
-    }
     this.stopped = false;
-    await this.restoreState();
-    this.logger.info("Ops notifier started", {
-      format: this.transport?.format,
-      host: this.transport?.targetHost,
-      remindHours: this.config.remindHours,
-      heartbeat: Boolean(this.config.heartbeatUrl),
-      restored: this.active.size,
+    await this.enqueue(async () => {
+      await this.swapPendingConfig();
+      this.started = true;
+      await this.restoreState();
     });
+    if (this.available) {
+      this.logger.info("Ops notifier started", {
+        format: this.transport?.format,
+        host: this.transport?.targetHost,
+        remindHours: this.config.remindHours,
+        heartbeat: Boolean(this.config.heartbeatUrl),
+        restored: this.active.size,
+      });
+    } else {
+      this.logger.info("Ops notifications disabled (switch off or no destination) — enabling them takes effect on the next pass");
+    }
     this.firstTimer = setTimeout(() => {
       this.firstTimer = undefined;
       void this.pass();
@@ -301,23 +386,113 @@ export class OpsNotifier implements ILifecycle {
       lastSentAt: this.lastSentAt,
       lastSendError: this.lastSendError,
       suppressedThisHour: this.suppressed,
+      channels: opsNotifyChannelStatuses(this.transport).map((row) =>
+        row.lastResult?.detail === undefined
+          ? row
+          : { ...row, lastResult: { ...row.lastResult, detail: clampDetail(row.lastResult.detail) } },
+      ),
+      deliveries: [...this.deliveries],
+      configPending: this.pendingConfig !== null,
     };
   }
 
   /**
-   * Operator-requested test page. Bypasses the rail and the backoff (someone is
-   * watching the result) and touches no state — a test must never mask or
-   * mimic a real transition.
+   * Operator-requested test page, to every destination or to the one named
+   * channel. Bypasses the rail and the backoff (someone is watching the
+   * result) and touches no paging state — a test must never mask or mimic a
+   * real transition. It is recorded in the delivery ring and in the channel's
+   * last result.
    */
-  public async sendTest(): Promise<OpsSendResult> {
-    if (!this.transport || !this.config.enabled) {
-      return { ok: false, detail: "ops notifications are not enabled" };
+  public async sendTest(channel?: OpsNotifyTestChannel): Promise<OpsNotifyTestResult> {
+    const transport = this.transport;
+    if (!transport || !this.config.enabled) {
+      return { ok: false, detail: "ops notifications are not enabled", refused: "disabled", channels: [] };
     }
-    const at = new Date(this.clock()).toISOString();
-    return this.transport.send({
+    const now = this.clock();
+    const message: OpsNotifyMessage = {
       kind: "test",
       title: `[NEST OPS] TEST from ${this.box} (${this.role})`,
-      body: `Test page requested from the ops dashboard at ${at}`,
+      body: `Test page requested from the ops dashboard at ${new Date(now).toISOString()}`,
+    };
+    const noSuchChannel = (name: string): OpsNotifyTestResult => ({
+      ok: false,
+      detail: `${name} is not a configured ops-notify channel`,
+      refused: "no-such-channel",
+      channels: [],
+    });
+
+    let channels: OpsNotifyTestChannelResult[];
+    if (transport instanceof FanoutTransport) {
+      const ids = transport
+        .channels()
+        .filter((c) => channel === undefined || c.format === channel)
+        .map((c) => c.channelId);
+      if (ids.length === 0) return noSuchChannel(channel ?? "any");
+      channels = (await transport.sendTo(message, ids)).map((o) => ({ channelId: o.channelId, format: o.format, ...o.result }));
+    } else {
+      if (channel !== undefined && transport.format !== channel) return noSuchChannel(channel);
+      const result = await transport.send(message);
+      const channelId = (transport as Partial<OpsNotifyChannelTransport>).channelId ?? transport.targetHost;
+      channels = [{ channelId, format: transport.format, ...result }];
+    }
+    const failures = channels.filter((c) => !c.ok);
+    const outcome: OpsSendResult =
+      failures.length === 0
+        ? { ok: true }
+        : { ok: false, detail: failures.map((c) => `${c.channelId}: ${describeSendFailure(c)}`).join("; ") };
+    this.recordDelivery(now, "test", outcome);
+    return { ...outcome, channels };
+  }
+
+  /**
+   * Queue `next` (an EFFECTIVE config — see opsNotifyConfig.ts) to replace the
+   * running one. It is swapped in on the pass queue, so never inside a pass:
+   * with a pass in flight it lands right after it. When the destination
+   * (transport format or targetHost) changes, the announced set is dropped
+   * and backoff reset, then the persisted state is re-read against the new
+   * destination — state announced elsewhere is discarded, so a still-burning
+   * critical re-confirms and pages the new destination within
+   * {@link OPS_NOTIFY_CONFIRM_PASSES} passes. The rail, the recent clears and
+   * the boot-grace origin survive any swap. The latest call wins.
+   */
+  public applyConfig(next: OpsNotifyConfig): Promise<void> {
+    this.pendingConfig = next;
+    return this.enqueue(() => this.swapPendingConfig());
+  }
+
+  /** Run `task` after everything already queued; a failed task never blocks the queue. */
+  private enqueue(task: () => Promise<void>): Promise<void> {
+    const run = this.queue.then(task, task);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async swapPendingConfig(): Promise<void> {
+    const next = this.pendingConfig;
+    if (!next) return;
+    this.pendingConfig = null;
+    const before = this.transport;
+    const transport = this.buildTransport(next);
+    const destinationChanged =
+      (before?.format ?? null) !== (transport?.format ?? null) ||
+      (before?.targetHost ?? null) !== (transport?.targetHost ?? null);
+    this.config = next;
+    this.transport = transport;
+    if (destinationChanged) {
+      this.active.clear();
+      this.backoffMs = 0;
+      this.nextAttemptAt = 0;
+      this.failureStreak = 0;
+      this.lastSendError = null;
+      if (this.started) await this.restoreState();
+    }
+    this.logger.info("Ops notifier reconfigured", {
+      enabled: this.available,
+      format: transport?.format ?? null,
+      host: transport?.targetHost ?? null,
+      destinationChanged,
+      remindHours: next.remindHours,
+      restored: destinationChanged ? this.active.size : undefined,
     });
   }
 
@@ -336,9 +511,33 @@ export class OpsNotifier implements ILifecycle {
     }
   }
 
-  /** One evaluation pass. Public so tests drive it directly with a fake clock. */
-  public async runOnce(now: number = this.clock()): Promise<void> {
-    if (!this.config.enabled || !this.transport) return;
+  /**
+   * One pass on the queue: re-read the stored config, swap in whatever is
+   * pending (the pass boundary), then evaluate. Public so tests drive it
+   * directly with a fake clock.
+   */
+  public runOnce(now: number = this.clock()): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.refreshConfig) {
+        try {
+          await this.refreshConfig();
+        } catch (err) {
+          // Hold the current stance: a flaky read must never flip the pager.
+          this.logger.debug("Ops notify config re-read failed", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      await this.swapPendingConfig();
+      await this.evaluate(now);
+    });
+  }
+
+  private async evaluate(now: number): Promise<void> {
+    // The heartbeat follows the switch and the env-only URL, not the
+    // destination: a heartbeat-only setup keeps its dead-man ping.
+    if (!this.config.enabled) return;
+    if (!this.transport && !this.config.heartbeatUrl) return;
 
     let snap: OpsNotifyCachedSnapshot | null;
     try {
@@ -367,15 +566,27 @@ export class OpsNotifier implements ILifecycle {
     this.emptyPasses = 0;
     if (this.firstSnapshotTs === null) this.firstSnapshotTs = snap.timestamp;
 
-    this.observe(snap.health.alerts, now, snap.timestamp);
-    const transitions = this.collectTransitions(now);
-
-    if (transitions.onset.length || transitions.reminder.length || transitions.clear.length) {
-      await this.deliver(transitions, snap.health, now);
+    if (this.transport) {
+      this.observe(snap.health.alerts, now, snap.timestamp);
+      const transitions = this.collectTransitions(now);
+      if (transitions.onset.length || transitions.reminder.length || transitions.clear.length) {
+        await this.deliver(transitions, snap.health, now);
+      }
     }
 
     this.maybeHeartbeat(now);
     this.sweep(now);
+  }
+
+  private recordDelivery(at: number, kind: OpsNotifyKind, result: OpsSendResult): void {
+    const record: OpsNotifyDeliveryRecord = {
+      at,
+      kind,
+      ok: result.ok,
+      ...(result.status !== undefined ? { status: result.status } : {}),
+      ...(result.detail !== undefined ? { detail: clampDetail(result.detail) } : {}),
+    };
+    this.deliveries = [record, ...this.deliveries].slice(0, OPS_NOTIFY_DELIVERY_RING);
   }
 
   /**
@@ -492,6 +703,7 @@ export class OpsNotifier implements ILifecycle {
 
     const message = this.buildMessage(toSend, health, now);
     const result = await this.transport.send(message);
+    this.recordDelivery(now, message.kind, result);
     if (!result.ok) {
       this.lastSendError = result.detail ?? (result.status ? `http ${result.status}` : "send failed");
       this.backoffMs = Math.min(
@@ -707,6 +919,10 @@ export class OpsNotifier implements ILifecycle {
 
 function truncateLine(text: string, cap: number): string {
   return text.length <= cap ? text : `${text.slice(0, cap - 1)}…`;
+}
+
+function clampDetail(detail: string): string {
+  return clampUtf16(detail, STATUS_DETAIL_MAX_CHARS);
 }
 
 /** "2026-09-30 21:04 UTC" — minute precision is plenty for a page. */
