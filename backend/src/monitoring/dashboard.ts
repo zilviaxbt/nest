@@ -473,6 +473,50 @@ export const DASHBOARD_HTML = `<!doctype html>
   .ops-msg { color: var(--muted); font-size: 12px; margin-top: 10px; word-break: break-word; }
   .ops-msg.good { color: var(--good2); }
   .ops-msg.bad { color: var(--bad); }
+  .pill.cyan { border-color: rgba(34,211,238,.3); color: var(--cyan); }
+  .pill.cyan .dot { background: var(--cyan); }
+  .pill.dim { color: var(--dim); }
+  .pill.dim .dot { background: var(--dim); }
+  .chain-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .chain-strip > .hint { grid-column: 1 / -1; color: var(--dim); font-size: 12px; }
+  .chain-card .state-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+  .chain-card .state-line .pill { flex-shrink: 0; }
+  .chain-card .sentence { flex: 1 1 180px; min-width: 0; font-size: 13px; color: var(--text); }
+  .chain-card .nums { margin-top: 6px; font: 500 11px/1.5 var(--mono); color: var(--dim); overflow-wrap: anywhere; }
+  .chain-card .gate { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .chain-row + .chain-row { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .chain-row .row-lbl {
+    margin-bottom: 6px; font: 600 10px var(--mono); color: var(--muted);
+    text-transform: uppercase; letter-spacing: .08em;
+  }
+  .timeline { position: relative; height: 64px; margin-top: 4px; }
+  .timeline .tl-bar {
+    position: absolute; left: 0; right: 0; top: 22px; height: 20px; overflow: hidden;
+    border-radius: 4px; background: var(--surface3); border: 1px solid var(--border);
+  }
+  .timeline .tl-band { position: absolute; top: 0; bottom: 0; }
+  .timeline .tl-band.good { background: var(--good); opacity: .35; }
+  .timeline .tl-band.warn { background: var(--warn); opacity: .3; }
+  .timeline .tl-band-lbl {
+    position: absolute; top: 22px; height: 20px; line-height: 20px; text-align: center;
+    font: 500 10px var(--mono); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .timeline .tl-mark { position: absolute; top: 18px; height: 28px; width: 2px; margin-left: -1px; }
+  .timeline .tl-lead { position: absolute; width: 1px; height: 6px; background: var(--border2); }
+  .timeline .tl-lead.above { top: 14px; }
+  .timeline .tl-lead.below { top: 44px; }
+  .timeline .tl-lbl { position: absolute; font: 500 10px/14px var(--mono); white-space: nowrap; transform: translateX(-50%); }
+  .timeline .tl-lbl.above { top: 0; }
+  .timeline .tl-lbl.below { top: 50px; }
+  .timeline .tl-lbl.start { transform: none; }
+  .timeline .tl-lbl.end { transform: translateX(-100%); }
+  .timeline .tl-empty { padding-top: 22px; color: var(--dim); font-size: 12px; }
+  .tl-foot { margin-top: 6px; font: 500 11px var(--mono); color: var(--dim); }
+  .chain-windows { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+  .chain-window {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; padding: 10px 14px;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font-size: 12px; color: var(--muted);
+  }
 </style>
 </head>
 <body>
@@ -484,6 +528,8 @@ export const DASHBOARD_HTML = `<!doctype html>
     </div>
     <nav class="nav">
       <a href="#fleet" class="active"><span class="icon">◉</span> Fleet</a>
+      <!-- Owner-ruling default: the nav glyph (the design names only the label). -->
+      <a href="#chain"><span class="icon">▥</span> Chain &amp; catch-up</a>
       <a href="#rpcUsage"><span class="icon">◈</span> RPC budget</a>
       <!-- Owner-ruling default (O1, 2026-09-30): group "Alerting", link "Ops pages". -->
       <div class="nav-group">Alerting</div>
@@ -552,6 +598,21 @@ export const DASHBOARD_HTML = `<!doctype html>
           </div>
         </div>
         <div class="grid g5" style="margin-top:16px" id="kpiRow"></div>
+      </section>
+
+      <section id="chain">
+        <div class="section-head">
+          <h2>Chain &amp; catch-up</h2>
+          <span class="hint" id="chainHint">node · pipelines · history owed · sources</span>
+        </div>
+        <div class="chain-strip" id="chainStrip"></div>
+        <div class="card wide" style="margin-top:16px" id="chainTimelineCard">
+          <div class="lbl">Block axis <span id="chainTimelineSpan" style="color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0"></span></div>
+          <div class="timeline" id="chainTimeline"></div>
+          <div class="tl-foot" id="chainTimelineFoot"></div>
+        </div>
+        <div class="grid g3" style="margin-top:16px" id="chainKpis"></div>
+        <div class="chain-windows" id="chainWindows" style="display:none"></div>
       </section>
 
       <section id="rpcUsage">
@@ -791,7 +852,7 @@ export const DASHBOARD_HTML = `<!doctype html>
 (function () {
   var MAX = 720;
   var hist = {
-    cpu: [], rss: [], rpc: [], api: [], swaps: [], blocks: [],
+    cpu: [], rss: [], rpc: [], api: [], swaps: [], liveBlocks: [], replayBlocks: [],
     loop: [], db: [],
     swapAttempts: [], swapFailures: [], swapRateLimited: [],
     uniswapRps: [], uniswapPeakRps: [],
@@ -811,6 +872,8 @@ export const DASHBOARD_HTML = `<!doctype html>
   function push(key, v) {
     var a = hist[key]; a.push(v); if (a.length > MAX) a.shift();
   }
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+  function numOrNull(v) { return isNum(v) ? v : null; }
   function fmtBytes(n) {
     if (n == null || !isFinite(n)) return "—";
     var u = ["B","KB","MB","GB","TB"], i = 0;
@@ -1027,7 +1090,9 @@ export const DASHBOARD_HTML = `<!doctype html>
     var plotH = h - pad.t - pad.b;
 
     var all = [];
-    series.forEach(function (s) { all = all.concat(s.data); });
+    series.forEach(function (s) {
+      s.data.forEach(function (v) { if (isNum(v)) all.push(v); });
+    });
     if (all.length < 2) {
       ctx.fillStyle = "#4a5870";
       ctx.font = "12px Inter,sans-serif";
@@ -1052,31 +1117,51 @@ export const DASHBOARD_HTML = `<!doctype html>
 
     series.forEach(function (s) {
       if (s.data.length < 2) return;
+      var last = s.data.length - 1;
       var grad = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
       grad.addColorStop(0, s.color + "44");
       grad.addColorStop(1, s.color + "00");
-      ctx.beginPath();
-      for (var i = 0; i < s.data.length; i++) {
-        var x = pad.l + (i / (s.data.length - 1)) * plotW;
-        var y = pad.t + plotH - ((s.data[i] - min) / (max - min)) * plotH;
-        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-      }
-      ctx.lineTo(pad.l + plotW, pad.t + plotH);
-      ctx.lineTo(pad.l, pad.t + plotH);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.beginPath();
-      for (var j = 0; j < s.data.length; j++) {
-        var x2 = pad.l + (j / (s.data.length - 1)) * plotW;
-        var y2 = pad.t + plotH - ((s.data[j] - min) / (max - min)) * plotH;
-        j === 0 ? ctx.moveTo(x2, y2) : ctx.lineTo(x2, y2);
-      }
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = 2;
-      ctx.lineJoin = "round";
-      ctx.stroke();
+      // A null sample (a history row older than its column) breaks the line;
+      // drawing it as 0 would invent a drop to zero.
+      finiteRuns(s.data).forEach(function (run) {
+        if (run.length < 2) return;
+        var k, x, y;
+        ctx.beginPath();
+        for (k = 0; k < run.length; k++) {
+          x = pad.l + (run[k] / last) * plotW;
+          y = pad.t + plotH - ((s.data[run[k]] - min) / (max - min)) * plotH;
+          k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        }
+        ctx.lineTo(pad.l + (run[run.length - 1] / last) * plotW, pad.t + plotH);
+        ctx.lineTo(pad.l + (run[0] / last) * plotW, pad.t + plotH);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.beginPath();
+        for (k = 0; k < run.length; k++) {
+          x = pad.l + (run[k] / last) * plotW;
+          y = pad.t + plotH - ((s.data[run[k]] - min) / (max - min)) * plotH;
+          k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+      });
     });
+  }
+
+  function finiteRuns(data) {
+    var runs = [], run = null;
+    for (var i = 0; i < data.length; i++) {
+      if (isNum(data[i])) {
+        if (!run) { run = []; runs.push(run); }
+        run.push(i);
+      } else {
+        run = null;
+      }
+    }
+    return runs;
   }
 
   function scoreRing(score, status) {
@@ -1137,6 +1222,349 @@ export const DASHBOARD_HTML = `<!doctype html>
       '<div class="sub">Robinhood Chain analytics indexer · chain ' + (ix.chainId || "?") +
       (m.market.nativeUsd ? " · ETH " + fmtUsd(m.market.nativeUsd) : "") + '</div>' +
       '<div class="pills">' + pills.join("") + '</div></div>';
+  }
+
+  // --- Chain & catch-up panel -------------------------------------------------
+  // Every state, sentence and number is the server's (chainState.ts); the page
+  // only lays them out. State to pill class follows the design's colour table:
+  // the server's "info" tone (waiting on node, draining) is cyan here.
+  var CHAIN_CLS = {
+    node: { 'following': 'good', 'catching-up': 'warn', 'frozen': 'bad', 'unreachable': 'bad' },
+    pipe: { 'live': 'good', 'waiting-on-node': 'cyan', 'catching-up': 'warn', 'parked-above-node': 'warn', 'stalled': 'bad' },
+    ledger: { 'clear': 'good', 'draining': 'cyan', 'held': 'warn', 'idle': 'bad' },
+    source: { 'primary': 'good', 'fallback': 'warn', 'reset-by-restart': 'warn' }
+  };
+  var LEDGER_WORDS = {
+    'clear': 'clear', 'draining': 'draining', 'held': 'held', 'blocked-by-node': 'blocked by node',
+    'idle': 'idle', 'unknown': 'unknown'
+  };
+  var SOURCE_WORDS = { 'primary': 'primary', 'fallback': 'FALLBACK', 'reset-by-restart': 'RESET BY RESTART', 'stale': 'stale' };
+  var GATE_WORDS = { 'pass': 'pass', 'hold': 'hold', 'stood-down': 'stood down' };
+  // Mirrors of chainState.ts thresholds; pageScripts.test.ts pins each to its source.
+  var TL_MIN_SPAN = 100000;
+  var CHAIN_STALE_SEC = 300;
+  var CHAIN_CATCHUP_BLOCKS = 1000;
+  var TL_MERGE_PCT = 1.5;
+
+  function hasKey(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function chainCls(kind, state) {
+    var t = CHAIN_CLS[kind];
+    return t && typeof state === 'string' && hasKey(t, state) ? t[state] : 'dim';
+  }
+  function wordOf(table, state) {
+    if (typeof state !== 'string' || !state) return 'unknown';
+    return hasKey(table, state) ? table[state] : state;
+  }
+  function toneVar(cls) {
+    return cls === 'good' || cls === 'warn' || cls === 'bad' || cls === 'cyan' ? 'var(--' + cls + ')' : 'var(--dim)';
+  }
+  function fmtBlk(n) { return isNum(n) ? Math.round(n).toLocaleString('en-US') : '—'; }
+  function fmtSignedBlk(n) {
+    if (!isNum(n)) return '—';
+    var r = Math.round(n);
+    return r > 0 ? '+' + fmtBlk(r) : r < 0 ? '-' + fmtBlk(-r) : '0';
+  }
+  function fmtRate(n) { return n >= 1 ? String(Math.round(n)) : n.toFixed(1); }
+  function fmtUtcStamp(ms) {
+    if (!isNum(ms)) return '—';
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return '—';
+    return d.toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+  }
+  /** HH:MMZ within a day of nowMs, the full stamp otherwise (the server sentences do the same). */
+  function fmtUtcWhen(ms, nowMs) {
+    var s = fmtUtcStamp(ms);
+    return s !== '—' && Math.abs(nowMs - ms) < 86400000 ? s.slice(11) : s;
+  }
+  function pctCss(p) { return p.toFixed(2) + '%'; }
+
+  function chainLine(cls, word, sentence) {
+    return '<div class="state-line">' + pill(cls, esc(word)) +
+      '<span class="sentence">' + esc(sentence) + '</span></div>';
+  }
+  function chainNums(text) { return text ? '<div class="nums">' + esc(text) + '</div>' : ''; }
+  function chainRow(label, body) {
+    return '<div class="chain-row">' + (label ? '<div class="row-lbl">' + esc(label) + '</div>' : '') + body + '</div>';
+  }
+  function chainCard(label, body) {
+    return '<div class="card chain-card"><div class="lbl">' + esc(label) + '</div>' + body + '</div>';
+  }
+
+  function pipeNums(p) {
+    var parts = [];
+    if (isNum(p.watermark)) parts.push('wm ' + fmtBlk(p.watermark));
+    if (isNum(p.vsNode)) parts.push('vs node ' + fmtSignedBlk(p.vsNode));
+    if (isNum(p.vsTip)) parts.push('vs tip ' + fmtSignedBlk(p.vsTip));
+    if (isNum(p.committedBlocksPerMin)) parts.push(fmtRate(p.committedBlocksPerMin) + ' blk/min');
+    if (isNum(p.lastCommitAt) && p.lastCommitAt > 0) parts.push('last commit ' + fmtAgo(p.lastCommitAt));
+    return parts.join(' · ');
+  }
+  function pipeRow(label, p, missing) {
+    if (!p) return chainRow(label, chainLine('dim', 'n/a', missing));
+    return chainRow(label,
+      chainLine(chainCls('pipe', p.state), wordOf(PIPE_WORDS, p.state), p.sentence) + chainNums(pipeNums(p)));
+  }
+  function ledgerRow(label, g, missing) {
+    if (!g) return chainRow(label, chainLine('dim', 'n/a', missing));
+    return chainRow(label,
+      chainLine(chainCls('ledger', g.state), wordOf(LEDGER_WORDS, g.state), g.sentence) + chainNums(g.numbers));
+  }
+  function gateLine(replay) {
+    var g = replay && replay.gate;
+    // Owner-ruling default copy.
+    if (!g) return '<div class="nums gate">gate: the replayer does not report to this process</div>';
+    var dex = 'DEX live ' + wordOf(GATE_WORDS, g.dex) +
+      ' (lag ' + fmtBlk(g.dexLag) + '/' + fmtBlk(g.dexYield) + '/' + fmtBlk(g.dexResume) + ')';
+    var ex = g.explorer == null ? 'explorer gate not wired'
+      : 'explorer ' + wordOf(GATE_WORDS, g.explorer) +
+        ' (lag ' + fmtBlk(g.explorerLag) + '/' + fmtBlk(g.explorerYield) + '/' + fmtBlk(g.explorerResume) + ')';
+    return '<div class="nums gate">' + esc('gate: ' + dex + ' · ' + ex) + '</div>';
+  }
+  function sourceRows(src, nowMs) {
+    var roles = src && Array.isArray(src.roles) ? src.roles : [];
+    if (!roles.length) {
+      // Owner-ruling default copy.
+      return chainRow('', chainLine('dim', 'none', 'No breaker records: no fallback endpoint is configured, or no role has reported.'));
+    }
+    return roles.map(function (r) {
+      if (!r) return '';
+      var nums = [];
+      if (isNum(r.since)) nums.push('since ' + fmtUtcWhen(r.since, nowMs));
+      if (isNum(r.headLagBlocks)) nums.push('primary lagging ' + fmtBlk(r.headLagBlocks));
+      if (isNum(r.probedAt)) nums.push('probed ' + fmtAgo(r.probedAt));
+      return chainRow('',
+        chainLine(chainCls('source', r.state), wordOf(SOURCE_WORDS, r.state), r.text) + chainNums(nums.join(' · ')));
+    }).join('');
+  }
+
+  /** Client mirror of chainState.ts timelineDomain, plus whether the minimum span kicked in. */
+  function tlDomain(tip, marks) {
+    var vals = [];
+    if (tip !== null) vals.push(tip);
+    marks.forEach(function (k) { vals.push(k.block); });
+    if (!vals.length) return null;
+    var rawLo = Math.min.apply(null, vals);
+    var rawHi = Math.max.apply(null, vals);
+    var padBlocks = (rawHi - rawLo) * 0.01;
+    var lo = rawLo - padBlocks;
+    var hi = rawHi + padBlocks;
+    var compact = false;
+    if (hi - lo < TL_MIN_SPAN) {
+      var anchor = tip !== null ? tip : rawHi;
+      var half = Math.max(TL_MIN_SPAN / 2, anchor - rawLo, rawHi - anchor);
+      lo = anchor - half;
+      hi = anchor + half;
+      compact = true;
+    }
+    return { lo: Math.max(0, Math.floor(lo)), hi: Math.ceil(hi), compact: compact };
+  }
+  function tlPct(block, dom) {
+    return Math.max(0, Math.min(100, ((block - dom.lo) / (dom.hi - dom.lo)) * 100));
+  }
+  function tlBand(cls, from, to) {
+    return '<div class="tl-band ' + cls + '" style="left:' + pctCss(from) + ';width:' + pctCss(Math.max(0, to - from)) + '"></div>';
+  }
+  /** One label per run of marks closer than TL_MERGE_PCT of the width, with a 1px leader. */
+  function tlLabels(marks, side) {
+    var list = marks.filter(function (k) { return k.side === side; });
+    list.sort(function (a, b) { return a.pct - b.pct; });
+    var groups = [];
+    var g = null;
+    list.forEach(function (k) {
+      if (g && k.pct - g.last <= TL_MERGE_PCT) {
+        g.items.push(k);
+        g.last = k.pct;
+      } else {
+        g = { items: [k], first: k.pct, last: k.pct };
+        groups.push(g);
+      }
+    });
+    return groups.map(function (gr) {
+      var at = (gr.first + gr.last) / 2;
+      var edge = at < 10 ? ' start' : at > 90 ? ' end' : '';
+      var text = gr.items.map(function (k) { return k.label + ' ' + fmtNum(k.block); }).join(' · ');
+      return '<div class="tl-lead ' + side + '" style="left:' + pctCss(at) + '"></div>' +
+        '<div class="tl-lbl ' + side + edge + '" style="left:' + pctCss(at) + ';color:' + gr.items[0].color + '">' +
+        esc(text) + '</div>';
+    }).join('');
+  }
+
+  function renderChainTimeline(c) {
+    var box = $('chainTimeline');
+    var span = $('chainTimelineSpan');
+    var foot = $('chainTimelineFoot');
+    var n = c.node;
+    var pipes = c.pipelines || {};
+    var gd = c.gaps && c.gaps.dex ? c.gaps.dex : null;
+    var H = numOrNull(n.executedHead);
+    var T = numOrNull(n.consensusTip);
+    var owed = gd && isNum(gd.pendingBlocks) && gd.pendingBlocks > 0 ? numOrNull(gd.oldestPendingFrom) : null;
+    var marks = [];
+    function mark(label, block, color, side) {
+      if (isNum(block)) marks.push({ label: label, block: block, color: color, side: side, pct: 0 });
+    }
+    mark('tip', T, 'var(--accent)', 'above');
+    mark('node', H, toneVar(chainCls('node', n.state)), 'above');
+    if (pipes.dex) mark('DEX', pipes.dex.watermark, toneVar(chainCls('pipe', pipes.dex.state)), 'below');
+    if (pipes.explorer) mark('EXP', pipes.explorer.watermark, toneVar(chainCls('pipe', pipes.explorer.state)), 'below');
+    mark('oldest owed', owed, 'var(--dim)', 'below');
+
+    var notes = [];
+    if (gd && isNum(gd.parkedRanges) && gd.parkedRanges > 0) {
+      // Owner-ruling default copy: the ledger aggregate carries no bounds for
+      // parked ranges, so they are named beside the axis rather than drawn on it.
+      notes.push('◂ ' + fmtBlk(gd.parkedRanges) + ' parked · ' + fmtNum(gd.parkedBlocks) + ' blocks (off scale)');
+    }
+    var dom = tlDomain(T, marks);
+    if (!dom) {
+      box.innerHTML = '<div class="tl-empty">No block references in this snapshot.</div>';
+      span.textContent = '';
+      foot.textContent = notes.join(' · ');
+      return;
+    }
+    marks.forEach(function (k) { k.pct = tlPct(k.block, dom); });
+    var nodePct = H !== null ? tlPct(H, dom) : null;
+    var tipPct = T !== null ? tlPct(T, dom) : null;
+    var caughtUp = dom.compact && T !== null && n.state === 'following';
+    var bands = '';
+    var bandLbl = '';
+    if (caughtUp) {
+      bands = tlBand('good', 0, 100);
+    } else {
+      if (nodePct !== null) bands += tlBand('good', 0, nodePct);
+      if (nodePct !== null && tipPct !== null && tipPct > nodePct) {
+        bands += tlBand('warn', nodePct, tipPct);
+        if (gd && isNum(gd.blockedBlocks) && gd.blockedBlocks > 0) {
+          var owedAbove = fmtNum(gd.blockedBlocks) + ' owed above node';
+          if (tipPct - nodePct >= 18) {
+            bandLbl = '<div class="tl-band-lbl" style="left:' + pctCss(nodePct) + ';width:' + pctCss(tipPct - nodePct) + '">' +
+              esc(owedAbove) + '</div>';
+          } else {
+            notes.push(owedAbove);
+          }
+        }
+      }
+    }
+    // Owner-ruling default copy.
+    if (T === null) notes.push('tip unknown in this snapshot');
+
+    var html = '<div class="tl-bar">' + bands + '</div>' + bandLbl;
+    marks.forEach(function (k) {
+      html += '<div class="tl-mark" style="left:' + pctCss(k.pct) + ';background:' + k.color + '"></div>';
+    });
+    box.innerHTML = html + tlLabels(marks, 'above') + tlLabels(marks, 'below');
+
+    var header;
+    if (caughtUp) {
+      var spread = 0;
+      marks.forEach(function (k) { spread = Math.max(spread, Math.abs(k.block - T)); });
+      header = 'all marks within ' + fmtBlk(spread) + ' blocks of the tip';
+    } else if (owed !== null && T !== null && T > owed) {
+      header = 'oldest owed ' + fmtNum(owed) + ' → tip ' + fmtNum(T) + ' · ' + fmtNum(T - owed) + ' blocks' +
+        (H !== null ? ' · node at ' + Math.round(Math.max(0, Math.min(1, (H - owed) / (T - owed))) * 100) + '%' : '');
+    } else {
+      header = fmtNum(dom.lo) + ' → ' + fmtNum(dom.hi);
+    }
+    span.textContent = '· ' + header;
+    foot.textContent = notes.join(' · ');
+  }
+
+  function chainKpi(lbl, val, foot, cls) {
+    var color = cls === 'bad' ? 'color:var(--bad)' : cls === 'warn' ? 'color:var(--warn)' : '';
+    return '<div class="card"><div class="lbl">' + lbl + '</div>' +
+      '<div class="val sm"' + (color ? ' style="' + color + '"' : '') + '>' + val + '</div>' +
+      '<div class="foot">' + foot + '</div></div>';
+  }
+  function watermarkKpi(lbl, p, missing) {
+    if (!p) return chainKpi(lbl, '—', missing, '');
+    return chainKpi(lbl, fmtBlk(p.watermark), 'vs node ' + fmtSignedBlk(p.vsNode) + ' · vs tip ' + fmtSignedBlk(p.vsTip), '');
+  }
+  function renderChainKpis(c, nowMs) {
+    var n = c.node;
+    var pipes = c.pipelines || {};
+    var exec = n.execBlocksPerSec;
+    var rate = n.chainBlocksPerSec;
+    var age = n.headAgeSec;
+    var behind = n.behindTip;
+    var eta = n.etaToTipSec;
+    var headFoot = (isNum(exec) ? '+' + exec.toFixed(1) + ' blk/s' : 'rate not measured yet') +
+      (isNum(age) ? ' · newest block ' + fmtDur(age) + ' old' : '');
+    var tipFoot;
+    if (n.tipKnown === true) tipFoot = isNum(rate) ? 'chain +' + rate.toFixed(1) + ' blk/s' : 'from eth_syncing';
+    else if (n.syncing === false && isNum(n.consensusTip)) tipFoot = 'eth_syncing: false — tip = head';
+    else tipFoot = 'tip unknown';
+    var behindFoot;
+    if (!isNum(behind)) behindFoot = 'tip unknown';
+    else if (behind <= 0) behindFoot = 'at the tip';
+    else if (isNum(eta) && eta > 0) behindFoot = 'ETA ' + fmtDur(eta) + ' → ' + fmtUtcStamp(nowMs + eta * 1000);
+    else if (isNum(exec)) behindFoot = 'not closing on the tip';
+    else behindFoot = 'execution rate not measured yet';
+    $('chainKpis').innerHTML =
+      chainKpi('Node executed head', fmtBlk(n.executedHead), headFoot, '') +
+      chainKpi('Consensus tip', fmtBlk(n.consensusTip), tipFoot, '') +
+      chainKpi('Node behind tip', fmtBlk(behind), behindFoot, isNum(behind) && behind > CHAIN_CATCHUP_BLOCKS ? 'warn' : '') +
+      watermarkKpi('DEX watermark', pipes.dex, 'DEX pipeline not in this snapshot') +
+      watermarkKpi('Explorer watermark', pipes.explorer, 'explorer not enabled in this process') +
+      chainKpi('Head age', isNum(age) ? fmtDur(age) : '—', 'stale past 5m', isNum(age) && age > CHAIN_STALE_SEC ? 'bad' : '');
+  }
+
+  /** Shown only while a known window is active: it explains shapes that would otherwise look like an outage. */
+  function renderChainWindows(c) {
+    var box = $('chainWindows');
+    var active = Array.isArray(c.windows) ? c.windows.filter(function (w) { return !!w && w.active === true; }) : [];
+    if (!active.length) {
+      box.innerHTML = '';
+      box.style.display = 'none';
+      return;
+    }
+    box.style.display = '';
+    // Owner-ruling default copy for the pill word.
+    box.innerHTML = active.map(function (w) {
+      return '<div class="chain-window">' + pill('cyan', 'known window') +
+        '<span>Inside the ' + esc(w.id) + ' window ' + esc(w.fromUtc) + '–' + esc(w.toUtc) + 'Z — ' + esc(w.note) + '</span></div>';
+    }).join('');
+  }
+
+  function drawChainPanel(m, c) {
+    var nowMs = isNum(m.timestamp) ? m.timestamp : Date.now();
+    var n = c.node;
+    var pipes = c.pipelines || {};
+    var gaps = c.gaps || {};
+    $('chainTimelineCard').style.display = '';
+    // Owner-ruling default copy for the n/a rows.
+    $('chainStrip').innerHTML =
+      chainCard('Node', chainLine(chainCls('node', n.state), wordOf(NODE_WORDS, n.state), n.sentence) + chainNums(n.numbers)) +
+      chainCard('Pipelines',
+        pipeRow('DEX tail', pipes.dex, 'DEX pipeline not in this snapshot.') +
+        pipeRow('Explorer tail', pipes.explorer, 'Explorer ingestion is not enabled in this process.')) +
+      chainCard('History owed',
+        ledgerRow('DEX ledger', gaps.dex, 'DEX gap ledger not in this snapshot.') +
+        ledgerRow('Explorer ledger', gaps.explorer, 'Explorer gap ledger is not read by this process.') +
+        gateLine(gaps.replay)) +
+      chainCard('Sources', sourceRows(c.sources, nowMs));
+    renderChainTimeline(c);
+    renderChainKpis(c, nowMs);
+    renderChainWindows(c);
+  }
+
+  function renderChain(m) {
+    var c = m.chain;
+    if (!c || !c.node) {
+      $('chainStrip').innerHTML = '<div class="hint">Chain state not in this snapshot (older build)</div>';
+      $('chainTimelineCard').style.display = 'none';
+      $('chainKpis').innerHTML = '';
+      $('chainWindows').innerHTML = '';
+      $('chainWindows').style.display = 'none';
+      return;
+    }
+    // A malformed block from a mid-deploy build must not blank every panel
+    // after this one: render() is one call chain and tick() catches once.
+    try {
+      drawChainPanel(m, c);
+    } catch (e) {
+      $('chainStrip').innerHTML = '<div class="hint">Chain panel failed to render: ' +
+        esc(e && e.message ? e.message : String(e)) + '</div>';
+    }
   }
 
   function renderFleet(m) {
@@ -1419,7 +1847,8 @@ export const DASHBOARD_HTML = `<!doctype html>
     push("rpc", m.rpc.callsPerMin);
     push("api", m.api.requestsPerMin);
     push("swaps", m.ingestion.swapsPerMin);
-    push("blocks", m.ingestion.blocksPerMin);
+    push('liveBlocks', numOrNull(m.ingestion.liveBlocksPerMin));
+    push('replayBlocks', numOrNull(m.ingestion.replayBlocksPerMin));
     push("loop", m.process.eventLoopDelayMs.p99);
     push("db", m.storage.databaseBytes / 1048576);
     if (m.swapOps) {
@@ -1454,14 +1883,17 @@ export const DASHBOARD_HTML = `<!doctype html>
       }
     }
 
+    // Live tail and gap replay are separate series so replay can never pass for the tail.
     drawChart($("chartThroughput"), [
       { data: hist.swaps, color: "#10b981", label: "Swaps/min" },
-      { data: hist.blocks, color: "#f59e0b", label: "Blocks/min" },
+      { data: hist.liveBlocks, color: "#f59e0b", label: "Live blocks/min" },
+      { data: hist.replayBlocks, color: "#22d3ee", label: "Replay blocks/min" },
       { data: hist.rpc, color: "#6366f1", label: "RPC/min" }
     ]);
     $("legendThroughput").innerHTML =
       '<span style="color:#10b981">Swaps/min</span>' +
-      '<span style="color:#f59e0b">Blocks/min</span>' +
+      '<span style="color:#f59e0b">Live blocks/min</span>' +
+      '<span style="color:#22d3ee">Replay blocks/min</span>' +
       '<span style="color:#6366f1">RPC/min</span>';
 
     var rssMb = m.process.memory.rssBytes / 1048576;
@@ -1998,6 +2430,32 @@ export const DASHBOARD_HTML = `<!doctype html>
     });
   }
 
+  /**
+   * blocksBehind is the clamped vsSource: it reads 0 for a tail parked above
+   * the node or waiting on it, so outside catching-up / stalled the card shows
+   * the signed distance to the node (or the state word) instead.
+   */
+  function explorerBehindKpi(ex, exPipe, cls) {
+    if (!ex.coreIndexerEnabled) {
+      return { lbl: 'Blocks behind', val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : '—', foot: 'engine off', cls: '' };
+    }
+    var behindState = !exPipe || exPipe.state === 'catching-up' || exPipe.state === 'stalled';
+    if (behindState) {
+      return {
+        lbl: 'Blocks behind', val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : '—',
+        foot: 'behind its source · ' + esc(pipeWord(exPipe)), cls: cls
+      };
+    }
+    if (isNum(exPipe.vsNode)) {
+      return {
+        lbl: 'Vs node head', val: fmtSignedNum(exPipe.vsNode),
+        foot: esc(pipeWord(exPipe)) + (exPipe.vsNode < 0 ? ' · watermark ahead of the node' : ' · at its source'),
+        cls: cls
+      };
+    }
+    return { lbl: 'Blocks behind', val: esc(pipeWord(exPipe)), foot: 'vs node unknown', cls: cls };
+  }
+
   function renderExplorer(m) {
     var ex = m.explorer;
     var body = $("explorerBody");
@@ -2039,11 +2497,7 @@ export const DASHBOARD_HTML = `<!doctype html>
         foot: exPipe ? 'vs node ' + fmtSignedNum(exPipe.vsNode) + ' · vs tip ' + fmtSignedNum(exPipe.vsTip)
           : "chain head " + (ex.chainHead != null ? fmtNum(ex.chainHead) : "—")
       },
-      {
-        lbl: "Blocks behind", val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : "—",
-        foot: !ex.coreIndexerEnabled ? "engine off" : 'behind its source · ' + esc(pipeWord(exPipe)),
-        cls: !ex.coreIndexerEnabled ? "" : exBehindCls
-      },
+      explorerBehindKpi(ex, exPipe, exBehindCls),
       {
         // Prefer the OUTCOME rate (blocks actually committed) over the
         // watermark-derived rate — the 2026-08-12 jump-loop kept the watermark
@@ -2526,6 +2980,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       m.system.cpuModel + " · " + m.system.cpuCount + " CPU · Node " + m.process.nodeVersion;
     renderAlerts(m);
     renderHero(m);
+    renderChain(m);
     renderFleet(m);
     renderKpis(m);
     renderRpcBudget(m);
@@ -3263,7 +3718,7 @@ export const DASHBOARD_HTML = `<!doctype html>
   // Sidebar active state on scroll
   var navLinks = document.querySelectorAll(".nav a");
   window.addEventListener("scroll", function () {
-    var sections = ["fleet","rpcUsage","opsNotify","explorer","workers","pipeline","swaps","traffic","treasury","data","infra","peaks","capacity"];
+    var sections = ["fleet","chain","rpcUsage","opsNotify","explorer","workers","pipeline","swaps","traffic","treasury","data","infra","peaks","capacity"];
     var current = sections[0];
     sections.forEach(function (id) {
       var sec = document.getElementById(id);
@@ -3281,7 +3736,8 @@ export const DASHBOARD_HTML = `<!doctype html>
       push("rpc", p.rpcPerMin);
       push("api", p.apiPerMin);
       push("swaps", p.swapsPerMin);
-      push("blocks", p.blocksPerMin);
+      push('liveBlocks', numOrNull(p.liveBlocksPerMin));
+      push('replayBlocks', numOrNull(p.replayBlocksPerMin));
       push("loop", p.loopP99Ms);
       push("db", p.dbMb);
       push("swapAttempts", p.swapAttemptsPerMin != null ? p.swapAttemptsPerMin : 0);

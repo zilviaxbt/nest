@@ -149,7 +149,31 @@ scrubs again.
   explorer hint `Live tail <word>`; the live-tail waterline is never 100 %
   unless live, and a parked tail is drawn full in warn as "Parked above node
   head"; the relationship line adds the watermark's signed distance to the
-  node. The full "Chain & catch-up" panel is PR-2.
+  node, and while the explorer tail is not catching up or stalled its KPI
+  shows the signed distance to the node ("Vs node head") instead of the
+  clamp's 0. The throughput chart draws live and replay blocks/min as two
+  series (history rows from before those columns break the line rather than
+  draw a zero).
+- **Dashboard `#chain` panel** ("Chain & catch-up", after Fleet) — four state
+  cards (Node; Pipelines: DEX tail / Explorer tail; History owed: both ledgers
+  plus the replay gate line `lag/yield/resume`; Sources: one row per role),
+  each a pill, the server's sentence and a mono numbers line. Pill colours:
+  following / live / clear / primary good; re-executing, catching up, parked,
+  held, fallback, reset-by-restart warn; frozen, unreachable, stalled, idle
+  bad; waiting on node and draining cyan; unknown, off, blocked by node and
+  stale dim. Below them a block axis (positioned DIVs, no canvas): the domain
+  mirrors `timelineDomain` (oldest owed and every mark, 1% padding, 100,000
+  minimum span centred on the tip), an executed band up to H and a
+  still-to-execute band H → T labelled with the blocks owed above the node,
+  marks for tip / node / DEX / EXP / oldest owed with marks closer than 1.5%
+  sharing a label, and parked gap ranges named beside the axis (the ledger
+  aggregate carries no bounds for them). A caught-up fleet is one full-width
+  executed bar captioned "all marks within N blocks of the tip". Then six KPI
+  cards (node executed head, consensus tip, node behind tip with ETA, both
+  watermarks, head age) and, only while one is active, the known-window
+  strip. A snapshot without `chain.node` shows "Chain state not in this
+  snapshot (older build)"; a malformed block is reported inside the panel and
+  never blanks the rest of the page.
 - **Warroom** — `chain` block in `/warroom.json` (whitelisted, scrubbed);
   the indexer and explorer cards say the pipeline word instead of "nominal"
   (live / waiting on node → ok, catching up → lag band, parked → warn,
