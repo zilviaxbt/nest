@@ -675,25 +675,35 @@ class PgSwapRepository {
     );
     return rows.map(toSwap);
   }
-  async idsInBlockRange(
-    fromBlock: number,
-    toBlock: number,
-    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
-  ): Promise<string[]> {
-    if (filter) {
-      if (filter.pairs.length === 0) return [];
-      const { rows } = await this.exec.query<{ id: string }>(
-        `SELECT id FROM swaps
-         WHERE pair = ANY($3) AND ts >= $4 AND ts <= $5 AND block >= $1 AND block <= $2`,
-        [fromBlock, toBlock, filter.pairs.map((p) => p.toLowerCase()), filter.fromTs, filter.toTs],
-      );
-      return rows.map((r) => String(r.id));
-    }
-    const { rows } = await this.exec.query<{ id: string }>(
-      `SELECT id FROM swaps WHERE block >= $1 AND block <= $2`,
-      [fromBlock, toBlock],
+  async priceTrail(
+    pair: string,
+    span: { readonly lookbackFromTs: number; readonly fromTs: number; readonly toTs: number },
+    opts: { readonly minNative: number; readonly before: number; readonly limit: number },
+  ): Promise<Array<{ ts: number; price: number }>> {
+    // Two bounded legs on idx_swaps_pair_ts: the latest qualifying rows just
+    // below the span (a backward scan that stops at `before` hits or at the
+    // lookback floor), then the span itself.
+    const { rows } = await this.exec.query<{ ts: string | number; price: string | number; leg: number }>(
+      `(SELECT ts, price, 0 AS leg FROM swaps
+         WHERE pair = $1 AND ts >= $2 AND ts < $3 AND price > 0 AND amount_native >= $5
+         ORDER BY ts DESC, block DESC, log_index DESC LIMIT $6)
+       UNION ALL
+       (SELECT ts, price, 1 AS leg FROM swaps
+         WHERE pair = $1 AND ts >= $3 AND ts <= $4 AND price > 0 AND amount_native >= $5
+         ORDER BY ts ASC, block ASC, log_index ASC LIMIT $7)`,
+      [
+        pair.toLowerCase(),
+        span.lookbackFromTs,
+        span.fromTs,
+        span.toTs,
+        opts.minNative,
+        opts.before,
+        opts.limit,
+      ],
     );
-    return rows.map((r) => String(r.id));
+    const before = rows.filter((r) => Number(r.leg) === 0).reverse();
+    const inSpan = rows.filter((r) => Number(r.leg) === 1);
+    return [...before, ...inSpan].map((r) => ({ ts: Number(r.ts), price: Number(r.price) }));
   }
   async candles(
     pair: string,
@@ -2308,6 +2318,27 @@ class PgSwapArchiveRepository {
     return beforeTs != null
       ? this.query(`pair=$1 AND ts < $2`, [p, beforeTs, lim])
       : this.query(`pair=$1`, [p, lim]);
+  }
+  async keysInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
+  ): Promise<string[]> {
+    let rows: Array<{ block: string | number; log_index: number }>;
+    if (filter) {
+      if (filter.pairs.length === 0) return [];
+      ({ rows } = await this.exec.query<{ block: string | number; log_index: number }>(
+        `SELECT block, log_index FROM swap_archive
+         WHERE pair = ANY($3::text[]) AND ts >= $4 AND ts <= $5 AND block >= $1 AND block <= $2`,
+        [fromBlock, toBlock, filter.pairs.map((p) => p.toLowerCase()), filter.fromTs, filter.toTs],
+      ));
+    } else {
+      ({ rows } = await this.exec.query<{ block: string | number; log_index: number }>(
+        `SELECT block, log_index FROM swap_archive WHERE block >= $1 AND block <= $2`,
+        [fromBlock, toBlock],
+      ));
+    }
+    return rows.map((r) => `${Number(r.block)}-${Number(r.log_index)}`);
   }
   async byTraderOnPairs(trader: string, pairs: string[], limit: number): Promise<ArchivedSwap[]> {
     if (pairs.length === 0) return [];

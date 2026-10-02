@@ -3,3 +3,4 @@
  * reserves (no third-party price feeds). See PriceService for details.
  */
 export * from "./PriceService";
+export * from "./HistoricalNativeUsd";

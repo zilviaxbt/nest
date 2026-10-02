@@ -11,8 +11,8 @@ import type { ClampPnlRollupService } from "../../services/ClampPnlRollupService
 import type { TraderRollupService } from "../../services/TraderRollupService";
 import type { VolumeRollupService } from "../../services/VolumeRollupService";
 import type { PairService } from "../../services";
-import type { PriceService } from "../../pricing";
-import type { DecodedEvent, Swap } from "../../types";
+import type { HistoricalValuation, PriceService } from "../../pricing";
+import type { DecodedEvent, Pair, Swap } from "../../types";
 import { mapWithConcurrency } from "../../utils/concurrency";
 import { v4Amounts, v4SyntheticAddress, v4VirtualReserves } from "../v4/v4Identity";
 
@@ -147,7 +147,12 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     return this.v4UnknownPoolCount;
   }
 
-  public async handleEvent(event: DecodedEvent): Promise<void> {
+  /**
+   * `at` is set only by V4SwapReconciler for a swap refilled long after it
+   * traded: it is then valued at the trade's own rate and pool state (see
+   * PriceService.valueSwap), never at today's. The live dispatcher omits it.
+   */
+  public async handleEvent(event: DecodedEvent, at?: HistoricalValuation): Promise<void> {
     const isV4 = event.abi === V4_ABI;
     let pair;
     if (isV4) {
@@ -165,7 +170,7 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         // past it: registering the pool later (gap replay, Initialize backfill)
         // never revisits these blocks. V4SwapReconciler is what refills it —
         // it re-reads the node's v4 Swap logs and dispatches the ones missing
-        // from `swaps` once the pool is known, within the swap-retention
+        // from swap_archive once the pool is known, within the swap-retention
         // window only (V4_SWAP_RECONCILE_ENABLED). Outside that window, or
         // with the reconciler off, the drop is permanent.
         this.v4UnknownPoolCount++;
@@ -192,6 +197,8 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         ? this.v3Amounts(event)
         : this.v2Amounts(event);
 
+    // The pool as it stood at the trade, for a historical valuation only.
+    let tradeTimePair: Pair | null = null;
     if (isV4) {
       // Post-swap state rides on every v4 Swap: price always; virtual reserves
       // whenever the pool reports active liquidity (a custom-accounting hook
@@ -201,6 +208,14 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
         this.toBigInt(event.args.liquidity),
         this.toBigInt(event.args.sqrtPriceX96),
       );
+      if (reserves && at) {
+        tradeTimePair = {
+          ...pair,
+          reserve0: reserves.reserve0.toString(),
+          reserve1: reserves.reserve1.toString(),
+          sqrtPriceX96,
+        };
+      }
       if (reserves) {
         this.keepLatestV4State(pair.address, {
           sqrtPriceX96,
@@ -231,13 +246,17 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       });
     }
 
-    const valuation = await this.priceService.valueSwap(
-      pair,
+    let valuation = await this.priceService.valueSwap(
+      tradeTimePair ?? pair,
       amounts.amount0In,
       amounts.amount1In,
       amounts.amount0Out,
       amounts.amount1Out,
+      at,
     );
+    // No trade-time reserves to dust-check the execution price against (only
+    // today's): an unchecked price could set a candle's high/low forever.
+    if (at && !tradeTimePair) valuation = { ...valuation, price: null, priceUsd: null };
 
     const baseIsToken0 = this.baseIsToken0(pair.token0, pair.token1);
 

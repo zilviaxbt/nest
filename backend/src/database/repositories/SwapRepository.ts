@@ -51,7 +51,8 @@ export class SwapRepository {
   private readonly recentSinceStmt: Statement;
   private readonly recentByWalletStmt: Statement;
   private readonly byBlockRangeStmt: Statement;
-  private readonly idsByBlockRangeStmt: Statement;
+  private readonly priceTrailBeforeStmt: Statement;
+  private readonly priceTrailSpanStmt: Statement;
   private readonly candlesStmt: Statement;
   private readonly windowStmt: Statement;
   private readonly countStmt: Statement;
@@ -105,7 +106,17 @@ export class SwapRepository {
     this.byBlockRangeStmt = db.prepare(
       `SELECT * FROM swaps WHERE block BETWEEN ? AND ? ORDER BY block ASC, log_index ASC`,
     );
-    this.idsByBlockRangeStmt = db.prepare(`SELECT id FROM swaps WHERE block >= ? AND block <= ?`);
+    // Same two legs as PgSwapRepository.priceTrail (idx_swaps_pair_ts).
+    this.priceTrailBeforeStmt = db.prepare(
+      `SELECT ts, price FROM swaps
+       WHERE pair = ? AND ts >= ? AND ts < ? AND price > 0 AND amount_native >= ?
+       ORDER BY ts DESC, block DESC, log_index DESC LIMIT ?`,
+    );
+    this.priceTrailSpanStmt = db.prepare(
+      `SELECT ts, price FROM swaps
+       WHERE pair = ? AND ts >= ? AND ts <= ? AND price > 0 AND amount_native >= ?
+       ORDER BY ts ASC, block ASC, log_index ASC LIMIT ?`,
+    );
 
     // Integer bucket: bound @interval is REAL in SQLite, so (ts/@interval)*@interval
     // does not floor — each swap gets its own bucket. Use modulo instead.
@@ -346,24 +357,28 @@ export class SwapRepository {
     return (this.byBlockRangeStmt.all(fromBlock, toBlock) as SwapRow[]).map(toSwap);
   }
 
-  /** See ISwapRepository.idsInBlockRange (same SQL shape as the Postgres twin). */
-  public idsInBlockRange(
-    fromBlock: number,
-    toBlock: number,
-    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
-  ): string[] {
-    if (filter) {
-      if (filter.pairs.length === 0) return [];
-      const pairs = filter.pairs.map((p) => p.toLowerCase());
-      const rows = this.db
-        .prepare(
-          `SELECT id FROM swaps WHERE pair IN (${pairs.map(() => "?").join(",")})
-           AND ts >= ? AND ts <= ? AND block >= ? AND block <= ?`,
-        )
-        .all(...pairs, filter.fromTs, filter.toTs, fromBlock, toBlock) as Array<{ id: string }>;
-      return rows.map((r) => r.id);
-    }
-    return (this.idsByBlockRangeStmt.all(fromBlock, toBlock) as Array<{ id: string }>).map((r) => r.id);
+  /** See ISwapRepository.priceTrail (same SQL shape as the Postgres twin). */
+  public priceTrail(
+    pair: string,
+    span: { readonly lookbackFromTs: number; readonly fromTs: number; readonly toTs: number },
+    opts: { readonly minNative: number; readonly before: number; readonly limit: number },
+  ): Array<{ ts: number; price: number }> {
+    const p = pair.toLowerCase();
+    const before = this.priceTrailBeforeStmt.all(
+      p,
+      span.lookbackFromTs,
+      span.fromTs,
+      opts.minNative,
+      opts.before,
+    ) as Array<{ ts: number; price: number }>;
+    const inSpan = this.priceTrailSpanStmt.all(
+      p,
+      span.fromTs,
+      span.toTs,
+      opts.minNative,
+      opts.limit,
+    ) as Array<{ ts: number; price: number }>;
+    return [...before.reverse(), ...inSpan];
   }
 
   public candles(

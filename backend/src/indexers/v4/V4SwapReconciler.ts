@@ -7,7 +7,7 @@ import type {
   ILogger,
   IMetaRepository,
   IPairRepository,
-  ISwapRepository,
+  ISwapArchiveRepository,
 } from "../../interfaces";
 import { V4_SWAP_TOPIC } from "../../indexer/abis/uniswapV4PoolManager";
 import {
@@ -16,6 +16,7 @@ import {
   waitWhileDexLiveLagHigh,
 } from "../../indexer/dexLivePriority";
 import type { IExplorerLagGate } from "../../indexer/explorerLagGate";
+import type { HistoricalValuation, IHistoricalNativeUsd } from "../../pricing";
 import type { DecodedEvent, Log, V4SwapReconcileConfig } from "../../types";
 import { v4SyntheticAddress } from "./v4Identity";
 
@@ -29,12 +30,11 @@ export const V4_SWAP_RECONCILE_TASK = "v4-swap-reconcile";
  */
 export const RECONCILE_HIGH_MARGIN_BLOCKS = 2_000;
 /**
- * The window's bottom stays this far above the swap-retention cutoff.
- * SwapIndexer feeds rollups only rows `swaps` reports as NEW, and `swaps` is
- * pruned past SWAP_RETENTION_HOURS: a swap re-inserted after its row was
- * pruned would be rolled up a SECOND time (candles, pair_hourly, trader
- * stats, trader_pnl). Inside this margin a stored swap cannot have been pruned
- * yet, so the PK dedupe is total there.
+ * The window's bottom stays this far above the swap-retention cutoff. This is
+ * a cost bound, not the dedupe: "already rolled up" is read from the never-
+ * pruned swap_archive (a pruned swap is still there, under any retention
+ * history), while a refill below the cutoff would write a hot `swaps` row the
+ * pruner deletes on its next pass.
  */
 export const RECONCILE_RETENTION_SAFETY_HOURS = 6;
 /** Pool-filtered refill chunks span this many unfiltered chunks (topic-filtered logs are sparse). */
@@ -52,7 +52,12 @@ const LOW_BOUND_TTL_MS = 60 * 60_000;
 /** Checkpoint cadence. A crash repeats at most this much READ work — every write is PK-deduped. */
 const PERSIST_EVERY_MS = 5 * 60_000;
 const PERSIST_EVERY_CHUNKS = 100;
-/** Events per SwapIndexer flush (one transaction each). */
+/**
+ * Events per SwapIndexer flush (one transaction each). Both lag gates are
+ * re-checked before every flush after a chunk's first: a refill chunk of a
+ * hot pool holds tens of thousands of swaps (GapReplayer gates every 250
+ * blocks for the same reason).
+ */
 const DISPATCH_FLUSH_EVERY = 1_000;
 /**
  * Timestamp interpolation anchors: one getBlockTimestamp pair per cluster of
@@ -74,6 +79,8 @@ export interface ReconcileTotals {
   refilled: number;
   skippedUnknown: number;
   belowRetention: number;
+  /** Refilled with no trustworthy historical native/USD rate: written unpriced in USD. */
+  refilledUnpriced: number;
 }
 
 /** Persisted checkpoint (JSON in dex_meta). */
@@ -100,7 +107,7 @@ export type ReconcileOutcome = "busy" | "no-window" | "stopped" | "full-done" | 
 
 /** What the reconciler feeds: SwapIndexer's own entry points. */
 export interface IV4SwapSink {
-  handleEvent(event: DecodedEvent): Promise<void>;
+  handleEvent(event: DecodedEvent, at?: HistoricalValuation): Promise<void>;
   flush(): Promise<void>;
   unknownV4PoolDrops?(): number;
 }
@@ -117,7 +124,10 @@ export interface V4SwapReconcilerDeps {
   readonly client: IChainClient;
   readonly decoder: ILogDecoder;
   readonly sink: IV4SwapSink;
-  readonly swaps: Pick<ISwapRepository, "idsInBlockRange">;
+  /** The dedupe source (see ISwapArchiveRepository.keysInBlockRange). */
+  readonly archive: Pick<ISwapArchiveRepository, "keysInBlockRange">;
+  /** Values each refill at its own trade time, never at refill time. */
+  readonly rates: IHistoricalNativeUsd;
   readonly pairs: Pick<IPairRepository, "getMany">;
   readonly gaps: Pick<IIngestGapRepository, "listOverlapping">;
   readonly meta: IMetaRepository;
@@ -136,8 +146,8 @@ interface Window {
 }
 
 /**
- * Reconciles the node's v4 Swap logs against `swaps` and refills every swap
- * that is missing while its pool is registered.
+ * Reconciles the node's v4 Swap logs against swap_archive and refills every
+ * swap that was never rolled up while its pool is now registered.
  *
  * Why it exists: SwapIndexer resolves a v4 pool cache/DB-only, so a Swap whose
  * pool's Initialize has not been ingested yet is dropped while the window's
@@ -161,8 +171,11 @@ interface Window {
  *
  * Writes go ONLY through SwapIndexer.handleEvent + flush, in (block, logIndex)
  * order, so swaps, candles, pair_hourly, trader stats, trader_pnl and
- * swap_archive are written exactly as live ingestion writes them. Gated like
- * GapReplayer (explorer gate, then the DEX live-lag gate) once per chunk.
+ * swap_archive are written the way live ingestion writes them, except the
+ * valuation: it uses the native/USD rate and pool state at the trade
+ * (IHistoricalNativeUsd + the event's own post-swap state), never the current
+ * ones. Gated like GapReplayer (explorer gate, then the DEX live-lag gate)
+ * before every chunk and before every flush within one.
  */
 export class V4SwapReconciler implements ILifecycle {
   private readonly logger: ILogger;
@@ -496,8 +509,8 @@ export class V4SwapReconciler implements ILifecycle {
         toTs: toTs + TS_SLACK_SEC,
       };
     }
-    const stored = new Set(await this.deps.swaps.idsInBlockRange(hullFrom, hullTo, filter));
-    const missing = candidates.filter((l) => !stored.has(`${l.blockNumber}-${l.index}`));
+    const rolledUp = new Set(await this.deps.archive.keysInBlockRange(hullFrom, hullTo, filter));
+    const missing = candidates.filter((l) => !rolledUp.has(`${l.blockNumber}-${l.index}`));
     this.count(st, "present", candidates.length - missing.length);
     if (missing.length === 0) return true;
 
@@ -535,15 +548,24 @@ export class V4SwapReconciler implements ILifecycle {
       }
       ready.push({ ...e, ts });
     }
+    if (ready.length === 0) return true;
     ready.sort((x, y) => x.block - y.block || x.logIndex - y.logIndex);
+    const rates = await this.deps.rates.ratesAt(ready.map((e) => e.ts));
 
-    for (let i = 0; i < ready.length; i++) {
-      if (!this.running) return false;
-      await this.deps.sink.handleEvent(ready[i]);
-      if ((i + 1) % DISPATCH_FLUSH_EVERY === 0) await this.deps.sink.flush();
+    for (let i = 0; i < ready.length; i += DISPATCH_FLUSH_EVERY) {
+      if (i > 0 && !(await this.gate())) return false;
+      const end = Math.min(ready.length, i + DISPATCH_FLUSH_EVERY);
+      let unpriced = 0;
+      for (let k = i; k < end; k++) {
+        if (!this.running) return false;
+        const ethUsd = rates.get(ready[k].ts) ?? null;
+        if (ethUsd === null) unpriced++;
+        await this.deps.sink.handleEvent(ready[k], { ethUsd });
+      }
+      await this.deps.sink.flush();
+      this.count(st, "refilled", end - i);
+      this.count(st, "refilledUnpriced", unpriced);
     }
-    await this.deps.sink.flush();
-    this.count(st, "refilled", ready.length);
     return true;
   }
 
@@ -644,7 +666,7 @@ export class V4SwapReconciler implements ILifecycle {
     );
   }
 
-  /** Unix seconds below which no swap may be dispatched; null = retention off. */
+  /** Unix seconds below which no swap is dispatched (RECONCILE_RETENTION_SAFETY_HOURS); null = retention off. */
   private retentionCutoffTs(): number | null {
     const hours = this.deps.settings.swapRetentionHours;
     if (hours <= 0) return null;
@@ -665,7 +687,8 @@ export class V4SwapReconciler implements ILifecycle {
   private async lowBound(high: number): Promise<number | null> {
     const { settings, meta } = this.deps;
     if (settings.swapRetentionHours <= 0) {
-      // Nothing is ever pruned, so the PK dedupe is total at any depth.
+      // Nothing is pruned from here on, so no refill row is wasted at any
+      // depth; rows an earlier, shorter retention pruned are still archived.
       const floor = await meta.getNumber(META_DEX_BACKFILL_FLOOR);
       return floor ?? Math.max(0, high - settings.backfillBlocks);
     }
@@ -730,6 +753,7 @@ export class V4SwapReconciler implements ILifecycle {
         throw err;
       }
     }
+    if (parsed) parsed.totals = { ...zeroTotals(), ...parsed.totals };
     this.state = parsed ?? freshState(key);
     if (parsed) {
       this.logger.info("v4 swap reconcile: resuming from checkpoint", {
@@ -770,7 +794,7 @@ export class V4SwapReconciler implements ILifecycle {
     const t = st.totals;
     const fmt = (n: number) => n.toLocaleString("en-US");
     return (
-      `${st.mode} · pass ${st.passId} · ${fmt(t.refilled)} refilled · ` +
+      `${st.mode} · pass ${st.passId} · ${fmt(t.refilled)} refilled (${fmt(t.refilledUnpriced)} unpriced) · ` +
       `${fmt(t.skippedUnknown)} skipped (pool unknown) · ${fmt(Object.keys(st.dirty).length)} pools pending` +
       (st.frontier !== null ? ` · frontier ${fmt(st.frontier)}` : "")
     );
@@ -791,7 +815,15 @@ export class V4SwapReconciler implements ILifecycle {
 }
 
 function zeroTotals(): ReconcileTotals {
-  return { chunks: 0, nodeSwaps: 0, present: 0, refilled: 0, skippedUnknown: 0, belowRetention: 0 };
+  return {
+    chunks: 0,
+    nodeSwaps: 0,
+    present: 0,
+    refilled: 0,
+    skippedUnknown: 0,
+    belowRetention: 0,
+    refilledUnpriced: 0,
+  };
 }
 
 function freshState(managers: string): ReconcileState {

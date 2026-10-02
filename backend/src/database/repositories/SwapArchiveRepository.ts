@@ -39,6 +39,7 @@ export class SwapArchiveRepository {
   private readonly byPairBeforeStmt: Statement;
   private readonly countStmt: Statement;
   private readonly minBlockStmt: Statement;
+  private readonly keysByBlockRangeStmt: Statement;
   private readonly insertManyTx: (rows: ArchivedSwap[]) => ArchivedSwapKey[];
   /** Held for byTraderOnPairs, whose IN-list length varies per call. */
   private readonly db: SqliteDatabase;
@@ -65,6 +66,9 @@ export class SwapArchiveRepository {
     );
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM swap_archive`);
     this.minBlockStmt = db.prepare(`SELECT MIN(block) AS b FROM swap_archive`);
+    this.keysByBlockRangeStmt = db.prepare(
+      `SELECT block, log_index FROM swap_archive WHERE block >= ? AND block <= ?`,
+    );
 
     // INSERT OR IGNORE reports changes=0 for a row the PK already holds, which
     // is how the genuinely-new keys the interface promises are collected (the
@@ -127,6 +131,28 @@ export class SwapArchiveRepository {
       beforeTs != null ? this.byPairBeforeStmt.all(p, beforeTs, lim) : this.byPairStmt.all(p, lim)
     ) as ArchiveRow[];
     return rows.map(toArchived);
+  }
+
+  /** See ISwapArchiveRepository.keysInBlockRange (same SQL shape as the Postgres twin). */
+  public keysInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
+  ): string[] {
+    let rows: Array<{ block: number; log_index: number }>;
+    if (filter) {
+      if (filter.pairs.length === 0) return [];
+      const pairs = filter.pairs.map((p) => p.toLowerCase());
+      rows = this.db
+        .prepare(
+          `SELECT block, log_index FROM swap_archive WHERE pair IN (${pairs.map(() => "?").join(",")})
+           AND ts >= ? AND ts <= ? AND block >= ? AND block <= ?`,
+        )
+        .all(...pairs, filter.fromTs, filter.toTs, fromBlock, toBlock) as Array<{ block: number; log_index: number }>;
+    } else {
+      rows = this.keysByBlockRangeStmt.all(fromBlock, toBlock) as Array<{ block: number; log_index: number }>;
+    }
+    return rows.map((r) => `${r.block}-${r.log_index}`);
   }
 
   public count(): number {

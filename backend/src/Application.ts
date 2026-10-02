@@ -92,7 +92,7 @@ import {
   TrafficOpsCollector,
   TreasuryTracker,
 } from "./monitoring";
-import { PriceService } from "./pricing";
+import { HistoricalNativeUsd, PriceService } from "./pricing";
 import { FailoverChainClient, HttpChainClient } from "./rpc";
 import {
   PairService,
@@ -568,7 +568,11 @@ export class Application {
             client: this.client,
             decoder,
             sink: swapIndexer,
-            swaps: this.repositories.swaps,
+            archive: this.repositories.swapArchive,
+            rates: new HistoricalNativeUsd({
+              referencePool: () => priceService.nativeUsdReferencePool(),
+              swaps: this.repositories.swaps,
+            }),
             pairs: this.repositories.pairs,
             gaps: this.repositories.ingestGaps,
             meta: this.repositories.meta,
