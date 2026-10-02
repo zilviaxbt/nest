@@ -555,3 +555,86 @@ describe("PriceService recursion memo — route-dependency safety", () => {
     expect(listCounts.get(orphan)).toBe(2);
   });
 });
+
+describe("PriceService.valueSwap with a historical context (refills)", () => {
+  /** A service whose CURRENT state must never be consulted. */
+  function frozen() {
+    return new PriceService(
+      {
+        listStableCounterparties: async () => {
+          throw new Error("a historical valuation must not read the live rate");
+        },
+        listByToken: async () => {
+          throw new Error("a historical valuation must not walk today's pool graph");
+        },
+      } as never,
+      { get: async (address: string) => (address === TOK ? token(TOK, "TOK", 6) : token(address, "WETH", 18)) } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+  }
+  // 0.5 WETH in, 1 TOK out against 1 WETH : 2 TOK reserves — on the reserve ratio.
+  const swap = [(5n * 10n ** 17n).toString(), "0", "0", "1000000"] as const;
+
+  it("values at the trade's rate, never the live one", async () => {
+    const v = await frozen().valueSwap(wethPair(), ...swap, { ethUsd: 2000 });
+    expect(v).toEqual({ price: 0.5, priceUsd: 1000, amountNative: 0.5, amountUsd: 1000 });
+  });
+
+  it("writes no USD figure when the trade-time rate is unknown", async () => {
+    const v = await frozen().valueSwap(wethPair(), ...swap, { ethUsd: null });
+    expect(v).toEqual({ price: 0.5, priceUsd: null, amountNative: 0.5, amountUsd: null });
+  });
+
+  it("dust-checks against the reserves the caller supplies (the pool at the trade)", async () => {
+    const drained = { ...wethPair(), reserve1: (2_000_000n * 10n ** 6n).toString() };
+    const v = await frozen().valueSwap(drained, ...swap, { ethUsd: 2000 });
+    expect(v.price).toBeNull();
+    expect(v.amountUsd).toBe(1000);
+  });
+
+  it("gives a non-native pair no native or USD amount instead of routing it through today's graph", async () => {
+    const other = { ...wethPair(), token0: "0x6666000000000000000000000000000000000000" };
+    const v = await frozen().valueSwap(other, (2n * 10n ** 18n).toString(), "0", "0", "1000000", { ethUsd: 2000 });
+    expect(v).toEqual({ price: 0.5, priceUsd: null, amountNative: null, amountUsd: null });
+  });
+});
+
+describe("PriceService.nativeUsdReferencePool", () => {
+  it("names the pool the live rate was derived from, and null when none qualifies", async () => {
+    const USDG = "0x5555000000000000000000000000000000000000";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const mk = (address: string, wethRaw: bigint, usdgRaw: string, lastTs: number): Pair => ({
+      address,
+      token0: WETH,
+      token1: USDG,
+      factory: "0xfac0000000000000000000000000000000000000",
+      createdBlock: 1,
+      reserve0: wethRaw.toString(),
+      reserve1: usdgRaw,
+      version: "v2",
+      sqrtPriceX96: null,
+      feeTier: 3000,
+      lastBlock: 1,
+      lastTs,
+    });
+    let candidates = [
+      mk("0xPDEEP00000000000000000000000000000000000", 99_000n * 10n ** 18n, "183901999000000", nowSec - 28 * 86_400),
+      mk("0xPLIVE00000000000000000000000000000000000", 10n * 10n ** 18n, "24300000000", nowSec - 60),
+    ];
+    const service = new PriceService(
+      { listStableCounterparties: async () => candidates } as never,
+      {
+        get: async (address: string) => (address === USDG ? token(USDG, "USDG", 6) : token(address, "WETH", 18)),
+      } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+    expect(await service.nativeUsdReferencePool()).toBe("0xplive00000000000000000000000000000000000");
+    candidates = [];
+    const fresh = new PriceService(
+      { listStableCounterparties: async () => candidates } as never,
+      { get: async (address: string) => token(address, "WETH", 18) } as never,
+      { wrappedNative: WETH, stablecoins: [], minLiquidityNative: 0 } as never,
+    );
+    expect(await fresh.nativeUsdReferencePool()).toBeNull();
+  });
+});

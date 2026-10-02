@@ -95,6 +95,16 @@ export interface Liquidity {
 }
 
 /**
+ * Valuation context for a swap valued long after it traded (V4SwapReconciler
+ * refills). `ethUsd` is the native/USD rate in force at the trade (null = no
+ * trustworthy historical rate: the swap is written unpriced in USD), and the
+ * `pair` handed to valueSwap must carry the pool's reserves AT the trade.
+ */
+export interface HistoricalValuation {
+  readonly ethUsd: number | null;
+}
+
+/**
  * Derives all pricing purely from on-chain reserves — no external price feeds.
  *
  *  - Token prices are quoted in the wrapped-native token (WETH), routing through
@@ -110,6 +120,8 @@ export class PriceService {
 
   private cachedNativeUsd: number | null = null;
   private cachedNativeUsdAt = 0;
+  /** Pool the last native/USD computation elected (null when none qualified). */
+  private cachedReferencePool: string | null = null;
   private readonly nativeUsdTtlMs = 15000;
 
   private readonly priceMemo = new Map<string, { value: number | null; at: number }>();
@@ -408,7 +420,7 @@ export class PriceService {
     // WETH/stable pool only stayed eligible while it kept trading recently.
     // The stable-anchored query is a handful of index probes and has no LIMIT
     // cliff. isStable() stays as a belt-and-braces re-check (memoized, free).
-    let best: { ethUsd: number; depth: number } | null = null;
+    let best: { ethUsd: number; depth: number; pool: string } | null = null;
     const candidates = await this.pairs.listStableCounterparties(
       this.wnative,
       [...STABLE_SYMBOLS],
@@ -433,12 +445,24 @@ export class PriceService {
       if (ethUsd === null || !Number.isFinite(ethUsd) || ethUsd < MIN_ETH_USD || ethUsd > MAX_ETH_USD) {
         continue;
       }
-      if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve };
+      if (!best || wethReserve > best.depth) best = { ethUsd, depth: wethReserve, pool: pair.address };
     }
 
     this.cachedNativeUsd = best?.ethUsd ?? null;
+    this.cachedReferencePool = best?.pool.toLowerCase() ?? null;
     this.cachedNativeUsdAt = now;
     return this.cachedNativeUsd;
+  }
+
+  /**
+   * The WETH/stable pool getNativeUsd() currently derives the rate from (null
+   * when none qualifies). Its stored swaps' native-ratio price is WETH per
+   * stable, so 1/price is the native/USD rate at each of its trades — the
+   * chain-derived history HistoricalNativeUsd reads.
+   */
+  public async nativeUsdReferencePool(): Promise<string | null> {
+    await this.getNativeUsd();
+    return this.cachedReferencePool;
   }
 
   public async tokenPriceUsd(token: string): Promise<number | null> {
@@ -541,15 +565,24 @@ export class PriceService {
     return ratio <= FACTOR && ratio >= 1 / FACTOR;
   }
 
-  /** Value a swap: execution price of the non-native token and traded volume. */
+  /**
+   * Value a swap: execution price of the non-native token and traded volume.
+   * Without `at` it is valued NOW (current rate, `pair` as currently stored) —
+   * the live tail, where now is the trade. With `at` (a refill of an old
+   * swap) nothing current may leak in: the rate is `at.ethUsd`, the dust check
+   * runs against the trade-time reserves the caller put on `pair`, and a
+   * non-native pair gets no native/USD amount, because routing it would walk
+   * today's pool graph.
+   */
   public async valueSwap(
     pair: Pair,
     amount0In: string,
     amount1In: string,
     amount0Out: string,
     amount1Out: string,
+    at?: HistoricalValuation,
   ): Promise<SwapValuation> {
-    const ethUsd = await this.getNativeUsd();
+    const ethUsd = at ? at.ethUsd : await this.getNativeUsd();
     const wethIsToken0 = pair.token0 === this.wnative;
     const wethIsToken1 = pair.token1 === this.wnative;
 
@@ -582,6 +615,13 @@ export class PriceService {
     // Non-native pair: value via the other side's native price when available.
     const t0Adj = rawToNumber(sum(amount0In, amount0Out), await this.decimals(pair.token0));
     const t1Adj = rawToNumber(sum(amount1In, amount1Out), await this.decimals(pair.token1));
+    // "price" here is token0 priced in token1 (execution ratio): how much
+    // token1 one token0 fetched — token1 volume over token0 volume, matching
+    // the WETH branch above (quote volume / base volume). It was inverted
+    // (t0Adj / t1Adj = token1 priced in token0), which flipped every non-WETH
+    // pair's candles/price direction.
+    const price = t0Adj > 0 ? t1Adj / t0Adj : null;
+    if (at) return { price, priceUsd: null, amountNative: null, amountUsd: null };
 
     const price1Native = await this.tokenPriceNative(pair.token1);
     const price0Native = await this.tokenPriceNative(pair.token0);
@@ -589,12 +629,6 @@ export class PriceService {
     if (price1Native !== null) amountNative = t1Adj * price1Native;
     else if (price0Native !== null) amountNative = t0Adj * price0Native;
 
-    // "price" here is token0 priced in token1 (execution ratio): how much
-    // token1 one token0 fetched — token1 volume over token0 volume, matching
-    // the WETH branch above (quote volume / base volume). It was inverted
-    // (t0Adj / t1Adj = token1 priced in token0), which flipped every non-WETH
-    // pair's candles/price direction.
-    const price = t0Adj > 0 ? t1Adj / t0Adj : null;
     return {
       price,
       priceUsd: null,

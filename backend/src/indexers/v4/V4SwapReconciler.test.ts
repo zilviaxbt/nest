@@ -3,9 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AbiRegistry, EventDispatcher, LogDecoderService, LogPoller, registerDefaultAbis } from "../../indexer";
 import { UNISWAP_V4_POOL_MANAGER_ABI, V4_SWAP_TOPIC } from "../../indexer/abis/uniswapV4PoolManager";
-import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../../indexer/dexLivePriority";
+import {
+  META_DEX_BACKFILL_FLOOR,
+  META_DEX_LAST_BLOCK,
+  resetLiveLagGateForTests,
+} from "../../indexer/dexLivePriority";
 import type { IExplorerLagGate } from "../../indexer/explorerLagGate";
 import type { IChainClient, ILogger, LogFilter } from "../../interfaces";
+import { HistoricalNativeUsd, type HistoricalValuation, type IHistoricalNativeUsd } from "../../pricing";
 import { CandleRollupService } from "../../services/CandleRollupService";
 import { ClampPnlRollupService } from "../../services/ClampPnlRollupService";
 import { PairService } from "../../services/PairService";
@@ -13,7 +18,7 @@ import { TokenMetadataService } from "../../services/TokenMetadataService";
 import { TraderRollupService } from "../../services/TraderRollupService";
 import { VolumeRollupService } from "../../services/VolumeRollupService";
 import { NoopLogger, makeEnv } from "../../test/kit";
-import type { AppConfig, DecodedEvent, Log } from "../../types";
+import type { AppConfig, DecodedEvent, Log, Swap } from "../../types";
 import { SwapIndexer } from "../swaps/SwapIndexer";
 import { V4PoolIndexer } from "./V4PoolIndexer";
 import {
@@ -42,6 +47,8 @@ const WETH = "0x0bd7d308f8e1639fab988df18a8011f41eacad73";
 const TOKEN = "0x1111111111111111111111111111111111111111";
 const TOKEN_Q = "0x2222222222222222222222222222222222222222";
 const POOL_P = `0x${"ab".repeat(32)}`;
+/** The live native/USD reference pool (a WETH/stable pool; its swaps.price is WETH per stable). */
+const REF_POOL = "0x9999999999999999999999999999999999999999";
 const POOL_Q = `0x${"cd".repeat(32)}`;
 const TRADERS = [`0x${"a1".repeat(20)}`, `0x${"b2".repeat(20)}`, `0x${"c3".repeat(20)}`];
 /** Chain time: one second per block from T0. */
@@ -161,23 +168,41 @@ function fakeChain(opts: ChainOpts) {
   return { client, getLogsCalls };
 }
 
+/** The rate a swap valued NOW gets (PriceService.getNativeUsd's role); tests move it. */
+const LIVE_ETH_USD = 2048;
+let liveEthUsd = LIVE_ETH_USD;
+
 /**
- * Valuation from the swap's own legs only (no reserve or ETH/USD state), so a
- * live row and a refilled row are comparable. Powers of two keep it exact.
+ * PriceService.valueSwap semantics over the swap's own legs: valued at the
+ * current rate unless a historical context is passed, in which case only that
+ * rate counts. Powers of two keep every rollup SUM exact.
  */
 const priceStub = {
-  valueSwap: async (_pair: unknown, a0In: string, a1In: string, a0Out: string, a1Out: string) => {
+  valueSwap: async (
+    _pair: unknown,
+    a0In: string,
+    a1In: string,
+    a0Out: string,
+    a1Out: string,
+    at?: HistoricalValuation,
+  ) => {
+    const rate = at ? at.ethUsd : liveEthUsd;
     const weth = Number(BigInt(a0In) + BigInt(a0Out)) / 2 ** 60;
     const tok = Number(BigInt(a1In) + BigInt(a1Out)) / 2 ** 60;
     const price = tok > 0 ? weth / tok : null;
     return {
       price,
-      priceUsd: price !== null ? price * 2048 : null,
+      priceUsd: price !== null && rate !== null ? price * rate : null,
       amountNative: weth,
-      amountUsd: weth * 2048,
+      amountUsd: rate !== null ? weth * rate : null,
     };
   },
 };
+
+/** A history that knows only one rate (the live one the reference fixtures ingest at). */
+const flatRates = (rate: number | null = LIVE_ETH_USD): IHistoricalNativeUsd => ({
+  ratesAt: async (ts) => new Map(ts.map((t) => [t, rate])),
+});
 
 const pollerConfig = {
   indexer: {
@@ -246,10 +271,10 @@ function pipeline(env: ReturnType<typeof makeEnv>, client: IChainClient, logger:
 function recordingSink(inner: SwapIndexer, onEvent?: (e: DecodedEvent, n: number) => void) {
   const dispatched: string[] = [];
   const sink: IV4SwapSink = {
-    handleEvent: async (e) => {
+    handleEvent: async (e, at) => {
       dispatched.push(`${e.block}-${e.logIndex}`);
       onEvent?.(e, dispatched.length);
-      await inner.handleEvent(e);
+      await inner.handleEvent(e, at);
     },
     flush: () => inner.flush(),
     unknownV4PoolDrops: () => inner.unknownV4PoolDrops(),
@@ -272,13 +297,15 @@ function makeReconciler(
     explorerGate: IExplorerLagGate;
     now: () => number;
     logger: ILogger;
+    rates: IHistoricalNativeUsd;
   }> = {},
 ) {
   return new V4SwapReconciler({
     client,
     decoder,
     sink,
-    swaps: env.repos.swaps,
+    archive: env.repos.swapArchive,
+    rates: over.rates ?? flatRates(),
     pairs: env.repos.pairs,
     gaps: env.repos.ingestGaps,
     meta: env.repos.meta,
@@ -330,7 +357,10 @@ async function setWatermark(env: ReturnType<typeof makeEnv>, block: number): Pro
 const watermarkFor = (last: number) => last + RECONCILE_HIGH_MARGIN_BLOCKS + 50;
 
 beforeEach(() => resetLiveLagGateForTests());
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  liveEthUsd = LIVE_ETH_USD;
+});
 
 describe("range helpers", () => {
   it("merge, subtract, intersect, remove and membership agree", () => {
@@ -363,33 +393,65 @@ describe("range helpers", () => {
 });
 
 describe("repository reads the reconciler leans on (SQLite)", () => {
-  it("idsInBlockRange reads a block window, and the filtered form honours pairs + ts", async () => {
+  it("archive keysInBlockRange reads a block window, and the filtered form honours pairs + ts", async () => {
     const env = makeEnv();
-    const base = {
-      ts: 0,
-      txHash: "0xt",
+    const base = { txHash: "0xt", trader: "0xs", side: "buy", amountUsd: 1, amountNative: 1, priceUsd: 1 };
+    await env.repos.swapArchive.insertMany([
+      { ...base, txHash: "0x10", pair: "0xaa", block: 10, logIndex: 0, ts: 100 },
+      { ...base, txHash: "0x11", pair: "0xbb", block: 11, logIndex: 0, ts: 110 },
+      { ...base, txHash: "0x12", pair: "0xaa", block: 12, logIndex: 3, ts: 120 },
+      { ...base, txHash: "0x13", pair: "0xaa", block: 13, logIndex: 0, ts: 130 },
+    ]);
+    expect((await env.repos.swapArchive.keysInBlockRange(10, 12)).sort()).toEqual(["10-0", "11-0", "12-3"]);
+    expect(
+      (await env.repos.swapArchive.keysInBlockRange(10, 13, { pairs: ["0xAA"], fromTs: 0, toTs: 125 })).sort(),
+    ).toEqual(["10-0", "12-3"]);
+    expect(await env.repos.swapArchive.keysInBlockRange(10, 13, { pairs: [], fromTs: 0, toTs: 999 })).toEqual([]);
+  });
+
+  it("swaps priceTrail returns the latest qualifying rows before the span, then the span, ascending", async () => {
+    const env = makeEnv();
+    const row = (block: number, ts: number, price: number | null, amountNative: number, pair = REF_POOL): Swap => ({
+      id: `${block}-0`,
+      pair,
+      block,
+      ts,
+      txHash: `0x${block}`,
+      logIndex: 0,
       sender: "0xs",
       recipient: "",
       amount0In: "1",
       amount1In: "0",
       amount0Out: "0",
       amount1Out: "1",
-      price: 1,
-      priceUsd: 1,
-      amountNative: 1,
-      amountUsd: 1,
-    };
+      price,
+      priceUsd: null,
+      amountNative,
+      amountUsd: null,
+    });
     await env.repos.swaps.insertMany([
-      { ...base, id: "10-0", pair: "0xaa", block: 10, logIndex: 0, ts: 100 },
-      { ...base, id: "11-0", pair: "0xbb", block: 11, logIndex: 0, ts: 110 },
-      { ...base, id: "12-3", pair: "0xaa", block: 12, logIndex: 3, ts: 120 },
-      { ...base, id: "13-0", pair: "0xaa", block: 13, logIndex: 0, ts: 130 },
+      row(1, 10, 0.1, 1), // below the lookback floor
+      row(2, 50, 0.2, 1),
+      row(3, 60, 0.3, 0.001), // dust: below minNative
+      row(4, 70, null, 1), // unpriced
+      row(5, 80, 0.5, 1),
+      row(6, 90, 0.6, 1),
+      row(7, 100, 0.7, 1),
+      row(8, 150, 0.8, 1),
+      row(9, 201, 0.9, 1), // past the span
+      row(10, 120, 0.4, 1, "0xother"),
     ]);
-    expect((await env.repos.swaps.idsInBlockRange(10, 12)).sort()).toEqual(["10-0", "11-0", "12-3"]);
-    expect(
-      (await env.repos.swaps.idsInBlockRange(10, 13, { pairs: ["0xAA"], fromTs: 0, toTs: 125 })).sort(),
-    ).toEqual(["10-0", "12-3"]);
-    expect(await env.repos.swaps.idsInBlockRange(10, 13, { pairs: [], fromTs: 0, toTs: 999 })).toEqual([]);
+    const out = await env.repos.swaps.priceTrail(
+      REF_POOL.toUpperCase(),
+      { lookbackFromTs: 40, fromTs: 100, toTs: 200 },
+      { minNative: 0.01, before: 2, limit: 10 },
+    );
+    expect(out).toEqual([
+      { ts: 80, price: 0.5 },
+      { ts: 90, price: 0.6 },
+      { ts: 100, price: 0.7 },
+      { ts: 150, price: 0.8 },
+    ]);
   });
 
   it("listOverlapping returns pending AND parked rows intersecting the window", async () => {
@@ -855,7 +917,8 @@ describe("V4SwapReconciler — checkpoint, resume, gates, inert", () => {
       client,
       decoder: { decode: () => count(null) },
       sink: { handleEvent: async () => void count(0), flush: async () => void count(0) },
-      swaps: { idsInBlockRange: async () => count([]) },
+      archive: { keysInBlockRange: async () => count([]) },
+      rates: { ratesAt: async () => count(new Map()) },
       pairs: { getMany: async () => count(new Map()) },
       gaps: { listOverlapping: async () => count([]) },
       meta,
@@ -899,5 +962,248 @@ describe("V4SwapReconciler — checkpoint, resume, gates, inert", () => {
     const sweepCalls = chain.getLogsCalls.filter((f) => f.address !== undefined);
     expect(sweepCalls.every((f) => f.topics?.[0] === V4_SWAP_TOPIC)).toBe(true);
     expect(sweepCalls.every((f) => JSON.stringify(f.address) === JSON.stringify([MANAGER]))).toBe(true);
+  });
+});
+
+/** Sums every additive rollup, so a double application shows up as a number. */
+function rollupTotals(env: ReturnType<typeof makeEnv>) {
+  const one = (sql: string) => (env.db.db.prepare(sql).get() as { n: number }).n;
+  return {
+    swaps: one("SELECT COUNT(*) AS n FROM swaps"),
+    archive: one("SELECT COUNT(*) AS n FROM swap_archive"),
+    hourlyTx: one("SELECT COALESCE(SUM(tx_count), 0) AS n FROM pair_hourly"),
+    hourlyVolUsd: one("SELECT COALESCE(SUM(volume_usd), 0) AS n FROM pair_hourly"),
+    candleVol: one("SELECT COALESCE(SUM(volume), 0) AS n FROM candles WHERE interval_sec = 3600"),
+    traderStats: one("SELECT COALESCE(SUM(buy_count + sell_count), 0) AS n FROM pair_trader_stats"),
+    pnlTrades: one("SELECT COALESCE(SUM(trade_count), 0) AS n FROM trader_pnl"),
+  };
+}
+
+describe("V4SwapReconciler — dedupe survives any retention history", () => {
+  // One minute per block; "now" is block 10,000.
+  const tsOf = (b: number) => T0 + b * 60;
+  const nowMs = (T0 + 10_000 * 60) * 1000;
+
+  /** Every swap ingested live with the pool known, then SwapPruner at `pruneHours`. */
+  async function ingestedThenPruned(pruneHours: number, neverIngested: Log[] = []) {
+    const env = makeEnv();
+    await seedTokens(env);
+    const book = [...swapBook(POOL_P, 5_000, 5_300, 7), ...swapBook(POOL_P, 7_000, 7_300, 7)];
+    const logs = [initializeLog(POOL_P, TOKEN, 100), ...book];
+    const chain = fakeChain({ logs, head: () => 10_000, tsOf });
+    const live = pipeline(env, chain.client);
+    await live.poller.ingestRange(100, 7_300);
+    // Swaps the node has but the store never saw (dropped while the pool was unknown).
+    logs.push(...neverIngested);
+    await setWatermark(env, 10_000);
+    await env.repos.meta.setNumber(META_DEX_BACKFILL_FLOOR, 100);
+    const ingested = rollupTotals(env);
+    // SwapPruner.prune's cutoff under the OLD retention (SwapPruner.ts).
+    await env.repos.swaps.pruneOlderThanChunk(Math.floor(nowMs / 1000) - pruneHours * 3600, 1_000_000);
+    const pruned = rollupTotals(env);
+    expect(pruned.swaps).toBeLessThan(ingested.swaps);
+    expect({ ...pruned, swaps: ingested.swaps }).toEqual(ingested); // the prune leaves every rollup alone
+    return { env, chain, live, book, pruned };
+  }
+
+  async function reconcile(
+    setup: Awaited<ReturnType<typeof ingestedThenPruned>>,
+    swapRetentionHours: number,
+  ): Promise<string[]> {
+    const { sink, dispatched } = recordingSink(setup.live.swapIndexer);
+    const rec = makeReconciler(setup.env, setup.chain.client, setup.live.decoder, sink, {
+      swapRetentionHours,
+      now: () => nowMs,
+      chunkBlocks: 500,
+    });
+    rec.arm();
+    expect(await rec.runOnce()).toBe("full-done");
+    return dispatched;
+  }
+
+  it("raising SWAP_RETENTION_HOURS after a prune re-applies no rollup of an already-pruned swap", async () => {
+    const setup = await ingestedThenPruned(72);
+    expect(await reconcile(setup, 144)).toEqual([]);
+    expect(rollupTotals(setup.env)).toEqual(setup.pruned);
+  });
+
+  it("SWAP_RETENTION_HOURS=0 after a prune sweeps from the floor and still re-applies nothing", async () => {
+    const setup = await ingestedThenPruned(72);
+    expect(await reconcile(setup, 0)).toEqual([]);
+    expect(rollupTotals(setup.env)).toEqual(setup.pruned);
+  });
+
+  it("still refills a genuinely missing swap in the band a raised retention exposes", async () => {
+    const lost = swapLog(POOL_P, 5_150, 9, TRADERS[2], true);
+    const setup = await ingestedThenPruned(72, [lost]);
+    expect(await reconcile(setup, 144)).toEqual(["5150-9"]);
+    const after = rollupTotals(setup.env);
+    expect(after.archive).toBe(setup.pruned.archive + 1);
+    expect(after.hourlyTx).toBe(setup.pruned.hourlyTx + 1);
+    expect(after.pnlTrades).toBe(setup.pruned.pnlTrades + 1);
+  });
+});
+
+describe("V4SwapReconciler — refills are valued at trade time", () => {
+  const W = 2n ** 60n; // 1 WETH in the stub's scale
+  const K = 4n * 2n ** 60n;
+  const T = TRADERS[0];
+  const amtLog = (poolId: string, block: number, index: number, a0: bigint, a1: bigint) =>
+    rawLog(
+      block,
+      index,
+      iface.encodeEventLog(iface.getEvent("Swap")!, [poolId, T, a0, a1, Q96, 10n ** 21n, 0, 3000]),
+    );
+
+  /** Reference-pool trades at the live rate around the trades (swaps.price = WETH per stable). */
+  async function seedReference(env: ReturnType<typeof makeEnv>, fromBlock: number, toBlock: number, ethUsd: number) {
+    const rows: Swap[] = [];
+    for (let b = fromBlock; b <= toBlock; b += 10) {
+      rows.push({
+        id: `${b}-77`,
+        pair: REF_POOL,
+        block: b,
+        ts: T0 + b,
+        txHash: `0xref${b}`,
+        logIndex: 77,
+        sender: T,
+        recipient: "",
+        amount0In: "1",
+        amount1In: "0",
+        amount0Out: "0",
+        amount1Out: "1",
+        price: 1 / ethUsd,
+        priceUsd: 1,
+        amountNative: 1,
+        amountUsd: ethUsd,
+      });
+    }
+    await env.repos.swaps.insertMany(rows);
+  }
+
+  /**
+   * T buys K tokens for 1 WETH on Q (known, ingested live at the live rate),
+   * then sells the same K for 1 WETH on P, whose Initialize sat in a gap:
+   * flat in WETH, so a correct valuation realizes exactly 0.
+   */
+  async function run(opts: { rateAtRefill: number; reference: boolean }) {
+    const env = makeEnv();
+    await seedTokens(env);
+    const initQ = initializeLog(POOL_Q, TOKEN, 900);
+    const initP = initializeLog(POOL_P, TOKEN, 1000);
+    const buyQ = amtLog(POOL_Q, 1001, 1, -W, K);
+    const sellP = amtLog(POOL_P, 1050, 1, W, -K);
+    const chain = fakeChain({ logs: [initQ, initP, buyQ, sellP], head: () => watermarkFor(1100) });
+    const live = pipeline(env, chain.client);
+    await live.poller.ingestRange(900, 900);
+    await live.poller.ingestRange(1001, 1100); // the sell on P is dropped (pool unknown)
+    await live.poller.ingestRange(1000, 1000); // gap replay registers P
+    if (opts.reference) await seedReference(env, 900, 1100, LIVE_ETH_USD);
+    await setWatermark(env, watermarkFor(1100));
+
+    liveEthUsd = opts.rateAtRefill; // days later, when the reconciler runs
+    const rates = new HistoricalNativeUsd({ referencePool: async () => REF_POOL, swaps: env.repos.swaps });
+    const rec = makeReconciler(env, chain.client, live.decoder, recordingSink(live.swapIndexer).sink, { rates });
+    rec.arm();
+    expect(await rec.runOnce()).toBe("full-done");
+    const q = (sql: string, ...args: unknown[]) => env.db.db.prepare(sql).get(...args) as Row;
+    return {
+      pnl: q("SELECT realized_pnl, stale, trade_count, priced_trade_count FROM trader_pnl WHERE trader = ?", T),
+      archive: q("SELECT amount_usd, price_usd, amount_native FROM swap_archive WHERE block = 1050"),
+      swap: q("SELECT amount_usd, price_usd FROM swaps WHERE block = 1050"),
+      usdCandles: q("SELECT COUNT(*) AS n FROM candles WHERE pair = ?", POOL_P.slice(0, 42)),
+      totals: rec.status().totals,
+    };
+  }
+
+  it("a refill after ETH/USD moved keeps the trade-time rate: no invented PnL, archive (reseed input) included", async () => {
+    const same = await run({ rateAtRefill: LIVE_ETH_USD, reference: true });
+    const moved = await run({ rateAtRefill: 2560, reference: true });
+    expect(same.pnl).toMatchObject({ realized_pnl: 0, stale: 0, trade_count: 2, priced_trade_count: 2 });
+    expect(moved.pnl).toEqual(same.pnl);
+    expect(moved.archive).toEqual(same.archive);
+    expect(moved.archive).toMatchObject({ amount_usd: LIVE_ETH_USD, amount_native: 1 });
+    expect(moved.totals).toMatchObject({ refilled: 1, refilledUnpriced: 0 });
+  });
+
+  it("with no trade-time reference rate the refill is written unpriced: counted, never scored, kept out of USD candles", async () => {
+    const out = await run({ rateAtRefill: 2560, reference: false });
+    expect(out.swap).toEqual({ amount_usd: null, price_usd: null });
+    expect(out.archive).toMatchObject({ amount_usd: null, price_usd: null, amount_native: 1 });
+    expect(out.pnl).toMatchObject({ realized_pnl: 0, stale: 0, trade_count: 2, priced_trade_count: 1 });
+    expect(out.usdCandles).toMatchObject({ n: 0 });
+    expect(out.totals).toMatchObject({ refilled: 1, refilledUnpriced: 1 });
+  });
+});
+
+describe("V4SwapReconciler — the live tail wins inside a chunk", () => {
+  it("re-checks the DEX lag gate before every flush, not once per chunk", async () => {
+    // One sweep chunk holding 2,500 refills = three SwapIndexer flushes.
+    const book = swapBook(POOL_P, 1001, 3000, 1);
+    expect(book.length).toBeGreaterThan(2_000);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 3000);
+    const watermark = watermarkFor(3000);
+    let head = watermark;
+    let headReads = 0;
+    chain.client.getBlockNumber = async () => {
+      headReads++;
+      return head;
+    };
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    let flushes = 0;
+    const gatedSink: IV4SwapSink = {
+      ...sink,
+      flush: async () => {
+        await sink.flush();
+        // The tail falls 5,000 behind right after the first committed batch.
+        if (++flushes === 1) head = watermark + 5_000;
+      },
+    };
+    const rec = makeReconciler(env, chain.client, live.decoder, gatedSink, { chunkBlocks: 2_000 });
+    rec.arm();
+
+    const run = rec.runOnce();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(flushes).toBe(1);
+    expect(dispatched).toHaveLength(1_000);
+    expect(headReads).toBeGreaterThan(1);
+
+    head = watermark;
+    expect(await run).toBe("full-done");
+    expect(dispatched).toHaveLength(book.length);
+    expect(await env.repos.swaps.count()).toBe(book.length);
+  });
+
+  it("a stop while the gate holds mid-chunk leaves the chunk unmarked, so a restart resumes it", async () => {
+    const book = swapBook(POOL_P, 1001, 3000, 1);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 3000);
+    const watermark = watermarkFor(3000);
+    let head = watermark;
+    chain.client.getBlockNumber = async () => head;
+    const handle: { rec?: V4SwapReconciler } = {};
+    const { sink } = recordingSink(live.swapIndexer);
+    const stopping: IV4SwapSink = {
+      ...sink,
+      flush: async () => {
+        await sink.flush();
+        head = watermark + 5_000;
+        setTimeout(() => void handle.rec?.stop(), 20);
+      },
+    };
+    const rec = makeReconciler(env, chain.client, live.decoder, stopping, { chunkBlocks: 2_000 });
+    handle.rec = rec;
+    rec.arm();
+    expect(await rec.runOnce()).toBe("stopped");
+    const st = JSON.parse((await env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as ReconcileState;
+    expect(st.frontier).toBe(0); // the window's low: the interrupted first chunk is not marked
+    expect(await env.repos.swaps.count()).toBe(1_000);
+
+    head = watermark;
+    const again = recordingSink(live.swapIndexer);
+    const rec2 = makeReconciler(env, chain.client, live.decoder, again.sink, { chunkBlocks: 2_000 });
+    rec2.arm();
+    expect(await rec2.runOnce()).toBe("full-done");
+    expect(again.dispatched).toHaveLength(book.length - 1_000);
+    expect(await env.repos.swaps.count()).toBe(book.length);
   });
 });

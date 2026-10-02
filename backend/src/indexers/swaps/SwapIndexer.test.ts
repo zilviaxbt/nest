@@ -777,3 +777,94 @@ describe("SwapIndexer single-transaction flush", () => {
     expect(maxDepth).toBe(1);
   });
 });
+
+describe("SwapIndexer historical valuation (V4SwapReconciler refills)", () => {
+  const MANAGER = "0x8366a39cc670b4001a1121b8f6a443a643e40951";
+  const POOL_ID = `0x${"ab".repeat(32)}`;
+  const Q96 = 1n << 96n;
+
+  /** The pool as stored TODAY: drained to dust, nothing like the pool at the trade. */
+  const today: Pair = {
+    ...pair(BASE, WNATIVE),
+    address: POOL_ID.slice(0, 42),
+    version: "v4",
+    reserve0: "1",
+    reserve1: "1",
+    sqrtPriceX96: (Q96 * 1000n).toString(),
+  };
+
+  function v4Swap(liquidity: bigint): DecodedEvent {
+    return {
+      abi: "UniswapV4PoolManager",
+      event: "Swap",
+      contract: MANAGER,
+      block: 100,
+      ts: 1_700_000_000,
+      txHash: "0xtx",
+      logIndex: 0,
+      args: { id: POOL_ID, sender: TRADER, amount0: 10n, amount1: -20n, sqrtPriceX96: Q96, liquidity },
+    } as unknown as DecodedEvent;
+  }
+
+  function harness() {
+    const valued: Array<{ pair: Pair; at: unknown }> = [];
+    const inserted: Swap[] = [];
+    const noop = async () => {};
+    const indexer = new SwapIndexer(
+      { getKnown: async () => today } as never,
+      {
+        valueSwap: async (p: Pair, _a: string, _b: string, _c: string, _d: string, at?: unknown) => {
+          valued.push({ pair: p, at });
+          return { price: 2, priceUsd: 2, amountNative: 1, amountUsd: 1 };
+        },
+      } as never,
+      txRepos({
+        swaps: {
+          insertMany: async (rows: Swap[]) => {
+            inserted.push(...rows);
+            return rows.map((r) => r.id);
+          },
+        },
+        pairs: { updateSqrtPrice: noop, updateV3State: noop },
+        swapArchive: { insertMany: noop },
+      }),
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      { applyMany: noop } as never,
+      undefined,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      WNATIVE,
+      [MANAGER],
+    );
+    return { indexer, valued, inserted };
+  }
+
+  it("dust-checks a refill against the swap's own post-trade state, not today's reserves", async () => {
+    const { indexer, valued } = harness();
+    await indexer.handleEvent(v4Swap(10n ** 21n), { ethUsd: 1234 });
+    expect(valued).toHaveLength(1);
+    expect(valued[0].at).toEqual({ ethUsd: 1234 });
+    // L = 1e21 at sqrtP = 1.0: both virtual reserves equal L.
+    expect(valued[0].pair).toMatchObject({
+      address: today.address,
+      reserve0: (10n ** 21n).toString(),
+      reserve1: (10n ** 21n).toString(),
+      sqrtPriceX96: Q96.toString(),
+    });
+  });
+
+  it("leaves the live path alone: today's pool row and no historical context", async () => {
+    const { indexer, valued } = harness();
+    await indexer.handleEvent(v4Swap(10n ** 21n));
+    expect(valued[0].pair).toBe(today);
+    expect(valued[0].at).toBeUndefined();
+  });
+
+  it("writes a refill with no trade-time reserves (liquidity 0) unpriced rather than unchecked", async () => {
+    const { indexer, inserted } = harness();
+    await indexer.handleEvent(v4Swap(0n), { ethUsd: 1234 });
+    await indexer.flush();
+    expect(inserted).toHaveLength(1);
+    expect(inserted[0]).toMatchObject({ price: null, priceUsd: null, amountNative: 1, amountUsd: 1 });
+  });
+});

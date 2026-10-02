@@ -341,27 +341,59 @@ describe("PgPairRepository.listByQuote", () => {
   });
 });
 
-describe("PgSwapRepository.idsInBlockRange", () => {
-  it("reads only ids over one inclusive block window (idx_swaps_block)", async () => {
-    const { statements, repos } = fakeReposWithRows([{ id: "5-1" }, { id: "6-0" }]);
-    expect(await repos.swaps.idsInBlockRange(5, 9)).toEqual(["5-1", "6-0"]);
+describe("PgSwapArchiveRepository.keysInBlockRange", () => {
+  it("reads only (block, log_index) over one inclusive block window (idx_swap_archive_block_logi)", async () => {
+    const { statements, repos } = fakeReposWithRows([
+      { block: "5", log_index: 1 },
+      { block: "6", log_index: 0 },
+    ]);
+    expect(await repos.swapArchive.keysInBlockRange(5, 9)).toEqual(["5-1", "6-0"]);
     expect(statements).toHaveLength(1);
-    expect(statements[0].text).toContain("SELECT id FROM swaps WHERE block >= $1 AND block <= $2");
+    expect(statements[0].text).toContain("SELECT block, log_index FROM swap_archive WHERE block >= $1 AND block <= $2");
     expect(statements[0].params).toEqual([5, 9]);
   });
 
-  it("bounds the pair-filtered read by ts too, so idx_swaps_pair_ts serves it as a range", async () => {
+  it("bounds the pair-filtered read by ts too, so idx_swap_archive_pair_ts serves it as a range", async () => {
     const { statements, repos } = fakeRepos();
-    await repos.swaps.idsInBlockRange(5, 9, { pairs: ["0xAA"], fromTs: 100, toTs: 200 });
+    await repos.swapArchive.keysInBlockRange(5, 9, { pairs: ["0xAA"], fromTs: 100, toTs: 200 });
     expect(statements).toHaveLength(1);
-    expect(statements[0].text).toContain("pair = ANY($3) AND ts >= $4 AND ts <= $5 AND block >= $1 AND block <= $2");
+    expect(statements[0].text).toContain(
+      "pair = ANY($3::text[]) AND ts >= $4 AND ts <= $5 AND block >= $1 AND block <= $2",
+    );
     expect(statements[0].params).toEqual([5, 9, ["0xaa"], 100, 200]);
   });
 
   it("skips the round trip for an empty pair filter", async () => {
     const { statements, repos } = fakeRepos();
-    expect(await repos.swaps.idsInBlockRange(5, 9, { pairs: [], fromTs: 0, toTs: 1 })).toEqual([]);
+    expect(await repos.swapArchive.keysInBlockRange(5, 9, { pairs: [], fromTs: 0, toTs: 1 })).toEqual([]);
     expect(statements).toHaveLength(0);
+  });
+});
+
+describe("PgSwapRepository.priceTrail", () => {
+  it("reads two bounded pair+ts legs in one round trip and returns them ascending", async () => {
+    const { statements, repos } = fakeReposWithRows([
+      { ts: "95", price: "0.0005", leg: 0 },
+      { ts: "90", price: "0.0004", leg: 0 },
+      { ts: "100", price: "0.0006", leg: 1 },
+    ]);
+    const out = await repos.swaps.priceTrail(
+      "0xREF",
+      { lookbackFromTs: 50, fromTs: 100, toTs: 200 },
+      { minNative: 0.01, before: 5, limit: 1000 },
+    );
+    expect(out).toEqual([
+      { ts: 90, price: 0.0004 },
+      { ts: 95, price: 0.0005 },
+      { ts: 100, price: 0.0006 },
+    ]);
+    expect(statements).toHaveLength(1);
+    const sql = statements[0].text;
+    expect(sql).toContain("pair = $1 AND ts >= $2 AND ts < $3 AND price > 0 AND amount_native >= $5");
+    expect(sql).toContain("ORDER BY ts DESC, block DESC, log_index DESC LIMIT $6");
+    expect(sql).toContain("pair = $1 AND ts >= $3 AND ts <= $4 AND price > 0 AND amount_native >= $5");
+    expect(sql).toContain("ORDER BY ts ASC, block ASC, log_index ASC LIMIT $7");
+    expect(statements[0].params).toEqual(["0xref", 50, 100, 200, 0.01, 5, 1000]);
   });
 });
 

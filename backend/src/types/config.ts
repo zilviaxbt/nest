@@ -209,12 +209,12 @@ export interface TreasuryConfig {
 /**
  * V4SwapReconciler (indexer role, v4 ingestion on): re-reads the node's v4
  * Swap logs inside the swap-retention window and refills every swap missing
- * from `swaps` whose pool is now registered.
+ * from swap_archive whose pool is now registered.
  */
 export interface V4SwapReconcileConfig {
   /** V4_SWAP_RECONCILE_ENABLED (default true). */
   readonly enabled: boolean;
-  /** Blocks per unfiltered sweep chunk: one getLogs + one swaps-by-block read each. */
+  /** Blocks per unfiltered sweep chunk: one getLogs + one swap_archive block-range read each. */
   readonly chunkBlocks: number;
   /** Pause between trailing passes once the first full sweep is done (ms). */
   readonly intervalMs: number;
@@ -222,7 +222,7 @@ export interface V4SwapReconcileConfig {
    * Extra re-verification depth (blocks below the frontier) re-swept on every
    * trailing pass. 0 = frontier + deferred-gap + late-pool refill only, which
    * already covers every known drop path; each block here costs a getLogs
-   * share and a swaps read on every pass.
+   * share and a swap_archive read on every pass.
    */
   readonly trailingBlocks: number;
 }
