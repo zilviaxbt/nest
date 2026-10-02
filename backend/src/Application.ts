@@ -27,6 +27,7 @@ import {
 } from "./database/repositories/explorer";
 import {
   CoreIndexer,
+  META_EXPLORER_LAST_BLOCK,
   META_RECEIPT_BACKFILL_ENABLED,
   ExplorerGapHealer,
   ReceiptEnricher,
@@ -43,7 +44,11 @@ import {
   LogPoller,
   registerDefaultAbis,
 } from "./indexer";
-import { ExplorerLagGate } from "./indexer/explorerLagGate";
+import {
+  EXPLORER_LAG_RESUME_BLOCKS,
+  EXPLORER_LAG_YIELD_BLOCKS,
+  ExplorerLagGate,
+} from "./indexer/explorerLagGate";
 import { dexLiveLagGateStatus } from "./indexer/dexLivePriority";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
 import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
@@ -1089,7 +1094,8 @@ export class Application {
     // NFT market Stage A (EXPLORER_NFT_MARKET_ENABLED, default off): the sales
     // normalizer tails stored logs/transfers (zero RPC — self-paced with batch
     // sleeps, deliberately NOT the live-lag RPC yield gate; 2026-08-21 lesson)
-    // and the stats job rolls up nft_collection_stats on its two-speed cadence.
+    // and the stats job rolls up nft_collection_stats event-driven (exactly the
+    // collections whose figures moved, plus a small stalest-first rotation).
     // Both ride the explorer role behind the same gating as the NFT backfiller.
     const nftMarketOn =
       config.explorer.coreIndexerEnabled &&
@@ -1118,11 +1124,30 @@ export class Application {
           {
             enabled: true,
             tickMs: 60_000,
-            fullRecomputeMs: 600_000,
+            // Whole-tape reads (distinct contracts + coverage counters).
+            catalogRefreshMs: 12 * 60 * 60_000,
             metaBatch: 5,
             washSaleCap: 5_000,
+            // ~29k refreshes/day: every collection about every 19h, stalest first.
+            coldBatch: 20,
+            mintRefreshMs: 15 * 60_000,
+            tickBudgetMs: 40_000,
           },
           this.logger,
+          {
+            // The explorer's own catch-up wins the disk: the deferrable half
+            // (catalog + cold rotation) yields on the cross-pipeline
+            // thresholds, wide enough that routine trailing never pauses it.
+            lagGate: {
+              probe: async () => {
+                const last = await explorerRepos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+                if (last === undefined) return null;
+                return Math.max(0, (await this.client.getBlockNumber()) - last);
+              },
+              yieldAboveBlocks: EXPLORER_LAG_YIELD_BLOCKS,
+              resumeAtBlocks: EXPLORER_LAG_RESUME_BLOCKS,
+            },
+          },
         )
       : undefined;
 

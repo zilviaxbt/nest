@@ -712,6 +712,7 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_nft_sales_buyer_ts ON nft_sales(buyer, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_nft_sales_seller_ts ON nft_sales(seller, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_nft_sales_ts ON nft_sales(ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_nft_sales_trade_contract_ts ON nft_sales(contract, ts DESC) WHERE kind <> 'mint';
 
       -- Windows: 3600 / 86400 / 604800 / 2592000. floor_source ALWAYS labels
       -- floor_native ('listing' | 'last_sale'); both NULL together.

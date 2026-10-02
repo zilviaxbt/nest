@@ -2120,9 +2120,53 @@ class PgNftMarketRepository {
     return rows.map((r) => r.contract);
   }
 
-  public async saleContracts(): Promise<string[]> {
+  public async saleContractsByStaleness(): Promise<string[]> {
+    // Missing registry rows first (NULLS FIRST), then oldest recompute; the
+    // contract tiebreak keeps the order deterministic across refreshes.
     const { rows } = await this.exec.query<{ contract: string }>(
-      `SELECT DISTINCT contract FROM nft_sales`,
+      `SELECT s.contract
+         FROM (SELECT DISTINCT contract FROM nft_sales) s
+         LEFT JOIN nft_collections c ON c.contract = s.contract
+        ORDER BY c.updated_ts ASC NULLS FIRST, s.contract ASC`,
+    );
+    return rows.map((r) => r.contract);
+  }
+
+  public async maxSaleBlock(): Promise<number | null> {
+    const { rows } = await this.exec.query<{ b: string | number | null }>(
+      `SELECT MAX(block_number) AS b FROM nft_sales`,
+    );
+    return rows[0]?.b == null ? null : Number(rows[0].b);
+  }
+
+  public async contractsWithSalesAboveBlock(
+    block: number,
+  ): Promise<{ trade: string[]; mintOnly: string[]; maxBlock: number | null }> {
+    const { rows } = await this.exec.query<{
+      contract: string;
+      trade: boolean;
+      b: string | number;
+    }>(
+      `SELECT contract, bool_or(kind <> 'mint') AS trade, MAX(block_number) AS b
+         FROM nft_sales WHERE block_number > $1 GROUP BY contract`,
+      [block],
+    );
+    const trade: string[] = [];
+    const mintOnly: string[] = [];
+    let maxBlock: number | null = null;
+    for (const r of rows) {
+      (r.trade ? trade : mintOnly).push(r.contract);
+      const b = Number(r.b);
+      if (maxBlock === null || b > maxBlock) maxBlock = b;
+    }
+    return { trade, mintOnly, maxBlock };
+  }
+
+  public async contractsWithTradesInTsRange(fromTs: number, toTs: number): Promise<string[]> {
+    const { rows } = await this.exec.query<{ contract: string }>(
+      `SELECT DISTINCT contract FROM nft_sales
+        WHERE ts >= $1 AND ts < $2 AND kind <> 'mint'`,
+      [fromTs, toTs],
     );
     return rows.map((r) => r.contract);
   }
@@ -2169,9 +2213,14 @@ class PgNftMarketRepository {
     since: number,
     limit: number,
   ): Promise<StoredNftSale[]> {
+    // ts LEADS the order so idx_nft_sales_contract_ts serves the range and an
+    // incremental sort breaks same-second ties. Ordered by block alone, the
+    // planner walked idx_nft_sales_block across the whole 22M-row tape
+    // filtering on contract (2026-10-02: 2.7s mean, ~23k pages per call).
+    // Block timestamps never decrease, so the row order is unchanged.
     const { rows } = await this.exec.query<NftSaleRow>(
       `SELECT * FROM nft_sales WHERE contract = $1 AND ts >= $2 AND kind = 'sale'
-       ORDER BY block_number ASC, log_index ASC, fill_index ASC LIMIT $3`,
+       ORDER BY ts ASC, block_number ASC, log_index ASC, fill_index ASC LIMIT $3`,
       [contract.toLowerCase(), since, limit],
     );
     return rows.map(toNftSale);
@@ -2183,16 +2232,26 @@ class PgNftMarketRepository {
     cursor?: NftSaleCursor,
   ): Promise<StoredNftSale[]> {
     const c = contract.toLowerCase();
+    // Same index rationale as salesByContractSince (the block-ordered form was
+    // a full backward walk of idx_nft_sales_block: 10.4s mean). The cursor
+    // carries no ts, so it is bounded by the ts of the first sale AT OR ABOVE
+    // the cursor block (any contract): every row before the cursor has
+    // ts <= that, since ts never decreases with block. No such row means
+    // nothing above the cursor, so there is no bound to apply.
     const { rows } = cursor
       ? await this.exec.query<NftSaleRow>(
           `SELECT * FROM nft_sales WHERE contract = $1
+             AND ts <= COALESCE(
+               (SELECT ts FROM nft_sales WHERE block_number >= $2
+                 ORDER BY block_number ASC LIMIT 1),
+               9223372036854775807)
              AND (block_number, log_index, fill_index) < ($2, $3, $4)
-           ORDER BY block_number DESC, log_index DESC, fill_index DESC LIMIT $5`,
+           ORDER BY ts DESC, block_number DESC, log_index DESC, fill_index DESC LIMIT $5`,
           [c, cursor.block, cursor.logIndex, cursor.fillIndex, limit],
         )
       : await this.exec.query<NftSaleRow>(
           `SELECT * FROM nft_sales WHERE contract = $1
-           ORDER BY block_number DESC, log_index DESC, fill_index DESC LIMIT $2`,
+           ORDER BY ts DESC, block_number DESC, log_index DESC, fill_index DESC LIMIT $2`,
           [c, limit],
         );
     return rows.map(toNftSale);

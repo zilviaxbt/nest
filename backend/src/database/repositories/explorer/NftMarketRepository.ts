@@ -174,6 +174,9 @@ export class NftMarketRepository {
   private readonly holders1155Stmt: Statement;
   private readonly contractsSinceStmt: Statement;
   private readonly saleContractsStmt: Statement;
+  private readonly maxSaleBlockStmt: Statement;
+  private readonly contractsAboveBlockStmt: Statement;
+  private readonly tradesInTsRangeStmt: Statement;
   private readonly upsertStatsStmt: Statement;
   private readonly upsertCollectionStmt: Statement;
   private readonly getCollectionStmt: Statement;
@@ -218,25 +221,32 @@ export class NftMarketRepository {
       WHERE contract = @contract AND ts >= @since AND kind = 'sale' AND price_native IS NOT NULL
       ORDER BY price_native ASC
     `);
+    // ts leads the order (same rows as block order — block timestamps never
+    // decrease) so (contract, ts) serves the scan; see the PG twin.
     this.salesSinceStmt = db.prepare(`
       SELECT * FROM nft_sales
       WHERE contract = @contract AND ts >= @since AND kind = 'sale'
-      ORDER BY block_number ASC, log_index ASC, fill_index ASC
+      ORDER BY ts ASC, block_number ASC, log_index ASC, fill_index ASC
       LIMIT @limit
     `);
-    // Tape: tuple cursor via OR expansion (SQLite has no row-value comparison).
+    // Tape: tuple cursor via OR expansion (SQLite has no row-value comparison),
+    // bounded by the ts of the first sale at or above the cursor block.
     this.tapeStmt = db.prepare(`
       SELECT * FROM nft_sales
       WHERE contract = @contract
+        AND ts <= COALESCE(
+          (SELECT ts FROM nft_sales WHERE block_number >= @block
+            ORDER BY block_number ASC LIMIT 1),
+          9223372036854775807)
         AND (block_number < @block
              OR (block_number = @block AND (log_index < @log
                  OR (log_index = @log AND fill_index < @fill))))
-      ORDER BY block_number DESC, log_index DESC, fill_index DESC
+      ORDER BY ts DESC, block_number DESC, log_index DESC, fill_index DESC
       LIMIT @limit
     `);
     this.tapeFirstStmt = db.prepare(`
       SELECT * FROM nft_sales WHERE contract = @contract
-      ORDER BY block_number DESC, log_index DESC, fill_index DESC
+      ORDER BY ts DESC, block_number DESC, log_index DESC, fill_index DESC
       LIMIT @limit
     `);
     this.lifetimeCountStmt = db.prepare(
@@ -265,7 +275,24 @@ export class NftMarketRepository {
     this.contractsSinceStmt = db.prepare(
       `SELECT DISTINCT contract FROM nft_sales WHERE ts >= @since`,
     );
-    this.saleContractsStmt = db.prepare(`SELECT DISTINCT contract FROM nft_sales`);
+    // Stalest first: no registry row (NULL sorts first ascending in SQLite),
+    // then oldest updated_ts; contract breaks ties deterministically.
+    this.saleContractsStmt = db.prepare(`
+      SELECT s.contract AS contract
+        FROM (SELECT DISTINCT contract FROM nft_sales) s
+        LEFT JOIN nft_collections c ON c.contract = s.contract
+       ORDER BY c.updated_ts ASC, s.contract ASC
+    `);
+    this.maxSaleBlockStmt = db.prepare(`SELECT MAX(block_number) AS b FROM nft_sales`);
+    this.contractsAboveBlockStmt = db.prepare(`
+      SELECT contract, MAX(CASE WHEN kind <> 'mint' THEN 1 ELSE 0 END) AS trade,
+             MAX(block_number) AS b
+        FROM nft_sales WHERE block_number > @block GROUP BY contract
+    `);
+    this.tradesInTsRangeStmt = db.prepare(`
+      SELECT DISTINCT contract FROM nft_sales
+       WHERE ts >= @fromTs AND ts < @toTs AND kind <> 'mint'
+    `);
     this.upsertStatsStmt = db.prepare(`
       INSERT INTO nft_collection_stats
         (contract, window_sec, sale_count, volume_native, amm_count, amm_volume_native,
@@ -493,8 +520,38 @@ export class NftMarketRepository {
     );
   }
 
-  public saleContracts(): string[] {
+  public saleContractsByStaleness(): string[] {
     return (this.saleContractsStmt.all() as Array<{ contract: string }>).map((r) => r.contract);
+  }
+
+  public maxSaleBlock(): number | null {
+    return (this.maxSaleBlockStmt.get() as { b: number | null }).b;
+  }
+
+  public contractsWithSalesAboveBlock(block: number): {
+    trade: string[];
+    mintOnly: string[];
+    maxBlock: number | null;
+  } {
+    const rows = this.contractsAboveBlockStmt.all({ block }) as Array<{
+      contract: string;
+      trade: number;
+      b: number;
+    }>;
+    const trade: string[] = [];
+    const mintOnly: string[] = [];
+    let maxBlock: number | null = null;
+    for (const r of rows) {
+      (r.trade ? trade : mintOnly).push(r.contract);
+      if (maxBlock === null || r.b > maxBlock) maxBlock = r.b;
+    }
+    return { trade, mintOnly, maxBlock };
+  }
+
+  public contractsWithTradesInTsRange(fromTs: number, toTs: number): string[] {
+    return (this.tradesInTsRangeStmt.all({ fromTs, toTs }) as Array<{ contract: string }>).map(
+      (r) => r.contract,
+    );
   }
 
   public saleAggregates(contract: string, since: number): NftSaleAggregates {

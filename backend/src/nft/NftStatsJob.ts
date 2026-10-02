@@ -7,7 +7,7 @@ import type { NftCollectionWindowStats, StoredNftSale } from "../types";
 /** The four rolled-up windows: 1h / 24h / 7d / 30d. */
 export const NFT_STATS_WINDOWS = [3600, 86400, 604800, 2592000] as const;
 
-/** Meta keys for the chain-wide coverage counters (written each full pass). */
+/** Meta keys for the chain-wide coverage counters (written on each catalog refresh). */
 export const META_NFT_SALES_TOTAL = "nftMarketSalesTotal";
 export const META_NFT_SALES_ATTRIBUTED = "nftMarketSalesAttributed";
 export const META_NFT_COVERAGE_TS = "nftMarketCoverageTs";
@@ -31,23 +31,75 @@ const ERC721_META = new Interface([
 export interface NftStatsJobConfig {
   /** Kill switch (EXPLORER_NFT_MARKET_ENABLED). */
   readonly enabled: boolean;
-  /** Tick cadence (ms) — the HOT set (sales in the last hour) recomputes every tick. */
+  /** Tick cadence (ms). Each tick recomputes exactly the collections whose figures moved. */
   readonly tickMs: number;
-  /** Cold collections recompute at this cadence (ms). */
-  readonly fullRecomputeMs: number;
+  /**
+   * Catalog cadence (ms): the stalest-first contract list behind the cold
+   * rotation, plus the chain-wide coverage counters. Both read the whole
+   * tape, so this is hours, never minutes.
+   */
+  readonly catalogRefreshMs: number;
   /** Max name/symbol resolutions per tick (bounded eth_call budget). */
   readonly metaBatch: number;
   /** Max sale rows fetched per (contract, window) for the wash detectors. */
   readonly washSaleCap: number;
+  /**
+   * Collections the cold rotation refreshes per tick, stalest first: holder
+   * drift (transfers move holders without a sale), listing floors, and any
+   * window edge a restart slept through.
+   */
+  readonly coldBatch: number;
+  /** A collection that gained only MINTS is recomputed at most this often (ms). */
+  readonly mintRefreshMs: number;
+  /** Wall-clock budget per tick (ms). Unfinished work carries over; nothing is dropped. */
+  readonly tickBudgetMs: number;
+}
+
+/** Sticky-hysteresis lag gate for the deferrable work. */
+export interface NftStatsLagGate {
+  /** Explorer live lag in blocks; null = unknown, do not gate. */
+  readonly probe: () => Promise<number | null>;
+  /** Pause the deferrable work above this lag... */
+  readonly yieldAboveBlocks: number;
+  /** ...and resume it only at or below this one. */
+  readonly resumeAtBlocks: number;
+}
+
+/** Optional collaborators, injectable for tests. */
+export interface NftStatsJobOptions {
+  /**
+   * While the explorer is in genuine distress the deferrable work (the
+   * catalog read and the cold rotation) yields. The exact event-driven
+   * recomputes keep running: they are a handful of index probes each.
+   * Application wires the cross-pipeline thresholds (explorerLagGate.ts).
+   */
+  readonly lagGate?: NftStatsLagGate;
+  /** Wall clock (ms) for the tick budget, mint throttle and catalog cadence. */
+  readonly clock?: () => number;
 }
 
 /**
- * Recomputes nft_collection_stats for the four windows on a two-speed cadence:
- * every tick (60s) for collections with sales in the trailing hour, and a full
- * pass over every known sale contract every 10 minutes. Also maintains the
- * nft_collections registry row (name/symbol via the collection-meta path —
- * tokens table first, then a fail-soft name()/symbol() eth_call — plus
- * holder_count / lifetime_sales / last_activity_ts).
+ * Recomputes nft_collection_stats for the four windows, EVENT-DRIVEN: a
+ * collection's window figures move only when a trade row enters (new
+ * 'sale'/'amm_swap' rows, found by block_number so late-landed rows count) or
+ * leaves a window (a trade's ts crossing now - W), so each tick recomputes
+ * exactly those collections. Mints move only the registry row and holders,
+ * so a mint-only collection is throttled to {@link NftStatsJobConfig.mintRefreshMs}.
+ * A small stalest-first cold rotation covers what no sale signals: holder
+ * drift, listing floors, and edges crossed while the process was down.
+ *
+ * WHY (2026-10-02): the old shape was "hot set every tick, every contract
+ * every 10 minutes". With 22k contracts and block-ordered reads that walked
+ * idx_nft_sales_block across the whole tape (2.7s and 10.4s mean), one full
+ * pass took about a week, the re-entrancy guard starved the hot set for its
+ * whole length, and every restart began a new pass from the same end. The
+ * /nft figures were 1.4 days to 3 weeks stale, collections first seen after
+ * a pass began were missing, and the job held one heavy scan open on the
+ * disk-bound box around the clock since 2026-09-03.
+ *
+ * Also maintains the nft_collections registry row (name/symbol via the
+ * collection-meta path — tokens table first, then a fail-soft name()/symbol()
+ * eth_call — plus holder_count / lifetime_sales / last_activity_ts).
  *
  * Aggregation rules (design doc §6): sale figures count kind='sale' ONLY and
  * amm figures kind='amm_swap' — never blended; median via percentile_cont on
@@ -69,9 +121,28 @@ export interface NftStatsJobConfig {
  */
 export class NftStatsJob implements ILifecycle {
   private readonly logger: ILogger;
+  private readonly lagGate?: NftStatsLagGate;
+  private readonly clock: () => number;
   private timer?: ReturnType<typeof setInterval>;
   private ticking = false;
-  private lastFullRun = 0;
+
+  /** Collections owed a recompute, insertion-ordered (a Set: one entry each). */
+  private readonly dirty = new Set<string>();
+  /** Mint-only collections waiting out their throttle. */
+  private readonly mintDeferred = new Set<string>();
+  /** Last successful recompute per collection (clock ms) — the mint throttle. */
+  private readonly lastRecomputeMs = new Map<string, number>();
+  /** Highest nft_sales block already turned into dirty entries. */
+  private lastSeenBlock?: number;
+  /** `now` (unix s) through which window-edge crossings have been enqueued. */
+  private lastEdgeTs?: number;
+  /** Stalest-first contract list for the cold rotation, and the walk position. */
+  private catalog: string[] = [];
+  private catalogPos = 0;
+  private lastCatalogMs = Number.NEGATIVE_INFINITY;
+  /** Sticky lag-gate state for the deferrable work. */
+  private deferrableActive = true;
+  private lastCarryLogMs = Number.NEGATIVE_INFINITY;
 
   constructor(
     private readonly repos: IExplorerRepositories,
@@ -79,8 +150,11 @@ export class NftStatsJob implements ILifecycle {
     private readonly client: IChainClient | undefined,
     private readonly config: NftStatsJobConfig,
     logger: ILogger,
+    options: NftStatsJobOptions = {},
   ) {
     this.logger = logger.child("nft-stats");
+    this.lagGate = options.lagGate;
+    this.clock = options.clock ?? Date.now;
   }
 
   public async start(): Promise<void> {
@@ -102,34 +176,165 @@ export class NftStatsJob implements ILifecycle {
     }
   }
 
-  /** One recompute pass. Public so tests drive it directly. Re-entrancy-guarded. */
+  /** Collections currently owed a recompute (ops/tests). */
+  public pendingCount(): number {
+    return this.dirty.size + this.mintDeferred.size;
+  }
+
+  /**
+   * One tick: enqueue what moved, drain it under the budget, then spend any
+   * budget left on the cold rotation. Public so tests drive it directly.
+   * Re-entrancy-guarded; a tick that throws keeps its unfinished work queued.
+   */
   public async tick(now = Math.floor(Date.now() / 1000)): Promise<void> {
     if (this.ticking) return; // previous tick still draining — never overlap
     this.ticking = true;
     try {
-      const market = this.repos.nftMarket;
-      const hot = await market.contractsWithSalesSince(now - 3600);
-      let targets: string[];
-      if (Date.now() - this.lastFullRun >= this.config.fullRecomputeMs) {
-        targets = await market.saleContracts();
-        this.lastFullRun = Date.now();
-        // Chain-wide coverage counters, refreshed once per full pass and read
-        // from meta by the API — the /nft header must never cost a page view
-        // a 1.45M-row scan on the disk-bound box.
-        const coverage = await market.globalSaleCoverage();
-        await this.repos.meta.setNumber(META_NFT_SALES_TOTAL, coverage.total);
-        await this.repos.meta.setNumber(META_NFT_SALES_ATTRIBUTED, coverage.attributed);
-        await this.repos.meta.setNumber(META_NFT_COVERAGE_TS, now);
-      } else {
-        targets = hot;
+      await this.collectDirty(now);
+
+      const deferrable = await this.deferrablePermitted();
+      if (deferrable && this.clock() - this.lastCatalogMs >= this.config.catalogRefreshMs) {
+        await this.refreshCatalog(now);
       }
-      for (const contract of targets) {
-        await this.recompute(contract, now);
+
+      // The budget starts after the rare catalog read so one slow refresh can
+      // never starve the exact work it shares a tick with.
+      const started = this.clock();
+      const overBudget = () => this.clock() - started >= this.config.tickBudgetMs;
+
+      for (const contract of [...this.dirty]) {
+        if (overBudget()) break;
+        try {
+          await this.recompute(contract, now);
+          this.dirty.delete(contract);
+        } catch (err) {
+          // To the back of the queue: one poison collection can never wedge
+          // the rest, and a store outage leaves every entry queued.
+          this.dirty.delete(contract);
+          this.dirty.add(contract);
+          throw err;
+        }
+      }
+
+      if (deferrable && this.dirty.size === 0) {
+        for (let i = 0; i < this.config.coldBatch && this.catalog.length > 0; i++) {
+          if (overBudget()) break;
+          const contract = this.catalog[this.catalogPos % this.catalog.length];
+          // Advance first: a collection that keeps failing is retried on the
+          // next lap, never on every tick in front of everything else.
+          this.catalogPos = (this.catalogPos + 1) % this.catalog.length;
+          await this.recompute(contract, now);
+        }
+      }
+
+      if (this.dirty.size > 0 && this.clock() - this.lastCarryLogMs >= 10 * 60_000) {
+        this.lastCarryLogMs = this.clock();
+        this.logger.info("NFT stats tick hit its budget — carrying work to the next tick", {
+          carried: this.dirty.size,
+          budgetMs: this.config.tickBudgetMs,
+        });
       }
       await this.resolvePendingMeta();
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * Enqueue exactly the collections whose figures moved since the last tick.
+   * The first tick after boot has no history, so it seeds the block watermark
+   * and enqueues every collection with any row in the trailing day (both short
+   * windows exact at once); longer edges crossed while the process was down
+   * are the cold rotation's.
+   */
+  private async collectDirty(now: number): Promise<void> {
+    const market = this.repos.nftMarket;
+    if (this.lastSeenBlock === undefined || this.lastEdgeTs === undefined) {
+      const seed = await market.maxSaleBlock();
+      for (const c of await market.contractsWithSalesSince(now - 86_400)) this.dirty.add(c);
+      this.lastSeenBlock = seed ?? 0;
+      this.lastEdgeTs = now;
+      return;
+    }
+
+    const above = await market.contractsWithSalesAboveBlock(this.lastSeenBlock);
+    for (const c of above.trade) {
+      this.dirty.add(c);
+      this.mintDeferred.delete(c);
+    }
+    for (const c of above.mintOnly) {
+      if (!this.dirty.has(c)) this.mintDeferred.add(c);
+    }
+    if (above.maxBlock !== null && above.maxBlock > this.lastSeenBlock) {
+      this.lastSeenBlock = above.maxBlock;
+    }
+
+    // A trade with ts in [lastEdge - W, now - W) was inside window W at the
+    // last tick and is outside it now (windows are ts >= now - W).
+    if (now > this.lastEdgeTs) {
+      for (const windowSec of NFT_STATS_WINDOWS) {
+        const crossed = await market.contractsWithTradesInTsRange(
+          this.lastEdgeTs - windowSec,
+          now - windowSec,
+        );
+        for (const c of crossed) this.dirty.add(c);
+      }
+      this.lastEdgeTs = now;
+    }
+
+    const clockNow = this.clock();
+    for (const c of [...this.mintDeferred]) {
+      const last = this.lastRecomputeMs.get(c);
+      if (last === undefined || clockNow - last >= this.config.mintRefreshMs) {
+        this.mintDeferred.delete(c);
+        this.dirty.add(c);
+      }
+    }
+  }
+
+  /**
+   * The cold rotation's stalest-first list and the chain-wide coverage
+   * counters the API reads from meta — the /nft header must never cost a page
+   * view a whole-tape scan on the disk-bound box.
+   */
+  private async refreshCatalog(now: number): Promise<void> {
+    const market = this.repos.nftMarket;
+    this.catalog = await market.saleContractsByStaleness();
+    this.catalogPos = 0;
+    this.lastCatalogMs = this.clock();
+    const coverage = await market.globalSaleCoverage();
+    await this.repos.meta.setNumber(META_NFT_SALES_TOTAL, coverage.total);
+    await this.repos.meta.setNumber(META_NFT_SALES_ATTRIBUTED, coverage.attributed);
+    await this.repos.meta.setNumber(META_NFT_COVERAGE_TS, now);
+  }
+
+  /**
+   * Sticky gate for the deferrable work. Application passes the
+   * cross-pipeline thresholds so routine explorer jitter never pauses it. A
+   * failed probe keeps the last decision; no gate, or no picture, never gates.
+   */
+  private async deferrablePermitted(): Promise<boolean> {
+    const gate = this.lagGate;
+    if (!gate) return true;
+    let lag: number | null;
+    try {
+      lag = await gate.probe();
+    } catch {
+      return this.deferrableActive;
+    }
+    if (lag === null) return true;
+    if (this.deferrableActive && lag > gate.yieldAboveBlocks) {
+      this.deferrableActive = false;
+      this.logger.info("NFT stats cold rotation paused — yielding disk to explorer catch-up", {
+        explorerLag: lag,
+      });
+    } else if (!this.deferrableActive && lag <= gate.resumeAtBlocks) {
+      this.deferrableActive = true;
+      this.logger.info("NFT stats cold rotation resumed — explorer lag within budget", {
+        explorerLag: lag,
+      });
+    }
+    return this.deferrableActive;
   }
 
   /** Recompute all four windows + the collection row for one contract. */
@@ -200,6 +405,9 @@ export class NftStatsJob implements ILifecycle {
       // The image job owns the cover; the upsert never writes this column.
       coverImage: null,
     });
+    this.lastRecomputeMs.set(c, this.clock());
+    // Whatever minted before this read is reflected now.
+    this.mintDeferred.delete(c);
   }
 
   /**
