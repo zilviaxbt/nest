@@ -306,7 +306,8 @@ function makeReconciler(
     sink,
     archive: env.repos.swapArchive,
     rates: over.rates ?? flatRates(),
-    pairs: env.repos.pairs,
+    // Its own PairService over the shared store (knownAmong reads the cache, then pairs).
+    pairs: new PairService(env.repos.pairs, {} as never, {} as never, new NoopLogger()),
     gaps: env.repos.ingestGaps,
     meta: env.repos.meta,
     managers: [MANAGER],
@@ -454,18 +455,6 @@ describe("repository reads the reconciler leans on (SQLite)", () => {
     ]);
   });
 
-  it("listOverlapping returns pending AND parked rows intersecting the window", async () => {
-    const env = makeEnv();
-    await env.repos.ingestGaps.record({ fromBlock: 10, toBlock: 19, createdTs: 1 });
-    await env.repos.ingestGaps.record({ fromBlock: 30, toBlock: 39, createdTs: 1 });
-    await env.repos.ingestGaps.record({ fromBlock: 60, toBlock: 69, createdTs: 1 });
-    await env.repos.ingestGaps.park(30, 39);
-    expect((await env.repos.ingestGaps.listOverlapping(15, 35)).map((g) => [g.fromBlock, g.toBlock])).toEqual([
-      [10, 19],
-      [30, 39],
-    ]);
-    expect(await env.repos.ingestGaps.list()).toHaveLength(2);
-  });
 });
 
 describe("SwapIndexer unknown-pool drop", () => {
@@ -919,8 +908,8 @@ describe("V4SwapReconciler — checkpoint, resume, gates, inert", () => {
       sink: { handleEvent: async () => void count(0), flush: async () => void count(0) },
       archive: { keysInBlockRange: async () => count([]) },
       rates: { ratesAt: async () => count(new Map()) },
-      pairs: { getMany: async () => count(new Map()) },
-      gaps: { listOverlapping: async () => count([]) },
+      pairs: { knownAmong: async () => count(new Set<string>()) },
+      gaps: { listAll: async () => count([]) },
       meta,
       managers: [MANAGER],
       settings: {

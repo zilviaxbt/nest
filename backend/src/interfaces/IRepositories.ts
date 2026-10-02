@@ -814,14 +814,13 @@ export interface IIngestGapRepository {
   record(gap: IngestGap): Promise<void>;
   /** All pending (non-parked) gaps, lowest range first. */
   list(): Promise<IngestGap[]>;
-  /** Every row, pending AND parked, lowest range first (read-only scans of the whole ledger). */
-  listAll(): Promise<IngestGapRow[]>;
   /**
-   * Every row of EITHER status intersecting the inclusive [fromBlock, toBlock],
-   * lowest first. Parked rows are owed blocks too: a writer that must leave
-   * owed ranges to GapReplayer (V4SwapReconciler) has to see both.
+   * Every row, pending AND parked, lowest range first (read-only scans of the
+   * whole ledger). Parked rows are owed blocks too: V4InitializePrepass scans
+   * both, and V4SwapReconciler, which must leave every owed range to
+   * GapReplayer, excludes both.
    */
-  listOverlapping(fromBlock: number, toBlock: number): Promise<IngestGap[]>;
+  listAll(): Promise<IngestGapRow[]>;
   /**
    * Persist chunked replay progress by raising a gap's lower bound, so a
    * restart resumes after the last completed chunk instead of re-scanning the

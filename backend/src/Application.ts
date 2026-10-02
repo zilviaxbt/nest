@@ -589,7 +589,7 @@ export class Application {
               referencePool: () => priceService.nativeUsdReferencePool(),
               swaps: this.repositories.swaps,
             }),
-            pairs: this.repositories.pairs,
+            pairs: pairService,
             gaps: this.repositories.ingestGaps,
             meta: this.repositories.meta,
             managers: config.dex.v4PoolManagers,

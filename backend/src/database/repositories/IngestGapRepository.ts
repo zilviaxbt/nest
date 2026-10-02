@@ -29,7 +29,6 @@ export class IngestGapRepository {
   private readonly recordStmt: Statement;
   private readonly listStmt: Statement;
   private readonly listAllStmt: Statement;
-  private readonly overlappingStmt: Statement;
   private readonly advanceStmt: Statement;
   private readonly deleteStmt: Statement;
   private readonly parkStmt: Statement;
@@ -46,10 +45,6 @@ export class IngestGapRepository {
     );
     this.listAllStmt = db.prepare(
       `SELECT from_block, to_block, created_ts, status FROM ingest_gaps ORDER BY from_block ASC, to_block ASC`,
-    );
-    this.overlappingStmt = db.prepare(
-      `SELECT * FROM ingest_gaps WHERE to_block >= ? AND from_block <= ?
-       ORDER BY from_block ASC, to_block ASC`,
     );
     this.advanceStmt = db.prepare(
       `UPDATE ingest_gaps SET from_block = ? WHERE from_block = ? AND to_block = ?`,
@@ -87,11 +82,6 @@ export class IngestGapRepository {
 
   public listAll(): IngestGapRow[] {
     return (this.listAllStmt.all() as Array<GapRow & { status: string }>).map(toGapRow);
-  }
-
-  /** Rows of either status intersecting [fromBlock, toBlock] (IIngestGapRepository.listOverlapping). */
-  public listOverlapping(fromBlock: number, toBlock: number): IngestGap[] {
-    return (this.overlappingStmt.all(fromBlock, toBlock) as GapRow[]).map(toGap);
   }
 
   public advance(fromBlock: number, toBlock: number, newFromBlock: number): void {

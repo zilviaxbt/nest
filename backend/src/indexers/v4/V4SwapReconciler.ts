@@ -6,7 +6,6 @@ import type {
   ILogDecoder,
   ILogger,
   IMetaRepository,
-  IPairRepository,
   ISwapArchiveRepository,
 } from "../../interfaces";
 import { V4_SWAP_TOPIC } from "../../indexer/abis/uniswapV4PoolManager";
@@ -17,6 +16,7 @@ import {
 } from "../../indexer/dexLivePriority";
 import type { IExplorerLagGate } from "../../indexer/explorerLagGate";
 import type { HistoricalValuation, IHistoricalNativeUsd } from "../../pricing";
+import type { PairService } from "../../services";
 import type { DecodedEvent, Log, V4SwapReconcileConfig } from "../../types";
 import { v4SyntheticAddress } from "./v4Identity";
 
@@ -67,7 +67,6 @@ const DISPATCH_FLUSH_EVERY = 1_000;
 const TS_WINDOW_BLOCKS = 200;
 /** Slack around a refill chunk's ts bounds; stored ts are interpolated, not exact. */
 const TS_SLACK_SEC = 600;
-const PAIRS_LOOKUP_BATCH = 1_000;
 const DIRTY_OVERFLOW_LOG_MS = 10 * 60_000;
 
 type Range = [number, number];
@@ -128,8 +127,13 @@ export interface V4SwapReconcilerDeps {
   readonly archive: Pick<ISwapArchiveRepository, "keysInBlockRange">;
   /** Values each refill at its own trade time, never at refill time. */
   readonly rates: IHistoricalNativeUsd;
-  readonly pairs: Pick<IPairRepository, "getMany">;
-  readonly gaps: Pick<IIngestGapRepository, "listOverlapping">;
+  /**
+   * Batched pool existence by synthetic address, the same resolution
+   * SwapIndexer.handleEvent applies (cache first; never fills the hot cache).
+   */
+  readonly pairs: Pick<PairService, "knownAmong">;
+  /** Read-only: every row, pending AND parked; this job never writes the ledger. */
+  readonly gaps: Pick<IIngestGapRepository, "listAll">;
   readonly meta: IMetaRepository;
   readonly managers: readonly string[];
   readonly settings: V4SwapReconcilerSettings;
@@ -299,9 +303,9 @@ export class V4SwapReconciler implements ILifecycle {
     // watermark (above `high`); a row drained during the pass only makes this
     // snapshot over-exclude, which defers the range to a later pass.
     const owed = mergeRanges(
-      (await this.deps.gaps.listOverlapping(win.low, win.high)).map(
-        (g): Range => [g.fromBlock, g.toBlock],
-      ),
+      (await this.deps.gaps.listAll())
+        .filter((g) => g.toBlock >= win.low && g.fromBlock <= win.high)
+        .map((g): Range => [g.fromBlock, g.toBlock]),
     );
 
     if (st.mode === "full") {
@@ -569,27 +573,14 @@ export class V4SwapReconciler implements ILifecycle {
     return true;
   }
 
-  /** PoolIds (of `ids`) registered in `pairs` with that exact PoolId. */
+  /**
+   * PoolIds (of `ids`) whose synthetic pair address has a pairs row: exactly
+   * the pools SwapIndexer.handleEvent will accept (it resolves by that
+   * address alone), so a dispatched refill is never dropped there.
+   */
   private async knownPools(ids: string[]): Promise<Set<string>> {
-    const byAddress = new Map<string, Set<string>>();
-    for (const id of ids) {
-      const addr = v4SyntheticAddress(id);
-      const set = byAddress.get(addr) ?? new Set<string>();
-      set.add(id);
-      byAddress.set(addr, set);
-    }
-    const out = new Set<string>();
-    const addresses = [...byAddress.keys()];
-    for (let i = 0; i < addresses.length; i += PAIRS_LOOKUP_BATCH) {
-      const found = await this.deps.pairs.getMany(addresses.slice(i, i + PAIRS_LOOKUP_BATCH));
-      for (const [addr, pair] of found) {
-        for (const id of byAddress.get(addr) ?? []) {
-          // The synthetic address is only a prefix; a stored PoolId must match.
-          if (!pair.poolId || pair.poolId.toLowerCase() === id) out.add(id);
-        }
-      }
-    }
-    return out;
+    const known = await this.deps.pairs.knownAmong(ids.map((id) => v4SyntheticAddress(id)));
+    return new Set(ids.filter((id) => known.has(v4SyntheticAddress(id))));
   }
 
   /** `size` is the ledger's entry count, kept by the caller so a hot chunk never re-counts it. */

@@ -397,17 +397,6 @@ describe("PgSwapRepository.priceTrail", () => {
   });
 });
 
-describe("PgIngestGapRepository.listOverlapping", () => {
-  it("returns rows of either status that intersect the window, lowest first", async () => {
-    const { statements, repos } = fakeReposWithRows([{ from_block: "10", to_block: "19", created_ts: "1" }]);
-    expect(await repos.ingestGaps.listOverlapping(15, 40)).toEqual([{ fromBlock: 10, toBlock: 19, createdTs: 1 }]);
-    expect(statements).toHaveLength(1);
-    expect(statements[0].text).toContain("WHERE to_block >= $1 AND from_block <= $2");
-    expect(statements[0].text).not.toContain("status");
-    expect(statements[0].params).toEqual([15, 40]);
-  });
-});
-
 describe("PgLaunchRepository.listByBlockRange", () => {
   it("reads one inclusive block window in chain order (idx_launches_block)", async () => {
     // The alerts evaluator's launch-stream window read — same contract the

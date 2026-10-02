@@ -164,7 +164,6 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       },
       list: async () => sync.ingestGaps.list(),
       listAll: async () => sync.ingestGaps.listAll(),
-      listOverlapping: async (from, to) => sync.ingestGaps.listOverlapping(from, to),
       advance: async (from, to, newFrom) => {
         sync.ingestGaps.advance(from, to, newFrom);
       },

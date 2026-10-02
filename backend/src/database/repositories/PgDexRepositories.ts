@@ -2429,22 +2429,6 @@ class PgIngestGapRepository {
       status: r.status === "parked" ? "parked" : "pending",
     }));
   }
-  async listOverlapping(fromBlock: number, toBlock: number): Promise<IngestGap[]> {
-    const { rows } = await this.exec.query<{
-      from_block: number;
-      to_block: number;
-      created_ts: number;
-    }>(
-      `SELECT from_block, to_block, created_ts FROM ingest_gaps
-       WHERE to_block >= $1 AND from_block <= $2 ORDER BY from_block ASC, to_block ASC`,
-      [fromBlock, toBlock],
-    );
-    return rows.map((r) => ({
-      fromBlock: Number(r.from_block),
-      toBlock: Number(r.to_block),
-      createdTs: Number(r.created_ts),
-    }));
-  }
   async advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void> {
     await this.exec.query(
       `UPDATE ingest_gaps SET from_block=$3 WHERE from_block=$1 AND to_block=$2`,
