@@ -1128,9 +1128,12 @@ export class Application {
             catalogRefreshMs: 12 * 60 * 60_000,
             metaBatch: 5,
             washSaleCap: 5_000,
-            // ~29k refreshes/day: every collection about every 19h, stalest first.
-            coldBatch: 20,
-            mintRefreshMs: 15 * 60_000,
+            // ~14k full refreshes/day: the ~22.5k-contract catalog about every
+            // 38h, stalest first. Measured 2026-10-02, the event-driven side
+            // is smaller: ≤3.6k entry and ≤14.4k one-window edge recomputes
+            // plus ≤2.4k mint-only refreshes a day (~1.3 row versions/s all in).
+            coldBatch: 10,
+            holderRefreshMs: 15 * 60_000,
             tickBudgetMs: 40_000,
           },
           this.logger,

@@ -524,6 +524,14 @@ export class NftMarketRepository {
     return (this.saleContractsStmt.all() as Array<{ contract: string }>).map((r) => r.contract);
   }
 
+  public collectionsByStaleness(): string[] {
+    return (
+      this.db
+        .prepare(`SELECT contract FROM nft_collections ORDER BY updated_ts ASC, contract ASC`)
+        .all() as Array<{ contract: string }>
+    ).map((r) => r.contract);
+  }
+
   public maxSaleBlock(): number | null {
     return (this.maxSaleBlockStmt.get() as { b: number | null }).b;
   }

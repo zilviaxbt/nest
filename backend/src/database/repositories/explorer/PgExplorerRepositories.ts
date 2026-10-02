@@ -2132,6 +2132,13 @@ class PgNftMarketRepository {
     return rows.map((r) => r.contract);
   }
 
+  public async collectionsByStaleness(): Promise<string[]> {
+    const { rows } = await this.exec.query<{ contract: string }>(
+      `SELECT contract FROM nft_collections ORDER BY updated_ts ASC, contract ASC`,
+    );
+    return rows.map((r) => r.contract);
+  }
+
   public async maxSaleBlock(): Promise<number | null> {
     const { rows } = await this.exec.query<{ b: string | number | null }>(
       `SELECT MAX(block_number) AS b FROM nft_sales`,

@@ -194,6 +194,7 @@ export function createSqliteExplorerAdapter(
       knownContracts: async (addrs) => sync.nftMarket.knownContracts(addrs),
       contractsWithSalesSince: async (since) => sync.nftMarket.contractsWithSalesSince(since),
       saleContractsByStaleness: async () => sync.nftMarket.saleContractsByStaleness(),
+      collectionsByStaleness: async () => sync.nftMarket.collectionsByStaleness(),
       maxSaleBlock: async () => sync.nftMarket.maxSaleBlock(),
       contractsWithSalesAboveBlock: async (block) =>
         sync.nftMarket.contractsWithSalesAboveBlock(block),

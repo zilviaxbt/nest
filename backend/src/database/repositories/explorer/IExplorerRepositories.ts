@@ -397,6 +397,11 @@ export interface INftMarketRepository {
    * catalog cadence for the cold rotation, never per tick.
    */
   saleContractsByStaleness(): Promise<string[]>;
+  /**
+   * Registry contracts only, oldest updated_ts first: the cheap boot list for
+   * the cold rotation (nft_collections is ~19k rows; no tape read).
+   */
+  collectionsByStaleness(): Promise<string[]>;
   /** Highest block_number in nft_sales, or null on an empty tape. */
   maxSaleBlock(): Promise<number | null>;
   /**
