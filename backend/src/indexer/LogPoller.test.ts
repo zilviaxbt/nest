@@ -112,6 +112,7 @@ function makePoller(
       {
         record: async () => {},
         list: async () => [],
+        listOverlapping: async () => [],
         advance: async () => {},
         delete: async () => {},
         park: async () => {},
@@ -162,6 +163,7 @@ function recordingGaps(
       onRecord?.();
     },
     list: async () => [...recorded],
+    listOverlapping: async () => [...recorded],
     advance: async () => {},
     delete: async () => {},
     park: async () => {},

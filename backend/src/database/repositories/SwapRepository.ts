@@ -51,6 +51,7 @@ export class SwapRepository {
   private readonly recentSinceStmt: Statement;
   private readonly recentByWalletStmt: Statement;
   private readonly byBlockRangeStmt: Statement;
+  private readonly idsByBlockRangeStmt: Statement;
   private readonly candlesStmt: Statement;
   private readonly windowStmt: Statement;
   private readonly countStmt: Statement;
@@ -104,6 +105,7 @@ export class SwapRepository {
     this.byBlockRangeStmt = db.prepare(
       `SELECT * FROM swaps WHERE block BETWEEN ? AND ? ORDER BY block ASC, log_index ASC`,
     );
+    this.idsByBlockRangeStmt = db.prepare(`SELECT id FROM swaps WHERE block >= ? AND block <= ?`);
 
     // Integer bucket: bound @interval is REAL in SQLite, so (ts/@interval)*@interval
     // does not floor — each swap gets its own bucket. Use modulo instead.
@@ -342,6 +344,26 @@ export class SwapRepository {
   /** Swaps in the inclusive [fromBlock, toBlock] window, chain order. */
   public listByBlockRange(fromBlock: number, toBlock: number): Swap[] {
     return (this.byBlockRangeStmt.all(fromBlock, toBlock) as SwapRow[]).map(toSwap);
+  }
+
+  /** See ISwapRepository.idsInBlockRange (same SQL shape as the Postgres twin). */
+  public idsInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
+  ): string[] {
+    if (filter) {
+      if (filter.pairs.length === 0) return [];
+      const pairs = filter.pairs.map((p) => p.toLowerCase());
+      const rows = this.db
+        .prepare(
+          `SELECT id FROM swaps WHERE pair IN (${pairs.map(() => "?").join(",")})
+           AND ts >= ? AND ts <= ? AND block >= ? AND block <= ?`,
+        )
+        .all(...pairs, filter.fromTs, filter.toTs, fromBlock, toBlock) as Array<{ id: string }>;
+      return rows.map((r) => r.id);
+    }
+    return (this.idsByBlockRangeStmt.all(fromBlock, toBlock) as Array<{ id: string }>).map((r) => r.id);
   }
 
   public candles(

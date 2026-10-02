@@ -249,8 +249,8 @@ export class PairService {
    * path uses this: a v4 pool's synthetic address has no contract behind it,
    * so `ensure`'s lazy resolution would eth_call a nonexistent address and
    * grind the transient-retry loop. A miss here means the Initialize hasn't
-   * been ingested yet (heals via the V4InitializeBackfiller), not "unknown
-   * contract".
+   * been ingested yet, not "unknown contract"; the swap that missed is dropped
+   * and only V4SwapReconciler refills it (see SwapIndexer.handleEvent).
    */
   public async getKnown(address: string): Promise<Pair | undefined> {
     const key = address.toLowerCase();

@@ -169,6 +169,21 @@ export interface ISwapRepository {
    */
   listByBlockRange(fromBlock: number, toBlock: number): Promise<Swap[]>;
   /**
+   * Ids of the stored swaps with block in the inclusive [fromBlock, toBlock]
+   * window — the V4SwapReconciler's "already present" read. Without `filter`
+   * it is one idx_swaps_block range scan. With `filter` it is restricted to
+   * those pairs AND to [fromTs, toTs], so idx_swaps_pair_ts serves it as one
+   * bounded range per pair: a pair restriction alone over a wide block span
+   * would let the planner walk each pair's whole retained history per call.
+   * The ts bounds must enclose the block window with slack (stored ts are
+   * interpolated, see LogPoller.buildTimestampResolver).
+   */
+  idsInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
+  ): Promise<string[]>;
+  /**
    * OHLC candles for a pair at an interval (seconds), within [from,to],
    * derived from retained raw swaps. Strictly USD-denominated: swaps without a
    * USD valuation are excluded entirely (price AND volume) rather than
@@ -777,6 +792,12 @@ export interface IIngestGapRepository {
   record(gap: IngestGap): Promise<void>;
   /** All pending (non-parked) gaps, lowest range first. */
   list(): Promise<IngestGap[]>;
+  /**
+   * Every row of EITHER status intersecting the inclusive [fromBlock, toBlock],
+   * lowest first. Parked rows are owed blocks too: a writer that must leave
+   * owed ranges to GapReplayer (V4SwapReconciler) has to see both.
+   */
+  listOverlapping(fromBlock: number, toBlock: number): Promise<IngestGap[]>;
   /**
    * Persist chunked replay progress by raising a gap's lower bound, so a
    * restart resumes after the last completed chunk instead of re-scanning the

@@ -26,6 +26,11 @@ const TASK_DEFS: Record<
     label: "Gap backlog drain",
     description: "Skipped block ranges being replayed into complete history",
   },
+  "v4-swap-reconcile": {
+    category: "ingestion",
+    label: "v4 swap reconciliation",
+    description: "Refills v4 swaps dropped while their pool was not yet registered",
+  },
   candles: {
     category: "aggregates",
     label: "OHLC candles",

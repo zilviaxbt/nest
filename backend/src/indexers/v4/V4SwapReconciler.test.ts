@@ -1,0 +1,903 @@
+import { Interface } from "ethers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { AbiRegistry, EventDispatcher, LogDecoderService, LogPoller, registerDefaultAbis } from "../../indexer";
+import { UNISWAP_V4_POOL_MANAGER_ABI, V4_SWAP_TOPIC } from "../../indexer/abis/uniswapV4PoolManager";
+import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../../indexer/dexLivePriority";
+import type { IExplorerLagGate } from "../../indexer/explorerLagGate";
+import type { IChainClient, ILogger, LogFilter } from "../../interfaces";
+import { CandleRollupService } from "../../services/CandleRollupService";
+import { ClampPnlRollupService } from "../../services/ClampPnlRollupService";
+import { PairService } from "../../services/PairService";
+import { TokenMetadataService } from "../../services/TokenMetadataService";
+import { TraderRollupService } from "../../services/TraderRollupService";
+import { VolumeRollupService } from "../../services/VolumeRollupService";
+import { NoopLogger, makeEnv } from "../../test/kit";
+import type { AppConfig, DecodedEvent, Log } from "../../types";
+import { SwapIndexer } from "../swaps/SwapIndexer";
+import { V4PoolIndexer } from "./V4PoolIndexer";
+import {
+  META_V4_SWAP_RECONCILE,
+  RECONCILE_HIGH_MARGIN_BLOCKS,
+  RECONCILE_RETENTION_SAFETY_HOURS,
+  type IV4SwapSink,
+  type ReconcileState,
+  V4SwapReconciler,
+  intersectRanges,
+  inRanges,
+  mergeRanges,
+  removeRange,
+  subtractRanges,
+} from "./V4SwapReconciler";
+
+/**
+ * V4SwapReconciler over the REAL pipeline: in-memory SQLite DEX store, real
+ * decoder, PairService, V4PoolIndexer, SwapIndexer and every rollup service.
+ * "Live" ingestion is LogPoller.ingestRange over the same fake chain, so a
+ * refilled swap can be compared row for row with one ingested live.
+ */
+
+const MANAGER = "0x8366a39cc670b4001a1121b8f6a443a643e40951";
+const WETH = "0x0bd7d308f8e1639fab988df18a8011f41eacad73";
+const TOKEN = "0x1111111111111111111111111111111111111111";
+const TOKEN_Q = "0x2222222222222222222222222222222222222222";
+const POOL_P = `0x${"ab".repeat(32)}`;
+const POOL_Q = `0x${"cd".repeat(32)}`;
+const TRADERS = [`0x${"a1".repeat(20)}`, `0x${"b2".repeat(20)}`, `0x${"c3".repeat(20)}`];
+/** Chain time: one second per block from T0. */
+const T0 = 1_790_000_000;
+const iface = new Interface(UNISWAP_V4_POOL_MANAGER_ABI);
+const Q96 = 1n << 96n;
+
+function rawLog(block: number, index: number, encoded: { data: string; topics: string[] }, address = MANAGER): Log {
+  return {
+    blockNumber: block,
+    blockHash: `0x${block.toString(16).padStart(64, "0")}`,
+    transactionHash: `0x${(block * 1000 + index).toString(16).padStart(64, "0")}`,
+    transactionIndex: 0,
+    index,
+    address,
+    topics: encoded.topics,
+    data: encoded.data,
+    removed: false,
+  } as unknown as Log;
+}
+
+function initializeLog(poolId: string, token: string, block: number, index = 0): Log {
+  return rawLog(
+    block,
+    index,
+    iface.encodeEventLog(iface.getEvent("Initialize")!, [
+      poolId,
+      WETH,
+      token,
+      3000,
+      60,
+      "0x0000000000000000000000000000000000000000",
+      Q96,
+      0,
+    ]),
+  );
+}
+
+/**
+ * A buy (trader receives token1) or sell, with post-swap state that moves per
+ * block. Amounts are dyadic (see priceStub) so every rollup SUM is exact in
+ * floating point and cannot depend on the order swaps were folded in.
+ */
+function swapLog(poolId: string, block: number, index: number, trader: string, buy: boolean): Log {
+  const weth = 2n ** 57n + BigInt(block) * 2n ** 30n;
+  const tok = 5n * 2n ** 60n + BigInt(index) * 2n ** 50n;
+  const amount0 = buy ? -weth : weth;
+  const amount1 = buy ? tok : -tok;
+  return rawLog(
+    block,
+    index,
+    iface.encodeEventLog(iface.getEvent("Swap")!, [
+      poolId,
+      trader,
+      amount0,
+      amount1,
+      Q96 + BigInt(block) * 1_000_000n + BigInt(index),
+      10n ** 21n,
+      0,
+      3000,
+    ]),
+  );
+}
+
+/** A deterministic book of swaps on `poolId` across [from, to]. */
+function swapBook(poolId: string, from: number, to: number, every = 3): Log[] {
+  const out: Log[] = [];
+  let n = 0;
+  for (let b = from; b <= to; b += every) {
+    out.push(swapLog(poolId, b, 1, TRADERS[n % 3], n % 2 === 0));
+    // A second swap in some blocks pins (block, logIndex) ordering.
+    if (n % 4 === 0) out.push(swapLog(poolId, b, 5, TRADERS[(n + 1) % 3], n % 3 !== 0));
+    n++;
+  }
+  return out;
+}
+
+interface ChainOpts {
+  logs: Log[];
+  head: () => number;
+  tsOf?: (block: number) => number;
+  /** Ignore fromBlock (a node answering more than it was asked). */
+  misbehave?: boolean;
+}
+
+function topicMatches(want: string | string[] | null | undefined, have: string | undefined): boolean {
+  if (want === null || want === undefined) return true;
+  const set = (Array.isArray(want) ? want : [want]).map((t) => t.toLowerCase());
+  return have !== undefined && set.includes(have.toLowerCase());
+}
+
+function fakeChain(opts: ChainOpts) {
+  const getLogsCalls: LogFilter[] = [];
+  const client: IChainClient = {
+    getBlockNumber: async () => opts.head(),
+    getLogs: async (f) => {
+      getLogsCalls.push(f);
+      return opts.logs.filter((l) => {
+        if (!opts.misbehave && l.blockNumber < f.fromBlock) return false;
+        if (l.blockNumber > f.toBlock) return false;
+        if (f.address) {
+          const addrs = (Array.isArray(f.address) ? f.address : [f.address]).map((a) => a.toLowerCase());
+          if (!addrs.includes(l.address.toLowerCase())) return false;
+        }
+        const topics = f.topics ?? [];
+        for (let i = 0; i < topics.length; i++) {
+          if (!topicMatches(topics[i], l.topics[i])) return false;
+        }
+        return true;
+      });
+    },
+    getBlockTimestamp: async (n) => (opts.tsOf ?? ((b: number) => T0 + b))(n),
+    call: async () => "0x",
+    getBalance: async () => 0n,
+    getNetwork: async () => ({ chainId: 4663, name: "robinhood" }),
+  };
+  return { client, getLogsCalls };
+}
+
+/**
+ * Valuation from the swap's own legs only (no reserve or ETH/USD state), so a
+ * live row and a refilled row are comparable. Powers of two keep it exact.
+ */
+const priceStub = {
+  valueSwap: async (_pair: unknown, a0In: string, a1In: string, a0Out: string, a1Out: string) => {
+    const weth = Number(BigInt(a0In) + BigInt(a0Out)) / 2 ** 60;
+    const tok = Number(BigInt(a1In) + BigInt(a1Out)) / 2 ** 60;
+    const price = tok > 0 ? weth / tok : null;
+    return {
+      price,
+      priceUsd: price !== null ? price * 2048 : null,
+      amountNative: weth,
+      amountUsd: weth * 2048,
+    };
+  },
+};
+
+const pollerConfig = {
+  indexer: {
+    logChunkSize: 1000,
+    confirmations: 0,
+    pollIntervalMs: 5,
+    backfillBlocks: 0,
+    backfillDispatchConcurrency: 3,
+    liveDispatchConcurrency: 3,
+    rpcMaxConcurrency: 2,
+  },
+} as AppConfig;
+
+async function seedTokens(env: ReturnType<typeof makeEnv>): Promise<void> {
+  for (const [address, symbol] of [
+    [WETH, "WETH"],
+    [TOKEN, "TOK"],
+    [TOKEN_Q, "QQQ"],
+  ]) {
+    await env.repos.tokens.upsert({ address, symbol, name: symbol, decimals: 18, totalSupply: "0", firstSeenBlock: 0 });
+  }
+}
+
+/** One indexer process over `env`: the live pipeline pieces the reconciler shares. */
+function pipeline(env: ReturnType<typeof makeEnv>, client: IChainClient, logger: ILogger = new NoopLogger()) {
+  const registry = new AbiRegistry(logger);
+  registerDefaultAbis(registry, logger);
+  registry.register("UniswapV4PoolManager", UNISWAP_V4_POOL_MANAGER_ABI);
+  const decoder = new LogDecoderService(registry, logger);
+  const tokenMetadata = new TokenMetadataService(env.repos.tokens, {} as never, null, logger);
+  const pairService = new PairService(env.repos.pairs, tokenMetadata, {} as never, logger);
+  const swapIndexer = new SwapIndexer(
+    pairService,
+    priceStub as never,
+    env.repos,
+    new CandleRollupService(env.repos.candles),
+    new VolumeRollupService(env.repos.pairHourly),
+    new TraderRollupService(env.repos.traderStats, env.repos.pairs, WETH),
+    undefined,
+    logger,
+    WETH,
+    [MANAGER],
+    new ClampPnlRollupService(),
+  );
+  const poolIndexer = new V4PoolIndexer(pairService, [MANAGER], WETH, logger);
+  const dispatcher = new EventDispatcher(logger);
+  dispatcher.register(swapIndexer);
+  dispatcher.register(poolIndexer);
+  const poller = new LogPoller(
+    client,
+    decoder,
+    dispatcher,
+    pairService,
+    env.repos.meta,
+    env.repos.ingestGaps,
+    registry,
+    pollerConfig,
+    ["Swap", "Initialize"],
+    undefined,
+    logger,
+  );
+  return { decoder, swapIndexer, poolIndexer, poller };
+}
+
+/** Wraps the real SwapIndexer, recording every id the reconciler hands it. */
+function recordingSink(inner: SwapIndexer, onEvent?: (e: DecodedEvent, n: number) => void) {
+  const dispatched: string[] = [];
+  const sink: IV4SwapSink = {
+    handleEvent: async (e) => {
+      dispatched.push(`${e.block}-${e.logIndex}`);
+      onEvent?.(e, dispatched.length);
+      await inner.handleEvent(e);
+    },
+    flush: () => inner.flush(),
+    unknownV4PoolDrops: () => inner.unknownV4PoolDrops(),
+  };
+  return { sink, dispatched };
+}
+
+const NOW_MS = (T0 + 10_000) * 1000;
+
+function makeReconciler(
+  env: ReturnType<typeof makeEnv>,
+  client: IChainClient,
+  decoder: LogDecoderService,
+  sink: IV4SwapSink,
+  over: Partial<{
+    enabled: boolean;
+    chunkBlocks: number;
+    trailingBlocks: number;
+    swapRetentionHours: number;
+    explorerGate: IExplorerLagGate;
+    now: () => number;
+    logger: ILogger;
+  }> = {},
+) {
+  return new V4SwapReconciler({
+    client,
+    decoder,
+    sink,
+    swaps: env.repos.swaps,
+    pairs: env.repos.pairs,
+    gaps: env.repos.ingestGaps,
+    meta: env.repos.meta,
+    managers: [MANAGER],
+    settings: {
+      enabled: over.enabled ?? true,
+      chunkBlocks: over.chunkBlocks ?? 25,
+      intervalMs: 60_000,
+      trailingBlocks: over.trailingBlocks ?? 0,
+      swapRetentionHours: over.swapRetentionHours ?? 720,
+      backfillBlocks: 0,
+      pollIntervalMs: 5,
+    },
+    logger: over.logger ?? new NoopLogger(),
+    explorerGate: over.explorerGate,
+    now: over.now ?? (() => NOW_MS),
+  });
+}
+
+type Row = Record<string, unknown>;
+/** Every table a swap writes, in a stable order, for row-for-row comparison. */
+function snapshot(env: ReturnType<typeof makeEnv>): Record<string, Row[]> {
+  const q = (sql: string) => env.db.db.prepare(sql).all() as Row[];
+  return {
+    swaps: q("SELECT * FROM swaps ORDER BY block, log_index"),
+    swap_archive: q("SELECT * FROM swap_archive ORDER BY block, log_index"),
+    candles: q("SELECT * FROM candles ORDER BY pair, interval_sec, time"),
+    pair_hourly: q("SELECT * FROM pair_hourly ORDER BY pair, hour"),
+    pair_trader_stats: q("SELECT * FROM pair_trader_stats ORDER BY pair, trader"),
+    trader_pnl: q("SELECT * FROM trader_pnl ORDER BY trader, token"),
+    pairs: q("SELECT * FROM pairs ORDER BY address"),
+  };
+}
+
+/** Guards the row-for-row comparisons against two equally empty stores. */
+function expectPopulated(snap: Record<string, Row[]>, swaps: number): void {
+  expect(snap.swaps).toHaveLength(swaps);
+  expect(snap.swap_archive).toHaveLength(swaps);
+  for (const table of ["candles", "pair_hourly", "pair_trader_stats", "trader_pnl", "pairs"]) {
+    expect(snap[table].length, table).toBeGreaterThan(0);
+  }
+}
+
+async function setWatermark(env: ReturnType<typeof makeEnv>, block: number): Promise<void> {
+  await env.repos.meta.setNumber(META_DEX_LAST_BLOCK, block);
+}
+
+/** Sweep top for a book ending at `last`: the watermark sits the safety margin above it. */
+const watermarkFor = (last: number) => last + RECONCILE_HIGH_MARGIN_BLOCKS + 50;
+
+beforeEach(() => resetLiveLagGateForTests());
+afterEach(() => vi.useRealTimers());
+
+describe("range helpers", () => {
+  it("merge, subtract, intersect, remove and membership agree", () => {
+    expect(mergeRanges([[5, 9], [1, 3], [4, 4], [20, 30], [25, 26]])).toEqual([
+      [1, 9],
+      [20, 30],
+    ]);
+    const cut: Array<[number, number]> = [
+      [10, 19],
+      [30, 39],
+    ];
+    expect(subtractRanges([0, 50], cut)).toEqual([
+      [0, 9],
+      [20, 29],
+      [40, 50],
+    ]);
+    expect(subtractRanges([12, 15], cut)).toEqual([]);
+    expect(intersectRanges([15, 35], cut)).toEqual([
+      [15, 19],
+      [30, 35],
+    ]);
+    expect(removeRange([[0, 50]], [10, 20])).toEqual([
+      [0, 9],
+      [21, 50],
+    ]);
+    expect(inRanges(cut, 10)).toBe(true);
+    expect(inRanges(cut, 25)).toBe(false);
+    expect(inRanges(cut, 39)).toBe(true);
+  });
+});
+
+describe("repository reads the reconciler leans on (SQLite)", () => {
+  it("idsInBlockRange reads a block window, and the filtered form honours pairs + ts", async () => {
+    const env = makeEnv();
+    const base = {
+      ts: 0,
+      txHash: "0xt",
+      sender: "0xs",
+      recipient: "",
+      amount0In: "1",
+      amount1In: "0",
+      amount0Out: "0",
+      amount1Out: "1",
+      price: 1,
+      priceUsd: 1,
+      amountNative: 1,
+      amountUsd: 1,
+    };
+    await env.repos.swaps.insertMany([
+      { ...base, id: "10-0", pair: "0xaa", block: 10, logIndex: 0, ts: 100 },
+      { ...base, id: "11-0", pair: "0xbb", block: 11, logIndex: 0, ts: 110 },
+      { ...base, id: "12-3", pair: "0xaa", block: 12, logIndex: 3, ts: 120 },
+      { ...base, id: "13-0", pair: "0xaa", block: 13, logIndex: 0, ts: 130 },
+    ]);
+    expect((await env.repos.swaps.idsInBlockRange(10, 12)).sort()).toEqual(["10-0", "11-0", "12-3"]);
+    expect(
+      (await env.repos.swaps.idsInBlockRange(10, 13, { pairs: ["0xAA"], fromTs: 0, toTs: 125 })).sort(),
+    ).toEqual(["10-0", "12-3"]);
+    expect(await env.repos.swaps.idsInBlockRange(10, 13, { pairs: [], fromTs: 0, toTs: 999 })).toEqual([]);
+  });
+
+  it("listOverlapping returns pending AND parked rows intersecting the window", async () => {
+    const env = makeEnv();
+    await env.repos.ingestGaps.record({ fromBlock: 10, toBlock: 19, createdTs: 1 });
+    await env.repos.ingestGaps.record({ fromBlock: 30, toBlock: 39, createdTs: 1 });
+    await env.repos.ingestGaps.record({ fromBlock: 60, toBlock: 69, createdTs: 1 });
+    await env.repos.ingestGaps.park(30, 39);
+    expect((await env.repos.ingestGaps.listOverlapping(15, 35)).map((g) => [g.fromBlock, g.toBlock])).toEqual([
+      [10, 19],
+      [30, 39],
+    ]);
+    expect(await env.repos.ingestGaps.list()).toHaveLength(2);
+  });
+});
+
+describe("SwapIndexer unknown-pool drop", () => {
+  it("drops, counts and logs at info (rate-limited) — never buffers the swap", async () => {
+    const env = makeEnv();
+    await seedTokens(env);
+    const infos: Array<{ msg: string; meta: unknown }> = [];
+    const logger = new NoopLogger();
+    logger.info = (msg: string, meta?: unknown) => void infos.push({ msg, meta });
+    const { client } = fakeChain({ logs: [], head: () => 0 });
+    const { swapIndexer, decoder } = pipeline(env, client, logger);
+    for (let i = 0; i < 3; i++) {
+      await swapIndexer.handleEvent({ ...decoder.decode(swapLog(POOL_Q, 100 + i, 1, TRADERS[0], true))!, ts: T0 });
+    }
+    await swapIndexer.flush();
+    expect(swapIndexer.unknownV4PoolDrops()).toBe(3);
+    expect(await env.repos.swaps.count()).toBe(0);
+    const drops = infos.filter((l) => l.msg.includes("pool not registered yet"));
+    expect(drops).toHaveLength(1);
+    expect(drops[0].meta).toMatchObject({ block: 100, droppedSinceBoot: 1 });
+  });
+});
+
+/**
+ * The incident shape: the pool's Initialize sits in a skipped range, the live
+ * tail drops every swap on it, gap replay later registers the pool.
+ */
+async function droppedThenRegistered(book: Log[], initBlock: number, liveFrom: number, liveTo: number) {
+  const env = makeEnv();
+  await seedTokens(env);
+  const logs = [initializeLog(POOL_P, TOKEN, initBlock), ...book];
+  const chain = fakeChain({ logs, head: () => watermarkFor(liveTo) });
+  const live = pipeline(env, chain.client);
+  // Live tail over the swaps while the Initialize block is still owed.
+  await live.poller.ingestRange(liveFrom, liveTo);
+  expect(await env.repos.swaps.count()).toBe(0);
+  expect(live.swapIndexer.unknownV4PoolDrops()).toBe(book.length);
+  // Gap replay of the Initialize block registers the pool — and nothing else.
+  await live.poller.ingestRange(initBlock, initBlock);
+  expect(await env.repos.pairs.get(POOL_P.slice(0, 42))).toBeDefined();
+  expect(await env.repos.swaps.count()).toBe(0);
+  await setWatermark(env, watermarkFor(liveTo));
+  return { env, chain, live, logs };
+}
+
+/** The same chain ingested live with the pool known from the start. */
+async function liveReference(logs: Log[], from: number, to: number) {
+  const env = makeEnv();
+  await seedTokens(env);
+  const chain = fakeChain({ logs, head: () => watermarkFor(to) });
+  const live = pipeline(env, chain.client);
+  await live.poller.ingestRange(from, to);
+  return env;
+}
+
+describe("V4SwapReconciler — refill through the live path", () => {
+  it("(b) refilled swaps produce exactly the rows live ingestion produces, across many chunks", async () => {
+    const book = swapBook(POOL_P, 1001, 1200);
+    const { env, chain, live, logs } = await droppedThenRegistered(book, 1000, 1001, 1200);
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink, { chunkBlocks: 25 });
+    rec.arm();
+
+    expect(await rec.runOnce()).toBe("full-done");
+
+    const reference = await liveReference(logs, 1000, 1200);
+    const snap = snapshot(env);
+    expectPopulated(snap, book.length);
+    expect(snap).toEqual(snapshot(reference));
+    expect(dispatched).toHaveLength(book.length);
+    // Chain order across the whole sweep, not just within a chunk.
+    const order = dispatched.map((id) => id.split("-").map(Number));
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i][0] > order[i - 1][0] || (order[i][0] === order[i - 1][0] && order[i][1] > order[i - 1][1])).toBe(
+        true,
+      );
+    }
+    expect(rec.status().totals).toMatchObject({ refilled: book.length, skippedUnknown: 0, present: 0 });
+  });
+
+  it("(a) a swap already stored is never re-dispatched — only the missing ones are", async () => {
+    const book = swapBook(POOL_P, 1001, 1200);
+    const logs = [initializeLog(POOL_P, TOKEN, 1000), ...book];
+    // Everything below 1100 was ingested live with the pool known.
+    const env = await liveReference(logs, 1000, 1100);
+    const chain = fakeChain({ logs, head: () => watermarkFor(1200) });
+    await setWatermark(env, watermarkFor(1200));
+    const live = pipeline(env, chain.client);
+    const before = snapshot(env);
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink);
+    rec.arm();
+    await rec.runOnce();
+
+    const expectedMissing = book.filter((l) => l.blockNumber > 1100).map((l) => `${l.blockNumber}-${l.index}`);
+    expect(dispatched).toEqual(expectedMissing);
+    const storedBefore = new Set(before.swaps.map((r) => r.id as string));
+    expect(dispatched.some((id) => storedBefore.has(id))).toBe(false);
+    // And the rows that were already there are byte-identical (no rollup re-applied).
+    const reference = await liveReference(logs, 1000, 1200);
+    expect(snapshot(env)).toEqual(snapshot(reference));
+
+    // A second pass over a complete store dispatches nothing at all.
+    const again = recordingSink(live.swapIndexer);
+    const rec2 = makeReconciler(env, chain.client, live.decoder, again.sink);
+    await env.repos.meta.set(META_V4_SWAP_RECONCILE, "");
+    rec2.arm();
+    await rec2.runOnce();
+    expect(again.dispatched).toEqual([]);
+    expect(rec2.status().totals.present).toBe(book.length);
+  });
+
+  it("(c) nothing below the retention-safe bound is dispatched, even when the node returns it", async () => {
+    // One minute per block: 72h retention − 6h margin = 3,960 blocks before "now".
+    const tsOf = (b: number) => T0 + b * 60;
+    const now = () => (T0 + 10_000 * 60) * 1000;
+    const firstSafe = 10_000 - (72 - RECONCILE_RETENTION_SAFETY_HOURS) * 60;
+    const book = [...swapBook(POOL_P, 5_000, 5_300, 7), ...swapBook(POOL_P, 7_000, 7_300, 7)];
+    const env = makeEnv();
+    await seedTokens(env);
+    const logs = [initializeLog(POOL_P, TOKEN, 100), ...book];
+    const chain = fakeChain({ logs, head: () => 10_000, tsOf, misbehave: true });
+    const live = pipeline(env, chain.client);
+    await live.poller.ingestRange(100, 100);
+    await setWatermark(env, 10_000);
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink, {
+      swapRetentionHours: 72,
+      now,
+      chunkBlocks: 500,
+    });
+    rec.arm();
+    await rec.runOnce();
+
+    expect(dispatched.length).toBeGreaterThan(0);
+    expect(dispatched.every((id) => Number(id.split("-")[0]) >= firstSafe)).toBe(true);
+    expect(dispatched).toEqual(book.filter((l) => l.blockNumber >= 7_000).map((l) => `${l.blockNumber}-${l.index}`));
+    // It never even asks for a block below the bound.
+    const sweepCalls = chain.getLogsCalls.filter((f) => f.address !== undefined);
+    expect(sweepCalls.every((f) => f.fromBlock >= firstSafe)).toBe(true);
+    expect(sweepCalls[0].fromBlock).toBe(firstSafe);
+    const rows = env.db.db.prepare("SELECT MIN(block) AS b, MIN(ts) AS t FROM swaps").get() as { b: number; t: number };
+    expect(rows.b).toBeGreaterThanOrEqual(firstSafe);
+    expect(rows.t).toBeGreaterThanOrEqual(now() / 1000 - (72 - RECONCILE_RETENTION_SAFETY_HOURS) * 3600);
+  });
+
+  it("(c) follows the retention bound as it moves DURING a long sweep (chunk start and per-swap ts)", async () => {
+    const tsOf = (b: number) => T0 + b * 60;
+    let nowMs = (T0 + 10_000 * 60) * 1000;
+    const cutoffTs = () => Math.floor(nowMs / 1000) - (72 - RECONCILE_RETENTION_SAFETY_HOURS) * 3600;
+    const cutoffBlock = () => Math.ceil((cutoffTs() - T0) / 60);
+    const env = makeEnv();
+    await seedTokens(env);
+    const book = swapBook(POOL_P, 6_000, 8_000, 5);
+    const chain = fakeChain({ logs: [initializeLog(POOL_P, TOKEN, 100), ...book], head: () => 10_000, tsOf });
+    const live = pipeline(env, chain.client);
+    await live.poller.ingestRange(100, 100);
+    await setWatermark(env, 10_000);
+
+    // Wall clock advances inside every sweep getLogs; the third call stalls
+    // ten hours (a long gate hold), so the bound overtakes the cursor.
+    const calls: Array<{ from: number; bound: number }> = [];
+    const inner = chain.client.getLogs;
+    chain.client.getLogs = async (f) => {
+      calls.push({ from: f.fromBlock, bound: cutoffBlock() });
+      nowMs += (calls.length === 3 ? 10 : 1.5) * 3600_000;
+      return inner(f);
+    };
+    const violations: string[] = [];
+    const { sink, dispatched } = recordingSink(live.swapIndexer, (e) => {
+      if (e.ts < cutoffTs()) violations.push(`${e.block}-${e.logIndex}`);
+    });
+    const rec = makeReconciler(env, chain.client, live.decoder, sink, {
+      swapRetentionHours: 72,
+      now: () => nowMs,
+      chunkBlocks: 200,
+    });
+    rec.arm();
+    await rec.runOnce();
+
+    expect(violations).toEqual([]);
+    expect(dispatched.length).toBeGreaterThan(0);
+    expect(rec.status().totals.belowRetention).toBeGreaterThan(0);
+    expect(calls.every((c) => c.from >= c.bound)).toBe(true);
+    // The chunk after the stall jumped up to the moved bound instead of crawling.
+    expect(calls[3].from).toBe(calls[3].bound);
+  });
+
+  it("(c) has no window at all when retention does not exceed the safety margin", async () => {
+    const env = makeEnv();
+    const chain = fakeChain({ logs: [], head: () => 10_000 });
+    await setWatermark(env, 10_000);
+    const live = pipeline(env, chain.client);
+    const rec = makeReconciler(env, chain.client, live.decoder, recordingSink(live.swapIndexer).sink, {
+      swapRetentionHours: RECONCILE_RETENTION_SAFETY_HOURS,
+    });
+    rec.arm();
+    expect(await rec.runOnce()).toBe("no-window");
+    expect(chain.getLogsCalls).toHaveLength(0);
+  });
+});
+
+describe("V4SwapReconciler — late pools (the structural guarantee)", () => {
+  it("(d) an unknown pool is skipped and counted, never inserted — and refilled once registered", async () => {
+    const env = makeEnv();
+    await seedTokens(env);
+    const book = swapBook(POOL_Q, 1001, 1100);
+    const initQ = initializeLog(POOL_Q, TOKEN_Q, 900);
+    const chain = fakeChain({ logs: [initQ, ...book], head: () => watermarkFor(1100) });
+    await setWatermark(env, watermarkFor(1100));
+    const live = pipeline(env, chain.client);
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink);
+    rec.arm();
+
+    expect(await rec.runOnce()).toBe("full-done");
+    expect(dispatched).toEqual([]);
+    expect(await env.repos.swaps.count()).toBe(0);
+    expect(rec.status().totals.skippedUnknown).toBe(book.length);
+    const st = JSON.parse((await env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as ReconcileState;
+    expect(st.dirty[POOL_Q]).toEqual([1001, book[book.length - 1].blockNumber]);
+
+    // Still unknown on a trailing pass: still nothing written.
+    expect(await rec.runOnce()).toBe("trailing-done");
+    expect(dispatched).toEqual([]);
+
+    // The pool's Initialize is finally ingested (gap replay / backfill).
+    await live.poolIndexer.handleEvent({ ...live.decoder.decode(initQ)!, ts: T0 + 900 });
+    chain.getLogsCalls.length = 0;
+    expect(await rec.runOnce()).toBe("trailing-done");
+    expect(dispatched).toEqual(book.map((l) => `${l.blockNumber}-${l.index}`));
+    expect(await env.repos.swaps.count()).toBe(book.length);
+    // The refill asked for THIS pool only (topic1 filter), not the whole chain.
+    const refillCalls = chain.getLogsCalls.filter((f) => Array.isArray(f.topics?.[1]));
+    expect(refillCalls.length).toBeGreaterThan(0);
+    expect(refillCalls.every((f) => (f.topics?.[1] as string[]).includes(POOL_Q))).toBe(true);
+    expect(rec.status().dirtyPools).toBe(0);
+
+    // Row-for-row what live ingestion with the pool known would have written.
+    const reference = await liveReference([initQ, ...book], 900, 1100);
+    expectPopulated(snapshot(env), book.length);
+    expect(snapshot(env)).toEqual(snapshot(reference));
+  });
+
+  it("leaves owed gap ranges to GapReplayer, then reconciles them once drained", async () => {
+    const book = swapBook(POOL_P, 1001, 1200);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 1200);
+    await env.repos.ingestGaps.record({ fromBlock: 1050, toBlock: 1099, createdTs: 1 });
+    await env.repos.ingestGaps.record({ fromBlock: 1150, toBlock: 1159, createdTs: 1 });
+    await env.repos.ingestGaps.park(1150, 1159);
+    const owed = (b: number) => (b >= 1050 && b <= 1099) || (b >= 1150 && b <= 1159);
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink);
+    rec.arm();
+
+    await rec.runOnce();
+    expect(dispatched.some((id) => owed(Number(id.split("-")[0])))).toBe(false);
+    expect(dispatched).toEqual(book.filter((l) => !owed(l.blockNumber)).map((l) => `${l.blockNumber}-${l.index}`));
+    const st = JSON.parse((await env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as ReconcileState;
+    expect(st.deferred).toEqual([
+      [1050, 1099],
+      [1150, 1159],
+    ]);
+
+    // GapReplayer drains the pending row (deleted); the parked one stays owed.
+    await env.repos.ingestGaps.delete(1050, 1099);
+    dispatched.length = 0;
+    await rec.runOnce();
+    expect(dispatched).toEqual(
+      book.filter((l) => l.blockNumber >= 1050 && l.blockNumber <= 1099).map((l) => `${l.blockNumber}-${l.index}`),
+    );
+    const st2 = JSON.parse((await env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as ReconcileState;
+    expect(st2.deferred).toEqual([[1150, 1159]]);
+  });
+
+  it("trader_pnl: a refilled swap older than the row's newest trade is refused and marks it stale", async () => {
+    // Trader 0 trades the pool live at 1300 (pool known by then); its earlier
+    // swaps at 1001.. were dropped and are refilled AFTER — out of chain order.
+    const book = swapBook(POOL_P, 1001, 1060);
+    const late = swapLog(POOL_P, 1300, 2, TRADERS[0], true);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 1060);
+    chain.client.getLogs = ((orig) => async (f: LogFilter) => {
+      const out = await orig(f);
+      return f.fromBlock <= 1300 && f.toBlock >= 1300 ? [...out, late] : out;
+    })(chain.client.getLogs);
+    await live.poller.ingestRange(1300, 1300);
+    await setWatermark(env, watermarkFor(1300));
+    const before = env.db.db.prepare("SELECT * FROM trader_pnl WHERE trader = ?").get(TRADERS[0]) as Row;
+    expect(before).toMatchObject({ trade_count: 1, stale: 0, last_block: 1300 });
+
+    const rec = makeReconciler(env, chain.client, live.decoder, recordingSink(live.swapIndexer).sink);
+    rec.arm();
+    await rec.runOnce();
+
+    const after = env.db.db.prepare("SELECT * FROM trader_pnl WHERE trader = ?").get(TRADERS[0]) as Row;
+    const refilledForTrader = book.filter(
+      (l) => (live.decoder.decode(l)!.args.sender as string).toLowerCase() === TRADERS[0],
+    ).length;
+    // Counted, never scored: PnL state is exactly what the 1300 trade left.
+    expect(after).toMatchObject({
+      stale: 1,
+      last_block: 1300,
+      trade_count: 1 + refilledForTrader,
+      bought_qty: before.bought_qty,
+      bought_usd: before.bought_usd,
+      sold_qty: before.sold_qty,
+      realized_pnl: before.realized_pnl,
+      position_qty: before.position_qty,
+      priced_trade_count: before.priced_trade_count,
+    });
+    // The refilled swaps are in the archive, which is what a reseed replays in order.
+    const archived = env.db.db.prepare("SELECT COUNT(*) AS c FROM swap_archive").get() as { c: number };
+    expect(archived.c).toBe(book.length + 1);
+  });
+});
+
+describe("V4SwapReconciler — checkpoint, resume, gates, inert", () => {
+  it("(e) a crash mid-sweep resumes without repeating any chunk's writes", async () => {
+    const book = swapBook(POOL_P, 1001, 1200);
+    const { env, chain, live, logs } = await droppedThenRegistered(book, 1000, 1001, 1200);
+    const total: string[] = [];
+
+    // Process 1 dies inside chunk 4 (after three chunks committed, before any
+    // checkpoint was written).
+    let crashAfter = -1;
+    const first = recordingSink(live.swapIndexer, (e) => {
+      total.push(`${e.block}-${e.logIndex}`);
+      if (crashAfter < 0 && e.block >= 1076) crashAfter = total.length;
+      if (crashAfter > 0) throw new Error("process killed");
+    });
+    const rec1 = makeReconciler(env, chain.client, live.decoder, first.sink);
+    rec1.arm();
+    await expect(rec1.runOnce()).rejects.toThrow("process killed");
+    expect(await env.repos.meta.get(META_V4_SWAP_RECONCILE)).toBeUndefined();
+    const committed = (env.db.db.prepare("SELECT id FROM swaps").all() as Array<{ id: string }>).map((r) => r.id);
+    expect(committed.length).toBeGreaterThan(0);
+
+    // Process 2: fresh memory (new SwapIndexer, new reconciler), same database.
+    const fresh = pipeline(env, chain.client);
+    const second = recordingSink(fresh.swapIndexer);
+    const rec2 = makeReconciler(env, chain.client, fresh.decoder, second.sink);
+    rec2.arm();
+    expect(await rec2.runOnce()).toBe("full-done");
+
+    const committedSet = new Set(committed);
+    expect(second.dispatched.some((id) => committedSet.has(id))).toBe(false);
+    const reference = await liveReference(logs, 1000, 1200);
+    expectPopulated(snapshot(env), book.length);
+    expect(snapshot(env)).toEqual(snapshot(reference));
+  });
+
+  it("(e) a graceful stop persists the frontier and the next process resumes there", async () => {
+    const book = swapBook(POOL_P, 1001, 1200);
+    const { env, chain, live, logs } = await droppedThenRegistered(book, 1000, 1001, 1200);
+    const handle: { rec?: V4SwapReconciler } = {};
+    const first = recordingSink(live.swapIndexer, (e) => {
+      if (e.block >= 1060) void handle.rec?.stop();
+    });
+    const rec1 = makeReconciler(env, chain.client, live.decoder, first.sink);
+    handle.rec = rec1;
+    rec1.arm();
+    expect(await rec1.runOnce()).toBe("stopped");
+    const st = JSON.parse((await env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as ReconcileState;
+    expect(st.mode).toBe("full");
+    // The interrupted chunk [1050, 1074] is NOT marked done (no mid-chunk checkpoint).
+    expect(st.frontier).toBe(1050);
+
+    await live.swapIndexer.flush();
+    chain.getLogsCalls.length = 0;
+    const second = recordingSink(live.swapIndexer);
+    const rec2 = makeReconciler(env, chain.client, live.decoder, second.sink);
+    rec2.arm();
+    expect(await rec2.runOnce()).toBe("full-done");
+    expect(chain.getLogsCalls.find((f) => f.address !== undefined)?.fromBlock).toBe(1050);
+    const firstSet = new Set(first.dispatched);
+    expect(second.dispatched.some((id) => firstSet.has(id))).toBe(false);
+    const reference = await liveReference(logs, 1000, 1200);
+    expect(snapshot(env)).toEqual(snapshot(reference));
+  });
+
+  it("(f) the DEX live-lag gate holds every chunk while the tail is behind", async () => {
+    const book = swapBook(POOL_P, 1001, 1100);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 1100);
+    let head = watermarkFor(1100) + 5_000;
+    chain.client.getBlockNumber = async () => head;
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink);
+    rec.arm();
+    chain.getLogsCalls.length = 0;
+
+    const run = rec.runOnce();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(chain.getLogsCalls).toHaveLength(0);
+    expect(dispatched).toEqual([]);
+    head = watermarkFor(1100);
+    expect(await run).toBe("full-done");
+    expect(dispatched).toHaveLength(book.length);
+  });
+
+  it("(f) the explorer-lag gate is consulted first and a stop inside it writes nothing", async () => {
+    const book = swapBook(POOL_P, 1001, 1100);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 1100);
+    const order: string[] = [];
+    chain.client.getBlockNumber = ((orig) => async () => {
+      order.push("dex");
+      return orig();
+    })(chain.client.getBlockNumber);
+    let allow = false;
+    const explorerGate: IExplorerLagGate = {
+      waitWhileBehind: async () => {
+        order.push("explorer");
+        return allow;
+      },
+    };
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink, { explorerGate });
+    rec.arm();
+    chain.getLogsCalls.length = 0;
+    expect(await rec.runOnce()).toBe("stopped");
+    expect(chain.getLogsCalls).toHaveLength(0);
+    expect(dispatched).toEqual([]);
+
+    allow = true;
+    order.length = 0;
+    expect(await rec.runOnce()).toBe("full-done");
+    expect(order.slice(0, 2)).toEqual(["explorer", "dex"]);
+    expect(dispatched).toHaveLength(book.length);
+  });
+
+  it("(g) disabled = inert: no timer, no chain call, no store access", async () => {
+    vi.useFakeTimers();
+    let touched = 0;
+    const count = <T>(v: T) => {
+      touched++;
+      return v;
+    };
+    const client = {
+      getBlockNumber: async () => count(0),
+      getLogs: async () => count([]),
+      getBlockTimestamp: async () => count(0),
+    } as unknown as IChainClient;
+    const meta = {
+      get: async () => count(undefined),
+      set: async () => void count(0),
+      getNumber: async () => count(undefined),
+      setNumber: async () => void count(0),
+    };
+    const rec = new V4SwapReconciler({
+      client,
+      decoder: { decode: () => count(null) },
+      sink: { handleEvent: async () => void count(0), flush: async () => void count(0) },
+      swaps: { idsInBlockRange: async () => count([]) },
+      pairs: { getMany: async () => count(new Map()) },
+      gaps: { listOverlapping: async () => count([]) },
+      meta,
+      managers: [MANAGER],
+      settings: {
+        enabled: false,
+        chunkBlocks: 2000,
+        intervalMs: 60_000,
+        trailingBlocks: 0,
+        swapRetentionHours: 720,
+        backfillBlocks: 0,
+        pollIntervalMs: 5,
+      },
+      logger: new NoopLogger(),
+    });
+    await rec.start();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(touched).toBe(0);
+  });
+
+  it("never runs concurrently with itself", async () => {
+    const book = swapBook(POOL_P, 1001, 1100);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 1100);
+    const rec = makeReconciler(env, chain.client, live.decoder, recordingSink(live.swapIndexer).sink);
+    rec.arm();
+    const [a, b] = await Promise.all([rec.runOnce(), rec.runOnce()]);
+    expect([a, b].sort()).toEqual(["busy", "full-done"]);
+  });
+
+  it("checks only the v4 Swap topic from the configured managers", async () => {
+    const book = swapBook(POOL_P, 1001, 1100);
+    const spoof = rawLog(1050, 9, iface.encodeEventLog(iface.getEvent("Swap")!, [POOL_P, TRADERS[0], -1n, 1n, Q96, 1n, 0, 0]), TOKEN);
+    const { env, chain, live } = await droppedThenRegistered(book, 1000, 1001, 1100);
+    chain.client.getLogs = ((orig) => async (f: LogFilter) => [...(await orig(f)), spoof])(chain.client.getLogs);
+    const { sink, dispatched } = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, sink);
+    rec.arm();
+    await rec.runOnce();
+    expect(dispatched).not.toContain("1050-9");
+    const sweepCalls = chain.getLogsCalls.filter((f) => f.address !== undefined);
+    expect(sweepCalls.every((f) => f.topics?.[0] === V4_SWAP_TOPIC)).toBe(true);
+    expect(sweepCalls.every((f) => JSON.stringify(f.address) === JSON.stringify([MANAGER]))).toBe(true);
+  });
+});
