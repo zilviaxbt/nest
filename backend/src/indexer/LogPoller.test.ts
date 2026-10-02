@@ -112,6 +112,7 @@ function makePoller(
       {
         record: async () => {},
         list: async () => [],
+        listAll: async () => [],
         advance: async () => {},
         delete: async () => {},
         park: async () => {},
@@ -162,6 +163,7 @@ function recordingGaps(
       onRecord?.();
     },
     list: async () => [...recorded],
+    listAll: async () => recorded.map((g) => ({ ...g, status: "pending" as const })),
     advance: async () => {},
     delete: async () => {},
     park: async () => {},

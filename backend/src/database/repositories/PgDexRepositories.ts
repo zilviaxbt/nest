@@ -17,6 +17,7 @@ import type {
   ILogger,
   IMetaRepository,
   IngestGap,
+  IngestGapRow,
   IngestGapSummary,
   IRepositories,
   PairHourlyDelta,
@@ -2360,6 +2361,22 @@ class PgIngestGapRepository {
       created_ts: number;
     }>(`SELECT * FROM ingest_gaps WHERE status='pending' ORDER BY from_block ASC, to_block ASC`);
     return rows.map((r) => ({ fromBlock: r.from_block, toBlock: r.to_block, createdTs: r.created_ts }));
+  }
+  async listAll(): Promise<IngestGapRow[]> {
+    const { rows } = await this.exec.query<{
+      from_block: number;
+      to_block: number;
+      created_ts: number;
+      status: string;
+    }>(
+      `SELECT from_block, to_block, created_ts, status FROM ingest_gaps ORDER BY from_block ASC, to_block ASC`,
+    );
+    return rows.map((r) => ({
+      fromBlock: r.from_block,
+      toBlock: r.to_block,
+      createdTs: r.created_ts,
+      status: r.status === "parked" ? "parked" : "pending",
+    }));
   }
   async advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void> {
     await this.exec.query(

@@ -92,6 +92,10 @@ export class LaunchBackfiller implements ILifecycle {
       this.logger.info("Scanning for historical launches", { head, floor });
 
       const newest = await this.findNewestLaunchBlock(head, floor);
+      // A stop cuts the probe and the collection short: an empty or partial
+      // result then says nothing about the chain, so it must not mark the
+      // scan done (the next boot re-runs it).
+      if (!this.running) return;
       if (newest === null) {
         this.logger.info("No historical launches found in lookback window");
         await this.meta.set(META_KEY, this.backfillKey());
@@ -102,6 +106,7 @@ export class LaunchBackfiller implements ILifecycle {
       const start = Math.max(floor, newest - COLLECT_SPAN);
       this.tracker?.update("launches", { detail: "Collecting launch logs", progressPercent: 40 });
       const logs = await this.getLogsChunked(start, newest);
+      if (!this.running) return;
 
       // Newest first, de-duped by token; enrich only the most recent MAX_LAUNCHES.
       logs.sort((a, b) => b.blockNumber - a.blockNumber || b.index - a.index);
@@ -131,6 +136,7 @@ export class LaunchBackfiller implements ILifecycle {
         });
       }
 
+      if (!this.running) return;
       await this.meta.set(META_KEY, this.backfillKey());
       this.tracker?.complete("launches", `${selected.length} launches indexed`);
     } catch (err) {

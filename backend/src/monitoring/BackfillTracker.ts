@@ -26,6 +26,16 @@ const TASK_DEFS: Record<
     label: "Gap backlog drain",
     description: "Skipped block ranges being replayed into complete history",
   },
+  "v4-init-prepass": {
+    category: "ingestion",
+    label: "v4 pool pre-registration",
+    description: "v4 pools initialized inside skipped ranges, registered ahead of replay",
+  },
+  "v4-pools": {
+    category: "ingestion",
+    label: "v4 Initialize history",
+    description: "One-time walk registering v4 pools created before enablement",
+  },
   candles: {
     category: "aggregates",
     label: "OHLC candles",

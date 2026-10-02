@@ -97,6 +97,7 @@ function makeService(repos: IRepositories, priceByToken: Record<string, number |
     v3RefreshMaxPools: 0,
     v4PoolManagers: [],
     v4Disabled: false,
+    v4InitPrepassEnabled: false,
     wrappedNative: WETH,
     stablecoins: [],
     minLiquidityNative: 0,

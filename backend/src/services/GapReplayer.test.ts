@@ -43,6 +43,7 @@ function gapStore(initial: IngestGap[]) {
           .filter((r) => r.status === "pending")
           .map((r): IngestGap => ({ fromBlock: r.fromBlock, toBlock: r.toBlock, createdTs: r.createdTs }))
           .sort((a, b) => a.fromBlock - b.fromBlock || a.toBlock - b.toBlock),
+      listAll: async () => rows.map((r) => ({ ...r })),
       advance: async (from: number, to: number, newFrom: number) => {
         advances.push([from, to, newFrom]);
         const row = rows.find((r) => r.fromBlock === from && r.toBlock === to);

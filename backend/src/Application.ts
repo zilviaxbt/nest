@@ -48,6 +48,7 @@ import { dexLiveLagGateStatus } from "./indexer/dexLivePriority";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
 import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
+import { V4InitializePrepass } from "./indexers/v4/V4InitializePrepass";
 import { V4PoolIndexer } from "./indexers/v4/V4PoolIndexer";
 import { PoolsTradeLaunchBackfiller } from "./indexers/v4/PoolsTradeLaunchBackfiller";
 import { PoolsTradeLaunchIndexer } from "./indexers/v4/PoolsTradeLaunchIndexer";
@@ -471,6 +472,7 @@ export class Application {
     // launch synthesis via the same onNewPair seam), plus a one-shot history
     // walk for pools created before enablement.
     let v4InitBackfiller: V4InitializeBackfiller | undefined;
+    let v4InitPrepass: V4InitializePrepass | undefined;
     let poolsTradeBackfiller: PoolsTradeLaunchBackfiller | undefined;
     if (v4Enabled) {
       const v4PoolIndexer = new V4PoolIndexer(
@@ -489,6 +491,20 @@ export class Application {
         registry,
         config.dex.v4PoolManagers,
         this.logger,
+        backfillTracker,
+      );
+      // Pools whose Initialize sits in a still-unreplayed gap row: registered
+      // ahead of the replay so their live swaps stop being dropped.
+      v4InitPrepass = new V4InitializePrepass(
+        this.client,
+        decoder,
+        v4PoolIndexer,
+        this.repositories.ingestGaps,
+        this.repositories.meta,
+        registry,
+        config.dex.v4PoolManagers,
+        this.logger,
+        { enabled: config.dex.v4InitPrepassEnabled, gatePollMs: config.indexer.pollIntervalMs },
         backfillTracker,
       );
 
@@ -1043,6 +1059,7 @@ export class Application {
           treasuryTracker,
           ...(launchBackfiller ? [launchBackfiller] : []),
           ...(v4InitBackfiller ? [v4InitBackfiller] : []),
+          ...(v4InitPrepass ? [v4InitPrepass] : []),
           ...(poolsTradeBackfiller ? [poolsTradeBackfiller] : []),
           new TraderLeaderboardJob(
             this.repositories.traderPnl,

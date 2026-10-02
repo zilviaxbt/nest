@@ -1,7 +1,7 @@
 import type { IEventHandler, ILifecycle, ILogger } from "../../interfaces";
 import type { PairService } from "../../services";
 import type { DecodedEvent } from "../../types";
-import { normalizeV4Currency, v4FeeTier } from "./v4Identity";
+import { normalizeV4Currency, v4FeeTier, v4SyntheticAddress } from "./v4Identity";
 
 /**
  * V4PoolIndexer — turns PoolManager `Initialize` events into pair rows.
@@ -41,16 +41,12 @@ export class V4PoolIndexer implements IEventHandler, ILifecycle {
   public async stop(): Promise<void> {}
 
   public async handleEvent(event: DecodedEvent): Promise<void> {
-    if (event.abi !== "UniswapV4PoolManager") return;
-    if (!this.managers.has(event.contract.toLowerCase())) return;
-
-    const poolId = String(event.args.id ?? "").toLowerCase();
-    const currency0 = String(event.args.currency0 ?? "");
-    const currency1 = String(event.args.currency1 ?? "");
+    const init = this.parse(event);
+    if (!init) return;
+    const { poolId, currency0, currency1 } = init;
     const hooks = String(event.args.hooks ?? "").toLowerCase();
     const sqrtPriceX96 = String(event.args.sqrtPriceX96 ?? "0");
     const fee = Number(event.args.fee ?? 0);
-    if (!poolId || poolId.length !== 66 || !currency0 || !currency1) return;
 
     await this.pairService.createFromV4Initialize({
       poolId,
@@ -63,5 +59,30 @@ export class V4PoolIndexer implements IEventHandler, ILifecycle {
       ts: event.ts,
       ctx: { txHash: event.txHash, block: event.block, ts: event.ts },
     });
+  }
+
+  /**
+   * Synthetic pair address of an Initialize that `handleEvent` would register
+   * (manager-set emitter, well-formed PoolId and currencies), else null.
+   */
+  public registrableAddress(event: DecodedEvent): string | null {
+    if (event.event !== "Initialize") return null;
+    const init = this.parse(event);
+    return init ? v4SyntheticAddress(init.poolId) : null;
+  }
+
+  /** Of these synthetic addresses, the ones that already have a pair row. */
+  public knownPools(addresses: readonly string[]): Promise<Set<string>> {
+    return this.pairService.knownAmong(addresses);
+  }
+
+  private parse(event: DecodedEvent): { poolId: string; currency0: string; currency1: string } | null {
+    if (event.abi !== "UniswapV4PoolManager") return null;
+    if (!this.managers.has(event.contract.toLowerCase())) return null;
+    const poolId = String(event.args.id ?? "").toLowerCase();
+    const currency0 = String(event.args.currency0 ?? "");
+    const currency1 = String(event.args.currency1 ?? "");
+    if (!poolId || poolId.length !== 66 || !currency0 || !currency1) return null;
+    return { poolId, currency0, currency1 };
   }
 }

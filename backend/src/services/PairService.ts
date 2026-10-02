@@ -31,6 +31,8 @@ export type NewPairListener = (pair: Pair, ctx: PairDiscoveryContext) => void;
 const CACHE_TTL_MS = 5_000;
 /** Hard cap on cached rows — coldest (insertion-order) entry evicted past this. */
 const CACHE_MAX = 50_000;
+/** Addresses per batched existence read in `knownAmong` (bounds SQLite's bound-variable count). */
+const KNOWN_LOOKUP_BATCH = 500;
 
 /**
  * Transport-failure retry policy for pool resolution. A pool that failed to
@@ -259,6 +261,26 @@ export class PairService {
     const row = await this.pairs.get(key);
     if (row) this.remember(row);
     return row;
+  }
+
+  /**
+   * Which of `addresses` already have a pair row: cache hits, then batched
+   * reads for the rest. Deliberately does NOT cache what it reads — a bulk
+   * history walk touching thousands of cold pools would otherwise evict the
+   * live tail's hot entries from the insertion-ordered cache.
+   */
+  public async knownAmong(addresses: readonly string[]): Promise<Set<string>> {
+    const known = new Set<string>();
+    const misses: string[] = [];
+    for (const key of new Set(addresses.map((a) => a.toLowerCase()))) {
+      if (this.cache.has(key)) known.add(key);
+      else misses.push(key);
+    }
+    for (let i = 0; i < misses.length; i += KNOWN_LOOKUP_BATCH) {
+      const rows = await this.pairs.getMany(misses.slice(i, i + KNOWN_LOOKUP_BATCH));
+      for (const address of rows.keys()) known.add(address.toLowerCase());
+    }
+    return known;
   }
 
   /**

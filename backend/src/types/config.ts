@@ -229,6 +229,12 @@ export interface DexConfig {
   /** Kill switch: true disables v4 ingestion without unsetting the
    * documented manager address (precedent: LAUNCHPAD_SYNTH_DISABLED). */
   readonly v4Disabled: boolean;
+  /**
+   * V4_INIT_PREPASS_ENABLED (default true): register v4 pools whose Initialize
+   * sits in a still-unreplayed ingest_gaps row ahead of the replay (indexer
+   * role, see V4InitializePrepass). Inert while v4 ingestion is off.
+   */
+  readonly v4InitPrepassEnabled: boolean;
   /** Wrapped native token (WETH) address — the primary pricing base. */
   readonly wrappedNative: string;
   /**

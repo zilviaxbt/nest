@@ -756,6 +756,11 @@ export interface IngestGap {
   createdTs: number;
 }
 
+/** A ledger row with its drain status (`parked` rows are invisible to `list()`). */
+export interface IngestGapRow extends IngestGap {
+  status: "pending" | "parked";
+}
+
 /**
  * Persistence for skipped live-tail block ranges awaiting replay.
  *
@@ -777,6 +782,8 @@ export interface IIngestGapRepository {
   record(gap: IngestGap): Promise<void>;
   /** All pending (non-parked) gaps, lowest range first. */
   list(): Promise<IngestGap[]>;
+  /** Every row, pending AND parked, lowest range first (read-only scans of the whole ledger). */
+  listAll(): Promise<IngestGapRow[]>;
   /**
    * Persist chunked replay progress by raising a gap's lower bound, so a
    * restart resumes after the last completed chunk instead of re-scanning the
