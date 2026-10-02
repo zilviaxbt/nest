@@ -89,8 +89,17 @@ export interface ReconcileState {
   managers: string;
   passId: number;
   mode: "full" | "trailing";
-  /** Every window block below this has been checked or recorded in `deferred`. */
+  /** Every block in [coveredFrom, frontier) has been checked or recorded in `deferred` / `dirty`. */
   frontier: number | null;
+  /**
+   * Coverage floor: nothing below it is vouched for. It follows the window's
+   * low upward (what falls below the window is trimmed, never tracked), and
+   * when a later window reaches below it — SWAP_RETENTION_HOURS raised or set
+   * to 0, or the history floor lowered — the exposed band is queued in
+   * `deferred`. Null only before the first pass; absent in a checkpoint
+   * written before it existed (treated as the frontier: re-check everything).
+   */
+  coveredFrom: number | null;
   /** Top of the first full sweep (fixed when it starts). */
   fullTarget: number | null;
   /** Window ranges skipped because ingest_gaps owed them; swept once drained. */
@@ -169,6 +178,15 @@ interface Window {
  *    either).
  *  - DIRTY: each pass looks the ledger's pools up in `pairs`; pools that are
  *    now registered get a pool-filtered refill over their recorded span.
+ *  - DOWNWARD: the window's low is not fixed. Whatever falls below it is
+ *    trimmed from the checkpoint and the coverage floor (`coveredFrom`) rises
+ *    with it, so when a later window reaches lower again (retention raised,
+ *    0, or the history floor lowered) the exposed band is queued in
+ *    `deferred` and checked like a drained gap range (in the first trailing
+ *    pass when a full sweep is still running). A band that left the window
+ *    under a shorter retention is re-checked in full — reads for what the
+ *    archive already holds, refills for what is missing — so the checkpoint
+ *    never grows with history.
  * Mode "full" is the first frontier walk from the retention-safe low bound;
  * mode "trailing" then advances the frontier, drains deferred ranges and
  * refills late pools every `intervalMs`.
@@ -231,6 +249,7 @@ export class V4SwapReconciler implements ILifecycle {
     mode: ReconcileState["mode"] | null;
     passId: number;
     frontier: number | null;
+    coveredFrom: number | null;
     deferredBlocks: number;
     dirtyPools: number;
     refilling: number;
@@ -242,7 +261,8 @@ export class V4SwapReconciler implements ILifecycle {
       mode: s?.mode ?? null,
       passId: s?.passId ?? 0,
       frontier: s?.frontier ?? null,
-      deferredBlocks: s ? s.deferred.reduce((n, [a, b]) => n + (b - a + 1), 0) : 0,
+      coveredFrom: s?.coveredFrom ?? null,
+      deferredBlocks: s ? deferredBlocks(s) : 0,
       dirtyPools: s ? Object.keys(s.dirty).length : 0,
       refilling: s?.refill?.ids.length ?? 0,
       totals: { ...(s?.totals ?? zeroTotals()) },
@@ -461,6 +481,9 @@ export class V4SwapReconciler implements ILifecycle {
       // multi-hour sweep, and blocks below it are never dispatched.
       const low = await this.lowBound(win.high);
       if (low === null) return false;
+      // Blocks below the bound are skipped from here on, so the floor stops
+      // vouching for them (a later, longer retention re-queues them).
+      st.coveredFrom = Math.max(st.coveredFrom ?? low, low);
       const a = Math.max(cursor, low);
       if (a > args.to) {
         args.onChunk(cursor, args.to, []);
@@ -548,6 +571,10 @@ export class V4SwapReconciler implements ILifecycle {
       const ts = tsByBlock.get(e.block) ?? 0;
       if (cutoff !== null && ts < cutoff) {
         this.count(st, "belowRetention", 1);
+        // Skipped, not checked: the floor must not vouch for this block. The
+        // live cutoff only rises, so a later window with the same retention
+        // starts above it anyway; only a longer one re-queues it.
+        st.coveredFrom = Math.max(st.coveredFrom ?? 0, e.block + 1);
         continue;
       }
       ready.push({ ...e, ts });
@@ -669,13 +696,17 @@ export class V4SwapReconciler implements ILifecycle {
     if (watermark === undefined) return null;
     const high = watermark - RECONCILE_HIGH_MARGIN_BLOCKS;
     if (high < 0) return null;
-    const low = await this.lowBound(high);
+    // Fresh, not the hour-old cache: the pass compares this low against the
+    // coverage floor, which the live per-swap cutoff may already have raised
+    // past a stale cached block (that would re-queue up to an hour of blocks
+    // every pass).
+    const low = await this.lowBound(high, true);
     if (low === null || low > high) return null;
     return { low, high };
   }
 
   /** First block whose timestamp is at or past the retention-safe cutoff. */
-  private async lowBound(high: number): Promise<number | null> {
+  private async lowBound(high: number, fresh = false): Promise<number | null> {
     const { settings, meta } = this.deps;
     if (settings.swapRetentionHours <= 0) {
       // Nothing is pruned from here on, so no refill row is wasted at any
@@ -685,7 +716,7 @@ export class V4SwapReconciler implements ILifecycle {
     }
     if (settings.swapRetentionHours <= RECONCILE_RETENTION_SAFETY_HOURS) return null;
     const now = this.now();
-    if (this.lowCache && now - this.lowCache.at < LOW_BOUND_TTL_MS) return this.lowCache.block;
+    if (!fresh && this.lowCache && now - this.lowCache.at < LOW_BOUND_TTL_MS) return this.lowCache.block;
     const cutoffTs = this.retentionCutoffTs();
     if (cutoffTs === null) return null;
     const lo = Math.min(this.lowCache?.block ?? 0, high);
@@ -707,8 +738,31 @@ export class V4SwapReconciler implements ILifecycle {
     return a;
   }
 
+  /**
+   * Re-bases the checkpoint on this pass's window. Below the window nothing
+   * is tracked: deferred pieces are trimmed, dirty entries dropped, refills
+   * clamped — and the coverage floor rises to the low with them, so none of
+   * that is ever claimed covered. When the window reaches below the floor, the
+   * band [win.low, floor) is queued in `deferred` (swept once the gap ledger
+   * no longer owes it, exactly like a drained gap range).
+   */
   private clampToWindow(st: ReconcileState, win: Window): void {
-    if (st.frontier === null || st.frontier < win.low) st.frontier = win.low;
+    if (st.frontier === null) {
+      st.frontier = win.low;
+      st.coveredFrom = win.low;
+    }
+    // Never above the frontier: [frontier, …) is the frontier sweep's anyway.
+    const floor = Math.min(st.coveredFrom ?? st.frontier, st.frontier);
+    if (win.low < floor) {
+      st.deferred = mergeRanges([...st.deferred, [win.low, floor - 1]]);
+      this.logger.info("v4 swap reconcile: window now reaches below the covered range — queued for a check", {
+        from: win.low,
+        to: floor - 1,
+        blocks: floor - win.low,
+      });
+    }
+    st.coveredFrom = win.low;
+    if (st.frontier < win.low) st.frontier = win.low;
     st.deferred = st.deferred
       .filter(([, b]) => b >= win.low)
       .map(([a, b]): Range => [Math.max(a, win.low), b]);
@@ -744,13 +798,17 @@ export class V4SwapReconciler implements ILifecycle {
         throw err;
       }
     }
-    if (parsed) parsed.totals = { ...zeroTotals(), ...parsed.totals };
+    if (parsed) {
+      parsed.totals = { ...zeroTotals(), ...parsed.totals };
+      if (typeof parsed.coveredFrom !== "number") parsed.coveredFrom = null;
+    }
     this.state = parsed ?? freshState(key);
     if (parsed) {
       this.logger.info("v4 swap reconcile: resuming from checkpoint", {
         mode: parsed.mode,
         passId: parsed.passId,
         frontier: parsed.frontier,
+        coveredFrom: parsed.coveredFrom,
         dirtyPools: Object.keys(parsed.dirty).length,
         deferredRanges: parsed.deferred.length,
       });
@@ -787,6 +845,7 @@ export class V4SwapReconciler implements ILifecycle {
     return (
       `${st.mode} · pass ${st.passId} · ${fmt(t.refilled)} refilled (${fmt(t.refilledUnpriced)} unpriced) · ` +
       `${fmt(t.skippedUnknown)} skipped (pool unknown) · ${fmt(Object.keys(st.dirty).length)} pools pending` +
+      (st.deferred.length > 0 ? ` · ${fmt(deferredBlocks(st))} blocks deferred` : "") +
       (st.frontier !== null ? ` · frontier ${fmt(st.frontier)}` : "")
     );
   }
@@ -796,9 +855,11 @@ export class V4SwapReconciler implements ILifecycle {
       passId: st.passId,
       mode: st.mode,
       frontier: st.frontier,
+      coveredFrom: st.coveredFrom,
       pass: { ...this.pass },
       totals: { ...st.totals },
       deferredRanges: st.deferred.length,
+      deferredBlocks: deferredBlocks(st),
       dirtyPools: Object.keys(st.dirty).length,
       unknownDropsSinceBoot: this.deps.sink.unknownV4PoolDrops?.() ?? null,
     };
@@ -824,12 +885,17 @@ function freshState(managers: string): ReconcileState {
     passId: 0,
     mode: "full",
     frontier: null,
+    coveredFrom: null,
     fullTarget: null,
     deferred: [],
     dirty: {},
     refill: null,
     totals: zeroTotals(),
   };
+}
+
+function deferredBlocks(st: ReconcileState): number {
+  return st.deferred.reduce((n, [a, b]) => n + (b - a + 1), 0);
 }
 
 function isValidState(s: ReconcileState): boolean {

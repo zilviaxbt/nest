@@ -305,6 +305,9 @@ export class Database {
         PRIMARY KEY (tx_hash, log_index)
       );
       CREATE INDEX IF NOT EXISTS idx_swap_archive_trader_ts ON swap_archive(trader, ts DESC);
+      -- pair_ts and block_logi serve V4SwapReconciler's per-chunk dedupe read
+      -- (swapArchive.keysInBlockRange: pool-filtered / unfiltered). Pinned by
+      -- PgDexRepositories.test.ts; see docs/runbooks/dead-indexes-2026-09-30.md.
       CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index);
 

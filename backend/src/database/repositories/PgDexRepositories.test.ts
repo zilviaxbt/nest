@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -367,6 +370,25 @@ describe("PgSwapArchiveRepository.keysInBlockRange", () => {
     const { statements, repos } = fakeRepos();
     expect(await repos.swapArchive.keysInBlockRange(5, 9, { pairs: [], fromTs: 0, toTs: 1 })).toEqual([]);
     expect(statements).toHaveLength(0);
+  });
+
+  it("the two indexes these reads ride on stay defined (Postgres boot DDL and the SQLite mirror)", () => {
+    // V4SwapReconciler issues one of these reads per sweep chunk, always on in
+    // the indexer role. docs/runbooks/dead-indexes-2026-09-30.md was written
+    // before that consumer and listed idx_swap_archive_pair_ts for DROP (step 1:
+    // delete its schema-dex.sql line) and idx_swap_archive_block_logi as
+    // droppable. Without pair_ts each pool-filtered refill chunk heap-scans its
+    // whole block span; without block_logi each sweep chunk seq-scans the
+    // archive (53 GB, 237M rows on the box). Keep both, or replace this read.
+    const ddl = readFileSync(join(__dirname, "..", "..", "..", "db", "postgres", "schema-dex.sql"), "utf8");
+    expect(ddl).toContain("CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);");
+    expect(ddl).toContain("CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index);");
+
+    const sqlite = makeEnv().db.db;
+    const columns = (index: string) =>
+      (sqlite.prepare(`PRAGMA index_info('${index}')`).all() as Array<{ name: string }>).map((c) => c.name);
+    expect(columns("idx_swap_archive_pair_ts")).toEqual(["pair", "ts"]);
+    expect(columns("idx_swap_archive_block_logi")).toEqual(["block", "log_index"]);
   });
 });
 

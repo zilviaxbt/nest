@@ -1033,6 +1033,313 @@ describe("V4SwapReconciler — dedupe survives any retention history", () => {
   });
 });
 
+describe("V4SwapReconciler — coverage follows the window downward", () => {
+  // One minute per block; "now" is block 10,000. With the 6h margin the
+  // window's low is block 6,040 at 72h retention and block 1,720 at 144h.
+  const tsOf = (b: number) => T0 + b * 60;
+  const nowMs = (T0 + 10_000 * 60) * 1000;
+  const LOW_72 = 10_000 - (72 - RECONCILE_RETENTION_SAFETY_HOURS) * 60;
+  const LOW_144 = 10_000 - (144 - RECONCILE_RETENTION_SAFETY_HOURS) * 60;
+  const ids = (logs: Log[]) => logs.map((l) => `${l.blockNumber}-${l.index}`);
+
+  /** A store whose pool is known (or not) and none of whose `book` swaps was ever ingested. */
+  async function neverIngested(poolId: string, token: string, from: number, to: number, registered: boolean) {
+    const env = makeEnv();
+    await seedTokens(env);
+    const book = swapBook(poolId, from, to, 10);
+    const init = initializeLog(poolId, token, 100);
+    const chain = fakeChain({ logs: [init, ...book], head: () => 10_000, tsOf });
+    const live = pipeline(env, chain.client);
+    if (registered) await live.poller.ingestRange(100, 100);
+    await setWatermark(env, 10_000);
+    return { env, chain, live, book, init };
+  }
+
+  /** One process: a fresh reconciler (fresh memory) over the same store, one pass. */
+  async function pass(setup: Awaited<ReturnType<typeof neverIngested>>, swapRetentionHours: number) {
+    const { sink, dispatched } = recordingSink(setup.live.swapIndexer);
+    const rec = makeReconciler(setup.env, setup.chain.client, setup.live.decoder, sink, {
+      swapRetentionHours,
+      now: () => nowMs,
+      chunkBlocks: 500,
+    });
+    rec.arm();
+    const outcome = await rec.runOnce();
+    return { outcome, dispatched, rec };
+  }
+
+  it("a raised retention sweeps the newly exposed blocks below an earlier pass's low", async () => {
+    const setup = await neverIngested(POOL_P, TOKEN, 1_000, 7_900, true);
+    const first = await pass(setup, 72);
+    expect(first.outcome).toBe("full-done");
+    expect(first.dispatched).toEqual(ids(setup.book.filter((l) => l.blockNumber >= LOW_72)));
+
+    // The owner raises retention (audit owner action 2(c)); restart.
+    const second = await pass(setup, 144);
+    expect(second.outcome).toBe("trailing-done");
+    expect(second.dispatched).toEqual(
+      ids(setup.book.filter((l) => l.blockNumber >= LOW_144 && l.blockNumber < LOW_72)),
+    );
+    expect(second.rec.status().deferredBlocks).toBe(0);
+
+    // Exactly once each: nothing left, nothing doubled.
+    expect((await pass(setup, 144)).dispatched).toEqual([]);
+    const inWindow = setup.book.filter((l) => l.blockNumber >= LOW_144).length;
+    expect(rollupTotals(setup.env)).toMatchObject({ swaps: inWindow, archive: inWindow, hourlyTx: inWindow });
+  });
+
+  it("a retention raised while the first full sweep is still running is swept once that sweep ends", async () => {
+    // Production order: deploy (full sweep starts at the deploy-time window),
+    // then the owner raises retention and restarts mid-sweep.
+    const setup = await neverIngested(POOL_P, TOKEN, 1_000, 7_900, true);
+    const handle: { rec?: V4SwapReconciler } = {};
+    const first = recordingSink(setup.live.swapIndexer, (e) => {
+      if (e.block >= 7_000) void handle.rec?.stop();
+    });
+    const rec1 = makeReconciler(setup.env, setup.chain.client, setup.live.decoder, first.sink, {
+      swapRetentionHours: 72,
+      now: () => nowMs,
+      chunkBlocks: 500,
+    });
+    handle.rec = rec1;
+    rec1.arm();
+    expect(await rec1.runOnce()).toBe("stopped");
+    await setup.live.swapIndexer.flush(); // the live tail's own flush commits the shared buffer
+    expect((JSON.parse((await setup.env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as ReconcileState).mode).toBe("full");
+
+    const { sink, dispatched } = recordingSink(setup.live.swapIndexer);
+    const rec2 = makeReconciler(setup.env, setup.chain.client, setup.live.decoder, sink, {
+      swapRetentionHours: 144,
+      now: () => nowMs,
+      chunkBlocks: 500,
+    });
+    rec2.arm();
+    expect(await rec2.runOnce()).toBe("full-done");
+    expect(dispatched.every((id) => Number(id.split("-")[0]) >= LOW_72)).toBe(true);
+    expect(rec2.status().deferredBlocks).toBe(LOW_72 - LOW_144);
+    dispatched.length = 0;
+    expect(await rec2.runOnce()).toBe("trailing-done");
+    expect(dispatched).toEqual(ids(setup.book.filter((l) => l.blockNumber >= LOW_144 && l.blockNumber < LOW_72)));
+    const inWindow = setup.book.filter((l) => l.blockNumber >= LOW_144).length;
+    expect(rollupTotals(setup.env)).toMatchObject({ swaps: inWindow, archive: inWindow, hourlyTx: inWindow });
+  });
+
+  it("a temporarily lower retention does not forget a late pool's swaps below its low", async () => {
+    const setup = await neverIngested(POOL_Q, TOKEN_Q, 2_000, 7_896, false);
+    // At 144h the unknown pool is ledgered over its whole span.
+    expect((await pass(setup, 144)).dispatched).toEqual([]);
+    const st = JSON.parse((await setup.env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as ReconcileState;
+    expect(st.dirty[POOL_Q]).toEqual([2_000, setup.book[setup.book.length - 1].blockNumber]);
+
+    // The pool registers; one pass runs under a shorter retention.
+    await setup.live.poolIndexer.handleEvent({ ...setup.live.decoder.decode(setup.init)!, ts: T0 + 100 * 60 });
+    const short = await pass(setup, 72);
+    expect(short.dispatched).toEqual(ids(setup.book.filter((l) => l.blockNumber >= LOW_72)));
+
+    // Retention goes back up: the part below the short window is refilled after all.
+    const back = await pass(setup, 144);
+    expect(back.dispatched).toEqual(ids(setup.book.filter((l) => l.blockNumber < LOW_72)));
+    expect((await pass(setup, 144)).dispatched).toEqual([]);
+    expect(rollupTotals(setup.env)).toMatchObject({
+      swaps: setup.book.length,
+      archive: setup.book.length,
+      hourlyTx: setup.book.length,
+    });
+  });
+
+  it("a deferred gap range trimmed by a temporarily lower retention is checked once the window returns", async () => {
+    const setup = await neverIngested(POOL_P, TOKEN, 1_000, 7_900, true);
+    const owed = (l: Log) => l.blockNumber >= 3_000 && l.blockNumber <= 3_499;
+    await setup.env.repos.ingestGaps.record({ fromBlock: 3_000, toBlock: 3_499, createdTs: 1 });
+    const first = await pass(setup, 144);
+    expect(first.dispatched).toEqual(ids(setup.book.filter((l) => l.blockNumber >= LOW_144 && !owed(l))));
+
+    expect((await pass(setup, 72)).dispatched).toEqual([]);
+    await setup.env.repos.ingestGaps.delete(3_000, 3_499); // GapReplayer drained it
+
+    expect((await pass(setup, 144)).dispatched).toEqual(ids(setup.book.filter(owed)));
+    const inWindow = setup.book.filter((l) => l.blockNumber >= LOW_144).length;
+    expect(rollupTotals(setup.env)).toMatchObject({ swaps: inWindow, hourlyTx: inWindow });
+  });
+
+  it("blocks the moving bound skipped inside a pass are re-checked when a later retention exposes them", async () => {
+    // The (c) moving-bound shape: wall clock advances inside every sweep
+    // getLogs and stalls ten hours on the third, so the bound overtakes the
+    // cursor and swaps between the pass-start low and the moved bound are
+    // skipped (chunk-start clamp and per-swap ts guard).
+    let clock = nowMs;
+    const env = makeEnv();
+    await seedTokens(env);
+    const book = swapBook(POOL_P, 6_000, 8_000, 5);
+    const chain = fakeChain({ logs: [initializeLog(POOL_P, TOKEN, 100), ...book], head: () => 10_000, tsOf });
+    const live = pipeline(env, chain.client);
+    await live.poller.ingestRange(100, 100);
+    await setWatermark(env, 10_000);
+    let calls = 0;
+    const inner = chain.client.getLogs;
+    chain.client.getLogs = async (f) => {
+      calls++;
+      clock += (calls === 3 ? 10 : 1.5) * 3600_000;
+      return inner(f);
+    };
+    const first = recordingSink(live.swapIndexer);
+    const rec1 = makeReconciler(env, chain.client, live.decoder, first.sink, {
+      swapRetentionHours: 72,
+      now: () => clock,
+      chunkBlocks: 200,
+    });
+    rec1.arm();
+    await rec1.runOnce();
+    expect(rec1.status().totals.belowRetention).toBeGreaterThan(0);
+    const skipped = book.length - first.dispatched.length;
+    expect(skipped).toBeGreaterThan(0);
+
+    // A later process at a far longer retention: everything is in its window.
+    chain.client.getLogs = inner;
+    const second = recordingSink(live.swapIndexer);
+    const rec2 = makeReconciler(env, chain.client, live.decoder, second.sink, {
+      swapRetentionHours: 720,
+      now: () => clock,
+      chunkBlocks: 200,
+    });
+    rec2.arm();
+    expect(await rec2.runOnce()).toBe("trailing-done");
+    expect(second.dispatched).toHaveLength(skipped);
+    expect(rollupTotals(env)).toMatchObject({ swaps: book.length, archive: book.length, hourlyTx: book.length });
+  });
+
+  /**
+   * Ten minutes pass inside every sweep getLogs while the chunk-start low
+   * stays hour-cached: the per-swap ts guard (live clock) skips the swaps at
+   * the bottom of the first chunk, ABOVE the low the sweep read.
+   */
+  async function perSwapGuardSkips() {
+    const clock = { ms: nowMs };
+    const env = makeEnv();
+    await seedTokens(env);
+    const book = swapBook(POOL_P, 6_000, 8_000, 5);
+    const chain = fakeChain({ logs: [initializeLog(POOL_P, TOKEN, 100), ...book], head: () => 10_000, tsOf });
+    const live = pipeline(env, chain.client);
+    await live.poller.ingestRange(100, 100);
+    await setWatermark(env, 10_000);
+    const sweeps = { calls: 0 };
+    const inner = chain.client.getLogs;
+    chain.client.getLogs = async (f) => {
+      sweeps.calls++;
+      clock.ms += 10 * 60_000;
+      return inner(f);
+    };
+    const first = recordingSink(live.swapIndexer);
+    const rec = makeReconciler(env, chain.client, live.decoder, first.sink, {
+      swapRetentionHours: 72,
+      now: () => clock.ms,
+      chunkBlocks: 500,
+    });
+    rec.arm();
+    expect(await rec.runOnce()).toBe("full-done");
+    expect(rec.status().totals.belowRetention).toBeGreaterThan(0);
+    const skipped = book.filter((l) => l.blockNumber >= LOW_72 && !first.dispatched.includes(`${l.blockNumber}-${l.index}`));
+    expect(skipped.length).toBe(rec.status().totals.belowRetention);
+    expect(skipped.every((l) => l.blockNumber >= LOW_72)).toBe(true);
+    return { env, chain, live, book, rec, clock, sweeps, skipped, restore: () => (chain.client.getLogs = inner) };
+  }
+
+  it("swaps the per-swap guard skipped above the swept low are re-checked when the next process's window is longer", async () => {
+    const s = await perSwapGuardSkips();
+    s.restore();
+    const later = recordingSink(s.live.swapIndexer);
+    const rec2 = makeReconciler(s.env, s.chain.client, s.live.decoder, later.sink, {
+      swapRetentionHours: 144,
+      now: () => s.clock.ms,
+      chunkBlocks: 500,
+    });
+    rec2.arm();
+    expect(await rec2.runOnce()).toBe("trailing-done");
+    expect(later.dispatched).toEqual(expect.arrayContaining(ids(s.skipped)));
+    expect(rollupTotals(s.env)).toMatchObject({ swaps: s.book.length, archive: s.book.length, hourlyTx: s.book.length });
+  });
+
+  it("the next pass of the same process does not re-queue what the per-swap guard skipped", async () => {
+    // The floor now sits above the hour-cached low; the next pass must compare
+    // against a FRESH low, or it re-queues that band (up to an hour of blocks)
+    // on every pass.
+    const s = await perSwapGuardSkips();
+    s.sweeps.calls = 0;
+    expect(await s.rec.runOnce()).toBe("trailing-done");
+    expect(s.sweeps.calls).toBe(0);
+    expect(s.rec.status().deferredBlocks).toBe(0);
+  });
+
+  it("blocks the chunk-start clamp skipped after a long gate hold are re-checked under a longer retention", async () => {
+    // The bound overtakes the cursor while the gate holds BETWEEN chunks (ten
+    // hours on the third gate read); the clock is still while chunks dispatch,
+    // so the per-swap guard never fires and only the clamp skips blocks.
+    let clock = nowMs;
+    const env = makeEnv();
+    await seedTokens(env);
+    const book = swapBook(POOL_P, 6_000, 8_000, 5);
+    const chain = fakeChain({ logs: [initializeLog(POOL_P, TOKEN, 100), ...book], head: () => 10_000, tsOf });
+    const live = pipeline(env, chain.client);
+    await live.poller.ingestRange(100, 100);
+    await setWatermark(env, 10_000);
+    let gateReads = 0;
+    chain.client.getBlockNumber = async () => {
+      if (++gateReads === 3) clock += 10 * 3600_000;
+      return 10_000;
+    };
+    const first = recordingSink(live.swapIndexer);
+    const rec1 = makeReconciler(env, chain.client, live.decoder, first.sink, {
+      swapRetentionHours: 72,
+      now: () => clock,
+      chunkBlocks: 200,
+    });
+    rec1.arm();
+    expect(await rec1.runOnce()).toBe("full-done");
+    expect(rec1.status().totals.belowRetention).toBe(0);
+    const movedLow = LOW_72 + 10 * 60;
+    const skippedBand = book.filter((l) => l.blockNumber >= LOW_72 + 400 && l.blockNumber < movedLow);
+    expect(skippedBand.length).toBeGreaterThan(0);
+    expect(first.dispatched.some((id) => skippedBand.some((l) => id === `${l.blockNumber}-${l.index}`))).toBe(false);
+
+    const second = recordingSink(live.swapIndexer);
+    const rec2 = makeReconciler(env, chain.client, live.decoder, second.sink, {
+      swapRetentionHours: 720,
+      now: () => clock,
+      chunkBlocks: 200,
+    });
+    rec2.arm();
+    expect(await rec2.runOnce()).toBe("trailing-done");
+    expect(second.dispatched).toEqual(expect.arrayContaining(ids(skippedBand)));
+    expect(rollupTotals(env)).toMatchObject({ swaps: book.length, archive: book.length, hourlyTx: book.length });
+  });
+
+  it("a checkpoint written without a coverage floor vouches for nothing below its frontier", async () => {
+    const setup = await neverIngested(POOL_P, TOKEN, 1_000, 7_900, true);
+    await pass(setup, 72);
+    const st = JSON.parse((await setup.env.repos.meta.get(META_V4_SWAP_RECONCILE))!) as Partial<ReconcileState>;
+    expect(st.mode).toBe("trailing");
+    delete st.coveredFrom;
+    await setup.env.repos.meta.set(META_V4_SWAP_RECONCILE, JSON.stringify(st));
+    // Rows missing from the checked range are found again (here: archive wiped).
+    setup.env.db.db.prepare("DELETE FROM swap_archive WHERE block < 6500").run();
+    const again = await pass(setup, 72);
+    expect(again.outcome).toBe("trailing-done");
+    expect(again.dispatched).toEqual(
+      ids(setup.book.filter((l) => l.blockNumber >= LOW_72 && l.blockNumber < 6_500)),
+    );
+  });
+
+  it("an unchanged retention never re-queues blocks it already covered", async () => {
+    const setup = await neverIngested(POOL_P, TOKEN, 1_000, 7_900, true);
+    await pass(setup, 72);
+    setup.chain.getLogsCalls.length = 0;
+    const again = await pass(setup, 72);
+    expect(again.outcome).toBe("trailing-done");
+    expect(again.dispatched).toEqual([]);
+    expect(setup.chain.getLogsCalls.filter((f) => f.address !== undefined)).toEqual([]);
+  });
+});
+
 describe("V4SwapReconciler — refills are valued at trade time", () => {
   const W = 2n ** 60n; // 1 WETH in the stub's scale
   const K = 4n * 2n ** 60n;

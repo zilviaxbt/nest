@@ -4,14 +4,41 @@ Status: PROPOSAL, nothing executed. Evidence gathered read-only against the
 live `nest-pg` (PostgreSQL 16.15) on 2026-09-30 20:29-20:51Z. The rollback
 definitions in §5 were fetched from `pg_indexes` on the box the same day.
 
-Bottom line: 11 plain indexes totalling **33.6 GB** have no reader anywhere in
+> **Revised 2026-10-02: both swap_archive indexes now have a live consumer.**
+> The V4SwapReconciler (indexer role, on by default with v4 ingestion;
+> branch `fix/v4-swap-reconcile`) reads `swapArchive.keysInBlockRange` once
+> per sweep chunk as its "already rolled up" dedupe:
+> - **`idx_swap_archive_pair_ts`** (§2 #1) serves the pool-filtered refill
+>   read (`pair = ANY(...) AND ts BETWEEN ... AND block BETWEEN ...`). It
+>   moves from the DROP list to **KEEP**.
+> - **`idx_swap_archive_block_logi`** (§2 #3) serves every unfiltered sweep
+>   chunk (`block BETWEEN ...`, index-only). It is no longer a dormant-job
+>   index and is withdrawn from §4.
+>
+> Review evidence (PGlite `EXPLAIN ANALYZE` over the real `schema-dex.sql`, 2M
+> synthetic rows; not run on the box): one 100k-block, 32-pool refill chunk
+> takes 1.7 ms through pair_ts (153 rows, 247 buffers). Without pair_ts it
+> becomes 87.5 ms through block_logi (500,000 rows read, 499,866 discarded,
+> 9,265 buffers). Without block_logi too, every chunk becomes a sequential
+> scan of the whole archive (53 GB / 237M rows on the box). The lag gates
+> cannot interrupt a query that is already running. The zero scans in §1
+> predate the consumer.
+>
+> `PgDexRepositories.test.ts` ("the two indexes these reads ride on stay
+> defined") pins both definitions in `schema-dex.sql` and in the SQLite mirror,
+> so deleting either line fails CI. `schema-dex.sql` deliberately carries no
+> consumer comment: any edit to that file, comments included, changes the DEX
+> store fingerprint and forces a full DDL pass on every role (§3 step 1). Add
+> the comment with the next real change to that file.
+
+Bottom line: 10 plain indexes totalling **17.8 GB** have no reader anywhere in
 `backend/src` and zero scans in 27.6 days of stats. Dropping them is safe once
 the schema files stop describing them (§3, step 1 — the order is
 load-bearing: boot DDL is fingerprint-gated, so definitions left in place
 would not bite at the next restart but at the next unrelated schema change,
-silently). Three more (16 GB + 3 GB + 7.8 GB) need an owner decision (§4).
-Everything else with zero scans is a PK, a unique key, a dormant job's index or
-a tiny table, and stays.
+silently). Two more (16 GB + 3 GB) need an owner decision (§4).
+Everything else with zero scans is a PK, a unique key, a live or dormant job's
+index or a tiny table, and stays.
 
 ## 1. How long the zeros have been observed
 
@@ -32,9 +59,9 @@ stated. "Planner" = `EXPLAIN` (no execution) on a real key chose that index.
 
 | # | Index | Table (heap, live rows, churn in window) | Definition | Size | Constraint | Code path / consumer | Verdict |
 |---|---|---|---|---|---|---|---|
-| 1 | idx_swap_archive_pair_ts | swap_archive (53 GB, 237M, append-only: 118.2M ins, 0 del) | (pair, ts DESC) | **15.76 GB** | none | `PgSwapArchiveRepository.byPair` PgDexRepositories.ts:2223-2229 — wired only through SqliteDexAdapter.ts:153; no service/API caller (`.byPair(` grep). Planner would use it. Unbloated → real savings. | **DROP** (+ delete byPair) |
+| 1 | idx_swap_archive_pair_ts | swap_archive (53 GB, 237M, append-only: 118.2M ins, 0 del) | (pair, ts DESC) | **15.76 GB** | none | **Live consumer since 2026-10-02:** `PgSwapArchiveRepository.keysInBlockRange` with a pool filter, called by V4SwapReconciler on every pool-filtered refill chunk (see the revision note at the top). `byPair` (PgDexRepositories.ts:2223-2229 at ce3fd19, wired only through SqliteDexAdapter.ts:153) is still dead code with no service/API caller and may be deleted, but the index stays. | **KEEP** (live consumer; was DROP) |
 | 2 | idx_swaps_recipient_ts | swaps (53 GB, 139M; 118.2M ins, 83.8M del) | (recipient, ts) | 8.57 GB | none | `recentByWallet` :649-661 ← AnalyticsService.ts:1486-1488 cold-start fallback only (archive empty AND no cursor). Planner would use it. | OWNER DECISION (§4) |
-| 3 | idx_swap_archive_block_logi | swap_archive | (block, log_index) | 7.82 GB | none | Reseed keyset `WHERE (block, log_index) > ($1,$2) ORDER BY block, log_index` scripts/seed-trader-pnl.mjs:213-217 and `MAX(block)` :277; script recreates it CONCURRENTLY if absent (:105-115). Reseed disabled since 08-24 (`~/.reseed-disabled` present). | KEEP (dormant job) |
+| 3 | idx_swap_archive_block_logi | swap_archive | (block, log_index) | 7.82 GB | none | **Live, always-on consumer since 2026-10-02:** `PgSwapArchiveRepository.keysInBlockRange` without a filter, called by V4SwapReconciler on every unfiltered sweep chunk (full sweep and every trailing pass). Also the reseed keyset `WHERE (block, log_index) > ($1,$2) ORDER BY block, log_index` (scripts/seed-trader-pnl.mjs:213-217) and `MAX(block)` (:277); the script recreates it CONCURRENTLY if absent (:105-115). The reseed has been disabled since 08-24 (`~/.reseed-disabled` present). | **KEEP** (live consumer + reseed) |
 | 4 | idx_swaps_sender_ts | swaps | (sender, ts) | 7.37 GB | none | same as #2 | OWNER DECISION (§4) |
 | 5 | idx_nt_from_block | native_transfers (1.7 GB, 2.1M; 55.3M ins, 72.6M del → index ≈95% bloat) | (from_addr, block_number DESC) | 5.91 GB | none | `PgNativeTransferRepository.byAddress` PgExplorerRepositories.ts:1473-1481 — no service caller (ExplorerService.ts uses transactions.byAddress :514 and tokenTransfers.byAddress :527; nativeTransfers.* callers are byTx :394, count, byBlockRange, prune). Planner would use it. | **DROP** (+ delete byAddress) |
 | 6 | idx_nt_to_block | native_transfers | (to_addr, block_number DESC) | 5.03 GB | none | same as #5 | **DROP** |
@@ -77,16 +104,17 @@ stated. "Planner" = `EXPLAIN` (no execution) on a real key chose that index.
 
 ## 3. Recommended DROP list — exact statements (NOT executed)
 
-Total on disk today: **33.60 GB (31.3 GiB)**; ~10.9 GB of it is bloat in the
+Total on disk today: **17.84 GB (16.6 GiB)**; ~10.9 GB of it is bloat in the
 two native_transfers indexes that a reindex would also reclaim, but the
 feature has no caller so dropping is strictly better (removes two btree
 inserts per native transfer on the hottest explorer insert path: 55M inserts
-in the window).
+in the window). `idx_swap_archive_pair_ts` (15.76 GB) was on this list until
+2026-10-02 and must NOT be dropped (live consumer, see the revision note at
+the top).
 
 ```sql
 -- one statement per psql invocation; CONCURRENTLY cannot run inside a transaction block
 SET lock_timeout = '30s';
-DROP INDEX CONCURRENTLY IF EXISTS public.idx_swap_archive_pair_ts;   -- 15,764,144,128 B  swap_archive(pair, ts DESC)
 DROP INDEX CONCURRENTLY IF EXISTS public.idx_nt_from_block;          --  5,912,231,936 B  native_transfers(from_addr, block_number DESC)
 DROP INDEX CONCURRENTLY IF EXISTS public.idx_nt_to_block;            --  5,034,467,328 B  native_transfers(to_addr, block_number DESC)
 DROP INDEX CONCURRENTLY IF EXISTS public.idx_nft_tr_token;           --  3,943,432,192 B  nft_transfers(contract, token_id)
@@ -103,7 +131,7 @@ As a one-liner per statement from a workstation (the `SET` must ride in the
 same session, so it is prefixed each time):
 
 ```bash
-ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30s'"'"'" -c "DROP INDEX CONCURRENTLY IF EXISTS public.idx_swap_archive_pair_ts"'
+ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30s'"'"'" -c "DROP INDEX CONCURRENTLY IF EXISTS public.idx_nt_from_block"'
 ```
 
 ### Procedure (order is load-bearing)
@@ -129,49 +157,57 @@ ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30
    skips. The rebuild arrives with the **first deploy that changes any
    schema file of the same store for an unrelated reason** (a new column,
    the `idx_nft_tr_block` addition in §7.1, even a comment edit): the
-   mismatch runs the whole file, the eleven `CREATE INDEX IF NOT EXISTS`
+   mismatch runs the whole file, the ten `CREATE INDEX IF NOT EXISTS`
    lines find nothing and build every dropped index again with a plain
    `CREATE INDEX` — SHARE lock, inserts on that table stall for the whole
    build (HANDOFF-2026-08-23 §2 measured 1m44s for a 1.4 GB archive index,
-   so the 15 GB swap_archive one is tens of minutes of frozen ingest) —
+   so a multi-GB index on a large heap is many minutes of frozen inserts) —
    weeks later, inside a deploy nobody associates with indexes. Removing the
    definitions BEFORE dropping closes that path. The removal itself changes
-   both fingerprints, so its deploy is one full DDL pass per store: harmless
-   (deleting lines creates nothing, every remaining statement no-ops) but it
-   does take the no-op ALTERs' ACCESS EXCLUSIVE requests, so ship it outside
-   the dump window (scripts/ops/README.md, "The dump and deploys").
+   the explorer store's fingerprint (since the 2026-10-02 revision it no
+   longer edits `schema-dex.sql`), so its deploy is one full DDL pass of that
+   store: harmless (deleting lines creates nothing, every remaining statement
+   no-ops) but it does take the no-op ALTERs' ACCESS EXCLUSIVE requests, so
+   ship it outside the dump window (scripts/ops/README.md, "The dump and
+   deploys").
 
-   Remove the eleven definitions — verified line numbers on `staging` at
+   Remove the ten definitions — verified line numbers on `staging` at
    ce3fd19:
    - `backend/db/postgres/schema-explorer.sql` :182-184 (idx_nft_tr_token,
      idx_nft_tr_to, idx_nft_tr_from), :221 (idx_nft1155_tr_token),
      :262-263 (idx_nt_from_block, idx_nt_to_block), :277 (idx_cc_creator),
      :323 (idx_labels_address), :392-393 (idx_nft_sales_buyer_ts,
      idx_nft_sales_seller_ts)
-   - `backend/db/postgres/schema-dex.sql` :368 (idx_swap_archive_pair_ts)
    - `backend/db/postgres/schema.sql` :313-314, :328, :374 (the combined
      legacy file; same four explorer indexes; no role applies it — only the
      local docker-compose initdb does — so it is consistency, not safety)
-   - SQLite mirror `backend/src/database/Database.ts` :308, :500-502, :540,
+   - SQLite mirror `backend/src/database/Database.ts` :500-502, :540,
      :581-582, :595, :643, :702-703 (not fingerprint-gated, but SQLite is
      the rollback path only; same reason: consistency)
 
+   Do **not** touch `schema-dex.sql` :368 / :377 or the SQLite mirror's
+   swap_archive lines (:308-309 at ce3fd19). Those are
+   idx_swap_archive_pair_ts and idx_swap_archive_block_logi, which have a
+   live consumer, and CI fails if either definition is removed.
+
    Delete the dead methods with a note in the style of
    IExplorerRepositories.ts:140-145:
-   - `ISwapArchiveRepository.byPair` (PgDexRepositories.ts:2223,
-     SwapArchiveRepository.ts:61-64, SqliteDexAdapter.ts:153)
    - `INativeTransferRepository.byAddress` (IExplorerRepositories.ts:549,
      PgExplorerRepositories.ts:1473, NativeTransferRepository.ts:82,
      SqliteExplorerAdapter.ts:238)
    - `IContractCreationRepository.byCreator` (IExplorerRepositories.ts:575,
      PgExplorerRepositories.ts:1573, ContractCreationRepository.ts:109,
      SqliteExplorerAdapter.ts:255)
+   - Optional, and no longer tied to any drop: `ISwapArchiveRepository.byPair`
+     (PgDexRepositories.ts:2223, SwapArchiveRepository.ts:61-64,
+     SqliteDexAdapter.ts:153) is still dead code. Its index stays (§2 #1).
 
-   Deploy explorer (box) and indexer (nodebox) and confirm the gate actually
-   ran the new files: both boot logs show `Postgres schema applied` (not
-   `DDL skipped`) and
+   Deploy the explorer role (box) and confirm the gate actually ran the new
+   files: its boot log shows `Postgres schema applied` (not `DDL skipped`)
+   for the explorer store, and
    `SELECT store, applied_at FROM schema_state` carries a fresh stamp for
-   both store keys (`schema-dex.sql`, `schema-explorer.sql+schema-alerts.sql`).
+   `schema-explorer.sql+schema-alerts.sql`. The `schema-dex.sql` stamp stays
+   as it was, because that file is unchanged.
    Only then drop. **With the definitions still in the files, the drops
    would hold until the next unrelated schema change and then be undone by
    a plain `CREATE INDEX` under the SHARE lock** (HANDOFF-2026-08-23 §2
@@ -185,7 +221,7 @@ ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30
    `indisvalid = false` and the same DROP finishes it.
 3. **Verify.**
    `SELECT pg_size_pretty(sum(pg_relation_size(indexrelid))) FROM pg_stat_user_indexes`
-   should fall from 490 GB by ~33 GB; watch nest-explorer `persistMs` for the
+   should fall from 490 GB by ~18 GB; watch nest-explorer `persistMs` for the
    win on native_transfers/nft_transfers inserts.
 
 ## 4. Owner-decision bucket (evidence says drop, but each needs a product/code call)
@@ -194,7 +230,11 @@ ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30
 |---|---|---|---|
 | idx_swaps_recipient_ts + idx_swaps_sender_ts | 8.57 + 7.37 GB (partly bloated; swaps churns 118M ins / 84M del) | Serve only the cold-start fallback AnalyticsService.ts:1486-1488; the archive is seeded (233.7M rows, floor block 45,408,032) and every hot swap is archived at ingest, so the fallback cannot return rows a wallet lacks in the archive. Dropping without removing the fallback turns any unknown-wallet lookup into a 53 GB seq scan. Do: delete the fallback (+ `recentByWallet` :649, IRepositories.ts:164, SqliteDexAdapter.ts:72, SwapRepository.ts:336), deploy, then drop. | `DROP INDEX CONCURRENTLY IF EXISTS public.idx_swaps_recipient_ts;` `DROP INDEX CONCURRENTLY IF EXISTS public.idx_swaps_sender_ts;` |
 | idx_pair_trader_vol | 3.08 GB (51.4M updates/27 d of write amplification) | Pair-page top-traders sort. Without it the planner uses pair_trader_stats_pkey (pair, trader) range + in-memory sort (hundreds-thousands of rows per pair). Keep if the pair page must stay O(limit) for whale pairs; drop if write cost matters more. | `DROP INDEX CONCURRENTLY IF EXISTS public.idx_pair_trader_vol;` |
-| idx_swap_archive_block_logi | 7.82 GB | Reseed keyset; scripts/seed-trader-pnl.mjs:105-115 rebuilds it CONCURRENTLY when missing (≈10-20 min at 237M rows, plus I/O) — droppable between attended reseeds. Default keep. | `DROP INDEX CONCURRENTLY IF EXISTS public.idx_swap_archive_block_logi;` |
+
+Withdrawn 2026-10-02: `idx_swap_archive_block_logi` (7.82 GB) was offered here
+as "droppable between attended reseeds". Since then the V4SwapReconciler reads
+it on every unfiltered sweep chunk, all the time (see the revision note at the
+top), so it is no longer droppable at all.
 
 ## 5. Rollback — rebuild statements, one paste away
 
@@ -206,11 +246,10 @@ size: the swap_archive one is 237M rows (~10-20 min plus I/O, as the reseed
 script's own rebuild of its sibling shows); native_transfers rebuilds are
 small because the heap is only 2.1M live rows — the old 5-6 GB was bloat.
 
-The recommended eleven (§3):
+The recommended ten (§3):
 
 ```sql
 -- one statement per psql invocation; CONCURRENTLY cannot run inside a transaction block
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_pair_ts ON public.swap_archive USING btree (pair, ts DESC);            -- was 15 GB
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nt_from_block ON public.native_transfers USING btree (from_addr, block_number DESC); -- was 5638 MB (≈95% bloat)
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nt_to_block ON public.native_transfers USING btree (to_addr, block_number DESC);     -- was 4801 MB (≈95% bloat)
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nft_tr_token ON public.nft_transfers USING btree (contract, token_id);              -- was 3761 MB
@@ -223,13 +262,21 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cc_creator ON public.contract_creati
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_labels_address ON public.entity_labels USING btree (address);                       -- was 16 kB
 ```
 
-The owner-decision three (§4), should they be dropped and then wanted back:
+The owner-decision indexes (§4), should they be dropped and then wanted back:
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swaps_recipient_ts ON public.swaps USING btree (recipient, ts);                                          -- was 8171 MB
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swaps_sender_ts ON public.swaps USING btree (sender, ts);                                                -- was 7025 MB
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pair_trader_vol ON public.pair_trader_stats USING btree (pair, ((buy_volume_usd + sell_volume_usd)) DESC); -- was 2938 MB
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_block_logi ON public.swap_archive USING btree (block, log_index);                            -- was 7461 MB (seed-trader-pnl.mjs:105-115 also rebuilds this one by itself)
+```
+
+The two swap_archive indexes with a live consumer (§2 #1 and #3). Neither
+should ever be dropped. If one is dropped by mistake, rebuild it at once: until
+it is back, every reconciler chunk scans heap it cannot skip.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_pair_ts ON public.swap_archive USING btree (pair, ts DESC);       -- was 15 GB
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_swap_archive_block_logi ON public.swap_archive USING btree (block, log_index); -- was 7461 MB (seed-trader-pnl.mjs:105-115 also rebuilds this one by itself)
 ```
 
 Rollback also means restoring the schema-file lines and the repository
@@ -251,9 +298,13 @@ counts as existing; drop it with the §3 statement and re-run.
   tiny/empty tables), `idx_blocks_hash` (unique + `blocks WHERE hash=$1`
   :403), `idx_nft_listings_pk` (unique upsert key), `alert_rules_pkey`
   (referenced by three FKs).
+- **Live consumer added after the evidence window (zero scans because it
+  did not exist yet):** `idx_swap_archive_pair_ts` and
+  `idx_swap_archive_block_logi` — V4SwapReconciler's per-chunk
+  `keysInBlockRange` dedupe read (pool-filtered and unfiltered); block_logi
+  is also the reseed keyset. Pinned in CI by PgDexRepositories.test.ts.
 - **Dormant-job consumers (zero scans because the job is off):**
-  `idx_swap_archive_block_logi` (reseed), `idx_tx_unenriched` (receipt
-  backfill, 411 MB partial).
+  `idx_tx_unenriched` (receipt backfill, 411 MB partial).
 - **Feature-backing, never requested pre-launch, planner confirmed:**
   `idx_pair_trader_vol`, `idx_token_listings_liquidity` (ranking path — a
   drop would not change results, only plans, but keep and REINDEX),
