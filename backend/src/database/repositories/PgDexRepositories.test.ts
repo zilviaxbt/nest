@@ -341,6 +341,41 @@ describe("PgPairRepository.listByQuote", () => {
   });
 });
 
+describe("PgSwapRepository.idsInBlockRange", () => {
+  it("reads only ids over one inclusive block window (idx_swaps_block)", async () => {
+    const { statements, repos } = fakeReposWithRows([{ id: "5-1" }, { id: "6-0" }]);
+    expect(await repos.swaps.idsInBlockRange(5, 9)).toEqual(["5-1", "6-0"]);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("SELECT id FROM swaps WHERE block >= $1 AND block <= $2");
+    expect(statements[0].params).toEqual([5, 9]);
+  });
+
+  it("bounds the pair-filtered read by ts too, so idx_swaps_pair_ts serves it as a range", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swaps.idsInBlockRange(5, 9, { pairs: ["0xAA"], fromTs: 100, toTs: 200 });
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("pair = ANY($3) AND ts >= $4 AND ts <= $5 AND block >= $1 AND block <= $2");
+    expect(statements[0].params).toEqual([5, 9, ["0xaa"], 100, 200]);
+  });
+
+  it("skips the round trip for an empty pair filter", async () => {
+    const { statements, repos } = fakeRepos();
+    expect(await repos.swaps.idsInBlockRange(5, 9, { pairs: [], fromTs: 0, toTs: 1 })).toEqual([]);
+    expect(statements).toHaveLength(0);
+  });
+});
+
+describe("PgIngestGapRepository.listOverlapping", () => {
+  it("returns rows of either status that intersect the window, lowest first", async () => {
+    const { statements, repos } = fakeReposWithRows([{ from_block: "10", to_block: "19", created_ts: "1" }]);
+    expect(await repos.ingestGaps.listOverlapping(15, 40)).toEqual([{ fromBlock: 10, toBlock: 19, createdTs: 1 }]);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("WHERE to_block >= $1 AND from_block <= $2");
+    expect(statements[0].text).not.toContain("status");
+    expect(statements[0].params).toEqual([15, 40]);
+  });
+});
+
 describe("PgLaunchRepository.listByBlockRange", () => {
   it("reads one inclusive block window in chain order (idx_launches_block)", async () => {
     // The alerts evaluator's launch-stream window read — same contract the

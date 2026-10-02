@@ -676,6 +676,26 @@ class PgSwapRepository {
     );
     return rows.map(toSwap);
   }
+  async idsInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
+  ): Promise<string[]> {
+    if (filter) {
+      if (filter.pairs.length === 0) return [];
+      const { rows } = await this.exec.query<{ id: string }>(
+        `SELECT id FROM swaps
+         WHERE pair = ANY($3) AND ts >= $4 AND ts <= $5 AND block >= $1 AND block <= $2`,
+        [fromBlock, toBlock, filter.pairs.map((p) => p.toLowerCase()), filter.fromTs, filter.toTs],
+      );
+      return rows.map((r) => String(r.id));
+    }
+    const { rows } = await this.exec.query<{ id: string }>(
+      `SELECT id FROM swaps WHERE block >= $1 AND block <= $2`,
+      [fromBlock, toBlock],
+    );
+    return rows.map((r) => String(r.id));
+  }
   async candles(
     pair: string,
     intervalSec: number,
@@ -2376,6 +2396,22 @@ class PgIngestGapRepository {
       toBlock: r.to_block,
       createdTs: r.created_ts,
       status: r.status === "parked" ? "parked" : "pending",
+    }));
+  }
+  async listOverlapping(fromBlock: number, toBlock: number): Promise<IngestGap[]> {
+    const { rows } = await this.exec.query<{
+      from_block: number;
+      to_block: number;
+      created_ts: number;
+    }>(
+      `SELECT from_block, to_block, created_ts FROM ingest_gaps
+       WHERE to_block >= $1 AND from_block <= $2 ORDER BY from_block ASC, to_block ASC`,
+      [fromBlock, toBlock],
+    );
+    return rows.map((r) => ({
+      fromBlock: Number(r.from_block),
+      toBlock: Number(r.to_block),
+      createdTs: Number(r.created_ts),
     }));
   }
   async advance(fromBlock: number, toBlock: number, newFromBlock: number): Promise<void> {

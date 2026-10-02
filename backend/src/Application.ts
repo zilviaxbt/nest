@@ -50,11 +50,13 @@ import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
 import { V4InitializePrepass } from "./indexers/v4/V4InitializePrepass";
 import { V4PoolIndexer } from "./indexers/v4/V4PoolIndexer";
+import { V4SwapReconciler } from "./indexers/v4/V4SwapReconciler";
 import { PoolsTradeLaunchBackfiller } from "./indexers/v4/PoolsTradeLaunchBackfiller";
 import { PoolsTradeLaunchIndexer } from "./indexers/v4/PoolsTradeLaunchIndexer";
 import {
   LaunchBackfiller,
   LaunchIndexer,
+  SwapIndexer,
   createFeatureIndexers,
   type FeatureIndexer,
 } from "./indexers";
@@ -573,6 +575,31 @@ export class Application {
       backfillTracker,
       explorerLagGate,
     );
+    // Refills v4 swaps SwapIndexer dropped while their pool was unregistered
+    // (see V4SwapReconciler). Shares the one explorer gate with the replayer.
+    const swapIndexer = this.featureIndexers.find((i): i is SwapIndexer => i instanceof SwapIndexer);
+    const v4SwapReconciler =
+      v4Enabled && config.dex.v4SwapReconcile?.enabled && swapIndexer
+        ? new V4SwapReconciler({
+            client: this.client,
+            decoder,
+            sink: swapIndexer,
+            swaps: this.repositories.swaps,
+            pairs: this.repositories.pairs,
+            gaps: this.repositories.ingestGaps,
+            meta: this.repositories.meta,
+            managers: config.dex.v4PoolManagers,
+            settings: {
+              ...config.dex.v4SwapReconcile,
+              swapRetentionHours: config.indexer.swapRetentionHours,
+              backfillBlocks: config.indexer.backfillBlocks,
+              pollIntervalMs: config.indexer.pollIntervalMs,
+            },
+            logger: this.logger,
+            tracker: backfillTracker,
+            explorerGate: explorerLagGate,
+          })
+        : undefined;
 
     // 8. Read API for the frontend.
     const analytics = new AnalyticsService(this.repositories, priceService, config.dex, config.launch);
@@ -1060,6 +1087,7 @@ export class Application {
           ...(launchBackfiller ? [launchBackfiller] : []),
           ...(v4InitBackfiller ? [v4InitBackfiller] : []),
           ...(v4InitPrepass ? [v4InitPrepass] : []),
+          ...(v4SwapReconciler ? [v4SwapReconciler] : []),
           ...(poolsTradeBackfiller ? [poolsTradeBackfiller] : []),
           new TraderLeaderboardJob(
             this.repositories.traderPnl,

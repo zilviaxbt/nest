@@ -23,6 +23,8 @@ const V4_ABI = "UniswapV4PoolManager";
 
 /** Concurrent UPDATEs at flush hit distinct rows, so a small pool is safe. */
 const FLUSH_CONCURRENCY = 8;
+/** At most one unknown-pool drop line per this interval (a trapped hot pool drops thousands an hour). */
+const UNKNOWN_POOL_LOG_INTERVAL_MS = 60_000;
 
 /** Directional amounts as the V2 `amountXIn/Out` convention. */
 interface Directional {
@@ -88,8 +90,9 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
   private flushChain: Promise<void> = Promise.resolve();
   private readonly pendingSqrtPrice = new Map<string, PendingSqrtPrice>();
   private readonly pendingV4State = new Map<string, PendingV4State>();
-  /** v4 swaps whose Initialize we have not ingested yet (heals via backfiller). */
+  /** v4 swaps dropped since boot because their pool was not in `pairs` (see handleEvent). */
   private v4UnknownPoolCount = 0;
+  private v4UnknownPoolLoggedAt = 0;
 
   constructor(
     private readonly pairService: PairService,
@@ -139,6 +142,11 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
     await this.flush();
   }
 
+  /** v4 swaps dropped since boot for an unregistered pool (process-local; resets on restart). */
+  public unknownV4PoolDrops(): number {
+    return this.v4UnknownPoolCount;
+  }
+
   public async handleEvent(event: DecodedEvent): Promise<void> {
     const isV4 = event.abi === V4_ABI;
     let pair;
@@ -151,13 +159,23 @@ export class SwapIndexer implements IEventHandler, ILifecycle {
       if (poolId.length !== 66) return;
       pair = await this.pairService.getKnown(v4SyntheticAddress(poolId));
       if (!pair) {
-        // Initialize not ingested yet — swaps heal via the V4InitializeBackfiller
-        // + gap replay; dropping silently here would hide a wedged backfiller.
+        // The pool's Initialize has not been ingested (it sits in a pending
+        // ingest_gaps range, a parked range, or below the Initialize backfill
+        // cursor). The swap is DROPPED and the caller's watermark still moves
+        // past it: registering the pool later (gap replay, Initialize backfill)
+        // never revisits these blocks. V4SwapReconciler is what refills it —
+        // it re-reads the node's v4 Swap logs and dispatches the ones missing
+        // from `swaps` once the pool is known, within the swap-retention
+        // window only (V4_SWAP_RECONCILE_ENABLED). Outside that window, or
+        // with the reconciler off, the drop is permanent.
         this.v4UnknownPoolCount++;
-        if (this.v4UnknownPoolCount % 1000 === 1) {
-          this.logger.debug("v4 swap for unknown pool (Initialize not yet ingested)", {
+        const now = Date.now();
+        if (now - this.v4UnknownPoolLoggedAt >= UNKNOWN_POOL_LOG_INTERVAL_MS) {
+          this.v4UnknownPoolLoggedAt = now;
+          this.logger.info("v4 swap dropped: pool not registered yet (reconciler refills it once known)", {
             poolId,
-            total: this.v4UnknownPoolCount,
+            block: event.block,
+            droppedSinceBoot: this.v4UnknownPoolCount,
           });
         }
         return;

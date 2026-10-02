@@ -57,6 +57,10 @@ const TOUCHED = [
   "ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS",
   "ALERTS_EXTERNAL_DRY_RUN",
   "ALERTS_PUBLIC_BASE_URL",
+  "V4_SWAP_RECONCILE_ENABLED",
+  "V4_SWAP_RECONCILE_CHUNK_BLOCKS",
+  "V4_SWAP_RECONCILE_INTERVAL_MS",
+  "V4_SWAP_RECONCILE_TRAILING_BLOCKS",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -118,6 +122,10 @@ function setEnv(overrides: Record<string, string> = {}): void {
     ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS: "",
     ALERTS_EXTERNAL_DRY_RUN: "",
     ALERTS_PUBLIC_BASE_URL: "",
+    V4_SWAP_RECONCILE_ENABLED: "",
+    V4_SWAP_RECONCILE_CHUNK_BLOCKS: "",
+    V4_SWAP_RECONCILE_INTERVAL_MS: "",
+    V4_SWAP_RECONCILE_TRAILING_BLOCKS: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -294,6 +302,52 @@ describe("CONFIRMATIONS (loadConfig)", () => {
     setEnv({ CONFIRMATIONS: "12" });
     const { config } = loadConfig();
     expect(config.indexer.confirmations).toBe(12);
+  });
+});
+
+describe("V4_SWAP_RECONCILE_* (loadConfig)", () => {
+  it("defaults ON with 2,000-block chunks, a 15-minute trailing cadence and no re-verify depth", () => {
+    setEnv();
+    const { config } = loadConfig();
+    expect(config.dex.v4SwapReconcile).toEqual({
+      enabled: true,
+      chunkBlocks: 2_000,
+      intervalMs: 900_000,
+      trailingBlocks: 0,
+    });
+  });
+
+  it("plumbs overrides through and the kill switch turns it off", () => {
+    setEnv({
+      V4_SWAP_RECONCILE_ENABLED: "0",
+      V4_SWAP_RECONCILE_CHUNK_BLOCKS: "500",
+      V4_SWAP_RECONCILE_INTERVAL_MS: "120000",
+      V4_SWAP_RECONCILE_TRAILING_BLOCKS: "36000",
+    });
+    const { config } = loadConfig();
+    expect(config.dex.v4SwapReconcile).toEqual({
+      enabled: false,
+      chunkBlocks: 500,
+      intervalMs: 120_000,
+      trailingBlocks: 36_000,
+    });
+  });
+
+  it("floors chunk >= 100, interval >= 60s, trailing >= 0", () => {
+    setEnv({
+      V4_SWAP_RECONCILE_CHUNK_BLOCKS: "1",
+      V4_SWAP_RECONCILE_INTERVAL_MS: "10",
+      V4_SWAP_RECONCILE_TRAILING_BLOCKS: "-5",
+    });
+    const { config } = loadConfig();
+    expect(config.dex.v4SwapReconcile?.chunkBlocks).toBe(100);
+    expect(config.dex.v4SwapReconcile?.intervalMs).toBe(60_000);
+    expect(config.dex.v4SwapReconcile?.trailingBlocks).toBe(0);
+  });
+
+  it("refuses a non-integer chunk size like every other integer knob", () => {
+    setEnv({ V4_SWAP_RECONCILE_CHUNK_BLOCKS: "2000blocks" });
+    expect(() => loadConfig()).toThrow(/V4_SWAP_RECONCILE_CHUNK_BLOCKS/);
   });
 });
 
