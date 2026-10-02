@@ -194,8 +194,11 @@ CREATE INDEX IF NOT EXISTS idx_nft_tr_contract_block ON nft_transfers(contract, 
 -- On a live store, BUILD BY HAND FIRST, outside the 00:30-05:45Z dump window:
 --   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nft_tr_block_brin
 --     ON nft_transfers USING brin (block_number);
--- so this boot statement is a no-op. Built here, it holds a SHARE lock on
--- nft_transfers (the live tail writes it) for the whole 12 GB heap scan.
+-- so this boot statement is a no-op (built on the box 2026-10-02, 4m18s).
+-- Built here instead, it would run inside the boot apply's ONE implicit
+-- transaction (PgDatabase sends the whole file as a single query), holding
+-- SHARE on nft_transfers AND on every table indexed earlier in this file for
+-- the whole 12 GB heap scan: the explorer's live writes would stall with it.
 CREATE INDEX IF NOT EXISTS idx_nft_tr_block_brin ON nft_transfers USING brin (block_number);
 
 -- Current owner per (contract, token_id), latest-wins by (block, log_index) —
@@ -234,8 +237,8 @@ CREATE TABLE IF NOT EXISTS nft_1155_transfers (
 CREATE INDEX IF NOT EXISTS idx_nft1155_tr_contract_block ON nft_1155_transfers(contract, block_number DESC);
 CREATE INDEX IF NOT EXISTS idx_nft1155_tr_token ON nft_1155_transfers(contract, token_id);
 -- Same block-range reads as nft_transfers (block_number correlation 0.945).
--- Small table (363 MB), so the boot build is cheap, but build it by hand
--- CONCURRENTLY alongside the one above all the same.
+-- Small table (363 MB), but build it by hand CONCURRENTLY alongside the one
+-- above all the same (built on the box 2026-10-02, 44s).
 CREATE INDEX IF NOT EXISTS idx_nft1155_tr_block_brin ON nft_1155_transfers USING brin (block_number);
 
 -- ERC-1155 balances are ADDITIVE (amount deltas from genuinely-new transfer
