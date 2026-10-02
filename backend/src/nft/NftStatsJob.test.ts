@@ -5,6 +5,7 @@ import type { StoredNftSale, StoredNftTransfer } from "../types";
 import {
   detectWash,
   META_NFT_COVERAGE_TS,
+  META_NFT_STATS_BLOCK,
   META_NFT_SALES_TOTAL,
   NftStatsJob,
   NFT_STATS_WINDOWS,
@@ -398,26 +399,68 @@ describe("NftStatsJob scheduling (event-driven, 2026-10-02)", () => {
     expect(await hourWindow(env, OTHER)).toBeDefined();
   });
 
-  it("a collection that always fails never blocks the others, and leaves after 3 attempts", async () => {
+  it("parks a collection that keeps failing: others keep flowing, its owed work and the marks are held", async () => {
     const env = makeEnv();
+    let clock = 0;
     const market = env.explorer.nftMarket;
     const holders = market.holderDistribution.bind(market);
+    let poisoned = true;
     market.holderDistribution = async (c) => {
-      if (c === OTHER) throw new Error("poison");
+      if (c === OTHER && poisoned) throw new Error("acquire timeout");
       return holders(c);
     };
     await market.insertSales([sale({ blockNumber: 10, ts: NOW - 100, contract: OTHER })]);
-    const job = makeJob(env, { coldBatch: 5 });
+    // No rotation: only the park path may reach OTHER here.
+    const job = makeJob(env, {}, { clock: () => clock });
 
     await job.tick(NOW); // attempt 1
     // A fresh trade elsewhere is served in the same tick the poison fails in.
     await market.insertSales([sale({ blockNumber: 20, ts: NOW + 30 })]);
     await job.tick(NOW + 60); // attempt 2
     expect((await hourWindow(env, NFT))!.computedTs).toBe(NOW + 60);
-    await job.tick(NOW + 120); // attempt 3: dropped (the rotation retries it later)
-    expect(job.pendingCount()).toBe(0);
+    await job.tick(NOW + 120); // attempt 3: parked, not dropped
+    expect(job.pendingCount()).toBe(1);
     // Name resolution kept running throughout ("" = checked, nothing found).
     expect((await market.getCollection(NFT))!.name).toBe("");
+    // The watermarks never moved past the owed work.
+    expect(await env.explorer.meta.getNumber(META_NFT_STATS_BLOCK)).toBeUndefined();
+
+    poisoned = false;
+    clock = 29 * 60_000;
+    await job.tick(NOW + 180); // still inside the back-off
+    expect(await hourWindow(env, OTHER)).toBeUndefined();
+    clock = 31 * 60_000;
+    await job.tick(NOW + 240); // released, retried, settled
+    expect(await hourWindow(env, OTHER)).toBeDefined();
+    expect(job.pendingCount()).toBe(0);
+    expect(await env.explorer.meta.getNumber(META_NFT_STATS_BLOCK)).toBe(20);
+  });
+
+  it("serves a slow claim inside a hot recompute only while deferrable work is allowed", async () => {
+    const env = makeEnv();
+    // Distress from the very first tick: the first-run seed (NFT) waits in slow.
+    let lag: number | null = 5_000;
+    const job = makeJob(
+      env,
+      {},
+      { lagGate: { probe: async () => lag, yieldAboveBlocks: 2_000, resumeAtBlocks: 500 } },
+    );
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 10, ts: NOW - 100 })]);
+    await job.tick(NOW);
+    expect(await hourWindow(env)).toBeUndefined();
+
+    // A live trade on the same collection: exact work runs, but the slow
+    // claim (the full seed recompute) stays behind the gate.
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 20, ts: NOW + 30 })]);
+    await job.tick(NOW + 60);
+    expect((await hourWindow(env))!.saleCount).toBe(2);
+    expect(job.pendingCount()).toBe(1);
+
+    lag = 100;
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 30, ts: NOW + 90 })]);
+    await job.tick(NOW + 120); // healthy: the hot recompute absorbs the slow claim
+    expect(job.pendingCount()).toBe(0);
+    expect((await hourWindow(env))!.saleCount).toBe(3);
   });
 
   it("rotates collections stalest first and writes the coverage counters", async () => {

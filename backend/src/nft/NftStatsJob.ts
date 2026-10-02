@@ -31,8 +31,19 @@ export const META_NFT_STATS_EDGE_TS = "nftStatsLastEdgeTs";
 
 /** A failed full catalog read is retried after this long, never every tick. */
 const CATALOG_RETRY_MS = 30 * 60_000;
-/** A collection that fails this many recomputes leaves the queue (the rotation retries it). */
+/** A failed boot (watermark read or first-run seed) is retried after this long. */
+const INIT_RETRY_MS = 5 * 60_000;
+/**
+ * A collection that fails this many recomputes in a row is PARKED — its owed
+ * work kept, retried after PARK_RETRY_MS, and the watermarks held while it
+ * waits — so a stretch of acquire timeouts cannot silently discard an owed
+ * window. Only after PARK_GIVE_UP_MS parked does it go (logged as an error)
+ * to the rotation, which bounds how long one poison collection can hold the
+ * watermarks back.
+ */
 const MAX_ATTEMPTS = 3;
+const PARK_RETRY_MS = 30 * 60_000;
+const PARK_GIVE_UP_MS = 24 * 3_600_000;
 /** This many failures in a row ends a drain: the store, not one collection, is unwell. */
 const MAX_CONSECUTIVE_FAILURES = 3;
 /** Watermark persistence cadence (a lagging mark only re-enqueues a superset). */
@@ -203,11 +214,18 @@ export class NftStatsJob implements ILifecycle {
   private readonly mintDeferred = new Set<string>();
   /** Failed recompute attempts per collection. */
   private readonly attempts = new Map<string, number>();
+  /** Collections that failed MAX_ATTEMPTS in a row: their owed work, waiting out a back-off. */
+  private readonly parked = new Map<string, { owed: Owed; hot: boolean; retryAt: number }>();
+  /** First failure of a still-failing collection (clock ms) — the park give-up clock. */
+  private readonly failingSince = new Map<string, number>();
   /** Last holder refresh per collection (clock ms) and what it cost (ms). */
   private readonly lastHolderMs = new Map<string, number>();
   private readonly holderCostMs = new Map<string, number>();
 
   private initialized = false;
+  /** The first-run seed was taken in this process (never re-read after a later boot step fails). */
+  private seeded = false;
+  private initRetryAt = Number.NEGATIVE_INFINITY;
   private lastSeenBlock = 0;
   private lastEdgeTs = 0;
   private lastPersistMs = Number.NEGATIVE_INFINITY;
@@ -216,6 +234,8 @@ export class NftStatsJob implements ILifecycle {
   private catalogPos = 0;
   /** Clock ms before which the full catalog is not attempted (failure back-off). */
   private catalogRetryAt = Number.NEGATIVE_INFINITY;
+  /** When the full tape list was last read in this process (so a coverage-only retry skips it). */
+  private catalogListedMs = Number.NEGATIVE_INFINITY;
   /** Sticky lag-gate state for the deferrable work. */
   private deferrableActive = true;
   private lastCarryLogMs = Number.NEGATIVE_INFINITY;
@@ -254,7 +274,7 @@ export class NftStatsJob implements ILifecycle {
 
   /** Collections currently owed work (ops/tests). */
   public pendingCount(): number {
-    return this.hot.size + this.slow.size + this.mintDeferred.size;
+    return this.hot.size + this.slow.size + this.mintDeferred.size + this.parked.size;
   }
 
   /**
@@ -269,29 +289,38 @@ export class NftStatsJob implements ILifecycle {
     if (this.ticking) return; // previous tick still draining — never overlap
     this.ticking = true;
     try {
-      if (!this.initialized) await this.init(now);
+      if (!this.initialized) {
+        if (this.clock() < this.initRetryAt) return;
+        try {
+          await this.init(now);
+        } catch (err) {
+          this.initRetryAt = this.clock() + INIT_RETRY_MS;
+          throw err;
+        }
+      }
+      this.releaseParked();
       await this.collectDirty(now);
-
       const deferrable = await this.deferrablePermitted();
-      if (deferrable) await this.maybeRefreshCatalog(now);
 
-      // The budget starts after the rare catalog read so it can never starve
-      // the exact work it shares a tick with.
       const started = this.clock();
       const overBudget = () => this.clock() - started >= this.config.tickBudgetMs;
-
+      // Exact work first — never behind the catalog's whole-tape reads.
       let healthy = await this.drain(this.hot, now, overBudget, deferrable);
+      if (deferrable) await this.maybeRefreshCatalog(now);
       if (healthy && deferrable) healthy = await this.drain(this.slow, now, overBudget, true);
       if (healthy && deferrable && this.hot.size === 0 && this.slow.size === 0) {
         await this.rotate(now, overBudget);
       }
 
-      if (this.hot.size === 0 && this.slow.size === 0) await this.maybePersistWatermarks();
+      if (this.hot.size === 0 && this.slow.size === 0 && this.parked.size === 0) {
+        await this.maybePersistWatermarks();
+      }
       if (this.hot.size + this.slow.size > 0 && this.clock() - this.lastCarryLogMs >= 10 * 60_000) {
         this.lastCarryLogMs = this.clock();
         this.logger.info("NFT stats work carried to the next tick", {
           hot: this.hot.size,
           slow: this.slow.size,
+          parked: this.parked.size,
           deferrable,
           budgetMs: this.config.tickBudgetMs,
         });
@@ -305,30 +334,56 @@ export class NftStatsJob implements ILifecycle {
   /**
    * Resume from the persisted watermarks, or — on a store this job has never
    * run against — seed every collection that traded inside the longest window
-   * into the SLOW queue (deferrable, behind live trades). The rotation's boot
-   * list is the registry alone (cheap); the full catalog adds tape-only
-   * contracts on its own persisted cadence.
+   * into the SLOW queue (deferrable, behind live trades). The seed is read at
+   * most once per process, and a failed boot backs off INIT_RETRY_MS. The
+   * rotation's boot list is the registry alone (cheap, and non-fatal: the
+   * full catalog fills it on its own persisted cadence).
    */
   private async init(now: number): Promise<void> {
     const market = this.repos.nftMarket;
-    const meta = this.repos.meta;
-    const block = await meta.getNumber(META_NFT_STATS_BLOCK);
-    const edge = await meta.getNumber(META_NFT_STATS_EDGE_TS);
-    if (block !== undefined && edge !== undefined) {
-      this.lastSeenBlock = block;
-      this.lastEdgeTs = edge;
-    } else {
-      const seed = await market.maxSaleBlock();
-      const longest = NFT_STATS_WINDOWS[NFT_STATS_WINDOWS.length - 1];
-      for (const c of await market.contractsWithTradesInTsRange(now - longest, now + 1)) {
-        this.slow.set(c, owedAll(false));
+    if (!this.seeded) {
+      const meta = this.repos.meta;
+      const block = await meta.getNumber(META_NFT_STATS_BLOCK);
+      const edge = await meta.getNumber(META_NFT_STATS_EDGE_TS);
+      if (block !== undefined && edge !== undefined) {
+        this.lastSeenBlock = block;
+        this.lastEdgeTs = edge;
+      } else {
+        const seed = await market.maxSaleBlock();
+        const longest = NFT_STATS_WINDOWS[NFT_STATS_WINDOWS.length - 1];
+        const traded = await market.contractsWithTradesInTsRange(now - longest, now + 1);
+        for (const c of traded) this.slow.set(c, owedAll(false));
+        this.lastSeenBlock = seed ?? 0;
+        this.lastEdgeTs = now;
       }
-      this.lastSeenBlock = seed ?? 0;
-      this.lastEdgeTs = now;
+      this.seeded = true;
     }
-    this.catalog = await market.collectionsByStaleness();
-    this.catalogPos = 0;
+    try {
+      this.catalog = await market.collectionsByStaleness();
+      this.catalogPos = 0;
+    } catch (err) {
+      this.logger.warn("NFT stats boot rotation list unavailable — waiting for the full catalog", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     this.initialized = true;
+  }
+
+  /** Parked collections whose back-off elapsed go back to their queue (or, after a day, to the rotation). */
+  private releaseParked(): void {
+    const clockNow = this.clock();
+    for (const [contract, p] of [...this.parked]) {
+      if (clockNow < p.retryAt) continue;
+      this.parked.delete(contract);
+      if (clockNow - (this.failingSince.get(contract) ?? clockNow) >= PARK_GIVE_UP_MS) {
+        this.failingSince.delete(contract);
+        this.logger.error("NFT stats gave up on a collection after a day of failures — left to the rotation", {
+          contract,
+        });
+        continue;
+      }
+      this.enqueue(p.hot ? this.hot : this.slow, contract, p.owed);
+    }
   }
 
   /** Enqueue exactly what moved since the last tick. */
@@ -392,9 +447,9 @@ export class NftStatsJob implements ILifecycle {
 
   /**
    * Drain one queue under the budget. A failed collection goes to the back
-   * with its attempt counted, and leaves after MAX_ATTEMPTS (the rotation
-   * retries it); MAX_CONSECUTIVE_FAILURES in a row ends the drain and returns
-   * false (the store looks unwell — stop for this tick, keep everything).
+   * with its attempt counted, and is PARKED after MAX_ATTEMPTS (owed work
+   * kept, watermarks held); MAX_CONSECUTIVE_FAILURES in a row ends the drain
+   * and returns false (the store looks unwell — stop for this tick).
    */
   private async drain(
     queue: Map<string, Owed>,
@@ -408,37 +463,57 @@ export class NftStatsJob implements ILifecycle {
       const owed = queue.get(contract);
       if (!owed) continue;
       queue.delete(contract);
-      // One recompute serves both queues' claims on the same collection.
-      if (queue === this.hot) {
+      // One recompute serves both queues' claims on the same collection — but
+      // only while deferrable work is allowed, or the slow claim would ride
+      // the ungated path.
+      if (queue === this.hot && deferrable) {
         const pending = this.slow.get(contract);
         if (pending) {
           mergeOwed(owed, pending);
           this.slow.delete(contract);
         }
       }
+      // A parked claim rides along too: one success settles all of it.
+      const parked = this.parked.get(contract);
+      let wasHot = queue === this.hot;
+      if (parked) {
+        mergeOwed(owed, parked.owed);
+        wasHot = wasHot || parked.hot;
+        this.parked.delete(contract);
+      }
       try {
         await this.recomputeOwed(contract, owed, now, deferrable);
-        this.attempts.delete(contract);
+        this.settle(contract);
         consecutive = 0;
       } catch (err) {
         consecutive += 1;
+        if (!this.failingSince.has(contract)) this.failingSince.set(contract, this.clock());
         const n = (this.attempts.get(contract) ?? 0) + 1;
-        const dropped = n >= MAX_ATTEMPTS;
-        if (dropped) this.attempts.delete(contract);
-        else {
+        const park = n >= MAX_ATTEMPTS;
+        if (park) {
+          this.attempts.delete(contract);
+          this.parked.set(contract, { owed, hot: wasHot, retryAt: this.clock() + PARK_RETRY_MS });
+        } else {
           this.attempts.set(contract, n);
           this.enqueue(queue, contract, owed);
         }
         this.logger.warn("NFT stats recompute failed", {
           contract,
           attempt: n,
-          dropped,
+          parked: park,
           error: err instanceof Error ? err.message : String(err),
         });
         if (consecutive >= MAX_CONSECUTIVE_FAILURES) return false;
       }
     }
     return true;
+  }
+
+  /** A collection recomputed successfully: clear its failure bookkeeping. */
+  private settle(contract: string): void {
+    this.attempts.delete(contract);
+    this.failingSince.delete(contract);
+    this.parked.delete(contract);
   }
 
   /** Full refreshes for up to coldBatch collections, stalest first. */
@@ -453,6 +528,8 @@ export class NftStatsJob implements ILifecycle {
         // Holders on the cost-aware throttle, not forced: a giant collection's
         // whole-table holder scan must not ride every lap.
         await this.recomputeOwed(contract, owedAll(false), now, true);
+        // A full refresh covers anything a parked claim owed.
+        this.settle(contract);
       } catch (err) {
         this.logger.warn("NFT stats rotation recompute failed", {
           contract,
@@ -477,8 +554,12 @@ export class NftStatsJob implements ILifecycle {
     this.catalogRetryAt = this.clock() + CATALOG_RETRY_MS;
     try {
       const market = this.repos.nftMarket;
-      this.catalog = await market.saleContractsByStaleness();
-      this.catalogPos = 0;
+      // A retry after a coverage-only failure skips the list it already has.
+      if (this.clock() - this.catalogListedMs >= this.config.catalogRefreshMs) {
+        this.catalog = await market.saleContractsByStaleness();
+        this.catalogPos = 0;
+        this.catalogListedMs = this.clock();
+      }
       const coverage = await market.globalSaleCoverage();
       await meta.setNumber(META_NFT_SALES_TOTAL, coverage.total);
       await meta.setNumber(META_NFT_SALES_ATTRIBUTED, coverage.attributed);
@@ -556,13 +637,11 @@ export class NftStatsJob implements ILifecycle {
       holders: carried?.holders ?? 0,
       top10Share: carried?.top10Share ?? null,
     };
+    let holderCost: number | undefined;
     if (holdersDue) {
       const started = this.clock();
       holders = await market.holderDistribution(c);
-      const finished = this.clock();
-      this.lastHolderMs.set(c, finished);
-      this.holderCostMs.set(c, finished - started);
-      this.mintDeferred.delete(c);
+      holderCost = this.clock() - started;
     }
 
     const listingFloor = windows.size > 0 ? await market.lowestListingNative(c) : null;
@@ -595,6 +674,16 @@ export class NftStatsJob implements ILifecycle {
         // The image job owns the cover; the upsert never writes this column.
         coverImage: null,
       });
+    }
+
+    // Throttle state only once the refreshed holders are stored: a failed
+    // write must not hold the old figure for a whole stretched interval. A
+    // fast (cache-warm) read only halves the remembered cost, so one lucky
+    // read cannot collapse a giant collection's stretch.
+    if (holderCost !== undefined) {
+      this.lastHolderMs.set(c, this.clock());
+      this.holderCostMs.set(c, Math.max(holderCost, (this.holderCostMs.get(c) ?? 0) / 2));
+      this.mintDeferred.delete(c);
     }
   }
 
