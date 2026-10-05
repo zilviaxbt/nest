@@ -396,8 +396,14 @@ const LIST_BY_TOKEN_CACHE_TTL_MS = 5_000;
  * price router touches far more distinct tokens than that per 5s window (every
  * counterparty of every hub it meets), so the map wiped itself continuously
  * and the read ran ~1,300/s anyway (5.88 billion calls, 2026-09-03..10-05).
- * 32,768 LRU entries hold the hubs plus a 5s slice of the long tail; the
- * memory bound is ~128 Pair rows per hub entry, a handful per tail entry.
+ * 32,768 LRU entries hold the hubs plus a 5s slice of the long tail. Memory
+ * (measured 2026-10-05, Node 22, pointer compression off): ~800 B per cached
+ * Pair row including Map overhead, so ~52 MB when tail-dominated plus ~80 KB
+ * per full 128-row hub; expect 60-150 MB per process, held at the high-water
+ * mark because stale entries drop lazily. The cap bounds ENTRIES, not rows:
+ * the theoretical ceiling (every entry a full hub) is ~2.9 GB against the
+ * indexer's 4000M max_memory_restart, which would need ~4M pools queried
+ * inside one window — not a chain state this cache will meet.
  */
 const LIST_BY_TOKEN_CACHE_MAX = 32_768;
 
