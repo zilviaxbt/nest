@@ -27,7 +27,7 @@ export class PairCacheReporter implements ILifecycle {
   }
 
   public async start(): Promise<void> {
-    if (!this.pairs.listByTokenCacheStats) return;
+    if (this.timer || !this.pairs.listByTokenCacheStats) return;
     this.timer = setInterval(() => this.report(), this.intervalMs);
     this.timer.unref?.();
   }
