@@ -1488,3 +1488,59 @@ describe("PgPairRepository.listByToken cache under the router's fan-out (the 5.8
     expect(byToken().length).toBe(before + 1); // oldest: evicted, refetched
   });
 });
+
+describe("PgPairRepository.listByToken single-flight (concurrent misses share one query)", () => {
+  const BY_TOKEN_SQL = "token0=$1 OR token1=$1";
+  const T = "0xhub0000000000000000000000000000000000000";
+
+  function deferredRepos() {
+    const statements: Array<{ text: string; params: unknown[] }> = [];
+    let release!: (rows: unknown[]) => void;
+    let fail!: (err: Error) => void;
+    const exec: PgExecutor = {
+      query: async <R>(text: string, params?: readonly unknown[]) => {
+        statements.push({ text, params: [...(params ?? [])] });
+        const rows = await new Promise<unknown[]>((res, rej) => {
+          release = res;
+          fail = rej;
+        });
+        return { rows: rows as R[], rowCount: rows.length };
+      },
+    };
+    const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+    return { statements, repos, release: () => release([]), fail: (e: Error) => fail(e) };
+  }
+
+  it("three concurrent lookups of one token issue ONE query and all get the same rows", async () => {
+    const { statements, repos, release } = deferredRepos();
+    const a = repos.pairs.listByToken(T);
+    const b = repos.pairs.listByToken(T.toUpperCase().replace("0XHUB", "0xhub"));
+    const c = repos.pairs.listByToken(T);
+    await new Promise((r) => setImmediate(r)); // let all three reach the miss path
+    expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(1);
+    release();
+    const [ra, rb, rc] = await Promise.all([a, b, c]);
+    expect(ra).toBe(rb);
+    expect(rb).toBe(rc);
+    // The settled fetch is cached: a fourth read is a hit, not a query.
+    await repos.pairs.listByToken(T);
+    expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(1);
+    // Every concurrent lookup missed the cache (3), two joined the in-flight fetch, the fourth hit.
+    expect(repos.pairs.listByTokenCacheStats?.()).toMatchObject({ joined: 2, hits: 1, misses: 3 });
+  });
+
+  it("a failed fetch rejects every joiner and clears the in-flight slot so the next read retries", async () => {
+    const { statements, repos, fail } = deferredRepos();
+    const a = repos.pairs.listByToken(T);
+    const b = repos.pairs.listByToken(T);
+    await new Promise((r) => setImmediate(r));
+    fail(new Error("pool timeout"));
+    await expect(a).rejects.toThrow("pool timeout");
+    await expect(b).rejects.toThrow("pool timeout");
+    const again = repos.pairs.listByToken(T); // a fresh query, not a stale rejection
+    await new Promise((r) => setImmediate(r));
+    expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(2);
+    void again.catch(() => {}); // left pending by the fake; never awaited
+  });
+});
