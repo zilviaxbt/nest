@@ -17,8 +17,21 @@
  * victim even if it is only re-fetched once per TTL. Expiry is checked on
  * read; stale entries are dropped lazily.
  */
+/** Lifetime counters for the ops log; `evictions` counts cap evictions only, not TTL expiries. */
+export interface BoundedTtlCacheStats {
+  hits: number;
+  misses: number;
+  expired: number;
+  evictions: number;
+  size: number;
+}
+
 export class BoundedTtlCache<K, V> {
   private readonly map = new Map<K, { value: V; at: number }>();
+  private hits = 0;
+  private misses = 0;
+  private expired = 0;
+  private evictions = 0;
 
   constructor(
     private readonly maxEntries: number,
@@ -32,11 +45,17 @@ export class BoundedTtlCache<K, V> {
   /** The cached value when present and fresh; undefined otherwise. */
   get(key: K): V | undefined {
     const hit = this.map.get(key);
-    if (!hit) return undefined;
-    if (this.now() - hit.at >= this.ttlMs) {
-      this.map.delete(key);
+    if (!hit) {
+      this.misses++;
       return undefined;
     }
+    if (this.now() - hit.at >= this.ttlMs) {
+      this.map.delete(key);
+      this.expired++;
+      this.misses++;
+      return undefined;
+    }
+    this.hits++;
     // A hit is a use: move to the back of the eviction line (TTL unchanged).
     this.map.delete(key);
     this.map.set(key, hit);
@@ -51,6 +70,7 @@ export class BoundedTtlCache<K, V> {
       const oldest = this.map.keys().next();
       if (oldest.done) break;
       this.map.delete(oldest.value);
+      this.evictions++;
     }
   }
 
@@ -60,5 +80,18 @@ export class BoundedTtlCache<K, V> {
 
   get size(): number {
     return this.map.size;
+  }
+
+  /** Counters since construction (or since the last reset) plus the current size. */
+  stats(reset = false): BoundedTtlCacheStats {
+    const out = {
+      hits: this.hits,
+      misses: this.misses,
+      expired: this.expired,
+      evictions: this.evictions,
+      size: this.map.size,
+    };
+    if (reset) this.hits = this.misses = this.expired = this.evictions = 0;
+    return out;
   }
 }

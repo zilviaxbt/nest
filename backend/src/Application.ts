@@ -78,6 +78,7 @@ import {
   OpsNotifier,
   OpsNotifyConfigStore,
   PeakTracker,
+  PairCacheReporter,
   SqlConsole,
   bindOpsNotifyControl,
   buildOpsNotifyTransport,
@@ -1087,6 +1088,8 @@ export class Application {
       ? [
           this.systemProbe,
           this.peakTracker,
+          // Logs the pairs-by-token cache counters once a minute (silent on SQLite).
+          new PairCacheReporter(this.repositories.pairs, this.logger),
           ...this.featureIndexers,
           this.monitoringServer,
           this.metricsHistory,
