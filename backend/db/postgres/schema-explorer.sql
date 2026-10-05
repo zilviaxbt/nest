@@ -183,6 +183,23 @@ CREATE INDEX IF NOT EXISTS idx_nft_tr_token ON nft_transfers(contract, token_id)
 CREATE INDEX IF NOT EXISTS idx_nft_tr_to ON nft_transfers(to_addr);
 CREATE INDEX IF NOT EXISTS idx_nft_tr_from ON nft_transfers(from_addr);
 CREATE INDEX IF NOT EXISTS idx_nft_tr_contract_block ON nft_transfers(contract, block_number DESC);
+-- Block-range reads (the NFT sale normalizer's fallback matcher and the
+-- alerts NFT stream: WHERE block_number BETWEEN a AND b). Without this the
+-- only candidate was idx_nft_tr_contract_block with block_number as a
+-- NON-leading condition, i.e. a walk of the whole 1.6 GB index per call
+-- (2026-10-02: 2.3 s mean over 187k calls since 09-03, ~430k s of DB time,
+-- even for a 100-block tail range). BRIN, not btree: rows land in block order
+-- (block_number correlation 0.998), so ~1 MB of summaries narrows a range to
+-- a few heap pages, and maintenance is nearly free on an insert-heavy table.
+-- On a live store, BUILD BY HAND FIRST, outside the 00:30-05:45Z dump window:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nft_tr_block_brin
+--     ON nft_transfers USING brin (block_number);
+-- so this boot statement is a no-op (built on the box 2026-10-02, 4m18s).
+-- Built here instead, it would run inside the boot apply's ONE implicit
+-- transaction (PgDatabase sends the whole file as a single query), holding
+-- SHARE on nft_transfers AND on every table indexed earlier in this file for
+-- the whole 12 GB heap scan: the explorer's live writes would stall with it.
+CREATE INDEX IF NOT EXISTS idx_nft_tr_block_brin ON nft_transfers USING brin (block_number);
 
 -- Current owner per (contract, token_id), latest-wins by (block, log_index) —
 -- the upsert guard rejects stale writes. A burned token's owner is the burn
@@ -219,6 +236,10 @@ CREATE TABLE IF NOT EXISTS nft_1155_transfers (
 );
 CREATE INDEX IF NOT EXISTS idx_nft1155_tr_contract_block ON nft_1155_transfers(contract, block_number DESC);
 CREATE INDEX IF NOT EXISTS idx_nft1155_tr_token ON nft_1155_transfers(contract, token_id);
+-- Same block-range reads as nft_transfers (block_number correlation 0.945).
+-- Small table (363 MB), but build it by hand CONCURRENTLY alongside the one
+-- above all the same (built on the box 2026-10-02, 44s).
+CREATE INDEX IF NOT EXISTS idx_nft1155_tr_block_brin ON nft_1155_transfers USING brin (block_number);
 
 -- ERC-1155 balances are ADDITIVE (amount deltas from genuinely-new transfer
 -- legs only), NOT latest-wins like nft_tokens — replaying a delta would
