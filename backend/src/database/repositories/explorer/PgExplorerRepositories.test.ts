@@ -600,4 +600,18 @@ describe("PgContractCreationRepository.upsertMany with a repeated address (2026-
   it("keeps a row with no duplicate exactly as it was", () => {
     expect(mergeCreationsByAddress([first, other])).toEqual([first, other]);
   });
+
+  it("three rows fold like three sequential upserts: keep-previous and overwrite branches both exercised", async () => {
+    // A(null,0,null) → B("h",1,null) → C(null,0,"im"): bytecode_hash must KEEP "h"
+    // (C is null), is_proxy must take C's 0, implementation must take C's "im".
+    const a = { ...first };
+    const b = { ...first, creator: "0xb000000000000000000000000000000000000000", txHash: "0xtxb", blockNumber: first.blockNumber + 1, bytecodeHash: "0xh", isProxy: 1, implementation: null };
+    const c = { ...first, creator: "0xc000000000000000000000000000000000000000", txHash: "0xtxc", blockNumber: first.blockNumber + 2, bytecodeHash: null, isProxy: 0, implementation: "0xim" };
+    const env = makeEnv();
+    for (const row of [a, b, c]) await env.explorer.contractCreations.upsertMany([row]);
+    const sequential = await env.explorer.contractCreations.get(ADDR_C);
+    const [folded] = mergeCreationsByAddress([a, b, c]);
+    expect(folded).toEqual(sequential);
+    expect(folded).toMatchObject({ creator: first.creator, txHash: "0xtx1", bytecodeHash: "0xh", isProxy: 0, implementation: "0xim" });
+  });
 });
