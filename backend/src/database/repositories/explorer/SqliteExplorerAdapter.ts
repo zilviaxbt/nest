@@ -193,7 +193,13 @@ export function createSqliteExplorerAdapter(
         sync.nftMarket.tokenTransfersByTxHashes(hashes, token),
       knownContracts: async (addrs) => sync.nftMarket.knownContracts(addrs),
       contractsWithSalesSince: async (since) => sync.nftMarket.contractsWithSalesSince(since),
-      saleContracts: async () => sync.nftMarket.saleContracts(),
+      saleContractsByStaleness: async () => sync.nftMarket.saleContractsByStaleness(),
+      collectionsByStaleness: async () => sync.nftMarket.collectionsByStaleness(),
+      maxSaleBlock: async () => sync.nftMarket.maxSaleBlock(),
+      contractsWithSalesAboveBlock: async (block) =>
+        sync.nftMarket.contractsWithSalesAboveBlock(block),
+      contractsWithTradesInTsRange: async (fromTs, toTs) =>
+        sync.nftMarket.contractsWithTradesInTsRange(fromTs, toTs),
       saleAggregates: async (c, since) => sync.nftMarket.saleAggregates(c, since),
       salesByContractSince: async (c, since, limit) =>
         sync.nftMarket.salesByContractSince(c, since, limit),

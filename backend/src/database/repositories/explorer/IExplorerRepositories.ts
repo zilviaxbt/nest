@@ -390,12 +390,48 @@ export interface INftMarketRepository {
   knownContracts(addrs: string[]): Promise<Set<string>>;
   /** Distinct sale contracts with any nft_sales row since `since` (hot set). */
   contractsWithSalesSince(since: number): Promise<string[]>;
-  /** All distinct contracts ever seen in nft_sales. */
-  saleContracts(): Promise<string[]>;
+  /**
+   * Every distinct contract ever seen in nft_sales, STALEST FIRST: contracts
+   * with no nft_collections row lead, then ascending updated_ts. A full
+   * distinct scan of the tape — the stats job reads it on its hours-long
+   * catalog cadence for the cold rotation, never per tick.
+   */
+  saleContractsByStaleness(): Promise<string[]>;
+  /**
+   * Registry contracts only, oldest updated_ts first: the cheap boot list for
+   * the cold rotation (nft_collections is ~19k rows; no tape read).
+   */
+  collectionsByStaleness(): Promise<string[]>;
+  /** Highest block_number in nft_sales, or null on an empty tape. */
+  maxSaleBlock(): Promise<number | null>;
+  /**
+   * Contracts with an nft_sales row ABOVE `block` (block_number index range),
+   * split by what moved: `trade` contracts gained a 'sale'/'amm_swap' row
+   * (window stats changed), `mintOnly` contracts gained only mints (just the
+   * registry row and holders changed). `maxBlock` is the highest block seen.
+   * Keyed on block, not ts, so rows a lagging normalizer lands late (old ts,
+   * new block) are still caught.
+   */
+  contractsWithSalesAboveBlock(
+    block: number,
+  ): Promise<{ trade: string[]; mintOnly: string[]; maxBlock: number | null }>;
+  /**
+   * Distinct contracts with a TRADE row (kind <> 'mint') whose ts is in
+   * [fromTs, toTs): the window-edge crossings. Mints never enter a window
+   * figure, so their crossings change nothing.
+   */
+  contractsWithTradesInTsRange(fromTs: number, toTs: number): Promise<string[]>;
   saleAggregates(contract: string, since: number): Promise<NftSaleAggregates>;
-  /** kind='sale' rows since `since`, (block, log, fill) ASC, capped at `limit` (wash input). */
+  /**
+   * kind='sale' rows since `since`, oldest first, capped at `limit` (wash
+   * input). Ordered (ts, block, log, fill): identical to block order because
+   * block timestamps never decrease, and it lets (contract, ts) serve the scan.
+   */
   salesByContractSince(contract: string, since: number, limit: number): Promise<StoredNftSale[]>;
-  /** Tape: newest-first sales page, strictly before the cursor when given. */
+  /**
+   * Tape: newest-first sales page, strictly before the cursor when given.
+   * Ordered (ts, block, log, fill) DESC for the same index reason as above.
+   */
   salesByContract(contract: string, limit: number, cursor?: NftSaleCursor): Promise<StoredNftSale[]>;
   lifetimeSaleCount(contract: string): Promise<number>;
   /** Lowest active listing price in native, or null (floor_source='listing'). */
@@ -414,7 +450,7 @@ export interface INftMarketRepository {
   /**
    * Chain-wide sale coverage: kind='sale' rows total and how many carry a
    * NAMED venue. One aggregate scan — callers cache it (NftStatsJob writes it
-   * to meta on the full pass; nothing reads it per page view).
+   * to meta on its catalog refresh; nothing reads it per page view).
    */
   globalSaleCoverage(): Promise<{ total: number; attributed: number }>;
   /** First sane token image becomes the collection cover; never overwrites. */

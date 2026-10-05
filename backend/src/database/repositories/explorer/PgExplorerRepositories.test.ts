@@ -489,6 +489,50 @@ describe("conflict-key ordering (deadlock guard)", () => {
   });
 });
 
+describe("PgNftMarketRepository stats reads (2026-10-02 index paths)", () => {
+  const flat = (s: string) => s.replace(/\s+/g, " ");
+
+  it("orders every tape read by ts first, so (contract, ts) can serve it", async () => {
+    // Block-led ORDER BY let the planner walk idx_nft_sales_block across the
+    // whole 22M-row tape filtering on contract: 2.7s / 10.4s mean in prod.
+    const { statements, repos } = fakeRepos();
+    await repos.nftMarket.salesByContractSince(ADDR, 100, 50);
+    await repos.nftMarket.salesByContract(ADDR, 25);
+    await repos.nftMarket.salesByContract(ADDR, 25, { block: 900, logIndex: 3, fillIndex: 0 });
+    const [since, first, paged] = statements.map((s) => flat(s.text));
+    expect(since).toContain("ORDER BY ts ASC, block_number ASC, log_index ASC, fill_index ASC");
+    expect(first).toContain("ORDER BY ts DESC, block_number DESC, log_index DESC, fill_index DESC");
+    expect(paged).toContain("ORDER BY ts DESC, block_number DESC, log_index DESC, fill_index DESC");
+    // The cursor carries no ts: bounded by the first sale at or above its block.
+    expect(paged).toContain(
+      "ts <= COALESCE( (SELECT ts FROM nft_sales WHERE block_number >= $2 ORDER BY block_number ASC LIMIT 1),",
+    );
+    expect(paged).toContain("(block_number, log_index, fill_index) < ($2, $3, $4)");
+    expect(statements[2].params).toEqual([ADDR, 900, 3, 0, 25]);
+  });
+
+  it("splits new rows into trade and mint-only collections by block", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([
+      { contract: ADDR, trade: true, b: "120" },
+      { contract: OTHER, trade: false, b: "131" },
+    ]);
+    expect(await repos.nftMarket.contractsWithSalesAboveBlock(100)).toEqual({
+      trade: [ADDR],
+      mintOnly: [OTHER],
+      maxBlock: 131,
+    });
+    expect(flat(statements[0].text)).toContain("WHERE block_number > $1 GROUP BY contract");
+    expect(statements[0].params).toEqual([100]);
+  });
+
+  it("finds window-edge crossings among trades only", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.nftMarket.contractsWithTradesInTsRange(10, 70);
+    expect(flat(statements[0].text)).toContain("WHERE ts >= $1 AND ts < $2 AND kind <> 'mint'");
+  });
+});
+
 describe("PgExplorerGapRepository.summary", () => {
   it("adds the owed span to the count and block total in the same aggregate", async () => {
     const { statements, results, repos } = fakeRepos();

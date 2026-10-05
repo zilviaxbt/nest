@@ -413,13 +413,33 @@ CREATE INDEX IF NOT EXISTS idx_nft_sales_token_ts ON nft_sales(contract, token_i
 CREATE INDEX IF NOT EXISTS idx_nft_sales_buyer_ts ON nft_sales(buyer, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_nft_sales_seller_ts ON nft_sales(seller, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_nft_sales_ts ON nft_sales(ts DESC);
+-- Trade rows only (kind 'sale' | 'amm_swap'). Every NftStatsJob read filters
+-- kind = 'sale' or 'amm_swap', which the planner proves implies this
+-- predicate. Mints are ~90% of the tape (2026-10-02: 8.0M mints vs 0.93M
+-- sales in 30 days), so through idx_nft_sales_contract_ts a mint-heavy
+-- collection's window read walked every mint row to find its few sales
+-- (Uniswap v4 Positions: 1.3M mints vs 5,182 sales in 30 days). On a live
+-- store, BUILD THIS BY HAND FIRST, outside the 00:30-05:45Z dump window:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nft_sales_trade_contract_ts
+--     ON nft_sales(contract, ts DESC) WHERE kind <> 'mint';
+-- so this boot statement is a no-op (built on the box 2026-10-02). Built
+-- here instead, it would run inside the boot apply's ONE implicit transaction
+-- (PgDatabase sends the whole file as a single query), holding SHARE on
+-- nft_sales AND on every table indexed earlier in this file for the whole
+-- build, while every role's boot waits behind it: the explorer's live writes
+-- would stall with it. No lock_timeout on the manual build either — a
+-- concurrent build waits out older transactions, and a timeout leaves an
+-- INVALID index to drop.
+CREATE INDEX IF NOT EXISTS idx_nft_sales_trade_contract_ts ON nft_sales(contract, ts DESC) WHERE kind <> 'mint';
 -- The alerts evaluator's NFT event stream scans small recent block windows
 -- every few seconds (2026-08-27) — without this it would walk the whole table.
 CREATE INDEX IF NOT EXISTS idx_nft_sales_block ON nft_sales(block_number);
 
 -- Rolled-up per-collection stats, one row per (contract, window_sec) with
--- window_sec in {3600, 86400, 604800, 2592000}. Recomputed by NftStatsJob
--- (60s cadence for collections with sales in the last hour, 10min otherwise).
+-- window_sec in {3600, 86400, 604800, 2592000}. Recomputed by NftStatsJob,
+-- event-driven: within a minute of a trade entering or leaving a window,
+-- holders and mint-only activity at most every 15 min, everything else on a
+-- stalest-first rotation (~38h for the whole catalog).
 -- sale_* figures count kind='sale' ONLY; amm_* count kind='amm_swap' — never
 -- blended. floor_source ALWAYS labels floor_native ('listing' | 'last_sale');
 -- both NULL together when there is no basis for a floor.

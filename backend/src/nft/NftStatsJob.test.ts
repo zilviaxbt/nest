@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import { makeEnv } from "../test/kit";
 import type { StoredNftSale, StoredNftTransfer } from "../types";
-import { detectWash, NftStatsJob, NFT_STATS_WINDOWS } from "./NftStatsJob";
+import {
+  detectWash,
+  META_NFT_COVERAGE_TS,
+  META_NFT_STATS_BLOCK,
+  META_NFT_SALES_TOTAL,
+  NftStatsJob,
+  NFT_STATS_WINDOWS,
+} from "./NftStatsJob";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
 const A = "0x1111111111111111111111111111111111111111";
@@ -49,13 +56,36 @@ function ownership(tokenId: string, owner: string, block: number): StoredNftTran
   };
 }
 
-function makeJob(env: ReturnType<typeof makeEnv>) {
+const CONFIG = {
+  enabled: true,
+  tickMs: 60_000,
+  catalogRefreshMs: 6 * 3_600_000,
+  metaBatch: 5,
+  washSaleCap: 1_000,
+  coldBatch: 0, // off unless a test is about the rotation
+  holderRefreshMs: 15 * 60_000,
+  tickBudgetMs: 40_000,
+};
+
+function makeJob(
+  env: ReturnType<typeof makeEnv>,
+  over: Partial<typeof CONFIG> = {},
+  options: ConstructorParameters<typeof NftStatsJob>[5] = {},
+) {
   return new NftStatsJob(
     env.explorer,
     env.repos.tokens,
     undefined, // no chain client — meta resolution stays fail-soft
-    { enabled: true, tickMs: 60_000, fullRecomputeMs: 0, metaBatch: 5, washSaleCap: 1_000 },
+    { ...CONFIG, ...over },
     env.logger,
+    options,
+  );
+}
+
+/** The 1h window row for NFT, or undefined before the first recompute. */
+async function hourWindow(env: ReturnType<typeof makeEnv>, contract = NFT) {
+  return (await env.explorer.nftMarket.statsForContract(contract)).find(
+    (w) => w.windowSec === 3_600,
   );
 }
 
@@ -161,6 +191,374 @@ describe("NftStatsJob", () => {
     expect(day.holders).toBe(2);
     // A holds 2 of 3 tracked tokens; top-10 covers everyone → share 1.
     expect(day.top10Share).toBe(1);
+  });
+});
+
+describe("NftStatsJob scheduling (event-driven, 2026-10-02)", () => {
+  const OTHER = "0x5555555555555555555555555555555555555555";
+  const THIRD = "0x6666666666666666666666666666666666666666";
+
+  async function window(env: ReturnType<typeof makeEnv>, windowSec: number, contract = NFT) {
+    return (await env.explorer.nftMarket.statsForContract(contract)).find(
+      (w) => w.windowSec === windowSec,
+    );
+  }
+
+  it("recomputes a trade that lands late (old ts, but above the block watermark)", async () => {
+    const env = makeEnv();
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 10, ts: NOW - 100 })]);
+    const job = makeJob(env);
+    await job.tick(NOW);
+    expect((await hourWindow(env))!.saleCount).toBe(1);
+
+    // A lagging normalizer lands block 20 after the tick: its ts is older
+    // than the tick's `now`, but block order and ts order still agree.
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 20, ts: NOW - 90 })]);
+    await job.tick(NOW + 60);
+    const hour = (await hourWindow(env))!;
+    expect(hour.saleCount).toBe(2);
+    expect(hour.computedTs).toBe(NOW + 60);
+  });
+
+  it("recomputes ONLY the crossed window when a trade leaves it, with no new rows", async () => {
+    const env = makeEnv();
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 10, ts: NOW - 3_500 })]);
+    const job = makeJob(env);
+    await job.tick(NOW);
+    expect((await hourWindow(env))!.saleCount).toBe(1);
+
+    // Still inside the hour at NOW+60 (since = NOW-3540): nothing to do.
+    await job.tick(NOW + 60);
+    expect((await hourWindow(env))!.computedTs).toBe(NOW);
+
+    // By NOW+200 (since = NOW-3400) the sale has left the hour.
+    await job.tick(NOW + 200);
+    const hour = (await hourWindow(env))!;
+    expect(hour.saleCount).toBe(0);
+    expect(hour.computedTs).toBe(NOW + 200);
+    const day = (await window(env, 86_400))!;
+    expect(day.saleCount).toBe(1); // still inside the day...
+    expect(day.computedTs).toBe(NOW); // ...and not recomputed at all
+  });
+
+  it("finds a window edge crossed while the process was down (persisted watermarks)", async () => {
+    const env = makeEnv();
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 10, ts: NOW - 3_500 })]);
+    await makeJob(env).tick(NOW); // seeds, drains, persists the watermarks
+
+    // "Restart" past the hour edge: a fresh job resumes from meta.
+    const restarted = makeJob(env);
+    await restarted.tick(NOW + 200);
+    expect((await hourWindow(env))!.saleCount).toBe(0);
+    // Resumed, not re-seeded: the day window was never touched.
+    expect((await window(env, 86_400))!.computedTs).toBe(NOW);
+  });
+
+  it("leaves collections whose figures did not move untouched", async () => {
+    const env = makeEnv();
+    await env.explorer.nftMarket.insertSales([
+      sale({ blockNumber: 10, ts: NOW - 100 }),
+      sale({ blockNumber: 11, ts: NOW - 100, contract: OTHER }),
+    ]);
+    const job = makeJob(env);
+    await job.tick(NOW);
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 20, ts: NOW + 30 })]);
+    await job.tick(NOW + 60);
+
+    expect((await hourWindow(env, NFT))!.computedTs).toBe(NOW + 60);
+    expect((await hourWindow(env, OTHER))!.computedTs).toBe(NOW);
+  });
+
+  it("carries holders between throttled refreshes instead of re-scanning tokens", async () => {
+    const env = makeEnv();
+    let clock = 0;
+    const market = env.explorer.nftMarket;
+    const holderDistribution = market.holderDistribution.bind(market);
+    let holderReads = 0;
+    market.holderDistribution = async (c) => {
+      holderReads += 1;
+      return holderDistribution(c);
+    };
+    await env.explorer.nft.upsertTransfers([ownership("1", A, 1), ownership("2", B, 2)]);
+    await market.insertSales([sale({ blockNumber: 10, ts: NOW - 100 })]);
+    const job = makeJob(env, {}, { clock: () => clock });
+    await job.tick(NOW);
+    expect(holderReads).toBe(1);
+
+    clock = 60_000;
+    await market.insertSales([sale({ blockNumber: 20, ts: NOW + 30 })]);
+    await job.tick(NOW + 60);
+    expect(holderReads).toBe(1); // throttled: carried from the stored rows
+    const hour = (await hourWindow(env))!;
+    expect(hour.saleCount).toBe(2);
+    expect(hour.holders).toBe(2);
+
+    clock = 15 * 60_000;
+    await market.insertSales([sale({ blockNumber: 30, ts: NOW + 900 })]);
+    await job.tick(NOW + 960);
+    expect(holderReads).toBe(2); // due again
+  });
+
+  it("stretches the holder throttle for a collection whose holder read is slow", async () => {
+    const env = makeEnv();
+    let clock = 0;
+    const market = env.explorer.nftMarket;
+    const holderDistribution = market.holderDistribution.bind(market);
+    let holderReads = 0;
+    market.holderDistribution = async (c) => {
+      holderReads += 1;
+      clock += 10_000; // a 10s holder scan → wait ≥ 10,000s (2.8h), not 15 min
+      return holderDistribution(c);
+    };
+    await market.insertSales([sale({ blockNumber: 10, ts: NOW - 100 })]);
+    const job = makeJob(env, {}, { clock: () => clock });
+    await job.tick(NOW);
+    expect(holderReads).toBe(1);
+
+    clock += 20 * 60_000; // past the 15-min floor, well inside the stretch
+    await market.insertSales([sale({ blockNumber: 20, ts: NOW + 30 })]);
+    await job.tick(NOW + 60);
+    expect(holderReads).toBe(1);
+    expect((await hourWindow(env))!.saleCount).toBe(2); // the figures still moved
+
+    clock += 3 * 3_600_000;
+    await market.insertSales([sale({ blockNumber: 30, ts: NOW + 90 })]);
+    await job.tick(NOW + 120);
+    expect(holderReads).toBe(2);
+  });
+
+  it("throttles mint-only activity to holderRefreshMs, and never drops it", async () => {
+    const env = makeEnv();
+    let clock = 0;
+    const job = makeJob(env, {}, { clock: () => clock });
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 10, ts: NOW - 100 })]);
+    await job.tick(NOW);
+    expect((await env.explorer.nftMarket.getCollection(NFT))!.lastActivityTs).toBe(NOW - 100);
+
+    await env.explorer.nftMarket.insertSales([
+      sale({ blockNumber: 20, ts: NOW + 30, kind: "mint", seller: ZERO }),
+    ]);
+    clock = 60_000;
+    await job.tick(NOW + 60);
+    expect((await env.explorer.nftMarket.getCollection(NFT))!.lastActivityTs).toBe(NOW - 100);
+    expect(job.pendingCount()).toBe(1); // deferred, not forgotten
+
+    clock = 15 * 60_000;
+    await job.tick(NOW + 900); // no new rows — the throttle alone releases it
+    expect((await env.explorer.nftMarket.getCollection(NFT))!.lastActivityTs).toBe(NOW + 30);
+    expect(job.pendingCount()).toBe(0);
+  });
+
+  it("carries work past the tick budget to the next tick instead of dropping it", async () => {
+    const env = makeEnv();
+    let clock = 0;
+    const market = env.explorer.nftMarket;
+    const upsert = market.upsertCollection.bind(market);
+    market.upsertCollection = async (row) => {
+      clock += 25_000; // each recompute "costs" 25s against a 40s budget
+      await upsert(row);
+    };
+    await market.insertSales([
+      sale({ blockNumber: 10, ts: NOW - 100 }),
+      sale({ blockNumber: 11, ts: NOW - 100, contract: OTHER }),
+      sale({ blockNumber: 12, ts: NOW - 100, contract: THIRD }),
+    ]);
+    const job = makeJob(env, {}, { clock: () => clock });
+
+    await job.tick(NOW);
+    expect(job.pendingCount()).toBe(1); // two fit, one carried
+    await job.tick(NOW + 60);
+    expect(job.pendingCount()).toBe(0);
+    for (const c of [NFT, OTHER, THIRD]) expect(await hourWindow(env, c)).toBeDefined();
+  });
+
+  it("retries a failed recompute without failing the tick", async () => {
+    const env = makeEnv();
+    const market = env.explorer.nftMarket;
+    const holders = market.holderDistribution.bind(market);
+    let failOnce = true;
+    market.holderDistribution = async (c) => {
+      if (c === OTHER && failOnce) {
+        failOnce = false;
+        throw new Error("store blip");
+      }
+      return holders(c);
+    };
+    await market.insertSales([
+      sale({ blockNumber: 10, ts: NOW - 100 }),
+      sale({ blockNumber: 11, ts: NOW - 100, contract: OTHER }),
+    ]);
+    const job = makeJob(env);
+
+    await job.tick(NOW); // resolves: the failure is logged and requeued
+    expect(await hourWindow(env, NFT)).toBeDefined();
+    expect(await hourWindow(env, OTHER)).toBeUndefined();
+    expect(job.pendingCount()).toBe(1);
+    await job.tick(NOW + 60);
+    expect(job.pendingCount()).toBe(0);
+    expect(await hourWindow(env, OTHER)).toBeDefined();
+  });
+
+  it("parks a collection that keeps failing: others keep flowing, its owed work and the marks are held", async () => {
+    const env = makeEnv();
+    let clock = 0;
+    const market = env.explorer.nftMarket;
+    const holders = market.holderDistribution.bind(market);
+    let poisoned = true;
+    market.holderDistribution = async (c) => {
+      if (c === OTHER && poisoned) throw new Error("acquire timeout");
+      return holders(c);
+    };
+    await market.insertSales([sale({ blockNumber: 10, ts: NOW - 100, contract: OTHER })]);
+    // No rotation: only the park path may reach OTHER here.
+    const job = makeJob(env, {}, { clock: () => clock });
+
+    await job.tick(NOW); // attempt 1
+    // A fresh trade elsewhere is served in the same tick the poison fails in.
+    await market.insertSales([sale({ blockNumber: 20, ts: NOW + 30 })]);
+    await job.tick(NOW + 60); // attempt 2
+    expect((await hourWindow(env, NFT))!.computedTs).toBe(NOW + 60);
+    await job.tick(NOW + 120); // attempt 3: parked, not dropped
+    expect(job.pendingCount()).toBe(1);
+    // Name resolution kept running throughout ("" = checked, nothing found).
+    expect((await market.getCollection(NFT))!.name).toBe("");
+    // The watermarks never moved past the owed work.
+    expect(await env.explorer.meta.getNumber(META_NFT_STATS_BLOCK)).toBeUndefined();
+
+    poisoned = false;
+    clock = 29 * 60_000;
+    await job.tick(NOW + 180); // still inside the back-off
+    expect(await hourWindow(env, OTHER)).toBeUndefined();
+    clock = 31 * 60_000;
+    await job.tick(NOW + 240); // released, retried, settled
+    expect(await hourWindow(env, OTHER)).toBeDefined();
+    expect(job.pendingCount()).toBe(0);
+    expect(await env.explorer.meta.getNumber(META_NFT_STATS_BLOCK)).toBe(20);
+  });
+
+  it("serves a slow claim inside a hot recompute only while deferrable work is allowed", async () => {
+    const env = makeEnv();
+    // Distress from the very first tick: the first-run seed (NFT) waits in slow.
+    let lag: number | null = 5_000;
+    const job = makeJob(
+      env,
+      {},
+      { lagGate: { probe: async () => lag, yieldAboveBlocks: 2_000, resumeAtBlocks: 500 } },
+    );
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 10, ts: NOW - 100 })]);
+    await job.tick(NOW);
+    expect(await hourWindow(env)).toBeUndefined();
+
+    // A live trade on the same collection: exact work runs, but the slow
+    // claim (the full seed recompute) stays behind the gate.
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 20, ts: NOW + 30 })]);
+    await job.tick(NOW + 60);
+    expect((await hourWindow(env))!.saleCount).toBe(2);
+    expect(job.pendingCount()).toBe(1);
+
+    lag = 100;
+    await env.explorer.nftMarket.insertSales([sale({ blockNumber: 30, ts: NOW + 90 })]);
+    await job.tick(NOW + 120); // healthy: the hot recompute absorbs the slow claim
+    expect(job.pendingCount()).toBe(0);
+    expect((await hourWindow(env))!.saleCount).toBe(3);
+  });
+
+  it("rotates collections stalest first and writes the coverage counters", async () => {
+    const env = makeEnv();
+    const old = NOW - 40 * 86_400; // outside every window: only the rotation reaches these
+    await env.explorer.nftMarket.insertSales([
+      sale({ blockNumber: 10, ts: old, contract: OTHER }),
+      sale({ blockNumber: 11, ts: old }),
+    ]);
+    const job = makeJob(env, { coldBatch: 1 });
+
+    await job.tick(NOW);
+    // No registry rows yet, so the contract tiebreak decides: NFT (0x44..) first.
+    expect(await env.explorer.nftMarket.getCollection(NFT)).toBeDefined();
+    expect(await env.explorer.nftMarket.getCollection(OTHER)).toBeUndefined();
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_TOTAL)).toBe(2);
+
+    await job.tick(NOW + 60);
+    expect(await env.explorer.nftMarket.getCollection(OTHER)).toBeDefined();
+  });
+
+  it("orders the boot rotation by registry updated_ts, oldest first", async () => {
+    const env = makeEnv();
+    const market = env.explorer.nftMarket;
+    const old = NOW - 40 * 86_400;
+    await market.insertSales([
+      sale({ blockNumber: 10, ts: old }),
+      sale({ blockNumber: 11, ts: old, contract: OTHER }),
+    ]);
+    const registry = (contract: string, updatedTs: number) => ({
+      contract, name: null, symbol: null, standard: null, holderCount: 0, lifetimeSales: 0,
+      firstSaleTs: null, lastActivityTs: null, updatedTs, coverImage: null,
+    });
+    await market.upsertCollection(registry(NFT, 500));
+    await market.upsertCollection(registry(OTHER, 100)); // staler
+    // A fresh coverage stamp: the full catalog is not due, so the boot list rules.
+    await env.explorer.meta.setNumber(META_NFT_COVERAGE_TS, NOW);
+    const job = makeJob(env, { coldBatch: 1 });
+
+    await job.tick(NOW);
+    expect((await market.getCollection(OTHER))!.updatedTs).toBe(NOW);
+    expect((await market.getCollection(NFT))!.updatedTs).toBe(500);
+  });
+
+  it("keeps exact work running in explorer distress and pauses the rest (sticky)", async () => {
+    const env = makeEnv();
+    let lag: number | null = 5_000;
+    const job = makeJob(
+      env,
+      { coldBatch: 5 },
+      { lagGate: { probe: async () => lag, yieldAboveBlocks: 2_000, resumeAtBlocks: 500 } },
+    );
+    await env.explorer.nftMarket.insertSales([
+      sale({ blockNumber: 10, ts: NOW - 40 * 86_400, contract: OTHER }), // cold
+      sale({ blockNumber: 11, ts: NOW - 100 }), // first-run seed (slow queue)
+    ]);
+
+    await job.tick(NOW);
+    expect(await hourWindow(env, NFT)).toBeUndefined(); // the seed is deferrable
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_TOTAL)).toBeUndefined();
+
+    await env.explorer.nftMarket.insertSales([
+      sale({ blockNumber: 20, ts: NOW + 30, contract: THIRD }),
+    ]);
+    lag = 1_000; // below the yield line but above resume: still paused
+    await job.tick(NOW + 60);
+    expect(await hourWindow(env, THIRD)).toBeDefined(); // a live trade is exact work
+    expect(await hourWindow(env, NFT)).toBeUndefined();
+    expect(await env.explorer.nftMarket.getCollection(OTHER)).toBeUndefined();
+
+    lag = 400;
+    await job.tick(NOW + 120);
+    expect(await hourWindow(env, NFT)).toBeDefined();
+    expect(await env.explorer.nftMarket.getCollection(OTHER)).toBeDefined();
+  });
+
+  it("pages the tape newest first across the cursor without skips or repeats", async () => {
+    const env = makeEnv();
+    // Same-second ties across blocks and fills: the ts-led order must still
+    // equal (block, log, fill) DESC exactly.
+    await env.explorer.nftMarket.insertSales([
+      sale({ blockNumber: 1, ts: NOW - 10, txHash: "0xa" }),
+      sale({ blockNumber: 2, ts: NOW - 10, txHash: "0xb" }),
+      sale({ blockNumber: 2, ts: NOW - 10, txHash: "0xc", logIndex: 1 }),
+      sale({ blockNumber: 2, ts: NOW - 10, txHash: "0xc", logIndex: 1, fillIndex: 1 }),
+      sale({ blockNumber: 3, ts: NOW - 5, txHash: "0xd" }),
+      sale({ blockNumber: 4, ts: NOW - 5, txHash: "0xe", contract: OTHER }),
+    ]);
+    const seen: string[] = [];
+    let cursor: { block: number; logIndex: number; fillIndex: number } | undefined;
+    for (let page = 0; page < 5; page++) {
+      const rows = await env.explorer.nftMarket.salesByContract(NFT, 2, cursor);
+      if (rows.length === 0) break;
+      for (const r of rows) seen.push(`${r.blockNumber}:${r.logIndex}:${r.fillIndex}`);
+      const last = rows[rows.length - 1];
+      cursor = { block: last.blockNumber, logIndex: last.logIndex, fillIndex: last.fillIndex };
+    }
+    expect(seen).toEqual(["3:0:0", "2:1:1", "2:1:0", "2:0:0", "1:0:0"]);
   });
 });
 
