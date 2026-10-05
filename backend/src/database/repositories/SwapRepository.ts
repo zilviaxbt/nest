@@ -51,6 +51,8 @@ export class SwapRepository {
   private readonly recentSinceStmt: Statement;
   private readonly recentByWalletStmt: Statement;
   private readonly byBlockRangeStmt: Statement;
+  private readonly priceTrailBeforeStmt: Statement;
+  private readonly priceTrailSpanStmt: Statement;
   private readonly candlesStmt: Statement;
   private readonly windowStmt: Statement;
   private readonly countStmt: Statement;
@@ -103,6 +105,17 @@ export class SwapRepository {
     // first so transition conditions see swaps in chain order (idx_swaps_block).
     this.byBlockRangeStmt = db.prepare(
       `SELECT * FROM swaps WHERE block BETWEEN ? AND ? ORDER BY block ASC, log_index ASC`,
+    );
+    // Same two legs as PgSwapRepository.priceTrail (idx_swaps_pair_ts).
+    this.priceTrailBeforeStmt = db.prepare(
+      `SELECT ts, price FROM swaps
+       WHERE pair = ? AND ts >= ? AND ts < ? AND price > 0 AND amount_native >= ?
+       ORDER BY ts DESC, block DESC, log_index DESC LIMIT ?`,
+    );
+    this.priceTrailSpanStmt = db.prepare(
+      `SELECT ts, price FROM swaps
+       WHERE pair = ? AND ts >= ? AND ts <= ? AND price > 0 AND amount_native >= ?
+       ORDER BY ts ASC, block ASC, log_index ASC LIMIT ?`,
     );
 
     // Integer bucket: bound @interval is REAL in SQLite, so (ts/@interval)*@interval
@@ -342,6 +355,30 @@ export class SwapRepository {
   /** Swaps in the inclusive [fromBlock, toBlock] window, chain order. */
   public listByBlockRange(fromBlock: number, toBlock: number): Swap[] {
     return (this.byBlockRangeStmt.all(fromBlock, toBlock) as SwapRow[]).map(toSwap);
+  }
+
+  /** See ISwapRepository.priceTrail (same SQL shape as the Postgres twin). */
+  public priceTrail(
+    pair: string,
+    span: { readonly lookbackFromTs: number; readonly fromTs: number; readonly toTs: number },
+    opts: { readonly minNative: number; readonly before: number; readonly limit: number },
+  ): Array<{ ts: number; price: number }> {
+    const p = pair.toLowerCase();
+    const before = this.priceTrailBeforeStmt.all(
+      p,
+      span.lookbackFromTs,
+      span.fromTs,
+      opts.minNative,
+      opts.before,
+    ) as Array<{ ts: number; price: number }>;
+    const inSpan = this.priceTrailSpanStmt.all(
+      p,
+      span.fromTs,
+      span.toTs,
+      opts.minNative,
+      opts.limit,
+    ) as Array<{ ts: number; price: number }>;
+    return [...before.reverse(), ...inSpan];
   }
 
   public candles(

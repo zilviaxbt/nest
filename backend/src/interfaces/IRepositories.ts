@@ -180,6 +180,20 @@ export interface ISwapRepository {
    */
   listByBlockRange(fromBlock: number, toBlock: number): Promise<Swap[]>;
   /**
+   * One pool's native-ratio execution prices (`swaps.price`) around a time
+   * span — the raw material of a historical native/USD rate
+   * (HistoricalNativeUsd). Returns the `before` latest rows with ts in
+   * [lookbackFromTs, fromTs), then at most `limit` rows with ts in
+   * [fromTs, toTs], ascending by (ts, block, log_index). Only rows with
+   * price > 0 and amount_native >= minNative qualify. Both legs are bounded
+   * ranges on idx_swaps_pair_ts.
+   */
+  priceTrail(
+    pair: string,
+    span: { readonly lookbackFromTs: number; readonly fromTs: number; readonly toTs: number },
+    opts: { readonly minNative: number; readonly before: number; readonly limit: number },
+  ): Promise<Array<{ ts: number; price: number }>>;
+  /**
    * OHLC candles for a pair at an interval (seconds), within [from,to],
    * derived from retained raw swaps. Strictly USD-denominated: swaps without a
    * USD valuation are excluded entirely (price AND volume) rather than
@@ -751,6 +765,24 @@ export interface ISwapArchiveRepository {
   byTraderOnPairs(trader: string, pairs: string[], limit: number): Promise<ArchivedSwap[]>;
   /** Full swap history for a pair, newest first, paginated by `beforeTs`. */
   byPair(pair: string, limit: number, beforeTs?: number): Promise<ArchivedSwap[]>;
+  /**
+   * `${block}-${log_index}` (the swaps id shape) of every archived swap with
+   * block in the inclusive [fromBlock, toBlock] — the V4SwapReconciler's
+   * "already rolled up" read. The archive, not `swaps`, is the dedupe source:
+   * it is never pruned, and SwapIndexer.flush archives every fresh v4 swap in
+   * the same transaction as its rollups (a v4 swap always has a trader), so a
+   * key here means "rolled up once" at any depth and under any retention
+   * history. Without `filter` it is one idx_swap_archive_block_logi range
+   * (index-only). With `filter` it is restricted to those pairs AND to
+   * [fromTs, toTs], so idx_swap_archive_pair_ts serves it as one bounded range
+   * per pair; the ts bounds must enclose the block window with slack (stored
+   * ts are interpolated, see LogPoller.buildTimestampResolver).
+   */
+  keysInBlockRange(
+    fromBlock: number,
+    toBlock: number,
+    filter?: { readonly pairs: readonly string[]; readonly fromTs: number; readonly toTs: number },
+  ): Promise<string[]>;
   count(): Promise<number>;
   /** Lowest archived block (for backfill watermark reporting), or null. */
   minBlock(): Promise<number | null>;
@@ -793,7 +825,12 @@ export interface IIngestGapRepository {
   record(gap: IngestGap): Promise<void>;
   /** All pending (non-parked) gaps, lowest range first. */
   list(): Promise<IngestGap[]>;
-  /** Every row, pending AND parked, lowest range first (read-only scans of the whole ledger). */
+  /**
+   * Every row, pending AND parked, lowest range first (read-only scans of the
+   * whole ledger). Parked rows are owed blocks too: V4InitializePrepass scans
+   * both, and V4SwapReconciler, which must leave every owed range to
+   * GapReplayer, excludes both.
+   */
   listAll(): Promise<IngestGapRow[]>;
   /**
    * Persist chunked replay progress by raising a gap's lower bound, so a

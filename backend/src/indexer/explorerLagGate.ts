@@ -64,7 +64,7 @@ export interface IExplorerLagGate {
 
 export class ExplorerLagGate implements IExplorerLagGate {
   /** Sticky suppression, mirroring dexLivePriority's flag (per-instance:
-   * Application wires exactly one instance into the one consumer). */
+   * Application wires one instance, shared by GapReplayer and V4SwapReconciler). */
   private suppressed = false;
   private cache?: { lag: number | null; at: number };
   /** Highest watermark seen and when it last advanced (frozen-valve state). */

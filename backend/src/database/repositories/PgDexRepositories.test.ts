@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -352,6 +355,81 @@ describe("PgPairRepository.listByQuote", () => {
     // SQLite twin imports this same constant as its default, so the backends
     // cannot drift; this floor pins the headroom against pair growth.
     expect(LIST_BY_QUOTE_LIMIT).toBeGreaterThanOrEqual(500_000);
+  });
+});
+
+describe("PgSwapArchiveRepository.keysInBlockRange", () => {
+  it("reads only (block, log_index) over one inclusive block window (idx_swap_archive_block_logi)", async () => {
+    const { statements, repos } = fakeReposWithRows([
+      { block: "5", log_index: 1 },
+      { block: "6", log_index: 0 },
+    ]);
+    expect(await repos.swapArchive.keysInBlockRange(5, 9)).toEqual(["5-1", "6-0"]);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("SELECT block, log_index FROM swap_archive WHERE block >= $1 AND block <= $2");
+    expect(statements[0].params).toEqual([5, 9]);
+  });
+
+  it("bounds the pair-filtered read by ts too, so idx_swap_archive_pair_ts serves it as a range", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.swapArchive.keysInBlockRange(5, 9, { pairs: ["0xAA"], fromTs: 100, toTs: 200 });
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain(
+      "pair = ANY($3::text[]) AND ts >= $4 AND ts <= $5 AND block >= $1 AND block <= $2",
+    );
+    expect(statements[0].params).toEqual([5, 9, ["0xaa"], 100, 200]);
+  });
+
+  it("skips the round trip for an empty pair filter", async () => {
+    const { statements, repos } = fakeRepos();
+    expect(await repos.swapArchive.keysInBlockRange(5, 9, { pairs: [], fromTs: 0, toTs: 1 })).toEqual([]);
+    expect(statements).toHaveLength(0);
+  });
+
+  it("the two indexes these reads ride on stay defined (Postgres boot DDL and the SQLite mirror)", () => {
+    // V4SwapReconciler issues one of these reads per sweep chunk, always on in
+    // the indexer role. docs/runbooks/dead-indexes-2026-09-30.md was written
+    // before that consumer and listed idx_swap_archive_pair_ts for DROP (step 1:
+    // delete its schema-dex.sql line) and idx_swap_archive_block_logi as
+    // droppable. Without pair_ts each pool-filtered refill chunk heap-scans its
+    // whole block span; without block_logi each sweep chunk seq-scans the
+    // archive (53 GB, 237M rows on the box). Keep both, or replace this read.
+    const ddl = readFileSync(join(__dirname, "..", "..", "..", "db", "postgres", "schema-dex.sql"), "utf8");
+    expect(ddl).toContain("CREATE INDEX IF NOT EXISTS idx_swap_archive_pair_ts ON swap_archive(pair, ts DESC);");
+    expect(ddl).toContain("CREATE INDEX IF NOT EXISTS idx_swap_archive_block_logi ON swap_archive(block, log_index);");
+
+    const sqlite = makeEnv().db.db;
+    const columns = (index: string) =>
+      (sqlite.prepare(`PRAGMA index_info('${index}')`).all() as Array<{ name: string }>).map((c) => c.name);
+    expect(columns("idx_swap_archive_pair_ts")).toEqual(["pair", "ts"]);
+    expect(columns("idx_swap_archive_block_logi")).toEqual(["block", "log_index"]);
+  });
+});
+
+describe("PgSwapRepository.priceTrail", () => {
+  it("reads two bounded pair+ts legs in one round trip and returns them ascending", async () => {
+    const { statements, repos } = fakeReposWithRows([
+      { ts: "95", price: "0.0005", leg: 0 },
+      { ts: "90", price: "0.0004", leg: 0 },
+      { ts: "100", price: "0.0006", leg: 1 },
+    ]);
+    const out = await repos.swaps.priceTrail(
+      "0xREF",
+      { lookbackFromTs: 50, fromTs: 100, toTs: 200 },
+      { minNative: 0.01, before: 5, limit: 1000 },
+    );
+    expect(out).toEqual([
+      { ts: 90, price: 0.0004 },
+      { ts: 95, price: 0.0005 },
+      { ts: 100, price: 0.0006 },
+    ]);
+    expect(statements).toHaveLength(1);
+    const sql = statements[0].text;
+    expect(sql).toContain("pair = $1 AND ts >= $2 AND ts < $3 AND price > 0 AND amount_native >= $5");
+    expect(sql).toContain("ORDER BY ts DESC, block DESC, log_index DESC LIMIT $6");
+    expect(sql).toContain("pair = $1 AND ts >= $3 AND ts <= $4 AND price > 0 AND amount_native >= $5");
+    expect(sql).toContain("ORDER BY ts ASC, block ASC, log_index ASC LIMIT $7");
+    expect(statements[0].params).toEqual(["0xref", 50, 100, 200, 0.01, 5, 1000]);
   });
 });
 

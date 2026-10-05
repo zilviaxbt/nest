@@ -36,6 +36,11 @@ const TASK_DEFS: Record<
     label: "v4 Initialize history",
     description: "One-time walk registering v4 pools created before enablement",
   },
+  "v4-swap-reconcile": {
+    category: "ingestion",
+    label: "v4 swap reconciliation",
+    description: "Refills v4 swaps dropped while their pool was not yet registered",
+  },
   candles: {
     category: "aggregates",
     label: "OHLC candles",

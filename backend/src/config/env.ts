@@ -461,6 +461,14 @@ export function loadConfig(): LoadConfigResult {
       v4PoolManagers: parseAddressList("DEX_V4_POOL_MANAGERS"),
       v4Disabled: parseBoolean("V4_INGEST_DISABLED", false),
       v4InitPrepassEnabled: parseBoolean("V4_INIT_PREPASS_ENABLED", true),
+      // Refills v4 swaps dropped while their pool was unregistered (see
+      // V4SwapReconciler). Inert unless v4 ingestion itself is on.
+      v4SwapReconcile: {
+        enabled: parseBoolean("V4_SWAP_RECONCILE_ENABLED", true),
+        chunkBlocks: Math.max(100, parseInteger("V4_SWAP_RECONCILE_CHUNK_BLOCKS", 2_000)),
+        intervalMs: Math.max(60_000, parseInteger("V4_SWAP_RECONCILE_INTERVAL_MS", 900_000)),
+        trailingBlocks: Math.max(0, parseInteger("V4_SWAP_RECONCILE_TRAILING_BLOCKS", 0)),
+      },
       wrappedNative,
       stablecoins: parseAddressList("STABLECOIN_ADDRESSES"),
       minLiquidityNative: Math.max(0, parseFloatEnv("MIN_LIQUIDITY_NATIVE", 0.001)),
