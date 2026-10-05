@@ -515,21 +515,49 @@ class PgPairRepository {
     );
     return rows.map(toPair);
   }
-  /** Hit/miss/eviction counters for the pairs-by-token cache (the ops log reads them each minute). */
-  listByTokenCacheStats(reset = false): BoundedTtlCacheStats {
-    return this.byTokenCache.stats(reset);
+  /**
+   * In-flight pairs-by-token fetches, so concurrent misses for one token share
+   * ONE query. WHY (2026-10-05, read off the cache's own counters after #68):
+   * 284,842 lookups in a minute, hit rate 26%, yet only 4,387 entries and zero
+   * evictions — the misses were not for unknown tokens, they were for tokens
+   * whose first fetch was still in flight. The router values ~44 swaps
+   * concurrently and fans every one of them out through the same hub tokens,
+   * so dozens of lookups for one hub arrive inside the few milliseconds its
+   * query takes, and each one missed and queried again.
+   */
+  private readonly byTokenInflight = new Map<string, Promise<Pair[]>>();
+  private byTokenJoined = 0;
+
+  /** Hit/miss/eviction counters for the pairs-by-token cache plus in-flight joins (the ops log reads them each minute). */
+  listByTokenCacheStats(reset = false): BoundedTtlCacheStats & { joined: number } {
+    const joined = this.byTokenJoined;
+    if (reset) this.byTokenJoined = 0;
+    return { ...this.byTokenCache.stats(reset), joined };
   }
   async listByToken(token: string): Promise<Pair[]> {
     const t = token.toLowerCase();
     const hit = this.byTokenCache.get(t);
     if (hit) return hit;
-    const { rows } = await this.exec.query<PairRow>(
-      `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT 128`,
-      [t],
-    );
-    const pairs = rows.map(toPair);
-    this.byTokenCache.set(t, pairs);
-    return pairs;
+    const inflight = this.byTokenInflight.get(t);
+    if (inflight) {
+      this.byTokenJoined++;
+      return inflight;
+    }
+    const fetch = (async () => {
+      try {
+        const { rows } = await this.exec.query<PairRow>(
+          `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT 128`,
+          [t],
+        );
+        const pairs = rows.map(toPair);
+        this.byTokenCache.set(t, pairs);
+        return pairs;
+      } finally {
+        this.byTokenInflight.delete(t);
+      }
+    })();
+    this.byTokenInflight.set(t, fetch);
+    return fetch;
   }
   async listByQuote(token: string, limit = LIST_BY_QUOTE_LIMIT): Promise<Pair[]> {
     const { rows } = await this.exec.query<PairRow>(

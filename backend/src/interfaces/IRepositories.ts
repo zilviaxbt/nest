@@ -106,7 +106,7 @@ export interface IPairRepository {
   /** All pairs that include the given token address (capped; for pricing). */
   listByToken(token: string): Promise<Pair[]>;
   /** Optional: pairs-by-token cache counters (PG only; absent on stores without the cache). */
-  listByTokenCacheStats?(reset?: boolean): { hits: number; misses: number; expired: number; evictions: number; size: number };
+  listByTokenCacheStats?(reset?: boolean): { hits: number; misses: number; expired: number; evictions: number; size: number; joined?: number };
   /** All pairs quoted in the given asset (uncapped; for screener listings). */
   listByQuote(token: string, limit?: number): Promise<Pair[]>;
   /**
