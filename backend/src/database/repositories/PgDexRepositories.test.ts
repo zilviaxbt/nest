@@ -1461,3 +1461,30 @@ describe("PgPairRepository.listByToken TTL cache (the 1.14B-call storm)", () => 
     expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(2);
   });
 });
+
+describe("PgPairRepository.listByToken cache under the router's fan-out (the 5.88B-call storm)", () => {
+  const BY_TOKEN_SQL = "token0=$1 OR token1=$1";
+  const hub = "0xhub0000000000000000000000000000000000000";
+
+  it("keeps a hot hub resident while more distinct tokens than the cap stream through", async () => {
+    // 2026-09-03..10-05: the two-hop price router touched >4,096 distinct
+    // tokens per TTL window, the old cache wiped itself whenever it filled,
+    // and the hub entries it existed to protect were refetched ~1,300x/s.
+    const { statements, repos } = fakeRepos();
+    const byToken = () => statements.filter((s) => s.text.includes(BY_TOKEN_SQL));
+    const TAIL = 40_000; // above the 32,768-entry cap
+    for (let i = 0; i < TAIL; i++) {
+      if (i % 500 === 0) await repos.pairs.listByToken(hub);
+      await repos.pairs.listByToken(`0xtail${i.toString(16).padStart(36, "0")}`);
+    }
+    const hubReads = byToken().filter((s) => s.params[0] === hub);
+    expect(hubReads).toHaveLength(1); // every later hub read was a cache hit
+
+    // The cap is still enforced: the oldest tail entry is gone, the newest is not.
+    const before = byToken().length;
+    await repos.pairs.listByToken(`0xtail${(TAIL - 1).toString(16).padStart(36, "0")}`);
+    expect(byToken().length).toBe(before); // newest: hit
+    await repos.pairs.listByToken(`0xtail${(0).toString(16).padStart(36, "0")}`);
+    expect(byToken().length).toBe(before + 1); // oldest: evicted, refetched
+  });
+});

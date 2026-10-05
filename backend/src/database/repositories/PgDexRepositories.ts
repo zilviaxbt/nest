@@ -9,6 +9,7 @@ import {
 } from "./listingRebuildSql";
 import { AUTOMATED_REASON_SQL } from "../../services/automatedTrader";
 import { OUTCOME_MATURITY_SEC } from "../../services/deployerScore";
+import { BoundedTtlCache } from "../../utils/boundedTtlCache";
 import type {
   ArchivedSwap,
   ArchivedSwapKey,
@@ -390,17 +391,30 @@ class PgTokenRepository {
  * affected tokens' entries.
  */
 const LIST_BY_TOKEN_CACHE_TTL_MS = 5_000;
-const LIST_BY_TOKEN_CACHE_MAX = 4_096;
+/**
+ * Entry cap. 4,096 with clear-on-full was the 2026-09/10 failure: the two-hop
+ * price router touches far more distinct tokens than that per 5s window (every
+ * counterparty of every hub it meets), so the map wiped itself continuously
+ * and the read ran ~1,300/s anyway (5.88 billion calls, 2026-09-03..10-05).
+ * 32,768 LRU entries hold the hubs plus a 5s slice of the long tail; the
+ * memory bound is ~128 Pair rows per hub entry, a handful per tail entry.
+ */
+const LIST_BY_TOKEN_CACHE_MAX = 32_768;
 
 class PgPairRepository {
   /**
    * The pairs-by-token read was the #1 statement in the database — 1.14
    * BILLION calls, ~30 CPU-days, issued per priced event by the live tail
-   * (2026-08-31 audit). The same handful of hot tokens repeat within any
-   * 5s window, so a tiny TTL cache removes almost all of them. Entries are
-   * treated as immutable by every caller (mutations go through repo methods).
+   * (2026-08-31 audit). A TTL cache removes the repeats — PROVIDED it never
+   * drops the hot hubs: the first version wiped itself whenever it filled, and
+   * the router's fan-out filled it every few seconds (see BoundedTtlCache).
+   * Entries are treated as immutable by every caller (mutations go through
+   * repo methods).
    */
-  private readonly byTokenCache = new Map<string, { rows: Pair[]; at: number }>();
+  private readonly byTokenCache = new BoundedTtlCache<string, Pair[]>(
+    LIST_BY_TOKEN_CACHE_MAX,
+    LIST_BY_TOKEN_CACHE_TTL_MS,
+  );
 
   constructor(private readonly exec: PgExecutor) {}
 
@@ -498,14 +512,13 @@ class PgPairRepository {
   async listByToken(token: string): Promise<Pair[]> {
     const t = token.toLowerCase();
     const hit = this.byTokenCache.get(t);
-    if (hit && Date.now() - hit.at < LIST_BY_TOKEN_CACHE_TTL_MS) return hit.rows;
+    if (hit) return hit;
     const { rows } = await this.exec.query<PairRow>(
       `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT 128`,
       [t],
     );
     const pairs = rows.map(toPair);
-    if (this.byTokenCache.size >= LIST_BY_TOKEN_CACHE_MAX) this.byTokenCache.clear();
-    this.byTokenCache.set(t, { rows: pairs, at: Date.now() });
+    this.byTokenCache.set(t, pairs);
     return pairs;
   }
   async listByQuote(token: string, limit = LIST_BY_QUOTE_LIMIT): Promise<Pair[]> {
