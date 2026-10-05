@@ -27,49 +27,11 @@ export type NotifyFailureClass = "terminal" | "transient" | "rate-limited" | "re
 /** Hard cap on one HTTP round-trip; a hung platform can never hold a caller. */
 export const NOTIFY_HTTP_TIMEOUT_MS = 10_000;
 
-/** What replaces a secret in any string that may reach a log or a status page. */
-export const REDACTED = "[redacted]";
-
-/**
- * Replace every occurrence of each secret in `text`. Secrets shorter than 8
- * characters are ignored: replacing "abc" everywhere would mangle unrelated
- * words, and nothing that short is a credential we hold.
- */
-export function redactAll(text: string, secrets: readonly (string | undefined)[]): string {
-  let out = text;
-  for (const secret of secrets) {
-    if (!secret || secret.length < 8) continue;
-    out = out.split(secret).join(REDACTED);
-  }
-  return out;
-}
-
-/**
- * Scrub a destination URL out of `text`: the whole URL becomes
- * `<host>/[redacted]`; the bare path (where Discord and Telegram carry the
- * token) and every path/query segment of 8+ characters (a Slack path is
- * nothing but secrets) are redacted even when they appear without the origin.
- * `fetch` failure messages and stack traces are the usual leak path — undici's
- * own messages do not embed the URL today, but the contract here is "never",
- * not "usually".
- */
-export function redactUrlSecret(text: string, url: string): string {
-  let parsed: URL | undefined;
-  try {
-    parsed = new URL(url);
-  } catch {
-    // Not a URL fetch() would have accepted; treat the raw string as the secret.
-    return redactAll(text, [url]);
-  }
-  const host = parsed.host || "(unknown host)";
-  let out = text.split(url).join(`${host}/${REDACTED}`);
-  const pathAndQuery = `${parsed.pathname}${parsed.search}`;
-  const segments = pathAndQuery.split(/[/?&=]/).filter((s) => s.length >= 8);
-  // Longest first so a segment that contains another is replaced whole.
-  segments.sort((a, b) => b.length - a.length);
-  out = redactAll(out, [pathAndQuery, parsed.pathname, ...segments]);
-  return out;
-}
+// The destination URL is the credential here (Discord and Telegram carry the
+// token in the path; a Slack path is nothing but secrets). undici's fetch
+// failures do not embed the URL today, but the contract is "never", not
+// "usually", so every delivery detail passes through redactUrlSecret.
+export { REDACTED, redactAll, redactUrlSecret } from "../shared/redact";
 
 /**
  * Cut `text` to at most `cap` UTF-16 code units (the unit every platform cap

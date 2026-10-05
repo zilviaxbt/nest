@@ -514,6 +514,8 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_nft_tr_to ON nft_transfers(to_addr);
       CREATE INDEX IF NOT EXISTS idx_nft_tr_from ON nft_transfers(from_addr);
       CREATE INDEX IF NOT EXISTS idx_nft_tr_contract_block ON nft_transfers(contract, block_number DESC);
+      -- Block-range reads (PG uses BRIN; SQLite has none, so a plain btree).
+      CREATE INDEX IF NOT EXISTS idx_nft_tr_block ON nft_transfers(block_number);
 
       -- Current owner per (contract, token_id), latest-wins by (block, log_index)
       -- — same coalescing rule the DEX side uses; stale writes are rejected by the
@@ -551,6 +553,7 @@ export class Database {
       );
       CREATE INDEX IF NOT EXISTS idx_nft1155_tr_contract_block ON nft_1155_transfers(contract, block_number DESC);
       CREATE INDEX IF NOT EXISTS idx_nft1155_tr_token ON nft_1155_transfers(contract, token_id);
+      CREATE INDEX IF NOT EXISTS idx_nft1155_tr_block ON nft_1155_transfers(block_number);
 
       -- ERC-1155 balances are ADDITIVE (amount deltas from genuinely-new
       -- transfer legs only), NOT latest-wins like nft_tokens — replaying a
@@ -715,6 +718,7 @@ export class Database {
       CREATE INDEX IF NOT EXISTS idx_nft_sales_buyer_ts ON nft_sales(buyer, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_nft_sales_seller_ts ON nft_sales(seller, ts DESC);
       CREATE INDEX IF NOT EXISTS idx_nft_sales_ts ON nft_sales(ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_nft_sales_trade_contract_ts ON nft_sales(contract, ts DESC) WHERE kind <> 'mint';
 
       -- Windows: 3600 / 86400 / 604800 / 2592000. floor_source ALWAYS labels
       -- floor_native ('listing' | 'last_sale'); both NULL together.

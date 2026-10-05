@@ -26,20 +26,26 @@ const UNRESOLVED_MAX = 10_000;
  * This is the cheap marker the low-cadence re-resolver keys off to heal rows
  * persisted during the era when TRANSIENT fetch failures were cached as
  * permanent facts. NOTE: rows from that era where only decimals() failed (real
- * symbol, silently defaulted decimals:18) carry NO marker — if such rows are
- * ever suspected, back-healing them needs a one-off script that re-reads
- * decimals() for every token and compares; no schema change is warranted for
- * that today.
+ * symbol, silently defaulted decimals:18) carry NO marker; TokenMetadataSweep
+ * re-reads decimals() for every decimals-18 row when an operator enables it.
  */
 export function isFallbackTokenMetadata(token: Token): boolean {
-  const addr = token.address.toLowerCase();
-  const short = `${addr.slice(0, 6)}…${addr.slice(-4)}`;
-  return (
-    token.name === addr ||
-    token.symbol === addr.slice(0, 8) ||
-    token.name === short ||
-    token.symbol === short
-  );
+  return isFallbackSymbol(token.address, token.symbol) || isFallbackName(token.address, token.name);
+}
+
+function shortForm(address: string): string {
+  const addr = address.toLowerCase();
+  return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
+}
+
+/** `symbol` is one of the substitutes written for a token whose symbol() was not read. */
+export function isFallbackSymbol(address: string, symbol: string): boolean {
+  return symbol === address.toLowerCase().slice(0, 8) || symbol === shortForm(address);
+}
+
+/** `name` is one of the substitutes written for a token whose name() was not read. */
+export function isFallbackName(address: string, name: string): boolean {
+  return name === address.toLowerCase() || name === shortForm(address);
 }
 
 /**

@@ -9,14 +9,20 @@ import type {
 } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
 
+export const SUPPLY_BACKFILL_WINDOW = 100_000;
+
 /**
- * One-time backfill of ERC-20 `totalSupply` for tokens that were indexed before
+ * Boot-time backfill of ERC-20 `totalSupply` for tokens that were indexed before
  * supply was tracked (or whose supply read previously failed). Total supply is
  * required to compute market cap / FDV.
  *
  * Runs in the background on startup so it never delays boot. Concurrency is bound
- * by the shared RPC client's semaphore; new tokens get supply at discovery time,
- * so this only ever touches the historical backlog once.
+ * by the shared RPC client's semaphore.
+ *
+ * Reads only the newest {@link SUPPLY_BACKFILL_WINDOW} rows by first_seen_block,
+ * the block of the sighting event: a zero-supply row first resolved by gap
+ * replay or a backfill carries a historical block and is never re-read here.
+ * TokenMetadataSweep covers the whole table.
  */
 export class SupplyBackfiller implements ILifecycle {
   private readonly logger: ILogger;
@@ -43,7 +49,7 @@ export class SupplyBackfiller implements ILifecycle {
   }
 
   private async run(): Promise<void> {
-    const missing = (await this.tokens.list(100_000)).filter(
+    const missing = (await this.tokens.list(SUPPLY_BACKFILL_WINDOW)).filter(
       (t) => !t.totalSupply || t.totalSupply === "0",
     );
     if (missing.length === 0) {

@@ -183,6 +183,23 @@ CREATE INDEX IF NOT EXISTS idx_nft_tr_token ON nft_transfers(contract, token_id)
 CREATE INDEX IF NOT EXISTS idx_nft_tr_to ON nft_transfers(to_addr);
 CREATE INDEX IF NOT EXISTS idx_nft_tr_from ON nft_transfers(from_addr);
 CREATE INDEX IF NOT EXISTS idx_nft_tr_contract_block ON nft_transfers(contract, block_number DESC);
+-- Block-range reads (the NFT sale normalizer's fallback matcher and the
+-- alerts NFT stream: WHERE block_number BETWEEN a AND b). Without this the
+-- only candidate was idx_nft_tr_contract_block with block_number as a
+-- NON-leading condition, i.e. a walk of the whole 1.6 GB index per call
+-- (2026-10-02: 2.3 s mean over 187k calls since 09-03, ~430k s of DB time,
+-- even for a 100-block tail range). BRIN, not btree: rows land in block order
+-- (block_number correlation 0.998), so ~1 MB of summaries narrows a range to
+-- a few heap pages, and maintenance is nearly free on an insert-heavy table.
+-- On a live store, BUILD BY HAND FIRST, outside the 00:30-05:45Z dump window:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nft_tr_block_brin
+--     ON nft_transfers USING brin (block_number);
+-- so this boot statement is a no-op (built on the box 2026-10-02, 4m18s).
+-- Built here instead, it would run inside the boot apply's ONE implicit
+-- transaction (PgDatabase sends the whole file as a single query), holding
+-- SHARE on nft_transfers AND on every table indexed earlier in this file for
+-- the whole 12 GB heap scan: the explorer's live writes would stall with it.
+CREATE INDEX IF NOT EXISTS idx_nft_tr_block_brin ON nft_transfers USING brin (block_number);
 
 -- Current owner per (contract, token_id), latest-wins by (block, log_index) —
 -- the upsert guard rejects stale writes. A burned token's owner is the burn
@@ -219,6 +236,10 @@ CREATE TABLE IF NOT EXISTS nft_1155_transfers (
 );
 CREATE INDEX IF NOT EXISTS idx_nft1155_tr_contract_block ON nft_1155_transfers(contract, block_number DESC);
 CREATE INDEX IF NOT EXISTS idx_nft1155_tr_token ON nft_1155_transfers(contract, token_id);
+-- Same block-range reads as nft_transfers (block_number correlation 0.945).
+-- Small table (363 MB), but build it by hand CONCURRENTLY alongside the one
+-- above all the same (built on the box 2026-10-02, 44s).
+CREATE INDEX IF NOT EXISTS idx_nft1155_tr_block_brin ON nft_1155_transfers USING brin (block_number);
 
 -- ERC-1155 balances are ADDITIVE (amount deltas from genuinely-new transfer
 -- legs only), NOT latest-wins like nft_tokens — replaying a delta would
@@ -392,13 +413,33 @@ CREATE INDEX IF NOT EXISTS idx_nft_sales_token_ts ON nft_sales(contract, token_i
 CREATE INDEX IF NOT EXISTS idx_nft_sales_buyer_ts ON nft_sales(buyer, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_nft_sales_seller_ts ON nft_sales(seller, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_nft_sales_ts ON nft_sales(ts DESC);
+-- Trade rows only (kind 'sale' | 'amm_swap'). Every NftStatsJob read filters
+-- kind = 'sale' or 'amm_swap', which the planner proves implies this
+-- predicate. Mints are ~90% of the tape (2026-10-02: 8.0M mints vs 0.93M
+-- sales in 30 days), so through idx_nft_sales_contract_ts a mint-heavy
+-- collection's window read walked every mint row to find its few sales
+-- (Uniswap v4 Positions: 1.3M mints vs 5,182 sales in 30 days). On a live
+-- store, BUILD THIS BY HAND FIRST, outside the 00:30-05:45Z dump window:
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nft_sales_trade_contract_ts
+--     ON nft_sales(contract, ts DESC) WHERE kind <> 'mint';
+-- so this boot statement is a no-op (built on the box 2026-10-02). Built
+-- here instead, it would run inside the boot apply's ONE implicit transaction
+-- (PgDatabase sends the whole file as a single query), holding SHARE on
+-- nft_sales AND on every table indexed earlier in this file for the whole
+-- build, while every role's boot waits behind it: the explorer's live writes
+-- would stall with it. No lock_timeout on the manual build either — a
+-- concurrent build waits out older transactions, and a timeout leaves an
+-- INVALID index to drop.
+CREATE INDEX IF NOT EXISTS idx_nft_sales_trade_contract_ts ON nft_sales(contract, ts DESC) WHERE kind <> 'mint';
 -- The alerts evaluator's NFT event stream scans small recent block windows
 -- every few seconds (2026-08-27) — without this it would walk the whole table.
 CREATE INDEX IF NOT EXISTS idx_nft_sales_block ON nft_sales(block_number);
 
 -- Rolled-up per-collection stats, one row per (contract, window_sec) with
--- window_sec in {3600, 86400, 604800, 2592000}. Recomputed by NftStatsJob
--- (60s cadence for collections with sales in the last hour, 10min otherwise).
+-- window_sec in {3600, 86400, 604800, 2592000}. Recomputed by NftStatsJob,
+-- event-driven: within a minute of a trade entering or leaving a window,
+-- holders and mint-only activity at most every 15 min, everything else on a
+-- stalest-first rotation (~38h for the whole catalog).
 -- sale_* figures count kind='sale' ONLY; amm_* count kind='amm_swap' — never
 -- blended. floor_source ALWAYS labels floor_native ('listing' | 'last_sale');
 -- both NULL together when there is no basis for a floor.

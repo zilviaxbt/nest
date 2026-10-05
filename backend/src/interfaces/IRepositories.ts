@@ -30,8 +30,19 @@ export interface ITokenRepository {
   upsert(token: Token): Promise<void>;
   get(address: string): Promise<Token | undefined>;
   getMany(addresses: string[]): Promise<Map<string, Token>>;
-  /** All tokens (optionally limited). */
+  /**
+   * The newest `limit` tokens by first_seen_block, which is the block of the
+   * sighting event, not the time of resolution: a row first resolved by gap
+   * replay or a backfill carries a historical block and sits outside any
+   * bounded window of this read.
+   */
   list(limit?: number): Promise<Token[]>;
+  /**
+   * Up to `limit` tokens whose address sorts after `afterAddress`, in address
+   * order. A keyset walk over the primary key: it reaches every row, which no
+   * first_seen_block-ordered read with a limit does.
+   */
+  listAfter(afterAddress: string, limit: number): Promise<Token[]>;
   count(): Promise<number>;
   search(query: string, limit: number): Promise<Token[]>;
   /** Tokens whose on-chain logo has not been checked yet. */

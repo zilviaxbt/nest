@@ -29,6 +29,7 @@ export class TokenRepository {
   private readonly upsertStmt: Statement;
   private readonly getStmt: Statement;
   private readonly listStmt: Statement;
+  private readonly listAfterStmt: Statement;
   private readonly countStmt: Statement;
   private readonly searchStmt: Statement;
   private readonly listUncheckedLogosStmt: Statement;
@@ -52,6 +53,7 @@ export class TokenRepository {
     `);
     this.getStmt = db.prepare(`SELECT * FROM tokens WHERE address = ?`);
     this.listStmt = db.prepare(`SELECT * FROM tokens ORDER BY first_seen_block DESC LIMIT ?`);
+    this.listAfterStmt = db.prepare(`SELECT * FROM tokens WHERE address > ? ORDER BY address LIMIT ?`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM tokens`);
     this.searchStmt = db.prepare(`
       SELECT * FROM tokens
@@ -130,6 +132,10 @@ export class TokenRepository {
 
   public list(limit = 1000): Token[] {
     return (this.listStmt.all(limit) as TokenRow[]).map(toToken);
+  }
+
+  public listAfter(afterAddress: string, limit: number): Token[] {
+    return (this.listAfterStmt.all(afterAddress.toLowerCase(), limit) as TokenRow[]).map(toToken);
   }
 
   public count(): number {

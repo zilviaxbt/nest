@@ -99,8 +99,47 @@ The DEX aggregate is split at H: `drainableBlocks` (≤ H) and `blockedBlocks`
 (> H, approximate — the aggregate is cached 60 s). The drain rate is the slope
 of `pendingBlocks` over the last hour of fresh aggregates, else the replay
 meter; the gap-backlog task's ETA is this ledger ETA, not one extrapolated
-since the process booted. The explorer ledger can only be `clear`, `draining`
-or `unknown` until its healer reports state (PR-2).
+since the process booted.
+
+The explorer ledger follows the healer's own record (below) while it is
+fresh: `draining` (its counter moved in the last 5 min), `held` (its lag gate
+— pause above 500, resume at ≤ 150 — yields to the explorer live tail),
+`idle` (gate open, no chunk for 10 min), `clear`. Without a fresh record (an
+explorer build from before it, one silent for more than 90 s when read, or one
+written before the owed ranges appeared) it falls back to the ledger slope
+alone: `clear`, `draining` or `unknown`, and the sentence says which ("older
+explorer build" / "has not reported for 7m" / "has not picked these ranges up
+yet").
+
+Silence is not the record's age. The healer writes nothing while nothing is
+owed, and with nothing owed it looks again only once a minute, so at the onset
+of every run of owed ranges (each explorer fast-forward) its record can be
+hours old while the healer is healthy. A record naming no range therefore
+counts its silence from the later of its write and this process's first read
+of the current owed run; a record naming a range counts it from its write
+(the healer re-stamps every 60 s while it holds one). The idle clock likewise
+starts no earlier than that first read, and a heal seen before the ledger last
+read clear is not a heal of the current run.
+
+## Cross-role records (meta rows, no DDL)
+
+| key | store | writer | shape |
+|---|---|---|---|
+| `monitor:healer:explorer` | explorer meta | ExplorerGapHealer (explorer role, box B) | `{active, lastLag, range, healedBlocksTotal, updatedAt}` |
+| `listings:last_refresh` | dex_meta | TokenListingRefresher (indexer role, node VM) | `{lastRunAt, lastOutcome: ok \| skipped-no-rate \| refused-empty \| error, lastOkAt, rows, consecutiveSkips}` |
+
+Both are written through `ChangeGatedRecord` (`monitoring/metaRecords.ts`):
+only when the content changed, never more than once per 30 s (a failing store
+is retried at the same floor). The healer re-stamps an unchanged state every
+60 s while a range is owed, so the reader's 90 s stale line means "stopped
+reporting", not "nothing changed"; with nothing owed it writes nothing, which
+is why a run's onset counts silence from its first read (above). The
+refresher reads its record once at its first run, so a restart mid-streak keeps
+`consecutiveSkips` and `lastOkAt`. MetricsService reads each with one PK get
+behind the 60 s count cache; `chain.gaps.healer` and `chain.listings` carry
+them (null when absent). The token-listings task line is the refresher's own
+("Rebuild guard held (no ETH/USD reference) · 3× in a row — screener keeps
+129,393 rows from 22:15Z"), never a `-1` count.
 
 ## Sources — `chain.sources.roles[]`
 
@@ -135,6 +174,8 @@ digits collapsed); annotations and numbers come after the first ` — `.
 | warn (−10) | indexer | Gap replay idle | ledger `idle` |
 | warn (−10) | indexer | Gap replay starved | the replayer has sat inside one gate for more than 60 min |
 | warn (−5) | indexer | Explorer-lag gate stood down | the gate's frozen-watermark valve is open: deferrable DEX writers run ungated |
+| warn (−10) | explorer | Explorer gap healer not reporting | the healer has been silent (`chain.gaps.healer.silentMs`, above) for more than 5 min while explorer gaps are owed — "… — silent for 5m while 20,109 explorer blocks are owed" (no record at all = older build, never a warn; suppressed while the explorer pipeline is off) |
+| warn (−10) | indexer | Token listings rebuild skipped N× (outcome) | `consecutiveSkips` ≥ 10, or any skip once `lastOkAt` is older than 30 min — "screener frozen on rows from 22:15Z" |
 
 Every string that enters the snapshot passes `scrubText` against the
 configured RPC endpoints (an RPC error can quote its URL), and `/warroom.json`
@@ -149,14 +190,50 @@ scrubs again.
   explorer hint `Live tail <word>`; the live-tail waterline is never 100 %
   unless live, and a parked tail is drawn full in warn as "Parked above node
   head"; the relationship line adds the watermark's signed distance to the
-  node. The full "Chain & catch-up" panel is PR-2.
+  node, and while the explorer tail is not catching up or stalled its KPI
+  shows the signed distance to the node ("Vs node head") instead of the
+  clamp's 0. The throughput chart draws live and replay blocks/min as two
+  series (history rows from before those columns break the line rather than
+  draw a zero).
+- **Dashboard `#chain` panel** ("Chain & catch-up", after Fleet) — four state
+  cards (Node; Pipelines: DEX tail / Explorer tail; History owed: both ledgers
+  plus the replay gate line `lag/yield/resume`; Sources: one row per role),
+  each a pill, the server's sentence and a mono numbers line. Pill colours:
+  following / live / clear / primary good; re-executing, catching up, parked,
+  held, fallback, reset-by-restart warn; frozen, unreachable, stalled, idle
+  bad; waiting on node and draining cyan; unknown, off, blocked by node and
+  stale dim. Below them a block axis (positioned DIVs, no canvas): the domain
+  mirrors `timelineDomain` (oldest owed and every mark, 1% padding, 100,000
+  minimum span centred on the tip), an executed band up to H and a
+  still-to-execute band H → T labelled with the blocks owed above the node,
+  marks for tip / node / DEX / EXP / oldest owed (labels on the same side
+  that would come within 12px of each other at the axis's rendered width
+  merge into one, estimated at 6.6px a glyph, each mark keeping its own
+  leader and colour — so the node closing on the tip reads "node 76.60M ·
+  tip 76.90M", never two labels drawn over each other), and parked gap
+  ranges named beside the axis (the ledger
+  aggregate carries no bounds for them). A caught-up fleet is one full-width
+  executed bar captioned "all marks within N blocks of the tip". Then six KPI
+  cards (node executed head, consensus tip, node behind tip with ETA, both
+  watermarks, head age) and, only while one is active, the known-window
+  strip. A snapshot without `chain.node` shows "Chain state not in this
+  snapshot (older build)"; a malformed block is reported inside the panel and
+  never blanks the rest of the page.
 - **Warroom** — `chain` block in `/warroom.json` (whitelisted, scrubbed);
   the indexer and explorer cards say the pipeline word instead of "nominal"
   (live / waiting on node → ok, catching up → lag band, parked → warn,
   stalled → alert); the archive card says following / re-executing / frozen /
-  unreachable and carries `archiveSlots` ("executed H", "tip T · exec blk/s")
-  for the page to render in PR-2; `indexer-postgres` carries `mode: live |
-  replay` so replay writes stop looking like a flowing tail.
+  unreachable and shows a `node` row with the node word plus the two
+  `archiveSlots` lines ("executed H", "tip T · exec blk/s") while it is the
+  primary. `indexer-postgres` carries `mode: live | replay`; the page draws
+  replay lit but static with short dashes, so replay writes stop looking like
+  a flowing tail. While a tail is parked or waiting on the node, the indexer
+  "behind" and explorer "lag" slots read `vs node` with the signed distance
+  (e.g. `-4,893,516`) instead of the clamp's 0 (the state word when the
+  distance is unknown). The indexer and explorer panels open with a "Chain
+  state" section printing the node, pipeline, history-owed and source
+  sentences verbatim with their numbers; the archive panel prints the node and
+  every role's source.
 - **History** — ten nullable `metrics_history` columns (`node_exec_head`,
   `chain_tip`, `head_age_sec`, `dex_watermark`, `explorer_watermark`,
   `behind_tip`, `gap_pending_blocks`, `explorer_gap_blocks`,

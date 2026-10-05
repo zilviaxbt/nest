@@ -1,10 +1,32 @@
 import { LIST_BY_QUOTE_LIMIT } from "../database/repositories/PgDexRepositories";
-import type { IBackfillTracker, ILifecycle, ILogger, IRepositories, PairWindowStats } from "../interfaces";
+import type {
+  IBackfillTracker,
+  ILifecycle,
+  ILogger,
+  IMetaRepository,
+  IRepositories,
+  PairWindowStats,
+} from "../interfaces";
+import { fmtClock } from "../monitoring/chainState";
+import {
+  ChangeGatedRecord,
+  LISTINGS_LAST_REFRESH_KEY,
+  nextListingsRecord,
+  parseListingsRefreshRecord,
+  type ListingsOutcome,
+  type ListingsRefreshRecord,
+} from "../monitoring/metaRecords";
 import { STABLE_SYMBOLS, type PriceService } from "../pricing";
 import type { DexConfig, Pair } from "../types";
 import { legacyListingRows } from "./tokenListingLegacy";
 
 const DAY = 86400;
+
+/** One rebuild's outcome; `rows` is set only when the table was rebuilt. */
+export interface ListingRefreshResult {
+  outcome: Exclude<ListingsOutcome, "error">;
+  rows: number | null;
+}
 
 /**
  * Where the S6–S13 fold of {@link TokenListingService.refresh} runs.
@@ -53,8 +75,14 @@ export class TokenListingService {
     this.logger = logger;
   }
 
-  /** Full rebuild of token_listings from current DB state. */
+  /** Full rebuild of token_listings from current DB state: the row count, or -1 when a guard kept the old rows. */
   public async refresh(): Promise<number> {
+    const r = await this.refreshOutcome();
+    return r.outcome === "ok" ? (r.rows ?? 0) : -1;
+  }
+
+  /** {@link refresh} with the reason a guard held, for the refresher's record. */
+  public async refreshOutcome(): Promise<ListingRefreshResult> {
     const since = Math.floor(Date.now() / 1000) - DAY;
     // Prefer hourly rollups. Falling back to swaps.windowStats scans millions
     // of rows synchronously and freezes the Nest API / event loop.
@@ -77,10 +105,13 @@ export class TokenListingService {
       this.logger?.warn(
         "ETH/USD reference unavailable — skipping listings rebuild, keeping last-good rows",
       );
-      return -1;
+      return { outcome: "skipped-no-rate", rows: null };
     }
 
-    if (this.rebuildMode === "in-process") return this.refreshInProcess(ethUsd, stats);
+    if (this.rebuildMode === "in-process") {
+      const rows = await this.refreshInProcess(ethUsd, stats);
+      return rows < 0 ? { outcome: "refused-empty", rows: null } : { outcome: "ok", rows };
+    }
 
     // SQL path (2026-09-30): the whole fold runs server-side in one statement
     // (listingRebuildSql.ts) — every pair quoted in a listed asset, no cap, no
@@ -109,7 +140,7 @@ export class TokenListingService {
       this.logger?.warn(
         "Listings rebuild produced zero rows from a nonempty market — refusing to wipe token_listings",
       );
-      return -1;
+      return { outcome: "refused-empty", rows: null };
     }
     this.logger?.info("Rebuilt token listings", {
       rows: r.rows,
@@ -117,7 +148,7 @@ export class TokenListingService {
       deleted: r.deleted,
       durationMs: Date.now() - startedAt,
     });
-    return r.rows;
+    return { outcome: "ok", rows: r.rows };
   }
 
   /**
@@ -219,23 +250,59 @@ export function nextRefreshDelayMs(intervalMs: number, lastDurationMs: number): 
   return Math.max(intervalMs, lastDurationMs);
 }
 
+const LISTINGS_TASK = "token-listings";
+
+/**
+ * The token-listings task line for a rebuild that kept the old rows. Never a
+ * count: a guard-held rebuild returns -1, which once rendered as "-1 listings".
+ * Owner-ruling default copy.
+ */
+export function listingsHeldText(rec: ListingsRefreshRecord, error: string | null, nowMs: number): string {
+  const what =
+    rec.lastOutcome === "skipped-no-rate"
+      ? "Rebuild guard held (no ETH/USD reference)"
+      : rec.lastOutcome === "refused-empty"
+        ? "Rebuild refused (zero rows from a nonempty market)"
+        : `Rebuild failed${error ? `: ${error}` : ""}`;
+  const streak = rec.consecutiveSkips > 1 ? ` · ${rec.consecutiveSkips}× in a row` : "";
+  const kept =
+    rec.lastOkAt !== null
+      ? ` — screener keeps ${rec.rows !== null ? `${rec.rows.toLocaleString("en-US")} ` : ""}rows from ${fmtClock(rec.lastOkAt, nowMs)}`
+      : " — screener keeps its last-good rows";
+  return `${what}${streak}${kept}`;
+}
+
 /** Periodic refresh of token_listings so the screener stays current. */
 export class TokenListingRefresher implements ILifecycle {
   private readonly logger: ILogger;
   private timer: NodeJS.Timeout | undefined;
   private running: Promise<void> | null = null;
   private stopped = false;
+  /** The last rebuild's record; seeded once from dex_meta so a restart keeps the streak. */
+  private state: ListingsRefreshRecord | null = null;
+  private seeded = false;
+  private readonly record: ChangeGatedRecord<ListingsRefreshRecord> | null;
 
   constructor(
     private readonly service: TokenListingService,
     private readonly intervalMs: number,
     logger: ILogger,
     private readonly tracker?: IBackfillTracker,
+    /** dex_meta — where `listings:last_refresh` lives for the ops dashboard. */
+    private readonly meta?: IMetaRepository,
   ) {
     this.logger = logger.child("token-listings");
     // The service is constructed bare (no logger in its signature); wire our
     // scoped logger in so its pair-cap truncation warning reaches the log.
     service.attachLogger(this.logger);
+    this.record = meta
+      ? new ChangeGatedRecord<ListingsRefreshRecord>(meta, LISTINGS_LAST_REFRESH_KEY, {
+          onError: (err) =>
+            this.logger.debug("Could not persist the listings refresh record", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+        })
+      : null;
   }
 
   private initialized = false;
@@ -277,33 +344,76 @@ export class TokenListingRefresher implements ILifecycle {
     this.timer.unref?.();
   }
 
-  private async runOnce(): Promise<void> {
+  /** One rebuild: run it, update the task line, offer the record. Public for tests; the timer drives it. */
+  public async runOnce(): Promise<void> {
     // Mutex: overlapping rebuilds must not stack under load.
     if (this.running) return;
     this.running = (async () => {
-      try {
-        if (!this.initialized) {
-          this.tracker?.start("token-listings", null, "Building screener rows");
-        }
-        const count = await this.service.refresh();
-        if (!this.initialized) {
-          this.tracker?.complete("token-listings", `${count.toLocaleString()} listings`);
-          this.initialized = true;
-        }
-        this.logger.debug("Refreshed token listings", { count });
-      } catch (err) {
-        if (!this.initialized) {
-          this.tracker?.fail("token-listings", err instanceof Error ? err.message : String(err));
-        }
-        this.logger.error("Token listing refresh failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
+      if (!this.initialized) {
+        this.tracker?.start(LISTINGS_TASK, null, "Building screener rows");
+        this.initialized = true;
       }
+      if (!this.seeded) await this.seed();
+      let outcome: ListingsOutcome;
+      let rows: number | null = null;
+      let error: string | null = null;
+      try {
+        const r = await this.service.refreshOutcome();
+        outcome = r.outcome;
+        rows = r.rows;
+        this.logger.debug("Refreshed token listings", { outcome, rows });
+      } catch (err) {
+        outcome = "error";
+        error = err instanceof Error ? err.message : String(err);
+        this.logger.error("Token listing refresh failed", { error });
+      }
+      const now = Date.now();
+      const rec = nextListingsRecord(this.state, outcome, rows, now);
+      this.state = rec;
+      this.reportTask(rec, error, now);
+      if (this.record) await this.record.offer(rec, now);
     })();
     try {
       await this.running;
     } finally {
       this.running = null;
+    }
+  }
+
+  /** The last rebuild's record (null before the first run). */
+  public lastRecord(): ListingsRefreshRecord | null {
+    return this.state;
+  }
+
+  /**
+   * One PK read at the first run: a restart in the middle of a skip streak
+   * must not reset the streak or forget when the rows were last rebuilt.
+   */
+  private async seed(): Promise<void> {
+    this.seeded = true;
+    if (!this.meta) return;
+    try {
+      this.state = parseListingsRefreshRecord(await this.meta.get(LISTINGS_LAST_REFRESH_KEY));
+    } catch {
+      this.state = null;
+    }
+  }
+
+  private reportTask(rec: ListingsRefreshRecord, error: string | null, nowMs: number): void {
+    const t = this.tracker;
+    if (!t) return;
+    if (rec.lastOutcome === "ok") {
+      t.complete(LISTINGS_TASK, `${(rec.rows ?? 0).toLocaleString("en-US")} listings`);
+      return;
+    }
+    const detail = listingsHeldText(rec, error, nowMs);
+    // The screener still serves rows from an earlier rebuild: the task stays complete.
+    if (rec.lastOkAt !== null) {
+      t.update(LISTINGS_TASK, { status: "complete", progressPercent: 100, detail });
+    } else if (rec.lastOutcome === "error") {
+      t.fail(LISTINGS_TASK, detail);
+    } else {
+      t.update(LISTINGS_TASK, { status: "pending", progressPercent: null, detail });
     }
   }
 }

@@ -441,6 +441,83 @@ export const DASHBOARD_HTML = `<!doctype html>
     font: 700 10px var(--mono); letter-spacing: .14em; text-transform: uppercase;
     color: var(--dim); margin: 4px 0 -8px; padding-top: 8px;
   }
+  .ops-row { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
+  .ops-row-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .ops-row-head .name { font-weight: 600; font-size: 13px; }
+  .ops-field { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+  .ops-field .ops-lbl { color: var(--muted); font-size: 12px; min-width: 64px; }
+  .ops-input {
+    flex: 1; min-width: 160px; background: var(--bg2); border: 1px solid var(--border2); border-radius: 6px;
+    color: var(--text); padding: 6px 10px; font: 12px var(--mono);
+  }
+  .ops-input.sm { flex: 0 0 90px; min-width: 0; }
+  .ops-input:disabled { opacity: .5; cursor: not-allowed; }
+  .ops-check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; }
+  .ops-check input { accent-color: var(--accent); }
+  .ops-btn {
+    background: var(--accent); border: 1px solid var(--accent); border-radius: 6px; color: var(--text);
+    padding: 7px 12px; font: 600 13px var(--sans); cursor: pointer;
+  }
+  .ops-btn.ghost { background: transparent; border-color: var(--border2); color: var(--muted); font-weight: 500; }
+  .ops-btn.danger { background: transparent; border-color: var(--bad); color: var(--bad); }
+  .ops-btn:disabled { opacity: .5; cursor: not-allowed; }
+  .ops-actions {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    border-top: 1px solid var(--border); padding-top: 14px; margin-top: 14px;
+  }
+  .ops-dirty { color: var(--warn); font-size: 12px; }
+  .ops-hint { color: var(--dim); font-size: 12px; line-height: 1.5; margin-top: 8px; }
+  .ops-lock { color: var(--warn); font-size: 12px; line-height: 1.5; margin-top: 4px; }
+  .ops-err { color: var(--bad); font-size: 12px; margin-top: 6px; }
+  .ops-err:empty, .ops-msg:empty { display: none; }
+  .ops-msg { color: var(--muted); font-size: 12px; margin-top: 10px; word-break: break-word; }
+  .ops-msg.good { color: var(--good2); }
+  .ops-msg.bad { color: var(--bad); }
+  .pill.cyan { border-color: rgba(34,211,238,.3); color: var(--cyan); }
+  .pill.cyan .dot { background: var(--cyan); }
+  .pill.dim { color: var(--dim); }
+  .pill.dim .dot { background: var(--dim); }
+  .chain-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .chain-strip > .hint { grid-column: 1 / -1; color: var(--dim); font-size: 12px; }
+  .chain-card .state-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+  .chain-card .state-line .pill { flex-shrink: 0; }
+  .chain-card .sentence { flex: 1 1 180px; min-width: 0; font-size: 13px; color: var(--text); }
+  .chain-card .nums { margin-top: 6px; font: 500 11px/1.5 var(--mono); color: var(--dim); overflow-wrap: anywhere; }
+  .chain-card .gate { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .chain-row + .chain-row { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .chain-row .row-lbl {
+    margin-bottom: 6px; font: 600 10px var(--mono); color: var(--muted);
+    text-transform: uppercase; letter-spacing: .08em;
+  }
+  .timeline { position: relative; height: 64px; margin-top: 4px; }
+  .timeline .tl-bar {
+    position: absolute; left: 0; right: 0; top: 22px; height: 20px; overflow: hidden;
+    border-radius: 4px; background: var(--surface3); border: 1px solid var(--border);
+  }
+  .timeline .tl-band { position: absolute; top: 0; bottom: 0; }
+  .timeline .tl-band.good { background: var(--good); opacity: .35; }
+  .timeline .tl-band.warn { background: var(--warn); opacity: .3; }
+  .timeline .tl-band-lbl {
+    position: absolute; top: 22px; height: 20px; line-height: 20px; text-align: center;
+    font: 500 10px var(--mono); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .timeline .tl-mark { position: absolute; top: 18px; height: 28px; width: 2px; margin-left: -1px; }
+  .timeline .tl-lead { position: absolute; width: 1px; height: 6px; background: var(--border2); }
+  .timeline .tl-lead.above { top: 14px; }
+  .timeline .tl-lead.below { top: 44px; }
+  .timeline .tl-lbl {
+    position: absolute; font: 500 10px/14px var(--mono); white-space: nowrap; transform: translateX(-50%);
+    color: var(--dim);
+  }
+  .timeline .tl-lbl.above { top: 0; }
+  .timeline .tl-lbl.below { top: 50px; }
+  .timeline .tl-empty { padding-top: 22px; color: var(--dim); font-size: 12px; }
+  .tl-foot { margin-top: 6px; font: 500 11px var(--mono); color: var(--dim); }
+  .chain-windows { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+  .chain-window {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; padding: 10px 14px;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font-size: 12px; color: var(--muted);
+  }
 </style>
 </head>
 <body>
@@ -452,7 +529,12 @@ export const DASHBOARD_HTML = `<!doctype html>
     </div>
     <nav class="nav">
       <a href="#fleet" class="active"><span class="icon">◉</span> Fleet</a>
+      <!-- Owner-ruling default: the nav glyph (the design names only the label). -->
+      <a href="#chain"><span class="icon">▥</span> Chain &amp; catch-up</a>
       <a href="#rpcUsage"><span class="icon">◈</span> RPC budget</a>
+      <!-- Owner-ruling default (O1, 2026-09-30): group "Alerting", link "Ops pages". -->
+      <div class="nav-group">Alerting</div>
+      <a href="#opsNotify"><span class="icon">⚑</span> Ops pages</a>
       <div class="nav-group">Explorer</div>
       <a href="#explorer"><span class="icon">⛓</span> Explorer pipeline</a>
       <a href="#workers"><span class="icon">⚒</span> Explorer workers</a>
@@ -519,6 +601,21 @@ export const DASHBOARD_HTML = `<!doctype html>
         <div class="grid g5" style="margin-top:16px" id="kpiRow"></div>
       </section>
 
+      <section id="chain">
+        <div class="section-head">
+          <h2>Chain &amp; catch-up</h2>
+          <span class="hint" id="chainHint">node · pipelines · history owed · sources</span>
+        </div>
+        <div class="chain-strip" id="chainStrip"></div>
+        <div class="card wide" style="margin-top:16px" id="chainTimelineCard">
+          <div class="lbl">Block axis <span id="chainTimelineSpan" style="color:var(--dim);font-weight:400;text-transform:none;letter-spacing:0"></span></div>
+          <div class="timeline" id="chainTimeline"></div>
+          <div class="tl-foot" id="chainTimelineFoot"></div>
+        </div>
+        <div class="grid g3" style="margin-top:16px" id="chainKpis"></div>
+        <div class="chain-windows" id="chainWindows" style="display:none"></div>
+      </section>
+
       <section id="rpcUsage">
         <div class="section-head">
           <h2>RPC budget</h2>
@@ -541,6 +638,25 @@ export const DASHBOARD_HTML = `<!doctype html>
         </div>
       </section>
 
+      <!-- Owner-ruling default (O1, 2026-09-30): placement between RPC budget and
+           the Explorer group, cards "Status" and "Configure", hint copy. -->
+      <div class="section-group-head">Alerting</div>
+
+      <section id="opsNotify">
+        <div class="section-head">
+          <h2>Ops pages</h2>
+          <span class="hint" id="opsNotifyHint">Critical-only pages to Discord and Telegram</span>
+        </div>
+        <div class="grid g2">
+          <div class="card" id="opsNotifyStatus"><div class="lbl">Status</div><div class="swap-empty">Waiting for /controls.json…</div></div>
+          <div class="card" id="opsNotifyConfigure">
+            <div class="lbl">Configure</div>
+            <div id="opsNotifyFields"></div>
+            <div id="opsNotifyActions"></div>
+          </div>
+        </div>
+      </section>
+
       <div class="section-group-head">Explorer &amp; Nest Maps</div>
 
       <section id="explorer">
@@ -557,6 +673,8 @@ export const DASHBOARD_HTML = `<!doctype html>
           <span class="hint" id="workersHint">Receipt enrichment · relationships · address backfill</span>
         </div>
         <div id="receiptControl" class="receipt-control" style="display:none"></div>
+        <!-- Owner ruling O9: the explorer-prune switch sits beside the receipt switch. -->
+        <div id="pruneControl" class="receipt-control" style="display:none"></div>
         <div id="workersBody"></div>
       </section>
 
@@ -735,7 +853,7 @@ export const DASHBOARD_HTML = `<!doctype html>
 (function () {
   var MAX = 720;
   var hist = {
-    cpu: [], rss: [], rpc: [], api: [], swaps: [], blocks: [],
+    cpu: [], rss: [], rpc: [], api: [], swaps: [], liveBlocks: [], replayBlocks: [],
     loop: [], db: [],
     swapAttempts: [], swapFailures: [], swapRateLimited: [],
     uniswapRps: [], uniswapPeakRps: [],
@@ -755,6 +873,8 @@ export const DASHBOARD_HTML = `<!doctype html>
   function push(key, v) {
     var a = hist[key]; a.push(v); if (a.length > MAX) a.shift();
   }
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+  function numOrNull(v) { return isNum(v) ? v : null; }
   function fmtBytes(n) {
     if (n == null || !isFinite(n)) return "—";
     var u = ["B","KB","MB","GB","TB"], i = 0;
@@ -971,7 +1091,9 @@ export const DASHBOARD_HTML = `<!doctype html>
     var plotH = h - pad.t - pad.b;
 
     var all = [];
-    series.forEach(function (s) { all = all.concat(s.data); });
+    series.forEach(function (s) {
+      s.data.forEach(function (v) { if (isNum(v)) all.push(v); });
+    });
     if (all.length < 2) {
       ctx.fillStyle = "#4a5870";
       ctx.font = "12px Inter,sans-serif";
@@ -996,31 +1118,51 @@ export const DASHBOARD_HTML = `<!doctype html>
 
     series.forEach(function (s) {
       if (s.data.length < 2) return;
+      var last = s.data.length - 1;
       var grad = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
       grad.addColorStop(0, s.color + "44");
       grad.addColorStop(1, s.color + "00");
-      ctx.beginPath();
-      for (var i = 0; i < s.data.length; i++) {
-        var x = pad.l + (i / (s.data.length - 1)) * plotW;
-        var y = pad.t + plotH - ((s.data[i] - min) / (max - min)) * plotH;
-        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-      }
-      ctx.lineTo(pad.l + plotW, pad.t + plotH);
-      ctx.lineTo(pad.l, pad.t + plotH);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.beginPath();
-      for (var j = 0; j < s.data.length; j++) {
-        var x2 = pad.l + (j / (s.data.length - 1)) * plotW;
-        var y2 = pad.t + plotH - ((s.data[j] - min) / (max - min)) * plotH;
-        j === 0 ? ctx.moveTo(x2, y2) : ctx.lineTo(x2, y2);
-      }
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = 2;
-      ctx.lineJoin = "round";
-      ctx.stroke();
+      // A null sample (a history row older than its column) breaks the line;
+      // drawing it as 0 would invent a drop to zero.
+      finiteRuns(s.data).forEach(function (run) {
+        if (run.length < 2) return;
+        var k, x, y;
+        ctx.beginPath();
+        for (k = 0; k < run.length; k++) {
+          x = pad.l + (run[k] / last) * plotW;
+          y = pad.t + plotH - ((s.data[run[k]] - min) / (max - min)) * plotH;
+          k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        }
+        ctx.lineTo(pad.l + (run[run.length - 1] / last) * plotW, pad.t + plotH);
+        ctx.lineTo(pad.l + (run[0] / last) * plotW, pad.t + plotH);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.beginPath();
+        for (k = 0; k < run.length; k++) {
+          x = pad.l + (run[k] / last) * plotW;
+          y = pad.t + plotH - ((s.data[run[k]] - min) / (max - min)) * plotH;
+          k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+      });
     });
+  }
+
+  function finiteRuns(data) {
+    var runs = [], run = null;
+    for (var i = 0; i < data.length; i++) {
+      if (isNum(data[i])) {
+        if (!run) { run = []; runs.push(run); }
+        run.push(i);
+      } else {
+        run = null;
+      }
+    }
+    return runs;
   }
 
   function scoreRing(score, status) {
@@ -1081,6 +1223,371 @@ export const DASHBOARD_HTML = `<!doctype html>
       '<div class="sub">Robinhood Chain analytics indexer · chain ' + (ix.chainId || "?") +
       (m.market.nativeUsd ? " · ETH " + fmtUsd(m.market.nativeUsd) : "") + '</div>' +
       '<div class="pills">' + pills.join("") + '</div></div>';
+  }
+
+  // --- Chain & catch-up panel -------------------------------------------------
+  // Every state, sentence and number is the server's (chainState.ts); the page
+  // only lays them out. State to pill class follows the design's colour table:
+  // the server's "info" tone (waiting on node, draining) is cyan here.
+  var CHAIN_CLS = {
+    node: { 'following': 'good', 'catching-up': 'warn', 'frozen': 'bad', 'unreachable': 'bad' },
+    pipe: { 'live': 'good', 'waiting-on-node': 'cyan', 'catching-up': 'warn', 'parked-above-node': 'warn', 'stalled': 'bad' },
+    ledger: { 'clear': 'good', 'draining': 'cyan', 'held': 'warn', 'idle': 'bad' },
+    source: { 'primary': 'good', 'fallback': 'warn', 'reset-by-restart': 'warn' }
+  };
+  var LEDGER_WORDS = {
+    'clear': 'clear', 'draining': 'draining', 'held': 'held', 'blocked-by-node': 'blocked by node',
+    'idle': 'idle', 'unknown': 'unknown'
+  };
+  var SOURCE_WORDS = { 'primary': 'primary', 'fallback': 'FALLBACK', 'reset-by-restart': 'RESET BY RESTART', 'stale': 'stale' };
+  var GATE_WORDS = { 'pass': 'pass', 'hold': 'hold', 'stood-down': 'stood down' };
+  // Mirrors of chainState.ts thresholds; pageScripts.test.ts pins each to its source.
+  var TL_MIN_SPAN = 100000;
+  var CHAIN_STALE_SEC = 300;
+  var CHAIN_CATCHUP_BLOCKS = 1000;
+  // Axis labels are 10px mono: JetBrains Mono advances 6px a glyph, and the
+  // estimate runs high so a fallback face cannot make two labels touch.
+  var TL_CHAR_PX = 6.6;
+  var TL_LABEL_GAP_PX = 12;
+  // An axis not laid out yet (hidden section) is taken as phone-narrow, which can only over-merge.
+  var TL_FALLBACK_PX = 340;
+
+  function hasKey(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function chainCls(kind, state) {
+    var t = CHAIN_CLS[kind];
+    return t && typeof state === 'string' && hasKey(t, state) ? t[state] : 'dim';
+  }
+  function wordOf(table, state) {
+    if (typeof state !== 'string' || !state) return 'unknown';
+    return hasKey(table, state) ? table[state] : state;
+  }
+  function toneVar(cls) {
+    return cls === 'good' || cls === 'warn' || cls === 'bad' || cls === 'cyan' ? 'var(--' + cls + ')' : 'var(--dim)';
+  }
+  function fmtBlk(n) { return isNum(n) ? Math.round(n).toLocaleString('en-US') : '—'; }
+  function fmtSignedBlk(n) {
+    if (!isNum(n)) return '—';
+    var r = Math.round(n);
+    return r > 0 ? '+' + fmtBlk(r) : r < 0 ? '-' + fmtBlk(-r) : '0';
+  }
+  function fmtRate(n) { return n >= 1 ? String(Math.round(n)) : n.toFixed(1); }
+  function fmtUtcStamp(ms) {
+    if (!isNum(ms)) return '—';
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return '—';
+    return d.toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+  }
+  /** HH:MMZ within a day of nowMs, the full stamp otherwise (the server sentences do the same). */
+  function fmtUtcWhen(ms, nowMs) {
+    var s = fmtUtcStamp(ms);
+    return s !== '—' && Math.abs(nowMs - ms) < 86400000 ? s.slice(11) : s;
+  }
+  function pctCss(p) { return p.toFixed(2) + '%'; }
+
+  function chainLine(cls, word, sentence) {
+    return '<div class="state-line">' + pill(cls, esc(word)) +
+      '<span class="sentence">' + esc(sentence) + '</span></div>';
+  }
+  function chainNums(text) { return text ? '<div class="nums">' + esc(text) + '</div>' : ''; }
+  function chainRow(label, body) {
+    return '<div class="chain-row">' + (label ? '<div class="row-lbl">' + esc(label) + '</div>' : '') + body + '</div>';
+  }
+  function chainCard(label, body) {
+    return '<div class="card chain-card"><div class="lbl">' + esc(label) + '</div>' + body + '</div>';
+  }
+
+  function pipeNums(p) {
+    var parts = [];
+    if (isNum(p.watermark)) parts.push('wm ' + fmtBlk(p.watermark));
+    if (isNum(p.vsNode)) parts.push('vs node ' + fmtSignedBlk(p.vsNode));
+    if (isNum(p.vsTip)) parts.push('vs tip ' + fmtSignedBlk(p.vsTip));
+    if (isNum(p.committedBlocksPerMin)) parts.push(fmtRate(p.committedBlocksPerMin) + ' blk/min');
+    if (isNum(p.lastCommitAt) && p.lastCommitAt > 0) parts.push('last commit ' + fmtAgo(p.lastCommitAt));
+    return parts.join(' · ');
+  }
+  function pipeRow(label, p, missing) {
+    if (!p) return chainRow(label, chainLine('dim', 'n/a', missing));
+    return chainRow(label,
+      chainLine(chainCls('pipe', p.state), wordOf(PIPE_WORDS, p.state), p.sentence) + chainNums(pipeNums(p)));
+  }
+  function ledgerRow(label, g, missing) {
+    if (!g) return chainRow(label, chainLine('dim', 'n/a', missing));
+    return chainRow(label,
+      chainLine(chainCls('ledger', g.state), wordOf(LEDGER_WORDS, g.state), g.sentence) + chainNums(g.numbers));
+  }
+  function gateLine(replay) {
+    var g = replay && replay.gate;
+    // Owner-ruling default copy.
+    if (!g) return '<div class="nums gate">gate: the replayer does not report to this process</div>';
+    var dex = 'DEX live ' + wordOf(GATE_WORDS, g.dex) +
+      ' (lag ' + fmtBlk(g.dexLag) + '/' + fmtBlk(g.dexYield) + '/' + fmtBlk(g.dexResume) + ')';
+    var ex = g.explorer == null ? 'explorer gate not wired'
+      : 'explorer ' + wordOf(GATE_WORDS, g.explorer) +
+        ' (lag ' + fmtBlk(g.explorerLag) + '/' + fmtBlk(g.explorerYield) + '/' + fmtBlk(g.explorerResume) + ')';
+    return '<div class="nums gate">' + esc('gate: ' + dex + ' · ' + ex) + '</div>';
+  }
+  function sourceRows(src, nowMs) {
+    var roles = src && Array.isArray(src.roles) ? src.roles : [];
+    if (!roles.length) {
+      // Owner-ruling default copy.
+      return chainRow('', chainLine('dim', 'none', 'No breaker records: no fallback endpoint is configured, or no role has reported.'));
+    }
+    return roles.map(function (r) {
+      if (!r) return '';
+      var nums = [];
+      if (isNum(r.since)) nums.push('since ' + fmtUtcWhen(r.since, nowMs));
+      if (isNum(r.headLagBlocks)) nums.push('primary lagging ' + fmtBlk(r.headLagBlocks));
+      if (isNum(r.probedAt)) nums.push('probed ' + fmtAgo(r.probedAt));
+      return chainRow('',
+        chainLine(chainCls('source', r.state), wordOf(SOURCE_WORDS, r.state), r.text) + chainNums(nums.join(' · ')));
+    }).join('');
+  }
+
+  /** Client mirror of chainState.ts timelineDomain, plus whether the minimum span kicked in. */
+  function tlDomain(tip, marks) {
+    var vals = [];
+    if (tip !== null) vals.push(tip);
+    marks.forEach(function (k) { vals.push(k.block); });
+    if (!vals.length) return null;
+    var rawLo = Math.min.apply(null, vals);
+    var rawHi = Math.max.apply(null, vals);
+    var padBlocks = (rawHi - rawLo) * 0.01;
+    var lo = rawLo - padBlocks;
+    var hi = rawHi + padBlocks;
+    var compact = false;
+    if (hi - lo < TL_MIN_SPAN) {
+      var anchor = tip !== null ? tip : rawHi;
+      var half = Math.max(TL_MIN_SPAN / 2, anchor - rawLo, rawHi - anchor);
+      lo = anchor - half;
+      hi = anchor + half;
+      compact = true;
+    }
+    return { lo: Math.max(0, Math.floor(lo)), hi: Math.ceil(hi), compact: compact };
+  }
+  function tlPct(block, dom) {
+    return Math.max(0, Math.min(100, ((block - dom.lo) / (dom.hi - dom.lo)) * 100));
+  }
+  function tlBand(cls, from, to) {
+    return '<div class="tl-band ' + cls + '" style="left:' + pctCss(from) + ';width:' + pctCss(Math.max(0, to - from)) + '"></div>';
+  }
+  function tlMarkText(k) { return k.label + ' ' + fmtNum(k.block); }
+  /** A group's label as estimated on the axis: centred on its marks, kept inside the axis (px). */
+  function tlLabelBox(items, widthPx) {
+    var w = items.map(tlMarkText).join(' · ').length * TL_CHAR_PX;
+    var want = ((items[0].pct + items[items.length - 1].pct) / 200) * widthPx;
+    var centre = Math.max(w / 2, Math.min(widthPx - w / 2, want));
+    return { centre: centre, left: centre - w / 2, right: centre + w / 2 };
+  }
+  /**
+   * One label per run of marks whose labels would otherwise come within
+   * TL_LABEL_GAP_PX of each other, each mark keeping its own leader and
+   * colour. The test is in pixels because a label is 60-150px wide whatever
+   * the axis width: a share of the width cannot separate the tip and a node
+   * a few percent behind it on a desktop, nor most marks on a phone.
+   */
+  function tlLabels(marks, side, widthPx) {
+    var list = marks.filter(function (k) { return k.side === side; });
+    list.sort(function (a, b) { return a.pct - b.pct; });
+    var groups = [];
+    list.forEach(function (k) {
+      groups.push([k]);
+      // A merged label is wider, so it can reach the group before it in turn.
+      while (groups.length > 1) {
+        var a = groups[groups.length - 2];
+        var b = groups[groups.length - 1];
+        if (tlLabelBox(b, widthPx).left >= tlLabelBox(a, widthPx).right + TL_LABEL_GAP_PX) break;
+        groups.splice(groups.length - 2, 2, a.concat(b));
+      }
+    });
+    return groups.map(function (items) {
+      var leads = items.map(function (k) {
+        return '<div class="tl-lead ' + side + '" style="left:' + pctCss(k.pct) + '"></div>';
+      }).join('');
+      var text = items.map(function (k) {
+        return '<span style="color:' + k.color + '">' + esc(tlMarkText(k)) + '</span>';
+      }).join(' · ');
+      var at = (tlLabelBox(items, widthPx).centre / widthPx) * 100;
+      return leads + '<div class="tl-lbl ' + side + '" style="left:' + pctCss(at) + '">' + text + '</div>';
+    }).join('');
+  }
+
+  function renderChainTimeline(c) {
+    var box = $('chainTimeline');
+    var span = $('chainTimelineSpan');
+    var foot = $('chainTimelineFoot');
+    var n = c.node;
+    var pipes = c.pipelines || {};
+    var gd = c.gaps && c.gaps.dex ? c.gaps.dex : null;
+    var H = numOrNull(n.executedHead);
+    var T = numOrNull(n.consensusTip);
+    var owed = gd && isNum(gd.pendingBlocks) && gd.pendingBlocks > 0 ? numOrNull(gd.oldestPendingFrom) : null;
+    var marks = [];
+    function mark(label, block, color, side) {
+      if (isNum(block)) marks.push({ label: label, block: block, color: color, side: side, pct: 0 });
+    }
+    mark('tip', T, 'var(--accent)', 'above');
+    mark('node', H, toneVar(chainCls('node', n.state)), 'above');
+    if (pipes.dex) mark('DEX', pipes.dex.watermark, toneVar(chainCls('pipe', pipes.dex.state)), 'below');
+    if (pipes.explorer) mark('EXP', pipes.explorer.watermark, toneVar(chainCls('pipe', pipes.explorer.state)), 'below');
+    mark('oldest owed', owed, 'var(--dim)', 'below');
+
+    var notes = [];
+    if (gd && isNum(gd.parkedRanges) && gd.parkedRanges > 0) {
+      // Owner-ruling default copy: the ledger aggregate carries no bounds for
+      // parked ranges, so they are named beside the axis rather than drawn on it.
+      notes.push('◂ ' + fmtBlk(gd.parkedRanges) + ' parked · ' + fmtNum(gd.parkedBlocks) + ' blocks (off scale)');
+    }
+    var dom = tlDomain(T, marks);
+    if (!dom) {
+      box.innerHTML = '<div class="tl-empty">No block references in this snapshot.</div>';
+      span.textContent = '';
+      foot.textContent = notes.join(' · ');
+      return;
+    }
+    marks.forEach(function (k) { k.pct = tlPct(k.block, dom); });
+    var nodePct = H !== null ? tlPct(H, dom) : null;
+    var tipPct = T !== null ? tlPct(T, dom) : null;
+    var caughtUp = dom.compact && T !== null && n.state === 'following';
+    var bands = '';
+    var bandLbl = '';
+    if (caughtUp) {
+      bands = tlBand('good', 0, 100);
+    } else {
+      if (nodePct !== null) bands += tlBand('good', 0, nodePct);
+      if (nodePct !== null && tipPct !== null && tipPct > nodePct) {
+        bands += tlBand('warn', nodePct, tipPct);
+        if (gd && isNum(gd.blockedBlocks) && gd.blockedBlocks > 0) {
+          var owedAbove = fmtNum(gd.blockedBlocks) + ' owed above node';
+          if (tipPct - nodePct >= 18) {
+            bandLbl = '<div class="tl-band-lbl" style="left:' + pctCss(nodePct) + ';width:' + pctCss(tipPct - nodePct) + '">' +
+              esc(owedAbove) + '</div>';
+          } else {
+            notes.push(owedAbove);
+          }
+        }
+      }
+    }
+    // Owner-ruling default copy.
+    if (T === null) notes.push('tip unknown in this snapshot');
+
+    var html = '<div class="tl-bar">' + bands + '</div>' + bandLbl;
+    marks.forEach(function (k) {
+      html += '<div class="tl-mark" style="left:' + pctCss(k.pct) + ';background:' + k.color + '"></div>';
+    });
+    var widthPx = isNum(box.clientWidth) && box.clientWidth > 0 ? box.clientWidth : TL_FALLBACK_PX;
+    box.innerHTML = html + tlLabels(marks, 'above', widthPx) + tlLabels(marks, 'below', widthPx);
+
+    var header;
+    if (caughtUp) {
+      var spread = 0;
+      marks.forEach(function (k) { spread = Math.max(spread, Math.abs(k.block - T)); });
+      header = 'all marks within ' + fmtBlk(spread) + ' blocks of the tip';
+    } else if (owed !== null && T !== null && T > owed) {
+      header = 'oldest owed ' + fmtNum(owed) + ' → tip ' + fmtNum(T) + ' · ' + fmtNum(T - owed) + ' blocks' +
+        (H !== null ? ' · node at ' + Math.round(Math.max(0, Math.min(1, (H - owed) / (T - owed))) * 100) + '%' : '');
+    } else {
+      header = fmtNum(dom.lo) + ' → ' + fmtNum(dom.hi);
+    }
+    span.textContent = '· ' + header;
+    foot.textContent = notes.join(' · ');
+  }
+
+  function chainKpi(lbl, val, foot, cls) {
+    var color = cls === 'bad' ? 'color:var(--bad)' : cls === 'warn' ? 'color:var(--warn)' : '';
+    return '<div class="card"><div class="lbl">' + lbl + '</div>' +
+      '<div class="val sm"' + (color ? ' style="' + color + '"' : '') + '>' + val + '</div>' +
+      '<div class="foot">' + foot + '</div></div>';
+  }
+  function watermarkKpi(lbl, p, missing) {
+    if (!p) return chainKpi(lbl, '—', missing, '');
+    return chainKpi(lbl, fmtBlk(p.watermark), 'vs node ' + fmtSignedBlk(p.vsNode) + ' · vs tip ' + fmtSignedBlk(p.vsTip), '');
+  }
+  function renderChainKpis(c, nowMs) {
+    var n = c.node;
+    var pipes = c.pipelines || {};
+    var exec = n.execBlocksPerSec;
+    var rate = n.chainBlocksPerSec;
+    var age = n.headAgeSec;
+    var behind = n.behindTip;
+    var eta = n.etaToTipSec;
+    var headFoot = (isNum(exec) ? '+' + exec.toFixed(1) + ' blk/s' : 'rate not measured yet') +
+      (isNum(age) ? ' · newest block ' + fmtDur(age) + ' old' : '');
+    var tipFoot;
+    if (n.tipKnown === true) tipFoot = isNum(rate) ? 'chain +' + rate.toFixed(1) + ' blk/s' : 'from eth_syncing';
+    else if (n.syncing === false && isNum(n.consensusTip)) tipFoot = 'eth_syncing: false — tip = head';
+    else tipFoot = 'tip unknown';
+    var behindFoot;
+    if (!isNum(behind)) behindFoot = 'tip unknown';
+    else if (behind <= 0) behindFoot = 'at the tip';
+    else if (isNum(eta) && eta > 0) behindFoot = 'ETA ' + fmtDur(eta) + ' → ' + fmtUtcStamp(nowMs + eta * 1000);
+    else if (isNum(exec)) behindFoot = 'not closing on the tip';
+    else behindFoot = 'execution rate not measured yet';
+    $('chainKpis').innerHTML =
+      chainKpi('Node executed head', fmtBlk(n.executedHead), headFoot, '') +
+      chainKpi('Consensus tip', fmtBlk(n.consensusTip), tipFoot, '') +
+      chainKpi('Node behind tip', fmtBlk(behind), behindFoot, isNum(behind) && behind > CHAIN_CATCHUP_BLOCKS ? 'warn' : '') +
+      watermarkKpi('DEX watermark', pipes.dex, 'DEX pipeline not in this snapshot') +
+      watermarkKpi('Explorer watermark', pipes.explorer, 'explorer not enabled in this process') +
+      chainKpi('Head age', isNum(age) ? fmtDur(age) : '—', 'stale past 5m', isNum(age) && age > CHAIN_STALE_SEC ? 'bad' : '');
+  }
+
+  /** Shown only while a known window is active: it explains shapes that would otherwise look like an outage. */
+  function renderChainWindows(c) {
+    var box = $('chainWindows');
+    var active = Array.isArray(c.windows) ? c.windows.filter(function (w) { return !!w && w.active === true; }) : [];
+    if (!active.length) {
+      box.innerHTML = '';
+      box.style.display = 'none';
+      return;
+    }
+    box.style.display = '';
+    // Owner-ruling default copy for the pill word.
+    box.innerHTML = active.map(function (w) {
+      return '<div class="chain-window">' + pill('cyan', 'known window') +
+        '<span>Inside the ' + esc(w.id) + ' window ' + esc(w.fromUtc) + '–' + esc(w.toUtc) + 'Z — ' + esc(w.note) + '</span></div>';
+    }).join('');
+  }
+
+  function drawChainPanel(m, c) {
+    var nowMs = isNum(m.timestamp) ? m.timestamp : Date.now();
+    var n = c.node;
+    var pipes = c.pipelines || {};
+    var gaps = c.gaps || {};
+    $('chainTimelineCard').style.display = '';
+    // Owner-ruling default copy for the n/a rows.
+    $('chainStrip').innerHTML =
+      chainCard('Node', chainLine(chainCls('node', n.state), wordOf(NODE_WORDS, n.state), n.sentence) + chainNums(n.numbers)) +
+      chainCard('Pipelines',
+        pipeRow('DEX tail', pipes.dex, 'DEX pipeline not in this snapshot.') +
+        pipeRow('Explorer tail', pipes.explorer, 'Explorer ingestion is not enabled in this process.')) +
+      chainCard('History owed',
+        ledgerRow('DEX ledger', gaps.dex, 'DEX gap ledger not in this snapshot.') +
+        ledgerRow('Explorer ledger', gaps.explorer, 'Explorer gap ledger is not read by this process.') +
+        gateLine(gaps.replay)) +
+      chainCard('Sources', sourceRows(c.sources, nowMs));
+    renderChainTimeline(c);
+    renderChainKpis(c, nowMs);
+    renderChainWindows(c);
+  }
+
+  function renderChain(m) {
+    var c = m.chain;
+    if (!c || !c.node) {
+      $('chainStrip').innerHTML = '<div class="hint">Chain state not in this snapshot (older build)</div>';
+      $('chainTimelineCard').style.display = 'none';
+      $('chainKpis').innerHTML = '';
+      $('chainWindows').innerHTML = '';
+      $('chainWindows').style.display = 'none';
+      return;
+    }
+    // A malformed block from a mid-deploy build must not blank every panel
+    // after this one: render() is one call chain and tick() catches once.
+    try {
+      drawChainPanel(m, c);
+    } catch (e) {
+      $('chainStrip').innerHTML = '<div class="hint">Chain panel failed to render: ' +
+        esc(e && e.message ? e.message : String(e)) + '</div>';
+    }
   }
 
   function renderFleet(m) {
@@ -1363,7 +1870,8 @@ export const DASHBOARD_HTML = `<!doctype html>
     push("rpc", m.rpc.callsPerMin);
     push("api", m.api.requestsPerMin);
     push("swaps", m.ingestion.swapsPerMin);
-    push("blocks", m.ingestion.blocksPerMin);
+    push('liveBlocks', numOrNull(m.ingestion.liveBlocksPerMin));
+    push('replayBlocks', numOrNull(m.ingestion.replayBlocksPerMin));
     push("loop", m.process.eventLoopDelayMs.p99);
     push("db", m.storage.databaseBytes / 1048576);
     if (m.swapOps) {
@@ -1398,14 +1906,17 @@ export const DASHBOARD_HTML = `<!doctype html>
       }
     }
 
+    // Live tail and gap replay are separate series so replay can never pass for the tail.
     drawChart($("chartThroughput"), [
       { data: hist.swaps, color: "#10b981", label: "Swaps/min" },
-      { data: hist.blocks, color: "#f59e0b", label: "Blocks/min" },
+      { data: hist.liveBlocks, color: "#f59e0b", label: "Live blocks/min" },
+      { data: hist.replayBlocks, color: "#22d3ee", label: "Replay blocks/min" },
       { data: hist.rpc, color: "#6366f1", label: "RPC/min" }
     ]);
     $("legendThroughput").innerHTML =
       '<span style="color:#10b981">Swaps/min</span>' +
-      '<span style="color:#f59e0b">Blocks/min</span>' +
+      '<span style="color:#f59e0b">Live blocks/min</span>' +
+      '<span style="color:#22d3ee">Replay blocks/min</span>' +
       '<span style="color:#6366f1">RPC/min</span>';
 
     var rssMb = m.process.memory.rssBytes / 1048576;
@@ -1942,6 +2453,32 @@ export const DASHBOARD_HTML = `<!doctype html>
     });
   }
 
+  /**
+   * blocksBehind is the clamped vsSource: it reads 0 for a tail parked above
+   * the node or waiting on it, so outside catching-up / stalled the card shows
+   * the signed distance to the node (or the state word) instead.
+   */
+  function explorerBehindKpi(ex, exPipe, cls) {
+    if (!ex.coreIndexerEnabled) {
+      return { lbl: 'Blocks behind', val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : '—', foot: 'engine off', cls: '' };
+    }
+    var behindState = !exPipe || exPipe.state === 'catching-up' || exPipe.state === 'stalled';
+    if (behindState) {
+      return {
+        lbl: 'Blocks behind', val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : '—',
+        foot: 'behind its source · ' + esc(pipeWord(exPipe)), cls: cls
+      };
+    }
+    if (isNum(exPipe.vsNode)) {
+      return {
+        lbl: 'Vs node head', val: fmtSignedNum(exPipe.vsNode),
+        foot: esc(pipeWord(exPipe)) + (exPipe.vsNode < 0 ? ' · watermark ahead of the node' : ' · at its source'),
+        cls: cls
+      };
+    }
+    return { lbl: 'Blocks behind', val: esc(pipeWord(exPipe)), foot: 'vs node unknown', cls: cls };
+  }
+
   function renderExplorer(m) {
     var ex = m.explorer;
     var body = $("explorerBody");
@@ -1983,11 +2520,7 @@ export const DASHBOARD_HTML = `<!doctype html>
         foot: exPipe ? 'vs node ' + fmtSignedNum(exPipe.vsNode) + ' · vs tip ' + fmtSignedNum(exPipe.vsTip)
           : "chain head " + (ex.chainHead != null ? fmtNum(ex.chainHead) : "—")
       },
-      {
-        lbl: "Blocks behind", val: ex.blocksBehind != null ? fmtNum(ex.blocksBehind) : "—",
-        foot: !ex.coreIndexerEnabled ? "engine off" : 'behind its source · ' + esc(pipeWord(exPipe)),
-        cls: !ex.coreIndexerEnabled ? "" : exBehindCls
-      },
+      explorerBehindKpi(ex, exPipe, exBehindCls),
       {
         // Prefer the OUTCOME rate (blocks actually committed) over the
         // watermark-derived rate — the 2026-08-12 jump-loop kept the watermark
@@ -2470,6 +3003,7 @@ export const DASHBOARD_HTML = `<!doctype html>
       m.system.cpuModel + " · " + m.system.cpuCount + " CPU · Node " + m.process.nodeVersion;
     renderAlerts(m);
     renderHero(m);
+    renderChain(m);
     renderFleet(m);
     renderKpis(m);
     renderRpcBudget(m);
@@ -2522,11 +3056,15 @@ export const DASHBOARD_HTML = `<!doctype html>
   }
 
   function fetchReceiptControl() {
+    var opsStamp = opsPollStamp();
     fetch("controls.json", { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (j) {
         if (!j) return;
         noteControlsEditability(j);
+        notePruneControl(j);
+        // A panel bug must not take the kill-switches down with it.
+        try { if (opsPollCurrent(opsStamp)) noteOpsNotify(j); } catch (e) { renderOpsNotifyBroken(e); }
         if (!j.receiptBackfill) return;
         rcState.available = !!j.receiptBackfill.available;
         if (!rcState.busy) rcState.enabled = !!j.receiptBackfill.enabled;
@@ -2558,10 +3096,652 @@ export const DASHBOARD_HTML = `<!doctype html>
       .then(function () { rcState.busy = false; renderReceiptControl(); });
   }
 
+  // --- Explorer prune kill-switch (owner ruling O9) -------------------------
+  // The receipt switch's twin: opens OFF, corrected from /controls.json.
+  // Sub-line copy is the owner-ruling default.
+  var pcState = { available: false, enabled: false, busy: false, lastError: "" };
+
+  function renderPruneControl() {
+    var box = $("pruneControl");
+    if (!box) return;
+    if (!pcState.available) { box.style.display = "none"; return; }
+    box.style.display = "flex";
+    box.className = "receipt-control" + (pcState.enabled ? "" : " off");
+    var sub = pcState.enabled
+      ? "Deleting explorer logs, transfers and transactions older than the retention window, in lag-gated chunks. Turn off to pause a drain at its next chunk; pruned rows are re-derivable from the archive node."
+      : "Off — no retention deletes run, so the explorer history tables keep growing. Stays off across restarts until turned back on.";
+    if (pcState.lastError) sub += ' <span style="color:#fca5a5">· ' + esc(pcState.lastError) + "</span>";
+    box.innerHTML =
+      '<div class="rc-info"><div class="rc-title">Explorer retention pruner ' +
+        (pcState.enabled
+          ? '<span style="color:var(--good2)">ON</span>'
+          : '<span style="color:var(--warn)">OFF</span>') +
+        (pcState.busy ? ' <span style="color:var(--dim)">· saving…</span>' : '') +
+        '</div><div class="rc-sub">' + sub + '</div></div>' +
+      '<label class="switch"><input type="checkbox" id="pcToggle"' +
+        (pcState.enabled ? ' checked' : '') + (pcState.busy ? ' disabled' : '') +
+        ' /><span class="slider"></span></label>';
+    var toggle = $("pcToggle");
+    if (toggle) toggle.addEventListener("change", function () { setPruneEnabled(toggle.checked); });
+  }
+
+  function notePruneControl(j) {
+    if (!j || !j.explorerPrune) return;
+    pcState.available = !!j.explorerPrune.available;
+    if (!pcState.busy) pcState.enabled = !!j.explorerPrune.enabled;
+    renderPruneControl();
+  }
+
+  function setPruneEnabled(enabled) {
+    pcState.busy = true; pcState.enabled = enabled; renderPruneControl();
+    opsFetch("controls/explorer-prune", {
+      method: "POST", cache: "no-store",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: enabled })
+    })
+      .then(function (r) {
+        if (r.ok) return r.json();
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          throw new Error((j && j.error) || ("HTTP " + r.status));
+        });
+      })
+      .then(function (j) {
+        pcState.enabled = !!(j.explorerPrune ? j.explorerPrune.enabled : j.enabled);
+        pcState.lastError = "";
+      })
+      .catch(function (e) { pcState.enabled = !enabled; pcState.lastError = e.message || String(e); })
+      .then(function () { pcState.busy = false; renderPruneControl(); });
+  }
+
+  // --- Ops pages: Status + Configure (owner rulings O1/O2/O5/O8/O11) ---------
+  // Rides the 3 s /controls.json fetch above. Every string below is the
+  // owner-ruling default copy (O1, 2026-09-30) unless the server supplies it.
+  //
+  // Secrets: the server only ever sends the masked config (last 4, host, public
+  // ids; the Telegram chat id in full, O5). A webhook URL or bot token exists in
+  // this page only while the operator types it into a password input; it is
+  // read inside opsBuildPatch for the one POST and the inputs are emptied when
+  // the save succeeds. Placeholders carry the masked form, never a value.
+  var OPS_HINT_ENV = 'Values come from backend/.env; saving here overrides them until Reset.';
+  var OPS_HINT_CHANNELS = 'Adding or removing a destination re-pages any still-active critical to the new set within about a minute.';
+  var OPS_HINT_LOCKED = 'Set MONITOR_INGEST_TOKEN on the indexer box to edit here; env-only until then.';
+  var OPS_HINT_MISMATCH = 'A saved secret does not open with this box’s key, so env applies — re-enter secrets, or Reset to env.';
+  var OPS_TEST_LIMITED = 'One test per 10 seconds — try again shortly.';
+  var OPS_ABSENT = 'This monitor build does not report ops paging (no opsNotify in /controls.json). Paging, if any, follows backend/.env.';
+  var OPS_UNWIRED = 'Ops paging is not wired in this process.';
+  // The second click of a double-click on Reset lands where Confirm is drawn,
+  // and a reset deletes the only copy of a dashboard-saved secret. Confirm is
+  // inert for OPS_RESET_ARM_MS after arming (longer than a double-click), never
+  // takes a click that is part of a multi-click run, and the arm lapses.
+  var OPS_RESET_ARM_MS = 800;
+  var OPS_RESET_LAPSE_MS = 10000;
+  var onState = {
+    kind: '', view: null, editable: false, editableReason: '',
+    base: null, dirty: false, busy: '',
+    clear: { discord: false, telegram: false },
+    typed: { discord: false, telegram: false },
+    placeholders: { discord: '', telegram: '' },
+    resetArmed: false, resetReady: false, resetArmedAt: 0, resetGen: 0,
+    writeEpoch: 0, pollSeq: 0, pollApplied: 0,
+    msg: '', msgTone: '', testMsg: '', testTone: '',
+    fieldsKey: '', actionsKey: ''
+  };
+
+  function opsIsArr(x) { return Object.prototype.toString.call(x) === '[object Array]'; }
+  function opsVal(id) {
+    var i = $(id);
+    if (!i || typeof i.value !== 'string') return '';
+    return i.value.trim();
+  }
+  function opsChecked(id) { var i = $(id); return !!(i && i.checked === true); }
+  function opsChannelName(fmt) {
+    var names = { discord: 'Discord', telegram: 'Telegram', slack: 'Slack', ntfy: 'ntfy', generic: 'Webhook', log: 'Log' };
+    return names[fmt] || String(fmt || 'destination');
+  }
+  function opsSource(v) {
+    var c = v.config || {};
+    return (v.source || c.source) === 'meta' ? 'meta' : 'env';
+  }
+  function opsKeyStatus(v) {
+    var c = v.config || {};
+    return v.keyStatus || c.keyStatus || '';
+  }
+
+  // The server builds the opsNotify view of /controls.json before it awaits the
+  // reply's other reads, so a poll sent before a save or reset landed can be
+  // answered after it with the pre-write config; a clean form would re-base on
+  // that and the next save would send the old switches. writeEpoch moves when
+  // a write is sent and again when its reply lands, and a poll's reply counts
+  // only if no write moved it since the poll went out and no later poll's reply
+  // has already been applied.
+  function opsPollStamp() {
+    onState.pollSeq += 1;
+    return { seq: onState.pollSeq, epoch: onState.writeEpoch };
+  }
+  function opsPollCurrent(stamp) {
+    if (!stamp || stamp.epoch !== onState.writeEpoch || stamp.seq < onState.pollApplied) return false;
+    onState.pollApplied = stamp.seq;
+    return true;
+  }
+  function opsWritePost(path, body) {
+    onState.writeEpoch += 1;
+    return opsFetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body
+    }).then(
+      function (r) { onState.writeEpoch += 1; return opsReadJson(r); },
+      function (e) { onState.writeEpoch += 1; throw e; }
+    );
+  }
+
+  function noteOpsNotify(j) {
+    var v = j ? j.opsNotify : null;
+    if (v && typeof v === 'object' && v.config && typeof v.config === 'object') {
+      onState.kind = 'full';
+      onState.view = v;
+    } else {
+      onState.kind = v && typeof v === 'object' ? 'unwired' : 'absent';
+      onState.view = null;
+    }
+    var view = onState.view;
+    onState.editable = view && typeof view.editable === 'boolean' ? view.editable : !!(j && j.editable === true);
+    onState.editableReason = (view && view.editableReason) || (j && j.editableReason) || '';
+    renderOpsNotify();
+  }
+
+  function renderOpsNotifyBroken(e) {
+    var box = $('opsNotifyStatus');
+    if (box) box.innerHTML = '<div class="lbl">Status</div><div class="swap-empty">Panel failed to render: ' + esc(e && e.message ? e.message : String(e)) + '</div>';
+  }
+
+  // Status always follows the latest snapshot. Fields and actions are rebuilt
+  // only while the form is clean and idle: a refresh must never overwrite what
+  // the operator is typing.
+  function renderOpsNotify() {
+    var statusBox = $('opsNotifyStatus');
+    var fieldsBox = $('opsNotifyFields');
+    var actionsBox = $('opsNotifyActions');
+    if (!statusBox || !fieldsBox || !actionsBox) return;
+    if (onState.kind !== 'full') {
+      var text = onState.kind === 'unwired' ? OPS_UNWIRED : OPS_ABSENT;
+      statusBox.innerHTML = '<div class="lbl">Status</div><div class="swap-empty">' + esc(text) + '</div>';
+      fieldsBox.innerHTML = '<div class="ops-hint">Nothing to configure here.</div>';
+      actionsBox.innerHTML = '';
+      onState.base = null; onState.dirty = false;
+      onState.fieldsKey = ''; onState.actionsKey = '';
+      return;
+    }
+    statusBox.innerHTML = opsStatusHtml(onState.view);
+    if (onState.dirty || onState.busy) return;
+    renderOpsFields();
+    renderOpsActions();
+  }
+
+  function opsStatusHtml(v) {
+    var c = v.config || {};
+    var on = v.enabled === true;
+    var pills = pill(on ? 'good' : 'warn', on ? 'Paging on' : 'Paging off');
+    if (!onState.editable) pills += pill('info', 'env-only');
+    if (v.configPending === true) pills += pill('info', 'change applies after this pass');
+    var rows = opsIsArr(v.channels) ? v.channels : [];
+    var chips = rows.map(opsChannelChip).join('');
+    if (!rows.length) chips = pill('', v.format === 'log' ? 'log dry run · no destination' : 'no destination');
+    var failures = rows.filter(function (r) {
+      return r && r.lastResult && r.lastResult.ok === false && r.lastResult.detail;
+    }).map(function (r) {
+      return '<div class="ops-hint">' + esc(opsChannelName(r.format)) + ': ' + esc(r.lastResult.detail) + '</div>';
+    }).join('');
+    var src = opsSource(v) === 'meta' ? 'dashboard' : 'env';
+    var rec = c.record && typeof c.record === 'object' ? c.record : null;
+    if (src === 'dashboard' && rec && rec.updatedAt) src += ' · saved ' + fmtAgo(rec.updatedAt);
+    else if (src === 'env' && rec) src += ' · a saved record exists but does not apply';
+    var ks = opsKeyStatus(v);
+    var keyHtml = ks === 'mismatch' ? '<span style="color:var(--bad)">re-enter secrets</span>'
+      : ks === 'ok' ? 'ok'
+      : ks === 'none' ? 'none · secrets cannot be stored here'
+      : '—';
+    var active = opsIsArr(v.active) ? v.active.length : 0;
+    if (typeof v.activeOmitted === 'number') active += v.activeOmitted;
+    var lastPage = v.lastSentAt ? fmtClock(v.lastSentAt) + ' · ' + fmtAgo(v.lastSentAt) : 'never';
+    var heartbeat = v.heartbeat === true || c.heartbeat === true;
+    return '<div class="lbl">Status</div>' +
+      '<div class="pills">' + pills + '</div>' +
+      '<div class="pills" style="margin-top:10px">' + chips + '</div>' + failures +
+      '<dl class="kv" style="margin-top:14px">' +
+        kv('Source', esc(src)) +
+        kv('Key', keyHtml) +
+        kv('Last page', esc(lastPage)) +
+        kv('Last error', v.lastSendError ? '<span style="color:var(--bad)">' + esc(v.lastSendError) + '</span>' : '—') +
+        kv('Active criticals', fmtNum(active)) +
+        kv('Suppressed this hour', fmtNum(typeof v.suppressedThisHour === 'number' ? v.suppressedThisHour : 0)) +
+        kv('Heartbeat', (heartbeat ? 'on' : 'off') + ' · set in .env') +
+      '</dl>';
+  }
+
+  function opsChannelChip(r) {
+    if (!r || typeof r !== 'object') return '';
+    var res = r.lastResult && typeof r.lastResult === 'object' ? r.lastResult : null;
+    var tone = !res ? 'info' : res.ok === true ? 'good' : 'bad';
+    var word = !res ? 'no sends yet'
+      : (res.ok === true ? 'ok' : 'failed' + (res.status ? ' ' + res.status : '')) + (res.at ? ' · ' + fmtAgo(res.at) : '');
+    return pill(tone, esc(opsChannelName(r.format)) + ' · ' + esc(r.targetHost || '?') + ' · ' + esc(word));
+  }
+
+  function opsDiscordPlaceholder(dc, envSrc) {
+    if (!dc.set) return 'Paste a Discord webhook URL';
+    var parts = ['webhook' + (dc.webhookId ? ' ' + dc.webhookId : '')];
+    if (dc.last4) parts.push('#…' + dc.last4);
+    if (dc.host) parts.push(dc.host);
+    if (envSrc) parts.push('from .env');
+    return parts.join(' · ');
+  }
+  function opsTelegramPlaceholder(tg, envSrc) {
+    if (!tg.set) return 'Paste a BotFather bot token';
+    return (tg.botId || 'bot') + ':…' + (tg.last4 || '') + (envSrc ? ' · from .env' : '');
+  }
+
+  function opsErrHtml(slot) {
+    return '<div class="ops-err" id="onErr' + slot + '"></div>';
+  }
+
+  function renderOpsFields() {
+    var v = onState.view;
+    var c = v.config;
+    var cc = c.channels && typeof c.channels === 'object' ? c.channels : {};
+    var dc = cc.discord && typeof cc.discord === 'object' ? cc.discord : {};
+    var tg = cc.telegram && typeof cc.telegram === 'object' ? cc.telegram : {};
+    var envSrc = opsSource(v) === 'env';
+    var key = JSON.stringify([c, envSrc, opsKeyStatus(v), onState.editable, onState.editableReason]);
+    if (key === onState.fieldsKey) return;
+    var box = $('opsNotifyFields');
+    if (!box) return;
+    onState.fieldsKey = key;
+    onState.clear = { discord: false, telegram: false };
+    onState.typed = { discord: false, telegram: false };
+    onState.placeholders = { discord: opsDiscordPlaceholder(dc, envSrc), telegram: opsTelegramPlaceholder(tg, envSrc) };
+    onState.base = {
+      envSrc: envSrc,
+      enabled: c.enabled === true,
+      remindHours: typeof c.remindHours === 'number' ? String(c.remindHours) : '',
+      dcEnabled: dc.enabled === true,
+      tgEnabled: tg.enabled === true,
+      chatId: typeof tg.chatId === 'string' ? tg.chatId : ''
+    };
+    // Clear removes a STORED secret; an env value cannot be cleared from here.
+    var canClearDc = !envSrc && dc.set === true;
+    var canClearTg = !envSrc && tg.set === true;
+    var lines = '';
+    if (!onState.editable) lines += '<div class="ops-lock">' + esc(onState.editableReason || OPS_HINT_LOCKED) + '</div>';
+    if (opsKeyStatus(v) === 'mismatch') lines += '<div class="ops-lock">' + esc(OPS_HINT_MISMATCH) + '</div>';
+    if (envSrc) lines += '<div class="ops-hint">' + esc(OPS_HINT_ENV) + '</div>';
+    box.innerHTML = lines +
+      '<div class="ops-row">' +
+        '<div class="ops-row-head"><span class="name">Paging</span>' +
+          '<label class="switch" title="Master switch"><input type="checkbox" id="onEnabled" /><span class="slider"></span></label></div>' +
+        opsErrHtml('Enabled') +
+      '</div>' +
+      '<div class="ops-row">' +
+        '<div class="ops-row-head"><span class="name">Discord</span>' +
+          '<label class="ops-check"><input type="checkbox" id="onDcOn" /> page this channel</label></div>' +
+        '<div class="ops-field"><input type="password" class="ops-input" id="onDcUrl" autocomplete="new-password" spellcheck="false"' +
+          ' placeholder="' + esc(onState.placeholders.discord) + '" />' +
+          (canClearDc ? '<button type="button" class="ops-btn ghost" id="onDcClear">Clear</button>' : '') + '</div>' +
+        opsErrHtml('Discord') +
+      '</div>' +
+      '<div class="ops-row">' +
+        '<div class="ops-row-head"><span class="name">Telegram</span>' +
+          '<label class="ops-check"><input type="checkbox" id="onTgOn" /> page this chat</label></div>' +
+        '<div class="ops-field"><span class="ops-lbl">Bot token</span><input type="password" class="ops-input" id="onTgToken" autocomplete="new-password" spellcheck="false"' +
+          ' placeholder="' + esc(onState.placeholders.telegram) + '" />' +
+          (canClearTg ? '<button type="button" class="ops-btn ghost" id="onTgClear">Clear</button>' : '') + '</div>' +
+        opsErrHtml('Telegram') +
+        '<div class="ops-field"><span class="ops-lbl">Chat id</span><input type="text" class="ops-input" id="onTgChat" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="e.g. -1001234567890" /></div>' +
+        opsErrHtml('Chat') +
+      '</div>' +
+      '<div class="ops-row">' +
+        '<div class="ops-field" style="margin-top:0"><span class="ops-lbl">Remind every</span>' +
+          '<input type="number" class="ops-input sm" id="onRemind" min="1" max="168" step="1" />' +
+          '<span class="ops-lbl">hours while a critical persists (1–168)</span></div>' +
+        opsErrHtml('Remind') +
+        '<div class="ops-hint">' + esc(OPS_HINT_CHANNELS) + '</div>' +
+      '</div>';
+    // Values go in as properties, never as markup attributes.
+    var b = onState.base;
+    var wire = function (id, prop, value, evt, fn) {
+      var i = $(id);
+      if (!i) return;
+      if (prop) i[prop] = value;
+      i.disabled = !onState.editable;
+      i[evt] = fn;
+    };
+    wire('onEnabled', 'checked', b.enabled, 'onchange', opsNoteInput);
+    wire('onDcOn', 'checked', b.dcEnabled, 'onchange', opsNoteInput);
+    wire('onTgOn', 'checked', b.tgEnabled, 'onchange', opsNoteInput);
+    wire('onDcUrl', 'value', '', 'oninput', opsNoteInput);
+    wire('onTgToken', 'value', '', 'oninput', opsNoteInput);
+    wire('onTgChat', 'value', b.chatId, 'oninput', opsNoteInput);
+    wire('onRemind', 'value', b.remindHours, 'oninput', opsNoteInput);
+    if (canClearDc) wire('onDcClear', '', null, 'onclick', function () { opsToggleClear('discord'); });
+    if (canClearTg) wire('onTgClear', '', null, 'onclick', function () { opsToggleClear('telegram'); });
+  }
+
+  function opsTestChannels(v) {
+    var out = [];
+    (opsIsArr(v.channels) ? v.channels : []).forEach(function (r) {
+      if (r && (r.format === 'discord' || r.format === 'telegram') && out.indexOf(r.format) < 0) out.push(r.format);
+    });
+    return out;
+  }
+  function opsHasRecord(v) {
+    var c = v.config || {};
+    return opsSource(v) === 'meta' || !!(c.record && typeof c.record === 'object');
+  }
+
+  function renderOpsActions() {
+    var v = onState.view;
+    var box = $('opsNotifyActions');
+    if (!v || !box) return;
+    var tests = opsTestChannels(v);
+    var hasRecord = opsHasRecord(v);
+    if (!hasRecord && onState.resetArmed && onState.busy !== 'reset') opsDisarmReset();
+    var key = JSON.stringify([tests, v.enabled === true, hasRecord, onState.editable, onState.busy, onState.resetArmed,
+      onState.resetReady, onState.dirty, onState.msg, onState.msgTone, onState.testMsg, onState.testTone]);
+    if (key === onState.actionsKey) return;
+    onState.actionsKey = key;
+    var locked = !onState.editable || !!onState.busy;
+    var dis = locked ? ' disabled' : '';
+    var testDis = locked || v.enabled !== true ? ' disabled' : '';
+    var html = '<button type="button" class="ops-btn" id="onSave"' + dis + '>' + (onState.busy === 'save' ? 'Saving…' : 'Save') + '</button>';
+    if (tests.length === 2) {
+      html += '<button type="button" class="ops-btn ghost" id="onTestDiscord"' + testDis + '>Send test · Discord</button>' +
+        '<button type="button" class="ops-btn ghost" id="onTestTelegram"' + testDis + '>Send test · Telegram</button>';
+    } else {
+      html += '<button type="button" class="ops-btn ghost" id="onTest"' + testDis + '>Send test</button>';
+    }
+    if (hasRecord && onState.resetArmed) {
+      html += '<button type="button" class="ops-btn danger" id="onResetConfirm"' + (locked || !onState.resetReady ? ' disabled' : '') + '>Confirm reset</button>' +
+        '<button type="button" class="ops-btn ghost" id="onResetCancel"' + (onState.busy ? ' disabled' : '') + '>Cancel</button>';
+    } else if (hasRecord) {
+      html += '<button type="button" class="ops-btn ghost" id="onReset"' + dis + '>Reset to env</button>';
+    }
+    if (onState.dirty) html += '<span class="ops-dirty">Unsaved changes</span>';
+    box.innerHTML = '<div class="ops-actions">' + html + '</div>' +
+      '<div class="ops-msg ' + esc(onState.msgTone) + '" id="onMsg">' + esc(onState.msg) + '</div>' +
+      '<div class="ops-msg ' + esc(onState.testTone) + '" id="onTestMsg">' + esc(onState.testMsg) + '</div>';
+    var wire = function (id, fn) { var btn = $(id); if (btn) btn.onclick = fn; };
+    wire('onSave', opsSave);
+    if (tests.length === 2) {
+      wire('onTestDiscord', function () { opsSendTest('discord'); });
+      wire('onTestTelegram', function () { opsSendTest('telegram'); });
+    } else {
+      wire('onTest', function () { opsSendTest(''); });
+    }
+    if (hasRecord && onState.resetArmed) {
+      wire('onResetConfirm', opsConfirmReset);
+      wire('onResetCancel', function () { opsDisarmReset(); renderOpsActions(); });
+    } else if (hasRecord) {
+      wire('onReset', opsArmReset);
+    }
+  }
+
+  function opsArmReset() {
+    if (onState.busy || !onState.editable) return;
+    onState.resetGen += 1;
+    var gen = onState.resetGen;
+    onState.resetArmed = true;
+    onState.resetReady = false;
+    onState.resetArmedAt = Date.now();
+    onState.msg = '';
+    setTimeout(function () {
+      if (onState.resetGen !== gen || !onState.resetArmed) return;
+      onState.resetReady = true;
+      renderOpsActions();
+    }, OPS_RESET_ARM_MS);
+    setTimeout(function () {
+      if (onState.resetGen !== gen || !onState.resetArmed || onState.busy) return;
+      opsDisarmReset();
+      renderOpsActions();
+    }, OPS_RESET_LAPSE_MS);
+    renderOpsActions();
+  }
+  function opsDisarmReset() {
+    onState.resetGen += 1;
+    onState.resetArmed = false;
+    onState.resetReady = false;
+    onState.resetArmedAt = 0;
+  }
+
+  function opsFormDirty() {
+    var b = onState.base;
+    if (!b) return false;
+    if (onState.clear.discord || onState.clear.telegram) return true;
+    return opsChecked('onEnabled') !== b.enabled ||
+      opsChecked('onDcOn') !== b.dcEnabled ||
+      opsChecked('onTgOn') !== b.tgEnabled ||
+      opsVal('onRemind') !== b.remindHours ||
+      opsVal('onTgChat') !== b.chatId ||
+      opsVal('onDcUrl') !== '' ||
+      opsVal('onTgToken') !== '';
+  }
+
+  function opsNoteInput() {
+    // A pasted destination switches its channel on: a stored but disabled
+    // secret pages nobody, which is never what a paste means.
+    var pairs = [['discord', 'onDcUrl', 'onDcOn'], ['telegram', 'onTgToken', 'onTgOn']];
+    pairs.forEach(function (p) {
+      var has = opsVal(p[1]) !== '';
+      if (has && !onState.typed[p[0]]) { var cb = $(p[2]); if (cb) cb.checked = true; }
+      onState.typed[p[0]] = has;
+    });
+    onState.dirty = opsFormDirty();
+    renderOpsActions();
+  }
+
+  function opsToggleClear(ch) {
+    var ids = ch === 'discord' ? ['onDcUrl', 'onDcOn', 'onDcClear', 'dcEnabled'] : ['onTgToken', 'onTgOn', 'onTgClear', 'tgEnabled'];
+    var next = !onState.clear[ch];
+    onState.clear[ch] = next;
+    onState.typed[ch] = false;
+    var input = $(ids[0]), cb = $(ids[1]), btn = $(ids[2]);
+    if (input) {
+      input.value = '';
+      input.disabled = next || !onState.editable;
+      input.placeholder = next ? 'Removed when you Save' : onState.placeholders[ch];
+    }
+    if (cb) cb.checked = next ? false : !!(onState.base && onState.base[ids[3]]);
+    if (btn) btn.textContent = next ? 'Keep' : 'Clear';
+    onState.dirty = opsFormDirty();
+    renderOpsActions();
+  }
+
+  var OPS_ERR_SLOTS = ['Enabled', 'Discord', 'Telegram', 'Chat', 'Remind'];
+  function opsSlotFor(field) {
+    var f = typeof field === 'string' ? field : '';
+    if (f === 'enabled') return 'Enabled';
+    if (f === 'remindHours') return 'Remind';
+    if (f === 'telegram.chatId') return 'Chat';
+    if (f === 'discord' || f.indexOf('discord.') === 0) return 'Discord';
+    if (f === 'telegram' || f.indexOf('telegram.') === 0) return 'Telegram';
+    return '';
+  }
+  function opsSetError(slot, text) {
+    var el = $('onErr' + slot);
+    if (el) el.textContent = text;
+  }
+  function opsClearErrors() {
+    OPS_ERR_SLOTS.forEach(function (slot) { var el = $('onErr' + slot); if (el) el.textContent = ''; });
+  }
+  function opsSetMsg(text, tone) { onState.msg = text; onState.msgTone = tone || ''; renderOpsActions(); }
+  function opsReadJson(r) {
+    return r.json().catch(function () { return {}; }).then(function (j) {
+      return { ok: !!r.ok, status: r.status, j: j && typeof j === 'object' ? j : {} };
+    });
+  }
+
+  // Patch semantics: an omitted field keeps the stored value, "" clears it, a
+  // string replaces it. With env in force the record starts empty and replaces
+  // env wholesale, so every switch the operator sees is sent as shown.
+  function opsBuildPatch() {
+    var b = onState.base;
+    var body = {};
+    var any = false;
+    var en = opsChecked('onEnabled');
+    if (b.envSrc || en !== b.enabled) { body.enabled = en; any = any || en !== b.enabled; }
+    // A number input reads back "" for unparseable text, so "" is refused here
+    // rather than sent (the server would take it as "restore the env value").
+    var rhInput = $('onRemind');
+    var rh = opsVal('onRemind');
+    var badInput = !!(rhInput && rhInput.validity && rhInput.validity.badInput === true);
+    if (badInput || rh !== b.remindHours) {
+      var n = rh === '' ? NaN : Number(rh);
+      if (badInput || !(Math.floor(n) === n && n >= 1 && n <= 168)) {
+        return { error: { slot: 'Remind', text: 'Remind hours must be a whole number from 1 to 168.' } };
+      }
+      body.remindHours = n;
+      any = true;
+    }
+    var dc = {};
+    var dcAny = false;
+    var dcOn = opsChecked('onDcOn');
+    if (b.envSrc || dcOn !== b.dcEnabled) { dc.enabled = dcOn; dcAny = true; any = any || dcOn !== b.dcEnabled; }
+    if (onState.clear.discord) { dc.webhookUrl = ''; dcAny = true; any = true; }
+    else if (opsVal('onDcUrl') !== '') { dc.webhookUrl = opsVal('onDcUrl'); dcAny = true; any = true; }
+    if (dcAny) body.discord = dc;
+    var tg = {};
+    var tgAny = false;
+    var tgOn = opsChecked('onTgOn');
+    if (b.envSrc || tgOn !== b.tgEnabled) { tg.enabled = tgOn; tgAny = true; any = any || tgOn !== b.tgEnabled; }
+    if (onState.clear.telegram) { tg.botToken = ''; tgAny = true; any = true; }
+    else if (opsVal('onTgToken') !== '') { tg.botToken = opsVal('onTgToken'); tgAny = true; any = true; }
+    var chat = opsVal('onTgChat');
+    if (chat !== b.chatId || (b.envSrc && chat !== '')) { tg.chatId = chat; tgAny = true; any = any || chat !== b.chatId; }
+    if (tgAny) body.telegram = tg;
+    return { body: body, any: any };
+  }
+
+  function opsWipeSecrets() {
+    ['onDcUrl', 'onTgToken'].forEach(function (id) { var i = $(id); if (i) i.value = ''; });
+    onState.typed = { discord: false, telegram: false };
+  }
+
+  function opsAdopt(j) {
+    opsWipeSecrets();
+    onState.dirty = false;
+    onState.clear = { discord: false, telegram: false };
+    onState.fieldsKey = '';
+    var v = j && j.opsNotify;
+    if (v && typeof v === 'object' && v.config && typeof v.config === 'object') {
+      onState.kind = 'full';
+      onState.view = v;
+      if (typeof v.editable === 'boolean') onState.editable = v.editable;
+      if (typeof v.editableReason === 'string') onState.editableReason = v.editableReason;
+    }
+  }
+
+  function opsShowWriteError(res) {
+    var j = res.j;
+    var text = j.error || ('HTTP ' + res.status);
+    if (j.platformCode !== undefined && j.platformCode !== null) text += ' (platform code ' + j.platformCode + ')';
+    var slot = opsSlotFor(j.field);
+    if (slot) {
+      opsSetError(slot, text);
+      opsSetMsg('Not saved — see the field above.', 'bad');
+    } else {
+      opsSetMsg(text, 'bad');
+    }
+  }
+
+  function opsSave() {
+    if (onState.busy || !onState.editable || !onState.base) return;
+    opsClearErrors();
+    var built = opsBuildPatch();
+    if (built.error) { opsSetError(built.error.slot, built.error.text); opsSetMsg('Not saved — see the field above.', 'bad'); return; }
+    if (!built.any) { opsSetMsg('Nothing to save.', ''); return; }
+    var payload = JSON.stringify(built.body);
+    built = null;
+    opsDisarmReset();
+    onState.busy = 'save';
+    onState.msg = ''; onState.msgTone = '';
+    renderOpsActions();
+    opsWritePost('controls/ops-notify', payload)
+      .then(function (res) {
+        if (res.ok && res.j.ok === true) {
+          opsAdopt(res.j);
+          var changed = opsIsArr(res.j.changed) ? res.j.changed : [];
+          onState.msg = changed.length ? 'Saved · ' + changed.join(', ') : 'Saved · no changes';
+          onState.msgTone = 'good';
+        } else {
+          opsShowWriteError(res);
+        }
+      })
+      .catch(function (e) { onState.msg = e && e.message ? e.message : String(e); onState.msgTone = 'bad'; })
+      .then(function () { onState.busy = ''; renderOpsNotify(); renderOpsActions(); });
+    payload = null;
+  }
+
+  function opsConfirmReset(ev) {
+    if (onState.busy || !onState.editable || !onState.resetArmed || !onState.resetReady) return;
+    if (Date.now() - onState.resetArmedAt < OPS_RESET_ARM_MS) return;
+    if (ev && typeof ev.detail === 'number' && ev.detail > 1) return;
+    opsClearErrors();
+    onState.busy = 'reset';
+    onState.msg = ''; onState.msgTone = '';
+    renderOpsActions();
+    opsWritePost('controls/ops-notify/reset', '{}')
+      .then(function (res) {
+        if (res.ok && res.j.ok === true) {
+          opsAdopt(res.j);
+          onState.msg = 'Reset · backend/.env applies again';
+          onState.msgTone = 'good';
+        } else {
+          opsShowWriteError(res);
+        }
+      })
+      .catch(function (e) { onState.msg = e && e.message ? e.message : String(e); onState.msgTone = 'bad'; })
+      .then(function () { onState.busy = ''; opsDisarmReset(); renderOpsNotify(); renderOpsActions(); });
+  }
+
+  function opsDescribeTest(channels) {
+    if (!opsIsArr(channels)) return '';
+    return channels.map(function (ch) {
+      if (!ch || typeof ch !== 'object') return '';
+      var word = ch.ok === true ? 'ok' : 'failed' + (ch.status ? ' ' + ch.status : '') + (ch.detail ? ' (' + ch.detail + ')' : '');
+      return opsChannelName(ch.format) + ' ' + word;
+    }).filter(function (s) { return s; }).join(', ');
+  }
+
+  function opsSendTest(channel) {
+    if (onState.busy || !onState.editable) return;
+    opsDisarmReset();
+    onState.busy = 'test';
+    onState.testMsg = 'Sending test page…'; onState.testTone = '';
+    renderOpsActions();
+    opsFetch('controls/ops-notify/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(channel ? { channel: channel } : {})
+    })
+      .then(opsReadJson)
+      .then(function (res) {
+        var per = opsDescribeTest(res.j.channels);
+        if (res.status === 429) {
+          onState.testMsg = OPS_TEST_LIMITED; onState.testTone = 'bad';
+        } else if (res.ok && res.j.ok === true) {
+          onState.testMsg = 'Test sent' + (per ? ' · ' + per : ''); onState.testTone = 'good';
+        } else {
+          var text = res.j.detail || res.j.error || ('HTTP ' + res.status);
+          onState.testMsg = 'Test failed · ' + text + (per ? ' · ' + per : ''); onState.testTone = 'bad';
+        }
+      })
+      .catch(function (e) { onState.testMsg = e && e.message ? e.message : String(e); onState.testTone = 'bad'; })
+      .then(function () { onState.busy = ''; renderOpsNotify(); renderOpsActions(); });
+  }
+
   // Sidebar active state on scroll
   var navLinks = document.querySelectorAll(".nav a");
   window.addEventListener("scroll", function () {
-    var sections = ["fleet","rpcUsage","explorer","workers","pipeline","swaps","traffic","treasury","data","infra","peaks","capacity"];
+    var sections = ["fleet","chain","rpcUsage","opsNotify","explorer","workers","pipeline","swaps","traffic","treasury","data","infra","peaks","capacity"];
     var current = sections[0];
     sections.forEach(function (id) {
       var sec = document.getElementById(id);
@@ -2579,7 +3759,8 @@ export const DASHBOARD_HTML = `<!doctype html>
       push("rpc", p.rpcPerMin);
       push("api", p.apiPerMin);
       push("swaps", p.swapsPerMin);
-      push("blocks", p.blocksPerMin);
+      push('liveBlocks', numOrNull(p.liveBlocksPerMin));
+      push('replayBlocks', numOrNull(p.replayBlocksPerMin));
       push("loop", p.loopP99Ms);
       push("db", p.dbMb);
       push("swapAttempts", p.swapAttemptsPerMin != null ? p.swapAttemptsPerMin : 0);

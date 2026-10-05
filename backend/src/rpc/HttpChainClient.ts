@@ -4,8 +4,35 @@ import { Agent as HttpsAgent } from "node:https";
 import { FetchRequest, JsonRpcProvider, Network, toQuantity } from "ethers";
 
 import type { IChainClient, ILogger, IMetrics, LogFilter, SyncStatus } from "../interfaces";
+import { urlRedactor } from "../shared/redact";
 import type { ChainNetwork, Log, RpcBlock, RpcReceipt, RpcTransaction } from "../types";
 import { RateLimiter, Semaphore } from "../utils";
+
+/**
+ * The only error {@link HttpChainClient} lets escape. Its message has been
+ * scrubbed of the client's endpoint URL (a hosted provider's API key is a path
+ * segment), and it deliberately carries no `cause`: an ethers error holds the
+ * URL in its own message, in `info.requestUrl` and behind its `request`.
+ *
+ * `code` is "CALL_EXCEPTION" exactly when the raw error was classified as a
+ * deterministic revert, and nothing otherwise; {@link isDeterministicRevert}
+ * reads it instead of the message. No other ethers code may cross: Contracts
+ * reads the decode-layer codes (BAD_DATA, BUFFER_OVERRUN, NUMERIC_FAULT,
+ * INVALID_ARGUMENT, UNEXPECTED_ARGUMENT) as "the contract answered bytes that
+ * do not decode" and persists a fallback such as decimals 18, but ethers raises
+ * those same codes for a provider reply that never reached a contract: a
+ * gateway rejection with `id: null` is BAD_DATA "missing response", a
+ * `result: null` is INVALID_ARGUMENT.
+ */
+export class RpcCallError extends Error {
+  public readonly code: "CALL_EXCEPTION" | undefined;
+
+  constructor(message: string, code: "CALL_EXCEPTION" | undefined) {
+    super(message);
+    this.name = "RpcCallError";
+    this.code = code;
+  }
+}
 
 export interface HttpChainClientOptions {
   readonly url: string;
@@ -113,9 +140,13 @@ export class HttpChainClient implements IChainClient {
   /** Optional metrics sink; when absent, calls are simply not recorded. */
   private readonly metrics: IMetrics | undefined;
 
+  /** Scrubs this client's endpoint URL (and its key) out of any text that leaves the class. */
+  private readonly redact: (text: string) => string;
+
   constructor(options: HttpChainClientOptions, logger: ILogger, metrics?: IMetrics) {
     this.logger = logger.child("http-client");
     this.metrics = metrics;
+    this.redact = urlRedactor(options.url);
     this.maxRetries = options.maxRetries ?? 8;
     this.retryDelayMs = options.retryDelayMs ?? 500;
     // With even pacing (below) 429s are rare; when one slips through, a short
@@ -433,6 +464,8 @@ export class HttpChainClient implements IChainClient {
   ): Promise<T> {
     const startedAt = Date.now();
     let lastErr: unknown;
+    let deterministic = false;
+    let attemptsMade = 0;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       // Pace first: every request (including retries) takes an evenly-spaced
       // slot so concurrent callers never burst past the endpoint's rate limit.
@@ -442,6 +475,7 @@ export class HttpChainClient implements IChainClient {
       // backoff sleep, otherwise a rate-limited call would block other callers
       // (e.g. the live poller) for the entire cooldown and stall the pipeline.
       const release = await this.semaphore.acquire();
+      attemptsMade++;
       try {
         const result = await op();
         this.metrics?.recordRpc(label, true, Date.now() - startedAt);
@@ -455,7 +489,8 @@ export class HttpChainClient implements IChainClient {
       // A contract revert is deterministic — retrying only wastes time (and, with
       // backoff, can stall the pipeline for minutes). Fail fast so callers that
       // probe for a feature (e.g. V2 getReserves vs V3 slot0) resolve instantly.
-      if (isDeterministicRevert(lastErr)) break;
+      deterministic = isDeterministicRevert(lastErr);
+      if (deterministic) break;
 
       if (attempt === maxRetries) break;
       const rateLimited = isRateLimit(lastErr);
@@ -472,7 +507,6 @@ export class HttpChainClient implements IChainClient {
     // probes slot0/getReserves on non-pairs all day) — record it under its own
     // metric so the "RPC calls failing" rate alert reflects only transport and
     // server failures. Total-call accounting stays intact either way.
-    const deterministic = lastErr !== undefined && isDeterministicRevert(lastErr);
     if (deterministic) {
       if (this.metrics?.recordRpcRevert) {
         this.metrics.recordRpcRevert(label, Date.now() - startedAt);
@@ -484,14 +518,107 @@ export class HttpChainClient implements IChainClient {
     } else {
       this.metrics?.recordRpc(label, false, Date.now() - startedAt);
     }
-    // Count only attempts that actually ran (fail-fast reverts exit on attempt 0).
-    const attemptsMade = deterministic ? 1 : this.maxRetries + 1;
-    throw new Error(
-      `RPC "${label}" failed after ${attemptsMade} attempt(s): ${
-        lastErr instanceof Error ? lastErr.message : String(lastErr)
-      }`,
+    // Classification above ran on the RAW error; only the scrubbed copy leaves.
+    throw new RpcCallError(
+      this.redact(`RPC "${label}" failed after ${attemptsMade} attempt(s): ${describeFailure(lastErr, deterministic)}`),
+      deterministic ? "CALL_EXCEPTION" : undefined,
     );
   }
+}
+
+/**
+ * The message detail of an {@link RpcCallError}. ethers words every JSON-RPC
+ * error answer to eth_call as a revert ("missing revert data ... CALL_EXCEPTION"),
+ * so a transient answer is described by the reply's own code and message
+ * instead: a reader of the log, or anything matching revert phrases in the
+ * text, must not take a quota rejection or a damaged trie for a revert.
+ */
+function describeFailure(err: unknown, deterministic: boolean): string {
+  const rpc = deterministic ? undefined : attachedJsonRpcError(err);
+  if (rpc !== undefined) {
+    const code = rpc.code !== undefined ? ` ${rpc.code}` : "";
+    return `JSON-RPC error${code}: ${rpc.message || "(no message)"}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** The `error` member of a JSON-RPC reply, normalised. */
+interface JsonRpcErrorReply {
+  readonly code: number | undefined;
+  readonly message: string;
+  readonly data: unknown;
+}
+
+/**
+ * The JSON-RPC `error` member behind an ethers error, or undefined when the
+ * failure carries none. ethers 6.17's getRpcError attaches it as `info.error`
+ * (beside `info.payload`, the request) on the CALL_EXCEPTION it builds for any
+ * eth_call/estimateGas error answer, and as `error` (beside `payload`) on the
+ * UNKNOWN_ERROR it builds for other methods. FetchResponse's SERVER_ERROR also
+ * has an `error` property, but that one is a transport Error or undefined.
+ */
+function attachedJsonRpcError(holder: unknown): JsonRpcErrorReply | undefined {
+  if (holder === null || typeof holder !== "object") return undefined;
+  for (const box of [(holder as { info?: unknown }).info, holder]) {
+    if (box === null || typeof box !== "object" || !("error" in box)) continue;
+    const { error: member, payload } = box as { error: unknown; payload?: unknown };
+    if (member instanceof Error) continue;
+    if (typeof member === "string") return { code: undefined, message: member, data: undefined };
+    if (member !== null && typeof member === "object" && ("code" in member || "message" in member)) {
+      const m = member as { code?: unknown; message?: unknown; data?: unknown };
+      return {
+        code: toRpcCode(m.code),
+        message: typeof m.message === "string" ? m.message : "",
+        data: m.data,
+      };
+    }
+    // ethers rejects on `"error" in reply`, so `error: null` beside a request
+    // payload is still an error answer, and one with nothing to read.
+    if (payload !== null && typeof payload === "object" && typeof (payload as { method?: unknown }).method === "string") {
+      return { code: undefined, message: "", data: undefined };
+    }
+  }
+  return undefined;
+}
+
+function toRpcCode(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isInteger(v)) return v;
+  if (typeof v === "string" && /^-?\d+$/.test(v)) return Number(v);
+  return undefined;
+}
+
+/**
+ * Codes a provider uses for its own failures, whatever data or text rides
+ * along: EIP-1474 -32005 "limit exceeded" (quota, rate limit) and -32603
+ * internal error.
+ */
+const TRANSIENT_RPC_CODES: ReadonlySet<number> = new Set([-32005, -32603]);
+
+/**
+ * Node and gateway failure text: quotas and rate limits, request timeouts, a
+ * block the serving node does not have yet, and on-disk state damage (missing
+ * or unexpected trie nodes, pruned or unavailable state).
+ */
+const TRANSIENT_RPC_MESSAGE =
+  /limit exceeded|rate limit|too many requests|request count|quota|timed out|timeout|deadline exceeded|header not found|trie node|\bstate\b.*\bnot available|internal error/i;
+
+/**
+ * True when a JSON-RPC error answer is the contract reverting: code 3 (geth's
+ * revert-with-data), a revert message, or non-empty revert data, and none of
+ * the transient shapes above. Every other error answer is the node or a
+ * gateway failing, which retrying or another endpoint can fix.
+ */
+function isRevertAnswer(rpc: JsonRpcErrorReply): boolean {
+  if (rpc.code !== undefined && TRANSIENT_RPC_CODES.has(rpc.code)) return false;
+  // A code-3 message is "execution reverted: <reason>" where the reason is
+  // whatever text the contract chose, e.g. require(ok, "rate limit").
+  if (rpc.code !== 3 && TRANSIENT_RPC_MESSAGE.test(rpc.message)) return false;
+  return rpc.code === 3 || /revert/i.test(rpc.message) || hasRevertData(rpc.data);
+}
+
+function hasRevertData(data: unknown): boolean {
+  const hex = typeof data === "string" ? data : (data as { data?: unknown } | null | undefined)?.data;
+  return typeof hex === "string" && /^0x[0-9a-f]+$/i.test(hex);
 }
 
 /** Raw JSON-RPC receipt shape returned by eth_getBlockReceipts (hex-encoded). */
@@ -569,24 +696,39 @@ function isMethodUnsupported(err: unknown): boolean {
   return /method not found|not supported|unsupported method|does not exist\/is not available/i.test(msg);
 }
 
-/** Detect an HTTP-429 / rate-limit error from ethers' wrapped error shape. */
+/**
+ * Detect an HTTP-429 / rate-limit error from ethers' wrapped error shape. An
+ * eth_call error answer's own message is only in `info.error`, never in the
+ * ethers message, so it is read separately.
+ */
 function isRateLimit(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /429|rate limit|too many requests/i.test(msg);
+  const rpcMessage = attachedJsonRpcError(err)?.message ?? "";
+  return /429|rate limit|too many requests/i.test(`${msg} ${rpcMessage}`);
 }
 
 /**
  * Detect a deterministic contract revert (as opposed to a transient network/RPC
  * failure). These never succeed on retry, so we should give up immediately.
  *
+ * When the provider answered with a JSON-RPC error, the answer alone decides
+ * (see {@link isRevertAnswer}): ethers 6.17 turns ANY error answer to eth_call
+ * into a CALL_EXCEPTION, so a quota rejection, an internal error or a node
+ * with missing trie nodes would otherwise read as the contract reverting, and
+ * PairService and TokenMetadataService record that as a fact about the
+ * contract. Errors without an attached answer keep the code and phrase checks.
+ *
  * Exported for the failover wrapper: a revert would fail identically on the
  * fallback endpoint, so it must be rethrown — not treated as primary ill-health.
- * Works on errors already wrapped by {@link HttpChainClient}'s retry loop
- * because the wrapping preserves the original message (the regex path).
+ * For an {@link RpcCallError} the code is the classification already made on
+ * the raw error, so its message is not read.
  */
 export function isDeterministicRevert(err: unknown): boolean {
   let current: unknown = err;
   for (let depth = 0; depth < 4 && current; depth++) {
+    if (current instanceof RpcCallError) return current.code === "CALL_EXCEPTION";
+    const answer = attachedJsonRpcError(current);
+    if (answer !== undefined) return isRevertAnswer(answer);
     const e = current as {
       code?: string | number;
       message?: string;

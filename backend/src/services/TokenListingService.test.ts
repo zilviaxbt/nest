@@ -1,15 +1,26 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   lengthPrefilterDigits,
   sanitizeWethDecimals,
 } from "../database/repositories/listingRebuildSql";
-import type { IRepositories } from "../interfaces";
+import type { IMetaRepository, IRepositories } from "../interfaces";
+import { BackfillTracker } from "../monitoring/BackfillTracker";
+import {
+  LISTINGS_LAST_REFRESH_KEY,
+  META_RECORD_MIN_INTERVAL_MS,
+  parseListingsRefreshRecord,
+} from "../monitoring/metaRecords";
 import type { PriceService } from "../pricing";
 import type { DexConfig, Pair, Token } from "../types";
-import { makeEnv } from "../test/kit";
+import { makeEnv, NoopLogger } from "../test/kit";
 import { rawToNumber } from "../utils";
-import { nextRefreshDelayMs, TokenListingService } from "./TokenListingService";
+import {
+  nextRefreshDelayMs,
+  TokenListingRefresher,
+  TokenListingService,
+  type ListingRefreshResult,
+} from "./TokenListingService";
 
 /**
  * The degraded-pricing wipe guards (2026-09-20): with the node frozen five
@@ -92,6 +103,7 @@ describe.each(["sql", "in-process"] as const)("TokenListingService degraded-pric
 
     const svc = new TokenListingService(repos, price, dex(), mode);
     expect(await svc.refresh()).toBe(-1); // skipped, not an empty rebuild
+    expect(await svc.refreshOutcome()).toEqual({ outcome: "skipped-no-rate", rows: null });
 
     const kept = await repos.tokenListings.getMany([TKA]);
     expect(kept.get(TKA)?.liquidityUsd).toBe(4_000); // untouched
@@ -113,6 +125,7 @@ describe.each(["sql", "in-process"] as const)("TokenListingService degraded-pric
 
     const svc = new TokenListingService(repos, price, dex(), mode);
     expect(await svc.refresh()).toBe(-1);
+    expect(await svc.refreshOutcome()).toEqual({ outcome: "refused-empty", rows: null });
     const kept = await repos.tokenListings.getMany([TKA]);
     expect(kept.size).toBe(1);
     expect(kept.get(TKA)?.liquidityUsd).toBe(4_000);
@@ -139,6 +152,163 @@ describe.each(["sql", "in-process"] as const)("TokenListingService degraded-pric
     expect(row?.priceChange24h).toBeNull();
     expect(row?.pairCount).toBe(1);
     expect(row?.lastTs).toBe(1_700_000_000);
+  });
+});
+
+/*
+ * The refresher's dex_meta record (`listings:last_refresh`) and its task line.
+ * A guard-held rebuild returns -1, which once reached the ops dashboard as
+ * "-1 listings"; the record is what lets the dashboard say for how long the
+ * screener has been frozen, across restarts.
+ */
+describe("TokenListingRefresher — listings record and task line", () => {
+  const T = 1_790_809_917_000;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function scripted(results: Array<ListingRefreshResult | Error>) {
+    const queue = [...results];
+    return {
+      attachLogger: () => {},
+      refreshOutcome: vi.fn(async () => {
+        const next = queue.shift();
+        if (next === undefined) throw new Error("script exhausted");
+        if (next instanceof Error) throw next;
+        return next;
+      }),
+    } as unknown as TokenListingService;
+  }
+  function meta(seed?: string) {
+    const m = new Map<string, string>(seed ? [[LISTINGS_LAST_REFRESH_KEY, seed]] : []);
+    const set = vi.fn(async (k: string, v: string) => void m.set(k, v));
+    const store = {
+      get: async (k: string) => m.get(k),
+      set,
+      getNumber: async () => undefined,
+      setNumber: async () => {},
+    } as unknown as IMetaRepository;
+    return { m, set, store, record: () => parseListingsRefreshRecord(m.get(LISTINGS_LAST_REFRESH_KEY)) };
+  }
+  const task = (tracker: BackfillTracker) => tracker.snapshot().find((t) => t.id === "token-listings")!;
+
+  it("a guard-held first run says so instead of rendering -1 as a count", async () => {
+    const tracker = new BackfillTracker();
+    const db = meta();
+    const r = new TokenListingRefresher(
+      scripted([{ outcome: "skipped-no-rate", rows: null }]),
+      30_000,
+      new NoopLogger(),
+      tracker,
+      db.store,
+    );
+    await r.runOnce();
+    const t = task(tracker);
+    expect(t.detail).toContain("guard held (no ETH/USD reference)");
+    expect(t.detail).not.toMatch(/-1/);
+    expect(t.status).toBe("pending");
+    expect(db.record()).toEqual({
+      lastRunAt: T,
+      lastOutcome: "skipped-no-rate",
+      lastOkAt: null,
+      rows: null,
+      consecutiveSkips: 1,
+    });
+  });
+
+  it("updates the task every run: a skip after a good rebuild keeps it complete and names the kept rows", async () => {
+    const tracker = new BackfillTracker();
+    const db = meta();
+    const r = new TokenListingRefresher(
+      scripted([
+        { outcome: "ok", rows: 129_393 },
+        { outcome: "skipped-no-rate", rows: null },
+        { outcome: "skipped-no-rate", rows: null },
+        new Error("relation pair_stats_24h does not exist"),
+      ]),
+      30_000,
+      new NoopLogger(),
+      tracker,
+      db.store,
+    );
+    await r.runOnce();
+    expect(task(tracker)).toMatchObject({ status: "complete", detail: "129,393 listings" });
+    vi.setSystemTime(T + 30_000);
+    await r.runOnce();
+    vi.setSystemTime(T + 60_000);
+    await r.runOnce();
+    expect(task(tracker)).toMatchObject({ status: "complete" });
+    expect(task(tracker).detail).toBe(
+      "Rebuild guard held (no ETH/USD reference) · 2× in a row — screener keeps 129,393 rows from 23:11Z",
+    );
+    vi.setSystemTime(T + 90_000);
+    await r.runOnce();
+    expect(task(tracker).detail).toContain("Rebuild failed: relation pair_stats_24h does not exist · 3× in a row");
+    expect(db.record()).toEqual({
+      lastRunAt: T + 90_000,
+      lastOutcome: "error",
+      lastOkAt: T,
+      rows: 129_393,
+      consecutiveSkips: 3,
+    });
+  });
+
+  it("writes the record at most once per 30 s", async () => {
+    const db = meta();
+    const r = new TokenListingRefresher(
+      scripted([
+        { outcome: "ok", rows: 10 },
+        { outcome: "ok", rows: 11 },
+        { outcome: "ok", rows: 12 },
+      ]),
+      5_000,
+      new NoopLogger(),
+      undefined,
+      db.store,
+    );
+    await r.runOnce();
+    vi.setSystemTime(T + 5_000);
+    await r.runOnce(); // held back by the floor
+    expect(db.set).toHaveBeenCalledTimes(1);
+    expect(r.lastRecord()?.rows).toBe(11);
+    vi.setSystemTime(T + META_RECORD_MIN_INTERVAL_MS);
+    await r.runOnce();
+    expect(db.set).toHaveBeenCalledTimes(2);
+    expect(db.record()).toMatchObject({ rows: 12, lastOkAt: T + META_RECORD_MIN_INTERVAL_MS });
+  });
+
+  it("a restart mid-streak keeps the streak and the last good rebuild time (one read at the first run)", async () => {
+    const db = meta(
+      JSON.stringify({ lastRunAt: T - 60_000, lastOutcome: "skipped-no-rate", lastOkAt: T - 3_600_000, rows: 129_393, consecutiveSkips: 9 }),
+    );
+    const r = new TokenListingRefresher(
+      scripted([{ outcome: "skipped-no-rate", rows: null }]),
+      30_000,
+      new NoopLogger(),
+      undefined,
+      db.store,
+    );
+    await r.runOnce();
+    expect(db.record()).toEqual({
+      lastRunAt: T,
+      lastOutcome: "skipped-no-rate",
+      lastOkAt: T - 3_600_000,
+      rows: 129_393,
+      consecutiveSkips: 10,
+    });
+  });
+
+  it("runs without a store (tests, scripts): no record, the task line still updates", async () => {
+    const tracker = new BackfillTracker();
+    const r = new TokenListingRefresher(scripted([{ outcome: "refused-empty", rows: null }]), 30_000, new NoopLogger(), tracker);
+    await r.runOnce();
+    expect(task(tracker).detail).toBe(
+      "Rebuild refused (zero rows from a nonempty market) — screener keeps its last-good rows",
+    );
   });
 });
 

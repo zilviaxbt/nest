@@ -9,6 +9,7 @@ import { ALERTS_DISCORD_USERNAME_DEFAULT, MIN_SHARED_SECRET_LENGTH, loadConfig }
  */
 const TOUCHED = [
   "RPC_URL",
+  "RPC_FALLBACK_URL",
   "CHAIN_ID",
   "WRAPPED_NATIVE_ADDRESS",
   "NEST_ROLE",
@@ -61,6 +62,7 @@ const TOUCHED = [
   "V4_SWAP_RECONCILE_CHUNK_BLOCKS",
   "V4_SWAP_RECONCILE_INTERVAL_MS",
   "V4_SWAP_RECONCILE_TRAILING_BLOCKS",
+  "TOKEN_METADATA_SWEEP",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -74,6 +76,7 @@ const saved = new Map<string, string | undefined>();
 function setEnv(overrides: Record<string, string> = {}): void {
   const base: Record<string, string> = {
     RPC_URL: "http://127.0.0.1:8547",
+    RPC_FALLBACK_URL: "",
     CHAIN_ID: "4663",
     WRAPPED_NATIVE_ADDRESS: "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
     NEST_ROLE: "all",
@@ -126,6 +129,7 @@ function setEnv(overrides: Record<string, string> = {}): void {
     V4_SWAP_RECONCILE_CHUNK_BLOCKS: "",
     V4_SWAP_RECONCILE_INTERVAL_MS: "",
     V4_SWAP_RECONCILE_TRAILING_BLOCKS: "",
+    TOKEN_METADATA_SWEEP: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -194,6 +198,18 @@ describe("EXPLORER_LIVE_RECEIPTS (loadConfig)", () => {
   });
 });
 
+describe("TOKEN_METADATA_SWEEP (loadConfig)", () => {
+  it("defaults to off: the whole-table re-read runs only when an operator asks", () => {
+    setEnv();
+    expect(loadConfig().config.tokenMetadataSweep).toBe(false);
+  });
+
+  it("parses 1", () => {
+    setEnv({ TOKEN_METADATA_SWEEP: "1" });
+    expect(loadConfig().config.tokenMetadataSweep).toBe(true);
+  });
+});
+
 describe("strict numeric env parsing (loadConfig)", () => {
   it("rejects an integer with trailing garbage instead of silently truncating", () => {
     // The real incident shape: a .env with a mangled line ending glues two
@@ -219,6 +235,43 @@ describe("strict numeric env parsing (loadConfig)", () => {
     expect(config.indexer.logChunkSize).toBe(2000);
     expect(config.explorer.txRetentionMultiplier).toBe(1.5);
     expect(config.dex.maxMarketCapUsd).toBe(1e15);
+  });
+});
+
+describe("RPC URL values never reach a boot warning or error (loadConfig)", () => {
+  const KEY = "test-key-0000-not-real";
+
+  it("names RPC_URL, not its value, when it is not an http(s)/ws(s) URL", () => {
+    setEnv({ RPC_URL: `rpc.example.test/${KEY}` });
+    const { warnings } = loadConfig();
+    expect(warnings.some((w) => w.startsWith("RPC_URL is not an http(s) or ws(s) URL"))).toBe(true);
+    expect(warnings.join("\n")).not.toContain(KEY);
+    expect(warnings.join("\n")).not.toContain("rpc.example.test");
+  });
+
+  it("names RPC_FALLBACK_URL, not its value, when it is not an http(s)/ws(s) URL", () => {
+    setEnv({ RPC_FALLBACK_URL: `ftp://rpc.example.test/${KEY}` });
+    const { warnings } = loadConfig();
+    expect(warnings.some((w) => w.startsWith("RPC_FALLBACK_URL is not an http(s) or ws(s) URL"))).toBe(true);
+    expect(warnings.join("\n")).not.toContain(KEY);
+  });
+
+  it("does not echo a numeric value that a mangled .env glued a keyed URL onto", () => {
+    setEnv({ LOG_CHUNK_SIZE: `3000RPC_URL=https://rpc.example.test/${KEY}` });
+    expect(() => loadConfig()).toThrow(/LOG_CHUNK_SIZE must be an integer, got a \d+-character value/);
+    let message = "";
+    try {
+      loadConfig();
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).not.toContain(KEY);
+    expect(message).not.toContain("rpc.example.test");
+  });
+
+  it("still echoes a short rejected value that cannot hold a URL or another line", () => {
+    setEnv({ LOG_CHUNK_SIZE: "20o0" });
+    expect(() => loadConfig()).toThrow('LOG_CHUNK_SIZE must be an integer, got "20o0"');
   });
 });
 

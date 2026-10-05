@@ -59,6 +59,18 @@ function optionalSecret(name: string): string | undefined {
   return value;
 }
 
+/**
+ * How a rejected value is echoed in a boot error. A .env with a mangled line
+ * ending glues the next line onto this value ("3000RPC_URL=https://<host>/<key>"),
+ * so a value holding "=" or "://", or longer than any legitimate number or
+ * enum here, is described by its length instead of printed.
+ */
+function quoteRejected(raw: string): string {
+  return raw.length > 24 || /=|:\/\//.test(raw)
+    ? `a ${raw.length}-character value (not printed: it may hold another line or a URL)`
+    : `"${raw}"`;
+}
+
 function parseInteger(name: string, fallback: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -69,7 +81,7 @@ function parseInteger(name: string, fallback: number): number {
   // swallowed the next variable. Failing loudly at boot beats running an
   // indexer on half its configuration.
   if (!/^-?\d+$/.test(trimmed)) {
-    throw new Error(`Environment variable ${name} must be an integer, got "${raw}"`);
+    throw new Error(`Environment variable ${name} must be an integer, got ${quoteRejected(raw)}`);
   }
   return Number.parseInt(trimmed, 10);
 }
@@ -81,7 +93,7 @@ function parseFloatEnv(name: string, fallback: number): number {
   // Strict for the same reason as parseInteger; scientific notation stays
   // legal (.env.example documents MAX_MARKET_CAP_USD=1e15).
   if (!/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
-    throw new Error(`Environment variable ${name} must be a number, got "${raw}"`);
+    throw new Error(`Environment variable ${name} must be a number, got ${quoteRejected(raw)}`);
   }
   return Number.parseFloat(trimmed);
 }
@@ -177,7 +189,7 @@ function parseRole(): NestRole {
   const raw = process.env.NEST_ROLE?.trim().toLowerCase();
   if (!raw) return "all";
   if (raw !== "all" && raw !== "indexer" && raw !== "api" && raw !== "explorer") {
-    throw new Error(`NEST_ROLE must be one of all, indexer, api, explorer, got "${raw}"`);
+    throw new Error(`NEST_ROLE must be one of all, indexer, api, explorer, got ${quoteRejected(raw)}`);
   }
   return raw;
 }
@@ -232,21 +244,21 @@ function parseExplorerBackend(): "sqlite" | "postgres" {
   const raw = process.env.EXPLORER_DB_BACKEND?.trim().toLowerCase();
   if (!raw || raw === "sqlite") return "sqlite";
   if (raw === "postgres" || raw === "postgresql" || raw === "pg") return "postgres";
-  throw new Error(`EXPLORER_DB_BACKEND must be one of sqlite, postgres, got "${raw}"`);
+  throw new Error(`EXPLORER_DB_BACKEND must be one of sqlite, postgres, got ${quoteRejected(raw)}`);
 }
 
 function parseDexBackend(): "sqlite" | "postgres" {
   const raw = process.env.DEX_DB_BACKEND?.trim().toLowerCase();
   if (!raw || raw === "sqlite") return "sqlite";
   if (raw === "postgres" || raw === "postgresql" || raw === "pg") return "postgres";
-  throw new Error(`DEX_DB_BACKEND must be one of sqlite, postgres, got "${raw}"`);
+  throw new Error(`DEX_DB_BACKEND must be one of sqlite, postgres, got ${quoteRejected(raw)}`);
 }
 
 function parseLogLevel(fallback: LogLevel): LogLevel {
   const raw = process.env.LOG_LEVEL?.trim().toLowerCase();
   if (!raw) return fallback;
   if (!VALID_LOG_LEVELS.includes(raw as LogLevel)) {
-    throw new Error(`LOG_LEVEL must be one of ${VALID_LOG_LEVELS.join(", ")}, got "${raw}"`);
+    throw new Error(`LOG_LEVEL must be one of ${VALID_LOG_LEVELS.join(", ")}, got ${quoteRejected(raw)}`);
   }
   return raw as LogLevel;
 }
@@ -263,9 +275,11 @@ export function loadConfig(): LoadConfigResult {
 
   const warnings: string[] = [];
 
+  // URL warnings name the variable, never the value: a provider URL carries
+  // its API key as a path segment, and boot warnings go straight to the log.
   const rpcUrl = requireString("RPC_URL");
   if (!/^(wss?|https?):\/\//i.test(rpcUrl)) {
-    warnings.push(`RPC_URL "${rpcUrl}" is not an http(s) or ws(s) URL.`);
+    warnings.push("RPC_URL is not an http(s) or ws(s) URL (it must start with http://, https://, ws:// or wss://).");
   }
 
   const chainIdRaw = optionalString("CHAIN_ID");
@@ -307,7 +321,9 @@ export function loadConfig(): LoadConfigResult {
   // traffic lands on it at once, so the same aggregate-limit math applies.
   const rpcFallbackUrl = optionalString("RPC_FALLBACK_URL");
   if (rpcFallbackUrl && !/^(wss?|https?):\/\//i.test(rpcFallbackUrl)) {
-    warnings.push(`RPC_FALLBACK_URL "${rpcFallbackUrl}" is not an http(s) or ws(s) URL.`);
+    warnings.push(
+      "RPC_FALLBACK_URL is not an http(s) or ws(s) URL (it must start with http://, https://, ws:// or wss://).",
+    );
   }
   if (rpcFallbackUrl && rpcFallbackUrl === rpcUrl) {
     warnings.push(
@@ -484,6 +500,7 @@ export function loadConfig(): LoadConfigResult {
     },
     dexscreenerLogoFallback: parseBoolean("DEXSCREENER_LOGO_FALLBACK", false),
     dexscreenerChainId: optionalString("DEXSCREENER_CHAIN_ID") ?? "robinhood",
+    tokenMetadataSweep: parseBoolean("TOKEN_METADATA_SWEEP", false),
     openseaApiKey: optionalString("OPENSEA_API_KEY") ?? null,
     openseaChainSlug: optionalString("OPENSEA_CHAIN_SLUG") ?? "robinhood",
     reconnect: {
