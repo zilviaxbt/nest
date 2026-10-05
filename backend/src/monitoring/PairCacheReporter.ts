@@ -44,10 +44,16 @@ export class PairCacheReporter implements ILifecycle {
     const stats = this.pairs.listByTokenCacheStats?.(true);
     if (!stats) return null;
     const lookups = stats.hits + stats.misses;
+    const joined = stats.joined ?? 0;
+    // `queries` is what reached the database: every miss that did not join an
+    // in-flight fetch. hitRate is the share served from memory with no wait;
+    // `served` adds the joiners, who waited on someone else's query.
     const line = {
       ...stats,
       lookups,
+      queries: stats.misses - joined,
       hitRate: lookups === 0 ? 1 : Math.round((stats.hits / lookups) * 1000) / 1000,
+      served: lookups === 0 ? 1 : Math.round(((stats.hits + joined) / lookups) * 1000) / 1000,
     };
     this.logger.info("pairs-by-token cache", line);
     return line;
