@@ -9,7 +9,7 @@ import {
 } from "./listingRebuildSql";
 import { AUTOMATED_REASON_SQL } from "../../services/automatedTrader";
 import { OUTCOME_MATURITY_SEC } from "../../services/deployerScore";
-import { BoundedTtlCache } from "../../utils/boundedTtlCache";
+import { BoundedTtlCache, type BoundedTtlCacheStats } from "../../utils/boundedTtlCache";
 import type {
   ArchivedSwap,
   ArchivedSwapKey,
@@ -514,6 +514,10 @@ class PgPairRepository {
       [limit],
     );
     return rows.map(toPair);
+  }
+  /** Hit/miss/eviction counters for the pairs-by-token cache (the ops log reads them each minute). */
+  listByTokenCacheStats(reset = false): BoundedTtlCacheStats {
+    return this.byTokenCache.stats(reset);
   }
   async listByToken(token: string): Promise<Pair[]> {
     const t = token.toLowerCase();

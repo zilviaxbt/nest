@@ -11,6 +11,7 @@ export * from "./TreasuryTracker";
 export * from "./SystemProbe";
 export * from "./capacity";
 export * from "./PeakTracker";
+export * from "./PairCacheReporter";
 export * from "./MetricsService";
 export * from "./BackfillTracker";
 export * from "./MetricsHistory";

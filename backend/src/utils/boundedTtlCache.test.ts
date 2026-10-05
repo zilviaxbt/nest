@@ -74,3 +74,21 @@ describe("BoundedTtlCache", () => {
     expect(() => new BoundedTtlCache(1, 0)).toThrow();
   });
 });
+
+describe("BoundedTtlCache.stats", () => {
+  it("counts hits, misses, TTL expiries and cap evictions, and can reset", () => {
+    let t = 0;
+    const cache = new BoundedTtlCache<string, number>(2, 1_000, () => t);
+    expect(cache.get("a")).toBeUndefined(); // miss
+    cache.set("a", 1);
+    expect(cache.get("a")).toBe(1); // hit
+    t = 1_000;
+    expect(cache.get("a")).toBeUndefined(); // expired → also a miss
+    cache.set("a", 1);
+    cache.set("b", 2);
+    cache.set("c", 3); // evicts a
+    expect(cache.stats()).toEqual({ hits: 1, misses: 2, expired: 1, evictions: 1, size: 2 });
+    expect(cache.stats(true).hits).toBe(1);
+    expect(cache.stats()).toEqual({ hits: 0, misses: 0, expired: 0, evictions: 0, size: 2 });
+  });
+});
