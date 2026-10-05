@@ -1504,6 +1504,45 @@ class PgNativeTransferRepository {
   }
 }
 
+/**
+ * One row per address, in first-seen order, folded exactly the way the
+ * ON CONFLICT(address) clause folds a later upsert onto an existing row: the
+ * identity fields (creator, tx_hash, block_number, ts) stay with the FIRST
+ * creation, bytecode_hash and implementation take a later non-null value,
+ * is_proxy takes the later value. Shared by the PG and SQLite conflict
+ * clauses, so the fold and two sequential upserts give the same row.
+ *
+ * WHY (2026-10-05): a 64-block live window held two creations at the same
+ * address (two transactions whose receipts named it — a CREATE2 redeploy after
+ * a selfdestruct), and the multi-row INSERT ... ON CONFLICT DO UPDATE failed
+ * with "cannot affect row a second time". The explorer retried that window
+ * every few seconds for an hour until its fast-forward valve skipped it, and
+ * the gap healer would have failed the same way on replay.
+ */
+export function mergeCreationsByAddress(
+  rows: readonly StoredContractCreation[],
+): StoredContractCreation[] {
+  const byAddress = new Map<string, StoredContractCreation>();
+  for (const r of rows) {
+    // Keyed on the exact text, as the conflict target is: callers lowercase
+    // addresses before they reach the repository, and the fold must never
+    // merge two rows the statement itself would treat as distinct.
+    const key = r.address;
+    const prev = byAddress.get(key);
+    if (!prev) {
+      byAddress.set(key, r);
+      continue;
+    }
+    byAddress.set(key, {
+      ...prev,
+      bytecodeHash: r.bytecodeHash ?? prev.bytecodeHash,
+      isProxy: r.isProxy,
+      implementation: r.implementation ?? prev.implementation,
+    });
+  }
+  return [...byAddress.values()];
+}
+
 class PgContractCreationRepository {
   constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
   private static readonly COLS = [
@@ -1555,12 +1594,14 @@ class PgContractCreationRepository {
   }
   public async upsertMany(rows: StoredContractCreation[]): Promise<void> {
     if (!rows.length) return;
+    // One statement may name an address only once (see mergeCreationsByAddress).
+    const merged = mergeCreationsByAddress(rows);
     await this.batch((exec) =>
       bulkInsert(
         exec,
         "contract_creations",
         PgContractCreationRepository.COLS,
-        rows.map((r) => PgContractCreationRepository.values(r)),
+        merged.map((r) => PgContractCreationRepository.values(r)),
         PgContractCreationRepository.CONFLICT,
       ),
     );

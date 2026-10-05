@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { makeEnv } from "../../../test/kit";
 import type { PgExecutor } from "../../PgDatabase";
 import type { AddressRelationship, StoredNft1155Transfer, StoredNftTransfer, StoredTokenTransfer, StoredTransaction } from "../../../types";
-import { createPgExplorerRepositories } from "./PgExplorerRepositories";
+import { createPgExplorerRepositories, mergeCreationsByAddress } from "./PgExplorerRepositories";
 
 /**
  * Characterization of the explorer read paths against a fake executor — no
@@ -556,5 +556,62 @@ describe("PgExplorerGapRepository.summary", () => {
     results.push([{ ranges: "0", blocks: "0", oldest_from: null, newest_to: null }]);
     expect(await repos.gaps.summary()).toEqual({ ranges: 0, blocks: 0, oldestFrom: null, newestTo: null });
     expect(await repos.gaps.summary()).toEqual({ ranges: 0, blocks: 0, oldestFrom: null, newestTo: null });
+  });
+});
+
+describe("PgContractCreationRepository.upsertMany with a repeated address (2026-10-05 stuck window)", () => {
+  const ADDR_C = "0xcccc000000000000000000000000000000000000";
+  const first = {
+    address: ADDR_C, creator: "0xaaaa000000000000000000000000000000000000", txHash: "0xtx1",
+    blockNumber: 80_694_760, ts: 1_791_190_000, bytecodeHash: null, isProxy: 0, implementation: null,
+  };
+  const other = {
+    address: "0xdddd000000000000000000000000000000000000", creator: "0xbbbb000000000000000000000000000000000000",
+    txHash: "0xtx2", blockNumber: 80_694_761, ts: 1_791_190_001, bytecodeHash: null, isProxy: 0, implementation: null,
+  };
+  const again = {
+    address: ADDR_C, creator: "0xeeee000000000000000000000000000000000000",
+    txHash: "0xtx3", blockNumber: 80_694_790, ts: 1_791_190_030, bytecodeHash: "0xhash", isProxy: 1, implementation: "0xim",
+  };
+
+  it("folds the duplicate into ONE row per address so the statement cannot hit a key twice", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.contractCreations.upsertMany([first, other, again]);
+    const ins = statements.filter((s) => s.text.includes("INSERT INTO contract_creations"));
+    expect(ins).toHaveLength(1);
+    expect(ins[0].params).toHaveLength(16); // two rows × eight columns, not three
+    // First-seen order, identity from the FIRST creation, resolution from the later one.
+    expect(ins[0].params.slice(0, 8)).toEqual([
+      ADDR_C, first.creator, "0xtx1", 80_694_760, 1_791_190_000, "0xhash", 1, "0xim",
+    ]);
+    expect(ins[0].params[8]).toBe(other.address);
+  });
+
+  it("gives the same row two sequential upserts give (parity with the conflict clause)", async () => {
+    // The SQLite store runs the identical ON CONFLICT clause row by row.
+    const env = makeEnv();
+    await env.explorer.contractCreations.upsertMany([first]);
+    await env.explorer.contractCreations.upsertMany([again]);
+    const sequential = await env.explorer.contractCreations.get(ADDR_C);
+    const [folded] = mergeCreationsByAddress([first, again]);
+    expect(folded).toEqual(sequential);
+  });
+
+  it("keeps a row with no duplicate exactly as it was", () => {
+    expect(mergeCreationsByAddress([first, other])).toEqual([first, other]);
+  });
+
+  it("three rows fold like three sequential upserts: keep-previous and overwrite branches both exercised", async () => {
+    // A(null,0,null) → B("h",1,null) → C(null,0,"im"): bytecode_hash must KEEP "h"
+    // (C is null), is_proxy must take C's 0, implementation must take C's "im".
+    const a = { ...first };
+    const b = { ...first, creator: "0xb000000000000000000000000000000000000000", txHash: "0xtxb", blockNumber: first.blockNumber + 1, bytecodeHash: "0xh", isProxy: 1, implementation: null };
+    const c = { ...first, creator: "0xc000000000000000000000000000000000000000", txHash: "0xtxc", blockNumber: first.blockNumber + 2, bytecodeHash: null, isProxy: 0, implementation: "0xim" };
+    const env = makeEnv();
+    for (const row of [a, b, c]) await env.explorer.contractCreations.upsertMany([row]);
+    const sequential = await env.explorer.contractCreations.get(ADDR_C);
+    const [folded] = mergeCreationsByAddress([a, b, c]);
+    expect(folded).toEqual(sequential);
+    expect(folded).toMatchObject({ creator: first.creator, txHash: "0xtx1", bytecodeHash: "0xh", isProxy: 0, implementation: "0xim" });
   });
 });
