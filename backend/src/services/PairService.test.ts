@@ -261,3 +261,44 @@ describe("PairService resolution-failure classification", () => {
     expect(store.has(ADDR)).toBe(true);
   });
 });
+
+describe("PairService.knownAmong (bulk existence check for history walks)", () => {
+  const CACHED = "0xcccc000000000000000000000000000000000000";
+  const STORED = "0xdddd000000000000000000000000000000000000";
+  const ABSENT = "0xeeee000000000000000000000000000000000000";
+
+  it("answers from the cache, reads only the misses in one batch, and caches nothing it read", async () => {
+    const store = new Map<string, Pair>([
+      [CACHED, row(CACHED)],
+      [STORED, row(STORED)],
+    ]);
+    const batches: string[][] = [];
+    let gets = 0;
+    const noop = () => {};
+    const service = new PairService(
+      {
+        get: async (a: string) => {
+          gets += 1;
+          return store.get(a);
+        },
+        getMany: async (addrs: string[]) => {
+          batches.push(addrs);
+          return new Map(addrs.filter((a) => store.has(a)).map((a) => [a, store.get(a) as Pair]));
+        },
+      } as never,
+      { ensure: async () => {} } as never,
+      {} as never,
+      { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+    );
+    await service.getKnown(CACHED); // warms the cache
+    gets = 0;
+
+    const known = await service.knownAmong([CACHED, STORED.toUpperCase().replace("0X", "0x"), ABSENT, STORED]);
+    expect([...known].sort()).toEqual([CACHED, STORED]);
+    expect(batches).toEqual([[STORED, ABSENT]]);
+
+    // STORED was read but not cached: the next lookup still goes to the repo.
+    await service.getKnown(STORED);
+    expect(gets).toBe(1);
+  });
+});

@@ -928,6 +928,31 @@ describe("PgIngestGapRepository", () => {
     expect(statements[1].text).toContain("WHERE status='pending'");
   });
 
+  it("listAll reads both statuses, lowest range first, and maps the status", async () => {
+    const statements: string[] = [];
+    const rows = [
+      { from_block: 100, to_block: 200, created_ts: 1, status: "parked" },
+      { from_block: 300, to_block: 400, created_ts: 2, status: "pending" },
+    ];
+    const exec: PgExecutor = {
+      query: async (text: string) => {
+        statements.push(text);
+        return { rows, rowCount: rows.length };
+      },
+    } as never;
+    const repos = createPgDexRepositories(
+      { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) } as never,
+      makeEnv().db,
+    );
+
+    expect(await repos.ingestGaps.listAll()).toEqual([
+      { fromBlock: 100, toBlock: 200, createdTs: 1, status: "parked" },
+      { fromBlock: 300, toBlock: 400, createdTs: 2, status: "pending" },
+    ]);
+    expect(statements[0]).not.toContain("WHERE");
+    expect(statements[0]).toContain("ORDER BY from_block ASC, to_block ASC");
+  });
+
   it("summary is one aggregate that splits pending blocks at the bound with LEAST/GREATEST", async () => {
     const { statements, repos } = fakeRepos();
     await repos.ingestGaps.summary(71_981_746);

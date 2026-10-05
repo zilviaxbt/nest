@@ -1,6 +1,6 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
-import type { IngestGap, IngestGapSummary } from "../../interfaces";
+import type { IngestGap, IngestGapRow, IngestGapSummary } from "../../interfaces";
 
 interface GapRow {
   from_block: number;
@@ -10,6 +10,10 @@ interface GapRow {
 
 function toGap(row: GapRow): IngestGap {
   return { fromBlock: row.from_block, toBlock: row.to_block, createdTs: row.created_ts };
+}
+
+function toGapRow(row: GapRow & { status: string }): IngestGapRow {
+  return { ...toGap(row), status: row.status === "parked" ? "parked" : "pending" };
 }
 
 /**
@@ -24,6 +28,7 @@ function toGap(row: GapRow): IngestGap {
 export class IngestGapRepository {
   private readonly recordStmt: Statement;
   private readonly listStmt: Statement;
+  private readonly listAllStmt: Statement;
   private readonly advanceStmt: Statement;
   private readonly deleteStmt: Statement;
   private readonly parkStmt: Statement;
@@ -37,6 +42,9 @@ export class IngestGapRepository {
     `);
     this.listStmt = db.prepare(
       `SELECT * FROM ingest_gaps WHERE status = 'pending' ORDER BY from_block ASC, to_block ASC`,
+    );
+    this.listAllStmt = db.prepare(
+      `SELECT from_block, to_block, created_ts, status FROM ingest_gaps ORDER BY from_block ASC, to_block ASC`,
     );
     this.advanceStmt = db.prepare(
       `UPDATE ingest_gaps SET from_block = ? WHERE from_block = ? AND to_block = ?`,
@@ -70,6 +78,10 @@ export class IngestGapRepository {
 
   public list(): IngestGap[] {
     return (this.listStmt.all() as GapRow[]).map(toGap);
+  }
+
+  public listAll(): IngestGapRow[] {
+    return (this.listAllStmt.all() as Array<GapRow & { status: string }>).map(toGapRow);
   }
 
   public advance(fromBlock: number, toBlock: number, newFromBlock: number): void {

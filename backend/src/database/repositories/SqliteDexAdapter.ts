@@ -162,6 +162,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
         sync.ingestGaps.record(gap);
       },
       list: async () => sync.ingestGaps.list(),
+      listAll: async () => sync.ingestGaps.listAll(),
       advance: async (from, to, newFrom) => {
         sync.ingestGaps.advance(from, to, newFrom);
       },

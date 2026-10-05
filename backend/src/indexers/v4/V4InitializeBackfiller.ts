@@ -7,35 +7,69 @@ import type {
   ILogger,
   IMetaRepository,
 } from "../../interfaces";
-import type { Log } from "../../types";
+import { waitWhileDexLiveLagHigh } from "../../indexer/dexLivePriority";
+import { SkippedBlocks, getLogsSplit, registerInitializes, sleep } from "./initializeScan";
 import type { V4PoolIndexer } from "./V4PoolIndexer";
 
-/** Checkpoint cursor (block height the walk has fully ingested through). */
+/** Checkpoint cursor: every block below it has been fully walked. */
 const META_CURSOR = "v4InitBackfillBlock";
-/** Manager-set identity — a config change restarts the walk from genesis. */
+/** Manager-set identity of the completed walk. */
 const META_FOR = "v4InitBackfillFor";
+/** Walk version the stored checkpoint was written under (absent = 1). */
+const META_VERSION = "v4InitBackfillVersion";
+/** Inclusive end of a one-time version re-walk; absent or "" = walk to head. */
+const META_REWALK_TO = "v4InitBackfillRewalkTo";
+/**
+ * 2 (2026-10-02): version 1 persisted `chunkEnd + 1` after a graceful stop
+ * mid-chunk, so each truncated chunk's suffix was never walked — 8,151
+ * Initializes below the completed cursor 45,408,032 had no pairs row.
+ */
+export const V4_INIT_WALK_VERSION = 2;
 /** Blocks per getLogs request (address+topic filtered = cheap on the node). */
 const CHUNK = 50_000;
 /** Pause between chunks — the DB writer is the box's scarce resource. */
 const CHUNK_PAUSE_MS = 500;
 /** Pause between pool inserts within a chunk (metadata ensure = eth_calls). */
 const EVENT_PAUSE_MS = 20;
+/** Sleep between live-lag gate probes while the tail is behind. */
+const GATE_POLL_MS = 2_000;
+
+export interface V4InitializeBackfillerOptions {
+  readonly chunkPauseMs?: number;
+  readonly eventPauseMs?: number;
+  readonly gatePollMs?: number;
+}
 
 /**
- * One-shot, checkpointed walk over the PoolManager's `Initialize` history.
+ * Checkpointed walk over the PoolManager's `Initialize` history.
  *
  * The live tail only sees v4 pools created after enablement; every pool
  * initialized before that would leave its swaps permanently unattributable
  * (the v4 swap path resolves pools cache/DB-only — no lazy chain fallback
  * exists for a PoolId). This walks genesis→head once, feeding each
- * Initialize through the same V4PoolIndexer as the live path (idempotent:
- * first-persist notification only), then marks itself done. Resumes from
- * the chunk checkpoint after a restart.
+ * Initialize of a pool without a pair row through the same V4PoolIndexer as
+ * the live path, then marks itself done. The cursor only ever covers fully
+ * processed blocks: a stop mid-chunk persists the block of the first
+ * unprocessed log, so a restart re-walks from there. Consults the DEX live-lag
+ * gate before every chunk.
+ *
+ * Version re-walk: a checkpoint written by an older walk version is walked
+ * again ONCE from genesis. When that older walk had completed, the re-walk
+ * ends at its old cursor − 1 (everything above was ingested by the live tail
+ * or sits in the gap ledger, which V4InitializePrepass scans); an unfinished
+ * one walks on to head as before. Registration skips pools that already have
+ * a row, so the re-walk costs one getLogs per chunk plus one batched pairs
+ * read per chunk with Initializes, and writes only the missing pools. Crash
+ * safety: the end bound is written before the completion marker is cleared,
+ * and the version last.
  */
 export class V4InitializeBackfiller implements ILifecycle {
   private readonly logger: ILogger;
   private readonly managers: string[];
   private readonly topic0: string | undefined;
+  private readonly chunkPauseMs: number;
+  private readonly eventPauseMs: number;
+  private readonly gatePollMs: number;
   private running = false;
 
   constructor(
@@ -47,10 +81,14 @@ export class V4InitializeBackfiller implements ILifecycle {
     managers: string[],
     logger: ILogger,
     private readonly tracker?: IBackfillTracker,
+    options: V4InitializeBackfillerOptions = {},
   ) {
     this.logger = logger.child("v4-init-backfill");
     this.managers = managers.map((m) => m.toLowerCase());
     this.topic0 = registry.topicsForEvents(["Initialize"])[0];
+    this.chunkPauseMs = options.chunkPauseMs ?? CHUNK_PAUSE_MS;
+    this.eventPauseMs = options.eventPauseMs ?? EVENT_PAUSE_MS;
+    this.gatePollMs = options.gatePollMs ?? GATE_POLL_MS;
   }
 
   public async start(): Promise<void> {
@@ -78,62 +116,76 @@ export class V4InitializeBackfiller implements ILifecycle {
   private async run(): Promise<void> {
     try {
       const head = await this.client.getBlockNumber();
+      await this.upgradeWalkVersion();
 
-      // Config change (different manager set) restarts from genesis.
       const doneFor = await this.meta.get(META_FOR);
       if (doneFor === this.backfillKey()) {
         this.tracker?.markComplete("v4-pools");
         this.logger.info("Skipped — v4 Initialize history already walked");
         return;
       }
-      const cursorRaw = await this.meta.get(META_CURSOR);
-      let cursor = cursorRaw ? Number.parseInt(cursorRaw, 10) : 0;
-      if (!Number.isFinite(cursor) || cursor < 0) cursor = 0;
+      let cursor = parseBlock(await this.meta.get(META_CURSOR)) ?? 0;
+      const rewalkTo = parseBlock(await this.meta.get(META_REWALK_TO));
+      const end = Math.min(head, rewalkTo ?? head);
 
       this.tracker?.start(
         "v4-pools",
-        head - cursor,
-        `Walking v4 Initialize history ${cursor.toLocaleString()}–${head.toLocaleString()}`,
+        Math.max(0, end - cursor),
+        `Walking v4 Initialize history ${cursor.toLocaleString()}–${end.toLocaleString()}`,
       );
-      this.logger.info("Walking v4 Initialize history", { from: cursor, head });
+      this.logger.info("Walking v4 Initialize history", { from: cursor, to: end, head, rewalk: rewalkTo !== undefined });
 
+      let seen = 0;
       let pools = 0;
+      const skipped = new SkippedBlocks(this.logger);
       const tsByBlock = new Map<number, number>();
-      while (cursor <= head && this.running) {
-        const chunkEnd = Math.min(head, cursor + CHUNK - 1);
-        const logs = await this.getLogsSplit(cursor, chunkEnd);
+      while (cursor <= end && this.running) {
+        const proceed = await waitWhileDexLiveLagHigh(
+          () => this.running,
+          this.client,
+          this.meta,
+          this.logger,
+          this.gatePollMs,
+          "v4 Initialize walk",
+        );
+        if (!proceed) break;
+        const chunkEnd = Math.min(end, cursor + CHUNK - 1);
+        const logs = await getLogsSplit(
+          this.client,
+          { address: this.managers, topics: [this.topic0 as string] },
+          cursor,
+          chunkEnd,
+          { mode: "skip", skipped },
+        );
         logs.sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index);
-        for (const log of logs) {
-          if (!this.running) break;
-          const decoded = this.decoder.decode(log);
-          if (!decoded) continue;
-          let ts = tsByBlock.get(log.blockNumber);
-          if (ts === undefined) {
-            ts = await this.client.getBlockTimestamp(log.blockNumber).catch(() => 0);
-            tsByBlock.set(log.blockNumber, ts);
-            // Bound the memo — a genesis walk touches many distinct blocks.
-            if (tsByBlock.size > 10_000) tsByBlock.clear();
-          }
-          await this.poolIndexer.handleEvent({ ...decoded, ts });
-          pools++;
-          if (EVENT_PAUSE_MS > 0) {
-            await new Promise<void>((r) => setTimeout(r, EVENT_PAUSE_MS));
-          }
-        }
-        cursor = chunkEnd + 1;
+        const batch = await registerInitializes(
+          logs,
+          { client: this.client, decoder: this.decoder, poolIndexer: this.poolIndexer },
+          { isRunning: () => this.running, eventPauseMs: this.eventPauseMs, tsByBlock },
+        );
+        seen += batch.seen;
+        pools += batch.registered;
+        cursor = batch.stoppedAtBlock ?? chunkEnd + 1;
         await this.meta.set(META_CURSOR, String(cursor));
         this.tracker?.update("v4-pools", {
-          current: Math.min(cursor, head),
-          total: head,
-          detail: `${pools} pools · at block ${Math.min(cursor, head).toLocaleString()}`,
+          current: Math.min(cursor, end),
+          total: end,
+          detail: `${pools} pools · at block ${Math.min(cursor, end).toLocaleString()}`,
         });
-        await new Promise<void>((r) => setTimeout(r, CHUNK_PAUSE_MS));
+        if (batch.stoppedAtBlock !== undefined) break;
+        await sleep(this.chunkPauseMs);
       }
 
-      if (this.running) {
+      if (this.running && cursor > end) {
         await this.meta.set(META_FOR, this.backfillKey());
+        if (rewalkTo !== undefined) await this.meta.set(META_REWALK_TO, "");
         this.tracker?.complete("v4-pools", `${pools} v4 pools ingested`);
-        this.logger.info("v4 Initialize history walk complete", { pools });
+        this.logger.info("v4 Initialize history walk complete", {
+          pools,
+          initializesSeen: seen,
+          skippedBlocks: skipped.count,
+          skippedSample: skipped.sample,
+        });
       }
     } catch (err) {
       this.tracker?.fail("v4-pools", err instanceof Error ? err.message : String(err));
@@ -143,28 +195,35 @@ export class V4InitializeBackfiller implements ILifecycle {
     }
   }
 
-  /** Address+topic-filtered getLogs with range-split on RPC rejections. */
-  private async getLogsSplit(from: number, to: number): Promise<Log[]> {
-    try {
-      return await this.client.getLogs({
-        fromBlock: from,
-        toBlock: to,
-        address: this.managers,
-        topics: this.topic0 ? [this.topic0] : undefined,
+  /** One-time reset of a checkpoint written by an older walk version (see class doc). */
+  private async upgradeWalkVersion(): Promise<void> {
+    const version = parseBlock(await this.meta.get(META_VERSION)) ?? 1;
+    if (version >= V4_INIT_WALK_VERSION) return;
+    const cursor = parseBlock(await this.meta.get(META_CURSOR)) ?? 0;
+    const completed = (await this.meta.get(META_FOR)) === this.backfillKey();
+    const existingEnd = parseBlock(await this.meta.get(META_REWALK_TO));
+    let rewalkTo = existingEnd;
+    if (completed && cursor > 0 && existingEnd === undefined) {
+      rewalkTo = cursor - 1;
+      await this.meta.set(META_REWALK_TO, String(rewalkTo));
+    }
+    await this.meta.set(META_FOR, "");
+    await this.meta.set(META_CURSOR, "0");
+    await this.meta.set(META_VERSION, String(V4_INIT_WALK_VERSION));
+    if (cursor > 0 || rewalkTo !== undefined) {
+      this.logger.info("Re-walking v4 Initialize history once (walk version upgrade)", {
+        fromVersion: version,
+        toVersion: V4_INIT_WALK_VERSION,
+        oldCursor: cursor,
+        rewalkTo: rewalkTo ?? "head",
       });
-    } catch (err) {
-      if (to > from) {
-        const mid = Math.floor((from + to) / 2);
-        return [
-          ...(await this.getLogsSplit(from, mid)),
-          ...(await this.getLogsSplit(mid + 1, to)),
-        ];
-      }
-      this.logger.warn("getLogs failed for single block; skipping", {
-        block: from,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return [];
     }
   }
+}
+
+/** Non-negative integer meta value, or undefined when absent, empty or malformed. */
+function parseBlock(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }

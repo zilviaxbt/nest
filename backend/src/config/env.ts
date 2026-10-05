@@ -460,6 +460,7 @@ export function loadConfig(): LoadConfigResult {
       // documented address.
       v4PoolManagers: parseAddressList("DEX_V4_POOL_MANAGERS"),
       v4Disabled: parseBoolean("V4_INGEST_DISABLED", false),
+      v4InitPrepassEnabled: parseBoolean("V4_INIT_PREPASS_ENABLED", true),
       wrappedNative,
       stablecoins: parseAddressList("STABLECOIN_ADDRESSES"),
       minLiquidityNative: Math.max(0, parseFloatEnv("MIN_LIQUIDITY_NATIVE", 0.001)),

@@ -341,6 +341,18 @@ describe("ingestGaps (SQLite)", () => {
     // …but the row itself survives for operator re-queue.
     expect(await repos.ingestGaps.count()).toBe(2);
   });
+
+  it("listAll serves pending AND parked rows with their status, lowest range first", async () => {
+    const { repos } = makeEnv();
+    await repos.ingestGaps.record({ fromBlock: 300, toBlock: 400, createdTs: 2 });
+    await repos.ingestGaps.record({ fromBlock: 100, toBlock: 200, createdTs: 1 });
+    await repos.ingestGaps.park(100, 200);
+
+    expect(await repos.ingestGaps.listAll()).toEqual([
+      { fromBlock: 100, toBlock: 200, createdTs: 1, status: "parked" },
+      { fromBlock: 300, toBlock: 400, createdTs: 2, status: "pending" },
+    ]);
+  });
 });
 
 describe("ingestGaps.summary (SQLite rollback path, same shape as Postgres)", () => {

@@ -31,6 +31,7 @@ const TOUCHED = [
   "LOG_CHUNK_SIZE",
   "CONFIRMATIONS",
   "MAX_MARKET_CAP_USD",
+  "V4_INIT_PREPASS_ENABLED",
   "OPS_NOTIFY_ENABLED",
   "OPS_NOTIFY_WEBHOOK_URL",
   "OPS_NOTIFY_FORMAT",
@@ -93,6 +94,7 @@ function setEnv(overrides: Record<string, string> = {}): void {
     LOG_CHUNK_SIZE: "",
     CONFIRMATIONS: "",
     MAX_MARKET_CAP_USD: "",
+    V4_INIT_PREPASS_ENABLED: "",
     OPS_NOTIFY_ENABLED: "",
     OPS_NOTIFY_WEBHOOK_URL: "",
     OPS_NOTIFY_FORMAT: "",
@@ -317,6 +319,20 @@ describe("explorer fast-forward tripwire (loadConfig)", () => {
       EXPLORER_BACKFILL_BLOCKS: "5000",
     });
     expect(() => loadConfig()).not.toThrow();
+  });
+});
+
+describe("V4_INIT_PREPASS_ENABLED (loadConfig)", () => {
+  it("defaults to on", () => {
+    setEnv();
+    expect(loadConfig().config.dex.v4InitPrepassEnabled).toBe(true);
+  });
+
+  it("switches off on false or 0", () => {
+    setEnv({ V4_INIT_PREPASS_ENABLED: "false" });
+    expect(loadConfig().config.dex.v4InitPrepassEnabled).toBe(false);
+    setEnv({ V4_INIT_PREPASS_ENABLED: "0" });
+    expect(loadConfig().config.dex.v4InitPrepassEnabled).toBe(false);
   });
 });
 
