@@ -57,6 +57,7 @@ const TOUCHED = [
   "ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS",
   "ALERTS_EXTERNAL_DRY_RUN",
   "ALERTS_PUBLIC_BASE_URL",
+  "TOKEN_METADATA_SWEEP",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -118,6 +119,7 @@ function setEnv(overrides: Record<string, string> = {}): void {
     ALERTS_EXTERNAL_SUSPEND_AFTER_FAILS: "",
     ALERTS_EXTERNAL_DRY_RUN: "",
     ALERTS_PUBLIC_BASE_URL: "",
+    TOKEN_METADATA_SWEEP: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -183,6 +185,18 @@ describe("EXPLORER_LIVE_RECEIPTS (loadConfig)", () => {
     setEnv({ EXPLORER_LIVE_RECEIPTS: "true" });
     const { config } = loadConfig();
     expect(config.explorer.liveReceipts).toBe(true);
+  });
+});
+
+describe("TOKEN_METADATA_SWEEP (loadConfig)", () => {
+  it("defaults to off: the whole-table re-read runs only when an operator asks", () => {
+    setEnv();
+    expect(loadConfig().config.tokenMetadataSweep).toBe(false);
+  });
+
+  it("parses 1", () => {
+    setEnv({ TOKEN_METADATA_SWEEP: "1" });
+    expect(loadConfig().config.tokenMetadataSweep).toBe(true);
   });
 });
 

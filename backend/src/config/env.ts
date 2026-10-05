@@ -491,6 +491,7 @@ export function loadConfig(): LoadConfigResult {
     },
     dexscreenerLogoFallback: parseBoolean("DEXSCREENER_LOGO_FALLBACK", false),
     dexscreenerChainId: optionalString("DEXSCREENER_CHAIN_ID") ?? "robinhood",
+    tokenMetadataSweep: parseBoolean("TOKEN_METADATA_SWEEP", false),
     openseaApiKey: optionalString("OPENSEA_API_KEY") ?? null,
     openseaChainSlug: optionalString("OPENSEA_CHAIN_SLUG") ?? "robinhood",
     reconnect: {

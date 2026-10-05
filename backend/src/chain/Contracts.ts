@@ -124,7 +124,7 @@ export class Contracts {
     const [symbol, name, decimals, totalSupply] = await Promise.all([
       this.readStringOrBytes32(address, "symbol"),
       this.readStringOrBytes32(address, "name"),
-      this.readDecimals(address),
+      this.getDecimals(address),
       this.getTotalSupply(address),
     ]);
     return {
@@ -256,7 +256,7 @@ export class Contracts {
    * failure the real value might be 6 — persisting 18 would misprice the token
    * by 10^12 — so the unknown is rethrown for the caller to classify.
    */
-  private async readDecimals(address: string): Promise<number> {
+  public async getDecimals(address: string): Promise<number> {
     try {
       const res = await this.client.call(address, ERC20.encodeFunctionData("decimals"));
       return Number(ERC20.decodeFunctionResult("decimals", res)[0]);

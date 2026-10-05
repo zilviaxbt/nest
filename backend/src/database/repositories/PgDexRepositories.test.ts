@@ -324,6 +324,20 @@ describe("PgPairRepository.getMany", () => {
   });
 });
 
+describe("PgTokenRepository.listAfter", () => {
+  it("is a keyset walk on the primary key, not a first_seen_block window", async () => {
+    // TokenMetadataSweep reaches rows below every newest-row window only
+    // because this read orders by address and resumes strictly after it.
+    const { statements, repos } = fakeRepos();
+    await repos.tokens.listAfter("0xABC", 500);
+
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toContain("WHERE address > $1 ORDER BY address LIMIT $2");
+    expect(statements[0].text).not.toContain("first_seen_block");
+    expect(statements[0].params).toEqual(["0xabc", 500]);
+  });
+});
+
 describe("PgPairRepository.listByQuote", () => {
   it("defaults to the shared cap, kept far above the pair population", async () => {
     const { statements, repos } = fakeRepos();
