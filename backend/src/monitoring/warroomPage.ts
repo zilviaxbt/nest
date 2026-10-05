@@ -37,6 +37,7 @@ import {
 
 interface StatSlot {
   key: string;
+  /** Empty: a full-width value line (a pre-formatted server string). */
   label: string;
 }
 
@@ -63,12 +64,17 @@ const COL_X0 = 20;
 const NODE_GEOM: Record<WarRoomNodeId, NodeGeom> = {
   archive: {
     // Top of the sources column: the self-hosted primary since the cutover.
-    y: 120,
-    h: 128,
+    // Grown around the old centre (y 184) so its wires keep their routing.
+    // Owner-ruling default: the node word and the two archiveSlots lines
+    // lead, calls / min stays, avg latency moved to the panel.
+    y: 96,
+    h: 176,
     sourceCard: true,
     stats: [
+      { key: "arc-node", label: "node" },
+      { key: "arc-exec", label: "" },
+      { key: "arc-tip", label: "" },
       { key: "arc-calls", label: "calls / min" },
-      { key: "arc-avg", label: "avg" },
     ],
   },
   rpc: {
@@ -92,8 +98,9 @@ const NODE_GEOM: Record<WarRoomNodeId, NodeGeom> = {
     ],
   },
   explorer: {
-    y: 320,
-    h: 118,
+    // Same centre (y 379) as before; tall enough that the alert count is not clipped.
+    y: 313,
+    h: 132,
     stats: [
       { key: "ex-lag", label: "lag" },
       { key: "ex-blocks", label: "blocks" },
@@ -213,7 +220,11 @@ function edgePath(id: WarRoomEdgeId, from: WarRoomNodeId, to: WarRoomNodeId): st
 
 function nodeSvg(n: NodeLayout): string {
   const stats = n.stats
-    .map((s) => `<div class="nrow"><span>${s.label}</span><b id="v-${s.key}">—</b></div>`)
+    .map((s) =>
+      s.label === ""
+        ? `<div class="nrow nline"><b id="v-${s.key}">—</b></div>`
+        : `<div class="nrow"><span id="l-${s.key}">${s.label}</span><b id="v-${s.key}">—</b></div>`,
+    )
     .join("");
   const statsBlock = stats ? `<div class="nstats">${stats}</div>` : "";
   // Source cards carry the failover badge + per-role chip slots (hidden until
@@ -329,6 +340,8 @@ export const WARROOM_HTML = `<!doctype html>
   }
   @keyframes dashdrift { to { stroke-dashoffset: -28; } }
   @media (prefers-reduced-motion: reduce) { .flow.on { animation: none; } }
+  /* gap-replay writes: lit but static, short dashes — the live tail is not flowing (owner-ruling default dash) */
+  .flow.on.replay { stroke-dasharray: 2 5; animation: none; }
 
   /* node cards — health = border/text tint only */
   .node { cursor: pointer; outline: none; }
@@ -358,6 +371,8 @@ export const WARROOM_HTML = `<!doctype html>
   .nrow b { font: 500 11px var(--mono); color: var(--text); }
   .nrow b.warn { color: var(--warn); }
   .nrow b.alert { color: #fca5a5; }
+  .nrow.nline { justify-content: flex-start; }
+  .nrow.nline b { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .nalert { margin-top: 6px; font: 600 10px var(--mono); color: var(--warn); }
   .node.alert .nalert { color: #fca5a5; }
 
@@ -403,6 +418,14 @@ export const WARROOM_HTML = `<!doctype html>
   .prow b.warn { color: var(--warn); }
   .prow b.alert { color: #fca5a5; }
   .pnote { margin: 6px 0 0; font-size: 11px; line-height: 1.6; color: var(--muted); }
+  .pchain { margin-bottom: 11px; }
+  .pchain:last-child { margin-bottom: 0; }
+  .pc-head { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text); }
+  .pc-head b { font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .pc-head b.warn { color: var(--warn); }
+  .pc-head b.alert { color: #fca5a5; }
+  .pchain .pnote { margin-top: 3px; color: var(--text); }
+  .pc-nums { margin-top: 2px; font: 500 10px var(--mono); color: var(--dim); overflow-wrap: anywhere; }
   .ptable { width: 100%; border-collapse: collapse; font: 11px var(--mono); }
   .ptable th {
     text-align: left; font: 700 9.5px var(--mono); text-transform: uppercase; letter-spacing: .08em;
@@ -543,6 +566,59 @@ ${MAP_SVG}
     return tone(v, th.warnBlocks + 1, th.alertBlocks + 1);
   }
 
+  /* ------------------------------- chain state ------------------------------ */
+
+  // A snapshot from a build without the chain block, or one too broken to
+  // read, renders as if the block were absent.
+  function chainOf(p) {
+    var c = p && p.chain;
+    return c && c.node ? c : null;
+  }
+  function fmtSigned(n) {
+    if (n == null || !isFinite(n)) return '—';
+    var r = Math.round(n);
+    if (r === 0) return '0';
+    return (r > 0 ? '+' : '-') + Math.abs(r).toLocaleString('en-US');
+  }
+  var LEDGER_WORDS = { 'blocked-by-node': 'blocked by node' };
+  var SOURCE_WORDS = { fallback: 'fallback', 'reset-by-restart': 'reset by restart' };
+  function nodeStateTone(s) {
+    if (s === 'frozen' || s === 'unreachable') return 'alert';
+    if (s === 'catching-up') return 'warn';
+    return '';
+  }
+  function pipeStateTone(s) {
+    if (s === 'stalled') return 'alert';
+    if (s === 'catching-up' || s === 'parked-above-node') return 'warn';
+    return '';
+  }
+  function ledgerStateTone(s) {
+    if (s === 'idle') return 'alert';
+    if (s === 'held') return 'warn';
+    return '';
+  }
+  function sourceStateTone(s) {
+    return s === 'fallback' || s === 'reset-by-restart' ? 'warn' : '';
+  }
+  /**
+   * The cards' lag slot. blocksBehind / lag is the clamped vsSource, a bare 0
+   * for a tail parked above the node or waiting on it, so outside live /
+   * catching-up / stalled the slot shows the signed distance to the node, or
+   * the state word when that distance is unknown. The "vs node" relabel is an
+   * owner-ruling default.
+   */
+  function lagSlot(pipe, clamped, th, label) {
+    var s = pipe && pipe.state;
+    if (!s || s === 'unknown' || s === 'live' || s === 'catching-up' || s === 'stalled') {
+      return { label: label, value: fmtInt(clamped), tone: lagTone(clamped, th) };
+    }
+    var t = s === 'parked-above-node' ? 'warn' : '';
+    if (s !== 'off' && pipe.vsNode != null && isFinite(pipe.vsNode)) {
+      return { label: 'vs node', value: fmtSigned(pipe.vsNode), tone: t };
+    }
+    return { label: label, value: String(pipe.word || s), tone: t };
+  }
+
   /* ------------------------------ apply payload ----------------------------- */
 
   function apply(p) {
@@ -617,22 +693,36 @@ ${MAP_SVG}
 
     p.edges.forEach(function (e) {
       var el = document.querySelector('[data-edge="' + e.id + '"]');
-      if (el) el.classList.toggle("on", !!e.active);
+      if (!el) return;
+      el.classList.toggle('on', !!e.active);
+      // Only indexer-postgres carries a mode: replay writes are drawn static.
+      el.classList.toggle('replay', !!e.active && e.mode === 'replay');
     });
 
     // The chain client's call stats belong to whichever endpoint is serving.
     var hostedServing = !selfPrimary || foActive;
     var archiveServing = selfPrimary && !src.fullFallback;
+    // chain.node describes the PRIMARY client: the archive node only when it is the primary.
+    var chain = chainOf(p);
+    var arcNode = selfPrimary && chain ? chain.node : null;
+    var arcSlots = selfPrimary && chain && chain.archiveSlots ? chain.archiveSlots : null;
+    setVal('v-arc-node', arcNode ? String(arcNode.word || arcNode.state || '—') : '—',
+      arcNode ? nodeStateTone(arcNode.state) : '');
+    setText('v-arc-exec', arcSlots && arcSlots.executed ? String(arcSlots.executed) : '—');
+    setText('v-arc-tip', arcSlots && arcSlots.tip ? String(arcSlots.tip) : '—');
     setText("v-arc-calls", archiveServing ? fmtRate(p.rpc.callsPerMin) : "—");
-    setText("v-arc-avg", archiveServing ? fmtMs(p.rpc.avgMs) : "—");
     setText("v-rpc-calls", hostedServing ? fmtRate(p.rpc.callsPerMin) : "—");
     setText("v-rpc-avg", hostedServing ? fmtMs(p.rpc.avgMs) : "—");
     setVal("v-rpc-budget", fmtPct(p.rpc.budgetUsedActualPercent), tone(p.rpc.budgetUsedActualPercent, 80, 100));
-    setVal("v-ix-behind", fmtInt(p.indexer.blocksBehind), lagTone(p.indexer.blocksBehind, th.indexer));
+    var ixSlot = lagSlot(chain && chain.pipelines ? chain.pipelines.dex : null, p.indexer.blocksBehind, th.indexer, 'behind');
+    setText('l-ix-behind', ixSlot.label);
+    setVal('v-ix-behind', ixSlot.value, ixSlot.tone);
     setText("v-ix-bpm", fmtRate(p.indexer.blocksPerMin));
     setText("v-ix-spm", fmtRate(p.indexer.swapsPerMin));
     setText("v-ix-bf", p.indexer.backfillActive == null ? "—" : p.indexer.backfillActive + " active");
-    setVal("v-ex-lag", fmtInt(p.explorer.lag), lagTone(p.explorer.lag, th.explorer));
+    var exSlot = lagSlot(chain && chain.pipelines ? chain.pipelines.explorer : null, p.explorer.lag, th.explorer, 'lag');
+    setText('l-ex-lag', exSlot.label);
+    setVal('v-ex-lag', exSlot.value, exSlot.tone);
     setText("v-ex-blocks", fmtInt(p.explorer.counts.blocks));
     setText("v-ex-txs", fmtInt(p.explorer.counts.transactions));
     setText("v-pg-swaps", fmtInt(tableRows(p.stores.dexTables, "swaps")));
@@ -741,6 +831,56 @@ ${MAP_SVG}
     return sec("Failover breaker", rows);
   }
 
+  // One state with the server's sentence printed verbatim and its numbers under it.
+  function chainItem(label, word, sentence, numbers, t) {
+    return '<div class="pchain"><div class="pc-head"><span>' + esc(label) + '</span><b class="' + (t || '') + '">' +
+      esc(word) + '</b></div><p class="pnote">' + esc(sentence) + '</p>' +
+      (numbers ? '<div class="pc-nums">' + esc(numbers) + '</div>' : '') + '</div>';
+  }
+  function sourceFor(c, role) {
+    var list = c.sources || [];
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i].role === role) return list[i];
+    // Dev single-process mode reports as "all" and covers every role.
+    for (var j = 0; j < list.length; j++) if (list[j] && list[j].role === 'all') return list[j];
+    return null;
+  }
+  function sourceItem(label, s) {
+    var st = s.state || 'unknown';
+    return chainItem(label, SOURCE_WORDS[st] || st, s.text, null, sourceStateTone(st));
+  }
+  /**
+   * The four chain sentences — node, this role's pipeline, its history owed,
+   * its source — for the ingest panels; the node and every source for the
+   * archive panel. The lines for a missing state are owner-ruling default copy.
+   */
+  function chainSecs(p, role) {
+    var c = chainOf(p);
+    if (!c) return sec('Chain state', note('Chain state not in this snapshot (older build).'));
+    var n = c.node;
+    var html = chainItem('Node', n.word || n.state || 'unknown', n.sentence, n.numbers, nodeStateTone(n.state));
+    if (role === 'archive') {
+      (c.sources || []).forEach(function (s) {
+        if (s) html += sourceItem('Source · ' + (s.role || '—'), s);
+      });
+      return sec('Chain state', html);
+    }
+    var pipes = c.pipelines || {};
+    var gaps = c.gaps || {};
+    var pipe = role === 'indexer' ? pipes.dex : pipes.explorer;
+    var ledger = role === 'indexer' ? gaps.dex : gaps.explorer;
+    var tail = role === 'indexer' ? 'DEX tail' : 'Explorer tail';
+    html += pipe
+      ? chainItem(tail, pipe.word || pipe.state || 'unknown', pipe.sentence, pipe.numbers, pipeStateTone(pipe.state))
+      : chainItem(tail, 'unknown', 'This snapshot carries no ' + tail + ' state.', null, '');
+    html += ledger
+      ? chainItem('History owed', LEDGER_WORDS[ledger.state] || ledger.state || 'unknown', ledger.sentence, ledger.numbers,
+          ledgerStateTone(ledger.state))
+      : chainItem('History owed', 'unknown', 'This snapshot carries no gap ledger for this role.', null, '');
+    var s = sourceFor(c, role);
+    html += s ? sourceItem('Source', s) : chainItem('Source', 'unknown', 'No breaker record from this role.', null, '');
+    return sec('Chain state', html);
+  }
+
   var PANEL = {
     rpc: function (p) {
       var r = p.rpc;
@@ -779,12 +919,16 @@ ${MAP_SVG}
           : src.mixed
             ? "degraded — some roles failed over"
             : "serving — primary feed for indexer + explorer";
+      var archiveServing = selfPrimary && !src.fullFallback;
       return sec("Status",
           row("Role", selfPrimary ? "primary (self-hosted)" : "standby (self-hosted)") +
           row("State", state, src.fullFallback ? "alert" : src.mixed ? "warn" : "") +
+          row('Calls / min', archiveServing ? fmtRate(p.rpc.callsPerMin) : '—') +
+          row('Avg latency', archiveServing ? fmtMs(p.rpc.avgMs) : '—') +
           note("Self-hosted Nitro archive node, reached over a private tunnel. " +
             "The backend's RPC config decides the primary; the failover breaker " +
             "swings roles onto the hosted fallback if this node stops answering.")) +
+        (selfPrimary ? chainSecs(p, 'archive') : '') +
         failoverSec(p) +
         alertsHtml("archive");
     },
@@ -797,10 +941,13 @@ ${MAP_SVG}
       } else {
         ix.backfillTasks.forEach(function (t) { tasks += taskBar(t); });
       }
-      return sec("Live tail",
+      var c = chainOf(p);
+      var slot = lagSlot(c && c.pipelines ? c.pipelines.dex : null, ix.blocksBehind, th, 'behind');
+      return chainSecs(p, 'indexer') +
+        sec("Live tail",
           row("Chain head", fmtInt(ix.chainHead)) +
           row("Processed", fmtInt(ix.lastProcessedBlock)) +
-          row("Blocks behind", fmtInt(ix.blocksBehind), lagTone(ix.blocksBehind, th)) +
+          row(slot.label === 'vs node' ? 'Vs node head' : 'Blocks behind', slot.value, slot.tone) +
           row("Blocks / min", fmtRate(ix.blocksPerMin)) +
           row("Swaps / min", fmtRate(ix.swapsPerMin)) +
           (th ? note("Skip-ahead valve self-heals lag; degraded past " +
@@ -819,11 +966,14 @@ ${MAP_SVG}
       var off = !ex.enabled && !ex.coreIndexerEnabled
         ? note("Explorer role is switched off in this deployment.")
         : "";
+      var c = chainOf(p);
+      var slot = lagSlot(c && c.pipelines ? c.pipelines.explorer : null, ex.lag, th, 'lag');
       return off +
+        chainSecs(p, 'explorer') +
         sec("Core indexer",
           row("Chain head", fmtInt(ex.chainHead)) +
           row("Indexed", fmtInt(ex.indexedBlock)) +
-          row("Lag", fmtInt(ex.lag), lagTone(ex.lag, th)) +
+          row(slot.label === 'vs node' ? 'Vs node head' : 'Lag', slot.value, slot.tone) +
           row("Blocks / min", fmtRate(ex.blocksPerMin)) +
           (th ? note("Post-fast-forward operating band is healthy; degraded past " +
             fmtInt(th.warnBlocks) + " behind, critical past " + fmtInt(th.alertBlocks) + ".") : "")) +

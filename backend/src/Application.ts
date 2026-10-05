@@ -1009,6 +1009,7 @@ export class Application {
       config.indexer.tokenListingRefreshMs,
       this.logger,
       backfillTracker,
+      this.repositories.meta,
     );
 
     // What this process actually starts depends on its role. In "all" the API +

@@ -13,6 +13,10 @@ import {
   META_EXPLORER_LAST_BLOCK,
   type ExplorerIngestCounter,
 } from "../indexers/core/CoreIndexer";
+import {
+  EXPLORER_HEAL_PAUSE_LAG_BLOCKS,
+  EXPLORER_HEAL_RESUME_LAG_BLOCKS,
+} from "../indexers/core/ExplorerGapHealer";
 import { META_REL_BLOCK } from "../indexers/core/RelationshipAggregator";
 import { META_TRADER_STATS_BACKFILLED } from "../services/TraderBackfiller";
 import {
@@ -44,6 +48,7 @@ import {
   DRAIN_SLOPE_WINDOW_MS,
   execRate,
   fmtBlocks,
+  fmtClock,
   fmtDuration,
   fmtPerSec,
   latestHeadRate,
@@ -60,6 +65,18 @@ import { CounterRateTracker } from "./counterRate";
 import { OutcomeStallTracker } from "./ingestOutcome";
 import { annotateWithWindows, knownWindowsAt } from "./knownWindows";
 import { explorerLagThresholds, indexerLagThresholds } from "./lagPolicy";
+import {
+  EXPLORER_HEALER_KEY,
+  EXPLORER_HEALER_SILENT_WARN_MS,
+  EXPLORER_HEALER_STALE_MS,
+  LISTINGS_LAST_REFRESH_KEY,
+  LISTINGS_OK_STALE_MS,
+  LISTINGS_SKIP_WARN_COUNT,
+  parseExplorerHealerRecord,
+  parseListingsRefreshRecord,
+  type ExplorerHealerRecord,
+  type ListingsRefreshRecord,
+} from "./metaRecords";
 import { deriveRpcProvider, redactTermsFor, scrubText } from "./warroom";
 import { TASK_DEFS } from "./BackfillTracker";
 import { suggestVcpu, VCPU_ELEVATED_THRESHOLD, VCPU_MODERATE_THRESHOLD } from "./capacity";
@@ -94,9 +111,11 @@ import type {
   BackfillTask,
   CapacityHints,
   ChainCatchUpMetrics,
+  ChainListingsMetrics,
   ConfigSummary,
   DatabaseMetrics,
   ExplorerAddressBackfill,
+  ExplorerHealerMetrics,
   ExplorerHistoryBackfill,
   ExplorerMetrics,
   ExplorerRelationshipStatus,
@@ -235,6 +254,12 @@ interface CachedLedger {
   at: number;
 }
 
+/** A cross-role meta record and when it was read; `record` null = absent or unreadable. */
+interface CachedRecord<T> {
+  record: T | null;
+  at: number;
+}
+
 /**
  * Assembles the full {@link MetricsSnapshot} from every source: the system
  * probe (host/process), the metrics collector (RPC/API), the repositories (row
@@ -300,6 +325,20 @@ export class MetricsService {
   /** (readAt, pendingBlocks) per fresh ledger aggregate, for the drain slope. */
   private dexLedgerRing: Array<readonly [number, number]> = [];
   private explorerLedgerRing: Array<readonly [number, number]> = [];
+  /** The healer's counter as last read, and when it last advanced (on the record's clock). */
+  private healerProgress: { total: number; updatedAt: number; movedAt: number | null; seenSince: number } | null =
+    null;
+  /**
+   * The explorer ledger as this process has read it, on aggregate read times:
+   * the newest clear read, and the first owed read after it (or the first
+   * read of all, when that was already owed). The healer writes nothing while
+   * nothing is owed, so its silence at a run's onset counts from here.
+   */
+  private explorerOwedRun: { lastAt: number | null; clearAt: number | null; owedSince: number | null } = {
+    lastAt: null,
+    clearAt: null,
+    owedSince: null,
+  };
   private readonly nodeProbe: IChainClient | null;
   private readonly replayStatus: (() => ReplayStatusMetrics | null) | null;
   private readonly dexGateStatus: (() => DexLiveLagGateStatus) | null;
@@ -486,6 +525,8 @@ export class MetricsService {
       dexGaps: this.peekCached<CachedLedger | null>("gaps.dex") ?? ledgerFromMetrics(prevGaps?.dex),
       explorerGaps:
         this.peekCached<CachedLedger | null>("gaps.explorer") ?? ledgerFromMetrics(prevGaps?.explorer),
+      healer: this.peekCached<CachedRecord<ExplorerHealerRecord> | null>("meta.healer.explorer") ?? null,
+      listings: this.peekCached<CachedRecord<ListingsRefreshRecord> | null>("meta.listings") ?? null,
     });
     this.applyIndexerPipeline(indexer, chain.pipelines.dex, ingestion.liveBlocksPerMin);
     const explorer = this.applyExplorerPipeline(explorerRaw, chain.pipelines.explorer);
@@ -664,6 +705,8 @@ export class MetricsService {
       explorerRaw,
       dexGaps,
       explorerGaps,
+      healer,
+      listings,
     ] = await Promise.all([
       this.rpcUsage(),
       this.rpcFailover(),
@@ -673,6 +716,8 @@ export class MetricsService {
       this.explorerMetrics(chainHead),
       this.dexGapLedger(),
       this.explorerGapLedger(),
+      this.explorerHealerRecord(),
+      this.listingsRecord(),
     ]);
     const chain = this.buildChain({
       nowMs: Date.now(),
@@ -682,6 +727,8 @@ export class MetricsService {
       rpcFailover,
       dexGaps,
       explorerGaps,
+      healer,
+      listings,
     });
     this.applyIndexerPipeline(indexer, chain.pipelines.dex, ingestion.liveBlocksPerMin);
     const explorer = this.applyExplorerPipeline(explorerRaw, chain.pipelines.explorer);
@@ -826,6 +873,29 @@ export class MetricsService {
         };
       },
       prev,
+    );
+  }
+
+  /** The explorer gap healer's record (explorer role, box B): one PK get, cached like a count. */
+  private explorerHealerRecord(): Promise<CachedRecord<ExplorerHealerRecord> | null> {
+    const repos = this.explorerRepos;
+    if (!repos) return Promise.resolve(null);
+    return this.timedCached<CachedRecord<ExplorerHealerRecord> | null>(
+      "meta.healer.explorer",
+      async () => ({ record: parseExplorerHealerRecord(await repos.meta.get(EXPLORER_HEALER_KEY)), at: Date.now() }),
+      null,
+    );
+  }
+
+  /** The token-listings rebuild's last outcome (dex_meta): one PK get, cached like a count. */
+  private listingsRecord(): Promise<CachedRecord<ListingsRefreshRecord> | null> {
+    return this.timedCached<CachedRecord<ListingsRefreshRecord> | null>(
+      "meta.listings",
+      async () => ({
+        record: parseListingsRefreshRecord(await this.repositories.meta.get(LISTINGS_LAST_REFRESH_KEY)),
+        at: Date.now(),
+      }),
+      null,
     );
   }
 
@@ -1223,7 +1293,7 @@ export class MetricsService {
       if (explorer.receiptBackfillEnabled) extras.push(this.receiptBackfillTask(explorer));
     }
 
-    const tasks = this.backfillTracker.snapshot(extras).map((t) => this.chainAwareTask(t, database, chain));
+    const tasks = this.backfillTracker.snapshot(extras).map((t) => this.chainAwareTask(t, chain));
     this.ensureDerivedTasks(tasks, database, chain);
 
     const activeCount = tasks.filter((t) => t.status === "running" || t.status === "pending").length;
@@ -1296,7 +1366,6 @@ export class MetricsService {
             detail,
             etaSec: null,
           },
-          database,
           chain,
         ),
       );
@@ -1308,22 +1377,13 @@ export class MetricsService {
   /**
    * Task copy that must follow the chain state rather than a process-local
    * picture: the listings rebuild cannot show fresh rows while the DEX tail
-   * commits nothing, a guard-held rebuild returns -1 (never a row count), and
+   * commits nothing (its held-rebuild wording comes from the refresher), and
    * the gap backlog's ETA is the ledger's, not one extrapolated since boot.
    */
-  private chainAwareTask(
-    task: BackfillTask,
-    database: DatabaseMetrics,
-    chain: ChainCatchUpMetrics,
-  ): BackfillTask {
+  private chainAwareTask(task: BackfillTask, chain: ChainCatchUpMetrics): BackfillTask {
     if (task.id === "token-listings") {
-      let detail = task.detail;
-      if (detail !== null && /^\s*-\d/.test(detail)) {
-        // Owner-ruling default copy.
-        detail =
-          `Rebuild guard held (no ETH/USD reference) — screener keeps ` +
-          `${database.tokenListings.toLocaleString()} last-good rows`;
-      }
+      // A failed rebuild's line carries the raw error.
+      let detail = this.scrub(task.detail);
       const dex = chain.pipelines.dex;
       if (task.status === "complete" && dex.state !== "live" && dex.state !== "unknown") {
         // Owner-ruling default copy.
@@ -1656,6 +1716,55 @@ export class MetricsService {
           "Explorer-lag gate stood down — the explorer watermark is frozen, so deferrable DEX writers are running ungated",
       });
       score -= 5;
+    }
+
+    // The healer runs on box B; its record is the only sign here that it is
+    // alive. No record at all is an older explorer build, never a warn.
+    const healer = chain?.gaps.healer ?? null;
+    const exOwed = chain?.gaps.explorer?.pendingBlocks ?? null;
+    if (
+      healer !== null &&
+      healer.silentMs > EXPLORER_HEALER_SILENT_WARN_MS &&
+      exOwed !== null &&
+      exOwed > 0 &&
+      exPipe?.state !== "off"
+    ) {
+      alerts.push({
+        level: "warn",
+        component: "explorer",
+        // Owner-ruling default copy.
+        message:
+          this.scrub(
+            `Explorer gap healer not reporting — silent for ${fmtDuration(healer.silentMs / 1000)} ` +
+              `while ${fmtBlocks(exOwed)} explorer blocks are owed`,
+          ) ?? "",
+      });
+      score -= 10;
+    }
+
+    const listings = chain?.listings ?? null;
+    if (listings !== null && listings.lastOutcome !== null && listings.lastOutcome !== "ok") {
+      const okAgeMs = listings.lastOkAt !== null ? nowMs - listings.lastOkAt : null;
+      if (
+        listings.consecutiveSkips >= LISTINGS_SKIP_WARN_COUNT ||
+        (listings.consecutiveSkips > 0 && okAgeMs !== null && okAgeMs > LISTINGS_OK_STALE_MS)
+      ) {
+        // Owner-ruling default copy for a streak with no good rebuild on record.
+        const frozenOn =
+          listings.lastOkAt !== null
+            ? `rows from ${fmtClock(listings.lastOkAt, nowMs)}`
+            : "whatever rows it last held (no good rebuild on record)";
+        alerts.push({
+          level: "warn",
+          component: "indexer",
+          message:
+            this.scrub(
+              `Token listings rebuild skipped ${listings.consecutiveSkips}× (${listings.lastOutcome}) — ` +
+                `screener frozen on ${frozenOn}`,
+            ) ?? "",
+        });
+        score -= 10;
+      }
     }
 
     if (indexer.backfillComplete === false) {
@@ -2367,6 +2476,8 @@ export class MetricsService {
     rpcFailover: RpcFailoverMetrics;
     dexGaps: CachedLedger | null;
     explorerGaps: CachedLedger | null;
+    healer: CachedRecord<ExplorerHealerRecord> | null;
+    listings: CachedRecord<ListingsRefreshRecord> | null;
   }): ChainCatchUpMetrics {
     const now = i.nowMs;
     const confirmations = this.config.indexer.confirmations;
@@ -2484,6 +2595,9 @@ export class MetricsService {
         hold,
       }),
     );
+    const run = this.noteExplorerOwedRun(i.explorerGaps);
+    const healer = this.readHealer(i.healer, now, run.owedSince);
+    const healerProgress = this.healerProgress;
     const explorerLedger =
       this.explorerRepos && i.explorer.enabled
         ? this.scrubLedger(
@@ -2492,6 +2606,26 @@ export class MetricsService {
               summary: i.explorerGaps?.summary ?? null,
               summaryAt: i.explorerGaps?.at ?? null,
               drainBlocksPerMin: drainRatePerMin(this.explorerLedgerRing, now),
+              healer:
+                healer !== null && healerProgress !== null
+                  ? {
+                      active: healer.active,
+                      lastLag: healer.lastLag,
+                      range: healer.range,
+                      fresh: !healer.stale,
+                      silentMs: healer.silentMs,
+                      // A heal seen before the ledger last read clear belongs to an earlier run.
+                      lastHealAt:
+                        healerProgress.movedAt !== null &&
+                        (run.clearAt === null || healerProgress.movedAt > run.clearAt)
+                          ? healerProgress.movedAt
+                          : null,
+                      seenSince: healerProgress.seenSince,
+                      owedSince: run.owedSince,
+                      pauseAt: EXPLORER_HEAL_PAUSE_LAG_BLOCKS,
+                      resumeAt: EXPLORER_HEAL_RESUME_LAG_BLOCKS,
+                    }
+                  : null,
             }),
           )
         : null;
@@ -2522,13 +2656,13 @@ export class MetricsService {
     return {
       node,
       pipelines: { dex, explorer },
-      gaps: { dex: dexLedger, explorer: explorerLedger, replay },
+      gaps: { dex: dexLedger, explorer: explorerLedger, replay, healer },
       sources: {
         roles,
         anyFallback: roles.some((x) => x.state === "fallback"),
         anyReset: roles.some((x) => x.state === "reset-by-restart"),
       },
-      listings: null,
+      listings: this.listingsMetrics(i.listings?.record ?? null),
       windows: knownWindowsAt(now),
       summary: { headline: this.scrub(summary.headline) ?? "", worst: summary.worst },
     };
@@ -2609,6 +2743,77 @@ export class MetricsService {
       historyBlocksPerMin: ingestion.historyBlocksPerMin,
       lastLiveCommitAt: ingestion.lastLiveCommitAt,
       swapCoverage24hPercent,
+    };
+  }
+
+  /** Advances {@link explorerOwedRun} from this build's explorer ledger aggregate. */
+  private noteExplorerOwedRun(gaps: CachedLedger | null): MetricsService["explorerOwedRun"] {
+    const run = this.explorerOwedRun;
+    // A fallback aggregate older than one already noted would reorder the run.
+    if (gaps === null || (run.lastAt !== null && gaps.at < run.lastAt)) return run;
+    run.lastAt = gaps.at;
+    if (gaps.summary.pendingBlocks <= 0) {
+      run.clearAt = gaps.at;
+      run.owedSince = null;
+    } else if (run.owedSince === null) {
+      run.owedSince = gaps.at;
+    }
+    return run;
+  }
+
+  /**
+   * This build's view of the healer record, advancing the progress clock:
+   * "last healed" is the write time of the first record whose counter moved.
+   * `owedSince` is the current owed run's first read, or null while clear.
+   */
+  private readHealer(
+    cached: CachedRecord<ExplorerHealerRecord> | null,
+    now: number,
+    owedSince: number | null,
+  ): ExplorerHealerMetrics | null {
+    const rec = cached?.record ?? null;
+    if (cached === null || rec === null) return null;
+    const p = this.healerProgress;
+    if (p === null) {
+      this.healerProgress = { total: rec.healedBlocksTotal, updatedAt: rec.updatedAt, movedAt: null, seenSince: now };
+    } else if (rec.updatedAt !== p.updatedAt) {
+      // A decrease is the explorer process restarting: movement, never a stall.
+      if (rec.healedBlocksTotal !== p.total) p.movedAt = rec.updatedAt;
+      p.total = rec.healedBlocksTotal;
+      p.updatedAt = rec.updatedAt;
+    }
+    // A record naming no range was written while nothing was owed, when the
+    // healer neither re-stamps nor looks again for up to a minute: it owes a
+    // write only from the moment ranges are owed, not from its last one.
+    const silentFrom = rec.range === null && owedSince !== null ? Math.max(rec.updatedAt, owedSince) : rec.updatedAt;
+    return {
+      active: rec.active,
+      lastLag: rec.lastLag,
+      range: rec.range,
+      healedBlocksTotal: rec.healedBlocksTotal,
+      updatedAt: rec.updatedAt,
+      // Judged at read time, since the cached copy ages for up to a minute
+      // after it; a copy older than one more cache window means reads stopped
+      // landing (the explorer store is unreachable) and is stale too.
+      stale:
+        cached.at - silentFrom > EXPLORER_HEALER_STALE_MS ||
+        now - silentFrom > EXPLORER_HEALER_STALE_MS + COUNT_CACHE_MS,
+      ageMs: Math.max(0, now - rec.updatedAt),
+      silentMs: Math.max(0, now - silentFrom),
+    };
+  }
+
+  /** chain.listings from the refresher's record; `nextDueAt` is the earliest the next rebuild can start. */
+  private listingsMetrics(r: ListingsRefreshRecord | null): ChainListingsMetrics | null {
+    if (r === null) return null;
+    const interval = this.config.indexer.tokenListingRefreshMs;
+    return {
+      lastRunAt: r.lastRunAt,
+      lastOutcome: r.lastOutcome,
+      lastOkAt: r.lastOkAt,
+      rows: r.rows,
+      consecutiveSkips: r.consecutiveSkips,
+      nextDueAt: typeof interval === "number" && Number.isFinite(interval) ? r.lastRunAt + interval : null,
     };
   }
 

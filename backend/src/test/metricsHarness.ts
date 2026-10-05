@@ -60,6 +60,8 @@ export interface Harness {
   nodeSync: ReturnType<typeof vi.fn>;
   wrapperSync: ReturnType<typeof vi.fn>;
   gapSummary: ReturnType<typeof vi.fn>;
+  explorerGapSummary: ReturnType<typeof vi.fn>;
+  tracker: BackfillTracker;
   dexMeta: Map<string, string>;
   exMeta: Map<string, string>;
   metrics: Metrics;
@@ -137,6 +139,14 @@ export function makeHarness(
     swapArchive: count,
     ingestGaps: { summary: gapSummary },
   };
+  const explorerGapSummary = vi.fn(() =>
+    Promise.resolve<{ ranges: number; blocks: number; oldestFrom: number | null; newestTo: number | null }>({
+      ranges: 1,
+      blocks: 5_010_981,
+      oldestFrom: 71_850_615,
+      newestTo: 76_861_595,
+    }),
+  );
   const explorerRepos = {
     meta: metaOf(exMeta),
     blocks: { ...count, latest: () => Promise.resolve([{ ts: Math.floor(T0 / 1000) - 1_600 }]) },
@@ -145,10 +155,7 @@ export function makeHarness(
     nativeTransfers: count,
     contractCreations: count,
     relationships: count,
-    gaps: {
-      summary: () =>
-        Promise.resolve({ ranges: 1, blocks: 5_010_981, oldestFrom: 71_850_615, newestTo: 76_861_595 }),
-    },
+    gaps: { summary: explorerGapSummary },
   };
   const config = {
     role: opts.role ?? "indexer",
@@ -214,13 +221,14 @@ export function makeHarness(
   const metrics = new Metrics();
   const replay: { current: ReplayStatusMetrics | null } = { current: null };
   const explorerGate: { current: ExplorerLagGateStatus | null } = { current: null };
+  const tracker = new BackfillTracker();
   const svc = new MetricsService(
     repositories as never,
     wrapper,
     metrics,
     probe as never,
     { getNativeUsd: () => Promise.resolve(2_500) } as never,
-    new BackfillTracker(),
+    tracker,
     quiet as never,
     { snapshot: () => quietTraffic() } as never,
     { snapshot: () => quietTreasury() } as never,
@@ -243,6 +251,8 @@ export function makeHarness(
     nodeSync,
     wrapperSync,
     gapSummary,
+    explorerGapSummary,
+    tracker,
     dexMeta,
     exMeta,
     metrics,

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 
-import type { SyncStatus } from "../interfaces";
 import {
   CHAIN_SAMPLE_MAX,
   DEFAULT_CHAIN_BLOCKS_PER_SEC,
@@ -33,151 +32,26 @@ import {
   timelineDomain,
   tipRate,
   type ChainSample,
+  type ExplorerHealerInput,
   type GapLedgerInput,
-  type NodeStateInput,
   type PipelineStateInput,
   type SourceRoleInput,
 } from "./chainState";
 import { INGEST_STALL_MS } from "./ingestOutcome";
 import { CHAIN_HEAD_STALE_SEC } from "./MetricsService";
-import type { NodeSyncMetrics, PipelineState, ReplayGateMetrics } from "./types";
-
-/* -------------------------------------------------------------------------- */
-/*  Fixtures — the three incidents this month, with the live numbers read      */
-/*  read-only on 2026-09-30 (eth_syncing on the node, dex_meta, explorer meta, */
-/*  ingest_gaps / explorer_gaps aggregates).                                   */
-/* -------------------------------------------------------------------------- */
-
-const MIN = 60_000;
-const CONFIRMATIONS = 40;
-
-function nodeInput(over: Partial<NodeStateInput>): NodeStateInput {
-  return {
-    nowMs: 0,
-    sync: false,
-    blockNumber: null,
-    sampledAt: null,
-    failingSince: null,
-    lastGood: null,
-    headTs: null,
-    headUnchangedMs: null,
-    execBlocksPerSec: null,
-    chainBlocksPerSec: null,
-    probeError: null,
-    ...over,
-  };
-}
-
-/** 2026-09-30 23:11:57Z: the node re-executing after the 09-25 halt; both watermarks set on Dwellir. */
-const F0930 = (() => {
-  const nowMs = Date.parse("2026-09-30T23:11:57Z");
-  const sync: SyncStatus = {
-    blockNum: 71_981_746,
-    consensusMaxMessageCount: 76_900_015,
-    executionSyncTarget: 76_900_006,
-    messageOfLastBlock: 71_981_746,
-  };
-  const node = deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync,
-      blockNumber: 71_981_746,
-      sampledAt: nowMs,
-      lastGood: { head: 71_981_746, at: nowMs },
-      headTs: Date.parse("2026-09-25T05:35:39Z") / 1000,
-      headUnchangedMs: 0,
-      execBlocksPerSec: 45.8,
-      chainBlocksPerSec: 10,
-    }),
-  );
-  return {
-    nowMs,
-    node,
-    dexWatermark: 76_875_262,
-    explorerWatermark: 76_884_269,
-    explorerFlushedAt: 1_790_808_347_936,
-    // The 22:15:57Z trip the 22:44/22:46Z restarts erased.
-    tripAt: Date.parse("2026-09-30T22:15:57.336Z"),
-    tripReason: "call: RPC \"call\" failed after 3 attempt(s): read ECONNRESET",
-  };
-})();
-
-/** 2026-09-20 (found): the 09-15 freeze — eth_syncing false, head 5d 3h old, both tails "synced, lag 40". */
-const F0915 = (() => {
-  const nowMs = Date.parse("2026-09-20T12:00:00Z");
-  const head = 70_000_000; // illustrative height; the shape is what matters
-  const node = deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync: false,
-      blockNumber: head,
-      sampledAt: nowMs,
-      lastGood: { head, at: nowMs },
-      headTs: nowMs / 1000 - (5 * 86_400 + 3 * 3_600),
-      headUnchangedMs: 10 * MIN,
-      execBlocksPerSec: 0,
-      chainBlocksPerSec: 0,
-    }),
-  );
-  return { nowMs, head, node };
-})();
-
-/** 2026-09-30 06:00Z: the 09-25 execution halt — eth_syncing an object, consensus current, blockNum frozen. */
-function f0925(unchangedMs: number): NodeSyncMetrics {
-  const nowMs = Date.parse("2026-09-30T06:00:00Z");
-  return deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync: {
-        blockNum: 71_826_526,
-        consensusMaxMessageCount: 76_790_009,
-        executionSyncTarget: 76_790_000,
-        messageOfLastBlock: 71_826_526,
-      },
-      blockNumber: 71_826_526,
-      sampledAt: nowMs,
-      lastGood: { head: 71_826_526, at: nowMs },
-      headTs: Date.parse("2026-09-25T01:00:00Z") / 1000,
-      headUnchangedMs: unchangedMs,
-      execBlocksPerSec: 0,
-      chainBlocksPerSec: 10,
-    }),
-  );
-}
-const F0925_NOW = Date.parse("2026-09-30T06:00:00Z");
-
-function pipelineInput(over: Partial<PipelineStateInput> & Pick<PipelineStateInput, "node">): PipelineStateInput {
-  return {
-    id: "dex",
-    nowMs: F0930.nowMs,
-    watermark: null,
-    sourceMode: "primary",
-    confirmations: CONFIRMATIONS,
-    commitStalledMs: 0,
-    committedBlocksPerMin: null,
-    lastCommitAt: null,
-    lastFailoverAt: null,
-    lastFailoverReason: null,
-    ...over,
-  };
-}
-
-/** A node following the chain at `head` with a fresh head (tip = head). */
-function followingNode(head: number, nowMs = F0930.nowMs): NodeSyncMetrics {
-  return deriveNodeState(
-    nodeInput({
-      nowMs,
-      sync: false,
-      blockNumber: head,
-      sampledAt: nowMs,
-      lastGood: { head, at: nowMs },
-      headTs: nowMs / 1000 - 2,
-      headUnchangedMs: 0,
-      execBlocksPerSec: 10,
-      chainBlocksPerSec: 10,
-    }),
-  );
-}
+import type { PipelineState, ReplayGateMetrics } from "./types";
+import {
+  CONFIRMATIONS,
+  F0915,
+  F0925_NOW,
+  F0930,
+  LEDGER_0930,
+  MIN,
+  f0925,
+  followingNode,
+  nodeInput,
+  pipelineInput,
+} from "../test/chainFixtures";
 
 /* ------------------------------------------------------------------ node --- */
 
@@ -789,6 +663,104 @@ describe("deriveExplorerLedgerState", () => {
     const none = deriveExplorerLedgerState({ nowMs: now, summary: null, summaryAt: null, drainBlocksPerMin: null });
     expect(none).toMatchObject({ state: "unknown", sentence: "Gap ledger not available." });
   });
+
+  /* With the healer's record (PR-2): the state follows the healer. */
+  const healer = (over: Partial<ExplorerHealerInput> = {}): ExplorerHealerInput => ({
+    active: true,
+    lastLag: 40,
+    range: { from: 71_850_615, to: 76_861_595 },
+    fresh: true,
+    silentMs: 20_000,
+    lastHealAt: now - 60_000,
+    seenSince: now - 30 * MIN,
+    owedSince: null,
+    pauseAt: 500,
+    resumeAt: 150,
+    ...over,
+  });
+  const withHealer = (h: ExplorerHealerInput | null, drain: number | null = null) =>
+    deriveExplorerLedgerState({ nowMs: now, summary: EXPLORER_0930, summaryAt: now, drainBlocksPerMin: drain, healer: h });
+
+  it("draining while the healer healed a chunk in the last 5 min, with where it is in the numbers", () => {
+    const g = withHealer(healer(), 3_000);
+    expect(g.state).toBe("draining");
+    expect(g.sentence).toBe("5,010,981 blocks owed in 1 ranges. Draining 3000 blk/min.");
+    expect(g.numbers).toContain("healer at 71,850,615");
+  });
+
+  it("held while its lag gate yields to the explorer live tail — even with a recent chunk", () => {
+    const over = withHealer(healer({ active: false, lastLag: 812 }));
+    expect(over.state).toBe("held");
+    expect(over.sentence).toBe("Healing paused — yielding to the explorer live tail (lag 812 > 500).");
+    // Sticky hysteresis: below the pause line but still above the resume line.
+    const sticky = withHealer(healer({ active: false, lastLag: 300 }));
+    expect(sticky.sentence).toBe("Healing paused — yielding to the explorer live tail (lag 300, resumes at ≤ 150).");
+  });
+
+  it("idle once the gate is open and no chunk landed for 10 min; unknown inside the boot grace", () => {
+    const idle = withHealer(healer({ lastHealAt: now - 12 * MIN }));
+    expect(idle.state).toBe("idle");
+    expect(idle.sentence).toBe(
+      "Healer is not healing — no chunk in 12m and its lag gate is open. Check the explorer process.",
+    );
+    const neverSeen = withHealer(healer({ lastHealAt: null, seenSince: now - 11 * MIN }));
+    expect(neverSeen.state).toBe("idle");
+    const booting = withHealer(healer({ lastHealAt: null, seenSince: now - 2 * MIN }));
+    expect(booting.state).toBe("unknown");
+    expect(booting.sentence).toContain("has not healed a chunk since this process began reading its record");
+  });
+
+  it("clear whatever the healer says when nothing is owed", () => {
+    const g = deriveExplorerLedgerState({
+      nowMs: now,
+      summary: { ...EXPLORER_0930, pendingRanges: 0, pendingBlocks: 0 },
+      summaryAt: now,
+      drainBlocksPerMin: null,
+      healer: healer({ active: false, range: null }),
+    });
+    expect(g).toMatchObject({ state: "clear", sentence: "No history owed." });
+  });
+
+  it("a stale record falls back to the slope reading and says how long the healer has been silent", () => {
+    const stale = withHealer(healer({ fresh: false, silentMs: 7 * MIN, active: false }));
+    expect(stale.state).toBe("unknown");
+    expect(stale.sentence).toContain("the explorer gap healer has not reported for 7m");
+    expect(withHealer(healer({ fresh: false, silentMs: 7 * MIN }), 52).state).toBe("draining");
+    // No record at all: an explorer build from before it.
+    expect(withHealer(null).sentence).toContain("no state record from the explorer gap healer (older explorer build)");
+  });
+
+  /*
+   * Onset of a run (review finding): the healer writes nothing while nothing
+   * is owed, so the record the reader holds when ranges appear is the one it
+   * wrote as the ledger went clear, hours ago, with its previous run's gate
+   * and last heal.
+   */
+  it("a fresh record that names no range predates the owed ranges: slope reading, 'not picked up yet'", () => {
+    const onset = withHealer(
+      healer({ range: null, active: false, lastLag: 812, lastHealAt: now - 3 * 60 * MIN, owedSince: now - 30_000 }),
+    );
+    expect(onset.state).toBe("unknown");
+    expect(onset.sentence).toBe(
+      "5,010,981 blocks owed in 1 ranges — not measurably draining; the explorer gap healer has not picked these ranges up yet.",
+    );
+    // Its old gate is not this run's: never "held" (or "idle") on it.
+    expect(onset.sentence).not.toContain("paused");
+    expect(withHealer(healer({ range: null, owedSince: now - 30_000 }), 52).state).toBe("draining");
+  });
+
+  it("the idle clock starts at the run's first sighting, not at a heal from the previous run", () => {
+    // The healer has picked the range up but healed nothing yet (an RPC hiccup at onset).
+    const early = withHealer(healer({ lastHealAt: null, owedSince: now - 2 * MIN }));
+    expect(early.state).toBe("unknown");
+    expect(early.sentence).toBe("The explorer gap healer has not healed a chunk since these ranges became owed.");
+    const late = withHealer(healer({ lastHealAt: null, owedSince: now - 11 * MIN }));
+    expect(late.state).toBe("idle");
+    expect(late.sentence).toBe("Healer is not healing — no chunk in 11m and its lag gate is open. Check the explorer process.");
+    // A process that booted into an owed run keeps the boot-grace wording.
+    const boot = withHealer(healer({ lastHealAt: null, seenSince: now - 2 * MIN, owedSince: now - 2 * MIN }));
+    expect(boot.sentence).toContain("since this process began reading its record");
+  });
 });
 
 describe("state words", () => {
@@ -809,16 +781,6 @@ describe("state words", () => {
 
 describe("deriveGapLedgerState", () => {
   const now = F0930.nowMs;
-  const LEDGER_0930 = {
-    pendingRanges: 1_165,
-    pendingBlocks: 8_445_145,
-    parkedRanges: 428,
-    parkedBlocks: 1_703_816,
-    oldestPendingFrom: 66_580_093,
-    newestPendingTo: 76_875_262,
-    drainableBlocks: 3_551_629,
-    blockedBlocks: 4_893_516,
-  };
   const ledger = (over: Partial<GapLedgerInput>) =>
     deriveGapLedgerState({
       nowMs: now,

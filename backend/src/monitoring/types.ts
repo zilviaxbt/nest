@@ -592,6 +592,28 @@ export interface KnownWindow {
   note: string;
 }
 
+/** The explorer gap healer's own record (written by the explorer role, read here). */
+export interface ExplorerHealerMetrics {
+  /** The healer's sticky lag gate: false while it yields to the explorer live tail. */
+  active: boolean;
+  lastLag: number | null;
+  range: { from: number; to: number } | null;
+  /** Blocks healed since the explorer process started. */
+  healedBlocksTotal: number;
+  updatedAt: number;
+  /** The healer had been silent past the stale line when the record was read (see silentMs). */
+  stale: boolean;
+  /** Snapshot time − updatedAt. */
+  ageMs: number;
+  /**
+   * Snapshot time − the later of updatedAt and this process's first read of
+   * the current run of owed explorer blocks, when the record names no range
+   * (the healer re-stamps only while it holds one); otherwise ageMs. The
+   * stale line and the "not reporting" warn are judged on it.
+   */
+  silentMs: number;
+}
+
 export interface ChainListingsMetrics {
   lastRunAt: number | null;
   lastOutcome: "ok" | "skipped-no-rate" | "refused-empty" | "error" | null;
@@ -608,6 +630,8 @@ export interface ChainCatchUpMetrics {
     dex: GapLedgerMetrics;
     explorer: GapLedgerMetrics | null;
     replay: ReplayStatusMetrics | null;
+    /** Absent from builds before the healer record; null when the explorer role has not written one. */
+    healer?: ExplorerHealerMetrics | null;
   };
   sources: { roles: SourceRoleMetrics[]; anyFallback: boolean; anyReset: boolean };
   listings: ChainListingsMetrics | null;
