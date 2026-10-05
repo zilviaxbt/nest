@@ -4,8 +4,28 @@ import { Agent as HttpsAgent } from "node:https";
 import { FetchRequest, JsonRpcProvider, Network, toQuantity } from "ethers";
 
 import type { IChainClient, ILogger, IMetrics, LogFilter, SyncStatus } from "../interfaces";
+import { urlRedactor } from "../shared/redact";
 import type { ChainNetwork, Log, RpcBlock, RpcReceipt, RpcTransaction } from "../types";
 import { RateLimiter, Semaphore } from "../utils";
+
+/**
+ * The only error {@link HttpChainClient} lets escape. Its message has been
+ * scrubbed of the client's endpoint URL (a hosted provider's API key is a path
+ * segment), and it deliberately carries no `cause`: an ethers error holds the
+ * URL in its own message, in `info.requestUrl` and behind its `request`.
+ *
+ * `code` is "CALL_EXCEPTION" or nothing; see {@link wrappedCode} for why no
+ * other ethers code may cross.
+ */
+export class RpcCallError extends Error {
+  public readonly code: "CALL_EXCEPTION" | undefined;
+
+  constructor(message: string, code: "CALL_EXCEPTION" | undefined) {
+    super(message);
+    this.name = "RpcCallError";
+    this.code = code;
+  }
+}
 
 export interface HttpChainClientOptions {
   readonly url: string;
@@ -113,9 +133,13 @@ export class HttpChainClient implements IChainClient {
   /** Optional metrics sink; when absent, calls are simply not recorded. */
   private readonly metrics: IMetrics | undefined;
 
+  /** Scrubs this client's endpoint URL (and its key) out of any text that leaves the class. */
+  private readonly redact: (text: string) => string;
+
   constructor(options: HttpChainClientOptions, logger: ILogger, metrics?: IMetrics) {
     this.logger = logger.child("http-client");
     this.metrics = metrics;
+    this.redact = urlRedactor(options.url);
     this.maxRetries = options.maxRetries ?? 8;
     this.retryDelayMs = options.retryDelayMs ?? 500;
     // With even pacing (below) 429s are rare; when one slips through, a short
@@ -433,6 +457,7 @@ export class HttpChainClient implements IChainClient {
   ): Promise<T> {
     const startedAt = Date.now();
     let lastErr: unknown;
+    let attemptsMade = 0;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       // Pace first: every request (including retries) takes an evenly-spaced
       // slot so concurrent callers never burst past the endpoint's rate limit.
@@ -442,6 +467,7 @@ export class HttpChainClient implements IChainClient {
       // backoff sleep, otherwise a rate-limited call would block other callers
       // (e.g. the live poller) for the entire cooldown and stall the pipeline.
       const release = await this.semaphore.acquire();
+      attemptsMade++;
       try {
         const result = await op();
         this.metrics?.recordRpc(label, true, Date.now() - startedAt);
@@ -484,14 +510,27 @@ export class HttpChainClient implements IChainClient {
     } else {
       this.metrics?.recordRpc(label, false, Date.now() - startedAt);
     }
-    // Count only attempts that actually ran (fail-fast reverts exit on attempt 0).
-    const attemptsMade = deterministic ? 1 : this.maxRetries + 1;
-    throw new Error(
-      `RPC "${label}" failed after ${attemptsMade} attempt(s): ${
-        lastErr instanceof Error ? lastErr.message : String(lastErr)
-      }`,
+    // Classification above ran on the RAW error; only the scrubbed copy leaves.
+    const detail = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    throw new RpcCallError(
+      this.redact(`RPC "${label}" failed after ${attemptsMade} attempt(s): ${detail}`),
+      wrappedCode(lastErr),
     );
   }
+}
+
+/**
+ * The only ethers code an {@link RpcCallError} carries. Contracts reads the
+ * decode-layer codes (BAD_DATA, BUFFER_OVERRUN, NUMERIC_FAULT, INVALID_ARGUMENT,
+ * UNEXPECTED_ARGUMENT) as "the contract answered bytes that do not decode" and
+ * persists a fallback such as decimals 18, but ethers raises those same codes
+ * for a provider reply that never reached a contract: a gateway rejection with
+ * `id: null` is BAD_DATA "missing response", a `result: null` is
+ * INVALID_ARGUMENT. Only a revert's code means the same thing on both sides of
+ * this wrapper.
+ */
+function wrappedCode(err: unknown): "CALL_EXCEPTION" | undefined {
+  return (err as { code?: unknown } | null)?.code === "CALL_EXCEPTION" ? "CALL_EXCEPTION" : undefined;
 }
 
 /** Raw JSON-RPC receipt shape returned by eth_getBlockReceipts (hex-encoded). */
@@ -581,8 +620,9 @@ function isRateLimit(err: unknown): boolean {
  *
  * Exported for the failover wrapper: a revert would fail identically on the
  * fallback endpoint, so it must be rethrown — not treated as primary ill-health.
- * Works on errors already wrapped by {@link HttpChainClient}'s retry loop
- * because the wrapping preserves the original message (the regex path).
+ * Works on errors already wrapped by {@link HttpChainClient}'s retry loop:
+ * the {@link RpcCallError} keeps a CALL_EXCEPTION code and the original
+ * message, minus only the endpoint URL's secrets (the regex path).
  */
 export function isDeterministicRevert(err: unknown): boolean {
   let current: unknown = err;

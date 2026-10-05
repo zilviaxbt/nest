@@ -93,6 +93,16 @@ if (!Number.isInteger(PACE_MS) || PACE_MS < 0) usage("--pace-ms must be >= 0");
 if (!RPC_URL) usage("no --rpc given and RPC_URL not set in backend/.env");
 if (WRITE && !DB_URL) usage("--write requires EXPLORER_DATABASE_URL in backend/.env");
 
+// A hosted provider's URL carries its API key as a path segment: only the
+// host is ever printed.
+const RPC_HOST = (() => {
+  try {
+    return new URL(RPC_URL).host || "(no host)";
+  } catch {
+    return "(unparseable --rpc / RPC_URL)";
+  }
+})();
+
 // -------------------------------- constants ---------------------------------
 
 /** OrderFulfilled topic0 — src/nft/decoders/seaport.ts:10 / venueRegistry.ts. */
@@ -124,7 +134,7 @@ async function rpc(method, params = [], timeoutMs = RPC_TIMEOUT_MS) {
     body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${RPC_URL}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${RPC_HOST}`);
   const body = await res.json();
   if (body.error) throw new Error(`${method}: ${JSON.stringify(body.error)}`);
   return body.result;
