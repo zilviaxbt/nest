@@ -121,6 +121,10 @@ export interface ExplorerHealerRecord {
   healedBlocksTotal: number;
   /** Blocks set aside because the node cannot serve them (explorer_blocked_blocks). */
   blockedBlocks: number;
+  /** Blocks the fallback RPC has filled, ever (explorer_blocked_blocks rows healed via it). */
+  fallbackHealedBlocks: number;
+  /** When the fallback last filled one (unix ms); null when never. */
+  lastFallbackHealAt: number | null;
   /** Write time (unix ms). */
   updatedAt: number;
 }
@@ -145,6 +149,8 @@ export function parseExplorerHealerRecord(raw: string | undefined | null): Explo
     healedBlocksTotal: healed,
     // Records written before the blocked ledger existed carry no count.
     blockedBlocks: finiteOrNull(o.blockedBlocks) ?? 0,
+    fallbackHealedBlocks: finiteOrNull(o.fallbackHealedBlocks) ?? 0,
+    lastFallbackHealAt: finiteOrNull(o.lastFallbackHealAt),
     updatedAt,
   };
 

@@ -46,6 +46,9 @@ import {
  * fallback when configured, the node otherwise) whenever nothing else is
  * owed, so a block set aside during a node outage is not a permanent hole and
  * configuring a fallback later drains what the node could never serve.
+ * Every block the fallback fills keeps its ledger row, marked healed via
+ * 'fallback', and is counted on the dashboard record and logged as a warning,
+ * so fallback use is always visible (owner, 2026-10-06).
  */
 
 /** Pause healing above this live lag; resume under RESUME_LAG_BLOCKS. */
@@ -100,6 +103,9 @@ export class ExplorerGapHealer implements ILifecycle {
   private healedBlocksTotal = 0;
   /** Blocks in explorer_blocked_blocks: read at start and after every change to the ledger. */
   private blockedBlocksTotal = 0;
+  /** Blocks the fallback RPC has filled (ledger rows healed via it), and when it last did. */
+  private fallbackHealedTotal = 0;
+  private lastFallbackHealAt: number | null = null;
   /** The chunk currently failing and how often; null while chunks succeed. */
   private failing: { from: number; to: number; attempts: number } | null = null;
   /**
@@ -131,7 +137,7 @@ export class ExplorerGapHealer implements ILifecycle {
     if (this.running) return;
     this.running = true;
     this.stopped = false;
-    await this.refreshBlockedCount();
+    await this.refreshLedger();
     void this.loop();
   }
 
@@ -183,6 +189,8 @@ export class ExplorerGapHealer implements ILifecycle {
         range: this.range,
         healedBlocksTotal: this.healedBlocksTotal,
         blockedBlocks: this.blockedBlocksTotal,
+        fallbackHealedBlocks: this.fallbackHealedTotal,
+        lastFallbackHealAt: this.lastFallbackHealAt,
       },
       Date.now(),
       // Unchanged state is re-stamped only while a range is owed: with
@@ -282,7 +290,7 @@ export class ExplorerGapHealer implements ILifecycle {
           at: n,
           stopped: this.stopped,
         });
-        await this.refreshBlockedCount();
+        await this.refreshLedger();
         return;
       }
       const outcome = await this.healBlock(n);
@@ -297,7 +305,7 @@ export class ExplorerGapHealer implements ILifecycle {
     }
     await this.advancePast(gap, next, to);
     this.healedBlocksTotal += healed;
-    await this.refreshBlockedCount();
+    await this.refreshLedger();
     if (blocked.length > 0) {
       this.logger.error("Blocks the node cannot serve were set aside in explorer_blocked_blocks", {
         blocks: blocked.length,
@@ -328,7 +336,16 @@ export class ExplorerGapHealer implements ILifecycle {
     }
     if (this.fallback) {
       try {
-        if (await this.indexer.healRange(n, n, this.fallback)) return "fallback";
+        if (await this.indexer.healRange(n, n, this.fallback)) {
+          // Kept as the audit trail: this block's explorer rows came from the
+          // fallback endpoint, not our node.
+          const at = Date.now();
+          await this.repos.gaps.markHealed(n, "fallback", reason.slice(0, REASON_MAX_CHARS), at);
+          this.fallbackHealedTotal += 1;
+          this.lastFallbackHealAt = at;
+          this.logger.warn("Block filled from the fallback RPC — the node cannot serve it", { block: n, reason });
+          return "fallback";
+        }
         reason += "; fallback: window could not be prepared";
       } catch (err) {
         reason += `; fallback: ${describe(err)}`;
@@ -344,8 +361,8 @@ export class ExplorerGapHealer implements ILifecycle {
    * With nothing owed, retry blocked blocks whose backoff has passed — through
    * the fallback RPC when one is configured, otherwise through the node — up
    * to BLOCKED_DRAIN_PER_PASS per pass, least recently tried first. A healed
-   * block leaves the ledger; a failed one is re-stamped, which pushes its next
-   * try further out.
+   * block is marked healed (its row stays as the audit trail); a failed one is
+   * re-stamped, which pushes its next try further out.
    */
   private async drainBlocked(): Promise<number> {
     const now = Date.now();
@@ -362,7 +379,13 @@ export class ExplorerGapHealer implements ILifecycle {
       let reason: string;
       try {
         if (await this.indexer.healRange(b.blockNumber, b.blockNumber, via)) {
-          await this.repos.gaps.removeBlocked(b.blockNumber);
+          await this.repos.gaps.markHealed(b.blockNumber, source, b.reason, Date.now());
+          if (via) {
+            this.logger.warn("Block filled from the fallback RPC — the node cannot serve it", {
+              block: b.blockNumber,
+              reason: b.reason,
+            });
+          }
           this.healedBlocksTotal += 1;
           healed += 1;
           continue;
@@ -373,7 +396,7 @@ export class ExplorerGapHealer implements ILifecycle {
       }
       await this.repos.gaps.recordBlocked(b.blockNumber, reason.slice(0, REASON_MAX_CHARS), Date.now());
     }
-    await this.refreshBlockedCount();
+    await this.refreshLedger();
     if (healed > 0) {
       this.logger.info("Blocked blocks healed", { healed, via: source, remaining: this.blockedBlocksTotal });
     }
@@ -381,9 +404,12 @@ export class ExplorerGapHealer implements ILifecycle {
     return healed > 0 ? CHUNK_SLEEP_MS : IDLE_SLEEP_MS;
   }
 
-  private async refreshBlockedCount(): Promise<void> {
+  private async refreshLedger(): Promise<void> {
     try {
-      this.blockedBlocksTotal = (await this.repos.gaps.blockedSummary()).blocks;
+      const s = await this.repos.gaps.blockedSummary();
+      this.blockedBlocksTotal = s.blocks;
+      this.fallbackHealedTotal = s.fallbackHealed;
+      this.lastFallbackHealAt = s.lastFallbackHealTs;
     } catch (err) {
       this.logger.debug("Could not read the blocked-block ledger; keeping the running count", {
         error: describe(err),

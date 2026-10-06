@@ -688,6 +688,25 @@ describe("deriveExplorerLedgerState", () => {
     expect(g.numbers).toContain("healer at 71,850,615");
   });
 
+  it("always shows blocks the node cannot serve and blocks the fallback RPC filled", () => {
+    const g = withHealer(healer({ unservableBlocks: 2, fallbackHealedBlocks: 7 }), 3_000);
+    expect(g.numbers).toContain("healer at 71,850,615");
+    expect(g.numbers).toContain("2 blocked (node cannot serve)");
+    expect(g.numbers).toContain("7 filled from the fallback RPC");
+    // Also once the ledger is clear and the record has gone quiet.
+    const clear = deriveExplorerLedgerState({
+      nowMs: now,
+      summary: { ...EXPLORER_0930, pendingRanges: 0, pendingBlocks: 0 },
+      summaryAt: now,
+      drainBlocksPerMin: null,
+      healer: healer({ range: null, fresh: false, fallbackHealedBlocks: 7 }),
+    });
+    expect(clear.numbers).toContain("7 filled from the fallback RPC");
+    // Nothing added while both are zero or absent (older records).
+    expect(withHealer(healer(), 3_000).numbers).not.toContain("fallback");
+    expect(withHealer(healer(), 3_000).numbers).not.toContain("blocked");
+  });
+
   it("held while its lag gate yields to the explorer live tail — even with a recent chunk", () => {
     const over = withHealer(healer({ active: false, lastLag: 812 }));
     expect(over.state).toBe("held");
