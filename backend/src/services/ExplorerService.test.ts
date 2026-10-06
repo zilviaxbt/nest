@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, vi } from "vitest";
+import { afterEach, describe, expect, it, beforeEach, vi } from "vitest";
 
 import type { RpcBlock, RpcReceipt, StoredBlock, StoredTransaction } from "../types";
 import { fakeClient, makeEnv, topic, uint } from "../test/kit";
@@ -120,6 +120,57 @@ describe("ExplorerService", () => {
     expect(health.indexedBlock).toBe(50);
     expect(health.lag).toBe(10);
     expect(health.blockCount).toBe(1);
+  });
+
+  describe("health cache (the status endpoint every page polls)", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Steps every Date.now() reader forward while real time keeps flowing. */
+    function shiftClock() {
+      const realNow = Date.now;
+      let offset = 0;
+      vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+      return (ms: number) => {
+        offset += ms;
+      };
+    }
+
+    it("serves a second call inside the TTL without recomputing, and recomputes after it", async () => {
+      const advance = shiftClock();
+      const counts = vi.spyOn(ctx.env.explorer.blocks, "count");
+      const first = await ctx.service.health();
+      advance(4_000);
+      expect(await ctx.service.health()).toEqual(first);
+      expect(counts).toHaveBeenCalledTimes(1);
+      advance(1_000);
+      await ctx.service.health();
+      expect(counts).toHaveBeenCalledTimes(2);
+    });
+
+    it("collapses concurrent cold calls into one build", async () => {
+      const counts = vi.spyOn(ctx.env.explorer.blocks, "count");
+      const results = await Promise.all([ctx.service.health(), ctx.service.health(), ctx.service.health()]);
+      expect(new Set(results).size).toBe(1);
+      expect(counts).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not cache an error", async () => {
+      const counts = vi
+        .spyOn(ctx.env.explorer.transactions, "count")
+        .mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+      await expect(ctx.service.health()).rejects.toThrow("statement timeout");
+      expect((await ctx.service.health()).transactionCount).toBe(1);
+      expect(counts).toHaveBeenCalledTimes(2);
+    });
+
+    it("leaves the overview reading live health", async () => {
+      expect((await ctx.service.health()).indexedBlock).toBe(50);
+      await ctx.env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 55);
+      expect((await ctx.service.health()).indexedBlock).toBe(50); // cached
+      expect((await ctx.service.overview()).indexer.indexedBlock).toBe(55);
+    });
   });
 
   it("classifies search input by shape", async () => {

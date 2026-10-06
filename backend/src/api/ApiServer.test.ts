@@ -1,15 +1,23 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { Request } from "express";
 
-import type { IChainClient, ILogger, ITokenRepository } from "../interfaces";
+import type { IChainClient, ILogger, ITokenRepository, LogMeta } from "../interfaces";
 import type { AppConfig, Token } from "../types";
 import { DexscreenerLogoService } from "../services/DexscreenerLogoService";
 import { LogoEnrichmentService } from "../services/LogoEnrichmentService";
 import { makeEnv, NoopLogger } from "../test/kit";
 import type { ExplorerService } from "../services/ExplorerService";
-import { apiAuthAllowed, ApiServer, clientIp, corsOriginAllowed } from "./ApiServer";
-import type { AnalyticsService, PairDTO, TokenDTO } from "./AnalyticsService";
+import {
+  apiAuthAllowed,
+  ApiServer,
+  clientIp,
+  corsOriginAllowed,
+  normalizeListedTokenSort,
+  presentsApiToken,
+  rateLimitMode,
+} from "./ApiServer";
+import type { AnalyticsService, ListedTokenDTO, PairDTO, TokenDTO } from "./AnalyticsService";
 
 const A = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -113,8 +121,15 @@ async function makeServer(
   logger: ILogger,
   analytics: AnalyticsService = {} as AnalyticsService,
   explorer?: ExplorerService,
+  overrides: Partial<Pick<AppConfig, "apiRateLimitRpm" | "apiRateLimitAuthedRpm">> = {},
 ) {
-  const config = { port: 0, apiRateLimitRpm: 0, chainId: 4663 } as unknown as AppConfig;
+  const config = {
+    port: 0,
+    apiRateLimitRpm: 0,
+    apiRateLimitAuthedRpm: 0,
+    chainId: 4663,
+    ...overrides,
+  } as unknown as AppConfig;
   const client = { getBlockNumber: async () => 1 } as unknown as IChainClient;
   return new ApiServer(config, analytics, logoEnrichment, client, logger, undefined, undefined, explorer);
 }
@@ -663,5 +678,318 @@ describe("ApiServer /launches cache", () => {
     await fetch(`${base}/api/launches`);
     await fetch(`${base}/api/launches?limit=5`);
     expect(launchCalls).toEqual([60, 5]);
+  });
+});
+
+/** Records info lines so a test can read what the server logged at boot. */
+class RecordingLogger extends NoopLogger {
+  public readonly lines: Array<{ message: string; meta?: LogMeta }> = [];
+  override info(message: string, meta?: LogMeta): void {
+    this.lines.push({ message, meta });
+  }
+}
+
+/** Boots a real server on an ephemeral port; tests set API_AUTH_* env before calling. */
+async function bootServer(
+  analytics: AnalyticsService,
+  overrides: Partial<Pick<AppConfig, "apiRateLimitRpm" | "apiRateLimitAuthedRpm">> = {},
+  explorer?: ExplorerService,
+) {
+  const env = makeEnv();
+  // Logos for the pair-cache tests: A has one in the DB, WETH too.
+  await env.repos.tokens.upsert(token(A, "https://cdn/a.png"));
+  await env.repos.tokens.upsert(token(WETH, "https://cdn/weth.png"));
+  const logger = new RecordingLogger();
+  const logos = new LogoEnrichmentService(
+    env.repos.tokens,
+    new DexscreenerLogoService("robinhood", false, logger),
+    logger,
+  );
+  const server = await makeServer(logos, logger, analytics, explorer, overrides);
+  await server.start();
+  const address = (server as unknown as { server: { address(): AddressInfo } }).server.address();
+  return {
+    env,
+    server,
+    logger,
+    base: `http://127.0.0.1:${address.port}`,
+    async close() {
+      await server.stop();
+      env.db.close();
+    },
+  };
+}
+
+/**
+ * Moves every `Date.now()` reader forward by `offset` ms while real time keeps
+ * flowing underneath, so an HTTP-level test can step past a cache TTL.
+ */
+function shiftClock() {
+  const realNow = Date.now;
+  let offset = 0;
+  vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+  return (ms: number) => {
+    offset += ms;
+  };
+}
+
+describe("presentsApiToken", () => {
+  const gated = { token: TOKEN, allowLoopback: false };
+  const REMOTE = "203.0.113.7";
+
+  it("is true only for the configured token, through the same constant-time compare as the gate", () => {
+    expect(presentsApiToken(fakeRequest({ [AUTH_HEADER]: TOKEN }, REMOTE), gated)).toBe(true);
+    expect(presentsApiToken(fakeRequest({ [AUTH_HEADER]: ` ${TOKEN}\n` }, REMOTE), gated)).toBe(true);
+    for (const bad of ["", "   ", "wrong", WRONG_SAME_LENGTH, `${TOKEN}x`]) {
+      expect(presentsApiToken(fakeRequest({ [AUTH_HEADER]: bad }, REMOTE), gated)).toBe(false);
+    }
+    expect(presentsApiToken(fakeRequest({}, REMOTE), gated)).toBe(false);
+  });
+
+  it("is false whenever no token is configured, though the open gate lets everyone in", () => {
+    const open = { token: undefined, allowLoopback: false };
+    const req = fakeRequest({ [AUTH_HEADER]: TOKEN }, REMOTE);
+    expect(apiAuthAllowed(req, open)).toBe(true);
+    expect(presentsApiToken(req, open)).toBe(false);
+  });
+
+  it("grants nothing for the loopback exemption — only the token counts", () => {
+    const exempt = { token: TOKEN, allowLoopback: true };
+    const local = fakeRequest({}, "127.0.0.1");
+    expect(apiAuthAllowed(local, exempt)).toBe(true);
+    expect(presentsApiToken(local, exempt)).toBe(false);
+  });
+});
+
+describe("rateLimitMode", () => {
+  it("names each mode without needing the secret", () => {
+    expect(rateLimitMode(120, 0, true)).toBe("120/min per IP; token callers exempt");
+    expect(rateLimitMode(120, 6000, true)).toBe("120/min per IP; token callers 6000/min per IP");
+    expect(rateLimitMode(120, 6000, false)).toBe("120/min per IP; no API_AUTH_TOKEN, so no caller is exempt");
+    expect(rateLimitMode(0, 0, true)).toBe("off; token callers exempt");
+  });
+});
+
+describe("ApiServer rate limit and the API token", () => {
+  let booted: Awaited<ReturnType<typeof bootServer>> | undefined;
+  const analytics = {
+    stats: async () => ({ tokens: 0, pairs: 0, swaps: 0, lastProcessedBlock: null, nativeUsd: null }),
+  } as unknown as AnalyticsService;
+
+  afterEach(async () => {
+    delete process.env.API_AUTH_TOKEN;
+    delete process.env.API_AUTH_ALLOW_LOOPBACK;
+    await booted?.close();
+    booted = undefined;
+  });
+
+  async function statuses(path: string, n: number, headers: Record<string, string> = {}): Promise<number[]> {
+    const out: number[] = [];
+    for (let i = 0; i < n; i++) out.push((await fetch(`${booted!.base}${path}`, { headers })).status);
+    return out;
+  }
+
+  it("keeps token-bearing callers out of the shared per-IP bucket; everyone else is limited as before", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    booted = await bootServer(analytics, { apiRateLimitRpm: 2 });
+    // Unauthenticated traffic from this address exhausts its bucket...
+    expect(await statuses("/api/health", 3)).toEqual([200, 200, 429]);
+    // ...while the BFF, on the very same address, is not throttled with it.
+    expect(await statuses("/api/stats", 6, { [AUTH_HEADER]: TOKEN })).toEqual([200, 200, 200, 200, 200, 200]);
+    // A wrong token is counted, not exempted — the limiter answers before the gate.
+    expect(await statuses("/api/stats", 1, { [AUTH_HEADER]: WRONG_SAME_LENGTH })).toEqual([429]);
+    expect(await statuses("/api/health", 1)).toEqual([429]);
+  });
+
+  it("caps token-bearing callers on their own budget when API_RATE_LIMIT_AUTHED_RPM is set", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    booted = await bootServer(analytics, { apiRateLimitRpm: 2, apiRateLimitAuthedRpm: 3 });
+    expect(await statuses("/api/stats", 4, { [AUTH_HEADER]: TOKEN })).toEqual([200, 200, 200, 429]);
+    const limited = await fetch(`${booted.base}/api/stats`, { headers: { [AUTH_HEADER]: TOKEN } });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await limited.json()).toEqual({ error: "rate_limited" });
+    // The unauthenticated bucket is separate and still untouched.
+    expect(await statuses("/api/health", 3)).toEqual([200, 200, 429]);
+  });
+
+  it("exempts nobody when API_AUTH_TOKEN is unset, whatever header a caller sends", async () => {
+    booted = await bootServer(analytics, { apiRateLimitRpm: 2, apiRateLimitAuthedRpm: 0 });
+    expect(await statuses("/api/stats", 3, { [AUTH_HEADER]: TOKEN })).toEqual([200, 200, 429]);
+  });
+
+  it("does not exempt a caller let in only by the loopback exemption", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    process.env.API_AUTH_ALLOW_LOOPBACK = "true";
+    booted = await bootServer(analytics, { apiRateLimitRpm: 2 });
+    expect(await statuses("/api/stats", 3)).toEqual([200, 200, 429]);
+  });
+
+  it("logs the active mode once at boot, and never the secret", async () => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+    booted = await bootServer(analytics, { apiRateLimitRpm: 120 });
+    const listening = booted.logger.lines.filter((l) => l.message === "REST API listening");
+    expect(listening).toHaveLength(1);
+    expect(listening[0].meta?.rateLimit).toBe("120/min per IP; token callers exempt");
+    expect(JSON.stringify(booted.logger.lines)).not.toContain(TOKEN);
+  });
+});
+
+describe("ApiServer /pairs/:address cache", () => {
+  let booted: Awaited<ReturnType<typeof bootServer>> | undefined;
+  let calls: string[];
+  /** What analytics.pair does next; tests swap it to fail or miss. */
+  let impl: (address: string) => Promise<PairDTO | undefined>;
+  const PAIR = pairDto(tokenDto(A, null), tokenDto(WETH, null));
+
+  const analytics = {
+    pair: async (address: string) => {
+      calls.push(address);
+      // Yield a tick so concurrent cold requests genuinely overlap.
+      await new Promise((resolve) => setImmediate(resolve));
+      return impl(address);
+    },
+  } as unknown as AnalyticsService;
+
+  beforeEach(async () => {
+    calls = [];
+    // A fresh DTO per build, as the real analytics returns — the logo pass mutates it.
+    impl = async () => structuredClone(PAIR);
+    booted = await bootServer(analytics);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await booted?.close();
+    booted = undefined;
+  });
+
+  const get = (address: string) => fetch(`${booted!.base}/api/pairs/${address}`);
+
+  it("serves a repeat poll inside the TTL from cache — the same bytes, logos applied", async () => {
+    const first = await get(PAIR.address);
+    const firstBody = await first.text();
+    // Same pair, checksummed casing: one normalized key.
+    const second = await get(PAIR.address.toUpperCase().replace("0X", "0x"));
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe(firstBody);
+    expect(calls).toEqual([PAIR.address]);
+    const body = JSON.parse(firstBody) as PairDTO;
+    expect(body.base.logoUrl).toBe("https://cdn/a.png");
+    expect(body.quote.logoUrl).toBe("https://cdn/weth.png");
+  });
+
+  it("rebuilds once the TTL has passed", async () => {
+    const advance = shiftClock();
+    await get(PAIR.address);
+    // Real time keeps running underneath, so stay well clear of the boundary.
+    advance(4_000);
+    await get(PAIR.address);
+    expect(calls).toHaveLength(1);
+    advance(1_000);
+    await get(PAIR.address);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("collapses concurrent cold polls into one build", async () => {
+    const results = await Promise.all([get(PAIR.address), get(PAIR.address), get(PAIR.address)]);
+    expect(results.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("caches neither an error nor a not-found", async () => {
+    impl = async () => {
+      throw new Error("canceling statement due to statement timeout");
+    };
+    expect((await get(PAIR.address)).status).toBe(500);
+    impl = async () => structuredClone(PAIR);
+    expect((await get(PAIR.address)).status).toBe(200);
+    expect(calls).toHaveLength(2);
+
+    impl = async () => undefined;
+    const missing = await get(MISSING);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "pair not found" });
+    expect((await get(MISSING)).status).toBe(404);
+    expect(calls).toHaveLength(4);
+  });
+});
+
+describe("ApiServer /listed-tokens cache", () => {
+  let booted: Awaited<ReturnType<typeof bootServer>> | undefined;
+  let calls: string[];
+  let fail: boolean;
+
+  const analytics = {
+    listedTokens: async (limit: number, sort: string) => {
+      calls.push(`${sort}|${limit}`);
+      await new Promise((resolve) => setImmediate(resolve));
+      if (fail) throw new Error("canceling statement due to statement timeout");
+      return [{ address: A, symbol: "AAAA", limit, sort }] as unknown as ListedTokenDTO[];
+    },
+  } as unknown as AnalyticsService;
+
+  beforeEach(async () => {
+    calls = [];
+    fail = false;
+    booted = await bootServer(analytics);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await booted?.close();
+    booted = undefined;
+  });
+
+  const get = (query = "") => fetch(`${booted!.base}/api/listed-tokens${query}`);
+
+  it("serves a repeat poll inside the TTL from cache, byte for byte", async () => {
+    const first = await (await get()).text();
+    expect(await (await get()).text()).toBe(first);
+    expect(calls).toEqual(["volume|100"]);
+  });
+
+  it("keys on the normalized sort and the clamped limit", async () => {
+    // Unrecognized sorts already ranked by volume, so they share its entry.
+    await get();
+    await get("?sort=volume");
+    await get("?sort=bogus");
+    await get("?limit=0");
+    expect(calls).toEqual(["volume|100"]);
+    await get("?sort=liquidity");
+    await get("?sort=mcap&limit=5000");
+    expect(calls).toEqual(["volume|100", "liquidity|100", "mcap|1000"]);
+  });
+
+  it("rebuilds once the TTL has passed", async () => {
+    const advance = shiftClock();
+    await get();
+    advance(5_000);
+    await get();
+    expect(calls).toEqual(["volume|100", "volume|100"]);
+  });
+
+  it("collapses concurrent cold polls into one build", async () => {
+    const results = await Promise.all([get(), get(), get()]);
+    expect(results.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("does not cache an error", async () => {
+    fail = true;
+    expect((await get()).status).toBe(500);
+    fail = false;
+    expect((await get()).status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+});
+
+describe("normalizeListedTokenSort", () => {
+  it("passes the known sorts through and maps everything else to volume", () => {
+    for (const s of ["volume", "liquidity", "mcap", "recent"]) expect(normalizeListedTokenSort(s)).toBe(s);
+    for (const s of [undefined, "", "Liquidity", "price", ["liquidity", "mcap"]]) {
+      expect(normalizeListedTokenSort(s)).toBe("volume");
+    }
   });
 });

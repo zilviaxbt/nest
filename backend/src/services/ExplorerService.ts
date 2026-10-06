@@ -38,6 +38,7 @@ import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
 import { imageFromRawTokenUri } from "../nft/nftImage";
 import type { PriceService } from "../pricing";
 import { resolveTokenLogoUri } from "../utils/logoUri";
+import { SingleFlightTtlCache } from "../utils/singleFlightTtlCache";
 import { BundlingAnalyzer } from "./BundlingAnalyzer";
 import type { LabelService } from "./LabelService";
 
@@ -46,6 +47,19 @@ export interface ExplorerServiceConfig {
   readonly nativeSymbol: string;
   readonly maxGraphNodes: number;
   readonly flags: Record<string, boolean>;
+}
+
+/** GET /explorer/health payload. */
+export interface ExplorerHealth {
+  chainId: number;
+  chainHead: number | null;
+  indexedBlock: number | null;
+  lag: number | null;
+  lastIndexedTs: number | null;
+  decoderVersion: number;
+  blockCount: number;
+  transactionCount: number;
+  flags: Record<string, boolean>;
 }
 
 const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -242,9 +256,21 @@ export class ExplorerService {
   private readonly nftCollectionMetaCache = new Map<string, { name: string | null; symbol: string | null }>();
   private readonly nftCollectionMetaCacheMax = 500;
 
+  // GET /explorer/health backs the status dots in EVERY page's header (polled
+  // through the BFF from each open tab), and each uncached call paid an RPC
+  // head lookup plus two counts. A few seconds of staleness is invisible on a
+  // status badge, so the endpoint serves one build per TTL and concurrent cold
+  // polls share it. Errors are not cached; overview() keeps reading live health.
+  private readonly healthCache = new SingleFlightTtlCache<"health", ExplorerHealth>(1, 5000);
+
   /* ----------------------------- Health ----------------------------- */
 
-  public async health() {
+  /** Indexer health for the polled status endpoint, behind {@link healthCache}. */
+  public health(): Promise<ExplorerHealth> {
+    return this.healthCache.get("health", () => this.liveHealth());
+  }
+
+  private async liveHealth(): Promise<ExplorerHealth> {
     const indexedBlock = (await this.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)) ?? null;
     // Fail-fast on the chain-head lookup: this is a polled status endpoint, and the
     // RPC client retries internally (many attempts w/ backoff), so a rate-limited
@@ -282,7 +308,7 @@ export class ExplorerService {
   /* ----------------------------- Overview ----------------------------- */
 
   public async overview() {
-    const health = await this.health();
+    const health = await this.liveHealth();
     const latestBlocks = (await this.explorer.blocks.latest(8)).map((b) => this.blockSummary(b));
     const latestTxs = (await this.explorer.transactions.latest(10)).map((t) => this.txSummary(t));
 

@@ -373,6 +373,7 @@ export function loadConfig(): LoadConfigResult {
     port: parseInteger("PORT", 4000),
     apiWorkers: Math.max(1, parseInteger("API_WORKERS", 1)),
     apiRateLimitRpm: Math.max(0, parseInteger("API_RATE_LIMIT_RPM", 0)),
+    apiRateLimitAuthedRpm: Math.max(0, parseInteger("API_RATE_LIMIT_AUTHED_RPM", 0)),
     logLevel: parseLogLevel("info"),
     logPretty: parseBoolean("LOG_PRETTY", false),
     databasePath: optionalString("DATABASE_PATH") ?? "./data/nest.db",

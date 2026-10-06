@@ -599,6 +599,13 @@ export interface AppConfig {
    * `apiRateLimitRpm × apiWorkers` (per-process), so put real limits at the proxy.
    */
   readonly apiRateLimitRpm: number;
+  /**
+   * Per-IP cap per minute for callers presenting a valid API_AUTH_TOKEN (the
+   * Next.js BFF and other trusted server callers), which skip the shared
+   * `apiRateLimitRpm` bucket. 0 = uncapped. Ignored when API_AUTH_TOKEN is
+   * unset — nothing is exempt then.
+   */
+  readonly apiRateLimitAuthedRpm: number;
   /** Logging verbosity. */
   readonly logLevel: LogLevel;
   /** Whether to pretty-print logs instead of emitting JSON lines. */

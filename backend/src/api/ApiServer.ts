@@ -5,7 +5,7 @@ import type { Server } from "node:http";
 import type { IChainClient, ILifecycle, ILogger, IMetrics } from "../interfaces";
 import type { LogoEnrichmentService } from "../services/LogoEnrichmentService";
 import type { AppConfig } from "../types";
-import type { AnalyticsService, LaunchDTO, PairDTO } from "./AnalyticsService";
+import type { AnalyticsService, LaunchDTO, ListedTokenDTO, PairDTO } from "./AnalyticsService";
 import type { TrafficOpsCollector } from "../monitoring/TrafficOpsCollector";
 import { truncateIp } from "../monitoring/TrafficOpsCollector";
 import type { ExplorerService } from "../services/ExplorerService";
@@ -13,6 +13,7 @@ import type { AddressBackfiller } from "../indexers/core/AddressBackfiller";
 import { createAlertsRouter, type AlertsApiDeps } from "./alertsRoutes";
 import { createExplorerRouter } from "./explorerRoutes";
 import { secretsMatch } from "../shared/secretsMatch";
+import { SingleFlightTtlCache } from "../utils/singleFlightTtlCache";
 
 /**
  * REST API the frontend consumes. All data is served from our own database, so
@@ -68,6 +69,23 @@ export class ApiServer implements ILifecycle {
   private readonly launchesCache = new Map<string, { at: number; value: LaunchDTO[] }>();
   private readonly launchesCacheTtlMs = 5000;
   private readonly launchesInflight = new Map<string, Promise<LaunchDTO[]>>();
+  /**
+   * Short-TTL + single-flight cache for GET /pairs/:address, keyed by the
+   * lowercased address. Uncached it measured ~330 ms a call (pair read, 24h
+   * rollup, price-enriched DTO, logo read) and the pair page polls it every
+   * 15 s per viewer, so N viewers of one pair cost N builds per poll. Holds
+   * the finished response — logos applied — so a hit is the same bytes a
+   * fresh build would send. "Not found" is not cached (a new pair shows up at
+   * once); errors never are. Bounded LRU, so a scan of junk addresses cannot
+   * grow it.
+   */
+  private readonly pairCache = new SingleFlightTtlCache<string, PairDTO | undefined>(2000, 5000);
+  /**
+   * Same treatment for GET /listed-tokens (the screener's server render:
+   * ~45 ms and 68 KB a call, uncached). Keyed by the normalized sort plus the
+   * clamped limit, so the key space is small and fixed.
+   */
+  private readonly listedTokensCache = new SingleFlightTtlCache<string, ListedTokenDTO[]>(128, 5000);
   private readonly corsPolicy: CorsPolicy;
   private readonly proxyTrust: ProxyTrustPolicy;
   private readonly authPolicy: AuthPolicy;
@@ -98,20 +116,36 @@ export class ApiServer implements ILifecycle {
   }
 
   /**
-   * Fixed-window per-IP rate limiter (dependency-free). No-ops when
-   * `apiRateLimitRpm <= 0`. Per-process state, so behind multiple workers the
-   * effective cap is `rpm × workers`; enforce real distributed limits at the
-   * reverse proxy. 429s are still recorded by the metrics middleware.
+   * Fixed-window per-IP rate limiter (dependency-free). No-ops when the cap
+   * that applies to the caller is <= 0. Per-process state, so behind multiple
+   * workers the effective cap is `rpm × workers`; enforce real distributed
+   * limits at the reverse proxy. 429s are still recorded by the metrics
+   * middleware.
    *
    * Buckets are keyed off `clientIp`, so the cap is only as trustworthy as
    * TRUST_PROXY_HEADERS: with a forwarded header trusted that no proxy actually
    * rewrites, a caller can rotate it and mint a fresh bucket per request.
+   *
+   * Callers presenting a valid API_AUTH_TOKEN skip the per-IP bucket. WHY
+   * (2026-10-06): the Next.js BFF is the only browser-facing caller and it
+   * forwards no visitor IP, so every website visitor landed in ONE bucket —
+   * the droplet's address — and at 120/min about ten pair-page viewers
+   * exhausted it; the BFF turns the 429 into null and the charts render empty.
+   * The BFF already limits each visitor by their real IP (lib/rate-limit.ts)
+   * before it calls here, so counting it again only throttled the whole site.
+   * Token holders get their own optional per-IP cap instead
+   * (API_RATE_LIMIT_AUTHED_RPM, 0 = none). A missing or wrong token is
+   * counted exactly as before, so a flood of guesses is still capped before
+   * the gate 401s it; with no API_AUTH_TOKEN configured nothing is exempt; and
+   * the loopback exemption is no bypass here, since it proves nothing about
+   * who is calling.
    */
   private rateLimiter() {
     const rpm = this.config.apiRateLimitRpm;
+    const authedRpm = this.config.apiRateLimitAuthedRpm;
     const windowMs = 60_000;
     const buckets = new Map<string, { count: number; reset: number }>();
-    if (rpm > 0) {
+    if (rpm > 0 || authedRpm > 0) {
       // Sweep expired buckets so the map can't grow unbounded with unique IPs.
       const sweep = setInterval(() => {
         const now = Date.now();
@@ -120,19 +154,24 @@ export class ApiServer implements ILifecycle {
       sweep.unref?.();
     }
     return (req: Request, res: Response, next: NextFunction): void => {
-      if (rpm <= 0) {
+      const authed = presentsApiToken(req, this.authPolicy);
+      const cap = authed ? authedRpm : rpm;
+      if (cap <= 0) {
         next();
         return;
       }
       const ip = truncateIp(clientIp(req, this.proxyTrust)) || "unknown";
+      // Token holders count in their own key space, never in the bucket that
+      // unauthenticated traffic from the same address draws on.
+      const key = authed ? `token|${ip}` : ip;
       const now = Date.now();
-      let b = buckets.get(ip);
+      let b = buckets.get(key);
       if (!b || now >= b.reset) {
         b = { count: 0, reset: now + windowMs };
-        buckets.set(ip, b);
+        buckets.set(key, b);
       }
       b.count += 1;
-      if (b.count > rpm) {
+      if (b.count > cap) {
         res.setHeader("Retry-After", String(Math.ceil((b.reset - now) / 1000)));
         res.status(429).json({ error: "rate_limited" });
         return;
@@ -198,6 +237,20 @@ export class ApiServer implements ILifecycle {
     if (this.statsCache) return this.statsCache.value;
     // Cold start, no head yet — return counts immediately; head fills in shortly.
     return { ...(await this.analytics.stats()), chainHead: null, chainId: this.config.chainId ?? null };
+  }
+
+  /** GET /pairs/:address payload — logos applied — behind {@link pairCache}; undefined = 404. */
+  private pairPayload(address: string): Promise<PairDTO | undefined> {
+    return this.pairCache.get(address, async () => {
+      const pair = await this.analytics.pair(address);
+      if (pair) await this.refreshLogosOnPairs([pair]);
+      return pair;
+    });
+  }
+
+  /** GET /listed-tokens payload behind {@link listedTokensCache}. */
+  private listedTokensPayload(limit: number, sort: ListedTokenSort): Promise<ListedTokenDTO[]> {
+    return this.listedTokensCache.get(`${sort}|${limit}`, () => this.analytics.listedTokens(limit, sort));
   }
 
   /** GET /launches payload behind the per-limit TTL + single-flight cache (see field docs). */
@@ -413,20 +466,22 @@ export class ApiServer implements ILifecycle {
     r.get(
       "/listed-tokens",
       this.wrap(async (req, res) => {
-        const sort = String(req.query.sort ?? "volume") as "volume" | "liquidity" | "mcap" | "recent";
         // Logos are already on the token rows from the batch read — skip the
         // per-row logoEnrichment pass (it was N extra DB round-trips).
-        const tokens = await this.analytics.listedTokens(this.limit(req, 100, 1000), sort);
-        res.json(tokens);
+        res.json(
+          await this.listedTokensPayload(
+            this.limit(req, 100, 1000),
+            normalizeListedTokenSort(req.query.sort),
+          ),
+        );
       }),
     );
 
     r.get(
       "/pairs/:address",
       this.wrap(async (req, res) => {
-        const pair = await this.analytics.pair(String(req.params.address).toLowerCase());
+        const pair = await this.pairPayload(String(req.params.address).toLowerCase());
         if (!pair) return res.status(404).json({ error: "pair not found" });
-        await this.refreshLogosOnPairs([pair]);
         return res.json(pair);
       }),
     );
@@ -732,6 +787,11 @@ export class ApiServer implements ILifecycle {
             : this.authPolicy.allowLoopback
               ? "token (loopback exempt)"
               : "token",
+          rateLimit: rateLimitMode(
+            this.config.apiRateLimitRpm,
+            this.config.apiRateLimitAuthedRpm,
+            Boolean(this.authPolicy.token),
+          ),
         });
         resolve();
       });
@@ -755,6 +815,19 @@ export class ApiServer implements ILifecycle {
     this.server = undefined;
     this.logger.info("REST API stopped");
   }
+}
+
+type ListedTokenSort = "volume" | "liquidity" | "mcap" | "recent";
+
+/**
+ * The listed-tokens sort a query names, as the cache key and the build both
+ * see it. Anything unrecognized already ranked by volume all the way down
+ * (listing read, fetch window, final sort), so mapping it to "volume" here
+ * changes no response — it only stops junk values minting cache entries.
+ */
+export function normalizeListedTokenSort(raw: unknown): ListedTokenSort {
+  const sort = String(raw ?? "volume");
+  return sort === "liquidity" || sort === "mcap" || sort === "recent" ? sort : "volume";
 }
 
 /** Bucket keys live in a per-process map and in traffic events — keep them short. */
@@ -908,9 +981,30 @@ function readAuthPolicy(): AuthPolicy {
 export function apiAuthAllowed(req: Request, policy: AuthPolicy): boolean {
   if (!policy.token) return true;
   if (policy.allowLoopback && LOOPBACK_ADDRESS.test(req.socket.remoteAddress ?? "")) return true;
+  return presentsApiToken(req, policy);
+}
+
+/**
+ * Whether the caller presented the configured API_AUTH_TOKEN — the one proof
+ * that it is the BFF or another trusted server caller, which is what the rate
+ * limiter's exemption keys on. Unlike {@link apiAuthAllowed} this is false
+ * when no token is configured: a gate that is off makes nobody trusted.
+ */
+export function presentsApiToken(req: Request, policy: AuthPolicy): boolean {
+  if (!policy.token) return false;
   const raw = req.headers[API_AUTH_HEADER];
   const provided = (Array.isArray(raw) ? raw[0] : raw)?.trim();
   return provided ? secretsMatch(provided, policy.token) : false;
+}
+
+/**
+ * The limiter mode for the boot log, e.g. "120/min per IP; token callers
+ * exempt". Takes only whether a token is configured, never the token.
+ */
+export function rateLimitMode(rpm: number, authedRpm: number, tokenConfigured: boolean): string {
+  const perIp = rpm > 0 ? `${rpm}/min per IP` : "off";
+  if (!tokenConfigured) return `${perIp}; no API_AUTH_TOKEN, so no caller is exempt`;
+  return `${perIp}; token callers ${authedRpm > 0 ? `${authedRpm}/min per IP` : "exempt"}`;
 }
 
 const LOCALHOST_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
