@@ -4,7 +4,10 @@ import { TraderLeaderboardJob, META_TRADER_PNL_SEEDED } from "./TraderLeaderboar
 import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../indexer/dexLivePriority";
 import type { IChainClient, ILogger, IMetaRepository, ITraderPnlRepository } from "../interfaces";
 import type { PgExecutor } from "../database/PgDatabase";
-import { createPgDexRepositories } from "../database/repositories/PgDexRepositories";
+import {
+  createPgDexRepositories,
+  META_TRADER_LEADERBOARD_COMPUTED_TS,
+} from "../database/repositories/PgDexRepositories";
 import { makeEnv } from "../test/kit";
 
 const noop = () => {};
@@ -54,6 +57,55 @@ function harness(
   // want to wait 45s for it.
   const tick = () => (job as unknown as { refresh(): Promise<void> }).refresh();
   return { job, tick, refreshLeaderboard, numbers };
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+/**
+ * The job over the REAL Pg repository, on a fake executor that holds only the
+ * board's dex_meta stamp and its MAX(computed_ts), with the live tail heavily
+ * behind so the job must decide staleness for itself. `boot()` is a fresh job
+ * instance (a restart) and returns its tick; `refreshes()` counts aggregates.
+ */
+function realRepoBoard(opts: { stamp?: number; maxRowTs: number }) {
+  const dexMeta = new Map<string, string>();
+  if (opts.stamp !== undefined) dexMeta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, String(opts.stamp));
+  let refreshes = 0;
+  const exec: PgExecutor = {
+    query: async <T>(text: string, params?: readonly unknown[]) => {
+      const p = [...(params ?? [])];
+      let rows: unknown[] = [];
+      if (text.includes("WITH agg AS")) {
+        refreshes++;
+        rows = [{ n: "0" }]; // steady: nothing changed
+      } else if (text.includes("INSERT INTO dex_meta")) dexMeta.set(String(p[0]), String(p[1]));
+      else if (text.includes("SELECT value FROM dex_meta")) {
+        const v = dexMeta.get(String(p[0]));
+        rows = v === undefined ? [] : [{ value: v }];
+      } else if (text.includes("MAX(computed_ts)")) rows = [{ c: String(opts.maxRowTs) }];
+      return { rows: rows as T[], rowCount: rows.length };
+    },
+  };
+  const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+  const traderPnl = createPgDexRepositories(pg as never, makeEnv().db).traderPnl;
+
+  const numbers = new Map<string, number>([
+    [META_TRADER_PNL_SEEDED, 44_000_000],
+    [META_DEX_LAST_BLOCK, 44_000_000],
+  ]);
+  const meta = { getNumber: async (k: string) => numbers.get(k) } as unknown as IMetaRepository;
+  const client = { getBlockNumber: async () => 44_002_000 } as unknown as IChainClient; // heavy lag
+  const boot = () => {
+    const job = new TraderLeaderboardJob(
+      traderPnl,
+      { refreshMs: 600_000, minTrades: 5, minVolumeUsd: 500 },
+      logger,
+      client,
+      meta,
+    );
+    return () => (job as unknown as { refresh(): Promise<void> }).refresh();
+  };
+  return { boot, refreshes: () => refreshes };
 }
 
 describe("TraderLeaderboardJob", () => {
@@ -127,47 +179,25 @@ describe("TraderLeaderboardJob", () => {
     // read off that would force a full aggregate on every restart under
     // lag, exactly when the box is busiest. The board-level stamp is what
     // the restarted job must see.
-    const dayAgo = String(Math.floor(Date.now() / 1000) - 86_400);
-    const dexMeta = new Map<string, string>();
-    let refreshes = 0;
-    const exec: PgExecutor = {
-      query: async <T>(text: string, params?: readonly unknown[]) => {
-        const p = [...(params ?? [])];
-        let rows: unknown[] = [];
-        if (text.includes("WITH agg AS")) {
-          refreshes++;
-          rows = [{ n: "0" }]; // steady: nothing changed
-        } else if (text.includes("INSERT INTO dex_meta")) dexMeta.set(String(p[0]), String(p[1]));
-        else if (text.includes("SELECT value FROM dex_meta")) {
-          const v = dexMeta.get(String(p[0]));
-          rows = v === undefined ? [] : [{ value: v }];
-        } else if (text.includes("MAX(computed_ts)")) rows = [{ c: dayAgo }];
-        return { rows: rows as T[], rowCount: rows.length };
-      },
-    };
-    const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
-    const traderPnl = createPgDexRepositories(pg as never, makeEnv().db).traderPnl;
+    const board = realRepoBoard({ maxRowTs: nowSec() - 86_400 });
+    await board.boot()(); // no stamp yet, rows a day old: stale, so it publishes
+    expect(board.refreshes()).toBe(1);
+    await board.boot()(); // restarted: the stamp says fresh, so it yields
+    expect(board.refreshes()).toBe(1);
+  });
 
-    const numbers = new Map<string, number>([
-      [META_TRADER_PNL_SEEDED, 44_000_000],
-      [META_DEX_LAST_BLOCK, 44_000_000],
-    ]);
-    const meta = { getNumber: async (k: string) => numbers.get(k) } as unknown as IMetaRepository;
-    const client = { getBlockNumber: async () => 44_002_000 } as unknown as IChainClient; // heavy lag
-    const boot = () => {
-      const job = new TraderLeaderboardJob(
-        traderPnl,
-        { refreshMs: 600_000, minTrades: 5, minVolumeUsd: 500 },
-        logger,
-        client,
-        meta,
-      );
-      return () => (job as unknown as { refresh(): Promise<void> }).refresh();
-    };
+  it("past the stamp's trust window the restarted job still sees the board's true age", async () => {
+    // The reader stops taking the stamp on its own after 30 minutes and also
+    // checks the rows. That must neither hide a stall nor invent one.
+    // A stalled board (stamp two hours old, rows older still) is stale: publish.
+    const stalled = realRepoBoard({ stamp: nowSec() - 7_200, maxRowTs: nowSec() - 86_400 });
+    await stalled.boot()();
+    expect(stalled.refreshes()).toBe(1);
 
-    await boot()(); // no stamp yet, rows a day old: stale, so it publishes
-    expect(refreshes).toBe(1);
-    await boot()(); // restarted: the stamp says fresh, so it yields
-    expect(refreshes).toBe(1);
+    // A board a pre-stamp build refreshed a minute ago (rows newer than the
+    // two-hour-old stamp) is fresh: yield to the tail.
+    const oldWriter = realRepoBoard({ stamp: nowSec() - 7_200, maxRowTs: nowSec() - 60 });
+    await oldWriter.boot()();
+    expect(oldWriter.refreshes()).toBe(0);
   });
 });

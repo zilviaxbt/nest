@@ -90,6 +90,19 @@ export const DEX_META_MIGRATED_KEY = "dex_meta:migrated";
 export const META_TRADER_LEADERBOARD_COMPUTED_TS = "traderLeaderboardComputedTs";
 
 /**
+ * How long leaderboardComputedTs believes that stamp on its own. A build from
+ * before the stamp existed (a rolled-back indexer, or an old one beside a new
+ * API mid-deploy) still refreshes the board and restamps its rows, but never
+ * the stamp — trusted forever, the stamp would freeze the page's "refreshed
+ * X ago". Set above the refresh job's own staleness ceiling (maxStaleMs: 20
+ * minutes at the default 10-minute cadence), so a board refreshing on
+ * schedule always takes the one-lookup path. A stamp-writing refresh gives
+ * every row it changes the stamp's own time, so the slower path's row check
+ * can only turn up a newer time when an older build did the writing.
+ */
+export const LEADERBOARD_STAMP_TRUST_SEC = 30 * 60;
+
+/**
  * Bulk INSERT ordered value tuples, chunked under Postgres's parameter limit.
  * When `returning` names a column, its values are collected across chunks and
  * returned — with ON CONFLICT DO NOTHING, RETURNING emits only the rows that
@@ -2334,19 +2347,28 @@ class PgTraderPnlRepository {
 
   async leaderboardComputedTs(): Promise<number | null> {
     // The board-level stamp refreshLeaderboard commits with the rows. A row's
-    // computed_ts only moves when the row changes, so MAX(computed_ts) would
-    // freeze on a steady board; it remains the fallback for a board written
-    // before the stamp existed (first boot after that deploy), whose rows all
-    // still carry the last full rewrite's time.
+    // computed_ts only moves when the row changes, so MAX(computed_ts) alone
+    // would freeze on a steady board. Fast path: a stamp younger than
+    // LEADERBOARD_STAMP_TRUST_SEC is the answer, in one key lookup.
     const stamped = await new PgDexMetaRepository(this.exec).getNumber(
       META_TRADER_LEADERBOARD_COMPUTED_TS,
     );
-    if (stamped !== undefined) return stamped;
+    if (stamped !== undefined && Date.now() / 1000 - stamped < LEADERBOARD_STAMP_TRUST_SEC) {
+      return stamped;
+    }
+    // No stamp (a board written before it existed — first boot after that
+    // deploy, every row still carrying the last full rewrite's time) or an
+    // old one (a pre-stamp build may be the writer): the rows decide. An
+    // empty board reads as no board, as MAX over it always did — a withheld
+    // board must say so even when a pre-stamp build's clear left the stamp
+    // behind. Otherwise the newer of the two times is the board's freshness.
     const { rows } = await this.exec.query<{ c: string | null }>(
       `SELECT MAX(computed_ts)::text AS c FROM trader_leaderboard`,
     );
     const c = rows[0]?.c;
-    return c != null ? Number(c) : null;
+    if (c == null) return null;
+    const newestRow = Number(c);
+    return stamped !== undefined && stamped > newestRow ? stamped : newestRow;
   }
 
   async count(): Promise<number> {

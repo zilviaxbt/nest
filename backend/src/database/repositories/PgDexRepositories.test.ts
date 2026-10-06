@@ -16,6 +16,7 @@ import {
   createPgDexRepositories,
   migrateDexMetaToPg,
   DEX_META_MIGRATED_KEY,
+  LEADERBOARD_STAMP_TRUST_SEC,
   LIST_BY_QUOTE_LIMIT,
   META_TRADER_LEADERBOARD_COMPUTED_TS,
 } from "./PgDexRepositories";
@@ -1559,6 +1560,7 @@ describe("PgTraderPnlRepository Top Traders board refresh", () => {
     "last_ts",
   ];
   const REFRESH_SQL = "WITH agg AS";
+  const nowSec = () => Math.floor(Date.now() / 1000);
 
   /**
    * A fake Postgres that keeps just enough state to read back what the board
@@ -1648,8 +1650,9 @@ describe("PgTraderPnlRepository Top Traders board refresh", () => {
   });
 
   it("stamps board freshness in dex_meta inside the refresh's own transaction, after the upsert", async () => {
-    const db = boardDb({ written: 3, maxRowTs: "1000" });
-    await db.repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: 1234 });
+    const now = nowSec();
+    const db = boardDb({ written: 3, maxRowTs: String(now - 3_600) });
+    await db.repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: now });
 
     // A rolled-back refresh must not claim to have run, so the stamp commits
     // with the rows: one transaction, nothing on the autocommit pool.
@@ -1661,31 +1664,66 @@ describe("PgTraderPnlRepository Top Traders board refresh", () => {
     const stampIdx = texts.findIndex((t) => t.includes("INSERT INTO dex_meta"));
     expect(refreshIdx).toBe(1);
     expect(stampIdx).toBeGreaterThan(refreshIdx);
-    expect(db.statements[stampIdx].params).toEqual([META_TRADER_LEADERBOARD_COMPUTED_TS, "1234"]);
+    expect(db.statements[stampIdx].params).toEqual([META_TRADER_LEADERBOARD_COMPUTED_TS, String(now)]);
 
     // Read back: the board time, not the newest row's computed_ts.
-    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(1234);
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(now);
   });
 
   it("a steady refresh writes 0 rows yet still advances the board's freshness", async () => {
     // RETURNING covers only rows the upsert wrote, so 0 is the steady state,
     // not an empty board or a failure — and the page's "refreshed N ago" must
     // keep moving even though no row's computed_ts did.
-    const db = boardDb({ written: 0, maxRowTs: "1000" });
-    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, "1600");
+    const now = nowSec();
+    const db = boardDb({ written: 0, maxRowTs: String(now - 86_400) });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, String(now - 600));
     await expect(
-      db.repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: 2200 }),
+      db.repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: now }),
     ).resolves.toBe(0);
-    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(2200);
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(now);
   });
 
-  it("leaderboardComputedTs reads the stamp in one lookup, without scanning the board", async () => {
-    const db = boardDb({ maxRowTs: "1000" });
-    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, "1700000600");
-    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(1700000600);
+  it("leaderboardComputedTs takes a fresh stamp in one lookup, without scanning the board", async () => {
+    // Just inside the trust window: still the one-lookup fast path.
+    const stamp = nowSec() - (LEADERBOARD_STAMP_TRUST_SEC - 60);
+    const db = boardDb({ maxRowTs: String(stamp - 86_400) });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, String(stamp));
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(stamp);
     expect(db.statements).toHaveLength(1);
     expect(db.statements[0].text).toContain("SELECT value FROM dex_meta");
     expect(db.statements[0].params).toEqual([META_TRADER_LEADERBOARD_COMPUTED_TS]);
+  });
+
+  it("past the trust window a newer row time wins — a pre-stamp build may be writing the board", async () => {
+    // A rolled-back indexer (or an old one beside a new API mid-deploy) still
+    // refreshes and restamps rows but never the stamp. Trusted forever, the
+    // stamp would freeze "refreshed X ago" while the board kept refreshing.
+    const now = nowSec();
+    const stamp = now - (LEADERBOARD_STAMP_TRUST_SEC + 60);
+    const db = boardDb({ maxRowTs: String(now - 60) });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, String(stamp));
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(now - 60);
+    expect(db.statements.map((s) => s.text).some((t) => t.includes("MAX(computed_ts)"))).toBe(true);
+  });
+
+  it("past the trust window the stamp still wins over older rows — a stalled job reads as stale, not older", async () => {
+    // Only stamp-writing builds wrote here: no row is newer than the stamp, so
+    // the slower path returns the stamp itself and the page tells the truth
+    // about how long the refresh has been stalled.
+    const now = nowSec();
+    const stamp = now - 7_200;
+    const db = boardDb({ maxRowTs: String(now - 86_400) });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, String(stamp));
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(stamp);
+  });
+
+  it("past the trust window an empty board reads as no board, even with a stamp left behind", async () => {
+    // A pre-stamp build's clear empties the rows but leaves the stamp. The
+    // page must not print "refreshed N ago" beside "the first board computes
+    // after the PnL history seed completes" — MAX over an empty board is null.
+    const db = boardDb({ maxRowTs: null });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, String(nowSec() - 7_200));
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBeNull();
   });
 
   it("falls back to MAX(computed_ts) when the stamp is absent (first boot after the deploy)", async () => {
