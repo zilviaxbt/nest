@@ -24,6 +24,8 @@ import type {
   AddressTouch,
   BlockWindowCounts,
   HolderBalance,
+  BlockedBlock,
+  BlockedBlockSummary,
   ExplorerGapSummary,
   IExplorerGapRepository,
   IExplorerMeta,
@@ -2864,6 +2866,59 @@ class PgExplorerGapRepository implements IExplorerGapRepository {
       fromBlock,
       toBlock,
     ]);
+  }
+
+  public async recordBlocked(blockNumber: number, reason: string, failedTs: number): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO explorer_blocked_blocks (block_number, reason, attempts, first_failed_ts, last_failed_ts)
+       VALUES ($1, $2, 1, $3, $3)
+       ON CONFLICT (block_number) DO UPDATE
+         SET reason = EXCLUDED.reason,
+             attempts = explorer_blocked_blocks.attempts + 1,
+             last_failed_ts = EXCLUDED.last_failed_ts`,
+      [blockNumber, reason, failedTs],
+    );
+  }
+
+  public async listBlocked(limit: number): Promise<BlockedBlock[]> {
+    const { rows } = await this.exec.query<{
+      block_number: string | number;
+      reason: string;
+      attempts: string | number;
+      first_failed_ts: string | number;
+      last_failed_ts: string | number;
+    }>(
+      `SELECT block_number, reason, attempts, first_failed_ts, last_failed_ts
+         FROM explorer_blocked_blocks
+        ORDER BY last_failed_ts ASC, block_number ASC
+        LIMIT $1`,
+      [limit],
+    );
+    return rows.map((r) => ({
+      blockNumber: Number(r.block_number),
+      reason: r.reason,
+      attempts: Number(r.attempts),
+      firstFailedTs: Number(r.first_failed_ts),
+      lastFailedTs: Number(r.last_failed_ts),
+    }));
+  }
+
+  public async removeBlocked(blockNumber: number): Promise<void> {
+    await this.exec.query(`DELETE FROM explorer_blocked_blocks WHERE block_number = $1`, [blockNumber]);
+  }
+
+  public async blockedSummary(): Promise<BlockedBlockSummary> {
+    const { rows } = await this.exec.query<{
+      blocks: string | number;
+      oldest: string | number | null;
+      newest: string | number | null;
+    }>(`SELECT COUNT(*) AS blocks, MIN(block_number) AS oldest, MAX(block_number) AS newest FROM explorer_blocked_blocks`);
+    const r = rows[0];
+    return {
+      blocks: Number(r?.blocks ?? 0),
+      oldest: r?.oldest === null || r?.oldest === undefined ? null : Number(r.oldest),
+      newest: r?.newest === null || r?.newest === undefined ? null : Number(r.newest),
+    };
   }
 
   public async summary(): Promise<ExplorerGapSummary> {

@@ -363,6 +363,11 @@ export interface ExplorerConfig {
    * ingestion); the receipt backfill enricher fills those in later.
    */
   readonly liveReceipts: boolean;
+  /**
+   * Second RPC endpoint the gap healer may read from, only for blocks the node
+   * cannot serve (they are otherwise set aside in explorer_blocked_blocks).
+   */
+  readonly healFallbackRpcUrl: string | undefined;
   /** Backfill receipt fields (gas used / fee / status) left null by the fast path. */
   readonly receiptBackfillEnabled: boolean;
   /** Blocks enriched per receipt-backfill pass (each = one getBlockReceipts call). */

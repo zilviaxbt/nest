@@ -694,6 +694,33 @@ export interface IExplorerGapRepository {
   remove(fromBlock: number, toBlock: number): Promise<void>;
   /** Owed ranges, the total blocks they cover and their span — ops surface. */
   summary(): Promise<ExplorerGapSummary>;
+  /**
+   * Set a block the node cannot serve aside (explorer_blocked_blocks). Repeats
+   * bump `attempts` and the last-failed time; the row stays until removed.
+   */
+  recordBlocked(blockNumber: number, reason: string, failedTs: number): Promise<void>;
+  /** Blocked blocks, least recently tried first. */
+  listBlocked(limit: number): Promise<BlockedBlock[]>;
+  /** Drop a blocked block once healed. */
+  removeBlocked(blockNumber: number): Promise<void>;
+  /** Blocked blocks and their span — ops surface. */
+  blockedSummary(): Promise<BlockedBlockSummary>;
+}
+
+/** A block the healer set aside because the node could not serve it. */
+export interface BlockedBlock {
+  blockNumber: number;
+  /** The last failure, node and (when configured) fallback, capped at 500 chars. */
+  reason: string;
+  attempts: number;
+  firstFailedTs: number;
+  lastFailedTs: number;
+}
+
+export interface BlockedBlockSummary {
+  blocks: number;
+  oldest: number | null;
+  newest: number | null;
 }
 
 export interface ExplorerGapSummary {

@@ -2791,6 +2791,7 @@ export class MetricsService {
       lastLag: rec.lastLag,
       range: rec.range,
       healedBlocksTotal: rec.healedBlocksTotal,
+      blockedBlocks: rec.blockedBlocks,
       updatedAt: rec.updatedAt,
       // Judged at read time, since the cached copy ages for up to a minute
       // after it; a copy older than one more cache window means reads stopped

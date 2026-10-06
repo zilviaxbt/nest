@@ -700,11 +700,29 @@ export class Application {
       // Heals the ranges the live tail's fast-forward skipped (owner ruling
       // 2026-08-26: never have gaps). Yields to the tail on the same sticky
       // hysteresis the DEX replayer uses.
+      // Blocks the node cannot serve are set aside in explorer_blocked_blocks;
+      // with EXPLORER_HEAL_FALLBACK_RPC_URL set the healer (and only the healer)
+      // reads them from that endpoint instead. Small fixed budget: a handful of
+      // calls per blocked block, never the live tail's traffic.
+      const healFallback = config.explorer.healFallbackRpcUrl
+        ? new HttpChainClient(
+            {
+              url: config.explorer.healFallbackRpcUrl,
+              chainId: config.chainId,
+              maxConcurrency: 4,
+              maxRps: 4,
+              maxBurst: 8,
+              requestTimeoutMs: config.indexer.rpcRequestTimeoutMs,
+            },
+            this.logger.child("heal-fallback"),
+          )
+        : undefined;
       this.explorerGapHealer = new ExplorerGapHealer(
         explorerRepos,
         this.coreIndexer,
         this.client,
         this.logger,
+        healFallback,
       );
       // Backfills gas used / fee / status that the fast log-based path leaves null,
       // using whatever RPC budget the live indexer leaves free. Always wired when

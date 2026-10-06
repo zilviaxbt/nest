@@ -600,6 +600,8 @@ export interface ExplorerHealerMetrics {
   range: { from: number; to: number } | null;
   /** Blocks healed since the explorer process started. */
   healedBlocksTotal: number;
+  /** Blocks the healer set aside because the node cannot serve them (explorer_blocked_blocks). */
+  blockedBlocks: number;
   updatedAt: number;
   /** The healer had been silent past the stale line when the record was read (see silentMs). */
   stale: boolean;
