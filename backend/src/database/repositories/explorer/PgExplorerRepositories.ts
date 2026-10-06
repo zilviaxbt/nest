@@ -2875,7 +2875,9 @@ class PgExplorerGapRepository implements IExplorerGapRepository {
        ON CONFLICT (block_number) DO UPDATE
          SET reason = EXCLUDED.reason,
              attempts = explorer_blocked_blocks.attempts + 1,
-             last_failed_ts = EXCLUDED.last_failed_ts`,
+             last_failed_ts = EXCLUDED.last_failed_ts,
+             healed_ts = NULL,
+             healed_via = NULL`,
       [blockNumber, reason, failedTs],
     );
   }
@@ -2890,6 +2892,7 @@ class PgExplorerGapRepository implements IExplorerGapRepository {
     }>(
       `SELECT block_number, reason, attempts, first_failed_ts, last_failed_ts
          FROM explorer_blocked_blocks
+        WHERE healed_ts IS NULL
         ORDER BY last_failed_ts ASC, block_number ASC
         LIMIT $1`,
       [limit],
@@ -2903,8 +2906,16 @@ class PgExplorerGapRepository implements IExplorerGapRepository {
     }));
   }
 
-  public async removeBlocked(blockNumber: number): Promise<void> {
-    await this.exec.query(`DELETE FROM explorer_blocked_blocks WHERE block_number = $1`, [blockNumber]);
+  public async markHealed(blockNumber: number, via: "node" | "fallback", reason: string, healedTs: number): Promise<void> {
+    await this.exec.query(
+      `INSERT INTO explorer_blocked_blocks
+              (block_number, reason, attempts, first_failed_ts, last_failed_ts, healed_ts, healed_via)
+       VALUES ($1, $2, 1, $3, $3, $3, $4)
+       ON CONFLICT (block_number) DO UPDATE
+         SET healed_ts = EXCLUDED.healed_ts,
+             healed_via = EXCLUDED.healed_via`,
+      [blockNumber, reason, healedTs, via],
+    );
   }
 
   public async blockedSummary(): Promise<BlockedBlockSummary> {
@@ -2912,12 +2923,24 @@ class PgExplorerGapRepository implements IExplorerGapRepository {
       blocks: string | number;
       oldest: string | number | null;
       newest: string | number | null;
-    }>(`SELECT COUNT(*) AS blocks, MIN(block_number) AS oldest, MAX(block_number) AS newest FROM explorer_blocked_blocks`);
+      fallback_healed: string | number;
+      last_fallback_ts: string | number | null;
+    }>(
+      `SELECT COUNT(*) FILTER (WHERE healed_ts IS NULL) AS blocks,
+              MIN(block_number) FILTER (WHERE healed_ts IS NULL) AS oldest,
+              MAX(block_number) FILTER (WHERE healed_ts IS NULL) AS newest,
+              COUNT(*) FILTER (WHERE healed_via = 'fallback') AS fallback_healed,
+              MAX(healed_ts) FILTER (WHERE healed_via = 'fallback') AS last_fallback_ts
+         FROM explorer_blocked_blocks`,
+    );
     const r = rows[0];
+    const num = (v: string | number | null | undefined) => (v === null || v === undefined ? null : Number(v));
     return {
       blocks: Number(r?.blocks ?? 0),
-      oldest: r?.oldest === null || r?.oldest === undefined ? null : Number(r.oldest),
-      newest: r?.newest === null || r?.newest === undefined ? null : Number(r.newest),
+      oldest: num(r?.oldest),
+      newest: num(r?.newest),
+      fallbackHealed: Number(r?.fallback_healed ?? 0),
+      lastFallbackHealTs: num(r?.last_fallback_ts),
     };
   }
 

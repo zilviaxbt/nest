@@ -537,13 +537,17 @@ CREATE TABLE IF NOT EXISTS explorer_gaps (
 -- answering by number, so eth_getLogs / eth_getBlockReceipts fail for it
 -- forever. The healer records such blocks here and moves the range on instead
 -- of retrying one chunk indefinitely; with EXPLORER_HEAL_FALLBACK_RPC_URL set
--- it drains this ledger from that endpoint. Rows leave only by a successful heal.
+-- it drains this ledger from that endpoint. A successful heal keeps the row,
+-- stamped healed_ts / healed_via ('node' | 'fallback'), as the audit trail of
+-- where a block's explorer rows came from; only unhealed rows are owed.
 CREATE TABLE IF NOT EXISTS explorer_blocked_blocks (
   block_number     BIGINT PRIMARY KEY,
   reason           TEXT    NOT NULL,
   attempts         INTEGER NOT NULL DEFAULT 1,
   first_failed_ts  BIGINT  NOT NULL,
-  last_failed_ts   BIGINT  NOT NULL
+  last_failed_ts   BIGINT  NOT NULL,
+  healed_ts        BIGINT,
+  healed_via       TEXT
 );
 
 -- Autovacuum throttle on the giants (2026-08-26 incident): with the cluster's

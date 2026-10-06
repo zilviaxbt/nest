@@ -2624,6 +2624,8 @@ export class MetricsService {
                       owedSince: run.owedSince,
                       pauseAt: EXPLORER_HEAL_PAUSE_LAG_BLOCKS,
                       resumeAt: EXPLORER_HEAL_RESUME_LAG_BLOCKS,
+                      unservableBlocks: healer.blockedBlocks,
+                      fallbackHealedBlocks: healer.fallbackHealedBlocks,
                     }
                   : null,
             }),
@@ -2792,6 +2794,8 @@ export class MetricsService {
       range: rec.range,
       healedBlocksTotal: rec.healedBlocksTotal,
       blockedBlocks: rec.blockedBlocks,
+      fallbackHealedBlocks: rec.fallbackHealedBlocks,
+      lastFallbackHealAt: rec.lastFallbackHealAt,
       updatedAt: rec.updatedAt,
       // Judged at read time, since the cached copy ages for up to a minute
       // after it; a copy older than one more cache window means reads stopped

@@ -696,14 +696,20 @@ export interface IExplorerGapRepository {
   summary(): Promise<ExplorerGapSummary>;
   /**
    * Set a block the node cannot serve aside (explorer_blocked_blocks). Repeats
-   * bump `attempts` and the last-failed time; the row stays until removed.
+   * bump `attempts` and the last-failed time; the row stays owed until
+   * markHealed.
    */
   recordBlocked(blockNumber: number, reason: string, failedTs: number): Promise<void>;
-  /** Blocked blocks, least recently tried first. */
+  /** Blocked blocks not yet healed, least recently tried first. */
   listBlocked(limit: number): Promise<BlockedBlock[]>;
-  /** Drop a blocked block once healed. */
-  removeBlocked(blockNumber: number): Promise<void>;
-  /** Blocked blocks and their span — ops surface. */
+  /**
+   * Mark a block healed — by the node on a retry, or by the fallback RPC —
+   * keeping its row as the audit trail of where its explorer rows came from.
+   * Inserts the row when the fallback healed a block before it was ever set
+   * aside (during a block-by-block walk); `reason` is the node's failure.
+   */
+  markHealed(blockNumber: number, via: "node" | "fallback", reason: string, healedTs: number): Promise<void>;
+  /** Unhealed blocked blocks and their span, plus fallback use — ops surface. */
   blockedSummary(): Promise<BlockedBlockSummary>;
 }
 
@@ -718,9 +724,14 @@ export interface BlockedBlock {
 }
 
 export interface BlockedBlockSummary {
+  /** Blocked blocks not yet healed, and their span. */
   blocks: number;
   oldest: number | null;
   newest: number | null;
+  /** Blocks the fallback RPC has filled, ever (rows healed via it). */
+  fallbackHealed: number;
+  /** When the fallback last filled one (unix ms), or null. */
+  lastFallbackHealTs: number | null;
 }
 
 export interface ExplorerGapSummary {

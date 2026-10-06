@@ -626,6 +626,8 @@ describe("PgExplorerGapRepository — blocked blocks", () => {
     expect(sql).toContain("INSERT INTO explorer_blocked_blocks");
     expect(sql).toContain("ON CONFLICT (block_number) DO UPDATE");
     expect(sql).toContain("attempts = explorer_blocked_blocks.attempts + 1");
+    // A block that fails again after a heal is owed again.
+    expect(sql).toContain("healed_ts = NULL, healed_via = NULL");
     expect(statements[0].params).toEqual([76_520_462, "block body not found", 1_000]);
   });
 
@@ -637,15 +639,43 @@ describe("PgExplorerGapRepository — blocked blocks", () => {
     expect(await repos.gaps.listBlocked(8)).toEqual([
       { blockNumber: 76_520_462, reason: "block body not found", attempts: 2, firstFailedTs: 1_000, lastFailedTs: 2_000 },
     ]);
-    expect(norm(statements[0].text)).toContain("ORDER BY last_failed_ts ASC, block_number ASC LIMIT $1");
+    expect(norm(statements[0].text)).toContain("WHERE healed_ts IS NULL ORDER BY last_failed_ts ASC, block_number ASC LIMIT $1");
+
     expect(statements[0].params).toEqual([8]);
   });
 
-  it("summarises the ledger, with null bounds when it is empty", async () => {
-    const { results, repos } = fakeRepos();
-    results.push([{ blocks: "0", oldest: null, newest: null }]);
-    expect(await repos.gaps.blockedSummary()).toEqual({ blocks: 0, oldest: null, newest: null });
-    results.push([{ blocks: "7", oldest: "76520462", newest: "76520468" }]);
-    expect(await repos.gaps.blockedSummary()).toEqual({ blocks: 7, oldest: 76_520_462, newest: 76_520_468 });
+  it("summarises unhealed rows and fallback use, with null bounds when empty", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ blocks: "0", oldest: null, newest: null, fallback_healed: "0", last_fallback_ts: null }]);
+    expect(await repos.gaps.blockedSummary()).toEqual({
+      blocks: 0,
+      oldest: null,
+      newest: null,
+      fallbackHealed: 0,
+      lastFallbackHealTs: null,
+    });
+    results.push([
+      { blocks: "0", oldest: null, newest: null, fallback_healed: "7", last_fallback_ts: "1791300000000" },
+    ]);
+    expect(await repos.gaps.blockedSummary()).toEqual({
+      blocks: 0,
+      oldest: null,
+      newest: null,
+      fallbackHealed: 7,
+      lastFallbackHealTs: 1_791_300_000_000,
+    });
+    const sql = norm(statements[0].text);
+    expect(sql).toContain("COUNT(*) FILTER (WHERE healed_ts IS NULL) AS blocks");
+    expect(sql).toContain("COUNT(*) FILTER (WHERE healed_via = 'fallback') AS fallback_healed");
+  });
+
+  it("marks a block healed, keeping its row, and inserts one the fallback healed before it was set aside", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.gaps.markHealed(76_520_462, "fallback", "block body not found", 2_000);
+    const sql = norm(statements[0].text);
+    expect(sql).toContain("INSERT INTO explorer_blocked_blocks");
+    expect(sql).toContain("ON CONFLICT (block_number) DO UPDATE SET healed_ts = EXCLUDED.healed_ts, healed_via = EXCLUDED.healed_via");
+    expect(sql).not.toContain("DELETE");
+    expect(statements[0].params).toEqual([76_520_462, "block body not found", 2_000, "fallback"]);
   });
 });

@@ -602,6 +602,10 @@ export interface ExplorerHealerMetrics {
   healedBlocksTotal: number;
   /** Blocks the healer set aside because the node cannot serve them (explorer_blocked_blocks). */
   blockedBlocks: number;
+  /** Blocks the fallback RPC has filled, ever. */
+  fallbackHealedBlocks: number;
+  /** When it last filled one (unix ms); null when never. */
+  lastFallbackHealAt: number | null;
   updatedAt: number;
   /** The healer had been silent past the stale line when the record was read (see silentMs). */
   stale: boolean;

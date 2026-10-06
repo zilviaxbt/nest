@@ -715,6 +715,15 @@ export class Application {
               requestTimeoutMs: config.indexer.rpcRequestTimeoutMs,
             },
             this.logger.child("heal-fallback"),
+            // Its own op label on the dashboard's per-op table, so every call
+            // and any 429 the endpoint returns shows apart from node traffic.
+            // Not FALLBACK_OP_PREFIX: that one feeds the failover breaker's
+            // "fallback provider erroring" page.
+            {
+              recordRpc: (op, ok, ms) => metrics.recordRpc(`heal-fallback:${op}`, ok, ms),
+              recordRpcRateLimit: (op) => metrics.recordRpcRateLimit(`heal-fallback:${op}`),
+              recordApiRequest: (route, status, ms) => metrics.recordApiRequest(route, status, ms),
+            },
           )
         : undefined;
       this.explorerGapHealer = new ExplorerGapHealer(
