@@ -331,6 +331,16 @@ export function loadConfig(): LoadConfigResult {
         "endpoint. Point it at a different provider or leave it unset.",
     );
   }
+  // A second endpoint the explorer gap healer may read from, only for blocks
+  // the node cannot serve (2026-10-06: after a restore the node lacked the
+  // hash-keyed records of seven blocks). Unset = such blocks wait in
+  // explorer_blocked_blocks. The live tail never uses it.
+  const explorerHealFallbackRpcUrl = optionalString("EXPLORER_HEAL_FALLBACK_RPC_URL");
+  if (explorerHealFallbackRpcUrl && !/^(wss?|https?):\/\//i.test(explorerHealFallbackRpcUrl)) {
+    warnings.push(
+      "EXPLORER_HEAL_FALLBACK_RPC_URL is not an http(s) or ws(s) URL (it must start with http://, https://, ws:// or wss://).",
+    );
+  }
   const rpcFallbackBudget = resolveRpcBudget(
     role,
     "RPC_FALLBACK_MAX_RPS",
@@ -534,6 +544,7 @@ export function loadConfig(): LoadConfigResult {
       relIntervalMs: Math.max(2000, parseInteger("EXPLORER_REL_INTERVAL_MS", 15000)),
       relChunkBlocks: Math.max(1, parseInteger("EXPLORER_REL_CHUNK_BLOCKS", 500)),
       liveReceipts: parseBoolean("EXPLORER_LIVE_RECEIPTS", false),
+      healFallbackRpcUrl: explorerHealFallbackRpcUrl,
       receiptBackfillEnabled: parseBoolean("EXPLORER_RECEIPT_BACKFILL_ENABLED", true),
       receiptBackfillBatchBlocks: Math.max(1, parseInteger("EXPLORER_RECEIPT_BACKFILL_BATCH", 6)),
       receiptBackfillConcurrency: Math.max(1, parseInteger("EXPLORER_RECEIPT_BACKFILL_CONCURRENCY", 3)),

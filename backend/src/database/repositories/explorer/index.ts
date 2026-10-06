@@ -49,6 +49,8 @@ export type {
   IAddressRepository,
   ILabelRepository,
   BlockWindowCounts,
+  BlockedBlock,
+  BlockedBlockSummary,
   NftHolderDistribution,
   NftLeaderboardRow,
   NftLeaderboardSort,

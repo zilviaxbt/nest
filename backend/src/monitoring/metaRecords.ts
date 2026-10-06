@@ -119,6 +119,8 @@ export interface ExplorerHealerRecord {
   range: { from: number; to: number } | null;
   /** Blocks healed since the explorer process started (resets on restart). */
   healedBlocksTotal: number;
+  /** Blocks set aside because the node cannot serve them (explorer_blocked_blocks). */
+  blockedBlocks: number;
   /** Write time (unix ms). */
   updatedAt: number;
 }
@@ -136,7 +138,16 @@ export function parseExplorerHealerRecord(raw: string | undefined | null): Explo
     const to = finiteOrNull(r.to);
     if (from !== null && to !== null) range = { from, to };
   }
-  return { active: o.active, lastLag: finiteOrNull(o.lastLag), range, healedBlocksTotal: healed, updatedAt };
+  return {
+    active: o.active,
+    lastLag: finiteOrNull(o.lastLag),
+    range,
+    healedBlocksTotal: healed,
+    // Records written before the blocked ledger existed carry no count.
+    blockedBlocks: finiteOrNull(o.blockedBlocks) ?? 0,
+    updatedAt,
+  };
+
 }
 
 /* ------------------------------------------------------- token listings */

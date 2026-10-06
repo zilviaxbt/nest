@@ -302,6 +302,10 @@ export function createSqliteExplorerAdapter(
       advance: async () => {},
       remove: async () => {},
       summary: async () => ({ ranges: 0, blocks: 0, oldestFrom: null, newestTo: null }),
+      recordBlocked: async () => {},
+      listBlocked: async () => [],
+      removeBlocked: async () => {},
+      blockedSummary: async () => ({ blocks: 0, oldest: null, newest: null }),
     },
     meta: new SqliteExplorerMeta(meta),
     transaction: async <T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> => {

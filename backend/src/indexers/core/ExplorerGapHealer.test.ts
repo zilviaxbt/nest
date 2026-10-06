@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { IExplorerRepositories } from "../../database/repositories/explorer";
+import type { BlockedBlock, IExplorerRepositories } from "../../database/repositories/explorer";
 import type { IChainClient, ILogger } from "../../interfaces";
 import {
   EXPLORER_HEALER_KEEPALIVE_MS,
@@ -10,7 +10,7 @@ import {
 } from "../../monitoring/metaRecords";
 import type { CoreIndexer } from "./CoreIndexer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
-import { ExplorerGapHealer } from "./ExplorerGapHealer";
+import { BLOCKED_RETRY_BASE_MS, CHUNK_MAX_ATTEMPTS, ExplorerGapHealer } from "./ExplorerGapHealer";
 
 /**
  * The healer's contract (owner ruling 2026-08-26 — never have gaps): owed
@@ -30,6 +30,7 @@ const logger: ILogger = {
 /** In-memory gap book + meta, enough for the healer's whole surface. */
 function makeRepos(gaps: Array<{ fromBlock: number; toBlock: number; createdTs: number }>, lastBlock: number) {
   const book = [...gaps];
+  const blocked: BlockedBlock[] = [];
   const writes: Array<[string, string]> = [];
   const repos = {
     gaps: {
@@ -44,6 +45,21 @@ function makeRepos(gaps: Array<{ fromBlock: number; toBlock: number; createdTs: 
         if (i >= 0) book.splice(i, 1);
       }),
       summary: async () => ({ ranges: book.length, blocks: 0 }),
+      recordBlocked: vi.fn(async (blockNumber: number, reason: string, ts: number) => {
+        const row = blocked.find((b) => b.blockNumber === blockNumber);
+        if (row) {
+          row.attempts += 1;
+          row.reason = reason;
+          row.lastFailedTs = ts;
+        } else blocked.push({ blockNumber, reason, attempts: 1, firstFailedTs: ts, lastFailedTs: ts });
+      }),
+      listBlocked: async (limit: number) =>
+        [...blocked].sort((a, b) => a.lastFailedTs - b.lastFailedTs || a.blockNumber - b.blockNumber).slice(0, limit),
+      removeBlocked: vi.fn(async (blockNumber: number) => {
+        const i = blocked.findIndex((b) => b.blockNumber === blockNumber);
+        if (i >= 0) blocked.splice(i, 1);
+      }),
+      blockedSummary: async () => ({ blocks: blocked.length, oldest: null, newest: null }),
     },
     meta: {
       getNumber: async (k: string) => (k === META_EXPLORER_LAST_BLOCK ? lastBlock : undefined),
@@ -52,7 +68,7 @@ function makeRepos(gaps: Array<{ fromBlock: number; toBlock: number; createdTs: 
       }),
     },
   } as unknown as IExplorerRepositories;
-  return { repos, book, writes };
+  return { repos, book, blocked, writes };
 }
 
 function makeHealer(opts: {
@@ -60,14 +76,19 @@ function makeHealer(opts: {
   lastBlock: number;
   head: number;
   healed?: boolean;
+  /** Stands in for CoreIndexer.healRange; `via` is the healer's fallback client when it passes one. */
+  healRange?: (from: number, to: number, via?: IChainClient) => Promise<boolean>;
+  fallback?: IChainClient;
 }) {
-  const { repos, book, writes } = makeRepos(opts.gaps, opts.lastBlock);
-  const healRange = vi.fn(async () => opts.healed ?? true);
+  const { repos, book, blocked, writes } = makeRepos(opts.gaps, opts.lastBlock);
+  const healRange = vi.fn<(from: number, to: number, via?: IChainClient) => Promise<boolean>>(
+    opts.healRange ?? (async () => opts.healed ?? true),
+  );
   const indexer = { healRange } as unknown as CoreIndexer;
   const chain = { head: opts.head };
   const client = { getBlockNumber: async () => chain.head } as unknown as IChainClient;
-  const healer = new ExplorerGapHealer(repos, indexer, client, logger);
-  return { healer, repos, book, healRange, writes, chain };
+  const healer = new ExplorerGapHealer(repos, indexer, client, logger, opts.fallback);
+  return { healer, repos, book, blocked, healRange, writes, chain };
 }
 
 /** healOnce is public; the gate is the one private seam worth reaching. */
@@ -175,7 +196,7 @@ describe("ExplorerGapHealer — state record", () => {
     vi.setSystemTime(T + 31_000);
     await healer.healOnce();
     expect(records(writes)).toEqual([
-      { active: false, lastLag: 4_900, range: { from: 1_000, to: 1_100 }, healedBlocksTotal: 0, updatedAt: T },
+      { active: false, lastLag: 4_900, range: { from: 1_000, to: 1_100 }, healedBlocksTotal: 0, blockedBlocks: 0, updatedAt: T },
     ]);
 
     // The lag moves 9 s after a write: held back until the 30 s floor.
@@ -201,7 +222,7 @@ describe("ExplorerGapHealer — state record", () => {
     await healer.healOnce();
     // Nothing owed: the ledger reads clear whatever the record's age, so no churn.
     expect(records(writes)).toEqual([
-      { active: true, lastLag: null, range: null, healedBlocksTotal: 0, updatedAt: T },
+      { active: true, lastLag: null, range: null, healedBlocksTotal: 0, blockedBlocks: 0, updatedAt: T },
     ]);
   });
 
@@ -218,12 +239,13 @@ describe("ExplorerGapHealer — state record", () => {
     vi.setSystemTime(T + META_RECORD_MIN_INTERVAL_MS);
     await healer.healOnce(); // finishes the first range
     expect(records(writes)).toEqual([
-      { active: true, lastLag: 10, range: { from: 1_064, to: 1_100 }, healedBlocksTotal: 64, updatedAt: T },
+      { active: true, lastLag: 10, range: { from: 1_064, to: 1_100 }, healedBlocksTotal: 64, blockedBlocks: 0, updatedAt: T },
       {
         active: true,
         lastLag: 10,
         range: { from: 3_000, to: 3_009 },
         healedBlocksTotal: 101,
+        blockedBlocks: 0,
         updatedAt: T + META_RECORD_MIN_INTERVAL_MS,
       },
     ]);
@@ -247,5 +269,260 @@ describe("ExplorerGapHealer — state record", () => {
     vi.setSystemTime(T + META_RECORD_MIN_INTERVAL_MS);
     await healer.healOnce();
     expect(set).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("ExplorerGapHealer — blocks the node cannot serve", () => {
+  const T0 = Date.UTC(2026, 9, 6, 13, 0, 0);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /**
+   * The node answers every window except one touching 1_005–1_007: the shape
+   * of the 2026-10-06 hole, where blocks 76,520,462–468 had no hash-keyed
+   * records, so getLogs failed for any range that included them. A fallback
+   * client, when the healer passes one, serves everything.
+   */
+  const nodeWithHole = async (from: number, to: number, via?: IChainClient) => {
+    if (via) return true;
+    if (from <= 1_007 && to >= 1_005) {
+      throw new Error('RPC "getLogs" failed after 9 attempt(s): JSON-RPC error -32000: block body not found');
+    }
+    return true;
+  };
+  const owed = () => [{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }];
+  const fallbackClient = () => ({ getBlockNumber: async () => 5_010 }) as unknown as IChainClient;
+
+  it("retries a failing chunk, then heals it block by block, sets the bad blocks aside and moves on", async () => {
+    const { healer, book, blocked, healRange, repos } = makeHealer({
+      gaps: owed(),
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: nodeWithHole,
+    });
+    for (let attempt = 1; attempt < CHUNK_MAX_ATTEMPTS; attempt++) {
+      await healer.healOnce();
+      // Still owed and unadvanced: a failure that may yet clear never skips anything.
+      expect(book).toEqual(owed());
+      expect(blocked).toHaveLength(0);
+    }
+
+    await healer.healOnce(); // the last allowed failure isolates the chunk
+
+    expect(book).toEqual([{ fromBlock: 1_064, toBlock: 1_200, createdTs: 1 }]);
+    expect(blocked.map((b) => b.blockNumber)).toEqual([1_005, 1_006, 1_007]);
+    expect(blocked[0].reason).toContain("block body not found");
+    expect(repos.gaps.recordBlocked).toHaveBeenCalledTimes(3);
+    // The whole chunk CHUNK_MAX_ATTEMPTS times, then every one of its 64 blocks
+    // alone — on the node only, since no fallback is configured.
+    expect(healRange.mock.calls.filter(([f, t]) => f === 1_000 && t === 1_063)).toHaveLength(CHUNK_MAX_ATTEMPTS);
+    const single = healRange.mock.calls.filter(([f, t]) => f === t);
+    expect(single).toHaveLength(64);
+    expect(single.every(([, , via]) => via === undefined)).toBe(true);
+
+    // Healing continues right after the chunk.
+    await healer.healOnce();
+    expect(book).toEqual([{ fromBlock: 1_128, toBlock: 1_200, createdTs: 1 }]);
+  });
+
+  it("a chunk that recovers before the limit is never isolated", async () => {
+    let failures = 0;
+    const flaky = async (from: number, to: number) => {
+      if (from === 1_000 && to === 1_063 && failures < CHUNK_MAX_ATTEMPTS - 1) {
+        failures += 1;
+        throw new Error("hiccup");
+      }
+      return true;
+    };
+    const { healer, book, blocked, healRange } = makeHealer({ gaps: owed(), lastBlock: 5_000, head: 5_010, healRange: flaky });
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) await healer.healOnce();
+    expect(book).toEqual([{ fromBlock: 1_064, toBlock: 1_200, createdTs: 1 }]);
+    expect(blocked).toHaveLength(0);
+    expect(healRange.mock.calls.filter(([f, t]) => f === t)).toHaveLength(0);
+  });
+
+  it("a window that cannot be prepared counts like a failure, so a block the node lost outright cannot pin the healer", async () => {
+    const { healer, book, blocked } = makeHealer({ gaps: owed(), lastBlock: 5_000, head: 5_010, healed: false });
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) await healer.healOnce();
+    expect(book).toEqual([{ fromBlock: 1_064, toBlock: 1_200, createdTs: 1 }]);
+    expect(blocked).toHaveLength(64);
+    expect(blocked[0].reason).toBe("window could not be prepared");
+  });
+
+  it("fills the blocks the node cannot serve from the fallback RPC instead of setting them aside", async () => {
+    const fallback = fallbackClient();
+    const { healer, book, blocked, healRange } = makeHealer({
+      gaps: owed(),
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: nodeWithHole,
+      fallback,
+    });
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) await healer.healOnce();
+    expect(book).toEqual([{ fromBlock: 1_064, toBlock: 1_200, createdTs: 1 }]);
+    expect(blocked).toHaveLength(0);
+    // The node is asked first for every block; only the three it cannot serve go to the fallback.
+    expect(healRange.mock.calls.filter(([, , via]) => via === fallback).map(([f]) => f)).toEqual([1_005, 1_006, 1_007]);
+  });
+
+  it("with nothing owed, drains the blocked ledger through the fallback and keeps what still fails", async () => {
+    const fallback = fallbackClient();
+    const fallbackServes = async (from: number, _to: number, via?: IChainClient) => {
+      if (!via) throw new Error("the node path must not be used while nothing is owed");
+      return from !== 77;
+    };
+    const { healer, blocked, repos, healRange } = makeHealer({
+      gaps: [],
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: fallbackServes,
+      fallback,
+    });
+    // All three failed over an hour ago (attempts 1 → one-hour backoff), so all are due.
+    await repos.gaps.recordBlocked(42, "block body not found", T0 - BLOCKED_RETRY_BASE_MS - 3_000);
+    await repos.gaps.recordBlocked(77, "block body not found", T0 - BLOCKED_RETRY_BASE_MS - 2_000);
+    await repos.gaps.recordBlocked(99, "block body not found", T0 - BLOCKED_RETRY_BASE_MS - 1_000);
+
+    await healer.healOnce();
+
+    expect(blocked.map((b) => b.blockNumber)).toEqual([77]);
+    expect(blocked[0].attempts).toBe(2);
+    expect(blocked[0].reason).toBe("fallback: window could not be prepared");
+    expect(repos.gaps.removeBlocked).toHaveBeenCalledTimes(2);
+    expect(healRange.mock.calls.every(([, , via]) => via === fallback)).toBe(true);
+  });
+
+  it("without a fallback, a blocked block is retried through the node once its backoff has passed", async () => {
+    // A block set aside during a node outage must not be a permanent hole.
+    const { healer, blocked, repos, healRange } = makeHealer({ gaps: [], lastBlock: 5_000, head: 5_010 });
+    await repos.gaps.recordBlocked(42, "window could not be prepared", T0 - BLOCKED_RETRY_BASE_MS - 1);
+    await repos.gaps.recordBlocked(77, "window could not be prepared", T0 - 10 * 60_000); // not due yet
+    await healer.healOnce();
+    expect(healRange.mock.calls).toEqual([[42, 42, undefined]]);
+    expect(blocked.map((b) => b.blockNumber)).toEqual([77]);
+  });
+
+  it("a block that keeps failing is retried later each time: attempts hours apart, a day at most", async () => {
+    const { healer, blocked, repos, healRange } = makeHealer({
+      gaps: [],
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: async () => false,
+    });
+    await repos.gaps.recordBlocked(42, "block body not found", T0 - 2 * BLOCKED_RETRY_BASE_MS);
+    await repos.gaps.recordBlocked(42, "block body not found", T0 - 2 * BLOCKED_RETRY_BASE_MS); // attempts 2 → two-hour backoff
+    await healer.healOnce();
+    expect(healRange).toHaveBeenCalledTimes(1);
+    expect(blocked[0].attempts).toBe(3);
+    expect(blocked[0].lastFailedTs).toBe(T0);
+    // Three hours of backoff now; a pass an hour later leaves it alone.
+    vi.setSystemTime(T0 + BLOCKED_RETRY_BASE_MS);
+    await healer.healOnce();
+    expect(healRange).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the blocked count on its state record", async () => {
+    const { healer, writes } = makeHealer({ gaps: owed(), lastBlock: 5_000, head: 5_010, healRange: nodeWithHole });
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) {
+      vi.setSystemTime(T0 + i * META_RECORD_MIN_INTERVAL_MS);
+      await healer.healOnce();
+    }
+    // The walk offers the record per block; its final state lands once the write
+    // floor has passed — here with the next pass, which heals one more chunk.
+    vi.setSystemTime(T0 + CHUNK_MAX_ATTEMPTS * META_RECORD_MIN_INTERVAL_MS);
+    await healer.healOnce();
+    const last = parseExplorerHealerRecord(writes.at(-1)![1])!;
+    expect(last.blockedBlocks).toBe(3);
+    expect(last.healedBlocksTotal).toBe(61 + 64);
+    expect(last.range).toEqual({ from: 1_128, to: 1_200 });
+  });
+});
+
+describe("ExplorerGapHealer — block-by-block healing yields and stops like everything else", () => {
+  const T0 = Date.UTC(2026, 9, 6, 13, 0, 0);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const owed = () => [{ fromBlock: 1_000, toBlock: 1_200, createdTs: 1 }];
+  const chunkFails = (from: number, to: number) => {
+    if (from === 1_000 && to === 1_063) throw new Error("block body not found");
+    return true;
+  };
+
+  it("stops walking without advancing when the live tail falls behind mid-chunk, so nothing is set aside wrongly", async () => {
+    // A node outage mid-walk would otherwise fail every remaining block through
+    // the node and record all of them as blocked; the gate fails closed when
+    // head is unreadable and trips when the tail lags.
+    let jumped = false;
+    const h = makeHealer({
+      gaps: owed(),
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: async (from, to) => {
+        if (!jumped && from === to && from === 1_000) {
+          jumped = true;
+          h.chain.head = 50_000; // the tail falls far behind after block 1_000, once
+        }
+        return chunkFails(from, to);
+      },
+    });
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) await h.healer.healOnce();
+
+    expect(h.book).toEqual(owed()); // not advanced
+    expect(h.blocked).toHaveLength(0);
+    expect(h.healRange.mock.calls.filter(([f, t]) => f === t)).toEqual([[1_000, 1_000]]);
+    // Once the tail catches up, the chunk is walked again from the start.
+    h.chain.head = 5_010;
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) await h.healer.healOnce();
+    expect(h.book).toEqual([{ fromBlock: 1_064, toBlock: 1_200, createdTs: 1 }]);
+    expect(h.blocked).toHaveLength(0);
+  });
+
+  it("stop() during the walk leaves the chunk owed", async () => {
+    const h = makeHealer({
+      gaps: owed(),
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: async (from, to) => {
+        if (from === to && from === 1_002) void h.healer.stop();
+        return chunkFails(from, to);
+      },
+    });
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) await h.healer.healOnce();
+    expect(h.book).toEqual(owed());
+    expect(h.healRange.mock.calls.filter(([f, t]) => f === t).map(([f]) => f)).toEqual([1_000, 1_001, 1_002]);
+  });
+
+  it("the blocked count on the record comes from the ledger after a walk, so a restart cannot double-count", async () => {
+    const h = makeHealer({
+      gaps: owed(),
+      lastBlock: 5_000,
+      head: 5_010,
+      healRange: async (from, to) => {
+        if (from <= 1_007 && to >= 1_005) throw new Error("block body not found");
+        return true;
+      },
+    });
+    // Two of the three bad blocks were set aside by an earlier (interrupted) walk.
+    await h.repos.gaps.recordBlocked(1_005, "block body not found", T0 - 1);
+    await h.repos.gaps.recordBlocked(1_006, "block body not found", T0 - 1);
+    for (let i = 0; i < CHUNK_MAX_ATTEMPTS; i++) {
+      vi.setSystemTime(T0 + i * META_RECORD_MIN_INTERVAL_MS);
+      await h.healer.healOnce();
+    }
+    vi.setSystemTime(T0 + CHUNK_MAX_ATTEMPTS * META_RECORD_MIN_INTERVAL_MS);
+    await h.healer.healOnce(); // past the write floor: the final state lands
+    expect(h.blocked.map((b) => b.blockNumber)).toEqual([1_005, 1_006, 1_007]);
+    expect(h.blocked[0].attempts).toBe(2);
+    expect(parseExplorerHealerRecord(h.writes.at(-1)![1])!.blockedBlocks).toBe(3);
   });
 });

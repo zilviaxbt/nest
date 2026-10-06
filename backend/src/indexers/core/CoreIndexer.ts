@@ -620,12 +620,15 @@ export class CoreIndexer implements ILifecycle {
   private async prepareWindow(
     from: number,
     to: number,
-    opts: { advanceLiveWatermark: boolean },
+    opts: { advanceLiveWatermark: boolean; client?: IChainClient },
   ): Promise<PreparedWindow | null> {
     if (from > to || !this.running) return null;
     // Captured at prepare time; a fast-forward jump during this window's flight
     // bumps liveGeneration and marks the result stale (see PreparedWindow).
     const generation = this.liveGeneration;
+    // The healer's fallback RPC, for blocks the node cannot serve; the live and
+    // history paths always read the node.
+    const client = opts.client ?? this.client;
     const range: number[] = [];
     for (let n = from; n <= to; n++) range.push(n);
 
@@ -635,7 +638,7 @@ export class CoreIndexer implements ILifecycle {
       this.config.blockConcurrency,
       async (n) => {
         try {
-          return { n, block: await this.client.getBlockWithTransactions!(n) };
+          return { n, block: await client.getBlockWithTransactions!(n) };
         } catch (err) {
           this.logger.debug("Block fetch failed; will retry next tick", {
             block: n,
@@ -677,7 +680,7 @@ export class CoreIndexer implements ILifecycle {
     // fallback below; the TX upsert COALESCE-protects receipt fields, so mixed
     // real/synthesized rows are safe and the enricher completes the rest.
     const realReceipts = this.config.liveReceipts
-      ? await this.fetchWindowReceipts(winFrom, winTo, byNum)
+      ? await this.fetchWindowReceipts(winFrom, winTo, byNum, client)
       : undefined;
     // Receipts carry their own logs, so the range getLogs is only needed for
     // blocks WITHOUT real receipts — skip it entirely when every block has them.
@@ -691,7 +694,7 @@ export class CoreIndexer implements ILifecycle {
       }
     }
     const logsByBlock = needsRangeLogs
-      ? await this.fetchWindowLogs(winFrom, winTo)
+      ? await this.fetchWindowLogs(winFrom, winTo, client)
       : new Map<number, Log[]>();
     const logsMs = Date.now() - tLogs0;
 
@@ -813,12 +816,16 @@ export class CoreIndexer implements ILifecycle {
    * by block number. Splits the range on failure (e.g. a node result-size cap)
    * down to single blocks so a hot spot never stalls the whole window.
    */
-  private async fetchWindowLogs(from: number, to: number): Promise<Map<number, Log[]>> {
+  private async fetchWindowLogs(
+    from: number,
+    to: number,
+    client: IChainClient = this.client,
+  ): Promise<Map<number, Log[]>> {
     const byBlock = new Map<number, Log[]>();
     const collect = async (lo: number, hi: number): Promise<void> => {
       let logs: Log[];
       try {
-        logs = await this.client.getLogs({ fromBlock: lo, toBlock: hi });
+        logs = await client.getLogs({ fromBlock: lo, toBlock: hi });
       } catch (err) {
         if (lo >= hi) throw err; // single block still failing — let the tick retry
         // Split in half and fetch both sub-ranges CONCURRENTLY (the client's
@@ -852,6 +859,7 @@ export class CoreIndexer implements ILifecycle {
     from: number,
     to: number,
     byNum: Map<number, RpcBlock | null>,
+    client: IChainClient = this.client,
   ): Promise<Map<number, Map<string, RpcReceipt>>> {
     const range: number[] = [];
     for (let n = from; n <= to; n++) range.push(n);
@@ -862,7 +870,7 @@ export class CoreIndexer implements ILifecycle {
       const block = byNum.get(n);
       if (!block) return;
       try {
-        const receipts = await this.fetchReceipts(block);
+        const receipts = await this.fetchReceipts(block, client);
         if (receipts.size === block.transactions.length) results.set(n, receipts);
         else failed.push(n);
       } catch {
@@ -926,15 +934,17 @@ export class CoreIndexer implements ILifecycle {
    * this call only refreshed its rows.
    */
   /**
-   * Re-ingest a skipped range as history (ExplorerGapHealer's primitive).
-   * Uses the same window pair the history backfill walks with, so it gets the
-   * cheap range-getLogs path — and NEVER advances the live watermark: this is
-   * repair behind the tail, not the tail itself. Returns false when the window
-   * could not be prepared, leaving the range owed for the next attempt.
+   * Heal `[from, to]` from the chain client, or from `via` when given: the gap
+   * healer passes its fallback RPC for blocks the node cannot serve. Writes
+   * are the same upserts either way. Returns false, committing nothing, when
+   * the window could not be prepared IN FULL: prepareWindow keeps the longest
+   * contiguous run ending at `to`, so a block that fetches as null mid-window
+   * would otherwise commit `[X+1, to]`, report success, and let the healer
+   * advance past blocks it never healed or recorded (review, 2026-10-06).
    */
-  public async healRange(from: number, to: number): Promise<boolean> {
-    const prepared = await this.prepareWindow(from, to, { advanceLiveWatermark: false });
-    if (!prepared) return false;
+  public async healRange(from: number, to: number, via?: IChainClient): Promise<boolean> {
+    const prepared = await this.prepareWindow(from, to, { advanceLiveWatermark: false, client: via });
+    if (!prepared || prepared.from !== from) return false;
     const result = await this.commitWindow(prepared);
     // Feed the relationship aggregator exactly the blocks this pass inserted,
     // as contiguous runs — the same contract the history walk honors, so the
@@ -975,20 +985,23 @@ export class CoreIndexer implements ILifecycle {
    * back to per-transaction fetches when the RPC doesn't support it (or returns
    * an incomplete set).
    */
-  private async fetchReceipts(block: RpcBlock): Promise<Map<string, RpcReceipt>> {
+  private async fetchReceipts(
+    block: RpcBlock,
+    client: IChainClient = this.client,
+  ): Promise<Map<string, RpcReceipt>> {
     const receipts = new Map<string, RpcReceipt>();
     if (block.transactions.length === 0) return receipts;
 
-    if (typeof this.client.getBlockReceipts === "function") {
-      const list = await this.client.getBlockReceipts(block.number).catch(() => null);
+    if (typeof client.getBlockReceipts === "function") {
+      const list = await client.getBlockReceipts(block.number).catch(() => null);
       if (list && list.length === block.transactions.length) {
         for (const r of list) receipts.set(r.hash.toLowerCase(), r);
         return receipts;
       }
     }
 
-    if (typeof this.client.getTransactionReceipt === "function") {
-      const getReceipt = this.client.getTransactionReceipt.bind(this.client);
+    if (typeof client.getTransactionReceipt === "function") {
+      const getReceipt = client.getTransactionReceipt.bind(client);
       await mapWithConcurrency(block.transactions, this.config.receiptConcurrency, async (tx) => {
         const receipt = await getReceipt(tx.hash).catch(() => null);
         if (receipt) receipts.set(tx.hash.toLowerCase(), receipt);

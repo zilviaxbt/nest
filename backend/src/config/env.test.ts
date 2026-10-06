@@ -21,6 +21,7 @@ const TOUCHED = [
   "RPC_BUDGET_SHARE_INDEXER",
   "RPC_BUDGET_SHARE_API",
   "EXPLORER_LIVE_RECEIPTS",
+  "EXPLORER_HEAL_FALLBACK_RPC_URL",
   "EXPLORER_CORE_INDEXER_ENABLED",
   "EXPLORER_MAX_LAG_BLOCKS",
   "EXPLORER_BACKFILL_BLOCKS",
@@ -88,6 +89,7 @@ function setEnv(overrides: Record<string, string> = {}): void {
     RPC_BUDGET_SHARE_INDEXER: "",
     RPC_BUDGET_SHARE_API: "",
     EXPLORER_LIVE_RECEIPTS: "",
+    EXPLORER_HEAL_FALLBACK_RPC_URL: "",
     EXPLORER_CORE_INDEXER_ENABLED: "",
     EXPLORER_MAX_LAG_BLOCKS: "",
     EXPLORER_BACKFILL_BLOCKS: "",
@@ -887,5 +889,22 @@ describe("EXPLORER retention knobs (loadConfig)", () => {
     expect(config.explorer.txRetentionMultiplier).toBe(3);
     expect(config.explorer.pruneBatchRows).toBe(20000);
     expect(config.explorer.pruneIntervalMs).toBe(60000);
+  });
+});
+
+describe("EXPLORER_HEAL_FALLBACK_RPC_URL (loadConfig)", () => {
+  it("is unset by default — blocks the node cannot serve wait in explorer_blocked_blocks", () => {
+    setEnv();
+    expect(loadConfig().config.explorer.healFallbackRpcUrl).toBeUndefined();
+  });
+
+  it("parses the URL and warns when it is not an http(s)/ws(s) URL", () => {
+    setEnv({ EXPLORER_HEAL_FALLBACK_RPC_URL: "https://rpc.mainnet.chain.robinhood.com" });
+    expect(loadConfig().config.explorer.healFallbackRpcUrl).toBe("https://rpc.mainnet.chain.robinhood.com");
+
+    setEnv({ EXPLORER_HEAL_FALLBACK_RPC_URL: "rpc.example.test" });
+    const { config, warnings } = loadConfig();
+    expect(config.explorer.healFallbackRpcUrl).toBe("rpc.example.test");
+    expect(warnings.some((w) => w.startsWith("EXPLORER_HEAL_FALLBACK_RPC_URL is not an http(s) or ws(s) URL"))).toBe(true);
   });
 });
