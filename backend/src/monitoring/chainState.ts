@@ -841,6 +841,10 @@ export interface ExplorerHealerInput {
   /** The healer's own gate lines (pause above, resume at or under). */
   pauseAt: number;
   resumeAt: number;
+  /** Blocks set aside because the node cannot serve them (absent: an older record). */
+  unservableBlocks?: number;
+  /** Blocks the fallback RPC has filled, ever (absent: an older record). */
+  fallbackHealedBlocks?: number;
 }
 
 export interface ExplorerLedgerInput {
@@ -863,6 +867,23 @@ export interface ExplorerLedgerInput {
  * unknown — never idle or held on a guess.
  */
 export function deriveExplorerLedgerState(i: ExplorerLedgerInput): GapLedgerMetrics {
+  const g = deriveExplorerLedgerCore(i);
+  const h = i.healer ?? null;
+  if (h === null) return g;
+  // Shown while non-zero, whatever the ledger state or the record's age: a
+  // block the node cannot serve, and every block the fallback RPC filled, are
+  // facts about the node an operator should see (owner, 2026-10-06: monitor
+  // whether the fallback is ever used). Default copy.
+  const unservable = h.unservableBlocks ?? 0;
+  const viaFallback = h.fallbackHealedBlocks ?? 0;
+  const ledger = joinParts([
+    unservable > 0 ? `${fmtBlocks(unservable)} blocked (node cannot serve)` : null,
+    viaFallback > 0 ? `${fmtBlocks(viaFallback)} filled from the fallback RPC` : null,
+  ]);
+  return ledger === null ? g : { ...g, numbers: joinParts([g.numbers, ledger]) };
+}
+
+function deriveExplorerLedgerCore(i: ExplorerLedgerInput): GapLedgerMetrics {
   const now = i.nowMs;
   const h = i.healer ?? null;
   // The healer names its next range in every write while one is owed; a

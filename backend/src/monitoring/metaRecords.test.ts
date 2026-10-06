@@ -65,7 +65,15 @@ describe("record parsers", () => {
   it("read a healer record and refuse anything malformed", () => {
     const ok = { active: false, lastLag: 812, range: { from: 1, to: 9 }, healedBlocksTotal: 64, updatedAt: T };
     // A record from before the blocked-block ledger existed parses with a zero count.
-    expect(parseExplorerHealerRecord(JSON.stringify(ok))).toEqual({ ...ok, blockedBlocks: 0 });
+    expect(parseExplorerHealerRecord(JSON.stringify(ok))).toEqual({
+      ...ok,
+      blockedBlocks: 0,
+      fallbackHealedBlocks: 0,
+      lastFallbackHealAt: null,
+    });
+    expect(
+      parseExplorerHealerRecord(JSON.stringify({ ...ok, fallbackHealedBlocks: 7, lastFallbackHealAt: T })),
+    ).toMatchObject({ fallbackHealedBlocks: 7, lastFallbackHealAt: T });
     expect(parseExplorerHealerRecord(JSON.stringify({ ...ok, blockedBlocks: 7 }))!.blockedBlocks).toBe(7);
     expect(parseExplorerHealerRecord(JSON.stringify({ ...ok, range: null, lastLag: null }))).toMatchObject({
       range: null,

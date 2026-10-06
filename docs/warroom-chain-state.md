@@ -125,7 +125,7 @@ read clear is not a heal of the current run.
 
 | key | store | writer | shape |
 |---|---|---|---|
-| `monitor:healer:explorer` | explorer meta | ExplorerGapHealer (explorer role, box B) | `{active, lastLag, range, healedBlocksTotal, blockedBlocks, updatedAt}` (`blockedBlocks` = rows in `explorer_blocked_blocks`; absent in records written before 2026-10-06, read as 0) |
+| `monitor:healer:explorer` | explorer meta | ExplorerGapHealer (explorer role, box B) | `{active, lastLag, range, healedBlocksTotal, blockedBlocks, fallbackHealedBlocks, lastFallbackHealAt, updatedAt}` (`blockedBlocks` = unhealed rows in `explorer_blocked_blocks`, `fallbackHealedBlocks` = rows healed via the fallback RPC; absent in records written before 2026-10-06, read as 0 / null) |
 | `listings:last_refresh` | dex_meta | TokenListingRefresher (indexer role, node VM) | `{lastRunAt, lastOutcome: ok \| skipped-no-rate \| refused-empty \| error, lastOkAt, rows, consecutiveSkips}` |
 
 Both are written through `ChangeGatedRecord` (`monitoring/metaRecords.ts`):
