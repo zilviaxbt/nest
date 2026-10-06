@@ -125,7 +125,8 @@ export function useNestfolio(address: string): NestfolioData {
           }),
         ),
     ]);
-    void settle.then(keep(() => setLoading(false)));
+    // Returned so usePoll sees the refresh as in flight until all four land.
+    return settle.then(keep(() => setLoading(false)));
   }, [address]);
 
   usePoll(refresh, { intervalMs: POLL_MS, immediate: true });
@@ -143,7 +144,7 @@ export function useNestfolio(address: string): NestfolioData {
   const changeKey = changeIds.join(",");
   const fetchChanges = useCallback(() => {
     if (!changeKey) return;
-    fetch(`/api/price-changes?ids=${encodeURIComponent(changeKey)}`)
+    return fetch(`/api/price-changes?ids=${encodeURIComponent(changeKey)}`)
       .then((r) => (r.ok ? r.json() : {}))
       .then((data: Record<string, number>) => {
         const next: Record<string, number> = {};

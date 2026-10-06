@@ -65,7 +65,12 @@ export function NftLiveSalesWidget() {
 
   useEffect(() => {
     alive.current = true;
+    // One read at a time: a tick that lands while the last one is still out
+    // is skipped rather than stacked on a slow backend.
+    let inFlight = false;
     const fetchOnce = () => {
+      if (inFlight) return;
+      inFlight = true;
       fetch(`/api/nft/recent-sales?limit=${ROWS}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data: { items?: RecentSale[] } | null) => {
@@ -75,6 +80,9 @@ export function NftLiveSalesWidget() {
         })
         .catch(() => {
           /* keep the last good list */
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     fetchOnce();

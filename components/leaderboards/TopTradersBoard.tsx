@@ -324,8 +324,14 @@ export function TopTradersBoard() {
 
   useEffect(() => {
     let cancelled = false;
-    const load = () =>
-      fetch(`/api/traders/leaderboard?limit=50${showAutomated ? "&includeAutomated=1" : ""}`)
+    // One read at a time: a tick that lands while the last one is still out
+    // is skipped rather than stacked on a slow backend. Per effect run, so the
+    // automated toggle still fetches at once.
+    let inFlight = false;
+    const load = () => {
+      if (inFlight) return;
+      inFlight = true;
+      void fetch(`/api/traders/leaderboard?limit=50${showAutomated ? "&includeAutomated=1" : ""}`)
         .then((r) => {
           if (!r.ok) throw new Error(String(r.status));
           return r.json();
@@ -338,8 +344,12 @@ export function TopTradersBoard() {
         })
         .catch(() => {
           if (!cancelled) setError(true);
+        })
+        .finally(() => {
+          inFlight = false;
         });
-    void load();
+    };
+    load();
     const iv = setInterval(load, 120_000);
     return () => {
       cancelled = true;

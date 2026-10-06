@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { clearChatSession } from "@/lib/chat/session-client";
 import * as guildClient from "@/lib/guild/client";
@@ -15,6 +15,10 @@ export function useGuild(address: string | null | undefined) {
   const [status, setStatus] = useState<GuildStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A wallet switch doesn't cancel the read already out; its reply checks this
+  // and bails rather than paint the previous wallet's guild under the new one.
+  const addressRef = useRef(address);
+  addressRef.current = address;
 
   const refresh = useCallback(async () => {
     if (!address) {
@@ -23,14 +27,17 @@ export function useGuild(address: string | null | undefined) {
       return;
     }
     setLoading(true);
+    const stale = () => addressRef.current !== address;
     try {
       const next = await guildClient.fetchGuildStatus(address);
+      if (stale()) return;
       setStatus(next);
       setError(null);
     } catch (err) {
+      if (stale()) return;
       setError(err instanceof Error ? err.message : "Failed to load guild");
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, [address]);
 

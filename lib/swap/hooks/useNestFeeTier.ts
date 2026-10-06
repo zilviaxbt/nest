@@ -29,7 +29,8 @@ export function useNestFeeTier(address: string | null | undefined): {
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
-    fetchFeeTier(address ?? null, controller.signal)
+    // Returned so a poll tick never aborts a slow load to start the same one.
+    return fetchFeeTier(address ?? null, controller.signal)
       .then((t) => {
         if (!controller.signal.aborted) setFeeTier(t);
       })

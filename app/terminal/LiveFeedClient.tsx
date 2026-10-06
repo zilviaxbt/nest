@@ -141,16 +141,22 @@ export function LiveFeedClient() {
     TABLE_LIMIT,
   );
 
+  // The query of the newest read. A window or min-USD change doesn't cancel
+  // the read already out, so a slow reply for the previous query bails here
+  // instead of landing after the new one and repainting the old rows.
+  const latestQuery = useRef<string | null>(null);
+
   const fetchTrades = useCallback(async () => {
     try {
       // Fetch just enough for the table plus the selected flow window instead
       // of a fixed 5,000-row multi-MB payload every poll.
       const limit = flowFetchLimit(flowWindowMs);
-      const res = await fetch(
-        `/api/live-trades?limit=${limit}&sinceHours=24${minUsd > 0 ? `&minUsd=${minUsd}` : ""}`,
-      );
+      const query = `/api/live-trades?limit=${limit}&sinceHours=24${minUsd > 0 ? `&minUsd=${minUsd}` : ""}`;
+      latestQuery.current = query;
+      const res = await fetch(query);
       if (res.ok) {
         const data = await res.json();
+        if (latestQuery.current !== query) return;
         if (Array.isArray(data)) {
           liveFeedLastFetchMs = Date.now();
           // Multi-swap transactions collide on tradeRowKey — dedupe before the
