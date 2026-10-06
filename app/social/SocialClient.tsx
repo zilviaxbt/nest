@@ -29,8 +29,9 @@ import { useWallet } from "@/lib/wallet/context";
  * Guilds were removed (owner ruling 2026-10-06). The guild card's Mod tab
  * was the only way into ModerationPanel, so the mute/ban tools now take that
  * card's slot. They are shown to the same wallets as before and stay behind
- * a click, because the panel asks for a wallet signature as soon as it
- * mounts when no session is stored.
+ * a click every time the card appears, because the panel asks for a wallet
+ * signature as soon as it mounts when no session is stored. ModerationCard,
+ * below, owns that click.
  */
 export function SocialClient({
   directoryItems,
@@ -42,11 +43,8 @@ export function SocialClient({
 }) {
   const { address, isConnected, isConnecting } = useWallet();
   const [walletModalOpen, setWalletModalOpen] = useState(false);
-  // Same gate as the old guild card's Mod tab. Opened per wallet, so switching
-  // wallets away and back never mounts the panel (and its signature prompt)
-  // unasked.
+  // Same gate as the old guild card's Mod tab.
   const canModerate = canPostToAnnouncementsClient(address);
-  const [moderationOpenFor, setModerationOpenFor] = useState<string | null>(null);
 
   return (
     <div className="page-enter space-y-4">
@@ -105,24 +103,9 @@ export function SocialClient({
             </div>
           </section>
 
-          {canModerate ? (
-            <section>
-              <h2 className="terminal-title mb-2">Moderation</h2>
-              <div className="rounded-lg border border-border bg-card/72 p-4">
-                {moderationOpenFor === address ? (
-                  <ModerationPanel />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setModerationOpenFor(address)}
-                    className={`${btnPrimaryOutline} h-9 w-full px-4 text-[13px]`}
-                  >
-                    Open moderation tools
-                  </button>
-                )}
-              </div>
-            </section>
-          ) : null}
+          {/* Mounted only while this wallet may moderate, and keyed by it, so
+              the card starts closed every time it appears. */}
+          {canModerate ? <ModerationCard key={address} /> : null}
         </div>
       )}
 
@@ -135,5 +118,39 @@ export function SocialClient({
         </div>
       </section>
     </div>
+  );
+}
+
+/**
+ * ModerationPanel behind an "Open moderation tools" click. The open flag lives
+ * here rather than in SocialClient, which stays mounted while the wallet
+ * changes under it (on /social and in the My Nest Social widget alike). This
+ * card unmounts whenever it hides: on a switch to a wallet that cannot
+ * moderate, and on a disconnect, which swaps the grid for the connect gate.
+ * SocialClient also keys it by address, which covers a direct switch between
+ * two moderators should more than one wallet ever pass the gate. So the flag
+ * resets every time the card hides, and returning to the dev wallet never
+ * mounts the panel, or its signature prompt, unasked.
+ */
+function ModerationCard() {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <section>
+      <h2 className="terminal-title mb-2">Moderation</h2>
+      <div className="rounded-lg border border-border bg-card/72 p-4">
+        {open ? (
+          <ModerationPanel />
+        ) : (
+          <button
+            type="button"
+            onClick={() => setOpen(true)}
+            className={`${btnPrimaryOutline} h-9 w-full px-4 text-[13px]`}
+          >
+            Open moderation tools
+          </button>
+        )}
+      </div>
+    </section>
   );
 }

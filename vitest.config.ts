@@ -14,6 +14,11 @@ export default defineConfig({
     // every test file, not just the ones that remember to. See vitest.setup.ts.
     setupFiles: ["./vitest.setup.ts"],
   },
+  // Next compiles JSX with React's automatic runtime, so components never
+  // import React. esbuild's default is the classic React.createElement form,
+  // which made any test that renders a component fail with "React is not
+  // defined"; this matches the runtime Next uses.
+  esbuild: { jsx: "automatic" },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./"),
