@@ -35,11 +35,14 @@ const START_DELAY_MS = 40_000;
 /** Between drain passes — new gaps appear whenever the live tail skips ahead. */
 const IDLE_POLL_MS = 60_000;
 /**
- * Consecutive failures of ONE chunk before the whole gap is parked. Reset by
- * any successful chunk (a gap that is making progress is not poisoned — it just
+ * Consecutive failures of ONE chunk before that chunk is parked. Reset by any
+ * successful chunk (a gap that is making progress is not poisoned — it just
  * crossed an RPC hiccup). Without the cap, one range the node can never serve
  * (e.g. beyond a provider's history horizon) wedges the drain loop forever and
- * every gap behind it silently stops replaying. Exported for the parking test.
+ * every gap behind it silently stops replaying. Only the failing chunk is
+ * sidelined (2026-10-06): seven blocks the restored node cannot serve sit
+ * inside a 5M-block range, and parking the row's whole remainder would have
+ * sidelined ~346k healthy blocks behind them. Exported for the parking test.
  */
 export const MAX_CHUNK_ATTEMPTS = 10;
 
@@ -383,21 +386,45 @@ export class GapReplayer implements ILifecycle {
       } catch (err) {
         attempts += 1;
         if (attempts >= MAX_CHUNK_ATTEMPTS) {
-          // Sideline the WHOLE gap, keeping its row (the range is still owed —
-          // deleting would be the silent loss this ledger exists to prevent).
-          // Loud on purpose: parked means "an operator must look at this".
-          await this.gaps.park(rowFrom, gap.toBlock);
           const error = err instanceof Error ? err.message : String(err);
           this.replay.parked(error);
-          this.logger.error("Gap PARKED after repeated chunk failures — needs operator attention", {
+          if (to >= gap.toBlock) {
+            // The failing chunk is the row's tail, so the row IS the chunk:
+            // park it, keeping the row (the range is still owed — deleting
+            // would be the silent loss this ledger exists to prevent). Loud on
+            // purpose: parked means "an operator must look at this".
+            await this.gaps.park(rowFrom, gap.toBlock);
+            this.logger.error("Gap PARKED after repeated chunk failures — needs operator attention", {
+              gapFrom: gap.fromBlock,
+              gapTo: gap.toBlock,
+              failedChunkFrom: from,
+              failedChunkTo: to,
+              attempts,
+              error,
+            });
+            return;
+          }
+          // Sideline ONLY the chunk: the row keeps the remainder and the drain
+          // goes on from the block after it; the chunk becomes its own row,
+          // parked. Two statements — a crash between them leaves the chunk
+          // PENDING under its own row, which is retried and re-parked, never
+          // lost. The staged un-park releases it like any parked range.
+          await this.gaps.advance(rowFrom, gap.toBlock, to + 1);
+          await this.gaps.record({ fromBlock: from, toBlock: to, createdTs: gap.createdTs });
+          await this.gaps.park(from, to);
+          this.logger.error("Gap chunk PARKED after repeated failures; the rest of the range drains on — needs operator attention", {
             gapFrom: gap.fromBlock,
             gapTo: gap.toBlock,
-            failedChunkFrom: from,
-            failedChunkTo: to,
+            parkedFrom: from,
+            parkedTo: to,
             attempts,
             error,
           });
-          return;
+          rowFrom = to + 1;
+          from = to + 1;
+          attempts = 0;
+          this.replay.rangeAdvanced(rowFrom);
+          continue;
         }
         this.logger.warn("Gap replay chunk failed; backing off", {
           from,
