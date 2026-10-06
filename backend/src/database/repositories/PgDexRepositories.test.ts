@@ -17,6 +17,7 @@ import {
   migrateDexMetaToPg,
   DEX_META_MIGRATED_KEY,
   LIST_BY_QUOTE_LIMIT,
+  META_TRADER_LEADERBOARD_COMPUTED_TS,
 } from "./PgDexRepositories";
 
 /**
@@ -1542,5 +1543,173 @@ describe("PgPairRepository.listByToken single-flight (concurrent misses share on
     await new Promise((r) => setImmediate(r));
     expect(statements.filter((s) => s.text.includes(BY_TOKEN_SQL))).toHaveLength(2);
     void again.catch(() => {}); // left pending by the fake; never awaited
+  });
+});
+
+describe("PgTraderPnlRepository Top Traders board refresh", () => {
+  const DATA_COLUMNS = [
+    "realized_pnl",
+    "volume_usd",
+    "trade_count",
+    "priced_trade_count",
+    "token_count",
+    "win_tokens",
+    "loss_tokens",
+    "first_ts",
+    "last_ts",
+  ];
+  const REFRESH_SQL = "WITH agg AS";
+
+  /**
+   * A fake Postgres that keeps just enough state to read back what the board
+   * methods wrote: dex_meta as a map, MAX(computed_ts) as one canned value,
+   * and the refresh statement's written-row count. Every statement records
+   * which transaction it rode (null = the autocommit pool).
+   */
+  function boardDb(opts: { written?: number; maxRowTs?: string | null } = {}) {
+    const statements: Array<{ text: string; params: unknown[]; tx: number | null }> = [];
+    const meta = new Map<string, string>();
+    let maxRowTs = opts.maxRowTs ?? null;
+    let transactions = 0;
+    const mkExec = (tx: number | null): PgExecutor => ({
+      query: async <T>(text: string, params?: readonly unknown[]) => {
+        const p = [...(params ?? [])];
+        statements.push({ text, params: p, tx });
+        let rows: unknown[] = [];
+        if (text.includes(REFRESH_SQL)) rows = [{ n: String(opts.written ?? 0) }];
+        else if (text.includes("INSERT INTO dex_meta")) meta.set(String(p[0]), String(p[1]));
+        else if (text.includes("SELECT value FROM dex_meta")) {
+          const v = meta.get(String(p[0]));
+          rows = v === undefined ? [] : [{ value: v }];
+        } else if (text.includes("DELETE FROM dex_meta")) meta.delete(String(p[0]));
+        else if (text.includes("MAX(computed_ts)")) rows = [{ c: maxRowTs }];
+        else if (text.trim() === "DELETE FROM trader_leaderboard") maxRowTs = null;
+        return { rows: rows as T[], rowCount: rows.length };
+      },
+    });
+    const pg = {
+      exec: mkExec(null),
+      withTransaction: async (fn: (e: PgExecutor) => Promise<unknown>) => fn(mkExec(++transactions)),
+    };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+    return { statements, meta, repos, transactions: () => transactions };
+  }
+
+  it("keeps the scoped delete + upsert that survive repeat refreshes (the duplicate-key trap)", async () => {
+    const { statements, repos } = boardDb();
+    await repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: 1234 });
+    const sql = statements.find((s) => s.text.includes(REFRESH_SQL));
+    // Sibling data-modifying CTEs share one snapshot: a blanket DELETE beside
+    // a plain INSERT of the same traders raised duplicate key on every
+    // refresh after the first and froze the board. The delete must stay
+    // scoped to traders who left the floors, and the insert must upsert.
+    expect(sql?.text).toMatch(
+      /DELETE FROM trader_leaderboard b\s+WHERE NOT EXISTS \(SELECT 1 FROM agg a WHERE a\.trader = b\.trader\)/,
+    );
+    expect(sql?.text).not.toMatch(/DELETE FROM trader_leaderboard\s*\)/);
+    expect(sql?.text).toContain("ON CONFLICT (trader) DO UPDATE SET");
+    expect(sql?.params).toEqual([5, 500, 1234]);
+  });
+
+  it("writes only rows whose figures moved — both guards compare every data column, never computed_ts", async () => {
+    const { statements, repos } = boardDb();
+    await repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: 1234 });
+    const sql = statements.find((s) => s.text.includes(REFRESH_SQL))?.text ?? "";
+
+    // Stamping computed_ts on every row rewrote the whole board each 10
+    // minutes whether or not a number moved (838M UPDATEs in 16 days on ~277k
+    // rows). The guards must cover every data column — and NEVER computed_ts,
+    // or the stamp alone forces the very write they exist to prevent.
+    //
+    // 1. The NOT EXISTS keeps an unchanged trader out of the INSERT, because
+    //    Postgres locks every conflicting row before testing a DO UPDATE
+    //    WHERE — and the lock alone dirties the page and logs WAL.
+    const ins = sql.split("ins AS (")[1] ?? "";
+    const preFilter = ins.split("WHERE NOT EXISTS")[1]?.split("ON CONFLICT")[0] ?? "";
+    expect(preFilter).toContain("IS NOT DISTINCT FROM");
+    for (const col of DATA_COLUMNS) {
+      expect(preFilter).toContain(`b.${col}`);
+      expect(preFilter).toContain(`a.${col}`);
+    }
+    expect(preFilter).not.toContain("computed_ts");
+
+    // 2. The DO UPDATE WHERE re-tests against the row as locked.
+    const doUpdate = sql.split("DO UPDATE SET")[1]?.split("RETURNING")[0] ?? "";
+    const parts = doUpdate.split("WHERE");
+    expect(parts).toHaveLength(2);
+    expect(parts[1]).toContain("IS DISTINCT FROM");
+    for (const col of DATA_COLUMNS) {
+      expect(parts[1]).toContain(`trader_leaderboard.${col}`);
+      expect(parts[1]).toContain(`EXCLUDED.${col}`);
+    }
+    expect(parts[1]).not.toContain("computed_ts");
+    // A row that DID change still records when: computed_ts = "row last changed".
+    expect(parts[0]).toContain("computed_ts = EXCLUDED.computed_ts");
+  });
+
+  it("stamps board freshness in dex_meta inside the refresh's own transaction, after the upsert", async () => {
+    const db = boardDb({ written: 3, maxRowTs: "1000" });
+    await db.repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: 1234 });
+
+    // A rolled-back refresh must not claim to have run, so the stamp commits
+    // with the rows: one transaction, nothing on the autocommit pool.
+    expect(db.transactions()).toBe(1);
+    expect(db.statements.every((s) => s.tx === 1)).toBe(true);
+    const texts = db.statements.map((s) => s.text);
+    expect(texts[0]).toBe(`SET LOCAL work_mem = '512MB'`);
+    const refreshIdx = texts.findIndex((t) => t.includes(REFRESH_SQL));
+    const stampIdx = texts.findIndex((t) => t.includes("INSERT INTO dex_meta"));
+    expect(refreshIdx).toBe(1);
+    expect(stampIdx).toBeGreaterThan(refreshIdx);
+    expect(db.statements[stampIdx].params).toEqual([META_TRADER_LEADERBOARD_COMPUTED_TS, "1234"]);
+
+    // Read back: the board time, not the newest row's computed_ts.
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(1234);
+  });
+
+  it("a steady refresh writes 0 rows yet still advances the board's freshness", async () => {
+    // RETURNING covers only rows the upsert wrote, so 0 is the steady state,
+    // not an empty board or a failure — and the page's "refreshed N ago" must
+    // keep moving even though no row's computed_ts did.
+    const db = boardDb({ written: 0, maxRowTs: "1000" });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, "1600");
+    await expect(
+      db.repos.traderPnl.refreshLeaderboard({ minTrades: 5, minVolumeUsd: 500, computedTs: 2200 }),
+    ).resolves.toBe(0);
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(2200);
+  });
+
+  it("leaderboardComputedTs reads the stamp in one lookup, without scanning the board", async () => {
+    const db = boardDb({ maxRowTs: "1000" });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, "1700000600");
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(1700000600);
+    expect(db.statements).toHaveLength(1);
+    expect(db.statements[0].text).toContain("SELECT value FROM dex_meta");
+    expect(db.statements[0].params).toEqual([META_TRADER_LEADERBOARD_COMPUTED_TS]);
+  });
+
+  it("falls back to MAX(computed_ts) when the stamp is absent (first boot after the deploy)", async () => {
+    // A board written before the stamp existed: every row still carries the
+    // last full rewrite's time, so MAX is that refresh's time.
+    const legacy = boardDb({ maxRowTs: "1700000000" });
+    await expect(legacy.repos.traderPnl.leaderboardComputedTs()).resolves.toBe(1700000000);
+    expect(legacy.statements.map((s) => s.text).some((t) => t.includes("MAX(computed_ts)"))).toBe(true);
+
+    // Never computed at all: no stamp, no rows.
+    const virgin = boardDb({ maxRowTs: null });
+    await expect(virgin.repos.traderPnl.leaderboardComputedTs()).resolves.toBeNull();
+  });
+
+  it("clearLeaderboard drops the stamp with the rows, so a withheld board reads as never computed", async () => {
+    const db = boardDb({ maxRowTs: "1000" });
+    db.meta.set(META_TRADER_LEADERBOARD_COMPUTED_TS, "1600");
+    await db.repos.traderPnl.clearLeaderboard();
+
+    expect(db.transactions()).toBe(1);
+    expect(db.statements.every((s) => s.tx === 1)).toBe(true);
+    expect(db.statements.map((s) => s.text.trim())).toContain("DELETE FROM trader_leaderboard");
+    const metaDelete = db.statements.find((s) => s.text.includes("DELETE FROM dex_meta"));
+    expect(metaDelete?.params).toEqual([META_TRADER_LEADERBOARD_COMPUTED_TS]);
+    await expect(db.repos.traderPnl.leaderboardComputedTs()).resolves.toBeNull();
   });
 });

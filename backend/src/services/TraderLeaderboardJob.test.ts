@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TraderLeaderboardJob, META_TRADER_PNL_SEEDED } from "./TraderLeaderboardJob";
 import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../indexer/dexLivePriority";
 import type { IChainClient, ILogger, IMetaRepository, ITraderPnlRepository } from "../interfaces";
+import type { PgExecutor } from "../database/PgDatabase";
+import { createPgDexRepositories } from "../database/repositories/PgDexRepositories";
+import { makeEnv } from "../test/kit";
 
 const noop = () => {};
 const logger = {
@@ -16,6 +19,8 @@ function harness(
     lastBlock?: number;
     /** Board's persisted computed_ts, in seconds. null = never computed. */
     computedTs?: number | null;
+    /** What refreshLeaderboard resolves: rows written, not board size. */
+    written?: number;
   } = {},
 ) {
   const numbers = new Map<string, number>();
@@ -31,7 +36,7 @@ function harness(
     getBlockNumber: async () => opts.head ?? 44_000_000,
   } as unknown as IChainClient;
 
-  const refreshLeaderboard = vi.fn(async () => 42);
+  const refreshLeaderboard = vi.fn(async () => opts.written ?? 42);
   const computedTs = opts.computedTs === undefined ? null : opts.computedTs;
   const traderPnl = {
     refreshLeaderboard,
@@ -104,5 +109,65 @@ describe("TraderLeaderboardJob", () => {
     const h = harness({ head: 44_000_050, lastBlock: 44_000_000 });
     await Promise.all([h.tick(), h.tick()]);
     expect(h.refreshLeaderboard).toHaveBeenCalledTimes(1);
+  });
+
+  it("a refresh that wrote 0 rows still counts — a steady board is fresh, not empty", async () => {
+    // The refresh skips rows whose figures did not move, so 0 written is the
+    // normal steady state. Reading it as failure would force a full
+    // aggregate on every tick while the tail is busy.
+    const h = harness({ head: 44_002_000, lastBlock: 44_000_000, computedTs: null, written: 0 });
+    await h.tick(); // never computed: publishes despite the lag
+    await h.tick(); // just refreshed: yields to the tail
+    expect(h.refreshLeaderboard).toHaveBeenCalledTimes(1);
+  });
+
+  it("board freshness survives a restart on a steady board (real Pg repository)", async () => {
+    // Rows only restamp computed_ts when they change, so on a steady board
+    // MAX(computed_ts) stays at the last change — a day old here. Staleness
+    // read off that would force a full aggregate on every restart under
+    // lag, exactly when the box is busiest. The board-level stamp is what
+    // the restarted job must see.
+    const dayAgo = String(Math.floor(Date.now() / 1000) - 86_400);
+    const dexMeta = new Map<string, string>();
+    let refreshes = 0;
+    const exec: PgExecutor = {
+      query: async <T>(text: string, params?: readonly unknown[]) => {
+        const p = [...(params ?? [])];
+        let rows: unknown[] = [];
+        if (text.includes("WITH agg AS")) {
+          refreshes++;
+          rows = [{ n: "0" }]; // steady: nothing changed
+        } else if (text.includes("INSERT INTO dex_meta")) dexMeta.set(String(p[0]), String(p[1]));
+        else if (text.includes("SELECT value FROM dex_meta")) {
+          const v = dexMeta.get(String(p[0]));
+          rows = v === undefined ? [] : [{ value: v }];
+        } else if (text.includes("MAX(computed_ts)")) rows = [{ c: dayAgo }];
+        return { rows: rows as T[], rowCount: rows.length };
+      },
+    };
+    const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+    const traderPnl = createPgDexRepositories(pg as never, makeEnv().db).traderPnl;
+
+    const numbers = new Map<string, number>([
+      [META_TRADER_PNL_SEEDED, 44_000_000],
+      [META_DEX_LAST_BLOCK, 44_000_000],
+    ]);
+    const meta = { getNumber: async (k: string) => numbers.get(k) } as unknown as IMetaRepository;
+    const client = { getBlockNumber: async () => 44_002_000 } as unknown as IChainClient; // heavy lag
+    const boot = () => {
+      const job = new TraderLeaderboardJob(
+        traderPnl,
+        { refreshMs: 600_000, minTrades: 5, minVolumeUsd: 500 },
+        logger,
+        client,
+        meta,
+      );
+      return () => (job as unknown as { refresh(): Promise<void> }).refresh();
+    };
+
+    await boot()(); // no stamp yet, rows a day old: stale, so it publishes
+    expect(refreshes).toBe(1);
+    await boot()(); // restarted: the stamp says fresh, so it yields
+    expect(refreshes).toBe(1);
   });
 });

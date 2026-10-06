@@ -83,6 +83,13 @@ export const DEX_META_BACKEND: "postgres" | "sqlite" = "postgres";
 export const DEX_META_MIGRATED_KEY = "dex_meta:migrated";
 
 /**
+ * Key in `dex_meta` holding when the Top Traders board was last refreshed
+ * (unix seconds). Board-level on purpose: a row's computed_ts only moves when
+ * that row changes — see PgTraderPnlRepository.refreshLeaderboard.
+ */
+export const META_TRADER_LEADERBOARD_COMPUTED_TS = "traderLeaderboardComputedTs";
+
+/**
  * Bulk INSERT ordered value tuples, chunked under Postgres's parameter limit.
  * When `returning` names a column, its values are collected across chunks and
  * returned — with ON CONFLICT DO NOTHING, RETURNING emits only the rows that
@@ -2164,8 +2171,9 @@ class PgTraderPnlRepository {
     minVolumeUsd: number;
     computedTs: number;
   }): Promise<number> {
-    // One statement: readers see the old board until this commits, never a
-    // half-refreshed one. Floors keep the board honest and the table small.
+    // One statement, plus the freshness stamp, in one transaction: readers
+    // see the old board until this commits, never a half-refreshed one.
+    // Floors keep the board honest and the table small.
     //
     // The delete MUST be scoped to traders that fell out of eligibility, and
     // the insert MUST upsert. Data-modifying CTEs all run against the same
@@ -2173,7 +2181,25 @@ class PgTraderPnlRepository {
     // `DELETE FROM trader_leaderboard` beside a plain INSERT of the same
     // traders raises duplicate key on every refresh after the first — the
     // board computes once and then freezes silently forever. Verified against
-    // Postgres directly; pinned in PgTraderPnlRepository.test.ts.
+    // Postgres directly; pinned in PgDexRepositories.test.ts.
+    //
+    // Only rows whose figures moved are written. Stamping computed_ts on
+    // every row rewrote the whole board every 10 minutes whether or not a
+    // number changed (measured: 838M UPDATEs in 16 days on ~277k rows, almost
+    // none HOT — ~10% of all row writes on this disk-bound box). Two guards,
+    // both over every data column and NEVER computed_ts, or the stamp alone
+    // forces the write they exist to prevent:
+    //   - the NOT EXISTS in `ins` keeps an unchanged trader out of the INSERT
+    //     entirely. A DO UPDATE ... WHERE alone is not enough: Postgres locks
+    //     every conflicting row before it tests the condition, and that lock
+    //     still dirties the page and logs WAL for all ~277k rows;
+    //   - the DO UPDATE WHERE re-tests against the row as locked, so a
+    //     concurrent writer's identical result is not rewritten either.
+    // Float sums compare exactly. In practice an untouched trader re-sums to
+    // the same bits (a writing statement never runs in parallel, and the scan
+    // order is stable); a stray last-bit difference costs one rewrite, never
+    // a missed change. A row's computed_ts therefore means "this row last
+    // changed"; board freshness is the separate dex_meta stamp below.
     //
     // SET LOCAL work_mem: the GROUP BY over all of trader_pnl spilled ~1.3GB
     // of temp files to the SATA disk on every 10-minute refresh (1,228GB of
@@ -2202,8 +2228,17 @@ class PgTraderPnlRepository {
        ), ins AS (
          INSERT INTO trader_leaderboard
            (trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, first_ts, last_ts, computed_ts)
-         SELECT trader, realized_pnl, volume_usd, trade_count, priced_trade_count, token_count, win_tokens, loss_tokens, first_ts, last_ts, $3
-         FROM agg
+         SELECT a.trader, a.realized_pnl, a.volume_usd, a.trade_count, a.priced_trade_count, a.token_count, a.win_tokens, a.loss_tokens, a.first_ts, a.last_ts, $3
+         FROM agg a
+         WHERE NOT EXISTS (
+           SELECT 1 FROM trader_leaderboard b
+            WHERE b.trader = a.trader
+              AND ROW(b.realized_pnl, b.volume_usd, b.trade_count, b.priced_trade_count,
+                      b.token_count, b.win_tokens, b.loss_tokens, b.first_ts, b.last_ts)
+                  IS NOT DISTINCT FROM
+                  ROW(a.realized_pnl, a.volume_usd, a.trade_count, a.priced_trade_count,
+                      a.token_count, a.win_tokens, a.loss_tokens, a.first_ts, a.last_ts)
+         )
          ON CONFLICT (trader) DO UPDATE SET
            realized_pnl = EXCLUDED.realized_pnl,
            volume_usd = EXCLUDED.volume_usd,
@@ -2215,13 +2250,34 @@ class PgTraderPnlRepository {
            first_ts = EXCLUDED.first_ts,
            last_ts = EXCLUDED.last_ts,
            computed_ts = EXCLUDED.computed_ts
+         WHERE ROW(trader_leaderboard.realized_pnl, trader_leaderboard.volume_usd,
+                   trader_leaderboard.trade_count, trader_leaderboard.priced_trade_count,
+                   trader_leaderboard.token_count, trader_leaderboard.win_tokens,
+                   trader_leaderboard.loss_tokens, trader_leaderboard.first_ts,
+                   trader_leaderboard.last_ts)
+           IS DISTINCT FROM
+               ROW(EXCLUDED.realized_pnl, EXCLUDED.volume_usd,
+                   EXCLUDED.trade_count, EXCLUDED.priced_trade_count,
+                   EXCLUDED.token_count, EXCLUDED.win_tokens,
+                   EXCLUDED.loss_tokens, EXCLUDED.first_ts,
+                   EXCLUDED.last_ts)
          RETURNING 1
        )
        SELECT count(*)::text AS n FROM ins`,
         [opts.minTrades, opts.minVolumeUsd, opts.computedTs],
       );
+      // Board freshness, committed with the rows it describes (a rolled-back
+      // refresh must not claim to have run). Always Postgres dex_meta, never
+      // the DEX_META_BACKEND rollback store: the stamp has to share this
+      // transaction, and the board itself only lives here.
+      await new PgDexMetaRepository(exec).setNumber(
+        META_TRADER_LEADERBOARD_COMPUTED_TS,
+        opts.computedTs,
+      );
       return rows;
     });
+    // RETURNING covers only rows the upsert actually wrote, so this is the
+    // rows inserted or changed — ~0 on a steady board — not the board size.
     return Number(rows[0]?.n ?? 0);
   }
 
@@ -2265,10 +2321,27 @@ class PgTraderPnlRepository {
   }
 
   async clearLeaderboard(): Promise<void> {
-    await this.exec.query(`DELETE FROM trader_leaderboard`);
+    // The freshness stamp goes with the rows: a withheld board must read as
+    // never computed (null), as MAX over the emptied table always did, not as
+    // "refreshed N ago" over nothing.
+    await this.batch(async (exec) => {
+      await exec.query(`DELETE FROM trader_leaderboard`);
+      await exec.query(`DELETE FROM dex_meta WHERE key = $1`, [
+        META_TRADER_LEADERBOARD_COMPUTED_TS,
+      ]);
+    });
   }
 
   async leaderboardComputedTs(): Promise<number | null> {
+    // The board-level stamp refreshLeaderboard commits with the rows. A row's
+    // computed_ts only moves when the row changes, so MAX(computed_ts) would
+    // freeze on a steady board; it remains the fallback for a board written
+    // before the stamp existed (first boot after that deploy), whose rows all
+    // still carry the last full rewrite's time.
+    const stamped = await new PgDexMetaRepository(this.exec).getNumber(
+      META_TRADER_LEADERBOARD_COMPUTED_TS,
+    );
+    if (stamped !== undefined) return stamped;
     const { rows } = await this.exec.query<{ c: string | null }>(
       `SELECT MAX(computed_ts)::text AS c FROM trader_leaderboard`,
     );

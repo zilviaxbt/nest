@@ -714,7 +714,14 @@ export interface ITraderPnlRepository {
   /**
    * Recompute the global board from trader_pnl into trader_leaderboard in
    * one statement pass (refresh-job only — this scans the whole table).
-   * Floors keep the board honest and the table small.
+   * Floors keep the board honest and the table small. `computedTs` becomes
+   * the board's freshness ({@link leaderboardComputedTs}).
+   *
+   * Resolves to the number of board rows this refresh WROTE (inserted or
+   * changed), not the board's size: Postgres skips rows whose figures did
+   * not move, so a steady board resolves ~0, while the SQLite rollback twin
+   * rewrites every row and returns them all. Never read 0 as "empty board"
+   * or failure — a failed refresh throws.
    */
   refreshLeaderboard(opts: {
     minTrades: number;
@@ -730,11 +737,16 @@ export interface ITraderPnlRepository {
   /** How many eligible wallets the automated filter is holding back. */
   countAutomated(): Promise<number>;
   /**
-   * Empty the board. The read path has no seeded check, so withholding has to
-   * be a fact about the table — see TraderLeaderboardJob.seeded.
+   * Empty the board, freshness included (it then reads as never computed).
+   * The read path has no seeded check, so withholding has to be a fact about
+   * the table — see TraderLeaderboardJob.seeded.
    */
   clearLeaderboard(): Promise<void>;
-  /** Leaderboard freshness (computed_ts of the current board), or null. */
+  /**
+   * When the board was last refreshed (unix seconds), or null if it was never
+   * computed or is withheld. Board-level: on Postgres a row's computed_ts only
+   * moves when that row changes, so it is not the board's freshness.
+   */
   leaderboardComputedTs(): Promise<number | null>;
   count(): Promise<number>;
 }
