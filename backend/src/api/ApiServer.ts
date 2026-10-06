@@ -116,62 +116,86 @@ export class ApiServer implements ILifecycle {
   }
 
   /**
-   * Fixed-window per-IP rate limiter (dependency-free). No-ops when the cap
-   * that applies to the caller is <= 0. Per-process state, so behind multiple
-   * workers the effective cap is `rpm × workers`; enforce real distributed
-   * limits at the reverse proxy. 429s are still recorded by the metrics
-   * middleware.
+   * Fixed-window rate limiter (dependency-free), one bucket per caller per
+   * minute. No-ops when the cap that applies to the caller is <= 0.
+   * Per-process state, so behind multiple workers the effective cap is
+   * `rpm × workers`; enforce real distributed limits at the reverse proxy.
+   * 429s are still recorded by the metrics middleware.
    *
-   * Buckets are keyed off `clientIp`, so the cap is only as trustworthy as
-   * TRUST_PROXY_HEADERS: with a forwarded header trusted that no proxy actually
-   * rewrites, a caller can rotate it and mint a fresh bucket per request.
+   * Unauthenticated buckets are keyed off `clientIp`, so that cap is only as
+   * trustworthy as TRUST_PROXY_HEADERS: with a forwarded header trusted that no
+   * proxy actually rewrites, a caller can rotate it and mint a fresh bucket
+   * per request.
    *
-   * Callers presenting a valid API_AUTH_TOKEN skip the per-IP bucket. WHY
+   * Callers presenting a valid API_AUTH_TOKEN skip those shared buckets. WHY
    * (2026-10-06): the Next.js BFF is the only browser-facing caller and it
    * forwards no visitor IP, so every website visitor landed in ONE bucket —
    * the droplet's address — and at 120/min about ten pair-page viewers
    * exhausted it; the BFF turns the 429 into null and the charts render empty.
-   * The BFF already limits each visitor by their real IP (lib/rate-limit.ts)
-   * before it calls here, so counting it again only throttled the whole site.
-   * Token holders get their own optional per-IP cap instead
-   * (API_RATE_LIMIT_AUTHED_RPM, 0 = none). A missing or wrong token is
-   * counted exactly as before, so a flood of guesses is still capped before
-   * the gate 401s it; with no API_AUTH_TOKEN configured nothing is exempt; and
-   * the loopback exemption is no bypass here, since it proves nothing about
-   * who is calling.
+   * Token holders are still capped, on a budget of their own: the BFF's
+   * app/api routes limit each visitor by their real IP (lib/rate-limit.ts),
+   * but its server-rendered pages call here with the token and NO per-visitor
+   * limit, so a client looping distinct page URLs arrives as the BFF and only
+   * this ceiling stands between it and Postgres (API_RATE_LIMIT_AUTHED_RPM,
+   * default 6000/min; 0 = uncapped). A missing or wrong token is counted
+   * exactly as before, so a flood of guesses is still capped before the gate
+   * 401s it; with no API_AUTH_TOKEN configured nothing is exempt; and the
+   * loopback exemption is no bypass here, since it proves nothing about who
+   * is calling.
+   *
+   * Every 429 is reported: once a minute, one warning per bucket class that
+   * turned anyone away, with the count — never the token, addresses truncated.
    */
   private rateLimiter() {
-    const rpm = this.config.apiRateLimitRpm;
-    const authedRpm = this.config.apiRateLimitAuthedRpm;
     const windowMs = 60_000;
-    const buckets = new Map<string, { count: number; reset: number }>();
-    if (rpm > 0 || authedRpm > 0) {
-      // Sweep expired buckets so the map can't grow unbounded with unique IPs.
+    // One map per class, never one map with a key prefix: the unauthenticated
+    // key comes from clientIp, which believes forwarded headers the caller
+    // writes, so a `cf-connecting-ip: token|<the BFF's address>` header landed
+    // in the token holders' bucket and spent the BFF's budget before the gate
+    // 401'd it. Token holders are keyed on the socket peer, which no header
+    // can change.
+    const unauthenticated = bucketClass("unauthenticated", this.config.apiRateLimitRpm);
+    const token = bucketClass("token", this.config.apiRateLimitAuthedRpm);
+    if (unauthenticated.cap > 0 || token.cap > 0) {
+      // Once a minute: sweep expired buckets so the maps can't grow unbounded
+      // with unique IPs, and report what each class rejected in that minute.
       const sweep = setInterval(() => {
         const now = Date.now();
-        for (const [ip, b] of buckets) if (now >= b.reset) buckets.delete(ip);
+        for (const cls of [unauthenticated, token]) {
+          for (const [key, b] of cls.buckets) if (now >= b.reset) cls.buckets.delete(key);
+          if (cls.rejected === 0) continue;
+          this.logger.warn("API rate limit rejected requests in the last minute", {
+            bucket: cls.name,
+            rejected: cls.rejected,
+            capPerMinute: cls.cap,
+            lastClient: cls.lastClient,
+          });
+          cls.rejected = 0;
+          cls.lastClient = null;
+        }
       }, windowMs);
       sweep.unref?.();
     }
     return (req: Request, res: Response, next: NextFunction): void => {
       const authed = presentsApiToken(req, this.authPolicy);
-      const cap = authed ? authedRpm : rpm;
-      if (cap <= 0) {
+      const cls = authed ? token : unauthenticated;
+      if (cls.cap <= 0) {
         next();
         return;
       }
-      const ip = truncateIp(clientIp(req, this.proxyTrust)) || "unknown";
-      // Token holders count in their own key space, never in the bucket that
-      // unauthenticated traffic from the same address draws on.
-      const key = authed ? `token|${ip}` : ip;
+      const key = authed
+        ? (req.socket.remoteAddress ?? "unknown").slice(0, MAX_IP_LENGTH)
+        : truncateIp(clientIp(req, this.proxyTrust)) || "unknown";
       const now = Date.now();
-      let b = buckets.get(key);
+      let b = cls.buckets.get(key);
       if (!b || now >= b.reset) {
         b = { count: 0, reset: now + windowMs };
-        buckets.set(key, b);
+        cls.buckets.set(key, b);
       }
       b.count += 1;
-      if (b.count > cap) {
+      if (b.count > cls.cap) {
+        cls.rejected += 1;
+        cls.lastClient = truncateIp(key);
         res.setHeader("Retry-After", String(Math.ceil((b.reset - now) / 1000)));
         res.status(429).json({ error: "rate_limited" });
         return;
@@ -833,6 +857,20 @@ export function normalizeListedTokenSort(raw: unknown): ListedTokenSort {
 /** Bucket keys live in a per-process map and in traffic events — keep them short. */
 const MAX_IP_LENGTH = 64;
 
+/** One class of rate-limit buckets: its cap, its buckets, and the 429s it served since the last report. */
+interface BucketClass {
+  readonly name: "unauthenticated" | "token";
+  readonly cap: number;
+  readonly buckets: Map<string, { count: number; reset: number }>;
+  rejected: number;
+  /** Truncated address of the latest caller turned away — never a full IP. */
+  lastClient: string | null;
+}
+
+function bucketClass(name: BucketClass["name"], cap: number): BucketClass {
+  return { name, cap, buckets: new Map(), rejected: 0, lastClient: null };
+}
+
 const PROXY_TRUST_MODES = ["none", "cloudflare", "x-real-ip", "x-forwarded-for", "all"] as const;
 
 type ProxyTrustMode = (typeof PROXY_TRUST_MODES)[number];
@@ -999,12 +1037,13 @@ export function presentsApiToken(req: Request, policy: AuthPolicy): boolean {
 
 /**
  * The limiter mode for the boot log, e.g. "120/min per IP; token callers
- * exempt". Takes only whether a token is configured, never the token.
+ * 6000/min per socket peer". Takes only whether a token is configured, never
+ * the token.
  */
 export function rateLimitMode(rpm: number, authedRpm: number, tokenConfigured: boolean): string {
   const perIp = rpm > 0 ? `${rpm}/min per IP` : "off";
   if (!tokenConfigured) return `${perIp}; no API_AUTH_TOKEN, so no caller is exempt`;
-  return `${perIp}; token callers ${authedRpm > 0 ? `${authedRpm}/min per IP` : "exempt"}`;
+  return `${perIp}; token callers ${authedRpm > 0 ? `${authedRpm}/min per socket peer` : "uncapped"}`;
 }
 
 const LOCALHOST_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;

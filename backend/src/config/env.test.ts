@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { resolveExternalChannels } from "../alerts/externalChannels";
-import { ALERTS_DISCORD_USERNAME_DEFAULT, MIN_SHARED_SECRET_LENGTH, loadConfig } from "./env";
+import {
+  ALERTS_DISCORD_USERNAME_DEFAULT,
+  API_RATE_LIMIT_AUTHED_RPM_DEFAULT,
+  MIN_SHARED_SECRET_LENGTH,
+  loadConfig,
+} from "./env";
 
 /**
  * Every env var these tests touch. Each is snapshotted on first write and
@@ -217,16 +222,24 @@ describe("TOKEN_METADATA_SWEEP (loadConfig)", () => {
 });
 
 describe("API_RATE_LIMIT_AUTHED_RPM (loadConfig)", () => {
-  it("defaults to 0 — token-bearing callers uncapped — whatever the per-IP cap is", () => {
+  it("defaults to a 6000/min ceiling, not to uncapped, whatever the per-IP cap is", () => {
+    // Server-rendered pages reach the API with the token and no per-visitor
+    // limit, so an unset knob must still leave token callers a ceiling.
     setEnv({ API_RATE_LIMIT_RPM: "120" });
     const { config } = loadConfig();
     expect(config.apiRateLimitRpm).toBe(120);
-    expect(config.apiRateLimitAuthedRpm).toBe(0);
+    expect(config.apiRateLimitAuthedRpm).toBe(6000);
+    expect(API_RATE_LIMIT_AUTHED_RPM_DEFAULT).toBe(6000);
   });
 
-  it("plumbs an explicit cap through and clamps a negative one to off", () => {
-    setEnv({ API_RATE_LIMIT_AUTHED_RPM: "6000" });
-    expect(loadConfig().config.apiRateLimitAuthedRpm).toBe(6000);
+  it("uncaps token callers only when an operator sets 0 explicitly", () => {
+    setEnv({ API_RATE_LIMIT_AUTHED_RPM: "0" });
+    expect(loadConfig().config.apiRateLimitAuthedRpm).toBe(0);
+  });
+
+  it("plumbs an explicit cap through and clamps a negative one to 0, like API_RATE_LIMIT_RPM", () => {
+    setEnv({ API_RATE_LIMIT_AUTHED_RPM: "3000" });
+    expect(loadConfig().config.apiRateLimitAuthedRpm).toBe(3000);
     setEnv({ API_RATE_LIMIT_AUTHED_RPM: "-5" });
     expect(loadConfig().config.apiRateLimitAuthedRpm).toBe(0);
   });

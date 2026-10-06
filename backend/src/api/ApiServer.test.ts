@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AddressInfo } from "node:net";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 
+import { API_RATE_LIMIT_AUTHED_RPM_DEFAULT } from "../config/env";
 import type { IChainClient, ILogger, ITokenRepository, LogMeta } from "../interfaces";
 import type { AppConfig, Token } from "../types";
 import { DexscreenerLogoService } from "../services/DexscreenerLogoService";
@@ -681,11 +682,17 @@ describe("ApiServer /launches cache", () => {
   });
 });
 
-/** Records info lines so a test can read what the server logged at boot. */
+/** Records info and warn lines so a test can read what the server logged. */
 class RecordingLogger extends NoopLogger {
-  public readonly lines: Array<{ message: string; meta?: LogMeta }> = [];
+  public readonly lines: Array<{ level: "info" | "warn"; message: string; meta?: LogMeta }> = [];
   override info(message: string, meta?: LogMeta): void {
-    this.lines.push({ message, meta });
+    this.lines.push({ level: "info", message, meta });
+  }
+  override warn(message: string, meta?: LogMeta): void {
+    this.lines.push({ level: "warn", message, meta });
+  }
+  warnings() {
+    return this.lines.filter((l) => l.level === "warn");
   }
 }
 
@@ -763,10 +770,10 @@ describe("presentsApiToken", () => {
 
 describe("rateLimitMode", () => {
   it("names each mode without needing the secret", () => {
-    expect(rateLimitMode(120, 0, true)).toBe("120/min per IP; token callers exempt");
-    expect(rateLimitMode(120, 6000, true)).toBe("120/min per IP; token callers 6000/min per IP");
+    expect(rateLimitMode(120, 6000, true)).toBe("120/min per IP; token callers 6000/min per socket peer");
+    expect(rateLimitMode(120, 0, true)).toBe("120/min per IP; token callers uncapped");
     expect(rateLimitMode(120, 6000, false)).toBe("120/min per IP; no API_AUTH_TOKEN, so no caller is exempt");
-    expect(rateLimitMode(0, 0, true)).toBe("off; token callers exempt");
+    expect(rateLimitMode(0, 0, true)).toBe("off; token callers uncapped");
   });
 });
 
@@ -791,7 +798,10 @@ describe("ApiServer rate limit and the API token", () => {
 
   it("keeps token-bearing callers out of the shared per-IP bucket; everyone else is limited as before", async () => {
     process.env.API_AUTH_TOKEN = TOKEN;
-    booted = await bootServer(analytics, { apiRateLimitRpm: 2 });
+    booted = await bootServer(analytics, {
+      apiRateLimitRpm: 2,
+      apiRateLimitAuthedRpm: API_RATE_LIMIT_AUTHED_RPM_DEFAULT,
+    });
     // Unauthenticated traffic from this address exhausts its bucket...
     expect(await statuses("/api/health", 3)).toEqual([200, 200, 429]);
     // ...while the BFF, on the very same address, is not throttled with it.
@@ -825,13 +835,142 @@ describe("ApiServer rate limit and the API token", () => {
     expect(await statuses("/api/stats", 3)).toEqual([200, 200, 429]);
   });
 
+  it("keys token callers on the socket peer, so a forged forwarded header cannot spend their budget", async () => {
+    // Production trusts forwarded headers (TRUST_PROXY_HEADERS unset = all),
+    // so a caller WITHOUT the token can name any unauthenticated bucket key it
+    // likes. These two spell the old token-holder key for this test's peer
+    // (::ffff:127.0.0.1 or 127.0.0.1, truncated) — they once landed in it.
+    process.env.API_AUTH_TOKEN = TOKEN;
+    booted = await bootServer(analytics, { apiRateLimitRpm: 1000, apiRateLimitAuthedRpm: 3 });
+    for (const forged of ["token|127.0.0.1", "token|::ffff:127.0.0.1"]) {
+      expect(await statuses("/api/stats", 4, { "cf-connecting-ip": forged })).toEqual([401, 401, 401, 401]);
+    }
+    // The token caller's whole budget is still there.
+    expect(await statuses("/api/stats", 4, { [AUTH_HEADER]: TOKEN })).toEqual([200, 200, 200, 429]);
+  });
+
   it("logs the active mode once at boot, and never the secret", async () => {
     process.env.API_AUTH_TOKEN = TOKEN;
-    booted = await bootServer(analytics, { apiRateLimitRpm: 120 });
+    booted = await bootServer(analytics, {
+      apiRateLimitRpm: 120,
+      apiRateLimitAuthedRpm: API_RATE_LIMIT_AUTHED_RPM_DEFAULT,
+    });
     const listening = booted.logger.lines.filter((l) => l.message === "REST API listening");
     expect(listening).toHaveLength(1);
-    expect(listening[0].meta?.rateLimit).toBe("120/min per IP; token callers exempt");
+    expect(listening[0].meta?.rateLimit).toBe("120/min per IP; token callers 6000/min per socket peer");
     expect(JSON.stringify(booted.logger.lines)).not.toContain(TOKEN);
+  });
+});
+
+/** The private seam: each call builds a fresh limiter with its own buckets and minute report. */
+type LimiterSeam = { rateLimiter(): (req: Request, res: Response, next: () => void) => void };
+
+/**
+ * Drives a fresh rate-limit middleware directly — thousands of requests
+ * without thousands of sockets. Each call answers 200 when the request was
+ * let through, else the status the limiter set.
+ */
+function directLimiter(server: ApiServer) {
+  const middleware = (server as unknown as LimiterSeam).rateLimiter();
+  return (headers: Record<string, string>, remoteAddress: string): number => {
+    let status = 0;
+    let passed = false;
+    const res = {
+      setHeader: () => res,
+      status: (code: number) => {
+        status = code;
+        return res;
+      },
+      json: () => res,
+    };
+    middleware(fakeRequest(headers, remoteAddress), res as unknown as Response, () => {
+      passed = true;
+    });
+    return passed ? 200 : status;
+  };
+}
+
+describe("ApiServer rate limiter, driven directly", () => {
+  /** The droplet's WireGuard address, as the backend's socket sees it. */
+  const BFF = "10.8.0.2";
+  const OUTSIDER = "203.0.113.77";
+  let logger: RecordingLogger;
+
+  async function limiterWith(
+    overrides: Partial<Pick<AppConfig, "apiRateLimitRpm" | "apiRateLimitAuthedRpm">>,
+  ) {
+    logger = new RecordingLogger();
+    const logos = new LogoEnrichmentService(
+      {} as ITokenRepository,
+      new DexscreenerLogoService("robinhood", false, logger),
+      logger,
+    );
+    return directLimiter(await makeServer(logos, logger, undefined, undefined, overrides));
+  }
+
+  const times = <T>(n: number, fn: () => T): T[] => Array.from({ length: n }, fn);
+
+  beforeEach(() => {
+    process.env.API_AUTH_TOKEN = TOKEN;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete process.env.API_AUTH_TOKEN;
+  });
+
+  it("holds token callers to the default ceiling", async () => {
+    const send = await limiterWith({ apiRateLimitRpm: 120, apiRateLimitAuthedRpm: API_RATE_LIMIT_AUTHED_RPM_DEFAULT });
+    const results = times(API_RATE_LIMIT_AUTHED_RPM_DEFAULT + 1, () => send({ [AUTH_HEADER]: TOKEN }, BFF));
+    expect(results.filter((s) => s === 200)).toHaveLength(API_RATE_LIMIT_AUTHED_RPM_DEFAULT);
+    expect(results[API_RATE_LIMIT_AUTHED_RPM_DEFAULT]).toBe(429);
+  });
+
+  it("uncaps token callers only when API_RATE_LIMIT_AUTHED_RPM is explicitly 0", async () => {
+    const send = await limiterWith({ apiRateLimitRpm: 2, apiRateLimitAuthedRpm: 0 });
+    const results = times(2 * API_RATE_LIMIT_AUTHED_RPM_DEFAULT, () => send({ [AUTH_HEADER]: TOKEN }, BFF));
+    expect(results.every((s) => s === 200)).toBe(true);
+    // Unauthenticated callers keep their cap all the same.
+    expect(times(3, () => send({}, BFF))).toEqual([200, 200, 429]);
+  });
+
+  it("keeps a forged forwarded header out of the token callers' buckets at the BFF's real address", async () => {
+    const send = await limiterWith({ apiRateLimitRpm: 1000, apiRateLimitAuthedRpm: 3 });
+    // Spelled as the token-holder key for the BFF's peer once was.
+    times(10, () => send({ "cf-connecting-ip": `token|${BFF}` }, OUTSIDER));
+    expect(times(4, () => send({ [AUTH_HEADER]: TOKEN }, BFF))).toEqual([200, 200, 200, 429]);
+  });
+
+  it("reports each class's 429s once a minute, without the token or a full address", async () => {
+    vi.useFakeTimers();
+    const send = await limiterWith({ apiRateLimitRpm: 1, apiRateLimitAuthedRpm: 2 });
+    expect(times(4, () => send({}, OUTSIDER))).toEqual([200, 429, 429, 429]);
+    expect(times(4, () => send({ [AUTH_HEADER]: TOKEN }, BFF))).toEqual([200, 200, 429, 429]);
+    // Nothing until the minute closes: one line per class per minute, however many 429s.
+    expect(logger.warnings()).toEqual([]);
+
+    vi.advanceTimersByTime(60_000);
+    const message = "API rate limit rejected requests in the last minute";
+    expect(logger.warnings()).toEqual([
+      {
+        level: "warn",
+        message,
+        meta: { bucket: "unauthenticated", rejected: 3, capPerMinute: 1, lastClient: "203.0.113.x" },
+      },
+      { level: "warn", message, meta: { bucket: "token", rejected: 2, capPerMinute: 2, lastClient: "10.8.0.x" } },
+    ]);
+    const logged = JSON.stringify(logger.lines);
+    expect(logged).not.toContain(TOKEN);
+    expect(logged).not.toContain(OUTSIDER);
+    expect(logged).not.toContain(BFF);
+
+    // A quiet minute adds nothing; the next minute's 429s get a line of their own.
+    vi.advanceTimersByTime(60_000);
+    expect(logger.warnings()).toHaveLength(2);
+    expect(times(2, () => send({}, OUTSIDER))).toEqual([200, 429]);
+    vi.advanceTimersByTime(60_000);
+    expect(logger.warnings()).toHaveLength(3);
+    expect(logger.warnings()[2].meta).toMatchObject({ bucket: "unauthenticated", rejected: 1 });
   });
 });
 

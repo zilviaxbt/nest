@@ -112,7 +112,13 @@ or the `::ffff:` mapped form) and never from a forwarded header such as
 `x-forwarded-for`, so it cannot be spoofed remotely — but
 **any reverse proxy on this host that forwards public traffic into :4000 hands
 its callers the exemption**, since that traffic arrives from 127.0.0.1 too.
-Leave it `false` in that setup and give the proxy the token instead.
+Leave it `false` in that setup — and do not hand that proxy the token instead.
+The token also exempts its holder from the per-IP `API_RATE_LIMIT_RPM` buckets
+(token callers are counted per socket peer against `API_RATE_LIMIT_AUTHED_RPM`
+instead, see [Rate limiting](#rate-limiting)), so a public proxy holding it would
+pass every visitor behind it through as one trusted caller sharing one ceiling.
+A proxy that must hold the token has to enforce per-visitor limits itself, with
+`API_RATE_LIMIT_AUTHED_RPM` as the only backstop here.
 
 Browsers cannot attach a server-side secret, so origins named in
 `API_CORS_ORIGINS` get 401s once the token is set; the backend warns about that
@@ -127,6 +133,15 @@ environment (`/etc/nest/backend.env`, the web app's env) and out of tracked file
 Set `API_RATE_LIMIT_RPM` (e.g. `120`) on the api role, **or** enforce limits at
 the reverse proxy. With multiple API workers the effective app-level cap is
 `API_RATE_LIMIT_RPM × apiWorkers`.
+
+Callers presenting `API_AUTH_TOKEN` skip those per-IP buckets: the web app
+forwards no visitor IP, so counting it there put every website visitor in one
+bucket (2026-10-06). They are capped by `API_RATE_LIMIT_AUTHED_RPM` instead,
+per socket peer, never per forwarded header (default `6000`; `0` = uncapped). It
+is a ceiling rather than an exemption because only the web app's `/api/*` routes
+limit each visitor by IP — its server-rendered pages call the backend with the
+token and no per-visitor limit. Every 429 is logged as one warning per minute per
+bucket class (`token` or `unauthenticated`) with the count rejected that minute.
 
 ## History backfill knob
 
