@@ -583,3 +583,75 @@ describe("GapReplayer.status()", () => {
     expect(h.replayer.status().backlog).toMatchObject({ pendingRanges: 0, pendingBlocks: 0 });
   });
 });
+
+describe("GapReplayer — a poison chunk in the middle of a range parks alone", () => {
+  it("carves the failing chunk out as its own parked row and drains the rest of the range", async () => {
+    // 2026-10-06: seven blocks the restored node cannot serve sat inside a
+    // 5M-block range; parking the row's remainder would have sidelined ~346k
+    // healthy blocks behind them. Only the chunk is parked now.
+    const h = harness({
+      gaps: [gap(1_000, 1_000 + 3 * CHUNK - 1)],
+      failAlways: new Set([1_000 + CHUNK]),
+    });
+    await h.run();
+
+    expect(h.attemptsByFrom.get(1_000 + CHUNK)).toBe(MAX_CHUNK_ATTEMPTS);
+    // The chunks around the poison one replayed.
+    expect(h.ranges).toEqual([
+      [1_000, 1_000 + CHUNK - 1],
+      [1_000 + 2 * CHUNK, 1_000 + 3 * CHUNK - 1],
+    ]);
+    // The row moved past the chunk twice: once for the healed chunk, once to
+    // skip the poison one; the poison chunk got its own row and was parked
+    // under its own key.
+    expect(h.store.advances).toEqual([
+      [1_000, 1_000 + 3 * CHUNK - 1, 1_000 + CHUNK],
+      [1_000 + CHUNK, 1_000 + 3 * CHUNK - 1, 1_000 + 2 * CHUNK],
+    ]);
+    expect(h.store.parks).toEqual([[1_000 + CHUNK, 1_000 + 2 * CHUNK - 1]]);
+    // The remainder drained to completion and left the book; only the chunk remains, parked.
+    expect(h.store.deletes).toEqual([[1_000 + 2 * CHUNK, 1_000 + 3 * CHUNK - 1]]);
+    expect(h.store.rows).toEqual([
+      { fromBlock: 1_000 + CHUNK, toBlock: 1_000 + 2 * CHUNK - 1, createdTs: 1_700_000_000, status: "parked" },
+    ]);
+  });
+
+  it("a poison tail chunk still parks the row itself, as before", async () => {
+    const h = harness({
+      gaps: [gap(1_000, 1_000 + 2 * CHUNK - 1), gap(5_000, 5_000 + CHUNK - 1)],
+      failAlways: new Set([1_000 + CHUNK]),
+    });
+    await h.run();
+
+    expect(h.ranges).toEqual([
+      [1_000, 1_000 + CHUNK - 1],
+      [5_000, 5_000 + CHUNK - 1],
+    ]);
+    expect(h.store.parks).toEqual([[1_000 + CHUNK, 1_000 + 2 * CHUNK - 1]]);
+    expect(h.store.rows).toEqual([
+      { fromBlock: 1_000 + CHUNK, toBlock: 1_000 + 2 * CHUNK - 1, createdTs: 1_700_000_000, status: "parked" },
+    ]);
+    expect(h.store.deletes).toEqual([[5_000, 5_000 + CHUNK - 1]]);
+  });
+
+  it("the attempt counter restarts for the chunk after a parked one", async () => {
+    // Fails the first chunk forever and the next chunk twice: the second must
+    // get its own full allowance, not inherit the parked chunk's exhausted one.
+    const h = harness({
+      gaps: [gap(1_000, 1_000 + 3 * CHUNK - 1)],
+      failAlways: new Set([1_000]),
+      failTimes: new Map([[1_000 + CHUNK, MAX_CHUNK_ATTEMPTS - 1]]),
+    });
+    await h.run();
+
+    expect(h.store.parks).toEqual([[1_000, 1_000 + CHUNK - 1]]);
+    expect(h.attemptsByFrom.get(1_000 + CHUNK)).toBe(MAX_CHUNK_ATTEMPTS);
+    expect(h.ranges).toEqual([
+      [1_000 + CHUNK, 1_000 + 2 * CHUNK - 1],
+      [1_000 + 2 * CHUNK, 1_000 + 3 * CHUNK - 1],
+    ]);
+    expect(h.store.rows).toEqual([
+      { fromBlock: 1_000, toBlock: 1_000 + CHUNK - 1, createdTs: 1_700_000_000, status: "parked" },
+    ]);
+  });
+});
