@@ -42,8 +42,10 @@ import {
  * block by block: blocks the node serves heal as usual, and a block it cannot
  * serve is read from the fallback RPC when one is configured, or else set
  * aside in explorer_blocked_blocks — still owed, visibly, in its own ledger —
- * so the range moves on. With nothing else owed and a fallback configured,
- * the blocked ledger drains through it.
+ * so the range moves on. Blocked blocks are retried on a backoff (through the
+ * fallback when configured, the node otherwise) whenever nothing else is
+ * owed, so a block set aside during a node outage is not a permanent hole and
+ * configuring a fallback later drains what the node could never serve.
  */
 
 /** Pause healing above this live lag; resume under RESUME_LAG_BLOCKS. */
@@ -66,12 +68,25 @@ const GATE_SLEEP_MS = 5_000;
  * a block the node has lost always does. Exported for the tests.
  */
 export const CHUNK_MAX_ATTEMPTS = 3;
-/** Blocked blocks retried through the fallback RPC per idle pass. */
+/** Blocked blocks retried per idle pass. */
 const BLOCKED_DRAIN_PER_PASS = 8;
+/** Candidates read per idle pass, before the backoff filter. */
+const BLOCKED_CANDIDATES = BLOCKED_DRAIN_PER_PASS * 4;
+/**
+ * A blocked block is retried `attempts` hours after its last failure, up to a
+ * day: a block set aside during an outage comes back within the hour, a block
+ * the node really lost costs one failed envelope a day. Exported for the tests.
+ */
+export const BLOCKED_RETRY_BASE_MS = 60 * 60_000;
+export const BLOCKED_RETRY_MAX_MS = 24 * 60 * 60_000;
 /** Stored failure reasons are capped; RPC errors can carry whole responses. */
 const REASON_MAX_CHARS = 500;
 
 type OwedRange = { fromBlock: number; toBlock: number };
+
+export function blockedRetryDelayMs(attempts: number): number {
+  return Math.min(BLOCKED_RETRY_MAX_MS, BLOCKED_RETRY_BASE_MS * Math.max(1, attempts));
+}
 
 export class ExplorerGapHealer implements ILifecycle {
   private readonly logger: ILogger;
@@ -83,7 +98,7 @@ export class ExplorerGapHealer implements ILifecycle {
   private lastLag: number | null = null;
   private range: { from: number; to: number } | null = null;
   private healedBlocksTotal = 0;
-  /** Blocks in explorer_blocked_blocks: read once at start, then kept in step. */
+  /** Blocks in explorer_blocked_blocks: read at start and after every change to the ledger. */
   private blockedBlocksTotal = 0;
   /** The chunk currently failing and how often; null while chunks succeed. */
   private failing: { from: number; to: number; attempts: number } | null = null;
@@ -98,7 +113,7 @@ export class ExplorerGapHealer implements ILifecycle {
     private readonly indexer: CoreIndexer,
     private readonly client: IChainClient,
     logger: ILogger,
-    /** Read-only source for blocks the node cannot serve; unset = set them aside. */
+    /** Read-only source for blocks the node cannot serve; unset = set them aside and retry via the node. */
     private readonly fallback?: IChainClient,
   ) {
     this.logger = logger.child("explorer-gap-heal");
@@ -116,13 +131,7 @@ export class ExplorerGapHealer implements ILifecycle {
     if (this.running) return;
     this.running = true;
     this.stopped = false;
-    try {
-      this.blockedBlocksTotal = (await this.repos.gaps.blockedSummary()).blocks;
-    } catch (err) {
-      this.logger.debug("Could not read the blocked-block ledger; counting from zero", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    await this.refreshBlockedCount();
     void this.loop();
   }
 
@@ -131,7 +140,7 @@ export class ExplorerGapHealer implements ILifecycle {
     this.stopped = true;
   }
 
-  /** Sticky lag gate: the live tail always wins. */
+  /** Sticky lag gate: the live tail always wins. Fails closed when head is unreadable. */
   private async permitted(): Promise<boolean> {
     try {
       const last = await this.repos.meta.getNumber(META_EXPLORER_LAST_BLOCK);
@@ -162,20 +171,24 @@ export class ExplorerGapHealer implements ILifecycle {
     try {
       return await this.pass();
     } finally {
-      await this.record.offer(
-        {
-          active: this.active,
-          lastLag: this.lastLag,
-          range: this.range,
-          healedBlocksTotal: this.healedBlocksTotal,
-          blockedBlocks: this.blockedBlocksTotal,
-        },
-        Date.now(),
-        // Unchanged state is re-stamped only while a range is owed: with
-        // nothing owed the reader judges the ledger clear and ignores age.
-        { keepalive: this.range !== null },
-      );
+      await this.offerRecord();
     }
+  }
+
+  private async offerRecord(): Promise<void> {
+    await this.record.offer(
+      {
+        active: this.active,
+        lastLag: this.lastLag,
+        range: this.range,
+        healedBlocksTotal: this.healedBlocksTotal,
+        blockedBlocks: this.blockedBlocksTotal,
+      },
+      Date.now(),
+      // Unchanged state is re-stamped only while a range is owed: with
+      // nothing owed the reader judges the ledger clear and ignores age.
+      { keepalive: this.range !== null },
+    );
   }
 
   private async pass(): Promise<number> {
@@ -244,8 +257,12 @@ export class ExplorerGapHealer implements ILifecycle {
    * Heal a chunk that keeps failing one block at a time, then move the range
    * past it. Blocks the node serves heal as usual; a block it cannot serve goes
    * through the fallback RPC when one is configured and otherwise into
-   * explorer_blocked_blocks. Stopping mid-way leaves the range where it was —
-   * healed blocks are idempotent upserts, so the next start re-walks them.
+   * explorer_blocked_blocks. The gate is re-checked before every block: if the
+   * live tail falls behind, head becomes unreadable (a node outage would
+   * otherwise set every remaining block aside) or stop() is called, the walk
+   * ends without advancing — healed blocks are idempotent upserts and blocks
+   * already set aside are retried from the ledger, so the next pass re-walks
+   * the chunk and nothing is lost.
    */
   private async isolate(
     gap: OwedRange,
@@ -258,17 +275,29 @@ export class ExplorerGapHealer implements ILifecycle {
     let healed = 0;
     let viaFallback = 0;
     for (let n = from; n <= to; n++) {
-      if (this.stopped) return;
-      const outcome = await this.healBlock(n);
-      if (outcome === "blocked") {
-        blocked.push(n);
-        continue;
+      if (this.stopped || !(await this.permitted())) {
+        this.logger.info("Block-by-block healing interrupted; the chunk stays owed", {
+          from,
+          to,
+          at: n,
+          stopped: this.stopped,
+        });
+        await this.refreshBlockedCount();
+        return;
       }
-      healed += 1;
-      if (outcome === "fallback") viaFallback += 1;
+      const outcome = await this.healBlock(n);
+      if (outcome === "blocked") blocked.push(n);
+      else {
+        healed += 1;
+        if (outcome === "fallback") viaFallback += 1;
+      }
+      // A long walk (lost blocks cost a full retry envelope each) must not read
+      // as a silent healer on the dashboard; the record gates its own writes.
+      await this.offerRecord();
     }
     await this.advancePast(gap, next, to);
     this.healedBlocksTotal += healed;
+    await this.refreshBlockedCount();
     if (blocked.length > 0) {
       this.logger.error("Blocks the node cannot serve were set aside in explorer_blocked_blocks", {
         blocks: blocked.length,
@@ -306,49 +335,60 @@ export class ExplorerGapHealer implements ILifecycle {
       }
     }
     await this.repos.gaps.recordBlocked(n, reason.slice(0, REASON_MAX_CHARS), Date.now());
-    // A re-isolated block (restart mid-chunk) is counted twice until the next
-    // start re-reads the ledger; the record is a progress figure, not a ledger.
+    // Progress figure until the ledger is re-read at the end of the walk.
     this.blockedBlocksTotal += 1;
     return "blocked";
   }
 
   /**
-   * With nothing owed and a fallback RPC configured, retry the blocked ledger a
-   * few blocks at a time through it, least recently tried first. Configuring
-   * the fallback later therefore drains what the node could never serve;
-   * without one the ledger waits, visible on the dashboard.
+   * With nothing owed, retry blocked blocks whose backoff has passed — through
+   * the fallback RPC when one is configured, otherwise through the node — up
+   * to BLOCKED_DRAIN_PER_PASS per pass, least recently tried first. A healed
+   * block leaves the ledger; a failed one is re-stamped, which pushes its next
+   * try further out.
    */
   private async drainBlocked(): Promise<number> {
-    if (!this.fallback) return IDLE_SLEEP_MS;
-    const blocked = await this.repos.gaps.listBlocked(BLOCKED_DRAIN_PER_PASS);
-    if (blocked.length === 0) return IDLE_SLEEP_MS;
-    if (!(await this.permitted())) return GATE_SLEEP_MS;
+    const now = Date.now();
+    const candidates = await this.repos.gaps.listBlocked(BLOCKED_CANDIDATES);
+    const due = candidates
+      .filter((b) => now - b.lastFailedTs >= blockedRetryDelayMs(b.attempts))
+      .slice(0, BLOCKED_DRAIN_PER_PASS);
+    if (due.length === 0) return IDLE_SLEEP_MS;
+    const via = this.fallback;
+    const source = via ? "fallback" : "node";
     let healed = 0;
-    for (const b of blocked) {
-      if (this.stopped) break;
+    for (const b of due) {
+      if (this.stopped || !(await this.permitted())) break;
       let reason: string;
       try {
-        if (await this.indexer.healRange(b.blockNumber, b.blockNumber, this.fallback)) {
+        if (await this.indexer.healRange(b.blockNumber, b.blockNumber, via)) {
           await this.repos.gaps.removeBlocked(b.blockNumber);
-          this.blockedBlocksTotal = Math.max(0, this.blockedBlocksTotal - 1);
           this.healedBlocksTotal += 1;
           healed += 1;
           continue;
         }
-        reason = "fallback: window could not be prepared";
+        reason = `${source}: window could not be prepared`;
       } catch (err) {
-        reason = `fallback: ${describe(err)}`;
+        reason = `${source}: ${describe(err)}`;
       }
       await this.repos.gaps.recordBlocked(b.blockNumber, reason.slice(0, REASON_MAX_CHARS), Date.now());
     }
+    await this.refreshBlockedCount();
     if (healed > 0) {
-      this.logger.info("Blocked blocks healed through the fallback RPC", {
-        healed,
-        remaining: this.blockedBlocksTotal,
+      this.logger.info("Blocked blocks healed", { healed, via: source, remaining: this.blockedBlocksTotal });
+    }
+    // A source that fails too gets the idle cadence, never a hot loop.
+    return healed > 0 ? CHUNK_SLEEP_MS : IDLE_SLEEP_MS;
+  }
+
+  private async refreshBlockedCount(): Promise<void> {
+    try {
+      this.blockedBlocksTotal = (await this.repos.gaps.blockedSummary()).blocks;
+    } catch (err) {
+      this.logger.debug("Could not read the blocked-block ledger; keeping the running count", {
+        error: describe(err),
       });
     }
-    // A fallback that fails too gets the idle cadence, never a hot loop.
-    return healed > 0 ? CHUNK_SLEEP_MS : IDLE_SLEEP_MS;
   }
 
   private async loop(): Promise<void> {

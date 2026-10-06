@@ -857,3 +857,107 @@ describe("RelationshipAggregator", () => {
     expect(outbound.find((r) => r.dst === TOKEN)!.txCount).toBe(1);
   });
 });
+
+describe("CoreIndexer.healRange (explorer gap healer path)", () => {
+  const healConfig = (liveReceipts: boolean) => ({
+    chainId: 4663,
+    confirmations: 2,
+    pollIntervalMs: 1000,
+    maxBlocksPerTick: 4,
+    backfillBlocks: 10,
+    historyBackfillBlocks: 0,
+    receiptConcurrency: 2,
+    blockConcurrency: 2,
+    maxLagBlocks: 0,
+    resolveBytecode: false,
+    liveReceipts,
+  });
+
+  /** The block's logs as a range-getLogs result. */
+  function logsOf(block: RpcBlock, receipts: Record<string, RpcReceipt>): Log[] {
+    return Object.values(receipts).flatMap((r) =>
+      r.logs.map(
+        (l) =>
+          ({
+            address: l.address,
+            topics: l.topics,
+            data: l.data,
+            index: l.index,
+            transactionHash: r.hash,
+            blockNumber: block.number,
+          }) as unknown as Log,
+      ),
+    );
+  }
+
+  it("returns false and commits nothing when a block inside the window fetches as null", async () => {
+    // prepareWindow keeps the longest contiguous run ending at `to`; a hole at
+    // 101 would otherwise commit [102, 103], report success, and let the healer
+    // advance past 100–101 unhealed and unrecorded (review, 2026-10-06).
+    const env = makeEnv();
+    const { block, receipts } = buildBlock();
+    const at = (n: number): RpcBlock => ({ ...block, number: n, hash: `0xb${n}`, parentHash: `0xb${n - 1}` });
+    const client = {
+      ...fakeClient({ head: 200, blocks: { 100: at(100), 102: at(102), 103: at(103) } }),
+      getLogs: async () => logsOf(block, receipts),
+    };
+    const indexer = new CoreIndexer(client, env.explorer, env.repos.tokens, healConfig(false), env.logger);
+    (indexer as unknown as WindowSeam).running = true;
+
+    expect(await indexer.healRange(100, 103)).toBe(false);
+    expect(await env.explorer.transactions.count()).toBe(0);
+    expect(await env.explorer.blocks.count()).toBe(0);
+  });
+
+  it("reads the whole window through `via` when given, never touching the node client", async () => {
+    // The gap healer's fallback RPC: a block the node cannot serve (hash-keyed
+    // records missing, 2026-10-06) is healed from a second endpoint.
+    const env = makeEnv();
+    const { block, receipts } = buildBlock();
+    const nodeCalls = { blocks: 0, logs: 0, receipts: 0 };
+    const node = {
+      ...fakeClient({ head: 200, blocks: { 100: block } }),
+      getBlockWithTransactions: async () => {
+        nodeCalls.blocks++;
+        return block;
+      },
+      getLogs: async () => {
+        nodeCalls.logs++;
+        throw new Error("block body not found");
+      },
+      getBlockReceipts: async () => {
+        nodeCalls.receipts++;
+        throw new Error("receipts length mismatch: 2 vs 0");
+      },
+      getTransactionReceipt: async () => null,
+    };
+    const viaCalls = { blocks: 0, logs: 0, receipts: 0 };
+    const via = {
+      ...fakeClient({ head: 200, blocks: { 100: block } }),
+      getBlockWithTransactions: async () => {
+        viaCalls.blocks++;
+        return block;
+      },
+      getLogs: async () => {
+        viaCalls.logs++;
+        return logsOf(block, receipts);
+      },
+      getBlockReceipts: async () => {
+        viaCalls.receipts++;
+        return Object.values(receipts);
+      },
+    };
+    const indexer = new CoreIndexer(node, env.explorer, env.repos.tokens, healConfig(true), env.logger);
+    (indexer as unknown as WindowSeam).running = true;
+
+    // Through the node the block cannot be healed at all...
+    await expect(indexer.healRange(100, 100)).rejects.toThrow("block body not found");
+    expect(await env.explorer.transactions.count()).toBe(0);
+    // ...through `via` it heals, with receipt fields from the fallback's receipts.
+    expect(await indexer.healRange(100, 100, via)).toBe(true);
+    expect(viaCalls).toEqual({ blocks: 1, logs: 0, receipts: 1 });
+    expect(nodeCalls.blocks).toBe(1); // only the earlier node attempt
+    expect(await env.explorer.transactions.count()).toBe(2);
+    expect((await env.explorer.transactions.get("0xtx1"))?.status).toBe(1);
+  });
+});

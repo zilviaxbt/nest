@@ -891,3 +891,20 @@ describe("EXPLORER retention knobs (loadConfig)", () => {
     expect(config.explorer.pruneIntervalMs).toBe(60000);
   });
 });
+
+describe("EXPLORER_HEAL_FALLBACK_RPC_URL (loadConfig)", () => {
+  it("is unset by default — blocks the node cannot serve wait in explorer_blocked_blocks", () => {
+    setEnv();
+    expect(loadConfig().config.explorer.healFallbackRpcUrl).toBeUndefined();
+  });
+
+  it("parses the URL and warns when it is not an http(s)/ws(s) URL", () => {
+    setEnv({ EXPLORER_HEAL_FALLBACK_RPC_URL: "https://rpc.mainnet.chain.robinhood.com" });
+    expect(loadConfig().config.explorer.healFallbackRpcUrl).toBe("https://rpc.mainnet.chain.robinhood.com");
+
+    setEnv({ EXPLORER_HEAL_FALLBACK_RPC_URL: "rpc.example.test" });
+    const { config, warnings } = loadConfig();
+    expect(config.explorer.healFallbackRpcUrl).toBe("rpc.example.test");
+    expect(warnings.some((w) => w.startsWith("EXPLORER_HEAL_FALLBACK_RPC_URL is not an http(s) or ws(s) URL"))).toBe(true);
+  });
+});

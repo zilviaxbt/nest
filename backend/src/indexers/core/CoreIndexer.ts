@@ -934,20 +934,17 @@ export class CoreIndexer implements ILifecycle {
    * this call only refreshed its rows.
    */
   /**
-   * Re-ingest a skipped range as history (ExplorerGapHealer's primitive).
-   * Uses the same window pair the history backfill walks with, so it gets the
-   * cheap range-getLogs path — and NEVER advances the live watermark: this is
-   * repair behind the tail, not the tail itself. Returns false when the window
-   * could not be prepared, leaving the range owed for the next attempt.
-   */
-  /**
    * Heal `[from, to]` from the chain client, or from `via` when given: the gap
    * healer passes its fallback RPC for blocks the node cannot serve. Writes
-   * are the same upserts either way.
+   * are the same upserts either way. Returns false, committing nothing, when
+   * the window could not be prepared IN FULL: prepareWindow keeps the longest
+   * contiguous run ending at `to`, so a block that fetches as null mid-window
+   * would otherwise commit `[X+1, to]`, report success, and let the healer
+   * advance past blocks it never healed or recorded (review, 2026-10-06).
    */
   public async healRange(from: number, to: number, via?: IChainClient): Promise<boolean> {
     const prepared = await this.prepareWindow(from, to, { advanceLiveWatermark: false, client: via });
-    if (!prepared) return false;
+    if (!prepared || prepared.from !== from) return false;
     const result = await this.commitWindow(prepared);
     // Feed the relationship aggregator exactly the blocks this pass inserted,
     // as contiguous runs — the same contract the history walk honors, so the
