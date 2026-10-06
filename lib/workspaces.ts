@@ -114,7 +114,7 @@ export const WORKSPACE_WIDGET_IDS = [
   "live-feed",
   "hottest-pairs",
   "liquidity",
-  "guild",
+  "guild", // the Social widget; a storage key that outlived Guilds (removed 2026-10-06)
   "chat",
   "live-dex-tokens",
 ] as const;

@@ -7,7 +7,7 @@ import type { NextRequest } from "next/server";
 
 import { apiError } from "@/lib/api-error";
 
-/** Ample for the social/guild payloads (addresses, uuids, short strings). */
+/** Ample for the social payloads (addresses, uuids, short strings). */
 export const DEFAULT_MAX_BODY_BYTES = 4 * 1024;
 
 export type JsonBodyResult<T> = { ok: true; data: T } | { ok: false; response: Response };

@@ -174,7 +174,7 @@ export function formatUsdPriceShort(value: string | number | null | undefined): 
  * Whole dollars with grouped thousands, no compaction. For thresholds and tier
  * ladders, where "$25,000" is the number people recognise.
  *
- * Reproduces: GuildWidget:16.
+ * Reproduces: GuildWidget:16 (the component was removed with Guilds, 2026-10-06).
  */
 export function formatUsdWhole(value: string | number | null | undefined): string {
   const n = toFiniteNumber(value);

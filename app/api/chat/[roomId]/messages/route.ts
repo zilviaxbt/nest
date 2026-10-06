@@ -18,14 +18,11 @@ import {
 } from "@/lib/chat/spam-guard";
 import { canReadDmRoom } from "@/lib/chat/dm-auth";
 import { dmSendUsesRequestBucket } from "@/lib/chat/dm-request-store";
-import { canReadGuildRoomAsMember } from "@/lib/chat/guild-auth";
 import { getNicknamesByAddresses } from "@/lib/chat/nickname-store";
 import { appendChatMessage, listChatMessages } from "@/lib/chat/store";
 import { getClientIp } from "@/lib/http/client-ip";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { readJsonBody } from "@/lib/http/read-json-body";
-import { parseGuildIdFromRoom } from "@/lib/guild/chat";
-import { canModerateChat } from "@/lib/moderation/auth";
 import {
   classifyUserAgent,
   normalizeTrafficPath,
@@ -79,18 +76,11 @@ export async function GET(request: NextRequest, context: RouteContext) {
     // Private rooms are authorized by the session header, never by a claimed
     // address and never by a token in the query string. Any `?address=` is used
     // only to scope the read, and is ignored for authorization.
-    const isPrivateRoom = isDmRoom(roomId) || parseGuildIdFromRoom(roomId) !== null;
+    const isPrivateRoom = isDmRoom(roomId);
     const viewerAddress = isPrivateRoom ? await resolveWalletSession(request) : null;
 
     if (isDmRoom(roomId)) {
       if (!viewerAddress || !canReadDmRoom(viewerAddress, roomId)) {
-        return Response.json({ error: "Not authorized" }, { status: 403 });
-      }
-    } else if (parseGuildIdFromRoom(roomId)) {
-      const allowed =
-        viewerAddress !== null &&
-        (canReadGuildRoomAsMember(viewerAddress, roomId) || canModerateChat(viewerAddress));
-      if (!allowed) {
         return Response.json({ error: "Not authorized" }, { status: 403 });
       }
     }

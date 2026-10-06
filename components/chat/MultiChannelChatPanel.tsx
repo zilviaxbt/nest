@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { MessageCircle, Users } from "lucide-react";
+import { MessageCircle } from "lucide-react";
 
 import { TokenChatPanel } from "@/components/chat/TokenChatPanel";
 import { ProfileAvatarThumb } from "@/components/social/ProfileIdentity";
@@ -11,8 +11,6 @@ import { ANNOUNCEMENTS_CHAT_ROOM_ID, GENERAL_CHAT_ROOM_ID } from "@/lib/chat/con
 import { useChat } from "@/lib/chat/context";
 import { mergeDmPeers, type DmRequestSummary } from "@/lib/chat/dm-requests";
 import { useDmThreads } from "@/lib/chat/hooks/useDmThreads";
-import { readChatSession } from "@/lib/chat/session-client";
-import { useGuild } from "@/lib/guild/hooks/useGuild";
 import { useProfiles } from "@/lib/profile/use-profiles";
 import { dmRoomId } from "@/lib/social/dm";
 import { useSocial } from "@/lib/social/context";
@@ -21,7 +19,7 @@ import { shortenAddress } from "@/lib/explorer/format";
 import { useWallet } from "@/lib/wallet/context";
 import { tryNormalizeAddress } from "@/lib/wallet/address";
 
-export type ChatChannel = "general" | "announcements" | "guild" | "pair" | "dm";
+export type ChatChannel = "general" | "announcements" | "pair" | "dm";
 
 function pairIdFromPath(pathname: string | null): string | null {
   if (!pathname) return null;
@@ -54,30 +52,6 @@ function ChannelButton({
     >
       {children}
     </button>
-  );
-}
-
-function GuildJoinPrompt({ embedded }: { embedded?: boolean }) {
-  return (
-    <div
-      className={`flex flex-col items-center justify-center gap-3 px-4 text-center ${
-        embedded ? "min-h-[220px] py-8" : "h-96 py-12"
-      }`}
-    >
-      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-primary/10 text-primary">
-        <Users className="h-5 w-5" />
-      </div>
-      <div className="space-y-1">
-        <p className="text-sm font-semibold text-foreground">Join a guild</p>
-        <p className="max-w-xs text-[11px] text-muted-foreground">
-          Guild chat unlocks once you create or join a guild. Head to the{" "}
-          <Link href="/social" className="font-semibold text-primary hover:underline">
-            Social page
-          </Link>{" "}
-          to get started.
-        </p>
-      </div>
-    </div>
   );
 }
 
@@ -190,7 +164,6 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   const pathname = usePathname();
   const { address, isConnected } = useWallet();
   const { pairRoom } = useChat();
-  const { status: guildStatus } = useGuild(address);
   const {
     status: friendsStatus,
     needsAuthorization: friendsNeedAuthorization,
@@ -198,10 +171,6 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   } = useFriends(address);
   const [authorizing, setAuthorizing] = useState(false);
   const [authorizeError, setAuthorizeError] = useState<string | null>(null);
-  // Guild reads need a proven session too, and unlike DMs there is no
-  // needsAuthorization flag to lean on — GET /api/guild is still address-keyed, so
-  // membership resolves fine while the message read does not.
-  const [hasChatSession, setHasChatSession] = useState(true);
   const { selectedDmPeer, setSelectedDmPeer, requestedChatChannel, clearChatChannelRequest } =
     useSocial();
   const [channel, setChannel] = useState<ChatChannel>("general");
@@ -219,7 +188,6 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
   const [dmRequestError, setDmRequestError] = useState<string | null>(null);
 
   const urlPairId = useMemo(() => pairIdFromPath(pathname), [pathname]);
-  const guildRoom = guildStatus?.guild ?? null;
   const friends = friendsStatus?.friends ?? [];
   // The DM list is friends plus accepted / viewer-initiated threads.
   const dmPeers = mergeDmPeers(
@@ -283,17 +251,8 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
     })();
   };
 
-  const guildTabLabel = guildRoom ? guildRoom.guild.name : "Guild";
-  const showGuildPlaceholder = channel === "guild" && !guildRoom;
-
-  useEffect(() => {
-    setHasChatSession(address ? Boolean(readChatSession(address)) : true);
-  }, [address, channel]);
-
   /** Channels whose reads the server authorizes from a session rather than a param. */
-  const needsAuthorization =
-    (channel === "dm" && friendsNeedAuthorization) ||
-    (channel === "guild" && Boolean(guildRoom) && !hasChatSession);
+  const needsAuthorization = channel === "dm" && friendsNeedAuthorization;
   const dmRoom =
     channel === "dm" && address && selectedDmPeer
       ? dmRoomId(address, selectedDmPeer)
@@ -305,32 +264,26 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
       ? activePairRoom.id
       : channel === "announcements"
         ? ANNOUNCEMENTS_CHAT_ROOM_ID
-        : channel === "guild" && guildRoom
-          ? guildRoom.chatRoomId
-          : channel === "dm" && dmRoom
-            ? dmRoom
-            : GENERAL_CHAT_ROOM_ID;
+        : channel === "dm" && dmRoom
+          ? dmRoom
+          : GENERAL_CHAT_ROOM_ID;
 
   const emptyHint =
     channel === "pair"
       ? "Be the first to discuss this pair."
       : channel === "announcements"
         ? "Official updates from the Nest team will appear here."
-        : channel === "guild" && guildRoom
-          ? `Chat with ${guildRoom.guild.name} members.`
-          : channel === "dm" && selectedDmPeer
-            ? `Private chat with ${dmPeerProfile?.displayName ?? shortenAddress(selectedDmPeer, 6)}.`
-            : "Say hi to the Nest community.";
+        : channel === "dm" && selectedDmPeer
+          ? `Private chat with ${dmPeerProfile?.displayName ?? shortenAddress(selectedDmPeer, 6)}.`
+          : "Say hi to the Nest community.";
 
   const canPost = channel !== "announcements";
   const readOnlyHint =
     channel === "announcements"
       ? "Only the Nest team can post announcements."
-      : channel === "guild"
-        ? "Only guild members can post here."
-        : channel === "dm"
-          ? "This wallet only accepts messages from friends."
-          : "You cannot post in this channel.";
+      : channel === "dm"
+        ? "This wallet only accepts messages from friends."
+        : "You cannot post in this channel.";
 
   const dmTabLabel = selectedDmPeer
     ? (dmPeerProfile?.displayName ?? shortenAddress(selectedDmPeer, 4))
@@ -346,13 +299,6 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
         </ChannelButton>
         <ChannelButton active={channel === "announcements"} onClick={() => setChannel("announcements")}>
           Announcements
-        </ChannelButton>
-        <ChannelButton
-          active={channel === "guild"}
-          onClick={() => setChannel("guild")}
-          title={guildRoom ? guildRoom.guild.name : "Join a guild to chat"}
-        >
-          {guildTabLabel}
         </ChannelButton>
         <ChannelButton
           active={channel === "dm"}
@@ -372,25 +318,19 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
         <div className={`flex items-center justify-center px-4 text-center text-[11px] text-muted-foreground ${embedded ? "min-h-[220px]" : "h-96"}`}>
           Connect your wallet to send private messages.
         </div>
-      ) : showGuildPlaceholder ? (
-        <GuildJoinPrompt embedded={embedded} />
       ) : needsAuthorization ? (
-        // Both the friend list and guild message history are now read against a
-        // proven session, so without this the panel would just render empty with a
-        // small "Not authorized" line and no way to recover except sending a message.
+        // The friend list is read against a proven session, so without this the
+        // panel would just render empty with a small "Not authorized" line and no
+        // way to recover except sending a message.
         <div
           className={`flex flex-col items-center justify-center gap-3 px-5 text-center ${
             embedded ? "min-h-[220px] flex-1" : "h-96"
           }`}
         >
           <MessageCircle className="h-8 w-8 text-primary/30" />
-          <p className="text-xs font-semibold text-foreground">
-            {channel === "guild" ? "Authorize guild chat" : "Authorize private messages"}
-          </p>
+          <p className="text-xs font-semibold text-foreground">Authorize private messages</p>
           <p className="max-w-xs text-[11px] text-muted-foreground">
-            {channel === "guild"
-              ? "Guild messages are only readable by members. Authorize once with an off-chain signature — not a transaction — to unlock them for 24h."
-              : "Your friends list is private to your wallet. Authorize once with an off-chain signature — not a transaction — to unlock DMs for 24h."}
+            Your friends list is private to your wallet. Authorize once with an off-chain signature — not a transaction — to unlock DMs for 24h.
           </p>
           {authorizeError && (
             <p className="max-w-xs text-[11px] text-destructive">{authorizeError}</p>
@@ -402,7 +342,6 @@ export function MultiChannelChatPanel({ embedded = false }: { embedded?: boolean
               setAuthorizing(true);
               setAuthorizeError(null);
               void authorizeFriends()
-                .then(() => setHasChatSession(true))
                 .catch((e: unknown) =>
                   setAuthorizeError(e instanceof Error ? e.message : "Failed to authorize"),
                 )

@@ -2,8 +2,9 @@
  * Proven wallet identity for API routes.
  *
  * The session is minted by /api/chat/nonce + /api/chat/session and implemented in
- * lib/chat/auth.ts, but it is not chat-specific: guild, friends and moderation all
- * authenticate with it, so call sites use these neutrally named wrappers.
+ * lib/chat/auth.ts, but it is not chat-specific: friends, profiles, alerts and
+ * moderation all authenticate with it, so call sites use these neutrally named
+ * wrappers.
  *
  * The token is a 24h bearer credential, so it travels in a header — never in a
  * query string, which would leak it into access logs, history and Referer.

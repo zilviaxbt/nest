@@ -11,8 +11,6 @@ import {
 import { canPostToAnnouncements } from "./dev-wallet";
 import { canPostToDmRoom } from "./dm-auth";
 import { applyDmSend } from "./dm-request-store";
-import { canPostToGuildRoom } from "./guild-auth";
-import { parseGuildIdFromRoom } from "@/lib/guild/chat";
 import { assertCanSpeakInChat, nestDataDir, nestDataFile } from "@/lib/moderation/store";
 import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 import { isDmRoom, normalizeDmRoomId } from "@/lib/social/dm";
@@ -30,15 +28,18 @@ function dataFile(): string {
   return nestDataFile("chat-messages.json");
 }
 
+/**
+ * Every room id the chat routes accept. Guild rooms (`guild:<uuid>`) were
+ * removed with Guilds (owner ruling 2026-10-06) and now fall through to
+ * "Invalid room id": their old history stays stored but cannot be read or
+ * written. Keep it that way. They were members-only, so a future pass-through
+ * for unknown prefixes would publish them.
+ */
 function normalizeRoomId(roomId: string): string {
   const trimmed = roomId.trim();
   const slug = trimmed.toLowerCase();
   if (CHAT_SLUG_ROOM_IDS.has(slug)) {
     return slug;
-  }
-  const guildId = parseGuildIdFromRoom(trimmed);
-  if (guildId) {
-    return `guild:${guildId}`;
   }
   if (isDmRoom(trimmed)) {
     return normalizeDmRoomId(trimmed);
@@ -179,10 +180,6 @@ export async function appendChatMessage(
   assertCanSpeakInChat(normalizedAddress);
 
   if (normalizedRoom === ANNOUNCEMENTS_CHAT_ROOM_ID && !canPostToAnnouncements(normalizedAddress)) {
-    throw new Error("Not authorized to post in this channel");
-  }
-
-  if (parseGuildIdFromRoom(normalizedRoom) && !canPostToGuildRoom(normalizedAddress, normalizedRoom)) {
     throw new Error("Not authorized to post in this channel");
   }
 

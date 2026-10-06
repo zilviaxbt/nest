@@ -20,10 +20,11 @@ coverage/
 infra/robinhood-nitro/.env
 infra/robinhood-nitro/data/
 
-# Runtime user-generated content written by lib/chat, lib/guild, lib/social and
-# lib/moderation stores: live chat logs, nicknames, guild membership, the friend
-# graph, and the mute/ban list. Anchored to the repo root so it cannot shadow a
-# future source directory named `data` deeper in the tree.
+# Runtime user-generated content written by lib/chat, lib/social and
+# lib/moderation stores: live chat logs, nicknames, the friend graph, and the
+# mute/ban list (plus guilds.json, left in place when Guilds were removed on
+# 2026-10-06). Anchored to the repo root so it cannot shadow a future source
+# directory named `data` deeper in the tree.
 /data/
 
 # Debug/scratch API captures (root and backend/)
