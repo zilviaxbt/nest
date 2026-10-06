@@ -543,7 +543,8 @@ class PgPairRepository {
       this.byTokenJoined++;
       return inflight;
     }
-    const fetch = (async () => {
+    const slot: { fetch?: Promise<Pair[]> } = {};
+    slot.fetch = (async () => {
       try {
         const { rows } = await this.exec.query<PairRow>(
           `SELECT * FROM pairs WHERE token0=$1 OR token1=$1 ORDER BY last_ts DESC LIMIT 128`,
@@ -553,11 +554,13 @@ class PgPairRepository {
         this.byTokenCache.set(t, pairs);
         return pairs;
       } finally {
-        this.byTokenInflight.delete(t);
+        // Only clear OUR slot: if a synchronous throw ever ran this finally
+        // before the slot was set, a later fetch's slot must not be removed.
+        if (this.byTokenInflight.get(t) === slot.fetch) this.byTokenInflight.delete(t);
       }
     })();
-    this.byTokenInflight.set(t, fetch);
-    return fetch;
+    this.byTokenInflight.set(t, slot.fetch);
+    return slot.fetch;
   }
   async listByQuote(token: string, limit = LIST_BY_QUOTE_LIMIT): Promise<Pair[]> {
     const { rows } = await this.exec.query<PairRow>(

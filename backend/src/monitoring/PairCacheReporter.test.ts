@@ -11,14 +11,15 @@ describe("PairCacheReporter", () => {
       listByTokenCacheStats: (reset?: boolean) => {
         calls++;
         expect(reset).toBe(true);
-        return { hits: 30, misses: 10, expired: 4, evictions: 2, size: 1234 };
+        return { hits: 30, misses: 10, expired: 4, evictions: 2, size: 1234, joined: 6 };
       },
     };
     const info = vi.spyOn(env.logger, "child").mockReturnValue(env.logger);
     const logged = vi.spyOn(env.logger, "info");
     const reporter = new PairCacheReporter(pairs, env.logger);
     expect(reporter.report()).toEqual({
-      hits: 30, misses: 10, expired: 4, evictions: 2, size: 1234, lookups: 40, hitRate: 0.75,
+      hits: 30, misses: 10, expired: 4, evictions: 2, size: 1234, joined: 6, lookups: 40,
+      queries: 4, hitRate: 0.75, served: 0.9,
     });
     expect(calls).toBe(1);
     expect(logged).toHaveBeenCalledWith("pairs-by-token cache", expect.objectContaining({ hitRate: 0.75 }));
