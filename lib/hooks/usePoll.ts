@@ -12,9 +12,11 @@ type UsePollOptions = {
  * A run still pending after this long is presumed wedged (a promise that will
  * never settle) and stops gating the poll. Four times the BFF's 15s upstream
  * timeout, so an honestly slow request never trips it; it exists only so one
- * lost promise can't silence a poller for the life of the page.
+ * lost promise can't silence a poller for the life of the page. Exported for
+ * callers that single-flight their own reads beside usePoll (the pair page's
+ * candles), so both stop waiting on a stuck read after the same time.
  */
-const WEDGED_RUN_MS = 60_000;
+export const POLL_WEDGED_RUN_MS = 60_000;
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return typeof (value as PromiseLike<unknown> | null | undefined)?.then === "function";
@@ -68,7 +70,7 @@ export function usePoll(
       if (cancelled || document.visibilityState === "hidden") return;
       const pending = inFlightRef.current;
       if (pending) {
-        if (Date.now() - pending.startedAt < WEDGED_RUN_MS) return; // still out: skip this tick
+        if (Date.now() - pending.startedAt < POLL_WEDGED_RUN_MS) return; // still out: skip this tick
         inFlightRef.current = null;
       }
       const result = cbRef.current();

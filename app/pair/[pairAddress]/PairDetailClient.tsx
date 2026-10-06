@@ -39,7 +39,7 @@ import {
   dedupeTrades,
 } from "@/lib/trade-display";
 import { nestWalletHref } from "@/lib/nest-url";
-import { usePoll } from "@/lib/hooks/usePoll";
+import { POLL_WEDGED_RUN_MS, usePoll } from "@/lib/hooks/usePoll";
 import { useFavorites } from "@/lib/hooks/useFavorites";
 import { ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
 import {
@@ -443,7 +443,7 @@ export function PairDetailClient({
       candles.length > 0 ? candles[candles.length - 1]!.time : null;
   }, [candles]);
 
-  const fetchCandles = useCallback(async () => {
+  const readCandles = useCallback(async () => {
     const gen = fetchGen.current;
     try {
       const firstLoad = candlesFirstLoad.current;
@@ -490,6 +490,34 @@ export function PairDetailClient({
       }
     }
   }, [pool.pool_name, candleInterval]);
+
+  // One candles read per generation. The reveal effect below calls
+  // fetchCandles directly, outside usePoll's in-flight record, so a tile
+  // scrolling in and out (or a reveal landing beside a poll tick) used to
+  // stack another uncached live=1 read; now it joins the read already out. A
+  // pool/interval switch bumps fetchGen, so it still starts a fresh read at
+  // once, and a read older than usePoll's wedge ceiling isn't joined, so one
+  // that never settles can't freeze the chart.
+  const candlesInFlight = useRef<{ gen: number; p: Promise<void>; startedAt: number } | null>(
+    null,
+  );
+  const fetchCandles = useCallback((): Promise<void> => {
+    const pending = candlesInFlight.current;
+    if (
+      pending &&
+      pending.gen === fetchGen.current &&
+      Date.now() - pending.startedAt < POLL_WEDGED_RUN_MS
+    ) {
+      return pending.p;
+    }
+    const entry = { gen: fetchGen.current, p: readCandles(), startedAt: Date.now() };
+    candlesInFlight.current = entry;
+    void entry.p.finally(() => {
+      // Only ever retire our own entry: a newer read may have replaced it.
+      if (candlesInFlight.current === entry) candlesInFlight.current = null;
+    });
+    return entry.p;
+  }, [readCandles]);
 
   const loadOlderCandles = useCallback(async () => {
     if (candles.length === 0) return;
