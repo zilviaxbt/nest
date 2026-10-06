@@ -549,6 +549,11 @@ CREATE TABLE IF NOT EXISTS explorer_blocked_blocks (
   healed_ts        BIGINT,
   healed_via       TEXT
 );
+-- The table first shipped (PR #73, deployed 2026-10-06) without the audit
+-- columns; these bring an existing table up to the shape above. The table is
+-- tiny and only the healer touches it, so the brief lock is harmless.
+ALTER TABLE explorer_blocked_blocks ADD COLUMN IF NOT EXISTS healed_ts BIGINT;
+ALTER TABLE explorer_blocked_blocks ADD COLUMN IF NOT EXISTS healed_via TEXT;
 
 -- Autovacuum throttle on the giants (2026-08-26 incident): with the cluster's
 -- autovacuum_vacuum_cost_limit=2000 (10x stock), a single VACUUM of
