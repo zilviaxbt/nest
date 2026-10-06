@@ -201,10 +201,44 @@ CREATE TABLE IF NOT EXISTS token_listings (
   liquidity_usd      DOUBLE PRECISION,
   pair_count         BIGINT NOT NULL DEFAULT 0,
   last_ts            BIGINT NOT NULL DEFAULT 0,
-  updated_at         BIGINT NOT NULL DEFAULT 0
+  updated_at         BIGINT NOT NULL DEFAULT 0,
+  liquidity_native   DOUBLE PRECISION
 );
 CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC);
-CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC);
+-- Liquidity in NATIVE units (Σ 2 × WETH reserve), converted to USD at READ
+-- time with the rate the rebuild records in dex_meta `listings:eth_usd` in the
+-- same commit (listingRebuildSql.ts). Stored as USD, every ETH/USD tick changed
+-- every row: 525M non-HOT updates in 16 days on ~298k rows for ~3k tokens that
+-- actually trade. liquidity_usd stays, written as native × rate whenever a row
+-- changes, for readers that predate this column. Nullable, no default: a
+-- metadata-only ALTER (brief ACCESS EXCLUSIVE, no rewrite); existing rows start
+-- NULL and read their stored liquidity_usd until the next rebuild fills them.
+ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;
+-- The liquidity_usd sort index is retired with the sort (it moved to
+-- liquidity_native below). Kept, it would stay a write on every listing update
+-- AND make the remaining rate-driven updates non-HOT: a traded token's row
+-- changes only volume_24h_usd and liquidity_usd when ETH/USD moves, and with
+-- liquidity_usd unindexed that update can stay on its page with no index
+-- writes. Its 09-30 evidence: zero scans (the liquidity sort was never
+-- requested). Dropping is catalog-only under the lock the ALTER above already
+-- holds. ROLLBACK NOTE: the pre-change schema re-creates it at boot inside the
+-- apply transaction — pre-build it CONCURRENTLY first (same recipe as below,
+-- ON token_listings(liquidity_usd DESC)).
+DROP INDEX IF EXISTS idx_token_listings_liquidity;
+-- The screener's liquidity sort moves to the native column (same order under
+-- one rate). OPERATOR NOTE: this is boot DDL, and on the live store the build
+-- reads the whole ~1.7 GB heap while this file's ONE implicit transaction
+-- holds the ACCESS EXCLUSIVE locks its ALTERs took (tokens, pairs, candles,
+-- pair_hourly, token_listings, ...) — ingest and the screener would stall for
+-- the build. BUILD IT BY HAND FIRST, outside the 00:30-05:45Z dump window:
+--   SET lock_timeout = '3s';  -- the ALTER only; retry if it times out
+--   ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;
+--   RESET lock_timeout;       -- never on the concurrent build
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_token_listings_liquidity_native
+--     ON token_listings(liquidity_native DESC);
+-- after which this CREATE INDEX is a no-op and the ALTER is the same brief
+-- lock-only no-op as every other ALTER in this file. Fresh installs: instant.
+CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC);
 -- One-time cleanup: the pre-2026-08 refresh rebuilt token_listings through a
 -- DROP/CREATE/rename shadow table every ~30s (retired for in-place upserts —
 -- steady-state DDL churn, audit finding #9). A crash mid-refresh could leave

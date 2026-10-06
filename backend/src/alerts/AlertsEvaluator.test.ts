@@ -214,6 +214,7 @@ function listing(over: Partial<TokenListingRow> & { address: string }): TokenLis
     txns24h: 0,
     priceChange24h: 0,
     liquidityUsd: 0,
+    liquidityNative: null,
     pairCount: 1,
     lastTs: 1_000,
     updatedAt: 1_000,

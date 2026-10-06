@@ -190,6 +190,7 @@ try {
     "txns24h",
     "priceChange24h",
     "liquidityUsd",
+    "liquidityNative",
     "pairCount",
     "lastTs",
   ];
@@ -202,7 +203,7 @@ try {
   // The three float sums may differ by an ULP when a base has pairs sharing a
   // last_ts: the JS adds them in the driver's arbitrary tie order, the SQL in
   // address order. Documented incidental (spec §14); reported, not failed.
-  const SUM_COLS = new Set(["volume24hUsd", "volume24hNative", "liquidityUsd"]);
+  const SUM_COLS = new Set(["volume24hUsd", "volume24hNative", "liquidityUsd", "liquidityNative"]);
   const ulpSumDiffs = [];
   const isUlpLevel = (x, y) =>
     typeof x === "number" && typeof y === "number" && Math.abs(x - y) <= 4 * Number.EPSILON * Math.abs(x);

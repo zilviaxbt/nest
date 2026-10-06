@@ -600,6 +600,7 @@ describe("PgTokenListingRepository.replaceAll", () => {
     txns24h: 5,
     priceChange24h: 0.25,
     liquidityUsd: 100,
+    liquidityNative: 0.04,
     pairCount: 2,
     lastTs: 50,
     updatedAt: 60,
@@ -663,7 +664,7 @@ describe("PgTokenListingRepository.replaceAll", () => {
       "volume_24h_native",
       "txns_24h",
       "price_change_24h",
-      "liquidity_usd",
+      "liquidity_native",
       "pair_count",
       "last_ts",
     ];
@@ -672,6 +673,44 @@ describe("PgTokenListingRepository.replaceAll", () => {
       expect(parts[1]).toContain(`EXCLUDED.${col}`);
     }
     expect(parts[1]).not.toContain("updated_at");
+    // Liquidity compares in NATIVE units (2026-10-06): liquidity_usd is native
+    // × the writing rebuild's rate, so comparing it rewrote every row on every
+    // ETH/USD tick. It counts only for rows that carry no native value.
+    expect(parts[1]).toContain("CASE WHEN token_listings.liquidity_native IS NULL THEN token_listings.liquidity_usd END");
+    expect(parts[1]).toContain("CASE WHEN EXCLUDED.liquidity_native IS NULL THEN EXCLUDED.liquidity_usd END");
+    expect(parts[1].match(/\.liquidity_usd/g)).toHaveLength(2);
+  });
+
+  it("records the rate it was handed in the same transaction — and none without one", async () => {
+    const inTx: Array<{ text: string; params: unknown[] }> = [];
+    let transactions = 0;
+    const pg = {
+      exec: { query: async () => ({ rows: [], rowCount: 0 }) },
+      withTransaction: async (fn: (e: PgExecutor) => Promise<unknown>) => {
+        transactions++;
+        return fn({
+          query: async <T>(text: string, p?: readonly unknown[]) => {
+            inTx.push({ text, params: [...(p ?? [])] });
+            return { rows: [] as T[], rowCount: 0 };
+          },
+        });
+      },
+    };
+    const repos = createPgDexRepositories(pg as never, makeEnv().db);
+
+    await repos.tokenListings.replaceAll([listing()], 2500);
+    // One transaction carries the rows AND the rate they were valued at, so a
+    // reader (one statement, one snapshot) sees both or neither.
+    expect(transactions).toBe(1);
+    const rate = inTx.filter((s) => s.text.includes("INSERT INTO dex_meta"));
+    expect(rate).toHaveLength(1);
+    expect(rate[0].text).toContain("'listings:eth_usd'");
+    expect(rate[0].params).toEqual([2500]);
+    expect(inTx.some((s) => s.text.includes("INSERT INTO token_listings"))).toBe(true);
+
+    inTx.length = 0;
+    await repos.tokenListings.replaceAll([listing()]);
+    expect(inTx.some((s) => s.text.includes("dex_meta"))).toBe(false);
   });
 
   it("dedupes by lowercased address with the last row winning", async () => {
@@ -682,9 +721,9 @@ describe("PgTokenListingRepository.replaceAll", () => {
     ]);
 
     const upsert = statements.find((s) => s.text.includes("INSERT INTO token_listings"));
-    // One tuple × 10 columns — the duplicate key folded away, last row
+    // One tuple × 11 columns — the duplicate key folded away, last row
     // winning (ON CONFLICT DO UPDATE rejects touching the same row twice).
-    expect(upsert?.params).toHaveLength(10);
+    expect(upsert?.params).toHaveLength(11);
     expect(upsert?.params[4]).toBe(9);
   });
 
@@ -816,7 +855,7 @@ describe("PgTokenListingRepository.rebuild (SQL-side listing fold)", () => {
       "volume_24h_native",
       "txns_24h",
       "price_change_24h",
-      "liquidity_usd",
+      "liquidity_native",
       "pair_count",
       "last_ts",
     ];
@@ -826,6 +865,24 @@ describe("PgTokenListingRepository.rebuild (SQL-side listing fold)", () => {
     }
     expect(before.split("WHERE")[1]).not.toContain("updated_at");
     expect(guard).not.toContain("updated_at");
+    // Native-unit compare: liquidity_usd only inside the native-less CASE.
+    expect(guard).toContain("CASE WHEN EXCLUDED.liquidity_native IS NULL THEN EXCLUDED.liquidity_usd END");
+    expect(guard.match(/\.liquidity_usd/g)).toHaveLength(1);
+
+    // Unchanged rows never reach ON CONFLICT (which locks before it guards):
+    // the INSERT's SELECT anti-joins the live table on the guard's tuple.
+    const select = code.split("ins AS (")[1].split("ON CONFLICT (address) DO UPDATE")[0];
+    expect(select).toContain("WHERE NOT EXISTS (");
+    expect(select).toContain("SELECT 1 FROM token_listings tl");
+    expect(select).toContain("tl.address = f.address");
+    expect(select).toContain("IS NOT DISTINCT FROM");
+    for (const col of dataColumns) {
+      expect(select).toContain(`tl.${col}`);
+      expect(select).toContain(`f.${col}`);
+    }
+    // The rate the rows were valued at commits in the same statement.
+    expect(code).toContain("INSERT INTO dex_meta (key, value)");
+    expect(code).toContain("'listings:eth_usd', $7::float8::text");
 
     // Guard #2 inside the statement: the sweep is gated on fresh rows existing
     // or the market being genuinely empty, and deletes only departed keys.
@@ -970,6 +1027,74 @@ describe("PgTokenListingRepository.getMany", () => {
     const { statements, repos } = fakeRepos();
     expect((await repos.tokenListings.getMany([])).size).toBe(0);
     expect(statements).toHaveLength(0);
+  });
+});
+
+describe("PgTokenListingRepository readers: USD liquidity at read time (2026-10-06)", () => {
+  const readTimeUsd =
+    /COALESCE\(liquidity_native \* \(\s*SELECT CASE WHEN value ~ .* THEN NULLIF\(value::float8, 0\) END\s*FROM dex_meta WHERE key = 'listings:eth_usd'\), liquidity_usd\) AS "liquidityUsd"/;
+
+  it("list and getMany convert liquidity_native at the recorded rate in the SAME statement", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.list(10, "volume");
+    await repos.tokenListings.getMany(["0xAAA"]);
+    expect(statements).toHaveLength(2);
+    for (const s of statements) {
+      // One statement, one snapshot: a rebuild commits rows and rate together,
+      // so a reader can never pair one rebuild's rows with another's rate.
+      expect(s.text).toMatch(readTimeUsd);
+      expect(s.text).toContain(`liquidity_native AS "liquidityNative"`);
+      expect(s.text).not.toMatch(/(^|[^_])liquidity_usd AS "liquidityUsd"/);
+    }
+  });
+
+  it("the liquidity sort rides the native column (same order under one rate); the others are unchanged", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.list(250, "liquidity");
+    await repos.tokenListings.list(250, "volume");
+    await repos.tokenListings.list(250, "recent");
+    expect(statements[0].text).toMatch(/ORDER BY liquidity_native DESC LIMIT \$1$/);
+    expect(statements[1].text).toMatch(/ORDER BY volume_24h_native DESC LIMIT \$1$/);
+    expect(statements[2].text).toMatch(/ORDER BY last_ts DESC LIMIT \$1$/);
+    for (const s of statements) expect(s.params).toEqual([250]);
+  });
+
+  it("the native column and its sort index are defined everywhere; the liquidity_usd index is retired", async () => {
+    // Boot DDL: a nullable, default-less ADD COLUMN is metadata-only, and the
+    // file is ONE implicit transaction, so it never builds CONCURRENTLY (the
+    // operator note shows the by-hand pre-build that turns the CREATE into a no-op).
+    const ddl = readFileSync(join(__dirname, "..", "..", "..", "db", "postgres", "schema-dex.sql"), "utf8");
+    const code = ddl.replace(/--[^\n]*/g, "");
+    expect(code).toContain("ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;");
+    expect(code).toContain(
+      "CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC);",
+    );
+    expect(code).toContain("DROP INDEX IF EXISTS idx_token_listings_liquidity;");
+    expect(code).not.toMatch(/CREATE INDEX[^;]*idx_token_listings_liquidity ON/);
+    expect(code).not.toContain("CONCURRENTLY");
+    // The ALTER precedes the index on its column (a fresh apply runs top to bottom).
+    expect(code.indexOf("ADD COLUMN IF NOT EXISTS liquidity_native")).toBeLessThan(
+      code.indexOf("idx_token_listings_liquidity_native ON"),
+    );
+
+    // The fresh-DB guard creates the same shape.
+    const { statements, repos } = fakeRepos();
+    await repos.tokenListings.replaceAll([]);
+    const guard = statements.map((s) => s.text).join("\n");
+    expect(guard).toMatch(/CREATE TABLE IF NOT EXISTS token_listings \([^;]*liquidity_native\s+DOUBLE PRECISION/);
+    expect(guard).toContain("idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC)");
+    expect(guard).not.toMatch(/idx_token_listings_liquidity ON/);
+
+    // The SQLite mirror.
+    const sqlite = makeEnv().db.db;
+    const cols = (sqlite.prepare(`PRAGMA table_info(token_listings)`).all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cols).toContain("liquidity_native");
+    const indexes = (sqlite.prepare(`PRAGMA index_list(token_listings)`).all() as Array<{ name: string }>).map((i) => i.name);
+    expect(indexes).toContain("idx_token_listings_liquidity_native");
+    expect(indexes).not.toContain("idx_token_listings_liquidity");
+    const indexed = (sqlite.prepare(`PRAGMA index_info('idx_token_listings_liquidity_native')`).all() as Array<{ name: string }>)
+      .map((c) => c.name);
+    expect(indexed).toEqual(["liquidity_native"]);
   });
 });
 

@@ -185,6 +185,7 @@ describe("tokenListings.replaceAll (SQLite)", () => {
     txns24h: 5,
     priceChange24h: 0.25,
     liquidityUsd: 100,
+    liquidityNative: null,
     pairCount: 1,
     lastTs: 50,
     updatedAt: 60,
@@ -523,6 +524,7 @@ describe("tokenListings.rebuild (SQLite)", () => {
       txns24h: 0,
       priceChange24h: null,
       liquidityUsd: 4000,
+      liquidityNative: 2, // 2 × 1 WETH; × the recorded 2000 = the $4000 above
       pairCount: 1,
       lastTs: 100,
       updatedAt: 1_700_000_000,

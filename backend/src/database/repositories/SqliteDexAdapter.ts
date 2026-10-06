@@ -116,8 +116,8 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       count: async () => sync.pairHourly.count(),
     },
     tokenListings: {
-      replaceAll: async (rows) => {
-        sync.tokenListings.replaceAll(rows);
+      replaceAll: async (rows, ethUsd) => {
+        sync.tokenListings.replaceAll(rows, ethUsd ?? null);
       },
       computeRows: async (p) => sync.tokenListings.computeRows(p),
       rebuild: async (p) => sync.tokenListings.rebuild(p),

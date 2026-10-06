@@ -8,8 +8,10 @@ import type {
 import { rawToNumber } from "../../utils";
 import {
   bindSqliteListingRebuild,
+  LISTING_LIQUIDITY_USD_SQLITE,
   LISTING_REBUILD_SQLITE_SELECT,
   SQLITE_HAS_CANDIDATES,
+  SQLITE_LISTINGS_RATE_UPSERT,
 } from "./listingRebuildSql";
 
 type SortField = "volume" | "liquidity" | "recent";
@@ -18,6 +20,8 @@ type SortField = "volume" | "liquidity" | "recent";
 export class TokenListingRepository {
   /** Upsert + stale-key sweep; returns the number of departed keys deleted. */
   private readonly replaceAllTx: (rows: TokenListingRow[]) => number;
+  /** replaceAllTx + the rate the rows were valued at, in ONE transaction. */
+  private readonly writeTx: (rows: TokenListingRow[], ethUsd: number | null) => number;
   private readonly rebuildTx: (p: TokenListingRebuildParams) => TokenListingRebuildResult;
   private readonly computeStmt: Statement;
   private readonly candidatesStmt: Statement;
@@ -36,10 +40,10 @@ export class TokenListingRepository {
     const upsert = db.prepare(`
       INSERT INTO token_listings (
         address, primary_pool, volume_24h_usd, volume_24h_native, txns_24h,
-        price_change_24h, liquidity_usd, pair_count, last_ts, updated_at
+        price_change_24h, liquidity_usd, liquidity_native, pair_count, last_ts, updated_at
       ) VALUES (
         @address, @primaryPool, @volume24hUsd, @volume24hNative, @txns24h,
-        @priceChange24h, @liquidityUsd, @pairCount, @lastTs, @updatedAt
+        @priceChange24h, @liquidityUsd, @liquidityNative, @pairCount, @lastTs, @updatedAt
       )
       ON CONFLICT(address) DO UPDATE SET
         primary_pool = excluded.primary_pool,
@@ -48,6 +52,7 @@ export class TokenListingRepository {
         txns_24h = excluded.txns_24h,
         price_change_24h = excluded.price_change_24h,
         liquidity_usd = excluded.liquidity_usd,
+        liquidity_native = excluded.liquidity_native,
         pair_count = excluded.pair_count,
         last_ts = excluded.last_ts,
         updated_at = excluded.updated_at
@@ -68,6 +73,7 @@ export class TokenListingRepository {
           txns24h: row.txns24h,
           priceChange24h: row.priceChange24h,
           liquidityUsd: row.liquidityUsd,
+          liquidityNative: row.liquidityNative,
           pairCount: row.pairCount,
           lastTs: row.lastTs,
           updatedAt: row.updatedAt,
@@ -85,6 +91,15 @@ export class TokenListingRepository {
       return deleted;
     });
 
+    // The rate the rows were valued at commits with them (the Postgres
+    // statement's `rate` CTE): readers convert liquidity_native at it.
+    const rateUpsert = db.prepare(SQLITE_LISTINGS_RATE_UPSERT);
+    this.writeTx = db.transaction((rows: TokenListingRow[], ethUsd: number | null): number => {
+      const deleted = this.replaceAllTx(rows);
+      if (ethUsd !== null) rateUpsert.run({ rate: String(ethUsd) });
+      return deleted;
+    });
+
     // SQL-side rebuild twin (see listingRebuildSql.ts). Three UDFs make the
     // SQLite text BIT-identical to the reference JS fold, which is what lets
     // the parity suite assert whole rows with Object.is instead of tolerances:
@@ -94,6 +109,9 @@ export class TokenListingRepository {
     //    both map e.g. 'daı' → 'DAI';
     //  - nest_seq_sum: SQLite 3.53's SUM is Kahan-Babuska (sum(1e16,1,1,-1e16)
     //    = 2 where JS sequential += gives 0); an ordered sequential += matches.
+    // A fourth serves the readers: nest_js_number parses the recorded rate
+    // with Number() (the exact inverse of the String() that wrote it), NULL
+    // unless positive and finite.
     // Re-registration on the same handle replaces; each Database owns its
     // own repository instance anyway.
     db.function("nest_raw_to_number", { deterministic: true }, (raw, dec) =>
@@ -107,13 +125,18 @@ export class TokenListingRepository {
       step: (acc: number, v: number | null) => acc + (v ?? 0),
       deterministic: true,
     });
+    db.function("nest_js_number", { deterministic: true }, (v) => {
+      const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
+      return Number.isFinite(n) && n > 0 ? n : null;
+    });
     this.computeStmt = db.prepare(LISTING_REBUILD_SQLITE_SELECT);
     this.candidatesStmt = db.prepare(SQLITE_HAS_CANDIDATES);
 
-    // The write reuses replaceAllTx (nested db.transaction = SAVEPOINT), so
-    // wipe semantics and reader atomicity are exactly today's. Guard #2 is
+    // The write reuses writeTx (nested db.transaction = SAVEPOINT), so wipe
+    // semantics and reader atomicity are exactly today's. Guard #2 is
     // applied in JS here — the SQLite dialect has no data-modifying CTE to
-    // carry it structurally the way the Postgres statement does.
+    // carry it structurally the way the Postgres statement does. A refused
+    // rebuild writes nothing, the rate included.
     this.rebuildTx = db.transaction((p: TokenListingRebuildParams): TokenListingRebuildResult => {
       const rows = this.computeRows(p);
       const bound = bindSqliteListingRebuild(p);
@@ -121,12 +144,14 @@ export class TokenListingRepository {
       if (rows.length === 0 && hadCandidates) {
         return { rows: 0, hadCandidates: true, changed: 0, deleted: 0 };
       }
-      const deleted = this.replaceAllTx(rows);
+      const deleted = this.writeTx(rows, p.ethUsd);
       return { rows: rows.length, hadCandidates, changed: rows.length, deleted };
     });
 
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_listings`);
 
+    // liquidityUsd is computed at read time (LISTING_LIQUIDITY_USD_SQLITE):
+    // liquidity_native × the recorded rate, the stored column as fallback.
     const listCols = `
       SELECT
         address,
@@ -135,20 +160,23 @@ export class TokenListingRepository {
         volume_24h_native AS volume24hNative,
         txns_24h AS txns24h,
         price_change_24h AS priceChange24h,
-        liquidity_usd AS liquidityUsd,
+        ${LISTING_LIQUIDITY_USD_SQLITE} AS liquidityUsd,
+        liquidity_native AS liquidityNative,
         pair_count AS pairCount,
         last_ts AS lastTs,
         updated_at AS updatedAt
       FROM token_listings`;
 
     this.listByVolumeStmt = db.prepare(`${listCols} ORDER BY volume_24h_native DESC LIMIT @limit`);
-    this.listByLiquidityStmt = db.prepare(`${listCols} ORDER BY liquidity_usd DESC LIMIT @limit`);
+    // Native order IS the USD order under the one recorded rate (x ↦ x·rate is monotone).
+    this.listByLiquidityStmt = db.prepare(`${listCols} ORDER BY liquidity_native DESC LIMIT @limit`);
     this.listByRecentStmt = db.prepare(`${listCols} ORDER BY last_ts DESC LIMIT @limit`);
     this.getStmt = db.prepare(`${listCols} WHERE address = ?`);
   }
 
-  public replaceAll(rows: TokenListingRow[]): void {
-    this.replaceAllTx(rows);
+  /** In-place refresh; `ethUsd` (when given) is recorded in the same transaction as the rows. */
+  public replaceAll(rows: TokenListingRow[], ethUsd: number | null = null): void {
+    this.writeTx(rows, ethUsd);
   }
 
   /** The rows {@link rebuild} would write, sorted by address (SELECT-only). */

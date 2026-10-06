@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import type { IRepositories, TokenListingRebuildParams, TokenListingRow } from "../interfaces";
+import { listingChangeTuple, LISTINGS_ETH_USD_KEY } from "../database/repositories/listingRebuildSql";
+import type { IRepositories, PairWindowStats, TokenListingRebuildParams, TokenListingRow } from "../interfaces";
 import { STABLE_SYMBOLS, type PriceService } from "../pricing";
 import type { DexConfig, Pair, Token } from "../types";
 import { makeEnv } from "../test/kit";
@@ -225,6 +226,7 @@ const LAST_GOOD: TokenListingRow = {
   txns24h: 2,
   priceChange24h: null,
   liquidityUsd: 4_000,
+  liquidityNative: null, // a row written before the native column: reads back its stored USD
   pairCount: 1,
   lastTs: 10,
   updatedAt: 10,
@@ -533,6 +535,7 @@ describe("token_listings rebuild parity: targeted fixtures", () => {
         txns24h: 0,
         priceChange24h: null,
         liquidityUsd: (1 + 2) * 2 * 2500,
+        liquidityNative: (1 + 2) * 2,
         pairCount: 2,
         lastTs: 100,
       },
@@ -591,6 +594,7 @@ describe("token_listings rebuild parity: targeted fixtures", () => {
         txns24h: 0,
         priceChange24h: null,
         liquidityUsd: 5000,
+        liquidityNative: 2,
         pairCount: 1,
         lastTs: 100,
       },
@@ -724,6 +728,232 @@ describe("token_listings rebuild parity: deterministic guard cases", () => {
     const ok = await repos.tokenListings.rebuild(params());
     expect(ok).toEqual({ rows: 1, hadCandidates: true, changed: 1, deleted: 1 });
     expect((await repos.tokenListings.getMany([LAST_GOOD_ADDR])).size).toBe(0);
+  });
+});
+
+// ---------------------------- native liquidity -----------------------------
+
+/**
+ * The compared tuple of listingChangeTuple, read straight off a stored row:
+ * the Postgres pre-filter and DO UPDATE guard skip a row exactly when this is
+ * unchanged. (SQLite's twin always rewrites, so these tests assert the INPUT
+ * the Postgres guard sees; the guard itself is pinned in the SQL-text tests
+ * and was exercised against a real Postgres 16 — PGlite — before merging.)
+ */
+const CHANGE_COLUMNS = [
+  "primary_pool",
+  "volume_24h_usd",
+  "volume_24h_native",
+  "txns_24h",
+  "price_change_24h",
+  "liquidity_native",
+  "pair_count",
+  "last_ts",
+] as const;
+
+type StoredListing = Record<(typeof CHANGE_COLUMNS)[number] | "address" | "liquidity_usd", unknown>;
+
+function storedListings(env: ReturnType<typeof makeEnv>): Map<string, StoredListing> {
+  const rows = env.db.db.prepare(`SELECT * FROM token_listings ORDER BY address`).all() as StoredListing[];
+  return new Map(rows.map((r) => [r.address as string, r]));
+}
+
+function changeTuple(r: StoredListing): unknown[] {
+  return [...CHANGE_COLUMNS.map((c) => r[c]), r.liquidity_native === null ? r.liquidity_usd : null];
+}
+
+/** 2 × WETH reserve in native units, the stored liquidity of a one-pair token. */
+const native = (raw: string): number => rawToNumber(raw, 18) * 2;
+
+describe("native liquidity (2026-10-06): stored in WETH units, converted at read time", () => {
+  it("CHANGE_COLUMNS mirrors listingChangeTuple (the Postgres guard's tuple)", () => {
+    const cols = new Set([...listingChangeTuple("t").matchAll(/t\.(\w+)/g)].map((m) => m[1]));
+    expect([...cols].sort()).toEqual([...CHANGE_COLUMNS, "liquidity_usd"].sort());
+  });
+
+  it("the rebuild stores Σ 2 × WETH reserve and records the rate it valued it at, with the rows", async () => {
+    const env = makeEnv();
+    const { repos } = env;
+    await seedMarket(
+      repos,
+      fixtureMarket(
+        [wPair(PA(1), TK(1), ONE_WETH, 100), wPair(PA(2), TK(1), TWO_WETH, 200, true), wPair(PA(3), TK(2), "750000000000000003", 300)],
+        [token(TK(1), "ABC", 18), token(TK(2), "DEF", 18)],
+      ),
+    );
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBeUndefined();
+    await repos.tokenListings.rebuild(params({ ethUsd: 2412.37 }));
+
+    const stored = storedListings(env);
+    expect(stored.get(TK(1))?.liquidity_native).toBe(native(TWO_WETH) + native(ONE_WETH)); // last_ts DESC order
+    expect(stored.get(TK(2))?.liquidity_native).toBe(native("750000000000000003"));
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBe("2412.37");
+
+    const read = await repos.tokenListings.getMany([TK(1), TK(2)]);
+    for (const a of [TK(1), TK(2)]) {
+      const r = read.get(a)!;
+      expect(r.liquidityNative).toBe(stored.get(a)?.liquidity_native);
+      // Read-time USD = native × recorded rate, bit for bit, and the stored
+      // liquidity_usd (for readers that predate the column) is that same double.
+      expect(Object.is(r.liquidityUsd, (r.liquidityNative as number) * 2412.37)).toBe(true);
+      expect(Object.is(stored.get(a)?.liquidity_usd, r.liquidityUsd)).toBe(true);
+    }
+  });
+
+  it("an ETH/USD-only move leaves every compared column of an unmoved row identical, and the read follows the rate", async () => {
+    const env = makeEnv();
+    const { repos } = env;
+    const m = genMarket(5);
+    await seedMarket(repos, m);
+    // A fixed window snapshot (the service would re-derive it from the wall clock).
+    const stats: PairWindowStats[] = m.pairs
+      .filter((_, i) => i % 7 === 0)
+      .map((p, i) => ({ pair: p.address, volumeUsd: 9, volumeNative: i % 3 === 0 ? 0 : 1.5 + i, txCount: 3, priceOpen: 1, priceClose: 1.25 }));
+    await repos.pairHourly.replaceMaterialized24h(stats);
+
+    await repos.tokenListings.rebuild(params({ ethUsd: 2500 }));
+    const before = storedListings(env);
+    await repos.tokenListings.rebuild(params({ ethUsd: 3100, now: 1_700_000_300 }));
+    const after = storedListings(env);
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBe("3100");
+
+    let unmoved = 0;
+    let traded = 0;
+    expect([...after.keys()]).toEqual([...before.keys()]);
+    for (const [address, b] of before) {
+      const a = after.get(address)!;
+      if (b.volume_24h_native === 0) {
+        // What the Postgres guard compares is bit-identical → no row write, no lock.
+        expect(changeTuple(a)).toEqual(changeTuple(b));
+        unmoved++;
+      } else {
+        // 24h USD volume is native volume × rate: these few rows still move (tokens that traded).
+        expect(a.volume_24h_usd).not.toBe(b.volume_24h_usd);
+        expect(a.liquidity_native).toBe(b.liquidity_native);
+        traded++;
+      }
+    }
+    expect(unmoved).toBeGreaterThan(traded);
+    expect(traded).toBeGreaterThan(0);
+
+    for (const r of await repos.tokenListings.list(1e9)) {
+      if (r.liquidityNative === null) expect(r.liquidityUsd).toBeNull();
+      else expect(Object.is(r.liquidityUsd, r.liquidityNative * 3100)).toBe(true);
+    }
+  });
+
+  it.each([1, 2, 3, 4])("read-time USD is native × the recorded rate — the very rows computeRows reports — seed %i", async (seed) => {
+    const { repos } = makeEnv();
+    await seedMarket(repos, genMarket(seed, { wethDecimals: 18 }));
+    const p = params({ ethUsd: 2412.37, minLiquidityUsd: 50 });
+    expect((await repos.tokenListings.rebuild(p)).rows).toBeGreaterThan(0);
+    const written = (await repos.tokenListings.list(1e9)).sort((a, b) => (a.address < b.address ? -1 : 1));
+    for (const r of written) {
+      expect(r.liquidityNative).not.toBeNull(); // floor 50 > 0: every listed row has liquidity
+      expect(Object.is(r.liquidityUsd, (r.liquidityNative as number) * 2412.37)).toBe(true);
+    }
+    expect(await repos.tokenListings.computeRows(p)).toEqual(written);
+  });
+
+  it("ordering and liquidity floors are unchanged under one rate (vs the pre-change Σ native·rate)", async () => {
+    // Independent oracle: the pre-2026-10-06 per-token USD, Σ (2·reserve)·rate
+    // in last_ts DESC order, straight from the fixture's reserves.
+    const rng = mulberry32(77);
+    const rate = 2412.37;
+    const pairs: Pair[] = [];
+    const tokens: Token[] = [];
+    const oldUsd = new Map<string, number>();
+    let ts = 1_000;
+    for (let i = 1; i <= 60; i++) {
+      tokens.push(token(TK(i), `T${i}`, 18));
+      const k = 1 + Math.floor(rng() * 5);
+      const mine: Array<{ raw: string; lastTs: number }> = [];
+      for (let j = 0; j < k; j++) {
+        const raw = digits(rng, 17 + Math.floor(rng() * 6)); // 0.1 .. 100k WETH: all clear the $50 floor
+        ts += 1 + Math.floor(rng() * 5);
+        pairs.push(wPair(hex("aa", 1000 + pairs.length), TK(i), raw, ts, rng() < 0.5));
+        mine.push({ raw, lastTs: ts });
+      }
+      mine.sort((a, b) => b.lastTs - a.lastTs);
+      oldUsd.set(TK(i), mine.reduce((acc, x) => acc + native(x.raw) * rate, 0));
+    }
+    const { repos } = makeEnv();
+    await seedMarket(repos, fixtureMarket(pairs, tokens));
+    await repos.tokenListings.rebuild(params({ ethUsd: rate }));
+
+    const byLiq = await repos.tokenListings.list(1e9, "liquidity");
+    expect(byLiq).toHaveLength(60);
+    const oldOrder = [...oldUsd.entries()].sort((a, b) => b[1] - a[1]).map(([a]) => a);
+    expect(byLiq.map((r) => r.address)).toEqual(oldOrder);
+    for (let i = 1; i < byLiq.length; i++) {
+      expect(byLiq[i - 1].liquidityUsd as number).toBeGreaterThanOrEqual(byLiq[i].liquidityUsd as number);
+    }
+    for (const r of byLiq) {
+      const old = oldUsd.get(r.address)!;
+      const now = r.liquidityUsd as number;
+      // Σ(native·rate) vs (Σ native)·rate: the last ULP or two, exact for one pool.
+      expect(Math.abs(now - old)).toBeLessThanOrEqual(4 * Number.EPSILON * old);
+      if (r.pairCount === 1) expect(now).toBe(old);
+    }
+    // A USD floor (AnalyticsService's `(liquidityUsd ?? 0) >= floor`) selects
+    // the same tokens at round thresholds and at every one-pool token's exact value.
+    const thresholds = [50, 1_000, 10_000, 100_000, 1_000_000];
+    for (const r of byLiq) if (r.pairCount === 1) thresholds.push(oldUsd.get(r.address)!);
+    for (const t of thresholds) {
+      const keptNow = byLiq.filter((r) => (r.liquidityUsd ?? 0) >= t).map((r) => r.address);
+      const keptOld = oldOrder.filter((a) => oldUsd.get(a)! >= t);
+      expect(keptNow).toEqual(keptOld);
+    }
+  });
+
+  it("before the first rebuild records a rate, rows read back their stored USD (the transition)", async () => {
+    const { repos } = makeEnv();
+    await seedMarket(repos, fixtureMarket([wPair(PA(1), TK(1), ONE_WETH, 100)], [token(TK(1), "ABC", 18)]));
+    // A row as the pre-change rebuild left it: USD only, no native value, no rate recorded.
+    await repos.tokenListings.replaceAll([{ ...LAST_GOOD, address: TK(1), primaryPool: PA(1) }]);
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBeUndefined();
+    expect((await repos.tokenListings.getMany([TK(1)])).get(TK(1))?.liquidityUsd).toBe(4_000);
+    // The next rebuild fills the native value and the rate together.
+    await repos.tokenListings.rebuild(params());
+    const r = (await repos.tokenListings.getMany([TK(1)])).get(TK(1));
+    expect(r?.liquidityNative).toBe(2);
+    expect(r?.liquidityUsd).toBe(2 * 2500);
+  });
+
+  it("an unusable recorded rate falls back to the stored USD instead of breaking the read", async () => {
+    const { repos } = makeEnv();
+    await seedMarket(repos, fixtureMarket([wPair(PA(1), TK(1), ONE_WETH, 100)], [token(TK(1), "ABC", 18)]));
+    await repos.tokenListings.rebuild(params({ ethUsd: 2500 }));
+    const read = async () => (await repos.tokenListings.getMany([TK(1)])).get(TK(1))?.liquidityUsd;
+    // The reader really converts at the recorded rate (not the stored column)…
+    await repos.meta.set(LISTINGS_ETH_USD_KEY, "3000");
+    expect(await read()).toBe(2 * 3000);
+    // …and anything that is not a positive finite number reads the stored value.
+    for (const bad of ["garbage", "0", "-1", "", "NaN", "Infinity"]) {
+      await repos.meta.set(LISTINGS_ETH_USD_KEY, bad);
+      expect(await read()).toBe(2 * 2500);
+    }
+  });
+
+  it("a refused rebuild moves neither the rows nor the rate; a no-rate floor-0 rebuild records none", async () => {
+    const env = makeEnv();
+    const { repos } = env;
+    await seedMarket(repos, fixtureMarket([wPair(PA(1), TK(1), ONE_WETH, 100)], [token(TK(1), "ABC", 18)]));
+    await repos.tokenListings.rebuild(params({ ethUsd: 2500 }));
+    const before = storedListings(env);
+
+    // Dust rate: the only pair falls under the floor in a nonempty market → refused.
+    expect(await repos.tokenListings.rebuild(params({ ethUsd: 1e-6 }))).toEqual({ rows: 0, hadCandidates: true, changed: 0, deleted: 0 });
+    expect(storedListings(env)).toEqual(before);
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBe("2500");
+
+    // No rate with floor 0 (the guard lets it run): liquidity NULL exactly as
+    // before the native column, and no rate is recorded over the last one.
+    await repos.tokenListings.rebuild(params({ ethUsd: null, minLiquidityUsd: 0 }));
+    const r = (await repos.tokenListings.getMany([TK(1)])).get(TK(1));
+    expect(r?.liquidityUsd).toBeNull();
+    expect(r?.liquidityNative).toBeNull();
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBe("2500");
   });
 });
 

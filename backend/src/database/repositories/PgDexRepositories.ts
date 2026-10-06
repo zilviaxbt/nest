@@ -4,8 +4,11 @@ import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
 import {
   bindPgListingRebuild,
+  LISTING_LIQUIDITY_USD_PG,
   LISTING_REBUILD_PG_SELECT,
   LISTING_REBUILD_PG_WRITE,
+  listingChangeTuple,
+  PG_LISTINGS_RATE_UPSERT,
 } from "./listingRebuildSql";
 import { AUTOMATED_REASON_SQL } from "../../services/automatedTrader";
 import { OUTCOME_MATURITY_SEC } from "../../services/deployerScore";
@@ -1671,6 +1674,17 @@ class PgPairHourlyRepository {
   }
 }
 
+/**
+ * Every listing reader's column list. liquidityUsd is computed at READ time
+ * (LISTING_LIQUIDITY_USD_PG: native × the rate the last rebuild recorded, in
+ * the reader's own snapshot), so an ETH/USD move never rewrites the table.
+ */
+const PG_LISTING_COLUMNS = `address, primary_pool AS "primaryPool", volume_24h_usd AS "volume24hUsd",
+       volume_24h_native AS "volume24hNative", txns_24h AS "txns24h",
+       price_change_24h AS "priceChange24h", ${LISTING_LIQUIDITY_USD_PG} AS "liquidityUsd",
+       liquidity_native AS "liquidityNative",
+       pair_count AS "pairCount", last_ts AS "lastTs", updated_at AS "updatedAt"`;
+
 class PgTokenListingRepository {
   /** Fresh-DB guard already ran this process (see {@link ensureTokenListings}). */
   private ensured = false;
@@ -1680,10 +1694,13 @@ class PgTokenListingRepository {
     private readonly batch: Batch,
   ) {}
 
-  // schema-dex.sql owns the table + both indexes; this exists only for a fresh
+  // schema-dex.sql owns the table + its indexes; this exists only for a fresh
   // database whose boot-time schema apply hasn't landed when the first refresh
   // fires (same rationale as ensurePairStats24h). Runs at most once per
-  // process — every steady-state refresh is pure DML.
+  // process — every steady-state refresh is pure DML. No ALTER here on
+  // purpose: an existing table always went through the boot apply, which
+  // adds liquidity_native, and an ALTER would take ACCESS EXCLUSIVE on the
+  // screener's read table at every process start.
   private async ensureTokenListings(exec: PgExecutor): Promise<void> {
     await exec.query(`
       CREATE TABLE IF NOT EXISTS token_listings (
@@ -1696,14 +1713,17 @@ class PgTokenListingRepository {
         liquidity_usd      DOUBLE PRECISION,
         pair_count         BIGINT NOT NULL DEFAULT 0,
         last_ts            BIGINT NOT NULL DEFAULT 0,
-        updated_at         BIGINT NOT NULL DEFAULT 0
+        updated_at         BIGINT NOT NULL DEFAULT 0,
+        liquidity_native   DOUBLE PRECISION
       )
     `);
     await exec.query(
       `CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC)`,
     );
+    // The liquidity sort rides the native column (the liquidity_usd index is
+    // retired — schema-dex.sql has the why).
     await exec.query(
-      `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC)`,
     );
   }
 
@@ -1722,13 +1742,16 @@ class PgTokenListingRepository {
    * single array parameter, so it never approaches the tuple-insert
    * parameter limit that bulkInsert chunks under.
    */
-  async replaceAll(rows: TokenListingRow[]): Promise<void> {
+  async replaceAll(rows: TokenListingRow[], ethUsd: number | null = null): Promise<void> {
     // Dedupe by lowercased PK (last row wins): one INSERT may not touch the
     // same conflict row twice, and chunking must not split duplicates apart.
     const byAddress = new Map<string, TokenListingRow>();
     for (const r of rows) byAddress.set(r.address.toLowerCase(), r);
     await this.batch(async (exec) => {
       if (!this.ensured) await this.ensureTokenListings(exec);
+      // The rate the rows are valued at commits with them (the rebuild
+      // statement's `rate` CTE): readers convert liquidity_native at it.
+      if (ethUsd !== null) await exec.query(PG_LISTINGS_RATE_UPSERT, [ethUsd]);
       if (byAddress.size === 0) {
         await exec.query(`DELETE FROM token_listings`);
         return;
@@ -1744,6 +1767,10 @@ class PgTokenListingRepository {
       // shows it as display-only snapshotAt and cools down on wall clock;
       // monitoring only counts rows). Row-wise IS DISTINCT FROM treats
       // NULL = NULL as equal, so null optional columns don't force a rewrite.
+      // Liquidity compares in native units (listingChangeTuple), so an
+      // ETH/USD-only move rewrites nothing. Unlike rebuild() there is no
+      // NOT EXISTS pre-filter on this VALUES form, so conflicting rows are
+      // still LOCKED (xmax, WAL) — acceptable on this rollback-only path.
       await bulkInsert(
         exec,
         "token_listings",
@@ -1755,6 +1782,7 @@ class PgTokenListingRepository {
           "txns_24h",
           "price_change_24h",
           "liquidity_usd",
+          "liquidity_native",
           "pair_count",
           "last_ts",
           "updated_at",
@@ -1767,6 +1795,7 @@ class PgTokenListingRepository {
           r.txns24h,
           r.priceChange24h,
           r.liquidityUsd,
+          r.liquidityNative,
           r.pairCount,
           r.lastTs,
           r.updatedAt,
@@ -1778,18 +1807,12 @@ class PgTokenListingRepository {
            txns_24h = EXCLUDED.txns_24h,
            price_change_24h = EXCLUDED.price_change_24h,
            liquidity_usd = EXCLUDED.liquidity_usd,
+           liquidity_native = EXCLUDED.liquidity_native,
            pair_count = EXCLUDED.pair_count,
            last_ts = EXCLUDED.last_ts,
            updated_at = EXCLUDED.updated_at
-         WHERE ROW(token_listings.primary_pool, token_listings.volume_24h_usd,
-                   token_listings.volume_24h_native, token_listings.txns_24h,
-                   token_listings.price_change_24h, token_listings.liquidity_usd,
-                   token_listings.pair_count, token_listings.last_ts)
-           IS DISTINCT FROM
-               ROW(EXCLUDED.primary_pool, EXCLUDED.volume_24h_usd,
-                   EXCLUDED.volume_24h_native, EXCLUDED.txns_24h,
-                   EXCLUDED.price_change_24h, EXCLUDED.liquidity_usd,
-                   EXCLUDED.pair_count, EXCLUDED.last_ts)`,
+         WHERE ${listingChangeTuple("token_listings")}
+           IS DISTINCT FROM ${listingChangeTuple("EXCLUDED")}`,
       );
       // Key-set diff: only rows that genuinely left the listing set die, so a
       // steady screener refresh deletes (near) nothing instead of everything.
@@ -1820,6 +1843,13 @@ class PgTokenListingRepository {
    * Guard #2 lives INSIDE the statement (the sweep runs only when fresh rows
    * exist or the market is genuinely empty), so zero rows from a nonempty
    * market cannot touch the table even if a caller forgot to check.
+   *
+   * Since 2026-10-06 the same statement records the ETH/USD rate it valued
+   * liquidity at (dex_meta listings:eth_usd) and stores liquidity in native
+   * units, and unchanged rows are filtered out BEFORE ON CONFLICT (which
+   * would lock them): an ETH/USD-only move now rewrites only the rows whose
+   * 24h USD volume moves with it (tokens that traded) plus one meta row,
+   * instead of every listing.
    */
   async rebuild(p: TokenListingRebuildParams): Promise<TokenListingRebuildResult> {
     const params = bindPgListingRebuild(p);
@@ -1856,18 +1886,17 @@ class PgTokenListingRepository {
   }
 
   async list(limit: number, sort: "volume" | "liquidity" | "recent" = "volume"): Promise<TokenListingRow[]> {
+    // "liquidity" orders by the native column (idx_token_listings_liquidity_native):
+    // the read-time USD is native × ONE rate per statement, a monotone map, so
+    // the order is the USD order. DESC keeps Postgres's NULLS FIRST, as before.
     const order =
       sort === "liquidity"
-        ? "liquidity_usd DESC"
+        ? "liquidity_native DESC"
         : sort === "recent"
           ? "last_ts DESC"
           : "volume_24h_native DESC";
     const { rows } = await this.exec.query<TokenListingRow>(
-      `SELECT address, primary_pool AS "primaryPool", volume_24h_usd AS "volume24hUsd",
-              volume_24h_native AS "volume24hNative", txns_24h AS "txns24h",
-              price_change_24h AS "priceChange24h", liquidity_usd AS "liquidityUsd",
-              pair_count AS "pairCount", last_ts AS "lastTs", updated_at AS "updatedAt"
-       FROM token_listings ORDER BY ${order} LIMIT $1`,
+      `SELECT ${PG_LISTING_COLUMNS} FROM token_listings ORDER BY ${order} LIMIT $1`,
       [limit],
     );
     return rows;
@@ -1876,11 +1905,7 @@ class PgTokenListingRepository {
     const out = new Map<string, TokenListingRow>();
     if (addresses.length === 0) return out;
     const { rows } = await this.exec.query<TokenListingRow>(
-      `SELECT address, primary_pool AS "primaryPool", volume_24h_usd AS "volume24hUsd",
-              volume_24h_native AS "volume24hNative", txns_24h AS "txns24h",
-              price_change_24h AS "priceChange24h", liquidity_usd AS "liquidityUsd",
-              pair_count AS "pairCount", last_ts AS "lastTs", updated_at AS "updatedAt"
-       FROM token_listings WHERE address = ANY($1)`,
+      `SELECT ${PG_LISTING_COLUMNS} FROM token_listings WHERE address = ANY($1)`,
       [addresses.map((a) => a.toLowerCase())],
     );
     for (const r of rows) out.set(r.address, r);

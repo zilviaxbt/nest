@@ -48,6 +48,7 @@ function listing(address: string, primaryPool: string): TokenListingRow {
     txns24h: 0,
     priceChange24h: null,
     liquidityUsd: 1_000,
+    liquidityNative: null,
     pairCount: 1,
     lastTs: 0,
     updatedAt: 0,

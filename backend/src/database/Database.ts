@@ -220,10 +220,11 @@ export class Database {
         liquidity_usd      REAL,
         pair_count         INTEGER NOT NULL DEFAULT 0,
         last_ts            INTEGER NOT NULL DEFAULT 0,
-        updated_at         INTEGER NOT NULL DEFAULT 0
+        updated_at         INTEGER NOT NULL DEFAULT 0,
+        -- Native-unit liquidity (see schema-dex.sql); last, as the upgrade ALTER appends it.
+        liquidity_native   REAL
       );
       CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC);
-      CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity ON token_listings(liquidity_usd DESC);
 
       -- Persistent per-pair / per-trader rollup (top-trader leaderboards).
       -- Updated incrementally at ingest so it survives raw-swap pruning.
@@ -847,6 +848,16 @@ export class Database {
     // collection cover. Nullable, no default — instant additive ALTERs.
     this.addColumnIfMissing("nft_tokens", "image_checked_ts", "INTEGER");
     this.addColumnIfMissing("nft_collections", "cover_image", "TEXT");
+    // Screener liquidity in native units, converted to USD at read time
+    // (schema-dex.sql has the why). Nullable, no default — an instant
+    // additive ALTER; the liquidity sort moves to it, so its index is built
+    // here, after the column is guaranteed to exist, and the liquidity_usd
+    // sort index is retired with the sort.
+    this.addColumnIfMissing("token_listings", "liquidity_native", "REAL");
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC);" +
+        "DROP INDEX IF EXISTS idx_token_listings_liquidity;",
+    );
   }
 
   /**

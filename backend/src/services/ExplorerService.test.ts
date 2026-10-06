@@ -89,7 +89,7 @@ async function setup(prices?: import("../pricing").PriceService) {
   });
   await env.repos.tokenListings.replaceAll([{
     address: TOKEN, primaryPool: POOL, volume24hUsd: 0, volume24hNative: 0, txns24h: 0,
-    priceChange24h: null, liquidityUsd: 1_000, pairCount: 1, lastTs: 0, updatedAt: 0,
+    priceChange24h: null, liquidityUsd: 1_000, liquidityNative: null, pairCount: 1, lastTs: 0, updatedAt: 0,
   }]);
 
   const labels = new LabelService(env.explorer, env.repos.tokens, env.repos.pairs, env.repos.launches, 4663);
