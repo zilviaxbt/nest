@@ -7,7 +7,28 @@ import {
   tickSpacingForFee,
   V2_FACTORY,
   V3_FACTORY,
+  v3PoolAddress,
 } from "./constants";
+
+describe("v3PoolAddress", () => {
+  // Official pools as production's Postgres indexes them (read-only, 2026-10-07).
+  const CASHCAT = "0x020bfc650a365f8bb26819deaabf3e21291018b4";
+  const WETH = "0x0bd7d308f8e1639fab988df18a8011f41eacad73";
+
+  it("derives the official factory's pool for each fee tier of a pair", () => {
+    expect(v3PoolAddress(CASHCAT, WETH, 500).toLowerCase()).toBe("0xa3103a9b16d17ba6601a7cca4954bc9abed5593c");
+    expect(v3PoolAddress(CASHCAT, WETH, 3000).toLowerCase()).toBe("0xd42a491087a15e5afd51feb3606066cc152d2b09");
+    expect(v3PoolAddress(CASHCAT, WETH, 10_000).toLowerCase()).toBe("0xa70fc67c9f69da90b63a0e4c05d229954574e313");
+    expect(v3PoolAddress(WETH, "0x461bf4e59c694b37427e352dab8512c3932ecafe", 10_000).toLowerCase())
+      .toBe("0xddc0ecd5a704247ecc46576bd7c08cc67b4385ba");
+  });
+
+  it("gives the same pool whatever the token order or case", () => {
+    const pool = v3PoolAddress(CASHCAT, WETH, 3000);
+    expect(v3PoolAddress(WETH, CASHCAT, 3000)).toBe(pool);
+    expect(v3PoolAddress(CASHCAT.replace("bfc", "BFC"), WETH.toUpperCase().replace("0X", "0x"), 3000)).toBe(pool);
+  });
+});
 
 describe("formatFeePercent", () => {
   it("renders the Uniswap tiers", () => {

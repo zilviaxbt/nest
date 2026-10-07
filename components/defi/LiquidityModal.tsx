@@ -1,7 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Address } from "viem";
+import { useLiquidityDecimals, useLiquidityTransaction } from "@/lib/liquidity/hooks";
+import { LiquidityPendingError } from "@/lib/liquidity/pending";
+import {
+  clearsSentAmounts,
+  LIQUIDITY_STATUS_COPY,
+  liquidityStatusView,
+  type LiquidityStatusView,
+} from "@/lib/liquidity/status";
 import { useWallet } from "@/lib/wallet/context";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
@@ -11,9 +19,11 @@ import {
   fetchV2LpBalance,
   fetchV3Positions,
   quoteOtherAmount,
+  positionsForPool,
   readPoolFee,
   removeV2Liquidity,
   removeV3Liquidity,
+  truncateDecimalAmount,
   withdrawalDisclosure,
   DEFAULT_SLIPPAGE_BPS,
   type ApprovalMode,
@@ -35,9 +45,12 @@ import {
   TokenAvatar,
   TokenPickerSheet,
   findPoolsForPair,
+  nextSelectedPool,
+  nextSelectedPosition,
   norm,
   tokenFromPoolSide,
   tokensFromPools,
+  withPools,
   type LpToken,
   type PickSide,
 } from "./lp-shared";
@@ -111,9 +124,92 @@ export function LiquidityDisclosure({
   );
 }
 
+/**
+ * A read the action depends on failed: say which, and offer to read it again
+ * rather than leave a button disabled with no reason given. Shared with
+ * NewPositionFlow.
+ */
+export function LiquidityRetryLine({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    // Inline mono error per the input grammar — never a toast.
+    <p className="break-words text-center font-mono text-[11px] text-destructive">
+      {message}{" "}
+      <button
+        type="button"
+        onClick={onRetry}
+        className="text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
+        Retry
+      </button>
+    </p>
+  );
+}
+
+/** Shown under a deposit while useLiquidityDecimals has failed. */
+export const DECIMALS_FAILED_MESSAGE = "Could not read the token decimals.";
+
+/**
+ * The status line, error line and transaction link under a liquidity action, as
+ * liquidityStatusView decided them. Shared with NewPositionFlow.
+ */
+export function LiquidityStatus({
+  view,
+  explorer,
+  onClear,
+}: {
+  view: LiquidityStatusView;
+  explorer: string;
+  onClear: () => void;
+}) {
+  return (
+    <>
+      {view.message && (
+        <p className="text-center text-[13px] text-success">
+          {view.message}
+          {view.canClear && (
+            <>
+              {" "}
+              <button
+                type="button"
+                onClick={onClear}
+                className="text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                Clear
+              </button>
+            </>
+          )}
+        </p>
+      )}
+      {view.error && (
+        // Inline mono error per the input grammar — never a toast.
+        <p className="break-words text-center font-mono text-[11px] text-destructive">
+          {view.error}
+        </p>
+      )}
+      {view.hash && (
+        <a
+          href={`${explorer}/tx/${view.hash}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block text-center text-[13px] text-primary hover:underline"
+        >
+          View transaction ↗
+        </a>
+      )}
+    </>
+  );
+}
+
 export function LiquidityModal({
   pool: initialPool,
   pools,
+  position,
   holdings: holdingsProp,
   holdingsLoading: holdingsLoadingProp,
   onClose,
@@ -121,6 +217,8 @@ export function LiquidityModal({
   /** Prefill a pool to manage. */
   pool: DefiPoolDto;
   pools: DefiPoolDto[];
+  /** The NFT "Manage" was clicked on; the Remove tab selects it once it is listed. */
+  position?: bigint | null;
   /** Prefetched wallet holdings from the parent page (preferred). */
   holdings?: WalletHolding[];
   holdingsLoading?: boolean;
@@ -147,44 +245,87 @@ export function LiquidityModal({
   const [pickSide, setPickSide] = useState<PickSide>(null);
   const [amount0, setAmount0] = useState("");
   const [amount1, setAmount1] = useState("");
+  // Which amount holds an autoquote rather than what the user typed.
+  const [quoted, setQuoted] = useState<"a" | "b" | null>(null);
   // Display only — the money path reads the tier off the pool itself. Null shows
   // as an em dash rather than claiming 0.30% for a pool that may charge otherwise.
   const [fee, setFee] = useState<number | null>(initialPool.fee);
+  // The v3 fee read failed, so positions cannot be matched to the pool; Retry
+  // bumps the attempt to read it again.
+  const [feeFailed, setFeeFailed] = useState(false);
+  const [feeAttempt, setFeeAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
+  // The last action's receipt wait ran out and tracking took over its hash.
+  const [handoff, setHandoff] = useState(false);
+  const [positionsOwner, setPositionsOwner] = useState<string | null>(null);
   const [positions, setPositions] = useState<V3Position[]>([]);
   const [v2Lp, setV2Lp] = useState<bigint>(0n);
   const [removePct, setRemovePct] = useState(100);
   const [selectedPos, setSelectedPos] = useState<bigint | null>(null);
   const [unlimitedApproval, setUnlimitedApproval] = useState(false);
+  // The deposit the typed amounts were last broadcast in (see clearsSentAmounts).
+  const sentDeposit = useRef<string | null>(null);
+
+  // The send in flight waits on its own receipt, so tracking polls only after.
+  const tracking = useLiquidityTransaction(address, { poll: !busy });
+  const pending = tracking.pending != null;
+  const statusView = liquidityStatusView({
+    busy,
+    status,
+    error,
+    txHash,
+    handoff,
+    pending: tracking.pending,
+    resolved: tracking.resolved,
+    stuck: tracking.stuck,
+  });
+  // Set once a handed-off or resumed transaction confirms; re-reads the positions.
+  const trackedConfirmation = statusView.confirmedHash;
 
   const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
+  // The fee pills also offer the pool the modal opened on and the one selected
+  // when the list leaves them out: "Manage" opens an NFT's own tier even when only
+  // another tier is listed (poolForPosition), and a refresh can drop either.
   const pairPools = useMemo(() => {
     if (!tokenA || !tokenB) return [];
-    return findPoolsForPair(pools, tokenA.address, tokenB.address);
-  }, [pools, tokenA, tokenB]);
+    return findPoolsForPair(withPools(pools, initialPool, selectedPool), tokenA.address, tokenB.address);
+  }, [pools, initialPool, selectedPool, tokenA, tokenB]);
 
+  // The selection follows the pair, never a refresh of the list (nextSelectedPool).
   useEffect(() => {
-    if (!tokenA || !tokenB) {
-      setSelectedPool(null);
-      return;
-    }
-    const matches = findPoolsForPair(pools, tokenA.address, tokenB.address);
-    if (matches.length === 0) {
-      setSelectedPool(null);
-      return;
-    }
-    setSelectedPool((prev) => {
-      if (prev && matches.some((m) => m.poolHash === prev.poolHash)) return prev;
-      return matches[0];
-    });
+    setSelectedPool((prev) =>
+      tokenA && tokenB ? nextSelectedPool(prev, pools, tokenA.address, tokenB.address) : null,
+    );
+  }, [tokenA, tokenB, pools]);
+
+  // A new pair starts with no amounts. Keyed on the pair alone, not the pool
+  // list: My Nest's widget re-fetches its pools every minute, and clearing on that
+  // refresh wiped typed amounts and the chosen NFT while the modal stayed open (on
+  // staging the first NFT was then silently re-chosen). Neither the pool nor the
+  // chosen NFT changes on a refresh: the effect above keeps the pool, and the one
+  // below re-checks the NFT whenever the pool's positions change.
+  useEffect(() => {
     setAmount0("");
     setAmount1("");
-    setSelectedPos(null);
-  }, [tokenA, tokenB, pools]);
+    setQuoted(null);
+    sentDeposit.current = null;
+  }, [tokenA, tokenB]);
+
+  // A deposit sent from this form ended in a way that means it went through, or
+  // may have: clear its amounts as a direct success does, so Add is not left one
+  // click from a second deposit once a handed-off send confirms.
+  const trackedEnding = tracking.resolved;
+  useEffect(() => {
+    if (!clearsSentAmounts(trackedEnding, sentDeposit.current)) return;
+    sentDeposit.current = null;
+    setAmount0("");
+    setAmount1("");
+    setQuoted(null);
+  }, [trackedEnding]);
 
   const depositA = useMemo(() => {
     if (!selectedPool || !tokenA || !tokenB) return tokenA;
@@ -200,30 +341,49 @@ export function LiquidityModal({
       : tokenA;
   }, [selectedPool, tokenA, tokenB]);
 
+  const {
+    decimals: depositDecimals,
+    failed: decimalsFailed,
+    retry: retryDecimals,
+  } = useLiquidityDecimals(depositA?.address, depositB?.address);
+
   const pool = selectedPool;
   // A pool from the second indexed v2 factory has no router here, so say so
   // instead of enabling a button whose only outcome is a confusing throw.
   const unroutable = poolRoutingSupport(pool?.factory) === "unsupported";
 
   useEffect(() => {
+    let cancelled = false;
+    setFeeFailed(false);
     if (pool?.version === "v3") {
-      readPoolFee(pool.poolHash as Address)
-        .then(setFee)
-        .catch(() => setFee(pool.fee));
-    } else if (pool) {
-      setFee(pool.fee);
+      setFee(null);
+      void readPoolFee(pool.poolHash as Address)
+        .then((value) => { if (!cancelled) setFee(value); })
+        .catch(() => {
+          if (cancelled) return;
+          setFee(null);
+          setFeeFailed(true);
+        });
+    } else {
+      setFee(pool?.fee ?? null);
     }
-  }, [pool]);
+    return () => { cancelled = true; };
+  }, [pool, feeAttempt]);
 
+  const positionsRequest = useRef(0);
   const refreshPositions = useCallback(async () => {
+    const request = ++positionsRequest.current;
+    setV2Lp(0n);
     if (!address || !pool) return;
     try {
       if (pool.version === "v3") {
-        setPositions(await fetchV3Positions(address as Address));
+        const nextPositions = await fetchV3Positions(address as Address);
+        if (request !== positionsRequest.current) return;
+        setPositions(nextPositions);
+        setPositionsOwner(address.toLowerCase());
       } else {
-        setV2Lp(
-          await fetchV2LpBalance(pool.poolHash as Address, address as Address)
-        );
+        const balance = await fetchV2LpBalance(pool.poolHash as Address, address as Address);
+        if (request === positionsRequest.current) setV2Lp(balance);
       }
     } catch {
       /* ignore */
@@ -234,35 +394,42 @@ export function LiquidityModal({
     refreshPositions();
   }, [refreshPositions]);
 
-  const matchingPositions = useMemo(() => {
-    if (!pool) return [];
-    const a = norm(pool.token0Address);
-    const b = norm(pool.token1Address);
-    return positions.filter((p) => {
-      const t0 = norm(p.token0);
-      const t1 = norm(p.token1);
-      return ((t0 === a && t1 === b) || (t0 === b && t1 === a)) && p.liquidity > 0n;
-    });
-  }, [positions, pool]);
-
+  // A handed-off or resumed transaction confirmed: re-read positions once for it.
+  // Keyed on the hash, so neither a pool switch (the effect above re-reads then)
+  // nor the next action clearing the line triggers a second read.
+  const refreshedFor = useRef<string | null>(null);
   useEffect(() => {
-    if (matchingPositions.length && selectedPos == null) {
-      setSelectedPos(matchingPositions[0].tokenId);
-    }
-  }, [matchingPositions, selectedPos]);
+    if (!trackedConfirmation || trackedConfirmation === refreshedFor.current) return;
+    refreshedFor.current = trackedConfirmation;
+    void refreshPositions();
+  }, [trackedConfirmation, refreshPositions]);
+
+  const matchingPositions = useMemo(() => {
+    if (!pool || pool.version !== "v3" || positionsOwner !== address?.toLowerCase()) return [];
+    return positionsForPool(positions, pool.token0Address, pool.token1Address, fee);
+  }, [positions, positionsOwner, address, pool, fee]);
+
+  // Prefers the NFT "Manage" was clicked on over the first one listed: with two
+  // NFTs in one tier, "Remove 100%" otherwise exited the other one.
+  const wantedPosition = position ?? null;
+  useEffect(() => {
+    setSelectedPos((previous) => nextSelectedPosition(previous, matchingPositions, wantedPosition));
+  }, [matchingPositions, wantedPosition]);
 
   const addRows = useMemo<DisclosureRow[]>(() => {
-    if (!pool || !depositA || !depositB) return [];
+    if (!pool || !depositA || !depositB || !depositDecimals) return [];
     return depositDisclosure({
       version: pool.version,
       symbolA: depositA.symbol,
       symbolB: depositB.symbol,
       amountA: amount0,
       amountB: amount1,
+      decimalsA: depositDecimals.a,
+      decimalsB: depositDecimals.b,
       slippageBps: DEFAULT_SLIPPAGE_BPS,
       approvalMode,
     });
-  }, [pool, depositA, depositB, amount0, amount1, approvalMode]);
+  }, [pool, depositA, depositB, amount0, amount1, approvalMode, depositDecimals]);
 
   const removeRows = useMemo<DisclosureRow[]>(() => {
     if (!pool) return [];
@@ -277,14 +444,29 @@ export function LiquidityModal({
     });
   }, [pool, approvalMode, v2Lp, removePct]);
 
+  // amount0 is depositA and amount1 is depositB, so each quote is cut to the
+  // decimals of the side it fills. A quote made before those decimals were read
+  // is cut by the effect below once they are.
   const onAmount0 = (v: string) => {
     setAmount0(v);
-    if (pool) setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1));
+    if (pool) {
+      setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1, depositDecimals?.b));
+      setQuoted("b");
+    }
   };
   const onAmount1 = (v: string) => {
     setAmount1(v);
-    if (pool) setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0));
+    if (pool) {
+      setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0, depositDecimals?.a));
+      setQuoted("a");
+    }
   };
+
+  useEffect(() => {
+    if (!depositDecimals) return;
+    if (quoted === "b") setAmount1((v) => truncateDecimalAmount(v, depositDecimals.b));
+    if (quoted === "a") setAmount0((v) => truncateDecimalAmount(v, depositDecimals.a));
+  }, [depositDecimals, quoted]);
 
   const selectToken = (t: LpToken) => {
     if (pickSide === "a") {
@@ -302,6 +484,27 @@ export function LiquidityModal({
     setTokenB(tokenA);
   };
 
+  const beginAction = () => {
+    setBusy(true);
+    setError(null);
+    setStatus("Confirm in your wallet…");
+    setTxHash(null);
+    setHandoff(false);
+    // The last transaction's ending has been seen; it must not speak for this action.
+    tracking.acknowledge();
+  };
+  const onBroadcast = (hash: `0x${string}`) => {
+    setTxHash(hash);
+    setStatus(LIQUIDITY_STATUS_COPY.pending);
+  };
+  // The receipt wait ran out, or another send is still pending: tracking reports
+  // that hash from here until it ends.
+  const handOff = (hash: `0x${string}`) => {
+    setTxHash(hash);
+    setStatus(null);
+    setHandoff(true);
+  };
+
   const handleAdd = async () => {
     if (!walletProvider || !address) {
       setWalletOpen(true);
@@ -311,10 +514,7 @@ export function LiquidityModal({
       setError("Select a token pair with an existing pool");
       return;
     }
-    setBusy(true);
-    setError(null);
-    setStatus("Confirm in your wallet…");
-    setTxHash(null);
+    beginAction();
     try {
       const hash = await addLiquidity({
         provider: walletProvider,
@@ -326,6 +526,10 @@ export function LiquidityModal({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
+        onBroadcast: (hash) => {
+          sentDeposit.current = hash;
+          onBroadcast(hash);
+        },
         // Passed explicitly, not left to defaults: these are the two numbers the
         // summary above the button promised, so they have to be the same numbers.
         slippageBps: DEFAULT_SLIPPAGE_BPS,
@@ -335,8 +539,13 @@ export function LiquidityModal({
       setStatus("Liquidity added");
       setAmount0("");
       setAmount1("");
+      setQuoted(null);
       await refreshPositions();
     } catch (e) {
+      if (e instanceof LiquidityPendingError) {
+        handOff(e.hash);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Add liquidity failed");
       setStatus(null);
     } finally {
@@ -350,10 +559,7 @@ export function LiquidityModal({
       return;
     }
     if (!pool) return;
-    setBusy(true);
-    setError(null);
-    setStatus("Confirm in your wallet…");
-    setTxHash(null);
+    beginAction();
     try {
       let hash: `0x${string}`;
       if (pool.version === "v3") {
@@ -363,9 +569,11 @@ export function LiquidityModal({
           provider: walletProvider,
           owner: address as Address,
           tokenId: pos.tokenId,
+          poolAddress: pool.poolHash as Address,
           liquidity: pos.liquidity,
           percent: removePct,
           slippageBps: DEFAULT_SLIPPAGE_BPS,
+          onBroadcast,
         });
       } else {
         if (v2Lp <= 0n) throw new Error("No LP tokens in this pool");
@@ -379,12 +587,17 @@ export function LiquidityModal({
           percent: removePct,
           slippageBps: DEFAULT_SLIPPAGE_BPS,
           approvalMode,
+          onBroadcast,
         });
       }
       setTxHash(hash);
       setStatus("Liquidity removed");
       await refreshPositions();
     } catch (e) {
+      if (e instanceof LiquidityPendingError) {
+        handOff(e.hash);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Remove liquidity failed");
       setStatus(null);
     } finally {
@@ -523,7 +736,15 @@ export function LiquidityModal({
                       key={p.poolHash}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => setSelectedPool(p)}
+                      onClick={() => {
+                        // Only a switch resets: the fee is re-read when the pool
+                        // changes, so clearing it for the active pill would leave
+                        // it unknown and the Remove tab empty.
+                        if (active) return;
+                        setSelectedPool(p);
+                        setSelectedPos(null);
+                        setFee(null);
+                      }}
                       className={`inline-flex h-6 items-center rounded border px-2 font-mono text-[11px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                         active
                           ? "border-primary/40 bg-primary/[0.10] text-foreground heat-edge-primary"
@@ -595,13 +816,17 @@ export function LiquidityModal({
                     {UNSUPPORTED_DEX_MESSAGE}
                   </p>
                 )}
+                {decimalsFailed && (
+                  <LiquidityRetryLine message={DECIMALS_FAILED_MESSAGE} onRetry={retryDecimals} />
+                )}
                 <button
                   type="button"
                   disabled={
                     busy ||
+                    pending ||
                     !pool ||
                     unroutable ||
-                    (!!isConnected && (!amount0 || !amount1))
+                    (!!isConnected && (!amount0 || !amount1 || !depositDecimals))
                   }
                   onClick={handleAdd}
                   className="h-11 w-full rounded border border-btn/50 bg-transparent text-[14px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -624,7 +849,16 @@ export function LiquidityModal({
             ) : (
               <>
                 {pool.version === "v3" ? (
-                  matchingPositions.length === 0 ? (
+                  feeFailed ? (
+                    // Without the tier the filter cannot tell this pool's NFTs
+                    // from another tier's, so say that instead of "No positions".
+                    <div className="rounded border border-border/60 bg-muted/25 px-5 py-10 text-center">
+                      <LiquidityRetryLine
+                        message="Could not read this pool's fee tier, so your positions can't be listed."
+                        onRetry={() => setFeeAttempt((n) => n + 1)}
+                      />
+                    </div>
+                  ) : matchingPositions.length === 0 ? (
                     <div className="rounded border border-border/60 bg-muted/25 px-5 py-10 text-center">
                       <div className="text-[15px] font-semibold mb-1">
                         No positions
@@ -728,6 +962,7 @@ export function LiquidityModal({
                   type="button"
                   disabled={
                     busy ||
+                    pending ||
                     unroutable ||
                     (pool.version === "v3"
                       ? matchingPositions.length === 0
@@ -747,25 +982,7 @@ export function LiquidityModal({
               </>
             )}
 
-            {status && (
-              <p className="text-center text-[13px] text-success">{status}</p>
-            )}
-            {error && (
-              // Inline mono error per the input grammar — never a toast.
-              <p className="break-words text-center font-mono text-[11px] text-destructive">
-                {error}
-              </p>
-            )}
-            {txHash && (
-              <a
-                href={`${explorer}/tx/${txHash}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="block text-center text-[13px] text-primary hover:underline"
-              >
-                View transaction ↗
-              </a>
-            )}
+            <LiquidityStatus view={statusView} explorer={explorer} onClear={tracking.clear} />
           </div>
         </div>
       </div>
