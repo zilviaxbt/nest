@@ -4,6 +4,7 @@ import type { Database } from "../../Database";
 import type { IMetaRepository } from "../../../interfaces";
 import { createExplorerRepositories } from "./index";
 import type { IExplorerMeta, IExplorerRepositories } from "./IExplorerRepositories";
+import { OPEN_WRITE_VIEW } from "./retentionFloors";
 
 /**
  * One explorer transaction at a time per SQLite connection, across async
@@ -111,6 +112,15 @@ export function createSqliteExplorerAdapter(
   const blockMinNumberSinceStmt = db.prepare(
     `SELECT number FROM blocks WHERE ts >= @since ORDER BY ts ASC LIMIT 1`,
   );
+  // The pruner's retention-floor and chain-time reads, mirroring Pg. SQLite
+  // keeps no floors (retention below), so the pruner never asks for them here;
+  // they exist to keep the seam whole.
+  const blockMaxNumberBeforeStmt = db.prepare(
+    `SELECT number FROM blocks WHERE ts < @before ORDER BY ts DESC, number DESC LIMIT 1`,
+  );
+  const blockTsAtOrBelowStmt = db.prepare(
+    `SELECT ts FROM blocks WHERE number <= @number ORDER BY number DESC LIMIT 1`,
+  );
 
   const adapter: IExplorerRepositories = {
     blocks: {
@@ -127,6 +137,14 @@ export function createSqliteExplorerAdapter(
       minNumberSince: async (since) => {
         const row = blockMinNumberSinceStmt.get({ since }) as { number: number } | undefined;
         return row?.number ?? null;
+      },
+      maxNumberBefore: async (before) => {
+        const row = blockMaxNumberBeforeStmt.get({ before }) as { number: number } | undefined;
+        return row?.number ?? null;
+      },
+      tsAtOrBelow: async (number) => {
+        const row = blockTsAtOrBelowStmt.get({ number }) as { ts: number } | undefined;
+        return row?.ts ?? null;
       },
       countInRange: async (from, to) => sync.blocks.countInRange(from, to),
       countsSince: async (since) => {
@@ -160,7 +178,9 @@ export function createSqliteExplorerAdapter(
       insertMany: async (rows) => {
         sync.logs.upsertMany(rows);
       },
-      byTx: async (h) => sync.logs.byTx(h),
+      // The block hint narrows a partitioned Postgres table; the SQLite table
+      // is keyed on the hash already, so the hint is accepted and ignored.
+      byTx: async (h, _blockNumber) => sync.logs.byTx(h),
       pruneOlderThanChunk: async (ts, limit) => sync.logs.pruneOlderThanChunk(ts, limit),
     },
     tokenTransfers: {
@@ -172,7 +192,7 @@ export function createSqliteExplorerAdapter(
       },
       seedDeltaFloor: async (block) => sync.tokenTransfers.seedDeltaFloor(block),
       backfillBalances: async () => sync.tokenTransfers.backfillBalances(),
-      byTx: async (h) => sync.tokenTransfers.byTx(h),
+      byTx: async (h, _blockNumber) => sync.tokenTransfers.byTx(h),
       byToken: async (t, limit, before, beforeLog) =>
         sync.tokenTransfers.byToken(t, limit, before, beforeLog),
       byAddress: async (a, limit, before) => sync.tokenTransfers.byAddress(a, limit, before),
@@ -230,8 +250,9 @@ export function createSqliteExplorerAdapter(
         sync.nftMarket.logsByTopicsInRange(topics, from, to),
       nftTransfersInRange: async (from, to) => sync.nftMarket.nftTransfersInRange(from, to),
       nft1155TransfersInRange: async (from, to) => sync.nftMarket.nft1155TransfersInRange(from, to),
-      transactionsByHashes: async (hashes) => sync.nftMarket.transactionsByHashes(hashes),
-      tokenTransfersByTxHashes: async (hashes, token) =>
+      // Block ranges only narrow a partitioned Postgres table: ignored here.
+      transactionsByHashes: async (hashes, _fromBlock, _toBlock) => sync.nftMarket.transactionsByHashes(hashes),
+      tokenTransfersByTxHashes: async (hashes, token, _fromBlock, _toBlock) =>
         sync.nftMarket.tokenTransfersByTxHashes(hashes, token),
       knownContracts: async (addrs) => sync.nftMarket.knownContracts(addrs),
       contractsWithSalesSince: async (since) => sync.nftMarket.contractsWithSalesSince(since),
@@ -282,7 +303,7 @@ export function createSqliteExplorerAdapter(
         sync.nativeTransfers.upsertMany(rows);
       },
       count: async () => sync.nativeTransfers.count(),
-      byTx: async (h) => sync.nativeTransfers.byTx(h),
+      byTx: async (h, _blockNumber) => sync.nativeTransfers.byTx(h),
       byBlockRange: async (from, to) => sync.nativeTransfers.byBlockRange(from, to),
       pruneOlderThanChunk: async (ts, limit) => sync.nativeTransfers.pruneOlderThanChunk(ts, limit),
     },
@@ -347,6 +368,15 @@ export function createSqliteExplorerAdapter(
       listBlocked: async () => [],
       markHealed: async () => {},
       blockedSummary: async () => ({ blocks: 0, oldest: null, newest: null, fallbackHealed: 0, lastFallbackHealTs: null }),
+    },
+    // Retention floors are a Postgres-path feature (Explorer Plan A PR-2). On
+    // the rollback store retention stays exactly the pruner's row deletes:
+    // writers skip nothing, readers hide nothing, and the pruner publishes
+    // only balances:covered_from.
+    retention: {
+      readForWrite: async () => OPEN_WRITE_VIEW,
+      readState: async () => null,
+      writeRecord: async () => {},
     },
     meta: new SqliteExplorerMeta(meta),
     transaction: async <T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> => {

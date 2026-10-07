@@ -5,6 +5,7 @@ import type {
   ITokenRepository,
 } from "../../interfaces";
 import type {
+  AddressRelationship,
   Log,
   RpcBlock,
   RpcReceipt,
@@ -21,9 +22,14 @@ import type {
 } from "../../types";
 import { getCreateAddress } from "ethers";
 import { mapWithConcurrency } from "../../utils/concurrency";
-import type { BalanceDelta, IExplorerRepositories } from "../../database/repositories/explorer";
+import type {
+  BalanceDelta,
+  ExplorerHistoryTable,
+  IExplorerRepositories,
+} from "../../database/repositories/explorer";
 import { BalanceDeltaAccumulator } from "../../database/repositories/explorer";
 import { ensureDeltaFloor, readDeltaFloor } from "./deltaFloor";
+import { aggregateTransferRows, aggregateTxRows, RelationshipDeltaAccumulator } from "./relationshipDeltas";
 import {
   addressFromTopic,
   APPROVAL_TOPIC,
@@ -113,7 +119,34 @@ export interface CoreIndexerConfig {
    * RelationshipAggregator.
    */
   readonly onHistoryRangePersisted?: (from: number, to: number) => Promise<void>;
+  /**
+   * Nest Maps edges are being built (a RelationshipAggregator is wired). Rows
+   * of a new block that are past retention are not stored, so nothing would
+   * ever aggregate them; with this on, persistWindow applies their edges
+   * itself, in the transaction that inserts the block (Explorer Plan A PR-2).
+   */
+  readonly relationshipEdges?: boolean;
 }
+
+/**
+ * Rows not stored because they were past retention, and the Nest Maps edge
+ * deltas applied for them inline, over some span of committed windows.
+ */
+export interface RetentionWriteTally {
+  transactions: number;
+  logs: number;
+  tokenTransfers: number;
+  nativeTransfers: number;
+  /** address_relationships deltas applied in window transactions for unstored rows. */
+  inlineEdges: number;
+}
+
+function emptyTally(): RetentionWriteTally {
+  return { transactions: 0, logs: 0, tokenTransfers: 0, nativeTransfers: 0, inlineEdges: 0 };
+}
+
+/** Cadence of the info line reporting rows past retention (design §7). */
+const RETENTION_REPORT_MS = 60_000;
 
 /** How many unresolved contracts the background enricher processes per pass. */
 const CONTRACT_ENRICH_BATCH = 50;
@@ -233,6 +266,11 @@ export class CoreIndexer implements ILifecycle {
    * the counter can never claim rows that failed to persist.
    */
   private ingestCounterTotal = 0;
+  /** Rows past retention since boot (committed windows only); see {@link retentionWriteTotals}. */
+  private readonly retentionTotals = emptyTally();
+  /** The part of retentionTotals the next info line reports, and when the last one went out. */
+  private readonly retentionPending = emptyTally();
+  private retentionReportedAt = Date.now();
 
   constructor(
     private readonly client: IChainClient,
@@ -762,8 +800,10 @@ export class CoreIndexer implements ILifecycle {
     const nextIngestTotal = live ? this.ingestCounterTotal + count : this.ingestCounterTotal;
     let staleSkip: "stale-generation" | "watermark-regression" | null = null;
     let novel: number[] = [];
+    // Filled inside the transaction, counted only once it commits.
+    const tally = emptyTally();
     await this.repos.transaction(async (tx) => {
-      novel = await this.persistWindow(tx, prepared.decoded);
+      novel = await this.persistWindow(tx, prepared.decoded, tally);
       if (opts?.backfillFloor !== undefined) {
         await tx.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, opts.backfillFloor);
       }
@@ -794,6 +834,7 @@ export class CoreIndexer implements ILifecycle {
       }
     });
     this.ingestCounterTotal = nextIngestTotal;
+    this.countRetention(tally);
     if (staleSkip) {
       this.logger.warn("Stale window committed data only — watermark left untouched", {
         from: prepared.from,
@@ -971,8 +1012,37 @@ export class CoreIndexer implements ILifecycle {
   public async ingestBlock(blockNumber: number): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
     if (!decoded) return false;
-    const novel = await this.repos.transaction((tx) => this.persist(tx, decoded));
+    const tally = emptyTally();
+    const novel = await this.repos.transaction((tx) => this.persistWindow(tx, [decoded], tally));
+    this.countRetention(tally);
     return novel.includes(blockNumber);
+  }
+
+  /**
+   * Rows past retention this process did not store, and inline Nest Maps edge
+   * deltas it applied for them, since boot (committed windows only).
+   */
+  public retentionWriteTotals(): RetentionWriteTally {
+    return { ...this.retentionTotals };
+  }
+
+  /** Add a committed window's tally; at most once a minute, report what accumulated. */
+  private countRetention(t: RetentionWriteTally): void {
+    for (const k of Object.keys(t) as Array<keyof RetentionWriteTally>) {
+      this.retentionTotals[k] += t[k];
+      this.retentionPending[k] += t[k];
+    }
+    const now = Date.now();
+    if (now - this.retentionReportedAt < RETENTION_REPORT_MS) return;
+    const p = this.retentionPending;
+    if (p.transactions + p.logs + p.tokenTransfers + p.nativeTransfers + p.inlineEdges > 0) {
+      this.logger.info("Explorer rows past retention not stored", {
+        ...p,
+        sinceMs: now - this.retentionReportedAt,
+      });
+    }
+    for (const k of Object.keys(p) as Array<keyof RetentionWriteTally>) p[k] = 0;
+    this.retentionReportedAt = now;
   }
 
   /**
@@ -1408,11 +1478,6 @@ export class CoreIndexer implements ILifecycle {
     return pending.length;
   }
 
-  /** Persist a single decoded block (used by the one-off {@link ingestBlock} path). */
-  private async persist(repos: IExplorerRepositories, d: DecodedBlock): Promise<number[]> {
-    return this.persistWindow(repos, [d]);
-  }
-
   /**
    * Persist a whole window of decoded blocks with ONE bulk write per table.
    * Rows are concatenated across blocks and address stats are aggregated in
@@ -1427,10 +1492,32 @@ export class CoreIndexer implements ILifecycle {
    * already-indexed block (address backfill, crash replay, a heal racing the
    * live tail, a reorg replacement, a re-walk after the pruner deleted its
    * transfer rows) can never double-count. The row tables themselves still
-   * upsert for every block — re-ingest is how receipt-fidelity fields
-   * (status/gasUsed/failed_tx_count) heal — only the additive effects are gated.
+   * upsert for every block within retention — re-ingest is how
+   * receipt-fidelity fields (status/gasUsed/failed_tx_count) heal — only the
+   * additive effects are gated.
+   *
+   * Retention (Explorer Plan A PR-2): a block's rows of a history table are
+   * not stored when the block is past that table's retention, i.e. its number
+   * is below the table's floor or its ts below the cutoff the floor was
+   * published with (amendment A9; retentionFloors.ts), read once inside this
+   * transaction. Those are exactly the rows today's pruner would delete at its
+   * next pass, so writing them was pure churn; nothing else changes for the
+   * block. Its blocks row, address_stats, NFT, contract-creation and ERC-20
+   * balance effects never depended on its rows being stored and are applied
+   * exactly as before. Nest Maps edges did depend on it — every edge path
+   * (the sweep, the heal and history hooks, AddressBackfiller) aggregates
+   * stored rows — so for a NEW block the edges of its unstored rows are
+   * applied here, in the same transaction (relationshipDeltas.ts). A row is
+   * either stored or not, never both, so each is counted exactly once; an
+   * already-indexed block applies none, as before. On the SQLite rollback
+   * store, and on Postgres before the pruner first publishes, every floor is 0
+   * and nothing is skipped. `tally` receives what this window left out.
    */
-  private async persistWindow(repos: IExplorerRepositories, blocks: DecodedBlock[]): Promise<number[]> {
+  private async persistWindow(
+    repos: IExplorerRepositories,
+    blocks: DecodedBlock[],
+    tally: RetentionWriteTally = emptyTally(),
+  ): Promise<number[]> {
     if (blocks.length === 0) return [];
 
     const allBlocks: StoredBlock[] = [];
@@ -1441,6 +1528,9 @@ export class CoreIndexer implements ILifecycle {
     const allNft1155: StoredNft1155Transfer[] = [];
     const allNative: StoredNativeTransfer[] = [];
     const allCc: StoredContractCreation[] = [];
+    // Rows of new blocks past retention, whose Nest Maps edges apply inline.
+    const unstoredTxs: StoredTransaction[] = [];
+    const unstoredTransfers: StoredTokenTransfer[] = [];
 
     interface Touch {
       firstTs: number;
@@ -1471,12 +1561,8 @@ export class CoreIndexer implements ILifecycle {
 
     for (const d of blocks) {
       allBlocks.push(d.block);
-      for (const tx of d.transactions) allTxs.push(tx);
-      for (const l of d.logs) allLogs.push(l);
-      for (const t of d.tokenTransfers) allTransfers.push(t);
       for (const n of d.nftTransfers) allNft.push(n);
       for (const n of d.nft1155Transfers) allNft1155.push(n);
-      for (const nt of d.nativeTransfers) allNative.push(nt);
       for (const cc of d.contractCreations) allCc.push(cc);
     }
 
@@ -1485,6 +1571,32 @@ export class CoreIndexer implements ILifecycle {
     // transaction that first inserted it — deriving them again from the decoded
     // content would inflate sent/recv/created_contracts permanently.
     const novel = new Set(await repos.blocks.upsertMany(allBlocks));
+
+    // Which rows to store. One meta read; zeros (store everything) on SQLite
+    // and until the pruner publishes.
+    const retention = await repos.retention.readForWrite();
+    const past = (t: ExplorerHistoryTable, d: DecodedBlock): boolean =>
+      d.block.number < retention.floors[t] || d.block.ts < retention.cutoffs[t];
+    for (const d of blocks) {
+      const isNew = novel.has(d.block.number);
+      if (past("transactions", d)) {
+        tally.transactions += d.transactions.length;
+        if (isNew) for (const tx of d.transactions) unstoredTxs.push(tx);
+      } else {
+        for (const tx of d.transactions) allTxs.push(tx);
+      }
+      if (past("logs", d)) tally.logs += d.logs.length;
+      else for (const l of d.logs) allLogs.push(l);
+      if (past("token_transfers", d)) {
+        tally.tokenTransfers += d.tokenTransfers.length;
+        if (isNew) for (const t of d.tokenTransfers) unstoredTransfers.push(t);
+      } else {
+        for (const t of d.tokenTransfers) allTransfers.push(t);
+      }
+      if (past("native_transfers", d)) tally.nativeTransfers += d.nativeTransfers.length;
+      else for (const nt of d.nativeTransfers) allNative.push(nt);
+    }
+
     for (const d of blocks) {
       if (!novel.has(d.block.number)) continue;
       const ts = d.block.ts;
@@ -1503,6 +1615,17 @@ export class CoreIndexer implements ILifecycle {
       }
     }
     const balanceDeltas = await this.balanceDeltasFor(repos, blocks, novel);
+    // The edges every aggregation path would have counted had these rows been
+    // stored: the same per-(src, dst) arithmetic RelationshipAggregator applies
+    // to stored rows, over this window's unstored rows of new blocks.
+    let inlineEdges: AddressRelationship[] = [];
+    if (this.config.relationshipEdges && (unstoredTxs.length > 0 || unstoredTransfers.length > 0)) {
+      const edges = new RelationshipDeltaAccumulator();
+      edges.addTxAggs(aggregateTxRows(unstoredTxs));
+      edges.addTransferAggs(aggregateTransferRows(unstoredTransfers));
+      inlineEdges = edges.toArray();
+      tally.inlineEdges += inlineEdges.length;
+    }
 
     await repos.transactions.upsertMany(allTxs);
     await repos.logs.insertMany(allLogs);
@@ -1533,6 +1656,9 @@ export class CoreIndexer implements ILifecycle {
         createdContracts: v.created,
       })),
     );
+    // Last, after every other table (each writer sorts by its own key, and
+    // all windows take their locks in this one table order).
+    if (inlineEdges.length > 0) await repos.relationships.applyDeltas(inlineEdges);
     return [...novel].sort((a, b) => a - b);
   }
 

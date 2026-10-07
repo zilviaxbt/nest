@@ -1,5 +1,20 @@
-import type { IExplorerRepositories } from "../database/repositories/explorer";
-import { META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
+import type {
+  ComputedFloor,
+  ExplorerHistoryTable,
+  IExplorerRepositories,
+  RetentionPolicy,
+} from "../database/repositories/explorer";
+import {
+  EXPLORER_HISTORY_TABLES,
+  lengthenedTables,
+  lowerForPolicy,
+  mergePublish,
+  META_BALANCES_COVERED_FROM,
+  retentionCutoff,
+  retentionWindowSeconds,
+  sameRecord,
+  samePolicy,
+} from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
 
@@ -22,6 +37,115 @@ export function isExplorerPruneEnabled(raw: string | undefined): boolean {
 /** Pause pruning above this live lag; resume under RESUME_LAG_BLOCKS (ExplorerGapHealer's numbers). */
 const PAUSE_LAG_BLOCKS = 500;
 const RESUME_LAG_BLOCKS = 150;
+
+/**
+ * Retention floors move only while the wall clock is at most this far ahead
+ * of the chain: the ts of the explorer's newest committed block (design §3.6
+ * step 1). A clock jump, or a node that stopped producing blocks while the
+ * clock ran on, would otherwise push every cutoff past rows still in
+ * retention by chain time.
+ */
+export const RETENTION_CHAIN_TIME_SLACK_SEC = 3_600;
+
+/**
+ * Block-distance sanity on a computed floor: a retention window of S seconds
+ * spans at least S × this many blocks (the chain runs near 10 per second), so
+ * a floor closer than that to the explorer's head comes from a bad timestamp,
+ * not from the cutoff, and is refused.
+ */
+const MIN_BLOCKS_PER_SECOND = 2;
+
+/** Chain time: the newest committed block (the live watermark's, else the highest indexed) and its ts. */
+interface ChainTime {
+  block: number;
+  ts: number;
+}
+
+async function readChainTime(explorer: IExplorerRepositories): Promise<ChainTime | null> {
+  const last = await explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK);
+  const top = last ?? (await explorer.blocks.maxNumber());
+  if (top === null || top === undefined) return null;
+  const ts = await explorer.blocks.tsAtOrBelow(top);
+  return ts === null ? null : { block: top, ts };
+}
+
+/** Why floors may not move now, or null when the chain-time check passes. */
+function chainTimeHold(chain: ChainTime | null, nowSec: number): string | null {
+  if (!chain) return "no committed block to read chain time from";
+  const ahead = nowSec - chain.ts;
+  if (ahead > RETENTION_CHAIN_TIME_SLACK_SEC) {
+    return `wall clock is ${ahead}s ahead of chain time (block ${chain.block}), more than ${RETENTION_CHAIN_TIME_SLACK_SEC}s`;
+  }
+  return null;
+}
+
+/**
+ * Each table's floor under `policy` at `nowSec`: its cutoff, and 1 + the
+ * highest indexed block whose ts is below it (0 when retention is off or no
+ * block is that old). One blocks seek per distinct cutoff.
+ */
+async function computeFloors(
+  explorer: IExplorerRepositories,
+  tables: readonly ExplorerHistoryTable[],
+  policy: RetentionPolicy,
+  nowSec: number,
+): Promise<Partial<Record<ExplorerHistoryTable, ComputedFloor>>> {
+  const byCutoff = new Map<number, number>();
+  const out: Partial<Record<ExplorerHistoryTable, ComputedFloor>> = {};
+  for (const t of tables) {
+    const cutoff = retentionCutoff(policy, t, nowSec);
+    let floor = byCutoff.get(cutoff);
+    if (floor === undefined) {
+      floor = cutoff === -Infinity ? 0 : ((await explorer.blocks.maxNumberBefore(cutoff)) ?? -1) + 1;
+      byCutoff.set(cutoff, floor);
+    }
+    out[t] = { cutoff, floor };
+  }
+  return out;
+}
+
+/**
+ * Explorer boot, before any component starts (amendment A5): when the
+ * retention window of a table is now LONGER than the one its floor was
+ * computed under, lower that floor to max(storage floor, min(stored floor,
+ * the floor of the new cutoff)), and its cutoff likewise, so heals inside the
+ * extended window are stored and shown again. A shorter window changes
+ * nothing here; it rises at the pruner's next complete drain. Retention off
+ * (days 0) lowers every floor to its storage floor. Lowering never deletes or
+ * hides a row, so it ignores the pruner's switch and lag gate; it is held
+ * only, and loudly, when the chain-time check fails. Held, the floors stay
+ * until the pruner's next publish lowers them (retention on) or the next boot
+ * does (retention off: no pruner runs). No-op on a store that keeps no floors
+ * (SQLite) or has none yet.
+ */
+export async function reconcileRetentionFloorsAtBoot(
+  explorer: IExplorerRepositories,
+  policy: RetentionPolicy,
+  logger: ILogger,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<"none" | "unchanged" | "lowered" | "held"> {
+  const state = await explorer.retention.readState();
+  if (!state?.record) return "none";
+  const record = state.record;
+  const longer = samePolicy(record.policy, policy) ? [] : lengthenedTables(record.policy, policy);
+  if (longer.length === 0) return "unchanged";
+  const held = chainTimeHold(await readChainTime(explorer), nowSec);
+  if (held) {
+    logger.error(
+      "Retention floors NOT lowered for the longer retention window; heals inside it store no rows until they are",
+      { reason: held, from: record.policy, to: policy, tables: longer },
+    );
+    return "held";
+  }
+  const next = lowerForPolicy(record, policy, await computeFloors(explorer, longer, policy, nowSec), state.storage);
+  await explorer.retention.writeRecord(next);
+  logger.info("Retention floors lowered for the longer retention window", {
+    from: record.policy,
+    to: policy,
+    floors: Object.fromEntries(longer.map((t) => [t, { was: record.floors[t], now: next.floors[t] }])),
+  });
+  return "lowered";
+}
 
 /**
  * Enforces a retention window on the explorer's append-only history tables:
@@ -74,6 +198,17 @@ const RESUME_LAG_BLOCKS = 150;
  * and the drain counts it as drained, coverage watermark included. ONLY keeps
  * a chunk that races the swap off every partition (a ctid is unique only
  * within one relation).
+ *
+ * Retention floors (Explorer Plan A PR-2): after each table's drain completes
+ * the pruner publishes that table's floor (publishFloors), the block below
+ * which writers store no row and user-facing readers show none. It is still
+ * the only owner of retention: floors move exactly when, and only when, its
+ * deletes finish, under the same gates (operator switch, lag gate, the first
+ * pass five minutes after boot), plus a chain-time check. On a plain table
+ * the deletes keep doing the physical work, so readers see what they always
+ * saw while re-walks of old blocks stop writing rows only to delete them; on
+ * a partitioned table the floor alone keeps the edge where these deletes left
+ * it. reconcileRetentionFloorsAtBoot handles a longer window (amendment A5).
  */
 export class ExplorerPruner implements ILifecycle {
   private readonly logger: ILogger;
@@ -86,6 +221,10 @@ export class ExplorerPruner implements ILifecycle {
   /** Last operator on/off state read from the shared flag (for change logging). */
   private operatorEnabled = true;
   private lastLoggedOperator: boolean | null = null;
+  /** True while the chain-time check holds every floor; the error is logged on the change only. */
+  private floorsHeld = false;
+  /** Tables whose floor the block-distance check refuses; logged on the change only. */
+  private readonly floorsRefused = new Set<ExplorerHistoryTable>();
 
   constructor(
     private readonly explorer: IExplorerRepositories,
@@ -150,9 +289,11 @@ export class ExplorerPruner implements ILifecycle {
       // interval simply retries next tick.
       if (!(await this.operatorAllowsRun()) || !(await this.permitted())) return;
       const nowSec = Math.floor(Date.now() / 1000);
-      const baseCutoff = nowSec - this.retentionDays * 86_400;
-      // Multiplier may be fractional (e.g. 1.5); floor keeps the cutoff integral.
-      const txCutoff = nowSec - Math.floor(this.retentionDays * this.txRetentionMultiplier * 86_400);
+      // The same cutoffs the retention floors are published from, so a floor
+      // always sits exactly where its table's deletes stopped. The multiplier
+      // may be fractional (e.g. 1.5); the tx window is floored to whole seconds.
+      const baseCutoff = retentionCutoff(this.policy, "logs", nowSec);
+      const txCutoff = retentionCutoff(this.policy, "transactions", nowSec);
       // Largest table first so a pass cut short by shutdown still reclaimed the
       // most disk. Tables are independent (no FKs), so order is free to choose.
       const logs = await this.drain((chunk) => this.explorer.logs.pruneOlderThanChunk(baseCutoff, chunk));
@@ -185,12 +326,99 @@ export class ExplorerPruner implements ILifecycle {
           txOlderThanDays: this.retentionDays * this.txRetentionMultiplier,
         });
       }
+      if (this.running) {
+        await this.publishFloors(nowSec, {
+          logs: logs.complete,
+          token_transfers: tokenTransfers.complete,
+          native_transfers: nativeTransfers.complete,
+          transactions: transactions.complete,
+        });
+      }
     } catch (err) {
       this.logger.warn("Explorer prune failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {
       this.pruning = false;
+    }
+  }
+
+  /** The policy floors are computed and recorded under (retentionFloors.ts). */
+  private get policy(): RetentionPolicy {
+    return { days: this.retentionDays, txMult: this.txRetentionMultiplier };
+  }
+
+  /**
+   * Publish the retention floor of every table whose drain to its cutoff
+   * completed in this pass (Explorer Plan A PR-2): 1 + the highest indexed
+   * block below that cutoff, merged into `explorer:retention_floors` by the
+   * policy rules in retentionFloors.ts (one meta row, written only when it
+   * changes). Per table and only after that table's own drain, so a floor
+   * never hides a row before today's deletes have removed it: a reader of a
+   * plain table sees exactly what this pruner leaves, and a cut-short drain
+   * leaves its table's floor where it was. Floors are what writers skip below
+   * and what readers of a partitioned table cannot see past.
+   *
+   * Held, with an error, when the wall clock runs more than an hour ahead of
+   * chain time (the deletes themselves are today's and still ran); a table
+   * whose computed floor fails the block-distance check is left out, also
+   * with an error. On a store that keeps no floors (SQLite) nothing is read
+   * or written. A failure here never fails the pass: the next pass retries.
+   */
+  private async publishFloors(nowSec: number, complete: Record<ExplorerHistoryTable, boolean>): Promise<void> {
+    const tables = EXPLORER_HISTORY_TABLES.filter((t) => complete[t]);
+    if (tables.length === 0) return;
+    try {
+      const state = await this.explorer.retention.readState();
+      if (state === null) return;
+      const chain = await readChainTime(this.explorer);
+      const held = chainTimeHold(chain, nowSec);
+      if (held || !chain) {
+        if (!this.floorsHeld) {
+          this.logger.error("Retention floors held: no floor moves until chain time catches up", { reason: held });
+        }
+        this.floorsHeld = true;
+        return;
+      }
+      if (this.floorsHeld) this.logger.info("Retention floors moving again: chain time is within bounds");
+      this.floorsHeld = false;
+      const policy = this.policy;
+      let record = state.record;
+      if (record && !samePolicy(record.policy, policy)) {
+        // The boot reconciliation did not run or was held: lower now.
+        const longer = lengthenedTables(record.policy, policy);
+        record = lowerForPolicy(record, policy, await computeFloors(this.explorer, longer, policy, nowSec), state.storage);
+      }
+      const computed = await computeFloors(this.explorer, tables, policy, nowSec);
+      const accepted: Partial<Record<ExplorerHistoryTable, ComputedFloor>> = {};
+      for (const t of tables) {
+        const c = computed[t]!;
+        const highest = chain.block - Math.floor(retentionWindowSeconds(policy, t) * MIN_BLOCKS_PER_SECOND);
+        if (c.floor > highest) {
+          if (!this.floorsRefused.has(t)) {
+            this.logger.error("Retention floor refused: too close to the head for its window", {
+              table: t,
+              floor: c.floor,
+              cutoff: c.cutoff,
+              head: chain.block,
+              highestAccepted: highest,
+            });
+          }
+          this.floorsRefused.add(t);
+          continue;
+        }
+        if (this.floorsRefused.delete(t)) this.logger.info("Retention floor accepted again", { table: t, floor: c.floor });
+        accepted[t] = c;
+      }
+      const next = mergePublish(record, policy, accepted, state.storage, nowSec);
+      if (!sameRecord(next, state.record)) {
+        await this.explorer.retention.writeRecord(next);
+        this.logger.debug("Retention floors published", { floors: next.floors, cutoffs: next.cutoffs });
+      }
+    } catch (err) {
+      this.logger.warn("Retention floors not published", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

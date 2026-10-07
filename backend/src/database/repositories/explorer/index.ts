@@ -36,8 +36,38 @@ export type { TxDirection, TxReceiptData } from "./TransactionRepository";
 export { META_BALANCES_COVERED_FROM, META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
 export { BalanceDeltaAccumulator, mergeBalanceDeltas, parseDeltaFloor } from "./balanceDeltas";
 export type { BalanceDelta, TransferAmount } from "./balanceDeltas";
+export {
+  EXPLORER_HISTORY_TABLES,
+  META_EXPLORER_LEGACY_PREFIX,
+  META_EXPLORER_RETENTION_FLOORS,
+  META_EXPLORER_STORAGE_FLOORS,
+  OPEN_WRITE_VIEW,
+  ZERO_TABLE_NUMBERS,
+  lengthenedTables,
+  lowerForPolicy,
+  mergePublish,
+  parseLegacyLo,
+  parseRetentionFloors,
+  parseStorageFloors,
+  retentionCutoff,
+  retentionWindowSeconds,
+  sameRecord,
+  samePolicy,
+  serializeRetentionFloors,
+  writeViewOf,
+} from "./retentionFloors";
+export type {
+  ComputedFloor,
+  ExplorerHistoryTable,
+  RetentionFloorsRecord,
+  RetentionPolicy,
+  RetentionWriteView,
+  TableNumbers,
+} from "./retentionFloors";
 export type {
   IExplorerRepositories,
+  IExplorerRetentionRepository,
+  RetentionState,
   IExplorerMeta,
   IBlockRepository,
   ITransactionRepository,

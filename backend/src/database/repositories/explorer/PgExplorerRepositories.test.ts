@@ -14,6 +14,12 @@ import type {
 import { LIVE_CHILDREN_SQL } from "../pgCatalog";
 import { BalanceDeltaAccumulator } from "./balanceDeltas";
 import { createPgExplorerRepositories, mergeCreationsByAddress } from "./PgExplorerRepositories";
+import {
+  META_EXPLORER_RETENTION_FLOORS,
+  META_EXPLORER_STORAGE_FLOORS,
+  parseRetentionFloors,
+  ZERO_TABLE_NUMBERS,
+} from "./retentionFloors";
 
 /**
  * Characterization of the explorer read paths against a fake executor — no
@@ -29,11 +35,25 @@ import { createPgExplorerRepositories, mergeCreationsByAddress } from "./PgExplo
  *      branches into one row while preserving the newest-first ordering.
  */
 
-function fakeRepos() {
+/**
+ * `meta` answers the one-statement meta reads the retention floors use
+ * (readers' floor cache, writers' readForWrite): those go to `metaReads`, not
+ * `statements`, and never consume a queued `results` entry, so the SQL pins
+ * below see only the statements they are about. Empty `meta` = no floors.
+ */
+function fakeRepos(initialMeta: Record<string, string> = {}, options?: { retentionFloorTtlMs?: number }) {
+  const meta: Record<string, string> = { ...initialMeta };
   const statements: Array<{ text: string; params: unknown[] }> = [];
+  const metaReads: Array<{ text: string; params: unknown[] }> = [];
   const results: unknown[][] = [];
   const exec: PgExecutor = {
     query: async <T>(text: string, params?: readonly unknown[]) => {
+      if (text === META_KEYS_SQL) {
+        metaReads.push({ text, params: [...(params ?? [])] });
+        const keys = (params?.[0] ?? []) as string[];
+        const rows = keys.filter((k) => meta[k] !== undefined).map((k) => ({ key: k, value: meta[k] })) as T[];
+        return { rows, rowCount: rows.length };
+      }
       statements.push({ text, params: [...(params ?? [])] });
       const rows = (results.shift() ?? []) as T[];
       return { rows, rowCount: rows.length };
@@ -43,9 +63,12 @@ function fakeRepos() {
     exec,
     withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec),
   };
-  const repos = createPgExplorerRepositories(pg as never);
-  return { statements, results, repos };
+  const repos = createPgExplorerRepositories(pg as never, options);
+  return { statements, results, repos, metaReads, meta };
 }
+
+/** The meta read every retention-floor reader and writer issues. */
+const META_KEYS_SQL = "SELECT key, value FROM meta WHERE key = ANY($1::text[])";
 
 /**
  * Translate a captured Pg statement into SQLite dialect so the exact SQL can be
@@ -129,20 +152,28 @@ describe("byAddress 'all' variants", () => {
     // UNION (not ALL): a from = to self-transfer matches both branches.
     expect(sql).toContain("UNION");
     expect(sql).not.toContain("UNION ALL");
-    expect(sql).toContain("WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3");
-    expect(sql).toContain("WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3");
+    // Both probes carry the retention floor ($4, Plan A PR-2), so neither
+    // spends its LIMIT on rows below it.
+    expect(sql).toContain(
+      "WHERE from_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3",
+    );
+    expect(sql).toContain(
+      "WHERE to_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3",
+    );
     // The outer sort re-merges the two probes under the original ordering.
     expect(sql).toContain(") u ORDER BY block_number DESC, tx_index DESC LIMIT $3");
-    expect(statements[0].params).toEqual([ADDR, 900, 25]);
+    expect(statements[0].params).toEqual([ADDR, 900, 25, 0]);
   });
 
   it("transactions: from/to directions stay single-index probes", async () => {
     const { statements, repos } = fakeRepos();
     await repos.transactions.byAddress(ADDR, "from", 10, 900);
     await repos.transactions.byAddress(ADDR, "to", 10, 900);
+    expect(statements).toHaveLength(2);
     for (const s of statements) {
       expect(s.text).not.toContain("UNION");
-      expect(s.text).toContain("ORDER BY block_number DESC, tx_index DESC");
+      expect(s.text).toContain("AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC");
+      expect(s.params).toEqual([ADDR, 900, 10, 0]);
     }
   });
 
@@ -154,10 +185,14 @@ describe("byAddress 'all' variants", () => {
     expect(sql).toContain("UNION");
     expect(sql).not.toContain("UNION ALL");
     expect(sql).not.toContain("OR to_addr");
-    expect(sql).toContain("WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3");
-    expect(sql).toContain("WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3");
+    expect(sql).toContain(
+      "WHERE from_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, log_index DESC LIMIT $3",
+    );
+    expect(sql).toContain(
+      "WHERE to_addr=$1 AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, log_index DESC LIMIT $3",
+    );
     expect(sql).toContain(") u ORDER BY block_number DESC, log_index DESC LIMIT $3");
-    expect(statements[0].params).toEqual([ADDR, 900, 25]);
+    expect(statements[0].params).toEqual([ADDR, 900, 25, 0]);
   });
 
   it("native transfers have no byAddress: it had no caller, and its two indexes are dead weight", () => {
@@ -180,11 +215,16 @@ describe("byAddress 'all' variants", () => {
       storedTx({ hash: "0xself", from: ADDR, to: ADDR, blockNumber: 1 }),
       storedTx({ hash: "0xout", from: ADDR, to: OTHER, blockNumber: 2 }),
     ]);
-    const rows = env.db.db
-      .prepare(pgToSqlite(statements[0].text))
-      .all({ p1: ADDR, p2: Number.MAX_SAFE_INTEGER, p3: 10 }) as Array<{ hash: string }>;
+    const run = (floor: number) =>
+      (
+        env.db.db
+          .prepare(pgToSqlite(statements[0].text))
+          .all({ p1: ADDR, p2: Number.MAX_SAFE_INTEGER, p3: 10, p4: floor }) as Array<{ hash: string }>
+      ).map((r) => r.hash);
 
-    expect(rows.map((r) => r.hash)).toEqual(["0xout", "0xself"]);
+    expect(run(0)).toEqual(["0xout", "0xself"]);
+    // The floor cuts both branches: the self-transfer at block 1 is below 2.
+    expect(run(2)).toEqual(["0xout"]);
   });
 });
 
@@ -1266,3 +1306,305 @@ describe("pending-receipt and row counts on both table shapes (Plan A PR-1)", ()
     expect(statements.some((s) => s.text.includes("COUNT(*)"))).toBe(false);
   });
 });
+
+describe("retention floors on the Postgres readers and writers (Plan A PR-2)", () => {
+  const FLOORS = {
+    [META_EXPLORER_RETENTION_FLOORS]: JSON.stringify({
+      policy: { days: 7, txMult: 2 },
+      cutoffs: { logs: 1_000, token_transfers: 1_000, native_transfers: 1_000, transactions: 500 },
+      floors: { logs: 100, token_transfers: 200, native_transfers: 300, transactions: 50 },
+      at: 1,
+    }),
+  };
+  const READER_KEYS = [
+    META_EXPLORER_RETENTION_FLOORS,
+    "explorer:partitioning:legacy:logs",
+    "explorer:partitioning:legacy:token_transfers",
+    "explorer:partitioning:legacy:native_transfers",
+    "explorer:partitioning:legacy:transactions",
+  ];
+
+  it("every user-facing transactions read stops at the transactions floor", async () => {
+    const { statements, results, repos, metaReads } = fakeRepos(FLOORS);
+    // get, latest, latest, byBlock(50), countForAddress, in statement order.
+    results.push([storedTxRow(80, "0xa"), storedTxRow(120, "0xa")], [], [], [], [{ c: 0 }]);
+    expect((await repos.transactions.get("0xA"))?.blockNumber).toBe(120); // the newer copy (A10)
+    await repos.transactions.latest(10);
+    await repos.transactions.latest(10, 900);
+    expect(await repos.transactions.byBlock(49)).toEqual([]); // below the floor: no statement
+    await repos.transactions.byBlock(50);
+    await repos.transactions.countForAddress(ADDR);
+
+    expect(statements.map((s) => [flatSql(s.text), s.params])).toEqual([
+      ["SELECT * FROM transactions WHERE hash=$1 AND block_number >= $2", ["0xa", 50]],
+      ["SELECT * FROM transactions WHERE block_number >= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $1", [10, 50]],
+      [
+        "SELECT * FROM transactions WHERE block_number < $1 AND block_number >= $3 ORDER BY block_number DESC, tx_index DESC LIMIT $2",
+        [900, 10, 50],
+      ],
+      ["SELECT * FROM transactions WHERE block_number=$1 ORDER BY tx_index ASC LIMIT $2", [50, 1000]],
+      ["SELECT COUNT(*) AS c FROM transactions WHERE (from_addr=$1 OR to_addr=$1) AND block_number >= $2", [ADDR, 50]],
+    ]);
+    // One floor read served them all (the per-process cache), keys in one statement.
+    expect(metaReads).toHaveLength(1);
+    expect(metaReads[0].params).toEqual([READER_KEYS]);
+  });
+
+  it("byTx reads one block of the transaction (required hint), [] below the table's own floor", async () => {
+    const { statements, repos } = fakeRepos(FLOORS);
+    expect(await repos.logs.byTx("0xH", 99)).toEqual([]);
+    expect(await repos.tokenTransfers.byTx("0xH", 199)).toEqual([]);
+    expect(await repos.nativeTransfers.byTx("0xH", 299)).toBeUndefined();
+    expect(statements).toHaveLength(0);
+
+    await repos.logs.byTx("0xH", 400);
+    await repos.tokenTransfers.byTx("0xH", 400);
+    await repos.nativeTransfers.byTx("0xH", 400);
+    expect(statements.map((s) => [s.text, s.params])).toEqual([
+      ["SELECT * FROM logs WHERE block_number=$2 AND tx_hash=$1 ORDER BY log_index ASC", ["0xh", 400]],
+      ["SELECT * FROM token_transfers WHERE block_number=$2 AND tx_hash=$1 ORDER BY log_index ASC", ["0xh", 400]],
+      ["SELECT * FROM native_transfers WHERE block_number=$2 AND tx_hash=$1", ["0xh", 400]],
+    ]);
+  });
+
+  it("token-transfer reads stop at the token_transfers floor; byToken also bounds the block by its cursor", async () => {
+    const { statements, results, repos } = fakeRepos(FLOORS);
+    results.push([], [], [{ c: 0 }], []);
+    await repos.tokenTransfers.byToken(OTHER, 25, 900, 4);
+    await repos.tokenTransfers.byAddress(ADDR, 25, 900);
+    await repos.tokenTransfers.countByToken(OTHER.toUpperCase());
+    await repos.tokenTransfers.firstInboundByToken(OTHER, 7);
+    expect(statements[0].text).toBe(
+      "SELECT * FROM token_transfers WHERE token=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4",
+    );
+    expect(statements[0].params).toEqual([OTHER, 900, 4, 25, 200]);
+    expect(statements[1].params).toEqual([ADDR, 900, 25, 200]);
+    expect(statements[2]).toEqual({
+      text: "SELECT COUNT(*) AS c FROM token_transfers WHERE token=$1 AND block_number >= $2",
+      params: [OTHER, 200],
+    });
+    expect(flatSql(statements[3].text)).toContain(
+      "WHERE token=$1 AND to_addr != from_addr AND block_number >= $3 GROUP BY to_addr",
+    );
+    expect(statements[3].params).toEqual([OTHER, 7, 200]);
+  });
+
+  it("the internal readers stay unfloored; the NFT normalizer's hash sets are bounded by its chunk", async () => {
+    const { statements, repos } = fakeRepos(FLOORS);
+    await repos.nftMarket.transactionsByHashes(["0xa", "0xb"], 10, 20);
+    await repos.nftMarket.tokenTransfersByTxHashes(["0xa"], OTHER.toUpperCase(), 10, 20);
+    await repos.tokenTransfers.byBlockRange(1, 2);
+    await repos.nativeTransfers.byBlockRange(1, 2);
+    await repos.relationships.aggregateTxRange(1, 2);
+    expect(statements[0]).toEqual({
+      text: "SELECT * FROM transactions WHERE block_number BETWEEN $2 AND $3 AND hash = ANY($1)",
+      params: [["0xa", "0xb"], 10, 20],
+    });
+    expect(statements[1]).toEqual({
+      text: "SELECT * FROM token_transfers WHERE block_number BETWEEN $3 AND $4 AND token = $1 AND tx_hash = ANY($2)",
+      params: [OTHER, ["0xa"], 10, 20],
+    });
+    expect(statements.slice(2).every((s) => !s.text.includes(">= $"))).toBe(true);
+    expect(await repos.nftMarket.transactionsByHashes([], 10, 20)).toEqual([]);
+    expect(statements).toHaveLength(5);
+  });
+
+  it("with no floors record every floor is 0: today's reads, plus an always-true predicate", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.transactions.latest(5);
+    await repos.logs.byTx("0xh", 0);
+    expect(statements.map((s) => s.params)).toEqual([[5, 0], ["0xh", 0]]);
+  });
+
+  it("a damaged floors record reads as 0 everywhere (fail open)", async () => {
+    const { statements, repos } = fakeRepos({ [META_EXPLORER_RETENTION_FLOORS]: "{not json" });
+    await repos.transactions.byAddress(ADDR, "from", 3);
+    expect(statements[0].params).toEqual([ADDR, Number.MAX_SAFE_INTEGER, 3, 0]);
+    expect(await repos.retention.readForWrite()).toEqual({ floors: ZERO_TABLE_NUMBERS, cutoffs: ZERO_TABLE_NUMBERS });
+  });
+
+  it("the reader floor cache: one read per TTL, re-read at TTL 0, shared by concurrent misses, invalidated by a write", async () => {
+    const cached = fakeRepos(FLOORS);
+    cached.results.push([], [], [{ c: 0 }]);
+    await Promise.all([
+      cached.repos.transactions.latest(1),
+      cached.repos.logs.byTx("0xh", 150),
+      cached.repos.tokenTransfers.countByToken(OTHER),
+    ]);
+    await cached.repos.transactions.latest(1);
+    expect(cached.metaReads).toHaveLength(1);
+
+    const fresh = fakeRepos(FLOORS, { retentionFloorTtlMs: 0 });
+    await fresh.repos.transactions.latest(1);
+    await fresh.repos.transactions.latest(1);
+    expect(fresh.metaReads).toHaveLength(2);
+
+    // This process's own publish is seen at once by its own readers.
+    const writer = fakeRepos(FLOORS);
+    await writer.repos.transactions.latest(1);
+    writer.meta[META_EXPLORER_RETENTION_FLOORS] = JSON.stringify({
+      ...(JSON.parse(FLOORS[META_EXPLORER_RETENTION_FLOORS]) as object),
+      floors: { logs: 100, token_transfers: 200, native_transfers: 300, transactions: 77 },
+    });
+    await writer.repos.retention.writeRecord(parseRetentionFloors(writer.meta[META_EXPLORER_RETENTION_FLOORS])!);
+    await writer.repos.transactions.latest(1);
+    expect(writer.statements.at(-1)?.params).toEqual([1, 77]);
+    expect(writer.metaReads).toHaveLength(2);
+  });
+
+  it("a floor read in flight when this process publishes never repopulates the cache with the old floors", async () => {
+    let release: (() => void) | undefined;
+    let current = FLOORS[META_EXPLORER_RETENTION_FLOORS];
+    let reads = 0;
+    const params: unknown[][] = [];
+    const exec: PgExecutor = {
+      query: async <T>(text: string, p?: readonly unknown[]) => {
+        if (text === META_KEYS_SQL) {
+          reads++;
+          const value = current; // the snapshot this read sees
+          if (reads === 1) await new Promise<void>((r) => (release = r));
+          return { rows: [{ key: META_EXPLORER_RETENTION_FLOORS, value }] as T[], rowCount: 1 };
+        }
+        if (text.startsWith("SELECT * FROM transactions")) params.push([...(p ?? [])]);
+        return { rows: [] as T[], rowCount: 0 };
+      },
+    };
+    const repos = createPgExplorerRepositories({ exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) } as never);
+    const first = repos.transactions.latest(1); // its floor read parks, seeing the old record
+    await Promise.resolve();
+    const raised = { ...(JSON.parse(current) as Record<string, unknown>), floors: { logs: 1, token_transfers: 1, native_transfers: 1, transactions: 99 } };
+    current = JSON.stringify(raised);
+    await repos.retention.writeRecord(parseRetentionFloors(current)!);
+    release!();
+    await first;
+    await repos.transactions.latest(1);
+    // The parked read answered its own caller with what it saw; the next reader re-read.
+    expect(params.map((p) => p.at(-1))).toEqual([50, 99]);
+    expect(reads).toBe(2);
+  });
+
+  it("a failed floor read keeps the last floors read, and 0 before the first", async () => {
+    let failing = true;
+    const params: unknown[][] = [];
+    const exec: PgExecutor = {
+      query: async <T>(text: string, p?: readonly unknown[]) => {
+        if (text === META_KEYS_SQL) {
+          if (failing) throw new Error("connection reset");
+          const rows = [{ key: META_EXPLORER_RETENTION_FLOORS, value: FLOORS[META_EXPLORER_RETENTION_FLOORS] }] as T[];
+          return { rows, rowCount: 1 };
+        }
+        params.push([...(p ?? [])]);
+        return { rows: [] as T[], rowCount: 0 };
+      },
+    };
+    const repos = createPgExplorerRepositories(
+      { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) } as never,
+      { retentionFloorTtlMs: 0 },
+    );
+    await repos.transactions.latest(1);
+    failing = false;
+    await repos.transactions.latest(1);
+    failing = true;
+    await repos.transactions.latest(1);
+    expect(params).toEqual([[1, 0], [1, 50], [1, 50]]);
+  });
+
+  it("readForWrite: one statement, max(retention, storage floor) per table and the published cutoffs (A9)", async () => {
+    const { repos, metaReads, statements } = fakeRepos({
+      ...FLOORS,
+      [META_EXPLORER_STORAGE_FLOORS]: JSON.stringify({ logs: 150, transactions: 10 }),
+    });
+    expect(await repos.retention.readForWrite()).toEqual({
+      floors: { logs: 150, token_transfers: 200, native_transfers: 300, transactions: 50 },
+      cutoffs: { logs: 1_000, token_transfers: 1_000, native_transfers: 1_000, transactions: 500 },
+    });
+    expect(metaReads).toHaveLength(1);
+    expect(metaReads[0].params).toEqual([[META_EXPLORER_RETENTION_FLOORS, META_EXPLORER_STORAGE_FLOORS]]);
+    expect(statements).toHaveLength(0);
+    // Absent keys: store everything.
+    expect(await fakeRepos().repos.retention.readForWrite()).toEqual({
+      floors: ZERO_TABLE_NUMBERS,
+      cutoffs: ZERO_TABLE_NUMBERS,
+    });
+  });
+
+  it("writeRecord is one upsert of the floors key; readState parses both keys", async () => {
+    const { repos, statements } = fakeRepos(FLOORS);
+    const state = await repos.retention.readState();
+    expect(state?.record?.floors.transactions).toBe(50);
+    expect(state?.storage).toEqual(ZERO_TABLE_NUMBERS);
+    await repos.retention.writeRecord(state!.record!);
+    expect(statements).toEqual([
+      {
+        text: "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params: [META_EXPLORER_RETENTION_FLOORS, FLOORS[META_EXPLORER_RETENTION_FLOORS]],
+      },
+    ]);
+  });
+
+  it("blocks.maxNumberBefore and tsAtOrBelow are single ordered seeks", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ n: "84000123" }], [{ ts: "1790000000" }], []);
+    expect(await repos.blocks.maxNumberBefore(1_790_000_001)).toBe(84_000_123);
+    expect(await repos.blocks.tsAtOrBelow(84_000_200)).toBe(1_790_000_000);
+    expect(await repos.blocks.maxNumberBefore(1)).toBeNull();
+    expect(statements.map((s) => [s.text, s.params])).toEqual([
+      ["SELECT number AS n FROM blocks WHERE ts < $1 ORDER BY ts DESC, number DESC LIMIT 1", [1_790_000_001]],
+      ["SELECT ts FROM blocks WHERE number <= $1 ORDER BY number DESC LIMIT 1", [84_000_200]],
+      ["SELECT number AS n FROM blocks WHERE ts < $1 ORDER BY ts DESC, number DESC LIMIT 1", [1]],
+    ]);
+  });
+
+  it("counts of a partitioned table scale each partition to its part above the floor (design 4.4)", async () => {
+    const { statements, results, repos } = fakeRepos({
+      [META_EXPLORER_RETENTION_FLOORS]: JSON.stringify({
+        policy: { days: 7, txMult: 2 },
+        cutoffs: { logs: 1, token_transfers: 1, native_transfers: 1, transactions: 1 },
+        floors: { logs: 0, token_transfers: 84_500_000, native_transfers: 80_000_000, transactions: 0 },
+        at: 1,
+      }),
+      "explorer:partitioning:legacy:native_transfers": JSON.stringify({ c: 84_000_000, lo: 77_000_000, swappedAt: 1 }),
+    });
+    // token_transfers: legacy wholly below the floor (0), p0084 cut in half, p0085 in full.
+    results.push([{ kind: "p", c: -1 }]);
+    results.push([
+      { relation: "public.token_transfers_legacy", relkind: "r", tuples: "7000000", bound: "FOR VALUES FROM (MINVALUE) TO ('84000000')" },
+      { relation: "public.token_transfers_p0084", relkind: "r", tuples: "1000000", bound: "FOR VALUES FROM ('84000000') TO ('85000000')" },
+      { relation: "public.token_transfers_p0085", relkind: "r", tuples: "300000", bound: "FOR VALUES FROM ('85000000') TO ('86000000')" },
+    ]);
+    expect(await repos.tokenTransfers.count()).toBe(500_000 + 300_000);
+    // native_transfers: the legacy leaf [77M from its record, 84M) cut at 80M keeps 4/7.
+    results.push([{ kind: "p", c: -1 }]);
+    results.push([
+      { relation: "public.native_transfers_legacy", relkind: "r", tuples: "7000000", bound: "FOR VALUES FROM (MINVALUE) TO ('84000000')" },
+      { relation: "public.native_transfers_p0084", relkind: "r", tuples: "10", bound: "FOR VALUES FROM ('84000000') TO ('85000000')" },
+    ]);
+    expect(await repos.nativeTransfers.count()).toBe(4_000_000 + 10);
+    // transactions: floor 0, and a base leaf with no legacy record counts in full.
+    results.push([{ kind: "p", c: -1 }]);
+    results.push([
+      { relation: "public.transactions_base", relkind: "r", tuples: "123", bound: "FOR VALUES FROM (MINVALUE) TO ('84000000')" },
+    ]);
+    expect(await repos.transactions.count()).toBe(123);
+    expect(statements.some((s) => s.text.includes("COUNT(*)"))).toBe(false);
+    expect(statements.filter((s) => s.text === LIVE_CHILDREN_SQL)).toHaveLength(3);
+  });
+
+  it("counts of a plain table ignore the floors: today's estimate (the pruner's deletes already apply them)", async () => {
+    const { statements, results, repos } = fakeRepos(FLOORS);
+    results.push([{ kind: "r", c: "96142400" }]);
+    expect(await repos.transactions.count()).toBe(96_142_400);
+    expect(statements).toHaveLength(1);
+  });
+});
+
+/** A transactions row as Postgres returns it. */
+function storedTxRow(block: number, hash: string) {
+  return {
+    hash, block_number: block, block_hash: null, ts: block, tx_index: 0, from_addr: ADDR, to_addr: OTHER,
+    created_contract: null, nonce: null, value: "0", gas: null, gas_price: null, max_fee: null,
+    max_priority_fee: null, tx_type: null, input: "0x", method_selector: null, method_name: null, status: 1,
+    gas_used: null, effective_gas_price: null, fee: null, log_count: 0, token_transfer_count: 0, category: null,
+    error: null,
+  };
+}

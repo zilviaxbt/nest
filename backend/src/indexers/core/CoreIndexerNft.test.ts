@@ -155,7 +155,7 @@ describe("CoreIndexer NFT live path", () => {
     expect(await env.explorer.nft.getToken(NFT, "7")).toBeUndefined();
     // The generic log row is kept either way — flipping the flag on later loses
     // nothing (the backfiller derives ownership from these rows).
-    const logs = await env.explorer.logs.byTx("0xtxa");
+    const logs = await env.explorer.logs.byTx("0xtxa", 50);
     expect(logs).toHaveLength(3);
   });
 });
@@ -329,7 +329,7 @@ describe("CoreIndexer ERC-1155 live path", () => {
     await indexer.ingestBlock(60);
 
     expect(await env.explorer.nft.count1155()).toBe(0);
-    const logs = await env.explorer.logs.byTx("0xtx1155");
+    const logs = await env.explorer.logs.byTx("0xtx1155", 60);
     expect(logs).toHaveLength(3);
     expect(logs[0].eventName).toBe("TransferSingle");
   });
