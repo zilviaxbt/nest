@@ -104,7 +104,7 @@ function storedTx(hash: string, ts: number): StoredTransaction {
 describe("logs.pruneOlderThanChunk (SQLite)", () => {
   it("deletes at most `limit` old rows per call and drains to a short chunk", async () => {
     const { explorer } = makeEnv();
-    await explorer.logs.upsertMany([
+    await explorer.logs.insertMany([
       ...[10, 20, 30, 40, 50].map((ts) => storedLog(`0xold${ts}`, ts)),
       storedLog("0xnew", 500),
     ]);
@@ -313,7 +313,7 @@ describe("blocks.minNumberSince (SQLite)", () => {
 describe("nativeTransfers.pruneOlderThanChunk (SQLite)", () => {
   it("deletes at most `limit` old rows per call, keeping in-window rows", async () => {
     const { explorer } = makeEnv();
-    await explorer.nativeTransfers.upsertMany([
+    await explorer.nativeTransfers.insertMany([
       ...[10, 20, 30].map((ts) => storedNative(`0xold${ts}`, ts)),
       storedNative("0xnew", 500),
     ]);
@@ -340,5 +340,39 @@ describe("transactions.pruneOlderThanChunk (SQLite)", () => {
     expect(await explorer.transactions.get("0xold")).toBeUndefined();
     expect(await explorer.transactions.get("0xedge")).toBeDefined();
     expect(await explorer.transactions.get("0xnew")).toBeDefined();
+  });
+});
+
+describe("SQLite twin of the Plan A PR-1 writer contracts", () => {
+  it("logs and native transfers insertMany are insert-if-absent: the first copy of a key stays", async () => {
+    // The Postgres side became a targetless DO NOTHING; the SQLite store was
+    // always INSERT OR IGNORE on the same primary keys.
+    const { explorer } = makeEnv();
+    await explorer.logs.insertMany([storedLog("0xa", 10), { ...storedLog("0xa", 10), data: "0xdup" }]);
+    await explorer.logs.insertMany([{ ...storedLog("0xa", 10), data: "0xlater" }, storedLog("0xb", 11)]);
+    expect((await explorer.logs.byTx("0xa")).map((l) => l.data)).toEqual(["0x"]);
+    expect(await explorer.logs.byTx("0xb")).toHaveLength(1);
+
+    await explorer.nativeTransfers.insertMany([storedNative("0xn", 10), { ...storedNative("0xn", 10), value: "9" }]);
+    await explorer.nativeTransfers.insertMany([{ ...storedNative("0xn", 10), value: "8" }]);
+    expect((await explorer.nativeTransfers.byTx("0xn"))?.value).toBe("1");
+    expect(await explorer.nativeTransfers.count()).toBe(1);
+  });
+
+  it("setReceiptData accepts the block number and keeps matching on hash alone", async () => {
+    // Postgres keys the update on (block, hash) so a partitioned table is
+    // touched one partition at a time; the SQLite store is never partitioned.
+    const { explorer } = makeEnv();
+    await explorer.transactions.upsertMany([{ ...storedTx("0xt", 50), status: null }]);
+    await explorer.transactions.setReceiptData([
+      { hash: "0xt", blockNumber: 51, status: 1, gasUsed: "21000", effectiveGasPrice: "2", fee: "42000" },
+    ]);
+    expect(await explorer.transactions.get("0xt")).toMatchObject({
+      status: 1,
+      gasUsed: "21000",
+      effectiveGasPrice: "2",
+      fee: "42000",
+    });
+    expect(await explorer.transactions.countMissingReceipts()).toBe(0);
   });
 });

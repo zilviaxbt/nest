@@ -1,3 +1,4 @@
+import { childFor, listLiveChildren, relkindOf } from "../pgCatalog";
 import { approxPgCount } from "../pgCount";
 import type {
   AddressEntity,
@@ -109,6 +110,45 @@ function sortByConflictKey<T>(rows: T[], key: (row: T) => string): T[] {
     const kb = key(b);
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   });
+}
+
+/** The explorer history tables Explorer Plan A partitions on block_number. */
+type ExplorerHistoryTable = "logs" | "token_transfers" | "native_transfers" | "transactions";
+
+/**
+ * One bounded retention chunk for the ExplorerPruner: delete at most `limit`
+ * rows with ts < cutoffTs from the table itself, never from a partition.
+ *
+ * ctid identifies a tuple only within one physical relation, so on a
+ * partitioned parent `WHERE ctid IN (SELECT ctid ...)` without ONLY would
+ * match the ctids picked in one partition against every other partition and
+ * delete unrelated in-retention rows. Both the DELETE and its subquery
+ * therefore name ONLY the table. On a plain table ONLY changes nothing.
+ *
+ * The relkind is read before every chunk. On a partitioned table (Explorer
+ * Plan A) retention is the retirement of whole partitions, so the chunk
+ * deletes nothing and reports 0, which the pruner's drain reads as drained.
+ * Should the table be swapped to a partitioned parent between that read and
+ * the DELETE, ONLY scans the empty parent itself: 0 rows, never a leaf. A
+ * table that is missing or of another kind is refused loudly, as the DELETE
+ * itself would have failed.
+ */
+async function pruneChunkOnly(
+  exec: PgExecutor,
+  table: ExplorerHistoryTable,
+  cutoffTs: number,
+  limit: number,
+): Promise<number> {
+  const kind = await relkindOf(exec, `public.${table}`);
+  if (kind === "p") return 0;
+  if (kind !== "r") {
+    throw new Error(`explorer prune: public.${table} is ${kind === undefined ? "missing" : `relkind '${kind}'`}`);
+  }
+  const res = await exec.query(
+    `DELETE FROM ONLY public.${table} WHERE ctid IN (SELECT ctid FROM ONLY public.${table} WHERE ts < $1 LIMIT $2)`,
+    [cutoffTs, limit],
+  );
+  return res.rowCount ?? 0;
 }
 
 // --------------------------------- mappers ----------------------------------
@@ -487,24 +527,205 @@ function txValues(t: StoredTransaction): unknown[] {
     t.category, t.error,
   ];
 }
-const TX_CONFLICT = `ON CONFLICT(hash) DO UPDATE SET
-  block_number=excluded.block_number, block_hash=excluded.block_hash, ts=excluded.ts,
-  tx_index=excluded.tx_index, to_addr=excluded.to_addr, created_contract=excluded.created_contract,
-  status=COALESCE(excluded.status, transactions.status),
-  gas_used=COALESCE(excluded.gas_used, transactions.gas_used),
-  effective_gas_price=COALESCE(excluded.effective_gas_price, transactions.effective_gas_price),
-  fee=COALESCE(excluded.fee, transactions.fee),
-  log_count=excluded.log_count, token_transfer_count=excluded.token_transfer_count,
-  category=excluded.category, error=excluded.error, method_name=excluded.method_name`;
+/** The relation the transactions two-step checks the shape of, and updates while it is plain. */
+const TX_RELATION = "public.transactions";
+
+/**
+ * Step 2 of the transactions upsert: the old `ON CONFLICT(hash) DO UPDATE`
+ * SET list, as one UPDATE of one relation, restricted to rows it would
+ * actually change. 16 parameters per row (hash, then the 15 updated columns).
+ */
+const TX_UPDATE_PARAMS_PER_ROW = 16;
+const TX_UPDATE_CHUNK = Math.floor(PG_PARAM_LIMIT / TX_UPDATE_PARAMS_PER_ROW);
+function txUpdateSql(relation: string, rowCount: number): string {
+  const tuples: string[] = [];
+  for (let r = 0; r < rowCount; r++) {
+    const b = r * TX_UPDATE_PARAMS_PER_ROW;
+    tuples.push(
+      `($${b + 1}::text, $${b + 2}::bigint, $${b + 3}::text, $${b + 4}::bigint, $${b + 5}::int, ` +
+        `$${b + 6}::text, $${b + 7}::text, $${b + 8}::int, $${b + 9}::text, $${b + 10}::text, ` +
+        `$${b + 11}::text, $${b + 12}::bigint, $${b + 13}::bigint, $${b + 14}::text, $${b + 15}::text, $${b + 16}::text)`,
+    );
+  }
+  return `UPDATE ${relation} AS t SET
+  block_number = v.block_number, block_hash = v.block_hash, ts = v.ts, tx_index = v.tx_index,
+  to_addr = v.to_addr, created_contract = v.created_contract,
+  status = COALESCE(v.status, t.status), gas_used = COALESCE(v.gas_used, t.gas_used),
+  effective_gas_price = COALESCE(v.egp, t.effective_gas_price), fee = COALESCE(v.fee, t.fee),
+  log_count = v.log_count, token_transfer_count = v.ttc,
+  category = v.category, error = v.error, method_name = v.method_name
+FROM (VALUES ${tuples.join(", ")})
+  AS v(hash, block_number, block_hash, ts, tx_index, to_addr, created_contract, status, gas_used,
+       egp, fee, log_count, ttc, category, error, method_name)
+WHERE t.hash = v.hash
+  AND (t.block_number, t.block_hash, t.ts, t.tx_index, t.to_addr, t.created_contract, t.status,
+       t.gas_used, t.effective_gas_price, t.fee, t.log_count, t.token_transfer_count,
+       t.category, t.error, t.method_name)
+      IS DISTINCT FROM
+      (v.block_number, v.block_hash, v.ts, v.tx_index, v.to_addr, v.created_contract,
+       COALESCE(v.status, t.status), COALESCE(v.gas_used, t.gas_used),
+       COALESCE(v.egp, t.effective_gas_price), COALESCE(v.fee, t.fee),
+       v.log_count, v.ttc, v.category, v.error, v.method_name)`;
+}
+function txUpdateValues(t: StoredTransaction): unknown[] {
+  return [
+    t.hash, t.blockNumber, t.blockHash, t.ts, t.txIndex, t.to, t.createdContract, t.status, t.gasUsed,
+    t.effectiveGasPrice, t.fee, t.logCount, t.tokenTransferCount, t.category, t.error, t.methodName,
+  ];
+}
+
+/**
+ * The copies step 1 did NOT insert, in input order. DO NOTHING inserts, in
+ * VALUES order, the first copy of a hash that reaches a partition without
+ * it, and RETURNING reports exactly those (hash, block_number) pairs, so a
+ * copy counts as inserted while its pair still has an unclaimed returned
+ * row. Keyed on the pair rather than the hash alone so that, on a
+ * partitioned table, two copies of one hash in different partitions are
+ * told apart.
+ */
+function conflictedTxCopies(
+  sent: readonly StoredTransaction[],
+  inserted: readonly Record<string, unknown>[],
+): StoredTransaction[] {
+  const unclaimed = new Map<string, number>();
+  for (const r of inserted) {
+    const key = `${String(r.hash)}@${Number(r.block_number)}`;
+    unclaimed.set(key, (unclaimed.get(key) ?? 0) + 1);
+  }
+  const conflicted: StoredTransaction[] = [];
+  for (const t of sent) {
+    const key = `${t.hash}@${t.blockNumber}`;
+    const left = unclaimed.get(key) ?? 0;
+    if (left > 0) unclaimed.set(key, left - 1);
+    else conflicted.push(t);
+  }
+  return conflicted;
+}
+
+/**
+ * Fold a later conflicted copy of a hash onto an earlier one bound for the
+ * same relation, the way two upserts in a row with the old ON CONFLICT
+ * clause would have stacked: the later copy wins every overwritten column,
+ * and the four receipt columns keep the earlier value when the later one is
+ * null (COALESCE). Applying the fold once equals applying the copies in
+ * order, so step 2 needs one UPDATE row per hash.
+ */
+function foldTxCopies(earlier: StoredTransaction, later: StoredTransaction): StoredTransaction {
+  return {
+    ...later,
+    status: later.status ?? earlier.status,
+    gasUsed: later.gasUsed ?? earlier.gasUsed,
+    effectiveGasPrice: later.effectiveGasPrice ?? earlier.effectiveGasPrice,
+    fee: later.fee ?? earlier.fee,
+  };
+}
+
+/**
+ * The relations step 2 updates, resolved from the catalog inside the
+ * caller's transaction every time it runs. Nothing is cached across windows:
+ * a cached map goes stale when an operator swaps or un-swaps the table with
+ * the explorer live, and every conflicted window would then fail against a
+ * renamed relation until a restart (amendment A7). One catalog read per
+ * conflicted window, none on the all-new live path.
+ *
+ * Plain table: everything goes to public.transactions. Partitioned parent: a
+ * row goes to the attached partition its block_number routes to, which is
+ * the only place its conflict can have happened (the hash key is
+ * per-partition), so the update can never move a row out of its partition's
+ * bounds. The parent itself is never an update target, and neither is a
+ * child that is not a plain table; a row no attached partition covers (one
+ * marked detach-pending since step 1, say) fails the window, which retries.
+ * Each group is folded per hash and sorted by hash (the deadlock guard every
+ * multi-row writer here shares). setReceiptData locks these rows in the same
+ * order, relation by name and then hash, so keep the two in step.
+ */
+async function txUpdateTargets(
+  exec: PgExecutor,
+  conflicted: readonly StoredTransaction[],
+): Promise<Array<[relation: string, rows: StoredTransaction[]]>> {
+  const kind = await relkindOf(exec, TX_RELATION);
+  let route: (t: StoredTransaction) => string;
+  if (kind === "r") {
+    route = () => TX_RELATION;
+  } else if (kind === "p") {
+    const children = await listLiveChildren(exec, TX_RELATION);
+    route = (t) => {
+      const child = childFor(children, t.blockNumber);
+      if (!child) {
+        throw new Error(
+          `transactions upsert: no attached partition of ${TX_RELATION} holds block ${t.blockNumber} for conflicted ${t.hash}`,
+        );
+      }
+      if (child.relkind !== "r") {
+        throw new Error(`transactions upsert: refusing to update ${child.relation} (relkind '${child.relkind}')`);
+      }
+      return child.relation;
+    };
+  } else {
+    throw new Error(
+      `transactions upsert: ${TX_RELATION} is ${kind === undefined ? "missing" : `relkind '${kind}'`}`,
+    );
+  }
+  const groups = new Map<string, Map<string, StoredTransaction>>();
+  for (const t of conflicted) {
+    const relation = route(t);
+    let byHash = groups.get(relation);
+    if (!byHash) {
+      byHash = new Map();
+      groups.set(relation, byHash);
+    }
+    const earlier = byHash.get(t.hash);
+    byHash.set(t.hash, earlier ? foldTxCopies(earlier, t) : t);
+  }
+  return [...groups.keys()]
+    .sort()
+    .map((relation) => [relation, sortByConflictKey([...groups.get(relation)!.values()], (t) => t.hash)]);
+}
 
 class PgTransactionRepository {
   constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
   public async upsert(t: StoredTransaction): Promise<void> {
-    await bulkInsert(this.exec, "transactions", TX_COLS, [txValues(t)], TX_CONFLICT);
+    await this.upsertMany([t]);
   }
+  /**
+   * Insert-if-absent, then a conditional update of the rows that conflicted,
+   * in one transaction (Explorer Plan A). It replaces
+   * `ON CONFLICT(hash) DO UPDATE`, whose target cannot be inferred on a
+   * partitioned parent that has no key of its own (42P10), and ends in the
+   * same rows on either shape:
+   *
+   *   1. `INSERT ... ON CONFLICT DO NOTHING RETURNING hash, block_number`.
+   *      Targetless, so it arbitrates on the unique key of whatever relation
+   *      the row lands in (the plain table's primary key, or a partition's).
+   *      On the hot live path every row is new and this is the only statement.
+   *   2. Only for the copies that did not come back: the old SET list as an
+   *      UPDATE of the relation each one conflicted in (txUpdateTargets),
+   *      skipping rows it would leave unchanged, so a re-ingest no longer
+   *      rewrites every one of its transactions and all their index entries.
+   *
+   * A concurrent writer of the same hash makes step 1 wait and then skip the
+   * row, and step 2 then updates the committed row, as DO UPDATE would have.
+   */
   public async upsertMany(txs: StoredTransaction[]): Promise<void> {
     if (!txs.length) return;
-    await this.batch((exec) => bulkInsert(exec, "transactions", TX_COLS, txs.map(txValues), TX_CONFLICT));
+    await this.batch(async (exec) => {
+      const inserted = await bulkInsert(
+        exec,
+        "transactions",
+        TX_COLS,
+        txs.map(txValues),
+        `ON CONFLICT DO NOTHING`,
+        "hash, block_number",
+      );
+      const conflicted = conflictedTxCopies(txs, inserted);
+      if (conflicted.length === 0) return;
+      for (const [relation, rows] of await txUpdateTargets(exec, conflicted)) {
+        for (let i = 0; i < rows.length; i += TX_UPDATE_CHUNK) {
+          const chunk = rows.slice(i, i + TX_UPDATE_CHUNK);
+          await exec.query(txUpdateSql(relation, chunk.length), chunk.flatMap(txUpdateValues));
+        }
+      }
+    });
   }
   public async get(hash: string): Promise<StoredTransaction | undefined> {
     const { rows } = await this.exec.query<TxRow>(`SELECT * FROM transactions WHERE hash=$1`, [
@@ -598,11 +819,29 @@ class PgTransactionRepository {
    * reltuples IS this count. One catalog row instead of a gigabyte. Falls back
    * to the exact count when the index has never been analyzed (reltuples < 0),
    * which is cheap precisely when it is true.
+   *
+   * Partitioned (Explorer Plan A): idx_tx_unenriched then indexes only the
+   * legacy partition, and the parent has no reltuples, so the estimate is the
+   * sum over the attached partitions' partial indexes (their only partial
+   * index is the unenriched one), read from the catalog without opening a
+   * partition (pgCatalog.ts) and never exact.
    */
   public async countMissingReceipts(): Promise<number> {
-    const { rows } = await this.exec.query<{ c: string | number | null }>(
-      `SELECT reltuples::bigint AS c FROM pg_class WHERE oid = to_regclass('public.idx_tx_unenriched')`,
+    const { rows } = await this.exec.query<{ kind: string | null; c: string | number | null }>(
+      `SELECT (SELECT relkind::text FROM pg_class WHERE oid = to_regclass('public.transactions')) AS kind,
+              (SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass('public.idx_tx_unenriched')) AS c`,
     );
+    if (rows[0]?.kind === "p") {
+      const leaves = await this.exec.query<{ c: string | number | null }>(
+        `SELECT COALESCE(SUM(GREATEST(ic.reltuples, 0)::bigint), 0)::bigint AS c
+           FROM pg_inherits i
+           JOIN pg_index x ON x.indrelid = i.inhrelid
+           JOIN pg_class ic ON ic.oid = x.indexrelid
+          WHERE i.inhparent = to_regclass('public.transactions') AND NOT i.inhdetachpending
+            AND x.indpred IS NOT NULL`,
+      );
+      return Number(leaves.rows[0]?.c ?? 0);
+    }
     const estimate = rows[0]?.c == null ? -1 : Number(rows[0].c);
     if (estimate >= 0) return estimate;
     const exact = await this.exec.query<{ c: number }>(
@@ -621,35 +860,70 @@ class PgTransactionRepository {
     // Bounded prune (the swaps ctid-loop pattern): the subquery seeks old rows
     // via idx_tx_ts and the outer DELETE hits at most `limit` of them, so a
     // huge backlog is drained across short transactions instead of one
-    // unbounded full-scan DELETE holding locks for minutes.
-    const res = await this.exec.query(
-      `DELETE FROM transactions WHERE ctid IN (SELECT ctid FROM transactions WHERE ts < $1 LIMIT $2)`,
-      [cutoffTs, limit],
-    );
-    return res.rowCount ?? 0;
+    // unbounded full-scan DELETE holding locks for minutes. Plain tables only
+    // (pruneChunkOnly).
+    return pruneChunkOnly(this.exec, "transactions", cutoffTs, limit);
   }
   public async setReceiptData(rows: TxReceiptData[]): Promise<void> {
     if (!rows.length) return;
-    // Batched UPDATE ... FROM (VALUES ...) so a whole pass is one round trip.
+    // One batched UPDATE ... FROM (VALUES ...) per block, keyed on the block
+    // as well as the hash. node-postgres sends unnamed statements, so each
+    // execution is planned with $1 known: on a partitioned table the planner
+    // prunes to the one partition holding that block and probes its hash key,
+    // where a hash-only join would have to visit every partition.
+    const byBlock = new Map<number, TxReceiptData[]>();
+    for (const r of rows) {
+      if (!Number.isSafeInteger(r.blockNumber)) {
+        throw new Error(`setReceiptData: ${r.hash} has no block number`);
+      }
+      const group = byBlock.get(r.blockNumber);
+      if (group) group.push(r);
+      else byBlock.set(r.blockNumber, [r]);
+    }
     await this.batch(async (exec) => {
+      // Deadlock guard. Before any UPDATE, lock every row of the call with the
+      // row lock the UPDATEs take anyway, in the order the upsert's step 2
+      // locks re-ingested rows in: relation by name, then hash, each by plain
+      // string compare (txUpdateTargets); on today's table, hash order. A
+      // re-ingest and a receipt pass that share rows then queue instead of
+      // deadlocking, and the UPDATEs find their rows already locked, so the
+      // order their plan visits rows in stops mattering. Left to the plan, a
+      // per-block UPDATE drives from the block index and, on today's table,
+      // locks a block in tx_index DESC order, which deadlocked (40P01)
+      // against step 2 on a single shared block. Postgres sorts before it
+      // locks (LockRows sits above the Sort). tableoid::regclass names the
+      // partition a row is in (the table itself while plain); it may print
+      // without the schema step 2's names carry, which leaves the order of
+      // one schema's partitions unchanged. COLLATE "C" compares bytes, as
+      // plain string compare does on these ASCII names and hashes, whatever
+      // the database collation.
+      await exec.query(
+        `SELECT 1 FROM transactions
+          WHERE block_number = ANY($1::bigint[]) AND hash = ANY($2::text[])
+          ORDER BY tableoid::regclass::text COLLATE "C", hash COLLATE "C"
+            FOR NO KEY UPDATE`,
+        [[...byBlock.keys()], rows.map((r) => r.hash.toLowerCase())],
+      );
       const perRow = 5;
-      const chunkSize = Math.max(1, Math.floor(PG_PARAM_LIMIT / perRow));
-      for (let i = 0; i < rows.length; i += chunkSize) {
-        const chunk = rows.slice(i, i + chunkSize);
-        const params: unknown[] = [];
-        const tuples = chunk.map((r) => {
-          params.push(r.hash.toLowerCase(), r.status, r.gasUsed, r.effectiveGasPrice, r.fee);
-          const b = params.length;
-          return `($${b - 4}::text, $${b - 3}::int, $${b - 2}::text, $${b - 1}::text, $${b}::text)`;
-        });
-        await exec.query(
-          `UPDATE transactions AS t SET
-             status = v.status, gas_used = v.gas_used,
-             effective_gas_price = v.egp, fee = v.fee
-           FROM (VALUES ${tuples.join(", ")}) AS v(hash, status, gas_used, egp, fee)
-           WHERE t.hash = v.hash`,
-          params,
-        );
+      const chunkSize = Math.max(1, Math.floor((PG_PARAM_LIMIT - 1) / perRow));
+      for (const [blockNumber, group] of byBlock) {
+        for (let i = 0; i < group.length; i += chunkSize) {
+          const chunk = group.slice(i, i + chunkSize);
+          const params: unknown[] = [blockNumber];
+          const tuples = chunk.map((r) => {
+            params.push(r.hash.toLowerCase(), r.status, r.gasUsed, r.effectiveGasPrice, r.fee);
+            const b = params.length;
+            return `($${b - 4}::text, $${b - 3}::int, $${b - 2}::text, $${b - 1}::text, $${b}::text)`;
+          });
+          await exec.query(
+            `UPDATE transactions AS t SET
+               status = v.status, gas_used = v.gas_used,
+               effective_gas_price = v.egp, fee = v.fee
+             FROM (VALUES ${tuples.join(", ")}) AS v(hash, status, gas_used, egp, fee)
+             WHERE t.block_number = $1 AND t.hash = v.hash`,
+            params,
+          );
+        }
       }
     });
   }
@@ -657,8 +931,13 @@ class PgTransactionRepository {
 
 class PgLogRepository {
   constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
-  public async upsertMany(logs: StoredLog[]): Promise<void> {
+  public async insertMany(logs: StoredLog[]): Promise<void> {
     if (!logs.length) return;
+    // Targetless DO NOTHING: it arbitrates on the unique key of the relation
+    // each row lands in. On the plain table that is the primary key
+    // (tx_hash, log_index), its only unique index, so nothing changes; on a
+    // partitioned parent, which has no key of its own (a target would fail
+    // with 42P10), it is the partition's key.
     await this.batch((exec) =>
       bulkInsert(
         exec,
@@ -671,7 +950,7 @@ class PgLogRepository {
           l.txHash, l.logIndex, l.blockNumber, l.ts, l.address, l.topic0, l.topic1, l.topic2,
           l.topic3, l.data, l.eventName, l.decoded, l.decoder,
         ]),
-        `ON CONFLICT(tx_hash, log_index) DO NOTHING`,
+        `ON CONFLICT DO NOTHING`,
       ),
     );
   }
@@ -686,11 +965,7 @@ class PgLogRepository {
     // Bounded ctid prune (see transactions) seeking via idx_logs_ts. Without
     // that index the final short chunk of every pass would be a full scan of
     // the largest table in the database.
-    const res = await this.exec.query(
-      `DELETE FROM logs WHERE ctid IN (SELECT ctid FROM logs WHERE ts < $1 LIMIT $2)`,
-      [cutoffTs, limit],
-    );
-    return res.rowCount ?? 0;
+    return pruneChunkOnly(this.exec, "logs", cutoffTs, limit);
   }
 }
 
@@ -702,6 +977,9 @@ class PgTokenTransferRepository {
     // novelty, gated on balances:covered_from); they are now applied by
     // CoreIndexer from BLOCK novelty through applyBalanceDeltas, so this
     // stores exactly the rows it always stored and reads nothing back.
+    // Targetless DO NOTHING for the reason PgLogRepository.insertMany gives:
+    // the plain table's primary key (tx_hash, log_index) is its only unique
+    // index, and a partition arbitrates on its own key.
     await this.batch((exec) =>
       bulkInsert(
         exec,
@@ -714,7 +992,7 @@ class PgTokenTransferRepository {
           t.chainId, t.txHash, t.logIndex, t.blockNumber, t.ts, t.token, t.from, t.to, t.amount,
           t.decimals, t.symbol, t.name, t.isMint, t.isBurn,
         ]),
-        `ON CONFLICT(tx_hash, log_index) DO NOTHING`,
+        `ON CONFLICT DO NOTHING`,
       ),
     );
   }
@@ -907,11 +1185,7 @@ class PgTokenTransferRepository {
     // Bounded ctid prune (see transactions) seeking via idx_tt_ts. Only the
     // transfer rows go — token_balances already absorbed their deltas at
     // insert time, so current holdings never move.
-    const res = await this.exec.query(
-      `DELETE FROM token_transfers WHERE ctid IN (SELECT ctid FROM token_transfers WHERE ts < $1 LIMIT $2)`,
-      [cutoffTs, limit],
-    );
-    return res.rowCount ?? 0;
+    return pruneChunkOnly(this.exec, "token_transfers", cutoffTs, limit);
   }
 }
 
@@ -1444,15 +1718,18 @@ class PgNftRepository {
 
 class PgNativeTransferRepository {
   constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
-  public async upsertMany(rows: StoredNativeTransfer[]): Promise<void> {
+  public async insertMany(rows: StoredNativeTransfer[]): Promise<void> {
     if (!rows.length) return;
+    // Targetless DO NOTHING for the reason PgLogRepository.insertMany gives:
+    // the plain table's primary key (tx_hash) is its only unique index, and a
+    // partition arbitrates on its own key.
     await this.batch((exec) =>
       bulkInsert(
         exec,
         "native_transfers",
         ["tx_hash", "block_number", "ts", "from_addr", "to_addr", "value", "is_internal"],
         rows.map((r) => [r.txHash, r.blockNumber, r.ts, r.from, r.to, r.value, r.isInternal]),
-        `ON CONFLICT(tx_hash) DO NOTHING`,
+        `ON CONFLICT DO NOTHING`,
       ),
     );
   }
@@ -1469,20 +1746,6 @@ class PgNativeTransferRepository {
     ]);
     return rows[0] ? toNt(rows[0]) : undefined;
   }
-  public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredNativeTransfer[]> {
-    const a = address.toLowerCase();
-    // Ordered LIMIT probes + UNION (not ALL — a from=to self-send matches both
-    // branches) instead of a BitmapOr that materializes all matches.
-    const { rows } = await this.exec.query<NtRow>(
-      `SELECT * FROM (
-         (SELECT * FROM native_transfers WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC LIMIT $3)
-         UNION
-         (SELECT * FROM native_transfers WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC LIMIT $3)
-       ) u ORDER BY block_number DESC LIMIT $3`,
-      [a, before, limit],
-    );
-    return rows.map(toNt);
-  }
   public async byBlockRange(fromBlock: number, toBlock: number): Promise<StoredNativeTransfer[]> {
     // The alerts evaluator's stream tail: one bounded window per tick, oldest
     // first so event order is chain order (idx_nt_block).
@@ -1494,11 +1757,7 @@ class PgNativeTransferRepository {
   }
   public async pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number> {
     // Bounded ctid prune (see transactions) seeking via idx_nt_ts.
-    const res = await this.exec.query(
-      `DELETE FROM native_transfers WHERE ctid IN (SELECT ctid FROM native_transfers WHERE ts < $1 LIMIT $2)`,
-      [cutoffTs, limit],
-    );
-    return res.rowCount ?? 0;
+    return pruneChunkOnly(this.exec, "native_transfers", cutoffTs, limit);
   }
 }
 

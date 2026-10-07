@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { PgExecutor } from "../database/PgDatabase";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
-import { META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
+import { createPgExplorerRepositories, META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import type { IChainClient } from "../interfaces";
 import { NoopLogger } from "../test/kit";
@@ -296,5 +297,109 @@ describe("ExplorerPruner", () => {
     metaStore.set(META_EXPLORER_PRUNE_ENABLED, "1"); // toggled back on — same instance, no restart
     await runnable(pruner).prune();
     expect(calls.order).toEqual(["logs", "tokenTransfers", "nativeTransfers", "transactions"]);
+  });
+});
+
+describe("ExplorerPruner over the Postgres repositories, plain and partitioned tables (Plan A PR-1)", () => {
+  /**
+   * The real Pg repositories over a fake executor: the relkind of each table
+   * comes from `kinds`, a plain table's DELETEs report the next count queued
+   * for it, and every statement is recorded.
+   */
+  function pgExplorer(kinds: Record<string, string>, deletes: Record<string, number[]>) {
+    const statements: string[] = [];
+    const exec: PgExecutor = {
+      query: async <T>(text: string, params?: readonly unknown[]) => {
+        statements.push(text);
+        let rows: unknown[] = [];
+        if (text.startsWith("SELECT relkind::text AS kind FROM pg_class")) {
+          const kind = kinds[String(params?.[0])];
+          rows = kind ? [{ kind }] : [];
+        } else if (text.startsWith("DELETE FROM ONLY public.")) {
+          const table = /^DELETE FROM ONLY public\.(\w+)/.exec(text)![1];
+          rows = Array.from({ length: deletes[table]?.shift() ?? 0 }, () => ({}));
+        }
+        return { rows: rows as T[], rowCount: rows.length };
+      },
+    };
+    const pg = createPgExplorerRepositories({ exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) } as never);
+    const metaStore = new Map<string, string>();
+    const repos = {
+      ...pg,
+      meta: {
+        get: async (key: string) => metaStore.get(key),
+        set: async (key: string, value: string) => {
+          metaStore.set(key, value);
+        },
+        getNumber: async (key: string) => (metaStore.has(key) ? Number(metaStore.get(key)) : undefined),
+        setNumber: async (key: string, value: number) => {
+          metaStore.set(key, String(value));
+        },
+      },
+    } as IExplorerRepositories;
+    return { repos, statements, metaStore };
+  }
+
+  it("partitioned tables delete nothing and count as drained; plain ones drain with ONLY deletes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(3_000_000 * 1000);
+    try {
+      const { repos, statements, metaStore } = pgExplorer(
+        {
+          "public.logs": "p",
+          "public.token_transfers": "p",
+          "public.native_transfers": "r",
+          "public.transactions": "r",
+        },
+        { native_transfers: [2, 1], transactions: [0] },
+      );
+      const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 2, 30_000, new NoopLogger());
+      runnable(pruner).running = true;
+      await runnable(pruner).prune();
+
+      const deletes = statements.filter((s) => s.startsWith("DELETE"));
+      expect(deletes.map((s) => /^DELETE FROM ONLY public\.(\w+)/.exec(s)?.[1])).toEqual([
+        "native_transfers",
+        "native_transfers", // a full chunk of 2, then a short one
+        "transactions",
+      ]);
+      // Never a DELETE without ONLY, and never against a partitioned parent.
+      expect(deletes.every((s) => s.includes("WHERE ctid IN (SELECT ctid FROM ONLY public."))).toBe(true);
+      // Logs and token_transfers counted as drained, so coverage advanced.
+      expect(metaStore.get(META_BALANCES_COVERED_FROM)).toBe(String(3_000_000 - 7 * 86_400));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-reads the relkind before every chunk, so a table swapped mid-drain stops being deleted from", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(3_000_000 * 1000);
+    try {
+      const kinds: Record<string, string> = {
+        "public.logs": "r",
+        "public.token_transfers": "r",
+        "public.native_transfers": "r",
+        "public.transactions": "r",
+      };
+      const { repos, statements, metaStore } = pgExplorer(kinds, { logs: [2, 2, 2, 2] });
+      const original = repos.logs.pruneOlderThanChunk.bind(repos.logs);
+      let chunks = 0;
+      repos.logs.pruneOlderThanChunk = async (cutoff, limit) => {
+        const n = await original(cutoff, limit);
+        if (++chunks === 1) kinds["public.logs"] = "p"; // the cutover swap lands between chunks
+        return n;
+      };
+      const pruner = new ExplorerPruner(repos, fakeClient(1_000).client, 7, 2, 2, 30_000, new NoopLogger());
+      runnable(pruner).running = true;
+      await runnable(pruner).prune();
+
+      // One full chunk before the swap; the next chunk saw 'p' and deleted nothing.
+      expect(statements.filter((s) => s.startsWith("DELETE FROM ONLY public.logs"))).toHaveLength(1);
+      expect(chunks).toBe(2);
+      expect(metaStore.get(META_BALANCES_COVERED_FROM)).toBe(String(3_000_000 - 7 * 86_400));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -134,7 +134,7 @@ describe("NftRepository (SQLite behavior)", () => {
       decoded: null,
       decoder: null,
     };
-    await explorer.logs.upsertMany([
+    await explorer.logs.insertMany([
       base, // ERC-721 (4 topics)
       { ...base, txHash: "0xl2", topic3: null, data: uint(500n) }, // ERC-20 (3 topics)
       { ...base, txHash: "0xl3", topic0: "0xother" }, // unrelated event w/ topic3
@@ -309,7 +309,7 @@ describe("NftRepository ERC-1155 (SQLite behavior)", () => {
       decoded: null,
       decoder: null,
     };
-    await explorer.logs.upsertMany([
+    await explorer.logs.insertMany([
       base,
       { ...base, txHash: "0xl2", topic0: TRANSFER_BATCH_TOPIC },
       { ...base, txHash: "0xl3", topic0: TRANSFER_TOPIC }, // 721/20 — excluded

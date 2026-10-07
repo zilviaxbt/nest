@@ -336,11 +336,11 @@ describe("ERC-20 balance deltas follow block novelty", () => {
       chain.put(4_000, 40_000, [{ from: ALICE, to: CAROL, amount: 7n }]); // the history walk's window
       const liveWindow = await seam.prepareWindow(5_000, 5_000, { advanceLiveWatermark: true });
       const historyWindow = await seam.prepareWindow(4_000, 4_000, { advanceLiveWatermark: false });
-      const upsertLogs = env.explorer.logs.upsertMany.bind(env.explorer.logs);
+      const insertLogs = env.explorer.logs.insertMany.bind(env.explorer.logs);
       let calls = 0;
-      env.explorer.logs.upsertMany = async (rows) => {
+      env.explorer.logs.insertMany = async (rows) => {
         if (++calls === failingCall) throw new Error("SQLITE_BUSY");
-        return upsertLogs(rows);
+        return insertLogs(rows);
       };
 
       let resolveHead!: (head: number) => void;
@@ -363,7 +363,7 @@ describe("ERC-20 balance deltas follow block novelty", () => {
       );
 
       // Whichever window failed is ingested again later (its retry, a re-walk, AddressBackfiller).
-      env.explorer.logs.upsertMany = upsertLogs;
+      env.explorer.logs.insertMany = insertLogs;
       await indexer.ingestBlock(5_000);
       await indexer.ingestBlock(4_000);
       expect(balance(BOB)).toBe(5);

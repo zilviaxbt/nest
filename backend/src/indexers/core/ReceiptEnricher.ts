@@ -235,10 +235,13 @@ export class ReceiptEnricher implements ILifecycle {
       this.receiptsForBlock(n),
     );
 
+    // mapWithConcurrency keeps input order, so perBlock[i] holds the receipts
+    // of blocks[i]: the block whose stored rows they enrich, which Postgres
+    // matches on alongside the hash (one partition per block).
     const rows: TxReceiptData[] = [];
-    for (const receipts of perBlock) {
+    for (const [i, receipts] of perBlock.entries()) {
       if (!receipts) continue;
-      for (const r of receipts) rows.push(toReceiptData(r));
+      for (const r of receipts) rows.push(toReceiptData(r, blocks[i]));
     }
 
     await this.repos.transactions.setReceiptData(rows);
@@ -277,8 +280,8 @@ export class ReceiptEnricher implements ILifecycle {
   }
 }
 
-/** Map an RPC receipt to the columns backfilled on the stored transaction. */
-function toReceiptData(r: RpcReceipt): TxReceiptData {
+/** Map an RPC receipt of a transaction stored in `blockNumber` to the columns backfilled on it. */
+function toReceiptData(r: RpcReceipt, blockNumber: number): TxReceiptData {
   let fee: string | null = null;
   if (r.gasUsed != null && r.effectiveGasPrice != null) {
     try {
@@ -289,6 +292,7 @@ function toReceiptData(r: RpcReceipt): TxReceiptData {
   }
   return {
     hash: r.hash.toLowerCase(),
+    blockNumber,
     status: r.status,
     gasUsed: r.gasUsed != null ? r.gasUsed.toString() : null,
     effectiveGasPrice: r.effectiveGasPrice != null ? r.effectiveGasPrice.toString() : null,

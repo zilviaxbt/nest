@@ -2,7 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import { makeEnv } from "../../../test/kit";
 import type { PgExecutor } from "../../PgDatabase";
-import type { AddressRelationship, StoredNft1155Transfer, StoredNftTransfer, StoredTokenTransfer, StoredTransaction } from "../../../types";
+import type {
+  AddressRelationship,
+  StoredLog,
+  StoredNativeTransfer,
+  StoredNft1155Transfer,
+  StoredNftTransfer,
+  StoredTokenTransfer,
+  StoredTransaction,
+} from "../../../types";
+import { LIVE_CHILDREN_SQL } from "../pgCatalog";
 import { BalanceDeltaAccumulator } from "./balanceDeltas";
 import { createPgExplorerRepositories, mergeCreationsByAddress } from "./PgExplorerRepositories";
 
@@ -151,18 +160,12 @@ describe("byAddress 'all' variants", () => {
     expect(statements[0].params).toEqual([ADDR, 900, 25]);
   });
 
-  it("native transfers: UNION of ordered probes, block_number ordering only", async () => {
-    const { statements, repos } = fakeRepos();
-    await repos.nativeTransfers.byAddress(ADDR, 25, 900);
-
-    const sql = statements[0].text;
-    expect(sql).toContain("UNION");
-    expect(sql).not.toContain("UNION ALL");
-    expect(sql).not.toContain("OR to_addr");
-    expect(sql).toContain("WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC LIMIT $3");
-    expect(sql).toContain("WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC LIMIT $3");
-    expect(sql).toContain(") u ORDER BY block_number DESC LIMIT $3");
-    expect(statements[0].params).toEqual([ADDR, 900, 25]);
+  it("native transfers have no byAddress: it had no caller, and its two indexes are dead weight", () => {
+    // Deleted in Explorer Plan A PR-1 (with the SQLite adapter line), so the
+    // partitioned leaves never need idx_nt_from_block / idx_nt_to_block.
+    const { repos } = fakeRepos();
+    expect("byAddress" in repos.nativeTransfers).toBe(false);
+    expect("byAddress" in makeEnv().explorer.nativeTransfers).toBe(false);
   });
 
   it("the exact captured SQL dedupes a self-transfer and keeps newest-first order", async () => {
@@ -248,17 +251,18 @@ describe("PgTokenTransferRepository rows, balance deltas and the delta floor (Pl
   });
   const norm = (s: string) => s.replace(/\s+/g, " ");
 
-  it("insertMany stores rows only: same conflict clause, nothing read back, no meta read, no balance write", async () => {
+  it("insertMany stores rows only: insert-if-absent, nothing read back, no meta read, no balance write", async () => {
     // The delta used to ride this statement's RETURNING, gated on
     // balances:covered_from — which dropped the deltas of a late heal whose
     // ts had fallen below the line. Rows are unchanged; deltas moved out.
+    // The conflict clause is targetless since Plan A PR-1 (see that suite).
     const { statements, repos } = fakeRepos();
     await repos.tokenTransfers.insertMany([transfer("0xa", 50), transfer("0xb", 500)]);
 
     expect(statements).toHaveLength(1);
     const sql = norm(statements[0].text);
     expect(sql).toContain("INSERT INTO token_transfers");
-    expect(sql).toContain("ON CONFLICT(tx_hash, log_index) DO NOTHING");
+    expect(sql).toMatch(/ ON CONFLICT DO NOTHING$/);
     expect(sql).not.toContain("RETURNING");
     expect(statements.some((s) => s.text.includes("meta") || s.text.includes("token_balances"))).toBe(false);
     // 14 columns per row, in the stored column order.
@@ -434,30 +438,67 @@ describe("PgTokenTransferRepository.topHolders", () => {
 });
 
 describe("explorer retention prunes (Pg)", () => {
-  it("bounds every table's delete via a ctid subselect with the ts cutoff and LIMIT", async () => {
+  const RELKIND = "SELECT relkind::text AS kind FROM pg_class WHERE oid = to_regclass($1)";
+
+  it("bounds every table's delete via a ctid subselect with the ts cutoff and LIMIT, on the table ONLY", async () => {
     // The ExplorerPruner's chunk unit: each call must be ONE bounded DELETE
     // whose subquery seeks the table's ts index — never an unbounded
-    // full-table DELETE that would hold locks against live ingest.
+    // full-table DELETE that would hold locks against live ingest. Since Plan
+    // A PR-1 it is preceded by a relkind read and names ONLY the table: ctids
+    // are unique per relation, so through a partitioned parent a ctid list
+    // would match rows in every partition.
     const { statements, results, repos } = fakeRepos();
-    results.push([{}, {}, {}]); // rowCount 3 — the drain loop's progress signal
+    const plainChunk = (deleted: number) => {
+      results.push([{ kind: "r" }]);
+      results.push(Array.from({ length: deleted }, () => ({}))); // rowCount — the drain loop's progress signal
+    };
+    plainChunk(3);
     expect(await repos.logs.pruneOlderThanChunk(1_000, 50_000)).toBe(3);
+    plainChunk(0);
     await repos.tokenTransfers.pruneOlderThanChunk(1_000, 50_000);
+    plainChunk(0);
     await repos.nativeTransfers.pruneOlderThanChunk(1_000, 50_000);
     // Transactions get their own (longer) cutoff from the retention multiplier.
+    plainChunk(0);
     await repos.transactions.pruneOlderThanChunk(2_000, 50_000);
 
-    expect(statements).toHaveLength(4);
+    expect(statements).toHaveLength(8);
     for (const [i, table] of ["logs", "token_transfers", "native_transfers", "transactions"].entries()) {
-      expect(statements[i].text).toContain(
-        `DELETE FROM ${table} WHERE ctid IN (SELECT ctid FROM ${table} WHERE ts < $1 LIMIT $2)`,
+      expect(statements[2 * i]).toEqual({ text: RELKIND, params: [`public.${table}`] });
+      expect(statements[2 * i + 1].text).toBe(
+        `DELETE FROM ONLY public.${table} WHERE ctid IN (SELECT ctid FROM ONLY public.${table} WHERE ts < $1 LIMIT $2)`,
       );
     }
-    expect(statements.map((s) => s.params)).toEqual([
+    expect(statements.filter((_, i) => i % 2 === 1).map((s) => s.params)).toEqual([
       [1_000, 50_000],
       [1_000, 50_000],
       [1_000, 50_000],
       [2_000, 50_000],
     ]);
+  });
+
+  it("a partitioned table deletes nothing and reports 0, which the drain reads as drained", async () => {
+    // Retention there is the retirement of whole partitions (Plan A PR-3).
+    const { statements, results, repos } = fakeRepos();
+    for (const prune of [
+      () => repos.logs.pruneOlderThanChunk(1_000, 50_000),
+      () => repos.tokenTransfers.pruneOlderThanChunk(1_000, 50_000),
+      () => repos.nativeTransfers.pruneOlderThanChunk(1_000, 50_000),
+      () => repos.transactions.pruneOlderThanChunk(2_000, 50_000),
+    ]) {
+      results.push([{ kind: "p" }]);
+      expect(await prune()).toBe(0);
+    }
+    expect(statements.map((s) => s.text)).toEqual([RELKIND, RELKIND, RELKIND, RELKIND]);
+  });
+
+  it("refuses a table that is missing or of another kind instead of reporting it drained", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([]); // to_regclass found nothing
+    await expect(repos.logs.pruneOlderThanChunk(1_000, 10)).rejects.toThrow("public.logs is missing");
+    results.push([{ kind: "v" }]);
+    await expect(repos.transactions.pruneOlderThanChunk(1_000, 10)).rejects.toThrow("relkind 'v'");
+    expect(statements.some((s) => s.text.startsWith("DELETE"))).toBe(false);
   });
 });
 
@@ -731,5 +772,497 @@ describe("PgExplorerGapRepository — blocked blocks", () => {
     expect(sql).toContain("ON CONFLICT (block_number) DO UPDATE SET healed_ts = EXCLUDED.healed_ts, healed_via = EXCLUDED.healed_via");
     expect(sql).not.toContain("DELETE");
     expect(statements[0].params).toEqual([76_520_462, "block body not found", 2_000, "fallback"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Explorer Plan A PR-1: writes, counts and the pruner work on both table
+// shapes. A fake catalog stands in for pg_class / pg_inherits so one test can
+// see public.transactions plain, then partitioned, then plain again; the
+// real-Postgres proof of the same statements on both shapes is the PGlite
+// rehearsal recorded in the PR.
+// ---------------------------------------------------------------------------
+
+const RELKIND_SQL = "SELECT relkind::text AS kind FROM pg_class WHERE oid = to_regclass($1)";
+const flatSql = (s: string) => s.replace(/\s+/g, " ").trim();
+
+interface CatalogFixture {
+  /** relkind per schema-qualified name; absent means the relation does not exist. */
+  kinds: Record<string, string>;
+  /** Attached, not detach-pending children per parent, as LIVE_CHILDREN_SQL returns them. */
+  children: Record<string, Array<{ relation: string; relkind?: string; tuples?: number; bound: string }>>;
+}
+
+const PLAIN: CatalogFixture = { kinds: { "public.transactions": "r" }, children: {} };
+const PARTITIONED: CatalogFixture = {
+  kinds: { "public.transactions": "p" },
+  children: {
+    "public.transactions": [
+      { relation: "public.transactions_legacy", bound: "FOR VALUES FROM (MINVALUE) TO ('84000000')" },
+      { relation: "public.transactions_p0084", bound: "FOR VALUES FROM ('84000000') TO ('85000000')" },
+      { relation: "public.transactions_p0085", bound: "FOR VALUES FROM ('85000000') TO ('86000000')" },
+    ],
+  },
+};
+
+/**
+ * Repositories over a fake executor that answers the catalog reads from
+ * `catalog()` (re-read on every statement, so a test can swap it between
+ * windows) and reports step 1's RETURNING rows through `returned`, which gets
+ * the (hash, block) of every row the INSERT sent, in VALUES order.
+ */
+function catalogRepos(
+  catalog: () => CatalogFixture,
+  returned: (sent: Array<{ hash: string; block: number }>) => Array<{ hash: string; block_number: number }> = () => [],
+) {
+  const statements: Array<{ text: string; params: unknown[] }> = [];
+  const exec: PgExecutor = {
+    query: async <T>(text: string, params?: readonly unknown[]) => {
+      const p = [...(params ?? [])];
+      statements.push({ text, params: p });
+      let rows: unknown[] = [];
+      const fixture = catalog();
+      if (text === RELKIND_SQL) {
+        const kind = fixture.kinds[String(p[0])];
+        rows = kind ? [{ kind }] : [];
+      } else if (text === LIVE_CHILDREN_SQL) {
+        rows = (fixture.children[String(p[0])] ?? []).map((c) => ({ relkind: "r", tuples: 0, ...c }));
+      } else if (text.startsWith("INSERT INTO transactions")) {
+        const sent: Array<{ hash: string; block: number }> = [];
+        for (let i = 0; i < p.length; i += 26) sent.push({ hash: String(p[i]), block: Number(p[i + 1]) });
+        rows = returned(sent);
+      }
+      return { rows: rows as T[], rowCount: rows.length };
+    },
+  };
+  const pg = { exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) };
+  return { statements, repos: createPgExplorerRepositories(pg as never) };
+}
+
+/** Step 1 reporting every row as new: the hot live path. */
+const allNew = (sent: Array<{ hash: string; block: number }>) =>
+  sent.map((s) => ({ hash: s.hash, block_number: s.block }));
+
+/** Step 2's statement for `rows` VALUES rows against `relation`, whitespace-normalized. */
+function expectedTxUpdate(relation: string, rows: number): string {
+  const casts = ["text", "bigint", "text", "bigint", "int", "text", "text", "int", "text", "text", "text", "bigint", "bigint", "text", "text", "text"];
+  const tuples = Array.from({ length: rows }, (_, r) => `(${casts.map((c, i) => `$${r * 16 + i + 1}::${c}`).join(", ")})`);
+  return flatSql(`UPDATE ${relation} AS t SET
+    block_number = v.block_number, block_hash = v.block_hash, ts = v.ts, tx_index = v.tx_index,
+    to_addr = v.to_addr, created_contract = v.created_contract,
+    status = COALESCE(v.status, t.status), gas_used = COALESCE(v.gas_used, t.gas_used),
+    effective_gas_price = COALESCE(v.egp, t.effective_gas_price), fee = COALESCE(v.fee, t.fee),
+    log_count = v.log_count, token_transfer_count = v.ttc,
+    category = v.category, error = v.error, method_name = v.method_name
+  FROM (VALUES ${tuples.join(", ")})
+    AS v(hash, block_number, block_hash, ts, tx_index, to_addr, created_contract, status, gas_used,
+         egp, fee, log_count, ttc, category, error, method_name)
+  WHERE t.hash = v.hash
+    AND (t.block_number, t.block_hash, t.ts, t.tx_index, t.to_addr, t.created_contract, t.status,
+         t.gas_used, t.effective_gas_price, t.fee, t.log_count, t.token_transfer_count,
+         t.category, t.error, t.method_name)
+        IS DISTINCT FROM
+        (v.block_number, v.block_hash, v.ts, v.tx_index, v.to_addr, v.created_contract,
+         COALESCE(v.status, t.status), COALESCE(v.gas_used, t.gas_used),
+         COALESCE(v.egp, t.effective_gas_price), COALESCE(v.fee, t.fee),
+         v.log_count, v.ttc, v.category, v.error, v.method_name)`);
+}
+
+const updates = (statements: Array<{ text: string; params: unknown[] }>) =>
+  statements.filter((s) => s.text.startsWith("UPDATE "));
+const updateTarget = (text: string) => /^UPDATE (\S+) AS t/.exec(text)?.[1];
+
+describe("targetless DO NOTHING on the three insert-only tables (Plan A PR-1)", () => {
+  const log: StoredLog = {
+    txHash: "0xl", logIndex: 3, blockNumber: 7, ts: 70, address: ADDR, topic0: "0xt0", topic1: null,
+    topic2: null, topic3: null, data: "0x", eventName: null, decoded: null, decoder: null,
+  };
+  const transfer: StoredTokenTransfer = {
+    chainId: 0, txHash: "0xl", logIndex: 3, blockNumber: 7, ts: 70, token: "0xtok", from: ADDR, to: OTHER,
+    amount: "1", decimals: null, symbol: null, name: null, isMint: 0, isBurn: 0,
+  };
+  const native: StoredNativeTransfer = { txHash: "0xl", blockNumber: 7, ts: 70, from: ADDR, to: OTHER, value: "1", isInternal: 0 };
+
+  it("logs, token_transfers and native_transfers arbitrate on the key of the relation each row lands in", async () => {
+    // A conflict target names a parent-level unique index; a partitioned
+    // parent has none, so the targeted clause failed with 42P10 there. On the
+    // plain tables each primary key is the only unique index, so the
+    // targetless clause skips exactly what the targeted one skipped.
+    const { statements, repos } = fakeRepos();
+    await repos.logs.insertMany([log]);
+    await repos.tokenTransfers.insertMany([transfer]);
+    await repos.nativeTransfers.insertMany([native]);
+
+    expect(statements.map((s) => flatSql(s.text))).toEqual([
+      "INSERT INTO logs (tx_hash, log_index, block_number, ts, address, topic0, topic1, topic2, topic3, data, event_name, decoded, decoder) " +
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING",
+      "INSERT INTO token_transfers (chain_id, tx_hash, log_index, block_number, ts, token, from_addr, to_addr, amount, decimals, symbol, name, is_mint, is_burn) " +
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT DO NOTHING",
+      "INSERT INTO native_transfers (tx_hash, block_number, ts, from_addr, to_addr, value, is_internal) " +
+        "VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+    ]);
+    expect(statements[0].params).toEqual(["0xl", 3, 7, 70, ADDR, "0xt0", null, null, null, "0x", null, null, null]);
+    expect(statements[2].params).toEqual(["0xl", 7, 70, ADDR, OTHER, "1", 0]);
+  });
+
+  it("an empty batch issues nothing", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.logs.insertMany([]);
+    await repos.nativeTransfers.insertMany([]);
+    expect(statements).toHaveLength(0);
+  });
+});
+
+describe("PgTransactionRepository.upsertMany: the two-step on both table shapes (Plan A PR-1)", () => {
+  it("an all-new window is one targetless insert returning (hash, block_number), and nothing else", async () => {
+    // The hot live path: no catalog read, no update.
+    const { statements, repos } = catalogRepos(() => PLAIN, allNew);
+    await repos.transactions.upsertMany([
+      storedTx({ hash: "0xa", blockNumber: 10 }),
+      storedTx({ hash: "0xb", blockNumber: 11 }),
+    ]);
+
+    expect(statements).toHaveLength(1);
+    const sql = flatSql(statements[0].text);
+    expect(sql).toMatch(
+      /^INSERT INTO transactions \(hash, block_number, block_hash, ts, tx_index, from_addr, .*, category, error\) VALUES \(\$1,.*,\$52\) ON CONFLICT DO NOTHING RETURNING hash, block_number$/,
+    );
+    expect(statements[0].params).toHaveLength(52);
+    expect(statements[0].params.slice(0, 2)).toEqual(["0xa", 10]);
+  });
+
+  it("plain table: the conflicted rows are one UPDATE of public.transactions, the old SET list plus IS DISTINCT FROM, sorted by hash", async () => {
+    const { statements, repos } = catalogRepos(
+      () => PLAIN,
+      (sent) => sent.filter((s) => s.hash === "0xnew").map((s) => ({ hash: s.hash, block_number: s.block })),
+    );
+    await repos.transactions.upsertMany([
+      storedTx({
+        hash: "0xc", blockNumber: 12, blockHash: "0xbh12", ts: 1012, txIndex: 4, status: 0, gasUsed: "21000",
+        effectiveGasPrice: "10", fee: "210000", logCount: 2, tokenTransferCount: 1, category: "SWAP",
+        error: "reverted", methodName: "swap",
+      }),
+      storedTx({ hash: "0xnew", blockNumber: 12 }),
+      storedTx({ hash: "0xa", blockNumber: 11, status: null, createdContract: "0xcc" }),
+    ]);
+
+    expect(statements).toHaveLength(3);
+    expect(statements[0].text.startsWith("INSERT INTO transactions (")).toBe(true);
+    expect(statements[1]).toEqual({ text: RELKIND_SQL, params: ["public.transactions"] });
+    expect(flatSql(statements[2].text)).toBe(expectedTxUpdate("public.transactions", 2));
+    // 16 values per row: the hash, then the 15 columns the old DO UPDATE wrote.
+    expect(statements[2].params).toEqual([
+      "0xa", 11, null, 1000, 0, OTHER, "0xcc", null, null, null, null, 0, 0, null, null, null,
+      "0xc", 12, "0xbh12", 1012, 4, OTHER, null, 0, "21000", "10", "210000", 2, 1, "SWAP", "reverted", "swap",
+    ]);
+  });
+
+  it("partitioned parent: each conflicted row updates the partition its block routes to, never the parent", async () => {
+    const { statements, repos } = catalogRepos(
+      () => PARTITIONED,
+      (sent) => sent.filter((s) => s.hash === "0xnew").map((s) => ({ hash: s.hash, block_number: s.block })),
+    );
+    await repos.transactions.upsertMany([
+      storedTx({ hash: "0xd", blockNumber: 84_500_000 }),
+      storedTx({ hash: "0xe", blockNumber: 85_999_999 }), // last block of p0085
+      storedTx({ hash: "0xnew", blockNumber: 85_000_001 }),
+      storedTx({ hash: "0xb", blockNumber: 84_000_000 }), // first block of p0084
+      storedTx({ hash: "0xa", blockNumber: 83_999_999 }), // legacy [MINVALUE, 84M)
+    ]);
+
+    expect(statements[1]).toEqual({ text: RELKIND_SQL, params: ["public.transactions"] });
+    // The routing listing: catalog rows only, bound deparsed with relid 0,
+    // detach-pending children left out (amendment A2).
+    expect(statements[2]).toEqual({ text: LIVE_CHILDREN_SQL, params: ["public.transactions"] });
+    expect(statements[2].text).toContain("pg_get_expr(ch.relpartbound, 0)");
+    expect(statements[2].text).toContain("NOT i.inhdetachpending");
+
+    const ups = updates(statements);
+    expect(ups.map((u) => updateTarget(u.text))).toEqual([
+      "public.transactions_legacy",
+      "public.transactions_p0084",
+      "public.transactions_p0085",
+    ]);
+    expect(flatSql(ups[1].text)).toBe(expectedTxUpdate("public.transactions_p0084", 2));
+    expect(ups.map((u) => u.params.filter((_, i) => i % 16 === 0))).toEqual([
+      ["0xa"],
+      ["0xb", "0xd"], // sorted by hash within the partition
+      ["0xe"],
+    ]);
+  });
+
+  it("three conflicted windows over plain -> partitioned -> plain each resolve their own targets in-transaction (A7)", async () => {
+    // A routing map cached across windows would go stale when an operator
+    // swaps (or un-swaps) the table under a live explorer, and every conflicted
+    // window would then UPDATE a relation that is no longer there (42P01).
+    let current = PLAIN;
+    const { statements, repos } = catalogRepos(() => current);
+    const windowTargets: Array<Array<string | undefined>> = [];
+    for (const fixture of [PLAIN, PARTITIONED, PLAIN]) {
+      current = fixture;
+      const before = statements.length;
+      await repos.transactions.upsertMany([storedTx({ hash: "0xr", blockNumber: 85_000_123 })]);
+      const own = statements.slice(before);
+      expect(own.filter((s) => s.text === RELKIND_SQL)).toHaveLength(1); // read again, every window
+      const targets = updates(own).map((u) => updateTarget(u.text));
+      // Never a relkind 'p' relation: the parent itself is not an update target.
+      for (const t of targets) expect(fixture.kinds[t ?? ""]).not.toBe("p");
+      windowTargets.push(targets);
+    }
+    expect(windowTargets).toEqual([
+      ["public.transactions"],
+      ["public.transactions_p0085"],
+      ["public.transactions"],
+    ]);
+  });
+
+  it("refuses to guess: a block no attached partition holds, a child that is not a plain table, a missing parent", async () => {
+    const cases: Array<[CatalogFixture, number, RegExp]> = [
+      // p0084 detach-pending: the listing leaves it out, so nothing covers 84.5M.
+      [
+        { kinds: PARTITIONED.kinds, children: { "public.transactions": [PARTITIONED.children["public.transactions"][2]] } },
+        84_500_000,
+        /no attached partition of public\.transactions holds block 84500000/,
+      ],
+      [
+        {
+          kinds: PARTITIONED.kinds,
+          children: {
+            "public.transactions": [
+              { relation: "public.transactions_p0084", relkind: "p", bound: "FOR VALUES FROM ('84000000') TO ('85000000')" },
+            ],
+          },
+        },
+        84_500_000,
+        /refusing to update public\.transactions_p0084 \(relkind 'p'\)/,
+      ],
+      [{ kinds: {}, children: {} }, 1, /public\.transactions is missing/],
+      [{ kinds: { "public.transactions": "v" }, children: {} }, 1, /relkind 'v'/],
+    ];
+    for (const [fixture, block, error] of cases) {
+      const { statements, repos } = catalogRepos(() => fixture);
+      await expect(repos.transactions.upsertMany([storedTx({ hash: "0xq", blockNumber: block })])).rejects.toThrow(error);
+      expect(updates(statements)).toHaveLength(0);
+    }
+  });
+
+  it("copies of one hash in a window fold into one UPDATE row, exactly like successive upserts", async () => {
+    // c1 conflicts with a stored row, c2 conflicts too: the old clause applied
+    // them in turn (receipt fields COALESCEd onto the previous value).
+    const e = storedTx({
+      hash: "0xd", blockNumber: 19, txIndex: 0, status: 1, gasUsed: "100", effectiveGasPrice: "3", fee: "300",
+      category: "OLD", methodName: "old",
+    });
+    const c1 = storedTx({
+      hash: "0xd", blockNumber: 20, txIndex: 1, status: 0, gasUsed: "21000", effectiveGasPrice: null, fee: "5",
+      category: "A", methodName: "a",
+    });
+    const c2 = storedTx({
+      hash: "0xd", blockNumber: 21, txIndex: 2, status: null, gasUsed: null, effectiveGasPrice: null, fee: "7",
+      category: null, methodName: null,
+    });
+    const { statements, repos } = catalogRepos(() => PLAIN);
+    await repos.transactions.upsertMany([c1, c2]);
+
+    const ups = updates(statements);
+    expect(ups).toHaveLength(1);
+    const v = ups[0].params;
+    expect(v).toEqual(["0xd", 21, null, 1000, 2, OTHER, null, 0, "21000", null, "7", 0, 0, null, null, null]);
+
+    // Parity with the conflict clause, row by row: the SQLite store runs the
+    // same ON CONFLICT(hash) DO UPDATE the Postgres path used to.
+    const env = makeEnv();
+    for (const row of [e, c1, c2]) await env.explorer.transactions.upsertMany([row]);
+    const sequential = (await env.explorer.transactions.get("0xd"))!;
+    const coalesce = (x: unknown, prev: unknown) => x ?? prev;
+    expect({
+      blockNumber: v[1], blockHash: v[2], ts: v[3], txIndex: v[4], to: v[5], createdContract: v[6],
+      status: coalesce(v[7], e.status), gasUsed: coalesce(v[8], e.gasUsed),
+      effectiveGasPrice: coalesce(v[9], e.effectiveGasPrice), fee: coalesce(v[10], e.fee),
+      logCount: v[11], tokenTransferCount: v[12], category: v[13], error: v[14], methodName: v[15],
+    }).toEqual({
+      blockNumber: sequential.blockNumber, blockHash: sequential.blockHash, ts: sequential.ts,
+      txIndex: sequential.txIndex, to: sequential.to, createdContract: sequential.createdContract,
+      status: sequential.status, gasUsed: sequential.gasUsed, effectiveGasPrice: sequential.effectiveGasPrice,
+      fee: sequential.fee, logCount: sequential.logCount, tokenTransferCount: sequential.tokenTransferCount,
+      category: sequential.category, error: sequential.error, methodName: sequential.methodName,
+    });
+  });
+
+  it("tells copies apart by (hash, block): the inserted copy is never re-applied, a copy in another partition is", async () => {
+    // Plain: c1 inserted by step 1, c2 (same hash, a later block) conflicted with it.
+    const c1 = storedTx({ hash: "0xd", blockNumber: 84_000_000, txIndex: 1 });
+    const c2 = storedTx({ hash: "0xd", blockNumber: 85_000_000, txIndex: 2 });
+    const plain = catalogRepos(
+      () => PLAIN,
+      () => [{ hash: "0xd", block_number: 84_000_000 }],
+    );
+    await plain.repos.transactions.upsertMany([c1, c2]);
+    expect(updates(plain.statements).map((u) => u.params.slice(0, 2))).toEqual([["0xd", 85_000_000]]);
+
+    // Partitioned: c1 conflicted in p0084 while c2 was inserted into p0085
+    // (the hash key is per partition), so only c1 is applied, to p0084.
+    const part = catalogRepos(
+      () => PARTITIONED,
+      () => [{ hash: "0xd", block_number: 85_000_000 }],
+    );
+    await part.repos.transactions.upsertMany([c1, c2]);
+    expect(updates(part.statements).map((u) => [updateTarget(u.text), ...u.params.slice(0, 2)])).toEqual([
+      ["public.transactions_p0084", "0xd", 84_000_000],
+    ]);
+  });
+
+  it("chunks step 2 at 3,750 rows (16 parameters each), keeping hash order across chunks", async () => {
+    const txs = Array.from({ length: 3_751 }, (_, i) =>
+      storedTx({ hash: `0x${String(3_751 - i).padStart(5, "0")}`, blockNumber: 50 }),
+    );
+    const { statements, repos } = catalogRepos(() => PLAIN);
+    await repos.transactions.upsertMany(txs);
+    const ups = updates(statements);
+    expect(ups.map((u) => u.params.length)).toEqual([60_000, 16]);
+    expect(ups.map((u) => updateTarget(u.text))).toEqual(["public.transactions", "public.transactions"]);
+    expect(ups[0].params[0]).toBe("0x00001");
+    expect(ups[1].params[0]).toBe("0x03751");
+  });
+
+  it("upsert(tx) runs the same two-step", async () => {
+    const { statements, repos } = catalogRepos(() => PLAIN, allNew);
+    await repos.transactions.upsert(storedTx({ hash: "0xone" }));
+    expect(statements).toHaveLength(1);
+    expect(flatSql(statements[0].text)).toMatch(/ ON CONFLICT DO NOTHING RETURNING hash, block_number$/);
+  });
+});
+
+describe("PgTransactionRepository.setReceiptData: one UPDATE per block (Plan A PR-1)", () => {
+  const receipt = (hash: string, blockNumber: number) => ({
+    hash, blockNumber, status: 1, gasUsed: "21000", effectiveGasPrice: "10", fee: "210000",
+  });
+
+  const RECEIPT_LOCK_SQL =
+    "SELECT 1 FROM transactions WHERE block_number = ANY($1::bigint[]) AND hash = ANY($2::text[]) " +
+    'ORDER BY tableoid::regclass::text COLLATE "C", hash COLLATE "C" FOR NO KEY UPDATE';
+
+  it("updates through the parent keyed on the block and the hash, so a partitioned table is pruned to one partition", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.transactions.setReceiptData([receipt("0xA1", 100), receipt("0xb1", 99), receipt("0xa2", 100)]);
+
+    expect(statements).toHaveLength(3); // the row locks, then one UPDATE per block
+    const ups = updates(statements);
+    expect(flatSql(ups[0].text)).toBe(
+      "UPDATE transactions AS t SET status = v.status, gas_used = v.gas_used, effective_gas_price = v.egp, fee = v.fee " +
+        "FROM (VALUES ($2::text, $3::int, $4::text, $5::text, $6::text), ($7::text, $8::int, $9::text, $10::text, $11::text)) " +
+        "AS v(hash, status, gas_used, egp, fee) WHERE t.block_number = $1 AND t.hash = v.hash",
+    );
+    expect(ups.map((s) => s.params)).toEqual([
+      [100, "0xa1", 1, "21000", "10", "210000", "0xa2", 1, "21000", "10", "210000"],
+      [99, "0xb1", 1, "21000", "10", "210000"],
+    ]);
+  });
+
+  it("first locks every row of the call in step 2's order, partition by name then hash, on either table shape (deadlock guard)", async () => {
+    // Left to its plan, a per-block UPDATE drives from the block index and
+    // locks the block's rows in tx_index DESC order, while a re-ingest's step 2
+    // locks them in hash order, so the two deadlocked (40P01) on one shared
+    // block. One statement now takes the UPDATEs' row lock on every row they
+    // touch (their blocks x their hashes), sorted before it locks; the
+    // UPDATEs then wait on nothing. It reads no catalog, so it is the same on
+    // the plain table and through a partitioned parent.
+    for (const fixture of [PLAIN, PARTITIONED]) {
+      const { statements, repos } = catalogRepos(() => fixture);
+      await repos.transactions.setReceiptData([receipt("0xb1", 100), receipt("0xA1", 99), receipt("0xa2", 100)]);
+
+      expect(statements).toHaveLength(3);
+      expect(flatSql(statements[0].text)).toBe(RECEIPT_LOCK_SQL);
+      expect(updates(statements).map((u) => updateTarget(u.text))).toEqual(["transactions", "transactions"]);
+      expect(statements[0].params).toEqual([
+        [100, 99],
+        ["0xb1", "0xa1", "0xa2"],
+      ]);
+    }
+
+    // That is step 2's order on both shapes: one UPDATE per relation in name
+    // order, each in hash order, both by plain string compare, which on these
+    // ASCII names and hashes is the byte order COLLATE "C" sorts in.
+    const bytes = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+    const reingested = [
+      storedTx({ hash: "0xb1", blockNumber: 85_000_001 }),
+      storedTx({ hash: "0xa2", blockNumber: 84_000_001 }),
+      storedTx({ hash: "0x9f", blockNumber: 85_000_002 }),
+      storedTx({ hash: "0xa1", blockNumber: 83_999_999 }),
+    ];
+    for (const fixture of [PLAIN, PARTITIONED]) {
+      const { statements, repos } = catalogRepos(() => fixture);
+      await repos.transactions.upsertMany(reingested);
+      const lockOrder = updates(statements).flatMap((u) =>
+        u.params.filter((_, i) => i % 16 === 0).map((hash) => [updateTarget(u.text) ?? "", String(hash)]),
+      );
+      expect(lockOrder).toHaveLength(4);
+      expect(lockOrder).toEqual([...lockOrder].sort(([ra, ha], [rb, hb]) => bytes(ra, rb) || bytes(ha, hb)));
+    }
+  });
+
+  it("chunks a large block under the parameter limit, every chunk keyed on the same block", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.transactions.setReceiptData(Array.from({ length: 12_000 }, (_, i) => receipt(`0x${i}`, 7)));
+    // The lock statement passes two arrays, so it is never chunked.
+    expect(statements.map((s) => s.params.length)).toEqual([2, 1 + 11_999 * 5, 1 + 1 * 5]);
+    expect(updates(statements).map((s) => s.params[0])).toEqual([7, 7]);
+  });
+
+  it("refuses a receipt row without a block number rather than updating nothing", async () => {
+    const { statements, repos } = fakeRepos();
+    await expect(
+      repos.transactions.setReceiptData([{ ...receipt("0xa", 1), blockNumber: undefined as unknown as number }]),
+    ).rejects.toThrow(/no block number/);
+    expect(statements).toHaveLength(0);
+  });
+});
+
+describe("pending-receipt and row counts on both table shapes (Plan A PR-1)", () => {
+  const MISSING_SQL =
+    "SELECT (SELECT relkind::text FROM pg_class WHERE oid = to_regclass('public.transactions')) AS kind, " +
+    "(SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass('public.idx_tx_unenriched')) AS c";
+
+  it("countMissingReceipts on the plain table: one catalog statement, the partial index's reltuples", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ kind: "r", c: "392000" }]);
+    expect(await repos.transactions.countMissingReceipts()).toBe(392_000);
+    expect(statements.map((s) => flatSql(s.text))).toEqual([MISSING_SQL]);
+  });
+
+  it("countMissingReceipts on a never-analyzed plain table keeps the exact fallback", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ kind: "r", c: -1 }]);
+    results.push([{ c: 12 }]);
+    expect(await repos.transactions.countMissingReceipts()).toBe(12);
+    expect(statements[1].text).toBe("SELECT COUNT(*) AS c FROM transactions WHERE gas_used IS NULL");
+  });
+
+  it("countMissingReceipts on a partitioned table sums the partitions' partial indexes from the catalog, never COUNT(*)", async () => {
+    // The parent has no reltuples, and idx_tx_unenriched covers only legacy.
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ kind: "p", c: "390000" }]);
+    results.push([{ c: "391234" }]);
+    expect(await repos.transactions.countMissingReceipts()).toBe(391_234);
+    expect(statements).toHaveLength(2);
+    expect(flatSql(statements[1].text)).toBe(
+      "SELECT COALESCE(SUM(GREATEST(ic.reltuples, 0)::bigint), 0)::bigint AS c FROM pg_inherits i " +
+        "JOIN pg_index x ON x.indrelid = i.inhrelid JOIN pg_class ic ON ic.oid = x.indexrelid " +
+        "WHERE i.inhparent = to_regclass('public.transactions') AND NOT i.inhdetachpending AND x.indpred IS NOT NULL",
+    );
+    expect(statements.some((s) => s.text.includes("COUNT(*)"))).toBe(false);
+  });
+
+  it("table counts on a partitioned parent are the partitions' estimates summed, never an exact COUNT(*)", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ kind: "p", c: -1 }]);
+    results.push([
+      { relation: "public.token_transfers_legacy", relkind: "r", tuples: "52704604", bound: "FOR VALUES FROM (MINVALUE) TO ('84000000')" },
+      { relation: "public.token_transfers_p0084", relkind: "r", tuples: "7400000", bound: "FOR VALUES FROM ('84000000') TO ('85000000')" },
+    ]);
+    expect(await repos.tokenTransfers.count()).toBe(52_704_604 + 7_400_000);
+    expect(statements[0].params).toEqual(["public.token_transfers"]);
+    expect(statements[1].text).toBe(LIVE_CHILDREN_SQL);
+    expect(statements.some((s) => s.text.includes("COUNT(*)"))).toBe(false);
   });
 });

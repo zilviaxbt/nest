@@ -67,6 +67,13 @@ export type TxDirection = "from" | "to" | "all";
 /** Receipt-derived fields backfilled by the enricher for one transaction. */
 export interface TxReceiptData {
   hash: string;
+  /**
+   * The block the stored row sits in (the block whose receipts these are).
+   * Postgres updates through `block_number = blockNumber AND hash = ...`, so
+   * a partitioned table is updated one partition at a time; this SQLite
+   * store matches on hash alone and ignores it.
+   */
+  blockNumber: number;
   status: number | null;
   gasUsed: string | null;
   effectiveGasPrice: string | null;
