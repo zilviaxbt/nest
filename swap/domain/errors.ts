@@ -1,3 +1,5 @@
+import type { SwapErrorToken } from "@/lib/swap/types";
+
 export type SwapErrorCode =
   | "SWAP_DISABLED"
   | "UNSUPPORTED_CHAIN"
@@ -24,6 +26,7 @@ export type SwapErrorCode =
   | "PLAN_FAILED"
   | "BRIDGE_DELAYED"
   | "VALIDATION_ERROR"
+  | "REGION_RESTRICTED"
   | "INTERNAL_ERROR";
 
 interface SwapErrorOptions {
@@ -36,6 +39,8 @@ interface SwapErrorOptions {
   cause?: unknown;
   /** Extra structured detail for diagnostics (never leaked to client). */
   detail?: Record<string, unknown>;
+  /** The token a REGION_RESTRICTED refusal names; returned to the client in the error body. */
+  token?: SwapErrorToken;
 }
 
 const DEFAULT_HTTP_STATUS: Partial<Record<SwapErrorCode, number>> = {
@@ -64,6 +69,9 @@ const DEFAULT_HTTP_STATUS: Partial<Record<SwapErrorCode, number>> = {
   PLAN_FAILED: 422,
   BRIDGE_DELAYED: 202,
   VALIDATION_ERROR: 400,
+  // RFC 7725 "Unavailable For Legal Reasons". Never retryable: only the
+  // requester's location can change the answer.
+  REGION_RESTRICTED: 451,
   INTERNAL_ERROR: 500,
 };
 
@@ -84,6 +92,7 @@ export class SwapError extends Error {
   readonly retryable: boolean;
   readonly requiresAcknowledgement: boolean;
   readonly detail?: Record<string, unknown>;
+  readonly token?: SwapErrorToken;
 
   constructor(code: SwapErrorCode, message: string, options: SwapErrorOptions = {}) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -93,6 +102,7 @@ export class SwapError extends Error {
     this.retryable = options.retryable ?? RETRYABLE_CODES.has(code);
     this.requiresAcknowledgement = options.requiresAcknowledgement ?? false;
     this.detail = options.detail;
+    this.token = options.token;
   }
 }
 

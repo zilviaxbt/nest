@@ -1,0 +1,165 @@
+/**
+ * SERVER-ONLY. Never import from `swap/config/swap-config.ts`, `swap/rpc/*`,
+ * `lib/swap/*` or any module reachable from a client component.
+ *
+ * Region configuration for the Stock Token swap block. It lives apart from
+ * swap-config.ts on purpose: swap-config.ts is in the browser bundle
+ * (lib/liquidity/actions.ts → swap/rpc/rpc-clients.ts → swap-config.ts), and
+ * this module must not ship the country list, the registry or the
+ * "no secret configured" warning to visitors. swap/config/client-graph.test.ts
+ * pins that separation.
+ *
+ * Built lazily on first use and cached for the life of the process, so a change
+ * takes effect with `pm2 restart` and no code change. Invalid values throw
+ * `Invalid Nest Swap region configuration: <VAR>: <rule>` and never echo the
+ * value (one of them is a secret).
+ *
+ *   SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES  comma/space-separated ISO alpha-2 codes; unset or blank
+ *                                       = DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES; a value REPLACES it;
+ *                                       must contain US in production; can never mean "no restrictions"
+ *   SWAP_EDGE_GEO_SECRET                1 secret (2, comma-separated, only during a rotation); must
+ *                                       equal the Cloudflare rule's; unset = every country is unknown
+ *   SWAP_DEV_COUNTRY                    local development only: pretend every request comes from here;
+ *                                       refused when NODE_ENV=production (staging runs production too)
+ *   SWAP_STOCK_TOKENS_EXTRA             emergency add-only Stock Tokens until the registry is
+ *                                       regenerated: chainId:address:SYMBOL,…
+ */
+
+import { isAddress } from "viem";
+import { ISO_3166_ALPHA2 } from "@/lib/geo/iso-3166-alpha2";
+import { swapLogger } from "../observability/logger";
+
+/**
+ * Default restricted list (docs: the swap region block spec, Appendix B):
+ * - US and its territories (17 CFR 230.902(l): "'United States' means the United
+ *   States of America, its territories and possessions…"), which geolocate under
+ *   their own codes: PR, GU, VI, AS, MP, UM;
+ * - CA, GB, CH, AE (Robinhood: "subject to restrictions in other jurisdictions,
+ *   including without limitation Canada, the United Kingdom, Switzerland, UAE");
+ * - the issuer's Prohibited Investors list (docs.robinhood.com/rhj/restricted-jurisdictions):
+ *   CU, IR, KP, SY, RU, BY, UA, SD, SS, MM, VE. Blocking UA and RU whole also
+ *   covers Crimea, Sevastopol and the occupied oblasts however their IPs geolocate.
+ */
+export const DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES: readonly string[] = [
+  "US", "PR", "GU", "VI", "AS", "MP", "UM",
+  "CA", "GB", "CH", "AE",
+  "CU", "IR", "KP", "SY", "RU", "BY", "UA", "SD", "SS", "MM", "VE",
+];
+
+/** Chains a Stock Token can be listed on (mirrors swap/domain/chains.ts). */
+const EXTRA_CHAIN_IDS: ReadonlySet<number> = new Set([1, 4663]);
+const SECRET_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
+const EXTRA_SYMBOL_PATTERN = /^[A-Za-z0-9._-]{1,16}$/;
+const MAX_SECRETS = 2;
+
+export interface StockTokenExtra {
+  readonly chainId: number;
+  /** Lower-case. */
+  readonly address: string;
+  readonly symbol: string;
+}
+
+export interface RegionConfig {
+  readonly blockedCountries: ReadonlySet<string>;
+  readonly edgeGeoSecrets: readonly string[];
+  readonly devCountry?: string;
+  /** Keyed `${chainId}:${lower-case address}`, exactly like tokenKey(). */
+  readonly stockTokenExtras: ReadonlyMap<string, StockTokenExtra>;
+}
+
+function fail(variable: string, rule: string): never {
+  throw new Error(`Invalid Nest Swap region configuration: ${variable}: ${rule}`);
+}
+
+/** Validates one country code without echoing it; `where` names its position. */
+function countryCode(variable: string, raw: string, where: string): string {
+  const code = raw.toUpperCase();
+  if (code === "UK") fail(variable, `${where} is UK, which is not an ISO 3166-1 code; use GB`);
+  if (!ISO_3166_ALPHA2.has(code)) fail(variable, `${where} is not an assigned ISO 3166-1 alpha-2 code`);
+  return code;
+}
+
+function parseBlockedCountries(raw: string | undefined, isProd: boolean): ReadonlySet<string> {
+  const VAR = "SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES";
+  const entries = (raw ?? "").split(/[\s,]+/).filter((s) => s.length > 0);
+  // Unset or blank means the default: no value can mean "no restrictions".
+  const codes =
+    entries.length === 0
+      ? DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES
+      : entries.map((e, i) => countryCode(VAR, e, `entry ${i + 1}`));
+  const set = new Set(codes);
+  if (isProd && !set.has("US")) fail(VAR, "must contain US when NODE_ENV=production");
+  return set;
+}
+
+function parseSecrets(raw: string | undefined): readonly string[] {
+  const VAR = "SWAP_EDGE_GEO_SECRET";
+  if (!raw || raw.trim() === "") return [];
+  const parts = raw.split(",").map((s) => s.trim());
+  if (parts.length > MAX_SECRETS) fail(VAR, `at most ${MAX_SECRETS} comma-separated secrets (2 only during a rotation)`);
+  parts.forEach((s, i) => {
+    if (!SECRET_PATTERN.test(s)) fail(VAR, `secret ${i + 1} must be 32-128 base64url characters [A-Za-z0-9_-]`);
+  });
+  return [...new Set(parts)];
+}
+
+function parseDevCountry(raw: string | undefined, isProd: boolean): string | undefined {
+  const VAR = "SWAP_DEV_COUNTRY";
+  if (!raw || raw.trim() === "") return undefined;
+  if (isProd) fail(VAR, "is not allowed when NODE_ENV=production (staging runs production too)");
+  return countryCode(VAR, raw.trim(), "the value");
+}
+
+function parseExtras(raw: string | undefined): ReadonlyMap<string, StockTokenExtra> {
+  const VAR = "SWAP_STOCK_TOKENS_EXTRA";
+  const out = new Map<string, StockTokenExtra>();
+  const entries = (raw ?? "").split(/[\s,]+/).filter((s) => s.length > 0);
+  entries.forEach((entry, i) => {
+    const where = `entry ${i + 1}`;
+    const parts = entry.split(":");
+    if (parts.length !== 3) fail(VAR, `${where} must be chainId:address:SYMBOL`);
+    const [chainRaw, address, symbol] = parts as [string, string, string];
+    const chainId = /^\d+$/.test(chainRaw) ? Number(chainRaw) : NaN;
+    if (!EXTRA_CHAIN_IDS.has(chainId)) fail(VAR, `${where} chainId must be 1 or 4663`);
+    if (!isAddress(address)) fail(VAR, `${where} address is not a valid (checksummed or lower-case) address`);
+    if (!EXTRA_SYMBOL_PATTERN.test(symbol)) fail(VAR, `${where} SYMBOL must match [A-Za-z0-9._-]{1,16}`);
+    const lower = address.toLowerCase();
+    out.set(`${chainId}:${lower}`, { chainId, address: lower, symbol });
+  });
+  return out;
+}
+
+function build(): RegionConfig {
+  const env = process.env;
+  const isProd = env.NODE_ENV === "production";
+  return {
+    blockedCountries: parseBlockedCountries(env.SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES, isProd),
+    edgeGeoSecrets: parseSecrets(env.SWAP_EDGE_GEO_SECRET),
+    devCountry: parseDevCountry(env.SWAP_DEV_COUNTRY, isProd),
+    stockTokenExtras: parseExtras(env.SWAP_STOCK_TOKENS_EXTRA),
+  };
+}
+
+let cached: RegionConfig | null = null;
+
+export function getRegionConfig(): RegionConfig {
+  if (cached) return cached;
+  const cfg = build();
+  cached = cfg;
+  // Field names stay clear of the logger's `secret` redaction pattern.
+  swapLogger.info("region.config", {
+    blockedCountries: [...cfg.blockedCountries].join(","),
+    edgeGeoConfigured: cfg.edgeGeoSecrets.length > 0,
+    devCountry: cfg.devCountry,
+    stockTokenExtras: cfg.stockTokenExtras.size,
+  });
+  if (process.env.NODE_ENV === "production" && cfg.edgeGeoSecrets.length === 0) {
+    swapLogger.warn("region.edge_geo_unconfigured", { effect: "every Stock Token swap is refused" });
+  }
+  return cfg;
+}
+
+/** Test-only reset so different env fixtures can be exercised. */
+export function resetRegionConfigCache(): void {
+  cached = null;
+}

@@ -239,6 +239,18 @@ export interface SwapStatusResponse {
   failureMessage?: string;
 }
 
+/**
+ * The token a REGION_RESTRICTED refusal names. Display data for the ticket:
+ * identity is still chainId + address, and `symbol` is already sanitized
+ * (lib/swap/region-copy.ts → regionTicker).
+ */
+export interface SwapErrorToken {
+  chainId: number;
+  /** Lower-case. */
+  address: string;
+  symbol: string | null;
+}
+
 /** Structured API error body returned by every swap endpoint on failure. */
 export interface SwapErrorBody {
   error: string;
@@ -246,4 +258,21 @@ export interface SwapErrorBody {
   retryable: boolean;
   correlationId: string;
   requiresAcknowledgement?: boolean;
+  /** Present on REGION_RESTRICTED (HTTP 451): the token that was refused. */
+  token?: SwapErrorToken;
+}
+
+/** Per-viewer restriction on a token, carried by GET /api/swap/token. */
+export interface SwapTokenRestriction {
+  code: "REGION_RESTRICTED";
+}
+
+/**
+ * GET /api/swap/token response. Per viewer and sent `private, no-store`:
+ * `restriction` null means this viewer may swap the token. The viewer's country
+ * is never returned.
+ */
+export interface SwapTokenResponse {
+  token: TokenRef;
+  restriction: SwapTokenRestriction | null;
 }
