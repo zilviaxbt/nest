@@ -114,6 +114,29 @@ export interface RpcFailoverRoleStat {
   /** Fallback calls failed in a row (0 for a role reporting without the field). */
   consecutiveFallbackFailures: number;
   lastFallbackFailureAt: number | null;
+  /** When the role last read both heads for a lag comparison (null: never, or an older build). */
+  lastLagProbeAt: number | null;
+  /** The heads of that comparison, as one pair. */
+  primaryHead: number | null;
+  fallbackHead: number | null;
+  /** Trips caused by the primary lagging the fallback (0 for a role reporting without the field). */
+  lagTripsTotal: number;
+  /**
+   * The fallback's same-chain check (null for a role reporting without it).
+   * Nothing is served from a fallback until "verified"; "mismatch" means it
+   * serves another chain and failover is disabled.
+   */
+  fallbackChainCheck: "unverified" | "verified" | "mismatch" | null;
+  /** The chain id the fallback answered, and the one it had to match. */
+  fallbackChainId: number | null;
+  expectedChainId: number | null;
+  /** Trips the breaker wanted and refused because the fallback was not verified. */
+  refusedFailovers: number;
+  lastRefusedAt: number | null;
+  /** The refused trip's reason (scrubbed). */
+  lastRefusedReason: string | null;
+  /** Block reads handed back to the caller because an endpoint they needed had not reached the block. */
+  beyondHeadRefusals: number;
 }
 
 /**

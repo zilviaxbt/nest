@@ -1200,7 +1200,7 @@ describe("dashboard chain panel renders", () => {
     expect(strip).toContain("explorer stood down");
     const sources = between(strip, "Sources", null);
     expect(sources).toContain(pillHtml("warn", "FALLBACK"));
-    expect(sources).toContain("api — Dwellir (fallback since 04:00Z: getBlockNumber: read ECONNRESET)");
+    expect(sources).toContain("api — public RPC (fallback since 04:00Z: getBlockNumber: read ECONNRESET)");
     const kpis = page.html("chainKpis");
     expect(kpis).toMatch(/Node behind tip<\/div><div class="val sm" style="color:var\(--warn\)">4,963,474</);
     expect(kpis).toContain("not closing on the tip");

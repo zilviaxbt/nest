@@ -143,6 +143,16 @@ export class HttpChainClient implements IChainClient {
   /** Scrubs this client's endpoint URL (and its key) out of any text that leaves the class. */
   private readonly redact: (text: string) => string;
 
+  /**
+   * Shared 429 cooldown (paced mode only). Each rate-limited answer that
+   * arrives after the current cooldown has ended doubles the next one, from
+   * `rateLimitDelayMs` up to {@link RATE_LIMIT_COOLDOWN_MAX_MS}; answers that
+   * arrive during a cooldown were sent before it and join it. Any success ends
+   * the episode.
+   */
+  private rateLimitStreak = 0;
+  private rateLimitCooldownUntil = 0;
+
   constructor(options: HttpChainClientOptions, logger: ILogger, metrics?: IMetrics) {
     this.logger = logger.child("http-client");
     this.metrics = metrics;
@@ -185,6 +195,13 @@ export class HttpChainClient implements IChainClient {
     // See the option doc: ethers' 300s default turns a dead WireGuard tunnel
     // into a 5-minute full-pipeline stall. Fail fast; withRetry handles the rest.
     connection.timeout = Math.max(1_000, options.requestTimeoutMs ?? 30_000);
+    // ethers retries an HTTP 429 itself, up to 12 times with random backoff
+    // inside ONE call: requests the pacer never sees, sent into the very rate
+    // limit they wait on, and a refusal that surfaces only as the request
+    // timeout. A paced client is talking to a rate-limited provider, so it
+    // takes every 429 straight to withRetry, where the shared cooldown quiets
+    // all of its callers. Unpaced (a self-hosted node) keeps ethers' default.
+    if (this.paced) connection.retryFunc = () => Promise.resolve(false);
 
     // Providing a static network avoids an extra round-trip per call and prevents
     // ethers from auto-detecting on every request.
@@ -297,6 +314,30 @@ export class HttpChainClient implements IChainClient {
   public async getNetwork(): Promise<ChainNetwork> {
     const net = await this.withRetry("getNetwork", () => this.provider.getNetwork());
     return { chainId: Number(net.chainId), name: net.name };
+  }
+
+  /**
+   * The endpoint's own `eth_chainId`, read from the wire. {@link getNetwork}
+   * cannot answer this: with a configured chainId the provider runs on a static
+   * network and returns it without asking the endpoint. Same short retry
+   * budget as the head fetch; an answer that is not a positive integer rejects.
+   */
+  public async getChainId(): Promise<number> {
+    const raw: unknown = await this.withRetry(
+      "getChainId",
+      () => this.provider.send("eth_chainId", []) as Promise<unknown>,
+      Math.min(1, this.maxRetries),
+    );
+    const id =
+      typeof raw === "string" && /^0x[0-9a-f]+$/i.test(raw)
+        ? Number.parseInt(raw, 16)
+        : typeof raw === "number"
+          ? raw
+          : Number.NaN;
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      throw new RpcCallError('RPC "getChainId" answered something that is not a chain id', undefined);
+    }
+    return id;
   }
 
   /** Full block plus its transactions (used by the explorer core indexer). */
@@ -449,7 +490,9 @@ export class HttpChainClient implements IChainClient {
   /**
    * Run an async RPC op through the concurrency limiter with bounded backoff.
    * HTTP 429 responses get a longer, dedicated cooldown so we respect the
-   * endpoint's rate limit instead of hammering it.
+   * endpoint's rate limit instead of hammering it. When paced, that cooldown
+   * is shared and escalating (see {@link rateLimitCooldownMs}): every caller
+   * of the endpoint waits it out, not only the call that was refused.
    *
    * `maxRetries` overrides the instance budget for latency-critical calls.
    * The head fetch uses 1: it re-fires every poll tick anyway, and its promise
@@ -479,6 +522,7 @@ export class HttpChainClient implements IChainClient {
       try {
         const result = await op();
         this.metrics?.recordRpc(label, true, Date.now() - startedAt);
+        if (this.rateLimitStreak > 0) this.endRateLimitEpisode(label);
         return result;
       } catch (err) {
         lastErr = err;
@@ -492,10 +536,13 @@ export class HttpChainClient implements IChainClient {
       deterministic = isDeterministicRevert(lastErr);
       if (deterministic) break;
 
-      if (attempt === maxRetries) break;
       const rateLimited = isRateLimit(lastErr);
+      // Taken before the last-attempt exit: a call that gives up on a 429
+      // still quiets the client for everyone else.
+      const cooldownMs = rateLimited ? this.rateLimitCooldownMs(label) : 0;
+      if (attempt === maxRetries) break;
       if (rateLimited) this.metrics?.recordRpcRateLimit(label);
-      const delay = rateLimited ? this.rateLimitDelayMs : this.retryDelayMs * 2 ** attempt;
+      const delay = rateLimited ? cooldownMs : this.retryDelayMs * 2 ** attempt;
       this.logger.debug(rateLimited ? "RPC rate-limited; cooling down" : "RPC call failed; retrying", {
         op: label,
         attempt: attempt + 1,
@@ -524,7 +571,46 @@ export class HttpChainClient implements IChainClient {
       deterministic ? "CALL_EXCEPTION" : undefined,
     );
   }
+
+  /**
+   * The wait a rate-limited call sleeps before its retry. Unpaced (a
+   * self-hosted node, which has no rate limit) it is the fixed
+   * `rateLimitDelayMs`, as it always was. Paced, the endpoint is a rate-limited
+   * provider and the wait is shared: the first 429 after a cooldown has ended
+   * opens the next one, twice as long as the last (capped), and pauses the
+   * pacer so no call to this endpoint starts until it ends. A 429 that arrives
+   * inside the cooldown answers a request sent before it and only waits out
+   * what is left.
+   */
+  private rateLimitCooldownMs(label: string): number {
+    if (!this.paced) return this.rateLimitDelayMs;
+    const now = Date.now();
+    if (now >= this.rateLimitCooldownUntil) {
+      this.rateLimitStreak++;
+      const cooldown = Math.min(
+        this.rateLimitDelayMs * 2 ** (this.rateLimitStreak - 1),
+        Math.max(this.rateLimitDelayMs, RATE_LIMIT_COOLDOWN_MAX_MS),
+      );
+      this.rateLimitCooldownUntil = now + cooldown;
+      this.rateLimiter.pause(cooldown);
+      const meta = { op: label, cooldownMs: cooldown, cooldowns: this.rateLimitStreak };
+      if (this.rateLimitStreak === 1) {
+        this.logger.warn("RPC rate-limited (429); pausing every call to this endpoint", meta);
+      } else {
+        this.logger.debug("RPC still rate-limited; longer pause", meta);
+      }
+    }
+    return Math.max(0, this.rateLimitCooldownUntil - now);
+  }
+
+  private endRateLimitEpisode(label: string): void {
+    this.logger.info("RPC rate limit cleared; pacing resumes", { op: label, cooldowns: this.rateLimitStreak });
+    this.rateLimitStreak = 0;
+  }
 }
+
+/** Longest shared 429 cooldown of a paced client, however long the endpoint keeps refusing. */
+export const RATE_LIMIT_COOLDOWN_MAX_MS = 30_000;
 
 /**
  * The message detail of an {@link RpcCallError}. ethers words every JSON-RPC

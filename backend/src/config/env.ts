@@ -355,6 +355,17 @@ export function loadConfig(): LoadConfigResult {
     "RPC_FALLBACK_MAX_RPS",
     "RPC_FALLBACK_MAX_CONCURRENCY",
   );
+  // Lag-trip hysteresis: trip beyond MAX_HEAD_LAG, recover only within
+  // RECOVERY_MAX_HEAD_LAG. A recovery bound above the trip bound would let a
+  // node flap between the two, so it is clamped and the clamp is named.
+  const failoverMaxHeadLag = Math.max(0, parseInteger("RPC_FAILOVER_MAX_HEAD_LAG", 1_000));
+  const failoverRecoveryLagRaw = Math.max(0, parseInteger("RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG", 100));
+  if (rpcFallbackUrl && failoverMaxHeadLag > 0 && failoverRecoveryLagRaw > failoverMaxHeadLag) {
+    warnings.push(
+      `RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG (${failoverRecoveryLagRaw}) is above RPC_FAILOVER_MAX_HEAD_LAG ` +
+        `(${failoverMaxHeadLag}); using ${failoverMaxHeadLag}, which leaves no hysteresis between trip and recovery.`,
+    );
+  }
   // Explorer Plan A partition manager (design §5.1). The retirement band is
   // "HH-HH" in UTC hours; anything else keeps the default and warns.
   const retireWindowRaw = optionalString("EXPLORER_PARTITION_RETIRE_WINDOW_UTC");
@@ -392,7 +403,9 @@ export function loadConfig(): LoadConfigResult {
       failureThreshold: Math.max(1, parseInteger("RPC_FAILOVER_THRESHOLD", 3)),
       probeIntervalMs: Math.max(1_000, parseInteger("RPC_FAILOVER_PROBE_INTERVAL_MS", 15_000)),
       recoveryProbes: Math.max(1, parseInteger("RPC_FAILOVER_RECOVERY_PROBES", 3)),
-      maxHeadLagBlocks: Math.max(0, parseInteger("RPC_FAILOVER_MAX_HEAD_LAG", 1_000)),
+      maxHeadLagBlocks: failoverMaxHeadLag,
+      recoveryMaxHeadLagBlocks: Math.min(failoverMaxHeadLag, failoverRecoveryLagRaw),
+      lagTripProbes: Math.max(1, parseInteger("RPC_FAILOVER_LAG_TRIP_PROBES", 3)),
       primaryMaxRetries: Math.max(0, parseInteger("RPC_FAILOVER_PRIMARY_RETRIES", 2)),
     },
     chainId: Number.isNaN(chainId) ? undefined : chainId,

@@ -15,6 +15,13 @@ import {
 const TOUCHED = [
   "RPC_URL",
   "RPC_FALLBACK_URL",
+  "RPC_FALLBACK_MAX_RPS",
+  "RPC_FALLBACK_MAX_CONCURRENCY",
+  "RPC_FAILOVER_MAX_HEAD_LAG",
+  "RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG",
+  "RPC_FAILOVER_LAG_TRIP_PROBES",
+  "RPC_FAILOVER_RECOVERY_PROBES",
+  "RPC_FAILOVER_PROBE_INTERVAL_MS",
   "CHAIN_ID",
   "WRAPPED_NATIVE_ADDRESS",
   "NEST_ROLE",
@@ -91,6 +98,13 @@ function setEnv(overrides: Record<string, string> = {}): void {
   const base: Record<string, string> = {
     RPC_URL: "http://127.0.0.1:8547",
     RPC_FALLBACK_URL: "",
+    RPC_FALLBACK_MAX_RPS: "",
+    RPC_FALLBACK_MAX_CONCURRENCY: "",
+    RPC_FAILOVER_MAX_HEAD_LAG: "",
+    RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "",
+    RPC_FAILOVER_LAG_TRIP_PROBES: "",
+    RPC_FAILOVER_RECOVERY_PROBES: "",
+    RPC_FAILOVER_PROBE_INTERVAL_MS: "",
     CHAIN_ID: "4663",
     WRAPPED_NATIVE_ADDRESS: "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
     NEST_ROLE: "all",
@@ -204,6 +218,92 @@ describe("RPC budget resolution (loadConfig)", () => {
     const { config } = loadConfig();
     expect(config.indexer.rpcMaxBurst).toBe(200);
     expect(config.indexer.rpcBatchMaxCount).toBe(10);
+  });
+});
+
+describe("RPC failover lag trip and hysteresis knobs (loadConfig)", () => {
+  const PUBLIC_RPC = "https://rpc.example.test";
+  const failoverWarnings = (warnings: string[]) => warnings.filter((w) => w.startsWith("RPC_FAILOVER"));
+
+  it("defaults: trip beyond 1,000 blocks after 3 probes, recover within 100 for 3 probes, every 15s", () => {
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC });
+    const { config, warnings } = loadConfig();
+    expect(config.rpcFallback).toMatchObject({
+      url: PUBLIC_RPC,
+      maxHeadLagBlocks: 1_000,
+      lagTripProbes: 3,
+      recoveryMaxHeadLagBlocks: 100,
+      recoveryProbes: 3,
+      probeIntervalMs: 15_000,
+    });
+    expect(config.chainId).toBe(4663); // the chain the fallback's eth_chainId must match
+    expect(failoverWarnings(warnings)).toEqual([]);
+  });
+
+  it("is dormant without RPC_FALLBACK_URL", () => {
+    setEnv();
+    expect(loadConfig().config.rpcFallback.url).toBeUndefined();
+  });
+
+  it("plumbs explicit values through", () => {
+    setEnv({
+      RPC_FALLBACK_URL: PUBLIC_RPC,
+      RPC_FAILOVER_MAX_HEAD_LAG: "600",
+      RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "40",
+      RPC_FAILOVER_LAG_TRIP_PROBES: "4",
+      RPC_FAILOVER_RECOVERY_PROBES: "5",
+    });
+    expect(loadConfig().config.rpcFallback).toMatchObject({
+      maxHeadLagBlocks: 600,
+      recoveryMaxHeadLagBlocks: 40,
+      lagTripProbes: 4,
+      recoveryProbes: 5,
+    });
+  });
+
+  it("clamps a recovery bound above the trip bound to it, naming both variables", () => {
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_MAX_HEAD_LAG: "200", RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "500" });
+    const { config, warnings } = loadConfig();
+    expect(config.rpcFallback.recoveryMaxHeadLagBlocks).toBe(200);
+    expect(failoverWarnings(warnings)).toEqual([
+      "RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG (500) is above RPC_FAILOVER_MAX_HEAD_LAG (200); using 200, " +
+        "which leaves no hysteresis between trip and recovery.",
+    ]);
+  });
+
+  it("does not warn about the clamp with no fallback, or with the head comparison off", () => {
+    setEnv({ RPC_FAILOVER_MAX_HEAD_LAG: "200", RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "500" });
+    expect(failoverWarnings(loadConfig().warnings)).toEqual([]);
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_MAX_HEAD_LAG: "0", RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "500" });
+    const { config, warnings } = loadConfig();
+    expect(config.rpcFallback).toMatchObject({ maxHeadLagBlocks: 0, recoveryMaxHeadLagBlocks: 0 });
+    expect(failoverWarnings(warnings)).toEqual([]);
+  });
+
+  it("keeps at least one trip probe, and rejects a malformed bound at boot", () => {
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_LAG_TRIP_PROBES: "0" });
+    expect(loadConfig().config.rpcFallback.lagTripProbes).toBe(1);
+    setEnv({ RPC_FALLBACK_URL: PUBLIC_RPC, RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG: "1e2" });
+    expect(() => loadConfig()).toThrow(/RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG must be an integer/);
+  });
+
+  it("slices the fallback budget by the role's share, like the primary's", () => {
+    // The node VM's indexer with the totals the public RPC carried on 2026-10-01.
+    setEnv({
+      NEST_ROLE: "indexer",
+      RPC_FALLBACK_URL: PUBLIC_RPC,
+      RPC_FALLBACK_MAX_RPS: "28",
+      RPC_FALLBACK_MAX_CONCURRENCY: "20",
+    });
+    expect(loadConfig().config.rpcFallback).toMatchObject({ maxRps: 6, maxConcurrency: 4 });
+    setEnv({
+      NEST_ROLE: "indexer",
+      RPC_FALLBACK_URL: PUBLIC_RPC,
+      RPC_FALLBACK_MAX_RPS: "28",
+      RPC_FALLBACK_MAX_CONCURRENCY: "20",
+      RPC_BUDGET_SHARE_INDEXER: "1",
+    });
+    expect(loadConfig().config.rpcFallback).toMatchObject({ maxRps: 28, maxConcurrency: 20 });
   });
 });
 

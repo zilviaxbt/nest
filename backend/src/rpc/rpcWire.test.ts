@@ -419,9 +419,11 @@ describe("a JSON-RPC error answer to eth_call is a revert only when it says so",
     const primaryPort = await startRpcServer(
       tokenServer(SEL.decimals, rpcError({ code: -32000, message: "missing trie node 0xabc (owner 0xdef)" })),
     );
+    // The fallback's eth_chainId (its same-chain check, before its first use)
+    // is counted apart: this test is about the one eth_call it serves.
     let fallbackRequests = 0;
     const fallbackPort = await startRpcServer((req, headers) => {
-      fallbackRequests++;
+      if (req.method === "eth_call") fallbackRequests++;
       return healthyToken(req, headers);
     });
     const client = new FailoverChainClient(
@@ -435,6 +437,7 @@ describe("a JSON-RPC error answer to eth_call is a revert only when it says so",
       expect(abi.decode(["uint8"], answer)[0]).toBe(6n);
       expect(fallbackRequests).toBe(1);
       expect(client.getStatus().consecutivePrimaryFailures).toBe(1);
+      expect(client.getStatus().fallbackChainCheck).toBe("verified");
     } finally {
       client.stop();
     }
