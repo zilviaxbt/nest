@@ -10,10 +10,16 @@ import {
   LISTING_REBUILD_PG_WRITE,
   LISTING_REBUILD_SQLITE_SELECT,
   LISTINGS_ETH_USD_KEY,
+  LISTINGS_RATE_MAX,
+  LISTINGS_RATE_MAX_AGE_SEC,
+  LISTINGS_RATE_MAX_FUTURE_SEC,
+  LISTINGS_RATE_MIN,
+  LISTINGS_RATE_VALUE_PATTERN,
   listingChangeTuple,
   PG_LISTINGS_RATE_UPSERT,
   SQLITE_HAS_CANDIDATES,
   SQLITE_LISTINGS_RATE_UPSERT,
+  usableListingsRate,
 } from "./listingRebuildSql";
 
 /**
@@ -77,7 +83,8 @@ describe("listing rebuild SQL texts", () => {
       const c = code(text);
       for (let i = 1; i <= 11; i++) expect(c).toMatch(new RegExp(`\\$${i}(?!\\d)`));
       expect(c).not.toMatch(/\$1[2-9]/);
-      expect(c).not.toContain("@");
+      // No @named parameter (a bare '@' is the recorded rate's separator).
+      expect(c).not.toMatch(/@\w/);
     }
     expect(bindPgListingRebuild(params)).toHaveLength(11);
   });
@@ -178,29 +185,35 @@ describe("native liquidity (2026-10-06): stored in WETH units, USD at read time"
     expect(norm(ins)).toContain("price_change_24h, liquidity_usd, liquidity_native, pair_count");
   });
 
-  it("the rate commits in the same statement, gated like the sweep, written only when it moved", () => {
+  it("the rate commits in the same statement with its database-clock stamp, on every rebuild that writes", () => {
     const c = code(LISTING_REBUILD_PG_WRITE);
     const rate = norm(c.split("rate AS (")[1].split("SELECT (SELECT count(*) FROM fresh)")[0]);
-    expect(rate).toContain(`INSERT INTO dex_meta (key, value) SELECT '${LISTINGS_ETH_USD_KEY}', $7::float8::text`);
+    // `<rate>@<unix seconds>`: the stamp is the database's clock — the one the
+    // readers compare against — never a host clock.
+    const stamped = "$7::float8::text || '@' || floor(extract(epoch FROM now()))::bigint::text";
+    expect(rate).toContain(`INSERT INTO dex_meta (key, value) SELECT '${LISTINGS_ETH_USD_KEY}', ${stamped}`);
     expect(rate).toContain("WHERE $7::float8 IS NOT NULL");
     // The del gate verbatim: a refused rebuild (zero rows, nonempty market)
-    // keeps its last-good rows AND the rate they were valued at.
+    // keeps its last-good rows AND the rate (and stamp) they were valued at.
     const gate = "(EXISTS (SELECT 1 FROM fresh) OR NOT (SELECT has_candidates FROM market))";
     expect(rate).toContain(gate);
     expect(norm(c.split("del AS (")[1].split("rate AS (")[0])).toContain(gate);
-    // Unchanged rate: not even proposed (no lock on the dex_meta row), guard kept as the belt.
-    expect(rate).toContain(
-      `NOT EXISTS (SELECT 1 FROM dex_meta m WHERE m.key = '${LISTINGS_ETH_USD_KEY}' AND m.value = $7::float8::text)`,
-    );
-    expect(rate).toContain("WHERE dex_meta.value IS DISTINCT FROM EXCLUDED.value");
+    // Re-stamped on EVERY such rebuild (the heartbeat readers trust native ×
+    // rate by), so no unchanged-value pre-filter and no guard on this one row.
+    expect(rate).toContain("ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value RETURNING 1");
+    expect(rate).not.toContain("m.value");
+    expect(rate).not.toContain("IS DISTINCT FROM");
     // The SELECT-only twin (computeRows / parity tooling) never writes it.
     expect(LISTING_REBUILD_PG_SELECT).not.toContain("dex_meta");
-    // replaceAll's rate write: same text form and the same two no-op rules.
-    const pgRate = norm(PG_LISTINGS_RATE_UPSERT);
-    expect(pgRate).toContain(`SELECT '${LISTINGS_ETH_USD_KEY}', $1::float8::text`);
-    expect(pgRate).toContain(`m.value = $1::float8::text`);
-    expect(pgRate).toContain("WHERE dex_meta.value IS DISTINCT FROM EXCLUDED.value");
-    expect(norm(SQLITE_LISTINGS_RATE_UPSERT)).toContain(`INSERT INTO meta (key, value) VALUES ('${LISTINGS_ETH_USD_KEY}', @rate)`);
+    // replaceAll's rate write: the same value and stamp, on both dialects.
+    expect(norm(PG_LISTINGS_RATE_UPSERT)).toBe(
+      `INSERT INTO dex_meta (key, value) VALUES ('${LISTINGS_ETH_USD_KEY}', ${stamped.replace("$7", "$1")}) ` +
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    );
+    expect(norm(SQLITE_LISTINGS_RATE_UPSERT)).toBe(
+      `INSERT INTO meta (key, value) VALUES ('${LISTINGS_ETH_USD_KEY}', @rate || '@' || CAST(strftime('%s', 'now') AS INTEGER)) ` +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    );
   });
 
   it("both dialects store 2 × WETH reserve and keep per-pair USD = native × rate for the floor and the rank", () => {
@@ -227,19 +240,62 @@ describe("native liquidity (2026-10-06): stored in WETH units, USD at read time"
     expect(lite).toContain("CASE WHEN liq_sum > 0 THEN liq_native_sum END AS liquidityNative");
   });
 
-  it("readers convert at the recorded rate inside their own statement and fall back to the stored column", () => {
+  it("the Postgres reader casts only validated input: shape, then pg_input_is_valid, then bounds and freshness", () => {
     expect(LISTINGS_ETH_USD_KEY).toBe("listings:eth_usd");
-    expect(norm(LISTING_LIQUIDITY_USD_PG)).toMatch(
-      /^COALESCE\(liquidity_native \* \( SELECT CASE WHEN .* THEN NULLIF\(value::float8, 0\) END FROM dex_meta WHERE key = 'listings:eth_usd'\), liquidity_usd\)$/,
+    expect(LISTINGS_RATE_MAX_AGE_SEC).toBe(30 * 60);
+    // Nested CASEs, not AND: Postgres does not promise left-to-right AND, and
+    // one raising cast (1e999, a mangled stamp) or one overflowing product
+    // (native × 1e306, 5e-324) would fail EVERY listing read.
+    expect(norm(LISTING_LIQUIDITY_USD_PG)).toBe(
+      "COALESCE(liquidity_native * ( SELECT " +
+        `CASE WHEN value ~ '${LISTINGS_RATE_VALUE_PATTERN}' THEN ` +
+        "CASE WHEN pg_input_is_valid(split_part(value, '@', 1), 'float8') THEN " +
+        `CASE WHEN split_part(value, '@', 1)::float8 BETWEEN ${LISTINGS_RATE_MIN}::float8 AND ${LISTINGS_RATE_MAX}::float8 ` +
+        "AND split_part(value, '@', 2)::bigint " +
+        `BETWEEN floor(extract(epoch FROM now()))::bigint - ${LISTINGS_RATE_MAX_AGE_SEC} ` +
+        `AND floor(extract(epoch FROM now()))::bigint + ${LISTINGS_RATE_MAX_FUTURE_SEC} ` +
+        "THEN split_part(value, '@', 1)::float8 END END END " +
+        "FROM dex_meta WHERE key = 'listings:eth_usd'), liquidity_usd)",
     );
+    expect(LISTINGS_RATE_MIN).toBe(1e-6);
+    expect(LISTINGS_RATE_MAX).toBe(1e9);
+    // Within the bounds, native × rate can neither overflow nor underflow for
+    // any native the rebuild can store (2 × reserve / 10^d, reserve < 2^512, d ≤ 80).
+    expect(Number.isFinite(2 * 2 ** 512 * LISTINGS_RATE_MAX)).toBe(true);
+    expect(2 * 1e-80 * LISTINGS_RATE_MIN).toBeGreaterThan(Number.MIN_VALUE * 2 ** 52);
+  });
+
+  it("the SQLite reader hands its clock to nest_listings_rate (usableListingsRate)", () => {
     expect(norm(LISTING_LIQUIDITY_USD_SQLITE)).toBe(
-      "COALESCE(liquidity_native * ( SELECT nest_js_number(value) FROM meta WHERE key = 'listings:eth_usd'), liquidity_usd)",
+      "COALESCE(liquidity_native * ( SELECT nest_listings_rate(value, CAST(strftime('%s', 'now') AS INTEGER)) " +
+        "FROM meta WHERE key = 'listings:eth_usd'), liquidity_usd)",
     );
-    // The guard regex accepts every shape float8out prints for a positive
-    // finite rate and nothing that would make value::float8 raise or read as
-    // a rate (NaN, Infinity, negatives, hand-edited junk); NULLIF drops a 0.
-    const re = new RegExp(/value ~ '([^']+)'/.exec(LISTING_LIQUIDITY_USD_PG)![1]);
-    for (const ok of ["2500", "2412.37", "3012.5", "1e+21", "5e-324", "1.5e-07"]) expect(re.test(ok)).toBe(true);
-    for (const bad of ["NaN", "Infinity", "-5", "", " 2500", "2,500", "abc", "1e", ".5"]) expect(re.test(bad)).toBe(false);
+  });
+
+  it("usableListingsRate: a well-formed, bounded, freshly stamped rate — else null (stored USD is served)", () => {
+    const now = 1_800_000_000;
+    // Fresh, at both window edges, exponent form, float8out's shortest digits.
+    expect(usableListingsRate(`2412.37@${now}`, now)).toBe(2412.37);
+    expect(usableListingsRate(`2412.37@${now - LISTINGS_RATE_MAX_AGE_SEC}`, now)).toBe(2412.37);
+    expect(usableListingsRate(`2412.37@${now + LISTINGS_RATE_MAX_FUTURE_SEC}`, now)).toBe(2412.37);
+    expect(usableListingsRate(`1e+3@${now}`, now)).toBe(1000);
+    expect(usableListingsRate(`0.30000000000000004@${now}`, now)).toBe(0.1 + 0.2);
+    // Stale (the pre-native-writer case), from the future, missing stamp.
+    expect(usableListingsRate(`2412.37@${now - LISTINGS_RATE_MAX_AGE_SEC - 1}`, now)).toBeNull();
+    expect(usableListingsRate(`2412.37@${now + LISTINGS_RATE_MAX_FUTURE_SEC + 1}`, now)).toBeNull();
+    expect(usableListingsRate("2412.37", now)).toBeNull();
+    // Out of range or extreme: overflow / underflow / zero / Infinity.
+    for (const r of ["1e999", "1e306", "1000000001", "5e-324", "0.0000009", "0", "0.0"]) {
+      expect(usableListingsRate(`${r}@${now}`, now)).toBeNull();
+    }
+    // Junk: signs, NaN/Infinity words, spaces, separators, a 13-digit stamp, non-strings.
+    for (const v of ["-5@1", "NaN@1", "Infinity@1", " 2500@1", "2,500@1", "2500@", "@1", "2500@abc", "2500@1@2",
+      "2500@1234567890123", "", "garbage", ".5@1", "1e@1"]) {
+      expect(usableListingsRate(v, now)).toBeNull();
+    }
+    expect(usableListingsRate(2500, now)).toBeNull();
+    expect(usableListingsRate(null, now)).toBeNull();
+    // One pattern, two engines: the reader embeds it verbatim.
+    expect(LISTING_LIQUIDITY_USD_PG).toContain(`value ~ '${LISTINGS_RATE_VALUE_PATTERN}'`);
   });
 });

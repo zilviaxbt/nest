@@ -851,12 +851,11 @@ export class Database {
     // Screener liquidity in native units, converted to USD at read time
     // (schema-dex.sql has the why). Nullable, no default — an instant
     // additive ALTER; the liquidity sort moves to it, so its index is built
-    // here, after the column is guaranteed to exist, and the liquidity_usd
-    // sort index is retired with the sort.
+    // here, after the column is guaranteed to exist. The liquidity_usd sort
+    // index is no longer created, and — as on Postgres — not dropped at boot.
     this.addColumnIfMissing("token_listings", "liquidity_native", "REAL");
     this.db.exec(
-      "CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC);" +
-        "DROP INDEX IF EXISTS idx_token_listings_liquidity;",
+      "CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC)",
     );
   }
 

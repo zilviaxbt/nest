@@ -1720,8 +1720,8 @@ class PgTokenListingRepository {
     await exec.query(
       `CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC)`,
     );
-    // The liquidity sort rides the native column (the liquidity_usd index is
-    // retired — schema-dex.sql has the why).
+    // The liquidity sort rides the native column; the liquidity_usd sort index
+    // is no longer created (and is dropped by hand — schema-dex.sql has the why).
     await exec.query(
       `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC)`,
     );
@@ -1886,12 +1886,16 @@ class PgTokenListingRepository {
   }
 
   async list(limit: number, sort: "volume" | "liquidity" | "recent" = "volume"): Promise<TokenListingRow[]> {
-    // "liquidity" orders by the native column (idx_token_listings_liquidity_native):
-    // the read-time USD is native × ONE rate per statement, a monotone map, so
-    // the order is the USD order. DESC keeps Postgres's NULLS FIRST, as before.
+    // "liquidity" orders by the native column (idx_token_listings_liquidity_native,
+    // read in order; liquidity_usd stays out of the index). Once natives are
+    // filled, the read-time USD is native × ONE rate per statement, a monotone
+    // map, so the order is the USD order; liquidity_usd breaks the ties and
+    // orders the whole window while natives are still NULL (before the first
+    // rebuild after the deploy, or a native-less writer's rows). DESC keeps
+    // Postgres's NULLS FIRST, as before.
     const order =
       sort === "liquidity"
-        ? "liquidity_native DESC"
+        ? "liquidity_native DESC, liquidity_usd DESC"
         : sort === "recent"
           ? "last_ts DESC"
           : "volume_24h_native DESC";

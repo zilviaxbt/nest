@@ -12,6 +12,7 @@ import {
   LISTING_REBUILD_SQLITE_SELECT,
   SQLITE_HAS_CANDIDATES,
   SQLITE_LISTINGS_RATE_UPSERT,
+  usableListingsRate,
 } from "./listingRebuildSql";
 
 type SortField = "volume" | "liquidity" | "recent";
@@ -109,9 +110,10 @@ export class TokenListingRepository {
     //    both map e.g. 'daı' → 'DAI';
     //  - nest_seq_sum: SQLite 3.53's SUM is Kahan-Babuska (sum(1e16,1,1,-1e16)
     //    = 2 where JS sequential += gives 0); an ordered sequential += matches.
-    // A fourth serves the readers: nest_js_number parses the recorded rate
-    // with Number() (the exact inverse of the String() that wrote it), NULL
-    // unless positive and finite.
+    // A fourth serves the readers: nest_listings_rate is usableListingsRate —
+    // the recorded `<rate>@<stamp>` parsed with Number() (the exact inverse of
+    // the String() that wrote it), NULL unless well-formed, within the
+    // arithmetic bounds and freshly stamped against the clock SQL hands it.
     // Re-registration on the same handle replaces; each Database owns its
     // own repository instance anyway.
     db.function("nest_raw_to_number", { deterministic: true }, (raw, dec) =>
@@ -125,10 +127,9 @@ export class TokenListingRepository {
       step: (acc: number, v: number | null) => acc + (v ?? 0),
       deterministic: true,
     });
-    db.function("nest_js_number", { deterministic: true }, (v) => {
-      const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
-      return Number.isFinite(n) && n > 0 ? n : null;
-    });
+    db.function("nest_listings_rate", { deterministic: true }, (value, nowSec) =>
+      usableListingsRate(value, Number(nowSec)),
+    );
     this.computeStmt = db.prepare(LISTING_REBUILD_SQLITE_SELECT);
     this.candidatesStmt = db.prepare(SQLITE_HAS_CANDIDATES);
 
@@ -168,8 +169,13 @@ export class TokenListingRepository {
       FROM token_listings`;
 
     this.listByVolumeStmt = db.prepare(`${listCols} ORDER BY volume_24h_native DESC LIMIT @limit`);
-    // Native order IS the USD order under the one recorded rate (x ↦ x·rate is monotone).
-    this.listByLiquidityStmt = db.prepare(`${listCols} ORDER BY liquidity_native DESC LIMIT @limit`);
+    // Once natives are filled, native order IS the USD order under the one
+    // recorded rate (x ↦ x·rate is monotone); liquidity_usd breaks the ties —
+    // and orders the whole window while natives are still NULL (before the
+    // first rebuild after the deploy).
+    this.listByLiquidityStmt = db.prepare(
+      `${listCols} ORDER BY liquidity_native DESC, liquidity_usd DESC LIMIT @limit`,
+    );
     this.listByRecentStmt = db.prepare(`${listCols} ORDER BY last_ts DESC LIMIT @limit`);
     this.getStmt = db.prepare(`${listCols} WHERE address = ?`);
   }

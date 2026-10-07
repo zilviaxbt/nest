@@ -213,18 +213,28 @@ CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24
 -- changes, for readers that predate this column. Nullable, no default: a
 -- metadata-only ALTER (brief ACCESS EXCLUSIVE, no rewrite); existing rows start
 -- NULL and read their stored liquidity_usd until the next rebuild fills them.
+-- ROLLBACK NOTE (mixed versions): the recorded rate carries the database-clock
+-- time of the rebuild that wrote it, and readers use native × rate only while
+-- that stamp is under 30 minutes old. A pre-change indexer (rolled back alone,
+-- or a deploy whose nodebox step failed) keeps liquidity_usd fresh but writes
+-- neither liquidity_native nor the stamp, so at most 30 minutes after the last
+-- new-code rebuild every new-code reader serves the liquidity_usd it maintains
+-- instead of natives frozen at the switch. To switch them at once:
+--   DELETE FROM dex_meta WHERE key = 'listings:eth_usd';
+-- The next new-code rebuild re-stamps and readers return to native × rate.
 ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;
--- The liquidity_usd sort index is retired with the sort (it moved to
--- liquidity_native below). Kept, it would stay a write on every listing update
--- AND make the remaining rate-driven updates non-HOT: a traded token's row
--- changes only volume_24h_usd and liquidity_usd when ETH/USD moves, and with
--- liquidity_usd unindexed that update can stay on its page with no index
--- writes. Its 09-30 evidence: zero scans (the liquidity sort was never
--- requested). Dropping is catalog-only under the lock the ALTER above already
--- holds. ROLLBACK NOTE: the pre-change schema re-creates it at boot inside the
--- apply transaction — pre-build it CONCURRENTLY first (same recipe as below,
--- ON token_listings(liquidity_usd DESC)).
-DROP INDEX IF EXISTS idx_token_listings_liquidity;
+-- The liquidity_usd sort index (idx_token_listings_liquidity) is no longer
+-- created: the sort moved to liquidity_native below. It is deliberately NOT
+-- dropped here either — a boot-time DROP would make every later boot of
+-- pre-change code (a rollback) rebuild it with a plain CREATE INDEX inside this
+-- file's locked transaction. Drop it BY HAND once every role (the nodebox
+-- indexer and the box roles) runs this code, outside the 00:30-05:45Z window:
+--   DROP INDEX CONCURRENTLY IF EXISTS idx_token_listings_liquidity;
+-- Until then it costs a write per changed row and keeps the rate-only updates
+-- of traded rows non-HOT (it had zero scans on 09-30, so nothing reads it).
+-- Rolling back past this code AFTER that drop: pre-build it first,
+--   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_token_listings_liquidity
+--     ON token_listings(liquidity_usd DESC);
 -- The screener's liquidity sort moves to the native column (same order under
 -- one rate). OPERATOR NOTE: this is boot DDL, and on the live store the build
 -- reads the whole ~1.7 GB heap while this file's ONE implicit transaction

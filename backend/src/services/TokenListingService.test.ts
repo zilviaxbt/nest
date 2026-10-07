@@ -152,7 +152,7 @@ describe.each(["sql", "in-process"] as const)("TokenListingService degraded-pric
     expect(row?.liquidityUsd).toBeCloseTo(4_000, 5);
     // Both modes store native liquidity and record the rate they valued it at;
     // the read is native × that rate.
-    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toBe("2000");
+    expect(await repos.meta.get(LISTINGS_ETH_USD_KEY)).toMatch(/^2000@\d+$/);
     expect(row?.liquidityNative).toBeCloseTo(2, 12);
     expect(row?.liquidityUsd).toBe((row?.liquidityNative ?? NaN) * 2_000);
     // No pair_hourly rows ⇒ no window stats: volumes 0, txns 0, change NULL.

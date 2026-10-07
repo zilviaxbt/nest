@@ -12,6 +12,7 @@ import type {
 import { makeEnv } from "../../test/kit";
 import type { PgExecutor } from "../PgDatabase";
 import type { Swap } from "../../types";
+import { LISTING_LIQUIDITY_USD_PG } from "./listingRebuildSql";
 import {
   createPgDexRepositories,
   migrateDexMetaToPg,
@@ -1031,35 +1032,36 @@ describe("PgTokenListingRepository.getMany", () => {
 });
 
 describe("PgTokenListingRepository readers: USD liquidity at read time (2026-10-06)", () => {
-  const readTimeUsd =
-    /COALESCE\(liquidity_native \* \(\s*SELECT CASE WHEN value ~ .* THEN NULLIF\(value::float8, 0\) END\s*FROM dex_meta WHERE key = 'listings:eth_usd'\), liquidity_usd\) AS "liquidityUsd"/;
-
   it("list and getMany convert liquidity_native at the recorded rate in the SAME statement", async () => {
     const { statements, repos } = fakeRepos();
     await repos.tokenListings.list(10, "volume");
     await repos.tokenListings.getMany(["0xAAA"]);
     expect(statements).toHaveLength(2);
     for (const s of statements) {
-      // One statement, one snapshot: a rebuild commits rows and rate together,
-      // so a reader can never pair one rebuild's rows with another's rate.
-      expect(s.text).toMatch(readTimeUsd);
+      // One statement, one snapshot: a rebuild commits rows and stamped rate
+      // together, so a reader can never pair one rebuild's rows with another's
+      // rate (the expression itself is pinned in listingRebuildSql.test.ts).
+      expect(s.text).toContain(`${LISTING_LIQUIDITY_USD_PG} AS "liquidityUsd"`);
       expect(s.text).toContain(`liquidity_native AS "liquidityNative"`);
       expect(s.text).not.toMatch(/(^|[^_])liquidity_usd AS "liquidityUsd"/);
     }
   });
 
-  it("the liquidity sort rides the native column (same order under one rate); the others are unchanged", async () => {
+  it("the liquidity sort rides the native column, liquidity_usd breaking ties; the others are unchanged", async () => {
     const { statements, repos } = fakeRepos();
     await repos.tokenListings.list(250, "liquidity");
     await repos.tokenListings.list(250, "volume");
     await repos.tokenListings.list(250, "recent");
-    expect(statements[0].text).toMatch(/ORDER BY liquidity_native DESC LIMIT \$1$/);
+    // Native order is the USD order once natives are filled; while they are
+    // still NULL (before the first rebuild after the deploy) liquidity_usd
+    // orders the window instead of an arbitrary pick.
+    expect(statements[0].text).toMatch(/ORDER BY liquidity_native DESC, liquidity_usd DESC LIMIT \$1$/);
     expect(statements[1].text).toMatch(/ORDER BY volume_24h_native DESC LIMIT \$1$/);
     expect(statements[2].text).toMatch(/ORDER BY last_ts DESC LIMIT \$1$/);
     for (const s of statements) expect(s.params).toEqual([250]);
   });
 
-  it("the native column and its sort index are defined everywhere; the liquidity_usd index is retired", async () => {
+  it("the native column and its sort index are defined everywhere; the liquidity_usd index is neither created nor dropped at boot", async () => {
     // Boot DDL: a nullable, default-less ADD COLUMN is metadata-only, and the
     // file is ONE implicit transaction, so it never builds CONCURRENTLY (the
     // operator note shows the by-hand pre-build that turns the CREATE into a no-op).
@@ -1069,8 +1071,13 @@ describe("PgTokenListingRepository readers: USD liquidity at read time (2026-10-
     expect(code).toContain(
       "CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC);",
     );
-    expect(code).toContain("DROP INDEX IF EXISTS idx_token_listings_liquidity;");
-    expect(code).not.toMatch(/CREATE INDEX[^;]*idx_token_listings_liquidity ON/);
+    // The retired liquidity_usd sort index: no CREATE (fresh installs never
+    // get it) and no boot DROP — a boot DROP would make every later boot of
+    // pre-change code rebuild it inside the locked schema transaction. It is
+    // dropped BY HAND (DROP INDEX CONCURRENTLY) once every role runs this code.
+    expect(code).not.toMatch(/CREATE INDEX[^;]*\bidx_token_listings_liquidity\b/);
+    expect(code).not.toMatch(/DROP INDEX[^;]*\bidx_token_listings_liquidity\b/);
+    expect(ddl).toContain("DROP INDEX CONCURRENTLY IF EXISTS idx_token_listings_liquidity;"); // the by-hand recipe
     expect(code).not.toContain("CONCURRENTLY");
     // The ALTER precedes the index on its column (a fresh apply runs top to bottom).
     expect(code.indexOf("ADD COLUMN IF NOT EXISTS liquidity_native")).toBeLessThan(
@@ -1083,18 +1090,24 @@ describe("PgTokenListingRepository readers: USD liquidity at read time (2026-10-
     const guard = statements.map((s) => s.text).join("\n");
     expect(guard).toMatch(/CREATE TABLE IF NOT EXISTS token_listings \([^;]*liquidity_native\s+DOUBLE PRECISION/);
     expect(guard).toContain("idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC)");
-    expect(guard).not.toMatch(/idx_token_listings_liquidity ON/);
+    expect(guard).not.toMatch(/\bidx_token_listings_liquidity\b/);
 
-    // The SQLite mirror.
-    const sqlite = makeEnv().db.db;
+    // The SQLite mirror: same column and index; a fresh store never gets the
+    // retired index, and an existing store keeps it through migrate (no boot drop).
+    const env = makeEnv();
+    const sqlite = env.db.db;
     const cols = (sqlite.prepare(`PRAGMA table_info(token_listings)`).all() as Array<{ name: string }>).map((c) => c.name);
     expect(cols).toContain("liquidity_native");
-    const indexes = (sqlite.prepare(`PRAGMA index_list(token_listings)`).all() as Array<{ name: string }>).map((i) => i.name);
-    expect(indexes).toContain("idx_token_listings_liquidity_native");
-    expect(indexes).not.toContain("idx_token_listings_liquidity");
+    const indexes = () =>
+      (sqlite.prepare(`PRAGMA index_list(token_listings)`).all() as Array<{ name: string }>).map((i) => i.name);
+    expect(indexes()).toContain("idx_token_listings_liquidity_native");
+    expect(indexes()).not.toContain("idx_token_listings_liquidity");
     const indexed = (sqlite.prepare(`PRAGMA index_info('idx_token_listings_liquidity_native')`).all() as Array<{ name: string }>)
       .map((c) => c.name);
     expect(indexed).toEqual(["liquidity_native"]);
+    sqlite.exec("CREATE INDEX idx_token_listings_liquidity ON token_listings(liquidity_usd DESC)");
+    (env.db as unknown as { migrate(): void }).migrate();
+    expect(indexes()).toContain("idx_token_listings_liquidity");
   });
 });
 
