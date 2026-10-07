@@ -938,10 +938,15 @@ class PgTransactionRepository {
   }
   public async latest(limit: number, before?: number, beforeTx = 0): Promise<StoredTransaction[]> {
     const floor = await this.floor();
+    // Composite cursor via Pg row-value comparison; (before, 0) reproduces the
+    // legacy bare-block `block_number < before` exactly. The cursor implies
+    // block_number <= before, but a row comparison does not prune partitions
+    // (PostgreSQL 16), so that bound is spelled out beside the floor, as in
+    // PgTokenTransferRepository.byToken.
     const { rows } =
       before != null
         ? await this.exec.query<TxRow>(
-            `SELECT * FROM transactions WHERE (block_number, tx_index) < ($1, $2) AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+            `SELECT * FROM transactions WHERE (block_number, tx_index) < ($1, $2) AND block_number >= $4 AND block_number <= $1 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
             [before, beforeTx, limit, floor],
           )
         : await this.exec.query<TxRow>(
@@ -968,16 +973,18 @@ class PgTransactionRepository {
   ): Promise<StoredTransaction[]> {
     const a = address.toLowerCase();
     const floor = await this.floor();
+    // The (block, txIndex) cursor and its spelled-out partition-pruning bound
+    // block_number <= before, as in latest, in every probe below.
     if (direction === "from") {
       const { rows } = await this.exec.query<TxRow>(
-        `SELECT * FROM transactions WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
+        `SELECT * FROM transactions WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
         [a, before, beforeTx, limit, floor],
       );
       return rows.map(toTx);
     }
     if (direction === "to") {
       const { rows } = await this.exec.query<TxRow>(
-        `SELECT * FROM transactions WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
+        `SELECT * FROM transactions WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
         [a, before, beforeTx, limit, floor],
       );
       return rows.map(toTx);
@@ -990,9 +997,9 @@ class PgTransactionRepository {
     // in both probes, so neither spends its LIMIT on rows the result drops.
     const { rows } = await this.exec.query<TxRow>(
       `SELECT * FROM (
-         (SELECT * FROM transactions WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC LIMIT $4)
+         (SELECT * FROM transactions WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $4)
          UNION
-         (SELECT * FROM transactions WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC LIMIT $4)
+         (SELECT * FROM transactions WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $4)
        ) u ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
       [a, before, beforeTx, limit, floor],
     );
@@ -1329,12 +1336,14 @@ class PgTokenTransferRepository {
     const a = address.toLowerCase();
     // Ordered LIMIT probes + UNION (not ALL — a from=to self-transfer matches
     // both branches) instead of a BitmapOr that materializes all matches. The
-    // floor is in both probes (see PgTransactionRepository.byAddress).
+    // floor is in both probes (see PgTransactionRepository.byAddress), and so
+    // is byToken's (block, logIndex) cursor with its spelled-out
+    // partition-pruning bound block_number <= before.
     const { rows } = await this.exec.query<TransferRow>(
       `SELECT * FROM (
-         (SELECT * FROM token_transfers WHERE from_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, log_index DESC LIMIT $4)
+         (SELECT * FROM token_transfers WHERE from_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4)
          UNION
-         (SELECT * FROM token_transfers WHERE to_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, log_index DESC LIMIT $4)
+         (SELECT * FROM token_transfers WHERE to_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4)
        ) u ORDER BY block_number DESC, log_index DESC LIMIT $4`,
       [a, before, beforeLog, limit, await this.floor()],
     );

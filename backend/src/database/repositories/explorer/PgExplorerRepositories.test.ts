@@ -154,12 +154,13 @@ describe("byAddress 'all' variants", () => {
     expect(sql).toContain("UNION");
     expect(sql).not.toContain("UNION ALL");
     // Both probes carry the retention floor ($5, Plan A PR-2), so neither
-    // spends its LIMIT on rows below it.
+    // spends its LIMIT on rows below it, and the cursor's block bound ($2),
+    // because the row comparison alone prunes no partition.
     expect(sql).toContain(
-      "WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC LIMIT $4",
+      "WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $4",
     );
     expect(sql).toContain(
-      "WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC LIMIT $4",
+      "WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $4",
     );
     // The outer sort re-merges the two probes under the original ordering.
     expect(sql).toContain(") u ORDER BY block_number DESC, tx_index DESC LIMIT $4");
@@ -174,7 +175,7 @@ describe("byAddress 'all' variants", () => {
     for (const s of statements) {
       expect(s.text).not.toContain("UNION");
       expect(s.text).toContain(
-        "AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC",
+        "AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, tx_index DESC",
       );
       expect(s.params).toEqual([ADDR, 900, 0, 10, 0]);
     }
@@ -189,10 +190,10 @@ describe("byAddress 'all' variants", () => {
     expect(sql).not.toContain("UNION ALL");
     expect(sql).not.toContain("OR to_addr");
     expect(sql).toContain(
-      "WHERE from_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, log_index DESC LIMIT $4",
+      "WHERE from_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4",
     );
     expect(sql).toContain(
-      "WHERE to_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, log_index DESC LIMIT $4",
+      "WHERE to_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4",
     );
     expect(sql).toContain(") u ORDER BY block_number DESC, log_index DESC LIMIT $4");
     expect(statements[0].params).toEqual([ADDR, 900, 0, 25, 0]);
@@ -1342,7 +1343,7 @@ describe("retention floors on the Postgres readers and writers (Plan A PR-2)", (
       ["SELECT * FROM transactions WHERE hash=$1 AND block_number >= $2", ["0xa", 50]],
       ["SELECT * FROM transactions WHERE block_number >= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $1", [10, 50]],
       [
-        "SELECT * FROM transactions WHERE (block_number, tx_index) < ($1, $2) AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3",
+        "SELECT * FROM transactions WHERE (block_number, tx_index) < ($1, $2) AND block_number >= $4 AND block_number <= $1 ORDER BY block_number DESC, tx_index DESC LIMIT $3",
         [900, 0, 10, 50],
       ],
       ["SELECT * FROM transactions WHERE block_number=$1 ORDER BY tx_index ASC LIMIT $2", [50, 1000]],
@@ -1390,6 +1391,42 @@ describe("retention floors on the Postgres readers and writers (Plan A PR-2)", (
       "WHERE token=$1 AND to_addr != from_addr AND block_number >= $3 GROUP BY to_addr",
     );
     expect(statements[3].params).toEqual([OTHER, 7, 200]);
+  });
+
+  it("every composite-cursor listing probe also bounds the block by its cursor, beside its table's floor", async () => {
+    // A row comparison prunes no partition (PostgreSQL 16), so a probe that
+    // pages on (block_number, index) without block_number <= <cursor block>
+    // would plan and open every retained leaf once the table is partitioned,
+    // while still returning the right rows to every test that only reads them.
+    const { statements, repos } = fakeRepos(FLOORS);
+    await repos.transactions.latest(10, 900, 4);
+    for (const dir of ["from", "to", "all"] as const) await repos.transactions.byAddress(ADDR, dir, 10, 900, 4);
+    await repos.tokenTransfers.byAddress(ADDR, 10, 900, 7);
+    await repos.tokenTransfers.byToken(OTHER, 10, 900, 7);
+    const expected = [
+      { probes: 1, floor: 50 }, // transactions.latest
+      { probes: 1, floor: 50 }, // byAddress from
+      { probes: 1, floor: 50 }, // byAddress to
+      { probes: 2, floor: 50 }, // byAddress all
+      { probes: 2, floor: 200 }, // tokenTransfers.byAddress
+      { probes: 1, floor: 200 }, // tokenTransfers.byToken
+    ];
+    const param = (probe: string, re: RegExp): number => {
+      const m = re.exec(probe);
+      if (!m) throw new Error(`no ${re.source} in: ${probe}`);
+      return Number(m[1]);
+    };
+    expect(statements).toHaveLength(expected.length);
+    statements.forEach((s, i) => {
+      const probes = s.text.split("UNION");
+      expect(probes).toHaveLength(expected[i].probes);
+      for (const probe of probes) {
+        const cursorBlock = param(probe, /\(block_number, (?:tx|log)_index\) < \(\$(\d+), \$\d+\)/);
+        expect(param(probe, /block_number <= \$(\d+)/)).toBe(cursorBlock);
+        expect(s.params[cursorBlock - 1]).toBe(900);
+        expect(s.params[param(probe, /block_number >= \$(\d+)/) - 1]).toBe(expected[i].floor);
+      }
+    });
   });
 
   it("the internal readers stay unfloored; the NFT normalizer's hash sets are bounded by its chunk", async () => {
