@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { Pool } from "pg";
 import { Database } from "../database/Database";
 import type { PgDatabase } from "../database/PgDatabase";
 import { urlRedactor } from "../shared/redact";
@@ -10,6 +13,7 @@ import {
   LOCK_TIMEOUT_MS,
   MONITOR_LOGIN_CHECK_SQL,
   PG_LIST_TABLES_SQL,
+  PG_OUTPUT_BUDGET_BYTES,
   SqlConsole,
   consoleSessionSetupSql,
 } from "./SqlConsole";
@@ -69,6 +73,9 @@ function fakeSession(answer: (statement: SeenStatement) => Answer | Promise<Answ
   const seen: SeenStatement[] = [];
   const client = {
     release: vi.fn(),
+    end: vi.fn(async () => undefined),
+    // What the console meters a session's answers on; a fake never sends a byte.
+    connection: { stream: new EventEmitter() },
     query: vi.fn(async (q: string | { text: string; queryMode?: string; query_timeout?: number }) => {
       const statement: SeenStatement =
         typeof q === "string"
@@ -122,6 +129,11 @@ const REFUSED_BEFORE_ANY_SESSION = [
   "SELECT query_to_xml('SELECT pg_te' || 'rminate_backend(1)', true, false, '')",
   "SELECT rolname, rolpassword FROM pg_authid",
   `SELECT U&"pg_terminate_backen\\0064"(pid) FROM pg_stat_activity`,
+  // A session advisory lock outlives the ROLLBACK, and this key is the one
+  // every role's schema apply waits on with no timeout.
+  "SELECT pg_advisory_lock(hashtext('nest:schema:' || current_database())), pg_sleep(4)",
+  "SELECT pg_catalog.pg_advisory_xact_lock(1)",
+  "SELECT pg_try_advisory_lock_shared(hashtext('nest:explorer:partmaint'))",
 ];
 
 describe("SqlConsole on Postgres without a monitor login (a session from the writer's pool)", () => {
@@ -176,6 +188,7 @@ describe("SqlConsole on Postgres without a monitor login (a session from the wri
   it.each([
     "SELECT pid, state, query FROM pg_stat_activity",
     "SELECT * FROM pg_locks WHERE NOT granted",
+    "SELECT locktype, objid, pid, granted FROM pg_locks WHERE locktype = 'advisory'",
     "SELECT * FROM pg_replication_slots",
     "SELECT relname FROM pg_stat_user_tables ORDER BY n_dead_tup DESC",
   ])("lets the ops read %s through", async (sql) => {
@@ -261,6 +274,16 @@ describe("SqlConsole on Postgres without a monitor login (a session from the wri
     });
     const result = await new SqlConsole({} as never, writerOf(session) as never).query("dex-pg", "SELECT 1");
     expect(result.rows).toEqual([{ value: 1 }]);
+    expect(session.client.release).toHaveBeenCalledWith(true);
+  });
+
+  it("refuses to run anything on a session whose answers it cannot meter", async () => {
+    const session = fakeSession((s) => (s.extended ? rows(1) : undefined));
+    Reflect.deleteProperty(session.client, "connection");
+    await expect(new SqlConsole({} as never, writerOf(session) as never).query("dex-pg", "SELECT 1")).rejects.toThrow(
+      "the SQL console cannot meter this Postgres session's output, so it does not run the query",
+    );
+    expect(session.seen.some((s) => s.extended || s.text.startsWith("BEGIN"))).toBe(false);
     expect(session.client.release).toHaveBeenCalledWith(true);
   });
 
@@ -358,6 +381,167 @@ describe("SqlConsole on Postgres with a MONITOR_*_PG_URL login", () => {
     expect((err as Error).message).not.toContain("s3cret-monitor-pass");
     expect((err as Error).message).toContain("db.internal");
     expect((err as Error).cause).toBeUndefined();
+  });
+});
+
+function int32(n: number): Buffer {
+  const out = Buffer.alloc(4);
+  out.writeInt32BE(n);
+  return out;
+}
+
+function cstring(text: string): Buffer {
+  return Buffer.from(`${text}\0`, "utf8");
+}
+
+/** One backend message: type byte, length, body. */
+function wire(type: string, body: Buffer = Buffer.alloc(0)): Buffer {
+  const head = Buffer.alloc(5);
+  head.write(type, 0, "latin1");
+  head.writeInt32BE(4 + body.length, 1);
+  return Buffer.concat([head, body]);
+}
+
+/** RowDescription for one text column (type oid 25, text format). */
+function rowDescription(name: string): Buffer {
+  const count = Buffer.alloc(2);
+  count.writeInt16BE(1);
+  const field = Buffer.alloc(18);
+  field.writeInt32BE(25, 6);
+  field.writeInt16BE(-1, 10);
+  field.writeInt32BE(-1, 12);
+  return wire("T", Buffer.concat([count, cstring(name), field]));
+}
+
+/**
+ * A stand-in Postgres server speaking just enough of the v3 wire protocol for
+ * console sessions through a real pg Pool: trust auth, every simple query
+ * answered with CommandComplete, and the extended statement answered with one
+ * text row of `valueBytes` bytes, written piece by piece as the client drains
+ * them. node-pg's own buffering is what is under test, which a fake client
+ * cannot show.
+ */
+async function wireStub(valueBytes: number) {
+  /** Every statement in arrival order: simple-protocol text, or the extended Parse text. */
+  const statements: Array<{ text: string; extended: boolean }> = [];
+  const sent = { valueBytes: 0 };
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    let closed = false;
+    socket.on("error", () => {
+      closed = true;
+    });
+    socket.on("close", () => {
+      closed = true;
+      sockets.delete(socket);
+    });
+    const sendRow = async (): Promise<void> => {
+      const dataRow = Buffer.alloc(11);
+      dataRow.write("D", 0, "latin1");
+      dataRow.writeInt32BE(10 + valueBytes, 1);
+      dataRow.writeInt16BE(1, 5);
+      dataRow.writeInt32BE(valueBytes, 7);
+      socket.write(Buffer.concat([wire("1"), wire("2"), rowDescription("value"), dataRow]));
+      const piece = Buffer.alloc(256 * 1024, "x");
+      while (sent.valueBytes < valueBytes && !closed) {
+        const n = Math.min(piece.length, valueBytes - sent.valueBytes);
+        sent.valueBytes += n;
+        if (!socket.write(piece.subarray(0, n))) {
+          await new Promise<void>((resolve) => {
+            socket.once("drain", resolve);
+            socket.once("close", resolve);
+          });
+        }
+      }
+      if (!closed) socket.write(Buffer.concat([wire("C", cstring("SELECT 1")), wire("Z", Buffer.from("T"))]));
+    };
+    let pending = Buffer.alloc(0);
+    let started = false;
+    let parsed = "";
+    socket.on("data", (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk]);
+      for (;;) {
+        if (!started) {
+          // StartupMessage: no type byte, only its length.
+          if (pending.length < 4 || pending.length < pending.readInt32BE(0)) return;
+          pending = pending.subarray(pending.readInt32BE(0));
+          started = true;
+          socket.write(Buffer.concat([wire("R", int32(0)), wire("K", Buffer.concat([int32(1), int32(2)])), wire("Z", Buffer.from("I"))]));
+          continue;
+        }
+        if (pending.length < 5 || pending.length < 1 + pending.readInt32BE(1)) return;
+        const type = String.fromCharCode(pending[0]);
+        const body = pending.subarray(5, 1 + pending.readInt32BE(1));
+        pending = pending.subarray(1 + pending.readInt32BE(1));
+        if (type === "Q") {
+          const text = body.toString("utf8", 0, body.length - 1);
+          statements.push({ text, extended: false });
+          const rollback = text === "ROLLBACK";
+          socket.write(Buffer.concat([wire("C", cstring(rollback ? "ROLLBACK" : "SET")), wire("Z", Buffer.from(rollback ? "I" : "T"))]));
+        } else if (type === "P") {
+          // Parse: the statement name, then the query text.
+          const nameEnd = body.indexOf(0);
+          parsed = body.toString("utf8", nameEnd + 1, body.indexOf(0, nameEnd + 1));
+        } else if (type === "S") {
+          statements.push({ text: parsed, extended: true });
+          void sendRow();
+        } else if (type === "X") {
+          socket.end();
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const pool = new Pool({ host: "127.0.0.1", port, user: "nest", database: "nest", ssl: false, max: 1 });
+  const clientErrors: Error[] = [];
+  // PgDatabase's per-client listener logs every client error as a dropped connection.
+  pool.on("connect", (client) => client.on("error", (err) => clientErrors.push(err)));
+  const close = async (): Promise<void> => {
+    await pool.end();
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  return { pool, statements, sent, clientErrors, close };
+}
+
+describe("SqlConsole on Postgres through a real pg client: the output budget", () => {
+  let stub: Awaited<ReturnType<typeof wireStub>> | undefined;
+  afterEach(async () => {
+    await stub?.close();
+    stub = undefined;
+  });
+
+  it("ends the session once a single wide row passes the budget, before node-pg has buffered it", async () => {
+    const rowBytes = 8 * PG_OUTPUT_BUDGET_BYTES;
+    stub = await wireStub(rowBytes);
+    const console = new SqlConsole({} as never, { pool: stub.pool } as never);
+    // One row, so the outer LIMIT has nothing to cut.
+    await expect(console.query("dex-pg", "SELECT array_agg(g) FROM generate_series(1, 2000000) g")).rejects.toThrow(
+      "query result exceeded the console's 8 MB output budget; select fewer or narrower columns",
+    );
+    // The session closed mid-row: most of it was never sent, let alone buffered.
+    expect(stub.sent.valueBytes).toBeLessThan(rowBytes / 2);
+    // The server's transaction ends with the session; no ROLLBACK can follow it.
+    expect(stub.statements.map((s) => s.extended)).toEqual([false, true]);
+    expect(stub.pool.totalCount).toBe(0);
+    // pg's own end path: no client error event, so no "connection dropped" error log.
+    expect(stub.clientErrors).toEqual([]);
+  });
+
+  it("answers in full under the budget, over the real extended protocol, then rolls back and destroys the session", async () => {
+    stub = await wireStub(1024 * 1024);
+    const result = await new SqlConsole({} as never, { pool: stub.pool } as never).query("dex-pg", "SELECT 1");
+    expect(result.rowCount).toBe(1);
+    expect(String(result.rows[0]?.value)).toHaveLength(1024 * 1024);
+    expect(stub.statements).toEqual([
+      { text: consoleSessionSetupSql(5000), extended: false },
+      { text: "SELECT * FROM (SELECT 1\n) AS nest_console_result LIMIT 201", extended: true },
+      { text: "ROLLBACK", extended: false },
+    ]);
+    expect(stub.pool.totalCount).toBe(0);
+    expect(stub.clientErrors).toEqual([]);
   });
 });
 

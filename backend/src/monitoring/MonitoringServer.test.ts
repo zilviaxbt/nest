@@ -417,6 +417,8 @@ describe("POST /db/sql error statuses (sqlConsoleErrorStatus)", () => {
     ["only SELECT / WITH / EXPLAIN queries are allowed", 400],
     ["Unicode escapes (U&) are not allowed", 400],
     ["query result exceeded the console's 4 MB output budget; select fewer or narrower columns", 400],
+    ["query result exceeded the console's 8 MB output budget; select fewer or narrower columns", 400],
+    ["the SQL console cannot meter this Postgres session's output, so it does not run the query", 500],
     ["SQLite query process failed: FATAL ERROR: Reached heap limit", 500],
     ['relation "nope" does not exist', 500],
   ])("%s answers %i", (message, status) => {

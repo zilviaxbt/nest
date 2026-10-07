@@ -1,7 +1,7 @@
 import { execFile, type ExecFileException } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 
-import type { Pool, PoolClient, QueryConfig } from "pg";
+import type { Client, Pool, PoolClient, QueryConfig } from "pg";
 
 import type { Database } from "../database/Database";
 import type { PgDatabase } from "../database/PgDatabase";
@@ -24,7 +24,8 @@ import type { PgDatabase } from "../database/PgDatabase";
  * - SQLite: a child process with its own read-only connection, killed on
  *   timeout, so a runaway statement cannot freeze the indexer's event loop.
  * - Both: an outer LIMIT that no LIMIT inside the query can lift caps the
- *   result, and one query per source runs at a time.
+ *   result's rows, an output budget caps its bytes, and one query per source
+ *   runs at a time.
  */
 
 export type SqlSourceId = "sqlite" | "dex-pg" | "explorer-pg";
@@ -74,6 +75,12 @@ export const CONSOLE_APPLICATION_NAME = "nest-monitor-sql";
 const SQLITE_CHILD_HEAP_MB = 64;
 /** Most bytes the SQLite child may answer with. */
 const SQLITE_OUTPUT_BUDGET_BYTES = 4 * 1024 * 1024;
+/**
+ * Most bytes a Postgres session may answer with. Its rows land in the
+ * indexer's own heap, but on the box SELECT * FROM pg_stat_statements at the
+ * default 200 rows already answers about 4 MB, so this leaves that read room.
+ */
+export const PG_OUTPUT_BUDGET_BYTES = 8 * 1024 * 1024;
 
 /**
  * The Postgres sidebar: plain tables and partitioned parents, never their
@@ -125,9 +132,11 @@ const FORBIDDEN =
  * Functions refused by name: what a READ ONLY transaction does not stop and a
  * rollback cannot undo when the session runs as the writer login (a superuser
  * on the box). That covers signals, configuration and log control, server
- * files, WAL, backup and replication-slot control, statistics resets and
- * remote links, plus the functions that execute a query string, which would
- * reopen every other name here.
+ * files, WAL, backup and replication-slot control, statistics resets, remote
+ * links and advisory locks, plus the functions that execute a query string,
+ * which would reopen every other name here. A session advisory lock outlives
+ * the ROLLBACK until the session is destroyed, and the keys are shared with
+ * the indexer: every role's schema apply waits on its key with no timeout.
  */
 const SIDE_EFFECT_FUNCTION = new RegExp(
   `\\b(?:${[
@@ -157,6 +166,7 @@ const SIDE_EFFECT_FUNCTION = new RegExp(
     "pg_replication_slot_advance",
     "pg_logical_\\w+",
     "pg_replication_origin_\\w+",
+    "pg_(?:try_)?advisory_\\w+",
     "dblink\\w*",
     "query_to_xml\\w*",
     "cursor_to_xml\\w*",
@@ -323,20 +333,67 @@ try {
 }
 `;
 
+/** A result past its backend's output budget, in the operator's terms. */
+function outputBudgetError(budgetBytes: number, cause?: unknown): Error {
+  return new Error(
+    `query result exceeded the console's ${budgetBytes / (1024 * 1024)} MB output budget; select fewer or narrower columns`,
+    cause === undefined ? undefined : { cause },
+  );
+}
+
 /** Why the SQLite child failed, when it did not answer with an envelope. */
 function sqliteChildFailure(error: ExecFileException, stderr: string, timeoutMs: number): Error {
-  if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-    return new Error(
-      `query result exceeded the console's ${SQLITE_OUTPUT_BUDGET_BYTES / (1024 * 1024)} MB output budget; select fewer or narrower columns`,
-      { cause: error },
-    );
-  }
+  if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return outputBudgetError(SQLITE_OUTPUT_BUDGET_BYTES, error);
   if (error.killed) return new Error(`query timed out after ${timeoutMs}ms`, { cause: error });
   const detail = stderr
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line.length > 0);
   return new Error(`SQLite query process failed${detail ? `: ${detail.slice(0, 300)}` : ""}`, { cause: error });
+}
+
+/** Counts what one console session's server sends. */
+interface OutputMeter {
+  /** True once the answers passed the budget; the session is then being ended. */
+  readonly exceeded: () => boolean;
+  /** Stops counting. */
+  readonly stop: () => void;
+}
+
+/**
+ * node-pg holds a whole result, and a whole row however wide, before it hands
+ * anything back, so the outer LIMIT bounds rows but not bytes: one array_agg
+ * or json_agg row could land hundreds of MB in the indexer's heap. The meter
+ * counts the bytes arriving on the session's socket and, past the budget,
+ * ends the client. With a query in flight pg then destroys the socket (its
+ * own path for a hung query), which fails the query without a client error
+ * event. A session it cannot meter is refused before anything is sent.
+ */
+function meterOutput(client: PoolClient, budgetBytes: number): OutputMeter {
+  const pgClient = client as Partial<Pick<Client, "connection" | "end">>;
+  const stream = pgClient.connection?.stream;
+  if (typeof stream?.on !== "function" || typeof pgClient.end !== "function") {
+    throw new Error("the SQL console cannot meter this Postgres session's output, so it does not run the query");
+  }
+  let received = 0;
+  let exceeded = false;
+  const onData = (chunk: Buffer): void => {
+    received += chunk.length;
+    if (exceeded || received <= budgetBytes) return;
+    exceeded = true;
+    try {
+      void pgClient.end?.().catch(() => undefined);
+    } catch {
+      /* release(true) still destroys the session. */
+    }
+  };
+  stream.on("data", onData);
+  return {
+    exceeded: () => exceeded,
+    stop: () => {
+      stream.removeListener("data", onData);
+    },
+  };
 }
 
 export class SqlConsole {
@@ -512,17 +569,23 @@ export class SqlConsole {
     } catch (err) {
       throw this.describePgError(err);
     }
+    let meter: OutputMeter | undefined;
     try {
+      meter = meterOutput(client, PG_OUTPUT_BUDGET_BYTES);
       await client.query(this.statement(consoleSessionSetupSql(this.timeoutMs)));
       if (target.monitorEnv) await this.assertMonitorLogin(client, target);
       const res = await client.query(this.statement(sql, true));
+      if (meter.exceeded()) throw outputBudgetError(PG_OUTPUT_BUDGET_BYTES);
       const rawRows = (res.rows ?? []) as Array<Record<string, unknown>>;
       const packed = this.packRows(rawRows, limit, started, sql);
       if (!rawRows.length && res.fields?.length) packed.columns = res.fields.map((f) => f.name);
       return packed;
     } catch (err) {
+      // Past the budget the session was ended mid-answer: say so, not "Connection terminated".
+      if (meter?.exceeded()) throw outputBudgetError(PG_OUTPUT_BUDGET_BYTES);
       throw this.describePgError(err);
     } finally {
+      meter?.stop();
       // Never COMMIT: whatever the statement managed to do is undone.
       try {
         await client.query(this.statement("ROLLBACK"));
