@@ -19,6 +19,8 @@ const BUYER = "0x2222222222222222222222222222222222222222";
 const FEES = "0x3333333333333333333333333333333333333333";
 const OTHER = "0x9999999999999999999999999999999999999999";
 const ROUTER = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/** A third party that calls Seaport's match functions and keeps the spread. */
+const MATCHER = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NFT = "0x4444444444444444444444444444444444444444";
 const WETH = "0x5555555555555555555555555555555555555555";
 const MARKET = "0x8888888888888888888888888888888888888888";
@@ -375,6 +377,158 @@ describe("NftSaleNormalizer", () => {
       priceRaw: ETH.toString(),
     });
     expect(logger.lastChunk()).toMatchObject({ inserted: 1, rejectedLegs: 1, selfTradeLegs: 1 });
+  });
+
+  /**
+   * A third party matches a listing with a bid and keeps the spread. Seaport
+   * 1.6 names the match caller as both orders' recipient, so the bid decodes
+   * caller -> bidder and the listing seller -> caller, while the token moved
+   * seller -> bidder: neither leg is proven alone. The shape of
+   * 0xef291c9e…ca0c (block 62,228,434: a listing at 1,691e9 wei of WETH
+   * matched with a bid of 1,900e9 wei).
+   */
+  async function seedThirdPartyMatch(
+    env: ReturnType<typeof makeEnv>,
+    opts: { movedTo?: string; sentTo?: string; value?: bigint; listingRecipient?: string } = {},
+  ): Promise<void> {
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([
+      log({ logIndex: 0, topic1: topic(BUYER), data: seaportBidData(MATCHER, BUYER, 1_900_000_000_000n) }),
+      log({
+        logIndex: 1,
+        topic1: topic(SELLER),
+        data: orderData({
+          recipient: opts.listingRecipient ?? MATCHER,
+          offer: [erc721()],
+          consideration: [received(1n, WETH, 0n, 1_691_000_000_000n, SELLER)],
+        }),
+      }),
+    ]);
+    await env.explorer.nft.upsertTransfers([transfer({ logIndex: 2, to: opts.movedTo ?? BUYER })]);
+    await env.explorer.transactions.upsertMany([
+      tx({ from: MATCHER, to: opts.sentTo ?? SEAPORT, value: (opts.value ?? 0n).toString() }),
+    ]);
+  }
+
+  it("joins the two halves of a third-party match into one sale, seller -> bidder at what the bidder paid", async () => {
+    const env = makeEnv();
+    await seedThirdPartyMatch(env);
+    const logger = new CapturingLogger();
+    await makeNormalizer(env, { logger }).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({
+      logIndex: 0, // the bid: the leg that names the buyer
+      fillIndex: 0,
+      venue: "seaport",
+      kind: "sale",
+      seller: SELLER,
+      buyer: BUYER,
+      currency: WETH,
+      priceRaw: "1900000000000", // the bid, not the listing: the matcher kept the spread
+    });
+    expect(logger.lastChunk()).toMatchObject({ inserted: 1, rejectedLegs: 0, selfTradeLegs: 0 });
+  });
+
+  it("claims a joined match's tx: one routed with native value is not also written as unattributed", async () => {
+    const env = makeEnv();
+    await seedThirdPartyMatch(env, { sentTo: ROUTER, value: ETH });
+    await makeNormalizer(env).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales.map((s) => [s.venue, s.seller, s.buyer])).toEqual([["seaport", SELLER, BUYER]]);
+  });
+
+  it("joins only halves that meet at one party and whose token moved seller -> bidder", async () => {
+    for (const shape of [{ movedTo: OTHER }, { listingRecipient: OTHER }]) {
+      const env = makeEnv();
+      await seedThirdPartyMatch(env, shape);
+      const logger = new CapturingLogger();
+      await makeNormalizer(env, { logger }).runOnce();
+      expect(await env.explorer.nftMarket.saleCount(), JSON.stringify(shape)).toBe(0);
+      expect(logger.lastChunk()).toMatchObject({ inserted: 0, rejectedLegs: 2, selfTradeLegs: 0 });
+      expect(logger.provenanceLines().at(-1)).toMatchObject({ sampleRejectedLegTx: "0xt1" });
+    }
+  });
+
+  it("joins an ERC-1155 listing matched against two bids into two sales, never more units than it offered", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    const LATE_BIDDER = "0xcccccccccccccccccccccccccccccccccccccccc";
+    const bid = (bidder: string): string =>
+      orderData({
+        recipient: MATCHER,
+        offer: [spent(1n, WETH, 0n, ETH)],
+        consideration: [received(3n, NFT, 1n, 1n, bidder)],
+      });
+    await env.explorer.logs.insertMany([
+      log({ logIndex: 0, topic1: topic(BUYER), data: bid(BUYER) }),
+      log({ logIndex: 1, topic1: topic(OTHER), data: bid(OTHER) }),
+      log({ logIndex: 2, topic1: topic(LATE_BIDDER), data: bid(LATE_BIDDER) }),
+      log({ logIndex: 3, topic1: topic(SELLER), data: seaportListingData(MATCHER, SELLER, 2n * ETH, erc1155(2n)) }),
+    ]);
+    // A unit reached each of the three bidders, but the listing offered two.
+    await env.explorer.nft.upsert1155Transfers([
+      transfer1155({ logIndex: 4, to: BUYER }),
+      transfer1155({ logIndex: 5, to: OTHER }),
+      transfer1155({ logIndex: 6, to: LATE_BIDDER }),
+    ]);
+    const logger = new CapturingLogger();
+    await makeNormalizer(env, { logger }).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales.map((s) => [s.logIndex, s.seller, s.buyer, s.amount]).sort()).toEqual([
+      [0, SELLER, BUYER, "1"],
+      [1, SELLER, OTHER, "1"],
+    ]);
+    // The third bid finds the listing's units spent: dropped and counted.
+    expect(logger.lastChunk()).toMatchObject({ inserted: 2, rejectedLegs: 1, selfTradeLegs: 0 });
+  });
+
+  it("never joins a match's halves into a sale from an address to itself", async () => {
+    // A wash trade through a matcher: the seller's own listing matched with
+    // their own bid, so the token moves seller -> seller.
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([
+      log({ logIndex: 0, topic1: topic(SELLER), data: seaportBidData(MATCHER, SELLER, ETH) }),
+      log({ logIndex: 1, topic1: topic(SELLER), data: seaportListingData(MATCHER, SELLER, ETH) }),
+    ]);
+    await env.explorer.nft.upsertTransfers([transfer({ logIndex: 2, to: SELLER })]);
+    const logger = new CapturingLogger();
+    await makeNormalizer(env, { logger }).runOnce();
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+    expect(logger.lastChunk()).toMatchObject({ inserted: 0, rejectedLegs: 2, selfTradeLegs: 0 });
+  });
+
+  it("joins a private listing a relayer matched: one event carrying both halves, kept unpriced", async () => {
+    // The shape of 0xa8111734…8193 (GoatStreetCashmere #3273): the seller's
+    // order offers the token and asks it back for the designated buyer, and
+    // the relayer that matched it is the event recipient.
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([
+      log({
+        topic1: topic(SELLER),
+        data: orderData({
+          recipient: MATCHER,
+          offer: [erc721()],
+          consideration: [received(0n, ZERO, 0n, ETH, SELLER), received(2n, NFT, 1n, 1n, BUYER)],
+        }),
+      }),
+    ]);
+    await env.explorer.nft.upsertTransfers([transfer({ logIndex: 1 })]);
+    await env.explorer.transactions.upsertMany([tx({ from: MATCHER, to: SEAPORT })]);
+    await makeNormalizer(env).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({
+      fillIndex: 1,
+      venue: "seaport",
+      seller: SELLER,
+      buyer: BUYER,
+      currency: null,
+      priceRaw: "0",
+      priceNative: null,
+    });
   });
 
   it("patches a zero buyer from the transfer that leaves the event's seller, not the token's first transfer", async () => {

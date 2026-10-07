@@ -21,14 +21,25 @@
  *     its address. MIRRORED: eth_getLogs is filtered by that address and every
  *     returned log is re-checked, so a provider that ignored the filter still
  *     lets nothing else through
- *   - movement-evidence rule: deliberately NOT mirrored. The live normalizer
- *     drops a leg that no same-tx nft_transfers / nft_1155_transfers row
- *     proves; the explorer's NFT transfer history need not reach back to
- *     genesis, so requiring it here would silently drop real history. Genuine
- *     Seaport fills carry their transfers in the same tx, and the emitter rule
- *     already shuts out forged events. Known divergence: the seller's mirror
- *     leg of an offer accepted through matchAdvancedOrders (decoded with
- *     buyer = seller) is still written here, while the live normalizer drops it
+ *   - self-trade rule: MIRRORED. A leg naming one address as buyer AND seller
+ *     is the seller's mirror order of an offer accepted through
+ *     matchAdvancedOrders, never a sale: no movement proves it, so the live
+ *     normalizer drops it (NftSaleNormalizer.provenLeg, counted there as
+ *     selfTradeLegs). It is skipped here too and counted as selfTrade, so a
+ *     run over blocks the live normalizer already covered cannot bring that
+ *     double count back
+ *   - movement-evidence rule: otherwise deliberately NOT mirrored. The live
+ *     normalizer drops a leg that no same-tx nft_transfers /
+ *     nft_1155_transfers row proves; the explorer's NFT transfer history need
+ *     not reach back to genesis, so requiring it here would silently drop real
+ *     history. Genuine Seaport fills carry their transfers in the same tx, and
+ *     the emitter rule already shuts out forged events. Remaining divergence,
+ *     rare next to the mirror legs: a leg the live normalizer drops for want
+ *     of movement (a token sent to 0x0 instead of the buyer) or joins with its
+ *     other half (a third-party match, NftSaleNormalizer.joinThirdPartyMatches)
+ *     is written here as decoded. A --write run therefore belongs below the
+ *     live normalizer's cold-start block (its "NFT sale normalizer initialized
+ *     at live watermark" log line): pass --to, since TO defaults to the head
  *   - insert semantics: PgNftMarketRepository.insertSales — ON CONFLICT
  *     (tx_hash, log_index, fill_index) DO NOTHING, so reruns and overlap with
  *     the live normalizer can never double-write
@@ -438,6 +449,7 @@ let totalSales = 0;
 let totalInserted = 0;
 let totalSkipped = 0;
 let totalForeign = 0;
+let totalSelfTrade = 0;
 
 for (let a = FROM; a <= TO; a += CHUNK) {
   const b = Math.min(TO, a + CHUNK - 1);
@@ -460,6 +472,12 @@ for (let a = FROM; a <= TO; a += CHUNK) {
     const blockNumber = num(log.blockNumber);
     blockSet.add(blockNumber);
     for (const leg of legs) {
+      // The seller's mirror leg (buyer = seller): never a sale, and the live
+      // normalizer drops it, so neither may this sweep (header: self-trade rule).
+      if (leg.buyer !== ZERO && leg.buyer === leg.seller) {
+        totalSelfTrade += 1;
+        continue;
+      }
       rows.push({
         tx_hash: log.transactionHash.toLowerCase(),
         log_index: num(log.logIndex),
@@ -492,7 +510,8 @@ for (let a = FROM; a <= TO; a += CHUNK) {
     `[${a}-${b}] logs=${logs.length} sales=${rows.length}` +
       (WRITE ? ` inserted(chunk-total)=${totalInserted}` : "") +
       (totalSkipped ? ` skipped=${totalSkipped}` : "") +
-      (totalForeign ? ` foreignEmitter=${totalForeign}` : ""),
+      (totalForeign ? ` foreignEmitter=${totalForeign}` : "") +
+      (totalSelfTrade ? ` selfTrade=${totalSelfTrade}` : ""),
   );
   if (PACE_MS > 0 && b < TO) await sleep(PACE_MS);
 }
@@ -500,6 +519,6 @@ for (let a = FROM; a <= TO; a += CHUNK) {
 console.log(
   `DONE: logs=${totalLogs} saleRows=${totalSales} ` +
     (WRITE ? `inserted=${totalInserted} ` : "(dry-run, nothing written) ") +
-    `undecodable=${totalSkipped} foreignEmitter=${totalForeign}`,
+    `undecodable=${totalSkipped} foreignEmitter=${totalForeign} selfTrade=${totalSelfTrade}`,
 );
 if (db) await db.end();

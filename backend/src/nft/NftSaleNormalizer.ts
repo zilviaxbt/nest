@@ -1,6 +1,6 @@
 import type { ILifecycle, ILogger, ITokenRepository } from "../interfaces";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
-import type { NftStandard, StoredNftSale, StoredTransaction } from "../types";
+import type { NftStandard, StoredLog, StoredNftSale, StoredTransaction } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
 import {
@@ -49,7 +49,11 @@ export interface NftSaleNormalizerOptions {
 export interface NftProvenanceCounts {
   /** Logs carrying a registered fill topic from an emitter the venue does not list. */
   foreignEmitterLogs: number;
-  /** Decoded legs without same-tx NFT movement evidence: dropped, never relabeled. */
+  /**
+   * Decoded legs without same-tx NFT movement evidence: dropped, never
+   * relabeled. The two halves of a third-party match are joined into one sale
+   * instead (joinThirdPartyMatches) and are not counted.
+   */
   rejectedLegs: number;
   /**
    * Of rejectedLegs: legs whose event names one address as buyer AND seller.
@@ -89,6 +93,14 @@ interface TransferLeg {
   to: string;
 }
 
+/** A decoded venue leg with the fill log, venue slug and sale kind it came from. */
+interface VenueFill {
+  log: StoredLog;
+  venue: string;
+  kind: StoredNftSale["kind"];
+  leg: DecodedNftFillLeg;
+}
+
 const BURN = new Set([ZERO_ADDRESS, DEAD_ADDRESS]);
 
 /**
@@ -108,8 +120,11 @@ const BURN = new Set([ZERO_ADDRESS, DEAD_ADDRESS]);
  *     carrying at least the leg's quantity, that leaves the event's seller and
  *     reaches its buyer (one transfer, or two hops through a router).
  *     Zero-address parties are patched from that evidence (provenLeg). A leg
- *     without it is DROPPED, not relabeled: a tx none of whose legs is proven
- *     stays unclaimed, and the fallback never turns a tx sent to a settlement
+ *     without it is DROPPED, not relabeled, with one exception: the two halves
+ *     of a third-party match (seller -> match caller, caller -> bidder, while
+ *     the token moved seller -> bidder) are joined into one proven sale
+ *     (joinThirdPartyMatches). A tx with no proven or joined leg stays
+ *     unclaimed, and the fallback never turns a tx sent to a settlement
  *     contract into a sale. Events that carry no items join the tx's transfers
  *     that agree with their known parties. Rejections are counted in memory
  *     (chunk debug line plus a rate-limited info line), never written. Value
@@ -307,6 +322,7 @@ export class NftSaleNormalizer implements ILifecycle {
     if (topics.length === 0) return [];
     const logs = await this.repos.nftMarket.logsByTopicsInRange(topics, from, to);
     const rows: StoredNftSale[] = [];
+    const unproven: VenueFill[] = [];
 
     for (const log of logs) {
       const venue = log.topic0 ? venueByFillTopic(log.topic0) : undefined;
@@ -338,13 +354,8 @@ export class NftSaleNormalizer implements ILifecycle {
         fillLegs = [];
         for (const leg of decoded.legs) {
           const proven = this.provenLeg(leg, txLegs);
-          if (proven) {
-            fillLegs.push(proven);
-            continue;
-          }
-          provenance.rejectedLegs += 1;
-          if (leg.buyer !== ZERO_ADDRESS && leg.buyer === leg.seller) provenance.selfTradeLegs += 1;
-          else provenance.sampleRejectedLegTx = log.txHash;
+          if (proven) fillLegs.push(proven);
+          else unproven.push({ log, venue: venue.slug, kind, leg });
         }
       } else {
         // The venue event lacks item legs — join the same-tx NFT transfers.
@@ -353,28 +364,106 @@ export class NftSaleNormalizer implements ILifecycle {
       if (fillLegs.length === 0) continue;
 
       claimedTx.add(log.txHash);
-      for (const leg of fillLegs) {
-        rows.push({
-          txHash: log.txHash,
-          logIndex: log.logIndex,
-          fillIndex: leg.fillIndex,
-          blockNumber: log.blockNumber,
-          ts: log.ts,
-          contract: leg.contract,
-          tokenId: leg.tokenId,
-          standard: leg.standard,
-          amount: leg.amount,
-          buyer: leg.buyer,
-          seller: leg.seller,
-          venue: venue.slug,
-          kind,
-          currency: leg.priced ? leg.currency : null,
-          priceRaw: leg.priced ? leg.priceRaw : "0",
-          priceNative: leg.priced ? await this.valueNative(leg.currency, leg.priceRaw) : null,
-        });
-      }
+      for (const leg of fillLegs) rows.push(await this.venueRow({ log, venue: venue.slug, kind, leg }));
+    }
+
+    const { joined, dropped } = this.joinThirdPartyMatches(unproven, legsByTx);
+    for (const fill of joined) {
+      claimedTx.add(fill.log.txHash);
+      rows.push(await this.venueRow(fill));
+    }
+    for (const { log, leg } of dropped) {
+      provenance.rejectedLegs += 1;
+      if (leg.buyer !== ZERO_ADDRESS && leg.buyer === leg.seller) provenance.selfTradeLegs += 1;
+      else provenance.sampleRejectedLegTx = log.txHash;
     }
     return rows;
+  }
+
+  private async venueRow({ log, venue, kind, leg }: VenueFill): Promise<StoredNftSale> {
+    return {
+      txHash: log.txHash,
+      logIndex: log.logIndex,
+      fillIndex: leg.fillIndex,
+      blockNumber: log.blockNumber,
+      ts: log.ts,
+      contract: leg.contract,
+      tokenId: leg.tokenId,
+      standard: leg.standard,
+      amount: leg.amount,
+      buyer: leg.buyer,
+      seller: leg.seller,
+      venue,
+      kind,
+      currency: leg.priced ? leg.currency : null,
+      priceRaw: leg.priced ? leg.priceRaw : "0",
+      priceNative: leg.priced ? await this.valueNative(leg.currency, leg.priceRaw) : null,
+    };
+  }
+
+  /**
+   * Joins the halves of a third-party match. Seaport 1.6 emits a match's
+   * recipient (its caller, unless it names another) as every matched order's
+   * event recipient, so when a third party matches a listing with a bid, the
+   * listing decodes seller -> caller and the bid caller -> bidder while the
+   * token moved seller -> bidder, and provenLeg proves neither. Two unproven
+   * legs of one token in one tx that meet at one party (the first's buyer is
+   * the second's seller) become ONE sale, the first's seller -> the second's
+   * buyer, when the movement proves that sale. The sale keeps the buyer's
+   * half: its key, quantity and price (what the buyer paid, the decoder's
+   * pricing rule); the caller's spread is not a sale. Only legs naming two
+   * distinct non-zero parties join, no leg plays both roles, a buyer's half
+   * joins once, a seller's half backs at most the units it offered (one
+   * ERC-1155 listing can meet several bids), and a join never makes a sale
+   * from an address to itself. Every leg that joined nothing is dropped, in
+   * fill order.
+   */
+  private joinThirdPartyMatches(
+    unproven: VenueFill[],
+    legsByTx: Map<string, TransferLeg[]>,
+  ): { joined: VenueFill[]; dropped: VenueFill[] } {
+    const named = (l: DecodedNftFillLeg): boolean =>
+      l.buyer !== ZERO_ADDRESS && l.seller !== ZERO_ADDRESS && l.buyer !== l.seller;
+    const byTx = new Map<string, VenueFill[]>();
+    for (const fill of unproven) {
+      if (!named(fill.leg)) continue;
+      const list = byTx.get(fill.log.txHash);
+      if (list) list.push(fill);
+      else byTx.set(fill.log.txHash, [fill]);
+    }
+    const toBuyers = new Set<VenueFill>();
+    /** Units of a seller's half not yet joined to a buyer's half. */
+    const unitsLeft = new Map<VenueFill, bigint>();
+    const unitsOf = (f: VenueFill): bigint => unitsLeft.get(f) ?? BigInt(safeBig(f.leg.amount));
+    const joined: VenueFill[] = [];
+    for (const [txHash, fills] of byTx) {
+      const txLegs = legsByTx.get(txHash) ?? [];
+      for (const toBuyer of fills) {
+        if (unitsLeft.has(toBuyer)) continue; // already joined as a seller's half
+        const { leg } = toBuyer;
+        const units = BigInt(safeBig(leg.amount));
+        // The other half: the token leaving the real seller for the party this
+        // half names as its seller (the match caller).
+        const fromSeller = fills.find(
+          (f) =>
+            f !== toBuyer &&
+            !toBuyers.has(f) &&
+            f.venue === toBuyer.venue &&
+            f.leg.contract === leg.contract &&
+            f.leg.tokenId === leg.tokenId &&
+            f.leg.standard === leg.standard &&
+            f.leg.buyer === leg.seller &&
+            f.leg.seller !== leg.buyer &&
+            unitsOf(f) >= units &&
+            this.provenLeg({ ...leg, seller: f.leg.seller }, txLegs) !== undefined,
+        );
+        if (!fromSeller) continue;
+        toBuyers.add(toBuyer);
+        unitsLeft.set(fromSeller, unitsOf(fromSeller) - units);
+        joined.push({ ...toBuyer, leg: { ...leg, seller: fromSeller.leg.seller } });
+      }
+    }
+    return { joined, dropped: unproven.filter((fill) => !toBuyers.has(fill) && !unitsLeft.has(fill)) };
   }
 
   /**
