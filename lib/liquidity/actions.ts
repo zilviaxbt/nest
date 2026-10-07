@@ -903,16 +903,31 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
   return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
 }
 
-/** Quote the other side from Nest reserves (human units). */
+/**
+ * Quote the other side from Nest reserves (human units).
+ *
+ * Pass `decimalsOut`, the receiving token's on-chain decimals, whenever it is
+ * known: parseLiquidityAmount refuses more fraction digits than the token has, so
+ * an untruncated quote ("0.25001234" for 6-decimal USDC) is one the deposit would
+ * reject. The quote is cut, never rounded up, so it cannot ask for more than the
+ * reserves imply.
+ */
 export function quoteOtherAmount(
   amountIn: string,
   reserveIn: number,
-  reserveOut: number
+  reserveOut: number,
+  decimalsOut?: number,
 ): string {
   const n = Number(amountIn);
   if (!(n > 0) || !(reserveIn > 0) || !(reserveOut > 0)) return "";
   const out = (n * reserveOut) / reserveIn;
   if (!Number.isFinite(out)) return "";
+  const plain = plainDecimal(out);
+  return decimalsOut == null ? plain : truncateDecimalAmount(plain, decimalsOut);
+}
+
+/** `out` as a plain decimal string; below 1e-6 toPrecision would write exponent form. */
+function plainDecimal(out: number): string {
   if (out >= 1) return out.toFixed(6);
   if (out >= 0.0001) return out.toFixed(8);
   const [mantissa, exponentText] = out.toPrecision(8).split("e");
@@ -925,6 +940,20 @@ export function quoteOtherAmount(
     : decimalAt >= digits.length
       ? digits + "0".repeat(decimalAt - digits.length)
       : `${digits.slice(0, decimalAt)}.${digits.slice(decimalAt)}`;
+}
+
+/**
+ * Cuts a plain decimal string to at most `decimals` fraction digits, rounding
+ * down, and drops trailing zeros. Returns "" when nothing nonzero is left, so a
+ * quote too small for the token reads as no quote rather than as zero.
+ */
+export function truncateDecimalAmount(amount: string, decimals: number): string {
+  if (!/^\d*\.?\d*$/.test(amount)) return amount;
+  const [whole, fraction = ""] = amount.split(".");
+  const kept = fraction.slice(0, Math.max(0, decimals)).replace(/0+$/, "");
+  const integer = whole.replace(/^0+(?=\d)/, "") || "0";
+  const result = kept ? `${integer}.${kept}` : integer;
+  return /[1-9]/.test(result) ? result : "";
 }
 
 export function formatRaw(amount: bigint, decimals: number): string {

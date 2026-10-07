@@ -18,6 +18,7 @@ import {
   expectedV2Burn,
   minAmountDisplay,
   minBpsFor,
+  parseLiquidityAmount,
   readPoolFee,
   removeV2Liquidity,
   setLiquidityReadClient,
@@ -25,6 +26,7 @@ import {
   positionsForPool,
   quoteOtherAmount,
   removeV3Liquidity,
+  truncateDecimalAmount,
   liquidityTransactionStatus,
   type V3Position,
   withdrawalDisclosure,
@@ -703,6 +705,66 @@ describe("addLiquidity", () => {
     expect(sendsTo(sent)).toEqual([TOKEN_B.toLowerCase(), V2_ROUTER.toLowerCase()]);
     expect(decodeApproval(sent[0]).amount).toBe(tokenAmt);
     expect(sent[sent.length - 1].value).toBe(`0x${ethAmt.toString(16)}`);
+  });
+});
+
+describe("quoteOtherAmount", () => {
+  // Every quote below is one the app generates itself, so a deposit that refuses
+  // it is a deposit the user cannot make without retyping the number.
+  it("cuts a 6-decimal quote so the deposit accepts it", () => {
+    const amount = quoteOtherAmount("1", 1, 0.25001234, 6);
+    expect(amount).toBe("0.250012");
+    expect(parseLiquidityAmount(amount, 6)).toBe(250_012n);
+  });
+
+  it("cuts a quote to a 2-decimal token's precision", () => {
+    const amount = quoteOtherAmount("1", 1, 12.3456, 2);
+    expect(amount).toBe("12.34");
+    expect(parseLiquidityAmount(amount, 2)).toBe(1_234n);
+  });
+
+  it("cuts a quote below 1e-4 to an 8-decimal token's precision", () => {
+    const amount = quoteOtherAmount("1", 1, 0.000012345679, 8);
+    expect(amount).toBe("0.00001234");
+    expect(parseLiquidityAmount(amount, 8)).toBe(1_234n);
+  });
+
+  it("writes a memecoin-sized quote as a plain decimal", () => {
+    // 1000 MEME in a pool pricing it at 1e-10 ETH: 1e-7 ETH, which toPrecision
+    // would write as "1.0000000e-7" and parseUnits would refuse.
+    const amount = quoteOtherAmount("1000", 1e12, 100, 18);
+    expect(amount).toBe("0.0000001");
+    expect(parseLiquidityAmount(amount, 18)).toBe(100_000_000_000n);
+  });
+
+  it("rounds down, never up, so a quote never asks for more than the reserves imply", () => {
+    expect(quoteOtherAmount("1", 1, 0.99999999, 6)).toBe("0.999999");
+  });
+
+  it("drops trailing zeros and gives no quote when nothing survives the cut", () => {
+    expect(quoteOtherAmount("1", 1, 2, 18)).toBe("2");
+    expect(quoteOtherAmount("1", 1e12, 1, 6)).toBe("");
+  });
+
+  it("leaves the quote uncut while the decimals are unknown", () => {
+    expect(quoteOtherAmount("1", 1, 0.25001234)).toBe("0.25001234");
+  });
+});
+
+describe("truncateDecimalAmount", () => {
+  it("cuts the fraction, keeps the integer part and drops trailing zeros", () => {
+    expect(truncateDecimalAmount("12.345600", 4)).toBe("12.3456");
+    expect(truncateDecimalAmount("12.345600", 0)).toBe("12");
+    expect(truncateDecimalAmount("007.50", 6)).toBe("7.5");
+  });
+
+  it("returns an empty string for zero rather than a zero amount", () => {
+    expect(truncateDecimalAmount("0.0000001", 6)).toBe("");
+    expect(truncateDecimalAmount("", 6)).toBe("");
+  });
+
+  it("leaves text that is not a plain decimal for the parser to refuse", () => {
+    expect(truncateDecimalAmount("1e+21", 6)).toBe("1e+21");
   });
 });
 

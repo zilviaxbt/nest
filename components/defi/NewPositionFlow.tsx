@@ -12,6 +12,7 @@ import {
   depositDisclosure,
   quoteOtherAmount,
   readPoolFee,
+  truncateDecimalAmount,
   DEFAULT_SLIPPAGE_BPS,
   type ApprovalMode,
 } from "@/lib/liquidity/actions";
@@ -55,6 +56,8 @@ export function NewPositionFlow({
   const [pickSide, setPickSide] = useState<PickSide>(null);
   const [amount0, setAmount0] = useState("");
   const [amount1, setAmount1] = useState("");
+  // Which amount holds an autoquote; see LiquidityModal.
+  const [quoted, setQuoted] = useState<"a" | "b" | null>(null);
   // Display only; see LiquidityModal.
   const [fee, setFee] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -93,6 +96,7 @@ export function NewPositionFlow({
     });
     setAmount0("");
     setAmount1("");
+    setQuoted(null);
   }, [tokenA, tokenB, pools]);
 
   const pool = selectedPool;
@@ -146,6 +150,7 @@ export function NewPositionFlow({
     setSelectedPool(null);
     setAmount0("");
     setAmount1("");
+    setQuoted(null);
     setFee(null);
     setStatus(null);
     setError(null);
@@ -170,14 +175,27 @@ export function NewPositionFlow({
     setTokenB(tokenA);
   };
 
+  // Each quote is cut to the decimals of the side it fills; see LiquidityModal.
   const onAmount0 = (v: string) => {
     setAmount0(v);
-    if (pool) setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1));
+    if (pool) {
+      setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1, depositDecimals?.b));
+      setQuoted("b");
+    }
   };
   const onAmount1 = (v: string) => {
     setAmount1(v);
-    if (pool) setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0));
+    if (pool) {
+      setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0, depositDecimals?.a));
+      setQuoted("a");
+    }
   };
+
+  useEffect(() => {
+    if (!depositDecimals) return;
+    if (quoted === "b") setAmount1((v) => truncateDecimalAmount(v, depositDecimals.b));
+    if (quoted === "a") setAmount0((v) => truncateDecimalAmount(v, depositDecimals.a));
+  }, [depositDecimals, quoted]);
 
   const handleAdd = async () => {
     if (!walletProvider || !address) {
@@ -213,6 +231,7 @@ export function NewPositionFlow({
       setStatus("Liquidity added");
       setAmount0("");
       setAmount1("");
+      setQuoted(null);
     } catch (e) {
       if (e instanceof LiquidityPendingError) {
         setTxHash(e.hash);

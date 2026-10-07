@@ -17,6 +17,7 @@ import {
   readPoolFee,
   removeV2Liquidity,
   removeV3Liquidity,
+  truncateDecimalAmount,
   withdrawalDisclosure,
   DEFAULT_SLIPPAGE_BPS,
   type ApprovalMode,
@@ -150,6 +151,8 @@ export function LiquidityModal({
   const [pickSide, setPickSide] = useState<PickSide>(null);
   const [amount0, setAmount0] = useState("");
   const [amount1, setAmount1] = useState("");
+  // Which amount holds an autoquote rather than what the user typed.
+  const [quoted, setQuoted] = useState<"a" | "b" | null>(null);
   // Display only — the money path reads the tier off the pool itself. Null shows
   // as an em dash rather than claiming 0.30% for a pool that may charge otherwise.
   const [fee, setFee] = useState<number | null>(initialPool.fee);
@@ -193,6 +196,7 @@ export function LiquidityModal({
     });
     setAmount0("");
     setAmount1("");
+    setQuoted(null);
     setSelectedPos(null);
   }, [tokenA, tokenB, pools]);
 
@@ -293,14 +297,29 @@ export function LiquidityModal({
     });
   }, [pool, approvalMode, v2Lp, removePct]);
 
+  // amount0 is depositA and amount1 is depositB, so each quote is cut to the
+  // decimals of the side it fills. A quote made before those decimals were read
+  // is cut by the effect below once they are.
   const onAmount0 = (v: string) => {
     setAmount0(v);
-    if (pool) setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1));
+    if (pool) {
+      setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1, depositDecimals?.b));
+      setQuoted("b");
+    }
   };
   const onAmount1 = (v: string) => {
     setAmount1(v);
-    if (pool) setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0));
+    if (pool) {
+      setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0, depositDecimals?.a));
+      setQuoted("a");
+    }
   };
+
+  useEffect(() => {
+    if (!depositDecimals) return;
+    if (quoted === "b") setAmount1((v) => truncateDecimalAmount(v, depositDecimals.b));
+    if (quoted === "a") setAmount0((v) => truncateDecimalAmount(v, depositDecimals.a));
+  }, [depositDecimals, quoted]);
 
   const selectToken = (t: LpToken) => {
     if (pickSide === "a") {
@@ -352,6 +371,7 @@ export function LiquidityModal({
       setStatus("Liquidity added");
       setAmount0("");
       setAmount1("");
+      setQuoted(null);
       await refreshPositions();
     } catch (e) {
       if (e instanceof LiquidityPendingError) {
