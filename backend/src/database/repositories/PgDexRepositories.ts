@@ -4,10 +4,13 @@ import type { PgDatabase, PgExecutor } from "../PgDatabase";
 import { MetaRepository } from "./MetaRepository";
 import {
   bindPgListingRebuild,
+  LISTING_LIQUIDITY_ORDER,
   LISTING_LIQUIDITY_USD_PG,
+  LISTING_RATE_CTE_PG,
   LISTING_REBUILD_PG_SELECT,
   LISTING_REBUILD_PG_WRITE,
   listingChangeTuple,
+  listingsStampOf,
   PG_LISTINGS_RATE_UPSERT,
 } from "./listingRebuildSql";
 import { AUTOMATED_REASON_SQL } from "../../services/automatedTrader";
@@ -1675,9 +1678,10 @@ class PgPairHourlyRepository {
 }
 
 /**
- * Every listing reader's column list. liquidityUsd is computed at READ time
- * (LISTING_LIQUIDITY_USD_PG: native × the rate the last rebuild recorded, in
- * the reader's own snapshot), so an ETH/USD move never rewrites the table.
+ * Every listing reader's column list, behind LISTING_RATE_CTE_PG. liquidityUsd
+ * is computed at READ time (LISTING_LIQUIDITY_USD_PG: native × the rate the
+ * last rebuild recorded, per row, in the reader's own snapshot), so an ETH/USD
+ * move never rewrites the table.
  */
 const PG_LISTING_COLUMNS = `address, primary_pool AS "primaryPool", volume_24h_usd AS "volume24hUsd",
        volume_24h_native AS "volume24hNative", txns_24h AS "txns24h",
@@ -1720,10 +1724,11 @@ class PgTokenListingRepository {
     await exec.query(
       `CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24h_native DESC)`,
     );
-    // The liquidity sort rides the native column; the liquidity_usd sort index
-    // is no longer created (and is dropped by hand — schema-dex.sql has the why).
+    // The liquidity sort rides the native column (NULLS LAST, as the sort);
+    // the liquidity_usd sort index is no longer created (and is dropped by
+    // hand — schema-dex.sql has the why).
     await exec.query(
-      `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC NULLS LAST)`,
     );
   }
 
@@ -1750,8 +1755,10 @@ class PgTokenListingRepository {
     await this.batch(async (exec) => {
       if (!this.ensured) await this.ensureTokenListings(exec);
       // The rate the rows are valued at commits with them (the rebuild
-      // statement's `rate` CTE): readers convert liquidity_native at it.
-      if (ethUsd !== null) await exec.query(PG_LISTINGS_RATE_UPSERT, [ethUsd]);
+      // statement's `rate` CTE), stamped with the now those rows carry, so a
+      // reader converts liquidity_native at it for every row written here.
+      const stampAt = listingsStampOf([...byAddress.values()]);
+      if (ethUsd !== null && stampAt !== null) await exec.query(PG_LISTINGS_RATE_UPSERT, [ethUsd, stampAt]);
       if (byAddress.size === 0) {
         await exec.query(`DELETE FROM token_listings`);
         return;
@@ -1886,21 +1893,19 @@ class PgTokenListingRepository {
   }
 
   async list(limit: number, sort: "volume" | "liquidity" | "recent" = "volume"): Promise<TokenListingRow[]> {
-    // "liquidity" orders by the native column (idx_token_listings_liquidity_native,
-    // read in order; liquidity_usd stays out of the index). Once natives are
-    // filled, the read-time USD is native × ONE rate per statement, a monotone
-    // map, so the order is the USD order; liquidity_usd breaks the ties and
-    // orders the whole window while natives are still NULL (before the first
-    // rebuild after the deploy, or a native-less writer's rows). DESC keeps
-    // Postgres's NULLS FIRST, as before.
+    // "liquidity" is LISTING_LIQUIDITY_ORDER: native, then stored USD, both
+    // NULLS LAST, read in order through idx_token_listings_liquidity_native
+    // (liquidity_native DESC NULLS LAST; liquidity_usd stays out of the index —
+    // an incremental sort breaks the rare ties).
     const order =
       sort === "liquidity"
-        ? "liquidity_native DESC, liquidity_usd DESC"
+        ? LISTING_LIQUIDITY_ORDER
         : sort === "recent"
           ? "last_ts DESC"
           : "volume_24h_native DESC";
     const { rows } = await this.exec.query<TokenListingRow>(
-      `SELECT ${PG_LISTING_COLUMNS} FROM token_listings ORDER BY ${order} LIMIT $1`,
+      `${LISTING_RATE_CTE_PG}
+       SELECT ${PG_LISTING_COLUMNS} FROM token_listings ORDER BY ${order} LIMIT $1`,
       [limit],
     );
     return rows;
@@ -1909,7 +1914,8 @@ class PgTokenListingRepository {
     const out = new Map<string, TokenListingRow>();
     if (addresses.length === 0) return out;
     const { rows } = await this.exec.query<TokenListingRow>(
-      `SELECT ${PG_LISTING_COLUMNS} FROM token_listings WHERE address = ANY($1)`,
+      `${LISTING_RATE_CTE_PG}
+       SELECT ${PG_LISTING_COLUMNS} FROM token_listings WHERE address = ANY($1)`,
       [addresses.map((a) => a.toLowerCase())],
     );
     for (const r of rows) out.set(r.address, r);

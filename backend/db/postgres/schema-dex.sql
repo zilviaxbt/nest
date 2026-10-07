@@ -213,13 +213,17 @@ CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24
 -- changes, for readers that predate this column. Nullable, no default: a
 -- metadata-only ALTER (brief ACCESS EXCLUSIVE, no rewrite); existing rows start
 -- NULL and read their stored liquidity_usd until the next rebuild fills them.
--- ROLLBACK NOTE (mixed versions): the recorded rate carries the database-clock
--- time of the rebuild that wrote it, and readers use native × rate only while
--- that stamp is under 30 minutes old. A pre-change indexer (rolled back alone,
--- or a deploy whose nodebox step failed) keeps liquidity_usd fresh but writes
--- neither liquidity_native nor the stamp, so at most 30 minutes after the last
--- new-code rebuild every new-code reader serves the liquidity_usd it maintains
--- instead of natives frozen at the switch. To switch them at once:
+-- ROLLBACK NOTE (mixed versions): the recorded rate is stamped with the
+-- writer's own `now`, the same value it writes into updated_at, and a reader
+-- serves native × rate for a row only while that row's updated_at <= the stamp
+-- (listingRebuildSql.ts, LISTING_LIQUIDITY_USD_PG). A pre-change indexer
+-- (rolled back alone, or a deploy whose nodebox step failed) compares USD, so
+-- every row it rewrites gets a newer updated_at and reads the fresh
+-- liquidity_usd it wrote at once; rows it never touched keep a current native
+-- value and read native × the stamped rate. Nothing freezes, and the next
+-- new-code rebuild re-stamps. There is no age limit: while rebuilds are
+-- skipped (no ETH/USD reference, node frozen) every row reads the last good
+-- rate. To make every reader serve the stored liquidity_usd at once:
 --   DELETE FROM dex_meta WHERE key = 'listings:eth_usd';
 -- The next new-code rebuild re-stamps and readers return to native × rate.
 ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;
@@ -236,8 +240,10 @@ ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PREC
 --   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_token_listings_liquidity
 --     ON token_listings(liquidity_usd DESC);
 -- The screener's liquidity sort moves to the native column (same order under
--- one rate). OPERATOR NOTE: this is boot DDL, and on the live store the build
--- reads the whole ~1.7 GB heap while this file's ONE implicit transaction
+-- one rate), NULLS LAST like the sort itself (ORDER BY liquidity_native DESC
+-- NULLS LAST, liquidity_usd DESC NULLS LAST): a native-less row must not take
+-- the top slots. OPERATOR NOTE: this is boot DDL, and on the live store the
+-- build reads the whole ~1.7 GB heap while this file's ONE implicit transaction
 -- holds the ACCESS EXCLUSIVE locks its ALTERs took (tokens, pairs, candles,
 -- pair_hourly, token_listings, ...) — ingest and the screener would stall for
 -- the build. BUILD IT BY HAND FIRST, outside the 00:30-05:45Z dump window:
@@ -245,10 +251,13 @@ ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PREC
 --   ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;
 --   RESET lock_timeout;       -- never on the concurrent build
 --   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_token_listings_liquidity_native
---     ON token_listings(liquidity_native DESC);
+--     ON token_listings(liquidity_native DESC NULLS LAST);
 -- after which this CREATE INDEX is a no-op and the ALTER is the same brief
--- lock-only no-op as every other ALTER in this file. Fresh installs: instant.
-CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC);
+-- lock-only no-op as every other ALTER in this file. Check the definition
+-- (pg_indexes.indexdef must end "DESC NULLS LAST"): an index already built
+-- under this name from an earlier recipe without NULLS LAST must be dropped
+-- CONCURRENTLY and rebuilt, or the sort cannot use it. Fresh installs: instant.
+CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC NULLS LAST);
 -- One-time cleanup: the pre-2026-08 refresh rebuilt token_listings through a
 -- DROP/CREATE/rename shadow table every ~30s (retired for in-place upserts —
 -- steady-state DDL churn, audit finding #9). A crash mid-refresh could leave

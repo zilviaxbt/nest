@@ -42,35 +42,33 @@ import type { TokenListingRebuildParams } from "../../interfaces";
  * same two multiplications in the same order as before, so which pairs list
  * and which pool is primary are bit-identical; only the per-token SUM moved
  * from Σ(native·rate) to (Σ native)·rate — equal to the last ULP or two for a
- * token with several pools, exact for one. Readers use the recorded rate only
- * while its stamp is fresh ({@link LISTINGS_RATE_MAX_AGE_SEC}); past that they
- * serve the stored liquidity_usd (see {@link LISTING_LIQUIDITY_USD_PG}).
+ * token with several pools, exact for one. A reader trusts native × rate for
+ * a row only if no writer has touched that row since the rate was stamped
+ * (see {@link LISTING_LIQUIDITY_USD_PG}); otherwise it serves the row's
+ * stored liquidity_usd.
  */
 
 /**
  * dex_meta key (the SQLite twin: `meta`, the table beside its token_listings)
  * holding `<rate>@<unix seconds>`: the ETH/USD rate the last rebuild valued
- * liquidity at and WHEN it recorded it, by the database's own clock (the one
- * readers compare against, so no host clock is involved). Written only by the
- * rebuild statement / replaceAll, in the same transaction as the rows — every
- * rebuild that rewrites the table re-stamps it, so the stamp is also the
- * heartbeat of a writer that maintains liquidity_native. Read only by
+ * liquidity at, stamped with the WRITER's own `now` — the very value that
+ * statement writes into updated_at, so every row it writes carries
+ * updated_at = the stamp exactly and no second clock enters the comparison.
+ * Written only by the rebuild statement / replaceAll, in the same transaction
+ * as the rows, on every rebuild that writes. Read only by
  * {@link LISTING_LIQUIDITY_USD_PG} and its SQLite twin.
  */
 export const LISTINGS_ETH_USD_KEY = "listings:eth_usd";
 
 /**
- * A recorded rate older than this is not used: readers serve the stored
- * liquidity_usd instead. The rebuild runs every ~5.4 min, so only a writer
- * that no longer stamps — a pre-native indexer after a rollback or a failed
- * deploy step, which keeps liquidity_usd fresh but never liquidity_native —
- * or a rebuild-skipping streak (no ETH/USD reference, refused rebuilds) ages
- * past it. In that second case readers serve each row's liquidity_usd, valued
- * at the rate of that row's last change, until the next rebuild re-stamps.
+ * A stamp further than this beyond the reader's clock is garbage (a hand edit,
+ * a wildly wrong host clock) and is not used. Deliberately loose: writer-host
+ * clock drift must never silently switch readers to the stored USD. There is
+ * no PAST bound — an old stamp only means no rebuild has written since, and
+ * then the last good rate is the best value there is (the degraded-pricing
+ * guard skips rebuilds for as long as the node is frozen, sometimes days).
  */
-export const LISTINGS_RATE_MAX_AGE_SEC = 30 * 60;
-/** Tolerated stamp-from-the-future (a clock step); beyond it the stamp is invalid. */
-export const LISTINGS_RATE_MAX_FUTURE_SEC = 5 * 60;
+export const LISTINGS_STAMP_MAX_FUTURE_SEC = 24 * 60 * 60;
 /**
  * A recorded rate outside these bounds is not used. Not plausibility (the
  * price service only elects 50..50,000) but arithmetic safety: within them
@@ -83,30 +81,43 @@ export const LISTINGS_RATE_MAX = 1e9;
 /**
  * The value's shape, anchored: a float8out-style unsigned rate, '@', 1-12
  * digits of unix seconds. Shared verbatim by the Postgres reader (POSIX ARE)
- * and {@link usableListingsRate} (JS RegExp) — the pattern means the same in both.
+ * and {@link usableListingsStamp} (JS RegExp) — the pattern means the same in both.
  */
 export const LISTINGS_RATE_VALUE_PATTERN = "^([0-9]+(\\.[0-9]+)?(e[+-]?[0-9]+)?)@([0-9]{1,12})$";
 const LISTINGS_RATE_VALUE_RE = new RegExp(LISTINGS_RATE_VALUE_PATTERN);
 
 /**
- * The recorded rate a reader may use at `nowSec`, or null (well-formed,
- * finite, within the bounds, freshly stamped). The JS twin of the CASE inside
- * {@link LISTING_LIQUIDITY_USD_PG}; SQLite registers it as nest_listings_rate.
+ * The recorded rate and its stamp, or null unless the value is well-formed,
+ * the rate finite and within the bounds, and the stamp not absurdly in the
+ * future of `nowSec`. The JS twin of `listings_rate` in
+ * {@link LISTING_RATE_CTE_PG}; SQLite registers it as nest_listings_rate /
+ * nest_listings_rate_at.
  */
-export function usableListingsRate(value: unknown, nowSec: number): number | null {
+export function usableListingsStamp(value: unknown, nowSec: number): { rate: number; at: number } | null {
   if (typeof value !== "string") return null;
   const m = LISTINGS_RATE_VALUE_RE.exec(value);
   if (!m) return null;
   const rate = Number(m[1]);
   const at = Number(m[4]);
   if (!Number.isFinite(rate) || rate < LISTINGS_RATE_MIN || rate > LISTINGS_RATE_MAX) return null;
-  if (at < nowSec - LISTINGS_RATE_MAX_AGE_SEC || at > nowSec + LISTINGS_RATE_MAX_FUTURE_SEC) return null;
-  return rate;
+  if (at > nowSec + LISTINGS_STAMP_MAX_FUTURE_SEC) return null;
+  return { rate, at };
 }
 
-/** Postgres: `<rate>@<now, unix seconds>` for a float8 rate expression (float8 → text is shortest-exact). */
-function pgListingsRateValue(rate: string): string {
-  return `${rate}::float8::text || '@' || floor(extract(epoch FROM now()))::bigint::text`;
+/**
+ * The stamp a replaceAll records: the `now` its rows carry (their newest
+ * updated_at), so every row it writes satisfies updated_at <= stamp. Null for
+ * an empty write — there is nothing to value.
+ */
+export function listingsStampOf(rows: readonly { updatedAt: number }[]): number | null {
+  let at: number | null = null;
+  for (const r of rows) if (at === null || r.updatedAt > at) at = r.updatedAt;
+  return at === null ? null : Math.floor(at);
+}
+
+/** Postgres: `<rate>@<at>` for a float8 rate and a bigint stamp (float8 → text is shortest-exact). */
+function pgListingsRateValue(rate: string, at: string): string {
+  return `${rate}::float8::text || '@' || ${at}::bigint::text`;
 }
 
 /**
@@ -316,15 +327,15 @@ del AS (
   RETURNING 1
 ),
 rate AS (
-  -- The ETH/USD rate the rows above were valued at, stamped with the database clock and committed by the
-  -- SAME statement, so a reader that converts liquidity_native at the recorded rate can never pair one
-  -- rebuild's rows with another's rate. Same gate as del (the statement rewrote the table) plus a rate to
-  -- record: a refused rebuild keeps the last-good rows AND the rate they were valued at. float8 -> text is
-  -- the shortest exact form (Ryu, extra_float_digits >= 1 — the same text every float column already
-  -- reaches the app as), so the reader's cast is this very double. Written on EVERY such rebuild, rate
-  -- moved or not: the stamp is the heartbeat readers trust native × rate by (one meta row per cycle).
+  -- The ETH/USD rate the rows above were valued at, committed by the SAME statement and stamped with $11 —
+  -- the very now this statement writes into updated_at — so a reader can never pair one rebuild's rows with
+  -- another's rate, and every row written here satisfies updated_at = stamp. Same gate as del (the
+  -- statement rewrote the table) plus a rate to record: a refused rebuild keeps the last-good rows AND the
+  -- rate they were valued at. float8 -> text is the shortest exact form (Ryu, extra_float_digits >= 1 — the
+  -- same text every float column already reaches the app as), so the reader's cast is this very double.
+  -- Written on EVERY such rebuild, rate moved or not (one meta row per cycle).
   INSERT INTO dex_meta (key, value)
-  SELECT '${LISTINGS_ETH_USD_KEY}', ${pgListingsRateValue("$7")}
+  SELECT '${LISTINGS_ETH_USD_KEY}', ${pgListingsRateValue("$7", "$11")}
   WHERE $7::float8 IS NOT NULL
     AND (EXISTS (SELECT 1 FROM fresh) OR NOT (SELECT has_candidates FROM market))
   ON CONFLICT (key) DO UPDATE SET
@@ -415,17 +426,17 @@ export const SQLITE_HAS_CANDIDATES = `SELECT EXISTS (SELECT 1 FROM pairs WHERE t
 /**
  * SQLite twin of the Postgres statement's `rate` CTE (and of replaceAll's rate
  * write on both dialects): the rate travels as JS text (String(n) is the
- * shortest exact form), stamped with SQLite's clock, and is read back through
- * nest_listings_rate, never CAST — SQLite's text→REAL conversion is not
- * guaranteed correctly rounded.
+ * shortest exact form) with the writer's own stamp (@at: the now its rows
+ * carry), and is read back through nest_listings_rate / nest_listings_rate_at,
+ * never CAST — SQLite's text→REAL conversion is not guaranteed correctly rounded.
  */
 export const SQLITE_LISTINGS_RATE_UPSERT = `INSERT INTO meta (key, value)
-  VALUES ('${LISTINGS_ETH_USD_KEY}', @rate || '@' || CAST(strftime('%s', 'now') AS INTEGER))
+  VALUES ('${LISTINGS_ETH_USD_KEY}', @rate || '@' || CAST(@at AS INTEGER))
   ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
 
-/** Postgres rate write for replaceAll ($1 = eth_usd float8); the `rate` CTE's value and stamp. */
+/** Postgres rate write for replaceAll: $1 = eth_usd float8, $2 = the stamp (the now its rows carry). */
 export const PG_LISTINGS_RATE_UPSERT = `INSERT INTO dex_meta (key, value)
-  VALUES ('${LISTINGS_ETH_USD_KEY}', ${pgListingsRateValue("$1")})
+  VALUES ('${LISTINGS_ETH_USD_KEY}', ${pgListingsRateValue("$1", "$2")})
   ON CONFLICT (key) DO UPDATE SET
     value = EXCLUDED.value`;
 
@@ -434,53 +445,83 @@ export const PG_LISTINGS_RATE_UPSERT = `INSERT INTO dex_meta (key, value)
 // ---------------------------------------------------------------------------
 
 /**
- * The `liquidityUsd` every listing reader returns: liquidity_native × the rate
- * the last rebuild recorded — one InitPlan PK read, inside the reader's own
- * statement, so it sees the same snapshot as the rows (a rebuild commits rows
- * and rate together). At the rate of the rebuild that last wrote a row it is
- * the very double stored in that row's liquidity_usd, and it equals what the
- * pre-2026-10-06 rebuild stored up to the summation-order ULP noted in the
- * header.
- *
- * Falls back to the STORED liquidity_usd when either side is missing: rows
- * with no native value (written before the column existed — the window until
- * the first rebuild after the deploy — or by a native-less replaceAll), or no
- * usable recorded rate: none yet, a hand-edited value, a rate outside the
- * arithmetic bounds, or a stamp older than {@link LISTINGS_RATE_MAX_AGE_SEC}.
- * The stamp rule is what makes mixed versions safe: a pre-native writer
- * refreshes liquidity_usd but never liquidity_native nor the stamp, so at most
- * 30 minutes after the last native rebuild every reader serves the
- * liquidity_usd that writer keeps fresh instead of natives frozen at the
- * switch. Fallback values are the USD of each row's last change (stale by the
- * ETH/USD move since, never NULL). A rebuild that writes native NULL also
- * writes liquidity_usd NULL, so the fallback never resurrects a dead number. A
- * missing rate at REBUILD time is still the service's degraded-pricing guard:
- * no rate, no rebuild (and no stamp).
- *
- * Every cast runs only on input the enclosing CASE already validated (the
- * shape regex, then pg_input_is_valid — Postgres 16+), so no recorded value can
- * make a listing read raise.
+ * The recorded rate and its stamp, read ONCE per reader statement (a
+ * materialized CTE behind the two InitPlans of {@link LISTING_LIQUIDITY_USD_PG}),
+ * and only when usable. Every cast runs on input the nested CASE already
+ * validated — the shape regex, then pg_input_is_valid (Postgres 16+), then the
+ * arithmetic bounds and the garbage-only future bound — so no recorded value
+ * can make a listing read raise. A missing or unusable value yields no row,
+ * and every reader then serves the stored liquidity_usd.
  */
-export const LISTING_LIQUIDITY_USD_PG = `COALESCE(liquidity_native * (
-         SELECT CASE WHEN value ~ '${LISTINGS_RATE_VALUE_PATTERN}' THEN
-                  CASE WHEN pg_input_is_valid(split_part(value, '@', 1), 'float8') THEN
-                    CASE WHEN split_part(value, '@', 1)::float8
-                                BETWEEN ${LISTINGS_RATE_MIN}::float8 AND ${LISTINGS_RATE_MAX}::float8
-                          AND split_part(value, '@', 2)::bigint
-                                BETWEEN floor(extract(epoch FROM now()))::bigint - ${LISTINGS_RATE_MAX_AGE_SEC}
-                                    AND floor(extract(epoch FROM now()))::bigint + ${LISTINGS_RATE_MAX_FUTURE_SEC}
-                         THEN split_part(value, '@', 1)::float8 END
-                  END
-                END
-         FROM dex_meta WHERE key = '${LISTINGS_ETH_USD_KEY}'), liquidity_usd)`;
+export const LISTING_RATE_CTE_PG = `WITH listings_rate AS MATERIALIZED (
+  SELECT split_part(value, '@', 1)::float8 AS rate, split_part(value, '@', 2)::bigint AS at
+  FROM dex_meta
+  WHERE key = '${LISTINGS_ETH_USD_KEY}'
+    AND CASE WHEN value ~ '${LISTINGS_RATE_VALUE_PATTERN}' THEN
+          CASE WHEN pg_input_is_valid(split_part(value, '@', 1), 'float8') THEN
+            split_part(value, '@', 1)::float8 BETWEEN ${LISTINGS_RATE_MIN}::float8 AND ${LISTINGS_RATE_MAX}::float8
+            AND split_part(value, '@', 2)::bigint
+                <= floor(extract(epoch FROM now()))::bigint + ${LISTINGS_STAMP_MAX_FUTURE_SEC}
+          END
+        END
+)`;
 
 /**
- * SQLite twin of {@link LISTING_LIQUIDITY_USD_PG}: nest_listings_rate is
- * {@link usableListingsRate}, handed SQLite's clock.
+ * The `liquidityUsd` every listing reader returns (behind
+ * {@link LISTING_RATE_CTE_PG}): liquidity_native × the recorded rate for a row
+ * no writer has touched since the rate was stamped — updated_at <= stamp; the
+ * stamping statement's own rows carry updated_at = stamp exactly — and the
+ * row's STORED liquidity_usd otherwise (no native value, no usable stamp, or a
+ * later write). At the rate of the rebuild that last wrote a row this is the
+ * very double stored in that row's liquidity_usd, and it equals what the
+ * pre-2026-10-06 rebuild stored up to the summation-order ULP in the header.
+ *
+ * Per row, on purpose:
+ *  - a pre-change writer (an indexer rolled back alone, or a deploy whose
+ *    nodebox step failed) compares USD, so it rewrites — and re-dates — every
+ *    row its rate tick or a reserve move touches, and those rows serve the
+ *    fresh liquidity_usd it wrote at once; rows it never touched still hold a
+ *    current native value and read native × the stamped rate. Nothing is ever
+ *    frozen at the switch, and when the native writer returns, its re-stamp
+ *    covers everything again;
+ *  - no age limit: while the degraded-pricing guard skips rebuilds (node
+ *    frozen or deep in catch-up, sometimes for days) nothing writes, every row
+ *    keeps reading native × the last good rate — one uniform rate, as before
+ *    the native column — instead of each row's own last-change rate.
+ * A rebuild that writes native NULL also writes liquidity_usd NULL, so the
+ * fallback never resurrects a dead number. Only the writer's clock is
+ * involved; should it step back by more than a cycle, rows the previous
+ * rebuild wrote read their stored USD (that rebuild's rate) until they are
+ * rewritten or the clock passes their updated_at again.
  */
-export const LISTING_LIQUIDITY_USD_SQLITE = `COALESCE(liquidity_native * (
-         SELECT nest_listings_rate(value, CAST(strftime('%s', 'now') AS INTEGER))
-         FROM meta WHERE key = '${LISTINGS_ETH_USD_KEY}'), liquidity_usd)`;
+export const LISTING_LIQUIDITY_USD_PG = `CASE WHEN liquidity_native IS NOT NULL
+              AND updated_at <= (SELECT at FROM listings_rate)
+             THEN liquidity_native * (SELECT rate FROM listings_rate)
+             ELSE liquidity_usd END`;
+
+/**
+ * SQLite twin of {@link LISTING_LIQUIDITY_USD_PG}, the identical rule:
+ * nest_listings_rate / nest_listings_rate_at are {@link usableListingsStamp}
+ * handed SQLite's clock (uncorrelated subqueries: evaluated once per statement).
+ */
+export const LISTING_LIQUIDITY_USD_SQLITE = `CASE WHEN liquidity_native IS NOT NULL
+              AND updated_at <= (SELECT nest_listings_rate_at(value, CAST(strftime('%s', 'now') AS INTEGER))
+                                 FROM meta WHERE key = '${LISTINGS_ETH_USD_KEY}')
+             THEN liquidity_native * (SELECT nest_listings_rate(value, CAST(strftime('%s', 'now') AS INTEGER))
+                                      FROM meta WHERE key = '${LISTINGS_ETH_USD_KEY}')
+             ELSE liquidity_usd END`;
+
+/**
+ * The liquidity sort, both dialects. Native first (the USD order under one
+ * rate once natives are filled), stored USD breaking ties and ordering the
+ * rows whose native is still NULL. NULLS LAST on both keys: Postgres's DESC
+ * default is NULLS FIRST, which would lift any native-less row (an old
+ * writer's inserts during a rollback, or every row before the first rebuild)
+ * into the screener's most visible slots; SQLite already sorts NULLs last
+ * under DESC, so this also aligns the two. Postgres reads it through
+ * idx_token_listings_liquidity_native (liquidity_native DESC NULLS LAST).
+ */
+export const LISTING_LIQUIDITY_ORDER = "liquidity_native DESC NULLS LAST, liquidity_usd DESC NULLS LAST";
 
 // ---------------------------------------------------------------------------
 // Parameter helpers

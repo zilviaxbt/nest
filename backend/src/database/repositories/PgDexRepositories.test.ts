@@ -12,7 +12,7 @@ import type {
 import { makeEnv } from "../../test/kit";
 import type { PgExecutor } from "../PgDatabase";
 import type { Swap } from "../../types";
-import { LISTING_LIQUIDITY_USD_PG } from "./listingRebuildSql";
+import { LISTING_LIQUIDITY_USD_PG, LISTING_RATE_CTE_PG } from "./listingRebuildSql";
 import {
   createPgDexRepositories,
   migrateDexMetaToPg,
@@ -699,18 +699,27 @@ describe("PgTokenListingRepository.replaceAll", () => {
     };
     const repos = createPgDexRepositories(pg as never, makeEnv().db);
 
-    await repos.tokenListings.replaceAll([listing()], 2500);
+    await repos.tokenListings.replaceAll(
+      [listing({ updatedAt: 60 }), listing({ address: "0xBBB", updatedAt: 75 })],
+      2500,
+    );
     // One transaction carries the rows AND the rate they were valued at, so a
     // reader (one statement, one snapshot) sees both or neither.
     expect(transactions).toBe(1);
     const rate = inTx.filter((s) => s.text.includes("INSERT INTO dex_meta"));
     expect(rate).toHaveLength(1);
     expect(rate[0].text).toContain("'listings:eth_usd'");
-    expect(rate[0].params).toEqual([2500]);
+    // Stamped with the now its rows carry (their newest updated_at), so every
+    // row written here reads native × this rate (updated_at <= stamp).
+    expect(rate[0].params).toEqual([2500, 75]);
     expect(inTx.some((s) => s.text.includes("INSERT INTO token_listings"))).toBe(true);
 
     inTx.length = 0;
     await repos.tokenListings.replaceAll([listing()]);
+    expect(inTx.some((s) => s.text.includes("dex_meta"))).toBe(false);
+    // Nothing to value in an empty write: no stamp either.
+    inTx.length = 0;
+    await repos.tokenListings.replaceAll([], 2500);
     expect(inTx.some((s) => s.text.includes("dex_meta"))).toBe(false);
   });
 
@@ -1040,22 +1049,29 @@ describe("PgTokenListingRepository readers: USD liquidity at read time (2026-10-
     for (const s of statements) {
       // One statement, one snapshot: a rebuild commits rows and stamped rate
       // together, so a reader can never pair one rebuild's rows with another's
-      // rate (the expression itself is pinned in listingRebuildSql.test.ts).
+      // rate. The stamp is read ONCE (the materialized CTE leads the
+      // statement); the expressions are pinned in listingRebuildSql.test.ts.
+      expect(s.text.trimStart().startsWith(LISTING_RATE_CTE_PG)).toBe(true);
       expect(s.text).toContain(`${LISTING_LIQUIDITY_USD_PG} AS "liquidityUsd"`);
       expect(s.text).toContain(`liquidity_native AS "liquidityNative"`);
+      expect(s.text).toContain(`updated_at AS "updatedAt"`);
       expect(s.text).not.toMatch(/(^|[^_])liquidity_usd AS "liquidityUsd"/);
     }
   });
 
-  it("the liquidity sort rides the native column, liquidity_usd breaking ties; the others are unchanged", async () => {
+  it("the liquidity sort rides the native column NULLS LAST, liquidity_usd breaking ties; the others are unchanged", async () => {
     const { statements, repos } = fakeRepos();
     await repos.tokenListings.list(250, "liquidity");
     await repos.tokenListings.list(250, "volume");
     await repos.tokenListings.list(250, "recent");
     // Native order is the USD order once natives are filled; while they are
     // still NULL (before the first rebuild after the deploy) liquidity_usd
-    // orders the window instead of an arbitrary pick.
-    expect(statements[0].text).toMatch(/ORDER BY liquidity_native DESC, liquidity_usd DESC LIMIT \$1$/);
+    // orders those rows instead of an arbitrary pick — and NULLS LAST keeps a
+    // native-less row (an old writer's insert) out of the top slots, which
+    // Postgres's DESC default (NULLS FIRST) would hand it.
+    expect(statements[0].text).toMatch(
+      /ORDER BY liquidity_native DESC NULLS LAST, liquidity_usd DESC NULLS LAST LIMIT \$1$/,
+    );
     expect(statements[1].text).toMatch(/ORDER BY volume_24h_native DESC LIMIT \$1$/);
     expect(statements[2].text).toMatch(/ORDER BY last_ts DESC LIMIT \$1$/);
     for (const s of statements) expect(s.params).toEqual([250]);
@@ -1069,7 +1085,11 @@ describe("PgTokenListingRepository readers: USD liquidity at read time (2026-10-
     const code = ddl.replace(/--[^\n]*/g, "");
     expect(code).toContain("ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;");
     expect(code).toContain(
-      "CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC);",
+      "CREATE INDEX IF NOT EXISTS idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC NULLS LAST);",
+    );
+    // …and the operator's by-hand pre-build builds the same definition.
+    expect(ddl).toMatch(
+      /CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_token_listings_liquidity_native\s+--\s+ON token_listings\(liquidity_native DESC NULLS LAST\);/,
     );
     // The retired liquidity_usd sort index: no CREATE (fresh installs never
     // get it) and no boot DROP — a boot DROP would make every later boot of
@@ -1089,7 +1109,7 @@ describe("PgTokenListingRepository readers: USD liquidity at read time (2026-10-
     await repos.tokenListings.replaceAll([]);
     const guard = statements.map((s) => s.text).join("\n");
     expect(guard).toMatch(/CREATE TABLE IF NOT EXISTS token_listings \([^;]*liquidity_native\s+DOUBLE PRECISION/);
-    expect(guard).toContain("idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC)");
+    expect(guard).toContain("idx_token_listings_liquidity_native ON token_listings(liquidity_native DESC NULLS LAST)");
     expect(guard).not.toMatch(/\bidx_token_listings_liquidity\b/);
 
     // The SQLite mirror: same column and index; a fresh store never gets the

@@ -582,11 +582,11 @@ export interface TokenListingRow {
   priceChange24h: number | null;
   /**
    * USD liquidity. As READ: liquidityNative × the ETH/USD rate the last
-   * rebuild recorded with these rows (the stored column for a row with no
-   * native value, or while no usable rate stamped in the last 30 minutes is
-   * recorded). As WRITTEN: the stored column — the rebuild stores
-   * liquidityNative × its own rate there, for readers that predate the native
-   * column and as that fallback.
+   * rebuild recorded, for a row no writer has touched since that rate was
+   * stamped (the stored column for a row with no native value, a row written
+   * after the stamp, or while no usable rate is recorded). As WRITTEN: the
+   * stored column — the rebuild stores liquidityNative × its own rate there,
+   * for readers that predate the native column and as that fallback.
    */
   liquidityUsd: number | null;
   /**
@@ -643,8 +643,10 @@ export interface ITokenListingRepository {
   /**
    * In-place refresh (upsert + key-set sweep) in one transaction. `ethUsd` is
    * the rate the rows' liquidity was valued at, recorded in that same
-   * transaction (readers convert liquidityNative at it); omit it only for rows
-   * that carry no native value (test seeds), which read back their stored USD.
+   * transaction and stamped with the newest updatedAt the rows carry (readers
+   * convert liquidityNative at it for rows not written since); omit it only
+   * for rows that carry no native value (test seeds), which read back their
+   * stored USD.
    */
   replaceAll(rows: TokenListingRow[], ethUsd?: number | null): Promise<void>;
   /**
