@@ -168,7 +168,7 @@ function apply(row) {
     a = {
       boughtQty: 0, boughtUsd: 0, soldQty: 0, soldUsd: 0,
       positionQty: 0, realizedPnl: 0, tradeCount: 0, pricedTradeCount: 0,
-      lastBlock: 0, firstTs: 0, lastTs: 0,
+      lastBlock: 0, stale: false, firstTs: 0, lastTs: 0,
     };
     acc.set(key, a);
   }
@@ -179,14 +179,19 @@ function apply(row) {
   a.firstTs = a.firstTs === 0 ? ts : Math.min(a.firstTs, ts);
   a.lastTs = Math.max(a.lastTs, ts);
   // This walk IS chain order, so the watermark simply advances. Seeded rows
-  // are never stale: the archive was replayed in true order.
+  // can still be stale when an unpriced sell makes inventory unknowable.
   a.lastBlock = Math.max(a.lastBlock, Number(row.block));
 
   const usd = Number(row.amount_usd);
   const price = Number(row.price_usd);
-  if (!(usd > 0) || !(price > 0)) return;
-  const qty = usd / price;
-  if (!(qty > 0)) return;
+  const qty = usd > 0 && price > 0 ? usd / price : 0;
+  if (!(qty > 0) || !Number.isFinite(qty) || !Number.isFinite(usd)) {
+    if (row.side === "sell") {
+      a.positionQty = 0;
+      a.stale = true;
+    }
+    return;
+  }
   a.pricedTradeCount += 1;
 
   if (row.side === "buy") {
@@ -245,7 +250,7 @@ async function writeKeys(table, keys) {
       values.push(
         key.slice(0, cut), key.slice(cut + 1),
         a.boughtQty, a.boughtUsd, a.soldQty, a.soldUsd, a.positionQty,
-        a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.lastBlock, false,
+        a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.lastBlock, a.stale,
         a.firstTs, a.lastTs,
       );
       const b = j * COLS;

@@ -140,7 +140,7 @@ describe("ClampPnlRollupService — the wallet-service ruling, made global", () 
     expect(row(split.rows)).toEqual(row(one.rows));
   });
 
-  it("counts unpriceable trades but moves no PnL state (the wallet-service skip)", async () => {
+  it("counts unpriceable trades without inventing realized PnL", async () => {
     const { repo, rows } = fakeRepo();
     const svc = new ClampPnlRollupService();
     await svc.applyMany(
@@ -154,6 +154,33 @@ describe("ClampPnlRollupService — the wallet-service ruling, made global", () 
     expect(r.positionQty).toBe(0);
     // ...and the board must be able to say so: neither trade scored.
     expect(r.pricedTradeCount).toBe(0);
+  });
+
+  it("retires inventory after an unpriced sell across batches", async () => {
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany([swap({ side: "buy", qty: 10, usd: 100, block: 1 })], repo);
+    await svc.applyMany([swap({ side: "sell", qty: 10, usd: null, block: 2 })], repo);
+    expect(row(rows)).toMatchObject({ positionQty: 0, realizedPnl: 0, stale: true, pricedTradeCount: 1 });
+    await svc.applyMany([swap({ side: "sell", qty: 10, usd: 1000, block: 3 })], repo);
+    expect(row(rows).realizedPnl).toBe(0);
+    // A newly observed buy restores covered inventory; the lifetime-average
+    // cost convention remains unchanged.
+    await svc.applyMany([swap({ side: "buy", qty: 10, usd: 100, block: 4 }),
+      swap({ side: "sell", qty: 10, usd: 200, block: 5 })], repo);
+    expect(row(rows).realizedPnl).toBe(100);
+    expect(row(rows).stale).toBe(true);
+  });
+
+  it("preserves realized history but refuses overflowing valuation quantities", async () => {
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany([swap({ side: "buy", qty: 10, usd: 100, block: 1 }),
+      swap({ side: "sell", qty: 5, usd: 100, block: 2 })], repo);
+    const overflow = swap({ side: "sell", qty: 5, usd: 100, block: 3 });
+    overflow.swap = { ...overflow.swap, priceUsd: Number.MIN_VALUE };
+    await svc.applyMany([overflow], repo);
+    expect(row(rows)).toMatchObject({ realizedPnl: 50, positionQty: 0, stale: true, pricedTradeCount: 2 });
   });
 
   it("reports coverage: pricedTradeCount counts only trades that scored", async () => {
