@@ -2,7 +2,7 @@ import type { ITraderPnlRepository } from "../interfaces";
 import type { Swap } from "../types";
 
 /**
- * The verified-PnL rollup: applies each swap to the per-(trader, pair)
+ * The verified-PnL rollup: applies each swap to the per-(trader, token)
  * clamp accumulator (owner oversell ruling 2026-08-23) — the persistent,
  * global mirror of the wallet-service rule:
  *
@@ -29,17 +29,14 @@ import type { Swap } from "../types";
  * base leaving the pool. Quantity is DERIVED as usd / priceUsd (human token
  * units) — the same derivation the archive seed script must use, so live and
  * seeded state share units; raw amounts are used only for direction. Trades
- * with unusable USD or price are counted (tradeCount) but move no PnL state
- * — mirroring the wallet service's `if (!(qty > 0) || !(usd > 0))` skip.
- *
- * Those skips are NOT rare: swap_archive carries a usable price on roughly
- * 80% of board-relevant trades and far less on dust, because a swap the
- * indexer could not value has no price to derive a quantity from. A skipped
- * buy leaves basis unseen (a later sell then realizes nothing against it) and
- * a skipped sell realizes nothing — both understate realized PnL, and neither
- * can invent it. `pricedTradeCount` records how many actually scored, so the
- * board publishes its own coverage instead of implying it replayed every
- * trade.
+ * with unusable USD or price are counted (tradeCount) but do not realize PnL.
+ * Unpriced buys add no basis. Unpriced sells retire tracked inventory and mark
+ * the row stale because their quantity cannot be reconstructed; a later priced
+ * sell must not reuse inventory that may already have left the wallet.
+ * `pricedTradeCount` records how many trades scored, so the board publishes
+ * its coverage instead of implying it replayed every trade. Previously realized
+ * history is retained, and new priced buys can rebuild covered inventory.
+
  */
 export class ClampPnlRollupService {
   public async applyMany(
