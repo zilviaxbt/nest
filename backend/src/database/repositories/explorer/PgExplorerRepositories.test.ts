@@ -1138,29 +1138,75 @@ describe("PgTransactionRepository.setReceiptData: one UPDATE per block (Plan A P
     hash, blockNumber, status: 1, gasUsed: "21000", effectiveGasPrice: "10", fee: "210000",
   });
 
+  const RECEIPT_LOCK_SQL =
+    "SELECT 1 FROM transactions WHERE block_number = ANY($1::bigint[]) AND hash = ANY($2::text[]) " +
+    'ORDER BY tableoid::regclass::text COLLATE "C", hash COLLATE "C" FOR NO KEY UPDATE';
+
   it("updates through the parent keyed on the block and the hash, so a partitioned table is pruned to one partition", async () => {
     const { statements, repos } = fakeRepos();
     await repos.transactions.setReceiptData([receipt("0xA1", 100), receipt("0xb1", 99), receipt("0xa2", 100)]);
 
-    expect(statements).toHaveLength(2);
-    expect(flatSql(statements[0].text)).toBe(
+    expect(statements).toHaveLength(3); // the row locks, then one UPDATE per block
+    const ups = updates(statements);
+    expect(flatSql(ups[0].text)).toBe(
       "UPDATE transactions AS t SET status = v.status, gas_used = v.gas_used, effective_gas_price = v.egp, fee = v.fee " +
         "FROM (VALUES ($2::text, $3::int, $4::text, $5::text, $6::text), ($7::text, $8::int, $9::text, $10::text, $11::text)) " +
         "AS v(hash, status, gas_used, egp, fee) WHERE t.block_number = $1 AND t.hash = v.hash",
     );
-    expect(statements.map((s) => s.params)).toEqual([
+    expect(ups.map((s) => s.params)).toEqual([
       [100, "0xa1", 1, "21000", "10", "210000", "0xa2", 1, "21000", "10", "210000"],
       [99, "0xb1", 1, "21000", "10", "210000"],
     ]);
   });
 
+  it("first locks every row of the call in step 2's order, partition by name then hash, on either table shape (deadlock guard)", async () => {
+    // Left to its plan, a per-block UPDATE drives from the block index and
+    // locks the block's rows in tx_index DESC order, while a re-ingest's step 2
+    // locks them in hash order, so the two deadlocked (40P01) on one shared
+    // block. One statement now takes the UPDATEs' row lock on every row they
+    // touch (their blocks x their hashes), sorted before it locks; the
+    // UPDATEs then wait on nothing. It reads no catalog, so it is the same on
+    // the plain table and through a partitioned parent.
+    for (const fixture of [PLAIN, PARTITIONED]) {
+      const { statements, repos } = catalogRepos(() => fixture);
+      await repos.transactions.setReceiptData([receipt("0xb1", 100), receipt("0xA1", 99), receipt("0xa2", 100)]);
+
+      expect(statements).toHaveLength(3);
+      expect(flatSql(statements[0].text)).toBe(RECEIPT_LOCK_SQL);
+      expect(updates(statements).map((u) => updateTarget(u.text))).toEqual(["transactions", "transactions"]);
+      expect(statements[0].params).toEqual([
+        [100, 99],
+        ["0xb1", "0xa1", "0xa2"],
+      ]);
+    }
+
+    // That is step 2's order on both shapes: one UPDATE per relation in name
+    // order, each in hash order, both by plain string compare, which on these
+    // ASCII names and hashes is the byte order COLLATE "C" sorts in.
+    const bytes = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+    const reingested = [
+      storedTx({ hash: "0xb1", blockNumber: 85_000_001 }),
+      storedTx({ hash: "0xa2", blockNumber: 84_000_001 }),
+      storedTx({ hash: "0x9f", blockNumber: 85_000_002 }),
+      storedTx({ hash: "0xa1", blockNumber: 83_999_999 }),
+    ];
+    for (const fixture of [PLAIN, PARTITIONED]) {
+      const { statements, repos } = catalogRepos(() => fixture);
+      await repos.transactions.upsertMany(reingested);
+      const lockOrder = updates(statements).flatMap((u) =>
+        u.params.filter((_, i) => i % 16 === 0).map((hash) => [updateTarget(u.text) ?? "", String(hash)]),
+      );
+      expect(lockOrder).toHaveLength(4);
+      expect(lockOrder).toEqual([...lockOrder].sort(([ra, ha], [rb, hb]) => bytes(ra, rb) || bytes(ha, hb)));
+    }
+  });
+
   it("chunks a large block under the parameter limit, every chunk keyed on the same block", async () => {
     const { statements, repos } = fakeRepos();
     await repos.transactions.setReceiptData(Array.from({ length: 12_000 }, (_, i) => receipt(`0x${i}`, 7)));
-    expect(statements.map((s) => [s.params[0], s.params.length])).toEqual([
-      [7, 1 + 11_999 * 5],
-      [7, 1 + 1 * 5],
-    ]);
+    // The lock statement passes two arrays, so it is never chunked.
+    expect(statements.map((s) => s.params.length)).toEqual([2, 1 + 11_999 * 5, 1 + 1 * 5]);
+    expect(updates(statements).map((s) => s.params[0])).toEqual([7, 7]);
   });
 
   it("refuses a receipt row without a block number rather than updating nothing", async () => {

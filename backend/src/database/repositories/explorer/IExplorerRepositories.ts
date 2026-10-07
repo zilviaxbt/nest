@@ -155,6 +155,9 @@ export interface ITransactionRepository {
    * Backfill receipt fields. Postgres updates per block, matching each row on
    * `rows[i].blockNumber` as well as its hash, so a partitioned table is
    * touched one partition at a time; the SQLite twin matches on hash alone.
+   * Postgres first locks all of the rows in the order upsertMany locks
+   * re-ingested rows in (partition by name, then hash; hash order on a plain
+   * table), so the two writers queue on shared rows instead of deadlocking.
    */
   setReceiptData(rows: TxReceiptData[]): Promise<void>;
   /**

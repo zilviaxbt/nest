@@ -636,7 +636,8 @@ function foldTxCopies(earlier: StoredTransaction, later: StoredTransaction): Sto
  * child that is not a plain table; a row no attached partition covers (one
  * marked detach-pending since step 1, say) fails the window, which retries.
  * Each group is folded per hash and sorted by hash (the deadlock guard every
- * multi-row writer here shares).
+ * multi-row writer here shares). setReceiptData locks these rows in the same
+ * order, relation by name and then hash, so keep the two in step.
  */
 async function txUpdateTargets(
   exec: PgExecutor,
@@ -880,6 +881,29 @@ class PgTransactionRepository {
       else byBlock.set(r.blockNumber, [r]);
     }
     await this.batch(async (exec) => {
+      // Deadlock guard. Before any UPDATE, lock every row of the call with the
+      // row lock the UPDATEs take anyway, in the order the upsert's step 2
+      // locks re-ingested rows in: relation by name, then hash, each by plain
+      // string compare (txUpdateTargets); on today's table, hash order. A
+      // re-ingest and a receipt pass that share rows then queue instead of
+      // deadlocking, and the UPDATEs find their rows already locked, so the
+      // order their plan visits rows in stops mattering. Left to the plan, a
+      // per-block UPDATE drives from the block index and, on today's table,
+      // locks a block in tx_index DESC order, which deadlocked (40P01)
+      // against step 2 on a single shared block. Postgres sorts before it
+      // locks (LockRows sits above the Sort). tableoid::regclass names the
+      // partition a row is in (the table itself while plain); it may print
+      // without the schema step 2's names carry, which leaves the order of
+      // one schema's partitions unchanged. COLLATE "C" compares bytes, as
+      // plain string compare does on these ASCII names and hashes, whatever
+      // the database collation.
+      await exec.query(
+        `SELECT 1 FROM transactions
+          WHERE block_number = ANY($1::bigint[]) AND hash = ANY($2::text[])
+          ORDER BY tableoid::regclass::text COLLATE "C", hash COLLATE "C"
+            FOR NO KEY UPDATE`,
+        [[...byBlock.keys()], rows.map((r) => r.hash.toLowerCase())],
+      );
       const perRow = 5;
       const chunkSize = Math.max(1, Math.floor((PG_PARAM_LIMIT - 1) / perRow));
       for (const [blockNumber, group] of byBlock) {
