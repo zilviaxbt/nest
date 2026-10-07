@@ -1505,7 +1505,7 @@ export class CoreIndexer implements ILifecycle {
     const balanceDeltas = await this.balanceDeltasFor(repos, blocks, novel);
 
     await repos.transactions.upsertMany(allTxs);
-    await repos.logs.upsertMany(allLogs);
+    await repos.logs.insertMany(allLogs);
     await repos.tokenTransfers.insertMany(allTransfers);
     if (balanceDeltas.length > 0) await repos.tokenTransfers.applyBalanceDeltas(balanceDeltas);
     await repos.nft.upsertTransfers(allNft);
@@ -1518,7 +1518,7 @@ export class CoreIndexer implements ILifecycle {
         balances: res1155.negativeBalances,
       });
     }
-    await repos.nativeTransfers.upsertMany(allNative);
+    await repos.nativeTransfers.insertMany(allNative);
     await repos.contractCreations.upsertMany(allCc);
     await repos.addresses.touchMany(
       [...touches.entries()].map(([address, v]) => ({

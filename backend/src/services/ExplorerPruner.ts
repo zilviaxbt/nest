@@ -66,6 +66,14 @@ const RESUME_LAG_BLOCKS = 150;
  * blocks behind `explorerLastBlock`, resume <=150) plus the runtime operator
  * kill-switch above. A pass cut short by either gate reports `complete: false`,
  * so the balance-coverage watermark never advances on a partial drain.
+ *
+ * Both table shapes (Explorer Plan A): on Postgres every chunk reads its
+ * table's relkind first and deletes with `DELETE FROM ONLY` from a plain
+ * table only. Once a table is range-partitioned, its retention is the
+ * retirement of whole partitions, so its chunks delete nothing and return 0
+ * and the drain counts it as drained, coverage watermark included. ONLY keeps
+ * a chunk that races the swap off every partition (a ctid is unique only
+ * within one relation).
  */
 export class ExplorerPruner implements ILifecycle {
   private readonly logger: ILogger;

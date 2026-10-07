@@ -132,7 +132,7 @@ describe("NftSaleNormalizer", () => {
   it("turns a venue fill event into one canonical sale row (and claims its tx)", async () => {
     const env = makeEnv();
     await seedWatermarks(env, 100, 200);
-    await env.explorer.logs.upsertMany([
+    await env.explorer.logs.insertMany([
       log({ data: seaportListingData(BUYER, SELLER, 2n * ETH) }),
     ]);
     // The same tx ALSO carries the NFT transfer and native value — the venue
@@ -168,7 +168,7 @@ describe("NftSaleNormalizer", () => {
     const env = makeEnv();
     await seedWatermarks(env, 100, 200);
     // matchOrders shape: recipient (buyer) emitted as 0x0.
-    await env.explorer.logs.upsertMany([
+    await env.explorer.logs.insertMany([
       log({ data: seaportListingData(ZERO, SELLER, ETH) }),
     ]);
     await env.explorer.nft.upsertTransfers([transfer({})]);
@@ -311,7 +311,7 @@ describe("NftSaleNormalizer", () => {
   it("replays are exact no-ops (PK-gated inserts)", async () => {
     const env = makeEnv();
     await seedWatermarks(env, 100, 200);
-    await env.explorer.logs.upsertMany([log({ data: seaportListingData(BUYER, SELLER, ETH) })]);
+    await env.explorer.logs.insertMany([log({ data: seaportListingData(BUYER, SELLER, ETH) })]);
     const norm = makeNormalizer(env);
     await norm.runOnce();
     expect(await env.explorer.nftMarket.saleCount()).toBe(1);

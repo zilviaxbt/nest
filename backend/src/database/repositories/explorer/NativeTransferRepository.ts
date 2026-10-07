@@ -28,7 +28,6 @@ function toNt(r: NtRow): StoredNativeTransfer {
 export class NativeTransferRepository {
   private readonly insertStmt: Statement;
   private readonly byTxStmt: Statement;
-  private readonly byAddressStmt: Statement;
   private readonly byBlockRangeStmt: Statement;
   private readonly countStmt: Statement;
   private readonly pruneChunkStmt: Statement;
@@ -42,11 +41,6 @@ export class NativeTransferRepository {
         (@txHash, @blockNumber, @ts, @from, @to, @value, @isInternal)
     `);
     this.byTxStmt = db.prepare(`SELECT * FROM native_transfers WHERE tx_hash = ?`);
-    this.byAddressStmt = db.prepare(`
-      SELECT * FROM native_transfers
-      WHERE (from_addr = @a OR to_addr = @a) AND block_number < @before
-      ORDER BY block_number DESC LIMIT @limit
-    `);
     // The alerts evaluator's stream tail: one bounded window per tick, oldest
     // first so event order is chain order.
     this.byBlockRangeStmt = db.prepare(`
@@ -77,12 +71,6 @@ export class NativeTransferRepository {
   public byTx(hash: string): StoredNativeTransfer | undefined {
     const row = this.byTxStmt.get(hash.toLowerCase()) as NtRow | undefined;
     return row ? toNt(row) : undefined;
-  }
-
-  public byAddress(address: string, limit: number, beforeBlock = Number.MAX_SAFE_INTEGER): StoredNativeTransfer[] {
-    return (
-      this.byAddressStmt.all({ a: address.toLowerCase(), before: beforeBlock, limit }) as NtRow[]
-    ).map(toNt);
   }
 
   /** Transfers in the inclusive [fromBlock, toBlock] window, chain order. */

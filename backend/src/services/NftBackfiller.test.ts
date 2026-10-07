@@ -60,7 +60,7 @@ async function setup() {
   await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 20);
   // History (already-stored logs): mint at 10, transfer A→B at 15, plus rows
   // the derivation must ignore (ERC-20 3-topic, foreign event, tokenId 2 mint).
-  await env.explorer.logs.upsertMany([
+  await env.explorer.logs.insertMany([
     nftLog({ txHash: "0xmint", blockNumber: 10, ts: 100 }),
     nftLog({
       txHash: "0xmove",
@@ -132,7 +132,7 @@ describe("NftBackfiller", () => {
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 20);
     const abi = AbiCoder.defaultAbiCoder();
     const OPERATOR = topic(WALLET_A);
-    await env.explorer.logs.upsertMany([
+    await env.explorer.logs.insertMany([
       // Mint 10× token 1 and 2× token 2 to A at block 10 (TransferSingle ×2).
       nftLog({
         txHash: "0x1155mint",
@@ -213,7 +213,7 @@ describe("NftBackfiller", () => {
     // Kill switch.
     const env2 = makeEnv();
     await env2.explorer.blocks.upsertMany([seedBlock(10)]);
-    await env2.explorer.logs.upsertMany([nftLog({})]);
+    await env2.explorer.logs.insertMany([nftLog({})]);
     const off = new NftBackfiller(
       env2.explorer,
       fakeClient({ head: 25 }),

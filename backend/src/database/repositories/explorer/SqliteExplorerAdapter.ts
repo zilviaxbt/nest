@@ -155,7 +155,9 @@ export function createSqliteExplorerAdapter(
       pruneOlderThanChunk: async (ts, limit) => sync.transactions.pruneOlderThanChunk(ts, limit),
     },
     logs: {
-      upsertMany: async (rows) => {
+      // The sync stores' upsertMany is INSERT OR IGNORE on the primary key:
+      // the insert-if-absent contract insertMany names.
+      insertMany: async (rows) => {
         sync.logs.upsertMany(rows);
       },
       byTx: async (h) => sync.logs.byTx(h),
@@ -276,12 +278,11 @@ export function createSqliteExplorerAdapter(
       saleCount: async () => sync.nftMarket.saleCount(),
     },
     nativeTransfers: {
-      upsertMany: async (rows) => {
+      insertMany: async (rows) => {
         sync.nativeTransfers.upsertMany(rows);
       },
       count: async () => sync.nativeTransfers.count(),
       byTx: async (h) => sync.nativeTransfers.byTx(h),
-      byAddress: async (a, limit, before) => sync.nativeTransfers.byAddress(a, limit, before),
       byBlockRange: async (from, to) => sync.nativeTransfers.byBlockRange(from, to),
       pruneOlderThanChunk: async (ts, limit) => sync.nativeTransfers.pruneOlderThanChunk(ts, limit),
     },

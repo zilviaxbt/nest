@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import type { TxReceiptData } from "../../database/repositories/explorer";
 import type { RpcReceipt, StoredTransaction } from "../../types";
 import { makeEnv } from "../../test/kit";
 import { ReceiptEnricher } from "./ReceiptEnricher";
@@ -123,5 +124,70 @@ describe("ReceiptEnricher", () => {
     expect(n).toBe(1);
     expect((await txns.get("0xc1"))!.fee).toBe((12345n * 3n).toString());
     expect(await txns.countMissingReceipts()).toBe(0);
+  });
+});
+
+describe("ReceiptEnricher receipt rows carry their block (Plan A PR-1)", () => {
+  const baseClient = {
+    getBlockNumber: async () => 0,
+    getLogs: async () => [],
+    getBlockTimestamp: async () => 0,
+    call: async () => "0x",
+    getBalance: async () => 0n,
+    getNetwork: async () => ({ chainId: 4663, name: "robinhood" }),
+  };
+  const config = {
+    intervalMs: 1, idleIntervalMs: 1, batchBlocks: 4, concurrency: 2,
+    activateLagBlocks: 0, deactivateLagBlocks: 0, defaultEnabled: true,
+  };
+
+  /** Capture what runOnce hands setReceiptData, still applying it. */
+  function capture(env: ReturnType<typeof makeEnv>) {
+    const batches: TxReceiptData[][] = [];
+    const apply = env.explorer.transactions.setReceiptData.bind(env.explorer.transactions);
+    env.explorer.transactions.setReceiptData = async (rows) => {
+      batches.push(rows);
+      return apply(rows);
+    };
+    return batches;
+  }
+
+  it("tags each row with the block whose receipts it came from, the key Postgres updates through", async () => {
+    const env = makeEnv();
+    await env.explorer.transactions.upsertMany([tx("0xa1", 100, 0), tx("0xa2", 100, 1), tx("0xb1", 99, 0)]);
+    const batches = capture(env);
+    const byBlock: Record<number, RpcReceipt[]> = {
+      100: [receipt("0xA1", 1, 21000n, 10n), receipt("0xa2", 0, 50000n, 12n)],
+      99: [receipt("0xb1", 1, 30000n, 7n)],
+    };
+    const enricher = new ReceiptEnricher(
+      { ...baseClient, getBlockReceipts: async (n: number) => byBlock[n] ?? null },
+      env.explorer,
+      config,
+      env.logger,
+    );
+
+    expect(await enricher.runOnce()).toBe(3);
+    expect(batches).toHaveLength(1);
+    expect(batches[0].map((r) => [r.hash, r.blockNumber])).toEqual([
+      ["0xa1", 100],
+      ["0xa2", 100],
+      ["0xb1", 99],
+    ]);
+  });
+
+  it("uses the stored block on the per-transaction fallback too", async () => {
+    const env = makeEnv();
+    await env.explorer.transactions.upsertMany([tx("0xc1", 200, 0)]);
+    const batches = capture(env);
+    const enricher = new ReceiptEnricher(
+      { ...baseClient, getTransactionReceipt: async (h: string) => (h === "0xc1" ? receipt("0xc1", 1, 5n, 2n) : null) },
+      env.explorer,
+      config,
+      env.logger,
+    );
+
+    expect(await enricher.runOnce()).toBe(1);
+    expect(batches[0].map((r) => [r.hash, r.blockNumber])).toEqual([["0xc1", 200]]);
   });
 });

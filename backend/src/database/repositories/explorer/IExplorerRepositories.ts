@@ -129,6 +129,13 @@ export interface IBlockRepository {
 
 export interface ITransactionRepository {
   upsert(tx: StoredTransaction): Promise<void>;
+  /**
+   * Store transactions by hash. A hash already stored has its re-ingested
+   * fields overwritten and its receipt fields (status, gas used, effective gas
+   * price, fee) kept when the new value is null; the rest of the row stays.
+   * Postgres does it as insert-if-absent then a conditional update of only the
+   * conflicted rows that would change, valid on a plain or a partitioned table.
+   */
   upsertMany(txs: StoredTransaction[]): Promise<void>;
   get(hash: string): Promise<StoredTransaction | undefined>;
   latest(limit: number, beforeBlock?: number): Promise<StoredTransaction[]>;
@@ -141,19 +148,36 @@ export interface ITransactionRepository {
   ): Promise<StoredTransaction[]>;
   count(): Promise<number>;
   countForAddress(address: string): Promise<number>;
+  /** Pending-receipt backlog; an estimate on Postgres, never an exact count of a partitioned table. */
   countMissingReceipts(): Promise<number>;
   blocksMissingReceipts(limit: number): Promise<number[]>;
+  /**
+   * Backfill receipt fields. Postgres updates per block, matching each row on
+   * `rows[i].blockNumber` as well as its hash, so a partitioned table is
+   * touched one partition at a time; the SQLite twin matches on hash alone.
+   */
   setReceiptData(rows: TxReceiptData[]): Promise<void>;
   /**
    * Delete up to `limit` transactions older than `cutoffTs` in one bounded
    * transaction (same backlog-draining contract as swaps.pruneOlderThanChunk;
    * the ExplorerPruner's chunked-drain unit, served by idx_tx_ts).
+   *
+   * On Postgres every table's chunk (this one and its three siblings) reads
+   * the table's relkind first and deletes from a plain table only, through
+   * `DELETE FROM ONLY`. A table partitioned by Explorer Plan A is retired a
+   * whole partition at a time instead, so its chunk deletes nothing and
+   * returns 0, which ExplorerPruner's drain reads as drained.
    */
   pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
 
 export interface ILogRepository {
-  upsertMany(logs: StoredLog[]): Promise<void>;
+  /**
+   * Insert logs, skipping a row whose key is already stored: (tx_hash,
+   * log_index) on the plain table; on Postgres once Explorer Plan A has
+   * partitioned it, the key of the partition the row lands in.
+   */
+  insertMany(logs: StoredLog[]): Promise<void>;
   byTx(hash: string): Promise<StoredLog[]>;
   // NOTE: there is deliberately no byAddress here. It existed with zero
   // callers, and its index (idx_logs_address_block, 12 GB) cost write
@@ -165,6 +189,7 @@ export interface ILogRepository {
    * Delete up to `limit` logs older than `cutoffTs` in one bounded transaction
    * (the ExplorerPruner's chunked-drain unit, served by idx_logs_ts — a
    * single-BIGINT index cheap enough to justify on this hottest insert path).
+   * On Postgres, a partitioned table deletes nothing (see ITransactionRepository).
    */
   pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
@@ -178,9 +203,11 @@ export interface FirstInboundTransfer {
 export interface ITokenTransferRepository {
   /**
    * Insert transfer rows; a row whose (tx_hash, log_index) is already stored
-   * is skipped. Never touches token_balances: which transfers feed balances
-   * is CoreIndexer's decision (block novelty at or above the delta floor),
-   * applied through {@link applyBalanceDeltas} in the same transaction.
+   * is skipped (on Postgres once Explorer Plan A has partitioned the table,
+   * the key of the partition the row lands in). Never touches
+   * token_balances: which transfers feed balances is CoreIndexer's decision
+   * (block novelty at or above the delta floor), applied through
+   * {@link applyBalanceDeltas} in the same transaction.
    */
   insertMany(transfers: StoredTokenTransfer[]): Promise<void>;
   /**
@@ -243,6 +270,7 @@ export interface ITokenTransferRepository {
    * transaction (the ExplorerPruner's chunked-drain unit, served by idx_tt_ts).
    * Deliberately leaves token_balances alone: balances are maintained
    * incrementally at insert time, so dropping transfer HISTORY never moves them.
+   * On Postgres, a partitioned table deletes nothing (see ITransactionRepository).
    */
   pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
@@ -624,10 +652,17 @@ export interface INftMarketRepository {
 }
 
 export interface INativeTransferRepository {
-  upsertMany(rows: StoredNativeTransfer[]): Promise<void>;
+  /**
+   * Insert transfers, skipping a row whose key is already stored: tx_hash on
+   * the plain table; on Postgres once Explorer Plan A has partitioned it, the
+   * key of the partition the row lands in.
+   */
+  insertMany(rows: StoredNativeTransfer[]): Promise<void>;
   count(): Promise<number>;
   byTx(hash: string): Promise<StoredNativeTransfer | undefined>;
-  byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredNativeTransfer[]>;
+  // No byAddress: it had no caller (the address pages read transactions and
+  // token_transfers), and its idx_nt_from_block / idx_nt_to_block are dead
+  // weight on every insert (docs/runbooks/dead-indexes-2026-09-30.md).
   /**
    * All transfers with block_number in the inclusive [fromBlock, toBlock]
    * window, ordered block ASC (the alerts evaluator's stream tail — bounded by
@@ -637,6 +672,7 @@ export interface INativeTransferRepository {
   /**
    * Delete up to `limit` transfers older than `cutoffTs` in one bounded
    * transaction (the ExplorerPruner's chunked-drain unit, served by idx_nt_ts).
+   * On Postgres, a partitioned table deletes nothing (see ITransactionRepository).
    */
   pruneOlderThanChunk(cutoffTs: number, limit: number): Promise<number>;
 }
