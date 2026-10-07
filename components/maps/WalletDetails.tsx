@@ -66,7 +66,7 @@ export function WalletDetailsPanel({ tab }: { tab: InspectorTab }) {
                 <p className="num text-xs font-medium text-foreground">
                   {formatBalanceDisplay(t.balance, t.balanceUsd)}
                 </p>
-                {t.balanceUsd == null && parseFloat(t.balance) > 0 && (
+                {t.balanceUsd != null && parseFloat(t.balance) > 0 && (
                   <p className="num text-[10px] text-muted-foreground">
                     {formatNumber(parseFloat(t.balance))} {t.symbol}
                   </p>

@@ -62,12 +62,8 @@ export const CATEGORY_FROM_LABEL: Partial<Record<LabelType, NodeCategory>> = {
   multisig: "wallet",
 };
 
+/** Indexed relationships currently cover all time; do not offer invented windows. */
 export const TIME_RANGE_OPTIONS: { value: TimeRange; label: string }[] = [
-  { value: "24h", label: "24H" },
-  { value: "7d", label: "7D" },
-  { value: "30d", label: "30D" },
-  { value: "90d", label: "90D" },
-  { value: "1y", label: "1Y" },
   { value: "all", label: "All" },
 ];
 
@@ -87,7 +83,7 @@ export const DEFAULT_FILTERS = {
 } as const;
 
 export const DEFAULT_SETTINGS = {
-  timeRange: "30d" as TimeRange,
+  timeRange: "all" as TimeRange,
   showLabels: true,
   showTransferLabels: true,
   animateEdges: true,

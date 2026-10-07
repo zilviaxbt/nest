@@ -23,6 +23,7 @@ export function FilterPanel() {
       {showFilters && (
         <div className="space-y-3">
           <h3 className="terminal-title">Filters</h3>
+          <p className="text-[10px] text-muted-foreground">USD filters include only known values.</p>
 
           <FilterRow label="Min balance (USD)">
             <input

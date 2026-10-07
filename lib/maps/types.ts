@@ -55,7 +55,7 @@ export interface TokenHolding {
   name: string;
   balance: string;
   balanceUsd?: number | null;
-  decimals: number;
+  decimals?: number;
 }
 
 export interface TransferRecord {
@@ -138,6 +138,7 @@ export interface NestGraph {
   centerAddress: string;
   viewMode: ViewMode;
   generatedAt: number;
+  truncated?: boolean;
 }
 
 export interface WalletMapResponse {

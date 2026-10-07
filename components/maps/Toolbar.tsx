@@ -95,7 +95,7 @@ export function Toolbar() {
           </ToolbarButton>
 
           <label
-            title={`Time range: ${settings.timeRange}`}
+            title="Relationship history is available for all time"
             className="relative flex h-8 items-center gap-1 rounded border border-border bg-card px-2 text-muted-foreground transition-colors duration-150 hover:bg-primary/[0.06] hover:text-foreground"
           >
             <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -103,6 +103,7 @@ export function Toolbar() {
               <path d="M16 2v4M8 2v4M3 10h18" />
             </svg>
             <select
+              disabled
               value={settings.timeRange}
               onChange={(e) =>
                 dispatch({
@@ -135,6 +136,7 @@ export function Toolbar() {
               />
             </span>
           )}
+          {graph?.truncated && <span className="px-1 text-[10px] text-muted-foreground" title="This graph contains a bounded sample of relationships">Partial graph</span>}
 
           <ToolbarButton title="Refresh" onClick={() => refresh()} disabled={loading}>
             <svg

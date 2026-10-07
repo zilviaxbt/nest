@@ -13,6 +13,8 @@
  * Export names mirror the `/api/maps/*` route contract (`indexer*` handlers).
  */
 import { explorerClient } from "@/lib/explorer/client";
+import { finiteUsd, holdingValueUsd } from "./values";
+import { graphLevels } from "./graph-levels";
 import {
   entityToCategory,
   explorerBundlesToNest,
@@ -120,7 +122,7 @@ function holderRowToRecord(h: HolderRow): HolderRecord {
   return {
     address: h.address,
     balance: h.balance,
-    share: h.share ?? 0,
+    share: h.share != null && Number.isFinite(h.share) ? h.share / 100 : 0,
     labels: toLabelTypes(h.entity?.labels, h.address),
     nickname: h.entity?.displayName ?? undefined,
   };
@@ -170,7 +172,7 @@ export async function indexerWalletMap(address: string): Promise<WalletMapRespon
       symbol: detail?.nativeSymbol ?? "ETH",
       name: detail?.nativeSymbol ?? "ETH",
       balance: String(nativeNum),
-      balanceUsd: null,
+      balanceUsd: finiteUsd(detail?.nativeUsd),
       decimals: 18,
     });
   }
@@ -183,7 +185,7 @@ export async function indexerWalletMap(address: string): Promise<WalletMapRespon
       symbol: t.symbol,
       name: t.name,
       balance: String(bal),
-      balanceUsd: t.priceUsd,
+      balanceUsd: holdingValueUsd(bal, t.priceUsd),
       decimals: dec,
     });
   }
@@ -195,7 +197,7 @@ export async function indexerWalletMap(address: string): Promise<WalletMapRespon
     labels: toLabelTypes(detail?.labels, address),
     tags: [],
     balance: String(nativeNum),
-    balanceUsd: null,
+    balanceUsd: finiteUsd(detail?.nativeUsd),
     netWorthUsd: null,
     tokensHeld,
     recentTransfers,
@@ -235,10 +237,10 @@ export async function indexerTokenMap(address: string): Promise<TokenMapResponse
     graph = {
       nodes: [
         centerNode,
-        ...topHolders.slice(0, 24).map((h, i) => ({
+        ...topHolders.slice(0, 24).map((h) => ({
           address: h.address,
           category: (h.labels?.includes("contract") ? "token_contract" : "wallet") as NestNode["category"],
-          level: i < 6 ? 1 : 2,
+          level: 1,
           holderShare: h.share,
           labels: h.labels,
           nickname: h.nickname,
@@ -280,15 +282,58 @@ export async function indexerTokenMap(address: string): Promise<TokenMapResponse
 export async function indexerExpandGraph(
   address: string,
   viewMode: ViewMode,
+  depth = 1,
 ): Promise<NestGraph> {
-  if (viewMode === "token") {
-    const bubble = await explorerClient.tokenBubbleMap(address, 40);
-    return bubble && bubble.nodes.length
-      ? explorerGraphToNest(bubble)
-      : soloGraph(address, "token");
+  const maxDepth = Math.min(3, Math.max(1, depth));
+  const response = viewMode === "token"
+    ? await explorerClient.tokenBubbleMap(address, 40)
+    : await explorerClient.addressGraph(address, "all", 24);
+  const initial = response?.nodes.length ? explorerGraphToNest(response) : soloGraph(address, viewMode);
+  const nodes = new Map(initial.nodes.map(n => [n.address.toLowerCase(), n]));
+  const edges = new Map(initial.edges.map(e => [e.id, e]));
+  const visited = new Set([address.toLowerCase()]);
+  const NODE_CAP = 80, QUERY_CAP = 12, CONCURRENCY = 3;
+  let queries = 0;
+  let truncated = response?.truncated ?? true;
+  for (let hop = 1; hop < maxDepth; hop++) {
+    const levels = graphLevels([...nodes.values()], [...edges.values()], address);
+    const candidates = [...nodes.values()].filter(n =>
+      levels.get(n.address.toLowerCase()) === hop && !visited.has(n.address.toLowerCase()),
+    );
+    const remaining = Math.min(QUERY_CAP - queries, Math.ceil(QUERY_CAP / (maxDepth - 1)));
+    const batch = candidates.slice(0, remaining);
+    if (batch.length < candidates.length) truncated = true;
+    for (let i = 0; i < batch.length && nodes.size < NODE_CAP; i += CONCURRENCY) {
+      const group = batch.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(group.map(async n => {
+        visited.add(n.address.toLowerCase());
+        queries++;
+        // Token holders expand as addresses, not as token contracts.
+        return explorerClient.addressGraph(n.address, "all", 24);
+      }));
+      for (const result of results) {
+        if (!result) { truncated = true; continue; }
+        truncated ||= result.truncated;
+        const graph = explorerGraphToNest(result);
+        for (const node of graph.nodes) {
+          const key = node.address.toLowerCase();
+          if (nodes.has(key)) continue;
+          if (nodes.size >= NODE_CAP) { truncated = true; break; }
+          nodes.set(key, { ...node, isCenter: false });
+        }
+        for (const edge of graph.edges) {
+          if (nodes.has(edge.source.toLowerCase()) && nodes.has(edge.target.toLowerCase())) edges.set(edge.id, edge);
+        }
+      }
+    }
+    if (nodes.size >= NODE_CAP) { truncated = true; break; }
   }
-  const g = await explorerClient.addressGraph(address, "all", 24);
-  return g && g.nodes.length ? explorerGraphToNest(g) : soloGraph(address, "wallet");
+  const levels = graphLevels([...nodes.values()], [...edges.values()], address);
+  const kept = [...nodes.values()].filter(n => (levels.get(n.address.toLowerCase()) ?? Infinity) <= maxDepth)
+    .map(n => ({ ...n, isCenter: n.address.toLowerCase() === address.toLowerCase(), level: levels.get(n.address.toLowerCase())! }));
+  const allowed = new Set(kept.map(n => n.address.toLowerCase()));
+  return { ...initial, viewMode, truncated, nodes: kept,
+    edges: [...edges.values()].filter(e => allowed.has(e.source.toLowerCase()) && allowed.has(e.target.toLowerCase())) };
 }
 
 export async function indexerSearchSuggestions(query: string): Promise<SearchSuggestion[]> {
