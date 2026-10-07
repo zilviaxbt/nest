@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { Log, RpcBlock, RpcReceipt, Token } from "../../types";
 import { fakeClient, makeEnv, topic, uint } from "../../test/kit";
@@ -9,8 +9,9 @@ import {
   META_EXPLORER_INGEST_BLOCKS,
   META_EXPLORER_LAST_BLOCK,
   type ExplorerIngestCounter,
+  type CoreIndexerConfig,
 } from "./CoreIndexer";
-import { RelationshipAggregator } from "./RelationshipAggregator";
+import { META_REL_BLOCK, RelationshipAggregator } from "./RelationshipAggregator";
 import { TRANSFER_TOPIC, ZERO_ADDRESS } from "./decode";
 
 const WALLET_A = "0x1111111111111111111111111111111111111111";
@@ -98,7 +99,7 @@ function buildBlock(): { block: RpcBlock; receipts: Record<string, RpcReceipt> }
   return { block, receipts };
 }
 
-function makeIndexer() {
+function makeIndexer(overrides: Partial<CoreIndexerConfig> = {}) {
   const env = makeEnv();
   const { block, receipts } = buildBlock();
   const client = fakeClient({ head: 105, blocks: { 100: block }, receipts });
@@ -117,6 +118,7 @@ function makeIndexer() {
       blockConcurrency: 2,
       maxLagBlocks: 0,
       resolveBytecode: false,
+      ...overrides,
     },
     env.logger,
   );
@@ -789,6 +791,123 @@ describe("CoreIndexer fast-forward guards (2026-08-12 incident)", () => {
 });
 
 describe("RelationshipAggregator", () => {
+  it("rolls back deltas when the watermark write fails and retries exactly once", async () => {
+    const { env, indexer } = makeIndexer();
+    await indexer.ingestBlock(100);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
+    const agg = new RelationshipAggregator(env.explorer, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    const original = env.explorer.meta.setNumber.bind(env.explorer.meta);
+    const fail = vi.spyOn(env.explorer.meta, "setNumber").mockImplementation(async (key, value) => {
+      if (key === META_REL_BLOCK) throw new Error("watermark unavailable");
+      await original(key, value);
+    });
+    await expect(agg.runOnce()).rejects.toThrow("watermark unavailable");
+    expect(await env.explorer.relationships.outbound(WALLET_A, 10)).toEqual([]);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBeUndefined();
+    fail.mockRestore();
+    await agg.runOnce();
+    expect((await env.explorer.relationships.outbound(WALLET_A, 10)).find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBe(100);
+    env.db.close();
+  });
+
+  it("holds source commits behind an in-flight sweep and captures the advanced boundary", async () => {
+    const { env, indexer } = makeIndexer();
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    let ready!: () => void, release!: () => void;
+    const entered = new Promise<void>((resolve) => { ready = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const next = vi.spyOn(env.explorer.relationships, "nextDataBlock").mockResolvedValue(100);
+    const original = env.explorer.relationships.aggregateTxRange.bind(env.explorer.relationships);
+    const aggregate = vi.spyOn(env.explorer.relationships, "aggregateTxRange").mockImplementation(async (from, to) => {
+      ready(); await gate; return original(from, to);
+    });
+    const agg = new RelationshipAggregator(env.explorer, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    const pass = agg.runOnce();
+    await entered;
+    let captured = -1;
+    const source = indexer.ingestBlock(100, (watermark) => { captured = watermark; });
+    // Source fetch/decode is allowed, but no rows may become visible between
+    // the sweep's transaction and transfer reads.
+    await Promise.resolve();
+    expect(await env.explorer.transactions.count()).toBe(0);
+    release();
+    await pass;
+    expect(await source).toBe(true);
+    expect(captured).toBe(150);
+    next.mockRestore(); aggregate.mockRestore();
+    await agg.aggregateRange(100, 100);
+    expect((await env.explorer.relationships.outbound(WALLET_A, 10)).find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    env.db.close();
+  });
+
+  it("lets the sweep observe an entire source commit that acquired coverage first", async () => {
+    const { env, indexer } = makeIndexer();
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
+    let ready!: () => void, release!: () => void;
+    const entered = new Promise<void>((resolve) => { ready = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const original = env.explorer.blocks.upsertMany.bind(env.explorer.blocks);
+    const persist = vi.spyOn(env.explorer.blocks, "upsertMany").mockImplementation(async (blocks) => {
+      const inserted = await original(blocks); ready(); await gate; return inserted;
+    });
+    const source = indexer.ingestBlock(100);
+    await entered;
+    const agg = new RelationshipAggregator(env.explorer, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    const pass = agg.runOnce();
+    release();
+    await source; await pass;
+    persist.mockRestore();
+    const outbound = await env.explorer.relationships.outbound(WALLET_A, 10);
+    expect(outbound.find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    expect(outbound.find(r => r.dst === WALLET_B)?.tokenTransferCount).toBe(1);
+    env.db.close();
+  });
+
+  it("serializes concurrent forward passes", async () => {
+    const { env, indexer } = makeIndexer();
+    await indexer.ingestBlock(100);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
+    const agg = new RelationshipAggregator(env.explorer, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    expect(await Promise.all([agg.runOnce(), agg.runOnce()])).toEqual([1, 0]);
+    expect((await env.explorer.relationships.outbound(WALLET_A, 10)).find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    env.db.close();
+  });
+
+  it("leaves repaired blocks ahead of the coverage watermark to the forward sweep", async () => {
+    const calls: number[][] = [];
+    const { env, indexer } = makeIndexer({ onHistoryRangePersisted: async (from, to) => { calls.push([from, to]); } });
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 50);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    (indexer as unknown as WindowSeam).running = true;
+    expect(await indexer.healRange(100, 100)).toBe(true);
+    expect(calls).toEqual([]);
+    const agg = new RelationshipAggregator(env.explorer, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    await agg.runOnce();
+    expect((await env.explorer.relationships.outbound(WALLET_A, 10)).find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    env.db.close();
+  });
+
+  it("repairs novel blocks behind the coverage watermark once", async () => {
+    let complete!: () => void;
+    const done = new Promise<void>((resolve) => { complete = resolve; });
+    const { env, indexer } = makeIndexer({ onHistoryRangePersisted: async (from, to) => {
+      await agg.aggregateRange(from, to); complete();
+    } });
+    const agg = new RelationshipAggregator(env.explorer, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 150);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    (indexer as unknown as WindowSeam).running = true;
+    expect(await indexer.healRange(100, 100)).toBe(true);
+    await done;
+    (indexer as unknown as WindowSeam).running = true;
+    expect(await indexer.healRange(100, 100)).toBe(true);
+    expect(await agg.runOnce()).toBe(0);
+    expect((await env.explorer.relationships.outbound(WALLET_A, 10)).find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    env.db.close();
+  });
+
+
   it("builds directional counterparty aggregates from indexed data", async () => {
     const { env, indexer } = makeIndexer();
     await indexer.ingestBlock(100);

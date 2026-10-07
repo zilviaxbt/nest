@@ -216,6 +216,18 @@ describe("WalletService.getPnl — Path A (Nest DEX swaps)", () => {
     });
   });
 
+  it("does not reuse priced inventory after an unpriced sell", async () => {
+    const service = makeService({ nestTrades: [
+      nestTrade({ side: "buy", baseAmount: 10, quoteAmount: 100 }),
+      nestTrade({ side: "sell", baseAmount: 10, quoteAmount: 1,
+        quote: { address: MEME, symbol: "OTHER" } }),
+      nestTrade({ side: "sell", baseAmount: 10, quoteAmount: 1000 }),
+    ] });
+    const pnl = await service.getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(0);
+    expect(pnl.note).toMatch(/incomplete.*unpriced sells/i);
+  });
+
   it("drops WETH-quoted trades entirely when the ETH price is unavailable", async () => {
     vi.mocked(fetchExplorerCoinPrice).mockResolvedValue(null);
     const service = makeService({

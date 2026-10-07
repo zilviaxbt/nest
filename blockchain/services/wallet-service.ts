@@ -359,6 +359,7 @@ export class WalletService {
 
     type Acc = PnlAcc;
     const byToken = new Map<string, Acc>();
+    let incompleteInventory = false;
 
     const ensure = (key: string, symbol: string, assetId: string): Acc => {
       let acc = byToken.get(key);
@@ -389,7 +390,13 @@ export class WalletService {
       counter: string,
       txHash: string
     ) => {
-      if (!(qty > 0) || !(usd > 0)) return;
+      if (!(qty > 0) || !Number.isFinite(qty) || !(usd > 0) || !Number.isFinite(usd)) {
+        if (side === "sell") {
+          acc.position = 0;
+          incompleteInventory = true;
+        }
+        return;
+      }
       if (side === "buy") {
         acc.totalBoughtQty += qty;
         acc.totalBoughtUsd += usd;
@@ -432,7 +439,14 @@ export class WalletService {
       let usd = 0;
       if (weth && qAddr === weth && ethUsd) usd = qAmt * ethUsd;
       else if (STABLE_SYMBOLS.has(qSym)) usd = qAmt;
-      if (!(qty > 0) || !(usd > 0)) continue;
+      if (!(qty > 0) || !Number.isFinite(qty) || !(usd > 0) || !Number.isFinite(usd)) {
+        const prior = byToken.get(token.toLowerCase());
+        if (t.side === "sell" && prior) {
+          prior.position = 0;
+          incompleteInventory = true;
+        }
+        continue;
+      }
       const acc = ensure(token.toLowerCase(), t.base.symbol, getAddress(token));
       applyTrade(
         acc,
@@ -650,7 +664,9 @@ export class WalletService {
         tokens: tokens.slice(0, 80),
         txCount: Math.max(nestTrades.length, transfers.length),
         note:
-          tokens.length === 0
+          incompleteInventory
+            ? "PnL is incomplete: unpriced sells retired tracked inventory."
+            : tokens.length === 0
             ? "No priced trade history found for PnL yet."
             : nestTrades.length > 0
               ? "PnL from Nest DEX swaps (WETH × ETH price)."
@@ -675,7 +691,9 @@ export class WalletService {
       tokens: tokens.slice(0, 80),
       txCount: Math.max(nestTrades.length, transfers.length),
       note:
-        tokens.length === 0
+        incompleteInventory
+            ? "PnL is incomplete: unpriced sells retired tracked inventory."
+            : tokens.length === 0
           ? "No priced trade history found for PnL yet."
           : nestTrades.length > 0
             ? "PnL from Nest DEX swaps (WETH × ETH price)."

@@ -122,7 +122,15 @@ export class ClampPnlRollupService {
       // Human-unit qty via the swap's own valuation — the ONLY qty derivation
       // (seed + live must share units; see the doc comment).
       const qty = usd > 0 && priceUsd > 0 ? usd / priceUsd : 0;
-      if (!(qty > 0) || !(usd > 0)) continue;
+      if (!(qty > 0) || !Number.isFinite(qty) || !(usd > 0)) {
+        if (!isBuy) {
+          // Its quantity/basis cannot be reconstructed. Conservatively retire
+          // tracked inventory so a later sell cannot spend the same basis twice.
+          row.positionQty = 0;
+          row.stale = true;
+        }
+        continue;
+      }
       // Past this line the trade scores — that is exactly what coverage means.
       row.pricedTradeCount += 1;
 
