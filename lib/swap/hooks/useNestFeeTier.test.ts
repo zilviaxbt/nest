@@ -139,6 +139,7 @@ type FeeTierCall = {
   address: string | null;
   signal: AbortSignal;
   resolve: (tier: NestFeeTier) => void;
+  reject: (err: unknown) => void;
 };
 
 describe("useNestFeeTier", () => {
@@ -158,7 +159,7 @@ describe("useNestFeeTier", () => {
     client.fetchFeeTier.mockImplementation(
       (address: string | null, signal: AbortSignal) =>
         new Promise<NestFeeTier>((resolve, reject) => {
-          calls.push({ address, signal, resolve });
+          calls.push({ address, signal, resolve, reject });
           signal.addEventListener("abort", () =>
             reject(new DOMException("The operation was aborted.", "AbortError")),
           );
@@ -248,6 +249,83 @@ describe("useNestFeeTier", () => {
     const settled = renderHook(WALLET_A);
     expect(settled.feeTier).toBe(TIER_2);
     expect(settled.loading).toBe(false);
+  });
+
+  it("after a wallet switch, the previous wallet's tier is not shown while the new wallet's load is out", async () => {
+    renderHook(WALLET_A);
+    calls[0]!.resolve(TIER_3);
+    await flush();
+    expect(renderHook(WALLET_A).feeTier).toBe(TIER_3);
+
+    // The switch render itself, before its effects ran, already hides A's tier.
+    expect(renderHook(WALLET_B).feeTier).toBeNull();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.address).toBe(WALLET_B);
+    const switched = renderHook(WALLET_B);
+    expect(switched.feeTier).toBeNull();
+    expect(switched.loading).toBe(true);
+
+    calls[1]!.resolve(TIER_1);
+    await flush();
+    const settled = renderHook(WALLET_B);
+    expect(settled.feeTier).toBe(TIER_1);
+    expect(settled.loading).toBe(false);
+  });
+
+  it("if the new wallet's load fails, the previous wallet's tier never stands in for it; the next tick loads it", async () => {
+    renderHook(WALLET_A);
+    calls[0]!.resolve(TIER_3);
+    await flush();
+
+    renderHook(WALLET_B);
+    calls[1]!.reject(new Error("HTTP 502"));
+    await flush();
+    const failed = renderHook(WALLET_B);
+    expect(failed.feeTier).toBeNull();
+    expect(failed.loading).toBe(false);
+
+    vi.advanceTimersByTime(TICK_MS);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.address).toBe(WALLET_B);
+    calls[2]!.resolve(TIER_1);
+    await flush();
+    expect(renderHook(WALLET_B).feeTier).toBe(TIER_1);
+  });
+
+  it("a transient failure keeps the last known tier for the same wallet", async () => {
+    renderHook(WALLET_A);
+    calls[0]!.resolve(TIER_2);
+    await flush();
+
+    vi.advanceTimersByTime(TICK_MS);
+    expect(calls).toHaveLength(2);
+    calls[1]!.reject(new Error("HTTP 502"));
+    await flush();
+    const kept = renderHook(WALLET_A);
+    expect(kept.feeTier).toBe(TIER_2);
+    expect(kept.loading).toBe(false);
+  });
+
+  it("the tier ladder, the same for every wallet, stays available through a switch", async () => {
+    const ladder = [{ tier: 1, name: "Tier 1" }] as NestFeeTier["tiers"];
+    renderHook(WALLET_A);
+    calls[0]!.resolve({ ...TIER_3, tiers: ladder });
+    await flush();
+
+    const switched = renderHook(WALLET_B);
+    expect(switched.feeTier).toBeNull();
+    expect(switched.tiers).toBe(ladder);
+  });
+
+  it("the same wallet in a different letter case keeps its tier", async () => {
+    const checksummed = "0x00000000000000000000000000000000000000Aa";
+    renderHook(checksummed);
+    calls[0]!.resolve(TIER_2);
+    await flush();
+
+    // A new address string re-runs the load, but the tier on screen still belongs to this wallet.
+    const lower = renderHook(checksummed.toLowerCase());
+    expect(lower.feeTier).toBe(TIER_2);
   });
 
   it("never joins an aborted load: StrictMode's effect replay starts a fresh one", async () => {

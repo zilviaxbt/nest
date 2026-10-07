@@ -17,7 +17,7 @@ import {
   isCrossChain,
   resolvePrimaryButton,
 } from "@/lib/swap/widget-logic";
-import type { TokenRef } from "@/lib/swap/types";
+import type { NestSwapQuote, TokenRef } from "@/lib/swap/types";
 import { SwapHeader } from "@/components/swap/SwapHeader";
 import { SwapAssetPanel } from "@/components/swap/SwapAssetPanel";
 import { SwapDirectionButton } from "@/components/swap/SwapDirectionButton";
@@ -211,6 +211,11 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
 
   const execution = useSwapExecution(walletProvider, address);
   const executing = execution.state.phase !== "idle";
+  // The quote an execution started with, pinned for its tracker: the live
+  // quote is re-fetched (and withheld right after a wallet switch), but the
+  // progress view and the Activity receipt must describe the swap actually
+  // being executed.
+  const [executedQuote, setExecutedQuote] = useState<NestSwapQuote | null>(null);
 
   // After a swap settles, re-read live on-chain balances for the selected pair.
   // (Portfolio/Blockscout can lag well past confirmation — that's why the
@@ -236,6 +241,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
     setAmount("");
     setAcknowledged({});
     execution.reset();
+    setExecutedQuote(null);
     refreshLiveBalances();
   }, [execution, refreshLiveBalances]);
   // Auto-refresh an expiring quote while reviewing (paused during execution).
@@ -299,6 +305,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
       return;
     }
     if (primary.intent === "review" && quote) {
+      setExecutedQuote(quote);
       void execution.start(quote.quoteId);
     }
   }, [primary.intent, quote, execution]);
@@ -336,7 +343,11 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
         {minimized ? null : (
           <div className="p-3 sm:p-4">
             {executing ? (
-              <SwapProgressTracker state={execution.state} quote={quote} onReset={handleReset} />
+              <SwapProgressTracker
+                state={execution.state}
+                quote={executedQuote ?? quote}
+                onReset={handleReset}
+              />
             ) : (
               <>
                 <SwapAssetPanel
