@@ -8,6 +8,11 @@ import type { NestFeeTier } from "../types";
 /** Refresh cadence for the wallet's $NEST valuation (ms). */
 const REFRESH_INTERVAL_MS = 30_000;
 
+/** Which wallet a loaded tier belongs to; addresses compare case-insensitively. */
+function walletKey(address: string | null | undefined): string | null {
+  return address ? address.toLowerCase() : null;
+}
+
 /**
  * Loads and periodically refreshes the connected wallet's treasury fee tier.
  *
@@ -21,7 +26,14 @@ export function useNestFeeTier(address: string | null | undefined): {
   feeTier: NestFeeTier | null;
   loading: boolean;
 } {
-  const [feeTier, setFeeTier] = useState<NestFeeTier | null>(null);
+  // A loaded tier is kept with the wallet it was loaded for and returned only
+  // while that wallet is the one connected. After a switch, the previous
+  // wallet's tier (its name, fee and $NEST holdings) must not stand in for the
+  // new wallet's while that load is out, nor for good if it fails; a transient
+  // failure still keeps the last known tier for the same wallet.
+  const [loaded, setLoaded] = useState<{ wallet: string | null; tier: NestFeeTier } | null>(
+    null,
+  );
   const [loading, setLoading] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   // The load still out, and the wallet it is for. The mount and wallet-switch
@@ -56,7 +68,7 @@ export function useNestFeeTier(address: string | null | undefined): {
     setLoading(true);
     const promise = fetchFeeTier(key, controller.signal)
       .then((t) => {
-        if (!controller.signal.aborted) setFeeTier(t);
+        if (!controller.signal.aborted) setLoaded({ wallet: walletKey(key), tier: t });
       })
       .catch(() => {
         /* keep last known tier on transient failure */
@@ -85,5 +97,6 @@ export function useNestFeeTier(address: string | null | undefined): {
     enabled: !!address,
   });
 
+  const feeTier = loaded && loaded.wallet === walletKey(address) ? loaded.tier : null;
   return { feeTier, loading };
 }
