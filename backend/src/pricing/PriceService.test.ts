@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Pair, Token } from "../types";
-import { KNOWN_STABLECOIN_ADDRESSES, PriceService } from "./PriceService";
+import { KNOWN_NATIVE_USD_V4_POOLS, KNOWN_STABLECOIN_ADDRESSES, PriceService } from "./PriceService";
 
 /**
  * Regression cover for the token-metadata memo.
@@ -518,24 +518,59 @@ describe("PriceService.getNativeUsd reference provenance", () => {
     expect(await s.nativeUsdReferencePool()).toBeNull();
   });
 
-  it("accepts the issuer-documented USDG and a v4 pool with nothing configured", async () => {
-    // A v4 pool exists only through an allowlisted PoolManager's Initialize;
-    // its `factory` column holds the hooks address, which is not a factory.
-    const usdg = KNOWN_STABLECOIN_ADDRESSES[0];
-    const v4 = pool("0xpv4000000000000000000000000000000000000", {
-      token0: usdg, // 0x5fc5… sorts below this suite's WETH
-      token1: WETH,
-      factory: "0x06a889870c8f83640d6816319f72e2aa579b6080",
-      version: "v4",
-      reserve0: "25000000000", // 25,000 USDG
-      reserve1: (10n * 10n ** 18n).toString(), // 10 WETH
-      // (20000 · 2^96)² · 10^(6−18) = 4e-4 WETH per USDG → 2500 USDG per WETH.
-      sqrtPriceX96: (20_000n * 2n ** 96n).toString(),
-      feeTier: 500,
+  const usdg = KNOWN_STABLECOIN_ADDRESSES[0];
+  /** The listed v4 reference: 10 WETH : 25,000 USDG at 2500. */
+  const listedV4 = pool("0xpv4000000000000000000000000000000000000", {
+    token0: usdg, // 0x5fc5… sorts below this suite's WETH
+    token1: WETH,
+    factory: "0x06a889870c8f83640d6816319f72e2aa579b6080",
+    version: "v4",
+    reserve0: "25000000000", // 25,000 USDG
+    reserve1: (10n * 10n ** 18n).toString(), // 10 WETH
+    // (20000 · 2^96)² · 10^(6−18) = 4e-4 WETH per USDG → 2500 USDG per WETH.
+    sqrtPriceX96: (20_000n * 2n ** 96n).toString(),
+    feeTier: null,
+    poolId: KNOWN_NATIVE_USD_V4_POOLS[0],
+  });
+  /**
+   * What one transaction leaves on any other WETH/USDG v4 pool: its price moved
+   * to ~45,000 while it was empty, then one swap inside a flash-added one-tick
+   * position, so the virtual reserves stored from that Swap (L, sqrtPriceX96)
+   * claim 4.7M WETH that were never posted.
+   */
+  const sqrtFlash = 4714n * 2n ** 96n; // 4714² · 10^(6−18) WETH per USDG → ~45,000 USDG per WETH
+  const flashV4 = (over: Partial<Pair> = {}) =>
+    pool("0xpv4flash000000000000000000000000000000", {
+      ...listedV4,
+      address: "0xpv4flash000000000000000000000000000000",
+      factory: "0x0000000000000000000000000000000000000000", // hookless
+      reserve0: ((4_700_000n * 10n ** 18n) / 4714n ** 2n).toString(),
+      reserve1: (4_700_000n * 10n ** 18n).toString(),
+      sqrtPriceX96: sqrtFlash.toString(),
+      poolId: "0x0b63d0e0d6b43c390da16c33a7d263c86a187ec664b1e1729f0d846a818f3b66",
+      ...over,
     });
-    const s = service([v4], { stablecoins: [], trustedFactories: [] });
+
+  it("accepts the issuer-documented USDG and the listed v4 pool with nothing configured", async () => {
+    const s = service([listedV4], { stablecoins: [], trustedFactories: [] });
     expect(await s.getNativeUsd()).toBeCloseTo(2500, 6);
     expect(await s.nativeUsdReferencePool()).toBe("0xpv4000000000000000000000000000000000000");
+  });
+
+  it("never elects an unlisted v4 pool, whatever depth its last Swap left behind", async () => {
+    const s = service([flashV4(), listedV4], { stablecoins: [], trustedFactories: [] });
+    expect(await s.getNativeUsd()).toBeCloseTo(2500, 6);
+    expect(await s.nativeUsdReferencePool()).toBe("0xpv4000000000000000000000000000000000000");
+    // Hooks that happen to equal a trusted factory are still only hooks.
+    const hooked = flashV4({ factory: FACTORY });
+    expect(await service([hooked], configured).getNativeUsd()).toBeNull();
+  });
+
+  it("falls back to a trusted V2/V3 pool, not to another v4 pool, when the listed one is gone", async () => {
+    const real = pool("0xpreal00000000000000000000000000000000000");
+    const s = service([flashV4(), real], configured);
+    expect(await s.getNativeUsd()).toBe(2430);
+    expect(await s.nativeUsdReferencePool()).toBe("0xpreal00000000000000000000000000000000000");
   });
 });
 

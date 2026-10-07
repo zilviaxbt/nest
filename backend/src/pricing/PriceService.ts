@@ -23,6 +23,23 @@ function isConcentrated(version: PairVersion): boolean {
 export const KNOWN_STABLECOIN_ADDRESSES: readonly string[] = ["0x5fc5360d0400a0fd4f2af552add042d716f1d168"];
 
 /**
+ * The v4 pools, by PoolId, that may be the native/USD reference. A v4 pool
+ * cannot qualify by its origin: the allowlisted PoolManager's initialize() is
+ * open to anyone, and a v4 pool's stored reserves are virtual, derived from
+ * the liquidity and price on its latest Swap. One transaction can move an
+ * empty WETH/USDG pool to any price, flash-add a one-tick position there and
+ * swap a wei through it, leaving a stored depth far above the real market's
+ * with no capital left behind. Every other v4 pool is ignored here; the
+ * reference then falls back to the trusted V2/V3 pools.
+ *  - 0xbac3aa3b…bde551: native ETH/USDG, hooks 0x06a889870c8f83640d6816319f72e2aa579b6080,
+ *    created at block 41,259,014; the reference /api/stats was serving on 2026-10-07.
+ */
+export const KNOWN_NATIVE_USD_V4_POOLS: readonly string[] = [
+  "0xbac3aa3b91584a53a579b3c999a56756e954e59247e497bad1d25a4334bde551",
+];
+const NATIVE_USD_V4_POOLS: ReadonlySet<string> = new Set(KNOWN_NATIVE_USD_V4_POOLS);
+
+/**
  * Symbols we treat as ~$1 stablecoins for listings (isStablecoin) and to widen
  * the native/USD candidate query. A symbol alone never makes a pool the USD
  * reference; see KNOWN_STABLECOIN_ADDRESSES.
@@ -477,14 +494,15 @@ export class PriceService {
    * May this pool be the native/USD reference? Its stable side must be a
    * stablecoin known by ADDRESS (KNOWN_STABLECOIN_ADDRESSES or configured), and
    * the pool must have a trusted origin: a V2/V3 pool from a trusted factory,
-   * or a v4 pool, which only exists here through an allowlisted PoolManager's
-   * Initialize (V4PoolIndexer drops every other emitter). Without both, one
-   * counterfeit pool or one token named "USDC" could set the site-wide rate
-   * anywhere inside the plausibility band.
+   * or a v4 pool listed by PoolId in KNOWN_NATIVE_USD_V4_POOLS. Without both,
+   * one counterfeit pool or one token named "USDC" could set the site-wide
+   * rate anywhere inside the plausibility band.
    */
   private isReferenceCandidate(pair: Pair): boolean {
     if (!this.referenceStables.has(this.otherSide(pair, this.wnative))) return false;
-    return pair.version === "v4" || this.trustedFactories.has(pair.factory);
+    // A v4 row's factory column holds its hooks address, which anyone picks.
+    if (pair.version === "v4") return NATIVE_USD_V4_POOLS.has(pair.poolId?.toLowerCase() ?? "");
+    return this.trustedFactories.has(pair.factory);
   }
 
   /**

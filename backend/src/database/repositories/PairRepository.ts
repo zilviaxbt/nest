@@ -40,6 +40,7 @@ function toPair(row: PairRow): Pair {
 /** SQLite-backed pair store. */
 export class PairRepository {
   private readonly upsertStmt: Statement;
+  private readonly fillFactoryStmt: Statement;
   private readonly getStmt: Statement;
   private readonly updateReservesStmt: Statement;
   private readonly updateV3StateStmt: Statement;
@@ -59,6 +60,11 @@ export class PairRepository {
       WHERE pairs.token0 = excluded.token0 AND pairs.token1 = excluded.token1
         AND pairs.factory = excluded.factory AND pairs.version = excluded.version
         AND (pairs.pool_id IS NULL OR pairs.pool_id IS excluded.pool_id)
+    `);
+    // The one identity change: a missing factory, from that factory's own PairCreated.
+    this.fillFactoryStmt = db.prepare(`
+      UPDATE pairs SET factory = @factory
+      WHERE address = @address AND factory = '' AND version = 'v2' AND token0 = @token0 AND token1 = @token1
     `);
     this.getStmt = db.prepare(`SELECT * FROM pairs WHERE address = ?`);
     this.updateReservesStmt = db.prepare(`
@@ -102,6 +108,16 @@ export class PairRepository {
     // better-sqlite3 requires every named param present — poolId is optional
     // on the model (v2/v3 rows never carry one).
     this.upsertStmt.run({ ...pair, poolId: pair.poolId ?? null });
+  }
+
+  public fillMissingFactory(address: string, token0: string, token1: string, factory: string): boolean {
+    const result = this.fillFactoryStmt.run({
+      address: address.toLowerCase(),
+      token0: token0.toLowerCase(),
+      token1: token1.toLowerCase(),
+      factory: factory.toLowerCase(),
+    });
+    return result.changes > 0;
   }
 
   public get(address: string): Pair | undefined {

@@ -8,6 +8,7 @@ const REPORT: ProvenanceReport = {
   mode: "observe",
   verified: 3,
   fromCreationLogs: 2,
+  factoriesFilled: 1,
   reasons: {
     "untrusted-factory": {
       total: 4,

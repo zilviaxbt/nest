@@ -46,6 +46,7 @@ export function createSqliteDexAdapter(database: Database): IRepositories {
       upsert: async (p) => {
         sync.pairs.upsert(p);
       },
+      fillMissingFactory: async (a, t0, t1, f) => sync.pairs.fillMissingFactory(a, t0, t1, f),
       get: async (a) => sync.pairs.get(a),
       getMany: async (addrs) => sync.pairs.getMany(addrs),
       updateReserves: async (a, r0, r1, b, ts) => {

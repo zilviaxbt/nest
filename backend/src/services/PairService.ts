@@ -19,7 +19,7 @@ export interface PairDiscoveryContext {
   readonly ts: number;
 }
 
-/** Callback fired when a pair row is FIRST persisted (see setOnNewPair). */
+/** Callback fired when a pair row is FIRST persisted, or its missing factory filled in (see setOnNewPair). */
 export type NewPairListener = (pair: Pair, ctx: PairDiscoveryContext) => void;
 
 /**
@@ -79,34 +79,46 @@ export interface PoolProvenancePolicy {
 
 /**
  * Why discovery stored a pool without verifying it, dropped one, or retried
- * one. The first three are the mode's call (stored under observe, dropped
+ * one. The first four are the mode's call (stored under observe, dropped
  * under enforce); the rest have the same outcome in both modes.
  */
 export type ProvenanceReason =
-  /** factory() names a factory outside the trusted set. */
+  /** factory() names a factory outside the trusted set (whatever its registry answers but "other"). */
   | "untrusted-factory"
-  /** The pool has no factory() at all. */
+  /** The pool has no factory() at all, and no trusted factory's registry names it. */
   | "no-factory"
-  /** The claimed factory has no registry getter to ask, or the V3 pool reports no fee tier. */
+  /** The pool's untrusted factory has no registry getter to ask, or the V3 pool reports no fee tier. */
   | "registry-unsupported"
+  /** A PairCreated emitted by the pool itself, which answers no pool reads: stored from that log (observe). */
+  | "self-announced"
   /** The claimed factory's registry names a different pool: the claim is false. Dropped. */
   | "registry-mismatch"
-  /** The claimed factory's registry names the zero address: retried, as a likely lag. */
+  /** The claimed trusted factory's registry names the zero address: retried, as a likely lag. */
   | "registry-zero"
+  /**
+   * The pool names a trusted factory whose registry cannot be asked about it.
+   * Dropped: every trusted factory answers for its own pools, and a trusted
+   * label is only ever stored once its factory has vouched for the pool.
+   */
+  | "trusted-unverifiable"
   /** A PairCreated from an untrusted emitter, dropped unread (enforce). */
   | "untrusted-emitter"
   /** A PairCreated from an untrusted emitter that the pool's own answers contradict. Dropped. */
   | "announcement-mismatch"
+  /** A PairCreated from an untrusted emitter whose pool could not be read or verified. Dropped. */
+  | "announcement-unverified"
   /** A PairCreated naming a stored pool with a different identity. Dropped: identity is immutable. */
   | "identity-conflict";
 
 /** One reporting window of provenance counts (see PairService.takeProvenanceReport). */
 export interface ProvenanceReport {
   readonly mode: PoolProvenanceMode;
-  /** Pools stored after their trusted factory confirmed them. */
+  /** Pools stored after a trusted factory's registry confirmed them. */
   readonly verified: number;
   /** Pools stored from a trusted factory's own PairCreated log. */
   readonly fromCreationLogs: number;
+  /** Stored pools without a factory whose trusted factory's own PairCreated filled it in. */
+  readonly factoriesFilled: number;
   /** Per reason: the count, what it led to, and the top factories ("none" = no factory()). */
   readonly reasons: Partial<
     Record<
@@ -144,12 +156,16 @@ type ProvenanceVerdict =
  * real identity:
  *  - A PairCreated log counts only when its emitter is a trusted factory.
  *  - A lazily found pool is verified by asking the factory it claims whether
- *    that factory registered it (Contracts.poolRegistration).
+ *    that factory registered it (Contracts.poolRegistration). A pool with no
+ *    factory() is verified when a trusted factory's registry names it.
  *  - A pool proven inconsistent is dropped in both modes. A pool whose
  *    provenance cannot be established is stored and counted under
- *    DEX_POOL_PROVENANCE=observe and dropped under enforce.
+ *    DEX_POOL_PROVENANCE=observe and dropped under enforce. A trusted
+ *    factory's address is only stored on a pool that factory vouched for.
  *  - Counts go out on one periodic log line (PoolProvenanceReporter).
- *  - Pools already stored are not re-verified.
+ *  - Pools already stored are not re-verified. The only change a stored
+ *    identity can take is a missing factory, filled in by that factory's own
+ *    PairCreated.
  *
  * During history backfill, `ensureMany` batch-resolves unknown pools up front so
  * swap ingestion is not blocked on sequential RPC per event. Addresses that
@@ -183,9 +199,11 @@ export class PairService {
   private readonly cache = new Map<string, { pair: Pair; at: number }>();
   /**
    * Notified when a pair row is FIRST persisted (PairCreated or lazy chain
-   * fetch), with the discovering log's context. Launch synthesis hangs off this
-   * seam. The listener must be non-blocking — it is invoked synchronously on
-   * the ingest path and any real work must be fire-and-forget.
+   * fetch), with the discovering log's context, and when a stored pool's
+   * missing factory is filled in from its creation log (until then nothing
+   * could attribute it). Launch synthesis hangs off this seam. The listener
+   * must be non-blocking — it is invoked synchronously on the ingest path and
+   * any real work must be fire-and-forget.
    */
   private onNewPair: NewPairListener | undefined;
 
@@ -457,14 +475,18 @@ export class PairService {
    * A PairCreated log. Its topic is public, so the log proves something only
    * through its emitter (log.address cannot be forged):
    *  - A stored pool is returned when the log describes the same V2 identity.
-   *    A log that disagrees is dropped with no write, whoever emitted it.
+   *    A trusted emitter's log about a stored V2 pool with the same tokens and
+   *    no factory fills that factory in. Any other disagreement is dropped
+   *    with no write, whoever emitted it.
    *  - Trusted emitter, unknown pool: the log is the registration. The pool is
    *    inserted from it with no pool RPC, so a launch's first swaps and its
    *    launch context never depend on RPC health.
-   *  - Untrusted emitter, unknown pool: nothing is inserted from the log.
-   *    Observe verifies the pool's own answers instead, and the log is only a
-   *    claim they must match. Enforce drops the log unread: a pool whose
-   *    factory is untrusted would be dropped there anyway.
+   *  - Untrusted emitter, unknown pool: observe verifies the pool's own
+   *    answers, and the log is only a claim they must match. Only a pool that
+   *    announced itself (the emitter is the pool) and answers no pool reads is
+   *    inserted from its log, since nothing else describes it. Enforce drops
+   *    the log unread: a pool whose factory is untrusted would be dropped
+   *    there anyway.
    */
   public async createFromEvent(
     address: string,
@@ -493,6 +515,9 @@ export class PairService {
         this.remember(existing);
         return existing;
       }
+      if (trustedEmitter && fillsMissingFactory(existing, claim)) {
+        return this.fillFactory(existing, claim, ctx ?? { txHash: "", block, ts });
+      }
       this.provenance.count("identity-conflict", claim.factory);
       const meta = {
         address: key,
@@ -514,17 +539,24 @@ export class PairService {
       this.logger.debug("PairCreated from an untrusted emitter dropped", { address: key, emitter: claim.factory });
       return undefined;
     }
-    if (this.isResolutionBlocked(key)) return undefined;
+    // A pool's own announcement outranks an earlier failed lazy resolution of
+    // it: when its reads fail, that log is all that describes it.
+    if (claim.factory !== key && this.isResolutionBlocked(key)) return undefined;
     return this.fetchAndStore(key, block, ts, ctx, claim);
   }
 
-  /** A trusted factory's own PairCreated: the registration itself, inserted with no pool RPC. */
+  /**
+   * Insert a pool from its PairCreated log with no pool RPC: a trusted
+   * factory's own log (the registration itself), or, under observe, the log
+   * of a pool that announced itself and answers no pool reads.
+   */
   private async insertFromCreationLog(
     key: string,
     claim: CreationClaim,
     block: number,
     ts: number,
     ctx: PairDiscoveryContext | undefined,
+    source: "trusted-factory" | "self-announced" = "trusted-factory",
   ): Promise<Pair> {
     await Promise.all([
       this.tokenMetadata.ensure(claim.token0, block),
@@ -550,9 +582,35 @@ export class PairService {
     this.remember(pair);
     // The factory's own log outranks an earlier failed lazy resolution.
     this.failed.delete(key);
-    this.provenance.accept("creation-log");
+    if (source === "trusted-factory") this.provenance.accept("creation-log");
+    else this.provenance.count("self-announced", claim.factory);
     this.notifyNewPair(pair, ctx ?? { txHash: "", block, ts });
-    this.logger.debug("Pair created", { address: key });
+    this.logger.debug("Pair created", { address: key, source });
+    return pair;
+  }
+
+  /**
+   * A trusted factory's own PairCreated for a stored V2 pool with the same
+   * tokens and no factory: a Pons pool, which has no factory(), found through
+   * its swaps while its creation log sat in an ingest gap. The log is the
+   * registration, so the factory is filled in, and the pool is announced with
+   * the log's creation context, since nothing could attribute it before.
+   */
+  private async fillFactory(existing: Pair, claim: CreationClaim, ctx: PairDiscoveryContext): Promise<Pair | undefined> {
+    if (!(await this.pairs.fillMissingFactory(existing.address, claim.token0, claim.token1, claim.factory))) {
+      // The row changed since it was read; judge the log against what is stored now.
+      const current = await this.pairs.get(existing.address);
+      if (current) this.remember(current);
+      return current && matchesClaim(current, claim) ? current : undefined;
+    }
+    const pair: Pair = { ...existing, factory: claim.factory };
+    this.remember(pair);
+    this.provenance.accept("factory-filled");
+    this.notifyNewPair(pair, ctx);
+    this.logger.debug("Missing pool factory filled from its creation log", {
+      address: pair.address,
+      factory: claim.factory,
+    });
     return pair;
   }
 
@@ -562,8 +620,11 @@ export class PairService {
    * pool must also match that log, and a failed READ is not recorded against
    * the address: the log may name a predictable address ahead of the real
    * deployment there, and a recorded failure would block that pool's real
-   * discovery later. A verdict is still recorded, because by then the pool
-   * has named the log's emitter as its own factory.
+   * discovery later. That failure is counted instead, except for a pool that
+   * announced itself: it is inserted from its own log, because nothing else
+   * describes it and no later deployment can land on an address whose code
+   * already emitted that log. A verdict is still recorded, because by then
+   * the pool has named the log's emitter as its own factory.
    */
   private async fetchAndStore(
     address: string,
@@ -572,8 +633,19 @@ export class PairService {
     ctx?: PairDiscoveryContext,
     claim?: CreationClaim,
   ): Promise<Pair | undefined> {
+    let state: PoolState;
     try {
-      const state = await this.contracts.getPoolState(address);
+      state = await this.contracts.getPoolState(address);
+    } catch (err) {
+      if (!claim) {
+        this.recordResolutionFailure(address, err);
+        return undefined;
+      }
+      if (claim.factory === address) return this.insertFromCreationLog(address, claim, block, ts, ctx, "self-announced");
+      this.countUnverifiedAnnouncement(address, claim, err);
+      return undefined;
+    }
+    try {
       if (claim && !stateMatchesClaim(state, claim)) {
         this.provenance.count("announcement-mismatch", claim.factory);
         this.logger.debug("PairCreated from an untrusted emitter does not match its pool; dropped", {
@@ -625,9 +697,20 @@ export class PairService {
       this.logger.debug("Pair discovered lazily", { address, version: state.version });
       return pair;
     } catch (err) {
-      if (!claim) this.recordResolutionFailure(address, err);
+      if (claim) this.countUnverifiedAnnouncement(address, claim, err);
+      else this.recordResolutionFailure(address, err);
       return undefined;
     }
+  }
+
+  /** An untrusted PairCreated whose pool could not be read or verified: counted, never recorded against the address. */
+  private countUnverifiedAnnouncement(address: string, claim: CreationClaim, err: unknown): void {
+    this.provenance.count("announcement-unverified", claim.factory);
+    this.logger.debug("PairCreated from an untrusted emitter could not be verified; dropped", {
+      address,
+      emitter: claim.factory,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 
   /**
@@ -639,7 +722,14 @@ export class PairService {
    * transient path.
    */
   private async judgeProvenance(address: string, state: PoolState): Promise<ProvenanceVerdict> {
-    if (!state.factory) return this.unverified("no-factory");
+    if (!state.factory) {
+      // Pons pools have no factory(), but the Pons factory's registry names
+      // them. The pool keeps its own (empty) answer; its creation log fills
+      // the factory in when it is ingested (see fillFactory).
+      return (await this.registeredByTrustedFactory(address, state))
+        ? { action: "store" }
+        : this.unverified("no-factory");
+    }
     const trusted = this.trusted.has(state.factory);
     if (!trusted && this.mode === "enforce") return this.unverified("untrusted-factory");
     const registration = await this.contracts.poolRegistration(address, state);
@@ -649,10 +739,28 @@ export class PairService {
       case "other":
         return { action: "drop", reason: "registry-mismatch" };
       case "unregistered":
-        return { action: "retry", reason: "registry-zero" };
+        // A trusted factory's zero may be an endpoint lagging the pool's own
+        // reads. An untrusted factory's zero proves nothing either way (a
+        // dynamic-fee factory registers a pool under its creation tier, not
+        // its current fee()), and no answer could make the pool trusted.
+        return trusted ? { action: "retry", reason: "registry-zero" } : this.unverified("untrusted-factory");
       case "unsupported":
-        return this.unverified("registry-unsupported");
+        // Every trusted factory answers for its own pools, so a pool that
+        // names one it cannot be asked about is not that factory's pool, and
+        // storing it would carry the trusted label nobody vouched for.
+        return trusted
+          ? { action: "drop", reason: "trusted-unverifiable" }
+          : this.unverified("registry-unsupported");
     }
+  }
+
+  /** Does a trusted factory's registry name this pool? Asked for a pool with no factory() of its own. */
+  private async registeredByTrustedFactory(address: string, state: PoolState): Promise<boolean> {
+    for (const factory of this.trusted) {
+      const registration = await this.contracts.poolRegistration(address, { ...state, factory });
+      if (registration.status === "registered") return true;
+    }
+    return false;
   }
 
   /** A provenance that cannot be established: the mode decides. */
@@ -735,6 +843,11 @@ function matchesClaim(pair: Pair, claim: CreationClaim): boolean {
   );
 }
 
+/** Is a stored pair the same V2 pool as a PairCreated log describes, short only of a factory? */
+function fillsMissingFactory(pair: Pair, claim: CreationClaim): boolean {
+  return pair.version === "v2" && pair.factory === "" && pair.token0 === claim.token0 && pair.token1 === claim.token1;
+}
+
 /** Do a pool's own answers bear out a PairCreated log about it? */
 function stateMatchesClaim(state: PoolState, claim: CreationClaim): boolean {
   return (
@@ -748,7 +861,12 @@ function stateMatchesClaim(state: PoolState, claim: CreationClaim): boolean {
 /** What a counted reason led to under `mode`. */
 function outcomeOf(reason: ProvenanceReason, mode: PoolProvenanceMode): "stored" | "dropped" | "retried" {
   if (reason === "registry-zero") return "retried";
-  if (reason === "untrusted-factory" || reason === "no-factory" || reason === "registry-unsupported") {
+  if (
+    reason === "untrusted-factory" ||
+    reason === "no-factory" ||
+    reason === "registry-unsupported" ||
+    reason === "self-announced"
+  ) {
     return mode === "observe" ? "stored" : "dropped";
   }
   return "dropped";
@@ -758,11 +876,13 @@ function outcomeOf(reason: ProvenanceReason, mode: PoolProvenanceMode): "stored"
 class ProvenanceCounters {
   private verified = 0;
   private fromCreationLogs = 0;
+  private factoriesFilled = 0;
   private readonly byReason = new Map<ProvenanceReason, { total: number; factories: Map<string, number> }>();
 
-  public accept(kind: "verified" | "creation-log"): void {
+  public accept(kind: "verified" | "creation-log" | "factory-filled"): void {
     if (kind === "verified") this.verified += 1;
-    else this.fromCreationLogs += 1;
+    else if (kind === "creation-log") this.fromCreationLogs += 1;
+    else this.factoriesFilled += 1;
   }
 
   public count(reason: ProvenanceReason, factory: string): void {
@@ -778,7 +898,9 @@ class ProvenanceCounters {
   }
 
   public take(mode: PoolProvenanceMode): ProvenanceReport | null {
-    if (this.verified === 0 && this.fromCreationLogs === 0 && this.byReason.size === 0) return null;
+    if (this.verified === 0 && this.fromCreationLogs === 0 && this.factoriesFilled === 0 && this.byReason.size === 0) {
+      return null;
+    }
     const reasons: Record<string, { total: number; outcome: "stored" | "dropped" | "retried"; factories: Record<string, number> }> = {};
     for (const [reason, entry] of this.byReason) {
       const top = [...entry.factories].sort((a, b) => b[1] - a[1]).slice(0, PROVENANCE_TOP_FACTORIES);
@@ -788,10 +910,12 @@ class ProvenanceCounters {
       mode,
       verified: this.verified,
       fromCreationLogs: this.fromCreationLogs,
+      factoriesFilled: this.factoriesFilled,
       reasons,
     };
     this.verified = 0;
     this.fromCreationLogs = 0;
+    this.factoriesFilled = 0;
     this.byReason.clear();
     return report;
   }

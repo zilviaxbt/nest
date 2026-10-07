@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PoolRegistration } from "../chain";
+import { Contracts, type PoolRegistration } from "../chain";
 import { PairIndexer } from "../indexers/pairs/PairIndexer";
 import { LiquidityIndexer } from "../indexers/liquidity/LiquidityIndexer";
+import { LaunchSynthesizer } from "../launchpads/LaunchSynthesizer";
+import { RpcCallError } from "../rpc/HttpChainClient";
 import { makeEnv } from "../test/kit";
 import type { DecodedEvent, Pair, PoolProvenanceMode } from "../types";
 import { PairService } from "./PairService";
@@ -119,6 +121,20 @@ describe("pool provenance and immutable identity", () => {
     expect(await h.repos.pairs.get(POOL)).toEqual(original);
     h.db.close();
   });
+  it("the SQLite factory fill touches only a V2 row with no factory and the same tokens", async () => {
+    const h = harness();
+    const v2: Pair = { ...original, version: "v2", feeTier: 3000, sqrtPriceX96: null, factory: "" };
+    await h.repos.pairs.upsert({ ...original, factory: "" }); // a v3 row with no factory
+    expect(await h.repos.pairs.fillMissingFactory(POOL, TOKEN0, TOKEN1, FACTORY)).toBe(false);
+    const other = "0x9999999999999999999999999999999999999999";
+    await h.repos.pairs.upsert({ ...v2, address: other });
+    expect(await h.repos.pairs.fillMissingFactory(other, TOKEN0, ATTACKER, FACTORY)).toBe(false);
+    expect(await h.repos.pairs.fillMissingFactory(other, TOKEN0, TOKEN1, FACTORY)).toBe(true);
+    expect(await h.repos.pairs.fillMissingFactory(other, TOKEN0, TOKEN1, ATTACKER)).toBe(false); // already filled
+    expect(await h.repos.pairs.get(other)).toEqual({ ...v2, address: other, factory: FACTORY });
+    expect((await h.repos.pairs.get(POOL))?.factory).toBe("");
+    h.db.close();
+  });
   it("an empty factory allowlist disables new discovery (enforce)", async () => {
     const h = harness({ trusted: [], mode: "enforce" });
     expect(await h.service.ensure(POOL, 30, 40)).toBeUndefined();
@@ -140,33 +156,44 @@ describe("observe mode stores what it cannot verify, and counts it", () => {
       mode: "observe",
       verified: 0,
       fromCreationLogs: 0,
+      factoriesFilled: 0,
       reasons: { "untrusted-factory": { total: 1, outcome: "stored", factories: { [ATTACKER]: 1 } } },
     });
     expect(h.service.takeProvenanceReport()).toBeNull();
     h.db.close();
   });
-  it("stores a pool without factory() or without a registry getter, but enforce drops both", async () => {
+  it("stores a pool without factory() that no trusted registry names, but enforce drops it", async () => {
     for (const mode of ["observe", "enforce"] as const) {
-      const noFactory = harness({ factory: "", mode });
-      expect(Boolean(await noFactory.service.ensure(POOL, 30, 40))).toBe(mode === "observe");
-      expect(noFactory.contracts.poolRegistration).not.toHaveBeenCalled();
-      expect(noFactory.service.takeProvenanceReport()?.reasons["no-factory"]).toEqual({
+      const h = harness({ factory: "", mode, registration: () => ({ status: "unregistered" }) });
+      expect(Boolean(await h.service.ensure(POOL, 30, 40))).toBe(mode === "observe");
+      // Each trusted factory is asked whether it registered the pool.
+      expect(h.contracts.poolRegistration).toHaveBeenCalledWith(POOL, { ...state, factory: FACTORY });
+      expect(h.service.takeProvenanceReport()?.reasons["no-factory"]).toEqual({
         total: 1, outcome: mode === "observe" ? "stored" : "dropped", factories: { none: 1 },
       });
-      noFactory.db.close();
-
-      const unsupported = harness({ mode, registration: () => ({ status: "unsupported" }) });
-      expect(Boolean(await unsupported.service.ensure(POOL, 30, 40))).toBe(mode === "observe");
-      expect(unsupported.service.takeProvenanceReport()?.reasons["registry-unsupported"]).toEqual({
-        total: 1, outcome: mode === "observe" ? "stored" : "dropped", factories: { [FACTORY]: 1 },
-      });
-      unsupported.db.close();
+      h.db.close();
+    }
+  });
+  it("stores a pool whose untrusted factory has no registry getter, but enforce drops it unasked", async () => {
+    for (const mode of ["observe", "enforce"] as const) {
+      const h = harness({ factory: ATTACKER, mode, registration: () => ({ status: "unsupported" }) });
+      expect(Boolean(await h.service.ensure(POOL, 30, 40))).toBe(mode === "observe");
+      const report = h.service.takeProvenanceReport();
+      if (mode === "observe") {
+        expect(report?.reasons["registry-unsupported"]).toEqual({ total: 1, outcome: "stored", factories: { [ATTACKER]: 1 } });
+      } else {
+        expect(report?.reasons["untrusted-factory"]).toEqual({ total: 1, outcome: "dropped", factories: { [ATTACKER]: 1 } });
+        expect(h.contracts.poolRegistration).not.toHaveBeenCalled();
+      }
+      h.db.close();
     }
   });
   it("counts a fully verified pool as verified", async () => {
     const h = harness();
     expect(await h.service.ensure(POOL, 30, 40)).toMatchObject({ factory: FACTORY });
-    expect(h.service.takeProvenanceReport()).toEqual({ mode: "observe", verified: 1, fromCreationLogs: 0, reasons: {} });
+    expect(h.service.takeProvenanceReport()).toEqual({
+      mode: "observe", verified: 1, fromCreationLogs: 0, factoriesFilled: 0, reasons: {},
+    });
     h.db.close();
   });
   it("drops a counterfeit its claimed factory disowns in observe mode too, for good", async () => {
@@ -232,9 +259,52 @@ describe("a PairCreated from an untrusted emitter is only a claim the pool must 
     const h = harness({ poolStateError: (call) => (call === 1 ? new Error("execution reverted") : undefined) });
     await new PairIndexer(h.service, h.logger).handleEvent(created(ATTACKER, TOKEN1));
     expect(await h.repos.pairs.get(POOL)).toBeUndefined();
+    // Counted, so a pool lost this way shows up in the report the enforce decision is read from.
+    expect(h.service.takeProvenanceReport()?.reasons["announcement-unverified"]).toEqual({
+      total: 1, outcome: "dropped", factories: { [ATTACKER]: 1 },
+    });
     // A revert on the lazy path is permanent; on the claim path it was never recorded.
     expect(await h.service.ensure(POOL, 31, 41)).toMatchObject({ factory: FACTORY });
     h.db.close();
+  });
+  it("inserts a pool that announced itself and answers no pool reads from its own log", async () => {
+    const h = harness({ poolStateError: () => new Error("execution reverted") });
+    const listener = vi.fn();
+    h.service.setOnNewPair(listener);
+    await new PairIndexer(h.service, h.logger).handleEvent(created(POOL, TOKEN1)); // emitted by the pool itself
+    const stored = await h.repos.pairs.get(POOL);
+    expect(stored).toMatchObject({ factory: POOL, token0: TOKEN0, token1: TOKEN1, version: "v2", reserve0: "0", createdBlock: 30 });
+    expect(listener).toHaveBeenCalledWith(expect.objectContaining({ address: POOL, factory: POOL }), {
+      txHash: "0xtx", block: 30, ts: 40,
+    });
+    expect(h.service.takeProvenanceReport()?.reasons["self-announced"]).toEqual({
+      total: 1, outcome: "stored", factories: { [POOL]: 1 },
+    });
+    // Its swaps resolve to the stored row instead of to a permanent revert.
+    expect(await h.service.ensure(POOL, 31, 41)).toMatchObject({ address: POOL, factory: POOL, token1: TOKEN1 });
+    expect(h.contracts.getPoolState).toHaveBeenCalledTimes(1);
+    h.db.close();
+
+    const enforce = harness({ mode: "enforce", poolStateError: () => new Error("execution reverted") });
+    await new PairIndexer(enforce.service, enforce.logger).handleEvent(created(POOL, TOKEN1));
+    expect(await enforce.repos.pairs.get(POOL)).toBeUndefined();
+    expect(enforce.contracts.getPoolState).not.toHaveBeenCalled();
+    enforce.db.close();
+  });
+  it("lets a pool's own announcement outrank the revert its swaps hit first (its log replayed from a gap)", async () => {
+    const h = harness({ poolStateError: () => new Error("execution reverted") });
+    expect(await h.service.ensure(POOL, 50, 60)).toBeUndefined(); // blocked for good on the lazy path
+    await new PairIndexer(h.service, h.logger).handleEvent(created(POOL, TOKEN1));
+    expect(await h.repos.pairs.get(POOL)).toMatchObject({ factory: POOL, token1: TOKEN1 });
+    expect(await h.service.ensure(POOL, 51, 61)).toMatchObject({ address: POOL });
+    // Someone else's log about a blocked address still reads nothing.
+    const other = harness({ poolStateError: () => new Error("execution reverted") });
+    expect(await other.service.ensure(POOL, 50, 60)).toBeUndefined();
+    await new PairIndexer(other.service, other.logger).handleEvent(created(ATTACKER, TOKEN1));
+    expect(other.contracts.getPoolState).toHaveBeenCalledTimes(1);
+    expect(await other.repos.pairs.get(POOL)).toBeUndefined();
+    h.db.close();
+    other.db.close();
   });
   it("never lets a log rewrite a stored pool, and keeps quiet about untrusted emitters", async () => {
     const h = harness();
@@ -254,6 +324,159 @@ describe("a PairCreated from an untrusted emitter is only a claim the pool must 
     expect(await h.service.ensure(POOL, 30, 40)).toBeUndefined(); // reverted: blocked for good
     expect(await h.service.createFromEvent(POOL, TOKEN0, TOKEN1, FACTORY, 31, 41)).toMatchObject({ factory: FACTORY });
     expect(await h.service.ensure(POOL, 32, 42)).toMatchObject({ address: POOL });
+    h.db.close();
+  });
+});
+
+const revert = () => {
+  throw new RpcCallError("execution reverted", "CALL_EXCEPTION");
+};
+const word = (v: bigint | string) =>
+  typeof v === "string" ? v.replace(/^0x/, "").padStart(64, "0") : v.toString(16).padStart(64, "0");
+const SEL = {
+  token0: "0x0dfe1681", token1: "0xd21220a7", factory: "0xc45a0155", getReserves: "0x0902f1ac",
+  slot0: "0x3850c7bd", fee: "0xddca3f43", tickSpacing: "0xd0c93a7c", getPair: "0xe6a43905",
+} as const;
+/** The real Contracts over a selector-level chain: `answers[contract][selector]`, and a revert for everything else. */
+function chainHarness(mode: PoolProvenanceMode, trusted: string[], answers: Record<string, Record<string, string>>) {
+  const env = makeEnv();
+  const client = { call: async (to: string, data: string) => answers[to.toLowerCase()]?.[data.slice(0, 10)] ?? revert() };
+  const service = new PairService(env.repos.pairs, { ensure: async () => undefined } as never,
+    new Contracts(client as never), env.logger, { trustedFactories: trusted, mode });
+  return { ...env, service };
+}
+
+describe("a trusted factory's address is only ever stored on a pool that factory vouched for", () => {
+  const TRUSTED_V3 = FACTORY; // answers getPool, so getPair reverts on it
+  const PAD = "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd"; // a V2-style pad factory: no getPool at all
+  it("drops a pool naming a trusted factory that cannot be asked about it, in both modes and for good", async () => {
+    for (const mode of ["observe", "enforce"] as const) {
+      const { advance } = clock();
+      const h = harness({ mode, registration: () => ({ status: "unsupported" }) });
+      expect(await h.service.ensure(POOL, 30, 40)).toBeUndefined();
+      advance(24 * 60 * 60_000);
+      expect(await h.service.ensure(POOL, 31, 41)).toBeUndefined();
+      expect(h.contracts.getPoolState).toHaveBeenCalledTimes(1);
+      expect(await h.repos.pairs.get(POOL)).toBeUndefined();
+      expect(h.service.takeProvenanceReport()?.reasons["trusted-unverifiable"]).toEqual({
+        total: 1, outcome: "dropped", factories: { [FACTORY]: 1 },
+      });
+      h.db.close();
+      vi.restoreAllMocks();
+    }
+  });
+  it("refuses a V2-shaped counterfeit wearing a V3 factory's name, and a V3-shaped one wearing a pad's", async () => {
+    const V2_FAKE = "0xc0ffee0000000000000000000000000000000001";
+    const V3_FAKE = "0xc0ffee0000000000000000000000000000000002";
+    const h = chainHarness("observe", [TRUSTED_V3, PAD], {
+      [V2_FAKE]: {
+        [SEL.token0]: "0x" + word(TOKEN0), [SEL.token1]: "0x" + word(TOKEN1), [SEL.factory]: "0x" + word(TRUSTED_V3),
+        // The reserves its own Syncs would claim: no capital behind them.
+        [SEL.getReserves]: "0x" + word(10n ** 27n) + word(45n * 10n ** 18n) + word(0n),
+      },
+      [V3_FAKE]: {
+        [SEL.token0]: "0x" + word(TOKEN0), [SEL.token1]: "0x" + word(TOKEN1), [SEL.factory]: "0x" + word(PAD),
+        [SEL.slot0]: "0x" + word(2n ** 96n) + word(0n).repeat(6), [SEL.fee]: "0x" + word(3000n),
+        [SEL.tickSpacing]: "0x" + word(60n),
+      },
+    });
+    expect(await h.service.ensure(V2_FAKE, 30, 40)).toBeUndefined();
+    expect(await h.service.ensure(V3_FAKE, 30, 40)).toBeUndefined();
+    expect(await h.repos.pairs.count()).toBe(0);
+    expect(h.service.takeProvenanceReport()?.reasons["trusted-unverifiable"]).toEqual({
+      total: 2, outcome: "dropped", factories: { [TRUSTED_V3]: 1, [PAD]: 1 },
+    });
+    h.db.close();
+  });
+});
+
+describe("a pool without factory() is verified through the trusted registry that names it", () => {
+  const PONS = "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd";
+  const OTHER = "0x7777777777777777777777777777777777777777";
+  it("stores it in both modes, keeping its own empty answer, and asks each trusted factory in turn", async () => {
+    for (const mode of ["observe", "enforce"] as const) {
+      const h = harness({ factory: "", mode, trusted: [OTHER, FACTORY],
+        registration: (call) => (call === 2 ? { status: "registered" } : { status: "other", registered: ATTACKER }) });
+      expect(await h.service.ensure(POOL, 30, 40)).toMatchObject({ address: POOL, factory: "" });
+      expect(h.contracts.poolRegistration).toHaveBeenNthCalledWith(1, POOL, { ...state, factory: OTHER });
+      expect(h.contracts.poolRegistration).toHaveBeenNthCalledWith(2, POOL, { ...state, factory: FACTORY });
+      expect(h.service.takeProvenanceReport()).toMatchObject({ verified: 1, reasons: {} });
+      h.db.close();
+    }
+  });
+  it("keeps a Pons pool found through its swaps under enforce, through the real registry lookups", async () => {
+    // Pons pools revert on factory(); the Pons factory's getPair names them, a V3 factory's getPair reverts.
+    const h = chainHarness("enforce", [FACTORY, PONS], {
+      [POOL]: {
+        [SEL.token0]: "0x" + word(TOKEN0), [SEL.token1]: "0x" + word(TOKEN1),
+        [SEL.getReserves]: "0x" + word(10n ** 18n) + word(10n ** 27n) + word(0n),
+      },
+      [PONS]: { [SEL.getPair]: "0x" + word(POOL) },
+    });
+    expect(await h.service.ensure(POOL, 82_621_062, 1_791_391_285)).toMatchObject({ factory: "", version: "v2" });
+    expect(await h.service.ensure(POOL, 82_621_100, 1_791_391_300)).toMatchObject({ address: POOL });
+    h.db.close();
+  });
+});
+
+describe("a trusted factory's own PairCreated fills in a stored pool's missing factory", () => {
+  const PONS = "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd";
+  /** A Pons pool first found through its swaps, stored with no factory, while its PairCreated sat in a gap. */
+  async function lazilyStored(trusted = [FACTORY]) {
+    const h = harness({ factory: "", trusted, registration: () => ({ status: "registered" }) });
+    const listener = vi.fn();
+    h.service.setOnNewPair(listener);
+    expect(await h.service.ensure(POOL, 50, 60, { txHash: "0xswap", block: 50, ts: 60 })).toMatchObject({ factory: "" });
+    h.service.takeProvenanceReport();
+    return { ...h, listener };
+  }
+  it("fills it, announces the pool with the creation log's context, and a replay changes nothing", async () => {
+    const h = await lazilyStored();
+    const ctx = { txHash: "0xcreate", block: 30, ts: 40 };
+    const filled = await h.service.createFromEvent(POOL, TOKEN0, TOKEN1, FACTORY, 30, 40, ctx);
+    expect(filled).toMatchObject({ address: POOL, factory: FACTORY, createdBlock: 50 });
+    expect(await h.repos.pairs.get(POOL)).toMatchObject({ factory: FACTORY, token0: TOKEN0, token1: TOKEN1, version: "v2" });
+    expect(h.listener).toHaveBeenLastCalledWith(filled, ctx);
+    expect(h.service.takeProvenanceReport()).toMatchObject({ factoriesFilled: 1, reasons: {} });
+    expect(await h.service.createFromEvent(POOL, TOKEN0, TOKEN1, FACTORY, 30, 40, ctx)).toMatchObject({ factory: FACTORY });
+    expect(h.listener).toHaveBeenCalledTimes(2); // the lazy store, then the fill
+    expect(h.contracts.getPoolState).toHaveBeenCalledTimes(1);
+    h.db.close();
+  });
+  it("is filled only by a trusted emitter's log with the same tokens, and only on a V2 row", async () => {
+    const h = await lazilyStored();
+    expect(await h.service.createFromEvent(POOL, TOKEN0, TOKEN1, ATTACKER, 30, 40)).toBeUndefined();
+    expect(await h.service.createFromEvent(POOL, TOKEN0, ATTACKER, FACTORY, 30, 40)).toBeUndefined();
+    expect((await h.repos.pairs.get(POOL))?.factory).toBe("");
+    expect(h.service.takeProvenanceReport()?.reasons["identity-conflict"]?.total).toBe(2);
+    h.db.close();
+
+    const v3 = harness();
+    await v3.repos.pairs.upsert({ ...original, factory: "" });
+    expect(await v3.service.createFromEvent(POOL, TOKEN0, TOKEN1, FACTORY, 30, 40)).toBeUndefined();
+    expect((await v3.repos.pairs.get(POOL))?.factory).toBe("");
+    v3.db.close();
+  });
+  it("synthesizes the Pons launch from the creation transaction, not from the swap that revealed the pool", async () => {
+    const h = await lazilyStored([PONS]);
+    // TOKEN0 plays WETH here, so TOKEN1 is the launched token.
+    const synth = new LaunchSynthesizer(h.repos.launches, undefined, {} as never,
+      { wrappedNative: TOKEN0, disabled: false }, h.logger);
+    h.service.setOnNewPair((pair, ctx) => synth.onPairDiscovered(pair, ctx));
+    await h.service.createFromEvent(POOL, TOKEN0, TOKEN1, PONS, 30, 40, { txHash: "0xcreate", block: 30, ts: 40 });
+    await synth.whenIdle();
+    expect(await h.repos.launches.get(TOKEN1)).toMatchObject({ pool: POOL, factory: PONS, block: 30, txHash: "0xcreate" });
+    h.db.close();
+  });
+});
+
+describe("an untrusted factory's zero-address answer does not cost the pool under observe", () => {
+  it("stores the pool as untrusted with no cooldown (a trusted factory's zero is retried, above)", async () => {
+    const h = harness({ factory: ATTACKER, registration: () => ({ status: "unregistered" }) });
+    expect(await h.service.ensure(POOL, 30, 40)).toMatchObject({ address: POOL, factory: ATTACKER });
+    expect(h.service.takeProvenanceReport()?.reasons).toEqual({
+      "untrusted-factory": { total: 1, outcome: "stored", factories: { [ATTACKER]: 1 } },
+    });
     h.db.close();
   });
 });

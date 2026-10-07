@@ -481,6 +481,16 @@ class PgPairRepository {
       ],
     );
   }
+  async fillMissingFactory(address: string, token0: string, token1: string, factory: string): Promise<boolean> {
+    this.byTokenCache.delete(token0.toLowerCase());
+    this.byTokenCache.delete(token1.toLowerCase());
+    const res = await this.exec.query(
+      `UPDATE pairs SET factory = $4
+       WHERE address = $1 AND factory = '' AND version = 'v2' AND token0 = $2 AND token1 = $3`,
+      [address.toLowerCase(), token0.toLowerCase(), token1.toLowerCase(), factory.toLowerCase()],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
   async get(address: string): Promise<Pair | undefined> {
     const { rows } = await this.exec.query<PairRow>(`SELECT * FROM pairs WHERE address=$1`, [
       address.toLowerCase(),

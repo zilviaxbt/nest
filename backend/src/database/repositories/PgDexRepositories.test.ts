@@ -1925,4 +1925,14 @@ describe("Pg pair identity", () => {
     expect(update).toContain("COALESCE(pairs.fee_tier, EXCLUDED.fee_tier)");
     expect(update).toContain("pairs.pool_id IS NOT DISTINCT FROM EXCLUDED.pool_id");
   });
+  it("fills only a missing factory, only on a V2 row with the same tokens, and says whether it did", async () => {
+    const { repos, statements } = fakeRepos(); // rowCount 0: nothing matched
+    await expect(repos.pairs.fillMissingFactory("0xPOOL", "0xA", "0xB", "0xFACTORY")).resolves.toBe(false);
+    expect(statements).toHaveLength(1);
+    const text = statements[0].text.replace(/\s+/g, " ");
+    expect(text).toMatch(/^UPDATE pairs SET factory = \$4 WHERE /);
+    expect(text).toContain("address = $1 AND factory = '' AND version = 'v2' AND token0 = $2 AND token1 = $3");
+    expect(statements[0].params).toEqual(["0xpool", "0xa", "0xb", "0xfactory"]);
+    await expect(fakeReposWithRows([{}]).repos.pairs.fillMissingFactory("0xpool", "0xa", "0xb", "0xf")).resolves.toBe(true);
+  });
 });

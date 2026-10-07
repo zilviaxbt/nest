@@ -247,7 +247,8 @@ export interface DexConfig {
    * launchpad registry's pool factories and DEX_TRUSTED_FACTORY_ADDRESSES.
    * A PairCreated log emitted by one of these registers a pool on its own; a
    * pool found any other way must name one of these as its factory and be
-   * registered there before it counts as trusted.
+   * registered there before it counts as trusted (a pool with no factory()
+   * counts once one of them has registered it).
    */
   readonly trustedFactories: string[];
   /** DEX_POOL_PROVENANCE (default `observe`). */
