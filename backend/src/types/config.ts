@@ -177,9 +177,9 @@ export interface MonitorConfig {
    */
   readonly host: string;
   /**
-   * Shared secret required on the swap-events ingest endpoint. When set, the
-   * web app must send it as `x-nest-ops-token`. Leave empty only when the
-   * monitor is loopback-bound and the web app runs on the same host.
+   * Shared secret required on all ops routes except minimal health. The web
+   * app sends `x-nest-ops-token`; browsers use Basic auth (username ops).
+   * An unset token disables access, including on loopback.
    */
   readonly ingestToken: string | undefined;
   /**

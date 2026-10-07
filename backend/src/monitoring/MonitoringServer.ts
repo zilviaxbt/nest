@@ -3,6 +3,7 @@ import type { Server } from "node:http";
 
 import type { ILifecycle, ILogger } from "../interfaces";
 import type { MonitorConfig } from "../types";
+import { opsAuthAllowed } from "./opsAuth";
 import { DASHBOARD_HTML } from "./dashboard";
 import type { DbLookup, DbLookupKind } from "./DbLookup";
 import { DB_LOOKUP_HTML } from "./dbLookupPage";
@@ -84,6 +85,12 @@ export class MonitoringServer implements ILifecycle {
   }
 
   private registerRoutes(): void {
+    // Authenticate before parsing bodies or exposing ops metadata. Basic auth
+    // lets an SSH-tunnel browser load the existing dashboard and its fetches.
+    this.app.use((req, res, next) => {
+      if (req.path === "/health") { next(); return; }
+      if (this.assertIngestAuth(req, res)) next();
+    });
     this.app.get("/", (_req: Request, res: Response) => {
       res.type("html").send(DASHBOARD_HTML);
     });
@@ -151,8 +158,7 @@ export class MonitoringServer implements ILifecycle {
       res.json({ status: "ok", uptime: process.uptime() });
     });
 
-    // Runtime controls (currently just the receipt-backfill kill-switch). Read is
-    // open (loopback dashboard); the mutating POST reuses the ingest token check.
+    // Runtime controls require the same ops credentials as the dashboard.
     this.app.get("/controls.json", (_req: Request, res: Response) => {
       this.handleControlsRead(res);
     });
@@ -173,8 +179,7 @@ export class MonitoringServer implements ILifecycle {
       this.handleDbSearch(req, res);
     });
 
-    // Redash-lite SQL explorer (read-only SELECT). Metadata GETs are open on
-    // loopback; POST /db/sql reuses the ingest token when configured.
+    // SQL metadata and queries require ops authentication.
     this.app.get("/db/sources", (_req: Request, res: Response) => {
       this.handleDbSources(res);
     });
@@ -397,9 +402,12 @@ export class MonitoringServer implements ILifecycle {
 
   private assertIngestAuth(req: Request, res: Response): boolean {
     const token = this.config.ingestToken;
-    if (!token) return true;
-    const provided = req.get("x-nest-ops-token");
-    if (provided !== token) {
+    if (!token) {
+      res.status(503).json({ error: "monitor authentication is not configured" });
+      return false;
+    }
+    if (!opsAuthAllowed(req, token)) {
+      res.set("WWW-Authenticate", 'Basic realm="Nest Ops", charset="UTF-8"');
       res.status(401).json({ error: "unauthorized" });
       return false;
     }
@@ -459,6 +467,7 @@ export class MonitoringServer implements ILifecycle {
       this.server?.close((err) => (err ? reject(err) : resolve()));
     });
     this.server = undefined;
+    await this.sqlConsole?.close();
     this.logger.info("Monitoring dashboard stopped");
   }
 }

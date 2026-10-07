@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import type { Pool } from "pg";
 import type { Database } from "../database/Database";
 import type { PgDatabase } from "../database/PgDatabase";
 
@@ -42,6 +44,7 @@ const QUERY_TIMEOUT_MS = 5000;
 
 const FORBIDDEN =
   /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|REPLACE|VACUUM|REINDEX|GRANT|REVOKE|COPY|TRUNCATE|CALL|EXECUTE|DO)\b/i;
+const SIDE_EFFECT_FUNCTION = /\b(set_config|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_read_file|pg_read_binary_file|pg_write_file|dblink|lo_import|lo_export)\b/i;
 const SELECT_INTO = /\bINTO\b\s+(?:TEMP|TEMPORARY|TABLE|["`\w])/i;
 
 function stripComments(sql: string): string {
@@ -59,9 +62,10 @@ function assertSafeSelect(sql: string): void {
   if (!sql) throw new Error("empty query");
   if (sql.includes(";")) throw new Error("multiple statements are not allowed");
   if (FORBIDDEN.test(sql)) throw new Error("only SELECT / WITH / EXPLAIN queries are allowed");
+  if (SIDE_EFFECT_FUNCTION.test(sql)) throw new Error("side-effect functions are not allowed");
   if (SELECT_INTO.test(sql)) throw new Error("SELECT INTO is not allowed");
-  if (!/^(SELECT|WITH|EXPLAIN)\b/i.test(sql)) {
-    throw new Error("query must start with SELECT, WITH, or EXPLAIN");
+  if (!/^(SELECT|WITH)\b/i.test(sql)) {
+    throw new Error("query must start with SELECT or WITH");
   }
 }
 
@@ -71,11 +75,9 @@ function clampLimit(raw: unknown): number {
   return Math.min(MAX_LIMIT, Math.max(1, Math.floor(n)));
 }
 
-/** Append LIMIT when the statement is a plain SELECT/WITH without one. */
+/** Cap the outer result, regardless of literal or subquery LIMIT clauses. */
 function ensureLimit(sql: string, limit: number): string {
-  if (/^EXPLAIN\b/i.test(sql)) return sql;
-  if (/\bLIMIT\s+\d+/i.test(sql)) return sql;
-  return `${sql}\nLIMIT ${limit}`;
+  return `SELECT * FROM (${sql}\n) AS nest_console_result LIMIT ${limit + 1}`;
 }
 
 function serializeCell(value: unknown): string | number | boolean | null {
@@ -101,12 +103,46 @@ function quoteIdentSqlite(name: string): string {
   return `"${name}"`;
 }
 
+export interface SqlConsoleOptions {
+  /** Dedicated pools using a distinct, nonprivileged SELECT-only login. */
+  readonly dexQueryPool?: Pool;
+  readonly explorerQueryPool?: Pool;
+  readonly timeoutMs?: number;
+}
+
+// Runs in a separately killable process: synchronous SQLite must never occupy
+// the indexer event loop. No schema writes, mutable shared handle or extensions.
+const SQLITE_QUERY_CHILD = `
+const fs = require('node:fs');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const Sqlite = require(input.module);
+const db = new Sqlite(input.path, { readonly: true, fileMustExist: true });
+try {
+  db.pragma('query_only = ON');
+  const stmt = db.prepare(input.sql);
+  if (!stmt.readonly) throw new Error('only read-only statements are allowed');
+  const rows = [];
+  for (const row of stmt.iterate()) {
+    rows.push(row);
+    if (rows.length >= input.maxRows) break;
+  }
+  process.stdout.write(JSON.stringify(rows, (_key, value) =>
+    typeof value === 'bigint' ? value.toString() : value));
+} finally { db.close(); }
+`;
+
 export class SqlConsole {
   constructor(
     private readonly sqlite: Database,
     private readonly dexPg?: PgDatabase,
     private readonly explorerPg?: PgDatabase,
+    private readonly options: SqlConsoleOptions = {},
   ) {}
+
+  public async close(): Promise<void> {
+    await Promise.all([...new Set([this.options.dexQueryPool, this.options.explorerQueryPool])]
+      .filter((pool): pool is Pool => !!pool).map((pool) => pool.end()));
+  }
 
   public listSources(): SqlSourceInfo[] {
     const out: SqlSourceInfo[] = [
@@ -181,7 +217,9 @@ export class SqlConsole {
     if (source === "sqlite") {
       return this.querySqlite(sql, limit, started);
     }
-    return this.queryPg(this.pgFor(source), sql, limit, started);
+    const pool = source === "dex-pg" ? this.options.dexQueryPool : this.options.explorerQueryPool;
+    if (!pool) throw new Error("SQL queries require a dedicated read-only monitor database login");
+    return this.queryPg(this.pgFor(source), pool, sql, limit, started);
   }
 
   /** Helper used by the UI when clicking a table. */
@@ -215,68 +253,75 @@ export class SqlConsole {
   }
 
   private async querySqlite(sql: string, limit: number, started: number): Promise<SqlQueryResult> {
-    const db = this.sqlite.db;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        // better-sqlite3 supports interrupt(); typings omit it on some versions.
-        (db as { interrupt?: () => void }).interrupt?.();
-      } catch {
-        /* ignore */
-      }
-    }, QUERY_TIMEOUT_MS);
-    try {
-      const stmt = db.prepare(sql);
-      const rawRows = stmt.all() as Array<Record<string, unknown>>;
-      if (timedOut) throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`);
-      return this.packRows(rawRows, limit, started, sql);
-    } catch (err) {
-      if (timedOut) throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`, { cause: err });
-      throw err instanceof Error ? err : new Error(String(err));
-    } finally {
-      clearTimeout(timer);
-    }
+    const path = this.sqlite.db.name;
+    if (!path || path === ":memory:") throw new Error("SQL console requires a file-backed SQLite database");
+    const timeoutMs = this.options.timeoutMs ?? QUERY_TIMEOUT_MS;
+    const rows = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+      const child = execFile(process.execPath, ["--max-old-space-size=64", "-e", SQLITE_QUERY_CHILD], {
+        timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+      }, (error, stdout) => {
+        if (error) {
+          reject(new Error(error.killed ? `query timed out or exceeded its result budget after ${timeoutMs}ms` : "SQLite query failed", { cause: error }));
+          return;
+        }
+        try { resolve(JSON.parse(stdout) as Array<Record<string, unknown>>); }
+        catch (error) { reject(error instanceof Error ? error : new Error(String(error))); }
+      });
+      child.stdin?.on("error", () => { /* execFile reports child termination. */ });
+      child.stdin?.end(JSON.stringify({ path, sql, maxRows: limit + 1, module: require.resolve("better-sqlite3") }));
+    });
+    return this.packRows(rows, limit, started, sql);
   }
 
   private async queryPg(
-    pg: PgDatabase,
+    writer: PgDatabase,
+    pool: Pool,
     sql: string,
     limit: number,
     started: number,
   ): Promise<SqlQueryResult> {
-    const client = await pg.pool.connect();
+    const client = await pool.connect();
+    client.on("error", () => { /* In-flight queries reject; avoid an unhandled error event. */ });
     try {
-      await client.query("BEGIN");
-      await client.query(`SET LOCAL statement_timeout = ${QUERY_TIMEOUT_MS}`);
+      await client.query("BEGIN READ ONLY");
+      await client.query(`SET LOCAL statement_timeout = ${this.options.timeoutMs ?? QUERY_TIMEOUT_MS}`);
+      await client.query("SET LOCAL lock_timeout = 1000");
+      const identity = await client.query<{ name: string; privileged: boolean }>(`
+        SELECT current_user AS name,
+          (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
+           OR pg_has_role(current_user, 'pg_signal_backend', 'MEMBER')
+           OR pg_has_role(current_user, 'pg_read_server_files', 'MEMBER')
+           OR pg_has_role(current_user, 'pg_write_server_files', 'MEMBER')
+           OR pg_has_role(current_user, 'pg_execute_server_program', 'MEMBER')
+           OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND c.relkind IN ('r','p','v','m','f')
+               AND has_table_privilege(current_user, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))
+           OR EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_%'
+             AND n.nspname <> 'information_schema' AND has_schema_privilege(current_user, n.oid, 'CREATE')))
+          AS privileged FROM pg_roles r WHERE r.rolname = current_user`);
+      const writerIdentity = await writer.query<{ name: string }>("SELECT current_user AS name");
+      const role = identity.rows[0];
+      if (!role || role.privileged || role.name === writerIdentity[0]?.name) {
+        throw new Error("Monitor SQL login must be distinct from the writer and have only SELECT privileges");
+      }
       const res = await client.query(sql);
       await client.query("COMMIT");
       const rawRows = (res.rows ?? []) as Array<Record<string, unknown>>;
-      // Prefer driver field names when present (handles empty result sets).
-      if (rawRows.length === 0 && res.fields?.length) {
-        return {
-          columns: res.fields.map((f) => f.name),
-          rows: [],
-          rowCount: 0,
-          truncated: false,
-          elapsedMs: Date.now() - started,
-          sql,
-        };
-      }
-      return this.packRows(rawRows, limit, started, sql);
+      const packed = this.packRows(rawRows, limit, started, sql);
+      if (!rawRows.length && res.fields?.length) packed.columns = res.fields.map((f) => f.name);
+      return packed;
     } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch {
-        /* best-effort */
-      }
+      try { await client.query("ROLLBACK"); } catch { /* The connection is discarded below. */ }
       const msg = err instanceof Error ? err.message : String(err);
       if (/statement timeout|canceling statement/i.test(msg)) {
-        throw new Error(`query timed out after ${QUERY_TIMEOUT_MS}ms`, { cause: err });
+        throw new Error(`query timed out after ${this.options.timeoutMs ?? QUERY_TIMEOUT_MS}ms`, { cause: err });
       }
       throw err instanceof Error ? err : new Error(msg);
     } finally {
-      client.release();
+      // Destroy instead of returning arbitrary session state to ANY pool. This
+      // also releases session locks and survives DISCARD failures/disconnects.
+      client.release(true);
     }
   }
 

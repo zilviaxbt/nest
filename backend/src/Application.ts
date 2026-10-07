@@ -1,3 +1,5 @@
+import { Pool } from "pg";
+
 import {
   AlertsEvaluator,
   ChannelDispatcher,
@@ -794,7 +796,14 @@ export class Application {
       receiptBackfillControl,
       rpcUsageControl,
       new DbLookup(analytics, explorerService),
-      new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase),
+      new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase, {
+        dexQueryPool: process.env.MONITOR_DEX_PG_URL ? new Pool({
+          connectionString: process.env.MONITOR_DEX_PG_URL, max: 1, connectionTimeoutMillis: 5000,
+        }) : undefined,
+        explorerQueryPool: process.env.MONITOR_EXPLORER_PG_URL ? new Pool({
+          connectionString: process.env.MONITOR_EXPLORER_PG_URL, max: 1, connectionTimeoutMillis: 5000,
+        }) : undefined,
+      }),
     );
 
     // Fills in total supply for tokens indexed before supply tracking existed

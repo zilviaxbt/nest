@@ -636,7 +636,19 @@ export class ApiServer implements ILifecycle {
     // Nest Alerts rules/inbox API (mounted only when the alerts subsystem has
     // its Postgres store — same gating as the evaluator, spec §7).
     if (this.alertsApi) {
-      this.app.use("/api/alerts", createAlertsRouter(this.alertsApi, this.logger));
+      this.app.use("/api/alerts", (req, res, next) => {
+        // Alerts contain private reads and mutations: only the authenticated
+        // BFF may stamp an owner. Public-data and loopback exemptions do not apply.
+        if (!this.authPolicy.token) {
+          res.status(503).json({ error: "alerts relay authentication is not configured" });
+          return;
+        }
+        if (!apiAuthAllowed(req, { ...this.authPolicy, allowLoopback: false })) {
+          res.status(401).json({ error: "unauthorized" });
+          return;
+        }
+        next();
+      }, createAlertsRouter(this.alertsApi, this.logger));
       this.logger.info("Alerts API mounted", { base: "/api/alerts" });
     }
 

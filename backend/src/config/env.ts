@@ -487,11 +487,10 @@ export function loadConfig(): LoadConfigResult {
     );
   }
 
-  const monitorLoopback = ["127.0.0.1", "localhost", "::1"].includes(config.monitor.host);
-  if (config.monitor.enabled && !monitorLoopback && !config.monitor.ingestToken) {
+  if (config.monitor.enabled && !config.monitor.ingestToken) {
     warnings.push(
-      `MONITOR_HOST is "${config.monitor.host}" (not loopback) but MONITOR_INGEST_TOKEN is unset — ` +
-        "the swap-events ingest endpoint would accept unauthenticated writes. Set a token.",
+      "MONITOR_INGEST_TOKEN is unset — ops pages, metadata, SQL, controls and ingest " +
+        "will refuse requests. Configure the token before using the monitor.",
     );
   }
 

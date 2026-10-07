@@ -24,10 +24,9 @@ import {
 
 /**
  * Builds the `/api/alerts` router (spec §7) — rules CRUD, the inbox, and an
- * ops health surface. Mounted like createExplorerRouter, behind the optional
- * x-nest-api-token gate; because that gate is OPEN when API_AUTH_TOKEN is
- * unset, `owner` here is DATA scoping a query, never proof of identity — the
- * Next BFF is the layer that proves the session wallet matches it.
+ * ops health surface. ApiServer requires a configured x-nest-api-token for
+ * this entire private surface, including loopback. The trusted Next BFF proves
+ * a session wallet before stamping owner; an owner string alone is not identity.
  *
  * Correctness owned here (not by callers):
  *  - params/target re-validation before every insert AND on params patches

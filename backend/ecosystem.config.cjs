@@ -14,9 +14,9 @@
  * Live explorer ingestion alone is ~26M getBlock/month at 10 blk/s — size
  * your Dwellir plan accordingly before going 24/7.
  *
- * MONITOR_INGEST_TOKEN: required when MONITOR_HOST is not loopback (web app
- * on a different host). Mirror the same value as NEST_OPS_INGEST_TOKEN in
- * the Next.js env.
+ * MONITOR_INGEST_TOKEN is required for all ops routes (except minimal health).
+ * Monitor defaults to loopback; explicitly configure MONITOR_HOST for remote
+ * ingest and mirror the token as NEST_OPS_INGEST_TOKEN in the Next.js env.
  */
 module.exports = {
   apps: [
@@ -29,7 +29,6 @@ module.exports = {
       env: {
         NODE_ENV: "production",
         NEST_ROLE: "indexer",
-        MONITOR_HOST: "0.0.0.0",
       },
       max_memory_restart: "4000M",
       time: true,
