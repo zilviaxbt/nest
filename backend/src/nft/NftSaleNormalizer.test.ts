@@ -206,7 +206,7 @@ describe("NftSaleNormalizer", () => {
     await seedWatermarks(env, 100, 200);
     await env.explorer.nft.upsertTransfers([transfer({ txHash: "0xw1" })]);
     await env.explorer.transactions.upsertMany([tx({ hash: "0xw1", value: "0" })]);
-    await env.explorer.tokenTransfers.upsertMany([
+    await env.explorer.tokenTransfers.insertMany([
       {
         chainId: 0,
         txHash: "0xw1",

@@ -127,9 +127,13 @@ export function createSqliteExplorerAdapter(
       pruneOlderThanChunk: async (ts, limit) => sync.logs.pruneOlderThanChunk(ts, limit),
     },
     tokenTransfers: {
-      upsertMany: async (rows) => {
-        sync.tokenTransfers.upsertMany(rows);
+      insertMany: async (rows) => {
+        sync.tokenTransfers.insertMany(rows);
       },
+      applyBalanceDeltas: async (deltas) => {
+        sync.tokenTransfers.applyBalanceDeltas(deltas);
+      },
+      seedDeltaFloor: async (block) => sync.tokenTransfers.seedDeltaFloor(block),
       backfillBalances: async () => sync.tokenTransfers.backfillBalances(),
       byTx: async (h) => sync.tokenTransfers.byTx(h),
       byToken: async (t, limit, before, beforeLog) =>

@@ -424,6 +424,13 @@ export interface ExplorerConfig {
   readonly pruneBatchRows: number;
   /** Prune pass cadence (ms). Each pass drains to done in chunks, then sleeps. */
   readonly pruneIntervalMs: number;
+  /**
+   * EXPLORER_ALLOW_BALANCE_RESEED (default false). On Postgres the boot-time
+   * token_balances reseed is refused once the ERC-20 delta floor is set or
+   * retention is on, because it sums only the transfer rows that survive;
+   * true lets an operator who restored full transfer history force it.
+   */
+  readonly allowBalanceReseed: boolean;
 }
 
 /**

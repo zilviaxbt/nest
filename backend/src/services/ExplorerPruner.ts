@@ -41,16 +41,18 @@ const RESUME_LAG_BLOCKS = 150;
  * window therefore renders without its logs/transfers; that asymmetry is the
  * design, not a bug.
  *
- * BALANCE CAVEAT: token_balances are maintained INCREMENTALLY from
- * token_transfers (each insert applies its delta), so pruning transfer HISTORY
- * is safe for balances — but any future full re-seed (backfillBalances
- * recomputes from the surviving transfer rows) would need an archive
- * re-backfill of transfers first, or it silently shrinks every balance.
- * Pruning also breaks the PK-novelty gate the delta path relies on: a
- * re-ingested old transfer whose row was pruned looks new again. So after a
- * pass fully drains logs + token_transfers, the pruner records the cutoff as
- * `balances:covered_from` — the delta path skips balance writes below it (and
- * NftBackfiller stops deriving below it, where the logs are gone).
+ * BALANCE CAVEAT: token_balances are maintained INCREMENTALLY: each block's
+ * ERC-20 deltas are applied once, in the transaction that first inserts its
+ * `blocks` row (block novelty, Explorer Plan A PR-0) — and blocks are never
+ * pruned, so pruning transfer HISTORY can neither skip nor repeat a delta.
+ * Any full re-seed (backfillBalances recomputes from the surviving transfer
+ * rows) would silently shrink every balance, which is why Application refuses
+ * it on a pruned Postgres store. After a pass fully drains logs +
+ * token_transfers, the pruner still records the cutoff as
+ * `balances:covered_from`: NftBackfiller stops deriving below it (the logs are
+ * gone), and the one-time delta floor seed reads it. Until PR-0 the delta path
+ * itself skipped balance writes below it, because a pruned transfer row
+ * re-ingested looked new to the old PK-novelty gate.
  *
  * SwapPruner pattern: rolling interval, chunked deletes that yield the event
  * loop between bounded transactions, staggered first run, unref'd timers,
@@ -149,10 +151,10 @@ export class ExplorerPruner implements ILifecycle {
       const tokenTransfers = await this.drain((chunk) =>
         this.explorer.tokenTransfers.pruneOlderThanChunk(baseCutoff, chunk),
       );
-      // Both delta-feeding tables fully drained to the cutoff (not cut short by
-      // stop()): everything below it is now unrecoverable through PK novelty,
-      // so advance the coverage watermark the balance path and NftBackfiller
-      // gate on. Monotonic max — a pass never moves coverage backwards.
+      // Both tables fully drained to the cutoff (not cut short by stop()):
+      // advance the coverage watermark NftBackfiller bounds its walk on (and
+      // the one-time delta floor seed reads). Monotonic max — a pass never
+      // moves coverage backwards.
       if (this.running && logs.complete && tokenTransfers.complete) {
         const prev = (await this.explorer.meta.getNumber(META_BALANCES_COVERED_FROM)) ?? 0;
         if (baseCutoff > prev) {
