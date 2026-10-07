@@ -11,7 +11,7 @@ import {
   type ExplorerIngestCounter,
   type CoreIndexerConfig,
 } from "./CoreIndexer";
-import { META_REL_BLOCK, RelationshipAggregator } from "./RelationshipAggregator";
+import { MAX_PASS_BLOCKS, META_REL_BLOCK, RelationshipAggregator } from "./RelationshipAggregator";
 import { TRANSFER_TOPIC, ZERO_ADDRESS } from "./decode";
 
 const WALLET_A = "0x1111111111111111111111111111111111111111";
@@ -961,6 +961,70 @@ describe("RelationshipAggregator", () => {
     next.mockRestore(); aggregate.mockRestore();
     expect(await agg.runOnce()).toBe(1);
     expect((await env.explorer.relationships.outbound(WALLET_A, 10)).find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    env.db.close();
+  });
+
+  it("caps every pass at 500 blocks and runs a tick's configured chunk as consecutive passes", async () => {
+    const { env, client } = makeIndexer();
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 1_300);
+    // Data at every block from 100 up, so only the span or the tail ends a pass.
+    vi.spyOn(env.explorer.relationships, "nextDataBlock").mockImplementation(async (from) => Math.max(from, 100));
+    const passes: Array<[number, number]> = [];
+    vi.spyOn(env.explorer.relationships, "aggregateTxRange").mockImplementation(async (from, to) => {
+      passes.push([from, to]);
+      return [];
+    });
+    const transactions = vi.spyOn(env.explorer, "transaction");
+    // The box runs EXPLORER_REL_CHUNK_BLOCKS=5000.
+    const agg = new RelationshipAggregator(env.explorer, client, { intervalMs: 1000, chunkBlocks: 5_000 }, env.logger);
+
+    expect(await agg.runOnce()).toBe(MAX_PASS_BLOCKS);
+    expect(passes).toEqual([[100, 599]]);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBe(599);
+
+    // A tick keeps going in 500-block passes and stops at the short one that
+    // reaches the tail, without an empty pass after it.
+    expect(await agg.runTick()).toBe(701);
+    expect(passes).toEqual([[100, 599], [600, 1_099], [1_100, 1_300]]);
+    expect(transactions).toHaveBeenCalledTimes(3);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBe(1_300);
+    env.db.close();
+  });
+
+  it("ends a tick at its configured chunk, at the next pass once the tail falls behind, and after stop()", async () => {
+    const { env } = makeIndexer();
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 5_000);
+    let head = 5_000;
+    const gateClient = { ...fakeClient({}), getBlockNumber: async () => head };
+    vi.spyOn(env.explorer.relationships, "nextDataBlock").mockImplementation(async (from) => Math.max(from, 100));
+    const passes: Array<[number, number]> = [];
+    const aggregate = vi.spyOn(env.explorer.relationships, "aggregateTxRange").mockImplementation(async (from, to) => {
+      passes.push([from, to]);
+      return [];
+    });
+    const agg = new RelationshipAggregator(env.explorer, gateClient, { intervalMs: 1000, chunkBlocks: 1_200 }, env.logger);
+
+    // 1,200 blocks: two full passes and a 200-block remainder.
+    expect(await agg.runTick()).toBe(1_200);
+    expect(passes).toEqual([[100, 599], [600, 1_099], [1_100, 1_299]]);
+
+    // The tail falls 600 behind during the next tick's first pass: the
+    // second pass finds the gate closed, and the tick ends with the
+    // watermark where that first pass left it.
+    passes.length = 0;
+    aggregate.mockImplementation(async (from, to) => {
+      passes.push([from, to]);
+      head = 5_600;
+      return [];
+    });
+    expect(await agg.runTick()).toBe(MAX_PASS_BLOCKS);
+    expect(passes).toEqual([[1_300, 1_799]]);
+    expect(await env.explorer.meta.getNumber(META_REL_BLOCK)).toBe(1_799);
+
+    head = 5_000;
+    await agg.stop();
+    expect(await agg.runTick()).toBe(0);
+    expect(passes).toEqual([[1_300, 1_799]]);
     env.db.close();
   });
 
