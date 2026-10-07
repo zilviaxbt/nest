@@ -4,6 +4,8 @@ import {
   getAddress,
   maxUint256,
   parseUnits,
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
   type Address,
   type EIP1193Provider,
 } from "viem";
@@ -27,12 +29,22 @@ import {
   quoteOtherAmount,
   removeV3Liquidity,
   truncateDecimalAmount,
-  liquidityTransactionStatus,
+  advanceLiquidityTransaction,
+  checkLiquidityTransaction,
+  LIQUIDITY_DROPPED_HEAD_MARGIN_MS,
+  LIQUIDITY_VERDICT_HOLD_MS,
   type V3Position,
   withdrawalDisclosure,
   type LiquidityReadClient,
 } from "./actions";
-import { LiquidityPendingError, readLiquidityTransaction, writeLiquidityTransaction } from "./pending";
+import {
+  LIQUIDITY_STUCK_AFTER_MS,
+  LiquidityPendingError,
+  readLiquidityTransaction,
+  resetLiquidityTransactionsForTests,
+  writeLiquidityTransaction,
+  type LiquidityTransaction,
+} from "./pending";
 import { TARGET_CHAIN } from "@/lib/wallet/chain";
 import {
   UNSUPPORTED_DEX_MESSAGE,
@@ -157,9 +169,11 @@ function decodeRouterCall(tx: TxRequest): { functionName: string; args: readonly
 }
 
 afterEach(() => {
-  const row = readLiquidityTransaction(OWNER);
-  if (row) writeLiquidityTransaction({ ...row, status: "confirmed" });
+  // Forget every tracked broadcast and in-flight reservation, so no test starts
+  // blocked by the pending record or the wallet reservation another one left.
+  resetLiquidityTransactionsForTests();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   setLiquidityReadClient(null);
   vi.unstubAllEnvs();
   vi.resetModules();
@@ -924,25 +938,285 @@ describe("liquidity review regressions", () => {
     expect(recorded.status).toBe("pending");
     await expect(addLiquidity(addParams(provider))).rejects.toBeInstanceOf(LiquidityPendingError);
     expect(sent).toHaveLength(1);
-    expect(await liquidityTransactionStatus(recorded.hash)).toBe("pending");
+    expect((await checkLiquidityTransaction(recorded, null)).row.status).toBe("pending");
     available = true;
-    expect(await liquidityTransactionStatus(recorded.hash)).toBe("confirmed");
+    expect((await checkLiquidityTransaction(recorded, null)).row.status).toBe("confirmed");
+  });
+
+  it("reserves the action while the wallet is open and rejects a concurrent deposit", async () => {
+    const { client } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
+    setLiquidityReadClient(client);
+    let broadcast!: (hash: string) => void;
+    const sent = vi.fn(() => new Promise<string>(resolve => { broadcast = resolve; }));
+    const provider = { request: async ({ method }: { method: string }) =>
+      method === "eth_chainId" ? TARGET_CHAIN.chainIdHex : sent() } as unknown as EIP1193Provider;
+    const params = { provider, owner: OWNER, version: "v2" as const, poolAddress: POOL,
+      tokenA: TOKEN_A, tokenB: TOKEN_B, amountA: "1", amountB: "1", useNativeEth: false };
+    const first = addLiquidity(params);
+    await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+    await expect(addLiquidity(params)).rejects.toThrow("already awaiting wallet confirmation");
+    broadcast(`0x${"34".repeat(32)}`);
+    await first;
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses the send when another tab holds the wallet reservation", async () => {
+    // The in-page Set is empty here, so only the Web Lock stands between this
+    // call and a second wallet prompt: navigator.locks hands back no lock when
+    // another tab already holds it.
+    const request = vi.fn(async (_name: string, _options: unknown, callback: (lock: null) => unknown) => callback(null));
+    vi.stubGlobal("navigator", { locks: { request } });
+    const { client, log } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(addLiquidity(addParams(provider))).rejects.toThrow("already awaiting wallet confirmation");
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining(OWNER.toLowerCase()),
+      { ifAvailable: true },
+      expect.any(Function),
+    );
+    expect(sent).toEqual([]);
   });
 });
 
-it("reserves the action while the wallet is open and rejects a concurrent deposit", async () => {
-  const { client } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
-  setLiquidityReadClient(client);
-  let broadcast!: (hash: string) => void;
-  const sent = vi.fn(() => new Promise<string>(resolve => { broadcast = resolve; }));
-  const provider = { request: async ({ method }: { method: string }) =>
-    method === "eth_chainId" ? TARGET_CHAIN.chainIdHex : sent() } as unknown as EIP1193Provider;
-  const params = { provider, owner: OWNER, version: "v2" as const, poolAddress: POOL,
-    tokenA: TOKEN_A, tokenB: TOKEN_B, amountA: "1", amountB: "1", useNativeEth: false };
-  const first = addLiquidity(params);
-  await vi.waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
-  await expect(addLiquidity(params)).rejects.toThrow("already awaiting wallet confirmation");
-  broadcast(`0x${"34".repeat(32)}`);
-  await first;
-  expect(sent).toHaveBeenCalledTimes(1);
+describe("checkLiquidityTransaction", () => {
+  const HASH = `0x${"77".repeat(32)}` as const;
+  const SENT_AT = 1_000_000_000_000;
+  const MINUTE = 60_000;
+  const pendingRow = (over: Partial<LiquidityTransaction> = {}): LiquidityTransaction => ({
+    owner: OWNER.toLowerCase(),
+    hash: HASH,
+    chainId: 4663,
+    submittedAt: SENT_AT,
+    status: "pending",
+    ...over,
+  });
+
+  const notFound = {
+    receipt: (): never => {
+      throw new TransactionReceiptNotFoundError({ hash: HASH });
+    },
+    tx: (): never => {
+      throw new TransactionNotFoundError({ hash: HASH });
+    },
+  };
+  const rpcDown = (): never => {
+    throw new Error("HttpRequestError: 503");
+  };
+  const unmined = (nonce: number) => () => ({ hash: HASH, nonce, blockNumber: null });
+  /** A current node: its head is the moment of the poll. */
+  const currentHead = (now: number) => () => Math.floor(now / 1000);
+
+  /**
+   * The chain as the poll sees it. Each answer is a value or a thrower, so a test
+   * can tell a definite "not found" (viem's named errors) from an RPC failure,
+   * which must never count as evidence. Unstubbed reads answer "not found".
+   */
+  function chain(answers: {
+    receipt?: () => unknown;
+    tx?: () => unknown;
+    count?: () => number;
+    headSeconds?: () => number;
+  }): string[] {
+    const reads: string[] = [];
+    const client = {
+      async getTransactionReceipt() {
+        reads.push("receipt");
+        return (answers.receipt ?? notFound.receipt)();
+      },
+      async getTransaction() {
+        reads.push("tx");
+        return (answers.tx ?? notFound.tx)();
+      },
+      async getTransactionCount() {
+        reads.push("count");
+        if (!answers.count) throw new Error("unstubbed count");
+        return answers.count();
+      },
+      async getBlock() {
+        reads.push("head");
+        if (!answers.headSeconds) throw new Error("unstubbed head");
+        return { timestamp: BigInt(answers.headSeconds()) };
+      },
+    };
+    setLiquidityReadClient(client as unknown as LiquidityReadClient);
+    return reads;
+  }
+
+  it("ends the record with the receipt's verdict", async () => {
+    chain({ receipt: () => ({ status: "success" }) });
+    expect((await checkLiquidityTransaction(pendingRow(), null, SENT_AT)).row.status).toBe("confirmed");
+    chain({ receipt: () => ({ status: "reverted" }) });
+    expect((await checkLiquidityTransaction(pendingRow(), null, SENT_AT)).row.status).toBe("reverted");
+  });
+
+  it("never reads an RPC outage as evidence, however long it lasts", async () => {
+    // The read RPC being down is the case this tracking exists for: a record
+    // that unblocked on errors alone would re-enable a deposit that went through.
+    const now = SENT_AT + 60 * MINUTE;
+    const reads = chain({ receipt: rpcDown, tx: rpcDown, headSeconds: currentHead(now) });
+    const result = await checkLiquidityTransaction(pendingRow(), null, now);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+    expect(reads).toEqual(["receipt"]);
+  });
+
+  it("stores the nonce once a node returns the transaction", async () => {
+    chain({ tx: unmined(7), count: () => 7 });
+    const result = await checkLiquidityTransaction(pendingRow(), null, SENT_AT + MINUTE);
+    expect(result.row).toMatchObject({ status: "pending", nonce: 7 });
+    expect(result.suspicion).toBeNull();
+  });
+
+  it("ends a record as replaced only after the taken nonce has held for the hold time", async () => {
+    // Mined nonce 8 > this transaction's 7: another transaction took the slot.
+    chain({ count: () => 8 });
+    const row = pendingRow({ nonce: 7 });
+    const first = await checkLiquidityTransaction(row, null, SENT_AT + MINUTE);
+    expect(first.row.status).toBe("pending");
+    expect(first.suspicion).toEqual({ hash: HASH, kind: "replaced", since: SENT_AT + MINUTE });
+
+    const early = await checkLiquidityTransaction(row, first.suspicion, SENT_AT + MINUTE + LIQUIDITY_VERDICT_HOLD_MS - 1);
+    expect(early.row.status).toBe("pending");
+    expect(early.suspicion).toBe(first.suspicion);
+
+    const held = await checkLiquidityTransaction(row, first.suspicion, SENT_AT + MINUTE + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(held.row.status).toBe("replaced");
+    expect(held.suspicion).toBeNull();
+  });
+
+  it("takes a receipt that turns up on the last look over the inference", async () => {
+    let receipts = 0;
+    chain({
+      receipt: () => {
+        receipts += 1;
+        // The poll's first read misses it; the read just before ending the record finds it.
+        if (receipts === 1) notFound.receipt();
+        return { status: "success" };
+      },
+      count: () => 8,
+    });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(receipts).toBe(2);
+    expect(result.row.status).toBe("confirmed");
+  });
+
+  it("does not suspect a transaction the node reports as mined", async () => {
+    // A receipt read that lands on a lagging node, beside a transaction read that
+    // shows a block: the deposit went through, so nothing may unblock.
+    chain({ tx: () => ({ hash: HASH, nonce: 7, blockNumber: 123n }), count: () => 8 });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+  });
+
+  it("drops a held suspicion once the nonce is seen not taken", async () => {
+    chain({ count: () => 7 });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+  });
+
+  it("keeps a held suspicion when the nonce read fails, without ending the record", async () => {
+    chain({ count: rpcDown });
+    const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), suspicion, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBe(suspicion);
+  });
+
+  it("waits the full stuck time before it suspects a hash nobody has seen", async () => {
+    const now = SENT_AT + LIQUIDITY_STUCK_AFTER_MS - 1;
+    const reads = chain({ headSeconds: currentHead(now) });
+    const result = await checkLiquidityTransaction(pendingRow(), null, now);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+    expect(reads).not.toContain("head");
+  });
+
+  it("ends a record as dropped once a current node has held no record of it for the hold time", async () => {
+    const at = SENT_AT + LIQUIDITY_STUCK_AFTER_MS;
+    chain({ headSeconds: currentHead(at) });
+    const first = await checkLiquidityTransaction(pendingRow(), null, at);
+    expect(first.row.status).toBe("pending");
+    expect(first.suspicion).toMatchObject({ kind: "dropped", since: at });
+
+    chain({ headSeconds: currentHead(at + LIQUIDITY_VERDICT_HOLD_MS) });
+    const held = await checkLiquidityTransaction(pendingRow(), first.suspicion, at + LIQUIDITY_VERDICT_HOLD_MS);
+    expect(held.row.status).toBe("dropped");
+  });
+
+  it("never drops a hash on the word of a stalled node", async () => {
+    // A node whose head stopped before the send (plus the margin) has simply not
+    // reached the transaction yet; its "not found" proves nothing.
+    const at = SENT_AT + 60 * MINUTE;
+    chain({ headSeconds: () => Math.floor((SENT_AT + LIQUIDITY_DROPPED_HEAD_MARGIN_MS - 1000) / 1000) });
+    const suspicion = { hash: HASH, kind: "dropped" as const, since: SENT_AT + LIQUIDITY_STUCK_AFTER_MS };
+    const result = await checkLiquidityTransaction(pendingRow(), suspicion, at);
+    expect(result.row.status).toBe("pending");
+    // Not refuted either: the node may catch up and confirm the reading.
+    expect(result.suspicion).toBe(suspicion);
+  });
+
+  it("never drops a hash when the transaction read fails rather than answering", async () => {
+    const at = SENT_AT + 60 * MINUTE;
+    const reads = chain({ tx: rpcDown, headSeconds: currentHead(at) });
+    const result = await checkLiquidityTransaction(pendingRow(), null, at);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toBeNull();
+    expect(reads).not.toContain("head");
+  });
+
+  it("refutes a dropped suspicion once the transaction is found", async () => {
+    chain({ tx: unmined(7), count: () => 7 });
+    const suspicion = { hash: HASH, kind: "dropped" as const, since: SENT_AT + LIQUIDITY_STUCK_AFTER_MS };
+    const result = await checkLiquidityTransaction(pendingRow(), suspicion, SENT_AT + 60 * MINUTE);
+    expect(result.row).toMatchObject({ status: "pending", nonce: 7 });
+    expect(result.suspicion).toBeNull();
+  });
+
+  describe("advanceLiquidityTransaction", () => {
+    it("stores the poll's verdict while the record is still pending", async () => {
+      writeLiquidityTransaction(pendingRow());
+      chain({ receipt: () => ({ status: "success" }) });
+      await advanceLiquidityTransaction(OWNER, null, SENT_AT);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("confirmed");
+    });
+
+    it("never overwrites an ending another tab stored while the reads were out", async () => {
+      writeLiquidityTransaction(pendingRow());
+      chain({
+        receipt: () => {
+          // Another tab's receipt lands mid-read; this poll's answer is older.
+          writeLiquidityTransaction(pendingRow({ status: "reverted" }));
+          notFound.receipt();
+        },
+        tx: unmined(7),
+        count: () => 7,
+      });
+      await advanceLiquidityTransaction(OWNER, null, SENT_AT + MINUTE);
+      expect(readLiquidityTransaction(OWNER)).toMatchObject({ status: "reverted" });
+      expect(readLiquidityTransaction(OWNER)?.nonce).toBeUndefined();
+    });
+
+    it("leaves an ended record alone and carries no suspicion", async () => {
+      writeLiquidityTransaction(pendingRow({ status: "confirmed" }));
+      const reads = chain({});
+      const suspicion = { hash: HASH, kind: "replaced" as const, since: SENT_AT };
+      expect(await advanceLiquidityTransaction(OWNER, suspicion, SENT_AT)).toBeNull();
+      expect(reads).toEqual([]);
+    });
+  });
+
+  it("ignores a suspicion held for a different hash", async () => {
+    chain({ count: () => 8 });
+    const other = { hash: `0x${"88".repeat(32)}` as const, kind: "replaced" as const, since: SENT_AT };
+    const result = await checkLiquidityTransaction(pendingRow({ nonce: 7 }), other, SENT_AT + 5 * MINUTE);
+    expect(result.row.status).toBe("pending");
+    expect(result.suspicion).toEqual({ hash: HASH, kind: "replaced", since: SENT_AT + 5 * MINUTE });
+  });
 });
+

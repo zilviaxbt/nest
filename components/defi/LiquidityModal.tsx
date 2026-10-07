@@ -4,6 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Address } from "viem";
 import { useLiquidityDecimals, useLiquidityTransaction } from "@/lib/liquidity/hooks";
 import { LiquidityPendingError } from "@/lib/liquidity/pending";
+import {
+  LIQUIDITY_STATUS_COPY,
+  liquidityStatusView,
+  type LiquidityStatusView,
+} from "@/lib/liquidity/status";
 import { useWallet } from "@/lib/wallet/context";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
@@ -115,6 +120,58 @@ export function LiquidityDisclosure({
   );
 }
 
+/**
+ * The status line, error line and transaction link under a liquidity action, as
+ * liquidityStatusView decided them. Shared with NewPositionFlow.
+ */
+export function LiquidityStatus({
+  view,
+  explorer,
+  onClear,
+}: {
+  view: LiquidityStatusView;
+  explorer: string;
+  onClear: () => void;
+}) {
+  return (
+    <>
+      {view.message && (
+        <p className="text-center text-[13px] text-success">
+          {view.message}
+          {view.canClear && (
+            <>
+              {" "}
+              <button
+                type="button"
+                onClick={onClear}
+                className="text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              >
+                Clear
+              </button>
+            </>
+          )}
+        </p>
+      )}
+      {view.error && (
+        // Inline mono error per the input grammar — never a toast.
+        <p className="break-words text-center font-mono text-[11px] text-destructive">
+          {view.error}
+        </p>
+      )}
+      {view.hash && (
+        <a
+          href={`${explorer}/tx/${view.hash}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block text-center text-[13px] text-primary hover:underline"
+        >
+          View transaction ↗
+        </a>
+      )}
+    </>
+  );
+}
+
 export function LiquidityModal({
   pool: initialPool,
   pools,
@@ -160,6 +217,8 @@ export function LiquidityModal({
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
+  // The last action's receipt wait ran out and tracking took over its hash.
+  const [handoff, setHandoff] = useState(false);
   const [positionsOwner, setPositionsOwner] = useState<string | null>(null);
   const [positions, setPositions] = useState<V3Position[]>([]);
   const [v2Lp, setV2Lp] = useState<bigint>(0n);
@@ -167,11 +226,21 @@ export function LiquidityModal({
   const [selectedPos, setSelectedPos] = useState<bigint | null>(null);
   const [unlimitedApproval, setUnlimitedApproval] = useState(false);
 
-  const trackedTransaction = useLiquidityTransaction(address);
-  const pending = trackedTransaction?.status === "pending";
-  const displayedHash = trackedTransaction?.hash ?? txHash;
-  const trackingStatus = busy && trackedTransaction?.hash !== txHash ? null : trackedTransaction?.status === "reverted" ? "Transaction reverted"
-    : trackedTransaction?.status === "confirmed" ? "Transaction confirmed" : null;
+  // The send in flight waits on its own receipt, so tracking polls only after.
+  const tracking = useLiquidityTransaction(address, { poll: !busy });
+  const pending = tracking.pending != null;
+  const statusView = liquidityStatusView({
+    busy,
+    status,
+    error,
+    txHash,
+    handoff,
+    pending: tracking.pending,
+    resolved: tracking.resolved,
+    stuck: tracking.stuck,
+  });
+  // Set once a handed-off or resumed transaction confirms; re-reads the positions.
+  const trackedConfirmation = statusView.confirmedHash;
 
   const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
@@ -256,7 +325,7 @@ export function LiquidityModal({
 
   useEffect(() => {
     refreshPositions();
-  }, [refreshPositions]);
+  }, [refreshPositions, trackedConfirmation]);
 
   const matchingPositions = useMemo(() => {
     if (!pool || pool.version !== "v3" || positionsOwner !== address?.toLowerCase()) return [];
@@ -337,6 +406,25 @@ export function LiquidityModal({
     setTokenB(tokenA);
   };
 
+  const beginAction = () => {
+    setBusy(true);
+    setError(null);
+    setStatus("Confirm in your wallet…");
+    setTxHash(null);
+    setHandoff(false);
+  };
+  const onBroadcast = (hash: `0x${string}`) => {
+    setTxHash(hash);
+    setStatus(LIQUIDITY_STATUS_COPY.pending);
+  };
+  // The receipt wait ran out, or another send is still pending: tracking reports
+  // that hash from here until it ends.
+  const handOff = (hash: `0x${string}`) => {
+    setTxHash(hash);
+    setStatus(null);
+    setHandoff(true);
+  };
+
   const handleAdd = async () => {
     if (!walletProvider || !address) {
       setWalletOpen(true);
@@ -346,10 +434,7 @@ export function LiquidityModal({
       setError("Select a token pair with an existing pool");
       return;
     }
-    setBusy(true);
-    setError(null);
-    setStatus("Confirm in your wallet…");
-    setTxHash(null);
+    beginAction();
     try {
       const hash = await addLiquidity({
         provider: walletProvider,
@@ -361,7 +446,7 @@ export function LiquidityModal({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
-        onBroadcast: (hash) => { setTxHash(hash); setStatus("Transaction submitted — awaiting confirmation"); },
+        onBroadcast,
         // Passed explicitly, not left to defaults: these are the two numbers the
         // summary above the button promised, so they have to be the same numbers.
         slippageBps: DEFAULT_SLIPPAGE_BPS,
@@ -375,8 +460,7 @@ export function LiquidityModal({
       await refreshPositions();
     } catch (e) {
       if (e instanceof LiquidityPendingError) {
-        setTxHash(e.hash);
-        setStatus(e.message);
+        handOff(e.hash);
         return;
       }
       setError(e instanceof Error ? e.message : "Add liquidity failed");
@@ -392,10 +476,7 @@ export function LiquidityModal({
       return;
     }
     if (!pool) return;
-    setBusy(true);
-    setError(null);
-    setStatus("Confirm in your wallet…");
-    setTxHash(null);
+    beginAction();
     try {
       let hash: `0x${string}`;
       if (pool.version === "v3") {
@@ -409,7 +490,7 @@ export function LiquidityModal({
           liquidity: pos.liquidity,
           percent: removePct,
           slippageBps: DEFAULT_SLIPPAGE_BPS,
-          onBroadcast: (hash) => { setTxHash(hash); setStatus("Transaction submitted — awaiting confirmation"); },
+          onBroadcast,
         });
       } else {
         if (v2Lp <= 0n) throw new Error("No LP tokens in this pool");
@@ -423,7 +504,7 @@ export function LiquidityModal({
           percent: removePct,
           slippageBps: DEFAULT_SLIPPAGE_BPS,
           approvalMode,
-          onBroadcast: (hash) => { setTxHash(hash); setStatus("Transaction submitted — awaiting confirmation"); },
+          onBroadcast,
         });
       }
       setTxHash(hash);
@@ -431,8 +512,7 @@ export function LiquidityModal({
       await refreshPositions();
     } catch (e) {
       if (e instanceof LiquidityPendingError) {
-        setTxHash(e.hash);
-        setStatus(e.message);
+        handOff(e.hash);
         return;
       }
       setError(e instanceof Error ? e.message : "Remove liquidity failed");
@@ -799,25 +879,7 @@ export function LiquidityModal({
               </>
             )}
 
-            {(pending || trackingStatus || status) && (
-              <p className="text-center text-[13px] text-success">{pending ? "Transaction submitted — awaiting confirmation" : trackingStatus ?? status}</p>
-            )}
-            {error && (
-              // Inline mono error per the input grammar — never a toast.
-              <p className="break-words text-center font-mono text-[11px] text-destructive">
-                {error}
-              </p>
-            )}
-            {displayedHash && (
-              <a
-                href={`${explorer}/tx/${displayedHash}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="block text-center text-[13px] text-primary hover:underline"
-              >
-                View transaction ↗
-              </a>
-            )}
+            <LiquidityStatus view={statusView} explorer={explorer} onClear={tracking.clear} />
           </div>
         </div>
       </div>

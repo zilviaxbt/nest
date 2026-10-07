@@ -40,9 +40,12 @@ import {
 
 import {
   assertNoPendingLiquidity,
+  LIQUIDITY_STUCK_AFTER_MS,
   LiquidityPendingError,
+  readLiquidityTransaction,
   writeLiquidityTransaction,
   withLiquiditySubmissionLock,
+  type LiquidityTransaction,
 } from "./pending";
 
 const MAX_UINT128 = (1n << 128n) - 1n;
@@ -54,7 +57,12 @@ const MAX_UINT128 = (1n << 128n) - 1n;
  */
 export type LiquidityReadClient = Pick<
   PublicClient,
-  "readContract" | "simulateContract" | "getTransactionReceipt"
+  | "readContract"
+  | "simulateContract"
+  | "getTransactionReceipt"
+  | "getTransaction"
+  | "getTransactionCount"
+  | "getBlock"
 >;
 
 let readClientOverride: LiquidityReadClient | null = null;
@@ -148,9 +156,166 @@ async function sendTx(
   } as never)) as `0x${string}`;
 }
 
-export async function liquidityTransactionStatus(hash: `0x${string}`): Promise<"pending" | "confirmed" | "reverted"> {
-  const receipt = await publicClient().getTransactionReceipt({ hash }).catch(() => null);
-  return receipt ? (receipt.status === "reverted" ? "reverted" : "confirmed") : "pending";
+/**
+ * How long a "replaced" or "dropped" reading has to hold, poll after poll, before
+ * it ends a record. One reading is not enough behind a load-balanced RPC: a
+ * receipt read that lands on a lagging node while the nonce read lands on a
+ * current one looks exactly like a replacement, and ending the record on that
+ * would re-enable the button for a deposit that in fact went through.
+ */
+export const LIQUIDITY_VERDICT_HOLD_MS = 30_000;
+
+/** A "replaced" or "dropped" reading of one hash, and when it was first made. */
+export type LiquiditySuspicion = {
+  hash: `0x${string}`;
+  kind: "replaced" | "dropped";
+  since: number;
+};
+
+type ReceiptRead =
+  | { kind: "found"; status: "confirmed" | "reverted" }
+  | { kind: "missing" }
+  | { kind: "unknown" };
+
+/**
+ * A node's "not found" means something only once its head is past the moment the
+ * transaction was sent. A stalled or lagging read node (this chain's recurring
+ * incident) answers "not found" for a transaction it simply has not reached, so
+ * "dropped" also requires the node's latest block to be this much newer than the
+ * submission. The margin also absorbs a browser clock running a little slow.
+ */
+export const LIQUIDITY_DROPPED_HEAD_MARGIN_MS = 2 * 60_000;
+
+/** viem raises a named error for an answer of null; anything else is an RPC failure. */
+function isNamedError(error: unknown, name: string): boolean {
+  return (error as { name?: unknown } | null)?.name === name;
+}
+
+/** True when the node's head is at or past `at` (ms); null when it cannot say. */
+async function headIsPast(client: LiquidityReadClient, at: number): Promise<boolean | null> {
+  try {
+    const head = await client.getBlock({ blockTag: "latest" });
+    return Number(head.timestamp) * 1000 >= at;
+  } catch {
+    return null;
+  }
+}
+
+async function readReceipt(client: LiquidityReadClient, hash: `0x${string}`): Promise<ReceiptRead> {
+  try {
+    const receipt = await client.getTransactionReceipt({ hash });
+    return { kind: "found", status: receipt.status === "reverted" ? "reverted" : "confirmed" };
+  } catch (error) {
+    return isNamedError(error, "TransactionReceiptNotFoundError") ? { kind: "missing" } : { kind: "unknown" };
+  }
+}
+
+/**
+ * One poll of a broadcast that was still pending when its receipt wait ran out.
+ *
+ * A receipt ends the record as confirmed or reverted. Without one, two kinds of
+ * evidence can end it, and only from definite answers: an RPC error proves
+ * nothing, so an outage of the read RPC (the very case this tracking exists for)
+ * keeps the record pending however long it lasts.
+ *
+ *  - "replaced": the wallet's mined nonce has passed this transaction's own, so
+ *    another transaction took its slot and this one can never be mined. That is
+ *    what a wallet's speed-up or cancel does. The nonce is read off the
+ *    transaction itself, so it is only known once a node has returned it.
+ *  - "dropped": the node still has no record of the hash LIQUIDITY_STUCK_AFTER_MS
+ *    after it was sent, while its own head is past the send time (see
+ *    LIQUIDITY_DROPPED_HEAD_MARGIN_MS). On this chain it is likely the usual way a
+ *    speed-up or cancel ends a record: Nitro nodes forward transactions to the
+ *    sequencer instead of keeping a public mempool, so an unmined transaction,
+ *    and with it its nonce, is rarely visible.
+ *
+ * Either reading must hold for LIQUIDITY_VERDICT_HOLD_MS, and the receipt is read
+ * once more just before the record ends. The caller keeps `suspicion` between
+ * polls; a poll that refutes it (the nonce not yet passed, the transaction found)
+ * resets it.
+ */
+export async function checkLiquidityTransaction(
+  row: LiquidityTransaction,
+  suspicion: LiquiditySuspicion | null,
+  now = Date.now(),
+): Promise<{ row: LiquidityTransaction; suspicion: LiquiditySuspicion | null }> {
+  const client = publicClient();
+  const held = suspicion?.hash === row.hash ? suspicion : null;
+
+  const receipt = await readReceipt(client, row.hash);
+  if (receipt.kind === "found") return { row: { ...row, status: receipt.status }, suspicion: null };
+  if (receipt.kind === "unknown") return { row, suspicion: held };
+
+  let next = row;
+  let found: boolean | null = null;
+  try {
+    const tx = await client.getTransaction({ hash: row.hash });
+    // Already mined: the receipt read just missed it, and the next poll finds it.
+    if (tx.blockNumber != null) return { row, suspicion: null };
+    found = true;
+    if (next.nonce === undefined && Number.isSafeInteger(tx.nonce) && tx.nonce >= 0) {
+      next = { ...row, nonce: tx.nonce };
+    }
+  } catch (error) {
+    if (isNamedError(error, "TransactionNotFoundError")) found = false;
+  }
+
+  let nonceTaken: boolean | null = null;
+  if (next.nonce !== undefined) {
+    try {
+      const mined = await client.getTransactionCount({ address: row.owner as Address, blockTag: "latest" });
+      nonceTaken = mined > next.nonce;
+    } catch { /* unknown: neither evidence nor refutation */ }
+  }
+
+  let kind: LiquiditySuspicion["kind"] | null = nonceTaken === true ? "replaced" : null;
+  if (
+    !kind &&
+    found === false &&
+    now - row.submittedAt >= LIQUIDITY_STUCK_AFTER_MS &&
+    (await headIsPast(client, row.submittedAt + LIQUIDITY_DROPPED_HEAD_MARGIN_MS)) === true
+  ) {
+    kind = "dropped";
+  }
+
+  if (!kind) {
+    const refuted =
+      (held?.kind === "replaced" && nonceTaken === false) || (held?.kind === "dropped" && found === true);
+    return { row: next, suspicion: refuted ? null : held };
+  }
+  if (!held || held.kind !== kind) {
+    return { row: next, suspicion: { hash: row.hash, kind, since: now } };
+  }
+  if (now - held.since < LIQUIDITY_VERDICT_HOLD_MS) return { row: next, suspicion: held };
+
+  // A receipt that turned up after all wins over the inference.
+  const last = await readReceipt(client, row.hash);
+  if (last.kind === "found") return { row: { ...next, status: last.status }, suspicion: null };
+  if (last.kind === "unknown") return { row: next, suspicion: held };
+  return { row: { ...next, status: kind }, suspicion: null };
+}
+
+/**
+ * Checks the owner's pending record once and stores what the check learned.
+ * Returns the suspicion to carry into the next poll.
+ *
+ * The record is re-read before the write: another tab may have ended it, or a
+ * newer send replaced it, while this check's reads were out, and a stale answer
+ * must not overwrite either.
+ */
+export async function advanceLiquidityTransaction(
+  owner: string,
+  suspicion: LiquiditySuspicion | null,
+  now = Date.now(),
+): Promise<LiquiditySuspicion | null> {
+  const row = readLiquidityTransaction(owner);
+  if (row?.status !== "pending") return null;
+  const result = await checkLiquidityTransaction(row, suspicion, now);
+  if (result.row !== row) {
+    const current = readLiquidityTransaction(owner);
+    if (current?.hash === row.hash && current.status === "pending") writeLiquidityTransaction(result.row);
+  }
+  return result.suspicion;
 }
 
 async function submitLiquidityTransaction(
