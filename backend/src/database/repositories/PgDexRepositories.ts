@@ -2073,6 +2073,7 @@ interface TraderPnlDbRow {
   stale: boolean;
   first_ts: number;
   last_ts: number;
+  retired_qty: number;
 }
 function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
   return {
@@ -2083,6 +2084,7 @@ function toTraderPnl(r: TraderPnlDbRow): TraderPnlRow {
     soldQty: Number(r.sold_qty),
     soldUsd: Number(r.sold_usd),
     positionQty: Number(r.position_qty),
+    retiredQty: Number(r.retired_qty ?? 0),
     realizedPnl: Number(r.realized_pnl),
     tradeCount: Number(r.trade_count),
     pricedTradeCount: Number(r.priced_trade_count ?? 0),
@@ -2113,8 +2115,8 @@ class PgTraderPnlRepository {
 
   async upsertMany(rowsIn: TraderPnlRow[]): Promise<void> {
     if (rowsIn.length === 0) return;
-    // Postgres refuses a statement with more than 65535 bind parameters. At 14
-    // columns that is 4681 rows, and a dense flush (one key per trader×token
+    // Postgres refuses a statement with more than 65535 bind parameters. At 15
+    // columns that is 4369 rows, and a dense flush (one key per trader×token
     // touched in the window) can exceed it — the throw would roll back the
     // whole flush transaction, SwapIndexer would restore the batch, and the
     // retry would fail identically: ingestion wedged permanently, not degraded.
@@ -2130,13 +2132,13 @@ class PgTraderPnlRepository {
       values.push(
         r.trader.toLowerCase(), r.token.toLowerCase(), r.boughtQty, r.boughtUsd,
         r.soldQty, r.soldUsd, r.positionQty, r.realizedPnl, r.tradeCount,
-        r.pricedTradeCount, r.lastBlock, r.stale, r.firstTs, r.lastTs,
+        r.pricedTradeCount, r.lastBlock, r.stale, r.firstTs, r.lastTs, r.retiredQty,
       );
-      const b = i * 14;
-      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12},$${b + 13},$${b + 14})`;
+      const b = i * 15;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12},$${b + 13},$${b + 14},$${b + 15})`;
     });
     await this.exec.query(
-      `INSERT INTO trader_pnl (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
+      `INSERT INTO trader_pnl (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts, retired_qty)
        VALUES ${tuples.join(",")}
        ON CONFLICT (trader, token) DO UPDATE SET
          bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
@@ -2147,7 +2149,8 @@ class PgTraderPnlRepository {
          last_block = EXCLUDED.last_block,
          stale = EXCLUDED.stale,
          first_ts = EXCLUDED.first_ts,
-         last_ts = EXCLUDED.last_ts`,
+         last_ts = EXCLUDED.last_ts,
+         retired_qty = EXCLUDED.retired_qty`,
       values,
     );
   }

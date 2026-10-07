@@ -6,8 +6,8 @@
  * drawdowns they held through, the candles they sold into — with a running
  * REALIZED PnL counter computed by the same clamp rule as everywhere else
  * (qty derived usd/price, sells realize only covered inventory at average
- * cost, an unpriced sell retires the tracked position). Every marker is an
- * archived swap with a tx receipt below the chart.
+ * cost, an unpriced sell retires the tracked position for losses only).
+ * Every marker is an archived swap with a tx receipt below the chart.
  *
  * House rules: a PnL of unknown is an em dash, never zero; no decoration
  * pretending to be data; prefers-reduced-motion renders the finished frame
@@ -43,12 +43,16 @@ export interface ReplayData {
 /** Play duration at 1x — long enough to feel a hold, short enough to share. */
 const PLAY_MS = 10_000;
 
+/** Mirrors DUST_SELL_USD in backend/src/services/ClampPnlRollupService.ts. */
+const DUST_SELL_USD = 1;
+
 /**
  * The clamp rule, client-side, for the running counter only (display). It
  * must match the verified total's rule (backend ClampPnlRollupService and
  * scripts/lib/trader-pnl-accumulator.mjs), including the 2026-10-07
- * amendment: an unpriced sell retires the tracked position, so a later priced
- * sell cannot realize against inventory that already left the wallet.
+ * amendment: an unpriced sell (unless its known USD value is dust) retires
+ * the tracked position, and a later sell the position cannot cover draws on
+ * that retired inventory for a loss, never a gain.
  */
 export function runningPnl(
   trades: ReplayData["trades"],
@@ -57,15 +61,20 @@ export function runningPnl(
   let boughtQty = 0;
   let boughtUsd = 0;
   let position = 0;
+  let retired = 0;
   let realized = 0;
   let scored = 0;
   for (const t of trades) {
     if (t.ts > uptoTs) break;
+    const usdKnown = t.amountUsd !== null && Number.isFinite(t.amountUsd);
     const usd = t.amountUsd ?? 0;
     const price = t.priceUsd ?? 0;
     const qty = usd > 0 && price > 0 ? usd / price : 0;
     if (!(qty > 0) || !Number.isFinite(qty) || !Number.isFinite(usd)) {
-      if (t.side === "sell") position = 0;
+      if (t.side === "sell" && !(usdKnown && usd < DUST_SELL_USD)) {
+        retired += position;
+        position = 0;
+      }
       continue;
     }
     scored += 1;
@@ -76,8 +85,11 @@ export function runningPnl(
     } else {
       const avg = boughtQty > 0 ? boughtUsd / boughtQty : 0;
       const covered = Math.min(qty, position);
+      const fromRetired = Math.min(qty - covered, retired);
       if (avg > 0 && covered > 0) realized += (usd * covered) / qty - covered * avg;
+      if (avg > 0 && fromRetired > 0) realized += Math.min(0, (usd * fromRetired) / qty - fromRetired * avg);
       position = Math.max(0, position - qty);
+      retired -= fromRetired;
     }
   }
   return { realized, scored };

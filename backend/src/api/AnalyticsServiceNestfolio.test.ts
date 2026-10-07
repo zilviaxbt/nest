@@ -73,6 +73,7 @@ function pnlRow(over: Partial<TraderPnlRow> & { token: string }): TraderPnlRow {
     soldQty: 0,
     soldUsd: 0,
     positionQty: 0,
+    retiredQty: 0,
     realizedPnl: 0,
     tradeCount: 1,
     pricedTradeCount: 1,
@@ -158,6 +159,30 @@ describe("AnalyticsService.traderPnlBreakdown (unrealized PnL)", () => {
     expect(out.totals.unrealizedPnl).toBeCloseTo(30, 8);
     expect(out.totals.pricedPositions).toBe(1);
     expect(out.totals.unpricedPositions).toBe(1);
+  });
+
+  it("reads a position closed by a retirement as unknown, not as closed at zero", async () => {
+    // An unpriced sell retired TKB's 50 (2026-10-07 amendment): nothing can
+    // say they were sold, so the wallet may still hold them. TKC was closed
+    // by priced sells and keeps its genuine zero. Neither is in the open
+    // book, so the totals do not move.
+    const { repos } = makeEnv();
+    // Open first, then rewritten by the flush that retired it: the row's
+    // retired inventory must survive the upsert's update path, not only an
+    // insert.
+    await repos.traderPnl.upsertMany([pnlRow({ token: TKB, boughtQty: 50, boughtUsd: 25, positionQty: 50 })]);
+    await repos.traderPnl.upsertMany([
+      pnlRow({ token: TKB, boughtQty: 50, boughtUsd: 25, positionQty: 0, retiredQty: 50, tradeCount: 2 }),
+      pnlRow({ token: TKC, boughtQty: 10, boughtUsd: 10, soldQty: 10, soldUsd: 14, positionQty: 0, realizedPnl: 4 }),
+    ]);
+    const svc = makeService(repos, { [TKB]: 1 });
+
+    const out = await svc.traderPnlBreakdown(TRADER, 25);
+    const byToken = new Map(out.tokens.map((t) => [t.token, t]));
+    expect(byToken.get(TKB)!.unrealizedPnl).toBeNull();
+    expect(byToken.get(TKC)!.unrealizedPnl).toBe(0);
+    expect(out.totals.unrealizedPnl).toBe(0);
+    expect(out.totals.unpricedPositions).toBe(0);
   });
 
   it("serves null totals when open positions exist but none are priceable", async () => {

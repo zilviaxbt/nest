@@ -317,9 +317,10 @@ CREATE TABLE IF NOT EXISTS trader_pnl (
   realized_pnl  DOUBLE PRECISION NOT NULL DEFAULT 0,
   trade_count   BIGINT NOT NULL DEFAULT 0,
   -- Of trade_count, those that carried a usable USD amount AND price and so
-  -- actually moved PnL state. Unvalued swaps score nothing, which biases
-  -- realized PnL DOWN, never up; the board states this coverage rather than
-  -- implying it replayed every trade.
+  -- scored. An unpriced swap scores nothing and its own result, a gain or a
+  -- loss, is unknown; an unpriced sell also retires position_qty into
+  -- retired_qty (below). The board states this coverage rather than implying
+  -- it replayed every trade.
   priced_trade_count BIGINT NOT NULL DEFAULT 0,
   -- Chain watermark: the newest block applied here. The clamp is
   -- order-sensitive and GapReplayer feeds replayed (older) swaps through the
@@ -332,6 +333,13 @@ CREATE TABLE IF NOT EXISTS trader_pnl (
   stale         BOOLEAN NOT NULL DEFAULT FALSE,
   first_ts      BIGINT NOT NULL DEFAULT 0,
   last_ts       BIGINT NOT NULL DEFAULT 0,
+  -- Inventory an unpriced sell retired (amendment 2026-10-07): the clamp
+  -- cannot size such a sell, so it moves the whole tracked position here. A
+  -- later sell position_qty cannot cover draws on it at lifetime average cost
+  -- and realizes a LOSS, never a gain, so retirement can only lower
+  -- realized_pnl against the 2026-08-23 rule over the same trades. Whether it
+  -- is still held is unknown. Last, as the upgrade ALTER below appends it.
+  retired_qty   DOUBLE PRECISION NOT NULL DEFAULT 0,
   PRIMARY KEY (trader, token)
 );
 -- Additive for anyone who created trader_pnl before these were tracked.
@@ -379,6 +387,9 @@ BEGIN
     );
   END IF;
 END $$;
+-- After the block above so it also covers a table that block just recreated.
+-- A constant default makes this a catalog-only change, no table rewrite.
+ALTER TABLE trader_pnl ADD COLUMN IF NOT EXISTS retired_qty DOUBLE PRECISION NOT NULL DEFAULT 0;
 
 -- The refreshed global Top Traders board (TraderLeaderboardJob rewrites it
 -- wholesale on a timer — API reads NEVER scan trader_pnl). Eligibility

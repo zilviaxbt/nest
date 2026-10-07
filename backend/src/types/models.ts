@@ -45,17 +45,25 @@ export interface TraderPnlRow {
   boughtUsd: number;
   soldQty: number;
   soldUsd: number;
-  /** Clamp state: tracked inventory, floored at zero; an unpriced sell retires it to zero. */
+  /** Clamp state: tracked inventory, floored at zero; an unpriced sell moves it into `retiredQty`. */
   positionQty: number;
+  /**
+   * Inventory an unpriced sell retired that no later sell has drawn down yet
+   * (amendment 2026-10-07). Nothing knows whether it is still held. A sell the
+   * tracked position cannot cover draws on it at the lifetime average cost and
+   * realizes a loss, never a gain, so retirement can only lower `realizedPnl`
+   * against the 2026-08-23 rule over the same trades.
+   */
+  retiredQty: number;
   realizedPnl: number;
   tradeCount: number;
   /**
    * Of `tradeCount`, how many carried a usable USD amount AND price and so
-   * scored. Roughly 80% of board-relevant trades chain-wide, far less on
-   * dust — a swap the indexer could not value is counted but realizes nothing
-   * (an unpriced sell still retires `positionQty`), so the row understates.
-   * Surfaced so the board can state its own coverage instead of implying
-   * completeness.
+   * scored. Roughly 80% of board-relevant trades chain-wide. A swap the
+   * indexer did not price is counted but scores nothing (an unpriced sell
+   * still retires `positionQty`, unless its known USD value is dust); its own
+   * result, a gain or a loss, is unknown. Surfaced so the board can state its
+   * own coverage instead of implying completeness.
    */
   pricedTradeCount: number;
   /**

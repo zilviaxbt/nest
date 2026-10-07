@@ -18,6 +18,7 @@ interface PnlDbRow {
   stale: number;
   first_ts: number;
   last_ts: number;
+  retired_qty: number;
 }
 
 function toRow(r: PnlDbRow): TraderPnlRow {
@@ -29,6 +30,7 @@ function toRow(r: PnlDbRow): TraderPnlRow {
     soldQty: r.sold_qty,
     soldUsd: r.sold_usd,
     positionQty: r.position_qty,
+    retiredQty: r.retired_qty ?? 0,
     realizedPnl: r.realized_pnl,
     tradeCount: r.trade_count,
     pricedTradeCount: r.priced_trade_count ?? 0,
@@ -67,9 +69,9 @@ export class TraderPnlRepository {
     this.getStmt = db.prepare(`SELECT * FROM trader_pnl WHERE trader = ? AND token = ?`);
     this.upsertStmt = db.prepare(`
       INSERT INTO trader_pnl
-        (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts)
+        (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty, realized_pnl, trade_count, priced_trade_count, last_block, stale, first_ts, last_ts, retired_qty)
       VALUES
-        (@trader, @token, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @pricedTradeCount, @lastBlock, @stale, @firstTs, @lastTs)
+        (@trader, @token, @boughtQty, @boughtUsd, @soldQty, @soldUsd, @positionQty, @realizedPnl, @tradeCount, @pricedTradeCount, @lastBlock, @stale, @firstTs, @lastTs, @retiredQty)
       ON CONFLICT(trader, token) DO UPDATE SET
         bought_qty = excluded.bought_qty, bought_usd = excluded.bought_usd,
         sold_qty = excluded.sold_qty, sold_usd = excluded.sold_usd,
@@ -79,7 +81,8 @@ export class TraderPnlRepository {
         last_block = excluded.last_block,
         stale = excluded.stale,
         first_ts = excluded.first_ts,
-        last_ts = excluded.last_ts
+        last_ts = excluded.last_ts,
+        retired_qty = excluded.retired_qty
     `);
     this.byTraderStmt = db.prepare(`
       SELECT * FROM trader_pnl WHERE trader = ?

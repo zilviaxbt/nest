@@ -1681,7 +1681,9 @@ export class AnalyticsService {
       currentPriceUsd: number | null;
       /**
        * positionQty × (price − avgCost). null = held but unknowable (missing
-       * price or basis) — NEVER 0, which is reserved for closed positions.
+       * price or basis), or closed by an unpriced sell that retired inventory
+       * nothing can say was sold — NEVER 0, which is reserved for positions
+       * the engine saw closed.
        */
       unrealizedPnl: number | null;
       /** The token's deepest pool (token_listings) — sparkline/chart anchor. */
@@ -1734,8 +1736,10 @@ export class AnalyticsService {
     }> => {
       const avgCostUsd = r.boughtQty > 0 && r.boughtUsd > 0 ? r.boughtUsd / r.boughtQty : null;
       if (r.positionQty <= 0) {
-        // Closed: unrealized is genuinely zero, not unknown.
-        return { avgCostUsd, currentPriceUsd: null, unrealizedPnl: 0 };
+        // Closed by priced sells: unrealized is genuinely zero, not unknown.
+        // Closed by a retirement it is unknown: the unpriced sell's size was
+        // unrecoverable, so the wallet may still hold what it retired.
+        return { avgCostUsd, currentPriceUsd: null, unrealizedPnl: r.retiredQty > 0 ? null : 0 };
       }
       const currentPriceUsd = await priceOf(r.token);
       const unrealizedPnl =

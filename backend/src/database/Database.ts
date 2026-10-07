@@ -258,8 +258,8 @@ export class Database {
         position_qty  REAL NOT NULL DEFAULT 0,
         realized_pnl  REAL NOT NULL DEFAULT 0,
         trade_count   INTEGER NOT NULL DEFAULT 0,
-        -- Of trade_count, those that actually moved PnL state (had a usable
-        -- USD amount AND price). Unvalued swaps bias realized PnL DOWN.
+        -- Of trade_count, those that scored (had a usable USD amount AND
+        -- price). An unpriced sell scores nothing but retires position_qty.
         priced_trade_count INTEGER NOT NULL DEFAULT 0,
         -- Chain watermark; swaps at or below it are refused rather than
         -- applied out of order (GapReplayer replays older ranges live).
@@ -268,6 +268,9 @@ export class Database {
         stale         INTEGER NOT NULL DEFAULT 0,
         first_ts      INTEGER NOT NULL DEFAULT 0,
         last_ts       INTEGER NOT NULL DEFAULT 0,
+        -- Inventory unpriced sells retired; later sells draw on it for losses
+        -- only (amendment 2026-10-07). Last, as the upgrade ALTER appends it.
+        retired_qty   REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (trader, token)
       );
 
@@ -784,6 +787,7 @@ export class Database {
     // NOT EXISTS no-ops against an old-shape table, and a prepared INSERT
     // naming a missing column throws on every leaderboard refresh.
     this.addColumnIfMissing("trader_leaderboard", "first_ts", "INTEGER NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("trader_pnl", "retired_qty", "REAL NOT NULL DEFAULT 0");
     this.addColumnIfMissing("tokens", "total_supply", "TEXT NOT NULL DEFAULT '0'");
     this.addColumnIfMissing("tokens", "logo_url", "TEXT");
     this.addColumnIfMissing("tokens", "logo_checked_at", "INTEGER");

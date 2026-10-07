@@ -57,4 +57,22 @@ describe("runningPnl (the replay counter's clamp rule)", () => {
   it("still pins the canonical oversell: buy 10 for $10, sell 100 for $200 realizes $10", () => {
     expect(runningPnl([trade(1, "buy", 10, 1), trade(2, "sell", 200, 2)], 2)).toEqual({ realized: 10, scored: 2 });
   });
+
+  it("realizes a loss out of retired inventory but never a gain, like the server", () => {
+    // Buy 100 @ $1, one unpriced sell, the other 99 sold at $0.10: −$89.10.
+    const losing = runningPnl([trade(1, "buy", 100, 1), trade(2, "sell", null, null), trade(3, "sell", 9.9, 0.1)], 3);
+    expect(losing.realized).toBeCloseTo(-89.1, 9);
+    expect(losing.scored).toBe(2);
+    // The profitable twin realizes nothing.
+    const winning = runningPnl([trade(1, "buy", 100, 1), trade(2, "sell", null, null), trade(3, "sell", 990, 10)], 3);
+    expect(winning).toEqual({ realized: 0, scored: 2 });
+  });
+
+  it("retires nothing on an unpriced sell whose known USD value is dust, like the server", () => {
+    const dust = [trade(1, "buy", 100, 10), trade(2, "sell", 0.5, null), trade(3, "sell", 1000, 100)];
+    expect(runningPnl(dust, 3)).toEqual({ realized: 900, scored: 2 });
+    // At the $1 floor it retires.
+    const floor = [trade(1, "buy", 100, 10), trade(2, "sell", 1, null), trade(3, "sell", 1000, 100)];
+    expect(runningPnl(floor, 3)).toEqual({ realized: 0, scored: 2 });
+  });
 });

@@ -553,6 +553,29 @@ describe("WalletService.getPnl — Path B (transfer reconstruction)", () => {
     expect(pnl.note).toMatch(/incomplete.*unpriced sells/i);
   });
 
+  it("ignores a zero-value transfer out, which anyone can emit from the wallet (review 96b-6)", async () => {
+    // Address poisoning: standard ERC-20s allow transferFrom(wallet, x, 0)
+    // with no allowance, so a stranger's 0-amount row must not retire the
+    // wallet's inventory. Buy 100 MEME for $100, the poisoning row, then sell
+    // all 100 for $300: $200 realized, and the PnL is complete.
+    const ATTACKER = "0x7777777777777777777777777777777777777777";
+    vi.mocked(fetchExplorerTokenTransfers).mockResolvedValue([
+      transfer({ hash: "0xh1", from: WALLET, to: POOL, tokenAddress: USDC, tokenSymbol: "USDC", quantity: 100,
+        timestamp: T0 * 1000, blockNumber: 1, logIndex: 0 }),
+      transfer({ hash: "0xh1", from: POOL, to: WALLET, tokenAddress: MEME, tokenSymbol: "MEME", quantity: 100,
+        timestamp: T0 * 1000, blockNumber: 1, logIndex: 1 }),
+      transfer({ hash: "0xpoison", from: WALLET, to: ATTACKER, tokenAddress: MEME, tokenSymbol: "MEME", quantity: 0,
+        timestamp: (T0 + 60) * 1000, blockNumber: 2, logIndex: 0 }),
+      transfer({ hash: "0xh2", from: WALLET, to: POOL, tokenAddress: MEME, tokenSymbol: "MEME", quantity: 100,
+        timestamp: (T0 + 120) * 1000, blockNumber: 3, logIndex: 0 }),
+      transfer({ hash: "0xh2", from: POOL, to: WALLET, tokenAddress: USDC, tokenSymbol: "USDC", quantity: 300,
+        timestamp: (T0 + 120) * 1000, blockNumber: 3, logIndex: 1 }),
+    ]);
+    const pnl = await makeService().getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(200);
+    expect(pnl.note ?? "").not.toMatch(/incomplete/i);
+  });
+
   it.each([true, false])("handles tied transfers with chain position available=%s", async (withPosition) => {
     const service = makeService();
     const make = (hash: string, tokenAddress: string, tokenSymbol: string, quantity: number, incoming: boolean, logIndex: number) =>

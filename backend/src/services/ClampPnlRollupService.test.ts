@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ClampPnlRollupService } from "./ClampPnlRollupService";
+import { ClampPnlRollupService, DUST_SELL_USD } from "./ClampPnlRollupService";
 import type { ITraderPnlRepository } from "../interfaces";
 import type { Swap, TraderPnlRow } from "../types";
 
@@ -196,6 +196,71 @@ describe("ClampPnlRollupService — the wallet-service ruling, made global", () 
     overflow.swap = { ...overflow.swap, priceUsd: Number.MIN_VALUE };
     await svc.applyMany([overflow], repo);
     expect(row(rows)).toMatchObject({ realizedPnl: 50, positionQty: 0, stale: false, pricedTradeCount: 2 });
+  });
+
+  it("realizes a LOSS on retired inventory but never a gain (review 96b-1)", async () => {
+    // Buy 100 @ $1, the token dumps, one unpriced sell (a USDG pool, the
+    // dust check, an ETH/USD outage), then the other 99 sold priced. Zeroing
+    // the position outright realized $0 here and hid the loss; the 2026-08-23
+    // rule realized −$89.10, and so must the amendment.
+    const losing = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany([swap({ side: "buy", qty: 100, usd: 100, block: 1 })], losing.repo);
+    await svc.applyMany([swap({ side: "sell", qty: 1, usd: null, block: 2 })], losing.repo);
+    expect(row(losing.rows)).toMatchObject({ positionQty: 0, retiredQty: 100 });
+    await svc.applyMany([swap({ side: "sell", qty: 99, usd: 9.9, block: 3 })], losing.repo);
+    expect(row(losing.rows).realizedPnl).toBeCloseTo(-89.1, 9);
+    expect(row(losing.rows).retiredQty).toBeCloseTo(1, 9);
+    expect(row(losing.rows).stale).toBe(false);
+
+    // The profitable twin books nothing: a gain on inventory whose disposal
+    // was lost could be basis spent twice (#96's bug, +$891 here).
+    const winning = fakeRepo();
+    await svc.applyMany([
+      swap({ side: "buy", qty: 100, usd: 100, block: 1 }),
+      swap({ side: "sell", qty: 1, usd: null, block: 2 }),
+      swap({ side: "sell", qty: 99, usd: 990, block: 3 }),
+    ], winning.repo);
+    expect(row(winning.rows)).toMatchObject({ realizedPnl: 0, positionQty: 0 });
+    expect(row(winning.rows).retiredQty).toBeCloseTo(1, 9);
+  });
+
+  it("draws retired inventory down once, after the tracked position", async () => {
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    await svc.applyMany([
+      swap({ side: "buy", qty: 10, usd: 100 }), // 10 @ $10
+      swap({ side: "sell", qty: 10, usd: null }), // retires all 10
+      swap({ side: "buy", qty: 5, usd: 50 }), // 5 tracked @ $10 (avg stays $10)
+      swap({ side: "sell", qty: 8, usd: 40 }), // 8 @ $5: 5 tracked −$25, 3 retired −$15
+      swap({ side: "sell", qty: 10, usd: 50 }), // 7 retired left −$35; the other 3 have no basis
+      swap({ side: "sell", qty: 10, usd: 20 }), // nothing left to draw on: realizes nothing
+    ], repo);
+    expect(row(rows)).toMatchObject({ positionQty: 0, retiredQty: 0 });
+    expect(row(rows).realizedPnl).toBeCloseTo(-75, 9);
+  });
+
+  it("retires nothing on an unpriced sell whose known USD value is dust (review 96b-5)", async () => {
+    // Trader is the swap's recipient, so anyone can credit a victim with a
+    // dust sell that fails the reserve-ratio check: USD known, price nulled.
+    // That must not retire the victim's position.
+    const { repo, rows } = fakeRepo();
+    const svc = new ClampPnlRollupService();
+    const dust = swap({ side: "sell", qty: 1, usd: DUST_SELL_USD - 0.01, block: 2 });
+    dust.swap = { ...dust.swap, priceUsd: null };
+    await svc.applyMany([swap({ side: "buy", qty: 10, usd: 100, block: 1 }), dust], repo);
+    expect(row(rows)).toMatchObject({ positionQty: 10, retiredQty: 0, pricedTradeCount: 1, tradeCount: 2 });
+    await svc.applyMany([swap({ side: "sell", qty: 10, usd: 1000, block: 3 })], repo);
+    expect(row(rows).realizedPnl).toBeCloseTo(900, 9);
+
+    // At the floor, or with the USD value unknown, the sell retires.
+    for (const usd of [DUST_SELL_USD, null]) {
+      const t = fakeRepo();
+      const unpriced = swap({ side: "sell", qty: 1, usd: usd ?? 5, block: 2 });
+      unpriced.swap = { ...unpriced.swap, priceUsd: null, amountUsd: usd };
+      await svc.applyMany([swap({ side: "buy", qty: 10, usd: 100, block: 1 }), unpriced], t.repo);
+      expect(row(t.rows), String(usd)).toMatchObject({ positionQty: 0, retiredQty: 10 });
+    }
   });
 
   it("reports coverage: pricedTradeCount counts only trades that scored", async () => {

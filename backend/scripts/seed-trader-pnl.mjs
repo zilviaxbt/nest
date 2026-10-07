@@ -15,10 +15,12 @@
  *     amount_usd / price_usd (the only derivation the archive supports, so
  *     the live path uses it too and both share units); rows with unusable
  *     usd/price count in trade_count and do NOT count in priced_trade_count.
- *     Unpriced buys add no basis; unpriced sells retire tracked inventory
- *     (amendment 2026-10-07) without changing previously realized history,
- *     and never mark the row stale — stale means a refused out-of-order
- *     swap, which this chain-order walk cannot produce.
+ *     Unpriced buys add no basis. An unpriced sell (unless its known USD
+ *     value is dust) moves the tracked position into retired_qty, which a
+ *     later sell draws on for a loss but never a gain (amendment
+ *     2026-10-07); realized history is kept, and the row is never marked
+ *     stale — stale means a refused out-of-order swap, which this
+ *     chain-order walk cannot produce.
  *   - trader/side: swap_archive rows already carry the resolved trader and
  *     side (src/indexers/swaps/SwapIndexer.toArchive).
  *
@@ -48,6 +50,10 @@
  *   node --max-old-space-size=12288 scripts/seed-trader-pnl.mjs \
  *     [--batch 100000] [--dry-run] [--force]
  *
+ * --dry-run writes nothing and measures the 2026-10-07 amendment rule against
+ * rule: the same walk also runs the 2026-08-23 rule and logs how many rows
+ * move, which way, and the biggest moves.
+ *
  * Requires DEX_DATABASE_URL in backend/.env. Ensures the chain-order index
  * idx_swap_archive_block_logi exists, built CONCURRENTLY — a plain CREATE
  * INDEX would take a SHARE lock and stall live ingest for the whole build.
@@ -59,7 +65,7 @@ import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
 import pg from "pg";
 
-import { apply, createSeedState } from "./lib/trader-pnl-accumulator.mjs";
+import { apply, compareRules, createSeedState } from "./lib/trader-pnl-accumulator.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 loadDotenv({ path: path.join(__dirname, "..", ".env") });
@@ -74,8 +80,8 @@ const FORCE = args.includes("--force");
 const BATCH = Number.parseInt(flag("--batch", "100000"), 10);
 /** How close to the archive head the unlocked passes must get before fencing. */
 const CATCHUP_SLACK = 2_000;
-/** Params per row; Postgres caps a statement at 65535. */
-const COLS = 14;
+/** Params per row; Postgres caps a statement at 65535 (CHUNK × COLS = 60,000). */
+const COLS = 15;
 const CHUNK = 4_000;
 const MIN_HEAP_MB = 8_192;
 
@@ -96,6 +102,24 @@ if (heapMb < MIN_HEAP_MB && !FORCE) {
 
 const client = new pg.Client({ connectionString: DB_URL });
 await client.connect();
+
+// A real run writes retired_qty, which the app's boot DDL adds. Seeding
+// before the backend is deployed would fail at the bulk insert, after the
+// whole multi-hour walk, so check first. A dry run writes nothing.
+if (!DRY) {
+  const { rows } = await client.query(
+    `SELECT 1 FROM information_schema.columns
+     WHERE table_name = 'trader_pnl' AND column_name = 'retired_qty'`,
+  );
+  if (rows.length === 0) {
+    console.error(
+      "trader_pnl has no retired_qty column yet. Deploy the backend first (its boot DDL\n" +
+        "adds the column), then seed. --dry-run works without it.",
+    );
+    await client.end();
+    process.exit(1);
+  }
+}
 
 const now = () => new Date().toISOString();
 const log = (msg) => console.log(`${now()} ${msg}`);
@@ -152,9 +176,10 @@ const poolToken = new Map();
 /**
  * The walk's state: one clamp accumulator per `trader|token`, the keys dirtied
  * since the last write (null until the bulk insert has run) and the counters.
- * apply(state, row) is the clamp rule itself; see the lib module.
+ * apply(state, row) is the clamp rule itself; see the lib module. A dry run
+ * also carries the 2026-08-23 rule's figures for compareRules.
  */
-const state = createSeedState(poolToken);
+const state = createSeedState(poolToken, { compare: DRY });
 const { acc } = state;
 
 /** Walk chronologically from just after (fromBlock, fromIdx) to the head. */
@@ -200,16 +225,16 @@ async function writeKeys(table, keys) {
         key.slice(0, cut), key.slice(cut + 1),
         a.boughtQty, a.boughtUsd, a.soldQty, a.soldUsd, a.positionQty,
         a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.lastBlock, false,
-        a.firstTs, a.lastTs,
+        a.firstTs, a.lastTs, a.retiredQty,
       );
       const b = j * COLS;
-      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11},$${b + 12},$${b + 13},$${b + 14})`;
+      return `(${Array.from({ length: COLS }, (_, k) => `$${b + k + 1}`).join(",")})`;
     });
     await client.query(
       `INSERT INTO ${table}
          (trader, token, bought_qty, bought_usd, sold_qty, sold_usd, position_qty,
           realized_pnl, trade_count, priced_trade_count, last_block, stale,
-          first_ts, last_ts)
+          first_ts, last_ts, retired_qty)
        VALUES ${tuples.join(",")}
        ON CONFLICT (trader, token) DO UPDATE SET
          bought_qty = EXCLUDED.bought_qty, bought_usd = EXCLUDED.bought_usd,
@@ -218,7 +243,8 @@ async function writeKeys(table, keys) {
          trade_count = EXCLUDED.trade_count,
          priced_trade_count = EXCLUDED.priced_trade_count,
          last_block = EXCLUDED.last_block, stale = EXCLUDED.stale,
-         first_ts = EXCLUDED.first_ts, last_ts = EXCLUDED.last_ts`,
+         first_ts = EXCLUDED.first_ts, last_ts = EXCLUDED.last_ts,
+         retired_qty = EXCLUDED.retired_qty`,
       values,
     );
     if ((i / CHUNK) % 20 === 0) {
@@ -262,8 +288,8 @@ log(
     `(${coveragePct.toFixed(1)}%) carried a usable USD price and scored.`,
 );
 log(
-  `Retirements: ${state.retirements.toLocaleString()} unpriced sells zeroed a tracked ` +
-    `position (the 2026-10-07 amendment's reach in this walk).`,
+  `Retirements: ${state.retirements.toLocaleString()} unpriced sells retired a tracked ` +
+    `position (events, not rows; a dry run also compares the two rules row by row).`,
 );
 if (state.unmappedPools > 0) {
   log(
@@ -273,19 +299,28 @@ if (state.unmappedPools > 0) {
 }
 
 if (DRY) {
-  // Compare with the live table before a real run replaces it:
-  //   SELECT SUM(realized_pnl), COUNT(*) FILTER (WHERE position_qty > 0) FROM trader_pnl
-  let totalRealized = 0;
-  let openPositions = 0;
-  for (const a of acc.values()) {
-    totalRealized += a.realizedPnl;
-    if (a.positionQty > 0) openPositions += 1;
-  }
+  // The amendment's reach is measured rule against rule over this one walk,
+  // NOT against the live table: a reseed also restores stale rows and rows
+  // whose live state drifted from the archive, and on the review sample those
+  // outweighed the amendment and pointed the other way.
+  const cmp = compareRules(state, 50);
+  const usd = (v) => `$${v.toFixed(2)}`;
   log(
     `DRY RUN: would write ${acc.size.toLocaleString()} rows; ` +
-      `Σ realized = $${totalRealized.toFixed(2)}; ` +
-      `open positions = ${openPositions.toLocaleString()}. Nothing written.`,
+      `Σ realized = ${usd(cmp.realized)}; ` +
+      `open positions = ${cmp.open.toLocaleString()}. Nothing written.`,
   );
+  log(
+    `Amendment vs the 2026-08-23 rule over this walk: ${cmp.changed.toLocaleString()} rows change ` +
+      `(realized falls on ${cmp.fell.toLocaleString()}, rises on ${cmp.rose.toLocaleString()}; ` +
+      `${cmp.closed.toLocaleString()} open positions close). Σ realized ${usd(cmp.baseRealized)} → ` +
+      `${usd(cmp.realized)}; open positions ${cmp.baseOpen.toLocaleString()} → ${cmp.open.toLocaleString()}.`,
+  );
+  if (cmp.rose > 0) {
+    log(`WARNING: realized ROSE on ${cmp.rose.toLocaleString()} rows. The amendment never raises it; do not seed.`);
+  }
+  log("Biggest realized moves (2026-08-23 rule → amendment), trader|token:");
+  for (const m of cmp.top) log(`  ${m.key}  ${usd(m.before)} → ${usd(m.after)}`);
   await client.end();
   process.exit(0);
 }

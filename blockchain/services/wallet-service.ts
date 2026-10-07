@@ -497,6 +497,11 @@ export class WalletService {
         const acc = key ? byToken.get(key) : undefined;
         if (!acc || transfer.from.toLowerCase() !== me || transfer.to.toLowerCase() === me ||
             represented.has(`${transfer.hash.toLowerCase()}|${key}`)) continue;
+        // A zero-value transfer moved nothing. Standard ERC-20s let ANYONE
+        // emit transferFrom(wallet, x, 0) with no allowance (address
+        // poisoning), so counting it would let a stranger retire this
+        // wallet's inventory.
+        if (!(transfer.quantity > 0)) continue;
         // An outgoing token movement with no usable historical valuation must
         // retire covered inventory even when it was a gift rather than a swap.
         collectTrade(acc, "sell", transfer.quantity, 0,

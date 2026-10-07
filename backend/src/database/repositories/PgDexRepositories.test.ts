@@ -1705,6 +1705,28 @@ describe("PgPairRepository.listByToken single-flight (concurrent misses share on
   });
 });
 
+describe("PgTraderPnlRepository accumulator rows", () => {
+  it("writes and reads retired_qty with the rest of the row (amendment 2026-10-07)", async () => {
+    // A row that drops retired inventory on its next flush would hand the
+    // loss-only draw nothing to draw on, and the rule would quietly revert to
+    // hiding losses. The upsert must carry it in both the VALUES and the
+    // DO UPDATE list.
+    const { statements, repos } = fakeRepos();
+    await repos.traderPnl.upsertMany([
+      {
+        trader: "0xT", token: "0xK", boughtQty: 100, boughtUsd: 100, soldQty: 0, soldUsd: 0,
+        positionQty: 0, retiredQty: 100, realizedPnl: 0, tradeCount: 2, pricedTradeCount: 1,
+        lastBlock: 7, stale: false, firstTs: 1, lastTs: 2,
+      },
+    ]);
+    expect(statements).toHaveLength(1);
+    expect(statements[0].text).toMatch(/INSERT INTO trader_pnl \([^)]*\bretired_qty\)/);
+    expect(updateClause(statements)).toContain("retired_qty = EXCLUDED.retired_qty");
+    expect(statements[0].params).toHaveLength(15);
+    expect(statements[0].params[14]).toBe(100);
+  });
+});
+
 describe("PgTraderPnlRepository Top Traders board refresh", () => {
   const DATA_COLUMNS = [
     "realized_pnl",
