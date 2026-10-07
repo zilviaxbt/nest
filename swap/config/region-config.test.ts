@@ -220,12 +220,35 @@ describe("behaviour follows configuration, with no code change", () => {
     expect(classifyStockToken(4663, other).isStock).toBe(true);
   });
 
+  const EXCEPT = /EXCEPT any token in a malformed SWAP_STOCK_TOKENS_EXTRA entry that the problems do not name as blocked anyway/;
+  const effectLine = (error: MockInstance<typeof console.error>) =>
+    JSON.parse(error.mock.calls.map((c) => String(c[0])).find((l) => l.includes("region.config_invalid"))!);
+
   it("an extras entry with no readable address is reported as NOT blocked, in the problem and the effect", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", "4663:NEWB");
     expect(problems()).toMatch(/SWAP_STOCK_TOKENS_EXTRA: entry 1 .*; no address could be read from it, so its token is NOT blocked/);
-    const line = error.mock.calls.map((c) => String(c[0])).find((l) => l.includes("region.config_invalid"));
-    expect(JSON.parse(line!).effect).toMatch(/EXCEPT the tokens of the SWAP_STOCK_TOKENS_EXTRA entries reported as NOT blocked/);
+    expect(effectLine(error).effect).toMatch(EXCEPT);
+  });
+
+  it("a partly readable entry never implies its other listings are blocked", () => {
+    // The final fail-open review's case: two listings joined with ';', the second unreadable (0X).
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const readable = "0x1111111111111111111111111111111111111111";
+    const unreadable = "0XABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD";
+    vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", `4663:${readable}:OTHR;4663:${unreadable}:NEWB`);
+    expect(problems()).toContain(`blocked anyway on chains 1 and 4663: ${readable}; any other listing in this entry is NOT blocked`);
+    expect(classifyStockToken(4663, readable).isStock).toBe(true);
+    expect(effectLine(error).effect).toMatch(EXCEPT);
+  });
+
+  it("a config whose only problem is outside the extras keeps the plain effect", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US,UK");
+    getRegionConfig();
+    expect(effectLine(error).effect).toBe(
+      "every Stock Token swap is refused in every country until this is fixed; other swaps are unaffected",
+    );
   });
 });
 

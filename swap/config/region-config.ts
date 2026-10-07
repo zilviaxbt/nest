@@ -19,7 +19,9 @@
  * of them is a secret). A malformed SWAP_STOCK_TOKENS_EXTRA entry is reported
  * and its well-formed neighbours still apply; every token address readable from
  * it is blocked anyway, on chains 1 and 4663, and named in the problem (public
- * data), while an entry with no readable address is reported as NOT blocked.
+ * data). Only those named addresses are known to be blocked, so the problem
+ * always says any other listing in the entry is NOT blocked, and the
+ * region.config_invalid effect then names that exception.
  *
  *   SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES  comma/space-separated ISO alpha-2 codes; unset or blank
  *                                       = DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES; a value REPLACES it;
@@ -63,6 +65,14 @@ const MAX_SECRETS = 2;
 
 /** Marks a malformed extras entry from which no address could be read: its token is NOT blocked. */
 export const UNREADABLE_EXTRA = "no address could be read from it, so its token is NOT blocked";
+/**
+ * Ends every other malformed-entry problem. One entry can hold several listings
+ * (joined with ';', say) and only the readable addresses are known, so the
+ * report never implies the rest are blocked.
+ */
+export const PARTLY_READ_EXTRA = "any other listing in this entry is NOT blocked";
+/** Present in every malformed-extras problem: the effect line then names the exception. */
+const NOT_BLOCKED = "is NOT blocked";
 
 export interface StockTokenExtra {
   readonly chainId: number;
@@ -168,7 +178,7 @@ function parseExtras(
       }
       problems.push(
         found.length > 0
-          ? `${(e as Error).message}; blocked anyway on chains 1 and 4663: ${found.join(", ")}`
+          ? `${(e as Error).message}; blocked anyway on chains 1 and 4663: ${found.join(", ")}; ${PARTLY_READ_EXTRA}`
           : `${(e as Error).message}; ${UNREADABLE_EXTRA}`,
       );
     }
@@ -218,11 +228,11 @@ export function getRegionConfig(): RegionConfig {
     valid: !cfg.invalid,
   });
   if (cfg.invalid) {
-    const unreadable = cfg.invalid.some((p) => p.includes(UNREADABLE_EXTRA));
+    const someNotBlocked = cfg.invalid.some((p) => p.includes(NOT_BLOCKED));
     swapLogger.error("region.config_invalid", {
       problems: [...cfg.invalid],
-      effect: unreadable
-        ? "every Stock Token swap is refused in every country until this is fixed, EXCEPT the tokens of the SWAP_STOCK_TOKENS_EXTRA entries reported as NOT blocked, which stay tradable everywhere; other swaps are unaffected"
+      effect: someNotBlocked
+        ? "every Stock Token swap is refused in every country until this is fixed, EXCEPT any token in a malformed SWAP_STOCK_TOKENS_EXTRA entry that the problems do not name as blocked anyway: those stay tradable everywhere; other swaps are unaffected"
         : "every Stock Token swap is refused in every country until this is fixed; other swaps are unaffected",
     });
   } else if (process.env.NODE_ENV === "production" && cfg.edgeGeoSecrets.length === 0) {

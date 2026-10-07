@@ -124,10 +124,11 @@ are refused for everyone until they are done; nothing else is affected.
   for Stock Tokens: every Stock Token swap is refused in every country until
   the value is fixed and the process restarted; every other swap keeps working.
   A malformed `SWAP_STOCK_TOKENS_EXTRA` entry still blocks every token address
-  that can be read out of it (on chains 1 and 4663, named in the problem); an
-  entry with NO readable address says "its token is NOT blocked", and the
-  `effect` then says so too: that token stays tradable everywhere until the
-  entry is fixed.
+  that can be read out of it (on chains 1 and 4663, named in the problem). Only
+  the named addresses are known to be blocked: the problem says any other
+  listing in that entry (or, with no readable address, its token) is NOT
+  blocked, and the `effect` then names that exception. Such tokens stay
+  tradable everywhere until the entry is fixed.
 - `region.refused` for each refusal: `ts`, `country` (or `unknown`) with its
   `countryReason`, the tokens, the route. Never an IP.
 - `region.edge_geo_unverified {reason}` (production, at most once per reason
