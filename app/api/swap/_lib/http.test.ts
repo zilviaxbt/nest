@@ -57,7 +57,7 @@ describe("respondError", () => {
     expect(res.headers.get("cache-control")).toBe("private, no-store");
     expect(res.headers.get("link")).toBe('</>; rel="blocked-by"');
     expect(await res.json()).toEqual({
-      error: "NVDA is not tradable in your region.",
+      error: "Tokenized Stock not available in your region",
       code: "REGION_RESTRICTED",
       retryable: false,
       correlationId: "corr-451",

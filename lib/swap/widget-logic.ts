@@ -10,7 +10,7 @@
 import { formatUnits } from "viem";
 import { formatUsdCentsFloor } from "@/lib/format";
 import { ETHEREUM_CHAIN_ID, ROBINHOOD_CHAIN_ID } from "./constants";
-import { regionButtonLabel } from "./region-copy";
+import { REGION_BLOCK_MESSAGE } from "./region-copy";
 import type { SwapErrorToken } from "./types";
 
 export type PrimaryButtonIntent = "connect" | "review" | "disabled";
@@ -50,7 +50,7 @@ export interface PrimaryButtonState {
  */
 export function resolvePrimaryButton(input: PrimaryButtonInput): PrimaryButtonState {
   if (input.regionBlock) {
-    return { label: regionButtonLabel(input.regionBlock.symbol), disabled: true, intent: "disabled" };
+    return { label: REGION_BLOCK_MESSAGE, disabled: true, intent: "disabled" };
   }
   if (!input.isConnected) {
     return { label: "Connect wallet", disabled: false, intent: "connect" };

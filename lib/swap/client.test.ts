@@ -26,7 +26,7 @@ afterEach(() => {
 describe("swap client and the region block", () => {
   it("T-L1: a 451 from /quote becomes a SwapClientError carrying the refused token", async () => {
     stubFetch(451, {
-      error: "NVDA is not tradable in your region.",
+      error: "Tokenized Stock not available in your region",
       code: "REGION_RESTRICTED",
       retryable: false,
       correlationId: "corr-1",
@@ -35,7 +35,7 @@ describe("swap client and the region block", () => {
     const err = await fetchQuote(REQ).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SwapClientError);
     expect(err).toMatchObject({
-      message: "NVDA is not tradable in your region.",
+      message: "Tokenized Stock not available in your region",
       code: "REGION_RESTRICTED",
       retryable: false,
       correlationId: "corr-1",

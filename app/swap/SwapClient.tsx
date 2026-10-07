@@ -11,7 +11,6 @@ import { useNestFeeTier } from "@/lib/swap/hooks/useNestFeeTier";
 import { fetchTokenRef, SwapClientError } from "@/lib/swap/client";
 import { isValidPositiveAmount, toBaseUnits } from "@/lib/swap/format";
 import { NATIVE_TOKEN_ADDRESS, ROBINHOOD_CHAIN_ID } from "@/lib/swap/constants";
-import { regionNotice } from "@/lib/swap/region-copy";
 import {
   computeMaxAmount,
   computeUsdValues,
@@ -495,12 +494,6 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
                     loading={loading && Boolean(amountBase) && primary.intent !== "connect"}
                     onClick={onPrimary}
                   />
-                  {/* Copy, muted colour and placement are PROPOSED (docs/AURORA.md, 2026-10-07). */}
-                  {region ? (
-                    <p role="status" className="mt-2 font-mono text-[11px] text-muted-foreground">
-                      {regionNotice(region.symbol)}
-                    </p>
-                  ) : null}
                 </div>
               </>
             )}

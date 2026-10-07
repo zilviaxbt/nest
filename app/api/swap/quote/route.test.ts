@@ -83,7 +83,7 @@ describe("POST /api/swap/quote region block", () => {
     const body = await expectRefused(res);
     expect(Object.keys(body).sort()).toEqual(["code", "correlationId", "error", "retryable", "token"]);
     expect(body).toEqual({
-      error: "NVDA is not tradable in your region.",
+      error: "Tokenized Stock not available in your region",
       code: "REGION_RESTRICTED",
       retryable: false,
       correlationId: expect.any(String),

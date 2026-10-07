@@ -35,10 +35,10 @@ There is no Cloudflare edge on localhost, so without help every Stock Token
 reads as "unknown country" and is refused. Set one line in `.env.local`:
 
 - `SWAP_DEV_COUNTRY=DE` to trade Stock Tokens as an allowed country;
-- `SWAP_DEV_COUNTRY=US` to see the region state: the ticket shows the token,
-  disables the button as "NVDA unavailable in your region", and puts "NVDA is
-  not tradable in your region." under it. No `/api/swap/quote` request is sent
-  while it shows.
+- `SWAP_DEV_COUNTRY=US` to see the region state: the ticket shows the token and
+  disables the button as "Tokenized Stock not available in your region", the
+  same wording for every Stock Token. No `/api/swap/quote` request is sent while
+  it shows.
 
 `SWAP_DEV_COUNTRY` is refused under `NODE_ENV=production`, which includes the
 staging droplet.
@@ -51,9 +51,10 @@ Access service token (`CF-Access-Client-Id: [INSERT_ID]`,
 `CF-Access-Client-Secret: [INSERT_SECRET]`):
 
 1. Widget: open `/swap`, pick NVDA as the output. Before a wallet is connected
-   the button reads "NVDA unavailable in your region" (disabled), with the
-   notice under it. Flip the pair: same state. An NVDA pair page's ticket shows
-   it too. The Network tab shows no `/api/swap/quote` requests.
+   the button reads "Tokenized Stock not available in your region" (disabled).
+   Flip the pair: same state. Pick TSLA instead: same wording. An NVDA pair
+   page's ticket shows it too. The Network tab shows no `/api/swap/quote`
+   requests.
 2. Token route:
    `curl -s -D- '<host>/api/swap/token?chainId=4663&address=0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec'`
    returns 200, `cache-control: private, no-store` and

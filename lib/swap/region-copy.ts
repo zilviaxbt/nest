@@ -2,8 +2,8 @@
  * Copy for the swap region block, shared by the server's 451 body and the swap
  * ticket so both say exactly the same thing.
  *
- * Client-safe: plain functions, no imports. The wording is a proposal recorded in
- * docs/AURORA.md (2026-10-07, SWAP TICKET REGION STATE) pending the owner's ruling.
+ * Client-safe: plain functions, no imports. The wording is the owner's ruling of
+ * 2026-10-07, verbatim (docs/AURORA.md, SWAP TICKET REGION STATE).
  */
 
 const MAX_TICKER_CHARS = 16;
@@ -41,14 +41,10 @@ export function regionTicker(symbol: string | null | undefined): string | null {
   return `${out.slice(0, MAX_TICKER_CHARS - 1).join("").trimEnd()}…`;
 }
 
-/** Primary-button label while the ticket is region-blocked, e.g. "NVDA unavailable in your region". */
-export function regionButtonLabel(symbol: string | null | undefined): string {
-  const ticker = regionTicker(symbol);
-  return ticker ? `${ticker} unavailable in your region` : "Unavailable in your region";
-}
-
-/** The one line under the button, and the 451 body's `error`, e.g. "NVDA is not tradable in your region." */
-export function regionNotice(symbol: string | null | undefined): string {
-  const ticker = regionTicker(symbol);
-  return ticker ? `${ticker} is not tradable in your region.` : "This token is not tradable in your region.";
-}
+/**
+ * The region block's one message, the same for every Stock Token: the primary
+ * button's label while the ticket is blocked, and the 451 body's `error`.
+ * Owner ruling 2026-10-07, verbatim. The blocked token itself travels as data
+ * (the 451 body's `token`), never inside the copy.
+ */
+export const REGION_BLOCK_MESSAGE = "Tokenized Stock not available in your region";

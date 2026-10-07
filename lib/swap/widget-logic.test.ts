@@ -13,7 +13,7 @@ import {
   resolveRegionBlock,
   NATIVE_GAS_RESERVE,
 } from "./widget-logic";
-import { regionButtonLabel, regionNotice, regionTicker } from "./region-copy";
+import { REGION_BLOCK_MESSAGE, regionTicker } from "./region-copy";
 import { SwapClientError } from "./client";
 
 describe("resolvePrimaryButton", () => {
@@ -219,10 +219,13 @@ describe("Stock Token region block (ticket state)", () => {
 
   it("T-W1: a region block disables the button with the region label", () => {
     expect(resolvePrimaryButton({ ...base, regionBlock: NVDA_BLOCK })).toEqual({
-      label: "NVDA unavailable in your region",
+      label: "Tokenized Stock not available in your region",
       disabled: true,
       intent: "disabled",
     });
+    expect(resolvePrimaryButton({ ...base, regionBlock: { symbol: "TSLA" } }).label).toBe(
+      "Tokenized Stock not available in your region",
+    ); // the same wording for every Stock Token
     expect(resolvePrimaryButton({ ...base, regionBlock: null }).label).toBe("Review swap");
   });
 
@@ -239,7 +242,7 @@ describe("Stock Token region block (ticket state)", () => {
     ]) {
       const r = resolvePrimaryButton({ ...base, ...state, regionBlock: NVDA_BLOCK });
       expect(r, JSON.stringify(state)).toEqual({
-        label: "NVDA unavailable in your region",
+        label: "Tokenized Stock not available in your region",
         disabled: true,
         intent: "disabled",
       });
@@ -261,7 +264,7 @@ describe("Stock Token region block (ticket state)", () => {
   it("T-W4: recognises a REGION_RESTRICTED refusal and nothing else", () => {
     const token = { chainId: 4663, address: "0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec", symbol: "NVDA" };
     const refused = new SwapClientError({
-      error: "NVDA is not tradable in your region.",
+      error: "Tokenized Stock not available in your region",
       code: "REGION_RESTRICTED",
       retryable: false,
       correlationId: "c",
@@ -276,12 +279,8 @@ describe("Stock Token region block (ticket state)", () => {
     expect(regionRefusalFrom("REGION_RESTRICTED")).toBeNull();
   });
 
-  it("T-W5: the copy is exact, falls back without a ticker, and survives hostile symbols", () => {
-    expect(regionButtonLabel("NVDA")).toBe("NVDA unavailable in your region");
-    expect(regionNotice("NVDA")).toBe("NVDA is not tradable in your region.");
-    expect(regionButtonLabel(null)).toBe("Unavailable in your region");
-    expect(regionNotice(undefined)).toBe("This token is not tradable in your region.");
-    expect(regionNotice("")).toBe("This token is not tradable in your region.");
+  it("T-W5: the copy is the owner's exact wording for every Stock Token, and tickers survive hostile symbols", () => {
+    expect(REGION_BLOCK_MESSAGE).toBe("Tokenized Stock not available in your region"); // owner ruling 2026-10-07, verbatim
     expect(regionTicker("NV‮DA")).toBe("NVDA"); // bidi override stripped
     expect(regionTicker("  NV​DA \n")).toBe("NVDA");
     expect(regionTicker("BRK B")).toBe("BRK B");

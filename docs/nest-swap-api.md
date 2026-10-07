@@ -38,7 +38,7 @@ HTTP/1.1 451 Unavailable For Legal Reasons
 Cache-Control: private, no-store
 Link: </>; rel="blocked-by"
 
-{"error":"NVDA is not tradable in your region.","code":"REGION_RESTRICTED","retryable":false,"correlationId":"..","token":{"chainId":4663,"address":"0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec","symbol":"NVDA"}}
+{"error":"Tokenized Stock not available in your region","code":"REGION_RESTRICTED","retryable":false,"correlationId":"..","token":{"chainId":4663,"address":"0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec","symbol":"NVDA"}}
 ```
 
 ---

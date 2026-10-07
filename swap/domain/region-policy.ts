@@ -16,7 +16,7 @@
  */
 
 import type { EdgeCountryReason } from "@/lib/http/edge-country";
-import { regionNotice, regionTicker } from "@/lib/swap/region-copy";
+import { REGION_BLOCK_MESSAGE, regionTicker } from "@/lib/swap/region-copy";
 import { getRegionConfig } from "../config/region-config";
 import { SwapError } from "./errors";
 import { classifyStockToken, type StockSource, type StockVerdict } from "./stock-tokens";
@@ -67,7 +67,7 @@ export function assertRegionAllows(
   if (!blocked || !isRestrictedRegion(ctx)) return;
   // The registry's issuer-emitted symbol wins over the deployer-controlled on-chain one.
   const raw = blocked.stock.symbol ?? blocked.symbol;
-  throw new SwapError("REGION_RESTRICTED", regionNotice(raw), {
+  throw new SwapError("REGION_RESTRICTED", REGION_BLOCK_MESSAGE, {
     token: { chainId: blocked.chainId, address: blocked.address.toLowerCase(), symbol: regionTicker(raw) },
     // Logged once as `region.refused` by respondError; never sent to the client. No IP, ever.
     detail: {

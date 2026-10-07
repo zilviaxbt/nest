@@ -101,7 +101,7 @@ describe("assertRegionAllows", () => {
       code: "REGION_RESTRICTED",
       httpStatus: 451,
       retryable: false,
-      message: "NVDA is not tradable in your region.",
+      message: "Tokenized Stock not available in your region",
       token: { chainId: 4663, address: NVDA, symbol: "NVDA" },
     });
     // Sell side too, and every unknown-country reason.
@@ -141,7 +141,7 @@ describe("assertRegionAllows", () => {
     const e2 = refusal(() => assertRegionAllows(US, side(USDG), codehashOnly, "quote"));
     expect(e2.token?.symbol).toBe(`${"S".repeat(15)}…`);
     expect(e2.token!.symbol!.length).toBeLessThanOrEqual(16);
-    expect(e2.message).toBe(`${"S".repeat(15)}… is not tradable in your region.`);
+    expect(e2.message).toBe("Tokenized Stock not available in your region"); // the copy never carries the ticker
     expect(e2.detail?.stockSource).toBe("codehash");
 
     // Nothing printable left: generic copy, null ticker.
@@ -149,7 +149,7 @@ describe("assertRegionAllows", () => {
       assertRegionAllows(US, side(USDG), side(UNLISTED_ISSUER_TOKEN, { symbol: "​‮", codeHash: ISSUER_CODEHASH }), "quote")
     );
     expect(e3.token?.symbol).toBeNull();
-    expect(e3.message).toBe("This token is not tradable in your region.");
+    expect(e3.message).toBe("Tokenized Stock not available in your region");
   });
 });
 
