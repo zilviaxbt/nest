@@ -130,17 +130,17 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
     const { address, body, sessionToken } = parsed.data;
 
+    const sessionAddress = await resolveChatSession(sessionToken, address);
+    if (!sessionAddress) {
+      return Response.json({ error: "Chat session expired. Please authorize again." }, { status: 401 });
+    }
+
     if (
-      !(await rateLimit(`chat-post:addr:${address.toLowerCase()}`, 30, 60_000, {
+      !(await rateLimit(`chat-post:addr:${sessionAddress.toLowerCase()}`, 30, 60_000, {
         onRedisFailure: "fail-closed",
       }))
     ) {
       return apiError(new Error("Too many requests"), 429);
-    }
-
-    const sessionAddress = await resolveChatSession(sessionToken, address);
-    if (!sessionAddress) {
-      return Response.json({ error: "Chat session expired. Please authorize again." }, { status: 401 });
     }
 
     // Spam guard — everything below runs AFTER authentication, so strikes and

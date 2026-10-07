@@ -56,7 +56,7 @@ export async function claimNicknameWithSignature(input: {
   nickname: string;
   nonce: string;
   signature: string;
-}): Promise<ChatNicknameRecord> {
+}, afterAuthentication?: (address: `0x${string}`) => Promise<void>): Promise<ChatNicknameRecord> {
   const address = normalizeAddress(input.address);
   assertNotBanned(address);
 
@@ -80,6 +80,8 @@ export async function claimNicknameWithSignature(input: {
   if (!nonceOk) {
     throw new Error("Invalid or expired nonce");
   }
+
+  await afterAuthentication?.(address);
 
   return claimChatNickname(address, validated.nickname, { bypassReserved });
 }

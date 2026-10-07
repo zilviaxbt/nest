@@ -115,7 +115,7 @@ const envSchema = z.object({
   TRUST_PROXY_HEADERS: z
     .enum(["none", "cloudflare", "x-real-ip", "x-forwarded-for", "all"])
     .optional()
-    .default("all"),
+    .default("none"),
   /**
    * How many rightmost x-forwarded-for entries our own infrastructure appended.
    * A proxy appends, so only the rightmost entries are not client-supplied:
@@ -124,8 +124,8 @@ const envSchema = z.object({
    *
    * Deliberately has NO default. Guessing one hop on a two-hop path resolves every
    * request to the edge's address and collapses every user behind it into a single
-   * rate-limit bucket; unset therefore falls back to the historical leftmost-entry
-   * behaviour instead. See lib/http/client-ip.ts.
+   * rate-limit bucket; unset or a shorter chain ignores the header instead.
+   * See lib/http/client-ip.ts.
    */
   TRUSTED_PROXY_HOPS: z.coerce.number().int().min(1).max(10).optional(),
 });

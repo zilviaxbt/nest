@@ -107,6 +107,29 @@ describe("GET /api/profile", () => {
 });
 
 describe("POST /api/profile", () => {
+  it("repairs a legacy profile lacking proof with a fresh wallet signature", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    await saveProfile({ address: account.address, displayName: "Moon Walker", bio: "old", avatar: null, claimedAt: 1000, updatedAt: 1000 });
+    const token = await mintSession(account);
+    const nonce = await issueChatNonce(account.address);
+    const signature = await account.signMessage({ message: buildProfileClaimMessage({ address: account.address, nonce }) });
+    const res = await POST(post({ address: account.address, displayName: "Moon Walker", nonce, signature }, { [SESSION_HEADER]: token }));
+    expect(res.status).toBe(200);
+    const profile = await res.json() as ProfileWithClaim;
+    expect(profile.claim?.signature).toBe(signature);
+    expect(profile.claimedAt).toBe(1000);
+  });
+
+  it("does not refresh an omitted avatar's ownership age on a biography edit", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const avatar = { contract: "0x00000000000000000000000000000000000000aa", tokenId: "7", imageUrl: "https://x/7.png" };
+    await saveProfile({ address: account.address, displayName: "Moon Walker", bio: "old", avatar, claimedAt: 1000, updatedAt: 1000 });
+    const token = await mintSession(account);
+    const res = await POST(post({ address: account.address, displayName: "Moon Walker", bio: "new" }, { [SESSION_HEADER]: token }));
+    expect(res.status).toBe(200);
+    expect((await getProfile(account.address))?.avatar?.recheckedAt).toBe(1000);
+  });
+
   it("rejects requests without a wallet session", async () => {
     const account = privateKeyToAccount(generatePrivateKey());
     const res = await POST(post({ address: account.address, displayName: "Moon Walker" }));
@@ -275,6 +298,7 @@ describe("POST /api/profile", () => {
       contract,
       tokenId: "7",
       imageUrl: "https://ipfs.io/ipfs/QmEgg/7.png",
+      recheckedAt: expect.any(Number),
     });
   });
 

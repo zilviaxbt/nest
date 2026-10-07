@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { isIP } from "node:net";
 
 import { env } from "@/lib/env";
 
@@ -22,24 +23,16 @@ const MAX_IP_LENGTH = 64;
 
 function headerIp(req: NextRequest, name: string): string | null {
   const value = req.headers.get(name)?.trim();
-  return value ? value.slice(0, MAX_IP_LENGTH) : null;
+  return value && value.length <= MAX_IP_LENGTH && isIP(value) ? value : null;
 }
 
 /**
  * A proxy appends to x-forwarded-for, so only the rightmost entries were written
  * by our own infrastructure; anything further left came from the client.
  *
- * Counting from the right is the correct algorithm but it needs to know how many
- * hops are ours, and guessing is worse than not counting. With TRUSTED_PROXY_HOPS
- * unset we keep the historical behaviour — the leftmost entry — because the failure
- * modes are not symmetric: reading the leftmost entry trusts a value the client can
- * choose (so a determined caller can dodge its own limit), while guessing one hop
- * on a two-hop path returns the EDGE's address for every request and collapses
- * every user behind that edge into one bucket, throttling people who did nothing.
- *
- * So: set TRUSTED_PROXY_HOPS to the number of proxies you actually run. Until it is
- * set, per-IP limits are accident-prevention rather than abuse-prevention — which
- * is all they were before this existed.
+ * Missing/short hop chains are untrusted. An explicitly configured edge must
+ * append exactly the documented number of trusted hops; otherwise use the shared
+ * unknown bucket instead of any client-chosen value.
  */
 function forwardedForIp(req: NextRequest): string | null {
   const raw = req.headers.get("x-forwarded-for");
@@ -50,8 +43,9 @@ function forwardedForIp(req: NextRequest): string | null {
     .filter((part) => part.length > 0);
   if (hops.length === 0) return null;
   const hopsFromRight = env.TRUSTED_PROXY_HOPS;
-  const index = hopsFromRight == null ? 0 : Math.max(hops.length - hopsFromRight, 0);
-  return hops[index]!.slice(0, MAX_IP_LENGTH);
+  if (hopsFromRight == null || hops.length < hopsFromRight) return null;
+  const candidate = hops[hops.length - hopsFromRight]!;
+  return candidate.length <= MAX_IP_LENGTH && isIP(candidate) ? candidate : null;
 }
 
 /** Best-effort client IP from the proxy headers this deployment trusts. */

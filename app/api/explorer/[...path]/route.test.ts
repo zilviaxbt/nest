@@ -5,6 +5,8 @@ import { GET, POST } from "@/app/api/explorer/[...path]/route";
 import { resetMemoryCache } from "@/lib/indexer/cache";
 import { resetMemoryRateLimits } from "@/lib/rate-limit";
 
+vi.mock("@/lib/http/client-ip", () => ({ getClientIp: (req: NextRequest) => req.headers.get("x-test-ip") ?? "unknown" }));
+
 // The proxy talks to Nest with the global fetch; stub it so no test can reach
 // a live backend.
 const fetchMock = vi.fn();
@@ -27,9 +29,9 @@ function get(path: string[], search = ""): [NextRequest, { params: Promise<{ pat
   ];
 }
 
-function post(path: string[]): [NextRequest, { params: Promise<{ path: string[] }> }] {
+function post(path: string[], ip = "unknown"): [NextRequest, { params: Promise<{ path: string[] }> }] {
   return [
-    new NextRequest(`http://localhost/api/explorer/${path.join("/")}`, { method: "POST" }),
+    new NextRequest(`http://localhost/api/explorer/${path.join("/")}`, { method: "POST", headers: { "x-test-ip": ip } }),
     { params: Promise.resolve({ path }) },
   ];
 }
@@ -88,6 +90,18 @@ describe("GET /api/explorer/[...path]", () => {
 });
 
 describe("POST /api/explorer/[...path]", () => {
+  it("bounds public backfill work globally before contacting the backend", async () => {
+    const addr = "0x00000000000000000000000000000000000000aa";
+    for (let i = 0; i < 10; i++) {
+      upstreamJson(200, { queued: true });
+      expect((await POST(...post(["addresses", addr, "backfill"], `client-${i}`))).status).toBe(200);
+    }
+    const denied = await POST(...post(["addresses", addr, "backfill"], "new-client"));
+    expect(denied.status).toBe(429);
+    expect(denied.headers.get("retry-after")).toBe("60");
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+  });
+
   it("never caches the backfill trigger", async () => {
     upstreamJson(200, { queued: true });
     upstreamJson(200, { queued: true });

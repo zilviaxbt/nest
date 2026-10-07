@@ -83,7 +83,7 @@ export interface SaveProfileInput {
    * normalizes to the bare handle or rejects — handles only are stored).
    */
   links?: { x?: string | null; telegram?: string | null };
-  /** First claim only. */
+  /** Initial claim or repair of a legacy profile whose proof is missing. */
   nonce?: string;
   signature?: string;
 }

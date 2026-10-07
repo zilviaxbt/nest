@@ -4,6 +4,7 @@ import { publicCache } from "@/lib/http/cache-headers";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { nestApiHeaders } from "@/lib/http/nest-api";
 import { getOrSet } from "@/lib/indexer/cache";
+import { rateLimit } from "@/lib/rate-limit";
 
 /**
  * BFF proxy for the Nest backend explorer API. Client components call
@@ -170,6 +171,13 @@ export async function POST(request: NextRequest, context: { params: Promise<{ pa
   // Only allow POST on address backfill endpoints.
   if (path.length !== 3 || path[0] !== "addresses" || path[2] !== "backfill") {
     return Response.json({ error: "Not found" }, { status: 404 });
+  }
+  // Jobs are public and idempotent, but many distinct wallets/IPs share one
+  // backend worker. Bound aggregate admission as well as the per-IP bucket.
+  if (!(await rateLimit("explorer-backfill:global", 10, 60_000, { onRedisFailure: "fail-closed" }))) {
+    return Response.json({ error: "Backfill busy. Please retry shortly." }, {
+      status: 429, headers: { "retry-after": "60" },
+    });
   }
   return proxyExplorer(request, path, "POST");
 }

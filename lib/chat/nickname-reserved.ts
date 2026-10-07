@@ -3,6 +3,8 @@
  * Safe for client + server (no Node/Redis imports).
  */
 
+import { canonicalName } from "@/lib/identity/canonical-name";
+
 export const CHAT_NICKNAME_MIN_LENGTH = 3;
 export const CHAT_NICKNAME_MAX_LENGTH = 20;
 
@@ -67,7 +69,9 @@ export const CHAT_NICKNAME_RESERVED_WORDS = [
 
 /** Compact form used for reserved-word matching (lowercase letters+digits only). */
 export function nicknameMatchKey(nickname: string): string {
-  return nickname.toLowerCase().replace(/[^a-z0-9]/g, "");
+  // Remove accents for staff matching too; ordinary international display names
+  // stay unchanged and continue through the profile validator.
+  return canonicalName(nickname).normalize("NFD").replace(/\p{M}/gu, "").replace(/[^a-z0-9]/g, "");
 }
 
 /** Case-insensitive uniqueness key (keeps underscores). */
