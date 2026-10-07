@@ -60,6 +60,92 @@ first staging deploy failed on a missing file):
   requires `NEST_API_TOKEN`/`API_AUTH_TOKEN` to be set (app first, then
   backend).
 
+## Swap region block (Robinhood Stock Tokens)
+
+Swaps with a Robinhood Stock Token on either side are refused with HTTP 451
+when the requester's country is restricted **or unknown**. The app learns the
+country from ONE header, written by ONE Cloudflare rule and bound to a shared
+secret. Nothing else is trusted: not `CF-IPCountry` (Cloudflare documents no
+overwrite of a client-sent copy), not `X-Forwarded-For`, not
+`TRUST_PROXY_HEADERS`. Every broken piece fails CLOSED for Stock Tokens only;
+all other swaps keep working.
+
+### The Cloudflare rule (owner, on the `nestapp.trade` zone)
+
+1. Generate the secret on a trusted machine (48 base64url characters):
+   `openssl rand -base64 36 | tr '+/' '-_' | tr -d '='`. Never paste it into
+   chat, git or tickets; hand it to Jolric through the secure side channel.
+2. Rules → Overview → Create rule → **Request Header Transform Rule** (older
+   UI: Rules → Transform Rules → Modify Request Header → Create rule).
+   - Name: `nest-edge-geo — swap region block depends on this; do not edit or delete`
+   - Custom filter expression:
+     `(http.host in {"nestapp.trade" "www.nestapp.trade" "alpha.nestapp.trade" "staging.nestapp.trade"} and starts_with(http.request.uri.path, "/api/swap/"))`
+   - Modify request header → **Set dynamic** → header `x-nest-edge-geo` →
+     value `concat("v1|", ip.src.country, "|", "[INSERT_EDGE_SECRET_HERE]")` →
+     Deploy.
+   - No LATER request-header rule may touch `x-nest-edge-geo` (later rules
+     overwrite earlier ones).
+   - If the dashboard rejects `concat` in a header value, stop and report
+     back. Do not improvise a variant; the fallback needs a code change.
+3. Confirm the `/api/*` cache bypass (setup step 5): no Cache Everything or
+   Edge TTL rule may match `/api/*`.
+
+"Set dynamic" overwrites any `x-nest-edge-geo` a client sends, and the value
+holds the edge's own geolocation of the connecting IP. A request that reaches
+the app any other way (localhost, a WireGuard peer, box B's `nest-web`, a
+forged header) carries no valid secret and reads as an unknown country.
+
+### Droplet env (Jolric)
+
+`SWAP_EDGE_GEO_SECRET=[INSERT_EDGE_SECRET_HERE]` (the rule's value) in BOTH
+`/var/lib/nest/prod/shared/.env.local` and `/var/lib/nest/staging/shared/.env.local`
+(one zone rule serves both), then `pm2 restart nest-prod --update-env` and
+`pm2 restart nest-staging --update-env`. Leave
+`SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES` unset (the code default applies).
+`SWAP_DEV_COUNTRY` must never exist on this host. Old code ignores these
+variables, so the env can go in before the release.
+
+### Deploy order
+
+1. Cloudflare rule. 2. Droplet env, then restart. 3. Merge to `staging` (Actions
+deploys staging). 4. Staging checks (docs/nest-swap-testing.md). 5. Tag `v*`.
+6. Production checks. If the code lands before steps 1-2, Stock Token swaps
+are refused for everyone until they are done; nothing else is affected.
+
+### Log lines to check (`pm2 logs nest-<env> --lines 200`)
+
+- `region.config` once per process: `edgeGeoConfigured: true` and the 22
+  restricted codes.
+- `region.refused` for each refusal: `ts`, `country` (or `unknown`) with its
+  `countryReason`, the tokens, the route. Never an IP.
+- `region.edge_geo_unverified {reason}` (production, at most once per reason
+  per 10 minutes) means the edge contract is broken on this deployment:
+  `missing` (rule deleted or bypassed), `bad_secret` (rotation half-done or a
+  forged header), `malformed`, `no_secret` (env unset). Expect zero of these
+  in normal operation.
+- `region.edge_geo_unconfigured` at boot means `SWAP_EDGE_GEO_SECRET` is unset.
+- `stock_token.unlisted {chainId, address, symbol}` means an issuer token the
+  registry does not list yet was blocked by its codehash: regenerate the
+  registry (`node scripts/stock-tokens/generate.mjs`) and open a PR.
+
+### Rotating the secret (zero refusals)
+
+1. `SWAP_EDGE_GEO_SECRET=[INSERT_OLD_SECRET],[INSERT_NEW_SECRET]` in both envs, restart.
+2. Change the rule's literal to the new secret.
+3. `SWAP_EDGE_GEO_SECRET=[INSERT_NEW_SECRET]` in both envs, restart.
+
+A rotation left half-done fails closed and shows as `bad_secret` warnings.
+
+### Same-day listing without a deploy
+
+`SWAP_STOCK_TOKENS_EXTRA=4663:[INSERT_TOKEN_ADDRESS]:TICKER` in the env, then
+restart. Remove it once the registry carries the token.
+
+### Rollback
+
+The release rollback below is enough: the rule and the env var can stay,
+because older code ignores them, and the registry rolls back with the code.
+
 ## Rollback
 
 Re-point the `current` symlink at the previous directory under

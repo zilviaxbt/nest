@@ -12,13 +12,34 @@ Every response on failure uses the structured error body:
   "code": "QUOTE_EXPIRED",          // stable machine code (SwapErrorCode)
   "retryable": false,
   "correlationId": "..",            // Nest correlation id for this request
-  "requiresAcknowledgement": false  // present when the client must confirm a warning
+  "requiresAcknowledgement": false, // present when the client must confirm a warning
+  "token": { "chainId": 4663, "address": "0x..", "symbol": "NVDA" } // REGION_RESTRICTED only
 }
 ```
+
+Every error response is sent `Cache-Control: private, no-store`.
 
 Correlation: every request generates a Nest correlation id (returned on errors,
 attached to structured logs). The Uniswap request id, when present, is preserved
 internally for debugging and never returned to the client.
+
+### `REGION_RESTRICTED` (HTTP 451)
+
+A swap with a Robinhood Stock Token on either side is refused when the
+requester's country is restricted or cannot be verified (see
+`docs/nest-swap-security.md` → Region restrictions). The body keeps the shape
+above and adds `token`, the refused token (`address` lower-case, `symbol` a
+sanitized ticker of at most 16 characters, or `null`). The input side is named
+when both sides are Stock Tokens. A 451 is never retryable and also carries
+`Link: </>; rel="blocked-by"` (RFC 7725). The country is never returned.
+
+```http
+HTTP/1.1 451 Unavailable For Legal Reasons
+Cache-Control: private, no-store
+Link: </>; rel="blocked-by"
+
+{"error":"NVDA is not tradable in your region.","code":"REGION_RESTRICTED","retryable":false,"correlationId":"..","token":{"chainId":4663,"address":"0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec","symbol":"NVDA"}}
+```
 
 ---
 
@@ -79,8 +100,19 @@ without a network call; ERC-20 metadata is read from the chain RPC, and pasted
 tokens are verified to have bytecode on the selected chain.
 
 ```jsonc
-{ "token": { "chainId": 4663, "address": "0x..", "symbol": "USDC", "name": "USD Coin", "decimals": 6, "isNative": false } }
+{
+  "token": { "chainId": 4663, "address": "0x..", "symbol": "USDC", "name": "USD Coin", "decimals": 6, "isNative": false },
+  // Per viewer: null = this viewer may swap the token. Set for a Robinhood Stock
+  // Token when the viewer's country is restricted or unknown.
+  "restriction": null // or { "code": "REGION_RESTRICTED" }
+}
 ```
+
+The response is per viewer, so it is sent `Cache-Control: private, no-store`.
+It is always a 200 when the token resolves, never a 451, and never includes the
+viewer's country. The swap ticket uses `restriction` to show the region state
+before any quote. It is a display flag only: quote, approval and execute
+enforce the rule again on the server.
 
 Errors: `UNSUPPORTED_CHAIN`, `INVALID_TOKEN`, `PROVIDER_UNAVAILABLE` (no RPC).
 
@@ -114,7 +146,8 @@ Rate limited per-IP and per-wallet.
 
 Errors: `UNSUPPORTED_CHAIN`, `UNSUPPORTED_ROUTE`, `INVALID_TOKEN`,
 `INVALID_AMOUNT`, `INVALID_SLIPPAGE`, `NO_ROUTE`, `PROVIDER_RATE_LIMITED`,
-`PROVIDER_UNAVAILABLE`.
+`PROVIDER_UNAVAILABLE`, `REGION_RESTRICTED` (451; checked before any RPC or
+provider call for listed tokens, and again after token resolution).
 
 ---
 
@@ -131,6 +164,10 @@ type ApprovalRequirement =
 
 The spender comes from the provider; Nest never guesses it and never routes an
 approval to the treasury.
+
+Errors: `QUOTE_NOT_FOUND`, `WALLET_MISMATCH`, `QUOTE_EXPIRED`,
+`REGION_RESTRICTED` (451; judged on this request's country, before the
+provider is called).
 
 ---
 
@@ -157,6 +194,11 @@ integrity, chains/tokens/amount/recipient. Returns the next normalized action
 - **Chained**: initializes a plan and returns the first step's action.
 
 Rate limited per-IP.
+
+Errors include `REGION_RESTRICTED` (451): judged on THIS request's country, not
+the quote's, before any provider call, the quote claim or the swap record, and
+again on every re-call after an approval or permit. Plan advance and status are
+not re-gated: a plan only begins through a checked execute.
 
 ---
 
