@@ -10,7 +10,9 @@ import type { Swap } from "../types";
  *   - sells realize (usd·covered/qty − covered·avgCost) where
  *     covered = min(qty, position) and avgCost = boughtUsd/boughtQty —
  *     the uncovered excess (unseen basis) realizes NOTHING;
- *   - position floors at zero; buys after an oversell rebuild it.
+ *   - position floors at zero; buys after an oversell rebuild it;
+ *   - an unpriced sell retires the tracked position (amendment 2026-10-07,
+ *     docs/AURORA.md: HostDudes #96, an owner-delegated call).
  *
  * The rule is ORDER-SENSITIVE, so each batch is applied in chain order
  * (block, logIndex) after loading the touched rows; whole rows are then
@@ -29,14 +31,25 @@ import type { Swap } from "../types";
  * base leaving the pool. Quantity is DERIVED as usd / priceUsd (human token
  * units) — the same derivation the archive seed script must use, so live and
  * seeded state share units; raw amounts are used only for direction. Trades
- * with unusable USD or price are counted (tradeCount) but do not realize PnL.
- * Unpriced buys add no basis. Unpriced sells retire tracked inventory and mark
- * the row stale because their quantity cannot be reconstructed; a later priced
- * sell must not reuse inventory that may already have left the wallet.
+ * with unusable USD or price are counted (tradeCount) but realize nothing.
+ *
+ * Those trades are NOT rare: swap_archive carries a usable price on roughly
+ * 80% of board-relevant trades and far less on dust, because a swap the
+ * indexer could not value has no price to derive a quantity from. An unpriced
+ * buy adds no basis, so a later sell realizes nothing against it. An unpriced
+ * sell RETIRES the tracked position: its size is unrecoverable (swap_archive
+ * stores no base quantity), so zeroing is the only rule this service and the
+ * seed can share, and it stops a later priced sell from spending basis that
+ * already left the wallet. Realized history is kept, and priced buys rebuild
+ * the position. A retired row understates: it misses the unpriced sell's own
+ * result and anything later sold out of inventory we never saw re-bought.
  * `pricedTradeCount` records how many trades scored, so the board publishes
- * its coverage instead of implying it replayed every trade. Previously realized
- * history is retained, and new priced buys can rebuild covered inventory.
-
+ * that coverage instead of implying it replayed every trade.
+ *
+ * Retirement never sets `stale`. Stale means one thing, an out-of-order swap
+ * was refused (below), and the box's reseed watcher and the board's "a
+ * history rebuild restores it" tooltip both act on it; a reseed reproduces a
+ * retirement exactly, so marking it would make the stale count unclearable.
  */
 export class ClampPnlRollupService {
   public async applyMany(
@@ -123,8 +136,8 @@ export class ClampPnlRollupService {
         if (!isBuy) {
           // Its quantity/basis cannot be reconstructed. Conservatively retire
           // tracked inventory so a later sell cannot spend the same basis twice.
+          // Not stale: that flag is reserved for refused out-of-order swaps.
           row.positionQty = 0;
-          row.stale = true;
         }
         continue;
       }

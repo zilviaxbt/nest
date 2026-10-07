@@ -14,8 +14,10 @@
  *     amount_usd / price_usd (the only derivation the archive supports, so
  *     the live path uses it too and both share units); rows with unusable
  *     usd/price count in trade_count and do NOT count in priced_trade_count.
- *     Unpriced buys add no basis; unpriced sells retire tracked inventory and
- *     mark the row stale without changing previously realized history.
+ *     Unpriced buys add no basis; unpriced sells retire tracked inventory
+ *     (amendment 2026-10-07) without changing previously realized history,
+ *     and never mark the row stale — stale means a refused out-of-order
+ *     swap, which this chain-order walk cannot produce.
  *   - trader/side: swap_archive rows already carry the resolved trader and
  *     side (src/indexers/swaps/SwapIndexer.toArchive).
  *
@@ -169,7 +171,7 @@ function apply(row) {
     a = {
       boughtQty: 0, boughtUsd: 0, soldQty: 0, soldUsd: 0,
       positionQty: 0, realizedPnl: 0, tradeCount: 0, pricedTradeCount: 0,
-      lastBlock: 0, stale: false, firstTs: 0, lastTs: 0,
+      lastBlock: 0, firstTs: 0, lastTs: 0,
     };
     acc.set(key, a);
   }
@@ -180,17 +182,15 @@ function apply(row) {
   a.firstTs = a.firstTs === 0 ? ts : Math.min(a.firstTs, ts);
   a.lastTs = Math.max(a.lastTs, ts);
   // This walk IS chain order, so the watermark simply advances. Seeded rows
-  // can still be stale when an unpriced sell makes inventory unknowable.
+  // are never stale: the archive was replayed in true order.
   a.lastBlock = Math.max(a.lastBlock, Number(row.block));
 
   const usd = Number(row.amount_usd);
   const price = Number(row.price_usd);
   const qty = usd > 0 && price > 0 ? usd / price : 0;
   if (!(qty > 0) || !Number.isFinite(qty) || !Number.isFinite(usd)) {
-    if (row.side === "sell") {
-      a.positionQty = 0;
-      a.stale = true;
-    }
+    // An unpriced sell retires the tracked position (its size is unknowable).
+    if (row.side === "sell") a.positionQty = 0;
     return;
   }
   a.pricedTradeCount += 1;
@@ -251,7 +251,7 @@ async function writeKeys(table, keys) {
       values.push(
         key.slice(0, cut), key.slice(cut + 1),
         a.boughtQty, a.boughtUsd, a.soldQty, a.soldUsd, a.positionQty,
-        a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.lastBlock, a.stale,
+        a.realizedPnl, a.tradeCount, a.pricedTradeCount, a.lastBlock, false,
         a.firstTs, a.lastTs,
       );
       const b = j * COLS;
