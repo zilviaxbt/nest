@@ -43,6 +43,23 @@ describe("findBlockedContent — links are blocked", () => {
     "app.uniswap.org",
     "a.b.c.io",
     "login .evil .com",
+    // Whitespace after the final dot of a host with subdomains.
+    "app.uniswap. org",
+    "login.evil. com",
+    "airdrop.nestapp. com/claim",
+    "login .evil. com",
+    "app.uniswap.\norg",
+    // An invisible character beside the dot: a combining grapheme joiner, a
+    // variation selector, a tag, a Hangul filler, the Mongolian vowel separator.
+    "uniswap\u034F.org",
+    "app.uniswap\uFE0F.org",
+    "app.uniswap\u{E0020}.org",
+    "www\u034F.evil.com",
+    "evil\u3164.com",
+    "evil\u180E.com",
+    "uniswap.\u3164org",
+    // The braille blank reads as a space.
+    "evil\u2800.com",
     "evil。com",
     "evil．com",
     "evil｡com",
@@ -82,6 +99,17 @@ describe("findBlockedContent — ordinary chat passes", () => {
     "a.m. to p.m.",
     "node.js rocks",
     "version 1.2.3 is out",
+    // A sentence ending in an abbreviation, a file name or a time before a
+    // TLD-like word is not a host spaced at its final dot.
+    "I love node.js. so fast",
+    "next.js. it rocks",
+    "Ph.D. in math",
+    "U.S.A. is great",
+    "We met at 10.30am. so tired",
+    // Emoji keep the invisible characters they are made of.
+    "gm \u2764\uFE0F frens",
+    "\u{1F468}\u200D\u{1F4BB} shipping",
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} gm",
   ])("allows %j", (msg) => {
     expect(blocked(msg)).toBe(false);
   });

@@ -6,12 +6,15 @@
  * Two-stage design:
  *  - `sanitizeChatBody` strips characters that are never legitimate in chat
  *    (zero-width, bidi overrides, C0/C1 controls). The SANITIZED text is what
- *    gets stored, so no message can carry invisible payloads to other
- *    clients, moderation tools, or any future AI consumer of chat history.
+ *    gets stored, so no message can carry those to other clients, moderation
+ *    tools, or any future AI consumer of chat history. Other invisible
+ *    characters that emoji and some scripts need (variation selectors, tag
+ *    sequences, fillers) stay in the stored text.
  *  - `findBlockedContent` runs link detection on an aggressively normalized
- *    copy (NFKC + lowercase) so confusable/spaced-out obfuscations collapse
- *    onto the plain form before matching. The normalized copy is never
- *    stored — NFKC would mangle legitimate text.
+ *    copy (NFKC, every default-ignorable character dropped, lowercase) so
+ *    confusable/spaced-out obfuscations collapse onto the plain form before
+ *    matching. The normalized copy is never stored — NFKC would mangle
+ *    legitimate text.
  */
 
 /**
@@ -51,6 +54,17 @@ const LINK_PATTERNS: { reason: string; re: RegExp }[] = [
     ),
   },
   {
+    // The same hosts with whitespace after the final dot ("app.uniswap. org"),
+    // which a single-label host may have. The label before that dot must start
+    // with a letter and run three characters or more, so abbreviations
+    // ("e.g. so", "Ph.D. in"), file names ("node.js. so") and times
+    // ("10.30am. so") still pass.
+    reason: "multi-label",
+    re: new RegExp(
+      String.raw`(?<![\w.])(?:[a-z0-9](?:[a-z0-9-]{0,63})?\s*\.)+[a-z][a-z0-9-]{2,63}\s*\.\s+(?:${LINK_TLDS})(?![a-z0-9])`,
+    ),
+  },
+  {
     reason: "dot-obfuscation",
     re: /[([{]\s*(?:dot|\.)\s*[)\]}]|\b[a-z0-9-]{2,}\s+dot\s+[a-z]{2,}\b/,
   },
@@ -77,7 +91,15 @@ export interface BlockedContent {
  * that would otherwise split a URL into unmatchable pieces.
  */
 export function findBlockedContent(sanitized: string): BlockedContent | null {
-  const normalized = sanitized.normalize("NFKC").replace(/[\u3002\uFF0E\uFF61]/g, ".").toLowerCase();
+  // Default-ignorable characters (a combining grapheme joiner, a variation
+  // selector, a tag, a Hangul filler) render as nothing or as a blank, so one
+  // beside a dot hid a link from every rule; the braille blank reads as a space.
+  const normalized = sanitized
+    .normalize("NFKC")
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .replace(/\u2800/g, " ")
+    .replace(/[\u3002\uFF0E\uFF61]/g, ".")
+    .toLowerCase();
   for (const { reason, re } of LINK_PATTERNS) {
     if (re.test(normalized)) return { reason };
   }

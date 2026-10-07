@@ -90,45 +90,95 @@ describe("GET /api/explorer/[...path]", () => {
 });
 
 describe("POST /api/explorer/[...path]", () => {
+  /** A distinct valid address per index. */
+  const addressN = (i: number) => `0x${(0x1000 + i).toString(16).padStart(40, "0")}`;
+  const backfill = (status: string) => ({ backfill: { status, txsFound: 0, blocksTotal: 0, blocksDone: 0 } });
+  const backfillPath = (addr: string) => ["addresses", addr, "backfill"];
+
   it("bounds public backfill work globally before contacting the backend", async () => {
-    const addr = "0x00000000000000000000000000000000000000aa";
     for (let i = 0; i < 30; i++) {
-      upstreamJson(200, { queued: true });
-      expect((await POST(...post(["addresses", addr, "backfill"], `client-${i}`))).status).toBe(200);
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addressN(i)), `client-${i}`))).status).toBe(200);
     }
-    const denied = await POST(...post(["addresses", addr, "backfill"], "new-client"));
+    const denied = await POST(...post(backfillPath(addressN(30)), "new-client"));
     expect(denied.status).toBe(429);
     expect(denied.headers.get("retry-after")).toBe("60");
     expect(fetchMock).toHaveBeenCalledTimes(30);
   });
 
   it("stops one client at its own cap without spending the shared budget", async () => {
-    const addr = "0x00000000000000000000000000000000000000aa";
     for (let i = 0; i < 3; i++) {
-      upstreamJson(200, { queued: true });
-      expect((await POST(...post(["addresses", addr, "backfill"], "busy-client"))).status).toBe(200);
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addressN(i)), "busy-client"))).status).toBe(200);
     }
-    for (let i = 0; i < 5; i++) {
-      expect((await POST(...post(["addresses", addr, "backfill"], "busy-client"))).status).toBe(429);
+    for (let i = 3; i < 8; i++) {
+      expect((await POST(...post(backfillPath(addressN(i)), "busy-client"))).status).toBe(429);
     }
     // Its refused attempts took nothing from everyone else: 27 more visitors fit.
     for (let i = 0; i < 27; i++) {
-      upstreamJson(200, { queued: true });
-      expect((await POST(...post(["addresses", addr, "backfill"], `visitor-${i}`))).status).toBe(200);
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addressN(100 + i)), `visitor-${i}`))).status).toBe(200);
     }
-    expect((await POST(...post(["addresses", addr, "backfill"], "late-visitor"))).status).toBe(429);
+    expect((await POST(...post(backfillPath(addressN(200)), "late-visitor"))).status).toBe(429);
     expect(fetchMock).toHaveBeenCalledTimes(30);
   });
 
-  it("never caches the backfill trigger", async () => {
-    upstreamJson(200, { queued: true });
-    upstreamJson(200, { queued: true });
+  it("answers repeat asks for an address admitted this minute with its status, spending no budget", async () => {
+    const popular = addressN(0);
+    upstreamJson(200, backfill("pending"));
+    expect((await POST(...post(backfillPath(popular), "first-viewer"))).status).toBe(200);
+    // The status read is micro-cached, so 40 more viewers cost the backend one read.
+    upstreamJson(200, backfill("running"));
+    for (let i = 0; i < 40; i++) {
+      const res = await POST(...post(backfillPath(popular), `viewer-${i}`));
+      expect(res.status).toBe(200);
+      expect((await res.json()).backfill.status).toBe("running");
+    }
+    // The shared budget still has room for 29 other addresses.
+    for (let i = 1; i < 30; i++) {
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addressN(i)), `other-${i}`))).status).toBe(200);
+    }
+    expect((await POST(...post(backfillPath(addressN(30)), "late"))).status).toBe(429);
+    expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(["POST", "GET", ...Array(29).fill("POST")]);
+  });
 
-    const addr = "0x00000000000000000000000000000000000000aa";
-    const first = await POST(...post(["addresses", addr, "backfill"]));
-    const second = await POST(...post(["addresses", addr, "backfill"]));
-    expect(first.status).toBe(200);
-    expect(second.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+  it("lets an address whose ask was refused compete again instead of answering idle", async () => {
+    for (let i = 0; i < 30; i++) {
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addressN(i)), `filler-${i}`))).status).toBe(200);
+    }
+    const refused = addressN(99);
+    expect((await POST(...post(backfillPath(refused), "visitor"))).status).toBe(429);
+    // Nothing was queued, so the backend reports idle: the page must hear busy, not idle.
+    upstreamJson(200, backfill("idle"));
+    expect((await POST(...post(backfillPath(refused), "visitor-again"))).status).toBe(429);
+  });
+
+  it("refuses a malformed address before spending any budget or reaching the backend", async () => {
+    for (let i = 0; i < 5; i++) {
+      expect((await POST(...post(backfillPath("x"), `junk-${i}`))).status).toBe(400);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    for (let i = 0; i < 30; i++) {
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addressN(i)), `visitor-${i}`))).status).toBe(200);
+    }
+  });
+
+  it("never caches the backfill trigger", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const addr = addressN(0);
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addr)))).status).toBe(200);
+      // Once the address's minute is over, a new ask reaches the backend as a POST again.
+      vi.setSystemTime(Date.now() + 61_000);
+      upstreamJson(200, backfill("pending"));
+      expect((await POST(...post(backfillPath(addr)))).status).toBe(200);
+      expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(["POST", "POST"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

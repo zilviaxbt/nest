@@ -168,9 +168,27 @@ export async function GET(request: NextRequest, context: { params: Promise<{ pat
  * The per-IP budget must stay well under the shared one: at equal budgets a
  * single client running at its own cap would shut every other visitor out.
  * A page refused here waits and asks again (AddressBackfillBanner).
+ *
+ * Each address is admitted once a minute at most. Every view of an address
+ * page with no indexed history asks for a backfill, including one whose scan
+ * already finished with nothing found, so without this one popular page would
+ * spend the whole shared budget. A repeat ask within the minute is answered
+ * with the job's status instead. Only an address still idle, because its last
+ * ask was refused, competes for the budget again.
  */
 const BACKFILL_PER_IP_PER_MINUTE = 3;
 const BACKFILL_GLOBAL_PER_MINUTE = 30;
+const BACKFILL_PER_ADDRESS_WINDOW_MS = 60_000;
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+/** The backend's status for a job an earlier ask queued, or null when there is no such job. */
+async function queuedBackfill(request: NextRequest, path: string[]): Promise<Response | null> {
+  const res = await proxyExplorer(request, path, "GET");
+  if (!res.ok) return null;
+  const data = (await res.json().catch(() => null)) as { backfill?: { status?: unknown } } | null;
+  const status = data?.backfill?.status;
+  return typeof status === "string" && status !== "idle" ? Response.json(data) : null;
+}
 
 export async function POST(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
   // Backfill triggers upstream work — much tighter than the read bucket.
@@ -181,6 +199,14 @@ export async function POST(request: NextRequest, context: { params: Promise<{ pa
   // Only allow POST on address backfill endpoints.
   if (path.length !== 3 || path[0] !== "addresses" || path[2] !== "backfill") {
     return Response.json({ error: "Not found" }, { status: 404 });
+  }
+  // Only a real address can queue a job, so nothing else may spend the shared budget.
+  if (!ADDRESS_RE.test(path[1])) {
+    return Response.json({ error: "Invalid address" }, { status: 400 });
+  }
+  if (!(await rateLimit(`explorer-backfill:addr:${path[1].toLowerCase()}`, 1, BACKFILL_PER_ADDRESS_WINDOW_MS))) {
+    const queued = await queuedBackfill(request, path);
+    if (queued) return queued;
   }
   if (
     !(await rateLimit("explorer-backfill:global", BACKFILL_GLOBAL_PER_MINUTE, 60_000, {

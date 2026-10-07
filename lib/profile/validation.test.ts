@@ -35,6 +35,16 @@ describe("validateProfileDisplayName", () => {
     ["Greek capital nu", "ADMIΝ"],
     ["Greek capital mu", "ΜOD"],
     ["Lisu letters", "ꓮꓓꓟꓲꓠ"],
+    ["Coptic capital ni and Armenian oh", "Ⲛest Suppօrt"],
+    ["Armenian capital oh", "Օfficial"],
+    ["Armenian seh", "sսpport"],
+    ["Armenian ra", "Owռer"],
+    ["Latin iota", "Admɩn"],
+    ["Cyrillic ghe", "Owneг"],
+    ["Coptic capitals only", "ⲂⲞⲦ"],
+    ["Cyrillic capitals only", "ВОТ"],
+    ["Greek capitals only", "ΒΟΤ"],
+    ["Cyrillic capitals and a Hangul filler", "ВОТ\u3164"],
   ])("rejects a staff name spelled with %s", (_label, name) => {
     expect(validateProfileDisplayName(name)).toMatchObject({ ok: false, error: "reserved" });
   });
@@ -42,6 +52,8 @@ describe("validateProfileDisplayName", () => {
   it.each([
     "Москва", "Нестор", "Команда", "Νέστωρ", "Αθηνά", "ΑΘΗΝΑ", "ΝΙΚΟΣ",
     "محمد", "हिन्दी", "한국어", "Müller", "José Martí",
+    // Genuine words a few of whose letters happen to fold onto "bot".
+    "Новотный", "Иван Новотный", "Вотинцев", "Животът е хубав", "Βότσης", "Βοτανικός", "ΒΟΤΑΝΙΚΟΣ",
   ])("allows the international name %s", (name) => {
     expect(validateProfileDisplayName(name)).toEqual({ ok: true, value: name });
   });

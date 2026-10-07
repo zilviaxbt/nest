@@ -441,20 +441,17 @@ export async function listProfiles(options: {
  * (stamp recheckedAt, or null a sold avatar). Deliberately NOT saveProfile:
  * a hygiene write must not re-run name uniqueness nor resurrect name/bio
  * fields read before a concurrent edit. No-op when the profile has vanished.
+ *
+ * Redis path: the row is read, checked and patched here, and the script writes
+ * it back only while the stored row is still byte for byte the one that was
+ * read, so a save that lands in between wins and the patch is not applied.
+ * The script never decodes the row: Redis's lua-cjson rejects the escaped lone
+ * surrogate that JSON.stringify writes for one, so a bio or name holding one
+ * made every re-check fail and kept a sold avatar on the profile.
  */
-const PATCH_AVATAR_LUA = `
-local raw = redis.call('GET', KEYS[1])
-if not raw then return 0 end
-local row = cjson.decode(raw)
-local expected = cjson.decode(ARGV[1])
-local current = row.avatar
-if type(current) ~= 'table' then return 0 end
-if string.lower(current.contract) ~= string.lower(expected.contract)
-  or tostring(current.tokenId) ~= tostring(expected.tokenId)
-  or current.imageUrl ~= expected.imageUrl
-  or current.recheckedAt ~= expected.recheckedAt then return 0 end
-row.avatar = cjson.decode(ARGV[2])
-redis.call('SET', KEYS[1], cjson.encode(row))
+const SET_IF_UNCHANGED_LUA = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2])
 return 1
 `;
 
@@ -475,8 +472,11 @@ export async function patchProfileAvatar(
   if (isRedisConfigured()) {
     const redis = await ensureRedis();
     if (redis) {
-      const applied = Number(await redis.eval(PATCH_AVATAR_LUA, 1, redisKey(addr),
-        JSON.stringify(expectedAvatar), JSON.stringify(avatar))) === 1;
+      const raw = await redis.get(redisKey(addr));
+      const row = parseRow(raw);
+      if (!raw || !row || !sameExpectedAvatar(row.avatar ?? null, expectedAvatar)) return false;
+      const applied = Number(await redis.eval(SET_IF_UNCHANGED_LUA, 1, redisKey(addr),
+        raw, JSON.stringify({ ...row, avatar }))) === 1;
       if (!applied) return false;
       void withWriteLock(() => {
         const data = loadFile();

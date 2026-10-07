@@ -19,14 +19,16 @@ beforeEach(() => {
   });
   fake.del.mockImplementation(async (key: string) => Number(fake.rows.delete(key)));
   fake.zadd.mockResolvedValue(1);
-  // Simulates Redis's indivisible evaluation against the latest stored row.
-  fake.eval.mockImplementation(async (_script: string, _count: number, rowKey: string, expectedJson: string, replacementJson: string) => {
-    const row = JSON.parse(fake.rows.get(rowKey)!);
-    const expected = JSON.parse(expectedJson);
-    if (!row.avatar || row.avatar.contract.toLowerCase() !== expected.contract.toLowerCase() ||
-      row.avatar.tokenId !== expected.tokenId || row.avatar.imageUrl !== expected.imageUrl || row.avatar.recheckedAt !== expected.recheckedAt) return 0;
-    row.avatar = JSON.parse(replacementJson);
-    fake.rows.set(rowKey, JSON.stringify(row)); return 1;
+  // Simulates Redis's indivisible evaluation of the compare-and-set against the
+  // latest stored row, plus one property of the real server: Redis's lua-cjson
+  // refuses an escaped lone surrogate, so any script that decodes such a row fails.
+  fake.eval.mockImplementation(async (script: string, _count: number, rowKey: string, readRow: string, nextRow: string) => {
+    const stored = fake.rows.get(rowKey) ?? null;
+    if (script.includes("cjson.decode") && stored !== null && /\\u[dD][89a-fA-F][0-9a-fA-F]{2}/.test(stored)) {
+      throw new Error("ERR Error running script: Expected value but found invalid unicode escape code");
+    }
+    if (stored !== readRow) return 0;
+    fake.rows.set(rowKey, nextRow); return 1;
   });
 });
 
@@ -47,12 +49,36 @@ describe("Redis profile updates", () => {
     await saveProfile({ ...profile, displayName: "New Name", bio: "new bio", links: { x: "new_handle" }, updatedAt: 2000 });
     fake.get.mockClear(); fake.set.mockClear();
     expect(await patchProfileAvatar(address, null, avatar)).toBe(true);
+    // Only the compare-and-set writes, and it changes nothing but the avatar of the row it read.
     expect(fake.eval).toHaveBeenCalledTimes(1);
-    expect(fake.get).not.toHaveBeenCalled();
     expect(fake.set).not.toHaveBeenCalled();
+    const [, , , readRow, nextRow] = fake.eval.mock.calls[0]!;
+    expect(JSON.parse(nextRow)).toEqual({ ...JSON.parse(readRow), avatar: null });
     expect(read()).toMatchObject({ displayName: "New Name", bio: "new bio", links: { x: "new_handle" }, proof, avatar: null });
     expect(await getProfileByName("old-name")).toBeNull();
     expect((await getProfileByName("new-name"))?.address.toLowerCase()).toBe(address);
+  });
+
+  it("leaves a row saved after the re-check read it to that save", async () => {
+    const { saveProfile, patchProfileAvatar } = await import("./store");
+    await saveProfile(profile, proof);
+    // A rename lands between the re-check's read and its write.
+    fake.get.mockImplementationOnce(async (rowKey: string) => {
+      const before = fake.rows.get(rowKey) ?? null;
+      fake.rows.set(rowKey, JSON.stringify({ ...JSON.parse(before!), displayName: "Renamed" }));
+      return before;
+    });
+    expect(await patchProfileAvatar(address, null, avatar)).toBe(false);
+    expect(read()).toMatchObject({ displayName: "Renamed", avatar });
+  });
+
+  it("removes a sold avatar from a profile whose bio holds a lone surrogate", async () => {
+    const { saveProfile, patchProfileAvatar } = await import("./store");
+    // A JSON body can carry one, and validation accepts it.
+    await saveProfile({ ...profile, bio: "gm \ud800" }, proof);
+    expect(fake.rows.get(key)).toContain("\\ud800");
+    expect(await patchProfileAvatar(address, null, avatar)).toBe(true);
+    expect(read()).toMatchObject({ bio: "gm \ud800", avatar: null, proof });
   });
 
   it("rejects a stale NFT identity or ownership stamp", async () => {
@@ -72,5 +98,14 @@ describe("Redis profile updates", () => {
     fake.rows.set(key, JSON.stringify(fullwidth));
     await saveProfile(fullwidth);
     expect(fake.rows.get("profile:slug:moon")).toBe(address);
+  });
+
+  it("refuses a mathematical-bold name beside the plain name it reads as", async () => {
+    const { saveProfile, ProfileNameTakenError } = await import("./store");
+    await saveProfile({ ...profile, displayName: "Vitalik" });
+    const other = "0x00000000000000000000000000000000000000cc";
+    await expect(saveProfile({ ...profile, address: other, displayName: "𝐕𝐢𝐭𝐚𝐥𝐢𝐤" }))
+      .rejects.toBeInstanceOf(ProfileNameTakenError);
+    expect(fake.rows.has(`profile:addr:${other}`)).toBe(false);
   });
 });

@@ -34,15 +34,38 @@ const CACHE_TTL_MS = 5_000;
 const REQUEST_TTL_SECONDS = 30 * 86_400;
 /** Per sender (refused past it) and per recipient (oldest evicted past it). */
 export const MAX_PENDING_FRIEND_REQUESTS = 100;
-/** Circuit breaker for the whole store, which is one blob re-read on every refresh. */
+/** Bound on the whole store, which is one blob re-read on every refresh (evicts past it). */
 const MAX_GLOBAL_FRIEND_REQUESTS = 10_000;
-/** The breaker logs at most once a minute per process, so a flood cannot flood the log too. */
+/** The bound logs at most once a minute per process, so a flood cannot flood the log too. */
 const GLOBAL_CAP_LOG_INTERVAL_MS = 60_000;
 let globalCapLoggedAt = 0;
 
 function pendingRequests(rows: FriendRequest[]): FriendRequest[] {
   const cutoff = Math.floor(Date.now() / 1000) - REQUEST_TTL_SECONDS;
   return rows.filter((request) => request.status === "pending" && request.createdAt >= cutoff);
+}
+
+/**
+ * The request a full store gives up to admit a new one: the oldest pending
+ * request of whichever sender holds the most. Refusing at the cap would let one
+ * flood of throwaway wallets, each at its sender cap, refuse every request on
+ * the site for the 30 days its rows take to expire. This way the flood's own
+ * rows make the room, and a wallet holding a few requests keeps them.
+ */
+function storeEvictionVictim(rows: FriendRequest[]): { victim: FriendRequest; held: number } | null {
+  const held = new Map<string, number>();
+  for (const r of rows) {
+    const sender = r.fromAddress.toLowerCase();
+    held.set(sender, (held.get(sender) ?? 0) + 1);
+  }
+  let best: { victim: FriendRequest; held: number } | null = null;
+  for (const r of rows) {
+    const count = held.get(r.fromAddress.toLowerCase()) ?? 0;
+    if (!best || count > best.held || (count === best.held && r.createdAt < best.victim.createdAt)) {
+      best = { victim: r, held: count };
+    }
+  }
+  return best;
 }
 
 let writeChain: Promise<void> = Promise.resolve();
@@ -321,16 +344,6 @@ export async function sendFriendRequest(fromAddress: string, toAddress: string):
         r.toAddress.toLowerCase() === to.toLowerCase(),
     );
     if (existing) throw new Error("Friend request already pending");
-    if (data.friendRequests.length >= MAX_GLOBAL_FRIEND_REQUESTS) {
-      if (Date.now() - globalCapLoggedAt >= GLOBAL_CAP_LOG_INTERVAL_MS) {
-        globalCapLoggedAt = Date.now();
-        console.error(
-          `[social] ${data.friendRequests.length} pending friend requests reached the ` +
-            `${MAX_GLOBAL_FRIEND_REQUESTS} store cap; new requests are refused until some are answered or expire`,
-        );
-      }
-      throw new Error("Too many pending friend requests");
-    }
     const sentPending = data.friendRequests.filter(
       (r) => r.status === "pending" && r.fromAddress.toLowerCase() === from.toLowerCase(),
     ).length;
@@ -345,6 +358,22 @@ export async function sendFriendRequest(fromAddress: string, toAddress: string):
     if (pendingForRecipient.length >= MAX_PENDING_FRIEND_REQUESTS) {
       const oldest = pendingForRecipient[0]!;
       data.friendRequests = data.friendRequests.filter((r) => r.id !== oldest.id);
+    }
+    // Store bound, checked after the inbox eviction, which may already have made
+    // room. See storeEvictionVictim: a full store makes room instead of growing.
+    if (data.friendRequests.length >= MAX_GLOBAL_FRIEND_REQUESTS) {
+      const evicted = storeEvictionVictim(data.friendRequests);
+      if (evicted) {
+        if (Date.now() - globalCapLoggedAt >= GLOBAL_CAP_LOG_INTERVAL_MS) {
+          globalCapLoggedAt = Date.now();
+          console.error(
+            `[social] ${data.friendRequests.length} pending friend requests reached the ` +
+              `${MAX_GLOBAL_FRIEND_REQUESTS} store cap; making room by dropping the oldest request of ` +
+              `${evicted.victim.fromAddress}, which holds ${evicted.held}`,
+          );
+        }
+        data.friendRequests = data.friendRequests.filter((r) => r.id !== evicted.victim.id);
+      }
     }
 
     const request: FriendRequest = {

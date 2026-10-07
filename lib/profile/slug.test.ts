@@ -51,4 +51,14 @@ describe("profileSlug", () => {
     expect(profileSlug("аdmin")).toBe("dmin");
     expect(profileSlug("Mｏon")).toBe("mon");
   });
+
+  it.each([
+    ["mathematical bold letters", "𝐌𝐨𝐨𝐧", "moon"],
+    ["mathematical monospace letters", "𝙼𝚘𝚘𝚗", "moon"],
+    ["double-struck letters", "𝕄𝕠𝕠𝕟", "moon"],
+    ["circled letters", "Ⓜⓞⓞⓝ", "moon"],
+    ["two words of mathematical bold", "𝐕𝐢𝐭𝐚𝐥𝐢𝐤 𝐁𝐮𝐭𝐞𝐫𝐢𝐧", "vitalik-buterin"],
+  ])("keys a name written wholly in %s as the name it reads as", (_label, input, expected) => {
+    expect(profileSlug(input)).toBe(expected);
+  });
 });

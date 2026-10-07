@@ -24,14 +24,28 @@ beforeEach(() => {
 });
 
 describe("bounded friend request storage", () => {
-  it("enforces a shared cap even when requests use distinct wallets, and says so in the log", async () => {
+  it("keeps a full store open by evicting the oldest request of the wallet holding the most, and says so in the log", async () => {
     const { sendFriendRequest } = await import("./store");
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    seed(Array.from({ length: 10_000 }, (_, i) => row(i, { fromAddress: address(i + 2), toAddress: address(i + 20_000) })));
-    await expect(sendFriendRequest(address(50_000), address(50_001))).rejects.toThrow(/too many pending/i);
-    await expect(sendFriendRequest(address(50_002), address(50_003))).rejects.toThrow(/too many pending/i);
-    expect(storage.set).not.toHaveBeenCalled();
-    // Once per minute, not once per refused request.
+    // 99 throwaway wallets at their sender cap fill the store around 100 older
+    // requests from ordinary wallets that hold one each.
+    const ordinary = Array.from({ length: 100 }, (_, i) =>
+      row(i, { fromAddress: address(1_000 + i), toAddress: address(2_000 + i), createdAt: now() - 3_600 }));
+    const flood = Array.from({ length: 9_900 }, (_, i) =>
+      row(10_000 + i, { fromAddress: address(5_000 + Math.floor(i / 100)), toAddress: address(20_000 + i), createdAt: now() - 1_800 + i }));
+    seed([...ordinary, ...flood]);
+
+    const first = await sendFriendRequest(address(50_000), address(50_001));
+    const second = await sendFriendRequest(address(50_002), address(50_003));
+    const ids = read().friendRequests.map((r) => r.id);
+    expect(ids).toHaveLength(10_000);
+    expect(ids).toEqual(expect.arrayContaining([first.id, second.id, ...ordinary.map((r) => r.id)]));
+    // The first eviction takes flood wallet 0's oldest; the second, with wallet 0
+    // now below the others, takes wallet 1's oldest.
+    expect(ids).not.toContain("10000");
+    expect(ids).not.toContain("10100");
+    expect(ids).toContain("10001");
+    // Once per minute, not once per eviction.
     expect(logged).toHaveBeenCalledTimes(1);
     expect(logged.mock.calls[0]?.[0]).toMatch(/10000 store cap/);
     logged.mockRestore();

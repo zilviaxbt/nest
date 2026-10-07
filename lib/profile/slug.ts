@@ -29,8 +29,9 @@ export function profileSlug(displayName: string): string {
     .replace(/\s+/g, "-").replace(/[^a-z0-9-]/g, "")
     .replace(/-+/g, "-").replace(/^-+|-+$/g, "");
   const legacy = derive(displayName);
-  // Keep every existing nonempty vanity key stable. An all-fullwidth ASCII
-  // name previously had no key; new claims now participate in uniqueness.
-  return legacy || derive(displayName.replace(/[\uff01-\uff5e]/g,
-    (letter) => String.fromCharCode(letter.charCodeAt(0) - 0xfee0)));
+  // Keep every existing nonempty vanity key stable. A name written wholly in
+  // compatibility forms of Latin letters (fullwidth, mathematical bold or
+  // monospace, circled) previously had no key; new claims now participate in
+  // uniqueness under the name they read as.
+  return legacy || derive(displayName.normalize("NFKC"));
 }
