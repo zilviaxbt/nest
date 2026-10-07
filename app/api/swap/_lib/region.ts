@@ -3,8 +3,11 @@ import { getRegionConfig } from "@/swap/config/region-config";
 import type { SwapRequestContext } from "@/swap/domain/region-policy";
 import { swapLogger } from "@/swap/observability/logger";
 
-/** Reasons that mean the edge contract is broken on this deployment, not that the user is unusual. */
-type UnverifiedReason = Exclude<EdgeCountryReason, "edge" | "unknown_code">;
+/**
+ * Reasons that mean the region setup is broken on this deployment, not that the
+ * user is unusual: the edge contract, or an invalid region variable.
+ */
+type UnverifiedReason = Exclude<EdgeCountryReason, "edge" | "unknown_code"> | "config_invalid";
 
 const WARN_EVERY_MS = 10 * 60 * 1000;
 const lastWarnedAt = new Map<UnverifiedReason, number>();
@@ -33,6 +36,12 @@ function warnUnverified(reason: UnverifiedReason): void {
  */
 export function swapRequestContext(headers: Headers): SwapRequestContext {
   const cfg = getRegionConfig();
+  // An invalid region variable fails closed for Stock Tokens only (region-config.ts):
+  // the country is unknown, so every Stock Token swap is refused and nothing else changes.
+  if (cfg.invalid) {
+    if (process.env.NODE_ENV === "production") warnUnverified("config_invalid");
+    return { country: null, countryReason: "config_invalid" };
+  }
   // Local development only: region-config refuses SWAP_DEV_COUNTRY in production.
   if (cfg.devCountry) return { country: cfg.devCountry, countryReason: "dev_override" };
   const r = resolveEdgeCountry(headers.get(EDGE_GEO_HEADER), cfg.edgeGeoSecrets);

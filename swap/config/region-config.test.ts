@@ -8,6 +8,7 @@ import { assertRegionAllows, type RegionSide, type SwapRequestContext } from "..
 import { classifyStockToken } from "../domain/stock-tokens";
 import { SwapError } from "../domain/errors";
 import { NVDA, TEST_EDGE_SECRET, TEST_EDGE_SECRET_NEXT, USDG } from "../testing/region-fixtures";
+import { swapRequestContext } from "@/app/api/swap/_lib/region";
 
 const DE: SwapRequestContext = { country: "DE", countryReason: "edge" };
 const US: SwapRequestContext = { country: "US", countryReason: "edge" };
@@ -16,7 +17,12 @@ function side(address: string, chainId = 4663): RegionSide {
   return { chainId, address, symbol: null, stock: classifyStockToken(chainId, address) };
 }
 
-/** The thrown error, or null; for asserting on refusals and config errors alike. */
+/** The config's reported problems, one per line ("" when the config is valid). */
+function problems(): string {
+  return (getRegionConfig().invalid ?? []).join("\n");
+}
+
+/** The thrown error, or null; for asserting on refusals. */
 function caught(fn: () => unknown): Error | null {
   try {
     fn();
@@ -64,33 +70,34 @@ describe("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", () => {
 
   it("T-C3: UK is refused with a pointer to GB, and unassigned codes are refused", () => {
     vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US,UK");
-    expect(() => getRegionConfig()).toThrow(/Invalid Nest Swap region configuration: SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES: .*use GB/);
+    expect(problems()).toMatch(/Invalid Nest Swap region configuration: SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES: .*use GB/);
     for (const bad of ["ZZ", "XX", "T1", "EU", "USA"]) {
       resetRegionConfigCache();
       vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", `US,${bad}`);
-      const err = caught(() => getRegionConfig());
-      expect(err?.message).toMatch(/SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES: entry 2 is not an assigned ISO 3166-1 alpha-2 code/);
-      expect(err?.message).not.toContain(bad);
+      expect(problems()).toMatch(/SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES: entry 2 is not an assigned ISO 3166-1 alpha-2 code/);
+      expect(problems()).not.toContain(bad);
     }
   });
 
   it("T-C4: in production the list must contain US", () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "CA,GB");
-    expect(() => getRegionConfig()).toThrow(/must contain US when NODE_ENV=production/);
+    expect(problems()).toMatch(/must contain US when NODE_ENV=production/);
     resetRegionConfigCache();
     vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "");
+    expect(getRegionConfig().invalid).toBeUndefined();
     expect(getRegionConfig().blockedCountries.has("US")).toBe(true);
   });
 });
 
 describe("SWAP_DEV_COUNTRY and SWAP_EDGE_GEO_SECRET", () => {
-  it("T-C5: the dev override is refused in production; bad secrets throw without echoing them", () => {
+  it("T-C5: the dev override is refused in production; bad secrets are reported without echoing them", () => {
     vi.stubEnv("SWAP_DEV_COUNTRY", "de");
     expect(getRegionConfig().devCountry).toBe("DE");
     resetRegionConfigCache();
     vi.stubEnv("NODE_ENV", "production");
-    expect(() => getRegionConfig()).toThrow(/SWAP_DEV_COUNTRY: is not allowed when NODE_ENV=production/);
+    expect(problems()).toMatch(/SWAP_DEV_COUNTRY: is not allowed when NODE_ENV=production/);
+    expect(getRegionConfig().devCountry).toBeUndefined(); // never honoured in production
     vi.stubEnv("NODE_ENV", "test");
     vi.stubEnv("SWAP_DEV_COUNTRY", "");
 
@@ -100,10 +107,10 @@ describe("SWAP_DEV_COUNTRY and SWAP_EDGE_GEO_SECRET", () => {
     for (const value of [short, three, pipe, `${TEST_EDGE_SECRET},`]) {
       resetRegionConfigCache();
       vi.stubEnv("SWAP_EDGE_GEO_SECRET", value);
-      const err = caught(() => getRegionConfig());
-      expect(err?.message).toMatch(/^Invalid Nest Swap region configuration: SWAP_EDGE_GEO_SECRET: /);
-      expect(err?.message).not.toContain(TEST_EDGE_SECRET);
-      expect(err?.message).not.toContain(short);
+      expect(problems()).toMatch(/^Invalid Nest Swap region configuration: SWAP_EDGE_GEO_SECRET: /);
+      expect(problems()).not.toContain(TEST_EDGE_SECRET);
+      expect(problems()).not.toContain(short);
+      expect(getRegionConfig().edgeGeoSecrets).toEqual([]); // no secret is trusted
     }
   });
 
@@ -148,7 +155,7 @@ describe("behaviour follows configuration, with no code change", () => {
     expect(() => assertRegionAllows(DE, side(USDG), side(NVDA), "quote")).not.toThrow();
   });
 
-  it("T-C7: SWAP_STOCK_TOKENS_EXTRA adds a Stock Token the same day; malformed entries throw", () => {
+  it("T-C7: SWAP_STOCK_TOKENS_EXTRA adds a Stock Token the same day; malformed entries are reported and skipped", () => {
     const fresh = "0x9999999999999999999999999999999999999999";
     expect(classifyStockToken(4663, fresh).isStock).toBe(false);
 
@@ -172,7 +179,52 @@ describe("behaviour follows configuration, with no code change", () => {
     ]) {
       resetRegionConfigCache();
       vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", bad);
-      expect(() => getRegionConfig(), bad).toThrow(/^Invalid Nest Swap region configuration: SWAP_STOCK_TOKENS_EXTRA: entry \d/);
+      expect(problems(), bad).toMatch(/^Invalid Nest Swap region configuration: SWAP_STOCK_TOKENS_EXTRA: entry \d/);
     }
+
+    // A typo in one entry does not lose a well-formed emergency listing beside it.
+    resetRegionConfigCache();
+    vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", `4663:${fresh}:NEWT,4663:0x1234:BAD`);
+    expect(problems()).toMatch(/SWAP_STOCK_TOKENS_EXTRA: entry 2 address/);
+    expect(classifyStockToken(4663, fresh)).toEqual({ isStock: true, source: "extra", symbol: "NEWT" });
+  });
+});
+
+describe("an invalid region variable fails closed for Stock Tokens only", () => {
+  const SECRET_HEADER = (cc: string) => new Headers({ "x-nest-edge-geo": `v1|${cc}|${TEST_EDGE_SECRET}` });
+
+  it("refuses every Stock Token swap in every country and leaves other swaps alone", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("SWAP_EDGE_GEO_SECRET", TEST_EDGE_SECRET);
+    // A valid DE request may trade NVDA while the config is sound...
+    const ok = swapRequestContext(SECRET_HEADER("DE"));
+    expect(ok).toEqual({ country: "DE", countryReason: "edge" });
+    expect(() => assertRegionAllows(ok, side(USDG), side(NVDA), "quote")).not.toThrow();
+
+    // ...and one mistyped variable elsewhere refuses it, without any 500.
+    resetRegionConfigCache();
+    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US,UK");
+    const ctx = swapRequestContext(SECRET_HEADER("DE"));
+    expect(ctx).toEqual({ country: null, countryReason: "config_invalid" });
+    expect(caught(() => assertRegionAllows(ctx, side(USDG), side(NVDA), "quote"))).toMatchObject({
+      code: "REGION_RESTRICTED",
+      httpStatus: 451,
+    });
+    const weth = "0x0000000000000000000000000000000000000001";
+    expect(() => assertRegionAllows(ctx, side(USDG), side(weth), "quote")).not.toThrow();
+  });
+
+  it("logs region.config_invalid once, naming the variable and never the value", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubEnv("SWAP_EDGE_GEO_SECRET", "tooShortSecret-123");
+    getRegionConfig();
+    getRegionConfig();
+    const lines = error.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("region.config_invalid"));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({
+      level: "error",
+      problems: [expect.stringMatching(/SWAP_EDGE_GEO_SECRET: secret 1 must be/)],
+    });
+    expect(lines[0]).not.toContain("tooShortSecret-123");
   });
 });

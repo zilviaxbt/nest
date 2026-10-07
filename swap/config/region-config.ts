@@ -10,9 +10,14 @@
  * pins that separation.
  *
  * Built lazily on first use and cached for the life of the process, so a change
- * takes effect with `pm2 restart` and no code change. Invalid values throw
- * `Invalid Nest Swap region configuration: <VAR>: <rule>` and never echo the
- * value (one of them is a secret).
+ * takes effect with `pm2 restart` and no code change. An invalid value never
+ * throws into a route: the config FAILS CLOSED FOR STOCK TOKENS ONLY. No edge
+ * secret and no dev override is trusted, so every requester's country is
+ * unknown and every Stock Token swap is refused, while swaps of every other
+ * token keep working; `region.config_invalid` is logged with each problem as
+ * `Invalid Nest Swap region configuration: <VAR>: <rule>`, never the value (one
+ * of them is a secret). A malformed SWAP_STOCK_TOKENS_EXTRA entry is skipped
+ * and reported; its well-formed neighbours still apply.
  *
  *   SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES  comma/space-separated ISO alpha-2 codes; unset or blank
  *                                       = DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES; a value REPLACES it;
@@ -65,6 +70,13 @@ export interface RegionConfig {
   readonly devCountry?: string;
   /** Keyed `${chainId}:${lower-case address}`, exactly like tokenKey(). */
   readonly stockTokenExtras: ReadonlyMap<string, StockTokenExtra>;
+  /**
+   * Set when any region variable is invalid: one `Invalid Nest Swap region
+   * configuration: <VAR>: <rule>` per problem, never the value. While set, the
+   * block fails closed for Stock Tokens (edgeGeoSecrets is empty and devCountry
+   * unset, so every country is unknown) and every other swap is untouched.
+   */
+  readonly invalid?: readonly string[];
 }
 
 function fail(variable: string, rule: string): never {
@@ -110,21 +122,33 @@ function parseDevCountry(raw: string | undefined, isProd: boolean): string | und
   return countryCode(VAR, raw.trim(), "the value");
 }
 
-function parseExtras(raw: string | undefined): ReadonlyMap<string, StockTokenExtra> {
+/**
+ * Parses each entry on its own: a malformed entry is reported in `problems` and
+ * skipped, and its well-formed neighbours still apply (an emergency listing
+ * must not be lost to a typo in the next one).
+ */
+function parseExtras(
+  raw: string | undefined,
+  problems: string[],
+): ReadonlyMap<string, StockTokenExtra> {
   const VAR = "SWAP_STOCK_TOKENS_EXTRA";
   const out = new Map<string, StockTokenExtra>();
   const entries = (raw ?? "").split(/[\s,]+/).filter((s) => s.length > 0);
   entries.forEach((entry, i) => {
-    const where = `entry ${i + 1}`;
-    const parts = entry.split(":");
-    if (parts.length !== 3) fail(VAR, `${where} must be chainId:address:SYMBOL`);
-    const [chainRaw, address, symbol] = parts as [string, string, string];
-    const chainId = /^\d+$/.test(chainRaw) ? Number(chainRaw) : NaN;
-    if (!EXTRA_CHAIN_IDS.has(chainId)) fail(VAR, `${where} chainId must be 1 or 4663`);
-    if (!isAddress(address)) fail(VAR, `${where} address is not a valid (checksummed or lower-case) address`);
-    if (!EXTRA_SYMBOL_PATTERN.test(symbol)) fail(VAR, `${where} SYMBOL must match [A-Za-z0-9._-]{1,16}`);
-    const lower = address.toLowerCase();
-    out.set(`${chainId}:${lower}`, { chainId, address: lower, symbol });
+    try {
+      const where = `entry ${i + 1}`;
+      const parts = entry.split(":");
+      if (parts.length !== 3) fail(VAR, `${where} must be chainId:address:SYMBOL`);
+      const [chainRaw, address, symbol] = parts as [string, string, string];
+      const chainId = /^\d+$/.test(chainRaw) ? Number(chainRaw) : NaN;
+      if (!EXTRA_CHAIN_IDS.has(chainId)) fail(VAR, `${where} chainId must be 1 or 4663`);
+      if (!isAddress(address)) fail(VAR, `${where} address is not a valid (checksummed or lower-case) address`);
+      if (!EXTRA_SYMBOL_PATTERN.test(symbol)) fail(VAR, `${where} SYMBOL must match [A-Za-z0-9._-]{1,16}`);
+      const lower = address.toLowerCase();
+      out.set(`${chainId}:${lower}`, { chainId, address: lower, symbol });
+    } catch (e) {
+      problems.push((e as Error).message);
+    }
   });
   return out;
 }
@@ -132,12 +156,28 @@ function parseExtras(raw: string | undefined): ReadonlyMap<string, StockTokenExt
 function build(): RegionConfig {
   const env = process.env;
   const isProd = env.NODE_ENV === "production";
-  return {
-    blockedCountries: parseBlockedCountries(env.SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES, isProd),
-    edgeGeoSecrets: parseSecrets(env.SWAP_EDGE_GEO_SECRET),
-    devCountry: parseDevCountry(env.SWAP_DEV_COUNTRY, isProd),
-    stockTokenExtras: parseExtras(env.SWAP_STOCK_TOKENS_EXTRA),
+  const problems: string[] = [];
+  // Each variable is parsed on its own, so every bad one is reported by name.
+  const attempt = <T>(parse: () => T, fallback: T): T => {
+    try {
+      return parse();
+    } catch (e) {
+      problems.push((e as Error).message);
+      return fallback;
+    }
   };
+  const blockedCountries = attempt<ReadonlySet<string>>(
+    () => parseBlockedCountries(env.SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES, isProd),
+    new Set(DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES),
+  );
+  const edgeGeoSecrets = attempt<readonly string[]>(() => parseSecrets(env.SWAP_EDGE_GEO_SECRET), []);
+  const devCountry = attempt<string | undefined>(() => parseDevCountry(env.SWAP_DEV_COUNTRY, isProd), undefined);
+  const stockTokenExtras = parseExtras(env.SWAP_STOCK_TOKENS_EXTRA, problems);
+  if (problems.length === 0) return { blockedCountries, edgeGeoSecrets, devCountry, stockTokenExtras };
+  // Fail closed for Stock Tokens only: trust no edge secret and no dev override,
+  // so every requester's country is unknown and refused for them; every other
+  // swap never consults this config's verdict and keeps working.
+  return { blockedCountries, edgeGeoSecrets: [], devCountry: undefined, stockTokenExtras, invalid: problems };
 }
 
 let cached: RegionConfig | null = null;
@@ -152,8 +192,14 @@ export function getRegionConfig(): RegionConfig {
     edgeGeoConfigured: cfg.edgeGeoSecrets.length > 0,
     devCountry: cfg.devCountry,
     stockTokenExtras: cfg.stockTokenExtras.size,
+    valid: !cfg.invalid,
   });
-  if (process.env.NODE_ENV === "production" && cfg.edgeGeoSecrets.length === 0) {
+  if (cfg.invalid) {
+    swapLogger.error("region.config_invalid", {
+      problems: [...cfg.invalid],
+      effect: "every Stock Token swap is refused in every country until this is fixed; other swaps are unaffected",
+    });
+  } else if (process.env.NODE_ENV === "production" && cfg.edgeGeoSecrets.length === 0) {
     swapLogger.warn("region.edge_geo_unconfigured", { effect: "every Stock Token swap is refused" });
   }
   return cfg;

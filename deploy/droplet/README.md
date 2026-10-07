@@ -114,8 +114,14 @@ are refused for everyone until they are done; nothing else is affected.
 
 ### Log lines to check (`pm2 logs nest-<env> --lines 200`)
 
-- `region.config` once per process: `edgeGeoConfigured: true` and the 22
-  restricted codes.
+- `region.config` once per process: `edgeGeoConfigured: true`, `valid: true`
+  and the 22 restricted codes.
+- `region.config_invalid {problems}` (an error, at boot, then
+  `region.edge_geo_unverified {reason: "config_invalid"}` at most every 10
+  minutes) means a region variable is invalid: each problem names the variable
+  and the rule, never the value. The block has failed CLOSED for Stock Tokens:
+  every Stock Token swap is refused in every country until the value is fixed
+  and the process restarted; every other swap keeps working.
 - `region.refused` for each refusal: `ts`, `country` (or `unknown`) with its
   `countryReason`, the tokens, the route. Never an IP.
 - `region.edge_geo_unverified {reason}` (production, at most once per reason

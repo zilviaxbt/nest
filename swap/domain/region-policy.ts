@@ -22,7 +22,8 @@ import { SwapError } from "./errors";
 import { classifyStockToken, type StockSource, type StockVerdict } from "./stock-tokens";
 import type { TokenRef } from "./token-ref";
 
-export type CountryReason = EdgeCountryReason | "dev_override";
+/** `config_invalid`: a region variable is invalid, so the block failed closed (region-config.ts). */
+export type CountryReason = EdgeCountryReason | "dev_override" | "config_invalid";
 
 export interface SwapRequestContext {
   /** ISO 3166-1 alpha-2, upper case; null = unknown, which is treated as restricted. */
