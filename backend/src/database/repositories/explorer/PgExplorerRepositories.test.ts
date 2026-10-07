@@ -1644,3 +1644,56 @@ function storedTxRow(block: number, hash: string) {
     error: null,
   };
 }
+
+describe("partition gate errors and the partition seam (Explorer Plan A PR-3)", () => {
+  const log: StoredLog = {
+    txHash: "0xa", logIndex: 0, blockNumber: 96_000_005, ts: 1, address: ADDR, topic0: null, topic1: null,
+    topic2: null, topic3: null, data: "0x", eventName: null, decoded: null, decoder: null,
+  };
+  const failingWith = (err: unknown) => {
+    const exec: PgExecutor = {
+      query: async () => {
+        throw err as Error;
+      },
+    };
+    return createPgExplorerRepositories({ exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) } as never);
+  };
+
+  it("a missing partition and a legacy-range violation surface typed, inside a transaction and outside (A8)", async () => {
+    const noPartition = Object.assign(new Error('no partition of relation "logs" found for row'), {
+      code: "23514",
+      detail: "Partition key of the failing row contains (block_number) = (96000005).",
+    });
+    const repos = failingWith(noPartition);
+    await expect(repos.logs.insertMany([log])).rejects.toMatchObject({ name: "MissingPartitionError", blockNumber: 96_000_005, cause: noPartition });
+    await expect(repos.transaction((tx) => tx.logs.insertMany([log]))).rejects.toMatchObject({ name: "MissingPartitionError" });
+    const check = Object.assign(new Error("violates check constraint"), { code: "23514", constraint: "logs_legacy_range" });
+    await expect(failingWith(check).transaction((tx) => tx.logs.insertMany([log]))).rejects.toMatchObject({
+      name: "LegacyRangeViolation",
+      table: "logs",
+    });
+  });
+
+  it("every other error passes through as it was", async () => {
+    const other = Object.assign(new Error("duplicate key"), { code: "23505" });
+    await expect(failingWith(other).logs.insertMany([log])).rejects.toBe(other);
+  });
+
+  it("the partition seam exists only when the handle can open a dedicated session", () => {
+    const exec: PgExecutor = { query: async () => ({ rows: [], rowCount: 0 }) };
+    const without = createPgExplorerRepositories({ exec, withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec) } as never);
+    expect(without.partitions).toBeUndefined();
+    const opened: string[] = [];
+    const withSession = createPgExplorerRepositories({
+      exec,
+      withTransaction: (fn: (e: PgExecutor) => Promise<unknown>) => fn(exec),
+      withDedicatedSession: async (app: string, fn: (e: PgExecutor) => Promise<unknown>) => {
+        opened.push(app);
+        return fn(exec);
+      },
+    } as never);
+    expect(withSession.partitions).toBeDefined();
+    void withSession.partitions!.withMaintenance(async () => 1);
+    expect(opened).toEqual(["nest-explorer-partmaint"]);
+  });
+});

@@ -50,6 +50,13 @@ import type { IExplorerRetentionRepository, RetentionState } from "./IExplorerRe
 import { META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
 import { type BalanceDelta, mergeBalanceDeltas, parseDeltaFloor } from "./balanceDeltas";
 import { aggregate1155Deltas, coalesceNftOwnership, NFT_BURN_ADDRESSES } from "./NftRepository";
+import { classifyPartitionWriteError } from "./partitionErrors";
+import {
+  DEFAULT_PARTITION_TIMEOUTS,
+  PARTITION_MAINTENANCE_APP,
+  type PartitionAdminTimeouts,
+  PgPartitionAdmin,
+} from "./PgPartitionAdmin";
 import {
   EXPLORER_HISTORY_TABLES,
   type ExplorerHistoryTable,
@@ -3508,6 +3515,28 @@ export interface PgExplorerRepositoryOptions {
    * (default {@link RETENTION_FLOOR_TTL_MS}). 0 re-reads on every call.
    */
   readonly retentionFloorTtlMs?: number;
+  /** The partition manager's DDL timeouts (default {@link DEFAULT_PARTITION_TIMEOUTS}); rehearsals shorten them. */
+  readonly partitionTimeouts?: PartitionAdminTimeouts;
+}
+
+/**
+ * Every statement's failure goes through the Explorer Plan A classification
+ * (amendment A8, partitionErrors.ts): a row above the newest partition
+ * surfaces as MissingPartitionError and a row past a still-plain table's
+ * cutover CHECK as LegacyRangeViolation, whichever writer issued it; any
+ * other error passes through untouched. Inside a transaction the typed error
+ * leaves `fn`, so the batch rolls back exactly as for any other error.
+ */
+function classifying(exec: PgExecutor): PgExecutor {
+  return {
+    async query<T = Record<string, unknown>>(text: string, params?: readonly unknown[]) {
+      try {
+        return await exec.query<T>(text, params);
+      } catch (err) {
+        throw classifyPartitionWriteError(err) ?? err;
+      }
+    },
+  };
 }
 
 /** Postgres-backed implementation of {@link IExplorerRepositories}. */
@@ -3516,8 +3545,19 @@ export function createPgExplorerRepositories(
   options: PgExplorerRepositoryOptions = {},
 ): IExplorerRepositories {
   const floors = new RetentionFloorCache(options.retentionFloorTtlMs ?? RETENTION_FLOOR_TTL_MS, () => Date.now());
+  // The partition manager's seam (Plan A PR-3). Its sessions are its own
+  // connections, never a serving or a transaction client. Absent when the
+  // handle cannot open one (test doubles of the pool).
+  const partitions =
+    typeof (pg as Partial<PgDatabase>).withDedicatedSession === "function"
+      ? new PgPartitionAdmin(
+          (fn) => pg.withDedicatedSession(PARTITION_MAINTENANCE_APP, fn),
+          options.partitionTimeouts ?? DEFAULT_PARTITION_TIMEOUTS,
+        )
+      : undefined;
   const make = (exec: PgExecutor, batch: Batch): IExplorerRepositories => ({
     ...buildSet(exec, batch, floors),
+    ...(partitions ? { partitions } : {}),
     transaction: async <T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> =>
       batch(async (client) => {
         // Inside the tx, every repo write must land on the same client, and any
@@ -3527,6 +3567,6 @@ export function createPgExplorerRepositories(
       }),
   });
 
-  const poolBatch: Batch = (fn) => pg.withTransaction((client) => fn(client));
-  return make(pg.exec, poolBatch);
+  const poolBatch: Batch = (fn) => pg.withTransaction((client) => fn(classifying(client)));
+  return make(classifying(pg.exec), poolBatch);
 }
