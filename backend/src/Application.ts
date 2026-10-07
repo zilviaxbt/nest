@@ -106,6 +106,7 @@ import {
 } from "./monitoring";
 import { HistoricalNativeUsd, PriceService } from "./pricing";
 import { FailoverChainClient, HttpChainClient } from "./rpc";
+import { urlRedactor } from "./shared/redact";
 import {
   PairService,
   CandleBackfiller,
@@ -165,6 +166,8 @@ export class Application {
   private readonly pgDatabase: PgDatabase | undefined;
   /** Postgres connection backing the DEX product tables (only when DEX_DB_BACKEND=postgres). */
   private readonly pgDexDatabase: PgDatabase | undefined;
+  /** The SQL console's optional SELECT-only logins (MONITOR_*_PG_URL), one per distinct URL. */
+  private readonly monitorSqlDatabases: PgDatabase[];
   /** The explorer repository set, backed by SQLite or Postgres per config. */
   private readonly explorerRepos: IExplorerRepositories;
   private readonly repositories: IRepositories;
@@ -967,6 +970,37 @@ export class Application {
       },
     };
 
+    // SQL console Postgres sessions (see SqlConsole). A source whose
+    // MONITOR_*_PG_URL is set runs console statements on that SELECT-only
+    // login; otherwise on a client of its writer's own pool. Either way the
+    // session is read-only, rolled back and destroyed. Logins are opened only
+    // in the role that serves the monitor, one store per distinct URL (DEX and
+    // explorer share the nest database, so one login can serve both), and
+    // their pools stay empty until a console query asks. The URLs are never
+    // logged, and console errors are scrubbed of them.
+    const monitorSqlByUrl = new Map<string, PgDatabase>();
+    const monitorSqlDatabase = (url: string | undefined, writer: PgDatabase | undefined): PgDatabase | undefined => {
+      if (!url || !writer || !runIndexer) return undefined;
+      let db = monitorSqlByUrl.get(url);
+      if (!db) {
+        db = new PgDatabase(url, this.logger, { migrate: false, maxConnections: 2 });
+        monitorSqlByUrl.set(url, db);
+      }
+      return db;
+    };
+    const dexMonitorDb = monitorSqlDatabase(config.monitor.dexPgUrl, this.pgDexDatabase);
+    const explorerMonitorDb = monitorSqlDatabase(config.monitor.explorerPgUrl, this.pgDatabase);
+    this.monitorSqlDatabases = [...monitorSqlByUrl.values()];
+    const monitorUrlScrubbers = [...monitorSqlByUrl.keys()].map((url) => urlRedactor(url));
+    if (runIndexer && (this.pgDexDatabase || this.pgDatabase)) {
+      const mode = (writer: PgDatabase | undefined, monitor: PgDatabase | undefined): string =>
+        !writer ? "not on Postgres" : monitor ? "SELECT-only monitor login" : "writer pool, read-only session";
+      this.logger.info("SQL console Postgres sessions", {
+        dex: mode(this.pgDexDatabase, dexMonitorDb),
+        explorer: mode(this.pgDatabase, explorerMonitorDb),
+      });
+    }
+
     this.monitoringServer = new MonitoringServer(
       config.monitor,
       metricsService,
@@ -977,7 +1011,11 @@ export class Application {
       receiptBackfillControl,
       rpcUsageControl,
       new DbLookup(analytics, explorerService),
-      new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase),
+      new SqlConsole(this.database, this.pgDexDatabase, this.pgDatabase, {
+        dexMonitorDb,
+        explorerMonitorDb,
+        redact: (text) => monitorUrlScrubbers.reduce((out, scrub) => scrub(out), text),
+      }),
       explorerPruneControl,
       opsNotifyControl,
     );
@@ -1572,7 +1610,7 @@ export class Application {
     // just halt its probes.
     this.failoverClient?.stop();
 
-    for (const pool of [this.pgDatabase, this.pgDexDatabase]) {
+    for (const pool of [this.pgDatabase, this.pgDexDatabase, ...this.monitorSqlDatabases]) {
       if (!pool) continue;
       try {
         await pool.close();

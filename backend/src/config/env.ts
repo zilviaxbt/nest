@@ -526,6 +526,11 @@ export function loadConfig(): LoadConfigResult {
       boxLabel: optionalString("NEST_BOX_LABEL"),
       // Dashboard budget for Uniswap Trading API calls (match your key's plan).
       uniswapApiRpsLimit: Math.max(0, parseFloatEnv("UNISWAP_API_RPS_LIMIT", 6)),
+      // Optional SELECT-only logins for the SQL console (see SqlConsole). Never
+      // required: unset, a source's console statements run on a read-only,
+      // rolled-back, destroyed session of the writer's own pool. Never logged.
+      dexPgUrl: optionalString("MONITOR_DEX_PG_URL"),
+      explorerPgUrl: optionalString("MONITOR_EXPLORER_PG_URL"),
     },
     treasury: {
       // Reuse the same addresses the swap widget uses for its fee/discount logic.
