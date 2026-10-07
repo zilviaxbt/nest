@@ -134,11 +134,22 @@ export interface RpcFallbackConfig {
   /** Consecutive healthy probes required before traffic returns to primary. */
   readonly recoveryProbes: number;
   /**
-   * A probe only counts as healthy when the primary's head is within this many
-   * blocks of the fallback's (a reachable-but-stalled node must not win traffic
-   * back). 0 disables the head comparison.
+   * Trip bound (RPC_FAILOVER_MAX_HEAD_LAG): a primary that answers but sits
+   * more than this many blocks behind the fallback's head trips the breaker
+   * after `lagTripProbes` consecutive probes, and at boot after one reading.
+   * 0 disables every head comparison (no lag trip, no boot check, recovery on
+   * probe success alone).
    */
   readonly maxHeadLagBlocks: number;
+  /**
+   * Recovery bound (RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG): a recovery probe only
+   * counts with the primary at most this many blocks behind the fallback. At
+   * most `maxHeadLagBlocks`; the gap between the two is the hysteresis that
+   * keeps a node hovering near either bound from flapping.
+   */
+  readonly recoveryMaxHeadLagBlocks: number;
+  /** Consecutive probes beyond the trip bound that trip the breaker (RPC_FAILOVER_LAG_TRIP_PROBES). */
+  readonly lagTripProbes: number;
   /**
    * Retry budget for the PRIMARY client when a fallback exists. The standalone
    * default (8 retries, exponential backoff) makes a dead primary a minutes-long

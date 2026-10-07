@@ -6,6 +6,43 @@ import { isDeterministicRevert } from "./HttpChainClient";
 export type RpcMode = "primary" | "fallback";
 
 /**
+ * The fallback's same-chain check. "unverified": not read yet, or the read
+ * failed (it is retried on the next use). "verified": its eth_chainId equals
+ * the expected chain. "mismatch": it serves another chain, so it is refused for
+ * the life of the process (a wrong URL does not fix itself).
+ */
+export type FallbackChainCheck = "unverified" | "verified" | "mismatch";
+
+/**
+ * Default number of consecutive primary-mode lag probes that must each see the
+ * primary beyond the trip bound before the breaker trips. The hosted provider's
+ * head can run ahead of the node for a moment (the two concurrent reads land at
+ * different points of a ~10 block/s chain, and the provider sees the sequencer
+ * feed first), and one re-execution burst can look like a lag of thousands for
+ * a single sample; three agreeing probes, one interval apart, cannot.
+ */
+export const DEFAULT_LAG_TRIP_PROBES = 3;
+
+/**
+ * Default recovery bound in blocks: after a trip, a recovery probe counts only
+ * with the primary at most this far behind the fallback. Ten times tighter than
+ * the default trip bound (1,000), so a node hovering anywhere in between stays
+ * where it is instead of flapping. Clamped to the trip bound.
+ */
+export const DEFAULT_RECOVERY_MAX_HEAD_LAG_BLOCKS = 100;
+
+/**
+ * Upper bound on the boot check (same-chain check and head comparison, run
+ * concurrently). A process that restarts while the node lags must not hold
+ * every startable behind a slow endpoint: past this the check is abandoned and
+ * the client starts in primary mode as before.
+ */
+export const BOOT_LAG_CHECK_MS = 5_000;
+
+/** Longest a caller waits on the same-chain check; the read itself may settle later. */
+export const CHAIN_CHECK_TIMEOUT_MS = 5_000;
+
+/**
  * Point-in-time failover state, safe to serialize onto the ops dashboard and
  * health endpoints. Deliberately carries no endpoint URLs — provider URLs embed
  * API keys and must never leave the process.
@@ -28,22 +65,56 @@ export interface RpcFailoverStatus {
   readonly fallbackErroring: boolean;
   readonly lastFallbackFailureAt: number | undefined;
   readonly lastFallbackSuccessAt: number | undefined;
+  /** When both heads were last read for a lag comparison (either mode). */
+  readonly lastLagProbeAt: number | undefined;
+  /** The heads of that comparison; a pair from one probe, never mixed. */
+  readonly primaryHead: number | undefined;
+  readonly fallbackHead: number | undefined;
+  /** Trips caused by the primary lagging the fallback (a subset of `failoverCount`). */
+  readonly lagTripsTotal: number;
+  /** The fallback's same-chain check; nothing is served from it until "verified". */
+  readonly fallbackChainCheck: FallbackChainCheck;
+  /** The chain id the fallback answered (undefined until it has answered). */
+  readonly fallbackChainId: number | undefined;
+  /** The chain id it must match: the configured one, else the primary's own answer. */
+  readonly expectedChainId: number | undefined;
+  /** Trips the breaker wanted and refused because the fallback was not verified. */
+  readonly refusedFailovers: number;
+  readonly lastRefusedAt: number | undefined;
+  /** The refused trip's reason (key-free, like `lastFailoverReason`). */
+  readonly lastRefusedReason: string | undefined;
+  /** Block reads served by the fallback because the primary had not reached the block yet. */
+  readonly rangeReroutes: number;
 }
 
 export interface FailoverChainClientOptions {
   /** Consecutive primary failures that trip the breaker into fallback mode. */
   readonly failureThreshold?: number;
-  /** How often to probe the primary for recovery while in fallback mode (ms). */
+  /** How often to probe (ms): the primary for recovery in fallback mode, both heads for lag in primary mode. */
   readonly probeIntervalMs?: number;
-  /** Consecutive successful probes required before failing back to primary. */
+  /** Consecutive successful recovery probes required before failing back to primary. */
   readonly recoveryProbes?: number;
   /**
-   * A recovery probe only counts when the primary's head is within this many
-   * blocks of the fallback's — a node that answers RPC but has stopped syncing
-   * (e.g. its sequencer feed died) must not win traffic back. 0 disables the
-   * comparison (probe success alone recovers).
+   * Trip bound in blocks. In primary mode the breaker trips once
+   * `lagTripProbes` consecutive probes see the primary more than this far
+   * behind the fallback, and at boot after one such reading. 0 disables every
+   * head comparison: no lag trip, no boot head check, and recovery on probe
+   * success alone.
    */
   readonly maxHeadLagBlocks?: number;
+  /**
+   * Recovery bound in blocks (the hysteresis): a recovery probe counts only
+   * with the primary at most this far behind the fallback. Default
+   * {@link DEFAULT_RECOVERY_MAX_HEAD_LAG_BLOCKS}, clamped to `maxHeadLagBlocks`.
+   */
+  readonly recoveryMaxHeadLagBlocks?: number;
+  /** Consecutive lagging probes that trip the breaker; default {@link DEFAULT_LAG_TRIP_PROBES}. */
+  readonly lagTripProbes?: number;
+  /**
+   * The chain id the fallback must serve before it carries anything. Unset:
+   * the primary's own eth_chainId, read when the check runs.
+   */
+  readonly expectedChainId?: number;
   /**
    * Consecutive failed fallback calls that mark the fallback as erroring.
    * While it is erroring in primary mode the fallback is re-probed every
@@ -56,20 +127,77 @@ export interface FailoverChainClientOptions {
 }
 
 /**
+ * A block read that the endpoint it was sent to cannot serve yet: that
+ * endpoint's head is below the block. Not ill-health, so nothing counts it;
+ * the read goes to the other endpoint or back to the caller, who retries.
+ */
+export class BeyondHeadError extends Error {
+  constructor(
+    public readonly endpoint: RpcMode,
+    public readonly block: number,
+    public readonly head: number,
+  ) {
+    super(`block ${block} is beyond the ${endpoint} endpoint's head ${head}`);
+    this.name = "BeyondHeadError";
+  }
+}
+
+/** One lag sample: both heads read by the same probe. */
+interface HeadPair {
+  readonly primaryHead: number;
+  readonly fallbackHead: number;
+}
+
+/** Both head reads of one probe; a failed read leaves its side undefined. */
+interface HeadSample {
+  readonly primaryHead: number | undefined;
+  readonly fallbackHead: number | undefined;
+  readonly primaryError: unknown;
+}
+
+/**
  * {@link IChainClient} that serves from a primary endpoint (the self-hosted
  * archive node) and fails over to a secondary (the hosted provider) when the
- * primary is unhealthy.
+ * primary is unhealthy or stuck behind the chain.
  *
  * Behaviour:
  *  - PRIMARY mode: every call goes to the primary. A call that exhausts the
  *    primary's own retry budget is transparently retried once on the fallback,
  *    so callers stay alive through a blip without any mode change. After
- *    `failureThreshold` CONSECUTIVE primary failures the breaker trips.
+ *    `failureThreshold` CONSECUTIVE primary failures the breaker trips. A
+ *    background lag probe reads both heads every `probeIntervalMs`; after
+ *    `lagTripProbes` consecutive probes with the primary more than
+ *    `maxHeadLagBlocks` behind the fallback the breaker trips the same way (a
+ *    node that answers but is stuck behind the chain is as useless to the
+ *    ingestion tails as one that is down). {@link start} runs that comparison
+ *    once, bounded, so a restart while the node lags begins on the fallback
+ *    instead of several intervals later.
  *  - FALLBACK mode: calls skip the primary entirely (no per-call latency tax
- *    while it is down). A background probe checks the primary every
- *    `probeIntervalMs`; after `recoveryProbes` consecutive healthy probes —
- *    each also requiring the primary's head to be within `maxHeadLagBlocks`
- *    of the fallback's — traffic switches back automatically.
+ *    while it is down). A background probe reads both heads every
+ *    `probeIntervalMs`; after `recoveryProbes` consecutive probes with the
+ *    primary within `recoveryMaxHeadLagBlocks` of the fallback — a tighter
+ *    bound than the trip's, so the breaker cannot flap on a node that hovers
+ *    near either one — traffic switches back automatically. While the
+ *    fallback is failing its own calls, a reachable primary recovers on
+ *    reachability alone.
+ *
+ * Guards on the fallback:
+ *  - It serves nothing, not even a single retried call, until its
+ *    eth_chainId has matched the expected chain (the configured CHAIN_ID, else
+ *    the primary's own). The check runs at {@link start} and again before any
+ *    use while it has not passed; a mismatch refuses the fallback for good and
+ *    a failed read refuses it until a later read passes. Every refused trip is
+ *    counted for the dashboard.
+ *  - A lag trip never happens towards a fallback that cannot be trusted: when
+ *    its head read fails, when it is marked erroring, or when none is
+ *    configured at all (the client is then a pass-through to the primary and
+ *    arms no probe).
+ *
+ * Block reads (getLogs, getBlockTimestamp) are only sent to an endpoint whose
+ * head has reached the block: a range planned from the fallback's head and
+ * then routed to a primary that has not reached it is served by the fallback
+ * instead, because a node asked for blocks past its head can answer an empty
+ * list that would read as "no logs there".
  *
  * Deterministic contract reverts are rethrown untouched: they would fail
  * identically on the fallback, so they neither count as ill-health nor burn a
@@ -81,6 +209,9 @@ export class FailoverChainClient implements IChainClient {
   private readonly probeIntervalMs: number;
   private readonly recoveryProbes: number;
   private readonly maxHeadLagBlocks: number;
+  private readonly recoveryMaxHeadLagBlocks: number;
+  private readonly lagTripProbes: number;
+  private readonly configuredChainId: number | undefined;
   private readonly fallbackFailureThreshold: number;
   private readonly onModeChange: ((status: RpcFailoverStatus) => void) | undefined;
 
@@ -102,11 +233,38 @@ export class FailoverChainClient implements IChainClient {
   private probeInFlight = false;
   private fallbackProbeTimer: NodeJS.Timeout | undefined;
   private fallbackProbeInFlight = false;
+
+  private lagProbeTimer: NodeJS.Timeout | undefined;
+  private lagProbeInFlight = false;
+  /** Primary-mode probes that saw the primary beyond the trip bound, without a sane sample between them. */
+  private consecutiveLagProbes = 0;
+  private lastLagProbeAt: number | undefined;
+  private primaryHead: number | undefined;
+  private fallbackHead: number | undefined;
+  private lagTripsTotal = 0;
+
+  /** The head each endpoint last reported to this client (any read), for the block-read guard. */
+  private primaryHeadSeen: number | undefined;
+  private fallbackHeadSeen: number | undefined;
+  private rangeReroutes = 0;
+
+  private fallbackChainCheck: FallbackChainCheck = "unverified";
+  private fallbackChainId: number | undefined;
+  private expectedChainId: number | undefined;
+  private chainCheckInFlight: Promise<FallbackChainCheck> | undefined;
+  private chainCheckFailureLogged = false;
+  /** The check state the last refusal was logged under: one error line per state, not per refusal. */
+  private refusalLoggedUnder: FallbackChainCheck | undefined;
+  private refusedFailovers = 0;
+  private lastRefusedAt: number | undefined;
+  private lastRefusedReason: string | undefined;
+
+  private started = false;
   private stopped = false;
 
   constructor(
     private readonly primary: IChainClient,
-    private readonly fallback: IChainClient,
+    private readonly fallback: IChainClient | undefined,
     options: FailoverChainClientOptions,
     logger: ILogger,
   ) {
@@ -115,6 +273,13 @@ export class FailoverChainClient implements IChainClient {
     this.probeIntervalMs = Math.max(1_000, options.probeIntervalMs ?? 15_000);
     this.recoveryProbes = Math.max(1, options.recoveryProbes ?? 3);
     this.maxHeadLagBlocks = Math.max(0, options.maxHeadLagBlocks ?? 1_000);
+    this.recoveryMaxHeadLagBlocks = Math.min(
+      this.maxHeadLagBlocks,
+      Math.max(0, options.recoveryMaxHeadLagBlocks ?? DEFAULT_RECOVERY_MAX_HEAD_LAG_BLOCKS),
+    );
+    this.lagTripProbes = Math.max(1, options.lagTripProbes ?? DEFAULT_LAG_TRIP_PROBES);
+    this.configuredChainId = options.expectedChainId;
+    this.expectedChainId = options.expectedChainId;
     this.fallbackFailureThreshold = Math.max(1, options.fallbackFailureThreshold ?? 3);
     this.onModeChange = options.onModeChange;
   }
@@ -123,34 +288,77 @@ export class FailoverChainClient implements IChainClient {
 
   /**
    * Route one call. In primary mode a non-revert failure is served from the
-   * fallback for THIS call and counted toward the breaker; in fallback mode
-   * the primary is not consulted at all (the probe loop owns recovery).
+   * fallback for THIS call (once the fallback has passed its same-chain check)
+   * and counted toward the breaker; in fallback mode the primary is not
+   * consulted at all (the probe loop owns recovery). Without a fallback the
+   * client is a pass-through: nothing is counted.
    */
   private async run<T>(op: string, exec: (client: IChainClient) => Promise<T>): Promise<T> {
-    if (this.mode === "fallback") {
-      return this.viaFallback(exec);
+    const fallback = this.fallback;
+    if (this.mode === "fallback" && fallback !== undefined) {
+      return this.viaFallback(fallback, exec);
     }
     try {
       const result = await exec(this.primary);
       this.consecutiveFailures = 0;
       return result;
     } catch (err) {
-      if (isDeterministicRevert(err)) throw err;
-      this.recordPrimaryFailure(op, err);
-      return this.viaFallback(exec);
+      if (fallback === undefined || isDeterministicRevert(err)) throw err;
+      if (err instanceof BeyondHeadError) {
+        // Planned from a head the primary has not reached (it came from the
+        // fallback): the fallback serves it, and nothing is counted.
+        if ((await this.ensureChainChecked()) !== "verified") throw err;
+        this.rangeReroutes++;
+        this.logger.debug("Block read rerouted to the fallback: the primary has not reached it", {
+          op,
+          block: err.block,
+          primaryHead: err.head,
+        });
+        return this.viaFallback(fallback, exec);
+      }
+      // The check first, so a trip this failure requests sees its verdict.
+      const check = await this.ensureChainChecked();
+      this.recordPrimaryFailure(op, err, check === "verified");
+      if (check !== "verified") throw err;
+      return this.viaFallback(fallback, exec);
     }
   }
 
   /** Every fallback request goes through here so its health is measured on the traffic it carries. */
-  private async viaFallback<T>(exec: (client: IChainClient) => Promise<T>): Promise<T> {
+  private async viaFallback<T>(fallback: IChainClient, exec: (client: IChainClient) => Promise<T>): Promise<T> {
     try {
-      const result = await exec(this.fallback);
+      const result = await exec(fallback);
       this.recordFallbackOutcome(true);
       return result;
     } catch (err) {
+      // Not having reached a block yet is not ill-health; the caller retries.
+      if (err instanceof BeyondHeadError) throw err;
       this.recordFallbackOutcome(isDeterministicRevert(err));
       throw err;
     }
+  }
+
+  /**
+   * Refuse a read of `block` on an endpoint whose head has not reached it. The
+   * head is the one that endpoint last reported to this client, re-read when
+   * it falls short; a failed re-read propagates as that endpoint's failure. A
+   * pass-through client (no fallback) checks nothing, as before.
+   */
+  private async assertReached(client: IChainClient, block: number): Promise<void> {
+    if (this.fallback === undefined) return;
+    const seen = client === this.primary ? this.primaryHeadSeen : this.fallbackHeadSeen;
+    if (seen !== undefined && block <= seen) return;
+    const head = await this.readHead(client);
+    if (block <= head) return;
+    throw new BeyondHeadError(client === this.primary ? "primary" : "fallback", block, head);
+  }
+
+  /** One head read on one endpoint, remembered for the block-read guard. */
+  private async readHead(client: IChainClient): Promise<number> {
+    const head = await client.getBlockNumber();
+    if (client === this.primary) this.primaryHeadSeen = head;
+    else if (client === this.fallback) this.fallbackHeadSeen = head;
+    return head;
   }
 
   private get fallbackErroring(): boolean {
@@ -179,17 +387,43 @@ export class FailoverChainClient implements IChainClient {
     }
   }
 
-  private recordPrimaryFailure(op: string, err: unknown): void {
+  private recordPrimaryFailure(op: string, err: unknown, servedByFallback: boolean): void {
     this.consecutiveFailures++;
     const message = err instanceof Error ? err.message : String(err);
-    this.logger.warn("Primary RPC call failed; serving from fallback", {
-      op,
-      consecutiveFailures: this.consecutiveFailures,
-      error: message,
-    });
+    this.logger.warn(
+      servedByFallback
+        ? "Primary RPC call failed; serving from fallback"
+        : "Primary RPC call failed; the fallback has not passed its same-chain check, so the error stands",
+      { op, consecutiveFailures: this.consecutiveFailures, error: message },
+    );
     if (this.consecutiveFailures >= this.failureThreshold && this.mode === "primary") {
-      this.enterFallbackMode(`${op}: ${message}`);
+      this.requestFailover(`${op}: ${message}`, "error");
     }
+  }
+
+  /** Every trip goes through here, and only towards a fallback that passed its same-chain check. */
+  private requestFailover(reason: string, kind: "error" | "lag"): void {
+    if (this.mode !== "primary") return;
+    if (this.fallbackChainCheck !== "verified") {
+      this.refuseFailover(reason);
+      return;
+    }
+    if (kind === "lag") this.lagTripsTotal++;
+    this.enterFallbackMode(reason);
+  }
+
+  private refuseFailover(reason: string): void {
+    this.refusedFailovers++;
+    this.lastRefusedAt = Date.now();
+    this.lastRefusedReason = reason;
+    if (this.refusalLoggedUnder === this.fallbackChainCheck) return;
+    this.refusalLoggedUnder = this.fallbackChainCheck;
+    this.logger.error("RPC FAILOVER REFUSED: the fallback has not passed its same-chain check; staying on the primary", {
+      reason,
+      fallbackChainCheck: this.fallbackChainCheck,
+      fallbackChainId: this.fallbackChainId,
+      expectedChainId: this.expectedChainId,
+    });
   }
 
   private enterFallbackMode(reason: string): void {
@@ -206,11 +440,12 @@ export class FailoverChainClient implements IChainClient {
     });
     // All traffic now measures the fallback.
     this.stopFallbackProbing();
+    this.stopLagProbing();
     this.startProbing();
     this.notifyModeChange();
   }
 
-  private exitFallbackMode(): void {
+  private exitFallbackMode(heads: HeadPair | undefined): void {
     this.mode = "primary";
     this.since = Date.now();
     this.lastRecoveryAt = this.since;
@@ -218,7 +453,18 @@ export class FailoverChainClient implements IChainClient {
     this.probeSuccesses = 0;
     this.stopProbing();
     if (this.fallbackErroring) this.startFallbackProbing();
-    this.logger.info("Primary RPC recovered; traffic switched back from fallback");
+    this.startLagProbing();
+    this.logger.info("Primary RPC recovered; traffic switched back from fallback", {
+      probes: this.recoveryProbes,
+      ...(heads !== undefined
+        ? {
+            primaryHead: heads.primaryHead,
+            fallbackHead: heads.fallbackHead,
+            lagBlocks: heads.fallbackHead - heads.primaryHead,
+            recoveryMaxHeadLagBlocks: this.recoveryMaxHeadLagBlocks,
+          }
+        : {}),
+    });
     this.notifyModeChange();
   }
 
@@ -231,6 +477,68 @@ export class FailoverChainClient implements IChainClient {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  // ------------------------------------------------------- same-chain check
+
+  /**
+   * The fallback's same-chain check: at most one read in flight, the caller's
+   * wait bounded by {@link CHAIN_CHECK_TIMEOUT_MS}. A verdict ("verified" or
+   * "mismatch") is final; a failed read leaves "unverified", and the next use
+   * reads again. Never throws.
+   */
+  private async ensureChainChecked(): Promise<FallbackChainCheck> {
+    const fallback = this.fallback;
+    if (fallback === undefined || this.fallbackChainCheck !== "unverified" || this.stopped) {
+      return this.fallbackChainCheck;
+    }
+    let check = this.chainCheckInFlight;
+    if (check === undefined) {
+      const started = this.checkFallbackChain(fallback);
+      check = started;
+      this.chainCheckInFlight = started;
+      void started.finally(() => {
+        if (this.chainCheckInFlight === started) this.chainCheckInFlight = undefined;
+      });
+    }
+    return withinMs(check, CHAIN_CHECK_TIMEOUT_MS, "unverified");
+  }
+
+  /**
+   * Read the fallback's eth_chainId (through {@link viaFallback}, so the read
+   * counts toward its health) and the expected one (the configured id, else
+   * the primary's own answer), and record the verdict. Never throws.
+   */
+  private async checkFallbackChain(fallback: IChainClient): Promise<FallbackChainCheck> {
+    const configured = this.configuredChainId;
+    const [expected, actual] = await Promise.allSettled([
+      configured !== undefined ? Promise.resolve(configured) : chainIdOf(this.primary),
+      this.viaFallback(fallback, chainIdOf),
+    ]);
+    if (actual.status === "fulfilled") this.fallbackChainId = actual.value;
+    if (expected.status === "fulfilled") this.expectedChainId = expected.value;
+    if (actual.status === "rejected" || expected.status === "rejected") {
+      if (!this.chainCheckFailureLogged) {
+        this.chainCheckFailureLogged = true;
+        const reason: unknown = actual.status === "rejected" ? actual.reason : (expected as PromiseRejectedResult).reason;
+        this.logger.warn("RPC fallback same-chain check could not read a chain id; the fallback serves nothing until it can", {
+          endpoint: actual.status === "rejected" ? "fallback" : "primary",
+          error: reason instanceof Error ? reason.message : String(reason),
+        });
+      }
+      return "unverified";
+    }
+    if (actual.value === expected.value) {
+      this.fallbackChainCheck = "verified";
+      this.logger.info("RPC fallback verified: it serves the expected chain", { chainId: actual.value });
+    } else {
+      this.fallbackChainCheck = "mismatch";
+      this.logger.error(
+        "RPC FALLBACK REFUSED: the fallback endpoint serves a different chain; failover stays disabled until RPC_FALLBACK_URL is fixed",
+        { fallbackChainId: actual.value, expectedChainId: expected.value },
+      );
+    }
+    return this.fallbackChainCheck;
   }
 
   // ---------------------------------------------------------------- probing
@@ -265,19 +573,41 @@ export class FailoverChainClient implements IChainClient {
     }
   }
 
+  /** The head comparison is armed only with a fallback to compare against and a bound to compare with. */
+  private get lagCheckEnabled(): boolean {
+    return this.fallback !== undefined && this.maxHeadLagBlocks > 0;
+  }
+
+  private startLagProbing(): void {
+    if (this.lagProbeTimer !== undefined || this.stopped || !this.started) return;
+    if (this.mode !== "primary" || !this.lagCheckEnabled) return;
+    const timer = setInterval(() => void this.probeLag(), this.probeIntervalMs);
+    timer.unref?.();
+    this.lagProbeTimer = timer;
+  }
+
+  private stopLagProbing(): void {
+    if (this.lagProbeTimer !== undefined) {
+      clearInterval(this.lagProbeTimer);
+      this.lagProbeTimer = undefined;
+    }
+    this.consecutiveLagProbes = 0;
+  }
+
   /**
    * One fallback health probe, armed only while the fallback is erroring in
    * primary mode. Exposed for tests (drives it without fake timers).
    */
   public async probeFallback(): Promise<void> {
-    if (this.mode !== "primary" || !this.fallbackErroring || this.stopped) {
+    const fallback = this.fallback;
+    if (fallback === undefined || this.mode !== "primary" || !this.fallbackErroring || this.stopped) {
       this.stopFallbackProbing();
       return;
     }
     if (this.fallbackProbeInFlight) return;
     this.fallbackProbeInFlight = true;
     try {
-      await this.viaFallback((c) => c.getBlockNumber());
+      await this.viaFallback(fallback, (c) => this.readHead(c));
     } catch {
       // Counted by viaFallback; the mark stays until the provider answers.
     } finally {
@@ -285,62 +615,213 @@ export class FailoverChainClient implements IChainClient {
     }
   }
 
+  /**
+   * Both heads, read concurrently (one eth_blockNumber each, bounded by the
+   * endpoints' own request timeouts) so the pair describes one moment. The
+   * primary is read directly, so a failed probe read never counts toward the
+   * error breaker; the fallback read goes through {@link viaFallback}, so its
+   * health is measured like any other call.
+   */
+  private async sampleHeads(fallback: IChainClient): Promise<HeadSample> {
+    const [p, f] = await Promise.allSettled([
+      this.readHead(this.primary),
+      this.viaFallback(fallback, (c) => this.readHead(c)),
+    ]);
+    return {
+      primaryHead: p.status === "fulfilled" ? p.value : undefined,
+      fallbackHead: f.status === "fulfilled" ? f.value : undefined,
+      primaryError: p.status === "rejected" ? p.reason : undefined,
+    };
+  }
+
+  private recordHeads(heads: HeadPair): void {
+    this.primaryHead = heads.primaryHead;
+    this.fallbackHead = heads.fallbackHead;
+    this.lastLagProbeAt = Date.now();
+  }
+
+  private beyondTripBound(heads: HeadPair): boolean {
+    return heads.fallbackHead - heads.primaryHead > this.maxHeadLagBlocks;
+  }
+
+  /**
+   * One stale-primary probe, armed only in primary mode. Exposed for tests
+   * (drives it without fake timers). While the fallback is marked erroring, or
+   * serves another chain, nothing is read: there is nothing to fail over to,
+   * and {@link probeFallback} already owns re-probing an erroring one. A probe
+   * that could not read both heads is not a sample: it neither extends nor
+   * resets the streak, so a rate-limited fallback that drops the odd head read
+   * cannot veto a trip that every readable sample agrees on.
+   */
+  public async probeLag(): Promise<void> {
+    const fallback = this.fallback;
+    if (fallback === undefined || this.mode !== "primary" || this.stopped || this.maxHeadLagBlocks === 0) {
+      this.stopLagProbing();
+      return;
+    }
+    if (this.lagProbeInFlight) return;
+    if (this.fallbackErroring) {
+      this.consecutiveLagProbes = 0;
+      return;
+    }
+    this.lagProbeInFlight = true;
+    try {
+      // Heads from another chain mean nothing. An unverified fallback is still
+      // compared with, so a trip its check blocks is counted and alerted on
+      // (requestFailover refuses it) rather than silently never wanted.
+      if ((await this.ensureChainChecked()) === "mismatch") {
+        this.consecutiveLagProbes = 0;
+        return;
+      }
+      const sample = await this.sampleHeads(fallback);
+      if (this.mode !== "primary" || this.stopped) return;
+      const heads = pairOf(sample);
+      if (heads === undefined) return;
+      this.recordHeads(heads);
+      if (!this.beyondTripBound(heads)) {
+        this.consecutiveLagProbes = 0;
+        return;
+      }
+      this.consecutiveLagProbes++;
+      this.logger.debug("Primary RPC lagging the fallback head", {
+        primaryHead: heads.primaryHead,
+        fallbackHead: heads.fallbackHead,
+        lagBlocks: heads.fallbackHead - heads.primaryHead,
+        maxHeadLagBlocks: this.maxHeadLagBlocks,
+        probes: this.consecutiveLagProbes,
+        required: this.lagTripProbes,
+      });
+      if (this.consecutiveLagProbes >= this.lagTripProbes) this.tripOnLag(heads);
+    } finally {
+      this.lagProbeInFlight = false;
+    }
+  }
+
+  /** The same transition as an error trip; only the reason differs. */
+  private tripOnLag(heads: HeadPair): void {
+    this.requestFailover(`primary lagging ${heads.fallbackHead - heads.primaryHead} blocks behind fallback`, "lag");
+  }
+
   /** One recovery probe. Exposed for tests (drives it without fake timers). */
   public async probePrimary(): Promise<void> {
-    if (this.mode !== "fallback" || this.stopped || this.probeInFlight) return;
+    const fallback = this.fallback;
+    if (fallback === undefined || this.mode !== "fallback" || this.stopped || this.probeInFlight) return;
     this.probeInFlight = true;
     try {
-      const primaryHead = await this.primary.getBlockNumber();
-
-      if (this.maxHeadLagBlocks > 0) {
-        let fallbackHead: number | undefined;
+      if (this.maxHeadLagBlocks === 0) {
+        // No head comparison: the primary answering is enough.
         try {
-          fallbackHead = await this.viaFallback((c) => c.getBlockNumber());
-        } catch {
-          // Fallback itself flaky — judge the primary on reachability alone.
-        }
-        if (fallbackHead !== undefined && primaryHead < fallbackHead - this.maxHeadLagBlocks) {
-          this.probeSuccesses = 0;
-          this.logger.warn("Primary RPC reachable but lagging; staying in fallback mode", {
-            primaryHead,
-            fallbackHead,
-            maxHeadLagBlocks: this.maxHeadLagBlocks,
-          });
+          await this.readHead(this.primary);
+        } catch (err) {
+          this.failRecoveryProbe(err);
           return;
         }
+        this.countRecoveryProbe(undefined);
+        return;
       }
 
-      this.probeSuccesses++;
-      this.logger.debug("Primary RPC probe ok", {
-        successes: this.probeSuccesses,
-        required: this.recoveryProbes,
-      });
-      if (this.probeSuccesses >= this.recoveryProbes) {
-        this.exitFallbackMode();
+      const sample = await this.sampleHeads(fallback);
+      if (this.mode !== "fallback" || this.stopped) return;
+      if (sample.primaryHead === undefined) {
+        this.failRecoveryProbe(sample.primaryError);
+        return;
       }
-    } catch (err) {
-      this.probeSuccesses = 0;
-      this.logger.debug("Primary RPC probe failed", {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (sample.fallbackHead === undefined) {
+        // Nothing to compare against. While the fallback is failing its own
+        // traffic a reachable primary beats it; otherwise one failed read
+        // proves nothing either way, so the streak neither grows nor resets.
+        if (this.fallbackErroring) {
+          this.countRecoveryProbe(undefined);
+        } else {
+          this.logger.debug("Recovery probe inconclusive: the fallback head read failed", {
+            successes: this.probeSuccesses,
+          });
+        }
+        return;
+      }
+
+      const heads: HeadPair = { primaryHead: sample.primaryHead, fallbackHead: sample.fallbackHead };
+      this.recordHeads(heads);
+      if (heads.fallbackHead - heads.primaryHead > this.recoveryMaxHeadLagBlocks) {
+        this.probeSuccesses = 0;
+        this.logger.debug("Primary RPC reachable but not caught up; staying in fallback mode", {
+          primaryHead: heads.primaryHead,
+          fallbackHead: heads.fallbackHead,
+          recoveryMaxHeadLagBlocks: this.recoveryMaxHeadLagBlocks,
+        });
+        return;
+      }
+      this.countRecoveryProbe(heads);
     } finally {
       this.probeInFlight = false;
     }
   }
 
+  private countRecoveryProbe(heads: HeadPair | undefined): void {
+    this.probeSuccesses++;
+    this.logger.debug("Primary RPC probe ok", {
+      successes: this.probeSuccesses,
+      required: this.recoveryProbes,
+    });
+    if (this.probeSuccesses >= this.recoveryProbes) {
+      this.exitFallbackMode(heads);
+    }
+  }
+
+  private failRecoveryProbe(err: unknown): void {
+    this.probeSuccesses = 0;
+    this.logger.debug("Primary RPC probe failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   // ------------------------------------------------------------- lifecycle
+
+  /**
+   * Boot check, then arm the primary-mode lag probe. Runs the same-chain check
+   * and, concurrently, one head comparison, together bounded by
+   * {@link BOOT_LAG_CHECK_MS}; a primary already beyond the trip bound trips at
+   * once (towards a verified fallback only), so a restart while the node lags
+   * begins on the fallback. A failed or late read starts in primary mode as
+   * before. Idempotent; a no-op without a fallback.
+   */
+  public async start(): Promise<void> {
+    if (this.started || this.stopped) return;
+    this.started = true;
+    const fallback = this.fallback;
+    if (fallback === undefined) return;
+
+    const bootLag = this.lagCheckEnabled && this.mode === "primary";
+    const [check, sample] = await Promise.all([
+      this.ensureChainChecked(),
+      bootLag ? withinMs<HeadSample | undefined>(this.sampleHeads(fallback), BOOT_LAG_CHECK_MS, undefined) : undefined,
+    ]);
+    if (this.stopped) return;
+    // A fallback on another chain has no comparable head (its refusal is already logged).
+    if (bootLag && this.mode === "primary" && check !== "mismatch") {
+      const heads = sample === undefined ? undefined : pairOf(sample);
+      if (heads === undefined) {
+        this.logger.debug("Boot lag check inconclusive; starting on the primary");
+      } else {
+        this.recordHeads(heads);
+        if (this.beyondTripBound(heads)) this.tripOnLag(heads);
+      }
+    }
+    this.startLagProbing();
+  }
 
   /** Stop background probing (called on application shutdown). Idempotent. */
   public stop(): void {
     this.stopped = true;
     this.stopProbing();
     this.stopFallbackProbing();
+    this.stopLagProbing();
   }
 
   /** Current failover state for the ops dashboard / health endpoint. */
   public getStatus(): RpcFailoverStatus {
     return {
-      fallbackConfigured: true,
+      fallbackConfigured: this.fallback !== undefined,
       mode: this.mode,
       since: this.since,
       consecutivePrimaryFailures: this.consecutiveFailures,
@@ -352,21 +833,38 @@ export class FailoverChainClient implements IChainClient {
       fallbackErroring: this.fallbackErroring,
       lastFallbackFailureAt: this.lastFallbackFailureAt,
       lastFallbackSuccessAt: this.lastFallbackSuccessAt,
+      lastLagProbeAt: this.lastLagProbeAt,
+      primaryHead: this.primaryHead,
+      fallbackHead: this.fallbackHead,
+      lagTripsTotal: this.lagTripsTotal,
+      fallbackChainCheck: this.fallbackChainCheck,
+      fallbackChainId: this.fallbackChainId,
+      expectedChainId: this.expectedChainId,
+      refusedFailovers: this.refusedFailovers,
+      lastRefusedAt: this.lastRefusedAt,
+      lastRefusedReason: this.lastRefusedReason,
+      rangeReroutes: this.rangeReroutes,
     };
   }
 
   // ------------------------------------------------------- IChainClient ops
 
   public getBlockNumber(): Promise<number> {
-    return this.run("getBlockNumber", (c) => c.getBlockNumber());
+    return this.run("getBlockNumber", (c) => this.readHead(c));
   }
 
   public getLogs(filter: LogFilter): Promise<Log[]> {
-    return this.run("getLogs", (c) => c.getLogs(filter));
+    return this.run("getLogs", async (c) => {
+      await this.assertReached(c, filter.toBlock);
+      return c.getLogs(filter);
+    });
   }
 
   public getBlockTimestamp(blockNumber: number): Promise<number> {
-    return this.run("getBlockTimestamp", (c) => c.getBlockTimestamp(blockNumber));
+    return this.run("getBlockTimestamp", async (c) => {
+      await this.assertReached(c, blockNumber);
+      return c.getBlockTimestamp(blockNumber);
+    });
   }
 
   public call(to: string, data: string): Promise<string> {
@@ -420,8 +918,33 @@ export class FailoverChainClient implements IChainClient {
     );
   }
 
-  // getSyncStatus is deliberately NOT implemented: routed through run(), a
-  // fallback-mode (or failed-primary) call would return the hosted provider's
-  // eth_syncing as if it were the node's. The node probe holds the primary
-  // HttpChainClient directly.
+  // getSyncStatus and getChainId are deliberately NOT implemented: routed
+  // through run(), a fallback-mode (or failed-primary) call would return the
+  // hosted provider's eth_syncing / eth_chainId as if it were the node's. The
+  // node probe holds the primary HttpChainClient directly.
+}
+
+/** Both heads of a sample, or undefined when either read failed: a half pair is not a sample. */
+function pairOf(sample: HeadSample): HeadPair | undefined {
+  if (sample.primaryHead === undefined || sample.fallbackHead === undefined) return undefined;
+  return { primaryHead: sample.primaryHead, fallbackHead: sample.fallbackHead };
+}
+
+/** An endpoint's own chain id: its wire read when the client has one, else its network. */
+function chainIdOf(client: IChainClient): Promise<number> {
+  return client.getChainId ? client.getChainId() : client.getNetwork().then((n) => n.chainId);
+}
+
+/** `promise`, or `late` when it has not settled within `ms`; the timer never holds the process open. */
+async function withinMs<T>(promise: Promise<T>, ms: number, late: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(late), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
