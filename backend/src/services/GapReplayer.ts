@@ -46,6 +46,24 @@ const IDLE_POLL_MS = 60_000;
  */
 export const MAX_CHUNK_ATTEMPTS = 10;
 
+/**
+ * The owed range to drain next: the NEWEST one (highest to_block, then highest
+ * from_block). Owner ruling 2026-10-07: replay recent stretches first — they are
+ * the trades a visitor notices missing (the ~579k blocks skipped on the public
+ * RPC around Oct 1, each morning's node-crawl skips), while the month-old ranges
+ * keep their place in the ledger and drain whenever nothing newer is owed.
+ * Within a range, chunks still go upward from from_block: the row is keyed by
+ * its lower bound (see drain()), and recent ranges are small. Exported for the
+ * ordering tests.
+ */
+export function newestGap(owed: readonly IngestGap[]): IngestGap | undefined {
+  let best: IngestGap | undefined;
+  for (const g of owed) {
+    if (!best || g.toBlock > best.toBlock || (g.toBlock === best.toBlock && g.fromBlock > best.fromBlock)) best = g;
+  }
+  return best;
+}
+
 /** Window over which ReplayStatus.chunksPerMin is measured. */
 const CHUNK_RATE_WINDOW_MS = 5 * 60_000;
 /** Longest stretch a park reason may run in the status (error strings can be huge). */
@@ -270,7 +288,7 @@ export class GapReplayer implements ILifecycle {
       // gaps recorded mid-pass should be picked up before going idle. A parked
       // gap drops out of list(), so the loop moves on to the next range.
       await this.reportBacklog();
-      const gap = (await this.gaps.list())[0];
+      const gap = newestGap(await this.gaps.list());
       if (!gap) return;
       try {
         await this.drain(gap);

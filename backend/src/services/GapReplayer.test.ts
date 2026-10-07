@@ -5,7 +5,7 @@ import { META_DEX_LAST_BLOCK, resetLiveLagGateForTests } from "../indexer/dexLiv
 import type { ExplorerLagGateStatus } from "../indexer/explorerLagGate";
 import type { ReplayStatusMetrics } from "../monitoring/types";
 import type { AppConfig } from "../types";
-import { GapReplayer, MAX_CHUNK_ATTEMPTS } from "./GapReplayer";
+import { GapReplayer, MAX_CHUNK_ATTEMPTS, newestGap } from "./GapReplayer";
 
 /**
  * GapReplayer is what makes LogPoller's skip-ahead lossless: it drains the
@@ -325,13 +325,38 @@ describe("GapReplayer", () => {
     expect(h.store.rows).toEqual([]);
   });
 
-  it("drains multiple gaps lowest range first", async () => {
-    const h = harness({ gaps: [gap(2_000, 2_049), gap(500, 549)] });
+  it("drains multiple gaps newest range first (owner ruling 2026-10-07)", async () => {
+    const h = harness({ gaps: [gap(500, 549), gap(2_000, 2_049), gap(1_000, 1_049)] });
     await h.run();
 
     expect(h.ranges).toEqual([
-      [500, 549],
       [2_000, 2_049],
+      [1_000, 1_049],
+      [500, 549],
+    ]);
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it("a newer gap recorded mid-pass is replayed before the older ranges still owed", async () => {
+    // The live tail skips ahead (e.g. during a node crawl) while the replayer
+    // is busy with an older range: once that range is done, the new one jumps
+    // the queue ahead of everything older.
+    let recorded = false;
+    const h = harness({
+      gaps: [gap(500, 549), gap(2_000, 2_049)],
+      onIngest: (from) => {
+        if (from === 2_000 && !recorded) {
+          recorded = true;
+          void h.store.repo.record(gap(9_000, 9_049));
+        }
+      },
+    });
+    await h.run();
+
+    expect(h.ranges).toEqual([
+      [2_000, 2_049],
+      [9_000, 9_049],
+      [500, 549],
     ]);
     expect(h.store.rows).toEqual([]);
   });
@@ -623,9 +648,10 @@ describe("GapReplayer — a poison chunk in the middle of a range parks alone", 
     });
     await h.run();
 
+    // Newest first: the healthy newer range drains before the one with the poison tail.
     expect(h.ranges).toEqual([
-      [1_000, 1_000 + CHUNK - 1],
       [5_000, 5_000 + CHUNK - 1],
+      [1_000, 1_000 + CHUNK - 1],
     ]);
     expect(h.store.parks).toEqual([[1_000 + CHUNK, 1_000 + 2 * CHUNK - 1]]);
     expect(h.store.rows).toEqual([
@@ -653,5 +679,22 @@ describe("GapReplayer — a poison chunk in the middle of a range parks alone", 
     expect(h.store.rows).toEqual([
       { fromBlock: 1_000, toBlock: 1_000 + CHUNK - 1, createdTs: 1_700_000_000, status: "parked" },
     ]);
+  });
+});
+
+describe("newestGap — replay order (owner ruling 2026-10-07: newest first)", () => {
+  const g = (fromBlock: number, toBlock: number): IngestGap => ({ fromBlock, toBlock, createdTs: 1 });
+
+  it("picks the range with the highest to_block, whatever the list order", () => {
+    expect(newestGap([g(10, 19), g(80, 89), g(40, 49)])).toEqual(g(80, 89));
+    expect(newestGap([g(80, 89), g(10, 19)])).toEqual(g(80, 89));
+  });
+
+  it("breaks a to_block tie by the higher from_block (the shorter, more recent tail)", () => {
+    expect(newestGap([g(10, 89), g(50, 89)])).toEqual(g(50, 89));
+  });
+
+  it("returns undefined when nothing is owed", () => {
+    expect(newestGap([])).toBeUndefined();
   });
 });
