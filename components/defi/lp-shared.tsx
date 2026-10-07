@@ -457,6 +457,28 @@ export function findPoolsForPair(
     .sort((x, y) => y.tvl - x.tvl);
 }
 
+/**
+ * The indexed pool a v3 position NFT belongs to, for the "Manage" entry points.
+ *
+ * The position manager resolves a position's pool from (token0, token1, fee), so
+ * the pair alone does not identify it: a pair can trade in several v3 fee tiers
+ * and in v2 as well. LiquidityModal lists only the opened pool's own tier, so
+ * opening another tier hides the very position that was clicked. Prefers the v3
+ * pool at the position's fee, then any v3 pool for the pair, then any pool for
+ * the pair; within each step the deepest pool wins, as in findPoolsForPair.
+ */
+export function poolForPosition(
+  pools: DefiPoolDto[],
+  position: { token0: string; token1: string; fee: number },
+): DefiPoolDto | undefined {
+  const pair = findPoolsForPair(pools, position.token0, position.token1);
+  return (
+    pair.find((p) => p.version === "v3" && p.fee === position.fee) ??
+    pair.find((p) => p.version === "v3") ??
+    pair[0]
+  );
+}
+
 export function tokenFromPoolSide(pool: DefiPoolDto, side: 0 | 1): LpToken {
   if (side === 0) {
     const isWeth = norm(pool.token0Address) === norm(WETH_ADDRESS);

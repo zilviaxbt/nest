@@ -27,6 +27,7 @@ import { useEffectiveTableDensity } from "@/lib/hooks/useDensity";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 import { formatFeePercent, WETH_ADDRESS } from "@/lib/liquidity/constants";
 import { LiquidityModal } from "@/components/defi/LiquidityModal";
+import { poolForPosition } from "@/components/defi/lp-shared";
 import { NewPositionFlow } from "@/components/defi/NewPositionFlow";
 import { NestExploreStats } from "@/components/defi/NestExploreStats";
 import { Sparkline } from "@/components/defi/Sparkline";
@@ -476,16 +477,6 @@ export function DefiClient() {
     [pools]
   );
 
-  const poolForPosition = (pos: V3Position): DefiPoolDto | undefined => {
-    const a = pos.token0.toLowerCase();
-    const b = pos.token1.toLowerCase();
-    return pools.find((p) => {
-      const t0 = p.token0Address.toLowerCase();
-      const t1 = p.token1Address.toLowerCase();
-      return (t0 === a && t1 === b) || (t0 === b && t1 === a);
-    });
-  };
-
   const changeForPool = (pool: DefiPoolDto): number | null => {
     const weth = WETH_ADDRESS.toLowerCase();
     const a = pool.token0Address.toLowerCase();
@@ -682,7 +673,7 @@ export function DefiClient() {
           ) : (
             <div className="space-y-2">
               {openPositions.map((pos) => {
-                const pool = poolForPosition(pos);
+                const pool = poolForPosition(pools, pos);
                 return (
                   <button
                     key={String(pos.tokenId)}

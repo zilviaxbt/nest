@@ -19,6 +19,7 @@ import { knownTokenLogo } from "@/lib/known-token-logos";
 import { useWallet } from "@/lib/wallet/context";
 import { useWalletBalances } from "@/lib/swap/hooks/useWalletBalances";
 import { LiquidityModal } from "@/components/defi/LiquidityModal";
+import { poolForPosition } from "@/components/defi/lp-shared";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 
 type Tab = "positions" | "pools";
@@ -193,16 +194,6 @@ export function LiquidityWidget() {
 
   const openPositions = positions.filter((p) => p.liquidity > 0n);
 
-  const poolForPosition = (pos: V3Position): DefiPoolDto | undefined => {
-    const a = pos.token0.toLowerCase();
-    const b = pos.token1.toLowerCase();
-    return pools.find((p) => {
-      const t0 = p.token0Address.toLowerCase();
-      const t1 = p.token1Address.toLowerCase();
-      return (t0 === a && t1 === b) || (t0 === b && t1 === a);
-    });
-  };
-
   return (
     <>
       <div className="flex h-full min-h-0 flex-col gap-2">
@@ -304,7 +295,7 @@ export function LiquidityWidget() {
             ) : (
               <div className="flex h-full min-h-0 flex-col">
                 {openPositions.map((pos) => {
-                  const pool = poolForPosition(pos);
+                  const pool = poolForPosition(pools, pos);
                   return (
                     <button
                       key={String(pos.tokenId)}
