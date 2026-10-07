@@ -12,6 +12,7 @@ import { getSwapConfig } from "../config/swap-config";
 import { publicSupportedChains } from "../domain/chains";
 import { SwapError } from "../domain/errors";
 import { bpsToPercentString } from "../domain/fee-policy";
+import type { SwapRequestContext } from "../domain/region-policy";
 import { isTerminal } from "../domain/swap-status";
 import { isValidTxHash } from "../domain/tx-validation";
 import type { SwapRecord } from "../domain/types";
@@ -98,16 +99,31 @@ export class SwapService {
     return this.deps.feeTier.resolve(walletAddress);
   }
 
-  quote(req: NestQuoteRequest, correlationId: string): Promise<{ quote: NestSwapQuote }> {
-    return this.deps.quoteService.createQuote(req, correlationId);
+  // `region` is the requester's country, built per request by the route from the
+  // edge header (app/api/swap/_lib/region.ts). Required on every method that can
+  // price or build a trade; plan advance and status are deliberately not gated.
+  quote(
+    req: NestQuoteRequest,
+    correlationId: string,
+    region: SwapRequestContext
+  ): Promise<{ quote: NestSwapQuote }> {
+    return this.deps.quoteService.createQuote(req, correlationId, region);
   }
 
-  approval(quoteId: string, walletAddress: `0x${string}`): Promise<ApprovalRequirement> {
-    return this.deps.approvalService.getApproval(quoteId, walletAddress);
+  approval(
+    quoteId: string,
+    walletAddress: `0x${string}`,
+    region: SwapRequestContext
+  ): Promise<ApprovalRequirement> {
+    return this.deps.approvalService.getApproval(quoteId, walletAddress, region);
   }
 
-  execute(req: NestExecuteRequest, correlationId: string): Promise<SwapExecutionResponse> {
-    return this.deps.executionService.execute(req, correlationId);
+  execute(
+    req: NestExecuteRequest,
+    correlationId: string,
+    region: SwapRequestContext
+  ): Promise<SwapExecutionResponse> {
+    return this.deps.executionService.execute(req, correlationId, region);
   }
 
   /** Reconcile every non-terminal record; driven by POST /api/swap/sweep. */

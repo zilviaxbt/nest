@@ -12,6 +12,7 @@ import {
   respondError,
   type SwapOpsContext,
 } from "../_lib/http";
+import { swapRequestContext } from "../_lib/region";
 import { quoteRequestSchema } from "../_lib/schemas";
 
 export async function POST(req: NextRequest) {
@@ -45,6 +46,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const region = swapRequestContext(req.headers);
     const result = await getSwapServices().swapService.quote(
       {
         swapper,
@@ -56,7 +58,8 @@ export async function POST(req: NextRequest) {
         tradeType: "EXACT_INPUT",
         slippageBps: parsed.data.slippageBps,
       },
-      correlationId
+      correlationId,
+      region
     );
     ctx.routeKind = result?.quote?.routeKind;
     reportSwapSuccess(correlationId, ctx);

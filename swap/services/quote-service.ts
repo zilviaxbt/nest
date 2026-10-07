@@ -9,7 +9,9 @@ import { isSupportedChainId } from "../domain/chains";
 import { SwapError } from "../domain/errors";
 import { resolveFeePolicy, bpsToPercentString } from "../domain/fee-policy";
 import { normalizeTokenAddress } from "../domain/native-token";
+import { assertRegionAllows, type SwapRequestContext } from "../domain/region-policy";
 import { routeKindFrom, type ExecutionKind } from "../domain/route-kind";
+import { classifyStockToken, noteUnlistedStockToken } from "../domain/stock-tokens";
 import { sameToken } from "../domain/token-ref";
 import type { StoredRouteKind, StoredSwapQuote } from "../domain/types";
 import type { SwapProvider } from "../provider/swap-provider";
@@ -36,7 +38,8 @@ export class QuoteService {
 
   async createQuote(
     req: NestQuoteRequest,
-    correlationId: string
+    correlationId: string,
+    region: SwapRequestContext
   ): Promise<{ quote: NestSwapQuote }> {
     const cfg = getSwapConfig();
     const started = Date.now();
@@ -79,14 +82,40 @@ export class QuoteService {
     // 8. Slippage clamp/validation.
     const slippageBps = this.resolveSlippage(req.slippageBps);
 
+    // Region gate A: registry + env extras only, BEFORE ANY I/O, so a refused
+    // quote costs no RPC, no backend call and no Uniswap call. Each side is
+    // classified on its own chain (cross-chain checks source AND destination).
+    assertRegionAllows(
+      region,
+      { chainId: req.tokenInChainId, address: tokenInAddr, symbol: null, stock: classifyStockToken(req.tokenInChainId, tokenInAddr) },
+      { chainId: req.tokenOutChainId, address: tokenOutAddr, symbol: null, stock: classifyStockToken(req.tokenOutChainId, tokenOutAddr) },
+      "quote"
+    );
+
     // Resolve token identities.
-    const [tokenIn, tokenOut] = await Promise.all([
-      this.deps.tokenResolver.resolve(req.tokenInChainId, tokenInAddr),
-      this.deps.tokenResolver.resolve(req.tokenOutChainId, tokenOutAddr),
+    const [inRes, outRes] = await Promise.all([
+      this.deps.tokenResolver.resolveIdentity(req.tokenInChainId, tokenInAddr),
+      this.deps.tokenResolver.resolveIdentity(req.tokenOutChainId, tokenOutAddr),
     ]);
+    const tokenIn = inRes.token;
+    const tokenOut = outRes.token;
     if (sameToken(tokenIn, tokenOut)) {
       throw new SwapError("UNSUPPORTED_ROUTE", "Input and output tokens are identical.");
     }
+
+    // Region gate B: adds the issuer-codehash detector over bytecode the resolver
+    // already fetched (zero extra RPC), before the fee tier, the smart-account
+    // check and the provider. An unlisted issuer token is reported whoever asked.
+    const inStock = classifyStockToken(tokenIn.chainId, tokenIn.address, inRes.codeHash);
+    const outStock = classifyStockToken(tokenOut.chainId, tokenOut.address, outRes.codeHash);
+    noteUnlistedStockToken(tokenIn, inStock);
+    noteUnlistedStockToken(tokenOut, outStock);
+    assertRegionAllows(
+      region,
+      { chainId: tokenIn.chainId, address: tokenIn.address, symbol: tokenIn.symbol, stock: inStock },
+      { chainId: tokenOut.chainId, address: tokenOut.address, symbol: tokenOut.symbol, stock: outStock },
+      "quote"
+    );
 
     // 9. Server-side fee policy. Tentative execution kind: cross-chain is CHAINED
     // (no fee); same-chain is CLASSIC/UNISWAPX (integrator fee eligible).
@@ -181,6 +210,7 @@ export class QuoteService {
       expectedFeeAmount: providerQuote.feeAmount,
       feeToken: providerQuote.feeToken,
       providerPayload: providerQuote.raw,
+      stockTokens: { tokenIn: inStock.source, tokenOut: outStock.source },
       createdAt: now,
       expiresAt,
     };

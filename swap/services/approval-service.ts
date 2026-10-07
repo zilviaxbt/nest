@@ -1,4 +1,5 @@
 import { SwapError } from "../domain/errors";
+import { assertRegionAllows, storedSide, type SwapRequestContext } from "../domain/region-policy";
 import type { ApprovalRequirement, SwapProvider } from "../provider/swap-provider";
 import type { QuoteStore } from "../stores/quote-store";
 
@@ -17,7 +18,8 @@ export class ApprovalService {
 
   async getApproval(
     quoteId: string,
-    walletAddress: `0x${string}`
+    walletAddress: `0x${string}`,
+    region: SwapRequestContext
   ): Promise<ApprovalRequirement> {
     const quote = await this.deps.quoteStore.get(quoteId);
     if (!quote) {
@@ -29,6 +31,14 @@ export class ApprovalService {
     if (Date.now() > quote.expiresAt) {
       throw new SwapError("QUOTE_EXPIRED", "Quote has expired. Please request a new quote.");
     }
+
+    // Region, on this request's country, before the provider's /check_approval.
+    assertRegionAllows(
+      region,
+      storedSide(quote.tokenIn, quote.stockTokens?.tokenIn),
+      storedSide(quote.tokenOut, quote.stockTokens?.tokenOut),
+      "approval"
+    );
 
     return this.deps.provider.getApprovalStatus({
       chainId: quote.tokenInChainId,

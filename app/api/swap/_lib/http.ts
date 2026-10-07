@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { isSwapError } from "@/swap";
 import type { SwapErrorBody } from "@/lib/swap/types";
+import { privateNoStore } from "@/lib/http/cache-headers";
 import { rateLimit as sharedRateLimit } from "@/lib/rate-limit";
 import { swapLogger } from "@/swap/observability/logger";
 import { reportSwapEvent } from "@/swap/observability/ops-reporter";
@@ -59,33 +60,57 @@ export function reportSwapSuccess(correlationId: string, ctx: SwapOpsContext): v
   });
 }
 
+/**
+ * Every swap error is per-request and must never be cached by the edge or the
+ * browser: a 451 is cacheable by default (RFC 7725), and so is a 404 such as
+ * QUOTE_NOT_FOUND. A 451 also names its blocking entity, per RFC 7725 §3.
+ */
+function errorHeaders(status: number): Headers {
+  const headers = new Headers(privateNoStore());
+  if (status === 451) headers.set("Link", '</>; rel="blocked-by"');
+  return headers;
+}
+
 /** Convert any thrown error into a sanitized structured swap error response. */
 export function respondError(e: unknown, correlationId: string, ctx?: SwapOpsContext): Response {
   if (isSwapError(e)) {
-    // Diagnostics stay server-side; only the safe fields are returned.
-    swapLogger.warn("swap.error", {
-      correlationId,
-      code: e.code,
-      upstreamStatus: e.httpStatus,
-      detail: e.detail,
-    });
+    if (e.code === "REGION_RESTRICTED") {
+      // A refusal is policy working, not a failure: no Nest Ops "failure" event
+      // (it would drag the swap success-rate alert), no generic swap.error line.
+      // One dedicated line instead; pm2 adds no timestamps, hence `ts`. No IP.
+      swapLogger.warn("region.refused", {
+        ts: new Date().toISOString(),
+        correlationId,
+        route: ctx?.route,
+        walletAddress: ctx?.walletAddress,
+        ...e.detail,
+      });
+    } else {
+      // Diagnostics stay server-side; only the safe fields are returned.
+      swapLogger.warn("swap.error", {
+        correlationId,
+        code: e.code,
+        upstreamStatus: e.httpStatus,
+        detail: e.detail,
+      });
 
-    const isRateLimit = e.code === "PROVIDER_RATE_LIMITED";
-    const limiter = (e.detail?.limiter as "nest-api" | "uniswap" | undefined) ?? "uniswap";
-    const upstreamStatus = typeof e.detail?.upstreamStatus === "number" ? e.detail.upstreamStatus : undefined;
-    reportSwapEvent({
-      kind: isRateLimit ? "rate_limited" : "failure",
-      stage: ctx?.stage ?? "unknown",
-      route: ctx?.route,
-      code: e.code,
-      httpStatus: e.httpStatus,
-      upstreamStatus,
-      limiter: isRateLimit ? limiter : undefined,
-      correlationId,
-      durationMs: durationFrom(ctx),
-      walletAddress: ctx?.walletAddress,
-      message: e.message,
-    });
+      const isRateLimit = e.code === "PROVIDER_RATE_LIMITED";
+      const limiter = (e.detail?.limiter as "nest-api" | "uniswap" | undefined) ?? "uniswap";
+      const upstreamStatus = typeof e.detail?.upstreamStatus === "number" ? e.detail.upstreamStatus : undefined;
+      reportSwapEvent({
+        kind: isRateLimit ? "rate_limited" : "failure",
+        stage: ctx?.stage ?? "unknown",
+        route: ctx?.route,
+        code: e.code,
+        httpStatus: e.httpStatus,
+        upstreamStatus,
+        limiter: isRateLimit ? limiter : undefined,
+        correlationId,
+        durationMs: durationFrom(ctx),
+        walletAddress: ctx?.walletAddress,
+        message: e.message,
+      });
+    }
 
     const body: SwapErrorBody = {
       error: e.message,
@@ -94,7 +119,8 @@ export function respondError(e: unknown, correlationId: string, ctx?: SwapOpsCon
       correlationId,
       requiresAcknowledgement: e.requiresAcknowledgement || undefined,
     };
-    return Response.json(body, { status: e.httpStatus });
+    if (e.token) body.token = e.token;
+    return Response.json(body, { status: e.httpStatus, headers: errorHeaders(e.httpStatus) });
   }
 
   swapLogger.error("swap.unhandled", {
@@ -121,7 +147,7 @@ export function respondError(e: unknown, correlationId: string, ctx?: SwapOpsCon
     retryable: false,
     correlationId,
   };
-  return Response.json(body, { status: 500 });
+  return Response.json(body, { status: 500, headers: errorHeaders(500) });
 }
 
 /** Swap endpoints: deny when Redis is configured but unreachable in production. */

@@ -10,6 +10,7 @@ import type { TokenResolver } from "./token-resolver";
 import { makeTokenRef, type TokenRef } from "../domain/token-ref";
 import { resetSwapConfigCache } from "../config/swap-config";
 import { SwapError } from "../domain/errors";
+import type { SwapRequestContext } from "../domain/region-policy";
 import type { NestQuoteRequest } from "@/lib/swap/types";
 import type { SwapProvider } from "../provider/swap-provider";
 
@@ -17,6 +18,8 @@ const SWAPPER = "0x1111111111111111111111111111111111111111" as `0x${string}`;
 const TREASURY = "0x2222222222222222222222222222222222222222";
 const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as `0x${string}`;
 const NATIVE = "0x0000000000000000000000000000000000000000" as `0x${string}`;
+/** A verified, unrestricted country: these tests are about everything but the region block. */
+const ALLOWED: SwapRequestContext = { country: "DE", countryReason: "edge" };
 
 /** Deterministic resolver stub so tests never touch the network / RPC. */
 function stubResolver(): TokenResolver {
@@ -33,7 +36,11 @@ function stubResolver(): TokenResolver {
       verified: true,
     });
   };
-  return { resolve } as unknown as TokenResolver;
+  const resolveIdentity = async (chainId: number, address: string) => ({
+    token: await resolve(chainId, address),
+    codeHash: null,
+  });
+  return { resolve, resolveIdentity } as unknown as TokenResolver;
 }
 
 function makeService(provider: SwapProvider = new MockSwapProvider()) {
@@ -73,7 +80,7 @@ describe("QuoteService", () => {
       amount: parseUnits("1", 18).toString(),
       tradeType: "EXACT_INPUT",
     };
-    const { quote } = await svc.createQuote(req, "corr-1");
+    const { quote } = await svc.createQuote(req, "corr-1", ALLOWED);
     expect(quote.executionKind).toBe("CLASSIC");
     expect(quote.routeKind).toBe("SAME_CHAIN");
     // No NEST_TOKEN_ADDRESS configured in tests → base Tier 1 fee (0.30%).
@@ -94,7 +101,7 @@ describe("QuoteService", () => {
       amount: parseUnits("1", 18).toString(),
       tradeType: "EXACT_INPUT",
     };
-    const { quote } = await svc.createQuote(req, "corr-2");
+    const { quote } = await svc.createQuote(req, "corr-2", ALLOWED);
     expect(quote.executionKind).toBe("CHAINED");
     expect(quote.routeKind).toBe("CROSS_CHAIN");
     expect(quote.nestFeeBps).toBe(0);
@@ -113,7 +120,7 @@ describe("QuoteService", () => {
       amount: "1000",
       tradeType: "EXACT_INPUT",
     };
-    await expect(svc.createQuote(req, "corr-3")).rejects.toMatchObject({ code: "UNSUPPORTED_CHAIN" });
+    await expect(svc.createQuote(req, "corr-3", ALLOWED)).rejects.toMatchObject({ code: "UNSUPPORTED_CHAIN" });
   });
 
   it("rejects a zero amount", async () => {
@@ -127,7 +134,7 @@ describe("QuoteService", () => {
       amount: "0",
       tradeType: "EXACT_INPUT",
     };
-    await expect(svc.createQuote(req, "corr-4")).rejects.toMatchObject({ code: "INVALID_AMOUNT" });
+    await expect(svc.createQuote(req, "corr-4", ALLOWED)).rejects.toMatchObject({ code: "INVALID_AMOUNT" });
   });
 
   it("rejects identical input/output tokens on the same chain", async () => {
@@ -141,7 +148,7 @@ describe("QuoteService", () => {
       amount: parseUnits("1", 6).toString(),
       tradeType: "EXACT_INPUT",
     };
-    await expect(svc.createQuote(req, "corr-5")).rejects.toMatchObject({ code: "UNSUPPORTED_ROUTE" });
+    await expect(svc.createQuote(req, "corr-5", ALLOWED)).rejects.toMatchObject({ code: "UNSUPPORTED_ROUTE" });
   });
 
   it("rejects slippage above the server maximum", async () => {
@@ -156,7 +163,7 @@ describe("QuoteService", () => {
       tradeType: "EXACT_INPUT",
       slippageBps: 9999,
     };
-    await expect(svc.createQuote(req, "corr-6")).rejects.toMatchObject({ code: "INVALID_SLIPPAGE" });
+    await expect(svc.createQuote(req, "corr-6", ALLOWED)).rejects.toMatchObject({ code: "INVALID_SLIPPAGE" });
   });
 
   it("propagates a provider no-route error", async () => {
@@ -176,6 +183,6 @@ describe("QuoteService", () => {
       amount: parseUnits("1", 18).toString(),
       tradeType: "EXACT_INPUT",
     };
-    await expect(svc.createQuote(req, "corr-7")).rejects.toMatchObject({ code: "NO_ROUTE" });
+    await expect(svc.createQuote(req, "corr-7", ALLOWED)).rejects.toMatchObject({ code: "NO_ROUTE" });
   });
 });

@@ -1,5 +1,6 @@
 import type { TypedDataPayload } from "@/lib/swap/actions";
 import type { FeeCollectionMode } from "./fee-policy";
+import type { StockSource } from "./stock-tokens";
 import type { NestSwapStatus } from "./swap-status";
 import type { TokenRef } from "./token-ref";
 
@@ -61,6 +62,14 @@ export interface StoredSwapQuote {
    * opaquely (never reconstructed) and never returned to the browser.
    */
   providerPayload: unknown;
+
+  /**
+   * Stock-token verdict per side at quote time (null = not a Stock Token), so
+   * execute and approval can refuse a codehash-detected token without another
+   * RPC call. Optional: quotes minted before the region block lack it, and they
+   * live at most SWAP_QUOTE_TTL_SECONDS.
+   */
+  stockTokens?: { tokenIn: StockSource | null; tokenOut: StockSource | null };
 
   createdAt: number;
   expiresAt: number;
