@@ -26,15 +26,16 @@ function formatMultiplier(m: number | null): string {
  */
 export function NestTierWidget() {
   const { address, isConnected } = useWallet();
-  const { feeTier } = useNestFeeTier(address);
+  const { feeTier, tiers: loadedTiers } = useNestFeeTier(address);
   const { config } = useSwapConfig();
 
-  // Prefer the live per-wallet result; fall back to the public ladder so the
-  // tiers still render before a wallet is connected.
+  // Prefer the last loaded ladder (the same for every wallet, so it survives a
+  // wallet switch); fall back to the public ladder so the tiers still render
+  // before anything has loaded.
   const tiers: NestFeeTierPerk[] = useMemo(() => {
-    if (feeTier?.tiers?.length) return feeTier.tiers;
+    if (loadedTiers?.length) return loadedTiers;
     return config?.feeTiers ?? [];
-  }, [feeTier, config]);
+  }, [loadedTiers, config]);
 
   const currentTier = isConnected ? feeTier?.tier ?? null : null;
   const holdingUsd = feeTier?.holdingUsd ?? null;

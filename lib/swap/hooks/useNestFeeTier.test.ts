@@ -306,6 +306,17 @@ describe("useNestFeeTier", () => {
     expect(kept.loading).toBe(false);
   });
 
+  it("the tier ladder, the same for every wallet, stays available through a switch", async () => {
+    const ladder = [{ tier: 1, name: "Tier 1" }] as NestFeeTier["tiers"];
+    renderHook(WALLET_A);
+    calls[0]!.resolve({ ...TIER_3, tiers: ladder });
+    await flush();
+
+    const switched = renderHook(WALLET_B);
+    expect(switched.feeTier).toBeNull();
+    expect(switched.tiers).toBe(ladder);
+  });
+
   it("the same wallet in a different letter case keeps its tier", async () => {
     const checksummed = "0x00000000000000000000000000000000000000Aa";
     renderHook(checksummed);

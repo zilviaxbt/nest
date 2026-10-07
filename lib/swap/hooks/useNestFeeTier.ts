@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { POLL_WEDGED_RUN_MS, usePoll } from "@/lib/hooks/usePoll";
 import { fetchFeeTier } from "../client";
-import type { NestFeeTier } from "../types";
+import type { NestFeeTier, NestFeeTierPerk } from "../types";
 
 /** Refresh cadence for the wallet's $NEST valuation (ms). */
 const REFRESH_INTERVAL_MS = 30_000;
@@ -24,6 +24,11 @@ function walletKey(address: string | null | undefined): string | null {
  */
 export function useNestFeeTier(address: string | null | undefined): {
   feeTier: NestFeeTier | null;
+  /**
+   * The last loaded tier ladder, whichever wallet it came with: the ladder is
+   * the same for every wallet, so it stays available through a switch.
+   */
+  tiers: NestFeeTierPerk[] | null;
   loading: boolean;
 } {
   // A loaded tier is kept with the wallet it was loaded for and returned only
@@ -98,5 +103,5 @@ export function useNestFeeTier(address: string | null | undefined): {
   });
 
   const feeTier = loaded && loaded.wallet === walletKey(address) ? loaded.tier : null;
-  return { feeTier, loading };
+  return { feeTier, tiers: loaded?.tier.tiers ?? null, loading };
 }
