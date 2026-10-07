@@ -90,6 +90,11 @@ export interface TraderLeaderboardRow {
   winTokens: number;
   lossTokens: number;
   lastTs: number;
+  /**
+   * When this row last CHANGED (Postgres; the SQLite twin restamps every row
+   * each refresh). Not the board's freshness — that is
+   * ITraderPnlRepository.leaderboardComputedTs.
+   */
   computedTs: number;
   /**
    * Why this wallet reads as automated ("high-frequency", "broad-sweeper",

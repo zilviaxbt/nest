@@ -17,7 +17,8 @@ import type {
  * table and NEVER scans trader_pnl. Eligibility floors applied here keep
  * the board honest ("min N trades · $M volume" is printed on the page) and
  * the table small. The whole rewrite is one transaction/statement, so
- * readers never see a half-refreshed board.
+ * readers never see a half-refreshed board, and it writes only the rows
+ * whose figures moved; the board's freshness is a separate stamp.
  *
  * Two things gate the rewrite:
  *
@@ -126,14 +127,16 @@ export class TraderLeaderboardJob implements ILifecycle {
       if (!(await this.seeded())) return;
       if (await this.shouldYield()) return;
       const started = Date.now();
-      const rows = await this.traderPnl.refreshLeaderboard({
+      // Rows WRITTEN, not board size: unchanged rows are skipped, so a steady
+      // board reports ~0 and that is still a successful refresh.
+      const written = await this.traderPnl.refreshLeaderboard({
         minTrades: this.config.minTrades,
         minVolumeUsd: this.config.minVolumeUsd,
         computedTs: Math.floor(Date.now() / 1000),
       });
       this.lastRefreshMs = Date.now();
       this.logger.debug("Top Traders board refreshed", {
-        rows,
+        written,
         ms: Date.now() - started,
       });
     } catch (err) {
@@ -160,7 +163,7 @@ export class TraderLeaderboardJob implements ILifecycle {
 
     // Staleness is a property of the BOARD, not of this process. Using process
     // age would force a full aggregate on every restart, which is exactly when
-    // the box is busiest; and the board's own computed_ts survives restarts.
+    // the box is busiest; and the board's refresh stamp survives restarts.
     // A board that has never been computed at all is infinitely stale, so it
     // publishes immediately whatever the tail is doing.
     const at =
