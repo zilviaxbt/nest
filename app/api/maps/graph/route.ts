@@ -1,6 +1,5 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { mapsTimeRangeError } from "@/lib/maps/capabilities";
 import { apiError } from "@/lib/api-error";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { readJsonBody } from "@/lib/http/read-json-body";
@@ -13,6 +12,8 @@ const bodySchema = z.object({
   viewMode: z.enum(["wallet", "token"]),
   // One hop only (see indexerExpandGraph); no UI sends depth today.
   depth: z.literal(1).optional(),
+  // Accepted and ignored: relationships are all-time aggregates, and tabs still
+  // running an older bundle send timeRange=30d on every expand.
   timeRange: z.enum(["24h", "7d", "30d", "90d", "1y", "all"]).optional(),
   source: z.enum(["mock", "indexer"]).optional(),
 });
@@ -30,9 +31,7 @@ export async function POST(request: NextRequest) {
       return Response.json({ error: "Invalid body", details: parsed.error.flatten() }, { status: 400 });
     }
 
-    const { address, viewMode, timeRange, source: bodySource } = parsed.data;
-    const rangeError = mapsTimeRangeError(timeRange);
-    if (rangeError) return Response.json({ error: rangeError }, { status: 400 });
+    const { address, viewMode, source: bodySource } = parsed.data;
     const source = resolveMapsSource(request, bodySource);
 
     if (source === "indexer") {

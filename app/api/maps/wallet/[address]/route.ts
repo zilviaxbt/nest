@@ -1,6 +1,5 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { mapsTimeRangeError } from "@/lib/maps/capabilities";
 import { apiError } from "@/lib/api-error";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
 import { indexerWalletMap } from "@/lib/maps/nest-explorer-data";
@@ -23,8 +22,6 @@ export async function GET(
       return Response.json({ error: "Invalid wallet address" }, { status: 400 });
     }
 
-    const rangeError = mapsTimeRangeError(request.nextUrl.searchParams.get("timeRange"));
-    if (rangeError) return Response.json({ error: rangeError }, { status: 400 });
     const address = parsed.data;
     const source = resolveMapsSource(request);
 

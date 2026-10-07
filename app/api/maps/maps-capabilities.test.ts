@@ -10,6 +10,8 @@ vi.mock("@/lib/maps/resolve-source", () => ({ resolveMapsSource: vi.fn(() => "in
 vi.mock("@/lib/maps/nest-explorer-data", () => ({ indexerExpandGraph: vi.fn(async () => ({})), indexerWalletMap: vi.fn(async () => ({})), indexerTokenMap: vi.fn(async () => ({})) }));
 const address = `0x${"ab".repeat(20)}`;
 const context = () => ({ params: Promise.resolve({ address }) });
+const expandRequest = (body: Record<string, unknown>) => new NextRequest("http://localhost/api/maps/graph", { method: "POST",
+  headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address, viewMode: "wallet", ...body }) });
 beforeEach(() => vi.clearAllMocks());
 
 describe("Maps supported capabilities", () => {
@@ -17,24 +19,27 @@ describe("Maps supported capabilities", () => {
     expect(DEFAULT_SETTINGS.timeRange).toBe("all");
     expect(TIME_RANGE_OPTIONS.map(o => o.value)).toEqual(["all"]);
   });
-  it.each([wallet, token])("rejects unsupported time windows before reading a map", async handler => {
-    const response = await handler(new NextRequest("http://localhost/api/maps/test?timeRange=30d"), context());
-    expect(response.status).toBe(400);
-    expect(indexerWalletMap).not.toHaveBeenCalled();
-    expect(indexerTokenMap).not.toHaveBeenCalled();
-  });
-  it("accepts all-time wallet maps", async () => {
-    const response = await wallet(new NextRequest("http://localhost/api/maps/test?timeRange=all"), context());
+
+  // A tab opened before a deploy keeps its old bundle, which sends timeRange=30d on
+  // every load and expand. No window was ever applied, so the value is ignored.
+  it.each([
+    ["wallet", wallet, indexerWalletMap],
+    ["token", token, indexerTokenMap],
+  ] as const)("serves a %s map to an old bundle's legacy time window", async (kind, handler, reader) => {
+    const response = await handler(new NextRequest(`http://localhost/api/maps/${kind}/${address}?timeRange=30d`), context());
     expect(response.status).toBe(200);
-    expect(indexerWalletMap).toHaveBeenCalledWith(address);
+    expect(reader).toHaveBeenCalledWith(address);
   });
-  it("rejects timed or multi-hop graph expansion and expands one hop", async () => {
-    const request = (timeRange: string, depth: number) => new NextRequest("http://localhost/api/maps/graph", { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address, viewMode: "wallet", depth, timeRange }) });
-    expect((await expand(request("7d", 1))).status).toBe(400);
-    expect((await expand(request("all", 2))).status).toBe(400);
+
+  it("expands one hop for an old bundle's legacy time window", async () => {
+    expect((await expand(expandRequest({ timeRange: "30d" }))).status).toBe(200);
+    expect(indexerExpandGraph).toHaveBeenCalledWith(address, "wallet");
+  });
+
+  it("rejects multi-hop expansion before reading a graph", async () => {
+    expect((await expand(expandRequest({ depth: 2 }))).status).toBe(400);
     expect(indexerExpandGraph).not.toHaveBeenCalled();
-    expect((await expand(request("all", 1))).status).toBe(200);
+    expect((await expand(expandRequest({ depth: 1, timeRange: "all" }))).status).toBe(200);
     expect(indexerExpandGraph).toHaveBeenCalledWith(address, "wallet");
   });
 });

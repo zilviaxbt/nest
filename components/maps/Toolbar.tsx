@@ -96,7 +96,7 @@ export function Toolbar() {
 
           <label
             title="Relationship history is available for all time"
-            className="relative flex h-8 items-center gap-1 rounded border border-border bg-card px-2 text-muted-foreground transition-colors duration-150 hover:bg-primary/[0.06] hover:text-foreground"
+            className="relative flex h-8 items-center gap-1 rounded border border-border bg-card px-2 text-muted-foreground"
           >
             <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <rect x="3" y="4" width="18" height="18" rx="2" />
@@ -111,7 +111,7 @@ export function Toolbar() {
                   settings: { timeRange: e.target.value as typeof settings.timeRange },
                 })
               }
-              className="max-w-[4.5rem] cursor-pointer appearance-none bg-transparent font-mono text-[10px] font-medium text-inherit focus:outline-none"
+              className="max-w-[4.5rem] appearance-none bg-transparent font-mono text-[10px] font-medium text-inherit focus:outline-none"
               aria-label="Time range"
             >
               {TIME_RANGE_OPTIONS.map((o) => (
