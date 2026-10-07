@@ -8,7 +8,8 @@
  * DOCTRINE (fill-explorer-gap.mjs): standalone operator script, plain Node
  * ESM, no imports from src/. Where behavior must match the app, the source
  * is cited and MIRRORED:
- *   - clamp rule: src/services/ClampPnlRollupService.ts (owner ruling
+ *   - clamp rule, in scripts/lib/trader-pnl-accumulator.mjs so it is tested
+ *     by import: src/services/ClampPnlRollupService.ts (owner ruling
  *     2026-08-23) — position floors at 0; sells realize only on
  *     covered = min(qty, position) at lifetime avg cost; qty is DERIVED as
  *     amount_usd / price_usd (the only derivation the archive supports, so
@@ -57,6 +58,8 @@ import v8 from "node:v8";
 import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
 import pg from "pg";
+
+import { apply, createSeedState } from "./lib/trader-pnl-accumulator.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 loadDotenv({ path: path.join(__dirname, "..", ".env") });
@@ -145,69 +148,14 @@ const poolToken = new Map();
   }
   log(`Loaded ${poolToken.size.toLocaleString()} pool→token mappings.`);
 }
-let unmappedPools = 0;
 
 /**
- * Clamp accumulators keyed `trader|token`. Deliberately holds NO strings per
- * entry — trader and token are recovered from the key at write time. At
- * millions of keys the duplicated address strings alone cost hundreds of MB.
+ * The walk's state: one clamp accumulator per `trader|token`, the keys dirtied
+ * since the last write (null until the bulk insert has run) and the counters.
+ * apply(state, row) is the clamp rule itself; see the lib module.
  */
-const acc = new Map();
-/** Keys touched since the last write — only tracked once the bulk insert has run. */
-let dirty = null;
-
-function apply(row) {
-  const token = poolToken.get(row.pair);
-  if (!token) {
-    // A pool the pairs table never learned about. Keying it by pool address
-    // would invent a fake token, so drop it and report the count rather than
-    // silently mixing two units in one table.
-    unmappedPools += 1;
-    return;
-  }
-  const key = `${row.trader}|${token}`;
-  let a = acc.get(key);
-  if (a === undefined) {
-    a = {
-      boughtQty: 0, boughtUsd: 0, soldQty: 0, soldUsd: 0,
-      positionQty: 0, realizedPnl: 0, tradeCount: 0, pricedTradeCount: 0,
-      lastBlock: 0, firstTs: 0, lastTs: 0,
-    };
-    acc.set(key, a);
-  }
-  if (dirty !== null) dirty.add(key);
-
-  const ts = Number(row.ts);
-  a.tradeCount += 1;
-  a.firstTs = a.firstTs === 0 ? ts : Math.min(a.firstTs, ts);
-  a.lastTs = Math.max(a.lastTs, ts);
-  // This walk IS chain order, so the watermark simply advances. Seeded rows
-  // are never stale: the archive was replayed in true order.
-  a.lastBlock = Math.max(a.lastBlock, Number(row.block));
-
-  const usd = Number(row.amount_usd);
-  const price = Number(row.price_usd);
-  const qty = usd > 0 && price > 0 ? usd / price : 0;
-  if (!(qty > 0) || !Number.isFinite(qty) || !Number.isFinite(usd)) {
-    // An unpriced sell retires the tracked position (its size is unknowable).
-    if (row.side === "sell") a.positionQty = 0;
-    return;
-  }
-  a.pricedTradeCount += 1;
-
-  if (row.side === "buy") {
-    a.boughtQty += qty;
-    a.boughtUsd += usd;
-    a.positionQty += qty;
-  } else {
-    const avg = a.boughtQty > 0 ? a.boughtUsd / a.boughtQty : 0;
-    a.soldQty += qty;
-    a.soldUsd += usd;
-    const covered = Math.min(qty, a.positionQty);
-    if (avg > 0 && covered > 0) a.realizedPnl += (usd * covered) / qty - covered * avg;
-    a.positionQty = Math.max(0, a.positionQty - qty);
-  }
-}
+const state = createSeedState(poolToken);
+const { acc } = state;
 
 /** Walk chronologically from just after (fromBlock, fromIdx) to the head. */
 async function walk(fromBlock, fromIdx, label) {
@@ -224,7 +172,7 @@ async function walk(fromBlock, fromIdx, label) {
       [lastBlock, lastIdx, BATCH],
     );
     if (res.rows.length === 0) break;
-    for (const r of res.rows) apply(r);
+    for (const r of res.rows) apply(state, r);
     rows += res.rows.length;
     const tail = res.rows[res.rows.length - 1];
     lastBlock = Number(tail.block);
@@ -313,19 +261,30 @@ log(
   `Coverage: ${pricedTrades.toLocaleString()}/${totalTrades.toLocaleString()} trades ` +
     `(${coveragePct.toFixed(1)}%) carried a usable USD price and scored.`,
 );
-if (unmappedPools > 0) {
+log(
+  `Retirements: ${state.retirements.toLocaleString()} unpriced sells zeroed a tracked ` +
+    `position (the 2026-10-07 amendment's reach in this walk).`,
+);
+if (state.unmappedPools > 0) {
   log(
-    `NOTE: ${unmappedPools.toLocaleString()} archived swaps referenced a pool ` +
+    `NOTE: ${state.unmappedPools.toLocaleString()} archived swaps referenced a pool ` +
       `absent from the pairs table and were skipped (no token to account them to).`,
   );
 }
 
 if (DRY) {
+  // Compare with the live table before a real run replaces it:
+  //   SELECT SUM(realized_pnl), COUNT(*) FILTER (WHERE position_qty > 0) FROM trader_pnl
   let totalRealized = 0;
-  for (const a of acc.values()) totalRealized += a.realizedPnl;
+  let openPositions = 0;
+  for (const a of acc.values()) {
+    totalRealized += a.realizedPnl;
+    if (a.positionQty > 0) openPositions += 1;
+  }
   log(
     `DRY RUN: would write ${acc.size.toLocaleString()} rows; ` +
-      `Σ realized = $${totalRealized.toFixed(2)}. Nothing written.`,
+      `Σ realized = $${totalRealized.toFixed(2)}; ` +
+      `open positions = ${openPositions.toLocaleString()}. Nothing written.`,
   );
   await client.end();
   process.exit(0);
@@ -340,7 +299,8 @@ await writeKeys("trader_pnl_seed", acc.keys());
 // ── 4. converge, unlocked ───────────────────────────────────────────────────
 // The archive grew during that insert. Re-walk and push only what changed, so
 // the fenced step below has almost nothing left to do.
-dirty = new Set();
+const dirty = new Set();
+state.dirty = dirty;
 for (let i = 0; i < 10; i++) {
   const step = await walk(cursor.lastBlock, cursor.lastIdx, `converge ${i + 1}`);
   if (step.rows === 0) break;
