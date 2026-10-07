@@ -354,6 +354,7 @@ export interface ILaunchRepository {
   /**
    * LaunchImageJob queue: launches whose token has no logo and whose creation
    * calldata has not been scanned (image_scan_ts IS NULL), newest first.
+   * Launches without a full creation tx hash are left out until one is known.
    */
   listImageScanQueue(limit: number): Promise<Launch[]>;
   /**
