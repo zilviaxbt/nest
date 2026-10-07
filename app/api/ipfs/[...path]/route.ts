@@ -20,6 +20,29 @@ const GATEWAYS = [
   "https://w3s.link/ipfs/",
 ] as const;
 
+/**
+ * What we re-serve: raster images, SVG, and the octet-stream some gateways
+ * label images with. HTML, XML and everything else are refused. Media-type
+ * parameters are stripped before the match.
+ */
+const SERVABLE_TYPE_RE =
+  /^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|svg\+xml|x-icon|vnd\.microsoft\.icon)|application\/octet-stream)$/;
+
+/**
+ * Sent on EVERY answer, hits and misses alike. These bytes are untrusted
+ * upstream content served from OUR origin: an image inside <img> never runs
+ * script, but the same URL opened in a tab is a document, an SVG can carry
+ * <script>, and wallet session tokens live in this origin's localStorage.
+ * The sandbox gives that document an opaque origin with scripts off,
+ * default-src 'none' stops it loading anything, and inline styles stay so
+ * SVG logos still draw. nosniff is repeated here (next.config sets it too)
+ * so this route does not depend on that file.
+ */
+const SAFETY_HEADERS = {
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+  "x-content-type-options": "nosniff",
+} as const;
+
 /** Refuse absurd payloads — logos are small; 8MB covers any real one. */
 const MAX_BYTES = 8 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 8_000;
@@ -49,6 +72,20 @@ function remember(path: string, hit: CacheHit): void {
   }
 }
 
+function imageResponse(hit: CacheHit): Response {
+  return new Response(hit.buf, {
+    headers: {
+      "content-type": hit.type,
+      "cache-control": "public, max-age=604800, immutable",
+      ...SAFETY_HEADERS,
+    },
+  });
+}
+
+function textResponse(body: string, status: number, headers: Record<string, string> = {}): Response {
+  return new Response(body, { status, headers: { ...headers, ...SAFETY_HEADERS } });
+}
+
 async function fetchFromGateways(path: string): Promise<CacheHit | null> {
   for (const base of GATEWAYS) {
     try {
@@ -65,8 +102,8 @@ async function fetchFromGateways(path: string): Promise<CacheHit | null> {
         .split(";", 1)[0].trim().toLowerCase();
       // Gateways answer HTML error/interstitial pages with 200 sometimes —
       // an image (or octet-stream some gateways use) is the only honest pass.
-      // SVG is an active document on top-level navigation from our origin.
-      if (type === "image/svg+xml" || !/^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd.microsoft.icon)|application\/octet-stream)$/.test(type)) {
+      // SVG passes as well: SAFETY_HEADERS make it inert when opened directly.
+      if (!SERVABLE_TYPE_RE.test(type)) {
         await res.body?.cancel();
         continue;
       }
@@ -85,33 +122,28 @@ export async function GET(
   ctx: { params: Promise<{ path: string[] }> },
 ) {
   const limited = await enforceRateLimit(request, "ipfs-img", 600);
-  if (limited) return limited;
+  if (limited) {
+    for (const [name, value] of Object.entries(SAFETY_HEADERS)) limited.headers.set(name, value);
+    return limited;
+  }
 
   const { path: segments } = await ctx.params;
   const path = (segments ?? []).join("/");
   if (!validIpfsPath(path)) {
-    return new Response("bad ipfs path", { status: 400 });
+    return textResponse("bad ipfs path", 400);
   }
 
   const hit = cache.get(path);
-  if (hit) {
-    return new Response(hit.buf, {
-      headers: {
-        "content-type": hit.type,
-        "cache-control": "public, max-age=604800, immutable",
-        "content-security-policy": "default-src 'none'; sandbox",
-      },
-    });
-  }
+  if (hit) return imageResponse(hit);
   const negUntil = negative.get(path);
   if (negUntil && Date.now() < negUntil) {
-    return new Response("not found", { status: 404 });
+    return textResponse("not found", 404);
   }
 
   let flight = inflight.get(path);
   if (!flight) {
     if (inflight.size >= MAX_INFLIGHT) {
-      return new Response("image proxy busy", { status: 503, headers: { "retry-after": "1" } });
+      return textResponse("image proxy busy", 503, { "retry-after": "1" });
     }
     flight = fetchFromGateways(path).finally(() => inflight.delete(path));
     inflight.set(path, flight);
@@ -124,15 +156,9 @@ export async function GET(
       const oldest = negative.keys().next().value;
       if (oldest !== undefined) negative.delete(oldest);
     }
-    return new Response("not found", { status: 404 });
+    return textResponse("not found", 404);
   }
 
   remember(path, fetched);
-  return new Response(fetched.buf, {
-    headers: {
-      "content-type": fetched.type,
-      "cache-control": "public, max-age=604800, immutable",
-      "content-security-policy": "default-src 'none'; sandbox",
-    },
-  });
+  return imageResponse(fetched);
 }
