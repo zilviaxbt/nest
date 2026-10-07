@@ -297,11 +297,18 @@ export function LiquidityModal({
       if (prev && matches.some((m) => m.poolHash === prev.poolHash)) return prev;
       return matches[0];
     });
+  }, [tokenA, tokenB, pools]);
+
+  // A new pair starts with no amounts. Keyed on the pair alone, not the pool
+  // list: My Nest's widget re-fetches its pools every minute, and clearing on that
+  // refresh wiped typed amounts and the chosen NFT while the modal stayed open (on
+  // staging the first NFT was then silently re-chosen). The chosen NFT needs no
+  // reset here: the effect below re-checks it whenever the pool's positions change.
+  useEffect(() => {
     setAmount0("");
     setAmount1("");
     setQuoted(null);
-    setSelectedPos(null);
-  }, [tokenA, tokenB, pools]);
+  }, [tokenA, tokenB]);
 
   const depositA = useMemo(() => {
     if (!selectedPool || !tokenA || !tokenB) return tokenA;
@@ -706,7 +713,15 @@ export function LiquidityModal({
                       key={p.poolHash}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => { setSelectedPool(p); setSelectedPos(null); setFee(null); }}
+                      onClick={() => {
+                        // Only a switch resets: the fee is re-read when the pool
+                        // changes, so clearing it for the active pill would leave
+                        // it unknown and the Remove tab empty.
+                        if (active) return;
+                        setSelectedPool(p);
+                        setSelectedPos(null);
+                        setFee(null);
+                      }}
                       className={`inline-flex h-6 items-center rounded border px-2 font-mono text-[11px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                         active
                           ? "border-primary/40 bg-primary/[0.10] text-foreground heat-edge-primary"
