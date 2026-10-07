@@ -433,8 +433,10 @@ async function ensureApproval(
  * (token0, token1, fee), so this number selects where a deposit lands. It used to
  * fall back to 3000 on any read failure, which meant a failed RPC call could point
  * a deposit at the 0.30% pool instead of the one the user chose. Nothing indexed
- * can stand in for it either: the backend does not store a fee tier, so
- * DefiPoolDto.fee is a hardcoded 3000 for every pool.
+ * can stand in for it either: DefiPoolDto.fee is the tier the indexer recorded,
+ * null until it has one, and the pool a mint lands in must not rest on indexed
+ * data. The "Manage" entry points use the indexed tier only to choose which pool
+ * to open (poolForPosition); a mint reads it here before every send.
  *
  * Callers that only want to LABEL a pool may catch this and fall back; callers
  * that are about to move funds must not.
@@ -1161,13 +1163,6 @@ export function liquiditySpender(version: "v2" | "v3"): {
     : { address: V2_ROUTER, name: "Uniswap v2 router" };
 }
 
-/**
- * The floor the router will enforce for `amount`, in the units the user typed.
- *
- * Display only — a deposit's real minimum is derived from on-chain decimals and a
- * withdrawal's from quoted reserves. It shares minBpsFor with them so the number
- * shown and the number enforced cannot drift apart in the direction that matters.
- */
 /** Refuse extra precision rather than letting parseUnits round a deposit upward. */
 export function parseLiquidityAmount(amount: string, decimals: number): bigint {
   const trimmed = amount.trim();
@@ -1182,11 +1177,39 @@ export function minRawAmount(amount: bigint, minBps: bigint): bigint {
   return (amount * minBps + 9_999n) / 10_000n;
 }
 
+/** Significant figures a displayed minimum keeps; whole-number digits are never cut. */
+const MIN_DISPLAY_SIGNIFICANT = 6;
+
+/**
+ * The floor the router will enforce for `amount`, in the units the user typed.
+ *
+ * Display only — a deposit's real minimum is derived from on-chain decimals and a
+ * withdrawal's from quoted reserves. It shares minBpsFor with them so the number
+ * shown and the number enforced cannot drift apart in the direction that matters.
+ *
+ * The exact floor of an 18-decimal token can run to 18 fraction digits, so the
+ * shown value is cut to about six significant figures. It is cut, never rounded,
+ * so the floor shown is never above the floor enforced.
+ */
 export function minAmountDisplay(amount: string, slippageBps: number, decimals = 18): string {
   try {
     const raw = parseLiquidityAmount(amount, decimals);
-    return raw > 0n ? formatUnits(minRawAmount(raw, minBpsFor(slippageBps)), decimals) : "";
+    if (raw <= 0n) return "";
+    const exact = formatUnits(minRawAmount(raw, minBpsFor(slippageBps)), decimals);
+    return cutSignificant(exact, MIN_DISPLAY_SIGNIFICANT);
   } catch { return ""; }
+}
+
+/** Cuts a plain non-negative decimal to `digits` significant figures, rounding down. */
+function cutSignificant(value: string, digits: number): string {
+  const [whole, fraction = ""] = value.split(".");
+  if (whole !== "0") {
+    const kept = fraction.slice(0, Math.max(0, digits - whole.length)).replace(/0+$/, "");
+    return kept ? `${whole}.${kept}` : whole;
+  }
+  const leadingZeros = fraction.length - fraction.replace(/^0+/, "").length;
+  const kept = fraction.slice(0, leadingZeros + digits).replace(/0+$/, "");
+  return kept ? `0.${kept}` : "0";
 }
 
 /** NFPM's factory resolves the fee-tier pool; token pair alone is insufficient. */

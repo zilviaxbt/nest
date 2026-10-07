@@ -796,6 +796,23 @@ describe("minAmountDisplay", () => {
       expect(minAmountDisplay(v, DEFAULT_SLIPPAGE_BPS)).toBe("");
     }
   });
+
+  it("cuts an 18-decimal floor to six significant figures", () => {
+    // Enforced: ceil(1.234567890123456789e18 * 0.99) = 1.222222211222222222e18 wei.
+    expect(minAmountDisplay("1.234567890123456789", DEFAULT_SLIPPAGE_BPS, 18)).toBe("1.22222");
+    expect(minAmountDisplay("0.0000123456789", DEFAULT_SLIPPAGE_BPS, 18)).toBe("0.0000122222");
+  });
+
+  it("rounds the shown floor down, never above the floor enforced", () => {
+    // 1.9999999 at 0% tolerance enforces exactly 1.9999999; rounding to six
+    // figures would print 2, a floor the router does not promise.
+    expect(minAmountDisplay("1.9999999", 0, 18)).toBe("1.99999");
+  });
+
+  it("keeps every whole-number digit of a large floor", () => {
+    expect(minAmountDisplay("123456.789", DEFAULT_SLIPPAGE_BPS, 18)).toBe("122222");
+    expect(minAmountDisplay("10000000", DEFAULT_SLIPPAGE_BPS, 18)).toBe("9900000");
+  });
 });
 
 describe("depositDisclosure", () => {
