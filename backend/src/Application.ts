@@ -377,6 +377,7 @@ export class Application {
       tokenMetadata,
       contracts,
       this.logger,
+      config.dex.factories,
     );
     // Instant-pool launchpads (Pons, Party, Openfair) never emit TokenLaunched —
     // their launch IS the creation of a token/WETH pool from a registry factory.

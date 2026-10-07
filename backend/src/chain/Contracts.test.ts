@@ -158,3 +158,34 @@ describe("Contracts.getTokenMetadata failure classification", () => {
     await expect(dark.getTotalSupply(TOKEN)).rejects.toThrow(/socket hang up/);
   });
 });
+
+
+describe("Contracts factory reverse registration", () => {
+  const pool = "0x1111111111111111111111111111111111111111";
+  const factory = "0x2222222222222222222222222222222222222222";
+  const state = { version: "v2" as const, factory, token0: TOKEN,
+    token1: "0x3333333333333333333333333333333333333333", reserve0: 1n, reserve1: 2n,
+    sqrtPriceX96: null, feeTier: 3000 };
+  it("calls getPair and accepts only the registered address", async () => {
+    const contracts = new Contracts({ call: async (to: string, data: string) => {
+      expect(to).toBe(factory);
+      expect(data.slice(0, 10)).toBe("0xe6a43905");
+      return abi.encode(["address"], [pool]);
+    } } as never);
+    expect(await contracts.isRegisteredPool(pool, state)).toBe(true);
+    expect(await contracts.isRegisteredPool(TOKEN, state)).toBe(false);
+  });
+  it("includes the v3 fee tier in getPool and refuses unknown tiers", async () => {
+    let calls = 0;
+    const contracts = new Contracts({ call: async (to: string, data: string) => {
+      calls++;
+      expect(to).toBe(factory);
+      expect(data.slice(0, 10)).toBe("0x1698ee82");
+      expect(BigInt("0x" + data.slice(-64))).toBe(500n);
+      return abi.encode(["address"], [pool]);
+    } } as never);
+    expect(await contracts.isRegisteredPool(pool, { ...state, version: "v3", feeTier: 500 })).toBe(true);
+    expect(await contracts.isRegisteredPool(pool, { ...state, version: "v3", feeTier: null })).toBe(false);
+    expect(calls).toBe(1);
+  });
+});

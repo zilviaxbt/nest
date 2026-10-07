@@ -54,14 +54,11 @@ export class PairRepository {
       INSERT INTO pairs (address, token0, token1, factory, created_block, reserve0, reserve1, version, sqrt_price_x96, fee_tier, pool_id, last_block, last_ts)
       VALUES (@address, @token0, @token1, @factory, @createdBlock, @reserve0, @reserve1, @version, @sqrtPriceX96, @feeTier, @poolId, @lastBlock, @lastTs)
       ON CONFLICT(address) DO UPDATE SET
-        token0 = excluded.token0,
-        token1 = excluded.token1,
-        factory = excluded.factory,
-        version = excluded.version,
-        -- Keep a tier we already know if a later write cannot supply one.
-        fee_tier = COALESCE(excluded.fee_tier, pairs.fee_tier),
-        -- Same for the v4 PoolId — it never changes once known.
-        pool_id = COALESCE(excluded.pool_id, pairs.pool_id)
+        fee_tier = COALESCE(pairs.fee_tier, excluded.fee_tier),
+        pool_id = COALESCE(pairs.pool_id, excluded.pool_id)
+      WHERE pairs.token0 = excluded.token0 AND pairs.token1 = excluded.token1
+        AND pairs.factory = excluded.factory AND pairs.version = excluded.version
+        AND (pairs.pool_id IS NULL OR pairs.pool_id IS excluded.pool_id)
     `);
     this.getStmt = db.prepare(`SELECT * FROM pairs WHERE address = ?`);
     this.updateReservesStmt = db.prepare(`

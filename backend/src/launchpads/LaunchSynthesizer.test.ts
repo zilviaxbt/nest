@@ -211,8 +211,10 @@ describe("PairService discovery seam -> LaunchSynthesizer (integration)", () => 
           sqrtPriceX96: null,
           feeTier: 3000,
         }),
+        isRegisteredPool: async () => true,
       } as never,
       logger,
+      [factory],
     );
     pairService.setOnNewPair((p, ctx) => synth.onPairDiscovered(p, ctx));
     return { repos, pairService, synth };

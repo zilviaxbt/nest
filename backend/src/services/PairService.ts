@@ -71,6 +71,7 @@ interface FailedPool {
  */
 export class PairService {
   private readonly logger: ILogger;
+  private readonly factories: ReadonlySet<string>;
   private readonly pending = new Map<string, Promise<Pair | undefined>>();
   /**
    * Pools that failed to resolve. Deterministic reverts (not a real AMM
@@ -102,8 +103,10 @@ export class PairService {
     private readonly tokenMetadata: TokenMetadataService,
     private readonly contracts: Contracts,
     logger: ILogger,
+    factories: readonly string[] = [],
   ) {
     this.logger = logger.child("pair-service");
+    this.factories = new Set(factories.map((address) => address.toLowerCase()));
   }
 
   /** Subscribe to first-persist pair discoveries (single listener). */
@@ -284,7 +287,9 @@ export class PairService {
     const poolId = args.poolId.toLowerCase();
     const key = poolId.slice(0, 42); // "0x" + first 20 bytes
     const existing = this.cache.get(key)?.pair ?? (await this.pairs.get(key));
-    if (existing && existing.poolId && existing.poolId !== poolId) {
+    if (existing && (existing.version !== "v4" || existing.poolId !== poolId ||
+      existing.token0 !== args.token0 || existing.token1 !== args.token1 ||
+      existing.factory !== args.hooks.toLowerCase())) {
       // 160-bit prefix collision odds are astronomical; refusing beats
       // silently splicing two pools' histories together.
       this.logger.error("v4 synthetic-address collision — refusing overwrite", {
@@ -292,6 +297,10 @@ export class PairService {
         existingPoolId: existing.poolId,
         newPoolId: poolId,
       });
+      return existing;
+    }
+    if (existing) {
+      this.remember(existing);
       return existing;
     }
     const isNew = !existing;
@@ -305,13 +314,13 @@ export class PairService {
       token1: args.token1,
       factory: args.hooks.toLowerCase(),
       createdBlock: args.block,
-      reserve0: existing?.reserve0 ?? "0",
-      reserve1: existing?.reserve1 ?? "0",
+      reserve0: "0",
+      reserve1: "0",
       version: "v4",
       sqrtPriceX96: args.sqrtPriceX96,
       feeTier: args.feeTier,
       poolId,
-      lastBlock: existing?.lastBlock ?? 0,
+      lastBlock: 0,
       lastTs: args.ts,
     };
     await this.pairs.upsert(pair);
@@ -321,7 +330,7 @@ export class PairService {
     return pair;
   }
 
-  /** Insert a pair discovered from a PairCreated event (composition already known). */
+  /** Creation topics are public: bind the emitter and verify the pool independently. */
   public async createFromEvent(
     address: string,
     token0: string,
@@ -330,35 +339,15 @@ export class PairService {
     block: number,
     ts: number,
     ctx?: PairDiscoveryContext,
-  ): Promise<Pair> {
+  ): Promise<Pair | undefined> {
     const key = address.toLowerCase();
-    // Replays re-dispatch PairCreated for pairs we already hold; only the first
-    // persist counts as a discovery (downstream synthesis is idempotent anyway).
-    const isNew = !this.cache.has(key) && !(await this.pairs.get(key));
-    await Promise.all([
-      this.tokenMetadata.ensure(token0, block),
-      this.tokenMetadata.ensure(token1, block),
-    ]);
-    const pair: Pair = {
-      address: key,
-      token0: token0.toLowerCase(),
-      token1: token1.toLowerCase(),
-      factory: factory.toLowerCase(),
-      createdBlock: block,
-      reserve0: "0",
-      reserve1: "0",
-      version: "v2",
-      sqrtPriceX96: null,
-      // PairCreated is a V2 factory event, and every classic V2 pair charges 0.30%.
-      // A V3 pool arrives through fetchAndStore instead, which reads its real tier.
-      feeTier: 3000,
-      lastBlock: 0,
-      lastTs: ts,
-    };
-    await this.pairs.upsert(pair);
-    this.remember(pair);
-    if (isNew) this.notifyNewPair(pair, ctx ?? { txHash: "", block, ts });
-    this.logger.debug("Pair created", { address: key });
+    if (!this.factories.has(factory.toLowerCase())) return undefined;
+    const pair = await this.ensure(key, block, ts, ctx);
+    if (!pair || pair.version !== "v2" || pair.token0 !== token0.toLowerCase() ||
+      pair.token1 !== token1.toLowerCase() || pair.factory !== factory.toLowerCase()) {
+      this.logger.warn("PairCreated does not match verified pool identity", { address: key, factory });
+      return undefined;
+    }
     return pair;
   }
 
@@ -370,6 +359,14 @@ export class PairService {
   ): Promise<Pair | undefined> {
     try {
       const state = await this.contracts.getPoolState(address);
+      // A counterfeit pool can implement token0()/factory()/getReserves(). Its
+      // factory must be trusted AND register this exact token pair / fee tier.
+      if (!this.factories.has(state.factory.toLowerCase()) ||
+        !(await this.contracts.isRegisteredPool(address, state))) {
+        this.failed.set(address, { attempts: 0, retryAtMs: Infinity, permanent: true });
+        this.logger.warn("Unregistered pool rejected", { address, factory: state.factory });
+        return undefined;
+      }
       await Promise.all([
         this.tokenMetadata.ensure(state.token0, block),
         this.tokenMetadata.ensure(state.token1, block),

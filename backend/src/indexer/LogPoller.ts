@@ -451,8 +451,8 @@ export class LogPoller implements ILifecycle {
     const minBlock = events[0].block;
     const batchTs = events[events.length - 1].ts;
 
-    // Pool-creating events first — PairCreated provides token addresses
-    // without pool-state RPC, and a v4 Initialize MUST land before any
+    // Pool-creating events first — PairCreated is independently verified,
+    // and a v4 Initialize MUST land before any
     // same-window v4 Swap (v4 swaps resolve their pool cache/DB-only; there
     // is no lazy chain fallback for a PoolId).
     for (const event of events) {
