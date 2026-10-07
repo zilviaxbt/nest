@@ -73,6 +73,10 @@ function isV4Pair(p: NestPair): boolean {
   return p.version === "v4";
 }
 
+/** The DeFi LP list: its length, and the pool versions an LP action can target. */
+const DEFI_POOL_LIMIT = 50;
+const DEFI_POOL_VERSIONS = "v2,v3";
+
 /**
  * Uniswap fee units → estimated annualized fee APR from 24h volume.
  *
@@ -774,44 +778,22 @@ export class NestIndexer implements IndexerPort {
   }
 
   async fetchDefiPools(): Promise<DefiPoolDto[]> {
-    // Prefer raw Nest pairs so we keep addresses/decimals/version for LP actions.
-    const data = await this.getJson<NestPair[]>(`/pairs?sort=liquidity&limit=50`);
-    if (!data?.length) {
-      const pools = await this.fetchPools({ limit: 50, order: "liquidity" });
-      // Same v4 exclusion as the preferred path below — the string-shaped
-      // fallback would otherwise bucket v4 as "v2" and offer LP actions
-      // against a synthetic address.
-      return pools.filter((p) => String(p.pool_version).toLowerCase() !== "v4").map((p) => {
-        const tvl = Number(p.tvl_usd) || 0;
-        const volume24h = Number(p.volume_24h_usd) || 0;
-        const fee = p.fee ?? null;
-        const version =
-          (p as { _version?: "v2" | "v3" })._version ??
-          (String(p.pool_version).toUpperCase() === "V3" ? "v3" : "v2");
-        return {
-          poolName: `${p.token0}/${p.token1}`,
-          poolHash: p.pool_hash ?? p.pool_name,
-          token0: p.token0,
-          token1: p.token1,
-          token0Address: p.token0_asset_id ?? "",
-          token1Address: p.token1_asset_id ?? "",
-          token0Decimals: Number((p as { _base_decimals?: number })._base_decimals) || 18,
-          token1Decimals: Number((p as { _quote_decimals?: number })._quote_decimals) || 18,
-          token0Image: p.token0_image ?? null,
-          token1Image: p.token1_image ?? null,
-          fee,
-          version,
-          factory: String((p as { factory?: string }).factory ?? ""),
-          tvl,
-          volume24h,
-          volume30d: 0,
-          apr: Number(p.apr_24h) || estimateFeeApr(volume24h, tvl, fee),
-          reserve0: Number(p.token0_amount) || 0,
-          reserve1: Number(p.token1_amount) || 0,
-        };
-      });
-    }
+    // Raw Nest pairs keep the addresses, decimals and version LP actions need.
+    // `versions` makes the backend drop v4 BEFORE its limit. On production the
+    // 200 deepest pools are all v4, so the plain liquidity top 50 left nothing
+    // once v4 was dropped here. A backend older than the parameter ignores it
+    // and sends that plain top 50, which the guard below empties: the list that
+    // backend always produced, never a v4 row.
+    const path = `/pairs?sort=liquidity&limit=${DEFI_POOL_LIMIT}&versions=${DEFI_POOL_VERSIONS}`;
+    let data = await this.getJson<NestPair[]>(path);
+    // A failed or empty read is retried once, uncached, on the same raw path. A
+    // cold backend build can outlast the 15 s timeout, and the retry joins it.
+    // The old fallback went through fetchPools, whose mapping labels v4 as "V2",
+    // so its v4 filter never matched and v4 pools came back as v2.
+    if (!data?.length) data = await this.getJson<NestPair[]>(path, { noStore: true });
+    if (!data?.length) return [];
 
+    // Kept as a guard whatever the backend did with `versions`.
     return data.filter((p) => !isV4Pair(p)).map((p) => {
       const version = pairVersion(p);
       const fee = p.feeTier ?? null;
