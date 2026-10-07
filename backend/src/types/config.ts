@@ -431,6 +431,24 @@ export interface ExplorerConfig {
    * true lets an operator who restored full transfer history force it.
    */
   readonly allowBalanceReseed: boolean;
+  /** Explorer Plan A partition manager (design §5.1); Postgres explorer role only. */
+  readonly partitionManager: ExplorerPartitionManagerSettings;
+}
+
+/** EXPLORER_PARTITION_* settings (design §5.1). */
+export interface ExplorerPartitionManagerSettings {
+  /** EXPLORER_PARTITION_MANAGER_ENABLED (default true): false = observe and report only, no DDL. */
+  readonly enabled: boolean;
+  /** EXPLORER_PARTITION_AHEAD (default 3, 1-12): leaves kept above the head's. */
+  readonly ahead: number;
+  /** EXPLORER_PARTITION_TICK_MS (default 300000, min 30000). */
+  readonly tickMs: number;
+  /** EXPLORER_PARTITION_RETIRE_WINDOW_UTC (default 12-20): retirement band, UTC hours [start, end). */
+  readonly retireWindowUtc: { readonly startHour: number; readonly endHour: number };
+  /** EXPLORER_PARTITION_CONSUMER_HOLD_HOURS (default 72): longest a lagging consumer holds a leaf. */
+  readonly consumerHoldHours: number;
+  /** EXPLORER_PARTITION_TEST_BLOCKS: a test-only leaf width, honoured only on a *_rehearsal database. */
+  readonly testBlocks: number | undefined;
 }
 
 /**

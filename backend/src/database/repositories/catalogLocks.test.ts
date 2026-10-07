@@ -21,8 +21,17 @@ import { describe, expect, it } from "vitest";
  *   1. every pg_get_expr( call in backend/src, backend/scripts and backend/db
  *      passes the literal 0 as its second argument;
  *   2. no pg_*_size( call appears in backend/src outside PgPartitionAdmin,
- *      the partition manager's own session (Plan A PR-3).
- * Neither had a single occurrence when the rule landed.
+ *      the partition manager's own session (Plan A PR-3);
+ *   3. inside PgPartitionAdmin, a size call appears only in a statement that
+ *      skips detach-pending leaves (NOT i.inhdetachpending), the status
+ *      record's sizes (amendment A2);
+ *   4. every SQL string in backend/src that reads pg_inherits, outside
+ *      PgPartitionAdmin, also reads inhdetachpending: serving and writing
+ *      paths list children without the pending ones (amendment A2; the
+ *      manager may list them, with relid-0 bounds);
+ *   5. ExplorerPartitionManager holds no SQL at all: its DDL and catalog reads
+ *      live in PgPartitionAdmin (design §5.1).
+ * Rules 1 and 2 had no occurrence when they landed; 3 to 5 came with PR-3.
  */
 
 const BACKEND = join(__dirname, "..", "..", "..");
@@ -144,5 +153,60 @@ describe("no serving path opens a partition to read about it (Plan A A2)", () =>
       sizeCallViolations(readFileSync(f, "utf8")).map((v) => `${relative(BACKEND, f)}:${v}`),
     );
     expect(found).toEqual([]);
+  });
+});
+
+/** Source text without comments: block comments, then line comments (a URL's // inside a string may be cut; harmless here). */
+function stripComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+}
+
+/** Every string literal of a TypeScript source: single- and double-quoted on one line, template literals across lines. */
+function literals(text: string): string[] {
+  const out: string[] = [];
+  const re = /`(?:[^`\\]|\\.)*`|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/g;
+  for (let m = re.exec(text); m; m = re.exec(text)) out.push(m[0]);
+  return out;
+}
+
+const SRC_FILES = () =>
+  walk(join(BACKEND, "src")).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
+
+describe("the PR-3 rules (Explorer Plan A partition manager, amendment A2)", () => {
+  it("the literal scanner sees SQL in every quoting style, comments excluded", () => {
+    const sample = stripComments("const a = `SELECT 1\n FROM pg_inherits`; // 'pg_inherits' in a comment\nconst b = \"x\";");
+    expect(literals(sample)).toEqual(["`SELECT 1\n FROM pg_inherits`", '"x"']);
+  });
+
+  it("inside PgPartitionAdmin, a size call appears only in a statement that skips detach-pending leaves", () => {
+    const files = SRC_FILES().filter((f) => basename(f).startsWith("PgPartitionAdmin"));
+    expect(files.map((f) => basename(f))).toEqual(["PgPartitionAdmin.ts"]);
+    const text = stripComments(readFileSync(files[0], "utf8"));
+    const sized = literals(text).filter((l) => /\bpg_[a-z0-9_]*_size\s*\(/i.test(l));
+    expect(sized.length).toBe(1);
+    expect(sizeCallViolations(text).length).toBe(1); // no size call outside a literal either
+    for (const l of sized) expect(l).toMatch(/NOT i\.inhdetachpending/);
+  });
+
+  it("every SQL string reading pg_inherits outside PgPartitionAdmin also reads inhdetachpending", () => {
+    const found: string[] = [];
+    let reads = 0;
+    for (const f of SRC_FILES().filter((x) => !basename(x).startsWith("PgPartitionAdmin"))) {
+      for (const l of literals(stripComments(readFileSync(f, "utf8")))) {
+        if (!/\bpg_inherits\b/i.test(l)) continue;
+        reads += 1;
+        if (!/\binhdetachpending\b/i.test(l)) found.push(`${relative(BACKEND, f)}: ${l.slice(0, 120).replace(/\s+/g, " ")}`);
+      }
+    }
+    expect(reads).toBeGreaterThanOrEqual(3); // pgCatalog's listing, countMissingReceipts, the SQL console sidebar
+    expect(found).toEqual([]);
+  });
+
+  it("ExplorerPartitionManager holds no SQL", () => {
+    const f = SRC_FILES().find((x) => basename(x) === "ExplorerPartitionManager.ts")!;
+    const sql = literals(stripComments(readFileSync(f, "utf8"))).filter((l) =>
+      /\b(SELECT\s[\s\S]*\sFROM|ALTER\s+TABLE|CREATE\s+(TABLE|INDEX)|DROP\s+(TABLE|CONSTRAINT)|INSERT\s+INTO|DELETE\s+FROM|LOCK\s+TABLE)\b/i.test(l),
+    );
+    expect(sql).toEqual([]);
   });
 });

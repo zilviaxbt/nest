@@ -330,6 +330,45 @@ export class PgDatabase {
     }
   }
 
+  /**
+   * Run `fn` on one pooled connection set up as a maintenance session, then
+   * discard that connection (as the schema apply does): nothing it SETs can
+   * leak into a serving connection, and a session-level advisory lock taken
+   * inside dies with it. Statements run in autocommit unless `fn` sends
+   * BEGIN itself.
+   *
+   * - application_name `applicationName`, so pg_stat_activity names the owner;
+   * - idle_in_transaction_session_timeout 60 s: a transaction `fn` abandons
+   *   cannot keep its locks;
+   * - client_connection_check_interval 10 s: should this process die
+   *   mid-statement, the server ends the backend instead of letting a
+   *   statement such as DETACH ... CONCURRENTLY wait on for its full timeout.
+   *   Linux, macOS and the BSDs support it; a server on another platform
+   *   rejects any value but 0 (22023, seen on Windows), and the session then
+   *   runs without it.
+   *
+   * The explorer partition manager (Plan A PR-3) is the one user.
+   */
+  public async withDedicatedSession<T>(applicationName: string, fn: (session: PgExecutor) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query(
+        "SELECT set_config('application_name', $1, false), " +
+          "set_config('idle_in_transaction_session_timeout', '60s', false)",
+        [applicationName],
+      );
+      try {
+        await client.query("SELECT set_config('client_connection_check_interval', '10s', false)");
+      } catch (err) {
+        if ((err as { code?: unknown }).code !== "22023") throw err;
+      }
+      return await fn(wrapExecutor(client));
+    } finally {
+      await client.query("SELECT pg_advisory_unlock_all()").catch(() => {});
+      client.release(true);
+    }
+  }
+
   public async close(): Promise<void> {
     await this.pool.end();
     this.logger.info("Postgres closed");

@@ -40,6 +40,27 @@ const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 1000;
 const QUERY_TIMEOUT_MS = 5000;
 
+/**
+ * The Postgres sidebar: plain tables and partitioned parents, never their
+ * partitions (Explorer Plan A would otherwise list every leaf of the four
+ * explorer history tables). A plain table shows its reltuples; a
+ * partitioned parent the sum over its attached, not detach-pending
+ * partitions' reltuples. Catalog rows only: no partition is opened, so the
+ * sidebar can never queue behind a DETACH (amendment A2). A table detached
+ * and awaiting its drop is no longer a partition and shows as a table.
+ */
+export const PG_LIST_TABLES_SQL = `SELECT c.relname AS table_name,
+       CASE WHEN c.relkind = 'p' THEN
+              (SELECT COALESCE(SUM(GREATEST(ch.reltuples, 0)), 0)::bigint
+                 FROM pg_inherits i JOIN pg_class ch ON ch.oid = i.inhrelid
+                WHERE i.inhparent = c.oid AND NOT i.inhdetachpending)
+            WHEN c.reltuples < 0 THEN NULL
+            ELSE round(c.reltuples)::bigint END AS row_count
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+ ORDER BY c.relname`;
+
 const FORBIDDEN =
   /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|REPLACE|VACUUM|REINDEX|GRANT|REVOKE|COPY|TRUNCATE|CALL|EXECUTE|DO)\b/i;
 const SELECT_INTO = /\bINTO\b\s+(?:TEMP|TEMPORARY|TABLE|["`\w])/i;
@@ -125,16 +146,7 @@ export class SqlConsole {
     if (source === "sqlite") return this.listSqliteTables();
     const pg = this.pgFor(source);
     // Single catalog query — avoid N+1 round-trips that stall the sidebar.
-    const rows = await pg.query<{ table_name: string; row_count: string | number | null }>(
-      `SELECT t.table_name,
-              CASE WHEN c.reltuples IS NULL OR c.reltuples < 0 THEN NULL
-                   ELSE round(c.reltuples)::bigint END AS row_count
-       FROM information_schema.tables t
-       LEFT JOIN pg_namespace n ON n.nspname = t.table_schema
-       LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name AND c.relkind = 'r'
-       WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE'
-       ORDER BY t.table_name`,
-    );
+    const rows = await pg.query<{ table_name: string; row_count: string | number | null }>(PG_LIST_TABLES_SQL);
     return rows.map((r) => {
       const n = r.row_count == null ? null : Number(r.row_count);
       return {

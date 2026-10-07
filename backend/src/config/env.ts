@@ -355,6 +355,23 @@ export function loadConfig(): LoadConfigResult {
     "RPC_FALLBACK_MAX_RPS",
     "RPC_FALLBACK_MAX_CONCURRENCY",
   );
+  // Explorer Plan A partition manager (design §5.1). The retirement band is
+  // "HH-HH" in UTC hours; anything else keeps the default and warns.
+  const retireWindowRaw = optionalString("EXPLORER_PARTITION_RETIRE_WINDOW_UTC");
+  let partitionRetireWindow = { startHour: 12, endHour: 20 };
+  if (retireWindowRaw !== undefined) {
+    const m = /^(\d{1,2})-(\d{1,2})$/.exec(retireWindowRaw.trim());
+    const startHour = m ? Number(m[1]) : NaN;
+    const endHour = m ? Number(m[2]) : NaN;
+    if (m && startHour >= 0 && startHour < endHour && endHour <= 24) {
+      partitionRetireWindow = { startHour, endHour };
+    } else {
+      warnings.push(
+        `EXPLORER_PARTITION_RETIRE_WINDOW_UTC must be "HH-HH" (start before end, UTC hours 0-24), got ${quoteRejected(retireWindowRaw)}; using 12-20.`,
+      );
+    }
+  }
+  const partitionTestBlocks = parseInteger("EXPLORER_PARTITION_TEST_BLOCKS", 0);
 
   // External alert channels: display/URL values are validated here so a bad
   // one is dropped (and warned below by NAME) rather than sent to a platform
@@ -582,6 +599,17 @@ export function loadConfig(): LoadConfigResult {
       // OFF by default: the operator override for the guarded token_balances
       // reseed (ExplorerConfig.allowBalanceReseed).
       allowBalanceReseed: parseBoolean("EXPLORER_ALLOW_BALANCE_RESEED", false),
+      partitionManager: {
+        // ON by default: an emergency-only kill switch, because it also stops
+        // create-ahead (the manager then observes and reports, no DDL).
+        enabled: parseBoolean("EXPLORER_PARTITION_MANAGER_ENABLED", true),
+        ahead: Math.min(12, Math.max(1, parseInteger("EXPLORER_PARTITION_AHEAD", 3))),
+        tickMs: Math.max(30_000, parseInteger("EXPLORER_PARTITION_TICK_MS", 300_000)),
+        retireWindowUtc: partitionRetireWindow,
+        consumerHoldHours: Math.max(0, parseInteger("EXPLORER_PARTITION_CONSUMER_HOLD_HOURS", 72)),
+        // Test-only leaf width; the manager honours it on a *_rehearsal database only.
+        testBlocks: partitionTestBlocks > 0 ? partitionTestBlocks : undefined,
+      },
     },
     alerts: {
       // ON BY DEFAULT: the subsystem has a consumer again. The Alerts Center

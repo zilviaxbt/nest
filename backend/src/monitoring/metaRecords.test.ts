@@ -5,7 +5,9 @@ import {
   META_RECORD_MIN_INTERVAL_MS,
   nextListingsRecord,
   parseExplorerHealerRecord,
+  parseExplorerPartitionsRecord,
   parseListingsRefreshRecord,
+  parsePartitionMiss,
 } from "./metaRecords";
 
 const T = 1_790_809_917_000;
@@ -108,5 +110,81 @@ describe("nextListingsRecord", () => {
       rows: null,
       consecutiveSkips: 1,
     });
+  });
+});
+
+describe("ChangeGatedRecord.write (the partition manager's durable intent)", () => {
+  it("writes at once whatever the floor or the content, throws on failure, and counts as the last write", async () => {
+    const s = store();
+    const r = new ChangeGatedRecord<{ a: number }>(s.meta, "k", { stampField: "updatedAt" });
+    await r.offer({ a: 1 }, T);
+    await r.write({ a: 1 }, T + 1);
+    expect(s.writes.map(([, v]) => JSON.parse(v) as unknown)).toEqual([{ a: 1, updatedAt: T }, { a: 1, updatedAt: T + 1 }]);
+    expect(await r.offer({ a: 1 }, T + 10 * META_RECORD_MIN_INTERVAL_MS)).toBe(false);
+    const failing = new ChangeGatedRecord<{ a: number }>({ set: async () => Promise.reject(new Error("down")) }, "k");
+    await expect(failing.write({ a: 2 }, T)).rejects.toThrow("down");
+  });
+});
+
+describe("parseExplorerPartitionsRecord / parsePartitionMiss (Explorer Plan A PR-3)", () => {
+  const table = {
+    mode: "partitioned",
+    leaves: 3,
+    lowestLo: null,
+    highestHi: 86_000_000,
+    runwayBlocks: 3_700_000,
+    runwayHours: 102.8,
+    retentionFloor: 0,
+    storageFloor: 0,
+    storageFloorAt: null,
+    detachPending: { leaf: "logs_legacy", since: T },
+    legacy: { attached: true, c: 84_000_000, bytes: 9, xidAge: 5 },
+    bytes: 99,
+    violations: ["x"],
+    blockedBy: ["window"],
+    next: { leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null, floorSince: T - 60_000 },
+    detached: [{ leaf: "logs_legacy", lo: null, hi: 84_000_000, at: T, state: "detaching" }, { leaf: 5 }],
+    staleCheck: { c: 1, validated: true, distance: 2, level: "bogus" },
+    copyback: ["logs_p0090", 7],
+  };
+  const raw = (over: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      enabled: true, width: 1_000_000, ahead: 3, head: 82_300_000, retentionDays: 7, pruneEnabled: true, floorsAt: null,
+      floorsHeld: false, floorsRefused: [], rosterViolations: [], tables: { logs: table, junk: { mode: "nope" } },
+      lastPassAt: T, lastError: null, recentEvents: [{ at: T, table: "logs", action: "create", leaf: "logs_p0084", lo: 84e6, hi: 85e6, detail: null }, { at: "x" }],
+      updatedAt: T, ...over,
+    });
+
+  it("reads a record back, dropping malformed parts instead of the whole record", () => {
+    const r = parseExplorerPartitionsRecord(raw());
+    expect(r?.tables.junk).toBeUndefined();
+    expect(r?.tables.logs).toMatchObject({
+      mode: "partitioned",
+      detachPending: { leaf: "logs_legacy", since: T },
+      detached: [{ leaf: "logs_legacy", lo: null, hi: 84_000_000, at: T, state: "detaching" }],
+      staleCheck: { c: 1, validated: true, distance: 2, level: "none" },
+      copyback: ["logs_p0090"],
+      next: { leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null, floorSince: T - 60_000 },
+    });
+    expect(r?.recentEvents).toHaveLength(1);
+    // A `next` written before the grace kept its own clock reads floorSince as null.
+    const older = parseExplorerPartitionsRecord(raw({ tables: { logs: { ...table, next: { leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null } } } }));
+    expect(older?.tables.logs.next).toEqual({ leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null, floorSince: null });
+  });
+
+  it("refuses a record without its core fields", () => {
+    expect(parseExplorerPartitionsRecord(null)).toBeNull();
+    expect(parseExplorerPartitionsRecord("not json")).toBeNull();
+    expect(parseExplorerPartitionsRecord(raw({ enabled: "yes" }))).toBeNull();
+    expect(parseExplorerPartitionsRecord(raw({ width: 0 }))).toBeNull();
+    expect(parseExplorerPartitionsRecord(raw({ tables: [] }))).toBeNull();
+    expect(parseExplorerPartitionsRecord(raw({ updatedAt: null }))).toBeNull();
+  });
+
+  it("the miss stamp: JSON with table and block, or a bare number", () => {
+    expect(parsePartitionMiss(JSON.stringify({ at: T, table: "logs", block: 5 }))).toEqual({ at: T, table: "logs", block: 5 });
+    expect(parsePartitionMiss(String(T))).toEqual({ at: T, table: null, block: null });
+    expect(parsePartitionMiss("")).toBeNull();
+    expect(parsePartitionMiss("{}")).toBeNull();
   });
 });

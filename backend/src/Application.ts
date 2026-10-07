@@ -40,6 +40,7 @@ import {
   resolveReceiptBackfillEnabled,
 } from "./indexers/core";
 import { ExplorerService, LabelService } from "./services";
+import { ExplorerPartitionManager } from "./services/ExplorerPartitionManager";
 import {
   AbiRegistry,
   EventDispatcher,
@@ -52,7 +53,7 @@ import {
   EXPLORER_LAG_YIELD_BLOCKS,
   ExplorerLagGate,
 } from "./indexer/explorerLagGate";
-import { dexLiveLagGateStatus } from "./indexer/dexLivePriority";
+import { dexLiveLagGateStatus, isDexLiveTailBehind } from "./indexer/dexLivePriority";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
 import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
@@ -178,6 +179,8 @@ export class Application {
   private readonly receiptEnricher: ReceiptEnricher | undefined;
   private readonly explorerGapHealer: ExplorerGapHealer | undefined;
   private readonly addressBackfiller: AddressBackfiller | undefined;
+  /** Explorer Plan A partition maintenance: the explorer role on Postgres only. */
+  private readonly partitionManager: ExplorerPartitionManager | undefined;
   private readonly apiServer: ApiServer;
   private readonly systemProbe: SystemProbe;
   private readonly peakTracker: PeakTracker;
@@ -701,6 +704,9 @@ export class Application {
           // The aggregator above is wired, so rows past retention that are
           // not stored get their Nest Maps edges inline (Plan A PR-2).
           relationshipEdges: true,
+          // A window above the newest partition, or past a still-plain
+          // table's cutover CHECK: the partition manager acts at once (PR-3).
+          onPartitionError: (err) => this.partitionManager?.onPartitionError(err),
         },
         this.logger,
       );
@@ -1347,10 +1353,36 @@ export class Application {
         )
       : undefined;
 
+    // Explorer Plan A partition manager (design §5): Postgres, explorer role.
+    // Dormant while the four history tables are plain; once one is
+    // partitioned it creates leaves ahead and retires them past retention.
+    // Boot create-ahead runs in initExplorerStore, before any startable.
+    this.partitionManager =
+      runExplorer && explorerRepos.partitions
+        ? new ExplorerPartitionManager({
+            repos: explorerRepos,
+            client: this.client,
+            config: {
+              enabled: config.explorer.partitionManager.enabled,
+              ahead: config.explorer.partitionManager.ahead,
+              tickMs: config.explorer.partitionManager.tickMs,
+              retireWindowUtc: config.explorer.partitionManager.retireWindowUtc,
+              consumerHoldHours: config.explorer.partitionManager.consumerHoldHours,
+              retentionDays: config.explorer.retentionDays,
+              txRetentionMultiplier: config.explorer.txRetentionMultiplier,
+              partitionBlocksOverride: config.explorer.partitionManager.testBlocks,
+            },
+            logger: this.logger,
+            dexLiveTailBehind: () => isDexLiveTailBehind(this.client, this.repositories.meta),
+            prunerFloorStatus: () => explorerPruner?.floorStatus() ?? null,
+          })
+        : undefined;
+
     // Full-block explorer ingestion — its own process (or part of "all") so it
     // can track the sub-second block head without competing with the DEX poller.
     const explorerStartables: ILifecycle[] = runExplorer
       ? [
+          ...(this.partitionManager ? [this.partitionManager] : []),
           ...(this.coreIndexer ? [this.coreIndexer] : []),
           ...(this.relationshipAggregator ? [this.relationshipAggregator] : []),
           ...(this.receiptEnricher ? [this.receiptEnricher] : []),
@@ -1542,6 +1574,10 @@ export class Application {
     if (this.pgDatabase) {
       await this.pgDatabase.init();
     }
+    // Leaves ahead of the head before any writer starts (design §5.1): on a
+    // fresh store this creates the first ones. Bounded, never fatal; dormant
+    // (catalog reads only) while the history tables are plain.
+    await this.partitionManager?.ensureAheadAtBoot();
 
     const runExplorer = this.config.role === "all" || this.config.role === "explorer";
     // Key is VERSIONED: the pre-NUMERIC seed accumulated raw uint256 amounts in

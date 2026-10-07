@@ -224,6 +224,12 @@ export class ExplorerPruner implements ILifecycle {
   private lastLoggedOperator: boolean | null = null;
   /** True while the chain-time check holds every floor; the error is logged on the change only. */
   private floorsHeld = false;
+  /**
+   * Whether floorsHeld comes from a pass that ran since the switch or the lag
+   * gate last skipped one. A skipped pass reads no chain time, so a hold found
+   * before it says nothing about now (floorStatus).
+   */
+  private holdCurrent = false;
   /** Tables whose floor the block-distance check refuses; logged on the change only. */
   private readonly floorsRefused = new Set<ExplorerHistoryTable>();
 
@@ -269,6 +275,19 @@ export class ExplorerPruner implements ILifecycle {
     this.firstRun.unref?.();
   }
 
+  /**
+   * The floors' hold and refusals as of the last pass, for the partition
+   * manager's status record (same process; design §7): whether the
+   * chain-time check holds every raise, and which tables' floors the
+   * block-distance check refuses. The hold counts only while no pass has been
+   * skipped since it was found: after a node stall the explorer often trails
+   * the recovered head past the lag gate, and a hold kept from the stall then
+   * paged as though the clock ran ahead of the chain (reviews dorm-1, ops-2).
+   */
+  public floorStatus(): { held: boolean; refused: ExplorerHistoryTable[] } {
+    return { held: this.floorsHeld && this.holdCurrent, refused: [...this.floorsRefused] };
+  }
+
   public async stop(): Promise<void> {
     this.running = false;
     if (this.firstRun) {
@@ -288,7 +307,10 @@ export class ExplorerPruner implements ILifecycle {
       // Operator kill-switch first (one indexed meta read), then the live-lag
       // gate. A skipped pass costs two meta reads and one head lookup; the
       // interval simply retries next tick.
-      if (!(await this.operatorAllowsRun()) || !(await this.permitted())) return;
+      if (!(await this.operatorAllowsRun()) || !(await this.permitted())) {
+        this.holdCurrent = false;
+        return;
+      }
       const nowSec = Math.floor(Date.now() / 1000);
       // The same cutoffs the retention floors are published from, so a floor
       // always sits exactly where its table's deletes stopped. The multiplier
@@ -384,6 +406,7 @@ export class ExplorerPruner implements ILifecycle {
         record = lowerForPolicy(record, policy, await computeFloors(this.explorer, longer, policy, at), state.storage);
       }
       const held = chainTimeHold(chain, nowSec);
+      this.holdCurrent = true;
       if (held || !chain) {
         if (!this.floorsHeld) {
           this.logger.error("Retention floors held: no floor rises until chain time catches up", { reason: held });

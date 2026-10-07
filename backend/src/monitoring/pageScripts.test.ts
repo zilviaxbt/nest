@@ -367,6 +367,34 @@ describe("dashboard script renders real snapshots", () => {
     const full = asJson(await h.seam.buildSnapshot()) as Record<string, unknown>;
     expect(await runDashboard({ ...full, ingestion: null })).toMatch(/^Unreachable/);
   });
+
+  it("the explorer storage line (Plan A): hidden without a record, the server's line otherwise, tinted by its worst signal", async () => {
+    const without = await bootDashboard(asJson(await makeHarness().seam.buildSnapshot()));
+    expect(without.display("storageLine")).toBe("none");
+    const table = (runwayHours: number, runwayBlocks: number) => ({
+      mode: "partitioned", leaves: 11, lowestLo: 84e6, highestHi: 94e6, runwayBlocks, runwayHours, retentionFloor: 88e6,
+      storageFloor: 84e6, storageFloorAt: null, detachPending: null, legacy: null, bytes: 1, violations: [], blockedBy: [],
+      next: null, detached: [], staleCheck: null, copyback: [],
+    });
+    const record = (runwayHours: number, runwayBlocks: number) =>
+      JSON.stringify({
+        enabled: true, width: 1e6, ahead: 3, head: 90.5e6, retentionDays: 7, pruneEnabled: true,
+        floorsAt: Math.floor(Date.now() / 1000), floorsHeld: false, floorsRefused: [], rosterViolations: [],
+        tables: Object.fromEntries(["logs", "token_transfers", "native_transfers", "transactions"].map((t) => [t, table(runwayHours, runwayBlocks)])),
+        lastPassAt: Date.now(), lastError: null, recentEvents: [], updatedAt: Date.now() - 30_000,
+      });
+    const healthy = makeHarness();
+    healthy.exMeta.set("monitor:partitions:explorer", record(97.2, 3_500_000));
+    const ok = await bootDashboard(asJson(await healthy.seam.buildSnapshot()));
+    expect(ok.display("storageLine")).toBe("block");
+    expect(ok.text("storageLine")).toBe("Explorer storage · 4 of 4 tables partitioned · runway 97.2 h");
+    expect(ok.el("storageLine").className).toBe("storage-line");
+    const short = makeHarness();
+    short.exMeta.set("monitor:partitions:explorer", record(10, 360_000));
+    const bad = await bootDashboard(asJson(await short.seam.buildSnapshot()));
+    expect(bad.text("storageLine")).toContain("4 critical");
+    expect(bad.el("storageLine").className).toBe("storage-line bad");
+  });
 });
 
 /*

@@ -348,6 +348,9 @@ export const DASHBOARD_HTML = `<!doctype html>
   .receipt-control.off { border-color: rgba(245,158,11,.35); background: linear-gradient(135deg, rgba(245,158,11,.06), var(--surface)); }
   .receipt-control .rc-title { font-weight: 600; font-size: 13px; }
   .receipt-control .rc-sub { color: var(--muted); font-size: 12px; margin-top: 4px; max-width: 640px; }
+  .storage-line { color: var(--muted); font-size: 12px; margin: -6px 0 16px; padding: 0 4px; }
+  .storage-line.warn { color: var(--warn); }
+  .storage-line.bad { color: var(--bad); }
   .switch { position: relative; display: inline-block; width: 48px; height: 28px; flex-shrink: 0; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .switch .slider {
@@ -675,6 +678,8 @@ export const DASHBOARD_HTML = `<!doctype html>
         <div id="receiptControl" class="receipt-control" style="display:none"></div>
         <!-- Owner ruling O9: the explorer-prune switch sits beside the receipt switch. -->
         <div id="pruneControl" class="receipt-control" style="display:none"></div>
+        <!-- Explorer Plan A (design §7): the partition manager's one status line, below the prune switch. Proposed copy. -->
+        <div id="storageLine" class="storage-line" style="display:none"></div>
         <div id="workersBody"></div>
       </section>
 
@@ -3010,6 +3015,7 @@ export const DASHBOARD_HTML = `<!doctype html>
     renderCharts(m);
     renderExplorer(m);
     renderWorkers(m);
+    renderStorageLine(m);
     renderPipeline(m);
     renderSwaps(m);
     renderTraffic(m);
@@ -3094,6 +3100,23 @@ export const DASHBOARD_HTML = `<!doctype html>
       })
       .catch(function (e) { rcState.enabled = !enabled; rcState.lastError = e.message || String(e); }) // revert optimistic flip on failure
       .then(function () { rcState.busy = false; renderReceiptControl(); });
+  }
+
+  // --- Explorer storage line (Explorer Plan A, design §7) --------------------
+  // The server composes the line (explorerStorage.ts); the page only shows it,
+  // tinted by the worst signal it carries. Hidden while there is no record
+  // (an explorer build without the partition manager). Proposed copy.
+  function renderStorageLine(m) {
+    var box = $("storageLine");
+    if (!box) return;
+    var st = m && m.explorer ? m.explorer.storage : null;
+    if (!st || !st.line) { box.style.display = "none"; return; }
+    var issues = st.issues || [];
+    var bad = issues.some(function (i) { return i.level === "critical"; });
+    var warn = !bad && (issues.length > 0 || !st.fresh);
+    box.className = "storage-line" + (bad ? " bad" : warn ? " warn" : "");
+    box.textContent = st.line;
+    box.style.display = "block";
   }
 
   // --- Explorer prune kill-switch (owner ruling O9) -------------------------

@@ -212,6 +212,22 @@ ssh box 'docker exec nest-pg psql -U nest -d nest -c "SET lock_timeout = '"'"'30
    would hold until the next unrelated schema change and then be undone by
    a plain `CREATE INDEX` under the SHARE lock** (HANDOFF-2026-08-23 §2
    documents the same trap for the archive).
+
+   **The two native_transfers indexes ride on Explorer Plan A.** Its PR-1
+   deleted `INativeTransferRepository.byAddress`, their only reader, and its
+   PR-3 (branch `feat/explorer-partition-manager`) removes idx_nt_from_block
+   and idx_nt_to_block from `schema-explorer.sql`, where native_transfers
+   becomes a range-partitioned parent. Once PR-3 is deployed and its
+   fingerprint has been applied, those two may be dropped ahead of the other
+   eight. From then on **a revert of PR-3 is a rollback of this runbook for
+   them** (§5): the file it restores declares both again, and the first
+   explorer boot after it would build them with a plain `CREATE INDEX` inside
+   the boot transaction. That transaction holds SHARE on blocks,
+   transactions, logs, token_transfers, native_transfers, token_balances and
+   the nft tables until the build commits, and the explorer's boot, with its
+   live tail, waits behind it (PGlite 16.4 rehearsal, review finding dorm-2).
+   Revert PR-3 only after rebuilding both CONCURRENTLY (§5), or with those
+   two lines left out of the restored `schema-explorer.sql`.
 2. **Timing.** Never during the dump (pg_dump holds ACCESS SHARE on every
    table for its whole run; `DROP INDEX CONCURRENTLY` waits for every
    transaction that has the table open) and never 07:00-10:00Z (host
@@ -291,6 +307,13 @@ restart (unchanged files → the gate skips, nothing is built) and the revert
 alone (it builds, but blocking). A failed `CREATE INDEX CONCURRENTLY` leaves
 an invalid index (`indisvalid = false` in `pg_index`) that `IF NOT EXISTS`
 counts as existing; drop it with the §3 statement and re-run.
+
+The same order binds a revert of Explorer Plan A PR-3 once idx_nt_from_block
+and idx_nt_to_block are dropped (§3 step 1), whatever the revert is for: the
+`schema-explorer.sql` it restores declares both. Either build the two with
+the statements above before the revert deploys, without a `lock_timeout` and
+outside the dump (00:30-05:45Z) and the 06:00-10:00Z heal and snapshot band,
+or keep those two lines out of the reverted file.
 
 ## 6. Keep list (reasons)
 

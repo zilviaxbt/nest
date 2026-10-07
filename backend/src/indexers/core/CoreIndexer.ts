@@ -26,8 +26,14 @@ import type {
   BalanceDelta,
   ExplorerHistoryTable,
   IExplorerRepositories,
+  PartitionGateError,
 } from "../../database/repositories/explorer";
-import { BalanceDeltaAccumulator } from "../../database/repositories/explorer";
+import {
+  BalanceDeltaAccumulator,
+  isPartitionGateError,
+  MissingPartitionError,
+} from "../../database/repositories/explorer";
+import { EXPLORER_PARTITION_MISS_KEY } from "../../monitoring/metaRecords";
 import { ensureDeltaFloor, readDeltaFloor } from "./deltaFloor";
 import { aggregateTransferRows, aggregateTxRows, RelationshipDeltaAccumulator } from "./relationshipDeltas";
 import {
@@ -126,7 +132,19 @@ export interface CoreIndexerConfig {
    * itself, in the transaction that inserts the block (Explorer Plan A PR-2).
    */
   readonly relationshipEdges?: boolean;
+  /**
+   * A window rolled back on a partition gate error (Explorer Plan A,
+   * amendment A8): MissingPartitionError (no leaf holds a row's block) or
+   * LegacyRangeViolation (a row reached a still-plain table past its cutover
+   * CHECK). The partition manager's hook: create ahead, or drop the stale
+   * CHECK, at once. Called for every such failure on every path (live tail,
+   * history walk, heals, single-block ingests).
+   */
+  readonly onPartitionError?: (err: PartitionGateError) => void;
 }
+
+/** CoreIndexer stamps explorer:partition_miss_at at most this often while windows keep missing. */
+const PARTITION_MISS_STAMP_MS = 10_000;
 
 /**
  * Rows not stored because they were past retention, and the Nest Maps edge
@@ -271,6 +289,8 @@ export class CoreIndexer implements ILifecycle {
   /** The part of retentionTotals the next info line reports, and when the last one went out. */
   private readonly retentionPending = emptyTally();
   private retentionReportedAt = Date.now();
+  /** When this process last stamped explorer:partition_miss_at (throttle). */
+  private partitionMissStampedAt = 0;
 
   constructor(
     private readonly client: IChainClient,
@@ -406,9 +426,21 @@ export class CoreIndexer implements ILifecycle {
         await this.sleep(50);
       } catch (err) {
         this.livePrefetch = null;
-        this.logger.error("Core indexer cycle failed; backing off", {
-          error: err instanceof Error ? err.message : String(err),
-        });
+        if (isPartitionGateError(err)) {
+          // Fails closed: the window rolled back whole, the watermark did not
+          // move, and the same window retries after the backoff. The partition
+          // manager was told (reportPartitionError) and acts at once.
+          this.logger.error(
+            err instanceof MissingPartitionError
+              ? "Explorer window refused: no partition holds its blocks; asked the partition manager to create ahead"
+              : "Explorer window refused: a still-plain table's cutover CHECK rejects its rows; asked the partition manager's guard to drop it",
+            { error: err.message },
+          );
+        } else {
+          this.logger.error("Core indexer cycle failed; backing off", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         await this.sleep(this.config.pollIntervalMs);
       }
     }
@@ -802,7 +834,7 @@ export class CoreIndexer implements ILifecycle {
     let novel: number[] = [];
     // Filled inside the transaction, counted only once it commits.
     const tally = emptyTally();
-    await this.repos.transaction(async (tx) => {
+    await this.inPersistTransaction(async (tx) => {
       novel = await this.persistWindow(tx, prepared.decoded, tally);
       if (opts?.backfillFloor !== undefined) {
         await tx.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, opts.backfillFloor);
@@ -1013,9 +1045,46 @@ export class CoreIndexer implements ILifecycle {
     const decoded = await this.fetchBlock(blockNumber);
     if (!decoded) return false;
     const tally = emptyTally();
-    const novel = await this.repos.transaction((tx) => this.persistWindow(tx, [decoded], tally));
+    const novel = await this.inPersistTransaction((tx) => this.persistWindow(tx, [decoded], tally));
     this.countRetention(tally);
     return novel.includes(blockNumber);
+  }
+
+  /**
+   * The persist transaction of every path. A partition gate error (Explorer
+   * Plan A, amendment A8) rolls the whole transaction back like any error and
+   * is rethrown; on the way out it is reported to the partition manager, and
+   * a missing partition is stamped in explorer:partition_miss_at for the ops
+   * dashboard (design §7).
+   */
+  private async inPersistTransaction<T>(fn: (tx: IExplorerRepositories) => Promise<T>): Promise<T> {
+    try {
+      return await this.repos.transaction(fn);
+    } catch (err) {
+      if (isPartitionGateError(err)) this.reportPartitionError(err);
+      throw err;
+    }
+  }
+
+  private reportPartitionError(err: PartitionGateError): void {
+    try {
+      this.config.onPartitionError?.(err);
+    } catch (hookErr) {
+      this.logger.warn("Partition error hook failed", {
+        error: hookErr instanceof Error ? hookErr.message : String(hookErr),
+      });
+    }
+    if (!(err instanceof MissingPartitionError)) return;
+    const now = Date.now();
+    if (now - this.partitionMissStampedAt < PARTITION_MISS_STAMP_MS) return;
+    this.partitionMissStampedAt = now;
+    void this.repos.meta
+      .set(EXPLORER_PARTITION_MISS_KEY, JSON.stringify({ at: now, table: err.table, block: err.blockNumber }))
+      .catch((stampErr: unknown) => {
+        this.logger.debug("Could not stamp the partition miss", {
+          error: stampErr instanceof Error ? stampErr.message : String(stampErr),
+        });
+      });
   }
 
   /**

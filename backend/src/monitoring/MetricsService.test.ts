@@ -8,11 +8,27 @@ import {
   NODE_HEAD,
   T0,
 } from "../test/metricsHarness";
-import type { IMetaRepository } from "../interfaces";
+import type { IExplorerRepositories, RetentionFloorsRecord } from "../database/repositories/explorer";
+import {
+  EXPLORER_HISTORY_TABLES,
+  META_EXPLORER_RETENTION_FLOORS,
+  parseRetentionFloors,
+  serializeRetentionFloors,
+  ZERO_TABLE_NUMBERS,
+} from "../database/repositories/explorer";
+import type { IChainClient, IMetaRepository } from "../interfaces";
+import { ExplorerPartitionManager } from "../services/ExplorerPartitionManager";
+import { ExplorerPruner } from "../services/ExplorerPruner";
 import { TokenListingRefresher, type TokenListingService } from "../services/TokenListingService";
 import { NoopLogger } from "../test/kit";
 import { INGEST_STALL_MS } from "./ingestOutcome";
-import { FALLBACK_CRITICAL_AFTER_MS, NODE_SYNC_TTL_MS, REPLAY_STARVED_MS } from "./MetricsService";
+import { EXPLORER_PARTITIONS_KEY, parseExplorerPartitionsRecord } from "./metaRecords";
+import {
+  FALLBACK_CRITICAL_AFTER_MS,
+  FLOORS_HELD_EXPLAINED_MS,
+  NODE_SYNC_TTL_MS,
+  REPLAY_STARVED_MS,
+} from "./MetricsService";
 import type { MetricsSnapshot, ReplayStatusMetrics } from "./types";
 function alertsOf(s: MetricsSnapshot, needle: string) {
   return s.health.alerts.filter((a) => a.message.includes(needle));
@@ -812,5 +828,277 @@ describe("MetricsService — healer and listings records", () => {
     expect(task.detail).toContain("guard held (no ETH/USD reference)");
     expect(task.detail).toContain("no new trades land while the DEX tail is parked above node");
     expect(task.detail).not.toMatch(/-1\b/);
+  });
+});
+
+describe("MetricsService — explorer storage (Explorer Plan A PR-3, design §7)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const tableStatus = (over: Record<string, unknown> = {}) => ({
+    mode: "partitioned",
+    leaves: 11,
+    lowestLo: 84_000_000,
+    highestHi: 94_000_000,
+    runwayBlocks: 3_500_000,
+    runwayHours: 97.2,
+    retentionFloor: 88_000_000,
+    storageFloor: 84_000_000,
+    storageFloorAt: null,
+    detachPending: null,
+    legacy: null,
+    bytes: 1,
+    violations: [],
+    blockedBy: [],
+    next: null,
+    detached: [],
+    staleCheck: null,
+    copyback: [],
+    ...over,
+  });
+  const partitionsRecord = (tables: Record<string, Record<string, unknown>> = {}, over: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      enabled: true,
+      width: 1_000_000,
+      ahead: 3,
+      head: 90_500_000,
+      retentionDays: 7,
+      pruneEnabled: true,
+      floorsAt: Math.floor(Date.now() / 1000) - 60,
+      floorsHeld: false,
+      floorsRefused: [],
+      rosterViolations: [],
+      tables: Object.fromEntries(
+        ["logs", "token_transfers", "native_transfers", "transactions"].map((t) => [t, tableStatus(tables[t])]),
+      ),
+      lastPassAt: Date.now() - 60_000,
+      lastError: null,
+      recentEvents: [],
+      updatedAt: Date.now() - 60_000,
+      ...over,
+    });
+
+  it("no record (an explorer build without the manager): no storage section, no alert", async () => {
+    const h = makeHarness();
+    const s = await h.seam.buildSnapshot();
+    expect(s.explorer.storage ?? null).toBeNull();
+    expect(alertsOf(s, "partition")).toEqual([]);
+  });
+
+  it("reads the record into explorer.storage, with the dashboard line, in the full and the bootstrap builder", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:partitions:explorer", partitionsRecord());
+    const s = await h.seam.buildSnapshot();
+    expect(s.explorer.storage).toMatchObject({ reporting: true, fresh: true, mode: "partitioned", issues: [] });
+    expect(s.explorer.storage?.line).toBe("Explorer storage · 4 of 4 tables partitioned · runway 97.2 h");
+    const boot = await h.seam.buildBootstrapSnapshot();
+    expect(boot.explorer.storage?.line).toBe(s.explorer.storage?.line);
+  });
+
+  it("a short runway and a recent missing partition are critical explorer alerts; a short-ish runway warns", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "monitor:partitions:explorer",
+      partitionsRecord({ logs: { runwayHours: 10, runwayBlocks: 360_000 }, transactions: { runwayHours: 40, runwayBlocks: 1_400_000 } }),
+    );
+    h.exMeta.set("explorer:partition_miss_at", JSON.stringify({ at: Date.now() - 60_000, table: "logs", block: 94_000_001 }));
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "Explorer partitions").map((a) => [a.level, a.component])).toEqual([
+      ["critical", "explorer"],
+      ["critical", "explorer"],
+      ["warn", "explorer"],
+    ]);
+    expect(alertsOf(s, "missing partition")[0].message).toContain("logs block 94,000,001");
+  });
+
+  it("amendment A4: a fresh roster record of this fleet without explorer-storage/2 pages while a table is partitioned", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:partitions:explorer", partitionsRecord());
+    h.exMeta.set(
+      "monitor:roster:api",
+      JSON.stringify({ role: "api", host: "b", box: "b", pid: 1, nodeVersion: "v22", startedAt: 0, jobs: [], updatedAt: Date.now() }),
+    );
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "without explorer-storage/2").map((a) => a.level)).toEqual(["critical"]);
+  });
+
+  it("the chain-time hold pages unless a critical above already explains it (one cause, one page)", async () => {
+    const quiet = makeHarness();
+    quiet.exMeta.set("monitor:partitions:explorer", partitionsRecord({}, { floorsHeld: true }));
+    const q = await quiet.seam.buildSnapshot();
+    const qa = alertsOf(q, "floors held");
+    // The 09-30 fixture's node is frozen five days back: the stale-head critical explains the hold.
+    expect(q.health.alerts.some((a) => a.level === "critical" && a.component === "rpc")).toBe(true);
+    expect(qa.map((a) => a.level)).toEqual(["warn"]);
+    expect(qa[0].message).toContain("explained by the critical alert above");
+
+    // A live node and caught-up tails: nothing else explains it, so it pages.
+    const live = makeHarness({ dexWatermark: NODE_HEAD - 40, explorerWatermark: NODE_HEAD - 40 });
+    live.node.ts = Math.floor(T0 / 1000) - 2;
+    live.node.sync = false;
+    live.exMeta.set("monitor:partitions:explorer", partitionsRecord({}, { floorsHeld: true }));
+    const l = await live.seam.buildSnapshot();
+    expect(l.health.alerts.filter((a) => a.level === "critical" && (a.component === "rpc" || a.component === "explorer") && !a.message.includes("floors held"))).toEqual([]);
+    expect(alertsOf(l, "floors held").map((a) => a.level)).toEqual(["critical"]);
+  });
+
+  it("no pass finished for 15 minutes warns that the manager is not reporting, however recently the record was written", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "monitor:partitions:explorer",
+      partitionsRecord({}, { lastPassAt: Date.now() - 16 * 60_000, updatedAt: Date.now() - 60_000 }),
+    );
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "partition manager not reporting").map((a) => a.level)).toEqual(["warn"]);
+  });
+
+  it("a hold the record still carries after a fast recovery stays explained for 10 minutes, then pages (review dorm-1)", async () => {
+    const h = makeHarness({ dexWatermark: NODE_HEAD - 40, explorerWatermark: NODE_HEAD - 40 });
+    h.node.sync = false;
+    // The node's head is five days old (NODE_HEAD_TS): the stale-head critical explains the hold.
+    h.exMeta.set("monitor:partitions:explorer", partitionsRecord({}, { floorsHeld: true }));
+    const a = await h.seam.buildSnapshot();
+    expect(alertsOf(a, "CHAIN HEAD IS STALE").map((x) => x.level)).toEqual(["critical"]);
+    expect(alertsOf(a, "floors held").map((x) => x.level)).toEqual(["warn"]);
+    // The node is live again; the manager's record, written before the pruner saw it, still says held.
+    const at = async (ms: number) => {
+      vi.setSystemTime(ms);
+      h.node.ts = Math.floor(ms / 1000) - 2;
+      h.exMeta.set("monitor:partitions:explorer", partitionsRecord({}, { floorsHeld: true }));
+      return h.seam.buildSnapshot();
+    };
+    const b = await at(T0 + 3 * 60_000);
+    const others = b.health.alerts.filter(
+      (x) => x.level === "critical" && (x.component === "rpc" || x.component === "explorer") && !x.message.includes("floors held"),
+    );
+    expect(others).toEqual([]);
+    expect(alertsOf(b, "floors held").map((x) => x.level)).toEqual(["warn"]);
+    expect(alertsOf(b, "floors held")[0].message).toContain("(explained by a critical alert that cleared 3m ago)");
+    // Still held past FLOORS_HELD_EXPLAINED_MS, with nothing explaining it any more: it pages.
+    const c = await at(T0 + FLOORS_HELD_EXPLAINED_MS + 60_000);
+    expect(alertsOf(c, "floors held").map((x) => x.level)).toEqual(["critical"]);
+  });
+});
+
+describe("MetricsService — the floors' chain-time hold across a node stall (reviews dorm-1, ops-2)", () => {
+  // The real ExplorerPruner feeds the real ExplorerPartitionManager on today's
+  // plain store, and this service reads the manager's record: the whole path a
+  // hold takes to a page. The node froze two hours before 14:00Z and recovers
+  // at once at 14:10:30, half a manager tick after the record last said held.
+  // The explorer then trails the head: 3,000 behind, gaining 900 blocks a
+  // step, and it settles 400 behind (inside its band, but above the 150 at
+  // which the pruner's sticky lag gate reopens) until 14:45.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const MIN = 60_000;
+  const t0 = Date.UTC(2026, 9, 8, 14, 0, 0);
+  const B0 = 82_000_000;
+  const tB = t0 - 3 * 60 * MIN; // block B0 was sealed at tB; ten blocks a second
+  const tip = (ms: number) => B0 + Math.floor((ms - tB) / 100);
+  const tsOf = (block: number) => Math.floor(tB / 1000 + (block - B0) / 10);
+
+  function stall(opts: { switchOffAt?: number } = {}) {
+    const h = makeHarness();
+    const ex = h.exMeta;
+    const node = { head: 0 };
+    let flushed = 26_000_000;
+    const meta = {
+      get: async (k: string) => ex.get(k),
+      set: async (k: string, v: string) => void ex.set(k, v),
+      getNumber: async (k: string) => (ex.has(k) ? Number(ex.get(k)) : undefined),
+      setNumber: async (k: string, v: number) => void ex.set(k, String(v)),
+    };
+    const plain = (table: string, i: number) => ({
+      table, oid: 100 + i, relkind: "r", isPartition: false, legacyRange: null, tailExists: false, children: [],
+    });
+    const session = {
+      currentDatabase: async () => "nest",
+      readCatalog: async () => ({ tables: Object.fromEntries(EXPLORER_HISTORY_TABLES.map((t, i) => [t, plain(t, i)])), others: [] }),
+    };
+    const drained = { pruneOlderThanChunk: async () => 0 };
+    const repos = {
+      meta,
+      blocks: {
+        maxNumber: async () => Number(ex.get("explorerLastBlock")),
+        tsAtOrBelow: async (b: number) => tsOf(b),
+        maxNumberBefore: async (cutoff: number) => B0 + (cutoff - Math.floor(tB / 1000)) * 10 - 1,
+      },
+      logs: drained,
+      tokenTransfers: drained,
+      nativeTransfers: drained,
+      transactions: drained,
+      retention: {
+        readState: async () => ({ record: parseRetentionFloors(ex.get(META_EXPLORER_RETENTION_FLOORS)), storage: ZERO_TABLE_NUMBERS }),
+        writeRecord: async (r: RetentionFloorsRecord) => void ex.set(META_EXPLORER_RETENTION_FLOORS, serializeRetentionFloors(r)),
+      },
+      partitions: { withMaintenance: async (fn: (s: unknown) => Promise<unknown>) => ({ ran: true, value: await fn(session) }) },
+    } as unknown as IExplorerRepositories;
+    const client = { getBlockNumber: async () => node.head } as unknown as IChainClient;
+    const pruner = new ExplorerPruner(repos, client, 7, 2, 10_000, 30_000, new NoopLogger());
+    const seam = pruner as unknown as { running: boolean; prune(): Promise<void> };
+    seam.running = true;
+    const manager = new ExplorerPartitionManager({
+      repos,
+      client,
+      config: { enabled: true, ahead: 3, tickMs: 300_000, retireWindowUtc: { startHour: 12, endHour: 20 }, consumerHoldHours: 72, retentionDays: 7, txRetentionMultiplier: 2 },
+      logger: new NoopLogger(),
+      prunerFloorStatus: () => pruner.floorStatus(),
+    });
+    const frozen = tip(t0 - 120 * MIN);
+    const recovery = t0 + 10 * MIN + 30_000;
+    const caughtUp = t0 + 45 * MIN;
+    let explorer = frozen;
+    const levels: string[] = [];
+    const run = async (untilMs: number) => {
+      for (let ms = t0; ms <= untilMs; ms += 30_000) {
+        vi.setSystemTime(ms);
+        const live = ms >= recovery;
+        node.head = live ? tip(ms) : frozen;
+        const trail = ms >= caughtUp ? 40 : 400;
+        explorer = !live ? frozen : ms === recovery ? node.head - 3_000 : Math.min(node.head - trail, explorer + 300 + 900);
+        h.node.blockNumber = node.head;
+        h.node.ts = tsOf(node.head);
+        h.node.sync = live
+          ? false
+          : { blockNum: node.head, consensusMaxMessageCount: tip(ms), executionSyncTarget: tip(ms), messageOfLastBlock: node.head };
+        h.dexMeta.set("lastProcessedBlock", String(node.head - 40));
+        ex.set("explorerLastBlock", String(explorer));
+        flushed += 1_000;
+        ex.set("explorer:ingest:blocks_flushed", JSON.stringify({ total: flushed, updatedAt: ms }));
+        if (opts.switchOffAt !== undefined && ms >= opts.switchOffAt) ex.set("explorer:prune_enabled", "0");
+        await seam.prune();
+        if ((ms - t0) % (5 * MIN) === 0) await manager.tick();
+        h.metrics.recordBlocksProcessed(300, "live");
+        const snap = await h.seam.buildSnapshot();
+        levels.push(...alertsOf(snap, "floors held").map((a) => `${(ms - t0) / MIN}:${a.level}`));
+      }
+      return levels;
+    };
+    return { run, record: () => parseExplorerPartitionsRecord(ex.get(EXPLORER_PARTITIONS_KEY)) };
+  }
+
+  it("the hold is a warn while the frozen head explains it and never pages after the recovery", async () => {
+    const w = stall();
+    const levels = await w.run(t0 + 60 * MIN);
+    expect(levels.filter((l) => l.endsWith(":critical"))).toEqual([]);
+    expect(levels.some((l) => l.endsWith(":warn"))).toBe(true);
+    expect(w.record()?.floorsHeld).toBe(false);
+  });
+
+  it("with the prune switch turned off during the stall, the hold never pages and clears from the record", async () => {
+    const w = stall({ switchOffAt: t0 + 5 * MIN });
+    const levels = await w.run(t0 + 6 * 60 * MIN);
+    expect(levels.filter((l) => l.endsWith(":critical"))).toEqual([]);
+    expect(w.record()?.floorsHeld).toBe(false);
   });
 });

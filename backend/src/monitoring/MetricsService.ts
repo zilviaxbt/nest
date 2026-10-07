@@ -69,14 +69,20 @@ import {
   EXPLORER_HEALER_KEY,
   EXPLORER_HEALER_SILENT_WARN_MS,
   EXPLORER_HEALER_STALE_MS,
+  EXPLORER_PARTITION_MISS_KEY,
+  EXPLORER_PARTITIONS_KEY,
   LISTINGS_LAST_REFRESH_KEY,
   LISTINGS_OK_STALE_MS,
   LISTINGS_SKIP_WARN_COUNT,
   parseExplorerHealerRecord,
+  parseExplorerPartitionsRecord,
   parseListingsRefreshRecord,
+  parsePartitionMiss,
   type ExplorerHealerRecord,
+  type ExplorerPartitionsRecord,
   type ListingsRefreshRecord,
 } from "./metaRecords";
+import { buildExplorerStorage, FLOORS_HELD_ISSUE } from "./explorerStorage";
 import { deriveRpcProvider, redactTermsFor, scrubText } from "./warroom";
 import { TASK_DEFS } from "./BackfillTracker";
 import { suggestVcpu, VCPU_ELEVATED_THRESHOLD, VCPU_MODERATE_THRESHOLD } from "./capacity";
@@ -212,6 +218,15 @@ export const FALLBACK_ERRORS_PER_MIN = 5;
 export const FALLBACK_ERROR_SHARE = 0.5;
 /** Replay held inside one gate continuously for this long is starved. */
 export const REPLAY_STARVED_MS = 60 * 60_000;
+/**
+ * The retention floors' chain-time hold stays "explained" this long after the
+ * last rpc or explorer critical, not only while one stands. The partition
+ * manager's record carries the pruner's hold for up to one 5-minute tick, plus
+ * this service's 60 s cache, after the hold itself has cleared, so a node that
+ * recovers fast would otherwise page the hold's tail as a cause of its own
+ * (review dorm-1). Ten minutes covers that lag with room to spare.
+ */
+export const FLOORS_HELD_EXPLAINED_MS = 10 * 60_000;
 
 /** What the chain-state block reads beyond the repositories (Application wires these). */
 export interface ChainProbes {
@@ -260,6 +275,13 @@ interface CachedRecord<T> {
   at: number;
 }
 
+/** The partition manager's record and CoreIndexer's missing-partition stamp, read together. */
+interface CachedPartitions {
+  record: ExplorerPartitionsRecord | null;
+  miss: { at: number; table: string | null; block: number | null } | null;
+  at: number;
+}
+
 /**
  * Assembles the full {@link MetricsSnapshot} from every source: the system
  * probe (host/process), the metrics collector (RPC/API), the repositories (row
@@ -305,6 +327,8 @@ export class MetricsService {
   /** The node's executed head H, as a counter: frozen = unchanged (09-15 and 09-25 shapes alike). */
   private readonly nodeHeadStall = new OutcomeStallTracker();
   private lastHeadUnchangedMs: number | null = null;
+  /** The last health build that carried an rpc or explorer critical (unix ms): FLOORS_HELD_EXPLAINED_MS. */
+  private lastExplainingCriticalAt: number | null = null;
   private nodeReading: NodeReading = {
     sync: null,
     blockNumber: null,
@@ -537,6 +561,7 @@ export class MetricsService {
     const trafficOps = this.trafficOps.snapshot();
     const treasury = this.treasury.snapshot();
     const roster = this.lastSnapshot?.roster ?? { roles: [] };
+    explorer.storage = this.storageFor(this.peekCached<CachedPartitions | null>("meta.partitions.explorer") ?? null, roster.roles);
     const health = this.healthSummary(indexer, ingestionMetrics, rpc, api, process, swapOps, trafficOps, rpcFailover, explorer, chain);
     health.alerts = [
       {
@@ -707,6 +732,7 @@ export class MetricsService {
       explorerGaps,
       healer,
       listings,
+      partitions,
     ] = await Promise.all([
       this.rpcUsage(),
       this.rpcFailover(),
@@ -718,7 +744,9 @@ export class MetricsService {
       this.explorerGapLedger(),
       this.explorerHealerRecord(),
       this.listingsRecord(),
+      this.partitionsRecord(),
     ]);
+    explorerRaw.storage = this.storageFor(partitions, roster.roles);
     const chain = this.buildChain({
       nowMs: Date.now(),
       dexWatermark: indexer.lastProcessedBlock,
@@ -885,6 +913,33 @@ export class MetricsService {
       async () => ({ record: parseExplorerHealerRecord(await repos.meta.get(EXPLORER_HEALER_KEY)), at: Date.now() }),
       null,
     );
+  }
+
+  /**
+   * The explorer partition manager's status record and CoreIndexer's
+   * missing-partition stamp (explorer meta, Explorer Plan A PR-3): two PK
+   * gets, cached like a count. No catalog read: the manager's own session
+   * measured everything in the record (amendment A2).
+   */
+  private partitionsRecord(): Promise<CachedPartitions | null> {
+    const repos = this.explorerRepos;
+    if (!repos) return Promise.resolve(null);
+    return this.timedCached<CachedPartitions | null>(
+      "meta.partitions.explorer",
+      async () => {
+        const [record, miss] = await Promise.all([
+          repos.meta.get(EXPLORER_PARTITIONS_KEY),
+          repos.meta.get(EXPLORER_PARTITION_MISS_KEY),
+        ]);
+        return { record: parseExplorerPartitionsRecord(record), miss: parsePartitionMiss(miss), at: Date.now() };
+      },
+      null,
+    );
+  }
+
+  private storageFor(cached: CachedPartitions | null, roster: readonly RoleRosterEntry[]): ExplorerMetrics["storage"] {
+    if (!cached) return null;
+    return buildExplorerStorage({ record: cached.record, miss: cached.miss, roster, nowMs: Date.now() });
   }
 
   /** The token-listings rebuild's last outcome (dex_meta): one PK get, cached like a count. */
@@ -1740,6 +1795,34 @@ export class MetricsService {
           ) ?? "",
       });
       score -= 10;
+    }
+
+    // Explorer Plan A storage (design §7, amendment A4), from the partition
+    // manager's record. The chain-time hold on retention floors pages only
+    // when nothing above already explains it: a stale head or a lagging
+    // explorer holds the floors by design, and one cause pages once. The
+    // record trails the hold by up to a manager tick, so a critical that
+    // cleared within FLOORS_HELD_EXPLAINED_MS still explains it.
+    const explainedNow = alerts.some((a) => a.level === "critical" && (a.component === "rpc" || a.component === "explorer"));
+    if (explainedNow) this.lastExplainingCriticalAt = nowMs;
+    const explainedAt = this.lastExplainingCriticalAt;
+    const explainedRecently = !explainedNow && explainedAt !== null && nowMs - explainedAt <= FLOORS_HELD_EXPLAINED_MS;
+    const storage = explorer.storage ?? null;
+    if (storage) {
+      for (const issue of storage.issues) {
+        const key = (issue as { key?: string }).key;
+        if (key === "stale" && exPipe?.state === "off") continue;
+        let level = issue.level;
+        let message = issue.message;
+        if (key === FLOORS_HELD_ISSUE && level === "critical" && (explainedNow || explainedRecently)) {
+          level = "warn";
+          message += explainedNow
+            ? " (explained by the critical alert above)"
+            : ` (explained by a critical alert that cleared ${fmtDuration((nowMs - (explainedAt ?? nowMs)) / 1000)} ago)`;
+        }
+        alerts.push({ level, component: "explorer", message: this.scrub(message) ?? message });
+        score -= level === "critical" ? 20 : 5;
+      }
     }
 
     const listings = chain?.listings ?? null;

@@ -27,7 +27,14 @@ import type {
 import type { TxDirection, TxReceiptData } from "./TransactionRepository";
 import type { HolderBalance } from "./TokenTransferRepository";
 import type { BalanceDelta } from "./balanceDeltas";
-import type { RetentionFloorsRecord, RetentionWriteView, TableNumbers } from "./retentionFloors";
+import type { PartitionBound } from "../pgCatalog";
+import type { LeafSpec } from "./partitionLayout";
+import type {
+  ExplorerHistoryTable,
+  RetentionFloorsRecord,
+  RetentionWriteView,
+  TableNumbers,
+} from "./retentionFloors";
 
 export type { AddressTouch } from "./AddressRepository";
 export type { BalanceDelta } from "./balanceDeltas";
@@ -914,10 +921,182 @@ export interface IExplorerRetentionRepository {
   writeRecord(record: RetentionFloorsRecord): Promise<void>;
 }
 
+/* --------------------------- partition maintenance --------------------------- */
+
+/** One child of a partitioned history table as the catalog lists it, detach-pending ones included. */
+export interface PartitionChildFacts {
+  readonly name: string;
+  readonly oid: number;
+  readonly relkind: string;
+  /** pg_inherits.inhdetachpending: invisible to new snapshots, on its way out. */
+  readonly pending: boolean;
+  /** From pg_get_expr(relpartbound, 0): never opens the child (amendment A2). */
+  readonly bound: PartitionBound | null;
+  /** pg_class.reltuples clamped at 0. */
+  readonly tuples: number;
+  /** age(relfrozenxid) for a plain leaf, else null. */
+  readonly xidAge: number | null;
+  /** pg_class.reloptions as `name=value` strings, or null. */
+  readonly reloptions: readonly string[] | null;
+}
+
+/** A relation in public named like a leaf that is NOT a child of its own history table. */
+export interface LeafNamedRelation {
+  readonly name: string;
+  readonly oid: number;
+  readonly relkind: string;
+  readonly isPartition: boolean;
+  /** relname of the table it is a partition of (`<t>_tail` during a copy-back, A3), else null. */
+  readonly parent: string | null;
+}
+
+/** public.<t> as the catalog describes it. Catalog rows only: reading it locks no table. */
+export interface HistoryTableFacts {
+  readonly table: ExplorerHistoryTable;
+  /** null when public.<t> does not exist. */
+  readonly oid: number | null;
+  /** 'r' plain, 'p' partitioned parent; null when missing. */
+  readonly relkind: string | null;
+  readonly isPartition: boolean;
+  /** The cutover's `<t>_legacy_range` on public.<t> itself (the amendment A1 selector), else null. */
+  readonly legacyRange: { readonly oid: number; readonly validated: boolean } | null;
+  /** public.<t>_tail exists: a copy-back is in progress (amendment A3). */
+  readonly tailExists: boolean;
+  /** relkind 'p' only: its children, detach-pending included. */
+  readonly children: readonly PartitionChildFacts[];
+}
+
+export interface PartitionCatalog {
+  readonly tables: Readonly<Record<ExplorerHistoryTable, HistoryTableFacts>>;
+  /** Every leaf-named relation in public that is not attached to its own table. */
+  readonly others: readonly LeafNamedRelation[];
+}
+
+/** One index of a leaf, structurally (pg_index / pg_am / pg_attribute only, never pg_get_indexdef). */
+export interface LeafIndexFacts {
+  readonly name: string;
+  readonly am: string;
+  readonly primary: boolean;
+  readonly unique: boolean;
+  readonly valid: boolean;
+  readonly columns: readonly string[];
+  /** Every key column ascending (pg_index.indoption all 0). */
+  readonly ascending: boolean;
+  readonly hasExpressions: boolean;
+  readonly partial: boolean;
+  /** The predicate is a single IS NULL test on gas_used (read from pg_index.indpred's node text). */
+  readonly gasUsedIsNullPredicate: boolean;
+}
+
+/** What the invariants check of one leaf (design §5.2 step 3). */
+export interface LeafShapeFacts {
+  readonly indexes: readonly LeafIndexFacts[];
+  /** attname -> attcompression ('p' pglz, 'l' lz4, '' default) for the columns of PGLZ_COLUMNS. */
+  readonly compression: Readonly<Record<string, string>>;
+}
+
+/** A leaf after DETACH: what the DROP re-verification reads (design §5.4). */
+export interface DetachedLeafFacts {
+  readonly oid: number;
+  readonly relkind: string;
+  readonly isPartition: boolean;
+  /** The lowest `block_number < X` limit of its CHECK constraints, or null when none carries one. */
+  readonly upperLimit: number | null;
+}
+
+export type MaintenanceOutcome<T> = { readonly ran: true; readonly value: T } | { readonly ran: false };
+
+/**
+ * DDL and catalog SQL of the partition manager (Explorer Plan A PR-3), on its
+ * dedicated session. Every relation name it splices into SQL is checked
+ * against the leaf regex or the four table names first.
+ */
+export interface IPartitionMaintenanceSession {
+  currentDatabase(): Promise<string>;
+  readCatalog(): Promise<PartitionCatalog>;
+  /**
+   * C of `<t>_legacy_range` on the plain public.<t>, from its definition.
+   * Deparsing a CHECK opens the table (AccessShareLock, verified on 16.14),
+   * so this is bounded by a 2 s lock_timeout and only ever runs while a
+   * cutover has constrained the table.
+   */
+  readLegacyRangeLimit(table: ExplorerHistoryTable): Promise<number | null>;
+  /** Structural shapes of the given leaves, keyed by oid; lock-free. */
+  readLeafShapes(oids: readonly number[]): Promise<Map<number, LeafShapeFacts>>;
+  /** One transaction: CREATE ... LIKE, key, indexes, ATTACH (design §1.3). */
+  createLeaf(spec: LeafSpec): Promise<void>;
+  /**
+   * Drop a plain, unattached leaf-named table that stands where a leaf must
+   * be created, only if it is empty (design §5.3); re-checked under its lock.
+   */
+  dropStrayLeaf(name: string): Promise<"dropped" | "not-empty" | "changed">;
+  /** A pg_dump session is connected (application_name pg_dump...). */
+  dumpSessionActive(): Promise<boolean>;
+  /**
+   * A transaction older than `olderThanSec` (a prepared one included) holds
+   * or awaits a lock on any of `relations` (amendment A2 DETACH pre-check).
+   */
+  oldLockHolders(relations: readonly string[], olderThanSec: number): Promise<boolean>;
+  /** An anti-wraparound vacuum runs on `leaf` (amendment A2 DETACH pre-check). */
+  wraparoundVacuumRunning(leaf: string): Promise<boolean>;
+  /**
+   * Another client backend of this database has a transaction older than
+   * `olderThanSec`, or a prepared transaction is that old (amendment A2
+   * FINALIZE pre-check: FINALIZE waits for every older snapshot).
+   */
+  oldTransactions(olderThanSec: number): Promise<boolean>;
+  /**
+   * DETACH ... CONCURRENTLY, each statement its own autocommit query.
+   * 'pending' when its wait was cut short after phase 1 (the leaf stays
+   * detach-pending and FINALIZE completes it).
+   */
+  detachConcurrently(table: ExplorerHistoryTable, leaf: string): Promise<"detached" | "pending">;
+  /** DETACH ... FINALIZE under lock_timeout 30 s / statement_timeout 60 s (amendment A2). */
+  finalizeDetach(table: ExplorerHistoryTable, leaf: string): Promise<"detached" | "timeout">;
+  /** The detached leaf's catalog facts, or null when no such relation exists. */
+  detachedLeafFacts(name: string): Promise<DetachedLeafFacts | null>;
+  /**
+   * DROP a detached leaf in one transaction that re-verifies, under the
+   * table's own ACCESS EXCLUSIVE lock (lock_timeout 2 s): the drop-guard
+   * name, relkind 'r', not a partition, and a CHECK upper limit at most
+   * `maxUpperLimit` (the storage floor).
+   */
+  dropDetachedLeaf(name: string, maxUpperLimit: number): Promise<"dropped" | "refused" | "timeout">;
+  /**
+   * The stale-CHECK guard's drop (amendment A1): LOCK TABLE ONLY public.<t>
+   * (lock_timeout 4 s), re-check on the locked relation that it is still
+   * `expectedOid`, plain, not a partition and carries `<t>_legacy_range`,
+   * then ALTER TABLE ONLY ... DROP CONSTRAINT; otherwise roll back.
+   */
+  dropLegacyRange(table: ExplorerHistoryTable, expectedOid: number): Promise<"dropped" | "changed" | "timeout">;
+  /**
+   * Bytes per attached, not detach-pending leaf of the given partitioned
+   * tables, keyed by leaf name. The only size call in backend/src (A2): it
+   * opens each leaf, so it runs only here, after the session's DDL, under a
+   * 2 s lock_timeout.
+   */
+  leafSizes(tables: readonly ExplorerHistoryTable[]): Promise<Map<string, number>>;
+}
+
+/** The partition manager's seam to Postgres (absent on the SQLite rollback store). */
+export interface IExplorerPartitionAdmin {
+  /**
+   * Run `fn` on a dedicated session (application_name nest-explorer-partmaint)
+   * holding the manager's single-instance advisory lock; `{ ran: false }`
+   * when another session holds that lock. The session is discarded after.
+   */
+  withMaintenance<T>(fn: (session: IPartitionMaintenanceSession) => Promise<T>): Promise<MaintenanceOutcome<T>>;
+}
+
 export interface IExplorerRepositories {
   readonly blocks: IBlockRepository;
   readonly gaps: IExplorerGapRepository;
   readonly retention: IExplorerRetentionRepository;
+  /**
+   * Partition maintenance (Explorer Plan A PR-3): Postgres only; the SQLite
+   * rollback store leaves it undefined.
+   */
+  readonly partitions?: IExplorerPartitionAdmin;
   readonly transactions: ITransactionRepository;
   readonly logs: ILogRepository;
   readonly tokenTransfers: ITokenTransferRepository;

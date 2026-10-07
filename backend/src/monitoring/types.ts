@@ -295,6 +295,52 @@ export interface IndexerMetrics {
   vsTip?: number | null;
 }
 
+/** One explorer history table as the partition manager last described it. */
+export interface ExplorerStorageTableMetrics {
+  table: string;
+  mode: "plain" | "partitioned" | "missing" | "other";
+  /** Attached, not detach-pending leaves. */
+  leaves: number;
+  runwayBlocks: number | null;
+  runwayHours: number | null;
+  bytes: number | null;
+  /** The next leaf to retire and what holds it, if anything. */
+  next: string | null;
+  heldBy: string[];
+  detachPendingSince: number | null;
+  violations: string[];
+  staleCheck: { c: number | null; distance: number | null; level: string } | null;
+  /** Children of `<t>_tail` (a copy-back in progress): reported only. */
+  copyback: string[];
+}
+
+/**
+ * Explorer Plan A storage, from the partition manager's status record
+ * (`monitor:partitions:explorer`, explorer role) and CoreIndexer's
+ * `explorer:partition_miss_at` stamp. No catalog read happens here.
+ */
+export interface ExplorerStorageMetrics {
+  /** False when the explorer has never written a record (a build without the manager). */
+  reporting: boolean;
+  /** The manager's last finished pass (the record's lastPassAt) is younger than EXPLORER_PARTITIONS_STALE_MS. */
+  fresh: boolean;
+  /** Age of that pass (ms); null without a record. */
+  ageMs: number | null;
+  /** EXPLORER_PARTITION_MANAGER_ENABLED as the manager reported it. */
+  enabled: boolean;
+  /** plain: every table plain; partitioned: every table partitioned; mixed: in between (a cutover in progress). */
+  mode: "plain" | "partitioned" | "mixed" | "unknown";
+  width: number | null;
+  tables: ExplorerStorageTableMetrics[];
+  /** The last window that failed on a missing partition (unix ms), or null. */
+  lastMissAt: number | null;
+  lastError: string | null;
+  /** One line for the dashboard, beside the explorer-prune switch. Status labels only (proposed copy). */
+  line: string;
+  /** Signals this state raises (design §7 and amendment A4); healthSummary turns them into alerts. */
+  issues: Array<{ level: "critical" | "warn"; message: string }>;
+}
+
 /**
  * Bounded history backfill: a one-shot loop that walks BACKWARD from the live
  * window floor down to `head - windowBlocks`, then stops. Distinct from the live
@@ -415,6 +461,12 @@ export interface ExplorerMetrics {
     contractCreations: number;
     relationships: number;
   };
+  /**
+   * Explorer Plan A storage: the partition manager's status record
+   * (`monitor:partitions:explorer`), read like the healer's. Absent before
+   * the first read and on builds without the manager.
+   */
+  storage?: ExplorerStorageMetrics | null;
   /** Mirror of chain.pipelines.explorer.state (optional until the builder fills it). */
   state?: PipelineState | null;
   /** Signed: node executed head − watermark (negative = watermark ahead of the node). */

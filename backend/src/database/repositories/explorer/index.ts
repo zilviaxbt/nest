@@ -68,6 +68,44 @@ export type {
   RetentionWriteView,
   TableNumbers,
 } from "./retentionFloors";
+export {
+  classifyPartitionWriteError,
+  isPartitionGateError,
+  LegacyRangeViolation,
+  MissingPartitionError,
+} from "./partitionErrors";
+export type { PartitionGateError } from "./partitionErrors";
+export {
+  assertLeafName,
+  baseLeafName,
+  checkUpperLimits,
+  EXPLORER_PARTITION_BLOCKS,
+  LEAF_INDEXES,
+  LEAF_NAME_RE,
+  LEAF_RELOPTIONS,
+  leafCreationStatements,
+  legacyLeafName,
+  legacyRangeName,
+  MAX_LEAF_INDEX,
+  parseLeafName,
+  PGLZ_COLUMNS,
+  regularLeafName,
+  regularLeafRange,
+  tailTableName,
+} from "./partitionLayout";
+export type { LeafIndexSpec, LeafKind, LeafSpec, ParsedLeafName } from "./partitionLayout";
+export type {
+  DetachedLeafFacts,
+  HistoryTableFacts,
+  IExplorerPartitionAdmin,
+  IPartitionMaintenanceSession,
+  LeafIndexFacts,
+  LeafNamedRelation,
+  LeafShapeFacts,
+  MaintenanceOutcome,
+  PartitionCatalog,
+  PartitionChildFacts,
+} from "./IExplorerRepositories";
 export type {
   IExplorerRepositories,
   IExplorerRetentionRepository,
