@@ -170,8 +170,18 @@ export function NewsWidget() {
   }, []);
 
   useEffect(() => {
-    load();
-    const id = setInterval(load, REFRESH_MS);
+    // One read at a time: a tick that lands while the last one is still out
+    // is skipped rather than stacked on a slow backend.
+    let inFlight = false;
+    const tick = () => {
+      if (inFlight) return;
+      inFlight = true;
+      void load().finally(() => {
+        inFlight = false;
+      });
+    };
+    tick();
+    const id = setInterval(tick, REFRESH_MS);
     return () => clearInterval(id);
   }, [load]);
 

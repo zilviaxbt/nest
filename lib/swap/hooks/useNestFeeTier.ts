@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { usePoll } from "@/lib/hooks/usePoll";
+import { POLL_WEDGED_RUN_MS, usePoll } from "@/lib/hooks/usePoll";
 import { fetchFeeTier } from "../client";
 import type { NestFeeTier } from "../types";
 
@@ -14,7 +14,8 @@ const REFRESH_INTERVAL_MS = 30_000;
  * The USD value of $NEST holdings is re-checked every 30s so the widget can show
  * whether the wallet qualifies for the discounted fee. The server remains the
  * source of truth for the fee actually charged on a quote. Polling runs through
- * usePoll so a hidden tab doesn't keep hitting the endpoint.
+ * usePoll so a hidden tab doesn't keep hitting the endpoint, and a tick never
+ * aborts or stacks on a load that is already out for the same wallet.
  */
 export function useNestFeeTier(address: string | null | undefined): {
   feeTier: NestFeeTier | null;
@@ -23,13 +24,37 @@ export function useNestFeeTier(address: string | null | undefined): {
   const [feeTier, setFeeTier] = useState<NestFeeTier | null>(null);
   const [loading, setLoading] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  // The load still out, and the wallet it is for. The mount and wallet-switch
+  // loads run from the effect below, outside usePoll's in-flight record, so a
+  // tick that lands while one is pending joins it here rather than aborting it
+  // to start the same request again.
+  const pendingRef = useRef<{
+    address: string | null;
+    promise: Promise<void>;
+    startedAt: number;
+  } | null>(null);
 
   const load = useCallback(() => {
+    const key = address ?? null;
+    const pending = pendingRef.current;
+    // Never join an aborted load: the effect cleanup aborts on a wallet switch
+    // or unmount, and an aborted load no longer writes. Nor one older than
+    // usePoll's wedge ceiling: that one is presumed stuck, so it is aborted and
+    // replaced below instead of being joined indefinitely.
+    if (
+      pending &&
+      pending.address === key &&
+      abortRef.current &&
+      !abortRef.current.signal.aborted &&
+      Date.now() - pending.startedAt < POLL_WEDGED_RUN_MS
+    ) {
+      return pending.promise;
+    }
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     setLoading(true);
-    fetchFeeTier(address ?? null, controller.signal)
+    const promise = fetchFeeTier(key, controller.signal)
       .then((t) => {
         if (!controller.signal.aborted) setFeeTier(t);
       })
@@ -38,7 +63,12 @@ export function useNestFeeTier(address: string | null | undefined): {
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
+        // Only ever retire our own entry: a newer load may have replaced it.
+        if (pendingRef.current?.promise === promise) pendingRef.current = null;
       });
+    pendingRef.current = { address: key, promise, startedAt: Date.now() };
+    // Returned so usePoll sees a tick's load as in flight until it settles.
+    return promise;
   }, [address]);
 
   // One immediate load (also fires on wallet change); the poll below owns the

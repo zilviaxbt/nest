@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { clearChatSession, readChatSession } from "@/lib/chat/session-client";
 import * as dmClient from "@/lib/chat/dm-requests-client";
@@ -23,6 +23,10 @@ export function useDmThreads(address: string | null | undefined) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsAuthorization, setNeedsAuthorization] = useState(false);
+  // A wallet switch doesn't cancel the read already out; its reply checks this
+  // and bails rather than paint the previous wallet's threads under the new one.
+  const addressRef = useRef(address);
+  addressRef.current = address;
 
   const refresh = useCallback(async () => {
     if (!address) {
@@ -38,12 +42,15 @@ export function useDmThreads(address: string | null | undefined) {
       return;
     }
     setLoading(true);
+    const stale = () => addressRef.current !== address;
     try {
       const next = await dmClient.fetchDmThreads(session.token);
+      if (stale()) return;
       setData(next);
       setError(null);
       setNeedsAuthorization(false);
     } catch (err) {
+      if (stale()) return;
       if (isSessionRejected(err)) {
         clearChatSession(address);
         setData(null);
@@ -53,7 +60,7 @@ export function useDmThreads(address: string | null | undefined) {
         setError(err instanceof Error ? err.message : "Failed to load message requests");
       }
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, [address]);
 

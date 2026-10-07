@@ -123,7 +123,12 @@ export function LiquidityWidget() {
 
   useEffect(() => {
     let cancelled = false;
+    // One read at a time: a tick that lands while the last one is still out
+    // is skipped rather than stacked on a slow backend.
+    let inFlight = false;
     const load = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch("/api/defi-pools");
         if (res.ok) {
@@ -135,6 +140,8 @@ export function LiquidityWidget() {
         }
       } catch {
         /* keep showing the last payload; the data-age tick reports the gap */
+      } finally {
+        inFlight = false;
       }
       if (!cancelled) setLoading(false);
     };

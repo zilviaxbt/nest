@@ -275,16 +275,24 @@ export function BridgeMonitorClient() {
   const [tokenQuery, setTokenQuery] = useState("");
   const [minUsd, setMinUsd] = useState("");
 
+  // The query of the newest read. Switching the time window doesn't cancel the
+  // read already out, so a slow reply for the previous window bails before
+  // any write instead of landing after the new one.
+  const latestQuery = useRef<string | null>(null);
+
   const fetchBridgeTxs = useCallback(async () => {
+    const query = `/api/bridge-transactions?since=${since.since}&limit=500`;
+    latestQuery.current = query;
+    const stale = () => latestQuery.current !== query;
     try {
-      const res = await fetch(
-        `/api/bridge-transactions?since=${since.since}&limit=500`
-      );
+      const res = await fetch(query);
+      if (stale()) return;
       if (!res.ok) {
         setError(`API ${res.status}`);
         return;
       }
       const data: BridgeTx[] = await res.json();
+      if (stale()) return;
       if (!Array.isArray(data)) {
         setError("Unexpected response");
         return;
@@ -307,9 +315,9 @@ export function BridgeMonitorClient() {
       isFirstLoad.current = false;
       setTxs(data);
     } catch {
-      setError("Failed to fetch bridge transactions");
+      if (!stale()) setError("Failed to fetch bridge transactions");
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, [since.since]);
 

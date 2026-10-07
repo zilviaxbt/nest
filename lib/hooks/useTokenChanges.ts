@@ -86,7 +86,18 @@ export function useTokenChanges(options: UseTokenChangesOptions = {}) {
           if (!cancelled) setLoading(false);
         });
 
-    void fetchOnce();
+    // One read at a time: a tick that lands while the last one is still out
+    // is skipped rather than stacked on a slow backend.
+    let inFlight = false;
+    const poll = () => {
+      if (inFlight) return;
+      inFlight = true;
+      void fetchOnce().finally(() => {
+        inFlight = false;
+      });
+    };
+
+    poll();
     if (!pollMs) {
       return () => {
         cancelled = true;
@@ -94,7 +105,7 @@ export function useTokenChanges(options: UseTokenChangesOptions = {}) {
     }
     const id = window.setInterval(() => {
       if (document.hidden) return;
-      void fetchOnce();
+      poll();
     }, pollMs);
     return () => {
       cancelled = true;

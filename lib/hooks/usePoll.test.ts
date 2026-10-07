@@ -211,4 +211,145 @@ describe("usePoll", () => {
     vi.advanceTimersByTime(5_000);
     expect(cb).toHaveBeenCalledTimes(1); // only the mount fire
   });
+
+  /*
+   * One run at a time. A slow backend (the BFF's upstream timeout is 15s)
+   * must not let a 5s poll stack a second and third request per viewer:
+   * ticks that land while the previous run is pending are skipped, and the
+   * first tick after it settles runs normally.
+   */
+  describe("in-flight guard", () => {
+    type Deferred = { promise: Promise<void>; resolve: () => void };
+    const deferred = (): Deferred => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+    /** A callback whose every run returns a fresh pending promise. */
+    const slowCallback = () => {
+      const runs: Deferred[] = [];
+      const cb = vi.fn(() => {
+        const d = deferred();
+        runs.push(d);
+        return d.promise;
+      });
+      return { cb, runs };
+    };
+    // Lets the settle bookkeeping (a finally() reaction) run.
+    const flush = async () => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    };
+
+    it("skips ticks while a slow run is pending instead of stacking them", async () => {
+      const { cb, runs } = slowCallback();
+      mount(cb, { intervalMs: 1_000 });
+      expect(cb).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(3_000); // three ticks against a 15s backend
+      expect(cb).toHaveBeenCalledTimes(1);
+
+      runs[0]!.resolve();
+      await flush();
+      expect(cb).toHaveBeenCalledTimes(1); // settling doesn't fire by itself
+
+      vi.advanceTimersByTime(1_000);
+      expect(cb).toHaveBeenCalledTimes(2); // the next tick runs normally
+      runs[1]!.resolve();
+      await flush();
+      vi.advanceTimersByTime(1_000);
+      expect(cb).toHaveBeenCalledTimes(3); // and the cadence carries on
+    });
+
+    it("releases the guard after a run settles quickly, so a fast backend never skips", async () => {
+      const cb = vi.fn(() => Promise.resolve());
+      mount(cb, { intervalMs: 1_000 });
+      for (let i = 0; i < 3; i++) {
+        await flush();
+        vi.advanceTimersByTime(1_000);
+      }
+      expect(cb).toHaveBeenCalledTimes(4);
+    });
+
+    it("keeps gating across an intervalMs re-arm and a disable/enable flip", async () => {
+      const { cb, runs } = slowCallback();
+      mount(cb, { intervalMs: 1_000 });
+      mount(cb, { intervalMs: 3_000 }); // desk rescale while the request is out
+      vi.advanceTimersByTime(3_000);
+      expect(cb).toHaveBeenCalledTimes(1);
+
+      mount(cb, { intervalMs: 3_000, enabled: false });
+      mount(cb, { intervalMs: 3_000, enabled: true }); // tile scrolls back in
+      expect(cb).toHaveBeenCalledTimes(1); // arming fire skipped: a run is still out
+
+      runs[0]!.resolve();
+      await flush();
+      vi.advanceTimersByTime(3_000);
+      expect(cb).toHaveBeenCalledTimes(2);
+    });
+
+    it("skips the visible-again catch-up while a run is pending; hidden still pauses", async () => {
+      const { cb, runs } = slowCallback();
+      mount(cb, { intervalMs: 1_000 });
+
+      doc.visibilityState = "hidden";
+      doc.dispatch("visibilitychange");
+      runs[0]!.resolve();
+      await flush();
+      vi.advanceTimersByTime(5_000);
+      expect(cb).toHaveBeenCalledTimes(1); // hidden: nothing fires even once free
+
+      doc.visibilityState = "visible";
+      doc.dispatch("visibilitychange");
+      expect(cb).toHaveBeenCalledTimes(2); // catch-up on return
+
+      doc.visibilityState = "hidden";
+      doc.dispatch("visibilitychange");
+      doc.visibilityState = "visible";
+      doc.dispatch("visibilitychange");
+      expect(cb).toHaveBeenCalledTimes(2); // catch-up skipped: run 2 still pending
+
+      runs[1]!.resolve();
+      await flush();
+      vi.advanceTimersByTime(1_000);
+      expect(cb).toHaveBeenCalledTimes(3);
+    });
+
+    it("ignores a response that settles after unmount", async () => {
+      const { cb, runs } = slowCallback();
+      mount(cb, { intervalMs: 1_000 });
+      harness.unmount();
+
+      runs[0]!.resolve();
+      await flush();
+      vi.advanceTimersByTime(5_000);
+      expect(cb).toHaveBeenCalledTimes(1); // the late settle schedules nothing
+
+      // A fresh mount owns its own guard: the dead instance's run can't block it.
+      const next = slowCallback();
+      mount(next.cb, { intervalMs: 1_000 });
+      expect(next.cb).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops gating on a run that never settles after 60s, and its late settle can't release the newer run", async () => {
+      const { cb, runs } = slowCallback();
+      mount(cb, { intervalMs: 1_000 });
+
+      vi.advanceTimersByTime(59_000);
+      expect(cb).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1_000);
+      expect(cb).toHaveBeenCalledTimes(2); // wedge ceiling reached: poll again
+
+      runs[0]!.resolve(); // the wedged run finally comes back
+      await flush();
+      vi.advanceTimersByTime(1_000);
+      expect(cb).toHaveBeenCalledTimes(2); // run 2 still gates
+
+      runs[1]!.resolve();
+      await flush();
+      vi.advanceTimersByTime(1_000);
+      expect(cb).toHaveBeenCalledTimes(3);
+    });
+  });
 });

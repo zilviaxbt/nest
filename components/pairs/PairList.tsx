@@ -95,6 +95,11 @@ export function PairList({
   // background refresh never flashes the skeleton over live data.
   const paramsKey = `${limit}|${token0 ?? ""}|${token1 ?? ""}|${viewMode}`;
   const deliveredKey = useRef<string | null>(null);
+  // The read currently out, if any. The silent-refresh interval skips a tick
+  // while one is pending: a bump re-runs the fetch effect, which marks the
+  // pending read stale, so against a backend slower than refreshMs every reply
+  // would be thrown away while the requests stacked and the list froze.
+  const inFlightRef = useRef<object | null>(null);
 
   useEffect(() => {
     if (useExternal) {
@@ -116,6 +121,8 @@ export function PairList({
     params.set("view", viewMode);
     if (token0) params.set("token0", token0);
     if (token1) params.set("token1", token1);
+    const request = {};
+    inFlightRef.current = request;
     fetch(`/api/pools?${params}`)
       .then(async (r) => {
         const data = await r.json();
@@ -136,6 +143,7 @@ export function PairList({
         if (!stale && !silent) setError(e instanceof Error ? e.message : "Failed to load");
       })
       .finally(() => {
+        if (inFlightRef.current === request) inFlightRef.current = null;
         if (!stale && !silent) setLoading(false);
       });
     return () => {
@@ -147,7 +155,7 @@ export function PairList({
   useEffect(() => {
     if (!refreshMs || useExternal) return;
     const id = window.setInterval(() => {
-      if (document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden" || inFlightRef.current) return;
       setRefreshTick((n) => n + 1);
     }, refreshMs);
     return () => window.clearInterval(id);
