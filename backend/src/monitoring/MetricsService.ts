@@ -211,8 +211,8 @@ export const FALLBACK_CRITICAL_AFTER_MS = 15 * 60_000;
 /**
  * O6: the fallback endpoint itself is "erroring" at this many failed calls per
  * minute AND this share of its calls. Owner-ruling defaults: the floor keeps a
- * lone deterministic bad call (the empty-hash getTransactionInput every ~2m)
- * from paging.
+ * lone deterministic bad call from paging (the empty-hash getTransactionInput
+ * every ~2m was one, until LaunchImageJob stopped asking for empty hashes).
  */
 export const FALLBACK_ERRORS_PER_MIN = 5;
 export const FALLBACK_ERROR_SHARE = 0.5;

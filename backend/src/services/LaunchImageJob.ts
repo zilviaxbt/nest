@@ -43,6 +43,7 @@ const METADATA_JSON_MAX_BYTES = 64 * 1024;
 /** Candidates tried per launch — real pads embed one, garbled blobs zero. */
 const MAX_CANDIDATES = 3;
 const TRANSIENT_RETRY_SEC = 3_600;
+const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 const ATTEMPT_CAP = 20_000;
 /** A 404 on a launch older than this is a permanent verdict. */
 const NOT_FOUND_FINAL_AGE_SEC = 7 * 86_400;
@@ -156,6 +157,12 @@ export class LaunchImageJob implements ILifecycle {
       for (const launch of batch) {
         if (this.stopped) break;
         const key = launch.token.toLowerCase();
+        // A launch synthesized before its creation log was seen has no tx
+        // hash yet. The queue skips those rows; this guards any other source.
+        if (!TX_HASH_RE.test(launch.txHash)) {
+          this.noteTransient(key, nowSec);
+          continue;
+        }
         try {
           const input = await this.client.getTransactionInput!(launch.txHash);
           if (input === null) {

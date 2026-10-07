@@ -92,6 +92,7 @@ export class LaunchRepository {
            JOIN tokens t ON t.address = lower(l.token)
           WHERE l.image_scan_ts IS NULL
             AND (t.logo_url IS NULL OR t.logo_url = '')
+            AND length(l.tx_hash) = 66
           ORDER BY l.block DESC
           LIMIT ?`,
       )

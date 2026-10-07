@@ -172,6 +172,25 @@ describe("LaunchImageJob.resolveOne", () => {
 });
 
 describe("LaunchImageJob pass", () => {
+  it("never asks the node for a launch whose creation tx hash is unknown", async () => {
+    const jobLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const launch = { token: "0xAbC0000000000000000000000000000000000002", txHash: "", ts: 0 };
+    const repos = {
+      launches: { listImageScanQueue: async () => [launch], markImageScanned: vi.fn() },
+      tokens: { updateLogo: vi.fn() },
+    } as unknown as IRepositories;
+    const getTransactionInput = vi.fn(async () => null);
+    const client = { getTransactionInput } as unknown as IChainClient;
+    const job = new LaunchImageJob(repos, client, { child: () => jobLogger } as unknown as ILogger, {} as IMetaRepository);
+    await (job as unknown as { tick(): Promise<void> }).tick();
+    // An empty hash earns only an invalid-argument error from every endpoint,
+    // and the RPC breaker would count it against the node and retry it on the
+    // fallback. Not stamped either: a replay can still fill the hash in.
+    expect(getTransactionInput).not.toHaveBeenCalled();
+    expect(repos.launches.markImageScanned).not.toHaveBeenCalled();
+  });
+
+
   it("reports fetch failures on a pass that stored and stamped nothing", async () => {
     const jobLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     const launch = { token: "0xAbC0000000000000000000000000000000000001", txHash: "0x01", ts: 0 };

@@ -2776,7 +2776,10 @@ class PgLaunchRepository {
   /**
    * LaunchImageJob queue: logoless tokens not yet calldata-scanned, newest
    * first. tokens.address is stored lowercase, so lower(l.token) probes its
-   * primary key; the launches side walks idx_launches_block backward.
+   * primary key; the launches side walks idx_launches_block backward. Rows
+   * without a full creation tx hash are left out: there is no calldata to
+   * read until a replay fills the hash in, and asking a node for an empty
+   * hash only earns an invalid-argument error.
    */
   async listImageScanQueue(limit: number): Promise<Launch[]> {
     const { rows } = await this.exec.query<LaunchRow>(
@@ -2784,6 +2787,7 @@ class PgLaunchRepository {
          JOIN tokens t ON t.address = lower(l.token)
         WHERE l.image_scan_ts IS NULL
           AND (t.logo_url IS NULL OR t.logo_url = '')
+          AND length(l.tx_hash) = 66
         ORDER BY l.block DESC
         LIMIT $1`,
       [Math.max(1, Math.min(500, limit))],
