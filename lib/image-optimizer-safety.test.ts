@@ -1,3 +1,22 @@
+// Decoder-floor tripwire for the /_next/image optimizer.
+//
+// This file deliberately imports Next internals (next/dist/server/
+// image-optimizer): it drives the optimizer Next actually ships against the
+// sharp that npm actually installed, so it fails when the installed libheif is
+// below the floor of Next's own AVIF guard (1.23.2; GHSA-2xp9-vwfh-vxw4 and
+// sharp's GHSA-rgj7-g3m4-5g8c). That happens if package.json loses its
+// "overrides.sharp" pin or a lockfile rewrite brings back sharp 0.34.x.
+// It covers node_modules only, not the traced .next/standalone bundle the
+// droplets run; output tracing can drop files there, so check that separately.
+//
+// When a Next upgrade (the Next 16 migration, say) moves or renames these
+// exports, do not delete or skip this file: find where the new Next keeps the
+// optimizer's decoder-safety check, re-point the import, and keep all three
+// assertions (old libheif refused, installed libheif accepted with AVIF still
+// converting, SVG still rejected). The override can go once Next's own
+// optional sharp range stops admitting unpatched releases; today it is
+// "^0.34.3 || ^0.35.4", while 0.35.5 is the first sharp with all three
+// published decoder fixes (libvips, libheif, librsvg).
 import { describe, expect, it } from "vitest";
 import { getSharp, imageOptimizer, isAvifDecodeSafe } from "next/dist/server/image-optimizer";
 
