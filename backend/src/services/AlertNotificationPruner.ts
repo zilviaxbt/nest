@@ -4,6 +4,7 @@ import type {
   IAlertOutboxRepository,
 } from "../database/repositories/PgAlertsRepositories";
 import type { ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /**
  * Link codes (expired or consumed) are kept this long past that point, so a
@@ -69,6 +70,9 @@ export class AlertNotificationPruner implements ILifecycle {
   private running = false;
   private pruning = false;
   private timer: NodeJS.Timeout | undefined;
+  private first: NodeJS.Timeout | undefined;
+  /** The prune in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly notifications: IAlertNotificationRepository,
@@ -86,23 +90,30 @@ export class AlertNotificationPruner implements ILifecycle {
       return;
     }
     this.running = true;
+    this.background.reset();
     this.logger.info("started", {
       retentionDays: this.retentionDays,
       retentionPerOwner: this.retentionPerOwner,
     });
-    this.timer = setInterval(() => void this.prune(), this.intervalMs);
+    this.timer = setInterval(() => this.background.run(() => this.prune()), this.intervalMs);
     this.timer.unref?.();
     // Delay the first prune so it never competes with startup warm-up.
-    const first = setTimeout(() => void this.prune(), 5 * 60_000);
-    first.unref?.();
+    this.first = setTimeout(() => this.background.run(() => this.prune()), 5 * 60_000);
+    this.first.unref?.();
   }
 
+  /** Resolves once the prune in flight has finished its chunk; the drain ends there. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.first) {
+      clearTimeout(this.first);
+      this.first = undefined;
+    }
+    await this.background.settle();
   }
 
   private async prune(): Promise<void> {
@@ -155,7 +166,7 @@ export class AlertNotificationPruner implements ILifecycle {
         });
       }
     } catch (err) {
-      this.logger.warn("Alert prune failed", {
+      this.background.logFailure(this.logger, "warn", "Alert prune failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

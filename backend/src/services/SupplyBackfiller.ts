@@ -8,6 +8,7 @@ import type {
   ITokenRepository,
 } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 export const SUPPLY_BACKFILL_WINDOW = 100_000;
 
@@ -27,6 +28,9 @@ export const SUPPLY_BACKFILL_WINDOW = 100_000;
 export class SupplyBackfiller implements ILifecycle {
   private readonly logger: ILogger;
   private running = false;
+  private kick: NodeJS.Timeout | undefined;
+  /** The pass, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly tokens: ITokenRepository,
@@ -41,11 +45,18 @@ export class SupplyBackfiller implements ILifecycle {
 
   public async start(): Promise<void> {
     this.running = true;
-    setTimeout(() => void this.run(), 20_000);
+    this.background.reset();
+    this.kick = setTimeout(() => this.background.run(() => this.run()), 20_000);
   }
 
+  /** Resolves once the pass has stopped at its next token. */
   public async stop(): Promise<void> {
     this.running = false;
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
   }
 
   private async run(): Promise<void> {
@@ -71,6 +82,7 @@ export class SupplyBackfiller implements ILifecycle {
         this.logger,
         5_000,
         "Supply backfill",
+        (ms) => this.background.sleep(ms),
       );
       if (!ok) break;
       try {

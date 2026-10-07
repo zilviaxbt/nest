@@ -12,6 +12,7 @@ import type { CoreIndexer } from "./CoreIndexer";
 import { META_EXPLORER_LAST_BLOCK } from "./CoreIndexer";
 import { BLOCKED_RETRY_BASE_MS, CHUNK_MAX_ATTEMPTS, ExplorerGapHealer } from "./ExplorerGapHealer";
 import { LegacyRangeViolation, MissingPartitionError } from "../../database/repositories/explorer";
+import { RecordingLogger } from "../../test/kit";
 
 /**
  * The healer's contract (owner ruling 2026-08-26 — never have gaps): owed
@@ -648,5 +649,94 @@ describe("ExplorerGapHealer — partition gate errors are a closed gate (Explore
     await healer.healOnce();
     expect(repos.gaps.recordBlocked).not.toHaveBeenCalled();
     expect(blocked).toEqual([expect.objectContaining({ blockNumber: 42, attempts: 1, reason: "block body not found" })]);
+  });
+});
+
+describe("ExplorerGapHealer — shutdown", () => {
+  /**
+   * 2026-10-07 22:30Z: the box explorer logged "Cannot use a pool after
+   * calling end on the pool" from [explorer-gap-heal] on every restart:
+   * stop() only cleared a flag, and the heal in flight ran on into the closed
+   * pool. stop() now waits for it.
+   */
+  const POOL_CLOSED = "Cannot use a pool after calling end on the pool";
+  beforeEach(() => {
+    // Only the timers: the loop's first 15 s settle-in sleep is skipped by hand.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function gate(): { promise: Promise<void>; open: () => void } {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => (open = resolve));
+    return { promise, open };
+  }
+
+  function makeStoppableHealer() {
+    const { repos, book } = makeRepos([{ fromBlock: 1_000, toBlock: 1_100, createdTs: 1 }], 5_000);
+    const pool = { closed: false };
+    const entered = gate();
+    const release = gate();
+    const indexer = {
+      healRange: vi.fn(async () => {
+        entered.open();
+        await release.promise;
+        if (pool.closed) throw new Error(POOL_CLOSED);
+        return true;
+      }),
+    } as unknown as CoreIndexer;
+    const client = { getBlockNumber: async () => 5_010 } as unknown as IChainClient;
+    const logger = new RecordingLogger();
+    const healer = new ExplorerGapHealer(repos, indexer, client, logger);
+    return { healer, book, pool, entered, release, logger };
+  }
+
+  it("stop() waits for the chunk heal in flight; the range moves past it before stop resolves", async () => {
+    const { healer, book, entered, release, logger } = makeStoppableHealer();
+    await healer.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await entered.promise;
+
+    let stopped = false;
+    const stopping = healer.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+
+    release.open();
+    await stopping;
+    expect(book).toEqual([{ fromBlock: 1_064, toBlock: 1_100, createdTs: 1 }]); // one 64-block chunk healed
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+  });
+
+  it("a heal cut off by the closed pool leaves the range owed and logs no error", async () => {
+    const { healer, book, pool, entered, release, logger } = makeStoppableHealer();
+    await healer.start();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await entered.promise;
+
+    const stopping = healer.stop();
+    pool.closed = true; // the drain budget ran out with the heal still running
+    release.open();
+    await stopping;
+
+    expect(book).toEqual([{ fromBlock: 1_000, toBlock: 1_100, createdTs: 1 }]);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.meta?.stopping === true).map((l) => l.message)).toEqual([
+      "Gap chunk failed; will retry",
+    ]);
+  });
+
+  it("a healer idling between passes stops at once", async () => {
+    const { healer } = makeStoppableHealer();
+    await healer.start(); // parked in its 15 s settle-in sleep
+    let stopped = false;
+    const stopping = healer.stop().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(true);
+    await stopping;
   });
 });

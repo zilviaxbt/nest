@@ -1,4 +1,5 @@
 import type { ILifecycle, ILogger, IMetaRepository, ISwapRepository } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /**
  * Meta keys set to "1" once the one-time aggregate backfills have finished.
@@ -36,6 +37,9 @@ export class SwapPruner implements ILifecycle {
   private running = false;
   private pruning = false;
   private timer: NodeJS.Timeout | undefined;
+  private kick: NodeJS.Timeout | undefined;
+  /** The prune in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly swaps: ISwapRepository,
@@ -67,18 +71,25 @@ export class SwapPruner implements ILifecycle {
       return;
     }
     this.running = true;
+    this.background.reset();
     this.logger.info("started", { retentionHours: this.retentionHours });
-    this.timer = setInterval(() => void this.prune(), this.intervalMs);
+    this.timer = setInterval(() => this.background.run(() => this.prune()), this.intervalMs);
     // Delay the first prune so it never competes with startup/backfill warm-up.
-    setTimeout(() => void this.prune(), 5 * 60_000);
+    this.kick = setTimeout(() => this.background.run(() => this.prune()), 5 * 60_000);
   }
 
+  /** Resolves once the prune in flight has finished its chunk; the drain ends there. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
   }
 
   private async prune(): Promise<void> {
@@ -116,7 +127,9 @@ export class SwapPruner implements ILifecycle {
         });
       }
     } catch (err) {
-      this.logger.warn("Swap prune failed", { error: err instanceof Error ? err.message : String(err) });
+      this.background.logFailure(this.logger, "warn", "Swap prune failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       this.pruning = false;
     }

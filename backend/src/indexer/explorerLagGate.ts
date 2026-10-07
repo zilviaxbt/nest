@@ -58,6 +58,8 @@ export interface IExplorerLagGate {
     logger: ILogger,
     sleepMs: number,
     label: string,
+    /** The caller's own wait, when its stop() should cut a paused gate short (BackgroundWork.sleep). */
+    sleep?: (ms: number) => Promise<void>,
   ): Promise<boolean>;
   status?(): ExplorerLagGateStatus;
 }
@@ -149,6 +151,7 @@ export class ExplorerLagGate implements IExplorerLagGate {
     logger: ILogger,
     sleepMs: number,
     label: string,
+    sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
   ): Promise<boolean> {
     let announced = false;
     while (isRunning()) {
@@ -170,7 +173,7 @@ export class ExplorerLagGate implements IExplorerLagGate {
         });
         announced = true;
       }
-      await new Promise((r) => setTimeout(r, sleepMs));
+      await sleep(sleepMs);
     }
     return false;
   }

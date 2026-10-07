@@ -1,6 +1,7 @@
 import type { IChainClient, ILifecycle, ILogger, ICandleRepository, ISwapRepository, IMetaRepository, IBackfillTracker } from "../interfaces";
 import { PERSISTED_CANDLE_INTERVALS } from "../database/repositories/CandleRepository";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /** Bumped when backfill logic changes so existing flat OHLC rows get rebuilt. */
 const META_KEY = "candlesBackfilledFromSwapsV2";
@@ -55,17 +56,22 @@ export class CandleBackfiller implements ILifecycle {
       this.logger.info("Skipped — candles already backfilled from swaps");
       return;
     }
-    void this.run();
+    this.background.reset();
+    void this.background.track(this.run());
   }
 
   public async stop(): Promise<void> {
     // Lets the walk exit at the next pair boundary instead of racing the
     // closing DB pool into a spurious tracker 'failed' on every graceful
-    // restart. Progress is checkpointed; the next boot resumes.
+    // restart. Progress is checkpointed; the next boot resumes. Resolves once
+    // the pair in flight is written.
     this.stopped = true;
+    await this.background.settle();
   }
 
   private stopped = false;
+  /** The walk, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   private async run(): Promise<void> {
     try {
@@ -75,7 +81,8 @@ export class CandleBackfiller implements ILifecycle {
       while (!bounds && !this.stopped) {
         this.logger.info("Waiting for swaps before candle backfill");
         this.tracker?.update("candles", { status: "pending", detail: "Waiting for swaps" });
-        await new Promise((r) => setTimeout(r, 30_000));
+        await this.background.sleep(30_000);
+        if (this.stopped) return;
         bounds = await this.swaps.swapTimeBounds();
       }
       if (!bounds) return; // stopped while waiting for first swaps
@@ -121,6 +128,7 @@ export class CandleBackfiller implements ILifecycle {
             this.logger,
             this.gateSleepMs,
             "Candle backfill",
+            (ms) => this.background.sleep(ms),
           );
           if (!ok) return; // stopped while yielding
         }
@@ -159,7 +167,7 @@ export class CandleBackfiller implements ILifecycle {
       this.logger.info("Candle backfill complete", { pairs: pairs.length, buckets });
     } catch (err) {
       this.tracker?.fail("candles", err instanceof Error ? err.message : String(err));
-      this.logger.error("Candle backfill failed (will retry on next restart)", {
+      this.background.logFailure(this.logger, "error", "Candle backfill failed (will retry on next restart)", {
         error: err instanceof Error ? err.message : String(err),
       });
     }

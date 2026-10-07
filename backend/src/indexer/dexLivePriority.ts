@@ -111,6 +111,8 @@ export async function waitWhileDexLiveLagHigh(
   logger: ILogger,
   sleepMs: number,
   label: string,
+  /** The caller's own wait, when its stop() should cut a paused gate short (BackgroundWork.sleep). */
+  sleep: (ms: number) => Promise<void> = defaultSleep,
 ): Promise<boolean> {
   let announced = false;
   while (isRunning()) {
@@ -133,9 +135,13 @@ export async function waitWhileDexLiveLagHigh(
       });
       announced = true;
     }
-    await new Promise((r) => setTimeout(r, sleepMs));
+    await sleep(sleepMs);
   }
   return false;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 /** True when LogPoller history has reached (or passed) the target floor. */

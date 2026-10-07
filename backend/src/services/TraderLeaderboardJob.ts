@@ -10,6 +10,7 @@ import type {
   IMetaRepository,
   ITraderPnlRepository,
 } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /**
  * Rewrites the global Top Traders board (trader_leaderboard) from the
@@ -70,7 +71,10 @@ export interface TraderLeaderboardJobConfig {
 export class TraderLeaderboardJob implements ILifecycle {
   private readonly logger: ILogger;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private kick: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  /** The refresh in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private warnedUnseeded = false;
   /** 0 = never refreshed in this process. */
   private lastRefreshMs = 0;
@@ -94,9 +98,10 @@ export class TraderLeaderboardJob implements ILifecycle {
   public async start(): Promise<void> {
     // First refresh soon after boot (deferred so it never competes with
     // boot-time SQL), then steady cadence.
-    const kick = setTimeout(() => void this.refresh(), 45_000);
-    kick.unref?.();
-    this.timer = setInterval(() => void this.refresh(), this.config.refreshMs);
+    this.background.reset();
+    this.kick = setTimeout(() => this.background.run(() => this.refresh()), 45_000);
+    this.kick.unref?.();
+    this.timer = setInterval(() => this.background.run(() => this.refresh()), this.config.refreshMs);
     this.timer.unref?.();
     // A fabricated row on a board that claims every number has a receipt must
     // never be quiet. This warns on every boot until the env is cleared.
@@ -115,9 +120,13 @@ export class TraderLeaderboardJob implements ILifecycle {
     });
   }
 
+  /** Resolves once the refresh in flight has published (one statement; it is not cut short). */
   public async stop(): Promise<void> {
+    if (this.kick) clearTimeout(this.kick);
+    this.kick = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await this.background.settle();
   }
 
   private async refresh(): Promise<void> {
@@ -142,7 +151,7 @@ export class TraderLeaderboardJob implements ILifecycle {
     } catch (err) {
       // Loud, not debug: a refresh that keeps failing leaves a stale board on
       // a page that prints how fresh it is, so this must be visible in logs.
-      this.logger.error("Top Traders refresh failed; next tick retries", {
+      this.background.logFailure(this.logger, "error", "Top Traders refresh failed; next tick retries", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

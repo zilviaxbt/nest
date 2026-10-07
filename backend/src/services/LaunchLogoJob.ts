@@ -1,4 +1,5 @@
 import type { IChainClient, ILifecycle, ILogger, IRepositories } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 /**
  * Launch-card images. History of this file, because the source moved twice:
@@ -43,7 +44,10 @@ const GECKO_BASE = "https://api.geckoterminal.com/api/v2";
 export class LaunchLogoJob implements ILifecycle {
   private readonly logger: ILogger;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private kick: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  /** The tick in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /** token(lower) → last attempt (sec). Session-local; restarts re-ask, fine. */
   private readonly attempted = new Map<string, number>();
 
@@ -56,16 +60,21 @@ export class LaunchLogoJob implements ILifecycle {
   }
 
   public async start(): Promise<void> {
-    const kick = setTimeout(() => void this.tick(), KICK_MS);
-    kick.unref?.();
-    this.timer = setInterval(() => void this.tick(), TICK_MS);
+    this.background.reset();
+    this.kick = setTimeout(() => this.background.run(() => this.tick()), KICK_MS);
+    this.kick.unref?.();
+    this.timer = setInterval(() => this.background.run(() => this.tick()), TICK_MS);
     this.timer.unref?.();
     this.logger.info("started", { batch: BATCH, tickMs: TICK_MS, network: GECKO_NETWORK });
   }
 
+  /** Resolves once the tick in flight has stored what it fetched. */
   public async stop(): Promise<void> {
+    if (this.kick) clearTimeout(this.kick);
+    this.kick = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await this.background.settle();
   }
 
   private async tick(): Promise<void> {
@@ -126,7 +135,7 @@ export class LaunchLogoJob implements ILifecycle {
       }
       if (stored > 0) this.logger.debug("Launch logos stored", { stored, tried: batch.length });
     } catch (err) {
-      this.logger.warn("Launch logo tick failed; next tick retries", {
+      this.background.logFailure(this.logger, "warn", "Launch logo tick failed; next tick retries", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

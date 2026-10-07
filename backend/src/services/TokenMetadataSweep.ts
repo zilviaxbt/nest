@@ -7,6 +7,7 @@ import type {
   ITokenRepository,
 } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { Token } from "../types";
 import { isFallbackName, isFallbackSymbol } from "./TokenMetadataService";
 
@@ -85,6 +86,8 @@ export class TokenMetadataSweep implements ILifecycle {
   private running = true;
   private inFlight = false;
   private timer: NodeJS.Timeout | undefined;
+  /** The run, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private outagesAtCursor = 0;
   private readonly counts: SweepCounts = {
     scanned: 0,
@@ -106,15 +109,18 @@ export class TokenMetadataSweep implements ILifecycle {
 
   public async start(): Promise<void> {
     this.running = true;
+    this.background.reset();
     this.schedule(FIRST_RUN_DELAY_MS);
   }
 
+  /** Resolves once the run has stopped at its next batch (the cursor covers finished pages only). */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    await this.background.settle();
   }
 
   /** Walks from the stored cursor to the end of the table, or until stopped or an outage. */
@@ -158,17 +164,18 @@ export class TokenMetadataSweep implements ILifecycle {
       this.logger,
       5_000,
       "Token metadata sweep",
+      (ms) => this.background.sleep(ms),
     );
   }
 
   private schedule(delayMs: number): void {
-    this.timer = setTimeout(() => void this.runAndReschedule(), delayMs);
+    this.timer = setTimeout(() => this.background.run(() => this.runAndReschedule()), delayMs);
     this.timer.unref?.();
   }
 
   private async runAndReschedule(): Promise<void> {
     const result = await this.run().catch((err: unknown) => {
-      this.logger.warn("Token metadata sweep failed; will retry", {
+      this.background.logFailure(this.logger, "warn", "Token metadata sweep failed; will retry", {
         retryInMs: RETRY_DELAY_MS,
         error: err instanceof Error ? err.message : String(err),
       });

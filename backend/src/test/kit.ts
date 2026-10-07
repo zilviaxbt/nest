@@ -1,7 +1,7 @@
 import { Database, createSqliteDexAdapter } from "../database";
 import { createSqliteExplorerAdapter } from "../database/repositories/explorer";
 import type { ILogger, LogMeta } from "../interfaces";
-import type { RpcBlock, RpcReceipt } from "../types";
+import type { LogLevel, RpcBlock, RpcReceipt } from "../types";
 
 /** Silent logger for tests. */
 export class NoopLogger implements ILogger {
@@ -12,6 +12,45 @@ export class NoopLogger implements ILogger {
   error(_m: string, _meta?: LogMeta): void {}
   child(): ILogger {
     return this;
+  }
+}
+
+/** One line a {@link RecordingLogger} kept. */
+export interface RecordedLogLine {
+  readonly level: LogLevel;
+  readonly scope: string;
+  readonly message: string;
+  readonly meta?: LogMeta;
+}
+
+/** Keeps every line its tree of child loggers writes, for assertions on levels. */
+export class RecordingLogger implements ILogger {
+  public readonly level = "debug" as const;
+
+  constructor(
+    public readonly lines: RecordedLogLine[] = [],
+    private readonly scope = "",
+  ) {}
+
+  debug(message: string, meta?: LogMeta): void {
+    this.lines.push({ level: "debug", scope: this.scope, message, meta });
+  }
+  info(message: string, meta?: LogMeta): void {
+    this.lines.push({ level: "info", scope: this.scope, message, meta });
+  }
+  warn(message: string, meta?: LogMeta): void {
+    this.lines.push({ level: "warn", scope: this.scope, message, meta });
+  }
+  error(message: string, meta?: LogMeta): void {
+    this.lines.push({ level: "error", scope: this.scope, message, meta });
+  }
+  child(scope: string): ILogger {
+    return new RecordingLogger(this.lines, this.scope ? `${this.scope}:${scope}` : scope);
+  }
+
+  /** The lines written at `level`, from this logger or any of its children. */
+  public at(level: LogLevel): RecordedLogLine[] {
+    return this.lines.filter((line) => line.level === level);
   }
 }
 

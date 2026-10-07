@@ -3,15 +3,17 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   BlockSource,
   IChainClient,
+  IEventDispatcher,
   IIngestGapRepository,
+  ILogger,
   IMetaRepository,
   IMetrics,
   IngestGap,
   LogFilter,
 } from "../interfaces";
 import type { PairService } from "../services/PairService";
-import { NoopLogger } from "../test/kit";
-import type { AppConfig, Log } from "../types";
+import { NoopLogger, RecordingLogger } from "../test/kit";
+import type { AppConfig, DecodedEvent, Log } from "../types";
 import {
   DEX_LIVE_LAG_RESUME_BLOCKS,
   DEX_LIVE_LAG_YIELD_BLOCKS,
@@ -21,6 +23,7 @@ import {
   META_DEX_BACKFILL_FLOOR,
   META_DEX_LAST_BLOCK,
 } from "./dexLivePriority";
+import { EventDispatcher } from "./EventDispatcher";
 import {
   LIVE_STALL_RELAUNCH_MS,
   LIVE_WARMUP_BLOCKS,
@@ -76,10 +79,13 @@ function makePoller(
     gaps?: IIngestGapRepository;
     /** Overrides the default null decoder (for tests that need dispatch to run). */
     decode?: (log: Log) => unknown;
-    dispatcher?: { register: () => void; dispatch: (e: unknown) => Promise<void>; flush: () => Promise<void> };
+    dispatcher?:
+      | IEventDispatcher
+      | { register: () => void; dispatch: (e: unknown) => Promise<void>; flush: () => Promise<void> };
     pairService?: unknown;
     metrics?: IMetrics;
     indexer?: Record<string, number>;
+    logger?: ILogger;
   } = {},
 ): LogPoller {
   const config = {
@@ -132,7 +138,7 @@ function makePoller(
     config,
     ["Swap"],
     opts.metrics,
-    new NoopLogger(),
+    opts.logger ?? new NoopLogger(),
   );
 }
 
@@ -783,5 +789,148 @@ describe("dexLiveLagGateStatus", () => {
     const s = dexLiveLagGateStatus();
     expect(s).toMatchObject({ suppressed: false, lastLag: null });
     expect(s.at).not.toBeNull();
+  });
+});
+
+describe("LogPoller shutdown", () => {
+  /**
+   * 2026-10-07 22:30Z: stop() returned at once, the pools closed under the
+   * live window still dispatching, and the exiting node-VM indexer logged
+   * "Handler threw while processing event ... SwapIndexer" and "Live poll
+   * cycle failed" at ERROR on every restart. stop() now waits for the window
+   * in flight. And when one is cut off anyway (it outlived the drain budget),
+   * its watermark never moves: the next boot resumes at that window.
+   */
+  const POOL_CLOSED = "Cannot use a pool after calling end on the pool";
+  const log = {
+    blockNumber: 5,
+    index: 0,
+    address: "0xpool",
+    topics: ["0xdeadbeef"],
+    data: "0x",
+    transactionHash: "0xtx",
+  } as unknown as Log;
+  const swap = {
+    event: "Swap",
+    contract: "0xpool",
+    block: 5,
+    txHash: "0xtx",
+    logIndex: 0,
+    abi: "UniswapV2Pair",
+    args: {},
+  } as unknown as DecodedEvent;
+
+  function gate(): { promise: Promise<void>; open: () => void } {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => (open = resolve));
+    return { promise, open };
+  }
+
+  /** Meta whose writes fail like a closed pg pool once `pool.closed` is set. */
+  function closableMeta(pool: { closed: boolean }, events: string[]): IMetaRepository {
+    return {
+      get: async () => undefined,
+      set: async () => {},
+      // Backfill floor at target keeps backfillLoop out: every write is the live window's.
+      getNumber: async (key) => (key === META_DEX_BACKFILL_FLOOR ? 0 : undefined),
+      setNumber: async (key, value) => {
+        if (pool.closed) throw new Error(POOL_CLOSED);
+        events.push(`meta:${key}=${value}`);
+      },
+    };
+  }
+
+  it("stop() waits for the window in flight: it is flushed and its watermark lands before stop resolves", async () => {
+    const events: string[] = [];
+    const logger = new RecordingLogger();
+    const entered = gate();
+    const release = gate();
+    const poller = makePoller(makeClient(async () => [log], async () => 102), {
+      meta: closableMeta({ closed: false }, events),
+      decode: () => swap,
+      dispatcher: {
+        register: () => {},
+        dispatch: async () => {
+          entered.open();
+          await release.promise;
+          events.push("dispatch");
+        },
+        flush: async () => {
+          events.push("flush");
+        },
+      },
+      pairService: { ensureMany: async () => {} },
+      logger,
+    });
+
+    await poller.start();
+    await entered.promise; // window [0, 99] is mid-dispatch
+    const stopping = poller.stop().then(() => events.push("stopped"));
+    for (let i = 0; i < 5; i++) await new Promise<void>((r) => setImmediate(r));
+    expect(events).toEqual([]); // still waiting on the window
+
+    release.open();
+    await stopping;
+    expect(events).toEqual(["dispatch", "flush", `meta:${META_DEX_LAST_BLOCK}=99`, "stopped"]);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("warn")).toEqual([]);
+  });
+
+  it("a dispatch cut off by shutdown leaves the watermark where it was and logs no error", async () => {
+    const events: string[] = [];
+    const logger = new RecordingLogger();
+    const pool = { closed: false };
+    const entered = gate();
+    const release = gate();
+    // The real dispatcher, with the handler the live evidence names.
+    const dispatcher = new EventDispatcher(logger);
+    dispatcher.register({
+      name: "SwapIndexer",
+      events: ["Swap"],
+      handleEvent: async () => {
+        entered.open();
+        await release.promise;
+        if (pool.closed) throw new Error(POOL_CLOSED);
+      },
+    });
+    const poller = makePoller(makeClient(async () => [log], async () => 102), {
+      meta: closableMeta(pool, events),
+      decode: () => swap,
+      dispatcher,
+      pairService: { ensureMany: async () => {} },
+      logger,
+    });
+
+    await poller.start();
+    await entered.promise;
+    const stopping = poller.stop();
+    // The drain budget ran out and the pools closed with the window still dispatching.
+    pool.closed = true;
+    release.open();
+    await stopping;
+
+    expect(events.filter((e) => e.startsWith(`meta:${META_DEX_LAST_BLOCK}=`))).toEqual([]);
+    expect(logger.at("error")).toEqual([]);
+    expect(logger.at("info").filter((l) => l.message === "Live poll cycle failed; backing off")).toEqual([
+      expect.objectContaining({ meta: expect.objectContaining({ stopping: true }) }),
+    ]);
+    expect(logger.at("debug").some((l) => l.message === "Handler threw while processing event")).toBe(true);
+  });
+
+  it("a live loop sleeping at the tip exits as soon as stop() is called", async () => {
+    // Head 2, confirmations 2: target 0, so the loop lands window [0, 0] and
+    // then sleeps a (one-minute) poll interval at the tip.
+    const events: string[] = [];
+    const poller = makePoller(makeClient(async () => [], async () => 2), {
+      meta: closableMeta({ closed: false }, events),
+      indexer: { pollIntervalMs: 60_000 },
+    });
+    await poller.start();
+    // Past the 750 ms warmup: the window has landed and the loop sleeps.
+    await new Promise((r) => setTimeout(r, 900));
+    expect(events).toEqual([`meta:${META_DEX_LAST_BLOCK}=0`]);
+    const stopStarted = Date.now();
+    await poller.stop();
+    expect(Date.now() - stopStarted).toBeLessThan(1_000);
   });
 });

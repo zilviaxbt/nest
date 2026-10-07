@@ -8,6 +8,7 @@ import type {
   ITokenRepository,
 } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { DexscreenerLogoService } from "./DexscreenerLogoService";
 import { LogoResolver } from "./LogoResolver";
 
@@ -19,6 +20,9 @@ export class LogoBackfiller implements ILifecycle {
   private readonly logger: ILogger;
   private readonly resolver: LogoResolver;
   private running = false;
+  private kick: NodeJS.Timeout | undefined;
+  /** The pass, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly tokens: ITokenRepository,
@@ -35,12 +39,19 @@ export class LogoBackfiller implements ILifecycle {
 
   public async start(): Promise<void> {
     this.running = true;
+    this.background.reset();
     // Defer — logo RPC fan-out must not compete with API bind.
-    setTimeout(() => void this.run(), 15_000);
+    this.kick = setTimeout(() => this.background.run(() => this.run()), 15_000);
   }
 
+  /** Resolves once the pass has stopped at its next batch. */
   public async stop(): Promise<void> {
     this.running = false;
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+    await this.background.settle();
   }
 
   private async run(): Promise<void> {
@@ -65,6 +76,7 @@ export class LogoBackfiller implements ILifecycle {
         this.logger,
         5_000,
         "Logo backfill",
+        (ms) => this.background.sleep(ms),
       );
       if (!ok) break;
       const batch = missing.slice(i, i + concurrency);

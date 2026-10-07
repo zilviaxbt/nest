@@ -18,6 +18,7 @@ import {
   EXPLORER_LAG_YIELD_BLOCKS,
   type IExplorerLagGate,
 } from "../indexer/explorerLagGate";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { ReplayGateMetrics, ReplayStatusMetrics } from "../monitoring/types";
 import type { AppConfig } from "../types";
 
@@ -222,6 +223,8 @@ export class GapReplayer implements ILifecycle {
    */
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
+  /** The pass in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   private readonly replay: ReplayStatus;
 
   constructor(
@@ -250,20 +253,26 @@ export class GapReplayer implements ILifecycle {
 
   public async start(): Promise<void> {
     this.running = true;
+    this.background.reset();
     this.schedule(START_DELAY_MS);
   }
 
+  /**
+   * Resolves once the chunk in flight has landed and moved its ledger row,
+   * or failed and left the row where it was. The drain ends there.
+   */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.scheduled) {
       clearTimeout(this.scheduled);
       this.scheduled = undefined;
     }
+    await this.background.settle();
   }
 
   /** unref'd so a pending pass never holds a shutdown open. */
   private schedule(delayMs: number): void {
-    this.scheduled = setTimeout(() => void this.pass(), delayMs);
+    this.scheduled = setTimeout(() => this.background.run(() => this.pass()), delayMs);
     this.scheduled.unref?.();
   }
 
@@ -274,7 +283,7 @@ export class GapReplayer implements ILifecycle {
     } catch (err) {
       // A repository/RPC failure aborts this pass; the gap rows are still there
       // (delete-on-completion), so the next pass simply picks up where it died.
-      this.logger.warn("Gap replay pass failed; will retry", {
+      this.background.logFailure(this.logger, "warn", "Gap replay pass failed; will retry", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -372,6 +381,7 @@ export class GapReplayer implements ILifecycle {
             this.logger,
             this.config.indexer.pollIntervalMs,
             "Gap replay",
+            (ms) => this.background.sleep(ms),
           );
         } finally {
           this.replay.gateLeft();
@@ -391,6 +401,7 @@ export class GapReplayer implements ILifecycle {
           this.logger,
           this.config.indexer.pollIntervalMs,
           "Gap replay",
+          (ms) => this.background.sleep(ms),
         );
       } finally {
         this.replay.gateLeft();
@@ -402,6 +413,16 @@ export class GapReplayer implements ILifecycle {
       try {
         await this.ingester.ingestRange(from, to);
       } catch (err) {
+        if (!this.running) {
+          // Stopped mid-chunk: not a failed attempt, never a reason to park.
+          // The row is where it was, so the next boot replays this chunk.
+          this.background.logFailure(this.logger, "warn", "Gap replay chunk interrupted by shutdown", {
+            from,
+            to,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
         attempts += 1;
         if (attempts >= MAX_CHUNK_ATTEMPTS) {
           const error = err instanceof Error ? err.message : String(err);
@@ -480,6 +501,6 @@ export class GapReplayer implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return this.background.sleep(ms);
   }
 }

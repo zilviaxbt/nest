@@ -1,4 +1,5 @@
 import type { ILifecycle, ILogger } from "../../interfaces";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import type { IExplorerRepositories, PartitionGateError } from "../../database/repositories/explorer";
 import { isPartitionGateError } from "../../database/repositories/explorer";
 import type { CoreIndexer } from "./CoreIndexer";
@@ -105,6 +106,8 @@ export class ExplorerGapHealer implements ILifecycle {
   private running = false;
   /** Set by stop(): long block-by-block work checks this, not `running`, so healOnce() stays drivable on its own. */
   private stopped = false;
+  /** The loop, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /** Sticky gate state — true while healing is permitted. */
   private active = true;
   private lastLag: number | null = null;
@@ -146,13 +149,20 @@ export class ExplorerGapHealer implements ILifecycle {
     if (this.running) return;
     this.running = true;
     this.stopped = false;
+    this.background.reset();
     await this.refreshLedger();
-    void this.loop();
+    void this.background.track(this.loop());
   }
 
+  /**
+   * Resolves once the pass in flight has finished. A chunk heal completes (or
+   * fails, leaving the range owed); a block-by-block walk stops before its
+   * next block, without advancing.
+   */
   public async stop(): Promise<void> {
     this.running = false;
     this.stopped = true;
+    await this.background.settle();
   }
 
   /** Sticky lag gate: the live tail always wins. Fails closed when head is unreadable. */
@@ -273,7 +283,12 @@ export class ExplorerGapHealer implements ILifecycle {
     key.attempts += 1;
     this.failing = key;
     if (key.attempts < CHUNK_MAX_ATTEMPTS) {
-      this.logger.warn("Gap chunk failed; will retry", { from, to, attempt: key.attempts, reason });
+      this.background.logFailure(this.logger, "warn", "Gap chunk failed; will retry", {
+        from,
+        to,
+        attempt: key.attempts,
+        reason,
+      });
       return GATE_SLEEP_MS;
     }
     this.failing = null;
@@ -470,7 +485,7 @@ export class ExplorerGapHealer implements ILifecycle {
       try {
         wait = await this.healOnce();
       } catch (err) {
-        this.logger.error("Gap healing cycle failed; backing off", {
+        this.background.logFailure(this.logger, "error", "Gap healing cycle failed; backing off", {
           error: describe(err),
         });
       }
@@ -479,7 +494,7 @@ export class ExplorerGapHealer implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((r) => setTimeout(r, ms));
+    return this.background.sleep(ms);
   }
 }
 

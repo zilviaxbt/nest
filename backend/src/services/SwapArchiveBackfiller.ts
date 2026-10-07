@@ -17,6 +17,7 @@ import {
   waitWhileDexLiveLagHigh,
 } from "../indexer/dexLivePriority";
 import type { DecodedEvent, Pair, Swap } from "../types";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import { mapWithConcurrency } from "../utils/concurrency";
 import { TraderRollupService } from "./TraderRollupService";
 
@@ -62,6 +63,8 @@ export class SwapArchiveBackfiller implements ILifecycle {
    * driven directly under test without going through `start()`.
    */
   private running = true;
+  /** The run, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly client: IChainClient,
@@ -90,11 +93,14 @@ export class SwapArchiveBackfiller implements ILifecycle {
       return;
     }
     this.running = true;
-    void this.run();
+    this.background.reset();
+    void this.background.track(this.run());
   }
 
+  /** Resolves once the run has stopped at its next pair or chunk (checkpoints cover finished ones). */
   public async stop(): Promise<void> {
     this.running = false;
+    await this.background.settle();
   }
 
   /** One full backfill pass (both phases). Public so tests can drive it directly. */
@@ -111,7 +117,8 @@ export class SwapArchiveBackfiller implements ILifecycle {
         while (this.running && pairAddrs.length === 0) {
           this.logger.info("Waiting for swaps before swap-archive backfill");
           this.tracker?.update("swap-archive", { status: "pending", detail: "Waiting for swaps" });
-          await new Promise((r) => setTimeout(r, 30_000));
+          await this.background.sleep(30_000);
+          if (!this.running) return;
           pairAddrs = await this.swaps.distinctPairs();
         }
         if (!this.running) return;
@@ -163,7 +170,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
         this.logger.info("Swap-archive Phase B waiting for DEX history backfill", {
           backfillBlocks: this.backfillBlocks,
         });
-        await new Promise((r) => setTimeout(r, 15_000));
+        await this.background.sleep(15_000);
       }
       if (!this.running) return;
 
@@ -190,6 +197,7 @@ export class SwapArchiveBackfiller implements ILifecycle {
           this.logger,
           5_000,
           "Swap-archive Phase B",
+          (ms) => this.background.sleep(ms),
         );
         if (!ok) return;
 

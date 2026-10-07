@@ -10,6 +10,7 @@ import type {
   IMetaRepository,
   IMetrics,
 } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import { PairService } from "../services/PairService";
 import type { AppConfig, DecodedEvent, Log } from "../types";
 import { mapWithConcurrency } from "../utils/concurrency";
@@ -113,7 +114,6 @@ export class LogPoller implements ILifecycle {
   private readonly logger: ILogger;
   private readonly topics: string[];
   private running = false;
-  private timer: NodeJS.Timeout | undefined;
   /** Deferred-start timer used when the initial chain-head fetch is rate-limited. */
   private startTimer: NodeJS.Timeout | undefined;
   /** Monotonic token: only the newest live loop may move the cursor/watermark. */
@@ -121,6 +121,13 @@ export class LogPoller implements ILifecycle {
   /** Wall clock of the current live loop's last completed iteration start. */
   private lastLiveBeatMs = 0;
   private watchdogTimer: NodeJS.Timeout | undefined;
+  /**
+   * The loops and a deferred start, for stop() to wait on. A live loop the
+   * watchdog abandoned is forgotten here: it is parked on an await that may
+   * never settle, and the generation guard already keeps it off the watermark.
+   */
+  private readonly background = new BackgroundWork();
+  private liveRun: Promise<void> | undefined;
 
   constructor(
     private readonly client: IChainClient,
@@ -147,6 +154,7 @@ export class LogPoller implements ILifecycle {
   public async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    this.background.reset();
 
     if (process.env.INDEXER_PAUSED === "1" || process.env.INDEXER_PAUSED === "true") {
       this.logger.warn("Indexer paused via INDEXER_PAUSED — API-only mode");
@@ -190,7 +198,7 @@ export class LogPoller implements ILifecycle {
         },
       );
       this.startTimer = setTimeout(() => {
-        void this.beginIngestion(attempt + 1);
+        this.background.run(() => this.beginIngestion(attempt + 1));
       }, delayMs);
       return;
     }
@@ -243,16 +251,18 @@ export class LogPoller implements ILifecycle {
 
     const gen = ++this.liveGen;
     this.lastLiveBeatMs = Date.now();
-    void this.liveLoop(liveStart, gen);
-    void this.backfillLoop(head);
+    this.launchLive(liveStart, gen);
+    void this.background.track(this.backfillLoop(head));
   }
 
+  /**
+   * Resolves once the loops have finished what they were doing. The live
+   * window in flight completes, its watermark write included (or fails and
+   * leaves the watermark where it was); a loop that is sleeping or paused at
+   * the lag gate exits at once.
+   */
   public async stop(): Promise<void> {
     this.running = false;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
     if (this.startTimer) {
       clearTimeout(this.startTimer);
       this.startTimer = undefined;
@@ -261,7 +271,14 @@ export class LogPoller implements ILifecycle {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = undefined;
     }
+    await this.background.settle();
     this.logger.info("Stopped");
+  }
+
+  /** Start the live loop for `gen`; the loop it replaces is no longer waited for. */
+  private launchLive(startBlock: number, gen: number): void {
+    if (this.liveRun) this.background.forget(this.liveRun);
+    this.liveRun = this.background.track(this.liveLoop(startBlock, gen));
   }
 
   /**
@@ -285,7 +302,7 @@ export class LogPoller implements ILifecycle {
       silentMs,
       abandonedGen: this.liveGen,
     });
-    void this.relaunchLive();
+    this.background.run(() => this.relaunchLive());
   }
 
   private async relaunchLive(): Promise<void> {
@@ -301,7 +318,7 @@ export class LogPoller implements ILifecycle {
       this.lastLiveBeatMs = Date.now();
       // If the stall left us far behind, the loop's own skip-ahead valve
       // records the gap and jumps — the exact path the completeness tests pin.
-      void this.liveLoop(liveStart, gen);
+      this.launchLive(liveStart, gen);
     } catch (err) {
       this.logger.error("Live loop relaunch failed; the watchdog will retry", {
         error: err instanceof Error ? err.message : String(err),
@@ -425,8 +442,10 @@ export class LogPoller implements ILifecycle {
         // Back off and refetch cleanly. A prefetch issued into the same RPC
         // hiccup has most likely failed too; keeping it would only trigger a
         // pointless bisect of a range that a fresh fetch handles whole.
+        // Interrupted by shutdown, the window simply ends here: the watermark
+        // write above never ran, so the next boot resumes at this window.
         prefetch = undefined;
-        this.logger.error("Live poll cycle failed; backing off", {
+        this.background.logFailure(this.logger, "error", "Live poll cycle failed; backing off", {
           error: err instanceof Error ? err.message : String(err),
         });
         await this.sleep(this.config.indexer.pollIntervalMs);
@@ -472,6 +491,7 @@ export class LogPoller implements ILifecycle {
         this.logger,
         this.config.indexer.pollIntervalMs,
         "DEX history backfill",
+        (ms) => this.background.sleep(ms),
       );
       if (!ok) return;
 
@@ -485,7 +505,7 @@ export class LogPoller implements ILifecycle {
         }
         top = from - 1;
       } catch (err) {
-        this.logger.error("Backfill cycle failed; backing off", {
+        this.background.logFailure(this.logger, "error", "Backfill cycle failed; backing off", {
           from,
           to: top,
           error: err instanceof Error ? err.message : String(err),
@@ -603,8 +623,6 @@ export class LogPoller implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.timer = setTimeout(resolve, ms);
-    });
+    return this.background.sleep(ms);
   }
 }

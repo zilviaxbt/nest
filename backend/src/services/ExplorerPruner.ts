@@ -19,6 +19,7 @@ import {
 } from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 
 // The operator's runtime switch lives beside the retention floors, because
 // writers read it too (retentionFloors.ts); it is still this pruner's switch.
@@ -217,6 +218,8 @@ export class ExplorerPruner implements ILifecycle {
   private pruning = false;
   private timer: NodeJS.Timeout | undefined;
   private firstRun: NodeJS.Timeout | undefined;
+  /** The pass in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /** Sticky lag-gate state — true while pruning is permitted (GapHealer pattern). */
   private active = true;
   /** Last operator on/off state read from the shared flag (for change logging). */
@@ -256,6 +259,7 @@ export class ExplorerPruner implements ILifecycle {
       return;
     }
     this.running = true;
+    this.background.reset();
     this.logger.info("started", {
       retentionDays: this.retentionDays,
       txRetentionMultiplier: this.txRetentionMultiplier,
@@ -268,8 +272,8 @@ export class ExplorerPruner implements ILifecycle {
     // a plain setInterval would fire before the delayed first pass.
     this.firstRun = setTimeout(() => {
       this.firstRun = undefined;
-      void this.prune();
-      this.timer = setInterval(() => void this.prune(), this.intervalMs);
+      this.background.run(() => this.prune());
+      this.timer = setInterval(() => this.background.run(() => this.prune()), this.intervalMs);
       this.timer.unref?.();
     }, 5 * 60_000);
     this.firstRun.unref?.();
@@ -288,6 +292,10 @@ export class ExplorerPruner implements ILifecycle {
     return { held: this.floorsHeld && this.holdCurrent, refused: [...this.floorsRefused] };
   }
 
+  /**
+   * Resolves once the pass in flight has finished its chunk. The pass then
+   * ends incomplete: no coverage watermark move, no floor publish.
+   */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.firstRun) {
@@ -298,6 +306,7 @@ export class ExplorerPruner implements ILifecycle {
       clearInterval(this.timer);
       this.timer = undefined;
     }
+    await this.background.settle();
   }
 
   private async prune(): Promise<void> {
@@ -358,7 +367,7 @@ export class ExplorerPruner implements ILifecycle {
         });
       }
     } catch (err) {
-      this.logger.warn("Explorer prune failed", {
+      this.background.logFailure(this.logger, "warn", "Explorer prune failed", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {

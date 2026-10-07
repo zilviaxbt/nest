@@ -31,6 +31,7 @@ import {
 } from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import {
   ChangeGatedRecord,
   type DetachedLeafEntry,
@@ -375,6 +376,8 @@ export class ExplorerPartitionManager implements ILifecycle {
   private readonly record: ChangeGatedRecord<Omit<ExplorerPartitionsRecord, "updatedAt">>;
   private running = false;
   private timer: NodeJS.Timeout | undefined;
+  /** The scheduled ticks, for stop() to wait on (a requested pass is `inflight`). */
+  private readonly background = new BackgroundWork();
   /** Blocks per leaf, resolved on the first pass (the test override needs the database name). */
   private width: number | null = null;
   /** The record as this process last read it under the lock or published it: ledger, events, timers. */
@@ -410,6 +413,7 @@ export class ExplorerPartitionManager implements ILifecycle {
   public async start(): Promise<void> {
     if (this.running || !this.available) return;
     this.running = true;
+    this.background.reset();
     this.logger.info("Explorer partition manager started", {
       enabled: this.config.enabled,
       ahead: this.config.ahead,
@@ -420,13 +424,20 @@ export class ExplorerPartitionManager implements ILifecycle {
     this.schedule(FIRST_TICK_DELAY_MS);
   }
 
-  /** Never waits for an in-flight pass: a DETACH killed with the process leaves its leaf pending, and FINALIZE completes it next tick. */
+  /**
+   * Waits for a pass in flight, but only as long as Application's shutdown
+   * budget allows (lifecycle/shutdown.ts): a DETACH still running when the
+   * pools close is killed with the process, leaves its leaf pending, and
+   * FINALIZE completes it next tick.
+   */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    await this.background.settle();
+    if (this.inflight) await this.inflight.catch(() => undefined);
   }
 
   /**
@@ -503,9 +514,15 @@ export class ExplorerPartitionManager implements ILifecycle {
     if (!this.running) return;
     const jitter = Math.floor(Math.random() * Math.min(30_000, this.config.tickMs * 0.1));
     this.timer = setTimeout(() => {
-      void this.tick()
-        .catch((err) => this.logger.error("Partition maintenance tick failed", { error: errorText(err) }))
-        .finally(() => this.schedule(this.config.tickMs));
+      this.background.run(() =>
+        this.tick()
+          .catch((err) =>
+            this.background.logFailure(this.logger, "error", "Partition maintenance tick failed", {
+              error: errorText(err),
+            }),
+          )
+          .finally(() => this.schedule(this.config.tickMs)),
+      );
     }, delayMs + jitter);
     this.timer.unref?.();
   }
@@ -765,7 +782,7 @@ export class ExplorerPartitionManager implements ILifecycle {
   private noteError(message: string): void {
     this.passErrors.push(message);
     this.lastError = this.passErrors.join("; ").slice(0, 1_000);
-    this.logger.error("Partition maintenance error", { error: message });
+    this.background.logFailure(this.logger, "error", "Partition maintenance error", { error: message });
   }
 
   private onset(key: string, message: string, meta: Record<string, unknown>): void {

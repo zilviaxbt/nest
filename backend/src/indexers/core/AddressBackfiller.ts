@@ -1,5 +1,6 @@
 import type { IChainClient, ILifecycle, ILogger } from "../../interfaces";
 import type { IExplorerMeta } from "../../database/repositories/explorer";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import { BlockscoutClient } from "../../services/BlockscoutClient";
 import { mapWithConcurrency } from "../../utils/concurrency";
 import { contiguousRuns, type CoreIndexer } from "./CoreIndexer";
@@ -111,8 +112,9 @@ export class AddressBackfiller implements ILifecycle {
   private readonly logger: ILogger;
   private readonly blockscout: BlockscoutClient;
   private running = false;
-  private timer: NodeJS.Timeout | undefined;
   private working = false;
+  /** The loop, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly coreIndexer: CoreIndexer | undefined,
@@ -136,16 +138,19 @@ export class AddressBackfiller implements ILifecycle {
     }
     if (this.running) return;
     this.running = true;
-    void this.loop();
+    this.background.reset();
+    void this.background.track(this.loop());
     this.logger.info("Address backfill worker started");
   }
 
+  /**
+   * Resolves once the job in flight has stopped: it takes no new blocks,
+   * lets the ones in flight commit, aggregates those, and goes back on the
+   * queue for the next boot.
+   */
   public async stop(): Promise<void> {
     this.running = false;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
+    await this.background.settle();
   }
 
   public async getStatus(address: string): Promise<AddressBackfillStatus> {
@@ -206,7 +211,7 @@ export class AddressBackfiller implements ILifecycle {
           }
         } catch (err) {
           this.working = false;
-          this.logger.error("Address backfill job failed", {
+          this.background.logFailure(this.logger, "error", "Address backfill job failed", {
             error: err instanceof Error ? err.message : String(err),
           });
         }
@@ -296,8 +301,14 @@ export class AddressBackfiller implements ILifecycle {
       // the job within a few blocks, as it did when each failure ended its
       // worker.
       const failures: Error[] = [];
+      // Blocks not started because stop() began; the job is re-queued for them.
+      let left = 0;
       await mapWithConcurrency(blocks, this.config.concurrency, async (blockNumber) => {
         if (failures.length >= this.config.concurrency) return;
+        if (this.background.stopping) {
+          left += 1;
+          return;
+        }
         try {
           let preRelWatermark = -1;
           if (await this.coreIndexer!.ingestBlock(blockNumber, (watermark) => { preRelWatermark = watermark; })) {
@@ -343,6 +354,24 @@ export class AddressBackfiller implements ILifecycle {
         await this.relationships!.aggregateRange(runFrom, runTo);
       }
       if (failures.length) throw failures[0];
+      if (left > 0) {
+        // Stopped part-way. A committed block is not novel on the re-run, so
+        // re-queuing counts every block's edges once: these above, the rest then.
+        await this.writeStatus(a, {
+          status: "pending",
+          txsFound: rows.length,
+          blocksTotal: blocks.length,
+          blocksDone: done,
+          startedAt: Date.now(),
+        });
+        await this.pushQueue(a);
+        this.logger.info("Address backfill paused by shutdown; re-queued for the next boot", {
+          address: a,
+          blocksDone: done,
+          blocksLeft: left,
+        });
+        return;
+      }
 
       await this.writeStatus(a, {
         status: "complete",
@@ -370,7 +399,7 @@ export class AddressBackfiller implements ILifecycle {
         error: message,
         finishedAt: Date.now(),
       });
-      this.logger.error("Address backfill failed", { address: a, error: message });
+      this.background.logFailure(this.logger, "error", "Address backfill failed", { address: a, error: message });
     }
   }
 
@@ -434,9 +463,6 @@ export class AddressBackfiller implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.timer = setTimeout(resolve, ms);
-      if (typeof this.timer.unref === "function") this.timer.unref();
-    });
+    return this.background.sleep(ms, { unref: true });
   }
 }

@@ -10,6 +10,7 @@ import type {
   IngestGapRow,
 } from "../../interfaces";
 import { waitWhileDexLiveLagHigh } from "../../indexer/dexLivePriority";
+import { BackgroundWork } from "../../lifecycle/BackgroundWork";
 import { type InitializeBatchResult, getLogsSplit, registerInitializes, sleep } from "./initializeScan";
 import type { V4PoolIndexer } from "./V4PoolIndexer";
 
@@ -129,6 +130,8 @@ export class V4InitializePrepass implements ILifecycle {
    */
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
+  /** The pass in flight, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
   /** Consecutive failures per ledger row (keyed by its stable to_block). */
   private readonly attempts = new Map<number, number>();
   private readonly tsByBlock = new Map<number, number>();
@@ -163,20 +166,23 @@ export class V4InitializePrepass implements ILifecycle {
       return;
     }
     this.running = true;
+    this.background.reset();
     this.schedule(this.options.startDelayMs ?? START_DELAY_MS);
   }
 
+  /** Resolves once the pass in flight has stopped at its next chunk and saved its progress. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.scheduled) {
       clearTimeout(this.scheduled);
       this.scheduled = undefined;
     }
+    await this.background.settle();
   }
 
   /** unref'd so a pending pass never holds a shutdown open. */
   private schedule(delayMs: number): void {
-    this.scheduled = setTimeout(() => void this.tick(), delayMs);
+    this.scheduled = setTimeout(() => this.background.run(() => this.tick()), delayMs);
     this.scheduled.unref?.();
   }
 
@@ -187,7 +193,7 @@ export class V4InitializePrepass implements ILifecycle {
       if (summary.outcome === "retry") next = this.options.retryMs ?? RETRY_MS;
     } catch (err) {
       next = this.options.retryMs ?? RETRY_MS;
-      this.logger.warn("v4 Initialize prepass run failed; will retry", {
+      this.background.logFailure(this.logger, "warn", "v4 Initialize prepass run failed; will retry", {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -433,6 +439,7 @@ export class V4InitializePrepass implements ILifecycle {
       this.logger,
       this.options.gatePollMs ?? 2_000,
       "v4 Initialize prepass",
+      (ms) => this.background.sleep(ms),
     );
   }
 

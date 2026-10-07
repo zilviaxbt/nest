@@ -1,4 +1,5 @@
 import type { IChainClient, ILifecycle, ILogger } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { StoredNft1155Transfer, StoredNftTransfer } from "../types";
 import type { IExplorerRepositories } from "../database/repositories/explorer";
 import { META_BALANCES_COVERED_FROM } from "../database/repositories/explorer";
@@ -63,7 +64,8 @@ export class NftBackfiller implements ILifecycle {
   /** Cancellation flag — `stop()` clears it to abandon a pass mid-flight. */
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
-  private sleeper?: ReturnType<typeof setTimeout>;
+  /** The pass, for stop() to wait on. */
+  private readonly background = new BackgroundWork();
 
   constructor(
     private readonly repos: IExplorerRepositories,
@@ -77,26 +79,31 @@ export class NftBackfiller implements ILifecycle {
   public async start(): Promise<void> {
     if (!this.config.enabled) return;
     this.running = true;
+    this.background.reset();
     // Staggered behind startup so the live indexer establishes its watermark and
     // the other backfillers' first bursts pass. unref'd so shutdown isn't held.
-    this.scheduled = setTimeout(() => void this.run().catch((err) => {
-      this.logger.error("NFT backfill pass failed", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }), 20_000);
+    this.scheduled = setTimeout(
+      () =>
+        this.background.run(() =>
+          this.run().catch((err) => {
+            this.background.logFailure(this.logger, "error", "NFT backfill pass failed", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }),
+        ),
+      20_000,
+    );
     this.scheduled.unref?.();
   }
 
+  /** Resolves once the chunk in flight has landed with its floor; the walk ends there. */
   public async stop(): Promise<void> {
     this.running = false;
     if (this.scheduled) {
       clearTimeout(this.scheduled);
       this.scheduled = undefined;
     }
-    if (this.sleeper) {
-      clearTimeout(this.sleeper);
-      this.sleeper = undefined;
-    }
+    await this.background.settle();
   }
 
   /** One full backfill pass. Public so tests can drive it directly. */
@@ -272,9 +279,6 @@ export class NftBackfiller implements ILifecycle {
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.sleeper = setTimeout(resolve, ms);
-      this.sleeper.unref?.();
-    });
+    return this.background.sleep(ms, { unref: true });
   }
 }

@@ -3,6 +3,7 @@ import type {
   ILogger,
   ITokenRepository,
 } from "../interfaces";
+import { BackgroundWork } from "../lifecycle/BackgroundWork";
 import type { DexscreenerLogoService } from "./DexscreenerLogoService";
 
 /**
@@ -52,6 +53,9 @@ const ON_DEMAND_MAX = 48;
 export class LogoEnrichmentService {
   private readonly logger: ILogger;
   private running = false;
+  /** The sweep loop, for stopBackgroundBackfill() to wait on. */
+  private readonly background = new BackgroundWork();
+  private kick: NodeJS.Timeout | undefined;
   /** Addresses an on-demand fetch is already in flight for. */
   private readonly inflightOnDemand = new Set<string>();
 
@@ -128,12 +132,24 @@ export class LogoEnrichmentService {
   public startBackgroundBackfill(): void {
     if (!this.dexscreener.enabled || this.running) return;
     this.running = true;
+    this.background.reset();
     // Defer so REST can bind; also avoids competing with boot-time SQL.
-    setTimeout(() => void this.runBackgroundBackfill(), 30_000);
+    this.kick = setTimeout(() => this.background.run(() => this.runBackgroundBackfill()), 30_000);
   }
 
+  /** Signal the sweep to end at its next batch boundary. */
   public stop(): void {
     this.running = false;
+    if (this.kick) {
+      clearTimeout(this.kick);
+      this.kick = undefined;
+    }
+  }
+
+  /** stop(), then wait for the batch in flight to finish (Application's shutdown). */
+  public async stopBackgroundBackfill(): Promise<void> {
+    this.stop();
+    await this.background.settle();
   }
 
   /**
@@ -229,13 +245,13 @@ export class LogoEnrichmentService {
         await this.backfillPass();
       } catch (err) {
         this.tracker?.fail("logo-dexscreener", err instanceof Error ? err.message : String(err));
-        this.logger.warn("DexScreener logo sweep failed; will retry", {
+        this.background.logFailure(this.logger, "warn", "DexScreener logo sweep failed; will retry", {
           error: err instanceof Error ? err.message : String(err),
         });
       }
       // Drained or crashed either way: rest, then look for newly listed tokens.
       for (let waited = 0; this.running && waited < IDLE_SLEEP_MS; waited += 1_000) {
-        await new Promise<void>((r) => setTimeout(r, 1_000));
+        await this.background.sleep(1_000);
       }
     }
   }
