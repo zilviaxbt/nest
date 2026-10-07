@@ -1229,7 +1229,14 @@ export class Application {
     const nftSaleNormalizer = nftMarketOn
       ? new NftSaleNormalizer(
           explorerRepos,
-          priceService,
+          // A stablecoin-priced sale is valued at the native/USD rate in force
+          // at its block, read from the live reference pool's own stored
+          // trades: the rate source V4SwapReconciler refills swaps with. The
+          // normalizer gets no token pricer, so the route walk is unreachable.
+          new HistoricalNativeUsd({
+            referencePool: () => priceService.nativeUsdReferencePool(),
+            swaps: this.repositories.swaps,
+          }),
           this.repositories.tokens,
           {
             enabled: true,
@@ -1237,6 +1244,7 @@ export class Application {
             pauseMs: 250,
             idleMs: 5_000,
             wrappedNative: config.dex.wrappedNative,
+            stablecoins: config.dex.stablecoins,
           },
           this.logger,
         )

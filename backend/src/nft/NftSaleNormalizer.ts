@@ -3,6 +3,8 @@ import type { IExplorerRepositories } from "../database/repositories/explorer";
 import type { NftStandard, StoredLog, StoredNftSale, StoredTransaction } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { DEAD_ADDRESS, ZERO_ADDRESS } from "../indexers/core/decode";
+import type { IHistoricalNativeUsd } from "../pricing/HistoricalNativeUsd";
+import { stablecoinsByAddress } from "../pricing/PriceService";
 import {
   allFillTopics,
   isSettlementContract,
@@ -17,11 +19,13 @@ import type { DecodedNftFillLeg } from "./types";
  */
 export const META_NFT_SALES_BLOCK = "explorer:nft_sales_block";
 
-/** Minimal pricing seam (PriceService in production; a stub in tests). */
-export interface INativeTokenPricer {
-  /** Spot price of `token` in native units, or null when unpriceable. WETH = 1. */
-  tokenPriceNative(token: string): Promise<number | null>;
-}
+/**
+ * The normalizer's only pricing input: the native/USD rate in force at past
+ * moments (HistoricalNativeUsd in production, a stub in tests). It values
+ * stablecoin-priced sales at their block time. There is deliberately no
+ * token-price seam: see valueNative.
+ */
+export type INftSaleRates = Pick<IHistoricalNativeUsd, "ratesAt">;
 
 export interface NftSaleNormalizerConfig {
   /** Kill switch (EXPLORER_NFT_MARKET_ENABLED). */
@@ -34,6 +38,11 @@ export interface NftSaleNormalizerConfig {
   readonly idleMs: number;
   /** Wrapped-native address (WETH) — the 1:1 currency and the fallback payment probe. */
   readonly wrappedNative: string;
+  /**
+   * Operator-configured stablecoin addresses (STABLECOIN_ADDRESSES). Together
+   * with KNOWN_STABLECOIN_ADDRESSES they are the ERC-20s a sale is valued in.
+   */
+  readonly stablecoins: readonly string[];
 }
 
 /** Optional collaborators, injectable for tests. */
@@ -128,8 +137,9 @@ const BURN = new Set([ZERO_ADDRESS, DEAD_ADDRESS]);
  *     contract into a sale. Events that carry no items join the tx's transfers
  *     that agree with their known parties. Rejections are counted in memory
  *     (chunk debug line plus a rate-limited info line), never written. Value
- *     the payment (native/WETH 1:1, other ERC-20s via the pricer, else NULL
- *     and kept), and insert one nft_sales row per NFT leg.
+ *     the payment (native/WETH 1:1; a stablecoin known by address at the
+ *     native/USD rate in force at its block; any other currency NULL and
+ *     kept), and insert one nft_sales row per NFT leg.
  *  2. FALLBACK MATCHER — over the same chunk's nft transfers not claimed by a
  *     venue: mints (from = 0x0) become kind='mint' with the tx value as price;
  *     transfers between distinct EOAs mediated by an unknown contract, whose
@@ -149,10 +159,16 @@ export class NftSaleNormalizer implements ILifecycle {
   /** Rejection total as of the last provenance info line, and when it went out. */
   private provenanceReported = 0;
   private provenanceReportedAt = Number.NEGATIVE_INFINITY;
+  /** Lowercased wrapped-native address (empty when unconfigured). */
+  private readonly wrappedNative: string;
+  /** Stablecoins known by address: KNOWN_STABLECOIN_ADDRESSES ∪ config.stablecoins. */
+  private readonly stablecoins: ReadonlySet<string>;
+  /** Indexed decimals per stablecoin. A miss is not cached, so a token indexed later still resolves. */
+  private readonly stableDecimals = new Map<string, number>();
 
   constructor(
     private readonly repos: IExplorerRepositories,
-    private readonly pricer: INativeTokenPricer,
+    private readonly rates: INftSaleRates,
     private readonly tokens: ITokenRepository,
     private readonly config: NftSaleNormalizerConfig,
     logger: ILogger,
@@ -160,6 +176,8 @@ export class NftSaleNormalizer implements ILifecycle {
   ) {
     this.logger = logger.child("nft-sales");
     this.clock = options.clock ?? Date.now;
+    this.wrappedNative = config.wrappedNative.toLowerCase();
+    this.stablecoins = stablecoinsByAddress(config.stablecoins);
   }
 
   public async start(): Promise<void> {
@@ -321,7 +339,7 @@ export class NftSaleNormalizer implements ILifecycle {
     const topics = allFillTopics();
     if (topics.length === 0) return [];
     const logs = await this.repos.nftMarket.logsByTopicsInRange(topics, from, to);
-    const rows: StoredNftSale[] = [];
+    const fills: VenueFill[] = [];
     const unproven: VenueFill[] = [];
 
     for (const log of logs) {
@@ -364,23 +382,30 @@ export class NftSaleNormalizer implements ILifecycle {
       if (fillLegs.length === 0) continue;
 
       claimedTx.add(log.txHash);
-      for (const leg of fillLegs) rows.push(await this.venueRow({ log, venue: venue.slug, kind, leg }));
+      for (const leg of fillLegs) fills.push({ log, venue: venue.slug, kind, leg });
     }
 
     const { joined, dropped } = this.joinThirdPartyMatches(unproven, legsByTx);
     for (const fill of joined) {
       claimedTx.add(fill.log.txHash);
-      rows.push(await this.venueRow(fill));
+      fills.push(fill);
     }
     for (const { log, leg } of dropped) {
       provenance.rejectedLegs += 1;
       if (leg.buyer !== ZERO_ADDRESS && leg.buyer === leg.seller) provenance.selfTradeLegs += 1;
       else provenance.sampleRejectedLegTx = log.txHash;
     }
+
+    const rates = await this.stableRatesFor(fills);
+    const rows: StoredNftSale[] = [];
+    for (const fill of fills) rows.push(await this.venueRow(fill, rates));
     return rows;
   }
 
-  private async venueRow({ log, venue, kind, leg }: VenueFill): Promise<StoredNftSale> {
+  private async venueRow(
+    { log, venue, kind, leg }: VenueFill,
+    rates: ReadonlyMap<number, number | null>,
+  ): Promise<StoredNftSale> {
     return {
       txHash: log.txHash,
       logIndex: log.logIndex,
@@ -397,8 +422,26 @@ export class NftSaleNormalizer implements ILifecycle {
       kind,
       currency: leg.priced ? leg.currency : null,
       priceRaw: leg.priced ? leg.priceRaw : "0",
-      priceNative: leg.priced ? await this.valueNative(leg.currency, leg.priceRaw) : null,
+      priceNative: leg.priced
+        ? await this.valueNative(leg.currency, leg.priceRaw, rates.get(log.ts) ?? null)
+        : null,
     };
+  }
+
+  /**
+   * The native/USD rate at the block time of every stablecoin-priced fill, in
+   * one read. A chunk without such a fill reads nothing: native, WETH and
+   * unpriced legs need no rate.
+   */
+  private async stableRatesFor(fills: readonly VenueFill[]): Promise<ReadonlyMap<number, number | null>> {
+    const ts = new Set<number>();
+    for (const { log, leg } of fills) {
+      if (leg.priced && leg.currency !== null && this.stablecoins.has(leg.currency.toLowerCase())) {
+        ts.add(log.ts);
+      }
+    }
+    if (ts.size === 0) return new Map();
+    return this.rates.ratesAt([...ts]);
   }
 
   /**
@@ -707,20 +750,40 @@ export class NftSaleNormalizer implements ILifecycle {
   /* ------------------------------- pricing -------------------------------- */
 
   /**
-   * Value a raw payment in native units. Native and WETH (wrappedNative) are
-   * 1:1 at 18 decimals; other ERC-20s route through the pricer and their
-   * indexed decimals — an unpriceable currency yields null (row kept).
+   * Value a raw payment in native units, or null: the row is kept, honestly
+   * unpriced.
+   *  - Native and WETH (wrappedNative): 1:1 at 18 decimals.
+   *  - A stablecoin known by ADDRESS (KNOWN_STABLECOIN_ADDRESSES or
+   *    STABLECOIN_ADDRESSES): its dollar amount at its indexed decimals, over
+   *    `nativeUsd`, the native/USD rate in force at the sale's block. No rate,
+   *    or no indexed decimals, is null, never a rate from another moment.
+   *  - Any other ERC-20: null. Not PriceService.tokenPriceNative: that route
+   *    walk, which the Nestfolio rehaul banned for marks, valued 17 USDG at
+   *    6,463,786 native (2,820 USDG-priced Seaport rows summed to 988,198,711
+   *    native in the day to 2026-10-07 17:17Z). Not a current pool spot
+   *    either: a past sale is valued at its own block.
    */
-  private async valueNative(currency: string | null, priceRaw: string): Promise<number | null> {
-    if (currency === null || currency === this.config.wrappedNative.toLowerCase()) {
-      return rawNativeToNumber(priceRaw);
-    }
-    const price = await this.pricer.tokenPriceNative(currency);
-    if (price === null) return null;
-    const token = await this.tokens.get(currency);
-    const decimals = token?.decimals ?? 18;
-    const human = Number(priceRaw) / 10 ** decimals;
-    return Number.isFinite(human) ? human * price : null;
+  private async valueNative(
+    currency: string | null,
+    priceRaw: string,
+    nativeUsd: number | null,
+  ): Promise<number | null> {
+    if (currency === null) return rawNativeToNumber(priceRaw);
+    const token = currency.toLowerCase();
+    if (token === this.wrappedNative) return rawNativeToNumber(priceRaw);
+    if (!this.stablecoins.has(token) || nativeUsd === null) return null;
+    const decimals = await this.decimalsOf(token);
+    return decimals === null ? null : stableToNative(priceRaw, decimals, nativeUsd);
+  }
+
+  /** A stablecoin's decimals from the tokens table; null while it is not indexed. */
+  private async decimalsOf(token: string): Promise<number | null> {
+    const hit = this.stableDecimals.get(token);
+    if (hit !== undefined) return hit;
+    const decimals = (await this.tokens.get(token))?.decimals;
+    if (typeof decimals !== "number" || !Number.isInteger(decimals) || decimals < 0) return null;
+    this.stableDecimals.set(token, decimals);
+    return decimals;
   }
 
   private sleep(ms: number): Promise<void> {
@@ -781,4 +844,16 @@ export function allocateProRata(total: string, n: number): string[] {
 function rawNativeToNumber(raw: string): number | null {
   const v = Number(raw) / 1e18;
   return Number.isFinite(v) ? v : null;
+}
+
+/**
+ * Raw stablecoin units → native: the dollar amount (one unit of a stablecoin
+ * is $1) over `nativeUsd`, in USD per native. Null on an unusable rate or
+ * amount. scripts/repair-nft-usdg-prices.mjs mirrors this expression exactly,
+ * operand order included, so a repaired row and a fresh row agree to the bit.
+ */
+export function stableToNative(priceRaw: string, decimals: number, nativeUsd: number): number | null {
+  if (!Number.isFinite(nativeUsd) || nativeUsd <= 0) return null;
+  const v = Number(priceRaw) / 10 ** decimals / nativeUsd;
+  return Number.isFinite(v) && v >= 0 ? v : null;
 }

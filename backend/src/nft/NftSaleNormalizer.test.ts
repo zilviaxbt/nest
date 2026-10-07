@@ -5,11 +5,14 @@ import type { ILogger, LogMeta } from "../interfaces";
 import type { StoredLog, StoredNft1155Transfer, StoredNftTransfer, StoredTransaction } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { SEAPORT_ORDER_FULFILLED_TOPIC } from "./decoders/seaport";
+import { KNOWN_STABLECOIN_ADDRESSES } from "../pricing/PriceService";
 import {
   allocateProRata,
+  type INftSaleRates,
   META_NFT_SALES_BLOCK,
   NftSaleNormalizer,
   PROVENANCE_LOG_EVERY_MS,
+  stableToNative,
 } from "./NftSaleNormalizer";
 import { venueBySlug } from "./venueRegistry";
 
@@ -28,6 +31,10 @@ const MARKET = "0x8888888888888888888888888888888888888888";
 const SEAPORT = venueBySlug("seaport")!.settlementContracts[0];
 const ZONE = "0x7777777777777777777777777777777777777777";
 const ETH = 10n ** 18n;
+/** Global Dollar (Paxos), 6 decimals: the stablecoin KNOWN_STABLECOIN_ADDRESSES lists. */
+const USDG = "0x5fc5360d0400a0fd4f2af552add042d716f1d168";
+/** An ERC-20 that is no stablecoin known by address (a memecoin). */
+const MEME = "0xcccccccccccccccccccccccccccccccccccccccc";
 
 /* Same hand-encoding as seaport.test.ts (layout documented there). */
 function w(v: bigint | string): string {
@@ -198,15 +205,27 @@ function tx(over: Partial<StoredTransaction>): StoredTransaction {
   };
 }
 
+/** A rate source that knows no rate at any moment. */
+const NO_RATES: INftSaleRates = {
+  ratesAt: async (ts) => new Map(ts.map((t): [number, number | null] => [t, null])),
+};
+
 function makeNormalizer(
   env: ReturnType<typeof makeEnv>,
-  opts: { logger?: ILogger; clock?: () => number } = {},
+  opts: { logger?: ILogger; clock?: () => number; rates?: INftSaleRates; stablecoins?: string[] } = {},
 ) {
   return new NftSaleNormalizer(
     env.explorer,
-    { tokenPriceNative: async (t: string) => (t === WETH ? 1 : null) },
+    opts.rates ?? NO_RATES,
     env.repos.tokens,
-    { enabled: true, chunkBlocks: 1_000, pauseMs: 0, idleMs: 0, wrappedNative: WETH },
+    {
+      enabled: true,
+      chunkBlocks: 1_000,
+      pauseMs: 0,
+      idleMs: 0,
+      wrappedNative: WETH,
+      stablecoins: opts.stablecoins ?? [],
+    },
     opts.logger ?? env.logger,
     { clock: opts.clock },
   );
@@ -825,6 +844,189 @@ describe("NftSaleNormalizer", () => {
     await env.explorer.meta.setNumber(META_NFT_SALES_BLOCK, 99);
     await norm.runOnce();
     expect(await env.explorer.nftMarket.saleCount()).toBe(1);
+  });
+});
+
+describe("NftSaleNormalizer sale valuation", () => {
+  /** The native/USD rate in force at 2026-10-07 13:39:32Z, the block of the 17 USDG sample. */
+  const ETH_USD = 2552.0928276497702;
+
+  /** A Seaport listing paid in `amount` raw units of the ERC-20 `token`. */
+  function erc20ListingData(token: string, amount: bigint): string {
+    return orderData({
+      recipient: BUYER,
+      offer: [erc721()],
+      consideration: [received(1n, token, 0n, amount, SELLER)],
+    });
+  }
+
+  async function indexToken(env: ReturnType<typeof makeEnv>, address: string, decimals: number) {
+    await env.repos.tokens.upsert({
+      address,
+      symbol: "TKN",
+      name: "Token",
+      decimals,
+      totalSupply: "0",
+      firstSeenBlock: 1,
+    });
+  }
+
+  /**
+   * A rate source that records every ratesAt call. It also answers
+   * PriceService.tokenPriceNative, the route walk, with the absurd price the
+   * walk produced on 2026-10-07, and records any call to it: the normalizer
+   * must never make one.
+   */
+  function spyRates(rate: (ts: number) => number | null) {
+    const asked: number[][] = [];
+    const routeWalk: string[] = [];
+    const rates = {
+      ratesAt: async (ts: readonly number[]) => {
+        asked.push([...ts]);
+        return new Map(ts.map((t): [number, number | null] => [t, rate(t)]));
+      },
+      tokenPriceNative: async (token: string) => {
+        routeWalk.push(token);
+        return 380_222;
+      },
+    };
+    return { rates, asked, routeWalk };
+  }
+
+  it("values a USDG sale at the native/USD rate in force at its block: 17 USDG is 17 / ethUsd native", async () => {
+    // The 2026-10-07 sample 0x0045…dec9 (block 82,514,224): 17 USDG for one
+    // ERC-721, which the route walk stored as 6,463,786.30 native.
+    expect(KNOWN_STABLECOIN_ADDRESSES).toContain(USDG);
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await indexToken(env, USDG, 6);
+    await env.explorer.logs.insertMany([log({ data: erc20ListingData(USDG, 17_000_000n) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    const spy = spyRates((t) => (t === 1_000 ? ETH_USD : null));
+    await makeNormalizer(env, { rates: spy.rates }).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({ venue: "seaport", currency: USDG, priceRaw: "17000000" });
+    expect(sales[0].priceNative).toBe(17 / ETH_USD);
+    expect(sales[0].priceNative).toBeCloseTo(0.006661, 6);
+    expect(spy.asked).toEqual([[1_000]]);
+    expect(spy.routeWalk).toEqual([]);
+  });
+
+  it("keeps a sale in any other ERC-20 unpriced and reads no rate for it", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await indexToken(env, MEME, 18);
+    await env.explorer.logs.insertMany([log({ data: erc20ListingData(MEME, 33_333n * ETH) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    const spy = spyRates(() => ETH_USD);
+    await makeNormalizer(env, { rates: spy.rates }).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({
+      venue: "seaport",
+      currency: MEME,
+      priceRaw: (33_333n * ETH).toString(),
+      priceNative: null,
+    });
+    expect(spy.asked).toEqual([]);
+    expect(spy.routeWalk).toEqual([]);
+  });
+
+  it("stores a USDG sale unpriced when no rate was in force at its block", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await indexToken(env, USDG, 6);
+    await env.explorer.logs.insertMany([log({ data: erc20ListingData(USDG, 17_000_000n) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    const spy = spyRates(() => null);
+    await makeNormalizer(env, { rates: spy.rates }).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({ currency: USDG, priceRaw: "17000000", priceNative: null });
+    expect(spy.routeWalk).toEqual([]);
+  });
+
+  it("stores a USDG sale unpriced while its decimals are not indexed, never at an assumed 18", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 120);
+    await env.explorer.logs.insertMany([log({ data: erc20ListingData(USDG, 17_000_000n) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    const norm = makeNormalizer(env, { rates: spyRates(() => ETH_USD).rates });
+    await norm.runOnce();
+    expect((await env.explorer.nftMarket.salesByContract(NFT, 10))[0]).toMatchObject({ priceNative: null });
+
+    // The miss was not cached: once the token is indexed, the next sale is valued.
+    await indexToken(env, USDG, 6);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 200);
+    await env.explorer.logs.insertMany([
+      log({ txHash: "0xt2", blockNumber: 150, ts: 1_500, data: erc20ListingData(USDG, 17_000_000n) }),
+    ]);
+    await env.explorer.nft.upsertTransfers([transfer({ txHash: "0xt2", blockNumber: 150, ts: 1_500 })]);
+    await norm.runOnce();
+    const byTx = new Map((await env.explorer.nftMarket.salesByContract(NFT, 10)).map((s) => [s.txHash, s]));
+    expect(byTx.get("0xt1")?.priceNative).toBeNull();
+    expect(byTx.get("0xt2")?.priceNative).toBe(17 / ETH_USD);
+  });
+
+  it("values a STABLECOIN_ADDRESSES stablecoin at its own indexed decimals", async () => {
+    const configured = "0xdDdDdDdDdDdDdDdDdDdDdDdDdDdDdDdDdDdDdDdD";
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await indexToken(env, configured.toLowerCase(), 18);
+    await env.explorer.logs.insertMany([log({ data: erc20ListingData(configured, 25n * ETH) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    await makeNormalizer(env, { rates: spyRates(() => 2_500).rates, stablecoins: [configured] }).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales[0]).toMatchObject({ currency: configured.toLowerCase(), priceNative: 0.01 });
+  });
+
+  it("leaves native and WETH sales 1:1 and reads no rate for them", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([
+      log({ data: seaportListingData(BUYER, SELLER, 2n * ETH) }),
+      log({ txHash: "0xt2", topic1: topic(BUYER), data: seaportBidData(SELLER, BUYER, 3n * ETH) }),
+    ]);
+    await env.explorer.nft.upsertTransfers([transfer({}), transfer({ txHash: "0xt2" })]);
+    const spy = spyRates(() => ETH_USD);
+    await makeNormalizer(env, { rates: spy.rates }).runOnce();
+    const byTx = new Map((await env.explorer.nftMarket.salesByContract(NFT, 10)).map((s) => [s.txHash, s]));
+    expect(byTx.get("0xt1")).toMatchObject({ currency: null, priceNative: 2 });
+    expect(byTx.get("0xt2")).toMatchObject({ currency: WETH, priceNative: 3 });
+    expect(spy.asked).toEqual([]);
+    expect(spy.routeWalk).toEqual([]);
+  });
+
+  it("reads one chunk's stablecoin rates in a single call and values each sale at its own block", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await indexToken(env, USDG, 6);
+    await env.explorer.logs.insertMany([
+      log({ data: erc20ListingData(USDG, 17_000_000n) }),
+      log({ txHash: "0xt2", blockNumber: 106, ts: 1_060, data: erc20ListingData(USDG, 26_000_000n) }),
+    ]);
+    await env.explorer.nft.upsertTransfers([
+      transfer({}),
+      transfer({ txHash: "0xt2", blockNumber: 106, ts: 1_060 }),
+    ]);
+    const spy = spyRates((t) => (t === 1_000 ? 2_500 : 2_600));
+    await makeNormalizer(env, { rates: spy.rates }).runOnce();
+    const byTx = new Map((await env.explorer.nftMarket.salesByContract(NFT, 10)).map((s) => [s.txHash, s]));
+    expect(byTx.get("0xt1")?.priceNative).toBe(17 / 2_500);
+    expect(byTx.get("0xt2")?.priceNative).toBe(26 / 2_600);
+    expect(spy.asked).toEqual([[1_000, 1_060]]);
+    expect(spy.routeWalk).toEqual([]);
+  });
+});
+
+describe("stableToNative", () => {
+  it("is the dollar amount at the token's decimals over the rate, and null on an unusable input", () => {
+    expect(stableToNative("17000000", 6, 2_500)).toBe(17 / 2_500);
+    expect(stableToNative("0", 6, 2_500)).toBe(0);
+    expect(stableToNative("17000000", 6, 0)).toBeNull();
+    expect(stableToNative("17000000", 6, Number.NaN)).toBeNull();
+    expect(stableToNative("not-a-number", 6, 2_500)).toBeNull();
   });
 });
 
