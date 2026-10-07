@@ -26,6 +26,26 @@ export interface RpcFailoverRecord {
   readonly fallbackErroring?: boolean;
   readonly consecutiveFallbackFailures?: number;
   readonly lastFallbackFailureAt?: number | null;
+  /**
+   * Head-lag probe sample and lag-trip count. Optional for the same reason:
+   * a role on an older build reports without them, and readers show "no
+   * sample" and 0 trips.
+   */
+  readonly lastLagProbeAt?: number | null;
+  readonly primaryHead?: number | null;
+  readonly fallbackHead?: number | null;
+  readonly lagTripsTotal?: number;
+  /**
+   * The fallback's same-chain check and the trips it refused. Optional: an
+   * older build reports without them, read as "not reported" and 0.
+   */
+  readonly fallbackChainCheck?: "unverified" | "verified" | "mismatch";
+  readonly fallbackChainId?: number | null;
+  readonly expectedChainId?: number | null;
+  readonly refusedFailovers?: number;
+  readonly lastRefusedAt?: number | null;
+  readonly lastRefusedReason?: string | null;
+  readonly rangeReroutes?: number;
 }
 
 /**
@@ -92,6 +112,17 @@ export class RpcFailoverReporter implements ILifecycle {
       fallbackErroring: s.fallbackErroring,
       consecutiveFallbackFailures: s.consecutiveFallbackFailures,
       lastFallbackFailureAt: s.lastFallbackFailureAt ?? null,
+      lastLagProbeAt: s.lastLagProbeAt ?? null,
+      primaryHead: s.primaryHead ?? null,
+      fallbackHead: s.fallbackHead ?? null,
+      lagTripsTotal: s.lagTripsTotal,
+      fallbackChainCheck: s.fallbackChainCheck,
+      fallbackChainId: s.fallbackChainId ?? null,
+      expectedChainId: s.expectedChainId ?? null,
+      refusedFailovers: s.refusedFailovers,
+      lastRefusedAt: s.lastRefusedAt ?? null,
+      lastRefusedReason: s.lastRefusedReason ?? null,
+      rangeReroutes: s.rangeReroutes,
     };
     try {
       await this.meta.set(this.key, JSON.stringify(record));
