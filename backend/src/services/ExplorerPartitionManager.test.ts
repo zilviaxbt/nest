@@ -887,6 +887,25 @@ describe("retirement (design §5.4)", () => {
     expect(cat.ddl().filter((c) => c.includes("logs_p0070"))).toEqual([]);
   });
 
+  it("a pending detach it did not start is finalized, never entered in the ledger, and never dropped", async () => {
+    // The storage floor already covers logs_legacy, so only the ledger stands between it and a DROP.
+    const { cat, w } = retiring({ storage: { logs: 84e6 } });
+    cat.tables.logs.leaves[0].pending = true; // someone else's DETACH ... CONCURRENTLY, cut short
+    await w.mgr.tick();
+    expect(cat.ddl()).toContain("finalizeDetach:logs_legacy");
+    expect(w.rec()?.recentEvents.find((e) => e.action === "finalize" && e.leaf === "logs_legacy")?.detail).toContain("not detached by this manager");
+    expect(w.rec()?.tables.logs.detached.map((e) => e.leaf)).not.toContain("logs_legacy");
+    expect(w.logs.some((l) => l.includes("did not start is pending"))).toBe(true);
+    for (let i = 0; i < 3; i++) {
+      w.clock.ms += 300_000;
+      await w.mgr.tick();
+    }
+    expect(cat.ddl().filter((c) => c.startsWith("dropDetachedLeaf:logs_legacy"))).toEqual([]);
+    expect(cat.detached.map((d) => d.name)).toContain("logs_legacy");
+    // Retirement itself carried on with the manager's own leaves.
+    expect(cat.ddl()).toContain("dropDetachedLeaf:logs_p0084:85000000");
+  });
+
   describe("a crash at every step reconciles from the catalog and the record", () => {
     it("after the storage floor, before the record: the next manager detaches with the floor already in place", async () => {
       const { cat, w } = retiring();

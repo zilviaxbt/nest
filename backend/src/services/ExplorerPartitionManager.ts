@@ -1085,19 +1085,18 @@ export class ExplorerPartitionManager implements ILifecycle {
 
     // 1. A pending detach: FINALIZE, behind the gates and the A2 pre-check.
     if (v.pending) {
-      const since = st.detachPending?.leaf === v.pending.name ? st.detachPending.since : nowMs;
-      st.detachPending = { leaf: v.pending.name, since };
-      if (!st.detached.some((e) => e.leaf === v.pending!.name) && v.pending.bound?.kind === "range") {
-        // Not detached by this manager (or its record was lost): finishing a
-        // detach destroys nothing, and the DROP re-verification still refuses
-        // anything above the storage floor.
-        const b = v.pending.bound;
-        st.detached.push({
-          leaf: v.pending.name,
-          lo: b.lo === -Infinity ? null : b.lo,
-          hi: b.hi,
-          at: since,
-          state: "detaching",
+      const pendingLeaf = v.pending.name;
+      const since = st.detachPending?.leaf === pendingLeaf ? st.detachPending.since : nowMs;
+      st.detachPending = { leaf: pendingLeaf, since };
+      // One this manager did not start (no ledger entry) is still finalized:
+      // it blocks every other DETACH on the parent, and finishing a detach
+      // destroys nothing. It never enters the ledger, so the manager never
+      // drops it (design §5.4: only what the record lists as its own).
+      const own = st.detached.some((e) => e.leaf === pendingLeaf);
+      if (!own) {
+        this.onset(`foreign-pending:${pendingLeaf}`, "A detach this manager did not start is pending; it will be finalized and left in place", {
+          table: t,
+          leaf: pendingLeaf,
         });
       }
       if (gates.blockedBy.length > 0) {
@@ -1108,11 +1107,18 @@ export class ExplorerPartitionManager implements ILifecycle {
         st.blockedBy = ["old-transaction"];
         return false;
       }
-      const outcome = await s.finalizeDetach(t, v.pending.name);
-      record({ table: t, action: outcome === "detached" ? "finalize" : "finalize-timeout", leaf: v.pending.name, lo: null, hi: null, detail: null });
+      const outcome = await s.finalizeDetach(t, pendingLeaf);
+      record({
+        table: t,
+        action: outcome === "detached" ? "finalize" : "finalize-timeout",
+        leaf: pendingLeaf,
+        lo: null,
+        hi: null,
+        detail: own ? null : "not detached by this manager: left in place, never dropped",
+      });
       if (outcome === "detached") {
         st.detachPending = null;
-        st.detached = st.detached.map((e) => (e.leaf === v.pending!.name ? { ...e, state: "detached" } : e));
+        st.detached = st.detached.map((e) => (e.leaf === pendingLeaf ? { ...e, state: "detached" } : e));
         return true;
       }
       return false;
