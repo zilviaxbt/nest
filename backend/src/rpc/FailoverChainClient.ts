@@ -83,8 +83,12 @@ export interface RpcFailoverStatus {
   readonly lastRefusedAt: number | undefined;
   /** The refused trip's reason (key-free, like `lastFailoverReason`). */
   readonly lastRefusedReason: string | undefined;
-  /** Block reads served by the fallback because the primary had not reached the block yet. */
-  readonly rangeReroutes: number;
+  /**
+   * Block reads handed back to the caller as a {@link BeyondHeadError}: past
+   * the head of the endpoint they were sent to, or a log range the fallback
+   * answered in primary mode past the head the primary last reported.
+   */
+  readonly beyondHeadRefusals: number;
 }
 
 export interface FailoverChainClientOptions {
@@ -98,8 +102,9 @@ export interface FailoverChainClientOptions {
    * Trip bound in blocks. In primary mode the breaker trips once
    * `lagTripProbes` consecutive probes see the primary more than this far
    * behind the fallback, and at boot after one such reading. 0 disables every
-   * head comparison: no lag trip, no boot head check, and recovery on probe
-   * success alone.
+   * lag comparison: no lag trip, no boot head check, and recovery on probe
+   * success alone, though still never before the primary has reached every
+   * log range the fallback handed out.
    */
   readonly maxHeadLagBlocks?: number;
   /**
@@ -127,9 +132,10 @@ export interface FailoverChainClientOptions {
 }
 
 /**
- * A block read that the endpoint it was sent to cannot serve yet: that
- * endpoint's head is below the block. Not ill-health, so nothing counts it;
- * the read goes to the other endpoint or back to the caller, who retries.
+ * A block read handed back to the caller because an endpoint has not reached
+ * the block yet: the one it was sent to, or, for a log range the fallback
+ * answered in primary mode, the primary. Not ill-health: no breaker counts it,
+ * and the caller retries.
  */
 export class BeyondHeadError extends Error {
   constructor(
@@ -177,9 +183,10 @@ interface HeadSample {
  *    `probeIntervalMs`; after `recoveryProbes` consecutive probes with the
  *    primary within `recoveryMaxHeadLagBlocks` of the fallback — a tighter
  *    bound than the trip's, so the breaker cannot flap on a node that hovers
- *    near either one — traffic switches back automatically. While the
- *    fallback is failing its own calls, a reachable primary recovers on
- *    reachability alone.
+ *    near either one — and at or past every log range the fallback has
+ *    handed out, traffic switches back automatically. While the fallback is
+ *    failing its own calls, a reachable primary recovers on reachability
+ *    alone.
  *
  * Guards on the fallback:
  *  - It serves nothing, not even a single retried call, until its
@@ -194,10 +201,17 @@ interface HeadSample {
  *    arms no probe).
  *
  * Block reads (getLogs, getBlockTimestamp) are only sent to an endpoint whose
- * head has reached the block: a range planned from the fallback's head and
- * then routed to a primary that has not reached it is served by the fallback
- * instead, because a node asked for blocks past its head can answer an empty
- * list that would read as "no logs there".
+ * head has reached the block, because a node asked for blocks past its head
+ * can answer an empty list that would read as "no logs there". A block it has
+ * not reached goes back to the caller as a {@link BeyondHeadError}, in either
+ * mode, and is never served by the other endpoint instead: the caller's state
+ * reads for that range (eth_call, transaction lookups) follow the mode, and a
+ * primary short of the range would answer them for contracts and transactions
+ * it does not have yet. For the same reason a log range the fallback answered
+ * reaches a primary-mode caller only if the primary has reached it, and the
+ * breaker returns to the primary only once the primary has reached every log
+ * range the fallback has handed out (unless the fallback is failing its own
+ * calls).
  *
  * Deterministic contract reverts are rethrown untouched: they would fail
  * identically on the fallback, so they neither count as ill-health nor burn a
@@ -246,7 +260,9 @@ export class FailoverChainClient implements IChainClient {
   /** The head each endpoint last reported to this client (any read), for the block-read guard. */
   private primaryHeadSeen: number | undefined;
   private fallbackHeadSeen: number | undefined;
-  private rangeReroutes = 0;
+  /** The highest toBlock of any log range the fallback handed to a caller; recovery waits for the primary to reach it. */
+  private fallbackLogsReach: number | undefined;
+  private beyondHeadRefusals = 0;
 
   private fallbackChainCheck: FallbackChainCheck = "unverified";
   private fallbackChainId: number | undefined;
@@ -289,7 +305,8 @@ export class FailoverChainClient implements IChainClient {
   /**
    * Route one call. In primary mode a non-revert failure is served from the
    * fallback for THIS call (once the fallback has passed its same-chain check)
-   * and counted toward the breaker; in fallback mode the primary is not
+   * and counted toward the breaker; a block the primary has not reached is
+   * neither, it goes back to the caller. In fallback mode the primary is not
    * consulted at all (the probe loop owns recovery). Without a fallback the
    * client is a pass-through: nothing is counted.
    */
@@ -303,19 +320,10 @@ export class FailoverChainClient implements IChainClient {
       this.consecutiveFailures = 0;
       return result;
     } catch (err) {
-      if (fallback === undefined || isDeterministicRevert(err)) throw err;
-      if (err instanceof BeyondHeadError) {
-        // Planned from a head the primary has not reached (it came from the
-        // fallback): the fallback serves it, and nothing is counted.
-        if ((await this.ensureChainChecked()) !== "verified") throw err;
-        this.rangeReroutes++;
-        this.logger.debug("Block read rerouted to the fallback: the primary has not reached it", {
-          op,
-          block: err.block,
-          primaryHead: err.head,
-        });
-        return this.viaFallback(fallback, exec);
-      }
+      // A range planned from a fallback head is not served by the fallback
+      // instead: its state reads would still go to the primary, which has not
+      // reached its contracts or transactions either. The caller retries.
+      if (fallback === undefined || isDeterministicRevert(err) || err instanceof BeyondHeadError) throw err;
       // The check first, so a trip this failure requests sees its verdict.
       const check = await this.ensureChainChecked();
       this.recordPrimaryFailure(op, err, check === "verified");
@@ -350,7 +358,26 @@ export class FailoverChainClient implements IChainClient {
     if (seen !== undefined && block <= seen) return;
     const head = await this.readHead(client);
     if (block <= head) return;
+    this.beyondHeadRefusals++;
     throw new BeyondHeadError(client === this.primary ? "primary" : "fallback", block, head);
+  }
+
+  /**
+   * Hand a log range the fallback answered to the caller, or refuse it. In
+   * primary mode (a retried call, or one in flight when the breaker switched
+   * back) the caller's state reads for the range go to the primary, so the
+   * primary must have reported a head at or past it. A range handed out is
+   * remembered: the breaker does not return to a primary short of it, since
+   * the caller may still hold those logs (a prefetch). Synchronous, so a
+   * recovery decision either sees the range or runs before this check does.
+   */
+  private admitFallbackLogs(toBlock: number): void {
+    const primaryHead = this.primaryHeadSeen;
+    if (this.mode === "primary" && primaryHead !== undefined && toBlock > primaryHead) {
+      this.beyondHeadRefusals++;
+      throw new BeyondHeadError("primary", toBlock, primaryHead);
+    }
+    this.fallbackLogsReach = Math.max(this.fallbackLogsReach ?? toBlock, toBlock);
   }
 
   /** One head read on one endpoint, remembered for the block-read guard. */
@@ -709,14 +736,15 @@ export class FailoverChainClient implements IChainClient {
     this.probeInFlight = true;
     try {
       if (this.maxHeadLagBlocks === 0) {
-        // No head comparison: the primary answering is enough.
+        // No lag comparison: the primary answering is enough.
+        let primaryHead: number;
         try {
-          await this.readHead(this.primary);
+          primaryHead = await this.readHead(this.primary);
         } catch (err) {
           this.failRecoveryProbe(err);
           return;
         }
-        this.countRecoveryProbe(undefined);
+        if (this.reachedFallbackLogs(primaryHead)) this.countRecoveryProbe(undefined);
         return;
       }
 
@@ -751,10 +779,28 @@ export class FailoverChainClient implements IChainClient {
         });
         return;
       }
-      this.countRecoveryProbe(heads);
+      if (this.reachedFallbackLogs(heads.primaryHead)) this.countRecoveryProbe(heads);
     } finally {
       this.probeInFlight = false;
     }
+  }
+
+  /**
+   * Whether the primary has reached every log range the fallback handed out;
+   * if not, the recovery streak starts over. A caller may still hold logs from
+   * such a range (a prefetch) and would process them against the primary once
+   * traffic switches back. Not applied while the fallback is failing its own
+   * calls: a reachable primary then wins regardless.
+   */
+  private reachedFallbackLogs(primaryHead: number): boolean {
+    const reach = this.fallbackLogsReach;
+    if (reach === undefined || primaryHead >= reach) return true;
+    this.probeSuccesses = 0;
+    this.logger.debug("Primary RPC has not reached the log ranges the fallback handed out; staying in fallback mode", {
+      primaryHead,
+      fallbackLogsReach: reach,
+    });
+    return false;
   }
 
   private countRecoveryProbe(heads: HeadPair | undefined): void {
@@ -843,7 +889,7 @@ export class FailoverChainClient implements IChainClient {
       refusedFailovers: this.refusedFailovers,
       lastRefusedAt: this.lastRefusedAt,
       lastRefusedReason: this.lastRefusedReason,
-      rangeReroutes: this.rangeReroutes,
+      beyondHeadRefusals: this.beyondHeadRefusals,
     };
   }
 
@@ -853,11 +899,14 @@ export class FailoverChainClient implements IChainClient {
     return this.run("getBlockNumber", (c) => this.readHead(c));
   }
 
-  public getLogs(filter: LogFilter): Promise<Log[]> {
-    return this.run("getLogs", async (c) => {
+  public async getLogs(filter: LogFilter): Promise<Log[]> {
+    const { logs, from } = await this.run("getLogs", async (c) => {
       await this.assertReached(c, filter.toBlock);
-      return c.getLogs(filter);
+      return { logs: await c.getLogs(filter), from: c };
     });
+    // Checked outside run(), so a refused answer still counts as the fallback answering.
+    if (from === this.fallback) this.admitFallbackLogs(filter.toBlock);
+    return logs;
   }
 
   public getBlockTimestamp(blockNumber: number): Promise<number> {

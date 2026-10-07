@@ -2316,7 +2316,7 @@ export class MetricsService {
         lastRefusedAt: typeof rec.lastRefusedAt === "number" ? rec.lastRefusedAt : null,
         lastRefusedReason:
           typeof rec.lastRefusedReason === "string" ? this.scrub(rec.lastRefusedReason, 300) : null,
-        rangeReroutes: typeof rec.rangeReroutes === "number" ? rec.rangeReroutes : 0,
+        beyondHeadRefusals: typeof rec.beyondHeadRefusals === "number" ? rec.beyondHeadRefusals : 0,
       });
     }
 

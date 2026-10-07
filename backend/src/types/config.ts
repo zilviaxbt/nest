@@ -137,8 +137,9 @@ export interface RpcFallbackConfig {
    * Trip bound (RPC_FAILOVER_MAX_HEAD_LAG): a primary that answers but sits
    * more than this many blocks behind the fallback's head trips the breaker
    * after `lagTripProbes` consecutive probes, and at boot after one reading.
-   * 0 disables every head comparison (no lag trip, no boot check, recovery on
-   * probe success alone).
+   * 0 disables every lag comparison (no lag trip, no boot check, recovery on
+   * probe success alone, though never before the primary has reached every
+   * log range the fallback handed out).
    */
   readonly maxHeadLagBlocks: number;
   /**

@@ -362,7 +362,7 @@ function foRole(
     refusedFailovers: 0,
     lastRefusedAt: null,
     lastRefusedReason: null,
-    rangeReroutes: 0,
+    beyondHeadRefusals: 0,
     ...extra,
   };
 }

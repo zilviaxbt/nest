@@ -45,7 +45,7 @@ export interface RpcFailoverRecord {
   readonly refusedFailovers?: number;
   readonly lastRefusedAt?: number | null;
   readonly lastRefusedReason?: string | null;
-  readonly rangeReroutes?: number;
+  readonly beyondHeadRefusals?: number;
 }
 
 /**
@@ -122,7 +122,7 @@ export class RpcFailoverReporter implements ILifecycle {
       refusedFailovers: s.refusedFailovers,
       lastRefusedAt: s.lastRefusedAt ?? null,
       lastRefusedReason: s.lastRefusedReason ?? null,
-      rangeReroutes: s.rangeReroutes,
+      beyondHeadRefusals: s.beyondHeadRefusals,
     };
     try {
       await this.meta.set(this.key, JSON.stringify(record));

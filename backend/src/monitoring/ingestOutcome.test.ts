@@ -562,7 +562,7 @@ describe("healthSummary RPC failover tiers (owner ruling O6)", () => {
       refusedFailovers: 0,
       lastRefusedAt: null,
       lastRefusedReason: null,
-      rangeReroutes: 0,
+      beyondHeadRefusals: 0,
       ...overrides,
     };
   }

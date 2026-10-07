@@ -135,8 +135,8 @@ export interface RpcFailoverRoleStat {
   lastRefusedAt: number | null;
   /** The refused trip's reason (scrubbed). */
   lastRefusedReason: string | null;
-  /** Block reads sent to the fallback because the primary had not reached the block. */
-  rangeReroutes: number;
+  /** Block reads handed back to the caller because an endpoint they needed had not reached the block. */
+  beyondHeadRefusals: number;
 }
 
 /**

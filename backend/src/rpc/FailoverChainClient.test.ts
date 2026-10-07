@@ -33,6 +33,8 @@ class FakeEndpoint implements IChainClient {
   public chainIdReads = 0;
   /** When set, eth_chainId waits for this before answering. */
   public chainIdGate: Promise<void> | undefined;
+  /** When set, getLogs waits for this before answering (a request in flight). */
+  public logsGate: Promise<void> | undefined;
 
   private async answer<T>(op: string, value: T): Promise<T> {
     this.calls.push(op);
@@ -49,7 +51,8 @@ class FakeEndpoint implements IChainClient {
   getBlockNumber(): Promise<number> {
     return this.answer("getBlockNumber", this.head);
   }
-  getLogs(): Promise<[]> {
+  async getLogs(): Promise<[]> {
+    if (this.logsGate) await this.logsGate;
     return this.answer("getLogs", []);
   }
   getBlockTimestamp(): Promise<number> {
@@ -1049,7 +1052,7 @@ describe("FailoverChainClient same-chain check", () => {
 });
 
 describe("FailoverChainClient block-read guard", () => {
-  it("serves a range above the primary's head from the fallback, counting no failure", async () => {
+  it("sends a range above the primary's head back to the caller instead of serving it from the fallback", async () => {
     const { primary, fallback, client } = makeClient({ failureThreshold: 1_000 });
     primary.head = 1_000;
     fallback.head = 5_000;
@@ -1059,16 +1062,44 @@ describe("FailoverChainClient block-read guard", () => {
     expect(head).toBe(5_000);
     primary.healthy = true;
 
-    // ...and the range planned from it reaches past the primary's own head.
-    await client.getLogs({ fromBlock: 4_900, toBlock: head - 40 });
-    expect(fallback.calls.at(-1)).toBe("getLogs");
+    // ...and the range planned from it reaches past the primary's own head. The
+    // fallback has it, but the range's eth_calls would still go to the primary.
+    const err = await client.getLogs({ fromBlock: 4_900, toBlock: head - 40 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BeyondHeadError);
+    expect((err as BeyondHeadError).message).toBe("block 4960 is beyond the primary endpoint's head 1000");
+    expect(fallback.calls).not.toContain("getLogs");
     expect(primary.calls).not.toContain("getLogs");
-    expect(client.getStatus()).toMatchObject({ mode: "primary", rangeReroutes: 1, consecutivePrimaryFailures: 1 });
+    expect(client.getStatus()).toMatchObject({ mode: "primary", beyondHeadRefusals: 1, consecutivePrimaryFailures: 1 });
 
     // A range the primary has reached stays on it.
     await client.getLogs({ fromBlock: 900, toBlock: 960 });
     expect(primary.calls.at(-1)).toBe("getLogs");
-    expect(client.getStatus().rangeReroutes).toBe(1);
+    expect(client.getStatus().beyondHeadRefusals).toBe(1);
+    client.stop();
+  });
+
+  it("sends back a retried log range past the head the primary last reported", async () => {
+    const { primary, fallback, client } = makeClient({ failureThreshold: 1_000 });
+    primary.head = 1_000;
+    fallback.head = 5_000;
+    await client.getBlockNumber(); // the primary reports 1,000...
+    primary.healthy = false; // ...then stops answering, its head re-read included
+    const head = await client.getBlockNumber(); // the fallback's 5,000
+
+    const err = await client.getLogs({ fromBlock: 4_900, toBlock: head - 40 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BeyondHeadError);
+    expect((err as BeyondHeadError).message).toBe("block 4960 is beyond the primary endpoint's head 1000");
+    expect(client.getStatus()).toMatchObject({
+      mode: "primary",
+      beyondHeadRefusals: 1,
+      consecutivePrimaryFailures: 2,
+      consecutiveFallbackFailures: 0,
+    });
+
+    // A retried range inside the primary's last head is served as before.
+    expect(await client.getLogs({ fromBlock: 900, toBlock: 960 })).toEqual([]);
+    expect(fallback.calls.at(-1)).toBe("getLogs");
+    expect(client.getStatus().beyondHeadRefusals).toBe(1);
     client.stop();
   });
 
@@ -1087,13 +1118,17 @@ describe("FailoverChainClient block-read guard", () => {
     primary.healthy = false;
     await client.getBlockNumber();
     primary.healthy = true;
-    expect(await client.getBlockTimestamp(4_000)).toBe(1_700_000_000);
-    expect(fallback.calls.at(-1)).toBe("getBlockTimestamp");
+    const err = await client.getBlockTimestamp(4_000).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BeyondHeadError);
+    expect(fallback.calls).not.toContain("getBlockTimestamp");
     expect(primary.calls).not.toContain("getBlockTimestamp");
-    expect(client.getStatus().rangeReroutes).toBe(1);
+    expect(client.getStatus().beyondHeadRefusals).toBe(1);
+
+    expect(await client.getBlockTimestamp(900)).toBe(1_700_000_000);
+    expect(primary.calls.at(-1)).toBe("getBlockTimestamp");
   });
 
-  it("in fallback mode, a block the fallback has not reached goes back to the caller, uncounted", async () => {
+  it("in fallback mode, a block the fallback has not reached goes back to the caller, not counted as ill-health", async () => {
     const { primary, fallback, client } = makeClient();
     primary.head = 5_000;
     fallback.head = 4_000; // a fallback that trails the node
@@ -1106,7 +1141,11 @@ describe("FailoverChainClient block-read guard", () => {
     expect(err).toBeInstanceOf(BeyondHeadError);
     expect((err as BeyondHeadError).message).toBe("block 4960 is beyond the fallback endpoint's head 4000");
     expect(fallback.calls).not.toContain("getLogs");
-    expect(client.getStatus()).toMatchObject({ consecutiveFallbackFailures: 0, fallbackErroring: false });
+    expect(client.getStatus()).toMatchObject({
+      consecutiveFallbackFailures: 0,
+      fallbackErroring: false,
+      beyondHeadRefusals: 1,
+    });
 
     fallback.head = 5_010; // caught up: served
     await client.getLogs({ fromBlock: 4_900, toBlock: 4_960 });
@@ -1114,7 +1153,7 @@ describe("FailoverChainClient block-read guard", () => {
     client.stop();
   });
 
-  it("after a recovery, a range planned from the fallback's head is served by the fallback until the primary reaches it", async () => {
+  it("after a recovery, a range planned from the fallback's head goes back to the caller until the primary reaches it", async () => {
     const { primary, fallback, client } = makeClient({ maxHeadLagBlocks: 1_000, failureThreshold: 1_000 });
     primary.head = 1_000;
     fallback.head = 10_000;
@@ -1127,14 +1166,87 @@ describe("FailoverChainClient block-read guard", () => {
     await client.probePrimary();
     expect(client.getStatus().mode).toBe("primary");
 
-    await client.getLogs({ fromBlock: planned - 99, toBlock: planned });
-    expect(fallback.calls.at(-1)).toBe("getLogs");
+    const err = await client.getLogs({ fromBlock: planned - 99, toBlock: planned }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BeyondHeadError);
+    expect((err as BeyondHeadError).message).toBe("block 9960 is beyond the primary endpoint's head 9950");
+    expect(fallback.calls).not.toContain("getLogs");
     expect(primary.calls).not.toContain("getLogs");
 
-    primary.head = 9_970; // the node passes it: back on the primary
+    primary.head = 9_970; // the node passes it: served by the primary
     await client.getLogs({ fromBlock: planned - 99, toBlock: planned });
     expect(primary.calls.at(-1)).toBe("getLogs");
-    expect(client.getStatus().rangeReroutes).toBe(1);
+    expect(client.getStatus().beyondHeadRefusals).toBe(1);
+    client.stop();
+  });
+
+  it("does not switch back until the primary has reached every log range the fallback handed out", async () => {
+    const { primary, fallback, client } = makeClient({ maxHeadLagBlocks: 1_000, failureThreshold: 1_000 });
+    primary.head = 1_000;
+    fallback.head = 10_000;
+    for (let i = 0; i < DEFAULT_LAG_TRIP_PROBES; i++) await client.probeLag();
+    // The tail's prefetch of its next window: served now, processed after any switch.
+    await client.getLogs({ fromBlock: 9_861, toBlock: 9_960 });
+    expect(fallback.calls.at(-1)).toBe("getLogs");
+
+    primary.head = 9_950; // inside the recovery bound, short of the range
+    for (let i = 0; i < 4; i++) await client.probePrimary();
+    expect(client.getStatus().mode).toBe("fallback");
+
+    primary.head = 9_960;
+    await client.probePrimary();
+    expect(client.getStatus().mode).toBe("fallback"); // the streak started over: 1 of 2
+    await client.probePrimary();
+    expect(client.getStatus()).toMatchObject({ mode: "primary", primaryHead: 9_960, fallbackHead: 10_000 });
+    client.stop();
+  });
+
+  it("waits for those ranges with the lag comparison off as well", async () => {
+    const { primary, fallback, client } = makeClient(); // maxHeadLagBlocks 0
+    primary.healthy = false;
+    for (let i = 0; i < 3; i++) await client.getBlockNumber();
+    expect(client.getStatus().mode).toBe("fallback");
+    fallback.head = 2_000;
+    await client.getLogs({ fromBlock: 1_861, toBlock: 1_960 });
+
+    primary.healthy = true;
+    primary.head = 1_500; // answering, and short of the range
+    for (let i = 0; i < 3; i++) await client.probePrimary();
+    expect(client.getStatus().mode).toBe("fallback");
+
+    primary.head = 1_960;
+    await client.probePrimary();
+    await client.probePrimary();
+    expect(client.getStatus().mode).toBe("primary");
+    client.stop();
+  });
+
+  it("a log range the fallback answers after the switch back reaches the caller only if the primary has it", async () => {
+    const { primary, fallback, client } = makeClient({ maxHeadLagBlocks: 1_000, failureThreshold: 1_000 });
+    primary.head = 1_000;
+    fallback.head = 10_000;
+    for (let i = 0; i < DEFAULT_LAG_TRIP_PROBES; i++) await client.probeLag();
+
+    let release!: () => void;
+    fallback.logsGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Two windows in flight on the fallback when the breaker switches back.
+    const past = client.getLogs({ fromBlock: 9_861, toBlock: 9_960 }).catch((e: unknown) => e);
+    const within = client.getLogs({ fromBlock: 9_801, toBlock: 9_900 });
+    await flush();
+
+    primary.head = 9_950;
+    await client.probePrimary();
+    await client.probePrimary();
+    expect(client.getStatus().mode).toBe("primary");
+
+    release();
+    const err = await past;
+    expect(err).toBeInstanceOf(BeyondHeadError);
+    expect((err as BeyondHeadError).message).toBe("block 9960 is beyond the primary endpoint's head 9950");
+    expect(await within).toEqual([]);
+    // The fallback did answer: a refusal is not its ill-health.
+    expect(client.getStatus()).toMatchObject({ beyondHeadRefusals: 1, consecutiveFallbackFailures: 0 });
     client.stop();
   });
 });

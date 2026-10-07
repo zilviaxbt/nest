@@ -380,7 +380,7 @@ describe("fallback health reaches the dashboard process through meta", () => {
       refusedFailovers: 0,
       lastRefusedAt: null,
       lastRefusedReason: null,
-      rangeReroutes: 0,
+      beyondHeadRefusals: 0,
     });
     const rail = s.chain!.sources.roles.find((r) => r.role === "api");
     expect(rail).toMatchObject({ primaryHead: null, fallbackHead: null, headLagBlocks: null, probedAt: null });
@@ -417,7 +417,7 @@ describe("fallback health reaches the dashboard process through meta", () => {
       fallbackChainId: 4663,
       expectedChainId: 4663,
       refusedFailovers: 0,
-      rangeReroutes: 0,
+      beyondHeadRefusals: 0,
     });
     expect(explorer?.lastLagProbeAt).toEqual(expect.any(Number));
 
