@@ -15,9 +15,11 @@ import {
   computeMaxAmount,
   computeUsdValues,
   isCrossChain,
+  regionRefusalFrom,
   resolvePrimaryButton,
+  resolveRegionBlock,
 } from "@/lib/swap/widget-logic";
-import type { TokenRef } from "@/lib/swap/types";
+import type { SwapErrorToken, TokenRef } from "@/lib/swap/types";
 import { SwapHeader } from "@/components/swap/SwapHeader";
 import { SwapAssetPanel } from "@/components/swap/SwapAssetPanel";
 import { SwapDirectionButton } from "@/components/swap/SwapDirectionButton";
@@ -46,26 +48,36 @@ const NATIVE_ETH = (chainId: number): TokenRef => ({
   logoUrl: ETH_LOGO,
 });
 
-/** Resolve a TokenRef; native ETH resolves locally, ERC-20 via the server. */
+/**
+ * Resolve a TokenRef; native ETH resolves locally, ERC-20 via the server. The
+ * server also says whether THIS viewer may swap the token (the Stock Token
+ * region block); `restricted` lands in the same render as the token, and a
+ * quote cannot fire before both tokens exist, so it is known before any quote.
+ */
 function useTokenRef(chainId: number, address: string) {
   const [token, setToken] = useState<TokenRef | null>(null);
+  const [restricted, setRestricted] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!address) {
       setToken(null);
+      setRestricted(false);
       return;
     }
     if (address.toLowerCase() === NATIVE_TOKEN_ADDRESS) {
       setToken(NATIVE_ETH(chainId));
+      setRestricted(false);
       setError(null);
       return;
     }
     const controller = new AbortController();
     setToken(null);
+    setRestricted(false);
     fetchTokenRef(chainId, address, controller.signal)
       .then((r) => {
         setToken(r.token);
+        setRestricted(r.restriction !== null);
         setError(null);
       })
       .catch((e) => {
@@ -75,8 +87,11 @@ function useTokenRef(chainId: number, address: string) {
     return () => controller.abort();
   }, [chainId, address]);
 
-  return { token, error };
+  return { token, restricted, error };
 }
+
+/** Same key as the server's tokenKey(): chainId + lower-case address. */
+const refusalKey = (chainId: number, address: string) => `${chainId}:${address.toLowerCase()}`;
 
 export interface SwapClientProps {
   /** Optional preselected input token (e.g. Bridge Monitor → ETH on Ethereum). */
@@ -107,9 +122,56 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
   const [modalSide, setModalSide] = useState<ModalSide>(null);
   const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [minimized, setMinimized] = useState(false);
+  // Tokens the server refused with a 451 (quote or execute), keyed like the
+  // server's tokenKey(). Latched by token rather than by pair so a flip cannot
+  // race a stale render; held until reload, since nothing polls for a change.
+  const [refusedTokens, setRefusedTokens] = useState<Record<string, true>>({});
 
-  const { token: tokenIn } = useTokenRef(inChainId, inAddress);
-  const { token: tokenOut, error: tokenOutError } = useTokenRef(outChainId, outAddress);
+  const { token: tokenIn, restricted: tokenInFlagged } = useTokenRef(inChainId, inAddress);
+  const {
+    token: tokenOut,
+    restricted: tokenOutFlagged,
+    error: tokenOutError,
+  } = useTokenRef(outChainId, outAddress);
+
+  // The Stock Token region state: input side first, then output. A side is
+  // blocked when the token route flagged it for this viewer or the server
+  // refused it. While blocked, no quote is requested at all.
+  const region = useMemo(
+    () =>
+      resolveRegionBlock(
+        tokenIn
+          ? {
+              symbol: tokenIn.symbol,
+              restricted: tokenInFlagged || Boolean(refusedTokens[refusalKey(tokenIn.chainId, tokenIn.address)]),
+            }
+          : null,
+        tokenOut
+          ? {
+              symbol: tokenOut.symbol,
+              restricted: tokenOutFlagged || Boolean(refusedTokens[refusalKey(tokenOut.chainId, tokenOut.address)]),
+            }
+          : null
+      ),
+    [tokenIn, tokenOut, tokenInFlagged, tokenOutFlagged, refusedTokens]
+  );
+
+  /** Latch a server refusal; a 451 that names no token latches both current sides. */
+  const latchRefusal = useCallback(
+    (token: SwapErrorToken | null) => {
+      const keys = token
+        ? [refusalKey(token.chainId, token.address)]
+        : [tokenIn, tokenOut].flatMap((t) => (t ? [refusalKey(t.chainId, t.address)] : []));
+      if (keys.length === 0) return;
+      setRefusedTokens((prev) => {
+        if (keys.every((k) => prev[k])) return prev;
+        const next = { ...prev };
+        for (const k of keys) next[k] = true;
+        return next;
+      });
+    },
+    [tokenIn, tokenOut]
+  );
 
   // Token ART is not token METADATA: the resolver reads symbol/name/decimals
   // off the ERC-20 contract, which has no image, so a picked token arrived at
@@ -199,7 +261,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
     }
   }, [amount, tokenIn]);
 
-  const { quote, loading, error, refresh } = useSwapQuote({
+  const { quote, loading, error, errorCode, errorToken, refresh } = useSwapQuote({
     swapper: address as `0x${string}` | null,
     tokenInChainId: inChainId,
     tokenOutChainId: outChainId,
@@ -207,10 +269,31 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
     tokenOut: tokenOut?.address as `0x${string}` | undefined,
     amount: amountBase,
     slippageBps,
+    // Blocked tokens are never quoted: no per-keystroke 451s, no refusal-log spam.
+    enabled: !region,
   });
+
+  // A quote refused with 451 latches its token; the block then disables the
+  // quote hook, which clears the error.
+  useEffect(() => {
+    const refusal = regionRefusalFrom({ code: errorCode, token: errorToken });
+    if (refusal) latchRefusal(refusal.token);
+  }, [errorCode, errorToken, latchRefusal]);
 
   const execution = useSwapExecution(walletProvider, address);
   const executing = execution.state.phase !== "idle";
+
+  // An execute refused with 451 (at start, or on the re-call after an approval
+  // mines or a permit is signed) returns the hook to idle with the refused
+  // token: never "Swap failed", never a receipt. Latch it, then reset so a later
+  // pair change cannot latch again.
+  const executionRefusal = execution.state.refusal;
+  const resetExecution = execution.reset;
+  useEffect(() => {
+    if (!executionRefusal) return;
+    latchRefusal(executionRefusal.token);
+    resetExecution();
+  }, [executionRefusal, latchRefusal, resetExecution]);
 
   // After a swap settles, re-read live on-chain balances for the selected pair.
   // (Portfolio/Blockscout can lag well past confirmation — that's why the
@@ -291,6 +374,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
     hasUnacknowledgedWarnings: unacknowledged.length > 0,
     crossChain,
     insufficientBalance,
+    regionBlock: region,
   });
 
   const onPrimary = useCallback(() => {
@@ -369,7 +453,8 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
                 {tokenOutError ? (
                   <p className="mt-2 font-mono text-[11px] text-destructive">{tokenOutError}</p>
                 ) : null}
-                {error ? (
+                {/* A region refusal speaks once, in the notice under the button. */}
+                {error && errorCode !== "REGION_RESTRICTED" ? (
                   <p className="mt-2 font-mono text-[11px] text-destructive">{error}</p>
                 ) : null}
 

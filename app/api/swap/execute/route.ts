@@ -12,6 +12,7 @@ import {
   respondError,
   type SwapOpsContext,
 } from "../_lib/http";
+import { swapRequestContext } from "../_lib/region";
 import { executeRequestSchema } from "../_lib/schemas";
 
 export async function POST(req: NextRequest) {
@@ -36,13 +37,15 @@ export async function POST(req: NextRequest) {
     if (isBanned(walletAddress)) {
       throw new SwapError("VALIDATION_ERROR", "This wallet is banned from Nest.");
     }
+    const region = swapRequestContext(req.headers);
     const result = await getSwapServices().swapService.execute(
       {
         quoteId: parsed.data.quoteId,
         walletAddress,
         permitSignature: parsed.data.permitSignature as `0x${string}` | undefined,
       },
-      correlationId
+      correlationId,
+      region
     );
     reportSwapSuccess(correlationId, ctx);
     return Response.json(result, { headers: { "x-correlation-id": correlationId } });

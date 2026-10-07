@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExecutionService } from "./execution-service";
 import { SwapAnalyticsService } from "./swap-analytics-service";
 import { InMemoryQuoteStore } from "../stores/quote-store";
@@ -6,6 +6,8 @@ import { InMemorySwapRepository } from "../stores/swap-repository";
 import { makeTokenRef } from "../domain/token-ref";
 import { SwapError } from "../domain/errors";
 import { resetSwapConfigCache } from "../config/swap-config";
+import { resetRegionConfigCache } from "../config/region-config";
+import type { SwapRequestContext } from "../domain/region-policy";
 import type {
   ApprovalRequirement,
   ExecutionPayload,
@@ -14,6 +16,11 @@ import type {
 import type { ChainedPlanService } from "./chained-plan-service";
 import type { StoredSwapQuote } from "../domain/types";
 import type { NestExecuteRequest } from "@/lib/swap/types";
+import { NVDA, UNLISTED_ISSUER_TOKEN, USDG } from "../testing/region-fixtures";
+
+/** A verified, unrestricted country: most tests here are about everything but the region block. */
+const ALLOWED: SwapRequestContext = { country: "DE", countryReason: "edge" };
+const US: SwapRequestContext = { country: "US", countryReason: "edge" };
 
 const WALLET = "0x1111111111111111111111111111111111111111" as `0x${string}`;
 const TOKEN = "0x020bfc650a365f8bb26819deaabf3e21291018b4" as `0x${string}`;
@@ -109,7 +116,7 @@ describe("ExecutionService approval gate", () => {
         transaction: { to: TOKEN, data: "0x095ea7b3", value: "0", chainId: 4663 },
       },
     });
-    const res = await makeService(provider, store).execute(REQ, "corr");
+    const res = await makeService(provider, store).execute(REQ, "corr", ALLOWED);
 
     expect(res.status).toBe("AWAITING_APPROVAL_SIGNATURE");
     expect(res.action.kind).toBe("SEND_TRANSACTION");
@@ -126,7 +133,7 @@ describe("ExecutionService approval gate", () => {
     const store = new InMemoryQuoteStore();
     await store.put(makeQuote());
     const provider = fakeProvider({ approval: { kind: "NONE" } });
-    const res = await makeService(provider, store).execute(REQ, "corr");
+    const res = await makeService(provider, store).execute(REQ, "corr", ALLOWED);
 
     expect(res.status).toBe("AWAITING_SWAP_SIGNATURE");
     expect(res.action.kind).toBe("SEND_TRANSACTION");
@@ -153,7 +160,7 @@ describe("ExecutionService approval gate", () => {
       })
     );
     const provider = fakeProvider({ approval: { kind: "NONE" } });
-    const res = await makeService(provider, store).execute(REQ, "corr");
+    const res = await makeService(provider, store).execute(REQ, "corr", ALLOWED);
     expect(res.status).toBe("AWAITING_SWAP_SIGNATURE");
   });
 
@@ -173,7 +180,7 @@ describe("ExecutionService approval gate", () => {
     );
     // Approval already granted to Permit2 -> gate returns NONE, then permit sign.
     const provider = fakeProvider({ approval: { kind: "NONE" } });
-    const res = await makeService(provider, store).execute(REQ, "corr");
+    const res = await makeService(provider, store).execute(REQ, "corr", ALLOWED);
 
     expect(res.status).toBe("AWAITING_PERMIT_SIGNATURE");
     expect(res.action.kind).toBe("SIGN_TYPED_DATA");
@@ -201,8 +208,8 @@ describe("ExecutionService single-use enforcement", () => {
     // Both calls load the quote and see `consumedAt` unset before either reaches
     // the claim — exactly the interleaving a read-then-write allowed through.
     const results = await Promise.allSettled([
-      service.execute(REQ, "corr-a"),
-      service.execute(REQ, "corr-b"),
+      service.execute(REQ, "corr-a", ALLOWED),
+      service.execute(REQ, "corr-b", ALLOWED),
     ]);
 
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
@@ -221,7 +228,7 @@ describe("ExecutionService single-use enforcement", () => {
       throw new SwapError("PROVIDER_UNAVAILABLE", "Upstream unavailable.");
     };
 
-    await expect(makeService(provider, store, repository).execute(REQ, "corr")).rejects.toThrow(
+    await expect(makeService(provider, store, repository).execute(REQ, "corr", ALLOWED)).rejects.toThrow(
       "Upstream unavailable."
     );
     // Nothing signable was produced, so the quote is not spent.
@@ -231,8 +238,113 @@ describe("ExecutionService single-use enforcement", () => {
 
     const retry = await makeService(fakeProvider({ approval: { kind: "NONE" } }), store).execute(
       REQ,
-      "corr-retry"
+      "corr-retry",
+      ALLOWED
     );
     expect(retry.status).toBe("AWAITING_SWAP_SIGNATURE");
+  });
+});
+
+describe("ExecutionService region gate", () => {
+  const usdg = makeTokenRef({ chainId: 4663, address: USDG, symbol: "USDG", name: "Global Dollar", decimals: 6 });
+  const nvda = makeTokenRef({ chainId: 4663, address: NVDA, symbol: "NVDA", name: "NVIDIA • Robinhood Token", decimals: 18 });
+  const buyNvda = (overrides: Partial<StoredSwapQuote> = {}) =>
+    makeQuote({ tokenIn: usdg, tokenOut: nvda, amountIn: "1000000", stockTokens: { tokenIn: null, tokenOut: "list" }, ...overrides });
+
+  /** The fake provider with both Uniswap-facing calls as spies. */
+  function spyProvider(approval: ApprovalRequirement = { kind: "NONE" }) {
+    const provider = fakeProvider({ approval });
+    const getApprovalStatus = vi.fn(provider.getApprovalStatus);
+    const buildExecution = vi.fn(provider.buildExecution);
+    return { provider: { ...provider, getApprovalStatus, buildExecution } as SwapProvider, getApprovalStatus, buildExecution };
+  }
+
+  beforeEach(() => {
+    resetSwapConfigCache();
+    resetRegionConfigCache();
+    process.env.NEST_SWAP_ENABLED = "true";
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    resetSwapConfigCache();
+    resetRegionConfigCache();
+    delete process.env.NEST_SWAP_ENABLED;
+    vi.restoreAllMocks();
+  });
+
+  it("T-X1: refuses a US execute of a USDG→NVDA quote before any provider call, claim or record", async () => {
+    const store = new InMemoryQuoteStore();
+    await store.put(buyNvda());
+    const repository = new InMemorySwapRepository();
+    const spies = spyProvider();
+
+    await expect(makeService(spies.provider, store, repository).execute(REQ, "corr", US)).rejects.toMatchObject({
+      code: "REGION_RESTRICTED",
+      httpStatus: 451,
+      token: { chainId: 4663, address: NVDA, symbol: "NVDA" },
+    });
+    expect(spies.getApprovalStatus).not.toHaveBeenCalled();
+    expect(spies.buildExecution).not.toHaveBeenCalled();
+    expect((await store.get("quote-1"))?.consumedAt).toBeUndefined();
+    expect(await repository.listReconcilable()).toHaveLength(0);
+  });
+
+  it("T-X2: refuses the permit-signed re-call too, before buildExecution", async () => {
+    const store = new InMemoryQuoteStore();
+    await store.put(buyNvda({ requiresPermitSignature: true, permit2Disabled: false }));
+    const spies = spyProvider();
+    const signed: NestExecuteRequest = { ...REQ, permitSignature: `0x${"ab".repeat(65)}` };
+
+    await expect(makeService(spies.provider, store).execute(signed, "corr", US)).rejects.toMatchObject({
+      code: "REGION_RESTRICTED",
+    });
+    expect(spies.buildExecution).not.toHaveBeenCalled();
+    expect((await store.get("quote-1"))?.consumedAt).toBeUndefined();
+  });
+
+  it("T-X3: honours a codehash verdict stored at quote time for a token outside the registry, with no RPC", async () => {
+    const store = new InMemoryQuoteStore();
+    const unlisted = makeTokenRef({ chainId: 4663, address: UNLISTED_ISSUER_TOKEN, symbol: "NEWT", decimals: 18 });
+    await store.put(buyNvda({ tokenOut: unlisted, stockTokens: { tokenIn: null, tokenOut: "codehash" } }));
+    const spies = spyProvider();
+
+    await expect(makeService(spies.provider, store).execute(REQ, "corr", US)).rejects.toMatchObject({
+      code: "REGION_RESTRICTED",
+      token: { address: UNLISTED_ISSUER_TOKEN, symbol: "NEWT" },
+      detail: { stage: "execute", stockSource: "codehash" },
+    });
+    expect(spies.getApprovalStatus).not.toHaveBeenCalled();
+  });
+
+  it("refuses a quote minted before the deploy (no stored verdict) through the registry", async () => {
+    const store = new InMemoryQuoteStore();
+    await store.put(buyNvda({ stockTokens: undefined }));
+    await expect(makeService(spyProvider().provider, store).execute(REQ, "corr", US)).rejects.toMatchObject({
+      code: "REGION_RESTRICTED",
+    });
+  });
+
+  it("T-X4: the same NVDA quote executes unchanged from an allowed region", async () => {
+    const store = new InMemoryQuoteStore();
+    await store.put(buyNvda());
+    const spies = spyProvider({
+      kind: "TRANSACTION",
+      chainId: 4663,
+      token: USDG,
+      spender: PROXY,
+      unlimited: true,
+      transaction: { to: USDG, data: "0x095ea7b3", value: "0", chainId: 4663 },
+    });
+
+    const res = await makeService(spies.provider, store).execute(REQ, "corr", ALLOWED);
+    expect(res.status).toBe("AWAITING_APPROVAL_SIGNATURE");
+    expect(spies.getApprovalStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("T-X5: a swap with no Stock Token executes unchanged from the US", async () => {
+    const store = new InMemoryQuoteStore();
+    await store.put(makeQuote()); // CASHCAT → ETH
+    const res = await makeService(spyProvider().provider, store).execute(REQ, "corr", US);
+    expect(res.status).toBe("AWAITING_SWAP_SIGNATURE");
   });
 });

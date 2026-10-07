@@ -2,6 +2,7 @@ import type { SwapAction } from "@/lib/swap/actions";
 import type { NestExecuteRequest, SwapExecutionResponse } from "@/lib/swap/types";
 import { isSwapError, SwapError } from "../domain/errors";
 import { assertFeeIntegrity } from "../domain/fee-policy";
+import { assertRegionAllows, storedSide, type SwapRequestContext } from "../domain/region-policy";
 import { executionKindFromRouting } from "../domain/route-kind";
 import { validateWalletTransaction } from "../domain/tx-validation";
 import type { StoredSwapQuote, SwapRecord } from "../domain/types";
@@ -43,7 +44,8 @@ export class ExecutionService {
 
   async execute(
     req: NestExecuteRequest,
-    correlationId: string
+    correlationId: string,
+    region: SwapRequestContext
   ): Promise<SwapExecutionResponse> {
     const quote = await this.deps.quoteStore.get(req.quoteId);
     if (!quote) {
@@ -79,6 +81,18 @@ export class ExecutionService {
     if (quote.recipient.toLowerCase() !== req.walletAddress.toLowerCase()) {
       throw new SwapError("WALLET_MISMATCH", "Output recipient must be the connected wallet.");
     }
+
+    // Region: judged on THIS request's country, never the quote's, so a quote
+    // minted in an allowed region cannot be executed from a restricted one. It
+    // runs before any provider call, the claim and the record, and again on every
+    // re-call after an approval mines or a permit is signed. Cross-chain plans
+    // are authorized here once; /advance and /status are not re-gated.
+    assertRegionAllows(
+      region,
+      storedSide(quote.tokenIn, quote.stockTokens?.tokenIn),
+      storedSide(quote.tokenOut, quote.stockTokens?.tokenOut),
+      "execute"
+    );
 
     // Classic ERC-20 routes may need an on-chain approval before the swap: either
     // an ERC-20 approve to Permit2 (default flow) or to the approval proxy

@@ -9,6 +9,7 @@ import {
   swapRateLimit,
   type SwapOpsContext,
 } from "../_lib/http";
+import { swapRequestContext } from "../_lib/region";
 import { approvalRequestSchema } from "../_lib/schemas";
 
 export async function POST(req: NextRequest) {
@@ -34,9 +35,11 @@ export async function POST(req: NextRequest) {
         detail: { limiter: "nest-api" },
       });
     }
+    const region = swapRequestContext(req.headers);
     const approval = await getSwapServices().swapService.approval(
       parsed.data.quoteId,
-      walletAddress
+      walletAddress,
+      region
     );
     return Response.json(approval);
   } catch (e) {
