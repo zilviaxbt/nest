@@ -1,6 +1,7 @@
 import type { IChainClient, ILifecycle, ILogger, IMetaRepository, IRepositories } from "../interfaces";
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
 import { extractIpfsCandidates, ipfsGatewayUrl, pickImageFromMetadata } from "./launchImage";
+import { fetchPublicBytes } from "../utils/publicHttp";
 
 /**
  * Launch images from the launch tx itself (see launchImage.ts for the
@@ -187,30 +188,28 @@ export class LaunchImageJob implements ILifecycle {
     for (const gateway of GATEWAYS) {
       const url = ipfsGatewayUrl(cidPath, gateway);
       try {
-        const res = await fetch(url, {
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-          redirect: "follow",
+        const res = await fetchPublicBytes(url, {
+          timeoutMs: FETCH_TIMEOUT_MS,
+          maxBytes: METADATA_JSON_MAX_BYTES,
+          readBody: (_status, headers) => {
+            const type = String(headers["content-type"] ?? "").toLowerCase();
+            return type.includes("json") || type.startsWith("text/plain");
+          },
         });
-        if (!res.ok) {
+        if (res.status < 200 || res.status >= 300) {
           // 4xx = the CID genuinely doesn't resolve (garbled or unpinned):
           // that verdict can become final. 5xx/429 = try the next gateway.
           if (res.status >= 400 && res.status < 500 && res.status !== 429) definitive = true;
-          await res.body?.cancel();
           continue;
         }
-        const type = (res.headers.get("content-type") ?? "").toLowerCase();
+        const type = String(res.headers["content-type"] ?? "").toLowerCase();
         if (type.startsWith("image/") || type === "application/octet-stream") {
-          await res.body?.cancel();
           return { url, definitive: true };
         }
         if (type.includes("json") || type.startsWith("text/plain")) {
-          const length = Number(res.headers.get("content-length") ?? 0);
-          if (length > METADATA_JSON_MAX_BYTES) return { url: null, definitive: true };
-          const body = await res.arrayBuffer();
-          if (body.byteLength > METADATA_JSON_MAX_BYTES) return { url: null, definitive: true };
           try {
             const image = pickImageFromMetadata(
-              JSON.parse(Buffer.from(body).toString("utf8")) as unknown,
+              JSON.parse(res.body.toString("utf8")) as unknown,
               gateway,
             );
             return { url: image, definitive: true };
@@ -218,7 +217,6 @@ export class LaunchImageJob implements ILifecycle {
             return { url: null, definitive: true }; // unparseable — final
           }
         }
-        await res.body?.cancel();
         return { url: null, definitive: true }; // resolves to non-image junk
       } catch {
         // network/timeout — try the next gateway, verdict stays transient
