@@ -44,7 +44,7 @@ function fakeRepos() {
  * positional $N params become named @pN params.
  */
 function pgToSqlite(text: string): string {
-  return text.replace(/\((SELECT[^()]+)\)/g, "SELECT * FROM ($1)").replace(/\$(\d+)/g, "@p$1");
+  return text.replace(/\((SELECT[\s\S]+?LIMIT \$\d+)\)/g, "SELECT * FROM ($1)").replace(/\$(\d+)/g, "@p$1");
 }
 
 const ADDR = "0x1111111111111111111111111111111111111111";
@@ -119,11 +119,11 @@ describe("byAddress 'all' variants", () => {
     // UNION (not ALL): a from = to self-transfer matches both branches.
     expect(sql).toContain("UNION");
     expect(sql).not.toContain("UNION ALL");
-    expect(sql).toContain("WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3");
-    expect(sql).toContain("WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3");
+    expect(sql).toContain("WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) ORDER BY block_number DESC, tx_index DESC LIMIT $4");
+    expect(sql).toContain("WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) ORDER BY block_number DESC, tx_index DESC LIMIT $4");
     // The outer sort re-merges the two probes under the original ordering.
-    expect(sql).toContain(") u ORDER BY block_number DESC, tx_index DESC LIMIT $3");
-    expect(statements[0].params).toEqual([ADDR, 900, 25]);
+    expect(sql).toContain(") u ORDER BY block_number DESC, tx_index DESC LIMIT $4");
+    expect(statements[0].params).toEqual([ADDR, 900, 0, 25]);
   });
 
   it("transactions: from/to directions stay single-index probes", async () => {
@@ -144,10 +144,10 @@ describe("byAddress 'all' variants", () => {
     expect(sql).toContain("UNION");
     expect(sql).not.toContain("UNION ALL");
     expect(sql).not.toContain("OR to_addr");
-    expect(sql).toContain("WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3");
-    expect(sql).toContain("WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3");
-    expect(sql).toContain(") u ORDER BY block_number DESC, log_index DESC LIMIT $3");
-    expect(statements[0].params).toEqual([ADDR, 900, 25]);
+    expect(sql).toContain("WHERE from_addr=$1 AND (block_number, log_index) < ($2, $3) ORDER BY block_number DESC, log_index DESC LIMIT $4");
+    expect(sql).toContain("WHERE to_addr=$1 AND (block_number, log_index) < ($2, $3) ORDER BY block_number DESC, log_index DESC LIMIT $4");
+    expect(sql).toContain(") u ORDER BY block_number DESC, log_index DESC LIMIT $4");
+    expect(statements[0].params).toEqual([ADDR, 900, 0, 25]);
   });
 
   it("native transfers: UNION of ordered probes, block_number ordering only", async () => {
@@ -178,7 +178,7 @@ describe("byAddress 'all' variants", () => {
     ]);
     const rows = env.db.db
       .prepare(pgToSqlite(statements[0].text))
-      .all({ p1: ADDR, p2: Number.MAX_SAFE_INTEGER, p3: 10 }) as Array<{ hash: string }>;
+      .all({ p1: ADDR, p2: Number.MAX_SAFE_INTEGER, p3: 0, p4: 10 }) as Array<{ hash: string }>;
 
     expect(rows.map((r) => r.hash)).toEqual(["0xout", "0xself"]);
   });
@@ -402,5 +402,39 @@ describe("explorer retention prunes (Pg)", () => {
       [1_000, 50_000],
       [2_000, 50_000],
     ]);
+  });
+});
+
+describe("composite transaction/address-transfer cursors", () => {
+  it("binds within-block indices for latest, from/to, all, and address transfers", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.transactions.latest(2, 900, 4);
+    await repos.transactions.byAddress(ADDR, "from", 2, 900, 4);
+    await repos.transactions.byAddress(ADDR, "to", 2, 900, 4);
+    await repos.transactions.byAddress(ADDR, "all", 2, 900, 4);
+    await repos.tokenTransfers.byAddress(ADDR, 2, 900, 7);
+    expect(statements[0].text).toContain("(block_number, tx_index) < ($1, $2)");
+    expect(statements[0].params).toEqual([900, 4, 2]);
+    for (const statement of statements.slice(1, 4)) {
+      expect(statement.text).toContain("(block_number, tx_index) < ($2, $3)");
+      expect(statement.params).toEqual([ADDR, 900, 4, 2]);
+    }
+    expect(statements[4].text).toContain("(block_number, log_index) < ($2, $3)");
+    expect(statements[4].params).toEqual([ADDR, 900, 7, 2]);
+  });
+
+  it("the captured bounded UNION includes lower same-block indices and deduplicates self-transfers", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.transactions.byAddress(ADDR, "all", 2, 900, 4);
+    const env = makeEnv();
+    await env.explorer.transactions.upsertMany([
+      storedTx({ hash: "0xabove", blockNumber: 900, txIndex: 5 }),
+      storedTx({ hash: "0xboundary", blockNumber: 900, txIndex: 4 }),
+      storedTx({ hash: "0xlower", blockNumber: 900, txIndex: 3, to: ADDR }),
+      storedTx({ hash: "0xolder", blockNumber: 899 }),
+    ]);
+    const rows = env.db.db.prepare(pgToSqlite(statements[0].text))
+      .all({ p1: ADDR, p2: 900, p3: 4, p4: 2 }) as Array<{ hash: string }>;
+    expect(rows.map(r => r.hash)).toEqual(["0xlower", "0xolder"]);
   });
 });

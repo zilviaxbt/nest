@@ -149,7 +149,7 @@ export function parseTransferCursor(
 ): { block: number; logIndex: number } | undefined {
   if (cursor === undefined) return undefined;
   if (typeof cursor === "number") {
-    return Number.isFinite(cursor) && cursor >= 0 ? { block: cursor, logIndex: 0 } : undefined;
+    return Number.isSafeInteger(cursor) && cursor >= 0 ? { block: cursor, logIndex: 0 } : undefined;
   }
   const m = /^(\d+)(?::(\d+))?$/.exec(cursor.trim());
   if (!m) return undefined;
@@ -157,6 +157,12 @@ export function parseTransferCursor(
   const logIndex = m[2] !== undefined ? Number(m[2]) : 0;
   if (!Number.isSafeInteger(block) || !Number.isSafeInteger(logIndex)) return undefined;
   return { block, logIndex };
+}
+
+/** Same opaque tuple convention, with a transaction's within-block index. */
+export function parseTransactionCursor(cursor: number | string | undefined): { block: number; txIndex: number } | undefined {
+  const parsed = parseTransferCursor(cursor);
+  return parsed ? { block: parsed.block, txIndex: parsed.logIndex } : undefined;
 }
 
 /**
@@ -368,11 +374,12 @@ export class ExplorerService {
 
   /* --------------------------- Transactions --------------------------- */
 
-  public async listTransactions(limit: number, cursor?: number) {
-    const txs = await this.explorer.transactions.latest(limit + 1, cursor);
+  public async listTransactions(limit: number, cursor?: number | string) {
+    const c = parseTransactionCursor(cursor);
+    const txs = await this.explorer.transactions.latest(limit + 1, c?.block, c?.txIndex);
     const items = txs.slice(0, limit).map((t) => this.txSummary(t));
-    const nextCursor = txs.length > limit ? txs[limit - 1].blockNumber : undefined;
-    return { items, cursor: nextCursor };
+    const last = txs.length > limit ? txs[limit - 1] : undefined;
+    return { items, cursor: last?.blockNumber, nextCursor: last ? `${last.blockNumber}:${last.txIndex}` : undefined };
   }
 
   public async getTransaction(hash: string) {
@@ -499,25 +506,26 @@ export class ExplorerService {
     return Boolean(await this.explorer.addresses.get(address.toLowerCase()));
   }
 
-  public async addressTransactions(address: string, direction: "from" | "to" | "all", limit: number, cursor?: number) {
+  public async addressTransactions(address: string, direction: "from" | "to" | "all", limit: number, cursor?: number | string) {
     if (!(await this.addressSeen(address))) return { items: [], cursor: undefined };
+    const c = parseTransactionCursor(cursor);
     const txs = await this.explorer.transactions.byAddress(
-      address,
-      direction,
-      limit + 1,
-      cursor ?? Number.MAX_SAFE_INTEGER,
+      address, direction, limit + 1, c?.block ?? Number.MAX_SAFE_INTEGER, c?.txIndex ?? 0,
     );
     const items = txs.slice(0, limit).map((t) => this.txSummary(t));
-    const nextCursor = txs.length > limit ? txs[limit - 1].blockNumber : undefined;
-    return { items, cursor: nextCursor };
+    const last = txs.length > limit ? txs[limit - 1] : undefined;
+    return { items, cursor: last?.blockNumber, nextCursor: last ? `${last.blockNumber}:${last.txIndex}` : undefined };
   }
 
-  public async addressTransfers(address: string, limit: number, cursor?: number) {
+  public async addressTransfers(address: string, limit: number, cursor?: number | string) {
     if (!(await this.addressSeen(address))) return { items: [], cursor: undefined };
-    const rows = await this.explorer.tokenTransfers.byAddress(address, limit + 1, cursor ?? Number.MAX_SAFE_INTEGER);
+    const c = parseTransferCursor(cursor);
+    const rows = await this.explorer.tokenTransfers.byAddress(
+      address, limit + 1, c?.block ?? Number.MAX_SAFE_INTEGER, c?.logIndex ?? 0,
+    );
     const items = rows.slice(0, limit).map((t) => this.transferDto(t));
-    const nextCursor = rows.length > limit ? rows[limit - 1].blockNumber : undefined;
-    return { items, cursor: nextCursor };
+    const last = rows.length > limit ? rows[limit - 1] : undefined;
+    return { items, cursor: last?.blockNumber, nextCursor: last ? `${last.blockNumber}:${last.logIndex}` : undefined };
   }
 
   public async addressCounterparties(address: string, limit: number) {

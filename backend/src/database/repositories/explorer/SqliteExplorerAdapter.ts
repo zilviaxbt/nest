@@ -107,9 +107,9 @@ export function createSqliteExplorerAdapter(
         sync.transactions.upsertMany(txs);
       },
       get: async (h) => sync.transactions.get(h),
-      latest: async (limit, before) => sync.transactions.latest(limit, before),
+      latest: async (limit, before, beforeTx) => sync.transactions.latest(limit, before, beforeTx),
       byBlock: async (n, limit) => sync.transactions.byBlock(n, limit),
-      byAddress: async (a, dir, limit, before) => sync.transactions.byAddress(a, dir, limit, before),
+      byAddress: async (a, dir, limit, before, beforeTx) => sync.transactions.byAddress(a, dir, limit, before, beforeTx),
       count: async () => sync.transactions.count(),
       countForAddress: async (a) => sync.transactions.countForAddress(a),
       countMissingReceipts: async () => sync.transactions.countMissingReceipts(),
@@ -134,7 +134,7 @@ export function createSqliteExplorerAdapter(
       byTx: async (h) => sync.tokenTransfers.byTx(h),
       byToken: async (t, limit, before, beforeLog) =>
         sync.tokenTransfers.byToken(t, limit, before, beforeLog),
-      byAddress: async (a, limit, before) => sync.tokenTransfers.byAddress(a, limit, before),
+      byAddress: async (a, limit, before, beforeLog) => sync.tokenTransfers.byAddress(a, limit, before, beforeLog),
       byBlockRange: async (from, to) => sync.tokenTransfers.byBlockRange(from, to),
       countByToken: async (t) => sync.tokenTransfers.countByToken(t),
       count: async () => sync.tokenTransfers.count(),

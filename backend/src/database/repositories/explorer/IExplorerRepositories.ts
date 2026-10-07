@@ -113,13 +113,15 @@ export interface ITransactionRepository {
   upsert(tx: StoredTransaction): Promise<void>;
   upsertMany(txs: StoredTransaction[]): Promise<void>;
   get(hash: string): Promise<StoredTransaction | undefined>;
-  latest(limit: number, beforeBlock?: number): Promise<StoredTransaction[]>;
+  /** Strictly before (block, txIndex); index 0 preserves legacy block-only paging. */
+  latest(limit: number, beforeBlock?: number, beforeTxIndex?: number): Promise<StoredTransaction[]>;
   byBlock(blockNumber: number, limit?: number): Promise<StoredTransaction[]>;
   byAddress(
     address: string,
     direction: TxDirection,
     limit: number,
     beforeBlock?: number,
+    beforeTxIndex?: number,
   ): Promise<StoredTransaction[]>;
   count(): Promise<number>;
   countForAddress(address: string): Promise<number>;
@@ -178,7 +180,7 @@ export interface ITokenTransferRepository {
     beforeBlock?: number,
     beforeLogIndex?: number,
   ): Promise<StoredTokenTransfer[]>;
-  byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredTokenTransfer[]>;
+  byAddress(address: string, limit: number, beforeBlock?: number, beforeLogIndex?: number): Promise<StoredTokenTransfer[]>;
   /**
    * All transfers with block_number in the inclusive [fromBlock, toBlock]
    * window, ordered block ASC, log_index ASC (the alerts evaluator's stream

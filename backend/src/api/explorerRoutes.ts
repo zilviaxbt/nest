@@ -20,8 +20,8 @@ function cursorOf(req: Request): number | undefined {
 }
 
 /**
- * Transfer-list cursor: the legacy bare block number OR the opaque composite
- * `"<block>:<logIndex>"` the transfer listings hand out as `nextCursor`.
+ * Transaction/transfer cursor: the legacy bare block number OR the opaque composite
+ * `"<block>:<index>"` listings hand out as `nextCursor` (txIndex or logIndex).
  * Anything else reads as "no cursor" (first page) — same permissiveness as
  * {@link cursorOf}, and the service re-validates the parse.
  */
@@ -66,7 +66,7 @@ export function createExplorerRouter(
   }));
 
   r.get("/transactions", wrap(async (req, res) => {
-    res.json(await service.listTransactions(limitOf(req, 25, 100), cursorOf(req)));
+    res.json(await service.listTransactions(limitOf(req, 25, 100), transferCursorOf(req)));
   }));
 
   r.get("/transactions/:hash", wrap(async (req, res) => {
@@ -125,13 +125,13 @@ export function createExplorerRouter(
     if (!a) return;
     const dir = String(req.query.direction ?? "all");
     const direction = dir === "from" || dir === "to" ? dir : "all";
-    res.json(await service.addressTransactions(a, direction, limitOf(req, 25, 100), cursorOf(req)));
+    res.json(await service.addressTransactions(a, direction, limitOf(req, 25, 100), transferCursorOf(req)));
   }));
 
   r.get("/addresses/:address/transfers", wrap(async (req, res) => {
     const a = requireAddress(req, res);
     if (!a) return;
-    res.json(await service.addressTransfers(a, limitOf(req, 25, 100), cursorOf(req)));
+    res.json(await service.addressTransfers(a, limitOf(req, 25, 100), transferCursorOf(req)));
   }));
 
   r.get("/addresses/:address/counterparties", wrap(async (req, res) => {

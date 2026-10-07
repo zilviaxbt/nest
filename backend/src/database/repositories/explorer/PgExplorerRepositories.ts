@@ -488,12 +488,12 @@ class PgTransactionRepository {
     ]);
     return rows[0] ? toTx(rows[0]) : undefined;
   }
-  public async latest(limit: number, before?: number): Promise<StoredTransaction[]> {
+  public async latest(limit: number, before?: number, beforeTx = 0): Promise<StoredTransaction[]> {
     const { rows } =
       before != null
         ? await this.exec.query<TxRow>(
-            `SELECT * FROM transactions WHERE block_number < $1 ORDER BY block_number DESC, tx_index DESC LIMIT $2`,
-            [before, limit],
+            `SELECT * FROM transactions WHERE (block_number, tx_index) < ($1, $2) ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
+            [before, beforeTx, limit],
           )
         : await this.exec.query<TxRow>(
             `SELECT * FROM transactions ORDER BY block_number DESC, tx_index DESC LIMIT $1`,
@@ -513,19 +513,20 @@ class PgTransactionRepository {
     direction: TxDirection,
     limit: number,
     before = MAX_HI,
+    beforeTx = 0,
   ): Promise<StoredTransaction[]> {
     const a = address.toLowerCase();
     if (direction === "from") {
       const { rows } = await this.exec.query<TxRow>(
-        `SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
-        [a, before, limit],
+        `SELECT * FROM transactions WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
+        [a, before, beforeTx, limit],
       );
       return rows.map(toTx);
     }
     if (direction === "to") {
       const { rows } = await this.exec.query<TxRow>(
-        `SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
-        [a, before, limit],
+        `SELECT * FROM transactions WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
+        [a, before, beforeTx, limit],
       );
       return rows.map(toTx);
     }
@@ -536,11 +537,11 @@ class PgTransactionRepository {
     // duplicate — same shape as PgSwapRepository.recentByWallet.
     const { rows } = await this.exec.query<TxRow>(
       `SELECT * FROM (
-         (SELECT * FROM transactions WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
+         (SELECT * FROM transactions WHERE from_addr=$1 AND (block_number, tx_index) < ($2, $3) ORDER BY block_number DESC, tx_index DESC LIMIT $4)
          UNION
-         (SELECT * FROM transactions WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, tx_index DESC LIMIT $3)
-       ) u ORDER BY block_number DESC, tx_index DESC LIMIT $3`,
-      [a, before, limit],
+         (SELECT * FROM transactions WHERE to_addr=$1 AND (block_number, tx_index) < ($2, $3) ORDER BY block_number DESC, tx_index DESC LIMIT $4)
+       ) u ORDER BY block_number DESC, tx_index DESC LIMIT $4`,
+      [a, before, beforeTx, limit],
     );
     return rows.map(toTx);
   }
@@ -796,17 +797,17 @@ class PgTokenTransferRepository {
     );
     return rows.map(toTransfer);
   }
-  public async byAddress(address: string, limit: number, before = MAX_HI): Promise<StoredTokenTransfer[]> {
+  public async byAddress(address: string, limit: number, before = MAX_HI, beforeLog = 0): Promise<StoredTokenTransfer[]> {
     const a = address.toLowerCase();
     // Ordered LIMIT probes + UNION (not ALL — a from=to self-transfer matches
     // both branches) instead of a BitmapOr that materializes all matches.
     const { rows } = await this.exec.query<TransferRow>(
       `SELECT * FROM (
-         (SELECT * FROM token_transfers WHERE from_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3)
+         (SELECT * FROM token_transfers WHERE from_addr=$1 AND (block_number, log_index) < ($2, $3) ORDER BY block_number DESC, log_index DESC LIMIT $4)
          UNION
-         (SELECT * FROM token_transfers WHERE to_addr=$1 AND block_number < $2 ORDER BY block_number DESC, log_index DESC LIMIT $3)
-       ) u ORDER BY block_number DESC, log_index DESC LIMIT $3`,
-      [a, before, limit],
+         (SELECT * FROM token_transfers WHERE to_addr=$1 AND (block_number, log_index) < ($2, $3) ORDER BY block_number DESC, log_index DESC LIMIT $4)
+       ) u ORDER BY block_number DESC, log_index DESC LIMIT $4`,
+      [a, before, beforeLog, limit],
     );
     return rows.map(toTransfer);
   }
