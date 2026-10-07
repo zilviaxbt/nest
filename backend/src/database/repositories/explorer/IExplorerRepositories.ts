@@ -26,8 +26,10 @@ import type {
 } from "./NftRepository";
 import type { TxDirection, TxReceiptData } from "./TransactionRepository";
 import type { HolderBalance } from "./TokenTransferRepository";
+import type { BalanceDelta } from "./balanceDeltas";
 
 export type { AddressTouch } from "./AddressRepository";
+export type { BalanceDelta } from "./balanceDeltas";
 export type { HolderBalance } from "./TokenTransferRepository";
 export type {
   Nft1155ApplyResult,
@@ -49,20 +51,36 @@ export type { TxDirection, TxReceiptData } from "./TransactionRepository";
  * these interfaces, never on a concrete driver.
  */
 /**
- * Meta key: unix ts (seconds) below which token_balances already cover every
- * transfer. Written by ExplorerPruner after it fully drains a retention pass —
- * the pruner is the one component that knows the cutoff it deleted to.
+ * Meta key: unix ts (seconds) the pruner last drained logs and token_transfers
+ * to. Written by ExplorerPruner after it fully drains a retention pass — the
+ * pruner is the one component that knows the cutoff it deleted to.
  *
- * WHY IT EXISTS: balance deltas are gated on token_transfers PK novelty
- * ("apply only rows the insert reported new"). The pruner deletes those PK
- * rows past retention, so a backfill re-ingesting an old block would look
- * novel again and re-apply deltas the balances already absorbed — silently
- * corrupting holdings. Below this watermark, transfer rows still insert (they
- * serve display) but their balance deltas are skipped. NftBackfiller also
- * bounds its stored-log derivation walk here: logs below the same cutoff are
- * pruned, so walking past it derives nothing.
+ * Until Explorer Plan A PR-0 (2026-10-07) this gated ERC-20 deltas: they were
+ * keyed on token_transfers PK novelty, the pruner deletes those rows, so rows
+ * below the line had their deltas skipped. That also dropped the deltas of
+ * every never-ingested block healed after its ts fell below the line. Deltas
+ * now key on BLOCK novelty ({@link META_EXPLORER_DELTA_FLOOR_BLOCK}) and the
+ * balance path no longer reads this key. It remains NftBackfiller's
+ * stored-log bound (logs below it are pruned, so walking past it derives
+ * nothing) and an input to the one-time delta floor seed.
  */
 export const META_BALANCES_COVERED_FROM = "balances:covered_from";
+
+/**
+ * Meta key: the frozen delta floor block D. ERC-20 balance deltas are applied
+ * for exactly the blocks whose `blocks` row a persist transaction newly
+ * inserts, at or above D. `blocks` rows are never deleted, so "row already
+ * present" proves the block's deltas were applied once, whatever the pruner
+ * did to its transfer rows. Below D a novel block applies no delta, which is
+ * what the old covered_from gate did for those blocks.
+ *
+ * Seeded once (CoreIndexer's deltaFloor.ensureDeltaFloor, at explorer boot)
+ * and never moved: 0 on a store the pruner never touched, otherwise at least
+ * 50,000,000 (above every range the deleted fill-explorer-gap.mjs applied
+ * deltas for without inserting blocks rows) and at most the lowest block still
+ * owed, so a late heal keeps its deltas whenever it lands.
+ */
+export const META_EXPLORER_DELTA_FLOOR_BLOCK = "explorer:delta_floor_block";
 
 /** Aggregated per-block counters over a trailing time window (overview "24h" stats). */
 export interface BlockWindowCounts {
@@ -76,10 +94,10 @@ export interface IBlockRepository {
   upsert(block: StoredBlock): Promise<void>;
   /**
    * Upsert blocks and return the numbers that were genuinely NEW (no prior row).
-   * This is the freshness gate additive per-address counters key off: a block's
-   * address_stats deltas are applied in the same transaction that first inserts
-   * its blocks row, and blocks are never pruned, so "row already present" is a
-   * durable "already counted" signal (the token_transfers RETURNING idiom).
+   * This is the freshness gate the additive side effects key off: a block's
+   * address_stats counters and ERC-20 balance deltas are applied in the same
+   * transaction that first inserts its blocks row, and blocks are never
+   * pruned, so "row already present" is a durable "already counted" signal.
    * Existing rows are still refreshed — receipt-fidelity fields arrive on
    * re-ingest — they just don't report as new.
    */
@@ -159,12 +177,33 @@ export interface FirstInboundTransfer {
 
 export interface ITokenTransferRepository {
   /**
-   * Insert transfers and apply balance deltas for the genuinely-new rows only
-   * (PK novelty). Rows older than {@link META_BALANCES_COVERED_FROM} still
-   * insert but NEVER touch balances: their originals were pruned, so novelty
-   * can no longer prove the delta wasn't already absorbed.
+   * Insert transfer rows; a row whose (tx_hash, log_index) is already stored
+   * is skipped. Never touches token_balances: which transfers feed balances
+   * is CoreIndexer's decision (block novelty at or above the delta floor),
+   * applied through {@link applyBalanceDeltas} in the same transaction.
    */
-  upsertMany(transfers: StoredTokenTransfer[]): Promise<void>;
+  insertMany(transfers: StoredTokenTransfer[]): Promise<void>;
+  /**
+   * Add `deltas` to token_balances. Entries sharing a (token, address) key
+   * are merged and the batch is upserted in key order (the deadlock guard
+   * every balance writer shares). Purely additive: calling it twice applies
+   * twice, so exactly-once is the caller's job.
+   */
+  applyBalanceDeltas(deltas: readonly BalanceDelta[]): Promise<void>;
+  /**
+   * Store `block` as {@link META_EXPLORER_DELTA_FLOOR_BLOCK} unless a floor
+   * is already stored, and return the stored floor: the first writer wins and
+   * the floor never moves. `seeded` is true when this call wrote it.
+   */
+  seedDeltaFloor(block: number): Promise<{ block: number; seeded: boolean }>;
+  /**
+   * Recompute token_balances from the stored transfer rows (DELETE, then one
+   * aggregate INSERT). Only valid while token_transfers holds every transfer
+   * ever applied: with retention pruning, or once deltas follow block novelty,
+   * it would replace real balances with the sum of whatever rows survive.
+   * Application.initExplorerStore refuses it on Postgres in exactly those
+   * states (deltaFloor.balanceReseedRefusal).
+   */
   backfillBalances(): Promise<number>;
   byTx(hash: string): Promise<StoredTokenTransfer[]>;
   /**
@@ -185,6 +224,12 @@ export interface ITokenTransferRepository {
    * tail — bounded by ALERTS_BATCH_BLOCKS, served by idx_tt_block).
    */
   byBlockRange(fromBlock: number, toBlock: number): Promise<StoredTokenTransfer[]>;
+  /**
+   * Lowest block_number in the inclusive [fromBlock, toBlock] window that
+   * holds a transfer row, or null: one ordered idx_tt_block seek, whatever
+   * the window's size. The delta floor seed walks owed ranges with it.
+   */
+  firstBlockInRange(fromBlock: number, toBlock: number): Promise<number | null>;
   countByToken(token: string): Promise<number>;
   count(): Promise<number>;
   topHolders(token: string, limit: number): Promise<HolderBalance[]>;

@@ -1,7 +1,8 @@
 import type { Database as SqliteDatabase, Statement } from "better-sqlite3";
 
 import type { StoredTokenTransfer } from "../../../types";
-import { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
+import { type BalanceDelta, mergeBalanceDeltas, parseDeltaFloor } from "./balanceDeltas";
+import { META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
 
 interface TransferRow {
   chain_id: number;
@@ -51,6 +52,7 @@ export class TokenTransferRepository {
   private readonly byTokenStmt: Statement;
   private readonly byAddressStmt: Statement;
   private readonly byBlockRangeStmt: Statement;
+  private readonly firstBlockInRangeStmt: Statement;
   private readonly countByTokenStmt: Statement;
   private readonly countStmt: Statement;
   private readonly pruneChunkStmt: Statement;
@@ -65,7 +67,9 @@ export class TokenTransferRepository {
   private readonly balanceSeedForTokenStmt: Statement;
   private readonly seedTokenTx: (token: string) => void;
   private readonly insertManyTx: (rows: StoredTokenTransfer[]) => void;
-  private readonly coveredFromStmt: Statement;
+  private readonly applyDeltasTx: (deltas: BalanceDelta[]) => void;
+  private readonly metaInsertIfAbsentStmt: Statement;
+  private readonly metaGetStmt: Statement;
 
   constructor(db: SqliteDatabase) {
     this.insertStmt = db.prepare(`
@@ -99,6 +103,11 @@ export class TokenTransferRepository {
       WHERE block_number BETWEEN @from AND @to
       ORDER BY block_number ASC, log_index ASC
     `);
+    this.firstBlockInRangeStmt = db.prepare(`
+      SELECT block_number FROM token_transfers
+      WHERE block_number BETWEEN @from AND @to
+      ORDER BY block_number ASC LIMIT 1
+    `);
     this.countByTokenStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers WHERE token = ?`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers`);
     // Bounded prune: delete at most `limit` old rows per call so a huge backlog
@@ -109,7 +118,7 @@ export class TokenTransferRepository {
       `DELETE FROM token_transfers WHERE rowid IN (SELECT rowid FROM token_transfers WHERE ts < ? LIMIT ?)`,
     );
     // Incrementally maintained per-holder balance (mirrors the legacy sum(in)-sum(out)
-    // REAL derivation). Applied per newly-inserted transfer inside insertManyTx.
+    // REAL derivation). Applied per (token, address) delta inside applyDeltasTx.
     //
     // KNOWN LIMITATION, SQLite only: `balance` is REAL here, and raw uint256
     // amounts (18 decimals ⇒ ~19 digits) exceed a float's ~15 significant
@@ -168,34 +177,48 @@ export class TokenTransferRepository {
       this.deleteBalancesForTokenStmt.run({ token });
       this.balanceSeedForTokenStmt.run({ token });
     });
-    // The pruner's coverage watermark lives in the shared `meta` table on this
-    // same db handle (the SQLite explorer rides the DEX file).
-    this.coveredFromStmt = db.prepare(`SELECT value FROM meta WHERE key = ?`);
+    // The delta floor lives in the shared `meta` table on this same db handle
+    // (the SQLite explorer rides the DEX file), like every explorer watermark.
+    this.metaInsertIfAbsentStmt = db.prepare(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)`);
+    this.metaGetStmt = db.prepare(`SELECT value FROM meta WHERE key = ?`);
+    // Rows only — mirrors the Postgres path: which transfers feed balances is
+    // CoreIndexer's decision (block novelty), applied via applyBalanceDeltas.
     this.insertManyTx = db.transaction((rows: StoredTokenTransfer[]) => {
-      // Mirrors the Postgres path: PK novelty is only trustworthy where the PK
-      // rows still exist, and the pruner deletes them past retention — so rows
-      // older than the coverage watermark insert (display data) but never
-      // re-apply the delta their pruned original already contributed.
-      const coveredRaw = (this.coveredFromStmt.get(META_BALANCES_COVERED_FROM) as
-        | { value: string }
-        | undefined)?.value;
-      const coveredFrom = coveredRaw === undefined ? undefined : Number(coveredRaw);
-      for (const r of rows) {
-        // Only adjust balances for rows that were actually inserted; INSERT OR IGNORE
-        // returns changes=0 for duplicates (re-ingest), so this stays idempotent.
-        const inserted = this.insertStmt.run(r).changes > 0;
-        if (!inserted) continue;
-        if (coveredFrom !== undefined && r.ts < coveredFrom) continue;
-        const amt = Number(r.amount);
-        if (!Number.isFinite(amt) || amt === 0) continue;
-        this.balanceUpsertStmt.run({ token: r.token, address: r.to, delta: amt });
-        this.balanceUpsertStmt.run({ token: r.token, address: r.from, delta: -amt });
+      for (const r of rows) this.insertStmt.run(r);
+    });
+    this.applyDeltasTx = db.transaction((deltas: BalanceDelta[]) => {
+      for (const d of deltas) {
+        this.balanceUpsertStmt.run({ token: d.token, address: d.address, delta: Number(d.delta) });
       }
     });
   }
 
-  public upsertMany(transfers: StoredTokenTransfer[]): void {
+  /** Insert transfer rows (INSERT OR IGNORE on the PK); never touches token_balances. */
+  public insertMany(transfers: StoredTokenTransfer[]): void {
     if (transfers.length) this.insertManyTx(transfers);
+  }
+
+  /**
+   * Add deltas to token_balances, merged per (token, address) and in key
+   * order like the Postgres writer. The column is REAL here (see the KNOWN
+   * LIMITATION above): each merged BigInt delta is rounded once, at the end.
+   */
+  public applyBalanceDeltas(deltas: readonly BalanceDelta[]): void {
+    const rows = mergeBalanceDeltas(deltas);
+    if (rows.length) this.applyDeltasTx(rows);
+  }
+
+  /** Store the delta floor unless one is stored; returns the stored floor (first writer wins). */
+  public seedDeltaFloor(block: number): { block: number; seeded: boolean } {
+    if (!Number.isSafeInteger(block) || block < 0) {
+      throw new Error(`refusing to seed explorer:delta_floor_block with ${block}`);
+    }
+    const seeded = this.metaInsertIfAbsentStmt.run(META_EXPLORER_DELTA_FLOOR_BLOCK, String(block)).changes > 0;
+    if (seeded) return { block, seeded };
+    const raw = (this.metaGetStmt.get(META_EXPLORER_DELTA_FLOOR_BLOCK) as { value: string } | undefined)?.value;
+    const stored = parseDeltaFloor(raw);
+    if (stored === undefined) throw new Error("explorer:delta_floor_block vanished while being seeded");
+    return { block: stored, seeded };
   }
 
   /**
@@ -260,6 +283,14 @@ export class TokenTransferRepository {
     return (this.byBlockRangeStmt.all({ from: fromBlock, to: toBlock }) as TransferRow[]).map(
       toTransfer,
     );
+  }
+
+  /** Lowest block in [fromBlock, toBlock] holding a transfer row, or null. */
+  public firstBlockInRange(fromBlock: number, toBlock: number): number | null {
+    const row = this.firstBlockInRangeStmt.get({ from: fromBlock, to: toBlock }) as
+      | { block_number: number }
+      | undefined;
+    return row ? row.block_number : null;
   }
 
   public countByToken(token: string): number {

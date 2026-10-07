@@ -369,7 +369,7 @@ describe("composite transfer cursors", () => {
     const { env, service } = await setup();
     // 5 transfers in ONE block (> pageSize 2) + one older row. The legacy
     // bare-block cursor lost the block's remainder here — the mint-burst wart.
-    await env.explorer.tokenTransfers.upsertMany([
+    await env.explorer.tokenTransfers.insertMany([
       ...[0, 1, 2, 3, 4].map((i) => erc20Transfer({ txHash: `0xt${i}`, logIndex: i, blockNumber: 10 })),
       erc20Transfer({ txHash: "0xolder", blockNumber: 9 }),
     ]);

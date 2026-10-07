@@ -33,7 +33,9 @@ export type {
   NftTransferLogRow,
 } from "./NftRepository";
 export type { TxDirection, TxReceiptData } from "./TransactionRepository";
-export { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
+export { META_BALANCES_COVERED_FROM, META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
+export { BalanceDeltaAccumulator, mergeBalanceDeltas, parseDeltaFloor } from "./balanceDeltas";
+export type { BalanceDelta, TransferAmount } from "./balanceDeltas";
 export type {
   IExplorerRepositories,
   IExplorerMeta,

@@ -579,6 +579,9 @@ export function loadConfig(): LoadConfigResult {
       // Min-clamped: each pass drains the backlog anyway, so a tighter timer
       // only adds no-op wakeups against the write path.
       pruneIntervalMs: Math.max(5000, parseInteger("EXPLORER_PRUNE_INTERVAL_MS", 30000)),
+      // OFF by default: the operator override for the guarded token_balances
+      // reseed (ExplorerConfig.allowBalanceReseed).
+      allowBalanceReseed: parseBoolean("EXPLORER_ALLOW_BALANCE_RESEED", false),
     },
     alerts: {
       // ON BY DEFAULT: the subsystem has a consumer again. The Alerts Center

@@ -21,7 +21,9 @@ import type {
 } from "../../types";
 import { getCreateAddress } from "ethers";
 import { mapWithConcurrency } from "../../utils/concurrency";
-import type { IExplorerRepositories } from "../../database/repositories/explorer";
+import type { BalanceDelta, IExplorerRepositories } from "../../database/repositories/explorer";
+import { BalanceDeltaAccumulator } from "../../database/repositories/explorer";
+import { ensureDeltaFloor, readDeltaFloor } from "./deltaFloor";
 import {
   addressFromTopic,
   APPROVAL_TOPIC,
@@ -927,13 +929,6 @@ export class CoreIndexer implements ILifecycle {
   }
 
   /**
-   * Fetch, decode and persist a single block. Idempotent. Returns true when the
-   * block was genuinely new (no blocks row existed) — callers that feed additive
-   * rollups (AddressBackfiller → relationship aggregation) use this to touch a
-   * block's data exactly once; false means the block was already indexed and
-   * this call only refreshed its rows.
-   */
-  /**
    * Heal `[from, to]` from the chain client, or from `via` when given: the gap
    * healer passes its fallback RPC for blocks the node cannot serve. Writes
    * are the same upserts either way. Returns false, committing nothing, when
@@ -965,6 +960,14 @@ export class CoreIndexer implements ILifecycle {
     return true;
   }
 
+  /**
+   * Fetch, decode and persist a single block. Idempotent. Returns true when the
+   * block was genuinely new (no blocks row existed) — callers that feed additive
+   * rollups (AddressBackfiller → relationship aggregation) use this to touch a
+   * block's data exactly once; false means the block was already indexed and
+   * this call only refreshed its rows. Throws, committing nothing, when a
+   * transaction's receipt could not be fetched (see {@link fetchBlock}).
+   */
   public async ingestBlock(blockNumber: number): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
     if (!decoded) return false;
@@ -972,11 +975,26 @@ export class CoreIndexer implements ILifecycle {
     return novel.includes(blockNumber);
   }
 
-  /** Fetch + decode a block (no DB writes). Returns null if the block is absent. */
+  /**
+   * Fetch + decode a block (no DB writes). Returns null if the block is absent.
+   *
+   * Throws when any transaction's receipt is missing. The block's first insert
+   * is the only one that applies its ERC-20 deltas (block novelty), so a block
+   * committed from a partial receipt set would keep the missing transfers'
+   * deltas out for good: a later complete heal stores their rows but finds the
+   * block already present. The window paths never commit a partial set either
+   * (fetchWindowReceipts omits it and range getLogs fills the block or throws).
+   */
   private async fetchBlock(blockNumber: number): Promise<DecodedBlock | null> {
     const block = await this.client.getBlockWithTransactions!(blockNumber);
     if (!block) return null;
     const receipts = await this.fetchReceipts(block);
+    const missing = block.transactions.filter((tx) => !receipts.has(tx.hash.toLowerCase())).length;
+    if (missing > 0) {
+      throw new Error(
+        `Block ${blockNumber}: ${missing} of ${block.transactions.length} receipts unavailable; nothing committed`,
+      );
+    }
     return await this.decodeBlock(block, receipts);
   }
 
@@ -1403,12 +1421,14 @@ export class CoreIndexer implements ILifecycle {
    * conflict target twice. Must run inside {@link IExplorerRepositories.transaction}.
    *
    * Returns the block numbers that were genuinely NEW (ascending). Additive
-   * address_stats deltas are computed ONLY from those blocks: the counters for
-   * a block land in the same transaction that first inserts its blocks row, and
-   * blocks are never pruned, so re-ingesting an already-indexed block (address
-   * backfill, crash replay) can never double-count. The row tables themselves
-   * still upsert for every block — re-ingest is how receipt-fidelity fields
-   * (status/gasUsed/failed_tx_count) heal — only the counters are gated.
+   * address_stats counters and ERC-20 balance deltas are computed ONLY from
+   * those blocks: they land in the same transaction that first inserts the
+   * block's row, and blocks are never pruned, so re-ingesting an
+   * already-indexed block (address backfill, crash replay, a heal racing the
+   * live tail, a reorg replacement, a re-walk after the pruner deleted its
+   * transfer rows) can never double-count. The row tables themselves still
+   * upsert for every block — re-ingest is how receipt-fidelity fields
+   * (status/gasUsed/failed_tx_count) heal — only the additive effects are gated.
    */
   private async persistWindow(repos: IExplorerRepositories, blocks: DecodedBlock[]): Promise<number[]> {
     if (blocks.length === 0) return [];
@@ -1482,10 +1502,12 @@ export class CoreIndexer implements ILifecycle {
         if (creator) creator.created += 1;
       }
     }
+    const balanceDeltas = await this.balanceDeltasFor(repos, blocks, novel);
 
     await repos.transactions.upsertMany(allTxs);
     await repos.logs.upsertMany(allLogs);
-    await repos.tokenTransfers.upsertMany(allTransfers);
+    await repos.tokenTransfers.insertMany(allTransfers);
+    if (balanceDeltas.length > 0) await repos.tokenTransfers.applyBalanceDeltas(balanceDeltas);
     await repos.nft.upsertTransfers(allNft);
     const res1155 = await repos.nft.upsert1155Transfers(allNft1155);
     if (res1155.negativeBalances > 0) {
@@ -1512,6 +1534,65 @@ export class CoreIndexer implements ILifecycle {
       })),
     );
     return [...novel].sort((a, b) => a - b);
+  }
+
+  /**
+   * ERC-20 balance deltas for a window, keyed on BLOCK novelty (Explorer Plan
+   * A PR-0): the decoded transfers of exactly the blocks whose blocks row this
+   * transaction inserted, at or above the frozen delta floor (deltaFloor.ts).
+   *
+   * Storage-independent on purpose. The old key was token_transfers PK
+   * novelty gated on balances:covered_from: a never-ingested block healed
+   * after its ts fell below that line inserted its transfers but dropped
+   * their deltas, and a block re-ingested while the pruner was mid-drain (its
+   * rows deleted, the line not yet advanced) applied them twice. A blocks row
+   * is never deleted and is written only here, in the same transaction as the
+   * deltas, so each block feeds balances at most once, crash or race.
+   *
+   * Within the window each block number counts once and each (tx_hash,
+   * log_index) once — the dedupe the token_transfers primary key used to give
+   * for free. The floor is read inside the transaction, and only when a novel
+   * block carries transfers (the read the covered_from gate used to cost).
+   */
+  private async balanceDeltasFor(
+    repos: IExplorerRepositories,
+    blocks: DecodedBlock[],
+    novel: ReadonlySet<number>,
+  ): Promise<BalanceDelta[]> {
+    const candidates = blocks.filter((d) => novel.has(d.block.number) && d.tokenTransfers.length > 0);
+    if (candidates.length === 0) return [];
+    const floor = (await readDeltaFloor(repos)) ?? (await this.seedDeltaFloorLate(repos));
+    const deltas = new BalanceDeltaAccumulator();
+    const countedBlocks = new Set<number>();
+    const countedTransfers = new Set<string>();
+    for (const d of candidates) {
+      const n = d.block.number;
+      if (n < floor || countedBlocks.has(n)) continue;
+      countedBlocks.add(n);
+      for (const t of d.tokenTransfers) {
+        const key = `${t.txHash}:${t.logIndex}`;
+        if (countedTransfers.has(key)) continue;
+        countedTransfers.add(key);
+        deltas.addTransfer(t);
+      }
+    }
+    return deltas.toSortedArray();
+  }
+
+  /**
+   * The boot seed (Application.initExplorerStore) did not store a floor —
+   * it failed, or this store never booted through it (tests, one-off tools).
+   * Seed it here, inside the window transaction, from the same rule; the
+   * insert-if-absent write makes concurrent windows agree on one value.
+   */
+  private async seedDeltaFloorLate(repos: IExplorerRepositories): Promise<number> {
+    const seed = await ensureDeltaFloor(repos);
+    if (seed.seeded) {
+      this.logger.warn(`ERC-20 delta floor seeded D=${seed.block} inside a window transaction (no boot seed)`, {
+        ...seed.inputs,
+      });
+    }
+    return seed.block;
   }
 
   private sleep(ms: number): Promise<void> {

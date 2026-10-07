@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { makeEnv } from "../../../test/kit";
 import type { PgExecutor } from "../../PgDatabase";
 import type { AddressRelationship, StoredNft1155Transfer, StoredNftTransfer, StoredTokenTransfer, StoredTransaction } from "../../../types";
+import { BalanceDeltaAccumulator } from "./balanceDeltas";
 import { createPgExplorerRepositories, mergeCreationsByAddress } from "./PgExplorerRepositories";
 
 /**
@@ -228,8 +229,8 @@ describe("PgLabelRepository.forAddresses", () => {
   });
 });
 
-describe("PgTokenTransferRepository.upsertMany balance-coverage gate", () => {
-  const transfer = (txHash: string, ts: number) => ({
+describe("PgTokenTransferRepository rows, balance deltas and the delta floor (Plan A PR-0)", () => {
+  const transfer = (txHash: string, ts: number): StoredTokenTransfer => ({
     chainId: 0,
     txHash,
     logIndex: 0,
@@ -245,56 +246,109 @@ describe("PgTokenTransferRepository.upsertMany balance-coverage gate", () => {
     isMint: 0,
     isBurn: 0,
   });
+  const norm = (s: string) => s.replace(/\s+/g, " ");
 
-  it("skips balance deltas for fresh rows older than balances:covered_from", async () => {
-    // The pruner deleted the original PK rows below the watermark, so a
-    // re-ingested old transfer LOOKS new — its delta was already absorbed and
-    // must not apply twice. The transfer row itself still inserts (display).
-    const { statements, results, repos } = fakeRepos();
-    // INSERT ... RETURNING: both rows reported fresh, one on each side of the watermark.
-    results.push([
-      { token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "5", ts: 50 },
-      { token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "7", ts: 500 },
+  it("insertMany stores rows only: same conflict clause, nothing read back, no meta read, no balance write", async () => {
+    // The delta used to ride this statement's RETURNING, gated on
+    // balances:covered_from — which dropped the deltas of a late heal whose
+    // ts had fallen below the line. Rows are unchanged; deltas moved out.
+    const { statements, repos } = fakeRepos();
+    await repos.tokenTransfers.insertMany([transfer("0xa", 50), transfer("0xb", 500)]);
+
+    expect(statements).toHaveLength(1);
+    const sql = norm(statements[0].text);
+    expect(sql).toContain("INSERT INTO token_transfers");
+    expect(sql).toContain("ON CONFLICT(tx_hash, log_index) DO NOTHING");
+    expect(sql).not.toContain("RETURNING");
+    expect(statements.some((s) => s.text.includes("meta") || s.text.includes("token_balances"))).toBe(false);
+    // 14 columns per row, in the stored column order.
+    expect(statements[0].params).toHaveLength(28);
+    expect(statements[0].params.slice(0, 5)).toEqual([0, "0xa", 0, 50, 50]);
+  });
+
+  it("insertMany issues nothing for an empty batch", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenTransfers.insertMany([]);
+    expect(statements).toHaveLength(0);
+  });
+
+  it("applyBalanceDeltas is one additive upsert, merged per key, sorted, exact as a decimal string", async () => {
+    const { statements, repos } = fakeRepos();
+    const big = 123456789012345678901234567890n; // past a double's ~15 digits
+    await repos.tokenTransfers.applyBalanceDeltas([
+      { token: "0xtok", address: "0xt", delta: big },
+      { token: "0xtok", address: "0xf", delta: -7n },
+      { token: "0xtok", address: "0xt", delta: 3n }, // same key: merged, never sent twice
     ]);
-    // The coverage watermark read.
-    results.push([{ value: "100" }]);
 
-    await repos.tokenTransfers.upsertMany([transfer("0xa", 50), transfer("0xb", 500)]);
-
-    expect(statements[0].text).toContain("INSERT INTO token_transfers");
-    // ts must ride the RETURNING so freshness can be judged against the watermark.
-    expect(statements[0].text).toContain("RETURNING token, from_addr, to_addr, amount, ts");
-    expect(statements[1].text).toContain("FROM meta WHERE key=$1");
-    expect(statements[1].params).toEqual(["balances:covered_from"]);
-    // Only the in-coverage row's delta reached token_balances.
-    expect(statements).toHaveLength(3);
-    expect(statements[2].text).toContain("INSERT INTO token_balances");
-    // Ascending (token, address) — the deadlock-guard sort ("0xf" < "0xt").
-    expect(statements[2].params).toEqual(["0xtok", "0xf", "-7", "0xtok", "0xt", "7"]);
+    expect(statements).toHaveLength(1);
+    expect(norm(statements[0].text)).toContain(
+      "INSERT INTO token_balances (token, address, balance) VALUES ($1,$2,$3), ($4,$5,$6) " +
+        "ON CONFLICT(token, address) DO UPDATE SET balance = token_balances.balance + excluded.balance",
+    );
+    expect(statements[0].params).toEqual(["0xtok", "0xf", "-7", "0xtok", "0xt", (big + 3n).toString()]);
   });
 
-  it("applies no delta at all when every fresh row predates coverage", async () => {
+  it("applyBalanceDeltas issues nothing for an empty batch", async () => {
+    const { statements, repos } = fakeRepos();
+    await repos.tokenTransfers.applyBalanceDeltas([]);
+    expect(statements).toHaveLength(0);
+  });
+
+  it("seedDeltaFloor stores the floor only when absent, in one insert-if-absent statement", async () => {
     const { statements, results, repos } = fakeRepos();
-    results.push([{ token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "5", ts: 50 }]);
-    results.push([{ value: "100" }]);
+    results.push([{ value: "76520462" }]); // RETURNING: this call stored it
 
-    await repos.tokenTransfers.upsertMany([transfer("0xa", 50)]);
+    expect(await repos.tokenTransfers.seedDeltaFloor(76_520_462)).toEqual({ block: 76_520_462, seeded: true });
+    expect(statements).toHaveLength(1);
+    expect(norm(statements[0].text)).toBe(
+      "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING RETURNING value",
+    );
+    expect(statements[0].params).toEqual(["explorer:delta_floor_block", "76520462"]);
+  });
 
-    // Insert + watermark read only — no token_balances statement issued.
+  it("seedDeltaFloor never moves a stored floor: it reports the one already there", async () => {
+    const { statements, results, repos } = fakeRepos();
+    results.push([]); // DO NOTHING: a floor was already stored (or a concurrent seeder won)
+    results.push([{ value: "76000000" }]);
+
+    expect(await repos.tokenTransfers.seedDeltaFloor(77_000_000)).toEqual({ block: 76_000_000, seeded: false });
     expect(statements).toHaveLength(2);
+    // A separate statement, so its snapshot sees a winner that committed meanwhile.
+    expect(norm(statements[1].text)).toBe("SELECT value FROM meta WHERE key=$1");
+    expect(statements[1].params).toEqual(["explorer:delta_floor_block"]);
   });
 
-  it("applies every delta when no watermark exists (pruner never ran)", async () => {
+  it("seedDeltaFloor refuses a value that is not a block number, before touching the database", async () => {
+    const { statements, repos } = fakeRepos();
+    await expect(repos.tokenTransfers.seedDeltaFloor(-1)).rejects.toThrow(/refusing to seed/);
+    await expect(repos.tokenTransfers.seedDeltaFloor(1.5)).rejects.toThrow(/refusing to seed/);
+    expect(statements).toHaveLength(0);
+  });
+
+  it("seedDeltaFloor surfaces a corrupt stored floor instead of guessing", async () => {
+    const { results, repos } = fakeRepos();
+    results.push([]);
+    results.push([{ value: "not-a-block" }]);
+    await expect(repos.tokenTransfers.seedDeltaFloor(76_000_000)).rejects.toThrow(/not a block number/);
+  });
+
+  it("firstBlockInRange is one ordered LIMIT 1 seek over the window, read back as a number", async () => {
+    // The delta floor seed's walk over owed ranges: a 1.2M-block window must
+    // cost one idx_tt_block seek, never a scan of the rows it holds.
     const { statements, results, repos } = fakeRepos();
-    results.push([{ token: "0xtok", from_addr: "0xf", to_addr: "0xt", amount: "5", ts: 50 }]);
-    results.push([]); // meta row absent
+    results.push([{ block_number: "76600150" }]);
+    results.push([]);
 
-    await repos.tokenTransfers.upsertMany([transfer("0xa", 50)]);
-
-    expect(statements).toHaveLength(3);
-    expect(statements[2].text).toContain("INSERT INTO token_balances");
-    // Ascending (token, address) — the deadlock-guard sort ("0xf" < "0xt").
-    expect(statements[2].params).toEqual(["0xtok", "0xf", "-5", "0xtok", "0xt", "5"]);
+    expect(await repos.tokenTransfers.firstBlockInRange(76_600_000, 77_800_000)).toBe(76_600_150);
+    expect(await repos.tokenTransfers.firstBlockInRange(76_600_151, 77_800_000)).toBeNull();
+    expect(norm(statements[0].text)).toBe(
+      "SELECT block_number FROM token_transfers WHERE block_number BETWEEN $1 AND $2 ORDER BY block_number ASC LIMIT 1",
+    );
+    expect(statements.map((s) => s.params)).toEqual([
+      [76_600_000, 77_800_000],
+      [76_600_151, 77_800_000],
+    ]);
   });
 });
 
@@ -426,13 +480,13 @@ describe("conflict-key ordering (deadlock guard)", () => {
   });
 
   it("token_balances deltas arrive sorted by (token, address)", async () => {
-    const { statements, results, repos } = fakeRepos();
-    // RETURNING rows for the transfers insert — deliberately token B first.
-    results.push([
-      { token: B, from_addr: W3, to_addr: W2, amount: "5", ts: 100 },
-      { token: A, from_addr: W3, to_addr: W1, amount: "7", ts: 100 },
-    ]);
-    await repos.tokenTransfers.upsertMany([erc20(B, W2, "5"), erc20(A, W1, "7")]);
+    const { statements, repos } = fakeRepos();
+    // Accumulated in decode order — deliberately token B first.
+    const acc = new BalanceDeltaAccumulator();
+    acc.addTransfer(erc20(B, W2, "5"));
+    acc.addTransfer(erc20(A, W1, "7"));
+    // Even an unsorted caller array is put in key order by the writer.
+    await repos.tokenTransfers.applyBalanceDeltas([...acc.toSortedArray()].reverse());
     const bal = statements.find((s) => s.text.includes("INSERT INTO token_balances"));
     // 3 params/row; ascending (token, address) — recipients sort before W3.
     expect(bal!.params).toEqual([A, W1, "7", A, W3, "-7", B, W2, "5", B, W3, "-5"]);

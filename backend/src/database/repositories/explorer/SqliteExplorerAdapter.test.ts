@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { makeEnv } from "../../../test/kit";
-import { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
+import { BalanceDeltaAccumulator, type BalanceDelta } from "./balanceDeltas";
+import { META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
 import type {
   StoredLog,
   StoredNativeTransfer,
@@ -56,6 +57,13 @@ function storedTransfer(txHash: string, ts: number): StoredTokenTransfer {
     isMint: 0,
     isBurn: 0,
   };
+}
+
+/** The deltas CoreIndexer would apply for these transfers (all novel). */
+function deltasOf(rows: StoredTokenTransfer[]): BalanceDelta[] {
+  const acc = new BalanceDeltaAccumulator();
+  for (const r of rows) acc.addTransfer(r);
+  return acc.toSortedArray();
 }
 
 function storedNative(txHash: string, ts: number): StoredNativeTransfer {
@@ -113,10 +121,9 @@ describe("logs.pruneOlderThanChunk (SQLite)", () => {
 describe("tokenTransfers.pruneOlderThanChunk (SQLite)", () => {
   it("drops old transfer rows but never the balances they already fed", async () => {
     const { explorer } = makeEnv();
-    await explorer.tokenTransfers.upsertMany([
-      ...[10, 20, 30].map((ts) => storedTransfer(`0xold${ts}`, ts)),
-      storedTransfer("0xnew", 500),
-    ]);
+    const rows = [...[10, 20, 30].map((ts) => storedTransfer(`0xold${ts}`, ts)), storedTransfer("0xnew", 500)];
+    await explorer.tokenTransfers.insertMany(rows);
+    await explorer.tokenTransfers.applyBalanceDeltas(deltasOf(rows));
     // 4 transfers of 5 each landed on TO's incrementally-maintained balance.
     expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
       { address: TO, balance: "20" },
@@ -131,39 +138,47 @@ describe("tokenTransfers.pruneOlderThanChunk (SQLite)", () => {
   });
 });
 
-describe("tokenTransfers balance-coverage gate (SQLite)", () => {
-  it("inserts a below-watermark transfer for display but never re-applies its delta", async () => {
-    // The pruned-then-re-ingested scenario: the pruner deleted the PK rows
-    // below its cutoff, so this old transfer LOOKS new to INSERT OR IGNORE —
-    // but its delta was absorbed at original ingest time and must not apply
-    // twice (mirrors the Postgres path).
+describe("tokenTransfers rows, balance deltas and the delta floor (SQLite twin, Plan A PR-0)", () => {
+  it("insertMany stores rows once per (tx_hash, log_index) and never touches balances", async () => {
+    // Mirrors the Postgres writer: which transfers feed balances is decided by
+    // CoreIndexer from block novelty, so an insert alone moves nothing — not
+    // even with no balances:covered_from watermark, where the old path applied.
     const { explorer } = makeEnv();
-    await explorer.tokenTransfers.upsertMany([storedTransfer("0xlive", 500)]);
-    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
-      { address: TO, balance: "5" },
-    ]);
+    await explorer.tokenTransfers.insertMany([storedTransfer("0xa", 500), storedTransfer("0xa", 500)]);
+    await explorer.tokenTransfers.insertMany([storedTransfer("0xa", 500), storedTransfer("0xb", 50)]);
 
-    await explorer.meta.setNumber(META_BALANCES_COVERED_FROM, 100);
-    await explorer.tokenTransfers.upsertMany([
-      storedTransfer("0xreingested", 50), // below coverage — delta already absorbed once
-      storedTransfer("0xnew", 600), // in coverage — applies normally
-    ]);
-
-    // Both rows exist for display...
-    expect(await explorer.tokenTransfers.byTx("0xreingested")).toHaveLength(1);
-    expect(await explorer.tokenTransfers.count()).toBe(3);
-    // ...but only the in-coverage transfer moved the balance (5 + 5, not + 5 more).
-    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
-      { address: TO, balance: "10" },
-    ]);
+    expect(await explorer.tokenTransfers.count()).toBe(2);
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([]);
+    expect(await explorer.tokenTransfers.walletTokens(TO, 10)).toEqual([]);
   });
 
-  it("applies deltas normally when the watermark was never written", async () => {
+  it("applyBalanceDeltas merges per (token, address) and is purely additive", async () => {
     const { explorer } = makeEnv();
-    await explorer.tokenTransfers.upsertMany([storedTransfer("0xold", 50)]);
-    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([
-      { address: TO, balance: "5" },
-    ]);
+    const deltas = [
+      { token: TOKEN, address: TO, delta: 5n },
+      { token: TOKEN, address: FROM, delta: -5n },
+      { token: TOKEN, address: TO, delta: 2n }, // same key as the first: merged
+    ];
+    await explorer.tokenTransfers.applyBalanceDeltas(deltas);
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([{ address: TO, balance: "7" }]);
+    // Exactly-once is the caller's job: a second call adds again.
+    await explorer.tokenTransfers.applyBalanceDeltas(deltas);
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([{ address: TO, balance: "14" }]);
+  });
+
+  it("seedDeltaFloor stores the first floor and never moves it", async () => {
+    const { explorer } = makeEnv();
+    expect(await explorer.tokenTransfers.seedDeltaFloor(76_520_462)).toEqual({ block: 76_520_462, seeded: true });
+    expect(await explorer.tokenTransfers.seedDeltaFloor(77_000_000)).toEqual({ block: 76_520_462, seeded: false });
+    expect(await explorer.meta.get(META_EXPLORER_DELTA_FLOOR_BLOCK)).toBe("76520462");
+  });
+
+  it("seedDeltaFloor refuses a non-block value and surfaces a corrupt stored floor", async () => {
+    const { explorer } = makeEnv();
+    await expect(explorer.tokenTransfers.seedDeltaFloor(-1)).rejects.toThrow(/refusing to seed/);
+    expect(await explorer.meta.get(META_EXPLORER_DELTA_FLOOR_BLOCK)).toBeUndefined();
+    await explorer.meta.set(META_EXPLORER_DELTA_FLOOR_BLOCK, "garbage");
+    await expect(explorer.tokenTransfers.seedDeltaFloor(76_000_000)).rejects.toThrow(/not a block number/);
   });
 });
 
@@ -194,6 +209,76 @@ describe("blocks.upsertMany novelty (SQLite)", () => {
     // A full re-ingest reports nothing new but still refreshes the rows.
     expect(await explorer.blocks.upsertMany([sblock(10), sblock(11), sblock(12)])).toEqual([]);
     expect(await explorer.blocks.count()).toBe(3);
+  });
+});
+
+describe("transaction() across async flows (SQLite)", () => {
+  const block = (n: number) => ({
+    number: n, hash: `0xb${n}`, parentHash: null, ts: n * 100, miner: null, gasUsed: "0", gasLimit: "0",
+    baseFee: null, txCount: 0, nativeValue: "0", tokenTransferCount: 0, contractDeployments: 0,
+    failedTxCount: 0, indexedAt: 0,
+  });
+
+  it("a second flow waits for the first one's COMMIT or ROLLBACK instead of joining it", async () => {
+    // Two flows woken by one promise reach transaction() in the same microtask
+    // drain. A joined second flow lost its writes to the first one's ROLLBACK
+    // while it went on and resolved as if committed.
+    const { explorer } = makeEnv();
+    let wake!: () => void;
+    const woken = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    const first = (async () => {
+      await woken;
+      return explorer.transaction(async (tx) => {
+        await tx.blocks.upsertMany([block(1)]);
+        throw new Error("first fails");
+      });
+    })();
+    const second = (async () => {
+      await woken;
+      return explorer.transaction(async (tx) => {
+        await tx.blocks.upsertMany([block(2)]);
+        await tx.tokenTransfers.applyBalanceDeltas([{ token: TOKEN, address: TO, delta: 5n }]);
+      });
+    })();
+    wake();
+    const [a, b] = await Promise.allSettled([first, second]);
+
+    expect([a.status, b.status]).toEqual(["rejected", "fulfilled"]);
+    // The second committed on its own: its blocks row and its delta together.
+    expect(await explorer.blocks.getByNumber(1)).toBeUndefined();
+    expect(await explorer.blocks.getByNumber(2)).toBeDefined();
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([{ address: TO, balance: "5" }]);
+  });
+
+  it("a call made from inside fn runs in the open transaction and shares its fate", async () => {
+    const { explorer } = makeEnv();
+    await expect(
+      explorer.transaction(async (tx) => {
+        await tx.blocks.upsertMany([block(1)]);
+        // Through the handle fn was given and through the outer one: both are this flow.
+        await tx.transaction(async (inner) => inner.blocks.upsertMany([block(2)]));
+        await explorer.transaction(async (inner) => inner.blocks.upsertMany([block(3)]));
+        throw new Error("outer fails");
+      }),
+    ).rejects.toThrow("outer fails");
+    expect(await explorer.blocks.count()).toBe(0);
+
+    await explorer.transaction(async (tx) => tx.transaction(async (inner) => inner.blocks.upsertMany([block(4)])));
+    expect(await explorer.blocks.count()).toBe(1);
+  });
+
+  it("refuses to join a transaction opened outside the adapter on the shared connection", async () => {
+    const { db, explorer } = makeEnv();
+    db.db.exec("BEGIN"); // e.g. the DEX adapter's, on the same nest.db handle
+    await expect(explorer.transaction(async (tx) => tx.blocks.upsertMany([block(1)]))).rejects.toThrow(
+      /another transaction is open/,
+    );
+    db.db.exec("ROLLBACK");
+
+    await explorer.transaction(async (tx) => tx.blocks.upsertMany([block(1)]));
+    expect(await explorer.blocks.count()).toBe(1);
   });
 });
 

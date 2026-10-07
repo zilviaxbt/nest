@@ -24,6 +24,7 @@ import {
   createPgExplorerRepositories,
   createSqliteExplorerAdapter,
   type IExplorerRepositories,
+  META_EXPLORER_DELTA_FLOOR_BLOCK,
 } from "./database/repositories/explorer";
 import {
   CoreIndexer,
@@ -33,6 +34,8 @@ import {
   ReceiptEnricher,
   RelationshipAggregator,
   AddressBackfiller,
+  balanceReseedRefusal,
+  ensureDeltaFloor,
   receiptDeactivateLagBlocks,
   resolveReceiptBackfillEnabled,
 } from "./indexers/core";
@@ -1528,6 +1531,8 @@ export class Application {
    * one-time token_balances seed so top-holder reads are indexed lookups. The
    * backfill is a no-op on a fresh Postgres cutover (nothing to seed yet) — the
    * indexer cold-starts from head and incremental maintenance keeps it current.
+   * Then, before any explorer component starts, it seeds the frozen ERC-20
+   * delta floor the balance path keys on (indexers/core/deltaFloor.ts).
    */
   private async initExplorerStore(): Promise<void> {
     if (this.pgDatabase) {
@@ -1544,7 +1549,8 @@ export class Application {
     if (
       runExplorer &&
       this.config.explorer.coreIndexerEnabled &&
-      !(await this.explorerRepos.meta.get(TOKEN_BALANCES_BACKFILLED))
+      !(await this.explorerRepos.meta.get(TOKEN_BALANCES_BACKFILLED)) &&
+      (await this.balanceReseedPermitted(TOKEN_BALANCES_BACKFILLED))
     ) {
       // Non-fatal: a transient lock (e.g. a dev tsx-watch restart that briefly
       // overlaps two processes) must not crash startup. Leave the flag unset so it
@@ -1577,6 +1583,49 @@ export class Application {
         });
       }
     }
+
+    if (runExplorer && this.config.explorer.coreIndexerEnabled) {
+      // After the reseed decision, so a fresh store's first seed is not refused
+      // by a floor stored a moment earlier; before any startable, so no window
+      // commits without it. Non-fatal: CoreIndexer seeds the floor from the
+      // same rule inside its first window transaction if this does not land
+      // (and, when the rule refuses, commits no window with new transfers).
+      try {
+        const floor = await ensureDeltaFloor(this.explorerRepos);
+        if (floor.seeded) {
+          this.logger.info(`ERC-20 delta floor seeded D=${floor.block}`, { ...floor.inputs });
+        } else {
+          this.logger.info(`ERC-20 delta floor in force D=${floor.block}`);
+        }
+      } catch (err) {
+        this.logger.error("ERC-20 delta floor not seeded at boot; windows with new transfers retry the seed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  /**
+   * Whether the one-time token_balances reseed may run. It sums the SURVIVING
+   * transfer rows: with retention pruning, or once deltas follow block
+   * novelty, that is not the balance history, so bumping the versioned key
+   * must never be able to wipe balances by itself (deltaFloor.ts,
+   * balanceReseedRefusal). A refusal is logged and leaves the key unset.
+   */
+  private async balanceReseedPermitted(key: string): Promise<boolean> {
+    const reason = balanceReseedRefusal({
+      dbBackend: this.config.explorer.dbBackend,
+      deltaFloorSet: (await this.explorerRepos.meta.get(META_EXPLORER_DELTA_FLOOR_BLOCK)) !== undefined,
+      retentionDays: this.config.explorer.retentionDays,
+      allowReseed: this.config.explorer.allowBalanceReseed,
+    });
+    if (reason === null) return true;
+    this.logger.warn("token_balances reseed refused; balances stay as maintained", {
+      key,
+      reason,
+      override: "EXPLORER_ALLOW_BALANCE_RESEED=1",
+    });
+    return false;
   }
 
   private registerSignalHandlers(): void {

@@ -45,7 +45,8 @@ import type {
   TxDirection,
   TxReceiptData,
 } from "./IExplorerRepositories";
-import { META_BALANCES_COVERED_FROM } from "./IExplorerRepositories";
+import { META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
+import { type BalanceDelta, mergeBalanceDeltas, parseDeltaFloor } from "./balanceDeltas";
 import { aggregate1155Deltas, coalesceNftOwnership, NFT_BURN_ADDRESSES } from "./NftRepository";
 
 const MAX_HI = Number.MAX_SAFE_INTEGER;
@@ -695,12 +696,14 @@ class PgLogRepository {
 
 class PgTokenTransferRepository {
   constructor(private readonly exec: PgExecutor, private readonly batch: Batch) {}
-  public async upsertMany(transfers: StoredTokenTransfer[]): Promise<void> {
+  public async insertMany(transfers: StoredTokenTransfer[]): Promise<void> {
     if (!transfers.length) return;
-    await this.batch(async (exec) => {
-      // Insert transfers; RETURNING gives only the newly-inserted rows (ON CONFLICT
-      // DO NOTHING skips dups), so balance maintenance stays idempotent on re-ingest.
-      const inserted = await bulkInsert(
+    // Rows only. Balance deltas used to ride this statement's RETURNING (PK
+    // novelty, gated on balances:covered_from); they are now applied by
+    // CoreIndexer from BLOCK novelty through applyBalanceDeltas, so this
+    // stores exactly the rows it always stored and reads nothing back.
+    await this.batch((exec) =>
+      bulkInsert(
         exec,
         "token_transfers",
         [
@@ -712,61 +715,45 @@ class PgTokenTransferRepository {
           t.decimals, t.symbol, t.name, t.isMint, t.isBurn,
         ]),
         `ON CONFLICT(tx_hash, log_index) DO NOTHING`,
-        "token, from_addr, to_addr, amount, ts",
-      );
-      if (!inserted.length) return;
-      // PK novelty is only trustworthy where the PK rows still exist. The
-      // pruner deletes transfer rows past retention, so a backfill re-ingesting
-      // an old block "inserts" rows whose deltas the balances absorbed long
-      // ago — applying them again corrupts holdings. Below the pruner's
-      // coverage watermark the transfer row stays (display data) but its
-      // delta is dropped. Read inside the batch so it shares the transaction.
-      const { rows: coveredRows } = await exec.query<{ value: string }>(
-        `SELECT value FROM meta WHERE key=$1`,
-        [META_BALANCES_COVERED_FROM],
-      );
-      const coveredFrom = coveredRows[0] ? Number(coveredRows[0].value) : undefined;
-      // Aggregate per (token,address) so the additive balance upsert never hits the
-      // same conflict target twice within one statement.
-      //
-      // BigInt, not number: `amount` is a raw uint256 (18 decimals ⇒ ~19 digits),
-      // which a double cannot hold. Summing these as numbers rounded every step
-      // and left ULP-scale residue behind — the phantom/vanishing holdings bug.
-      // The delta is carried to Postgres as a decimal STRING into a NUMERIC
-      // column, so the arithmetic is exact end to end.
-      const deltas = new Map<string, { token: string; address: string; delta: bigint }>();
-      const add = (token: string, address: string, delta: bigint) => {
-        if (delta === 0n) return;
-        const k = `${token}|${address}`;
-        const cur = deltas.get(k);
-        if (cur) cur.delta += delta;
-        else deltas.set(k, { token, address, delta });
-      };
-      for (const r of inserted) {
-        if (coveredFrom !== undefined && Number(r.ts) < coveredFrom) continue;
-        let amt: bigint;
-        try {
-          // Amounts are integer strings; tolerate a stray decimal point rather
-          // than throwing the whole batch away.
-          amt = BigInt(String(r.amount ?? "0").split(".")[0] || "0");
-        } catch {
-          continue;
-        }
-        add(r.token as string, r.to_addr as string, amt);
-        add(r.token as string, r.from_addr as string, -amt);
-      }
-      if (deltas.size === 0) return;
-      await bulkInsert(
+      ),
+    );
+  }
+  public async applyBalanceDeltas(deltas: readonly BalanceDelta[]): Promise<void> {
+    // Merged per (token, address) so the statement never reaches one row
+    // twice, and sorted by that conflict key — see sortByConflictKey.
+    const rows = mergeBalanceDeltas(deltas);
+    if (!rows.length) return;
+    // BigInt carried as a decimal STRING into the NUMERIC column: raw uint256
+    // amounts overflow a double, so the arithmetic stays exact end to end.
+    await this.batch((exec) =>
+      bulkInsert(
         exec,
         "token_balances",
         ["token", "address", "balance"],
-        // Sorted by the (token, address) conflict key — see sortByConflictKey.
-        sortByConflictKey([...deltas.values()], (d) => `${d.token}|${d.address}`).map((d) => [
-          d.token, d.address, d.delta.toString(),
-        ]),
+        rows.map((d) => [d.token, d.address, d.delta.toString()]),
         `ON CONFLICT(token, address) DO UPDATE SET balance = token_balances.balance + excluded.balance`,
-      );
-    });
+      ),
+    );
+  }
+  public async seedDeltaFloor(block: number): Promise<{ block: number; seeded: boolean }> {
+    if (!Number.isSafeInteger(block) || block < 0) {
+      throw new Error(`refusing to seed explorer:delta_floor_block with ${block}`);
+    }
+    // Insert-if-absent: a concurrent seeder's uncommitted row makes this wait,
+    // then do nothing, so exactly one value is ever stored. The read is a
+    // separate statement on purpose — its fresh snapshot sees that winner,
+    // which a CTE sharing the INSERT's snapshot would not.
+    const inserted = await this.exec.query<{ value: string }>(
+      `INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING RETURNING value`,
+      [META_EXPLORER_DELTA_FLOOR_BLOCK, String(block)],
+    );
+    if (inserted.rows.length > 0) return { block, seeded: true };
+    const { rows } = await this.exec.query<{ value: string }>(`SELECT value FROM meta WHERE key=$1`, [
+      META_EXPLORER_DELTA_FLOOR_BLOCK,
+    ]);
+    const stored = parseDeltaFloor(rows[0]?.value);
+    if (stored === undefined) throw new Error("explorer:delta_floor_block vanished while being seeded");
+    return { block: stored, seeded: false };
   }
   public async backfillBalances(): Promise<number> {
     return this.batch(async (exec) => {
@@ -844,6 +831,15 @@ class PgTokenTransferRepository {
       [fromBlock, toBlock],
     );
     return rows.map(toTransfer);
+  }
+  public async firstBlockInRange(fromBlock: number, toBlock: number): Promise<number | null> {
+    // One ordered idx_tt_block seek that stops at the first entry, so an
+    // empty 1.2M-block owed range costs what a one-block window does.
+    const { rows } = await this.exec.query<{ block_number: string | number }>(
+      `SELECT block_number FROM token_transfers WHERE block_number BETWEEN $1 AND $2 ORDER BY block_number ASC LIMIT 1`,
+      [fromBlock, toBlock],
+    );
+    return rows[0] ? Number(rows[0].block_number) : null;
   }
   public async countByToken(token: string): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(

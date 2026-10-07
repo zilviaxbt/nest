@@ -1,7 +1,41 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import type { Database } from "../../Database";
 import type { IMetaRepository } from "../../../interfaces";
 import { createExplorerRepositories } from "./index";
 import type { IExplorerMeta, IExplorerRepositories } from "./IExplorerRepositories";
+
+/**
+ * One explorer transaction at a time per SQLite connection, across async
+ * flows. transaction() holds BEGIN open across the awaits inside `fn`, and two
+ * flows woken in one microtask drain (the live loop and the history walk both
+ * await HttpChainClient's coalesced getBlockNumber promise) used to interleave
+ * inside ONE transaction: the second saw db.inTransaction and joined it. The
+ * owner's ROLLBACK then undid the joiner's blocks rows while the joiner went
+ * on in autocommit and kept its ERC-20 deltas, which the block's next (novel)
+ * ingest applied again; and a joiner's own failure never rolled back, so the
+ * owner committed its blocks rows without their deltas. Since deltas key on
+ * block novelty (Plan A PR-0) the novelty marker and the deltas are separate
+ * statements, so only their own flow may commit or roll them back.
+ */
+interface TxGate {
+  /** Settles when the transaction now holding the gate commits or rolls back. */
+  tail: Promise<void>;
+  /** The holder's async context, so a nested call from inside `fn` runs in its transaction. */
+  readonly holder: AsyncLocalStorage<{ open: boolean }>;
+}
+
+const txGates = new WeakMap<object, TxGate>();
+
+/** The connection's gate, shared by every adapter built over it. */
+function txGateFor(db: object): TxGate {
+  let gate = txGates.get(db);
+  if (!gate) {
+    gate = { tail: Promise.resolve(), holder: new AsyncLocalStorage<{ open: boolean }>() };
+    txGates.set(db, gate);
+  }
+  return gate;
+}
 
 /**
  * Adapts the synchronous better-sqlite3 explorer repositories to the async
@@ -37,6 +71,7 @@ export function createSqliteExplorerAdapter(
 ): IExplorerRepositories {
   const sync = createExplorerRepositories(database);
   const db = database.db;
+  const gate = txGateFor(db);
 
   // Relationship-aggregation reads that previously lived inline in the
   // RelationshipAggregator (which held its own prepared statements on `db`).
@@ -127,15 +162,20 @@ export function createSqliteExplorerAdapter(
       pruneOlderThanChunk: async (ts, limit) => sync.logs.pruneOlderThanChunk(ts, limit),
     },
     tokenTransfers: {
-      upsertMany: async (rows) => {
-        sync.tokenTransfers.upsertMany(rows);
+      insertMany: async (rows) => {
+        sync.tokenTransfers.insertMany(rows);
       },
+      applyBalanceDeltas: async (deltas) => {
+        sync.tokenTransfers.applyBalanceDeltas(deltas);
+      },
+      seedDeltaFloor: async (block) => sync.tokenTransfers.seedDeltaFloor(block),
       backfillBalances: async () => sync.tokenTransfers.backfillBalances(),
       byTx: async (h) => sync.tokenTransfers.byTx(h),
       byToken: async (t, limit, before, beforeLog) =>
         sync.tokenTransfers.byToken(t, limit, before, beforeLog),
       byAddress: async (a, limit, before) => sync.tokenTransfers.byAddress(a, limit, before),
       byBlockRange: async (from, to) => sync.tokenTransfers.byBlockRange(from, to),
+      firstBlockInRange: async (from, to) => sync.tokenTransfers.firstBlockInRange(from, to),
       countByToken: async (t) => sync.tokenTransfers.countByToken(t),
       count: async () => sync.tokenTransfers.count(),
       topHolders: async (t, limit) => sync.tokenTransfers.topHolders(t, limit),
@@ -314,15 +354,37 @@ export function createSqliteExplorerAdapter(
       // other macrotask (e.g. the poller) interleaves before COMMIT. Nested
       // per-repo db.transaction() calls detect the open transaction and use a
       // SAVEPOINT, so batching still collapses a window into one write lock.
-      const alreadyOpen = db.inTransaction;
-      if (!alreadyOpen) db.exec("BEGIN");
+      //
+      // A call made from inside fn runs in the open transaction, which the
+      // outer call commits or rolls back. Any other flow waits at the gate for
+      // that COMMIT or ROLLBACK instead of joining (see TxGate).
+      if (gate.holder.getStore()?.open) return fn(adapter);
+      const previous = gate.tail;
+      let release!: () => void;
+      gate.tail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      const hold = { open: true };
       try {
-        const out = await fn(adapter);
-        if (!alreadyOpen) db.exec("COMMIT");
-        return out;
-      } catch (err) {
-        if (!alreadyOpen && db.inTransaction) db.exec("ROLLBACK");
-        throw err;
+        if (db.inTransaction) {
+          // Opened outside the gate (another adapter on the shared nest.db
+          // connection). Joining it is the hazard the gate closes, so refuse;
+          // every caller retries its window or job.
+          throw new Error("explorer transaction refused: another transaction is open on the shared SQLite connection");
+        }
+        db.exec("BEGIN");
+        try {
+          const out = await gate.holder.run(hold, () => fn(adapter));
+          db.exec("COMMIT");
+          return out;
+        } catch (err) {
+          if (db.inTransaction) db.exec("ROLLBACK");
+          throw err;
+        }
+      } finally {
+        hold.open = false;
+        release();
       }
     },
   };
