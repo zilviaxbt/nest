@@ -1,5 +1,7 @@
 /** Official Uniswap deployments on Robinhood Chain (4663). */
 
+import { encodeAbiParameters, getAddress, getContractAddress, keccak256, type Address } from "viem";
+
 export const RH_CHAIN_ID = 4663;
 
 export const WETH_ADDRESS =
@@ -14,6 +16,35 @@ export const V3_FACTORY =
   "0x1f7d7550B1b028f7571E69A784071F0205FD2EfA" as const;
 export const V3_POSITION_MANAGER =
   "0x73991a25C818Bf1f1128dEAaB1492D45638DE0D3" as const;
+
+/**
+ * keccak256 of the v3 pool's creation code. The factory deploys every pool with
+ * CREATE2 under it, so a pool's address follows from (token0, token1, fee). This
+ * is the canonical Uniswap value; production's indexed official pools all match
+ * it (checked 2026-10-07).
+ */
+export const V3_POOL_INIT_CODE_HASH =
+  "0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54" as const;
+
+/**
+ * The official v3 factory's pool for a pair and fee tier, derived the way the
+ * factory deploys it, so no read is needed. Every NFT the position manager holds
+ * is in one of these pools. It only picks which pool to open: a send still asks
+ * the factory itself (assertPoolIdentity), so a wrong address fails closed.
+ */
+export function v3PoolAddress(tokenA: string, tokenB: string, fee: number): Address {
+  const [token0, token1] =
+    tokenA.toLowerCase() < tokenB.toLowerCase()
+      ? [getAddress(tokenA), getAddress(tokenB)]
+      : [getAddress(tokenB), getAddress(tokenA)];
+  const salt = keccak256(
+    encodeAbiParameters(
+      [{ type: "address" }, { type: "address" }, { type: "uint24" }],
+      [token0, token1, fee],
+    ),
+  );
+  return getContractAddress({ opcode: "CREATE2", from: V3_FACTORY, salt, bytecodeHash: V3_POOL_INIT_CODE_HASH });
+}
 
 export const UNSUPPORTED_DEX_MESSAGE =
   "This pool is on a DEX this app cannot route to, so liquidity actions are disabled " +

@@ -38,6 +38,19 @@ import {
   WETH_ADDRESS,
 } from "./constants";
 
+import {
+  assertNoPendingLiquidity,
+  isLiquidityTransactionStuck,
+  isMoreSettled,
+  LIQUIDITY_DEADLINE_SECONDS,
+  liquidityDeadlineMs,
+  LiquidityPendingError,
+  readLiquidityTransaction,
+  writeLiquidityTransaction,
+  withLiquiditySubmissionLock,
+  type LiquidityTransaction,
+} from "./pending";
+
 const MAX_UINT128 = (1n << 128n) - 1n;
 
 /**
@@ -47,7 +60,12 @@ const MAX_UINT128 = (1n << 128n) - 1n;
  */
 export type LiquidityReadClient = Pick<
   PublicClient,
-  "readContract" | "simulateContract" | "getTransactionReceipt"
+  | "readContract"
+  | "simulateContract"
+  | "getTransactionReceipt"
+  | "getTransaction"
+  | "getTransactionCount"
+  | "getBlock"
 >;
 
 let readClientOverride: LiquidityReadClient | null = null;
@@ -141,6 +159,224 @@ async function sendTx(
   } as never)) as `0x${string}`;
 }
 
+/**
+ * How long a "replaced" or "dropped" reading has to hold, poll after poll, before
+ * it ends a record. One reading is not enough behind a load-balanced RPC: a
+ * receipt read that lands on a lagging node while the nonce read lands on a
+ * current one looks exactly like a replacement, and ending the record on that
+ * would re-enable the button for a deposit that in fact went through.
+ */
+export const LIQUIDITY_VERDICT_HOLD_MS = 30_000;
+
+/** A "replaced" or "dropped" reading of one hash, and when it was first made. */
+export type LiquiditySuspicion = {
+  hash: `0x${string}`;
+  kind: "replaced" | "dropped";
+  since: number;
+};
+
+type ReceiptRead =
+  | { kind: "found"; status: "confirmed" | "reverted" }
+  | { kind: "missing" }
+  | { kind: "unknown" };
+
+/**
+ * A node's "not found" means something only once its head is past the moment the
+ * transaction was sent. A stalled or lagging read node (this chain's recurring
+ * incident) answers "not found" for a transaction it simply has not reached, so
+ * "dropped" also requires the node's latest block to be this much newer than the
+ * submission. That comparison is against this browser's clock, so the anchor that
+ * holds whatever the clock says is the other one: the node's head must also be
+ * past the transaction's own deadline (see checkLiquidityTransaction).
+ */
+export const LIQUIDITY_DROPPED_HEAD_MARGIN_MS = 2 * 60_000;
+
+/** viem raises a named error for an answer of null; anything else is an RPC failure. */
+function isNamedError(error: unknown, name: string): boolean {
+  return (error as { name?: unknown } | null)?.name === name;
+}
+
+/** True when the node's head is at or past `at` (ms); null when it cannot say. */
+async function headIsPast(client: LiquidityReadClient, at: number): Promise<boolean | null> {
+  try {
+    const head = await client.getBlock({ blockTag: "latest" });
+    return Number(head.timestamp) * 1000 >= at;
+  } catch {
+    return null;
+  }
+}
+
+async function readReceipt(client: LiquidityReadClient, hash: `0x${string}`): Promise<ReceiptRead> {
+  try {
+    const receipt = await client.getTransactionReceipt({ hash });
+    return { kind: "found", status: receipt.status === "reverted" ? "reverted" : "confirmed" };
+  } catch (error) {
+    return isNamedError(error, "TransactionReceiptNotFoundError") ? { kind: "missing" } : { kind: "unknown" };
+  }
+}
+
+/**
+ * One poll of a broadcast that was still pending when its receipt wait ran out.
+ *
+ * A receipt ends the record as confirmed or reverted. Without one, two kinds of
+ * evidence can end it, and only from definite answers: an RPC error proves
+ * nothing, so an outage of the read RPC (the very case this tracking exists for)
+ * keeps the record pending however long it lasts.
+ *
+ *  - "replaced": the wallet's mined nonce has passed this transaction's own, so
+ *    another transaction took its slot and this one can never be mined. That is
+ *    what a wallet's speed-up or cancel does. The nonce is read off the
+ *    transaction itself, so it is only known once a node has returned it.
+ *  - "dropped": the node still has no record of the hash once the record is stuck
+ *    (isLiquidityTransactionStuck), while its own head is past both the send time
+ *    (see LIQUIDITY_DROPPED_HEAD_MARGIN_MS) and the transaction's own deadline.
+ *    Past the deadline the router or position manager refuses the calldata in any
+ *    later block, so the original can no longer go through whoever still holds
+ *    it, and a node at that head has seen every block it could have gone through
+ *    in. That check is chain time against the calldata's own value, so neither a
+ *    slow browser clock nor a stalled node can end a record early. On this chain
+ *    it is likely the usual way a speed-up or cancel ends a record: Nitro nodes
+ *    forward transactions to the sequencer instead of keeping a public mempool,
+ *    so an unmined transaction, and with it its nonce, is rarely visible.
+ *
+ * Either reading must hold for LIQUIDITY_VERDICT_HOLD_MS, and the receipt is read
+ * once more just before the record ends. The caller keeps `suspicion` between
+ * polls; a poll that refutes it (the nonce not yet passed, the transaction found)
+ * resets it.
+ */
+export async function checkLiquidityTransaction(
+  row: LiquidityTransaction,
+  suspicion: LiquiditySuspicion | null,
+  now = Date.now(),
+): Promise<{ row: LiquidityTransaction; suspicion: LiquiditySuspicion | null }> {
+  const client = publicClient();
+  const held = suspicion?.hash === row.hash ? suspicion : null;
+
+  const receipt = await readReceipt(client, row.hash);
+  if (receipt.kind === "found") return { row: { ...row, status: receipt.status }, suspicion: null };
+  if (receipt.kind === "unknown") return { row, suspicion: held };
+
+  let next = row;
+  let found: boolean | null = null;
+  try {
+    const tx = await client.getTransaction({ hash: row.hash });
+    // Already mined: the receipt read just missed it, and the next poll finds it.
+    if (tx.blockNumber != null) return { row, suspicion: null };
+    found = true;
+    if (next.nonce === undefined && Number.isSafeInteger(tx.nonce) && tx.nonce >= 0) {
+      next = { ...row, nonce: tx.nonce };
+    }
+  } catch (error) {
+    if (isNamedError(error, "TransactionNotFoundError")) found = false;
+  }
+
+  let nonceTaken: boolean | null = null;
+  if (next.nonce !== undefined) {
+    try {
+      const mined = await client.getTransactionCount({ address: row.owner as Address, blockTag: "latest" });
+      nonceTaken = mined > next.nonce;
+    } catch { /* unknown: neither evidence nor refutation */ }
+  }
+
+  let kind: LiquiditySuspicion["kind"] | null = nonceTaken === true ? "replaced" : null;
+  if (
+    !kind &&
+    found === false &&
+    isLiquidityTransactionStuck(row, now) &&
+    // A head second past the deadline: the contracts accept it while
+    // block.timestamp <= deadline.
+    (await headIsPast(
+      client,
+      Math.max(row.submittedAt + LIQUIDITY_DROPPED_HEAD_MARGIN_MS, liquidityDeadlineMs(row) + 1000),
+    )) === true
+  ) {
+    kind = "dropped";
+  }
+
+  if (!kind) {
+    const refuted =
+      (held?.kind === "replaced" && nonceTaken === false) || (held?.kind === "dropped" && found === true);
+    return { row: next, suspicion: refuted ? null : held };
+  }
+  if (!held || held.kind !== kind) {
+    return { row: next, suspicion: { hash: row.hash, kind, since: now } };
+  }
+  if (now - held.since < LIQUIDITY_VERDICT_HOLD_MS) return { row: next, suspicion: held };
+
+  // A receipt that turned up after all wins over the inference.
+  const last = await readReceipt(client, row.hash);
+  if (last.kind === "found") return { row: { ...next, status: last.status }, suspicion: null };
+  if (last.kind === "unknown") return { row: next, suspicion: held };
+  return { row: { ...next, status: kind }, suspicion: null };
+}
+
+/**
+ * Checks the owner's pending record once and stores what the check learned.
+ * Returns the suspicion to carry into the next poll.
+ *
+ * The record is re-read before the write: another tab may have ended it, or a
+ * newer send replaced it, while this check's reads were out. A stale answer must
+ * not overwrite either, with one exception that follows the cross-tab merge rule:
+ * a receipt still outranks an ending that was only inferred (replaced, dropped,
+ * cleared by hand) for the same hash.
+ */
+export async function advanceLiquidityTransaction(
+  owner: string,
+  suspicion: LiquiditySuspicion | null,
+  now = Date.now(),
+): Promise<LiquiditySuspicion | null> {
+  const row = readLiquidityTransaction(owner);
+  if (row?.status !== "pending") return null;
+  const result = await checkLiquidityTransaction(row, suspicion, now);
+  if (result.row !== row) {
+    const current = readLiquidityTransaction(owner);
+    if (
+      current?.hash === row.hash &&
+      (current.status === "pending" || isMoreSettled(result.row.status, current.status))
+    ) {
+      writeLiquidityTransaction(result.row);
+    }
+  }
+  return result.suspicion;
+}
+
+/** The deadline for calldata built now, in unix seconds; it goes into the calldata and onto the record. */
+function liquidityDeadline(): bigint {
+  return BigInt(Math.floor(Date.now() / 1000) + LIQUIDITY_DEADLINE_SECONDS);
+}
+
+async function submitLiquidityTransaction(
+  provider: EIP1193Provider,
+  owner: Address,
+  to: Address,
+  data: `0x${string}`,
+  /** The deadline encoded in `data`, recorded so tracking knows when it can no longer go through. */
+  deadline: bigint,
+  value?: bigint,
+  onBroadcast?: (hash: `0x${string}`) => void,
+): Promise<`0x${string}`> {
+  return withLiquiditySubmissionLock(owner, async () => {
+    const hash = await sendTx(provider, owner, to, data, value);
+    const row = {
+      owner, hash, chainId: RH_CHAIN_ID, submittedAt: Date.now(), status: "pending" as const,
+      deadline: Number(deadline),
+    };
+    writeLiquidityTransaction(row);
+    try { onBroadcast?.(hash); } catch { /* Keep tracking the broadcast even if a UI callback fails. */ }
+    try {
+      await waitReceipt(hash);
+      writeLiquidityTransaction({ ...row, status: "confirmed" });
+    } catch (error) {
+      if (error instanceof Error && error.message === "Transaction reverted") {
+        writeLiquidityTransaction({ ...row, status: "reverted" });
+        throw error;
+      }
+      throw new LiquidityPendingError(hash);
+    }
+    return hash;
+  });
+}
+
 async function waitReceipt(
   hash: `0x${string}`,
   maxAttempts = 60
@@ -229,20 +465,29 @@ async function ensureApproval(
  * (token0, token1, fee), so this number selects where a deposit lands. It used to
  * fall back to 3000 on any read failure, which meant a failed RPC call could point
  * a deposit at the 0.30% pool instead of the one the user chose. Nothing indexed
- * can stand in for it either: the backend does not store a fee tier, so
- * DefiPoolDto.fee is a hardcoded 3000 for every pool.
+ * can stand in for it either: DefiPoolDto.fee is the tier the indexer recorded,
+ * null until it has one, and the pool a mint lands in must not rest on indexed
+ * data. The "Manage" entry points use the indexed tier only to choose which pool
+ * to open (poolForPosition); a mint reads it here before every send.
  *
  * Callers that only want to LABEL a pool may catch this and fall back; callers
  * that are about to move funds must not.
  */
 export async function readPoolFee(poolAddress: Address): Promise<number> {
-  const fee = Number(
-    await publicClient().readContract({
+  let raw: unknown;
+  try {
+    raw = await publicClient().readContract({
       address: poolAddress,
       abi: V3_POOL_ABI,
       functionName: "fee",
-    }),
-  );
+    });
+  } catch {
+    // The house fail-closed message, not a raw viem dump in the modal.
+    throw new Error(
+      "Could not read this pool's fee tier, so nothing was submitted. Try again in a moment.",
+    );
+  }
+  const fee = Number(raw);
   if (!Number.isInteger(fee) || fee <= 0) {
     throw new Error(`Pool ${poolAddress} reported an unusable fee tier (${fee}).`);
   }
@@ -349,6 +594,8 @@ export type AddLiquidityParams = {
   useNativeEth?: boolean;
   /** How much the spender may pull (default DEFAULT_APPROVAL_MODE). */
   approvalMode?: ApprovalMode;
+  /** Receives the hash immediately after the wallet broadcasts. */
+  onBroadcast?: (hash: `0x${string}`) => void;
   /**
    * No `fee` either. For v3 it selects the target pool, so it is read back off
    * poolAddress rather than accepted from UI state. See readPoolFee.
@@ -369,15 +616,16 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     approvalMode = DEFAULT_APPROVAL_MODE,
   } = params;
 
+  assertNoPendingLiquidity(owner);
   const [decimalsA, decimalsB] = await Promise.all([
     tokenDecimals(tokenA),
     tokenDecimals(tokenB),
   ]);
-  const amtA = parseUnits(amountA || "0", decimalsA);
-  const amtB = parseUnits(amountB || "0", decimalsB);
+  const amtA = parseLiquidityAmount(amountA, decimalsA);
+  const amtB = parseLiquidityAmount(amountB, decimalsB);
   if (amtA <= 0n || amtB <= 0n) throw new Error("Enter amounts for both tokens");
 
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const deadline = liquidityDeadline();
   const minBps = minBpsFor(slippageBps);
 
   if (version === "v3") {
@@ -396,8 +644,8 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     const { token0, token1, flipped } = sortTokens(tokenA, tokenB);
     const amount0Desired = flipped ? amtB : amtA;
     const amount1Desired = flipped ? amtA : amtB;
-    const amount0Min = (amount0Desired * minBps) / 10_000n;
-    const amount1Min = (amount1Desired * minBps) / 10_000n;
+    const amount0Min = minRawAmount(amount0Desired, minBps);
+    const amount1Min = minRawAmount(amount1Desired, minBps);
     const { tickLower, tickUpper } = fullRangeTicks(fee);
 
     const is0Weth = token0.toLowerCase() === WETH_ADDRESS.toLowerCase();
@@ -464,9 +712,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
       });
     }
 
-    const hash = await sendTx(provider, owner, V3_POSITION_MANAGER, data, value);
-    await waitReceipt(hash);
-    return hash;
+    return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, deadline, value, params.onBroadcast);
   }
 
   // V2
@@ -480,8 +726,8 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
 
   const aIsWeth = tokenA.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const bIsWeth = tokenB.toLowerCase() === WETH_ADDRESS.toLowerCase();
-  const amountAMin = (amtA * minBps) / 10_000n;
-  const amountBMin = (amtB * minBps) / 10_000n;
+  const amountAMin = minRawAmount(amtA, minBps);
+  const amountBMin = minRawAmount(amtB, minBps);
 
   if (useNativeEth && (aIsWeth || bIsWeth)) {
     const token = aIsWeth ? tokenB : tokenA;
@@ -495,9 +741,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
       functionName: "addLiquidityETH",
       args: [token, tokenAmt, tokenMin, ethMin, owner, deadline],
     });
-    const hash = await sendTx(provider, owner, V2_ROUTER, data, ethAmt);
-    await waitReceipt(hash);
-    return hash;
+    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, ethAmt, params.onBroadcast);
   }
 
   await ensureApproval(provider, owner, tokenA, V2_ROUTER, amtA, approvalMode);
@@ -507,15 +751,19 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     functionName: "addLiquidity",
     args: [tokenA, tokenB, amtA, amtB, amountAMin, amountBMin, owner, deadline],
   });
-  const hash = await sendTx(provider, owner, V2_ROUTER, data);
-  await waitReceipt(hash);
-  return hash;
+  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, undefined, params.onBroadcast);
 }
+
+/** A v3 withdrawal refused because the NFT does not belong to the selected pool. */
+export const POSITION_POOL_MISMATCH_MESSAGE =
+  "This position is in a different pool from the one selected, so nothing was submitted.";
 
 export type RemoveV3Params = {
   provider: EIP1193Provider;
   owner: Address;
   tokenId: bigint;
+  poolAddress: Address;
+  onBroadcast?: (hash: `0x${string}`) => void;
   liquidity: bigint;
   /** Percent of liquidity to remove 1–100. */
   percent?: number;
@@ -531,12 +779,29 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     liquidity,
     slippageBps = DEFAULT_SLIPPAGE_BPS,
   } = params;
+  assertNoPendingLiquidity(owner);
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
     pct >= 100 ? liquidity : (liquidity * BigInt(pct)) / 100n;
   if (liq <= 0n) throw new Error("Nothing to remove");
 
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const position = await publicClient()
+    .readContract({
+      address: V3_POSITION_MANAGER, abi: NFPM_ABI, functionName: "positions", args: [tokenId],
+    })
+    .catch(() => {
+      throw new Error(
+        "Could not read this position, so nothing was submitted. Try again in a moment.",
+      );
+    });
+  await assertPoolIdentity({
+    version: "v3", poolAddress: params.poolAddress, tokenA: position[2], tokenB: position[3],
+    fee: Number(position[4]), requireLiquidity: false,
+    // Not "a DEX this app cannot route to": the NFT is simply in another pool,
+    // usually another fee tier of the same pair.
+    mismatchMessage: POSITION_POOL_MISMATCH_MESSAGE,
+  });
+  const deadline = liquidityDeadline();
   const decreaseArgs = {
     tokenId,
     liquidity: liq,
@@ -577,8 +842,8 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     args: [
       {
         ...decreaseArgs,
-        amount0Min: (expected0 * minBps) / 10_000n,
-        amount1Min: (expected1 * minBps) / 10_000n,
+        amount0Min: minRawAmount(expected0, minBps),
+        amount1Min: minRawAmount(expected1, minBps),
       },
     ],
   });
@@ -599,9 +864,7 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     functionName: "multicall",
     args: [[decreaseData, collectData]],
   });
-  const hash = await sendTx(provider, owner, V3_POSITION_MANAGER, data);
-  await waitReceipt(hash);
-  return hash;
+  return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, deadline, undefined, params.onBroadcast);
 }
 
 export type RemoveV2Params = {
@@ -617,6 +880,7 @@ export type RemoveV2Params = {
   slippageBps?: number;
   /** How much LP the router may pull (default DEFAULT_APPROVAL_MODE). */
   approvalMode?: ApprovalMode;
+  onBroadcast?: (hash: `0x${string}`) => void;
 };
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -697,6 +961,8 @@ export async function assertPoolIdentity(opts: {
   fee?: number;
   /** Adds require an existing, funded pool; withdrawals only require identity. */
   requireLiquidity: boolean;
+  /** What to say when the factory resolves another pool (default UNSUPPORTED_DEX_MESSAGE). */
+  mismatchMessage?: string;
 }): Promise<void> {
   const client = publicClient();
   const { token0, token1 } = sortTokens(opts.tokenA, opts.tokenB);
@@ -734,7 +1000,7 @@ export async function assertPoolIdentity(opts: {
     );
   }
   if (!sameAddress(resolved, opts.poolAddress)) {
-    throw new Error(UNSUPPORTED_DEX_MESSAGE);
+    throw new Error(opts.mismatchMessage ?? UNSUPPORTED_DEX_MESSAGE);
   }
   if (opts.requireLiquidity && opts.version === "v2") {
     let reserves: readonly [bigint, bigint, number];
@@ -795,6 +1061,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
     slippageBps = DEFAULT_SLIPPAGE_BPS,
     approvalMode = DEFAULT_APPROVAL_MODE,
   } = params;
+  assertNoPendingLiquidity(owner);
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
     pct >= 100
@@ -814,14 +1081,14 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
   });
 
   await ensureApproval(provider, owner, pair, V2_ROUTER, liq, approvalMode);
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const deadline = liquidityDeadline();
   const aIsWeth = tokenA.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const bIsWeth = tokenB.toLowerCase() === WETH_ADDRESS.toLowerCase();
 
   const minBps = minBpsFor(slippageBps);
   const burn = await expectedV2Burn(pair, liq);
-  const min0 = (burn.amount0 * minBps) / 10_000n;
-  const min1 = (burn.amount1 * minBps) / 10_000n;
+  const min0 = minRawAmount(burn.amount0, minBps);
+  const min1 = minRawAmount(burn.amount1, minBps);
 
   if (useNativeEth && (aIsWeth || bIsWeth)) {
     const token = aIsWeth ? tokenB : tokenA;
@@ -835,9 +1102,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
       functionName: "removeLiquidityETH",
       args: [token, liq, amountTokenMin, amountEthMin, owner, deadline],
     });
-    const hash = await sendTx(provider, owner, V2_ROUTER, data);
-    await waitReceipt(hash);
-    return hash;
+    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, undefined, params.onBroadcast);
   }
 
   // removeLiquidity's minimums follow the (tokenA, tokenB) argument order, which
@@ -856,24 +1121,60 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
       deadline,
     ],
   });
-  const hash = await sendTx(provider, owner, V2_ROUTER, data);
-  await waitReceipt(hash);
-  return hash;
+  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, deadline, undefined, params.onBroadcast);
 }
 
-/** Quote the other side from Nest reserves (human units). */
+/**
+ * Quote the other side from Nest reserves (human units).
+ *
+ * Pass `decimalsOut`, the receiving token's on-chain decimals, whenever it is
+ * known: parseLiquidityAmount refuses more fraction digits than the token has, so
+ * an untruncated quote ("0.25001234" for 6-decimal USDC) is one the deposit would
+ * reject. The quote is cut, never rounded up, so it cannot ask for more than the
+ * reserves imply.
+ */
 export function quoteOtherAmount(
   amountIn: string,
   reserveIn: number,
-  reserveOut: number
+  reserveOut: number,
+  decimalsOut?: number,
 ): string {
   const n = Number(amountIn);
   if (!(n > 0) || !(reserveIn > 0) || !(reserveOut > 0)) return "";
   const out = (n * reserveOut) / reserveIn;
   if (!Number.isFinite(out)) return "";
+  const plain = plainDecimal(out);
+  return decimalsOut == null ? plain : truncateDecimalAmount(plain, decimalsOut);
+}
+
+/** `out` as a plain decimal string; below 1e-6 toPrecision would write exponent form. */
+function plainDecimal(out: number): string {
   if (out >= 1) return out.toFixed(6);
   if (out >= 0.0001) return out.toFixed(8);
-  return out.toPrecision(4);
+  const [mantissa, exponentText] = out.toPrecision(8).split("e");
+  if (!exponentText) return mantissa;
+  const exponent = Number(exponentText);
+  const digits = mantissa.replace(".", "");
+  const decimalAt = (mantissa.indexOf(".") < 0 ? mantissa.length : mantissa.indexOf(".")) + exponent;
+  return decimalAt <= 0
+    ? `0.${"0".repeat(-decimalAt)}${digits}`
+    : decimalAt >= digits.length
+      ? digits + "0".repeat(decimalAt - digits.length)
+      : `${digits.slice(0, decimalAt)}.${digits.slice(decimalAt)}`;
+}
+
+/**
+ * Cuts a plain decimal string to at most `decimals` fraction digits, rounding
+ * down, and drops trailing zeros. Returns "" when nothing nonzero is left, so a
+ * quote too small for the token reads as no quote rather than as zero.
+ */
+export function truncateDecimalAmount(amount: string, decimals: number): string {
+  if (!/^\d*\.?\d*$/.test(amount)) return amount;
+  const [whole, fraction = ""] = amount.split(".");
+  const kept = fraction.slice(0, Math.max(0, decimals)).replace(/0+$/, "");
+  const integer = whole.replace(/^0+(?=\d)/, "") || "0";
+  const result = kept ? `${integer}.${kept}` : integer;
+  return /[1-9]/.test(result) ? result : "";
 }
 
 export function formatRaw(amount: bigint, decimals: number): string {
@@ -894,18 +1195,61 @@ export function liquiditySpender(version: "v2" | "v3"): {
     : { address: V2_ROUTER, name: "Uniswap v2 router" };
 }
 
+/** Refuse extra precision rather than letting parseUnits round a deposit upward. */
+export function parseLiquidityAmount(amount: string, decimals: number): bigint {
+  const trimmed = amount.trim();
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) throw new Error("Enter a plain decimal amount");
+  const fraction = (trimmed.split(".")[1] ?? "").replace(/0+$/, "");
+  if (fraction.length > decimals) throw new Error(`This token supports at most ${decimals} decimal places`);
+  return parseUnits(trimmed, decimals);
+}
+
+/** Round minimums upward: a positive desired/quoted amount never loses its floor. */
+export function minRawAmount(amount: bigint, minBps: bigint): bigint {
+  return (amount * minBps + 9_999n) / 10_000n;
+}
+
+/** Significant figures a displayed minimum keeps; whole-number digits are never cut. */
+const MIN_DISPLAY_SIGNIFICANT = 6;
+
 /**
  * The floor the router will enforce for `amount`, in the units the user typed.
  *
  * Display only — a deposit's real minimum is derived from on-chain decimals and a
  * withdrawal's from quoted reserves. It shares minBpsFor with them so the number
  * shown and the number enforced cannot drift apart in the direction that matters.
+ *
+ * The exact floor of an 18-decimal token can run to 18 fraction digits, so the
+ * shown value is cut to about six significant figures. It is cut, never rounded,
+ * so the floor shown is never above the floor enforced.
  */
-export function minAmountDisplay(amount: string, slippageBps: number): string {
-  const trimmed = amount.trim();
-  if (!/^\d*\.?\d*$/.test(trimmed) || !(Number(trimmed) > 0)) return "";
-  const scale = 18;
-  return formatRaw((parseUnits(trimmed, scale) * minBpsFor(slippageBps)) / 10_000n, scale);
+export function minAmountDisplay(amount: string, slippageBps: number, decimals = 18): string {
+  try {
+    const raw = parseLiquidityAmount(amount, decimals);
+    if (raw <= 0n) return "";
+    const exact = formatUnits(minRawAmount(raw, minBpsFor(slippageBps)), decimals);
+    return cutSignificant(exact, MIN_DISPLAY_SIGNIFICANT);
+  } catch { return ""; }
+}
+
+/** Cuts a plain non-negative decimal to `digits` significant figures, rounding down. */
+function cutSignificant(value: string, digits: number): string {
+  const [whole, fraction = ""] = value.split(".");
+  if (whole !== "0") {
+    const kept = fraction.slice(0, Math.max(0, digits - whole.length)).replace(/0+$/, "");
+    return kept ? `${whole}.${kept}` : whole;
+  }
+  const leadingZeros = fraction.length - fraction.replace(/^0+/, "").length;
+  const kept = fraction.slice(0, leadingZeros + digits).replace(/0+$/, "");
+  return kept ? `0.${kept}` : "0";
+}
+
+/** NFPM's factory resolves the fee-tier pool; token pair alone is insufficient. */
+export function positionsForPool(positions: V3Position[], tokenA: string, tokenB: string, fee: number | null): V3Position[] {
+  if (fee == null) return [];
+  return positions.filter((p) => p.liquidity > 0n && p.fee === fee &&
+    ((sameAddress(p.token0, tokenA) && sameAddress(p.token1, tokenB)) ||
+     (sameAddress(p.token0, tokenB) && sameAddress(p.token1, tokenA))));
 }
 
 export type DisclosureRow = {
@@ -934,14 +1278,16 @@ export function depositDisclosure(opts: {
   symbolB: string;
   amountA: string;
   amountB: string;
+  decimalsA?: number;
+  decimalsB?: number;
   slippageBps?: number;
   approvalMode?: ApprovalMode;
 }): DisclosureRow[] {
   const slippageBps = opts.slippageBps ?? DEFAULT_SLIPPAGE_BPS;
   const mode = opts.approvalMode ?? DEFAULT_APPROVAL_MODE;
   const spender = liquiditySpender(opts.version);
-  const minA = minAmountDisplay(opts.amountA, slippageBps);
-  const minB = minAmountDisplay(opts.amountB, slippageBps);
+  const minA = minAmountDisplay(opts.amountA, slippageBps, opts.decimalsA);
+  const minB = minAmountDisplay(opts.amountB, slippageBps, opts.decimalsB);
   return [
     { label: "Max slippage", value: slippageLabel(slippageBps) },
     {

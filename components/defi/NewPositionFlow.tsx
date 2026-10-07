@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Address } from "viem";
+import { useLiquidityDecimals, useLiquidityTransaction } from "@/lib/liquidity/hooks";
+import { LiquidityPendingError } from "@/lib/liquidity/pending";
+import { clearsSentAmounts, LIQUIDITY_STATUS_COPY, liquidityStatusView } from "@/lib/liquidity/status";
 import { useWallet } from "@/lib/wallet/context";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
@@ -10,6 +13,7 @@ import {
   depositDisclosure,
   quoteOtherAmount,
   readPoolFee,
+  truncateDecimalAmount,
   DEFAULT_SLIPPAGE_BPS,
   type ApprovalMode,
 } from "@/lib/liquidity/actions";
@@ -26,7 +30,12 @@ import {
   type LpToken,
   type PickSide,
 } from "./lp-shared";
-import { LiquidityDisclosure } from "./LiquidityModal";
+import {
+  DECIMALS_FAILED_MESSAGE,
+  LiquidityDisclosure,
+  LiquidityRetryLine,
+  LiquidityStatus,
+} from "./LiquidityModal";
 import { PoolLiquidityChart } from "./PoolLiquidityChart";
 import { EXPLORER_BASE } from "@/lib/explorer/links";
 
@@ -53,14 +62,33 @@ export function NewPositionFlow({
   const [pickSide, setPickSide] = useState<PickSide>(null);
   const [amount0, setAmount0] = useState("");
   const [amount1, setAmount1] = useState("");
+  // Which amount holds an autoquote; see LiquidityModal.
+  const [quoted, setQuoted] = useState<"a" | "b" | null>(null);
   // Display only; see LiquidityModal.
   const [fee, setFee] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
+  // See LiquidityModal: the receipt wait ran out and tracking took over the hash.
+  const [handoff, setHandoff] = useState(false);
   const [walletOpen, setWalletOpen] = useState(false);
   const [unlimitedApproval, setUnlimitedApproval] = useState(false);
+  // The deposit the typed amounts were last broadcast in; see LiquidityModal.
+  const sentDeposit = useRef<string | null>(null);
+
+  const tracking = useLiquidityTransaction(address, { poll: !busy });
+  const pending = tracking.pending != null;
+  const statusView = liquidityStatusView({
+    busy,
+    status,
+    error,
+    txHash,
+    handoff,
+    pending: tracking.pending,
+    resolved: tracking.resolved,
+    stuck: tracking.stuck,
+  });
 
   const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
@@ -85,18 +113,34 @@ export function NewPositionFlow({
     });
     setAmount0("");
     setAmount1("");
+    setQuoted(null);
+    sentDeposit.current = null;
   }, [tokenA, tokenB, pools]);
+
+  // A deposit sent from this form ended in a way that means it went through, or
+  // may have; see LiquidityModal.
+  const trackedEnding = tracking.resolved;
+  useEffect(() => {
+    if (!clearsSentAmounts(trackedEnding, sentDeposit.current)) return;
+    sentDeposit.current = null;
+    setAmount0("");
+    setAmount1("");
+    setQuoted(null);
+  }, [trackedEnding]);
 
   const pool = selectedPool;
 
   useEffect(() => {
+    let cancelled = false;
     if (pool?.version === "v3") {
-      readPoolFee(pool.poolHash as Address)
-        .then(setFee)
-        .catch(() => setFee(pool.fee));
-    } else if (pool) {
-      setFee(pool.fee);
+      setFee(null);
+      void readPoolFee(pool.poolHash as Address)
+        .then((value) => { if (!cancelled) setFee(value); })
+        .catch(() => { if (!cancelled) setFee(null); });
+    } else {
+      setFee(pool?.fee ?? null);
     }
+    return () => { cancelled = true; };
   }, [pool]);
 
   const depositA = useMemo(() => {
@@ -109,20 +153,28 @@ export function NewPositionFlow({
     return norm(pool.token0Address) === norm(tokenA.address) ? tokenB : tokenA;
   }, [pool, tokenA, tokenB]);
 
+  const {
+    decimals: depositDecimals,
+    failed: decimalsFailed,
+    retry: retryDecimals,
+  } = useLiquidityDecimals(depositA?.address, depositB?.address);
+
   const canContinue = Boolean(tokenA && tokenB && pool);
 
   const disclosureRows = useMemo(() => {
-    if (!pool || !depositA || !depositB) return [];
+    if (!pool || !depositA || !depositB || !depositDecimals) return [];
     return depositDisclosure({
       version: pool.version,
       symbolA: depositA.symbol,
       symbolB: depositB.symbol,
       amountA: amount0,
       amountB: amount1,
+      decimalsA: depositDecimals.a,
+      decimalsB: depositDecimals.b,
       slippageBps: DEFAULT_SLIPPAGE_BPS,
       approvalMode,
     });
-  }, [pool, depositA, depositB, amount0, amount1, approvalMode]);
+  }, [pool, depositA, depositB, amount0, amount1, approvalMode, depositDecimals]);
 
   const reset = () => {
     setStep(1);
@@ -131,12 +183,17 @@ export function NewPositionFlow({
     setSelectedPool(null);
     setAmount0("");
     setAmount1("");
+    setQuoted(null);
     setFee(null);
     setStatus(null);
     setError(null);
     setTxHash(null);
+    setHandoff(false);
     setPickSide(null);
     setUnlimitedApproval(false);
+    sentDeposit.current = null;
+    // Starting over: the last transaction's ending must not greet the next pair.
+    tracking.acknowledge();
   };
 
   const selectToken = (t: LpToken) => {
@@ -155,14 +212,27 @@ export function NewPositionFlow({
     setTokenB(tokenA);
   };
 
+  // Each quote is cut to the decimals of the side it fills; see LiquidityModal.
   const onAmount0 = (v: string) => {
     setAmount0(v);
-    if (pool) setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1));
+    if (pool) {
+      setAmount1(quoteOtherAmount(v, pool.reserve0, pool.reserve1, depositDecimals?.b));
+      setQuoted("b");
+    }
   };
   const onAmount1 = (v: string) => {
     setAmount1(v);
-    if (pool) setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0));
+    if (pool) {
+      setAmount0(quoteOtherAmount(v, pool.reserve1, pool.reserve0, depositDecimals?.a));
+      setQuoted("a");
+    }
   };
+
+  useEffect(() => {
+    if (!depositDecimals) return;
+    if (quoted === "b") setAmount1((v) => truncateDecimalAmount(v, depositDecimals.b));
+    if (quoted === "a") setAmount0((v) => truncateDecimalAmount(v, depositDecimals.a));
+  }, [depositDecimals, quoted]);
 
   const handleAdd = async () => {
     if (!walletProvider || !address) {
@@ -177,6 +247,9 @@ export function NewPositionFlow({
     setError(null);
     setStatus("Confirm in your wallet…");
     setTxHash(null);
+    setHandoff(false);
+    // See LiquidityModal.beginAction.
+    tracking.acknowledge();
     try {
       const hash = await addLiquidity({
         provider: walletProvider,
@@ -188,6 +261,11 @@ export function NewPositionFlow({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
+        onBroadcast: (hash) => {
+          sentDeposit.current = hash;
+          setTxHash(hash);
+          setStatus(LIQUIDITY_STATUS_COPY.pending);
+        },
         // Passed explicitly, not left to defaults: these are the two numbers the
         // summary above the button promised, so they have to be the same numbers.
         slippageBps: DEFAULT_SLIPPAGE_BPS,
@@ -197,7 +275,15 @@ export function NewPositionFlow({
       setStatus("Liquidity added");
       setAmount0("");
       setAmount1("");
+      setQuoted(null);
     } catch (e) {
+      if (e instanceof LiquidityPendingError) {
+        // Tracking reports this hash from here until it ends.
+        setTxHash(e.hash);
+        setStatus(null);
+        setHandoff(true);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Add liquidity failed");
       setStatus(null);
     } finally {
@@ -576,12 +662,17 @@ export function NewPositionFlow({
                   onUnlimitedChange={setUnlimitedApproval}
                 />
 
+                {decimalsFailed && (
+                  <LiquidityRetryLine message={DECIMALS_FAILED_MESSAGE} onRetry={retryDecimals} />
+                )}
+
                 <button
                   type="button"
                   disabled={
                     busy ||
+                    pending ||
                     !pool ||
-                    (!!isConnected && (!amount0 || !amount1))
+                    (!!isConnected && (!amount0 || !amount1 || !depositDecimals))
                   }
                   onClick={handleAdd}
                   className="h-11 w-full rounded border border-btn/50 bg-transparent text-[14px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -595,27 +686,7 @@ export function NewPositionFlow({
                         : "Add liquidity"}
                 </button>
 
-                {status && (
-                  <p className="text-center text-[13px] text-success">
-                    {status}
-                  </p>
-                )}
-                {error && (
-                  // Inline mono error per the input grammar — never a toast.
-                  <p className="break-words text-center font-mono text-[11px] text-destructive">
-                    {error}
-                  </p>
-                )}
-                {txHash && (
-                  <a
-                    href={`${explorer}/tx/${txHash}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="block text-center text-[13px] text-primary hover:underline"
-                  >
-                    View transaction ↗
-                  </a>
-                )}
+                <LiquidityStatus view={statusView} explorer={explorer} onClear={tracking.clear} />
 
                 {pool ? (
                   <div className="pt-1">
