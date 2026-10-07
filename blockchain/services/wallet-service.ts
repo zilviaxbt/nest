@@ -40,6 +40,8 @@ async function mapPool<T, R>(
 }
 
 interface NestTradeDto {
+  block?: number;
+  logIndex?: number;
   ts: number;
   txHash: string;
   sender: string;
@@ -428,7 +430,9 @@ export class WalletService {
     };
 
     // --- Path A: Nest-indexed DEX swaps (when wallet appears as sender/recipient)
-    const nestOrdered = [...nestTrades].sort((a, b) => a.ts - b.ts);
+    const nestOrdered = [...nestTrades].sort((a, b) =>
+      a.block != null && b.block != null && a.logIndex != null && b.logIndex != null
+        ? a.block - b.block || a.logIndex - b.logIndex : a.ts - b.ts);
     for (const t of nestOrdered) {
       const token = tryNormalizeAddress(t.base.address);
       if (!token) continue;
@@ -463,6 +467,11 @@ export class WalletService {
     // Prefer WETH/stable same-tx counter-leg; otherwise Gecko daily OHLCV.
     // Never mark history to live spot — that zeroes unrealized PnL.
     if (byToken.size === 0 && transfers.length > 0) {
+      // Price both sources first, then apply them together in time order. Doing
+      // every paired trade before candle-priced transfers can reuse inventory
+      // already disposed of between two paired trades.
+      const recovered: Parameters<typeof applyTrade>[] = [];
+      const collectTrade = (...trade: Parameters<typeof applyTrade>) => { recovered.push(trade); };
       const usedTx = this.applyTransferPairTrades({
         me,
         transfers,
@@ -470,7 +479,7 @@ export class WalletService {
         weth,
         balById,
         ensure,
-        applyTrade,
+        applyTrade: collectTrade,
       });
       await this.applyHistoricalTransferTrades({
         me,
@@ -479,8 +488,53 @@ export class WalletService {
         usedTx,
         balById,
         ensure,
-        applyTrade,
+        applyTrade: collectTrade,
       });
+      const represented = new Set(recovered.map(([acc, , , , , , hash]) =>
+        `${hash.toLowerCase()}|${acc.assetId.toLowerCase()}`));
+      for (const transfer of transfers) {
+        const key = tryNormalizeAddress(transfer.tokenAddress)?.toLowerCase();
+        const acc = key ? byToken.get(key) : undefined;
+        if (!acc || transfer.from.toLowerCase() !== me || transfer.to.toLowerCase() === me ||
+            represented.has(`${transfer.hash.toLowerCase()}|${key}`)) continue;
+        // An outgoing token movement with no usable historical valuation must
+        // retire covered inventory even when it was a gift rather than a swap.
+        collectTrade(acc, "sell", transfer.quantity, 0,
+          new Date(transfer.timestamp).toISOString(), "unpriced", transfer.hash);
+      }
+      const order = new Map<string, ExplorerTokenTransfer>();
+      for (const transfer of transfers) {
+        const key = `${transfer.hash.toLowerCase()}|${transfer.tokenAddress.toLowerCase()}`;
+        const prior = order.get(key);
+        if (!prior || (transfer.logIndex != null && (prior.logIndex == null || transfer.logIndex < prior.logIndex))) order.set(key, transfer);
+      }
+      const position = (trade: Parameters<typeof applyTrade>) => order.get(`${trade[6].toLowerCase()}|${trade[0].assetId.toLowerCase()}`);
+      recovered.sort((a, b) => {
+        const left = position(a), right = position(b);
+        return left?.blockNumber != null && right?.blockNumber != null && left.logIndex != null && right.logIndex != null
+          ? left.blockNumber - right.blockNumber || left.logIndex - right.logIndex
+          : Date.parse(a[4]) - Date.parse(b[4]);
+      });
+      const groups = new Map<string, Parameters<typeof applyTrade>[]>();
+      const groupKey = (trade: Parameters<typeof applyTrade>) => `${trade[0].assetId.toLowerCase()}|${trade[4]}`;
+      for (const trade of recovered) {
+        const key = groupKey(trade);
+        groups.set(key, [...(groups.get(key) ?? []), trade]);
+      }
+      const ambiguous = new Set([...groups].filter(([, events]) => events.length > 1 &&
+        events.some((event) => event[1] === "sell") && events.some((event) => {
+          const source = position(event);
+          return source?.blockNumber == null || source.logIndex == null;
+        })).map(([key]) => key));
+      for (const trade of recovered) {
+        // Older DTOs lack chain position. Never choose a profitable ordering
+        // for tied buys/disposals: withhold those sells and retire inventory
+        // after every group event, before later priced trades can reuse it.
+        const uncertain = ambiguous.has(groupKey(trade));
+        if (uncertain && trade[1] === "sell") { trade[0].position = 0; incompleteInventory = true; continue; }
+        applyTrade(...trade);
+        if (uncertain) { trade[0].position = 0; incompleteInventory = true; }
+      }
     }
 
     const tokens: WalletTokenPnl[] = [];
@@ -786,6 +840,7 @@ export class WalletService {
         const inbound = t.to.toLowerCase() === me;
         const outbound = t.from.toLowerCase() === me;
         if (!inbound && !outbound) continue;
+        if (inbound && outbound) continue;
         const signed = inbound ? t.quantity : -t.quantity;
         const prev = net.get(key);
         if (prev) {
@@ -932,6 +987,7 @@ export class WalletService {
       const inbound = t.to.toLowerCase() === me;
       const outbound = t.from.toLowerCase() === me;
       if (!inbound && !outbound) continue;
+      if (inbound && outbound) continue;
 
       const price = priceFromOhlcv(ohlcv.get(key), t.timestamp);
       if (price == null || !(price > 0)) continue;

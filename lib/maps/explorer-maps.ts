@@ -27,6 +27,8 @@ export interface ExplorerTokenTransfer {
   decimals: number;
   quantity: number;
   timestamp: number;
+  blockNumber?: number;
+  logIndex?: number;
   priceUsd: number | null;
 }
 
@@ -97,12 +99,12 @@ export async function fetchExplorerTokenTransfers(
   limit = 100,
 ): Promise<ExplorerTokenTransfer[]> {
   const out: ExplorerTokenTransfer[] = [];
-  let cursor: string | null | undefined = undefined;
+  let cursor: string | number | null | undefined = undefined;
   const maxPages = Math.max(1, Math.ceil(limit / 50));
 
   for (let page = 0; page < maxPages && out.length < limit; page++) {
     const qs = new URLSearchParams({ limit: String(Math.min(50, limit - out.length)) });
-    if (cursor) qs.set("cursor", cursor);
+    if (cursor != null) qs.set("cursor", String(cursor));
     const data = await nestJson<{
       items?: Array<{
         txHash?: string;
@@ -114,8 +116,11 @@ export async function fetchExplorerTokenTransfers(
         symbol?: string | null;
         name?: string | null;
         ts?: number;
+        blockNumber?: number;
+        logIndex?: number;
       }>;
-      cursor?: string | null;
+      cursor?: string | number | null;
+      nextCursor?: string;
     }>(`/explorer/addresses/${encodeURIComponent(address)}/transfers?${qs}`);
 
     if (!data?.items?.length) break;
@@ -142,14 +147,16 @@ export async function fetchExplorerTokenTransfers(
         decimals,
         quantity: rawToQuantity(raw, decimals),
         timestamp: tsMs || Date.now(),
+        blockNumber: item.blockNumber,
+        logIndex: item.logIndex,
         // Nest transfers don't embed spot price; PnL uses Nest swaps / OHLCV.
         priceUsd: null,
       });
       if (out.length >= limit) break;
     }
 
-    cursor = data.cursor ?? null;
-    if (!cursor) break;
+    cursor = data.nextCursor ?? data.cursor ?? null;
+    if (cursor == null) break;
   }
 
   return out.slice(0, limit);
