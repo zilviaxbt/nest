@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { Address } from "viem";
+import { useLiquidityDecimals, useLiquidityTransaction } from "@/lib/liquidity/hooks";
+import { LiquidityPendingError } from "@/lib/liquidity/pending";
 import { useWallet } from "@/lib/wallet/context";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
@@ -62,6 +64,12 @@ export function NewPositionFlow({
   const [walletOpen, setWalletOpen] = useState(false);
   const [unlimitedApproval, setUnlimitedApproval] = useState(false);
 
+  const trackedTransaction = useLiquidityTransaction(address);
+  const pending = trackedTransaction?.status === "pending";
+  const displayedHash = trackedTransaction?.hash ?? txHash;
+  const trackingStatus = busy && trackedTransaction?.hash !== txHash ? null : trackedTransaction?.status === "reverted" ? "Transaction reverted"
+    : trackedTransaction?.status === "confirmed" ? "Transaction confirmed" : null;
+
   const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
   const pairPools = useMemo(() => {
@@ -90,13 +98,16 @@ export function NewPositionFlow({
   const pool = selectedPool;
 
   useEffect(() => {
+    let cancelled = false;
     if (pool?.version === "v3") {
-      readPoolFee(pool.poolHash as Address)
-        .then(setFee)
-        .catch(() => setFee(pool.fee));
-    } else if (pool) {
-      setFee(pool.fee);
+      setFee(null);
+      void readPoolFee(pool.poolHash as Address)
+        .then((value) => { if (!cancelled) setFee(value); })
+        .catch(() => { if (!cancelled) setFee(null); });
+    } else {
+      setFee(pool?.fee ?? null);
     }
+    return () => { cancelled = true; };
   }, [pool]);
 
   const depositA = useMemo(() => {
@@ -109,20 +120,24 @@ export function NewPositionFlow({
     return norm(pool.token0Address) === norm(tokenA.address) ? tokenB : tokenA;
   }, [pool, tokenA, tokenB]);
 
+  const depositDecimals = useLiquidityDecimals(depositA?.address, depositB?.address);
+
   const canContinue = Boolean(tokenA && tokenB && pool);
 
   const disclosureRows = useMemo(() => {
-    if (!pool || !depositA || !depositB) return [];
+    if (!pool || !depositA || !depositB || !depositDecimals) return [];
     return depositDisclosure({
       version: pool.version,
       symbolA: depositA.symbol,
       symbolB: depositB.symbol,
       amountA: amount0,
       amountB: amount1,
+      decimalsA: depositDecimals.a,
+      decimalsB: depositDecimals.b,
       slippageBps: DEFAULT_SLIPPAGE_BPS,
       approvalMode,
     });
-  }, [pool, depositA, depositB, amount0, amount1, approvalMode]);
+  }, [pool, depositA, depositB, amount0, amount1, approvalMode, depositDecimals]);
 
   const reset = () => {
     setStep(1);
@@ -188,6 +203,7 @@ export function NewPositionFlow({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
+        onBroadcast: (hash) => { setTxHash(hash); setStatus("Transaction submitted — awaiting confirmation"); },
         // Passed explicitly, not left to defaults: these are the two numbers the
         // summary above the button promised, so they have to be the same numbers.
         slippageBps: DEFAULT_SLIPPAGE_BPS,
@@ -198,6 +214,11 @@ export function NewPositionFlow({
       setAmount0("");
       setAmount1("");
     } catch (e) {
+      if (e instanceof LiquidityPendingError) {
+        setTxHash(e.hash);
+        setStatus(e.message);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Add liquidity failed");
       setStatus(null);
     } finally {
@@ -580,8 +601,9 @@ export function NewPositionFlow({
                   type="button"
                   disabled={
                     busy ||
+                    pending ||
                     !pool ||
-                    (!!isConnected && (!amount0 || !amount1))
+                    (!!isConnected && (!amount0 || !amount1 || !depositDecimals))
                   }
                   onClick={handleAdd}
                   className="h-11 w-full rounded border border-btn/50 bg-transparent text-[14px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -595,9 +617,9 @@ export function NewPositionFlow({
                         : "Add liquidity"}
                 </button>
 
-                {status && (
+                {(pending || trackingStatus || status) && (
                   <p className="text-center text-[13px] text-success">
-                    {status}
+                    {pending ? "Transaction submitted — awaiting confirmation" : trackingStatus ?? status}
                   </p>
                 )}
                 {error && (
@@ -606,9 +628,9 @@ export function NewPositionFlow({
                     {error}
                   </p>
                 )}
-                {txHash && (
+                {displayedHash && (
                   <a
-                    href={`${explorer}/tx/${txHash}`}
+                    href={`${explorer}/tx/${displayedHash}`}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="block text-center text-[13px] text-primary hover:underline"

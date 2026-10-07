@@ -38,6 +38,12 @@ import {
   WETH_ADDRESS,
 } from "./constants";
 
+import {
+  assertNoPendingLiquidity,
+  LiquidityPendingError,
+  writeLiquidityTransaction,
+} from "./pending";
+
 const MAX_UINT128 = (1n << 128n) - 1n;
 
 /**
@@ -139,6 +145,37 @@ async function sendTx(
     method: "eth_sendTransaction",
     params: [params],
   } as never)) as `0x${string}`;
+}
+
+export async function liquidityTransactionStatus(hash: `0x${string}`): Promise<"pending" | "confirmed" | "reverted"> {
+  const receipt = await publicClient().getTransactionReceipt({ hash }).catch(() => null);
+  return receipt ? (receipt.status === "reverted" ? "reverted" : "confirmed") : "pending";
+}
+
+async function submitLiquidityTransaction(
+  provider: EIP1193Provider,
+  owner: Address,
+  to: Address,
+  data: `0x${string}`,
+  value?: bigint,
+  onBroadcast?: (hash: `0x${string}`) => void,
+): Promise<`0x${string}`> {
+  assertNoPendingLiquidity(owner);
+  const hash = await sendTx(provider, owner, to, data, value);
+  const row = { owner, hash, chainId: RH_CHAIN_ID, submittedAt: Date.now(), status: "pending" as const };
+  writeLiquidityTransaction(row);
+  try { onBroadcast?.(hash); } catch { /* Keep tracking the broadcast even if a UI callback fails. */ }
+  try {
+    await waitReceipt(hash);
+    writeLiquidityTransaction({ ...row, status: "confirmed" });
+  } catch (error) {
+    if (error instanceof Error && error.message === "Transaction reverted") {
+      writeLiquidityTransaction({ ...row, status: "reverted" });
+      throw error;
+    }
+    throw new LiquidityPendingError(hash);
+  }
+  return hash;
 }
 
 async function waitReceipt(
@@ -349,6 +386,8 @@ export type AddLiquidityParams = {
   useNativeEth?: boolean;
   /** How much the spender may pull (default DEFAULT_APPROVAL_MODE). */
   approvalMode?: ApprovalMode;
+  /** Receives the hash immediately after the wallet broadcasts. */
+  onBroadcast?: (hash: `0x${string}`) => void;
   /**
    * No `fee` either. For v3 it selects the target pool, so it is read back off
    * poolAddress rather than accepted from UI state. See readPoolFee.
@@ -369,12 +408,13 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     approvalMode = DEFAULT_APPROVAL_MODE,
   } = params;
 
+  assertNoPendingLiquidity(owner);
   const [decimalsA, decimalsB] = await Promise.all([
     tokenDecimals(tokenA),
     tokenDecimals(tokenB),
   ]);
-  const amtA = parseUnits(amountA || "0", decimalsA);
-  const amtB = parseUnits(amountB || "0", decimalsB);
+  const amtA = parseLiquidityAmount(amountA, decimalsA);
+  const amtB = parseLiquidityAmount(amountB, decimalsB);
   if (amtA <= 0n || amtB <= 0n) throw new Error("Enter amounts for both tokens");
 
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
@@ -396,8 +436,8 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     const { token0, token1, flipped } = sortTokens(tokenA, tokenB);
     const amount0Desired = flipped ? amtB : amtA;
     const amount1Desired = flipped ? amtA : amtB;
-    const amount0Min = (amount0Desired * minBps) / 10_000n;
-    const amount1Min = (amount1Desired * minBps) / 10_000n;
+    const amount0Min = minRawAmount(amount0Desired, minBps);
+    const amount1Min = minRawAmount(amount1Desired, minBps);
     const { tickLower, tickUpper } = fullRangeTicks(fee);
 
     const is0Weth = token0.toLowerCase() === WETH_ADDRESS.toLowerCase();
@@ -464,9 +504,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
       });
     }
 
-    const hash = await sendTx(provider, owner, V3_POSITION_MANAGER, data, value);
-    await waitReceipt(hash);
-    return hash;
+    return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, value, params.onBroadcast);
   }
 
   // V2
@@ -480,8 +518,8 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
 
   const aIsWeth = tokenA.toLowerCase() === WETH_ADDRESS.toLowerCase();
   const bIsWeth = tokenB.toLowerCase() === WETH_ADDRESS.toLowerCase();
-  const amountAMin = (amtA * minBps) / 10_000n;
-  const amountBMin = (amtB * minBps) / 10_000n;
+  const amountAMin = minRawAmount(amtA, minBps);
+  const amountBMin = minRawAmount(amtB, minBps);
 
   if (useNativeEth && (aIsWeth || bIsWeth)) {
     const token = aIsWeth ? tokenB : tokenA;
@@ -495,9 +533,7 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
       functionName: "addLiquidityETH",
       args: [token, tokenAmt, tokenMin, ethMin, owner, deadline],
     });
-    const hash = await sendTx(provider, owner, V2_ROUTER, data, ethAmt);
-    await waitReceipt(hash);
-    return hash;
+    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, ethAmt, params.onBroadcast);
   }
 
   await ensureApproval(provider, owner, tokenA, V2_ROUTER, amtA, approvalMode);
@@ -507,15 +543,15 @@ export async function addLiquidity(params: AddLiquidityParams): Promise<`0x${str
     functionName: "addLiquidity",
     args: [tokenA, tokenB, amtA, amtB, amountAMin, amountBMin, owner, deadline],
   });
-  const hash = await sendTx(provider, owner, V2_ROUTER, data);
-  await waitReceipt(hash);
-  return hash;
+  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
 }
 
 export type RemoveV3Params = {
   provider: EIP1193Provider;
   owner: Address;
   tokenId: bigint;
+  poolAddress: Address;
+  onBroadcast?: (hash: `0x${string}`) => void;
   liquidity: bigint;
   /** Percent of liquidity to remove 1–100. */
   percent?: number;
@@ -531,11 +567,19 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     liquidity,
     slippageBps = DEFAULT_SLIPPAGE_BPS,
   } = params;
+  assertNoPendingLiquidity(owner);
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
     pct >= 100 ? liquidity : (liquidity * BigInt(pct)) / 100n;
   if (liq <= 0n) throw new Error("Nothing to remove");
 
+  const position = await publicClient().readContract({
+    address: V3_POSITION_MANAGER, abi: NFPM_ABI, functionName: "positions", args: [tokenId],
+  });
+  await assertPoolIdentity({
+    version: "v3", poolAddress: params.poolAddress, tokenA: position[2], tokenB: position[3],
+    fee: Number(position[4]), requireLiquidity: false,
+  });
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
   const decreaseArgs = {
     tokenId,
@@ -577,8 +621,8 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     args: [
       {
         ...decreaseArgs,
-        amount0Min: (expected0 * minBps) / 10_000n,
-        amount1Min: (expected1 * minBps) / 10_000n,
+        amount0Min: minRawAmount(expected0, minBps),
+        amount1Min: minRawAmount(expected1, minBps),
       },
     ],
   });
@@ -599,9 +643,7 @@ export async function removeV3Liquidity(params: RemoveV3Params): Promise<`0x${st
     functionName: "multicall",
     args: [[decreaseData, collectData]],
   });
-  const hash = await sendTx(provider, owner, V3_POSITION_MANAGER, data);
-  await waitReceipt(hash);
-  return hash;
+  return submitLiquidityTransaction(provider, owner, V3_POSITION_MANAGER, data, undefined, params.onBroadcast);
 }
 
 export type RemoveV2Params = {
@@ -617,6 +659,7 @@ export type RemoveV2Params = {
   slippageBps?: number;
   /** How much LP the router may pull (default DEFAULT_APPROVAL_MODE). */
   approvalMode?: ApprovalMode;
+  onBroadcast?: (hash: `0x${string}`) => void;
 };
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -795,6 +838,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
     slippageBps = DEFAULT_SLIPPAGE_BPS,
     approvalMode = DEFAULT_APPROVAL_MODE,
   } = params;
+  assertNoPendingLiquidity(owner);
   const pct = Math.min(100, Math.max(1, params.percent ?? 100));
   const liq =
     pct >= 100
@@ -820,8 +864,8 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
 
   const minBps = minBpsFor(slippageBps);
   const burn = await expectedV2Burn(pair, liq);
-  const min0 = (burn.amount0 * minBps) / 10_000n;
-  const min1 = (burn.amount1 * minBps) / 10_000n;
+  const min0 = minRawAmount(burn.amount0, minBps);
+  const min1 = minRawAmount(burn.amount1, minBps);
 
   if (useNativeEth && (aIsWeth || bIsWeth)) {
     const token = aIsWeth ? tokenB : tokenA;
@@ -835,9 +879,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
       functionName: "removeLiquidityETH",
       args: [token, liq, amountTokenMin, amountEthMin, owner, deadline],
     });
-    const hash = await sendTx(provider, owner, V2_ROUTER, data);
-    await waitReceipt(hash);
-    return hash;
+    return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
   }
 
   // removeLiquidity's minimums follow the (tokenA, tokenB) argument order, which
@@ -856,9 +898,7 @@ export async function removeV2Liquidity(params: RemoveV2Params): Promise<`0x${st
       deadline,
     ],
   });
-  const hash = await sendTx(provider, owner, V2_ROUTER, data);
-  await waitReceipt(hash);
-  return hash;
+  return submitLiquidityTransaction(provider, owner, V2_ROUTER, data, undefined, params.onBroadcast);
 }
 
 /** Quote the other side from Nest reserves (human units). */
@@ -873,7 +913,16 @@ export function quoteOtherAmount(
   if (!Number.isFinite(out)) return "";
   if (out >= 1) return out.toFixed(6);
   if (out >= 0.0001) return out.toFixed(8);
-  return out.toPrecision(4);
+  const [mantissa, exponentText] = out.toPrecision(8).split("e");
+  if (!exponentText) return mantissa;
+  const exponent = Number(exponentText);
+  const digits = mantissa.replace(".", "");
+  const decimalAt = (mantissa.indexOf(".") < 0 ? mantissa.length : mantissa.indexOf(".")) + exponent;
+  return decimalAt <= 0
+    ? `0.${"0".repeat(-decimalAt)}${digits}`
+    : decimalAt >= digits.length
+      ? digits + "0".repeat(decimalAt - digits.length)
+      : `${digits.slice(0, decimalAt)}.${digits.slice(decimalAt)}`;
 }
 
 export function formatRaw(amount: bigint, decimals: number): string {
@@ -901,11 +950,33 @@ export function liquiditySpender(version: "v2" | "v3"): {
  * withdrawal's from quoted reserves. It shares minBpsFor with them so the number
  * shown and the number enforced cannot drift apart in the direction that matters.
  */
-export function minAmountDisplay(amount: string, slippageBps: number): string {
+/** Refuse extra precision rather than letting parseUnits round a deposit upward. */
+export function parseLiquidityAmount(amount: string, decimals: number): bigint {
   const trimmed = amount.trim();
-  if (!/^\d*\.?\d*$/.test(trimmed) || !(Number(trimmed) > 0)) return "";
-  const scale = 18;
-  return formatRaw((parseUnits(trimmed, scale) * minBpsFor(slippageBps)) / 10_000n, scale);
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) throw new Error("Enter a plain decimal amount");
+  const fraction = (trimmed.split(".")[1] ?? "").replace(/0+$/, "");
+  if (fraction.length > decimals) throw new Error(`This token supports at most ${decimals} decimal places`);
+  return parseUnits(trimmed, decimals);
+}
+
+/** Round minimums upward: a positive desired/quoted amount never loses its floor. */
+export function minRawAmount(amount: bigint, minBps: bigint): bigint {
+  return (amount * minBps + 9_999n) / 10_000n;
+}
+
+export function minAmountDisplay(amount: string, slippageBps: number, decimals = 18): string {
+  try {
+    const raw = parseLiquidityAmount(amount, decimals);
+    return raw > 0n ? formatUnits(minRawAmount(raw, minBpsFor(slippageBps)), decimals) : "";
+  } catch { return ""; }
+}
+
+/** NFPM's factory resolves the fee-tier pool; token pair alone is insufficient. */
+export function positionsForPool(positions: V3Position[], tokenA: string, tokenB: string, fee: number | null): V3Position[] {
+  if (fee == null) return [];
+  return positions.filter((p) => p.liquidity > 0n && p.fee === fee &&
+    ((sameAddress(p.token0, tokenA) && sameAddress(p.token1, tokenB)) ||
+     (sameAddress(p.token0, tokenB) && sameAddress(p.token1, tokenA))));
 }
 
 export type DisclosureRow = {
@@ -934,14 +1005,16 @@ export function depositDisclosure(opts: {
   symbolB: string;
   amountA: string;
   amountB: string;
+  decimalsA?: number;
+  decimalsB?: number;
   slippageBps?: number;
   approvalMode?: ApprovalMode;
 }): DisclosureRow[] {
   const slippageBps = opts.slippageBps ?? DEFAULT_SLIPPAGE_BPS;
   const mode = opts.approvalMode ?? DEFAULT_APPROVAL_MODE;
   const spender = liquiditySpender(opts.version);
-  const minA = minAmountDisplay(opts.amountA, slippageBps);
-  const minB = minAmountDisplay(opts.amountB, slippageBps);
+  const minA = minAmountDisplay(opts.amountA, slippageBps, opts.decimalsA);
+  const minB = minAmountDisplay(opts.amountB, slippageBps, opts.decimalsB);
   return [
     { label: "Max slippage", value: slippageLabel(slippageBps) },
     {
