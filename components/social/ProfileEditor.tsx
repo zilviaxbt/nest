@@ -270,7 +270,7 @@ export function ProfileEditor() {
       }
       if (Object.keys(links).length > 0) input.links = links;
 
-      if (!claimed) {
+      if (!claimed || !profile?.claim) {
         // First claim: a fresh, human-readable signed message that anyone can
         // verify later. Nonce comes from the existing chat nonce infra.
         const nonceRes = await fetch("/api/chat/nonce", {

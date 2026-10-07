@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   findReservedNicknameWord,
+  nicknameMatchKey,
   nicknameUniqueKey,
   validateChatNickname,
 } from "@/lib/chat/nickname-reserved";
@@ -22,6 +23,11 @@ describe("chat nickname reserved words", () => {
       expect(findReservedNicknameWord(name), name).toBeTruthy();
       expect(validateChatNickname(name).ok, name).toBe(false);
     }
+  });
+
+  it("keys ASCII nicknames exactly as before the look-alike folding", () => {
+    expect(nicknameMatchKey("Nest_Dev-42!")).toBe("nestdev42");
+    expect(nicknameMatchKey("Moon Walker")).toBe("moonwalker");
   });
 
   it("allows normal unique-style nicknames", () => {

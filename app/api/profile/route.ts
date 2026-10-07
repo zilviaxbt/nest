@@ -19,7 +19,6 @@ import {
   getProfileClaimProof,
   ProfileNameTakenError,
   saveProfile,
-  saveProfileClaimProof,
   type NftAvatar,
   type PublicProfile,
 } from "@/lib/profile/store";
@@ -210,7 +209,8 @@ export async function POST(request: NextRequest) {
     // First claim requires a fresh wallet signature over the claim message —
     // the session alone is not enough to mint a *verifiable* public identity.
     let claimProof: { message: string; signature: string; signedAt: number } | null = null;
-    if (!existing) {
+    // Existing rows from a partial legacy claim can attach a fresh proof too.
+    if (!existing || (!(await getProfileClaimProof(address)) && (body.nonce || body.signature))) {
       if (!body.nonce || !body.signature) {
         return Response.json(
           { error: "Claiming a profile requires a signed claim message" },
@@ -241,7 +241,10 @@ export async function POST(request: NextRequest) {
     // ownership-verified against the backend NFT index right now.
     let avatar: NftAvatar | null;
     if (body.avatar === undefined) {
-      avatar = existing?.avatar ?? null;
+      avatar = existing?.avatar ? {
+        ...existing.avatar,
+        recheckedAt: existing.avatar.recheckedAt ?? existing.updatedAt,
+      } : null;
     } else if (body.avatar === null) {
       avatar = null;
     } else {
@@ -261,7 +264,7 @@ export async function POST(request: NextRequest) {
           { status: 403 },
         );
       }
-      avatar = { contract: owned.contract, tokenId: owned.tokenId, imageUrl: owned.imageUrl };
+      avatar = { contract: owned.contract, tokenId: owned.tokenId, imageUrl: owned.imageUrl, recheckedAt: now };
     }
 
     const profile: PublicProfile = {
@@ -274,10 +277,9 @@ export async function POST(request: NextRequest) {
       ...(links ? { links } : {}),
     };
 
-    await saveProfile(profile);
-    if (claimProof) {
-      await saveProfileClaimProof(address, claimProof);
-    }
+    // Profile and proof are one row/write, so a later index failure cannot leave
+    // an identity permanently missing its already-consumed signature proof.
+    await saveProfile(profile, claimProof ?? undefined);
 
     return Response.json(await profileResponseBody(profile), {
       status: existing ? 200 : 201,
