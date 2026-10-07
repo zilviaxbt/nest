@@ -224,7 +224,7 @@ export class NftSaleNormalizer implements ILifecycle {
 
     for (const log of logs) {
       const venue = log.topic0 ? venueByFillTopic(log.topic0) : undefined;
-      if (!venue?.decoder) continue;
+      if (!venue?.decoder || !venue.settlementContracts.includes(log.address.toLowerCase())) continue;
       const decoded = venue.decoder(log);
       if (decoded === null) {
         // Malformed venue event — skip, never guess (raw log stays stored).
@@ -240,7 +240,8 @@ export class NftSaleNormalizer implements ILifecycle {
 
       let fillLegs: DecodedNftFillLeg[];
       if (decoded.kind === "fills") {
-        fillLegs = decoded.legs.map((leg) => this.patchParties(leg, txLegs));
+        fillLegs = decoded.legs.map((leg) => this.patchParties(leg, txLegs))
+          .filter((leg): leg is DecodedNftFillLeg => leg !== undefined);
       } else {
         // The venue event lacks item legs — join the same-tx NFT transfers.
         fillLegs = this.joinItemLegs(decoded, txLegs);
@@ -272,11 +273,13 @@ export class NftSaleNormalizer implements ILifecycle {
     return rows;
   }
 
-  /** Fill zero-address parties from the same-tx transfer of the same token. */
-  private patchParties(leg: DecodedNftFillLeg, txLegs: TransferLeg[]): DecodedNftFillLeg {
-    if (leg.buyer !== ZERO_ADDRESS && leg.seller !== ZERO_ADDRESS) return leg;
-    const match = txLegs.find((t) => t.contract === leg.contract && t.tokenId === leg.tokenId);
-    if (!match) return leg; // no transfer to patch from — keep the honest zeroes
+  /** Every canonical item must have consistent same-transaction transfer evidence. */
+  private patchParties(leg: DecodedNftFillLeg, txLegs: TransferLeg[]): DecodedNftFillLeg | undefined {
+    const match = txLegs.find((t) => t.contract === leg.contract && t.tokenId === leg.tokenId &&
+      t.standard === leg.standard && t.amount === leg.amount &&
+      (leg.buyer === ZERO_ADDRESS || leg.buyer === t.to) &&
+      (leg.seller === ZERO_ADDRESS || leg.seller === t.from));
+    if (!match) return undefined;
     return {
       ...leg,
       buyer: leg.buyer === ZERO_ADDRESS ? match.to : leg.buyer,
@@ -295,6 +298,8 @@ export class NftSaleNormalizer implements ILifecycle {
     },
     txLegs: TransferLeg[],
   ): DecodedNftFillLeg[] {
+    txLegs = txLegs.filter((t) => (!decoded.buyer || decoded.buyer === t.to) &&
+      (!decoded.seller || decoded.seller === t.from));
     if (txLegs.length === 0) return [];
     const allocated = allocateProRata(decoded.priced ? decoded.priceRaw : "0", txLegs.length);
     return txLegs.map((t, i) => ({
