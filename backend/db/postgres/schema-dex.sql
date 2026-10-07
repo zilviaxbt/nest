@@ -226,6 +226,20 @@ CREATE INDEX IF NOT EXISTS idx_token_listings_volume ON token_listings(volume_24
 -- rate. To make every reader serve the stored liquidity_usd at once:
 --   DELETE FROM dex_meta WHERE key = 'listings:eth_usd';
 -- The next new-code rebuild re-stamps and readers return to native × rate.
+-- The other direction needs an ORDER. Pre-change READERS (api, explorer) read
+-- liquidity_usd directly, and this writer leaves it at each dormant row's
+-- last-change rate, so pre-change readers beside this writer show dormant
+-- tokens' liquidity at stale rates. Roll the nodebox indexer back FIRST and
+-- let its first "Rebuilt token listings" line land (it rewrites every drifted
+-- row), THEN the box roles: the reverse of deploy-backend.sh's order. If the
+-- box roles end up rolled back while this writer still runs, roll the nodebox
+-- back too; until then this one-shot refresh corrects the stored column
+-- (check the dex_meta value has the '<rate>@<epoch>' shape first):
+--   UPDATE token_listings t SET liquidity_usd = t.liquidity_native * r.rate
+--     FROM (SELECT split_part(value, '@', 1)::float8 AS rate FROM dex_meta
+--            WHERE key = 'listings:eth_usd') r
+--    WHERE t.liquidity_native IS NOT NULL
+--      AND t.liquidity_usd IS DISTINCT FROM t.liquidity_native * r.rate;
 ALTER TABLE token_listings ADD COLUMN IF NOT EXISTS liquidity_native DOUBLE PRECISION;
 -- The liquidity_usd sort index (idx_token_listings_liquidity) is no longer
 -- created: the sort moved to liquidity_native below. It is deliberately NOT
