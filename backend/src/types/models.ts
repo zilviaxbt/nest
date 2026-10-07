@@ -45,16 +45,17 @@ export interface TraderPnlRow {
   boughtUsd: number;
   soldQty: number;
   soldUsd: number;
-  /** Clamp state: tracked inventory, floored at zero. */
+  /** Clamp state: tracked inventory, floored at zero; an unpriced sell retires it to zero. */
   positionQty: number;
   realizedPnl: number;
   tradeCount: number;
   /**
    * Of `tradeCount`, how many carried a usable USD amount AND price and so
-   * actually moved PnL state. Roughly 80% of board-relevant trades chain-wide,
-   * far less on dust — a swap the indexer could not value is counted but
-   * scores nothing, which biases realized PnL DOWN, never up. Surfaced so the
-   * board can state its own coverage instead of implying completeness.
+   * scored. Roughly 80% of board-relevant trades chain-wide, far less on
+   * dust — a swap the indexer could not value is counted but realizes nothing
+   * (an unpriced sell still retires `positionQty`), so the row understates.
+   * Surfaced so the board can state its own coverage instead of implying
+   * completeness.
    */
   pricedTradeCount: number;
   /**
