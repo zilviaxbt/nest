@@ -814,3 +814,127 @@ describe("MetricsService — healer and listings records", () => {
     expect(task.detail).not.toMatch(/-1\b/);
   });
 });
+
+describe("MetricsService — explorer storage (Explorer Plan A PR-3, design §7)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const tableStatus = (over: Record<string, unknown> = {}) => ({
+    mode: "partitioned",
+    leaves: 11,
+    lowestLo: 84_000_000,
+    highestHi: 94_000_000,
+    runwayBlocks: 3_500_000,
+    runwayHours: 97.2,
+    retentionFloor: 88_000_000,
+    storageFloor: 84_000_000,
+    storageFloorAt: null,
+    detachPending: null,
+    legacy: null,
+    bytes: 1,
+    violations: [],
+    blockedBy: [],
+    next: null,
+    detached: [],
+    staleCheck: null,
+    copyback: [],
+    ...over,
+  });
+  const partitionsRecord = (tables: Record<string, Record<string, unknown>> = {}, over: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      enabled: true,
+      width: 1_000_000,
+      ahead: 3,
+      head: 90_500_000,
+      retentionDays: 7,
+      pruneEnabled: true,
+      floorsAt: Math.floor(Date.now() / 1000) - 60,
+      floorsHeld: false,
+      floorsRefused: [],
+      rosterViolations: [],
+      tables: Object.fromEntries(
+        ["logs", "token_transfers", "native_transfers", "transactions"].map((t) => [t, tableStatus(tables[t])]),
+      ),
+      lastPassAt: Date.now() - 60_000,
+      lastError: null,
+      recentEvents: [],
+      updatedAt: Date.now() - 60_000,
+      ...over,
+    });
+
+  it("no record (an explorer build without the manager): no storage section, no alert", async () => {
+    const h = makeHarness();
+    const s = await h.seam.buildSnapshot();
+    expect(s.explorer.storage ?? null).toBeNull();
+    expect(alertsOf(s, "partition")).toEqual([]);
+  });
+
+  it("reads the record into explorer.storage, with the dashboard line, in the full and the bootstrap builder", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:partitions:explorer", partitionsRecord());
+    const s = await h.seam.buildSnapshot();
+    expect(s.explorer.storage).toMatchObject({ reporting: true, fresh: true, mode: "partitioned", issues: [] });
+    expect(s.explorer.storage?.line).toBe("Explorer storage · 4 of 4 tables partitioned · runway 97.2 h");
+    const boot = await h.seam.buildBootstrapSnapshot();
+    expect(boot.explorer.storage?.line).toBe(s.explorer.storage?.line);
+  });
+
+  it("a short runway and a recent missing partition are critical explorer alerts; a short-ish runway warns", async () => {
+    const h = makeHarness();
+    h.exMeta.set(
+      "monitor:partitions:explorer",
+      partitionsRecord({ logs: { runwayHours: 10, runwayBlocks: 360_000 }, transactions: { runwayHours: 40, runwayBlocks: 1_400_000 } }),
+    );
+    h.exMeta.set("explorer:partition_miss_at", JSON.stringify({ at: Date.now() - 60_000, table: "logs", block: 94_000_001 }));
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "Explorer partitions").map((a) => [a.level, a.component])).toEqual([
+      ["critical", "explorer"],
+      ["critical", "explorer"],
+      ["warn", "explorer"],
+    ]);
+    expect(alertsOf(s, "missing partition")[0].message).toContain("logs block 94,000,001");
+  });
+
+  it("amendment A4: a fresh roster record of this fleet without explorer-storage/2 pages while a table is partitioned", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:partitions:explorer", partitionsRecord());
+    h.exMeta.set(
+      "monitor:roster:api",
+      JSON.stringify({ role: "api", host: "b", box: "b", pid: 1, nodeVersion: "v22", startedAt: 0, jobs: [], updatedAt: Date.now() }),
+    );
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "without explorer-storage/2").map((a) => a.level)).toEqual(["critical"]);
+  });
+
+  it("the chain-time hold pages unless a critical above already explains it (one cause, one page)", async () => {
+    const quiet = makeHarness();
+    quiet.exMeta.set("monitor:partitions:explorer", partitionsRecord({}, { floorsHeld: true }));
+    const q = await quiet.seam.buildSnapshot();
+    const qa = alertsOf(q, "floors held");
+    // The 09-30 fixture's node is frozen five days back: the stale-head critical explains the hold.
+    expect(q.health.alerts.some((a) => a.level === "critical" && a.component === "rpc")).toBe(true);
+    expect(qa.map((a) => a.level)).toEqual(["warn"]);
+    expect(qa[0].message).toContain("explained by the critical alert above");
+
+    // A live node and caught-up tails: nothing else explains it, so it pages.
+    const live = makeHarness({ dexWatermark: NODE_HEAD - 40, explorerWatermark: NODE_HEAD - 40 });
+    live.node.ts = Math.floor(T0 / 1000) - 2;
+    live.node.sync = false;
+    live.exMeta.set("monitor:partitions:explorer", partitionsRecord({}, { floorsHeld: true }));
+    const l = await live.seam.buildSnapshot();
+    expect(l.health.alerts.filter((a) => a.level === "critical" && (a.component === "rpc" || a.component === "explorer") && !a.message.includes("floors held"))).toEqual([]);
+    expect(alertsOf(l, "floors held").map((a) => a.level)).toEqual(["critical"]);
+  });
+
+  it("a record older than 15 minutes warns that the manager is not reporting", async () => {
+    const h = makeHarness();
+    h.exMeta.set("monitor:partitions:explorer", partitionsRecord({}, { updatedAt: Date.now() - 16 * 60_000 }));
+    const s = await h.seam.buildSnapshot();
+    expect(alertsOf(s, "partition manager not reporting").map((a) => a.level)).toEqual(["warn"]);
+  });
+});
