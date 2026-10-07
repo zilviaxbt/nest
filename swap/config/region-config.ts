@@ -16,8 +16,10 @@
  * unknown and every Stock Token swap is refused, while swaps of every other
  * token keep working; `region.config_invalid` is logged with each problem as
  * `Invalid Nest Swap region configuration: <VAR>: <rule>`, never the value (one
- * of them is a secret). A malformed SWAP_STOCK_TOKENS_EXTRA entry is skipped
- * and reported; its well-formed neighbours still apply.
+ * of them is a secret). A malformed SWAP_STOCK_TOKENS_EXTRA entry is reported
+ * and its well-formed neighbours still apply; every token address readable from
+ * it is blocked anyway, on chains 1 and 4663, and named in the problem (public
+ * data), while an entry with no readable address is reported as NOT blocked.
  *
  *   SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES  comma/space-separated ISO alpha-2 codes; unset or blank
  *                                       = DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES; a value REPLACES it;
@@ -55,13 +57,19 @@ export const DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES: readonly string[] = [
 const EXTRA_CHAIN_IDS: ReadonlySet<number> = new Set([1, 4663]);
 const SECRET_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 const EXTRA_SYMBOL_PATTERN = /^[A-Za-z0-9._-]{1,16}$/;
+/** Any EVM address inside a malformed extras entry (case-insensitive, not part of a longer hex run). */
+const ADDRESS_IN_ENTRY = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
 const MAX_SECRETS = 2;
+
+/** Marks a malformed extras entry from which no address could be read: its token is NOT blocked. */
+export const UNREADABLE_EXTRA = "no address could be read from it, so its token is NOT blocked";
 
 export interface StockTokenExtra {
   readonly chainId: number;
   /** Lower-case. */
   readonly address: string;
-  readonly symbol: string;
+  /** Null for an address recovered from a malformed entry: display falls back to the on-chain symbol. */
+  readonly symbol: string | null;
 }
 
 export interface RegionConfig {
@@ -123,9 +131,12 @@ function parseDevCountry(raw: string | undefined, isProd: boolean): string | und
 }
 
 /**
- * Parses each entry on its own: a malformed entry is reported in `problems` and
- * skipped, and its well-formed neighbours still apply (an emergency listing
- * must not be lost to a typo in the next one).
+ * Parses each entry on its own, so its well-formed neighbours still apply (an
+ * emergency listing must not be lost to a typo in the next one). A malformed
+ * entry still names a token the operator meant to block, so every address that
+ * can be read out of it is blocked anyway, on every supported chain
+ * (over-blocking is the safe direction), and the problem names it; an entry with
+ * no readable address is reported as NOT blocked.
  */
 function parseExtras(
   raw: string | undefined,
@@ -147,7 +158,19 @@ function parseExtras(
       const lower = address.toLowerCase();
       out.set(`${chainId}:${lower}`, { chainId, address: lower, symbol });
     } catch (e) {
-      problems.push((e as Error).message);
+      const found = [...new Set((entry.match(ADDRESS_IN_ENTRY) ?? []).map((a) => a.toLowerCase()))];
+      for (const address of found) {
+        for (const chainId of EXTRA_CHAIN_IDS) {
+          const key = `${chainId}:${address}`;
+          // A well-formed entry for the same token keeps its symbol.
+          if (!out.has(key)) out.set(key, { chainId, address, symbol: null });
+        }
+      }
+      problems.push(
+        found.length > 0
+          ? `${(e as Error).message}; blocked anyway on chains 1 and 4663: ${found.join(", ")}`
+          : `${(e as Error).message}; ${UNREADABLE_EXTRA}`,
+      );
     }
   });
   return out;
@@ -195,9 +218,12 @@ export function getRegionConfig(): RegionConfig {
     valid: !cfg.invalid,
   });
   if (cfg.invalid) {
+    const unreadable = cfg.invalid.some((p) => p.includes(UNREADABLE_EXTRA));
     swapLogger.error("region.config_invalid", {
       problems: [...cfg.invalid],
-      effect: "every Stock Token swap is refused in every country until this is fixed; other swaps are unaffected",
+      effect: unreadable
+        ? "every Stock Token swap is refused in every country until this is fixed, EXCEPT the tokens of the SWAP_STOCK_TOKENS_EXTRA entries reported as NOT blocked, which stay tradable everywhere; other swaps are unaffected"
+        : "every Stock Token swap is refused in every country until this is fixed; other swaps are unaffected",
     });
   } else if (process.env.NODE_ENV === "production" && cfg.edgeGeoSecrets.length === 0) {
     swapLogger.warn("region.edge_geo_unconfigured", { effect: "every Stock Token swap is refused" });

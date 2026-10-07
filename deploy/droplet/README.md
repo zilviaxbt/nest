@@ -114,14 +114,20 @@ are refused for everyone until they are done; nothing else is affected.
 
 ### Log lines to check (`pm2 logs nest-<env> --lines 200`)
 
-- `region.config` once per process: `edgeGeoConfigured: true`, `valid: true`
-  and the 22 restricted codes.
-- `region.config_invalid {problems}` (an error, at boot, then
+- `region.config` once per process (on the first swap request after each
+  restart, since the config is read lazily): `edgeGeoConfigured: true`,
+  `valid: true` and the 22 restricted codes.
+- `region.config_invalid {problems, effect}` (an error, once per process, then
   `region.edge_geo_unverified {reason: "config_invalid"}` at most every 10
   minutes) means a region variable is invalid: each problem names the variable
-  and the rule, never the value. The block has failed CLOSED for Stock Tokens:
-  every Stock Token swap is refused in every country until the value is fixed
-  and the process restarted; every other swap keeps working.
+  and the rule, never a secret or a country value. The block has failed CLOSED
+  for Stock Tokens: every Stock Token swap is refused in every country until
+  the value is fixed and the process restarted; every other swap keeps working.
+  A malformed `SWAP_STOCK_TOKENS_EXTRA` entry still blocks every token address
+  that can be read out of it (on chains 1 and 4663, named in the problem); an
+  entry with NO readable address says "its token is NOT blocked", and the
+  `effect` then says so too: that token stays tradable everywhere until the
+  entry is fixed.
 - `region.refused` for each refusal: `ts`, `country` (or `unknown`) with its
   `countryReason`, the tokens, the route. Never an IP.
 - `region.edge_geo_unverified {reason}` (production, at most once per reason
@@ -129,7 +135,8 @@ are refused for everyone until they are done; nothing else is affected.
   `missing` (rule deleted or bypassed), `bad_secret` (rotation half-done or a
   forged header), `malformed`, `no_secret` (env unset). Expect zero of these
   in normal operation.
-- `region.edge_geo_unconfigured` at boot means `SWAP_EDGE_GEO_SECRET` is unset.
+- `region.edge_geo_unconfigured` (once per process, on the first swap request)
+  means `SWAP_EDGE_GEO_SECRET` is unset.
 - `stock_token.unlisted {chainId, address, symbol}` means an issuer token the
   registry does not list yet was blocked by its codehash: regenerate the
   registry (`node scripts/stock-tokens/generate.mjs`) and open a PR.

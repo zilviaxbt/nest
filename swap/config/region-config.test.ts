@@ -155,7 +155,7 @@ describe("behaviour follows configuration, with no code change", () => {
     expect(() => assertRegionAllows(DE, side(USDG), side(NVDA), "quote")).not.toThrow();
   });
 
-  it("T-C7: SWAP_STOCK_TOKENS_EXTRA adds a Stock Token the same day; malformed entries are reported and skipped", () => {
+  it("T-C7: SWAP_STOCK_TOKENS_EXTRA adds a Stock Token the same day; malformed entries are reported", () => {
     const fresh = "0x9999999999999999999999999999999999999999";
     expect(classifyStockToken(4663, fresh).isStock).toBe(false);
 
@@ -187,6 +187,45 @@ describe("behaviour follows configuration, with no code change", () => {
     vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", `4663:${fresh}:NEWT,4663:0x1234:BAD`);
     expect(problems()).toMatch(/SWAP_STOCK_TOKENS_EXTRA: entry 2 address/);
     expect(classifyStockToken(4663, fresh)).toEqual({ isStock: true, source: "extra", symbol: "NEWT" });
+  });
+
+  it("a malformed extras entry still blocks every address readable from it, on both chains", () => {
+    const newb = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    const other = "0x1111111111111111111111111111111111111111";
+    // The slips the fail-open review reproduced: each one used to leave the token tradable.
+    for (const typo of [
+      `4663:${newb.toUpperCase().replace("0X", "0x")}:NEWB`, // address hex upper-cased
+      `4663:0xAbcdefabcdefabcdefabcdefabcdefabcdefabcd:NEWB`, // one character in the wrong case
+      `4663:${newb}:NEWB;4663:${other}:OTHER`, // two entries joined with ';'
+      `eip155:4663:${newb}`, // CAIP-10 form
+      `4663 : ${newb} : NEWB`, // spaces around the colons
+      `4663:${newb}:BRK/B`, // a ticker with '/'
+      `4663:${newb}:${"N".repeat(17)}`, // a ticker longer than 16 characters
+    ]) {
+      resetRegionConfigCache();
+      vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", typo);
+      expect(problems(), typo).toContain(`blocked anyway on chains 1 and 4663: ${newb}`);
+      for (const chainId of [1, 4663]) {
+        expect(classifyStockToken(chainId, newb), `${typo} @${chainId}`).toMatchObject({ isStock: true, source: "extra" });
+      }
+      const ctx = swapRequestContext(new Headers({ "x-nest-edge-geo": `v1|US|${TEST_EDGE_SECRET}` }));
+      expect(caught(() => assertRegionAllows(ctx, side(USDG), side(newb), "quote")), typo).toMatchObject({
+        code: "REGION_RESTRICTED",
+        httpStatus: 451,
+      });
+    }
+    // Both addresses of a ';'-joined pair are blocked.
+    resetRegionConfigCache();
+    vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", `4663:${newb}:NEWB;4663:${other}:OTHER`);
+    expect(classifyStockToken(4663, other).isStock).toBe(true);
+  });
+
+  it("an extras entry with no readable address is reported as NOT blocked, in the problem and the effect", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubEnv("SWAP_STOCK_TOKENS_EXTRA", "4663:NEWB");
+    expect(problems()).toMatch(/SWAP_STOCK_TOKENS_EXTRA: entry 1 .*; no address could be read from it, so its token is NOT blocked/);
+    const line = error.mock.calls.map((c) => String(c[0])).find((l) => l.includes("region.config_invalid"));
+    expect(JSON.parse(line!).effect).toMatch(/EXCEPT the tokens of the SWAP_STOCK_TOKENS_EXTRA entries reported as NOT blocked/);
   });
 });
 
