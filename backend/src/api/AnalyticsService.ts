@@ -23,11 +23,13 @@ import type {
   DexConfig,
   LaunchConfig,
   Pair,
+  PairVersion,
   Swap,
   Token,
   TraderPnlRow,
 } from "../types";
 import { rawToNumber } from "../utils";
+import { canonicalPairVersions, pairDtoVersion } from "./pairVersions";
 
 const DAY = 86400;
 
@@ -394,6 +396,20 @@ export class AnalyticsService {
   private readonly pairsListRefreshing = new Set<string>();
   /** Cold-start single-flight so parallel /gainers+/losers share one pairs(500). */
   private readonly pairsListInflight = new Map<string, Promise<PairDTO[]>>();
+  /**
+   * The listable-pairs read in flight, if any. Every pairs() build starts with
+   * that read: every pair quoted in a listed asset (up to 500k rows on
+   * production) plus a batched token read for the stablecoin check. It is the
+   * largest read in a build; a whole cold GET /pairs?sort=liquidity&limit=50
+   * took 16 s on production on 2026-10-07. Builds that overlap the read share
+   * it rather than each issuing their own, and a version filter is applied to
+   * the shared list in memory.
+   *
+   * The entry ends when the read settles, so the next build reads again.
+   * Sharing therefore adds no staleness, and the list is held no longer than
+   * the builds using it (nest-api restarts at 1000 MB).
+   */
+  private listableInflight: Promise<readonly Pair[]> | undefined;
 
   // Per-query search cache. Typeahead re-fires the same normalized query from
   // many clients at once; a few seconds of staleness collapses those into one
@@ -461,6 +477,20 @@ export class AnalyticsService {
       if (await this.isListable(pair)) out.push(pair);
     }
     return out;
+  }
+
+  /**
+   * {@link listablePairs}, shared by every build that overlaps the read (see
+   * {@link listableInflight}). Read-only, because several builds may hold the
+   * same array: each one sorts its own copy.
+   */
+  private sharedListablePairs(): Promise<readonly Pair[]> {
+    if (this.listableInflight) return this.listableInflight;
+    const pending: Promise<readonly Pair[]> = this.listablePairs().finally(() => {
+      if (this.listableInflight === pending) this.listableInflight = undefined;
+    });
+    this.listableInflight = pending;
+    return pending;
   }
 
   private now(): number {
@@ -631,7 +661,7 @@ export class AnalyticsService {
       address: pair.address,
       factory: pair.factory,
       createdBlock: pair.createdBlock,
-      version: pair.version === "v3" ? "v3" : pair.version === "v4" ? "v4" : "v2",
+      version: pairDtoVersion(pair),
       feeTier: pair.feeTier ?? null,
       base: baseDto,
       quote: quoteDto,
@@ -679,9 +709,22 @@ export class AnalyticsService {
    * recomputes it. That way at most one rebuild runs per key instead of every
    * concurrent request piling up behind its own rebuild (which was the main
    * source of multi-second tail latency measured under load).
+   *
+   * `versions` keeps only pairs of those AMM families, and it is applied before
+   * the limit, so `limit` matching rows come back. The DeFi LP surface asks for
+   * v2 and v3, because v4 pools have no contract to add liquidity to. A
+   * filtered list is cached under its own key. Without a filter, or with all
+   * three versions named, the key and the response are the unfiltered ones.
    */
-  public async pairs(limit = 100, sort: "volume" | "liquidity" | "recent" = "volume"): Promise<PairDTO[]> {
-    const cacheKey = `${sort}|${limit}`;
+  public async pairs(
+    limit = 100,
+    sort: "volume" | "liquidity" | "recent" = "volume",
+    versions?: readonly PairVersion[],
+  ): Promise<PairDTO[]> {
+    const only = canonicalPairVersions(versions);
+    // A filter that names no known version keeps nothing; it never widens.
+    if (only?.length === 0) return [];
+    const cacheKey = only ? `${sort}|${limit}|${only.join(",")}` : `${sort}|${limit}`;
     const nowMs = Date.now();
     const cached = this.pairsListCache.get(cacheKey);
 
@@ -693,7 +736,7 @@ export class AnalyticsService {
       if (!this.pairsListRefreshing.has(cacheKey)) {
         this.pairsListRefreshing.add(cacheKey);
         setImmediate(() => {
-          void this.computePairs(limit, sort)
+          void this.computePairs(limit, sort, only)
             .then((value) => {
               this.pairsListCache.set(cacheKey, { at: Date.now(), value });
             })
@@ -713,7 +756,7 @@ export class AnalyticsService {
     const inflight = this.pairsListInflight.get(cacheKey);
     if (inflight) return inflight;
 
-    const pending = this.computePairs(limit, sort)
+    const pending = this.computePairs(limit, sort, only)
       .then((result) => {
         this.pairsListCache.set(cacheKey, { at: Date.now(), value: result });
         return result;
@@ -726,9 +769,22 @@ export class AnalyticsService {
   }
 
   /** Pure (uncached) build of the pairs list. See `pairs()` for the cache layer. */
-  private async computePairs(limit: number, sort: "volume" | "liquidity" | "recent"): Promise<PairDTO[]> {
+  private async computePairs(
+    limit: number,
+    sort: "volume" | "liquidity" | "recent",
+    versions?: readonly PairVersion[],
+  ): Promise<PairDTO[]> {
     const stats = await this.dayStats();
-    const candidates = await this.listablePairs();
+    const listable = await this.sharedListablePairs();
+    // The version filter runs before the pre-sort and the DTO slice below, so
+    // the limit × 4 budget goes only to pairs the caller can use. Filtering the
+    // finished list instead would leave the DeFi surface empty: on production
+    // the 200 deepest pools are all v4. Either branch makes a fresh array to
+    // sort, because other builds may hold the shared one.
+    const wanted = versions ? new Set<PairVersion>(versions) : undefined;
+    const candidates = wanted
+      ? listable.filter((p) => wanted.has(pairDtoVersion(p)))
+      : listable.slice();
     const ethUsd = await this.price.getNativeUsd();
 
     // Cheap pre-sort so we only build expensive price DTOs for the top slice.

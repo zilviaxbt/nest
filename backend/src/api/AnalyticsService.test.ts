@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { IRepositories, TokenListingRow } from "../interfaces";
 import { makeEnv } from "../test/kit";
-import type { DexConfig, LaunchConfig, Pair, Token } from "../types";
+import type { DexConfig, LaunchConfig, Pair, PairVersion, Token } from "../types";
 import type { PriceService } from "../pricing";
-import { AnalyticsService } from "./AnalyticsService";
+import { AnalyticsService, type PairDTO } from "./AnalyticsService";
 
 /**
  * Read-path behavior over the real SQLite adapter:
@@ -67,11 +67,19 @@ function listing(
   };
 }
 
-function makeService(repos: IRepositories, dexOver: Partial<DexConfig> = {}): AnalyticsService {
-  const price = {
+/** The rollup paths' price calls, and nothing else (see the file header). */
+function rollupPrice(): PriceService {
+  return {
     getNativeUsd: async () => 2_000,
     spotPriceNativeFromPair: async () => 0.001,
   } as unknown as PriceService;
+}
+
+function makeService(
+  repos: IRepositories,
+  dexOver: Partial<DexConfig> = {},
+  price: PriceService = rollupPrice(),
+): AnalyticsService {
   const dex: DexConfig = {
     factories: [],
     v3Factories: [],
@@ -284,5 +292,167 @@ describe("AnalyticsService.tokenCandleCloses (sparkline advance fix)", () => {
     expect(series[series.length - 1].t).toBe(base + 599 * HOUR); // newest bucket present
     // Still ascending for chart consumers.
     expect(series[1].t - series[0].t).toBe(HOUR);
+  });
+});
+
+describe("AnalyticsService.pairs version filter", () => {
+  /** n as a 20-byte address, clear of the fixed addresses above. */
+  const addr = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  const weth = (n: number) => (BigInt(n) * 10n ** 18n).toString();
+
+  // More v4 pools than the 200-DTO slice computePairs builds for a small limit
+  // (max(limit × 4, 200)), all deeper than any v2/v3 pool — production's shape
+  // on 2026-10-07, where the 200 deepest pools were all v4. A filter applied
+  // after that slice finds nothing here.
+  const V4_POOLS = 210;
+  const V2_DEEP = addr(0x9001);
+  const V3_MID = addr(0x9002);
+  const V2_SHALLOW = addr(0x9003);
+
+  function versionedPair(address: string, base: string, version: PairVersion, wethReserve: string, createdBlock: number): Pair {
+    return { ...pair(address, base), version, reserve1: wethReserve, createdBlock };
+  }
+
+  async function seedVersions(repos: IRepositories): Promise<void> {
+    await repos.tokens.upsert(token(WETH, "WETH"));
+    for (let i = 0; i < V4_POOLS; i++) {
+      const base = addr(0x1000 + i);
+      await repos.tokens.upsert(token(base, `V4T${i}`));
+      await repos.pairs.upsert(versionedPair(addr(0x5000 + i), base, "v4", weth(1_000 + i), 10 + i));
+    }
+    const deep = [
+      [V2_DEEP, "v2", 500],
+      [V3_MID, "v3", 300],
+      [V2_SHALLOW, "v2", 100],
+    ] as const;
+    for (const [i, [address, version, reserve]] of deep.entries()) {
+      const base = addr(0x2000 + i);
+      await repos.tokens.upsert(token(base, `${version.toUpperCase()}T${i}`));
+      await repos.pairs.upsert(versionedPair(address, base, version, weth(reserve), 1_000 + i));
+    }
+  }
+
+  /** The pairs path's price calls: liquidity is 2 × the WETH reserve (token1 here) at $2000. */
+  function pairsPrice(): PriceService {
+    return {
+      ...rollupPrice(),
+      pairLiquidity: async (p: Pair) => {
+        const native = (Number(BigInt(p.reserve1) / 10n ** 15n) / 1_000) * 2;
+        return { native, usd: native * 2_000 };
+      },
+    } as unknown as PriceService;
+  }
+
+  async function setup() {
+    const { repos } = makeEnv();
+    await seedVersions(repos);
+    return { repos, service: makeService(repos, {}, pairsPrice()) };
+  }
+
+  const addresses = (rows: PairDTO[]) => rows.map((r) => r.address);
+
+  it("applies the filter before the limit, so a v4-heavy top still yields v2/v3 rows", async () => {
+    const { service } = await setup();
+
+    const unfiltered = await service.pairs(2, "liquidity");
+    expect(unfiltered.map((r) => r.version)).toEqual(["v4", "v4"]);
+
+    const lp = await service.pairs(2, "liquidity", ["v2", "v3"]);
+    expect(addresses(lp)).toEqual([V2_DEEP, V3_MID]);
+    expect(lp.map((r) => r.version)).toEqual(["v2", "v3"]);
+    expect(lp[0].liquidityUsd).toBe(2_000_000);
+
+    expect(addresses(await service.pairs(5, "liquidity", ["v3"]))).toEqual([V3_MID]);
+    expect((await service.pairs(3, "recent", ["v4"])).map((r) => r.version)).toEqual(["v4", "v4", "v4"]);
+  });
+
+  it("serves the unfiltered list when no versions, or all three, are named", async () => {
+    const { service } = await setup();
+
+    const plain = await service.pairs(3, "liquidity");
+    expect(await service.pairs(3, "liquidity", undefined)).toBe(plain);
+    expect(await service.pairs(3, "liquidity", [])).toBe(plain);
+    expect(await service.pairs(3, "liquidity", ["v4", "v3", "v2"])).toBe(plain);
+    expect(plain.every((r) => r.version === "v4")).toBe(true);
+  });
+
+  it("caches a filtered list under its own key, shared by equivalent filters", async () => {
+    const { repos, service } = await setup();
+    const reads = vi.spyOn(repos.pairs, "listByQuote");
+
+    const lp = await service.pairs(3, "liquidity", ["v2", "v3"]);
+    expect(await service.pairs(3, "liquidity", ["v3", "v2", "v3"])).toBe(lp);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    const plain = await service.pairs(3, "liquidity");
+    expect(plain).not.toBe(lp);
+    expect(addresses(plain)).not.toEqual(addresses(lp));
+    expect(reads).toHaveBeenCalledTimes(2);
+
+    expect(addresses(await service.pairs(3, "liquidity", ["v3"]))).toEqual([V3_MID]);
+    expect(reads).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns nothing, and reads nothing, for a filter naming no version it knows", async () => {
+    const { repos, service } = await setup();
+    const reads = vi.spyOn(repos.pairs, "listByQuote");
+
+    expect(await service.pairs(3, "liquidity", ["v5" as PairVersion])).toEqual([]);
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it("shares one listable read between builds that overlap it, and reads again after", async () => {
+    const { repos, service } = await setup();
+    // Each build's answer when it reads alone, from a service with nothing shared.
+    const solo = makeService(repos, {}, pairsPrice());
+    const expected = [
+      await solo.pairs(3, "liquidity"),
+      await solo.pairs(3, "liquidity", ["v2", "v3"]),
+      await solo.pairs(3, "volume", ["v3"]),
+      await solo.pairs(3, "recent"),
+    ];
+
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    const reads = vi.spyOn(repos.pairs, "listByQuote").mockImplementation(async (quote, limit) => {
+      // Hold the read open so the other builds arrive while it is in flight.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return read(quote, limit);
+    });
+
+    const overlapping = await Promise.all([
+      service.pairs(3, "liquidity"),
+      service.pairs(3, "liquidity", ["v2", "v3"]),
+      service.pairs(3, "volume", ["v3"]),
+      service.pairs(3, "recent"),
+    ]);
+    expect(reads).toHaveBeenCalledTimes(1);
+    // Every build sorted its own copy, so sharing changed no answer.
+    expect(overlapping).toEqual(expected);
+
+    // Nothing is kept once the read settles: a later build reads afresh.
+    await service.pairs(4, "liquidity", ["v2", "v3"]);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails every build sharing a failed read, and the next build reads again", async () => {
+    const { repos, service } = await setup();
+    const read = repos.pairs.listByQuote.bind(repos.pairs);
+    const reads = vi
+      .spyOn(repos.pairs, "listByQuote")
+      .mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new Error("canceling statement due to statement timeout");
+      })
+      .mockImplementation(read);
+
+    const results = await Promise.allSettled([
+      service.pairs(2, "liquidity"),
+      service.pairs(2, "liquidity", ["v2", "v3"]),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    expect(addresses(await service.pairs(2, "liquidity", ["v2", "v3"]))).toEqual([V2_DEEP, V3_MID]);
+    expect(reads).toHaveBeenCalledTimes(2);
   });
 });

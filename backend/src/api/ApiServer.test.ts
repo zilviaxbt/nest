@@ -1132,3 +1132,62 @@ describe("normalizeListedTokenSort", () => {
     }
   });
 });
+
+describe("ApiServer /pairs versions filter", () => {
+  let booted: Awaited<ReturnType<typeof bootServer>> | undefined;
+  let calls: Array<{ limit: number; sort: string; versions: readonly string[] | undefined }>;
+  const PAIR = pairDto(tokenDto(A, null), tokenDto(WETH, null));
+
+  const analytics = {
+    pairs: async (limit: number, sort: string, versions?: readonly string[]) => {
+      calls.push({ limit, sort, versions });
+      return [structuredClone(PAIR)];
+    },
+  } as unknown as AnalyticsService;
+
+  beforeEach(async () => {
+    calls = [];
+    booted = await bootServer(analytics);
+  });
+
+  afterEach(async () => {
+    await booted?.close();
+    booted = undefined;
+  });
+
+  const get = (query = "") => fetch(`${booted!.base}/api/pairs${query}`);
+
+  it("asks for every version when the parameter is absent or blank, as before it existed", async () => {
+    expect((await get()).status).toBe(200);
+    expect((await get("?sort=liquidity&limit=50")).status).toBe(200);
+    expect((await get("?versions=")).status).toBe(200);
+    expect(calls).toEqual([
+      { limit: 100, sort: "volume", versions: undefined },
+      { limit: 50, sort: "liquidity", versions: undefined },
+      { limit: 100, sort: "volume", versions: undefined },
+    ]);
+  });
+
+  it("hands the service the canonical filter, and serves its rows with logos applied", async () => {
+    const res = await get("?sort=liquidity&limit=50&versions=v2,v3");
+    expect(res.status).toBe(200);
+    const [row] = (await res.json()) as PairDTO[];
+    expect(row.base.logoUrl).toBe("https://cdn/a.png");
+
+    await get("?versions=V3,v2,v3");
+    await get("?versions=v2&versions=v3");
+    // All three is no filter, so it shares the unfiltered cache entry.
+    await get("?versions=v4,v3,v2");
+    expect(calls.map((c) => c.versions)).toEqual([["v2", "v3"], ["v2", "v3"], ["v2", "v3"], undefined]);
+    expect(calls[0]).toMatchObject({ limit: 50, sort: "liquidity" });
+  });
+
+  it("refuses an unknown version with a 400 and builds nothing", async () => {
+    for (const query of ["?versions=v5", "?versions=v2,v5", "?versions=v2,all", "?versions[a]=v2"]) {
+      const res = await get(query);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "versions may name only v2, v3 and v4" });
+    }
+    expect(calls).toEqual([]);
+  });
+});
