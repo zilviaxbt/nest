@@ -1336,14 +1336,25 @@ class PgTokenTransferRepository {
     const a = address.toLowerCase();
     // Ordered LIMIT probes + UNION (not ALL — a from=to self-transfer matches
     // both branches) instead of a BitmapOr that materializes all matches. The
-    // floor is in both probes (see PgTransactionRepository.byAddress), and so
-    // is byToken's (block, logIndex) cursor with its spelled-out
-    // partition-pruning bound block_number <= before.
+    // floor is in both probes (see PgTransactionRepository.byAddress).
+    //
+    // The (block, logIndex) cursor selects exactly byToken's rows, strictly
+    // before (before, beforeLog), but is spelled as the plain bound
+    // block_number <= before (the one partitions prune on) minus the boundary
+    // block's rows at or after beforeLog; both columns are NOT NULL, so the
+    // two spellings are equivalent, and beforeLog 0 is `block_number < before`.
+    // Not as a row comparison: idx_tt_block holds block_number alone, so the
+    // comparison is only a filter, and the planner multiplies its selectivity
+    // into the floor..before range. For an address outside the column's MCV
+    // list that underestimate made cursors 0.4M to 0.9M blocks above the floor
+    // plan a parallel sequential scan of the whole table where the bare-block
+    // cursor walks idx_tt_block (read-only EXPLAIN on production, 2026-10-07);
+    // this spelling estimates and plans as the bare-block cursor does.
     const { rows } = await this.exec.query<TransferRow>(
       `SELECT * FROM (
-         (SELECT * FROM token_transfers WHERE from_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4)
+         (SELECT * FROM token_transfers WHERE from_addr=$1 AND block_number <= $2 AND NOT (block_number = $2 AND log_index >= $3) AND block_number >= $5 ORDER BY block_number DESC, log_index DESC LIMIT $4)
          UNION
-         (SELECT * FROM token_transfers WHERE to_addr=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4)
+         (SELECT * FROM token_transfers WHERE to_addr=$1 AND block_number <= $2 AND NOT (block_number = $2 AND log_index >= $3) AND block_number >= $5 ORDER BY block_number DESC, log_index DESC LIMIT $4)
        ) u ORDER BY block_number DESC, log_index DESC LIMIT $4`,
       [a, before, beforeLog, limit, await this.floor()],
     );
