@@ -221,6 +221,11 @@ export interface StoredNftSale {
   /** ERC-20 currency address, or null for the native asset. */
   currency: string | null;
   priceRaw: string;
+  /**
+   * Native valuation (NftSaleNormalizer.valueNative): native and WETH 1:1, a
+   * stablecoin known by address at the native/USD rate in force at its block,
+   * null for any other ERC-20 or when that rate is unknown.
+   */
   priceNative: number | null;
 }
 

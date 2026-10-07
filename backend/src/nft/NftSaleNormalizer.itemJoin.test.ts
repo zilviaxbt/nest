@@ -86,9 +86,9 @@ async function normalizeOneChunk(env: ReturnType<typeof makeEnv>): Promise<void>
   await env.explorer.meta.setNumber(META_NFT_SALES_BLOCK, 99);
   const norm = new NftSaleNormalizer(
     env.explorer,
-    { tokenPriceNative: async () => null },
+    { ratesAt: async (ts) => new Map(ts.map((t): [number, number | null] => [t, null])) },
     env.repos.tokens,
-    { enabled: true, chunkBlocks: 1_000, pauseMs: 0, idleMs: 0, wrappedNative: "" },
+    { enabled: true, chunkBlocks: 1_000, pauseMs: 0, idleMs: 0, wrappedNative: "", stablecoins: [] },
     env.logger,
   );
   expect(await norm.runOnce()).toBe(true);

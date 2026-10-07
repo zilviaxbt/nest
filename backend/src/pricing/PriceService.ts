@@ -23,6 +23,16 @@ function isConcentrated(version: PairVersion): boolean {
 export const KNOWN_STABLECOIN_ADDRESSES: readonly string[] = ["0x5fc5360d0400a0fd4f2af552add042d716f1d168"];
 
 /**
+ * Stablecoins known by ADDRESS, lowercased: KNOWN_STABLECOIN_ADDRESSES plus the
+ * operator's STABLECOIN_ADDRESSES (DexConfig.stablecoins). The stable side the
+ * native/USD reference may use, and the only ERC-20s an NFT sale is valued in
+ * (NftSaleNormalizer). A symbol never qualifies a token here.
+ */
+export function stablecoinsByAddress(configured: readonly string[]): Set<string> {
+  return new Set([...KNOWN_STABLECOIN_ADDRESSES, ...configured.map((s) => s.toLowerCase())]);
+}
+
+/**
  * The v4 pools, by PoolId, that may be the native/USD reference. A v4 pool
  * cannot qualify by its origin: the allowlisted PoolManager's initialize() is
  * open to anyone, and a v4 pool's stored reserves are virtual, derived from
@@ -214,7 +224,7 @@ export class PriceService {
   ) {
     this.wnative = dex.wrappedNative.toLowerCase();
     this.stablecoins = new Set(dex.stablecoins.map((s) => s.toLowerCase()));
-    this.referenceStables = new Set([...KNOWN_STABLECOIN_ADDRESSES, ...this.stablecoins]);
+    this.referenceStables = stablecoinsByAddress(dex.stablecoins);
     this.trustedFactories = new Set(dex.trustedFactories.map((f) => f.toLowerCase()));
     this.minLiquidityNative = dex.minLiquidityNative;
   }
