@@ -3,9 +3,10 @@ import { explorerClient } from "@/lib/explorer/client";
 import { explorerGraphToNest } from "@/lib/explorer/graph-adapter";
 import type { ExplorerGraphResponse } from "@/lib/explorer/types";
 import { DEFAULT_FILTERS } from "./constants";
-import { applyFilters } from "./filters";
+import { applyFilters, usdFilterSupport } from "./filters";
 import { formatShare } from "./format";
 import { mergeGraphs } from "./layout";
+import { DEMO_WALLET, mockWalletGraph } from "./mock-data";
 import { indexerExpandGraph, indexerHolders, indexerWalletMap } from "./nest-explorer-data";
 import { holdingValueUsd, mergeWalletHoldings } from "./values";
 import type { NestGraph } from "./types";
@@ -78,11 +79,17 @@ describe("Maps data review regressions", () => {
     expect(applyFilters(result, { ...DEFAULT_FILTERS, minTransferValue: 11 }, new Set()).edges).toHaveLength(0);
   });
 
-  it("numeric bounds exclude unknown values and always retain the center", () => {
+  it("skips USD bounds on a graph with no USD values and always retains the center", () => {
+    // Indexer-shaped: the backend sets no node balanceUsd and no edge valueUsd.
     const result = explorerGraphToNest(graph(root, [holder]));
-    expect(applyFilters(result, { ...DEFAULT_FILTERS, minBalance: 0 }, new Set()).nodes.map(n => n.address)).toEqual([root]);
-    expect(applyFilters(result, { ...DEFAULT_FILTERS, maxBalance: 100 }, new Set()).nodes.map(n => n.address)).toEqual([root]);
-    expect(applyFilters(result, { ...DEFAULT_FILTERS, minTransferValue: 0 }, new Set()).edges).toHaveLength(0);
+    expect(usdFilterSupport(result)).toEqual({ balance: false, transfer: false });
+    const bounded = applyFilters(result, { ...DEFAULT_FILTERS, minBalance: 0, maxBalance: 100, minTransferValue: 0 }, new Set());
+    expect(bounded.nodes).toEqual(result.nodes);
+    expect(bounded.edges).toEqual(result.edges);
+    // The center is always kept, so a priced center alone does not enable the balance bounds.
+    const pricedCenter = graph(root, [holder]);
+    pricedCenter.nodes[0]!.metrics = { balanceUsd: "5" };
+    expect(usdFilterSupport(explorerGraphToNest(pricedCenter)).balance).toBe(false);
     const empty = graph(root, [holder]);
     empty.nodes[1]!.metrics = { balanceUsd: "" };
     empty.edges[0]!.valueUsd = "";
@@ -90,6 +97,27 @@ describe("Maps data review regressions", () => {
     expect(explorerGraphToNest(empty).edges[0]?.valueUsd).toBeNull();
     const tokenRoot = { ...result, nodes: result.nodes.map(n => n.isCenter ? { ...n, category: "token_contract" as const } : n) };
     expect(applyFilters(tokenRoot, { ...DEFAULT_FILTERS, excludeContracts: true }, new Set()).nodes[0]?.address).toBe(root);
+  });
+
+  it("excludes unknown values once a graph carries USD data for the field", () => {
+    const response = graph(root, [holder, next]);
+    response.nodes[1]!.metrics = { balanceUsd: "25" };
+    response.edges[0]!.valueUsd = "10";
+    const result = explorerGraphToNest(response);
+    expect(usdFilterSupport(result)).toEqual({ balance: true, transfer: true });
+    expect(applyFilters(result, { ...DEFAULT_FILTERS, minBalance: 0 }, new Set()).nodes.map(n => n.address)).toEqual([root, holder]);
+    expect(applyFilters(result, { ...DEFAULT_FILTERS, maxBalance: 100 }, new Set()).nodes.map(n => n.address)).toEqual([root, holder]);
+    expect(applyFilters(result, { ...DEFAULT_FILTERS, minTransferValue: 0 }, new Set()).edges.map(e => e.target)).toEqual([holder]);
+  });
+
+  it("gates each USD field separately, so demo edges survive a Min transfer bound", () => {
+    // Demo nodes carry balanceUsd, but no demo edge carries valueUsd.
+    const demo = mockWalletGraph(DEMO_WALLET);
+    expect(usdFilterSupport(demo)).toEqual({ balance: true, transfer: false });
+    expect(applyFilters(demo, { ...DEFAULT_FILTERS, minTransferValue: 0 }, new Set()).edges).toHaveLength(demo.edges.length);
+    const priced = applyFilters(demo, { ...DEFAULT_FILTERS, minBalance: 0 }, new Set()).nodes;
+    expect(priced.every(n => n.isCenter || n.balanceUsd != null)).toBe(true);
+    expect(priced.length).toBeLessThan(demo.nodes.length);
   });
 
   it("expands one hop with exactly one backend graph call and keeps the sample flag", async () => {
