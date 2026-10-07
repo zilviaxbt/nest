@@ -218,6 +218,15 @@ export const FALLBACK_ERRORS_PER_MIN = 5;
 export const FALLBACK_ERROR_SHARE = 0.5;
 /** Replay held inside one gate continuously for this long is starved. */
 export const REPLAY_STARVED_MS = 60 * 60_000;
+/**
+ * The retention floors' chain-time hold stays "explained" this long after the
+ * last rpc or explorer critical, not only while one stands. The partition
+ * manager's record carries the pruner's hold for up to one 5-minute tick, plus
+ * this service's 60 s cache, after the hold itself has cleared, so a node that
+ * recovers fast would otherwise page the hold's tail as a cause of its own
+ * (review dorm-1). Ten minutes covers that lag with room to spare.
+ */
+export const FLOORS_HELD_EXPLAINED_MS = 10 * 60_000;
 
 /** What the chain-state block reads beyond the repositories (Application wires these). */
 export interface ChainProbes {
@@ -318,6 +327,8 @@ export class MetricsService {
   /** The node's executed head H, as a counter: frozen = unchanged (09-15 and 09-25 shapes alike). */
   private readonly nodeHeadStall = new OutcomeStallTracker();
   private lastHeadUnchangedMs: number | null = null;
+  /** The last health build that carried an rpc or explorer critical (unix ms): FLOORS_HELD_EXPLAINED_MS. */
+  private lastExplainingCriticalAt: number | null = null;
   private nodeReading: NodeReading = {
     sync: null,
     blockNumber: null,
@@ -1789,18 +1800,25 @@ export class MetricsService {
     // Explorer Plan A storage (design §7, amendment A4), from the partition
     // manager's record. The chain-time hold on retention floors pages only
     // when nothing above already explains it: a stale head or a lagging
-    // explorer holds the floors by design, and one cause pages once.
+    // explorer holds the floors by design, and one cause pages once. The
+    // record trails the hold by up to a manager tick, so a critical that
+    // cleared within FLOORS_HELD_EXPLAINED_MS still explains it.
+    const explainedNow = alerts.some((a) => a.level === "critical" && (a.component === "rpc" || a.component === "explorer"));
+    if (explainedNow) this.lastExplainingCriticalAt = nowMs;
+    const explainedAt = this.lastExplainingCriticalAt;
+    const explainedRecently = !explainedNow && explainedAt !== null && nowMs - explainedAt <= FLOORS_HELD_EXPLAINED_MS;
     const storage = explorer.storage ?? null;
     if (storage) {
-      const explained = alerts.some((a) => a.level === "critical" && (a.component === "rpc" || a.component === "explorer"));
       for (const issue of storage.issues) {
         const key = (issue as { key?: string }).key;
         if (key === "stale" && exPipe?.state === "off") continue;
         let level = issue.level;
         let message = issue.message;
-        if (key === FLOORS_HELD_ISSUE && level === "critical" && explained) {
+        if (key === FLOORS_HELD_ISSUE && level === "critical" && (explainedNow || explainedRecently)) {
           level = "warn";
-          message += " (explained by the critical alert above)";
+          message += explainedNow
+            ? " (explained by the critical alert above)"
+            : ` (explained by a critical alert that cleared ${fmtDuration((nowMs - (explainedAt ?? nowMs)) / 1000)} ago)`;
         }
         alerts.push({ level, component: "explorer", message: this.scrub(message) ?? message });
         score -= level === "critical" ? 20 : 5;

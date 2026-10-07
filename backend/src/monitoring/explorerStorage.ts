@@ -5,15 +5,17 @@
  * dashboard summary and the signals the manager's state raises. Pure.
  *
  * Severities (design §7; only criticals page, owner ruling):
- *   critical  runway under 12 h; a window failed on a missing partition in the
- *             last 10 minutes; a leaf failing its invariants; a cutover CHECK on
- *             a still-plain table under 300 k blocks from the head; retention
+ *   critical  runway under 12 h (projected to now when no pass finished for
+ *             15 min); a window failed on a missing partition in the last 10
+ *             minutes; a leaf failing its invariants; a cutover CHECK on a
+ *             still-plain table under 300 k blocks from the head; retention
  *             floors refused by the block-distance check or held by the
- *             chain-time check; a fresh roster record without
- *             explorer-storage/2 while any table is partitioned (amendment A4)
+ *             chain-time check, while retention and the prune switch are on;
+ *             a fresh roster record without explorer-storage/2 while any
+ *             table is partitioned (amendment A4)
  *   warn      runway under 1.5 leaves; a detach pending over 1 h; a leaf
  *             eligible over 24 h but held; floors older than 30 min while
- *             retention and the prune switch are on; a record older than 15
+ *             retention and the prune switch are on; no pass finished for 15
  *             min; a cutover CHECK under 600 k blocks; legacy relfrozenxid age
  *             over 150 M
  * The copy of every message and of the line is proposed, pending the
@@ -37,6 +39,8 @@ export const STALE_CHECK_CRITICAL_DISTANCE = 300_000;
 export const STALE_CHECK_WARN_DISTANCE = 600_000;
 /** Issue key of the chain-time hold, which healthSummary may downgrade when another alert already explains it. */
 export const FLOORS_HELD_ISSUE = "floors-held";
+/** The manager's own runway assumption (CHAIN_BLOCKS_PER_HOUR, 36,000): the head a stale record's runway is projected with. */
+const CHAIN_BLOCKS_PER_SECOND = 10;
 
 export interface ExplorerStorageInput {
   readonly record: ExplorerPartitionsRecord | null;
@@ -89,7 +93,10 @@ export function buildExplorerStorage(input: ExplorerStorageInput): (ExplorerStor
     };
   }
 
-  const ageMs = Math.max(0, nowMs - record.updatedAt);
+  // Fresh means the manager finishes passes, not only that the record was
+  // written: a pass that fails writes nothing, and a DETACH's intent is
+  // written mid-pass (review ops-3).
+  const ageMs = Math.max(0, nowMs - (record.lastPassAt ?? record.updatedAt));
   const fresh = ageMs <= EXPLORER_PARTITIONS_STALE_MS;
   const tables: ExplorerStorageTableMetrics[] = Object.entries(record.tables).map(([table, t]) => ({
     table,
@@ -120,22 +127,29 @@ export function buildExplorerStorage(input: ExplorerStorageInput): (ExplorerStor
     issues.push({
       key: "stale",
       level: "warn",
-      message: `Explorer partition manager not reporting — its status record is ${duration(ageMs)} old`,
+      message: `Explorer partition manager not reporting — its last finished pass was ${duration(ageMs)} ago`,
     });
   }
   for (const [table, t] of Object.entries(record.tables)) {
     if (t.mode === "partitioned" && t.runwayHours !== null && t.runwayBlocks !== null) {
-      if (t.runwayHours < RUNWAY_CRITICAL_HOURS) {
+      // A stale record's runway is projected to now: the head moved on while
+      // no pass measured it, and a manager whose passes stopped must still page
+      // before its leaves run out (review ops-3, design §5.7).
+      const hours = fresh ? t.runwayHours : t.runwayHours - ageMs / 3_600_000;
+      const blocks = fresh ? t.runwayBlocks : t.runwayBlocks - Math.floor(ageMs / 1000) * CHAIN_BLOCKS_PER_SECOND;
+      const shownHours = Math.max(0, Math.round(hours * 10) / 10);
+      const projected = fresh ? "" : ` (projected: no pass for ${duration(ageMs)})`;
+      if (hours < RUNWAY_CRITICAL_HOURS) {
         issues.push({
           key: `runway:${table}`,
           level: "critical",
-          message: `Explorer partitions: ${table} has ${t.runwayHours} h of leaves above the head (under ${RUNWAY_CRITICAL_HOURS} h)`,
+          message: `Explorer partitions: ${table} has ${shownHours} h of leaves above the head (under ${RUNWAY_CRITICAL_HOURS} h)${projected}`,
         });
-      } else if (t.runwayBlocks < RUNWAY_WARN_LEAVES * record.width) {
+      } else if (blocks < RUNWAY_WARN_LEAVES * record.width) {
         issues.push({
           key: `runway:${table}`,
           level: "warn",
-          message: `Explorer partitions: ${table} has ${fmt(t.runwayBlocks)} blocks of leaves above the head (under ${RUNWAY_WARN_LEAVES} leaves)`,
+          message: `Explorer partitions: ${table} has ${fmt(Math.max(0, blocks))} blocks of leaves above the head (under ${RUNWAY_WARN_LEAVES} leaves)${projected}`,
         });
       }
     }
@@ -192,26 +206,25 @@ export function buildExplorerStorage(input: ExplorerStorageInput): (ExplorerStor
       });
     }
   }
-  if (record.floorsRefused.length > 0) {
+  // Floors only rise while retention and the operator's prune switch are on;
+  // with either off, a refusal or a hold the pruner found earlier says
+  // nothing about now (reviews dorm-1, ops-2).
+  const floorsMove = record.retentionDays > 0 && record.pruneEnabled === true;
+  if (floorsMove && record.floorsRefused.length > 0) {
     issues.push({
       key: "floors-refused",
       level: "critical",
       message: `Explorer retention floors refused for ${record.floorsRefused.join(", ")} by the block-distance check`,
     });
   }
-  if (record.floorsHeld) {
+  if (floorsMove && record.floorsHeld) {
     issues.push({
       key: FLOORS_HELD_ISSUE,
       level: "critical",
       message: "Explorer retention floors held: the wall clock runs over an hour ahead of chain time",
     });
   }
-  if (
-    record.retentionDays > 0 &&
-    record.pruneEnabled === true &&
-    record.floorsAt !== null &&
-    nowMs - record.floorsAt * 1000 > FLOORS_STALE_WARN_MS
-  ) {
+  if (floorsMove && record.floorsAt !== null && nowMs - record.floorsAt * 1000 > FLOORS_STALE_WARN_MS) {
     issues.push({
       key: "floors-stale",
       level: "warn",
@@ -260,7 +273,7 @@ function storageLine(
 ): string {
   const parts = ["Explorer storage"];
   if (!fresh) {
-    parts.push(`partition manager not reporting (record ${duration(ageMs)} old)`);
+    parts.push(`partition manager not reporting (last pass ${duration(ageMs)} ago)`);
     return parts.join(" · ");
   }
   const checked = Object.entries(record.tables).filter(([, t]) => t.staleCheck !== null);

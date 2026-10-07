@@ -268,6 +268,11 @@ CREATE TABLE IF NOT EXISTS nft_1155_tokens (
 );
 
 -- RANGE-partitioned on block_number like the three above (see the Explorer Plan A note there).
+-- Until Plan A this file declared idx_nt_from_block and idx_nt_to_block here. Once
+-- they are dropped (docs/runbooks/dead-indexes-2026-09-30.md §3), a revert of this
+-- file must not bring those two lines back: the first boot after it would build both
+-- with a plain CREATE INDEX inside this file's transaction. Rebuild them
+-- CONCURRENTLY first, or revert without those lines (that runbook, §5).
 CREATE TABLE IF NOT EXISTS native_transfers (
   tx_hash       TEXT NOT NULL,
   block_number  BIGINT NOT NULL,

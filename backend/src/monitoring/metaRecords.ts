@@ -176,7 +176,7 @@ export function parseExplorerHealerRecord(raw: string | undefined | null): Explo
 export const EXPLORER_PARTITIONS_KEY = "monitor:partitions:explorer";
 /** Unchanged state is still rewritten this often, so a running manager never reads stale. */
 export const EXPLORER_PARTITIONS_KEEPALIVE_MS = 5 * 60_000;
-/** A record older than this no longer describes the manager (design §7: warning). */
+/** A record whose last finished pass is older than this no longer describes the manager (design §7: warning). */
 export const EXPLORER_PARTITIONS_STALE_MS = 15 * 60_000;
 /** CoreIndexer stamps this whenever a window failed on a missing partition (design §7). */
 export const EXPLORER_PARTITION_MISS_KEY = "explorer:partition_miss_at";
@@ -233,8 +233,13 @@ export interface PartitionTableStatus {
   violations: string[];
   /** Why the next retirement does not run now: window / dump / lag / dex / switch / retention / consumer:<key> / … */
   blockedBy: string[];
-  /** The next leaf to retire, once its floor, grace and chain time allow it. */
-  next: { leaf: string; hi: number; eligibleSince: number | null } | null;
+  /**
+   * The next leaf to retire, once its floor, grace and chain time allow it.
+   * floorSince: when the manager first saw the table's retention floor at or
+   * above hi for this leaf (unix ms), the clock of its 10-minute grace; null
+   * while the floor is below hi.
+   */
+  next: { leaf: string; hi: number; eligibleSince: number | null; floorSince: number | null } | null;
   detached: DetachedLeafEntry[];
   /** `<t>_legacy_range` on the plain table (amendment A1), or null. */
   staleCheck: {
@@ -258,15 +263,21 @@ export interface ExplorerPartitionsRecord {
   pruneEnabled: boolean | null;
   /** unix seconds of the retention floors' last raise (explorer:retention_floors `at`), or null. */
   floorsAt: number | null;
-  /** The pruner's chain-time hold and block-distance refusals (same process). */
+  /**
+   * The pruner's chain-time hold and block-distance refusals (same process).
+   * The hold is reported only while the pruner's last pass ran: a pass its
+   * switch or lag gate skipped reads no chain time (ExplorerPruner.floorStatus).
+   */
   floorsHeld: boolean;
   floorsRefused: string[];
   /** Fresh roster records without explorer-storage/2 while a table is partitioned (amendment A4). */
   rosterViolations: string[];
   tables: Record<string, PartitionTableStatus>;
+  /** When the last pass that finished ran (unix ms): what freshness is judged on (a failed pass writes nothing). */
   lastPassAt: number | null;
   lastError: string | null;
   recentEvents: PartitionEvent[];
+  /** Write time (unix ms); a DETACH's intent is written mid-pass, so it can be newer than lastPassAt. */
   updatedAt: number;
 }
 
@@ -329,7 +340,7 @@ function parseTableStatus(v: unknown): PartitionTableStatus | null {
     blockedBy: stringList(o.blockedBy),
     next:
       next && typeof next.leaf === "string" && nextHi !== null
-        ? { leaf: next.leaf, hi: nextHi, eligibleSince: finiteOrNull(next.eligibleSince) }
+        ? { leaf: next.leaf, hi: nextHi, eligibleSince: finiteOrNull(next.eligibleSince), floorSince: finiteOrNull(next.floorSince) }
         : null,
     detached: parseDetached(o.detached),
     staleCheck: check

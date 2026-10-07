@@ -142,7 +142,7 @@ describe("parseExplorerPartitionsRecord / parsePartitionMiss (Explorer Plan A PR
     bytes: 99,
     violations: ["x"],
     blockedBy: ["window"],
-    next: { leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null },
+    next: { leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null, floorSince: T - 60_000 },
     detached: [{ leaf: "logs_legacy", lo: null, hi: 84_000_000, at: T, state: "detaching" }, { leaf: 5 }],
     staleCheck: { c: 1, validated: true, distance: 2, level: "bogus" },
     copyback: ["logs_p0090", 7],
@@ -164,8 +164,12 @@ describe("parseExplorerPartitionsRecord / parsePartitionMiss (Explorer Plan A PR
       detached: [{ leaf: "logs_legacy", lo: null, hi: 84_000_000, at: T, state: "detaching" }],
       staleCheck: { c: 1, validated: true, distance: 2, level: "none" },
       copyback: ["logs_p0090"],
+      next: { leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null, floorSince: T - 60_000 },
     });
     expect(r?.recentEvents).toHaveLength(1);
+    // A `next` written before the grace kept its own clock reads floorSince as null.
+    const older = parseExplorerPartitionsRecord(raw({ tables: { logs: { ...table, next: { leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null } } } }));
+    expect(older?.tables.logs.next).toEqual({ leaf: "logs_legacy", hi: 84_000_000, eligibleSince: null, floorSince: null });
   });
 
   it("refuses a record without its core fields", () => {

@@ -27,17 +27,20 @@ import {
 import { META_ALERTS_NATIVE_BLOCK, META_ALERTS_TRANSFERS_BLOCK } from "../alerts/AlertsEvaluator";
 import { META_REL_BLOCK } from "../indexers/core/RelationshipAggregator";
 import { META_NFT_SALES_BLOCK } from "../nft/NftSaleNormalizer";
+import { buildExplorerStorage } from "../monitoring/explorerStorage";
 import { EXPLORER_PARTITIONS_KEY, parseExplorerPartitionsRecord } from "../monitoring/metaRecords";
 import { EXPLORER_STORAGE_CAPABILITY } from "../monitoring/RoleRosterReporter";
 import { NoopLogger } from "../test/kit";
 import {
   CONSUMER_WATERMARKS,
   ExplorerPartitionManager,
+  GUARD_ATTEMPT_MIN_INTERVAL_MS,
   insideRetireBand,
   leafViolations,
   staleCheckLevel,
   type ExplorerPartitionManagerConfig,
 } from "./ExplorerPartitionManager";
+import { ExplorerPruner } from "./ExplorerPruner";
 
 /**
  * The partition manager (Explorer Plan A PR-3, design §5, §8.1) against an
@@ -109,6 +112,10 @@ class FakeCatalog {
   wraparound = false;
   dump = false;
   db = "nest";
+  /** What a stale-CHECK drop meets: "timeout" stands for a lock holder it cannot pass (pg_dump, a long transaction). */
+  guardOutcome: "dropped" | "timeout" = "dropped";
+  /** Set: the maintenance session cannot be had at all (a pool acquire timeout). */
+  maintenanceError: string | null = null;
   crash: string | null = null;
   /** Set by a crash step that stands for the process dying: every later meta write fails. */
   dead = false;
@@ -250,6 +257,7 @@ class FakeCatalog {
       },
       dropLegacyRange: async (t, oid) => {
         this.calls.push(`dropLegacyRange:${t}`);
+        if (this.guardOutcome === "timeout") return "timeout";
         const tab = this.tables[t];
         if (tab.oid !== oid || tab.relkind !== "r" || !tab.legacyRange) return "changed";
         tab.legacyRange = null;
@@ -265,6 +273,7 @@ class FakeCatalog {
     return {
       withMaintenance: async (fn) => {
         this.calls.push("lock");
+        if (this.maintenanceError) throw new Error(this.maintenanceError);
         return { ran: true, value: await fn(session) };
       },
     };
@@ -280,6 +289,8 @@ interface WorldOpts {
   clock?: number;
   config?: Partial<ExplorerPartitionManagerConfig>;
   tsAtOrBelow?: (n: number) => number | null;
+  /** blocks.maxNumberBefore, for the real ExplorerPruner beside the manager. */
+  maxNumberBefore?: (cutoff: number) => number | null;
   dexBehind?: boolean;
   floors?: Partial<Record<ExplorerHistoryTable, number>>;
   floorsAt?: number;
@@ -325,11 +336,18 @@ function world(cat: FakeCatalog, o: WorldOpts = {}) {
         record: parseRetentionFloors(meta.get("explorer:retention_floors")),
         storage: parseStorageFloors(meta.get("explorer:storage_floors")),
       }),
+      writeRecord: async (r: RetentionFloorsRecord) => void meta.set("explorer:retention_floors", serializeRetentionFloors(r)),
     },
     blocks: {
       maxNumber: blocksMax,
       tsAtOrBelow: vi.fn(async (n: number) => (o.tsAtOrBelow ? o.tsAtOrBelow(n) : SEC(clock.ms) - 30 * 86_400)),
+      maxNumberBefore: async (cutoff: number) => o.maxNumberBefore?.(cutoff) ?? null,
     },
+    // Partitioned tables: every prune chunk deletes nothing, so every drain completes.
+    logs: { pruneOlderThanChunk: async () => 0 },
+    tokenTransfers: { pruneOlderThanChunk: async () => 0 },
+    nativeTransfers: { pruneOlderThanChunk: async () => 0 },
+    transactions: { pruneOlderThanChunk: async () => 0 },
   } as unknown as IExplorerRepositories;
   const getBlockNumber = vi.fn(async () => {
     if (chain.head === "throw") throw new Error("rpc down");
@@ -572,6 +590,58 @@ describe("in-process triggers (design §3.2, amendment A8)", () => {
     expect(cat.calls.filter((c) => c === "lock").length).toBeLessThanOrEqual(2);
   });
 
+  it("a drop the lock cannot get is attempted once per GUARD_ATTEMPT_MIN_INTERVAL_MS outside the tick; every tick still tries (reviews mgr-3, ops-5)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const t0 = utc(3); // inside the dump window: pg_dump holds ACCESS SHARE on logs, so no drop can be granted
+      vi.setSystemTime(t0);
+      const cat = new FakeCatalog();
+      cat.tables.logs.legacyRange = { c: 82_200_000, validated: true }; // the head has passed C
+      cat.guardOutcome = "timeout";
+      const w = world(cat, { head: 82_300_000, clock: t0 });
+      const settle = async () => {
+        const m = w.mgr as unknown as { inflight: Promise<void> | null };
+        while (m.inflight) await m.inflight;
+      };
+      const violation = new LegacyRangeViolation("logs", "logs_legacy_range", null);
+      // Live windows retry every 3 s and each one hits the CHECK.
+      for (let i = 0; i < 10; i++) {
+        vi.setSystemTime(t0 + i * 3_000);
+        w.mgr.onPartitionError(violation);
+        await settle();
+      }
+      expect(cat.ddl()).toEqual(["dropLegacyRange:logs"]);
+      // A pass a missing partition starts is paced the same way, though the distance alone says drop.
+      vi.setSystemTime(t0 + 40_000);
+      w.mgr.onPartitionError(new MissingPartitionError("transactions", 82_300_001, null));
+      await settle();
+      expect(cat.ddl()).toEqual(["dropLegacyRange:logs"]);
+      // After the interval the next failure tries again; the regular tick always does.
+      vi.setSystemTime(t0 + GUARD_ATTEMPT_MIN_INTERVAL_MS + 1);
+      w.mgr.onPartitionError(violation);
+      await settle();
+      expect(cat.ddl()).toEqual(["dropLegacyRange:logs", "dropLegacyRange:logs"]);
+      await w.mgr.tick();
+      expect(cat.ddl()).toHaveLength(3);
+      expect(w.rec()?.recentEvents.filter((e) => e.action === "drop-check-timeout")).toHaveLength(3);
+      // The holder gone, the next attempt drops the CHECK.
+      cat.guardOutcome = "dropped";
+      vi.setSystemTime(t0 + 2 * GUARD_ATTEMPT_MIN_INTERVAL_MS + 2);
+      w.mgr.onPartitionError(violation);
+      await settle();
+      expect(cat.tables.logs.legacyRange).toBeNull();
+      // A drop that went through paces nothing: a CHECK added again a second later goes at once.
+      cat.tables.logs.legacyRange = { c: 82_200_000, validated: false };
+      vi.setSystemTime(t0 + 2 * GUARD_ATTEMPT_MIN_INTERVAL_MS + 1_002);
+      w.mgr.onPartitionError(violation);
+      await settle();
+      expect(cat.tables.logs.legacyRange).toBeNull();
+      expect(cat.ddl()).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("LegacyRangeViolation drops that table's stale CHECK at once, whatever the distance, and only that table's", async () => {
     const cat = new FakeCatalog();
     cat.tables.logs.legacyRange = { c: 83_500_000, validated: false }; // 1.2M ahead: no action by distance
@@ -752,6 +822,75 @@ describe("retirement (design §5.4)", () => {
     expect(w.rec()?.tables.logs.blockedBy).toEqual([reason]);
   });
 
+  it("the grace counts from when this manager first saw the floor at or above the leaf's top, per candidate, and survives a restart (reviews mgr-1, ops-1)", async () => {
+    // Floors republished at every tick, as the pruner does every 30 s: `at` is always fresh.
+    const all = (logs: number) => ({ logs, token_transfers: 88e6, native_transfers: 88e6, transactions: 88e6 });
+    const { cat, w } = retiring({ floorsAt: SEC(utc(13)) });
+    await w.mgr.tick();
+    expect(w.rec()?.tables.logs).toMatchObject({ blockedBy: ["grace"], next: { leaf: "logs_legacy", floorSince: utc(13) } });
+    // A floor seen below the top starts the clock again.
+    w.clock.ms = utc(13, 5);
+    w.setFloors(all(83_000_000), SEC(w.clock.ms));
+    await w.mgr.tick();
+    expect(w.rec()?.tables.logs).toMatchObject({ blockedBy: ["floor"], next: { leaf: "logs_legacy", floorSince: null } });
+    // A new process at 13:10 reads each table's clock back from the record.
+    w.clock.ms = utc(13, 10);
+    w.setFloors(all(88e6), SEC(w.clock.ms));
+    const again = w.make();
+    await again.tick();
+    expect(w.rec()?.tables.logs).toMatchObject({ blockedBy: ["grace"], next: { floorSince: utc(13, 10) } });
+    expect(cat.ddl()).toEqual(["token_transfers", "native_transfers", "transactions"].map((t) => `detachConcurrently:${t}_legacy`));
+    w.clock.ms = utc(13, 20);
+    w.setFloors(all(88e6), SEC(w.clock.ms));
+    await again.tick();
+    expect(cat.ddl()).toContain("detachConcurrently:logs_legacy");
+  });
+
+  it("the grace runs out while the real pruner raises a floor on every 30 s pass (reviews mgr-1, ops-1)", async () => {
+    // The real ExplorerPruner on its production cadence beside the manager's 5-minute tick. On
+    // partitioned tables every chunk deletes nothing, so every pass completes and restamps `at`.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = utc(13);
+      const N0 = 90_500_000; // the head at 13:00Z, ten blocks a second
+      const head = (ms: number) => N0 + Math.floor((ms - start) / 100);
+      const tsOf = (n: number) => SEC(start) + Math.floor((n - N0) / 10);
+      const { cat, w } = retiring({
+        floors: undefined, // the pruner publishes them
+        tsAtOrBelow: (n) => tsOf(n),
+        maxNumberBefore: (cutoff) => N0 + (cutoff - SEC(start)) * 10 - 1,
+      });
+      const pruner = new ExplorerPruner(w.repos, { getBlockNumber: w.getBlockNumber } as never, 7, 2, 50_000, 30_000, new NoopLogger());
+      const seam = pruner as unknown as { running: boolean; prune(): Promise<void> };
+      seam.running = true;
+      const ages: number[] = [];
+      const ticks: Array<{ at: number; logs: string[] }> = [];
+      for (let ms = start; ms <= start + 30 * 60_000; ms += 15_000) {
+        vi.setSystemTime(ms);
+        w.clock.ms = ms;
+        w.chain.head = head(ms);
+        w.meta.set("explorerLastBlock", String(head(ms)));
+        if ((ms - start) % 30_000 === 0) await seam.prune();
+        if ((ms - start) % 300_000 === 15_000) {
+          await w.mgr.tick();
+          ages.push(SEC(ms) - parseRetentionFloors(w.meta.get("explorer:retention_floors"))!.at);
+          ticks.push({ at: ms, logs: cat.ddl().filter((c) => c.includes(":logs_legacy")) });
+        }
+      }
+      // The pruner was live throughout: `at` was at most one pass old at every tick.
+      expect(Math.max(...ages)).toBeLessThanOrEqual(15);
+      // Legacy is seen eligible at 13:00:15, held by the grace for 10 minutes, detached, then dropped.
+      expect(ticks.map((t) => t.logs.length)).toEqual([0, 0, 1, 2, 2, 2]);
+      expect(ticks[2].logs).toEqual(["detachConcurrently:logs_legacy"]);
+      expect(ticks[3].logs).toEqual(["detachConcurrently:logs_legacy", "dropDetachedLeaf:logs_legacy:84000000"]);
+      // transactions keep 14 days: their floor (~78.4M) is still below legacy's top.
+      expect(cat.ddl()).not.toContain("detachConcurrently:transactions_legacy");
+      expect(w.rec()?.tables.transactions.blockedBy).toEqual(["floor"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["outside 12:00-20:00Z", { clock: utc(21) }, "window"],
     ["inside the heal band even when configured in", { clock: utc(7), config: { retireWindowUtc: { startHour: 0, endHour: 24 } } }, "window"],
@@ -904,6 +1043,73 @@ describe("retirement (design §5.4)", () => {
     expect(cat.detached.map((d) => d.name)).toContain("logs_legacy");
     // Retirement itself carried on with the manager's own leaves.
     expect(cat.ddl()).toContain("dropDetachedLeaf:logs_p0084:85000000");
+  });
+
+  describe("the ledger lives in the stored record, read under the lock on every pass (reviews mgr-2, ops-4)", () => {
+    it("a pass that cannot read the record runs no DDL and writes nothing; the next one drops what the ledger lists", async () => {
+      const { cat, w } = retiring();
+      await w.mgr.tick(); // every legacy detached and recorded
+      const stored = w.meta.get(EXPLORER_PARTITIONS_KEY);
+      // A restart whose first read of the record fails once (a pool acquire timeout, a reset connection).
+      const again = w.make();
+      const get = w.repos.meta.get.bind(w.repos.meta);
+      let failures = 1;
+      (w.repos.meta as { get: (k: string) => Promise<string | undefined> }).get = async (k) => {
+        if (k === EXPLORER_PARTITIONS_KEY && failures-- > 0) throw new Error("timeout exceeded when trying to connect");
+        return get(k);
+      };
+      const ddl = cat.ddl().length;
+      w.clock.ms += 300_000;
+      await again.tick();
+      expect(cat.ddl()).toHaveLength(ddl);
+      expect(w.meta.get(EXPLORER_PARTITIONS_KEY)).toBe(stored);
+      w.clock.ms += 300_000;
+      await again.tick();
+      expect(cat.ddl().slice(ddl)).toEqual(T.map((t) => `dropDetachedLeaf:${t}_legacy:84000000`));
+      expect(w.rec()?.tables.logs.detached).toEqual([]);
+    });
+
+    it("a second explorer process cannot write its stale copy over the first one's ledger", async () => {
+      const { cat, w } = retiring();
+      const a = w.mgr;
+      const b = w.make();
+      await b.ensureAheadAtBoot(); // B's copy of the record lists nothing detached
+      await a.tick(); // A detaches every legacy and records it
+      expect(w.rec()?.tables.logs.detached.map((d) => d.leaf)).toEqual(["logs_legacy"]);
+      w.clock.ms += 300_000;
+      await b.tick(); // B works from the record it read under the lock, not from its own copy
+      expect(cat.ddl().filter((c) => c.startsWith("dropDetached"))).toEqual(T.map((t) => `dropDetachedLeaf:${t}_legacy:84000000`));
+      expect(w.rec()?.tables.logs.detached).toEqual([]);
+    });
+
+    it("a record that does not parse is left as it is: no DDL and no write until it is repaired or deleted", async () => {
+      const { cat, w } = retiring();
+      w.meta.set(EXPLORER_PARTITIONS_KEY, '{"tables":"not a record"}');
+      await w.mgr.tick();
+      expect(cat.ddl()).toEqual([]);
+      expect(w.meta.get(EXPLORER_PARTITIONS_KEY)).toBe('{"tables":"not a record"}');
+      expect(w.logs.some((l) => l.includes("does not parse"))).toBe(true);
+      w.meta.delete(EXPLORER_PARTITIONS_KEY);
+      w.clock.ms += 300_000;
+      await w.mgr.tick();
+      expect(cat.ddl()).toContain("detachConcurrently:logs_legacy");
+    });
+  });
+
+  it("a pass that fails before it reaches the catalog writes nothing, so the record ages instead of looking fresh (review ops-3)", async () => {
+    const { cat, w } = retiring();
+    await w.mgr.tick();
+    const good = w.meta.get(EXPLORER_PARTITIONS_KEY);
+    cat.maintenanceError = "timeout exceeded when trying to connect";
+    for (let i = 0; i < 12; i++) {
+      w.clock.ms += 300_000; // an hour of failing ticks, each past the record's 5-minute keepalive
+      await w.mgr.tick();
+    }
+    expect(w.meta.get(EXPLORER_PARTITIONS_KEY)).toBe(good);
+    expect(w.logs.filter((l) => l === "error Partition maintenance error")).toHaveLength(12);
+    const view = buildExplorerStorage({ record: w.rec(), miss: null, roster: [], nowMs: w.clock.ms });
+    expect(view?.fresh).toBe(false);
+    expect(view?.issues.map((i) => (i as { key?: string }).key)).toContain("stale");
   });
 
   describe("a crash at every step reconciles from the catalog and the record", () => {

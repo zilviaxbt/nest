@@ -322,8 +322,9 @@ export interface ExplorerStorageTableMetrics {
 export interface ExplorerStorageMetrics {
   /** False when the explorer has never written a record (a build without the manager). */
   reporting: boolean;
-  /** The record is younger than EXPLORER_PARTITIONS_STALE_MS. */
+  /** The manager's last finished pass (the record's lastPassAt) is younger than EXPLORER_PARTITIONS_STALE_MS. */
   fresh: boolean;
+  /** Age of that pass (ms); null without a record. */
   ageMs: number | null;
   /** EXPLORER_PARTITION_MANAGER_ENABLED as the manager reported it. */
   enabled: boolean;

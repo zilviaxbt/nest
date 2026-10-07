@@ -255,6 +255,34 @@ describe("ExplorerPruner publishes retention floors", () => {
     expect(f.record()).toBeDefined();
   });
 
+  it("reports the hold only while no pass has been skipped since it was found (reviews dorm-1, ops-2)", async () => {
+    const f = fakeExplorer();
+    const stalled = blockAt(NOW - 7_200);
+    const { client, state } = headClient(stalled + 5);
+    const p = new ExplorerPruner(f.repos, client, 7, 2, 50_000, 30_000, new NoopLogger());
+    const seam = p as unknown as { running: boolean; prune(): Promise<void> };
+    seam.running = true;
+    // The node stalled two hours ago and the explorer sits at its head: the pass finds the hold.
+    f.meta.set(META_EXPLORER_LAST_BLOCK, String(stalled));
+    await at(NOW, () => seam.prune());
+    expect(p.floorStatus().held).toBe(true);
+    // The node recovers and the explorer trails it by 3,000: the lag gate skips the pass, which
+    // reads no chain time, so the stall's hold is not reported as though it still stood.
+    state.head = HEAD;
+    f.meta.set(META_EXPLORER_LAST_BLOCK, String(HEAD - 3_000));
+    await at(NOW + 30, () => seam.prune());
+    expect(p.floorStatus().held).toBe(false);
+    // A pass that runs while chain time is still behind finds it again...
+    state.head = stalled + 5;
+    f.meta.set(META_EXPLORER_LAST_BLOCK, String(stalled));
+    await at(NOW + 60, () => seam.prune());
+    expect(p.floorStatus().held).toBe(true);
+    // ...and a pass the operator's switch skips drops it the same way.
+    f.meta.set(META_EXPLORER_PRUNE_ENABLED, "0");
+    await at(NOW + 90, () => seam.prune());
+    expect(p.floorStatus().held).toBe(false);
+  });
+
   it("holds every floor when no committed block gives a chain time", async () => {
     const f = fakeExplorer({ indexed: () => false });
     f.meta.set(META_EXPLORER_LAST_BLOCK, String(HEAD));

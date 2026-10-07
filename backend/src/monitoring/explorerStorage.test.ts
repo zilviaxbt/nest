@@ -78,7 +78,7 @@ describe("buildExplorerStorage", () => {
   });
 
   it("partitioned and healthy: the line names the shortest runway and the next retirement with what holds it", () => {
-    const s = build(record({}, { logs: { next: { leaf: "logs_p0084", hi: 85e6, eligibleSince: NOW - 3_600_000 }, blockedBy: ["window"] } }));
+    const s = build(record({}, { logs: { next: { leaf: "logs_p0084", hi: 85e6, eligibleSince: NOW - 3_600_000, floorSince: NOW - 4_000_000 }, blockedBy: ["window"] } }));
     expect(s?.issues).toEqual([]);
     expect(s?.line).toBe("Explorer storage · 4 of 4 tables partitioned · runway 97.2 h · next retirement logs_p0084 (held: window)");
   });
@@ -102,6 +102,14 @@ describe("buildExplorerStorage", () => {
     expect(levels(build(record({ floorsHeld: true })))).toEqual([`critical:${FLOORS_HELD_ISSUE}`]);
   });
 
+  it("a floor refusal or a chain-time hold says nothing while the prune switch or retention is off (reviews dorm-1, ops-2)", () => {
+    // Floors do not rise with either off, so what the pruner found before is no news:
+    // a switch turned off during a node stall used to keep the hold paging for good.
+    for (const over of [{ pruneEnabled: false }, { pruneEnabled: null }, { retentionDays: 0 }]) {
+      expect(levels(build(record({ floorsHeld: true, floorsRefused: ["logs"], ...over })))).toEqual([]);
+    }
+  });
+
   it("stale cutover CHECK on a plain table: critical under 300k, warning under 600k", () => {
     const plain = (distance: number) => ({ mode: "plain" as const, staleCheck: { c: 83e6, validated: true, distance, level: "none" as const } });
     expect(levels(build(record({}, { logs: plain(250_000) })))).toEqual(["critical:stale-check:logs"]);
@@ -111,13 +119,29 @@ describe("buildExplorerStorage", () => {
 
   it("warnings: a detach pending over 1 h, a leaf eligible over 24 h but held, stale floors with pruning on, an old legacy xid, a stale record", () => {
     expect(levels(build(record({}, { logs: { detachPending: { leaf: "logs_legacy", since: NOW - 61 * 60_000 } } })))).toEqual(["warn:pending:logs"]);
-    expect(levels(build(record({}, { logs: { next: { leaf: "logs_legacy", hi: 84e6, eligibleSince: NOW - 25 * 3_600_000 }, blockedBy: ["consumer:explorerRelBlock"] } })))).toEqual(["warn:held:logs"]);
+    expect(levels(build(record({}, { logs: { next: { leaf: "logs_legacy", hi: 84e6, eligibleSince: NOW - 25 * 3_600_000, floorSince: NOW - 26 * 3_600_000 }, blockedBy: ["consumer:explorerRelBlock"] } })))).toEqual(["warn:held:logs"]);
     expect(levels(build(record({ floorsAt: Math.floor(NOW / 1000) - 31 * 60 })))).toEqual(["warn:floors-stale"]);
     expect(levels(build(record({ floorsAt: Math.floor(NOW / 1000) - 31 * 60, pruneEnabled: false })))).toEqual([]);
     expect(levels(build(record({}, { transactions: { legacy: { attached: true, c: 84e6, bytes: 1, xidAge: 151_000_000 } } })))).toEqual(["warn:xid:transactions"]);
-    const stale = build(record({ updatedAt: NOW - 16 * 60_000 }));
+    const stale = build(record({ lastPassAt: NOW - 16 * 60_000, updatedAt: NOW - 16 * 60_000 }));
     expect(levels(stale)).toEqual(["warn:stale"]);
-    expect(stale?.line).toBe("Explorer storage · partition manager not reporting (record 16 min old)");
+    expect(stale?.line).toBe("Explorer storage · partition manager not reporting (last pass 16 min ago)");
+    // A record without lastPassAt is judged on its write time.
+    expect(levels(build(record({ lastPassAt: null, updatedAt: NOW - 16 * 60_000 })))).toEqual(["warn:stale"]);
+  });
+
+  it("freshness follows the last finished pass, not the last write; a stale record's runway is projected to now (review ops-3)", () => {
+    // Every pass has failed for 30 h while the record kept being rewritten: it is stale all the
+    // same, and logs' 40 h of leaves at the last good pass are about 10 h now, which pages.
+    const s = build(record({ lastPassAt: NOW - 30 * 3_600_000, updatedAt: NOW - 60_000 }, { logs: { runwayHours: 40, runwayBlocks: 1_440_000 } }));
+    expect(s?.fresh).toBe(false);
+    expect(levels(s)).toEqual(["warn:stale", "critical:runway:logs"]);
+    expect(s?.issues[0].message).toBe("Explorer partition manager not reporting — its last finished pass was 30 h ago");
+    expect(s?.issues[1].message).toBe("Explorer partitions: logs has 10 h of leaves above the head (under 12 h) (projected: no pass for 30 h)");
+    // The other tables' 97.2 h project to 67.2 h: quiet. Twenty minutes stale, logs' runway only warns.
+    const w = build(record({ lastPassAt: NOW - 20 * 60_000 }, { logs: { runwayHours: 40, runwayBlocks: 1_510_000 } }));
+    expect(levels(w)).toEqual(["warn:stale", "warn:runway:logs"]);
+    expect(w?.issues[1].message).toContain("1,498,000 blocks");
   });
 
   it("amendment A4: a fresh roster record without explorer-storage/2 is critical while any table is partitioned", () => {

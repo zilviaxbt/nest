@@ -68,15 +68,19 @@ import {
  * no size call, no head read.
  *
  * Each tick (design §5.2), on one dedicated session behind a single-instance
- * advisory lock: read the catalog; check invariants; create ahead (never
- * gated); run the stale-CHECK guard (never gated); retire (gated); publish
- * the status record `monitor:partitions:explorer` (design §7), which is also
- * the audit trail (recentEvents) and the ledger of leaves it detached. The
- * manager holds no SQL: PgPartitionAdmin does (IExplorerRepositories.partitions).
+ * advisory lock: read the status record `monitor:partitions:explorer` back
+ * and then the catalog; check invariants; create ahead (never gated); run the
+ * stale-CHECK guard (never gated); retire (gated); publish the record (design
+ * §7), which is also the audit trail (recentEvents) and the ledger of leaves
+ * it detached. Every pass starts from the record it just read under the lock,
+ * and one that cannot read it does nothing. The manager holds no SQL:
+ * PgPartitionAdmin does (IExplorerRepositories.partitions).
  *
  * In process, MissingPartitionError (a window above the newest leaf) calls
  * {@link ensureAheadNow} and LegacyRangeViolation calls {@link guardNow}
- * (amendment A8); both run at once, at any hour.
+ * (amendment A8); both run at once, at any hour, though outside the tick a
+ * stale-CHECK drop the lock turned away is retried at most once a minute per
+ * table.
  */
 
 /** A leaf retires only after its table's floor has stood at or above its top this long (design §5.4). */
@@ -103,6 +107,17 @@ export const BOOT_BUDGET_MS = 60_000;
  * leaf is missing) start this far apart at least, in real time.
  */
 const MISS_PASS_MIN_INTERVAL_MS = 5_000;
+/**
+ * A stale-CHECK drop asks for ACCESS EXCLUSIVE on a hot plain table, and
+ * every reader and writer of it queues behind the request for up to its 4 s
+ * lock_timeout. After an attempt the lock turned away, passes other than the
+ * regular tick (a LegacyRangeViolation, a missing partition) try that table
+ * again only this much later, in real time; the tick and the boot pass still
+ * try every time (design §2.8). Without it a holder the drop cannot pass
+ * (pg_dump, a long transaction) met one attempt after another for as long as
+ * it held (reviews mgr-3, ops-5).
+ */
+export const GUARD_ATTEMPT_MIN_INTERVAL_MS = 60_000;
 /** The first loop tick after start(). */
 const FIRST_TICK_DELAY_MS = 30_000;
 
@@ -362,13 +377,14 @@ export class ExplorerPartitionManager implements ILifecycle {
   private timer: NodeJS.Timeout | undefined;
   /** Blocks per leaf, resolved on the first pass (the test override needs the database name). */
   private width: number | null = null;
-  /** The last record this process published or read back at start: ledger, events, timers. */
+  /** The record as this process last read it under the lock or published it: ledger, events, timers. */
   private state: ExplorerPartitionsRecord | null = null;
-  private loaded = false;
   private inflight: Promise<void> | null = null;
   private queued: PassPlan | null = null;
   /** Real time (Date.now) the last miss-triggered pass was requested. */
   private lastMissPassAt = 0;
+  /** Real time (Date.now) of the last stale-CHECK drop attempt that did not go through, per table. */
+  private readonly lastGuardAttemptAt = new Map<ExplorerHistoryTable, number>();
   /** Sticky retirement lag gate (design §5.4). */
   private lagOpen = true;
   /** Onset logging: a condition is logged when it starts, not every tick. */
@@ -454,7 +470,17 @@ export class ExplorerPartitionManager implements ILifecycle {
   /** A write hit `<t>_legacy_range`: run the stale-CHECK guard now (amendment A8). */
   public guardNow(table?: ExplorerHistoryTable): void {
     if (!this.available) return;
+    // While the table's last attempt is that recent the pass would not try
+    // again; the next failure after the interval asks, and every tick tries
+    // regardless, so a skipped request is never lost.
+    if (table && this.guardPaced(table)) return;
     void this.request({ ahead: false, retire: false, reason: "violation" }, table).catch(() => {});
+  }
+
+  /** Whether a stale-CHECK drop on `table` was turned away under GUARD_ATTEMPT_MIN_INTERVAL_MS ago (real time). */
+  private guardPaced(table: ExplorerHistoryTable): boolean {
+    const last = this.lastGuardAttemptAt.get(table);
+    return last !== undefined && Date.now() - last < GUARD_ATTEMPT_MIN_INTERVAL_MS;
   }
 
   /** The CoreIndexer hook for a partition gate error (amendment A8). */
@@ -468,7 +494,7 @@ export class ExplorerPartitionManager implements ILifecycle {
     await this.request({ ahead: true, retire: true, reason: "tick" });
   }
 
-  /** The record as this process last published it. */
+  /** The record as this process last read it under the lock or published it. */
   public status(): ExplorerPartitionsRecord | null {
     return this.state;
   }
@@ -517,26 +543,52 @@ export class ExplorerPartitionManager implements ILifecycle {
     if (!admin) return;
     this.passErrors = [];
     this.lastError = null;
-    await this.loadPrevious();
     let outcome: { ran: boolean };
     try {
       outcome = await admin.withMaintenance((session) => this.passInSession(session, plan));
     } catch (err) {
+      // Nothing is written for a pass that did not finish. Outside the lock a
+      // write could carry over another process's newer ledger, and a rewrite
+      // would keep the record looking fresh while no pass completes; the
+      // record's lastPassAt simply ages (reviews mgr-2, ops-3).
       this.noteError(`maintenance pass failed: ${errorText(err)}`);
-      await this.publish(this.state ?? null, false);
       return;
     }
     if (!outcome.ran) this.logger.debug("Partition maintenance lock busy; pass skipped", { reason: plan.reason });
   }
 
-  private async loadPrevious(): Promise<void> {
-    if (this.loaded) return;
-    this.loaded = true;
+  /**
+   * The stored status record, read under the maintenance lock at the start of
+   * every pass: null when there is none yet, undefined when it cannot be read
+   * or parsed. The ledger DROP relies on lives in it, so a pass works only from
+   * the copy it just read. Another process's newer ledger (a deploy overlap)
+   * or a read that failed once can then never be written over from a stale or
+   * empty copy (reviews mgr-2, ops-4).
+   */
+  private async readStoredRecord(): Promise<ExplorerPartitionsRecord | null | undefined> {
+    let raw: string | undefined;
     try {
-      this.state = parseExplorerPartitionsRecord(await this.repos.meta.get(EXPLORER_PARTITIONS_KEY));
+      raw = await this.repos.meta.get(EXPLORER_PARTITIONS_KEY);
     } catch (err) {
-      this.logger.warn("Could not read the previous partition status record", { error: errorText(err) });
+      this.noteError(`status record not readable, pass skipped: ${errorText(err)}`);
+      return undefined;
     }
+    if (raw === undefined || raw.trim() === "") {
+      this.logged.delete("record-unparseable");
+      return null;
+    }
+    const parsed = parseExplorerPartitionsRecord(raw);
+    if (!parsed) {
+      // Not a record this code wrote. It is left exactly as it is, so the
+      // leaves its ledger lists can still be found by hand; deleting the key
+      // lets the manager start a new, empty ledger.
+      this.onset("record-unparseable", "The partition status record does not parse; maintenance passes are skipped until it is repaired or deleted", {
+        key: EXPLORER_PARTITIONS_KEY,
+      });
+      return undefined;
+    }
+    this.logged.delete("record-unparseable");
+    return parsed;
   }
 
   private async resolveWidth(session: IPartitionMaintenanceSession): Promise<number> {
@@ -561,8 +613,12 @@ export class ExplorerPartitionManager implements ILifecycle {
 
   private async passInSession(s: IPartitionMaintenanceSession, plan: PassPlan): Promise<void> {
     const nowMs = this.now();
+    // No DDL and no publish without the stored record: what this pass would
+    // write could lose the ledger (readStoredRecord).
+    const prev = await this.readStoredRecord();
+    if (prev === undefined) return;
+    this.state = prev;
     const width = await this.resolveWidth(s);
-    const prev = this.state;
     let catalog = await s.readCatalog();
     const views = EXPLORER_HISTORY_TABLES.map((t) => viewOf(catalog.tables[t]));
     const partitioned = views.filter((v) => v.mode === "partitioned");
@@ -630,9 +686,11 @@ export class ExplorerPartitionManager implements ILifecycle {
 
     // 5. Stale-CHECK guard: every pass, never gated, not even in the dump
     // window (design §2.8). Only the A1 selector's tables: none on today's store.
+    // A drop attempt outside the tick and the boot pass is paced per table.
+    const paced = plan.reason !== "tick" && plan.reason !== "boot";
     for (const v of checked) {
       try {
-        const outcome = await this.guard(s, v, head, plan.forceGuard.has(v.table), record);
+        const outcome = await this.guard(s, v, head, plan.forceGuard.has(v.table), paced, record);
         tables[v.table].staleCheck = outcome.status;
         if (outcome.dropped) ddl = true;
       } catch (err) {
@@ -959,12 +1017,17 @@ export class ExplorerPartitionManager implements ILifecycle {
     return ddl;
   }
 
-  /** The stale-CHECK guard for one plain table the A1 selector picked (design §2.8). */
+  /**
+   * The stale-CHECK guard for one plain table the A1 selector picked (design
+   * §2.8). With `paced`, a drop the lock turned away on this table under
+   * GUARD_ATTEMPT_MIN_INTERVAL_MS ago is not attempted again.
+   */
   private async guard(
     s: IPartitionMaintenanceSession,
     v: TableView,
     head: number | null,
     force: boolean,
+    paced: boolean,
     record: (e: Omit<PartitionEvent, "at">) => void,
   ): Promise<{ status: NonNullable<PartitionTableStatus["staleCheck"]>; dropped: boolean }> {
     const check = v.facts.legacyRange!;
@@ -985,7 +1048,12 @@ export class ExplorerPartitionManager implements ILifecycle {
     if (level !== "drop" || !this.config.enabled || v.facts.oid === null) {
       return { status, dropped: false };
     }
+    if (paced && this.guardPaced(v.table)) return { status, dropped: false };
+    this.lastGuardAttemptAt.set(v.table, Date.now());
     const outcome = await s.dropLegacyRange(v.table, v.facts.oid);
+    // Only an attempt the lock turned away (or one that threw) paces the next:
+    // after a drop, or a table that changed under the lock, nothing is left to retry.
+    if (outcome !== "timeout") this.lastGuardAttemptAt.delete(v.table);
     record({
       table: v.table,
       action: outcome === "dropped" ? "drop-check" : `drop-check-${outcome}`,
@@ -1192,21 +1260,33 @@ export class ExplorerPartitionManager implements ILifecycle {
     const record_ = floors.record;
     const retentionFloor = record_?.floors[t] ?? 0;
     const policy = { days: this.config.retentionDays, txMult: this.config.txRetentionMultiplier };
-    if (!record_ || retentionFloor < hi) held.push("floor");
-    else if (nowMs / 1000 - record_.at < RETIRE_FLOOR_GRACE_SEC) held.push("grace");
+    const sameCandidate = st.next?.leaf === leaf && st.next.hi === hi;
+    // Condition 2 (design §5.4): the floor has stood at or above hi for the
+    // grace. Either clock proves it. floorSince is when this manager first saw
+    // it there for this candidate (kept in `next`, so it survives a restart;
+    // a floor seen below hi starts it again). The floors record's `at` is the
+    // last raise of any floor (a lowering keeps it and can only have lowered
+    // this one to where it is now), so a quiet `at` proves it too. `at` alone
+    // never ran out while the pruner raised some floor on every 30 s pass
+    // (reviews mgr-1, ops-1).
+    const floorSince =
+      !record_ || retentionFloor < hi ? null : sameCandidate && st.next?.floorSince != null ? st.next.floorSince : nowMs;
+    if (!record_ || floorSince === null) held.push("floor");
+    else if (nowMs - floorSince < RETIRE_FLOOR_GRACE_SEC * 1000 && nowMs / 1000 - record_.at < RETIRE_FLOOR_GRACE_SEC) {
+      held.push("grace");
+    }
     if (held.length === 0) {
       const ts = await this.repos.blocks.tsAtOrBelow(hi - 1);
       const cutoff = policy.days > 0 ? retentionCutoff(policy, t, Math.floor(nowMs / 1000)) : -Infinity;
       if (ts === null || !(ts < cutoff)) held.push("chain-time");
     }
-    const sameCandidate = st.next?.leaf === leaf && st.next.hi === hi;
     if (held.length > 0) {
-      st.next = { leaf, hi, eligibleSince: null };
+      st.next = { leaf, hi, eligibleSince: null, floorSince };
       st.blockedBy = held;
       return false;
     }
     const eligibleSince = sameCandidate && st.next?.eligibleSince != null ? st.next.eligibleSince : nowMs;
-    st.next = { leaf, hi, eligibleSince };
+    st.next = { leaf, hi, eligibleSince, floorSince };
     // Forward consumers (design §5.4 condition 4), held at most CONSUMER_HOLD_HOURS past eligibility.
     const behind: string[] = [];
     for (const key of CONSUMER_WATERMARKS[t]) {
