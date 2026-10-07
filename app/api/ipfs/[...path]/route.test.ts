@@ -94,20 +94,126 @@ describe("IPFS image proxy", () => {
     expectSandboxed(limited);
   });
 
-  it("bounds distinct in-flight CIDs while preserving per-CID single flight", async () => {
-    const releases: Array<(response: Response) => void> = [];
-    const fetcher = vi.fn(() => new Promise<Response>((resolve) => releases.push(resolve)));
+  it("counts a path's bytes once however many requests joined its fetch", async () => {
+    // Ten joiners of one ~7MB logo used to add 70MB to the byte count and
+    // evict everything, the logo included, so the cache held nothing.
+    const body = new Uint8Array(7 * 1024 * 1024);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.endsWith(`/${cid}0`)) await gate;
+      return new Response(body, { headers: { "content-type": "image/png" } });
+    });
     vi.stubGlobal("fetch", fetcher);
     const { GET } = await import("./route");
-    const calls = Array.from({ length: 8 }, (_, i) => GET(request(), {
-      params: Promise.resolve({ path: [`${cid}${i}`] }),
+    const joiners = Array.from({ length: 10 }, () => get(GET, `${cid}0`));
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    open();
+    expect((await Promise.all(joiners)).map((response) => response.status)).toEqual(Array(10).fill(200));
+    expect((await get(GET, `${cid}1`)).status).toBe(200);
+    // Both ~7MB entries fit in 64MB, so the first is still served from memory.
+    expect((await get(GET, `${cid}0`)).status).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("queues distinct paths beyond eight for a slot, first come first served", async () => {
+    const releases: Array<() => void> = [];
+    const fetcher = vi.fn((_url: string) => new Promise<Response>((resolve) => {
+      releases.push(() => resolve(png()));
     }));
+    vi.stubGlobal("fetch", fetcher);
+    const { GET } = await import("./route");
+    const first = Array.from({ length: 8 }, (_, i) => get(GET, `${cid}${i}`));
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(8));
-    const sameCid = GET(request(), { params: Promise.resolve({ path: [`${cid}0`] }) });
-    const busy = await GET(request(), { params: Promise.resolve({ path: [`${cid}9`] }) });
-    expect(busy.status).toBe(503);
-    for (const release of releases) release(new Response("png", { headers: { "content-type": "image/png" } }));
-    expect((await Promise.all([...calls, sameCid])).every((response) => response.status === 200)).toBe(true);
+    // Joining a path already in flight costs no slot and no fetch.
+    const sameCid = get(GET, `${cid}0`);
+    const ninth = get(GET, `${cid}8`);
+    const tenth = get(GET, `${cid}9`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(fetcher).toHaveBeenCalledTimes(8);
+    releases[0]();
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(9));
+    expect(fetcher.mock.calls[8][0]).toMatch(new RegExp(`/${cid}8$`));
+    releases[1]();
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(10));
+    expect(fetcher.mock.calls[9][0]).toMatch(new RegExp(`/${cid}9$`));
+    for (const release of releases.slice(2)) release();
+    const answers = await Promise.all([...first, sameCid, ninth, tenth]);
+    expect(answers.map((response) => response.status)).toEqual(Array(11).fill(200));
+    expect(fetcher).toHaveBeenCalledTimes(10);
+  });
+
+  it("answers 503 no-store only once the wait queue is full, and never remembers it", async () => {
+    let held: Array<() => void> | null = [];
+    const fetcher = vi.fn(() => new Promise<Response>((resolve) => {
+      if (held) held.push(() => resolve(png()));
+      else resolve(png());
+    }));
+    vi.stubGlobal("fetch", fetcher);
+    const { GET } = await import("./route");
+    const running = Array.from({ length: 8 }, (_, i) => get(GET, `${cid}r${i}`));
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(8));
+    const queued = Array.from({ length: 256 }, (_, i) => get(GET, `${cid}q${i}`));
+    const overflow = await get(GET, `${cid}x`);
+    expect(overflow.status).toBe(503);
+    expect(overflow.headers.get("retry-after")).toBe("1");
+    expect(overflow.headers.get("cache-control")).toBe("no-store");
+    expectSandboxed(overflow);
+
+    const waiting = held;
+    held = null;
+    for (const release of waiting) release();
+    const answers = await Promise.all([...running, ...queued]);
+    expect(answers.every((response) => response.status === 200)).toBe(true);
+    // The busy answer was about that moment, not the CID: it is fetched now.
+    expect((await get(GET, `${cid}x`)).status).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(8 + 256 + 1);
+  });
+
+  it("answers 503 to a path that waited ten seconds for a slot, then serves it later", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const releases: Array<() => void> = [];
+      let hold = true;
+      const fetcher = vi.fn(() => new Promise<Response>((resolve) => {
+        if (hold) releases.push(() => resolve(png()));
+        else resolve(png());
+      }));
+      vi.stubGlobal("fetch", fetcher);
+      const { GET } = await import("./route");
+      const running = Array.from({ length: 8 }, (_, i) => get(GET, `${cid}${i}`));
+      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(8));
+      const late = get(GET, `${cid}8`);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const timedOut = await late;
+      expect(timedOut.status).toBe(503);
+      expect(timedOut.headers.get("cache-control")).toBe("no-store");
+      expect(fetcher).toHaveBeenCalledTimes(8);
+
+      hold = false;
+      for (const release of releases.splice(0)) release();
+      expect((await Promise.all(running)).every((response) => response.status === 200)).toBe(true);
+      // The timed-out waiter left the queue rather than swallowing a slot:
+      // eight new paths all get one at once.
+      hold = true;
+      const again = Array.from({ length: 8 }, (_, i) => get(GET, `${cid}b${i}`));
+      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(16));
+      hold = false;
+      for (const release of releases.splice(0)) release();
+      await Promise.all(again);
+      expect((await get(GET, `${cid}8`)).status).toBe(200);
+      expect(fetcher).toHaveBeenCalledTimes(17);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
+
+type Handler = (typeof import("./route"))["GET"];
+function get(GET: Handler, path: string) {
+  return GET(request(), { params: Promise.resolve({ path: path.split("/") }) });
+}
+function png() {
+  return new Response("png", { headers: { "content-type": "image/png" } });
+}

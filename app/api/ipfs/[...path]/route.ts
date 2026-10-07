@@ -46,18 +46,75 @@ const SAFETY_HEADERS = {
 /** Refuse absurd payloads — logos are small; 8MB covers any real one. */
 const MAX_BYTES = 8 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 8_000;
-/** Separate CIDs must not multiply the per-download budget without a bound. */
-const MAX_INFLIGHT = 8;
+/**
+ * Upstream downloads running at once, across all paths. Each one may buffer
+ * up to MAX_BYTES, so this is what bounds the proxy's transient memory
+ * (8 × 8MB) however many distinct CIDs arrive together.
+ */
+const UPSTREAM_SLOTS = 8;
+/**
+ * A cold page asks for dozens of distinct logos at once (every deploy empties
+ * the cache), so a path that finds every slot taken waits for one, in arrival
+ * order, instead of failing. Waiting paths hold no buffers. Only a full queue
+ * or a wait longer than MAX_WAIT_MS answers busy.
+ */
+const MAX_WAITERS = 256;
+const MAX_WAIT_MS = 10_000;
 /** Positive cache: entries + total-bytes bounded LRU (Map iteration order). */
 const CACHE_MAX_ENTRIES = 800;
 const CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const NEGATIVE_TTL_MS = 60_000;
 
 type CacheHit = { buf: ArrayBuffer; type: string };
+/** No upstream slot came free in time: a verdict about this moment, never about the CID. */
+const BUSY = "busy";
+type Fetched = CacheHit | null | typeof BUSY;
 const cache = new Map<string, CacheHit>();
 let cacheBytes = 0;
 const negative = new Map<string, number>();
-const inflight = new Map<string, Promise<CacheHit | null>>();
+const inflight = new Map<string, Promise<Fetched>>();
+
+let slotsInUse = 0;
+/** FIFO: each entry hands its path a slot. */
+const waiting: Array<() => void> = [];
+
+/** True once the caller holds an upstream slot; false when the queue is full or the wait ran out. */
+function acquireSlot(): Promise<boolean> {
+  if (slotsInUse < UPSTREAM_SLOTS) {
+    slotsInUse += 1;
+    return Promise.resolve(true);
+  }
+  if (waiting.length >= MAX_WAITERS) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const grant = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      const index = waiting.indexOf(grant);
+      if (index !== -1) waiting.splice(index, 1);
+      resolve(false);
+    }, MAX_WAIT_MS);
+    waiting.push(grant);
+  });
+}
+
+/** A freed slot passes straight to the oldest waiter, so a newcomer never jumps the queue. */
+function releaseSlot(): void {
+  const next = waiting.shift();
+  if (next) next();
+  else slotsInUse -= 1;
+}
+
+/** One path's upstream work, run once per path however many requests join it. */
+async function fetchWithSlot(path: string): Promise<Fetched> {
+  if (!(await acquireSlot())) return BUSY;
+  try {
+    return await fetchFromGateways(path);
+  } finally {
+    releaseSlot();
+  }
+}
 
 function remember(path: string, hit: CacheHit): void {
   cacheBytes -= cache.get(path)?.buf.byteLength ?? 0;
@@ -140,16 +197,19 @@ export async function GET(
     return textResponse("not found", 404);
   }
 
+  // Joiners share the path's flight, and with it its place in the slot queue.
   let flight = inflight.get(path);
   if (!flight) {
-    if (inflight.size >= MAX_INFLIGHT) {
-      return textResponse("image proxy busy", 503, { "retry-after": "1" });
-    }
-    flight = fetchFromGateways(path).finally(() => inflight.delete(path));
+    flight = fetchWithSlot(path).finally(() => inflight.delete(path));
     inflight.set(path, flight);
   }
   const fetched = await flight;
 
+  if (fetched === BUSY) {
+    // Not negative-cached, and no-store so nothing between us and the
+    // browser keeps it either: the next request for this path tries afresh.
+    return textResponse("image proxy busy", 503, { "retry-after": "1", "cache-control": "no-store" });
+  }
   if (!fetched) {
     negative.set(path, Date.now() + NEGATIVE_TTL_MS);
     if (negative.size > 2_000) {
