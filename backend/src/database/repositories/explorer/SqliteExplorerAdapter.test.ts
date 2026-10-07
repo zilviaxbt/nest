@@ -452,7 +452,7 @@ describe("same-block composite pagination (real SQLite adapter)", () => {
 
   it("visits every address transfer and returns a self-transfer once", async () => {
     const { explorer } = makeEnv();
-    await explorer.tokenTransfers.upsertMany([
+    await explorer.tokenTransfers.insertMany([
       ...Array.from({ length: 5 }, (_, logIndex) => ({ ...storedTransfer(`0xtr${logIndex}`, 100), logIndex,
         to: logIndex === 2 ? FROM : TO })), storedTransfer("0xolder", 99),
     ]);

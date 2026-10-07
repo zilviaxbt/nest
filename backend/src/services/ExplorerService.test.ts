@@ -439,7 +439,7 @@ describe("ExplorerService", () => {
   });
 
   it("emits and follows composite address-transfer cursors", async () => {
-    await ctx.env.explorer.tokenTransfers.upsertMany(Array.from({ length: 4 }, (_, logIndex) => ({
+    await ctx.env.explorer.tokenTransfers.insertMany(Array.from({ length: 4 }, (_, logIndex) => ({
       chainId: 4663, txHash: `0xnewtransfer${logIndex}`, logIndex, blockNumber: 60, ts: 1_700_000_000,
       token: TOKEN, from: WALLET_A, to: logIndex === 1 ? WALLET_A : WALLET_B, amount: "1", decimals: 18,
       symbol: "TKN", name: "Test Token", isMint: 0, isBurn: 0,

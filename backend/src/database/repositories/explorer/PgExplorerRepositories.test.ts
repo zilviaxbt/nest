@@ -173,8 +173,10 @@ describe("byAddress 'all' variants", () => {
     expect(statements).toHaveLength(2);
     for (const s of statements) {
       expect(s.text).not.toContain("UNION");
-      expect(s.text).toContain("AND block_number < $2 AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC");
-      expect(s.params).toEqual([ADDR, 900, 10, 0]);
+      expect(s.text).toContain(
+        "AND (block_number, tx_index) < ($2, $3) AND block_number >= $5 ORDER BY block_number DESC, tx_index DESC",
+      );
+      expect(s.params).toEqual([ADDR, 900, 0, 10, 0]);
     }
   });
 
@@ -1340,8 +1342,8 @@ describe("retention floors on the Postgres readers and writers (Plan A PR-2)", (
       ["SELECT * FROM transactions WHERE hash=$1 AND block_number >= $2", ["0xa", 50]],
       ["SELECT * FROM transactions WHERE block_number >= $2 ORDER BY block_number DESC, tx_index DESC LIMIT $1", [10, 50]],
       [
-        "SELECT * FROM transactions WHERE block_number < $1 AND block_number >= $3 ORDER BY block_number DESC, tx_index DESC LIMIT $2",
-        [900, 10, 50],
+        "SELECT * FROM transactions WHERE (block_number, tx_index) < ($1, $2) AND block_number >= $4 ORDER BY block_number DESC, tx_index DESC LIMIT $3",
+        [900, 0, 10, 50],
       ],
       ["SELECT * FROM transactions WHERE block_number=$1 ORDER BY tx_index ASC LIMIT $2", [50, 1000]],
       ["SELECT COUNT(*) AS c FROM transactions WHERE (from_addr=$1 OR to_addr=$1) AND block_number >= $2", [ADDR, 50]],
@@ -1379,7 +1381,7 @@ describe("retention floors on the Postgres readers and writers (Plan A PR-2)", (
       "SELECT * FROM token_transfers WHERE token=$1 AND (block_number, log_index) < ($2, $3) AND block_number >= $5 AND block_number <= $2 ORDER BY block_number DESC, log_index DESC LIMIT $4",
     );
     expect(statements[0].params).toEqual([OTHER, 900, 4, 25, 200]);
-    expect(statements[1].params).toEqual([ADDR, 900, 25, 200]);
+    expect(statements[1].params).toEqual([ADDR, 900, 0, 25, 200]);
     expect(statements[2]).toEqual({
       text: "SELECT COUNT(*) AS c FROM token_transfers WHERE token=$1 AND block_number >= $2",
       params: [OTHER, 200],
@@ -1420,7 +1422,7 @@ describe("retention floors on the Postgres readers and writers (Plan A PR-2)", (
   it("a damaged floors record reads as 0 everywhere (fail open)", async () => {
     const { statements, repos } = fakeRepos({ [META_EXPLORER_RETENTION_FLOORS]: "{not json" });
     await repos.transactions.byAddress(ADDR, "from", 3);
-    expect(statements[0].params).toEqual([ADDR, Number.MAX_SAFE_INTEGER, 3, 0]);
+    expect(statements[0].params).toEqual([ADDR, Number.MAX_SAFE_INTEGER, 0, 3, 0]);
     expect(await repos.retention.readForWrite()).toEqual({ floors: ZERO_TABLE_NUMBERS, cutoffs: ZERO_TABLE_NUMBERS });
   });
 
@@ -1706,14 +1708,15 @@ describe("composite transaction/address-transfer cursors", () => {
     await repos.transactions.byAddress(ADDR, "to", 2, 900, 4);
     await repos.transactions.byAddress(ADDR, "all", 2, 900, 4);
     await repos.tokenTransfers.byAddress(ADDR, 2, 900, 7);
+    // The retention floor binds last (0 here: no floors record).
     expect(statements[0].text).toContain("(block_number, tx_index) < ($1, $2)");
-    expect(statements[0].params).toEqual([900, 4, 2]);
+    expect(statements[0].params).toEqual([900, 4, 2, 0]);
     for (const statement of statements.slice(1, 4)) {
       expect(statement.text).toContain("(block_number, tx_index) < ($2, $3)");
-      expect(statement.params).toEqual([ADDR, 900, 4, 2]);
+      expect(statement.params).toEqual([ADDR, 900, 4, 2, 0]);
     }
     expect(statements[4].text).toContain("(block_number, log_index) < ($2, $3)");
-    expect(statements[4].params).toEqual([ADDR, 900, 7, 2]);
+    expect(statements[4].params).toEqual([ADDR, 900, 7, 2, 0]);
   });
 
   it("the captured bounded UNION includes lower same-block indices and deduplicates self-transfers", async () => {
@@ -1727,7 +1730,7 @@ describe("composite transaction/address-transfer cursors", () => {
       storedTx({ hash: "0xolder", blockNumber: 899 }),
     ]);
     const rows = env.db.db.prepare(pgToSqlite(statements[0].text))
-      .all({ p1: ADDR, p2: 900, p3: 4, p4: 2 }) as Array<{ hash: string }>;
+      .all({ p1: ADDR, p2: 900, p3: 4, p4: 2, p5: 0 }) as Array<{ hash: string }>;
     expect(rows.map(r => r.hash)).toEqual(["0xlower", "0xolder"]);
   });
 });
