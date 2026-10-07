@@ -42,10 +42,10 @@ export interface Paginated<T> {
   items: T[];
   cursor?: number;
   /**
-   * Opaque composite cursor (`"<block>:<logIndex>"`) served by the transfer
-   * listings. Prefer it over the legacy `cursor`: the bare block number skips
-   * a block's remainder when one block holds more rows than a page (mint
-   * bursts). Optional: older backends omit it.
+   * Opaque composite cursor (`"<block>:<index>"`) served by transaction
+   * and transfer listings (txIndex / logIndex). Prefer it over the legacy
+   * `cursor`: the bare block number skips the rest of a busy block when one
+   * block holds more rows than a page. Optional: older backends omit it.
    */
   nextCursor?: string;
 }

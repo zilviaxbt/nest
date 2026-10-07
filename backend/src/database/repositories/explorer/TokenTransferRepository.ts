@@ -81,8 +81,8 @@ export class TokenTransferRepository {
          @decimals, @symbol, @name, @isMint, @isBurn)
     `);
     this.byTxStmt = db.prepare(`SELECT * FROM token_transfers WHERE tx_hash = ? ORDER BY log_index ASC`);
-    // Composite (block, logIndex) tuple cursor via OR expansion (SQLite has no
-    // row-value comparison). beforeLog = 0 reproduces the legacy bare-block
+    // Composite (block, logIndex) tuple cursor via OR expansion.
+    // beforeLog = 0 reproduces the legacy bare-block
     // cursor exactly: (b < B OR (b = B AND l < 0)) ≡ b < B.
     this.byTokenStmt = db.prepare(`
       SELECT * FROM token_transfers
@@ -93,7 +93,7 @@ export class TokenTransferRepository {
     `);
     this.byAddressStmt = db.prepare(`
       SELECT * FROM token_transfers
-      WHERE (from_addr = @a OR to_addr = @a) AND block_number < @before
+      WHERE (from_addr = @a OR to_addr = @a) AND (block_number, log_index) < (@before, @beforeLog)
       ORDER BY block_number DESC, log_index DESC LIMIT @limit
     `);
     // The alerts evaluator's stream tail: one bounded window per tick, oldest
@@ -272,9 +272,9 @@ export class TokenTransferRepository {
     ).map(toTransfer);
   }
 
-  public byAddress(address: string, limit: number, beforeBlock = Number.MAX_SAFE_INTEGER): StoredTokenTransfer[] {
+  public byAddress(address: string, limit: number, beforeBlock = Number.MAX_SAFE_INTEGER, beforeLogIndex = 0): StoredTokenTransfer[] {
     return (
-      this.byAddressStmt.all({ a: address.toLowerCase(), before: beforeBlock, limit }) as TransferRow[]
+      this.byAddressStmt.all({ a: address.toLowerCase(), before: beforeBlock, beforeLog: beforeLogIndex, limit }) as TransferRow[]
     ).map(toTransfer);
   }
 

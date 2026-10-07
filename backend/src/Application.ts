@@ -83,6 +83,7 @@ import {
   OpsNotifyConfigStore,
   PeakTracker,
   PairCacheReporter,
+  PoolProvenanceReporter,
   SqlConsole,
   bindOpsNotifyControl,
   buildOpsNotifyTransport,
@@ -357,6 +358,11 @@ export class Application {
           probeIntervalMs: config.rpcFallback.probeIntervalMs,
           recoveryProbes: config.rpcFallback.recoveryProbes,
           maxHeadLagBlocks: config.rpcFallback.maxHeadLagBlocks,
+          recoveryMaxHeadLagBlocks: config.rpcFallback.recoveryMaxHeadLagBlocks,
+          lagTripProbes: config.rpcFallback.lagTripProbes,
+          // The fallback serves nothing until its eth_chainId matches this
+          // (CHAIN_ID; unset, the primary's own answer).
+          expectedChainId: config.chainId,
           // The reporter is constructed further down (it needs the meta repo);
           // read the field at call time so trips flush to the dashboard
           // immediately instead of waiting out the 15s cadence.
@@ -365,9 +371,17 @@ export class Application {
         this.logger,
       );
       this.client = this.failoverClient;
+      // Names and numbers only: the fallback URL carries a provider key.
       this.logger.info("RPC failover armed: secondary endpoint configured", {
         failureThreshold: config.rpcFallback.failureThreshold,
         probeIntervalMs: config.rpcFallback.probeIntervalMs,
+        maxHeadLagBlocks: config.rpcFallback.maxHeadLagBlocks,
+        lagTripProbes: config.rpcFallback.lagTripProbes,
+        recoveryMaxHeadLagBlocks: config.rpcFallback.recoveryMaxHeadLagBlocks,
+        recoveryProbes: config.rpcFallback.recoveryProbes,
+        expectedChainId: config.chainId ?? "the primary's",
+        fallbackMaxRps: config.rpcFallback.maxRps,
+        fallbackMaxConcurrency: config.rpcFallback.maxConcurrency,
       });
     } else {
       this.failoverClient = undefined;
@@ -410,6 +424,7 @@ export class Application {
       tokenMetadata,
       contracts,
       this.logger,
+      { trustedFactories: config.dex.trustedFactories, mode: config.dex.poolProvenance },
     );
     // Instant-pool launchpads (Pons, Party, Openfair) never emit TokenLaunched —
     // their launch IS the creation of a token/WETH pool from a registry factory.
@@ -1130,6 +1145,9 @@ export class Application {
           this.peakTracker,
           // Logs the pairs-by-token cache counters once a minute (silent on SQLite).
           new PairCacheReporter(this.repositories.pairs, this.logger),
+          // Logs the trusted factory set and DEX_POOL_PROVENANCE once, then the
+          // provenance counts by reason and factory at most every 10 minutes.
+          new PoolProvenanceReporter(pairService, this.logger),
           ...this.featureIndexers,
           this.monitoringServer,
           this.metricsHistory,
@@ -1491,6 +1509,12 @@ export class Application {
       await this.resolveOpsNotifyConfigAtBoot();
     }
 
+    // Before any tail polls: the fallback's same-chain check and one head
+    // comparison, bounded to 5s together, so a process restarted while the
+    // node lags begins on the fallback instead of re-parking every tail behind
+    // the stuck node (2026-09-30 22:44Z). No-op without RPC_FALLBACK_URL.
+    await this.failoverClient?.start();
+
     for (const startable of this.startables) {
       await startable.start();
     }
@@ -1544,7 +1568,8 @@ export class Application {
       }
     }
 
-    // Not a startable (it has no start step) — just halt its recovery probe.
+    // Not a startable (it starts before them and its stop is synchronous) —
+    // just halt its probes.
     this.failoverClient?.stop();
 
     for (const pool of [this.pgDatabase, this.pgDexDatabase]) {

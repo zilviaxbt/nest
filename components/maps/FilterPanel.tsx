@@ -1,8 +1,12 @@
 "use client";
 
 import { LABEL_DISPLAY } from "@/lib/maps/constants";
+import { usdFilterSupport } from "@/lib/maps/filters";
 import { useNestMaps } from "@/lib/maps/hooks/useNestMapsStore";
 import type { LabelType, NodeCategory } from "@/lib/maps/types";
+
+/** Placeholder of a USD filter the current graph has no values for. */
+const NO_USD_DATA = "No USD data";
 
 const WALLET_TYPES: { value: NodeCategory; label: string }[] = [
   { value: "wallet", label: "Wallet" },
@@ -13,9 +17,14 @@ const WALLET_TYPES: { value: NodeCategory; label: string }[] = [
 ];
 
 export function FilterPanel() {
-  const { filters, dispatch, showFilters, showSettings, settings } = useNestMaps();
+  const { filters, dispatch, showFilters, showSettings, settings, graph } = useNestMaps();
 
   if (!showFilters && !showSettings) return null;
+
+  // applyFilters skips a USD bound the graph carries no values for, so its input
+  // is disabled and shows the hint, not a bound. A value typed earlier stays in
+  // the store and applies again on a graph that has the data.
+  const usd = usdFilterSupport(graph);
 
   return (
     // L2 popover surface — solid bg-popover + hairline, no shadow, no blur.
@@ -27,9 +36,10 @@ export function FilterPanel() {
           <FilterRow label="Min balance (USD)">
             <input
               type="number"
-              placeholder="0"
+              placeholder={usd.balance ? "0" : NO_USD_DATA}
+              disabled={!usd.balance}
               className="filter-input"
-              value={filters.minBalance ?? ""}
+              value={usd.balance ? (filters.minBalance ?? "") : ""}
               onChange={(e) =>
                 dispatch({
                   type: "SET_FILTERS",
@@ -42,9 +52,10 @@ export function FilterPanel() {
           <FilterRow label="Max balance (USD)">
             <input
               type="number"
-              placeholder="∞"
+              placeholder={usd.balance ? "∞" : NO_USD_DATA}
+              disabled={!usd.balance}
               className="filter-input"
-              value={filters.maxBalance ?? ""}
+              value={usd.balance ? (filters.maxBalance ?? "") : ""}
               onChange={(e) =>
                 dispatch({
                   type: "SET_FILTERS",
@@ -57,9 +68,10 @@ export function FilterPanel() {
           <FilterRow label="Min transfer (USD)">
             <input
               type="number"
-              placeholder="0"
+              placeholder={usd.transfer ? "0" : NO_USD_DATA}
+              disabled={!usd.transfer}
               className="filter-input"
-              value={filters.minTransferValue ?? ""}
+              value={usd.transfer ? (filters.minTransferValue ?? "") : ""}
               onChange={(e) =>
                 dispatch({
                   type: "SET_FILTERS",

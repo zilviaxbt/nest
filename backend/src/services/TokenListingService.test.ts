@@ -63,7 +63,8 @@ function pair(): Pair {
 
 function dex(): DexConfig {
   return {
-    factories: [], v3Factories: [], v3RefreshIntervalMs: 0, v3RefreshMaxPools: 0,
+    factories: [], v3Factories: [], trustedFactories: [], poolProvenance: "observe",
+    v3RefreshIntervalMs: 0, v3RefreshMaxPools: 0,
     v4PoolManagers: [], v4Disabled: false, v4InitPrepassEnabled: false, wrappedNative: WETH, stablecoins: [],
     minLiquidityNative: 0, minMarketCapLiquidityUsd: 0, maxMarketCapUsd: 1e15,
     listedQuotes: [], excludeStableBases: false, minListingLiquidityUsd: 100,

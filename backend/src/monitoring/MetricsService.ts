@@ -211,11 +211,18 @@ export const FALLBACK_CRITICAL_AFTER_MS = 15 * 60_000;
 /**
  * O6: the fallback endpoint itself is "erroring" at this many failed calls per
  * minute AND this share of its calls. Owner-ruling defaults: the floor keeps a
- * lone deterministic bad call (the empty-hash getTransactionInput every ~2m)
- * from paging.
+ * lone deterministic bad call from paging (the empty-hash getTransactionInput
+ * every ~2m was one, until LaunchImageJob stopped asking for empty hashes).
  */
 export const FALLBACK_ERRORS_PER_MIN = 5;
 export const FALLBACK_ERROR_SHARE = 0.5;
+/**
+ * A breaker that refused a trip within this long (its fallback had not passed
+ * the same-chain check) still counts as refusing. A refused breaker re-requests
+ * the trip on every failed call or lag probe while the cause lasts, so the
+ * window only has to outlast a few probe intervals.
+ */
+export const FALLBACK_REFUSAL_ALERT_MS = 2 * 60_000;
 /** Replay held inside one gate continuously for this long is starved. */
 export const REPLAY_STARVED_MS = 60 * 60_000;
 /**
@@ -1631,6 +1638,33 @@ export class MetricsService {
       score -= 20;
     }
 
+    // A fallback that failed its same-chain check never carries traffic: one on
+    // another chain is refused for good, and one whose chain id cannot be read
+    // is refused whenever the breaker wants it. Either way there is no
+    // failover, so it pages like the fallback failing outright.
+    const refusing = rpcFailover.roles.filter(
+      (r) =>
+        !r.stale &&
+        (r.fallbackChainCheck === "mismatch" ||
+          (r.lastRefusedAt !== null && nowMs - r.lastRefusedAt <= FALLBACK_REFUSAL_ALERT_MS)),
+    );
+    if (refusing.length > 0) {
+      const mismatched = refusing.filter((r) => r.fallbackChainCheck === "mismatch");
+      const first = mismatched[0] ?? refusing[0];
+      const detail =
+        mismatched.length > 0
+          ? `the secondary endpoint serves chain ${first.fallbackChainId ?? "?"}, not ${first.expectedChainId ?? "?"}; ` +
+            `failover is disabled until RPC_FALLBACK_URL is fixed`
+          : `the breaker wanted to fail over (${first.lastRefusedReason ?? "primary unhealthy"}) but the secondary ` +
+            `endpoint's chain id could not be read, so it was refused`;
+      alerts.push({
+        level: "critical",
+        component: "rpc",
+        message: `RPC FALLBACK REFUSED — ${refusing.map((r) => r.role).join(", ")}: ${detail}`,
+      });
+      score -= 20;
+    }
+
     // Lag rules judge vsSource, and only while the pipeline is genuinely
     // behind its source: parked / waiting-on-node / live have nothing the
     // valve could close (thresholds stay config-relative, see lagPolicy.ts).
@@ -2266,6 +2300,23 @@ export class MetricsService {
           typeof rec.consecutiveFallbackFailures === "number" ? rec.consecutiveFallbackFailures : 0,
         lastFallbackFailureAt:
           typeof rec.lastFallbackFailureAt === "number" ? rec.lastFallbackFailureAt : null,
+        lastLagProbeAt: typeof rec.lastLagProbeAt === "number" ? rec.lastLagProbeAt : null,
+        primaryHead: typeof rec.primaryHead === "number" ? rec.primaryHead : null,
+        fallbackHead: typeof rec.fallbackHead === "number" ? rec.fallbackHead : null,
+        lagTripsTotal: typeof rec.lagTripsTotal === "number" ? rec.lagTripsTotal : 0,
+        fallbackChainCheck:
+          rec.fallbackChainCheck === "unverified" ||
+          rec.fallbackChainCheck === "verified" ||
+          rec.fallbackChainCheck === "mismatch"
+            ? rec.fallbackChainCheck
+            : null,
+        fallbackChainId: typeof rec.fallbackChainId === "number" ? rec.fallbackChainId : null,
+        expectedChainId: typeof rec.expectedChainId === "number" ? rec.expectedChainId : null,
+        refusedFailovers: typeof rec.refusedFailovers === "number" ? rec.refusedFailovers : 0,
+        lastRefusedAt: typeof rec.lastRefusedAt === "number" ? rec.lastRefusedAt : null,
+        lastRefusedReason:
+          typeof rec.lastRefusedReason === "string" ? this.scrub(rec.lastRefusedReason, 300) : null,
+        beyondHeadRefusals: typeof rec.beyondHeadRefusals === "number" ? rec.beyondHeadRefusals : 0,
       });
     }
 
@@ -2721,6 +2772,10 @@ export class MetricsService {
 
     const primaryKind = this.primaryKind();
     const roles = i.rpcFailover.roles.map((rec) => {
+      // The role's own last lag sample: both heads from one probe of its
+      // breaker. A primary momentarily ahead of the fallback reads as 0.
+      const headLagBlocks =
+        rec.primaryHead !== null && rec.fallbackHead !== null ? Math.max(0, rec.fallbackHead - rec.primaryHead) : null;
       const s = deriveSourceState({
         nowMs: now,
         role: rec.role,
@@ -2730,6 +2785,10 @@ export class MetricsService {
         stale: rec.stale,
         lastFailoverReason: this.scrub(rec.lastFailoverReason),
         primaryKind,
+        primaryHead: rec.primaryHead,
+        fallbackHead: rec.fallbackHead,
+        headLagBlocks,
+        probedAt: rec.lastLagProbeAt,
         nodeState: node.state,
         nodeBehindTip: node.behindTip,
       });

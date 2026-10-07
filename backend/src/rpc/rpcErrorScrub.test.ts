@@ -284,13 +284,23 @@ describe("FailoverChainClient over real HttpChainClients", () => {
     let fallbackHealthy = true;
     const fallback = makeHttpClient(
       FALLBACK_URL,
-      { call: () => (fallbackHealthy ? Promise.resolve("0x") : Promise.reject(fallbackRaw)) },
+      {
+        call: () => (fallbackHealthy ? Promise.resolve("0x") : Promise.reject(fallbackRaw)),
+        // Its same-chain check before its first use: Robinhood Chain.
+        send: (method) => (method === "eth_chainId" ? Promise.resolve("0x1237") : Promise.reject(fallbackRaw)),
+      },
       logger,
     );
     const client = new FailoverChainClient(
       primary,
       fallback,
-      { failureThreshold: 2, fallbackFailureThreshold: 1, maxHeadLagBlocks: 0, onModeChange: (s) => statuses.push(s) },
+      {
+        failureThreshold: 2,
+        fallbackFailureThreshold: 1,
+        maxHeadLagBlocks: 0,
+        expectedChainId: 4663,
+        onModeChange: (s) => statuses.push(s),
+      },
       logger,
     );
 
@@ -316,6 +326,58 @@ describe("FailoverChainClient over real HttpChainClients", () => {
       ].join("\n");
       expect(logger.lines.some((l) => l.message.startsWith("RPC FALLBACK MODE"))).toBe(true);
       expect(logger.lines.some((l) => l.message.startsWith("Primary RPC call failed"))).toBe(true);
+      expect(surfaces).toContain("fallback.example.test");
+      expect(surfaces).not.toContain(KEY);
+      expect(surfaces).not.toContain(FALLBACK_KEY);
+    } finally {
+      client.stop();
+    }
+  });
+
+  it("keeps both keys out of a failed same-chain check, a refused trip and a chain mismatch", async () => {
+    const primaryRaw = httpStatusError(KEYED_URL, 403, "Forbidden", LEAKY_BODIES["json-escaped"](KEYED_URL));
+    const fallbackRaw = httpStatusError(FALLBACK_URL, 401, "Unauthorized", LEAKY_BODIES.plain(FALLBACK_URL));
+    const logger = new RecordingLogger();
+
+    const primary = makeHttpClient(KEYED_URL, { call: () => Promise.reject(primaryRaw) }, logger);
+    let chainAnswer: "fail" | "other-chain" = "fail";
+    const fallback = makeHttpClient(
+      FALLBACK_URL,
+      {
+        call: () => Promise.resolve("0x"),
+        send: () => (chainAnswer === "fail" ? Promise.reject(fallbackRaw) : Promise.resolve("0x1")),
+      },
+      logger,
+    );
+    const client = new FailoverChainClient(
+      primary,
+      fallback,
+      { failureThreshold: 1, maxHeadLagBlocks: 0, expectedChainId: 4663 },
+      logger,
+    );
+
+    try {
+      const unverifiedErr = await rejection(client.call("0xdead", "0x01"));
+      const unverified = client.getStatus();
+      expect(unverified).toMatchObject({ mode: "primary", fallbackChainCheck: "unverified", refusedFailovers: 1 });
+      expect(unverified.lastRefusedReason).toMatch(/^call: RPC "call" failed after 1 attempt\(s\): server response 403/);
+
+      chainAnswer = "other-chain";
+      const mismatchErr = await rejection(client.call("0xdead", "0x01"));
+      const mismatch = client.getStatus();
+      expect(mismatch).toMatchObject({ fallbackChainCheck: "mismatch", fallbackChainId: 1, refusedFailovers: 2 });
+
+      expect(logger.lines.some((l) => l.message.startsWith("RPC fallback same-chain check could not read"))).toBe(true);
+      expect(logger.lines.some((l) => l.message.startsWith("RPC FAILOVER REFUSED"))).toBe(true);
+      expect(logger.lines.some((l) => l.message.startsWith("RPC FALLBACK REFUSED"))).toBe(true);
+      const surfaces = [
+        logger.text(),
+        JSON.stringify(unverified),
+        JSON.stringify(mismatch),
+        everythingVisible(unverifiedErr),
+        everythingVisible(mismatchErr),
+      ].join("\n");
+      expect(surfaces).toContain(HOST);
       expect(surfaces).toContain("fallback.example.test");
       expect(surfaces).not.toContain(KEY);
       expect(surfaces).not.toContain(FALLBACK_KEY);

@@ -478,6 +478,30 @@ describe("launches.listByBlockRange (SQLite)", () => {
   });
 });
 
+describe("launches.listImageScanQueue (SQLite)", () => {
+  it("leaves out launches whose creation tx hash is not known yet", async () => {
+    const { repos } = makeEnv();
+    const tok = (address: string) => ({
+      address, symbol: "T", name: "T", decimals: 18, totalSupply: "0", firstSeenBlock: 1, logoUrl: null,
+    });
+    const launch = (token: string, block: number, txHash: string) => ({
+      token, deployer: "0xdeployer00000000000000000000000000000001", pool: "0xpool000000000000000000000000000000000000",
+      pairToken: "0xweth000000000000000000000000000000000000", factory: "0x0d1ebb179cdbca88d74c923c4255cb2b17474afd",
+      block, ts: block, txHash, initialBuyAmount: "0",
+    });
+    const known = "0x00000000000000000000000000000000000000a1";
+    const unknown = "0x00000000000000000000000000000000000000a2";
+    await repos.tokens.upsert(tok(known));
+    await repos.tokens.upsert(tok(unknown));
+    await repos.launches.upsert(launch(known, 10, `0x${"ab".repeat(32)}`));
+    await repos.launches.upsert(launch(unknown, 11, ""));
+
+    const queue = await repos.launches.listImageScanQueue(10);
+    // The newer launch has no hash, so a node could only refuse the read.
+    expect(queue.map((l) => l.token)).toEqual([known]);
+  });
+});
+
 describe("tokenListings.rebuild (SQLite)", () => {
   it("forwards through the adapter and registers the UDFs on a fresh :memory: handle", async () => {
     // Smoke for the SQL-side rebuild twin: a two-pair market (one clears the

@@ -80,6 +80,16 @@ export class RateLimiter {
     const wait = slot - now;
     if (wait > 0) await sleep(wait);
   }
+
+  /**
+   * Hold every caller back for `ms` from now: no slot is granted before the
+   * pause ends, after which pacing resumes evenly. A token bucket refills only
+   * while nobody draws on it, so a 429 must quiet the whole client, not just
+   * the call that got it. Slots granted before the pause keep their times.
+   */
+  public pause(ms: number): void {
+    this.nextSlot = Math.max(this.nextSlot, Date.now() + Math.max(0, ms));
+  }
 }
 
 /**

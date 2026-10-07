@@ -156,7 +156,7 @@ function reducer(state: NestMapsState, action: Action): NestMapsState {
         ...state,
         expanding: false,
         graph: state.graph
-          ? { ...state.graph, ...mergeGraphs(state.graph, action.graph) }
+          ? { ...state.graph, ...mergeGraphs(state.graph, action.graph), truncated: state.graph.truncated || action.graph.truncated }
           : action.graph,
       };
     case "EXPAND_ERROR":
@@ -303,7 +303,7 @@ export function NestMapsProvider({
         const { graph } = await fetchGraphExpand(
           {
             address,
-            viewMode: state.viewMode,
+            viewMode: address.toLowerCase() === state.graph.centerAddress.toLowerCase() ? state.viewMode : "wallet",
             timeRange: state.settings.timeRange,
           },
           state.dataSource,

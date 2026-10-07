@@ -9,50 +9,10 @@ import {
   computeNodeDegrees,
 } from "@/lib/maps/edgeRouting";
 import { computeRadialLayout, nodeOrgGroup, nodeSize } from "@/lib/maps/layout";
-import type { MapFilters, MapsDataSource, NestEdge, NestGraph, NestNode } from "@/lib/maps/types";
+import type { MapsDataSource, NestEdge, NestNode } from "@/lib/maps/types";
 import { useNestMaps } from "./useNestMapsStore";
-
-function applyFilters(
-  graph: NestGraph,
-  filters: MapFilters,
-  hiddenAddresses: Set<string>,
-): NestGraph {
-  let nodes = [...graph.nodes];
-  let edges = [...graph.edges];
-
-  if (hiddenAddresses.size > 0) {
-    nodes = nodes.filter(
-      (n) => n.isCenter || !hiddenAddresses.has(n.address.toLowerCase()),
-    );
-  }
-  if (filters.excludeContracts) {
-    nodes = nodes.filter((n) => n.category !== "token_contract");
-  }
-  if (filters.excludeLps) {
-    nodes = nodes.filter((n) => n.category !== "liquidity_pool");
-  }
-  if (filters.hideSmallHolders) {
-    nodes = nodes.filter(
-      (n) => n.isCenter || (n.holderShare ?? 0) >= 0.005 || (n.balanceUsd ?? 0) >= 1000,
-    );
-  }
-  if (filters.walletType) {
-    nodes = nodes.filter((n) => n.isCenter || n.category === filters.walletType);
-  }
-  if (filters.label) {
-    nodes = nodes.filter((n) => n.isCenter || n.labels?.includes(filters.label!));
-  }
-  if (filters.directNeighborsOnly) {
-    nodes = nodes.filter((n) => n.isCenter || (n.level ?? 99) <= 1);
-  }
-
-  const allowed = new Set(nodes.map((n) => n.address.toLowerCase()));
-  edges = edges.filter(
-    (e) => allowed.has(e.source.toLowerCase()) && allowed.has(e.target.toLowerCase()),
-  );
-
-  return { ...graph, nodes, edges };
-}
+import { applyFilters } from "@/lib/maps/filters";
+import { mergeWalletHoldings } from "@/lib/maps/values";
 
 function toFlowNode(
   node: NestNode,
@@ -402,39 +362,11 @@ export function useWalletPortfolio(address: string | null, enabled: boolean) {
 
         if (cancelled) return;
 
-        const merged = new Map<string, import("@/lib/maps/types").TokenHolding>();
-
-        for (const t of nodeRes?.wallet?.tokensHeld ?? []) {
-          merged.set(t.tokenAddress.toLowerCase(), t);
-        }
-
-        for (const b of balRes?.balances ?? []) {
-          const key = (b.assetId ?? b.symbol).toLowerCase();
-          if (!merged.has(key)) {
-            merged.set(key, {
-              tokenAddress: b.assetId,
-              symbol: b.symbol,
-              name: b.symbol,
-              balance: String(b.balance),
-              balanceUsd: null,
-              decimals: 18,
-            });
-          }
-        }
-
-        if (merged.size === 0 && walletDetails?.address.toLowerCase() === address.toLowerCase()) {
-          for (const t of walletDetails.tokensHeld) {
-            merged.set(t.tokenAddress.toLowerCase(), t);
-          }
-        }
-
-        setHoldings([...merged.values()].sort((a, b) => {
-          const aNum = parseFloat(a.balance) || 0;
-          const bNum = parseFloat(b.balance) || 0;
-          return bNum - aNum;
-        }));
+        const indexed = nodeRes?.wallet?.tokensHeld ??
+          (walletDetails?.address.toLowerCase() === address.toLowerCase() ? walletDetails.tokensHeld : []);
+        setHoldings(mergeWalletHoldings(indexed, balRes?.balances ?? []));
       } catch {
-        if (!cancelled) setHoldings(walletDetails?.tokensHeld ?? []);
+        if (!cancelled) setHoldings(walletDetails?.address.toLowerCase() === address.toLowerCase() ? walletDetails.tokensHeld : []);
       } finally {
         if (!cancelled) setLoading(false);
       }

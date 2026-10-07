@@ -86,14 +86,14 @@ export const explorerClient = {
     get<Paginated<BlockSummary>>(`/blocks${qs({ limit, cursor })}`, 3),
   getBlock: (id: string) => get<BlockDetailResponse>(`/blocks/${encodeURIComponent(id)}`, 10),
 
-  listTransactions: (limit = 25, cursor?: number) =>
+  listTransactions: (limit = 25, cursor?: number | string) =>
     get<Paginated<TxSummary>>(`/transactions${qs({ limit, cursor })}`, 3),
   getTransaction: (hash: string) => get<TxDetailResponse>(`/transactions/${encodeURIComponent(hash)}`, 30),
 
   getAddress: (address: string) => get<AddressDetail>(`/addresses/${encodeURIComponent(address)}`, 5),
-  addressTransactions: (address: string, direction = "all", limit = 25, cursor?: number) =>
+  addressTransactions: (address: string, direction = "all", limit = 25, cursor?: number | string) =>
     get<Paginated<TxSummary>>(`/addresses/${encodeURIComponent(address)}/transactions${qs({ direction, limit, cursor })}`, 5),
-  addressTransfers: (address: string, limit = 25, cursor?: number) =>
+  addressTransfers: (address: string, limit = 25, cursor?: number | string) =>
     get<Paginated<TransferDto>>(`/addresses/${encodeURIComponent(address)}/transfers${qs({ limit, cursor })}`, 5),
   addressCounterparties: (address: string, limit = 25) =>
     get<{ items: Counterparty[]; total: number }>(`/addresses/${encodeURIComponent(address)}/counterparties${qs({ limit })}`, 10),

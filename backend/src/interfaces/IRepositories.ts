@@ -80,7 +80,15 @@ export interface ITokenRepository {
 
 /** Persistence for pairs. */
 export interface IPairRepository {
+  /** Insert a pair; on conflict only a missing fee tier or PoolId is filled, and only when the identity matches. */
   upsert(pair: Pair): Promise<void>;
+  /**
+   * Set the factory of a stored V2 pair that has none (factory = ''), when its
+   * tokens are `token0`/`token1`; true when a row changed. The one identity
+   * change the pair store takes: PairService calls it only with a trusted
+   * factory's own PairCreated for that pool.
+   */
+  fillMissingFactory(address: string, token0: string, token1: string, factory: string): Promise<boolean>;
   get(address: string): Promise<Pair | undefined>;
   /** Batch point-get — one query, keyed by (lowercased) address. */
   getMany(addresses: string[]): Promise<Map<string, Pair>>;
@@ -346,6 +354,7 @@ export interface ILaunchRepository {
   /**
    * LaunchImageJob queue: launches whose token has no logo and whose creation
    * calldata has not been scanned (image_scan_ts IS NULL), newest first.
+   * Launches without a full creation tx hash are left out until one is known.
    */
   listImageScanQueue(limit: number): Promise<Launch[]>;
   /**

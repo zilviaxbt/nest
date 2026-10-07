@@ -99,4 +99,15 @@ export interface IChainClient {
    * node's.
    */
   getSyncStatus?(): Promise<SyncStatus | false | null>;
+
+  /**
+   * The endpoint's own `eth_chainId`, read from the wire. Unlike
+   * {@link getNetwork}, which may answer from configuration without asking,
+   * this is what the endpoint itself serves. Optional; FailoverChainClient
+   * uses it to check a fallback is on the primary's chain before using it.
+   *
+   * Only meaningful on a direct client for ONE endpoint, for the same reason
+   * as {@link getSyncStatus}: a routing wrapper must not implement it.
+   */
+  getChainId?(): Promise<number>;
 }

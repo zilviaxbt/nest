@@ -1,10 +1,11 @@
 import { config as loadDotenv } from "dotenv";
 
 import { TELEGRAM_BOT_USERNAME_RE, resolveExternalChannels } from "../alerts/externalChannels";
+import { LAUNCHPADS } from "../launchpads/registry";
 import { parseDiscordWebhookUrl } from "../notify/discordWebhookApi";
 import { decodeSecretBoxKey } from "../notify/secretBox";
 import { TELEGRAM_CHAT_ID_RE, parseTelegramBotToken } from "../notify/telegramApi";
-import type { AppConfig, LogLevel, NestRole, OpsNotifyWireFormat } from "../types";
+import type { AppConfig, LogLevel, NestRole, OpsNotifyWireFormat, PoolProvenanceMode } from "../types";
 
 /**
  * Loads and validates configuration from the environment exactly once.
@@ -272,6 +273,17 @@ function parseLogLevel(fallback: LogLevel): LogLevel {
   return raw as LogLevel;
 }
 
+/**
+ * DEX_POOL_PROVENANCE, default `observe`. A typo must not silently pick a
+ * mode: either one would be wrong for the operator who meant the other.
+ */
+function parsePoolProvenance(): PoolProvenanceMode {
+  const raw = process.env.DEX_POOL_PROVENANCE?.trim().toLowerCase();
+  if (!raw) return "observe";
+  if (raw === "observe" || raw === "enforce") return raw;
+  throw new Error(`DEX_POOL_PROVENANCE must be one of observe, enforce, got ${quoteRejected(raw)}`);
+}
+
 export interface LoadConfigResult {
   readonly config: AppConfig;
   /** Non-fatal warnings surfaced during load (logged after the logger exists). */
@@ -311,11 +323,29 @@ export function loadConfig(): LoadConfigResult {
     );
   }
 
+  // The trusted factory set is a union so that no factory the code already
+  // knows about can drop out of it through a missing .env line. The launchpad
+  // registry's pool factories (Pons, Party, Openfair) live only in code, and the
+  // V3 list used to be documentation only; leaving either out would reject every
+  // new pad launch pool or every new V3 pool.
   const factories = parseAddressList("DEX_FACTORY_ADDRESSES");
-  if (factories.length === 0) {
+  const v3Factories = parseAddressList("DEX_V3_FACTORY_ADDRESSES");
+  const trustedFactories = [
+    ...new Set([
+      ...factories,
+      ...v3Factories,
+      ...LAUNCHPADS.flatMap((pad) => pad.poolFactories.map((f) => f.toLowerCase())),
+      ...parseAddressList("DEX_TRUSTED_FACTORY_ADDRESSES"),
+    ]),
+  ];
+  const poolProvenance = parsePoolProvenance();
+  if (trustedFactories.length === 0) {
     warnings.push(
-      "DEX_FACTORY_ADDRESSES is empty — pairs will still be discovered dynamically " +
-        "from swap/sync events, but new-pair detection via PairCreated is disabled.",
+      "No trusted DEX factory is configured (DEX_FACTORY_ADDRESSES, DEX_V3_FACTORY_ADDRESSES, " +
+        "DEX_TRUSTED_FACTORY_ADDRESSES and the launchpad registry are all empty) — " +
+        (poolProvenance === "enforce"
+          ? "with DEX_POOL_PROVENANCE=enforce no new V2/V3 pool will be discovered."
+          : "every newly discovered V2/V3 pool will be counted as untrusted."),
     );
   }
 
@@ -355,6 +385,17 @@ export function loadConfig(): LoadConfigResult {
     "RPC_FALLBACK_MAX_RPS",
     "RPC_FALLBACK_MAX_CONCURRENCY",
   );
+  // Lag-trip hysteresis: trip beyond MAX_HEAD_LAG, recover only within
+  // RECOVERY_MAX_HEAD_LAG. A recovery bound above the trip bound would let a
+  // node flap between the two, so it is clamped and the clamp is named.
+  const failoverMaxHeadLag = Math.max(0, parseInteger("RPC_FAILOVER_MAX_HEAD_LAG", 1_000));
+  const failoverRecoveryLagRaw = Math.max(0, parseInteger("RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG", 100));
+  if (rpcFallbackUrl && failoverMaxHeadLag > 0 && failoverRecoveryLagRaw > failoverMaxHeadLag) {
+    warnings.push(
+      `RPC_FAILOVER_RECOVERY_MAX_HEAD_LAG (${failoverRecoveryLagRaw}) is above RPC_FAILOVER_MAX_HEAD_LAG ` +
+        `(${failoverMaxHeadLag}); using ${failoverMaxHeadLag}, which leaves no hysteresis between trip and recovery.`,
+    );
+  }
   // Explorer Plan A partition manager (design §5.1). The retirement band is
   // "HH-HH" in UTC hours; anything else keeps the default and warns.
   const retireWindowRaw = optionalString("EXPLORER_PARTITION_RETIRE_WINDOW_UTC");
@@ -392,7 +433,9 @@ export function loadConfig(): LoadConfigResult {
       failureThreshold: Math.max(1, parseInteger("RPC_FAILOVER_THRESHOLD", 3)),
       probeIntervalMs: Math.max(1_000, parseInteger("RPC_FAILOVER_PROBE_INTERVAL_MS", 15_000)),
       recoveryProbes: Math.max(1, parseInteger("RPC_FAILOVER_RECOVERY_PROBES", 3)),
-      maxHeadLagBlocks: Math.max(0, parseInteger("RPC_FAILOVER_MAX_HEAD_LAG", 1_000)),
+      maxHeadLagBlocks: failoverMaxHeadLag,
+      recoveryMaxHeadLagBlocks: Math.min(failoverMaxHeadLag, failoverRecoveryLagRaw),
+      lagTripProbes: Math.max(1, parseInteger("RPC_FAILOVER_LAG_TRIP_PROBES", 3)),
       primaryMaxRetries: Math.max(0, parseInteger("RPC_FAILOVER_PRIMARY_RETRIES", 2)),
     },
     chainId: Number.isNaN(chainId) ? undefined : chainId,
@@ -492,7 +535,9 @@ export function loadConfig(): LoadConfigResult {
     },
     dex: {
       factories,
-      v3Factories: parseAddressList("DEX_V3_FACTORY_ADDRESSES"),
+      v3Factories,
+      trustedFactories,
+      poolProvenance,
       v3RefreshIntervalMs: Math.max(5000, parseInteger("V3_REFRESH_INTERVAL_MS", 20000)),
       v3RefreshMaxPools: Math.max(0, parseInteger("V3_REFRESH_MAX_POOLS", 200)),
       // V4 singleton PoolManagers (pools.trade et al). Empty = v4 ingestion

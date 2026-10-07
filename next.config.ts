@@ -30,6 +30,16 @@ const nextConfig: NextConfig = {
   // The droplet pipeline ships .next/standalone as the deploy artifact so the
   // droplet never builds. `next start` on the box is unaffected.
   output: "standalone",
+  // sharp 0.35 loads its libvips/libheif version manifest through a
+  // template-literal require that output tracing cannot follow, and the
+  // tracer's copy-all-of-@img special case is keyed on sharp's pre-0.35 entry
+  // (sharp/lib/index.js). Without versions.json the bundled sharp reports no
+  // libheif version and Next's AVIF guard fails closed: AVIF sources would be
+  // served at their original size and format. Ship the manifests explicitly;
+  // lib/image-optimizer-standalone.test.ts fails if the bundle would lose them.
+  outputFileTracingIncludes: {
+    "/**": ["./node_modules/@img/sharp-*/versions.json"],
+  },
   images: {
     remotePatterns: [
       { protocol: "https", hostname: "assets.coingecko.com" },

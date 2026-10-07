@@ -94,6 +94,8 @@ function makeService(repos: IRepositories, priceByToken: Record<string, number |
   const dex: DexConfig = {
     factories: [],
     v3Factories: [],
+    trustedFactories: [],
+    poolProvenance: "observe",
     v3RefreshIntervalMs: 0,
     v3RefreshMaxPools: 0,
     v4PoolManagers: [],
