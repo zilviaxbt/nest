@@ -7,8 +7,10 @@ import type {
   NestSwapQuote,
   SubmissionReport,
   SwapErrorBody,
+  SwapErrorToken,
   SwapExecutionResponse,
   SwapStatusResponse,
+  SwapTokenResponse,
   TokenRef,
 } from "./types";
 
@@ -18,6 +20,8 @@ export class SwapClientError extends Error {
   readonly retryable: boolean;
   readonly correlationId?: string;
   readonly requiresAcknowledgement: boolean;
+  /** The refused token on REGION_RESTRICTED (HTTP 451). */
+  readonly token?: SwapErrorToken;
 
   constructor(body: SwapErrorBody) {
     super(body.error);
@@ -26,6 +30,7 @@ export class SwapClientError extends Error {
     this.retryable = body.retryable;
     this.correlationId = body.correlationId;
     this.requiresAcknowledgement = body.requiresAcknowledgement ?? false;
+    this.token = body.token;
   }
 }
 
@@ -57,16 +62,23 @@ export async function fetchFeeTier(
   return parse<NestFeeTier>(await fetch(`/api/swap/fee-tier${qs}`, { signal, cache: "no-store" }));
 }
 
+/**
+ * Resolve a token AND whether this viewer may swap it. The answer is per viewer,
+ * so it is never cached; a response without `restriction` (an older server)
+ * reads as unrestricted, and the server still refuses at quote and execute.
+ */
 export async function fetchTokenRef(
   chainId: number,
   address: string,
   signal?: AbortSignal
-): Promise<{ token: TokenRef }> {
-  return parse(
+): Promise<SwapTokenResponse> {
+  const res = await parse<{ token: TokenRef; restriction?: SwapTokenResponse["restriction"] }>(
     await fetch(`/api/swap/token?chainId=${chainId}&address=${encodeURIComponent(address)}`, {
       signal,
+      cache: "no-store",
     })
   );
+  return { token: res.token, restriction: res.restriction ?? null };
 }
 
 export async function fetchQuote(

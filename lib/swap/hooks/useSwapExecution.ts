@@ -3,8 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { EIP1193Provider } from "viem";
 import type { SwapAction, TypedDataPayload, WalletTransactionRequest } from "../actions";
-import type { NestSwapStatus } from "../types";
+import type { NestSwapStatus, SwapErrorToken } from "../types";
 import { buildSignTypedDataV4Payload } from "../typed-data";
+import { regionRefusalFrom } from "../widget-logic";
 import {
   advancePlan,
   fetchSwapStatus,
@@ -31,6 +32,12 @@ export interface ExecutionState {
   sourceHash?: string;
   destinationHash?: string;
   actualAmountOut?: string;
+  /**
+   * Set when execute answered REGION_RESTRICTED (HTTP 451). The phase stays
+   * idle: a refusal is not a failed swap, so the tracker never shows
+   * "Swap failed" and no receipt is written. The ticket latches the token.
+   */
+  refusal: { token: SwapErrorToken | null } | null;
 }
 
 const TERMINAL: NestSwapStatus[] = ["COMPLETED", "FAILED", "CANCELLED", "QUOTE_EXPIRED"];
@@ -129,6 +136,7 @@ const INITIAL: ExecutionState = {
   swapId: null,
   planId: null,
   error: null,
+  refusal: null,
 };
 
 /**
@@ -158,6 +166,22 @@ export function useSwapExecution(
   const fail = useCallback((message: string) => {
     setState((s) => ({ ...s, phase: "failed", error: message }));
   }, []);
+
+  /**
+   * True when `e` was a region refusal, which ends the run quietly: back to idle
+   * with the refused token, never `failed`. Checked first in every catch.
+   */
+  const refused = useCallback(
+    (e: unknown): boolean => {
+      const refusal = regionRefusalFrom(e);
+      if (!refusal) return false;
+      cancelled.current = true;
+      stopPolling();
+      setState({ ...INITIAL, refusal });
+      return true;
+    },
+    [stopPolling]
+  );
 
   const runAction = useCallback(
     async (action: SwapAction, planId: string | null, quoteId: string) => {
@@ -255,6 +279,7 @@ export function useSwapExecution(
             fail("Unsupported action.");
         }
       } catch (e) {
+        if (refused(e)) return;
         if (isUserRejection(e)) {
           fail("You rejected the request in your wallet.");
         } else {
@@ -331,6 +356,7 @@ export function useSwapExecution(
         setState((s) => ({ ...s, swapId: res.swapId, planId: res.planId ?? null, status: res.status }));
         await runRef.current(res.action, res.planId ?? null, quoteId);
       } catch (e) {
+        if (refused(e)) return;
         fail(e instanceof SwapClientError ? e.message : e instanceof Error ? e.message : "Could not start swap.");
       }
     },

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchQuote, SwapClientError } from "../client";
-import type { NestQuoteRequest, NestSwapQuote } from "../types";
+import type { NestQuoteRequest, NestSwapQuote, SwapErrorToken } from "../types";
 
 export interface UseSwapQuoteInput {
   swapper?: `0x${string}` | null;
@@ -15,6 +15,8 @@ export interface UseSwapQuoteInput {
   slippageBps?: number;
   /** Debounce delay for amount changes (ms). */
   debounceMs?: number;
+  /** False stops quoting (aborting any in flight), e.g. while a token is region-blocked. Default true. */
+  enabled?: boolean;
 }
 
 export interface UseSwapQuoteResult {
@@ -22,6 +24,8 @@ export interface UseSwapQuoteResult {
   loading: boolean;
   error: string | null;
   errorCode: string | null;
+  /** The refused token when errorCode is REGION_RESTRICTED. */
+  errorToken: SwapErrorToken | null;
   refresh: () => void;
 }
 
@@ -39,12 +43,14 @@ export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [errorToken, setErrorToken] = useState<SwapErrorToken | null>(null);
   const [nonce, setNonce] = useState(0);
 
   const latestReqId = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
 
   const ready =
+    input.enabled !== false &&
     Boolean(input.swapper) &&
     Boolean(input.tokenIn) &&
     Boolean(input.tokenOut) &&
@@ -71,6 +77,7 @@ export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
       setQuote(null);
       setError(null);
       setErrorCode(null);
+      setErrorToken(null);
       setLoading(false);
       controllerRef.current?.abort();
       return;
@@ -100,12 +107,14 @@ export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
           setQuote(res.quote);
           setError(null);
           setErrorCode(null);
+          setErrorToken(null);
         })
         .catch((e) => {
           if (controller.signal.aborted || reqId !== latestReqId.current) return;
           setQuote(null);
           setError(e instanceof Error ? e.message : "Failed to fetch quote");
           setErrorCode(e instanceof SwapClientError ? e.code : "INTERNAL_ERROR");
+          setErrorToken(e instanceof SwapClientError ? e.token ?? null : null);
         })
         .finally(() => {
           if (reqId === latestReqId.current) setLoading(false);
@@ -116,5 +125,5 @@ export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, ready, debounceMs]);
 
-  return { quote, loading, error, errorCode, refresh };
+  return { quote, loading, error, errorCode, errorToken, refresh };
 }

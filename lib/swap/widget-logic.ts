@@ -10,8 +10,15 @@
 import { formatUnits } from "viem";
 import { formatUsdCentsFloor } from "@/lib/format";
 import { ETHEREUM_CHAIN_ID, ROBINHOOD_CHAIN_ID } from "./constants";
+import { regionButtonLabel } from "./region-copy";
+import type { SwapErrorToken } from "./types";
 
 export type PrimaryButtonIntent = "connect" | "review" | "disabled";
+
+/** The ticket is region-blocked on this token (display symbol; may be null). */
+export interface RegionBlock {
+  symbol: string | null;
+}
 
 export interface PrimaryButtonInput {
   isConnected: boolean;
@@ -22,6 +29,8 @@ export interface PrimaryButtonInput {
   hasUnacknowledgedWarnings: boolean;
   crossChain: boolean;
   insufficientBalance?: boolean;
+  /** Set when either side is a Stock Token this viewer may not swap. Outranks every other state. */
+  regionBlock?: RegionBlock | null;
 }
 
 export interface PrimaryButtonState {
@@ -35,8 +44,14 @@ export interface PrimaryButtonState {
  * widget state. This mirrors the familiar Uniswap/CoW button progression.
  * Labels are sentence case — uppercase (and Title Case) never on buttons
  * (docs/AURORA.md → Typography).
+ *
+ * The region block comes first, above "Connect wallet": connecting cannot make
+ * the swap possible (PROPOSED precedence, docs/AURORA.md 2026-10-07).
  */
 export function resolvePrimaryButton(input: PrimaryButtonInput): PrimaryButtonState {
+  if (input.regionBlock) {
+    return { label: regionButtonLabel(input.regionBlock.symbol), disabled: true, intent: "disabled" };
+  }
   if (!input.isConnected) {
     return { label: "Connect wallet", disabled: false, intent: "connect" };
   }
@@ -63,6 +78,38 @@ export function resolvePrimaryButton(input: PrimaryButtonInput): PrimaryButtonSt
     disabled: false,
     intent: "review",
   };
+}
+
+/**
+ * The ticket's region state from its two sides, input first, then output
+ * (Uniswap's useGeoRestrictedTokenSymbol precedence). A side is restricted when
+ * the token route flagged it for this viewer or the server refused it with a 451.
+ */
+export function resolveRegionBlock(
+  tokenIn: { symbol: string; restricted: boolean } | null,
+  tokenOut: { symbol: string; restricted: boolean } | null
+): RegionBlock | null {
+  if (tokenIn?.restricted) return { symbol: tokenIn.symbol };
+  if (tokenOut?.restricted) return { symbol: tokenOut.symbol };
+  return null;
+}
+
+function isSwapErrorToken(v: unknown): v is SwapErrorToken {
+  if (!v || typeof v !== "object") return false;
+  const t = v as Record<string, unknown>;
+  return typeof t.chainId === "number" && typeof t.address === "string" && (t.symbol === null || typeof t.symbol === "string");
+}
+
+/**
+ * A REGION_RESTRICTED server refusal, from whatever was thrown (duck-typed on
+ * `code`, so it works on a SwapClientError without importing the client). The
+ * token is null when the 451 did not name one.
+ */
+export function regionRefusalFrom(e: unknown): { token: SwapErrorToken | null } | null {
+  if (!e || typeof e !== "object") return null;
+  if ((e as { code?: unknown }).code !== "REGION_RESTRICTED") return null;
+  const token = (e as { token?: unknown }).token;
+  return { token: isSwapErrorToken(token) ? token : null };
 }
 
 /** Native-token amount (human units) reserved for gas when using MAX. */

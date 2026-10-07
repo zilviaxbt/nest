@@ -69,6 +69,7 @@ function makeState(overrides: Partial<ExecutionState> = {}): ExecutionState {
     swapId: "swap-abc",
     planId: null,
     error: null,
+    refusal: null,
     ...overrides,
   };
 }

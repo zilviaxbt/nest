@@ -8,9 +8,13 @@ import {
   isCrossChain,
   networkName,
   percentToBps,
+  regionRefusalFrom,
   resolvePrimaryButton,
+  resolveRegionBlock,
   NATIVE_GAS_RESERVE,
 } from "./widget-logic";
+import { regionButtonLabel, regionNotice, regionTicker } from "./region-copy";
+import { SwapClientError } from "./client";
 
 describe("resolvePrimaryButton", () => {
   const base = {
@@ -198,5 +202,93 @@ describe("computeMaxAmount floors — MAX may never exceed the balance", () => {
   it("native reserve still applies before flooring", () => {
     const max = Number(computeMaxAmount(1.0, true));
     expect(max).toBeLessThanOrEqual(1.0 - 0.0005);
+  });
+});
+
+describe("Stock Token region block (ticket state)", () => {
+  const base = {
+    isConnected: true,
+    hasTokenOut: true,
+    hasValidAmount: true,
+    quoteReady: true,
+    loading: false,
+    hasUnacknowledgedWarnings: false,
+    crossChain: false,
+  };
+  const NVDA_BLOCK = { symbol: "NVDA" };
+
+  it("T-W1: a region block disables the button with the region label", () => {
+    expect(resolvePrimaryButton({ ...base, regionBlock: NVDA_BLOCK })).toEqual({
+      label: "NVDA unavailable in your region",
+      disabled: true,
+      intent: "disabled",
+    });
+    expect(resolvePrimaryButton({ ...base, regionBlock: null }).label).toBe("Review swap");
+  });
+
+  it("T-W2: the region state outranks every other button state, Connect wallet included", () => {
+    for (const state of [
+      { isConnected: false },
+      { hasTokenOut: false },
+      { hasValidAmount: false },
+      { insufficientBalance: true },
+      { loading: true },
+      { quoteReady: false },
+      { hasUnacknowledgedWarnings: true },
+      { crossChain: true },
+    ]) {
+      const r = resolvePrimaryButton({ ...base, ...state, regionBlock: NVDA_BLOCK });
+      expect(r, JSON.stringify(state)).toEqual({
+        label: "NVDA unavailable in your region",
+        disabled: true,
+        intent: "disabled",
+      });
+    }
+  });
+
+  it("T-W3: names the input side first, then the output side", () => {
+    const usdg = { symbol: "USDG", restricted: false };
+    const nvda = { symbol: "NVDA", restricted: true };
+    const tsla = { symbol: "TSLA", restricted: true };
+    expect(resolveRegionBlock(nvda, usdg)).toEqual({ symbol: "NVDA" });
+    expect(resolveRegionBlock(usdg, nvda)).toEqual({ symbol: "NVDA" });
+    expect(resolveRegionBlock(usdg, null)).toBeNull();
+    expect(resolveRegionBlock(null, null)).toBeNull();
+    expect(resolveRegionBlock(usdg, { symbol: "ETH", restricted: false })).toBeNull();
+    expect(resolveRegionBlock(tsla, nvda)).toEqual({ symbol: "TSLA" });
+  });
+
+  it("T-W4: recognises a REGION_RESTRICTED refusal and nothing else", () => {
+    const token = { chainId: 4663, address: "0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec", symbol: "NVDA" };
+    const refused = new SwapClientError({
+      error: "NVDA is not tradable in your region.",
+      code: "REGION_RESTRICTED",
+      retryable: false,
+      correlationId: "c",
+      token,
+    });
+    expect(regionRefusalFrom(refused)).toEqual({ token });
+    expect(regionRefusalFrom({ code: "REGION_RESTRICTED" })).toEqual({ token: null });
+    expect(regionRefusalFrom({ code: "REGION_RESTRICTED", token: { chainId: "4663" } })).toEqual({ token: null });
+    expect(regionRefusalFrom({ code: "NO_ROUTE" })).toBeNull();
+    expect(regionRefusalFrom(new Error("REGION_RESTRICTED"))).toBeNull();
+    expect(regionRefusalFrom(null)).toBeNull();
+    expect(regionRefusalFrom("REGION_RESTRICTED")).toBeNull();
+  });
+
+  it("T-W5: the copy is exact, falls back without a ticker, and survives hostile symbols", () => {
+    expect(regionButtonLabel("NVDA")).toBe("NVDA unavailable in your region");
+    expect(regionNotice("NVDA")).toBe("NVDA is not tradable in your region.");
+    expect(regionButtonLabel(null)).toBe("Unavailable in your region");
+    expect(regionNotice(undefined)).toBe("This token is not tradable in your region.");
+    expect(regionNotice("")).toBe("This token is not tradable in your region.");
+    expect(regionTicker("NV‮DA")).toBe("NVDA"); // bidi override stripped
+    expect(regionTicker("  NV​DA \n")).toBe("NVDA");
+    expect(regionTicker("BRK B")).toBe("BRK B");
+    expect(regionTicker("\u0000‮")).toBeNull();
+    const huge = regionTicker("N".repeat(40_000));
+    expect(huge).toBe(`${"N".repeat(15)}…`);
+    expect(Array.from(huge!)).toHaveLength(16);
+    expect(regionTicker("1234567890123456")).toBe("1234567890123456"); // exactly 16 is kept whole
   });
 });
