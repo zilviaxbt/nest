@@ -1,7 +1,4 @@
-/** Minimal executor surface shared by the DEX and explorer PG repositories. */
-interface CountExecutor {
-  query<T>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
-}
+import { type CatalogExecutor, listLiveChildren } from "./pgCatalog";
 
 /**
  * Planner-estimate row count for tables where exact COUNT(*) is a full scan.
@@ -20,16 +17,28 @@ interface CountExecutor {
  * 1%). It reads one catalog row. A value of -1 means the table has never been
  * vacuumed or analyzed (fresh table) — fall back to the exact count, which is
  * cheap precisely when that is true.
+ *
+ * A partitioned parent (relkind 'p', Explorer Plan A) stores no rows and
+ * autovacuum never sets its reltuples, so that fallback would COUNT(*) every
+ * partition: the very scan this function exists to prevent. For 'p' the
+ * estimate is the sum of the attached children's reltuples, read from the
+ * catalog without opening any child (pgCatalog.ts). It is never exact, and a
+ * child that has not been analyzed yet counts 0 until autovacuum reaches it.
  */
 export async function approxPgCount(
-  exec: CountExecutor,
+  exec: CatalogExecutor,
   table: string,
   exact: () => Promise<number>,
 ): Promise<number> {
-  const { rows } = await exec.query<{ c: string | number | null }>(
-    `SELECT reltuples::bigint AS c FROM pg_class WHERE oid = to_regclass($1)`,
-    [`public.${table}`],
+  const qualified = `public.${table}`;
+  const { rows } = await exec.query<{ kind: string | null; c: string | number | null }>(
+    `SELECT relkind::text AS kind, reltuples::bigint AS c FROM pg_class WHERE oid = to_regclass($1)`,
+    [qualified],
   );
+  if (rows[0]?.kind === "p") {
+    const children = await listLiveChildren(exec, qualified);
+    return children.reduce((sum, child) => sum + child.tuples, 0);
+  }
   const estimate = rows[0]?.c == null ? -1 : Number(rows[0].c);
   if (estimate >= 0) return estimate;
   return exact();
