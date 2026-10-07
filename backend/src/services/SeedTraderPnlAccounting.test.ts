@@ -78,8 +78,9 @@ describe("seed-trader-pnl accounting (scripts/lib/trader-pnl-accumulator.mjs)", 
       { side: "sell", usd: 100, price: 20 }, // 5 @ $20 → +$50
       { side: "sell", usd: null, price: null }, // retires the other 5
       { side: "buy", usd: 100, price: 10 }, // 10 @ $10 rebuilds
-      { side: "sell", usd: 200, price: 20 }, // 10 @ $20 → +$100 at avg $10
+      { side: "sell", usd: 300, price: 20 }, // 15 @ $20: only the rebuilt 10 are covered → +$100
     ]);
+    // Without the retirement the leftover 5 would be covered too: +$200.
     expect(state.acc.get(KEY)).toMatchObject({ realizedPnl: 150, positionQty: 0, pricedTradeCount: 4 });
   });
 

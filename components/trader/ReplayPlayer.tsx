@@ -6,7 +6,8 @@
  * drawdowns they held through, the candles they sold into — with a running
  * REALIZED PnL counter computed by the same clamp rule as everywhere else
  * (qty derived usd/price, sells realize only covered inventory at average
- * cost). Every marker is an archived swap with a tx receipt below the chart.
+ * cost, an unpriced sell retires the tracked position). Every marker is an
+ * archived swap with a tx receipt below the chart.
  *
  * House rules: a PnL of unknown is an em dash, never zero; no decoration
  * pretending to be data; prefers-reduced-motion renders the finished frame
@@ -42,8 +43,14 @@ export interface ReplayData {
 /** Play duration at 1x — long enough to feel a hold, short enough to share. */
 const PLAY_MS = 10_000;
 
-/** The clamp rule, client-side, for the running counter only (display). */
-function runningPnl(
+/**
+ * The clamp rule, client-side, for the running counter only (display). It
+ * must match the verified total's rule (backend ClampPnlRollupService and
+ * scripts/lib/trader-pnl-accumulator.mjs), including the 2026-10-07
+ * amendment: an unpriced sell retires the tracked position, so a later priced
+ * sell cannot realize against inventory that already left the wallet.
+ */
+export function runningPnl(
   trades: ReplayData["trades"],
   uptoTs: number,
 ): { realized: number; scored: number } {
@@ -56,8 +63,11 @@ function runningPnl(
     if (t.ts > uptoTs) break;
     const usd = t.amountUsd ?? 0;
     const price = t.priceUsd ?? 0;
-    if (!(usd > 0) || !(price > 0)) continue;
-    const qty = usd / price;
+    const qty = usd > 0 && price > 0 ? usd / price : 0;
+    if (!(qty > 0) || !Number.isFinite(qty) || !Number.isFinite(usd)) {
+      if (t.side === "sell") position = 0;
+      continue;
+    }
     scored += 1;
     if (t.side === "buy") {
       boughtQty += qty;
