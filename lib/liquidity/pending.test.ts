@@ -24,3 +24,15 @@ describe("liquidity pending recovery", () => {
     expect(readLiquidityTransaction(owner)).toBeNull();
   });
 });
+
+it("keeps a broadcast hash in memory when browser storage fails", () => {
+  const owner = `0x${"ef".repeat(20)}`;
+  const row = { owner, hash: `0x${"ef".repeat(32)}` as const, chainId: 4663, submittedAt: 2, status: "pending" as const };
+  vi.stubGlobal("window", { localStorage: {
+    getItem: () => JSON.stringify({ ...row, submittedAt: 1, status: "confirmed" }),
+    setItem: () => { throw new Error("storage disabled"); },
+  }, dispatchEvent: vi.fn() });
+  writeLiquidityTransaction(row);
+  expect(readLiquidityTransaction(owner)).toEqual(row);
+  // With storage disabled recovery lasts only for this loaded page; no reload guarantee.
+});
