@@ -1,7 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Address } from "viem";
+import { useLiquidityDecimals, useLiquidityTransaction } from "@/lib/liquidity/hooks";
+import { LiquidityPendingError } from "@/lib/liquidity/pending";
 import { useWallet } from "@/lib/wallet/context";
 import { WalletConnectModal } from "@/components/wallet/WalletConnectModal";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
@@ -11,6 +13,7 @@ import {
   fetchV2LpBalance,
   fetchV3Positions,
   quoteOtherAmount,
+  positionsForPool,
   readPoolFee,
   removeV2Liquidity,
   removeV3Liquidity,
@@ -154,11 +157,18 @@ export function LiquidityModal({
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
+  const [positionsOwner, setPositionsOwner] = useState<string | null>(null);
   const [positions, setPositions] = useState<V3Position[]>([]);
   const [v2Lp, setV2Lp] = useState<bigint>(0n);
   const [removePct, setRemovePct] = useState(100);
   const [selectedPos, setSelectedPos] = useState<bigint | null>(null);
   const [unlimitedApproval, setUnlimitedApproval] = useState(false);
+
+  const trackedTransaction = useLiquidityTransaction(address);
+  const pending = trackedTransaction?.status === "pending";
+  const displayedHash = trackedTransaction?.hash ?? txHash;
+  const trackingStatus = busy && trackedTransaction?.hash !== txHash ? null : trackedTransaction?.status === "reverted" ? "Transaction reverted"
+    : trackedTransaction?.status === "confirmed" ? "Transaction confirmed" : null;
 
   const approvalMode: ApprovalMode = unlimitedApproval ? "unlimited" : "exact";
 
@@ -200,30 +210,40 @@ export function LiquidityModal({
       : tokenA;
   }, [selectedPool, tokenA, tokenB]);
 
+  const depositDecimals = useLiquidityDecimals(depositA?.address, depositB?.address);
+
   const pool = selectedPool;
   // A pool from the second indexed v2 factory has no router here, so say so
   // instead of enabling a button whose only outcome is a confusing throw.
   const unroutable = poolRoutingSupport(pool?.factory) === "unsupported";
 
   useEffect(() => {
+    let cancelled = false;
     if (pool?.version === "v3") {
-      readPoolFee(pool.poolHash as Address)
-        .then(setFee)
-        .catch(() => setFee(pool.fee));
-    } else if (pool) {
-      setFee(pool.fee);
+      setFee(null);
+      void readPoolFee(pool.poolHash as Address)
+        .then((value) => { if (!cancelled) setFee(value); })
+        .catch(() => { if (!cancelled) setFee(null); });
+    } else {
+      setFee(pool?.fee ?? null);
     }
+    return () => { cancelled = true; };
   }, [pool]);
 
+  const positionsRequest = useRef(0);
   const refreshPositions = useCallback(async () => {
+    const request = ++positionsRequest.current;
+    setV2Lp(0n);
     if (!address || !pool) return;
     try {
       if (pool.version === "v3") {
-        setPositions(await fetchV3Positions(address as Address));
+        const nextPositions = await fetchV3Positions(address as Address);
+        if (request !== positionsRequest.current) return;
+        setPositions(nextPositions);
+        setPositionsOwner(address.toLowerCase());
       } else {
-        setV2Lp(
-          await fetchV2LpBalance(pool.poolHash as Address, address as Address)
-        );
+        const balance = await fetchV2LpBalance(pool.poolHash as Address, address as Address);
+        if (request === positionsRequest.current) setV2Lp(balance);
       }
     } catch {
       /* ignore */
@@ -235,34 +255,30 @@ export function LiquidityModal({
   }, [refreshPositions]);
 
   const matchingPositions = useMemo(() => {
-    if (!pool) return [];
-    const a = norm(pool.token0Address);
-    const b = norm(pool.token1Address);
-    return positions.filter((p) => {
-      const t0 = norm(p.token0);
-      const t1 = norm(p.token1);
-      return ((t0 === a && t1 === b) || (t0 === b && t1 === a)) && p.liquidity > 0n;
-    });
-  }, [positions, pool]);
+    if (!pool || pool.version !== "v3" || positionsOwner !== address?.toLowerCase()) return [];
+    return positionsForPool(positions, pool.token0Address, pool.token1Address, fee);
+  }, [positions, positionsOwner, address, pool, fee]);
 
   useEffect(() => {
-    if (matchingPositions.length && selectedPos == null) {
-      setSelectedPos(matchingPositions[0].tokenId);
-    }
-  }, [matchingPositions, selectedPos]);
+    setSelectedPos((previous) => matchingPositions.some((p) => p.tokenId === previous)
+      ? previous
+      : matchingPositions[0]?.tokenId ?? null);
+  }, [matchingPositions]);
 
   const addRows = useMemo<DisclosureRow[]>(() => {
-    if (!pool || !depositA || !depositB) return [];
+    if (!pool || !depositA || !depositB || !depositDecimals) return [];
     return depositDisclosure({
       version: pool.version,
       symbolA: depositA.symbol,
       symbolB: depositB.symbol,
       amountA: amount0,
       amountB: amount1,
+      decimalsA: depositDecimals.a,
+      decimalsB: depositDecimals.b,
       slippageBps: DEFAULT_SLIPPAGE_BPS,
       approvalMode,
     });
-  }, [pool, depositA, depositB, amount0, amount1, approvalMode]);
+  }, [pool, depositA, depositB, amount0, amount1, approvalMode, depositDecimals]);
 
   const removeRows = useMemo<DisclosureRow[]>(() => {
     if (!pool) return [];
@@ -326,6 +342,7 @@ export function LiquidityModal({
         amountA: amount0,
         amountB: amount1,
         useNativeEth: true,
+        onBroadcast: (hash) => { setTxHash(hash); setStatus("Transaction submitted — awaiting confirmation"); },
         // Passed explicitly, not left to defaults: these are the two numbers the
         // summary above the button promised, so they have to be the same numbers.
         slippageBps: DEFAULT_SLIPPAGE_BPS,
@@ -337,6 +354,11 @@ export function LiquidityModal({
       setAmount1("");
       await refreshPositions();
     } catch (e) {
+      if (e instanceof LiquidityPendingError) {
+        setTxHash(e.hash);
+        setStatus(e.message);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Add liquidity failed");
       setStatus(null);
     } finally {
@@ -363,9 +385,11 @@ export function LiquidityModal({
           provider: walletProvider,
           owner: address as Address,
           tokenId: pos.tokenId,
+          poolAddress: pool.poolHash as Address,
           liquidity: pos.liquidity,
           percent: removePct,
           slippageBps: DEFAULT_SLIPPAGE_BPS,
+          onBroadcast: (hash) => { setTxHash(hash); setStatus("Transaction submitted — awaiting confirmation"); },
         });
       } else {
         if (v2Lp <= 0n) throw new Error("No LP tokens in this pool");
@@ -379,12 +403,18 @@ export function LiquidityModal({
           percent: removePct,
           slippageBps: DEFAULT_SLIPPAGE_BPS,
           approvalMode,
+          onBroadcast: (hash) => { setTxHash(hash); setStatus("Transaction submitted — awaiting confirmation"); },
         });
       }
       setTxHash(hash);
       setStatus("Liquidity removed");
       await refreshPositions();
     } catch (e) {
+      if (e instanceof LiquidityPendingError) {
+        setTxHash(e.hash);
+        setStatus(e.message);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Remove liquidity failed");
       setStatus(null);
     } finally {
@@ -523,7 +553,7 @@ export function LiquidityModal({
                       key={p.poolHash}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => setSelectedPool(p)}
+                      onClick={() => { setSelectedPool(p); setSelectedPos(null); setFee(null); }}
                       className={`inline-flex h-6 items-center rounded border px-2 font-mono text-[11px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 ${
                         active
                           ? "border-primary/40 bg-primary/[0.10] text-foreground heat-edge-primary"
@@ -599,9 +629,10 @@ export function LiquidityModal({
                   type="button"
                   disabled={
                     busy ||
+                    pending ||
                     !pool ||
                     unroutable ||
-                    (!!isConnected && (!amount0 || !amount1))
+                    (!!isConnected && (!amount0 || !amount1 || !depositDecimals))
                   }
                   onClick={handleAdd}
                   className="h-11 w-full rounded border border-btn/50 bg-transparent text-[14px] font-semibold text-btn-ink transition-colors duration-150 hover:border-primary hover:bg-primary/10 hover:text-primary active:translate-y-px disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
@@ -728,6 +759,7 @@ export function LiquidityModal({
                   type="button"
                   disabled={
                     busy ||
+                    pending ||
                     unroutable ||
                     (pool.version === "v3"
                       ? matchingPositions.length === 0
@@ -747,8 +779,8 @@ export function LiquidityModal({
               </>
             )}
 
-            {status && (
-              <p className="text-center text-[13px] text-success">{status}</p>
+            {(pending || trackingStatus || status) && (
+              <p className="text-center text-[13px] text-success">{pending ? "Transaction submitted — awaiting confirmation" : trackingStatus ?? status}</p>
             )}
             {error && (
               // Inline mono error per the input grammar — never a toast.
@@ -756,9 +788,9 @@ export function LiquidityModal({
                 {error}
               </p>
             )}
-            {txHash && (
+            {displayedHash && (
               <a
-                href={`${explorer}/tx/${txHash}`}
+                href={`${explorer}/tx/${displayedHash}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="block text-center text-[13px] text-primary hover:underline"

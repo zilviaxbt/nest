@@ -22,9 +22,15 @@ import {
   removeV2Liquidity,
   setLiquidityReadClient,
   tokenDecimals,
+  positionsForPool,
+  quoteOtherAmount,
+  removeV3Liquidity,
+  liquidityTransactionStatus,
+  type V3Position,
   withdrawalDisclosure,
   type LiquidityReadClient,
 } from "./actions";
+import { LiquidityPendingError, readLiquidityTransaction, writeLiquidityTransaction } from "./pending";
 import { TARGET_CHAIN } from "@/lib/wallet/chain";
 import {
   UNSUPPORTED_DEX_MESSAGE,
@@ -149,6 +155,9 @@ function decodeRouterCall(tx: TxRequest): { functionName: string; args: readonly
 }
 
 afterEach(() => {
+  const row = readLiquidityTransaction(OWNER);
+  if (row) writeLiquidityTransaction({ ...row, status: "confirmed" });
+  vi.useRealTimers();
   setLiquidityReadClient(null);
   vi.unstubAllEnvs();
   vi.resetModules();
@@ -699,8 +708,8 @@ describe("addLiquidity", () => {
 
 describe("minAmountDisplay", () => {
   it("applies the same tolerance the router will enforce", () => {
-    expect(minAmountDisplay("100", DEFAULT_SLIPPAGE_BPS)).toBe("99.0000");
-    expect(minAmountDisplay("1", 250)).toBe("0.9750");
+    expect(minAmountDisplay("100", DEFAULT_SLIPPAGE_BPS)).toBe("99");
+    expect(minAmountDisplay("1", 250)).toBe("0.975");
   });
 
   it("shows nothing rather than a wrong number for input that is not an amount", () => {
@@ -723,8 +732,8 @@ describe("depositDisclosure", () => {
     const rows = depositDisclosure(base);
     const by = (label: string) => rows.find((r) => r.label === label);
     expect(by("Max slippage")?.value).toBe("1%");
-    expect(by("Minimum ETH")?.value).toBe("0.9900 ETH");
-    expect(by("Minimum USDC")?.value).toBe("1980.0000 USDC");
+    expect(by("Minimum ETH")?.value).toBe("0.99 ETH");
+    expect(by("Minimum USDC")?.value).toBe("1980 USDC");
     expect(by("Approving")?.address).toBe(V2_ROUTER);
   });
 
@@ -777,5 +786,84 @@ describe("the read-client seam", () => {
     setLiquidityReadClient(other);
     // 8, not the cached 6 — clearing the seam also clears the decimals cache.
     expect(await tokenDecimals(TOKEN_A)).toBe(8);
+  });
+});
+
+describe("liquidity review regressions", () => {
+  const addParams = (provider: EIP1193Provider) => ({
+    provider, owner: OWNER, version: "v2" as const, poolAddress: POOL,
+    tokenA: TOKEN_A, tokenB: TOKEN_B, amountA: "1", amountB: "1", useNativeEth: false,
+  });
+
+  it("rejects rounding a low-decimal deposit upward before any approval", async () => {
+    const { client, log } = fakeClient({ decimals: 0 });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(addLiquidity({ ...addParams(provider), amountA: "1.6" })).rejects.toThrow("0 decimal places");
+    expect(sent).toEqual([]);
+  });
+
+  it("rounds positive minimums upward and discloses the same discrete floor", async () => {
+    const { client, log } = fakeClient({ decimals: 0, getPair: POOL, getReserves: [10n, 10n, 0], allowance: 0n });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await addLiquidity(addParams(provider));
+    const call = decodeRouterCall(sent.at(-1)!);
+    expect(call.args.slice(2, 6)).toEqual([1n, 1n, 1n, 1n]);
+    expect(minAmountDisplay("1", 100, 0)).toBe("1");
+    expect(minAmountDisplay("1.6", 100, 0)).toBe("");
+    expect(minAmountDisplay("0.000001", 100, 6)).toBe("0.000001");
+  });
+
+  it("returns a plain decimal autoquote that can be encoded", () => {
+    const amount = quoteOtherAmount("1", 1_000_000_000, 1);
+    expect(amount).not.toMatch(/[eE]/);
+    expect(parseUnits(amount, 18)).toBe(1_000_000_000n);
+  });
+
+  it("matches only NFTs from the chosen token pair and fee tier", () => {
+    const base: V3Position = { tokenId: 1n, token0: TOKEN_A, token1: TOKEN_B, fee: 500,
+      tickLower: -10, tickUpper: 10, liquidity: 10n, tokensOwed0: 0n, tokensOwed1: 0n };
+    const positions = [base, { ...base, tokenId: 2n, fee: 3000 }];
+    expect(positionsForPool(positions, TOKEN_B, TOKEN_A, 3000).map(p => p.tokenId)).toEqual([2n]);
+    expect(positionsForPool(positions, TOKEN_A, TOKEN_B, null)).toEqual([]);
+  });
+
+  it("refuses an NFT from another pool before simulating or sending its withdrawal", async () => {
+    const position = [0n, ZERO, TOKEN_A, TOKEN_B, 500, -10, 10, 10n, 0n, 0n, 0n, 0n];
+    const { client, log } = fakeClient({ positions: position, getPool: OTHER_POOL });
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    await expect(removeV3Liquidity({ provider, owner: OWNER, tokenId: 1n, poolAddress: POOL, liquidity: 10n }))
+      .rejects.toThrow(UNSUPPORTED_DEX_MESSAGE);
+    expect(sent).toEqual([]);
+  });
+
+  it("retains the broadcast hash on receipt failure and refuses a duplicate deposit", async () => {
+    vi.useFakeTimers();
+    const { client, log } = fakeClient({ decimals: 18, getPair: POOL, getReserves: [10n, 10n, 0], allowance: maxUint256 });
+    let available = false;
+    client.getTransactionReceipt = vi.fn(async () => {
+      if (!available) throw new Error("receipt unavailable");
+      return { status: "success" };
+    }) as unknown as LiquidityReadClient["getTransactionReceipt"];
+    const { provider, sent } = fakeProvider(log);
+    setLiquidityReadClient(client);
+    const onBroadcast = vi.fn((hash: `0x${string}`) => {
+      expect(readLiquidityTransaction(OWNER)?.hash).toBe(hash);
+      expect(readLiquidityTransaction(OWNER)?.status).toBe("pending");
+    });
+    const submitted = addLiquidity({ ...addParams(provider), onBroadcast });
+    const assertion = expect(submitted).rejects.toBeInstanceOf(LiquidityPendingError);
+    await vi.runAllTimersAsync();
+    await assertion;
+    const recorded = readLiquidityTransaction(OWNER)!;
+    expect(onBroadcast).toHaveBeenCalledWith(recorded.hash);
+    expect(recorded.status).toBe("pending");
+    await expect(addLiquidity(addParams(provider))).rejects.toBeInstanceOf(LiquidityPendingError);
+    expect(sent).toHaveLength(1);
+    expect(await liquidityTransactionStatus(recorded.hash)).toBe("pending");
+    available = true;
+    expect(await liquidityTransactionStatus(recorded.hash)).toBe("confirmed");
   });
 });
