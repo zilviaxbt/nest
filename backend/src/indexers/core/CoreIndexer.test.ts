@@ -275,7 +275,7 @@ interface WindowSeam {
   commitWindow(
     prepared: unknown,
     opts?: { backfillFloor?: number },
-  ): Promise<{ from: number; to: number; count: number; novel: number[] }>;
+  ): Promise<{ from: number; to: number; count: number; novel: number[]; preRelWatermark: number }>;
 }
 
 describe("CoreIndexer live receipts (EXPLORER_LIVE_RECEIPTS)", () => {
@@ -907,6 +907,62 @@ describe("RelationshipAggregator", () => {
     env.db.close();
   });
 
+  it("lets a live window commit under a parked sweep pass while a history window waits its turn", async () => {
+    const { env, indexer, client } = makeIndexer();
+    const seam = indexer as unknown as WindowSeam;
+    seam.running = true;
+    // SQLite runs one explorer transaction at a time per connection (the
+    // adapter's gate), which alone would queue the live window behind the
+    // pass's open transaction. On Postgres each holds its own pool
+    // connection; a pass-through transaction() models that, so the coverage
+    // lock is the only thing left that could hold a window back.
+    vi.spyOn(env.explorer, "transaction").mockImplementation((fn) => fn(env.explorer));
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
+    let ready!: () => void, release!: () => void;
+    const entered = new Promise<void>((resolve) => { ready = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const next = vi.spyOn(env.explorer.relationships, "nextDataBlock").mockResolvedValue(90);
+    const original = env.explorer.relationships.aggregateTxRange.bind(env.explorer.relationships);
+    const aggregate = vi.spyOn(env.explorer.relationships, "aggregateTxRange").mockImplementation(async (from, to) => {
+      ready(); await gate; return original(from, to);
+    });
+    const agg = new RelationshipAggregator(env.explorer, client, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    const pass = agg.runOnce(); // [90, 99], parked inside aggregateTxRange holding the coverage lock
+    await entered;
+
+    let historyLanded = false;
+    const history = seam
+      .commitWindow(await seam.prepareWindow(100, 100, { advanceLiveWatermark: false }))
+      .then((result) => { historyLanded = true; return result; });
+    const live = seam.commitWindow(await seam.prepareWindow(100, 100, { advanceLiveWatermark: true }));
+    let timer: NodeJS.Timeout | undefined;
+    const stuck = new Promise<string>((resolve) => { timer = setTimeout(() => resolve("still waiting"), 1000); });
+    expect(await Promise.race([live.then(() => "committed"), stuck])).toBe("committed");
+    clearTimeout(timer);
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_LAST_BLOCK)).toBe(100);
+    // The history window is a source commit: it stays queued behind the pass.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(historyLanded).toBe(false);
+
+    release();
+    expect(await pass).toBe(10);
+    // It read the watermark the pass committed; block 100 was already the
+    // live window's, so it brings nothing novel and nothing for its hook.
+    const landed = await history;
+    expect(landed.preRelWatermark).toBe(99);
+    expect(landed.novel).toEqual([]);
+    // Only live commits move the outcome counter, so the history window that
+    // waited across the live commit cannot write a stale total back.
+    await seam.commitWindow(await seam.prepareWindow(100, 100, { advanceLiveWatermark: true }));
+    const counter = JSON.parse((await env.explorer.meta.get(META_EXPLORER_INGEST_BLOCKS)) ?? "{}") as ExplorerIngestCounter;
+    expect(counter.total).toBe(2);
+
+    // The live block is the sweep's, counted once by its next pass.
+    next.mockRestore(); aggregate.mockRestore();
+    expect(await agg.runOnce()).toBe(1);
+    expect((await env.explorer.relationships.outbound(WALLET_A, 10)).find(r => r.dst === TOKEN)?.txCount).toBe(1);
+    env.db.close();
+  });
 
   it("builds directional counterparty aggregates from indexed data", async () => {
     const { env, indexer, client } = makeIndexer();

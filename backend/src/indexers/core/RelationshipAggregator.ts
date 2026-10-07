@@ -24,12 +24,29 @@ export interface RelationshipAggregatorConfig {
  * Forward-only by watermark: each block range is aggregated exactly once and the
  * deltas are accumulated, so opening a graph never scans an address's full history.
  * NOTE: applyDeltas is ADDITIVE — re-aggregating a range double-counts its edges.
- * Every caller must guarantee exactly-once coverage: the loop via this watermark,
- * the history walker and AddressBackfiller by aggregating only novel blocks
- * at or below the pre-ingest relationship watermark. Newer blocks belong to
- * the forward pass, even when inserted by a history/repair path. Rewinding
- * `explorerRelBlock` is NOT a safe re-run; a rebuild means clearing
- * address_relationships first.
+ * Exactly-once coverage, and who owns which block:
+ *  - A pass (runOnce) is one transaction: its reads, its deltas and the
+ *    `explorerRelBlock` watermark commit together or not at all, so a pass
+ *    that fails anywhere is retried from the same watermark with nothing
+ *    applied twice.
+ *  - Every source commit that can land at or below the explorer tail a pass
+ *    reads (the history walk and the gap heals through
+ *    CoreIndexer.commitWindow, AddressBackfiller through ingestBlock) takes
+ *    turns with the passes through the in-process coverage lock
+ *    (relationshipCoverage.ts) and reads the watermark inside its own
+ *    transaction. A pass therefore sees a source commit whole or not at all,
+ *    and never jumps over one while skipping an empty gap.
+ *  - The caller of a source commit aggregates only the novel blocks at or
+ *    below the watermark that commit read: the sweep passed them while they
+ *    were absent and never returns. Newer blocks are the sweep's, even when
+ *    a history or repair path inserted them.
+ *  - The live tail takes no lock and reads nothing: it only adds blocks above
+ *    the explorer tail a pass read, which no pass aggregates or skips, so it
+ *    never waits behind a pass or a heal.
+ * The lock is in-process: this holds for the one explorer process the role
+ * split runs, and a second writer of these tables would need a database lock
+ * instead. Rewinding `explorerRelBlock` is NOT a safe re-run; a rebuild means
+ * clearing address_relationships first.
  *
  * The watermark sweep yields to the explorer's catch-up on the same sticky
  * hysteresis as ExplorerGapHealer (pause >PAUSE_LAG_BLOCKS behind head, resume
