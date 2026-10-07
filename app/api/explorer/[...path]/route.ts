@@ -162,9 +162,19 @@ export async function GET(request: NextRequest, context: { params: Promise<{ pat
   return proxyExplorer(request, path, "GET");
 }
 
+/**
+ * Backfill admission. Jobs are public and idempotent, but every visitor shares
+ * one backend worker, so aggregate admission is bounded as well as each IP's.
+ * The per-IP budget must stay well under the shared one: at equal budgets a
+ * single client running at its own cap would shut every other visitor out.
+ * A page refused here waits and asks again (AddressBackfillBanner).
+ */
+const BACKFILL_PER_IP_PER_MINUTE = 3;
+const BACKFILL_GLOBAL_PER_MINUTE = 30;
+
 export async function POST(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
   // Backfill triggers upstream work — much tighter than the read bucket.
-  const limited = await enforceRateLimit(request, "explorer-backfill", 10);
+  const limited = await enforceRateLimit(request, "explorer-backfill", BACKFILL_PER_IP_PER_MINUTE);
   if (limited) return limited;
 
   const { path } = await context.params;
@@ -172,9 +182,11 @@ export async function POST(request: NextRequest, context: { params: Promise<{ pa
   if (path.length !== 3 || path[0] !== "addresses" || path[2] !== "backfill") {
     return Response.json({ error: "Not found" }, { status: 404 });
   }
-  // Jobs are public and idempotent, but many distinct wallets/IPs share one
-  // backend worker. Bound aggregate admission as well as the per-IP bucket.
-  if (!(await rateLimit("explorer-backfill:global", 10, 60_000, { onRedisFailure: "fail-closed" }))) {
+  if (
+    !(await rateLimit("explorer-backfill:global", BACKFILL_GLOBAL_PER_MINUTE, 60_000, {
+      onRedisFailure: "fail-closed",
+    }))
+  ) {
     return Response.json({ error: "Backfill busy. Please retry shortly." }, {
       status: 429, headers: { "retry-after": "60" },
     });

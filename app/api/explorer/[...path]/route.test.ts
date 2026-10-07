@@ -92,14 +92,32 @@ describe("GET /api/explorer/[...path]", () => {
 describe("POST /api/explorer/[...path]", () => {
   it("bounds public backfill work globally before contacting the backend", async () => {
     const addr = "0x00000000000000000000000000000000000000aa";
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 30; i++) {
       upstreamJson(200, { queued: true });
       expect((await POST(...post(["addresses", addr, "backfill"], `client-${i}`))).status).toBe(200);
     }
     const denied = await POST(...post(["addresses", addr, "backfill"], "new-client"));
     expect(denied.status).toBe(429);
     expect(denied.headers.get("retry-after")).toBe("60");
-    expect(fetchMock).toHaveBeenCalledTimes(10);
+    expect(fetchMock).toHaveBeenCalledTimes(30);
+  });
+
+  it("stops one client at its own cap without spending the shared budget", async () => {
+    const addr = "0x00000000000000000000000000000000000000aa";
+    for (let i = 0; i < 3; i++) {
+      upstreamJson(200, { queued: true });
+      expect((await POST(...post(["addresses", addr, "backfill"], "busy-client"))).status).toBe(200);
+    }
+    for (let i = 0; i < 5; i++) {
+      expect((await POST(...post(["addresses", addr, "backfill"], "busy-client"))).status).toBe(429);
+    }
+    // Its refused attempts took nothing from everyone else: 27 more visitors fit.
+    for (let i = 0; i < 27; i++) {
+      upstreamJson(200, { queued: true });
+      expect((await POST(...post(["addresses", addr, "backfill"], `visitor-${i}`))).status).toBe(200);
+    }
+    expect((await POST(...post(["addresses", addr, "backfill"], "late-visitor"))).status).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(30);
   });
 
   it("never caches the backfill trigger", async () => {
