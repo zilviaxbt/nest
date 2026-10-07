@@ -1,5 +1,7 @@
 import { NextRequest } from "next/server";
 import { enforceRateLimit } from "@/lib/http/enforce-rate-limit";
+import { readBoundedBody } from "@/lib/http/read-bounded-body";
+import { validIpfsPath } from "@/lib/img-proxy";
 
 /**
  * IPFS image proxy — serves token logos whose canonical home is IPFS from
@@ -18,10 +20,11 @@ const GATEWAYS = [
   "https://w3s.link/ipfs/",
 ] as const;
 
-const CID_PATH_RE = /^[a-zA-Z0-9]{32,128}(?:\/[a-zA-Z0-9._-]+)*$/;
 /** Refuse absurd payloads — logos are small; 8MB covers any real one. */
 const MAX_BYTES = 8 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 8_000;
+/** Separate CIDs must not multiply the per-download budget without a bound. */
+const MAX_INFLIGHT = 8;
 /** Positive cache: entries + total-bytes bounded LRU (Map iteration order). */
 const CACHE_MAX_ENTRIES = 800;
 const CACHE_MAX_BYTES = 64 * 1024 * 1024;
@@ -34,6 +37,7 @@ const negative = new Map<string, number>();
 const inflight = new Map<string, Promise<CacheHit | null>>();
 
 function remember(path: string, hit: CacheHit): void {
+  cacheBytes -= cache.get(path)?.buf.byteLength ?? 0;
   cache.delete(path);
   cache.set(path, hit);
   cacheBytes += hit.buf.byteLength;
@@ -53,13 +57,21 @@ async function fetchFromGateways(path: string): Promise<CacheHit | null> {
         headers: { accept: "image/*" },
         cache: "no-store",
       });
-      if (!res.ok) continue;
-      const type = res.headers.get("content-type") ?? "application/octet-stream";
+      if (!res.ok) {
+        await res.body?.cancel();
+        continue;
+      }
+      const type = (res.headers.get("content-type") ?? "application/octet-stream")
+        .split(";", 1)[0].trim().toLowerCase();
       // Gateways answer HTML error/interstitial pages with 200 sometimes —
       // an image (or octet-stream some gateways use) is the only honest pass.
-      if (!/^image\/|^application\/octet-stream/i.test(type)) continue;
-      const buf = await res.arrayBuffer();
-      if (buf.byteLength === 0 || buf.byteLength > MAX_BYTES) continue;
+      // SVG is an active document on top-level navigation from our origin.
+      if (type === "image/svg+xml" || !/^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd.microsoft.icon)|application\/octet-stream)$/.test(type)) {
+        await res.body?.cancel();
+        continue;
+      }
+      const buf = await readBoundedBody(res, MAX_BYTES);
+      if (buf.byteLength === 0) continue;
       return { buf, type };
     } catch {
       // Timeout/network — try the next gateway.
@@ -77,7 +89,7 @@ export async function GET(
 
   const { path: segments } = await ctx.params;
   const path = (segments ?? []).join("/");
-  if (!CID_PATH_RE.test(path)) {
+  if (!validIpfsPath(path)) {
     return new Response("bad ipfs path", { status: 400 });
   }
 
@@ -87,6 +99,7 @@ export async function GET(
       headers: {
         "content-type": hit.type,
         "cache-control": "public, max-age=604800, immutable",
+        "content-security-policy": "default-src 'none'; sandbox",
       },
     });
   }
@@ -97,6 +110,9 @@ export async function GET(
 
   let flight = inflight.get(path);
   if (!flight) {
+    if (inflight.size >= MAX_INFLIGHT) {
+      return new Response("image proxy busy", { status: 503, headers: { "retry-after": "1" } });
+    }
     flight = fetchFromGateways(path).finally(() => inflight.delete(path));
     inflight.set(path, flight);
   }
@@ -116,6 +132,7 @@ export async function GET(
     headers: {
       "content-type": fetched.type,
       "cache-control": "public, max-age=604800, immutable",
+      "content-security-policy": "default-src 'none'; sandbox",
     },
   });
 }

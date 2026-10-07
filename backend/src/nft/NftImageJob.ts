@@ -13,6 +13,7 @@ import {
   NFT_METADATA_JSON_MAX_BYTES,
 } from "./nftImage";
 import type { OpenSeaImageService } from "./OpenSeaImageService";
+import { fetchPublicBytes } from "../utils/publicHttp";
 
 const ERC721 = new Interface(["function tokenURI(uint256) view returns (string)"]);
 
@@ -213,17 +214,13 @@ export class NftImageJob implements ILifecycle {
     if (onChain !== null) return extractImageUrl(onChain);
     if (!/^https?:\/\//i.test(tokenUri)) return null;
     try {
-      const res = await fetch(tokenUri, {
-        signal: AbortSignal.timeout(NFT_IMAGE_FETCH_TIMEOUT_MS),
+      const res = await fetchPublicBytes(tokenUri, {
+        timeoutMs: NFT_IMAGE_FETCH_TIMEOUT_MS,
+        maxBytes: NFT_METADATA_JSON_MAX_BYTES,
         headers: { Accept: "application/json" },
-        redirect: "follow",
       });
-      if (!res.ok) return null;
-      const length = Number(res.headers.get("content-length") ?? 0);
-      if (length > NFT_METADATA_JSON_MAX_BYTES) return null;
-      const body = await res.arrayBuffer();
-      if (body.byteLength > NFT_METADATA_JSON_MAX_BYTES) return null;
-      return extractImageUrl(JSON.parse(Buffer.from(body).toString("utf8")) as unknown);
+      if (res.status < 200 || res.status >= 300) return null;
+      return extractImageUrl(JSON.parse(res.body.toString("utf8")) as unknown);
     } catch {
       return null;
     }
