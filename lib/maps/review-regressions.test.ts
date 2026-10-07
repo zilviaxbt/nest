@@ -92,44 +92,18 @@ describe("Maps data review regressions", () => {
     expect(applyFilters(tokenRoot, { ...DEFAULT_FILTERS, excludeContracts: true }, new Set()).nodes[0]?.address).toBe(root);
   });
 
-  it("expands token holders through address graphs and honors depth two", async () => {
-    vi.mocked(explorerClient.tokenBubbleMap).mockResolvedValue(graph(root, [holder], true));
-    vi.mocked(explorerClient.addressGraph).mockResolvedValue(graph(holder, [next]));
-    const one = await indexerExpandGraph(root, "token", 1);
-    expect(one.nodes.map(n => n.address)).toEqual([root, holder]);
+  it("expands one hop with exactly one backend graph call and keeps the sample flag", async () => {
+    vi.mocked(explorerClient.tokenBubbleMap).mockResolvedValue({ ...graph(root, [holder], true), truncated: true });
+    const token = await indexerExpandGraph(root, "token");
+    expect(token.nodes.map(n => n.address)).toEqual([root, holder]);
+    expect(token).toMatchObject({ viewMode: "token", truncated: true });
+    expect(explorerClient.tokenBubbleMap).toHaveBeenCalledTimes(1);
     expect(explorerClient.addressGraph).not.toHaveBeenCalled();
-    const two = await indexerExpandGraph(root, "token", 2);
-    expect(explorerClient.addressGraph).toHaveBeenCalledWith(holder, "all", 24);
-    expect(two.nodes.find(n => n.address === next)).toMatchObject({ level: 2, isCenter: false });
-    expect(two.nodes.filter(n => n.isCenter)).toHaveLength(1);
-    expect(explorerClient.tokenBubbleMap).toHaveBeenCalledTimes(2);
-    vi.mocked(explorerClient.addressGraph).mockResolvedValue(null);
-    expect((await indexerExpandGraph(root, "token", 2)).truncated).toBe(true);
-  });
-
-  it("bounds depth fan-out and preserves levels across three hops", async () => {
-    let active = 0, peak = 0;
-    vi.mocked(explorerClient.addressGraph).mockImplementation(async center => {
-      active++; peak = Math.max(peak, active);
-      await Promise.resolve();
-      active--;
-      const index = Number(BigInt(center));
-      return graph(center, Array.from({ length: 12 }, (_, i) => addr(index * 20 + i + 1)));
-    });
-    const result = await indexerExpandGraph(root, "wallet", 3);
-    expect(vi.mocked(explorerClient.addressGraph).mock.calls.length).toBeLessThanOrEqual(13);
-    expect(peak).toBeLessThanOrEqual(3);
-    expect(result.nodes.length).toBeLessThanOrEqual(80);
-    expect(result.truncated).toBe(true);
-    expect(result.nodes.every(n => (n.level ?? 99) <= 3)).toBe(true);
-  });
-
-  it("loads a third hop when depth three is requested", async () => {
-    vi.mocked(explorerClient.addressGraph).mockImplementation(async center => graph(center,
-      center === root ? [holder] : center === holder ? [next] : [addr(4)]));
-    const result = await indexerExpandGraph(root, "wallet", 3);
-    expect(result.nodes.find(n => n.address === addr(4))?.level).toBe(3);
-    expect(explorerClient.addressGraph).toHaveBeenCalledTimes(3);
+    vi.mocked(explorerClient.addressGraph).mockResolvedValue(graph(holder, [next]));
+    const wallet = await indexerExpandGraph(holder, "wallet");
+    expect(wallet.nodes.map(n => n.address)).toEqual([holder, next]);
+    expect(explorerClient.addressGraph).toHaveBeenCalledTimes(1);
+    expect(explorerClient.tokenBubbleMap).toHaveBeenCalledTimes(1);
   });
 
   it("merges a neighbor expansion at level two without changing the center", () => {

@@ -28,12 +28,13 @@ describe("Maps supported capabilities", () => {
     expect(response.status).toBe(200);
     expect(indexerWalletMap).toHaveBeenCalledWith(address);
   });
-  it("rejects timed graph expansion and forwards supported depth", async () => {
-    const request = (timeRange: string) => new NextRequest("http://localhost/api/maps/graph", { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address, viewMode: "wallet", depth: 2, timeRange }) });
-    expect((await expand(request("7d"))).status).toBe(400);
+  it("rejects timed or multi-hop graph expansion and expands one hop", async () => {
+    const request = (timeRange: string, depth: number) => new NextRequest("http://localhost/api/maps/graph", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address, viewMode: "wallet", depth, timeRange }) });
+    expect((await expand(request("7d", 1))).status).toBe(400);
+    expect((await expand(request("all", 2))).status).toBe(400);
     expect(indexerExpandGraph).not.toHaveBeenCalled();
-    expect((await expand(request("all"))).status).toBe(200);
-    expect(indexerExpandGraph).toHaveBeenCalledWith(address, "wallet", 2);
+    expect((await expand(request("all", 1))).status).toBe(200);
+    expect(indexerExpandGraph).toHaveBeenCalledWith(address, "wallet");
   });
 });

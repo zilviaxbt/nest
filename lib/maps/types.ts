@@ -223,7 +223,8 @@ export interface HoldersResponse {
 export interface GraphExpandRequest {
   address: string;
   viewMode: ViewMode;
-  depth?: number;
+  /** The graph route expands one hop only. */
+  depth?: 1;
   timeRange?: TimeRange;
   source?: MapsDataSource;
 }

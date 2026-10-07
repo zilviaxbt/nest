@@ -14,7 +14,6 @@
  */
 import { explorerClient } from "@/lib/explorer/client";
 import { finiteUsd, holdingValueUsd } from "./values";
-import { graphLevels } from "./graph-levels";
 import {
   entityToCategory,
   explorerBundlesToNest,
@@ -279,61 +278,24 @@ export async function indexerTokenMap(address: string): Promise<TokenMapResponse
   return { token: tokenDetails, graph };
 }
 
+/**
+ * One hop around `address`, in one backend call: a token expands through its
+ * bubble map, anything else through its address graph. There is no multi-hop
+ * walk on purpose: no UI asks for one, and every extra hop is another graph
+ * call on the BFF's single shared backend rate-limit bucket.
+ */
 export async function indexerExpandGraph(
   address: string,
   viewMode: ViewMode,
-  depth = 1,
 ): Promise<NestGraph> {
-  const maxDepth = Math.min(3, Math.max(1, depth));
-  const response = viewMode === "token"
-    ? await explorerClient.tokenBubbleMap(address, 40)
-    : await explorerClient.addressGraph(address, "all", 24);
-  const initial = response?.nodes.length ? explorerGraphToNest(response) : soloGraph(address, viewMode);
-  const nodes = new Map(initial.nodes.map(n => [n.address.toLowerCase(), n]));
-  const edges = new Map(initial.edges.map(e => [e.id, e]));
-  const visited = new Set([address.toLowerCase()]);
-  const NODE_CAP = 80, QUERY_CAP = 12, CONCURRENCY = 3;
-  let queries = 0;
-  let truncated = response?.truncated ?? true;
-  for (let hop = 1; hop < maxDepth; hop++) {
-    const levels = graphLevels([...nodes.values()], [...edges.values()], address);
-    const candidates = [...nodes.values()].filter(n =>
-      levels.get(n.address.toLowerCase()) === hop && !visited.has(n.address.toLowerCase()),
-    );
-    const remaining = Math.min(QUERY_CAP - queries, Math.ceil(QUERY_CAP / (maxDepth - 1)));
-    const batch = candidates.slice(0, remaining);
-    if (batch.length < candidates.length) truncated = true;
-    for (let i = 0; i < batch.length && nodes.size < NODE_CAP; i += CONCURRENCY) {
-      const group = batch.slice(i, i + CONCURRENCY);
-      const results = await Promise.all(group.map(async n => {
-        visited.add(n.address.toLowerCase());
-        queries++;
-        // Token holders expand as addresses, not as token contracts.
-        return explorerClient.addressGraph(n.address, "all", 24);
-      }));
-      for (const result of results) {
-        if (!result) { truncated = true; continue; }
-        truncated ||= result.truncated;
-        const graph = explorerGraphToNest(result);
-        for (const node of graph.nodes) {
-          const key = node.address.toLowerCase();
-          if (nodes.has(key)) continue;
-          if (nodes.size >= NODE_CAP) { truncated = true; break; }
-          nodes.set(key, { ...node, isCenter: false });
-        }
-        for (const edge of graph.edges) {
-          if (nodes.has(edge.source.toLowerCase()) && nodes.has(edge.target.toLowerCase())) edges.set(edge.id, edge);
-        }
-      }
-    }
-    if (nodes.size >= NODE_CAP) { truncated = true; break; }
+  if (viewMode === "token") {
+    const bubble = await explorerClient.tokenBubbleMap(address, 40);
+    return bubble && bubble.nodes.length
+      ? explorerGraphToNest(bubble)
+      : soloGraph(address, "token");
   }
-  const levels = graphLevels([...nodes.values()], [...edges.values()], address);
-  const kept = [...nodes.values()].filter(n => (levels.get(n.address.toLowerCase()) ?? Infinity) <= maxDepth)
-    .map(n => ({ ...n, isCenter: n.address.toLowerCase() === address.toLowerCase(), level: levels.get(n.address.toLowerCase())! }));
-  const allowed = new Set(kept.map(n => n.address.toLowerCase()));
-  return { ...initial, viewMode, truncated, nodes: kept,
-    edges: [...edges.values()].filter(e => allowed.has(e.source.toLowerCase()) && allowed.has(e.target.toLowerCase())) };
+  const g = await explorerClient.addressGraph(address, "all", 24);
+  return g && g.nodes.length ? explorerGraphToNest(g) : soloGraph(address, "wallet");
 }
 
 export async function indexerSearchSuggestions(query: string): Promise<SearchSuggestion[]> {

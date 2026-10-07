@@ -11,7 +11,8 @@ import { resolveMapsSource } from "@/lib/maps/resolve-source";
 const bodySchema = z.object({
   address: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
   viewMode: z.enum(["wallet", "token"]),
-  depth: z.number().int().min(1).max(3).optional(),
+  // One hop only (see indexerExpandGraph); no UI sends depth today.
+  depth: z.literal(1).optional(),
   timeRange: z.enum(["24h", "7d", "30d", "90d", "1y", "all"]).optional(),
   source: z.enum(["mock", "indexer"]).optional(),
 });
@@ -29,16 +30,15 @@ export async function POST(request: NextRequest) {
       return Response.json({ error: "Invalid body", details: parsed.error.flatten() }, { status: 400 });
     }
 
-    const { address, viewMode, depth, timeRange, source: bodySource } = parsed.data;
+    const { address, viewMode, timeRange, source: bodySource } = parsed.data;
     const rangeError = mapsTimeRangeError(timeRange);
     if (rangeError) return Response.json({ error: rangeError }, { status: 400 });
     const source = resolveMapsSource(request, bodySource);
 
     if (source === "indexer") {
-      return Response.json({ graph: await indexerExpandGraph(address, viewMode, depth) });
+      return Response.json({ graph: await indexerExpandGraph(address, viewMode) });
     }
 
-    if (depth != null && depth > 1) return Response.json({ error: "Demo graphs support depth=1 only" }, { status: 400 });
     return Response.json({ graph: mockExpandGraph(address, viewMode) });
   } catch (e) {
     console.error("POST /api/maps/graph", e);
