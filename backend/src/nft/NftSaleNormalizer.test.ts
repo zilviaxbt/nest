@@ -17,6 +17,7 @@ const OTHER = "0x9999999999999999999999999999999999999999";
 const NFT = "0x4444444444444444444444444444444444444444";
 const WETH = "0x5555555555555555555555555555555555555555";
 const MARKET = "0x8888888888888888888888888888888888888888";
+const SEAPORT = "0x0000000000000068f116a894984e2db1123eb395";
 const ZONE = "0x7777777777777777777777777777777777777777";
 const ETH = 10n ** 18n;
 
@@ -46,7 +47,7 @@ function log(over: Partial<StoredLog>): StoredLog {
     logIndex: 0,
     blockNumber: 100,
     ts: 1_000,
-    address: MARKET,
+    address: SEAPORT,
     topic0: SEAPORT_ORDER_FULFILLED_TOPIC,
     topic1: topic(SELLER),
     topic2: topic(ZONE),
@@ -121,6 +122,46 @@ async function seedWatermarks(env: ReturnType<typeof makeEnv>, from: number, las
 }
 
 describe("NftSaleNormalizer", () => {
+  it("drops identical fill topics emitted by an unregistered contract", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.upsertMany([log({ address: OTHER, data: seaportListingData(BUYER, SELLER, 999n * ETH) })]);
+    await makeNormalizer(env).runOnce();
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+    env.db.close();
+  });
+
+  it("does not turn a forged event into a canonical venue sale even alongside real movements", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.upsertMany([log({ address: OTHER, data: seaportListingData(BUYER, SELLER, 999n * ETH) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    await env.explorer.transactions.upsertMany([tx({ value: ETH.toString() })]);
+    await makeNormalizer(env).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({ venue: "unattributed", priceNative: 1 });
+    env.db.close();
+  });
+
+  it("requires transfer evidence even when the event supplies both parties", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.upsertMany([log({ data: seaportListingData(BUYER, SELLER, ETH) })]);
+    await makeNormalizer(env).runOnce();
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+    env.db.close();
+  });
+
+  it("rejects canonical event items whose seller/recipient disagree with the actual transfer", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.upsertMany([log({ data: seaportListingData(BUYER, SELLER, ETH) })]);
+    await env.explorer.nft.upsertTransfers([transfer({ to: OTHER })]);
+    await makeNormalizer(env).runOnce();
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+    env.db.close();
+  });
   it("initializes its watermark at the live head on first run (tail-only)", async () => {
     const env = makeEnv();
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 500);
@@ -312,6 +353,7 @@ describe("NftSaleNormalizer", () => {
     const env = makeEnv();
     await seedWatermarks(env, 100, 200);
     await env.explorer.logs.upsertMany([log({ data: seaportListingData(BUYER, SELLER, ETH) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
     const norm = makeNormalizer(env);
     await norm.runOnce();
     expect(await env.explorer.nftMarket.saleCount()).toBe(1);
