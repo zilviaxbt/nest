@@ -171,13 +171,27 @@ export interface ITransactionRepository {
    * single-row upsert would have kept).
    */
   get(hash: string): Promise<StoredTransaction | undefined>;
-  latest(limit: number, beforeBlock?: number): Promise<StoredTransaction[]>;
+  /**
+   * Newest-first transactions with a composite (block, txIndex) tuple cursor:
+   * rows strictly before (beforeBlock, beforeTxIndex); no beforeBlock is the
+   * first page. beforeTxIndex 0 (the default) reproduces the legacy bare-block
+   * cursor, so both stay supported. On Postgres the cursor also bounds
+   * block_number <= beforeBlock, which it implies, because a row comparison
+   * does not prune partitions; the floor applies as to every read here.
+   */
+  latest(limit: number, beforeBlock?: number, beforeTxIndex?: number): Promise<StoredTransaction[]>;
   byBlock(blockNumber: number, limit?: number): Promise<StoredTransaction[]>;
+  /**
+   * An address's transactions as sender, recipient or either ("all", one row
+   * for a self-transfer), newest first, with {@link latest}'s cursor and
+   * Postgres bounds.
+   */
   byAddress(
     address: string,
     direction: TxDirection,
     limit: number,
     beforeBlock?: number,
+    beforeTxIndex?: number,
   ): Promise<StoredTransaction[]>;
   /** Estimated; on a partitioned table each partition is scaled to its part above the floor. */
   count(): Promise<number>;
@@ -295,7 +309,11 @@ export interface ITokenTransferRepository {
     beforeBlock?: number,
     beforeLogIndex?: number,
   ): Promise<StoredTokenTransfer[]>;
-  byAddress(address: string, limit: number, beforeBlock?: number): Promise<StoredTokenTransfer[]>;
+  /**
+   * An address's transfers on either side (one row for a self-transfer),
+   * newest first, with {@link byToken}'s cursor and Postgres bounds.
+   */
+  byAddress(address: string, limit: number, beforeBlock?: number, beforeLogIndex?: number): Promise<StoredTokenTransfer[]>;
   /**
    * All transfers with block_number in the inclusive [fromBlock, toBlock]
    * window, ordered block ASC, log_index ASC (the alerts evaluator's stream

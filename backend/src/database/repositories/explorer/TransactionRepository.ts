@@ -127,20 +127,20 @@ export class TransactionRepository {
       `SELECT * FROM transactions ORDER BY block_number DESC, tx_index DESC LIMIT ?`,
     );
     this.latestBeforeStmt = db.prepare(
-      `SELECT * FROM transactions WHERE block_number < ? ORDER BY block_number DESC, tx_index DESC LIMIT ?`,
+      `SELECT * FROM transactions WHERE (block_number, tx_index) < (?, ?) ORDER BY block_number DESC, tx_index DESC LIMIT ?`,
     );
     this.byBlockStmt = db.prepare(
       `SELECT * FROM transactions WHERE block_number = ? ORDER BY tx_index ASC LIMIT ?`,
     );
     this.byFromStmt = db.prepare(
-      `SELECT * FROM transactions WHERE from_addr = ? AND block_number < ? ORDER BY block_number DESC, tx_index DESC LIMIT ?`,
+      `SELECT * FROM transactions WHERE from_addr = ? AND (block_number, tx_index) < (?, ?) ORDER BY block_number DESC, tx_index DESC LIMIT ?`,
     );
     this.byToStmt = db.prepare(
-      `SELECT * FROM transactions WHERE to_addr = ? AND block_number < ? ORDER BY block_number DESC, tx_index DESC LIMIT ?`,
+      `SELECT * FROM transactions WHERE to_addr = ? AND (block_number, tx_index) < (?, ?) ORDER BY block_number DESC, tx_index DESC LIMIT ?`,
     );
     this.byAllStmt = db.prepare(`
       SELECT * FROM transactions
-      WHERE (from_addr = @a OR to_addr = @a) AND block_number < @before
+      WHERE (from_addr = @a OR to_addr = @a) AND (block_number, tx_index) < (@before, @beforeTxIndex)
       ORDER BY block_number DESC, tx_index DESC LIMIT @limit
     `);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM transactions`);
@@ -185,10 +185,10 @@ export class TransactionRepository {
     return row ? toTx(row) : undefined;
   }
 
-  public latest(limit: number, beforeBlock?: number): StoredTransaction[] {
+  public latest(limit: number, beforeBlock?: number, beforeTxIndex = 0): StoredTransaction[] {
     const rows =
       beforeBlock != null
-        ? (this.latestBeforeStmt.all(beforeBlock, limit) as TxRow[])
+        ? (this.latestBeforeStmt.all(beforeBlock, beforeTxIndex, limit) as TxRow[])
         : (this.latestStmt.all(limit) as TxRow[]);
     return rows.map(toTx);
   }
@@ -202,11 +202,12 @@ export class TransactionRepository {
     direction: TxDirection,
     limit: number,
     beforeBlock = Number.MAX_SAFE_INTEGER,
+    beforeTxIndex = 0,
   ): StoredTransaction[] {
     const a = address.toLowerCase();
-    if (direction === "from") return (this.byFromStmt.all(a, beforeBlock, limit) as TxRow[]).map(toTx);
-    if (direction === "to") return (this.byToStmt.all(a, beforeBlock, limit) as TxRow[]).map(toTx);
-    return (this.byAllStmt.all({ a, before: beforeBlock, limit }) as TxRow[]).map(toTx);
+    if (direction === "from") return (this.byFromStmt.all(a, beforeBlock, beforeTxIndex, limit) as TxRow[]).map(toTx);
+    if (direction === "to") return (this.byToStmt.all(a, beforeBlock, beforeTxIndex, limit) as TxRow[]).map(toTx);
+    return (this.byAllStmt.all({ a, before: beforeBlock, beforeTxIndex, limit }) as TxRow[]).map(toTx);
   }
 
   public count(): number {

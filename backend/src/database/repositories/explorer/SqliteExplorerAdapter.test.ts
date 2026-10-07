@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { makeEnv } from "../../../test/kit";
 import { BalanceDeltaAccumulator, type BalanceDelta } from "./balanceDeltas";
 import { META_EXPLORER_DELTA_FLOOR_BLOCK } from "./IExplorerRepositories";
+import { TransactionRepository } from "./TransactionRepository";
 import type {
   StoredLog,
   StoredNativeTransfer,
@@ -413,5 +414,58 @@ describe("SQLite twin of the Plan A PR-2 contracts (retention floors)", () => {
     expect(await explorer.blocks.maxNumberBefore(99_999)).toBe(20);
     expect(await explorer.blocks.tsAtOrBelow(19)).toBe(1_000);
     expect(await explorer.blocks.tsAtOrBelow(9)).toBeNull();
+  });
+});
+
+describe("same-block composite pagination (real SQLite adapter)", () => {
+  it("the actual prepared transaction cursor keeps the composite index range seek", () => {
+    const env = makeEnv();
+    const repo = new TransactionRepository(env.db.db);
+    const statement = (repo as unknown as { latestBeforeStmt: { source: string } }).latestBeforeStmt;
+    const plan = env.db.db.prepare(`EXPLAIN QUERY PLAN ${statement.source}`).all(100, 4, 2) as Array<{ detail: string }>;
+    expect(plan.some(row => row.detail.includes("SEARCH transactions USING INDEX idx_tx_block"))).toBe(true);
+  });
+  it("visits every transaction across same-block boundaries in latest and address directions", async () => {
+    const { explorer } = makeEnv();
+    const txs = Array.from({ length: 5 }, (_, txIndex) => ({ ...storedTx(`0xtx${txIndex}`, 100), txIndex,
+      to: txIndex === 2 ? FROM : TO }));
+    await explorer.transactions.upsertMany([...txs, storedTx("0xolder", 99)]);
+    const walk = async (read: (block?: number, index?: number) => Promise<StoredTransaction[]>) => {
+      const hashes: string[] = [];
+      let block: number | undefined, index: number | undefined;
+      for (let i = 0; i < 10; i++) {
+        const page = await read(block, index);
+        if (!page.length) break;
+        hashes.push(...page.map(row => row.hash));
+        const last = page[page.length - 1];
+        block = last.blockNumber; index = last.txIndex;
+      }
+      return hashes;
+    };
+    const expected = ["0xtx4", "0xtx3", "0xtx2", "0xtx1", "0xtx0", "0xolder"];
+    expect(await walk((b, i) => explorer.transactions.latest(2, b, i))).toEqual(expected);
+    expect(await walk((b, i) => explorer.transactions.byAddress(FROM, "all", 2, b, i))).toEqual(expected);
+    expect(await walk((b, i) => explorer.transactions.byAddress(FROM, "from", 2, b, i))).toEqual(expected);
+    expect(await walk((b, i) => explorer.transactions.byAddress(TO, "to", 2, b, i))).toEqual(expected.filter(h => h !== "0xtx2"));
+    expect((await explorer.transactions.latest(2, 100)).map(t => t.hash)).toEqual(["0xolder"]);
+  });
+
+  it("visits every address transfer and returns a self-transfer once", async () => {
+    const { explorer } = makeEnv();
+    await explorer.tokenTransfers.insertMany([
+      ...Array.from({ length: 5 }, (_, logIndex) => ({ ...storedTransfer(`0xtr${logIndex}`, 100), logIndex,
+        to: logIndex === 2 ? FROM : TO })), storedTransfer("0xolder", 99),
+    ]);
+    const hashes: string[] = [];
+    let block: number | undefined, index: number | undefined;
+    for (let i = 0; i < 10; i++) {
+      const page = await explorer.tokenTransfers.byAddress(FROM, 2, block, index);
+      if (!page.length) break;
+      hashes.push(...page.map(t => t.txHash));
+      const last = page[page.length - 1];
+      block = last.blockNumber; index = last.logIndex;
+    }
+    expect(hashes).toEqual(["0xtr4", "0xtr3", "0xtr2", "0xtr1", "0xtr0", "0xolder"]);
+    expect((await explorer.tokenTransfers.byAddress(FROM, 2, 100)).map(t => t.txHash)).toEqual(["0xolder"]);
   });
 });

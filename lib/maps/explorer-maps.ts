@@ -115,7 +115,10 @@ export async function fetchExplorerTokenTransfers(
         name?: string | null;
         ts?: number;
       }>;
-      cursor?: string | null;
+      /** Legacy bare block number of the page's last row. */
+      cursor?: number | string | null;
+      /** Composite `"<block>:<logIndex>"` of the page's last row; older backends omit it. */
+      nextCursor?: string | null;
     }>(`/explorer/addresses/${encodeURIComponent(address)}/transfers?${qs}`);
 
     if (!data?.items?.length) break;
@@ -148,7 +151,10 @@ export async function fetchExplorerTokenTransfers(
       if (out.length >= limit) break;
     }
 
-    cursor = data.cursor ?? null;
+    // Follow the composite cursor: the legacy bare block cursor starts the next
+    // page below the whole block, so a page boundary inside a block (a swap's
+    // two legs share one) silently drops the rest of it.
+    cursor = data.nextCursor ?? (data.cursor != null ? String(data.cursor) : null);
     if (!cursor) break;
   }
 
