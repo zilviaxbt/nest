@@ -6,8 +6,12 @@
 // below the floor of Next's own AVIF guard (1.23.2; GHSA-2xp9-vwfh-vxw4 and
 // sharp's GHSA-rgj7-g3m4-5g8c). That happens if package.json loses its
 // "overrides.sharp" pin or a lockfile rewrite brings back sharp 0.34.x.
-// It covers node_modules only, not the traced .next/standalone bundle the
-// droplets run; output tracing can drop files there, so check that separately.
+// It covers node_modules only; lib/image-optimizer-standalone.test.ts checks
+// that the traced .next/standalone bundle the droplets run keeps sharp's
+// libheif version. If tsc says isAvifDecodeSafe is not exported, node_modules
+// predates this lockfile: reinstall it from the checkout that owns it, never
+// by running npm ci in a worktree whose node_modules links to another
+// checkout's, because npm ci empties the link target first.
 //
 // When a Next upgrade (the Next 16 migration, say) moves or renames these
 // exports, do not delete or skip this file: find where the new Next keeps the
