@@ -23,9 +23,11 @@
  * always says any other listing in the entry is NOT blocked, and the
  * region.config_invalid effect then names that exception.
  *
- *   SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES  comma/space-separated ISO alpha-2 codes; unset or blank
- *                                       = DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES; a value REPLACES it;
- *                                       must contain US in production; can never mean "no restrictions"
+ *   SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES
+ *                                       comma/space-separated ISO alpha-2 codes ADDED to
+ *                                       DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES; it can never remove one
+ *                                       (every default code is a stated legal restriction, so dropping
+ *                                       one is a reviewed code change, never an env edit)
  *   SWAP_EDGE_GEO_SECRET                1 secret (2, comma-separated, only during a rotation); must
  *                                       equal the Cloudflare rule's; unset = every country is unknown
  *   SWAP_DEV_COUNTRY                    local development only: pretend every request comes from here;
@@ -109,17 +111,16 @@ function countryCode(variable: string, raw: string, where: string): string {
   return code;
 }
 
-function parseBlockedCountries(raw: string | undefined, isProd: boolean): ReadonlySet<string> {
-  const VAR = "SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES";
+/**
+ * The default list plus any extra codes. Add-only by construction: an operator
+ * who sets "VG" meaning to add the BVI must not silently unblock the 21 other
+ * default jurisdictions, as a replacing list would.
+ */
+function parseBlockedCountries(raw: string | undefined): ReadonlySet<string> {
+  const VAR = "SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES";
   const entries = (raw ?? "").split(/[\s,]+/).filter((s) => s.length > 0);
-  // Unset or blank means the default: no value can mean "no restrictions".
-  const codes =
-    entries.length === 0
-      ? DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES
-      : entries.map((e, i) => countryCode(VAR, e, `entry ${i + 1}`));
-  const set = new Set(codes);
-  if (isProd && !set.has("US")) fail(VAR, "must contain US when NODE_ENV=production");
-  return set;
+  const extra = entries.map((e, i) => countryCode(VAR, e, `entry ${i + 1}`));
+  return new Set([...DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES, ...extra]);
 }
 
 function parseSecrets(raw: string | undefined): readonly string[] {
@@ -200,7 +201,7 @@ function build(): RegionConfig {
     }
   };
   const blockedCountries = attempt<ReadonlySet<string>>(
-    () => parseBlockedCountries(env.SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES, isProd),
+    () => parseBlockedCountries(env.SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES),
     new Set(DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES),
   );
   const edgeGeoSecrets = attempt<readonly string[]>(() => parseSecrets(env.SWAP_EDGE_GEO_SECRET), []);

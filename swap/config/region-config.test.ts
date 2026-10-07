@@ -47,46 +47,46 @@ afterEach(() => {
   resetRegionConfigCache();
 });
 
-describe("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", () => {
+describe("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", () => {
   it("T-C1: unset or blank means the 22-code default", () => {
     expect(DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES).toEqual([
       "US", "PR", "GU", "VI", "AS", "MP", "UM", "CA", "GB", "CH", "AE",
       "CU", "IR", "KP", "SY", "RU", "BY", "UA", "SD", "SS", "MM", "VE",
     ]);
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "");
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "");
     expect([...getRegionConfig().blockedCountries]).toEqual([...DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES]);
     resetRegionConfigCache();
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "  , ");
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "  , ");
     expect(getRegionConfig().blockedCountries.size).toBe(22);
   });
 
-  it("T-C2: a value replaces the default and is normalized to upper case", () => {
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "us, ca");
-    expect([...getRegionConfig().blockedCountries]).toEqual(["US", "CA"]);
+  it("T-C2: a value adds to the default and is normalized to upper case", () => {
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "vg, de");
+    expect([...getRegionConfig().blockedCountries]).toEqual([...DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES, "VG", "DE"]);
     resetRegionConfigCache();
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US GB\nPR");
-    expect([...getRegionConfig().blockedCountries]).toEqual(["US", "GB", "PR"]);
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "US GB\nPR"); // already in the default
+    expect(getRegionConfig().blockedCountries.size).toBe(22);
   });
 
   it("T-C3: UK is refused with a pointer to GB, and unassigned codes are refused", () => {
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US,UK");
-    expect(problems()).toMatch(/Invalid Nest Swap region configuration: SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES: .*use GB/);
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "VG,UK");
+    expect(problems()).toMatch(/Invalid Nest Swap region configuration: SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES: .*use GB/);
     for (const bad of ["ZZ", "XX", "T1", "EU", "USA"]) {
       resetRegionConfigCache();
-      vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", `US,${bad}`);
-      expect(problems()).toMatch(/SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES: entry 2 is not an assigned ISO 3166-1 alpha-2 code/);
+      vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", `VG,${bad}`);
+      expect(problems()).toMatch(/SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES: entry 2 is not an assigned ISO 3166-1 alpha-2 code/);
       expect(problems()).not.toContain(bad);
     }
   });
 
-  it("T-C4: in production the list must contain US", () => {
+  it("T-C4: no value can remove a default jurisdiction (the env only adds)", () => {
+    // The trap a replacing list had: "VG", meant as "add the BVI", unblocked the other 21.
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "CA,GB");
-    expect(problems()).toMatch(/must contain US when NODE_ENV=production/);
-    resetRegionConfigCache();
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "");
-    expect(getRegionConfig().invalid).toBeUndefined();
-    expect(getRegionConfig().blockedCountries.has("US")).toBe(true);
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "VG");
+    const cfg = getRegionConfig();
+    expect(cfg.invalid).toBeUndefined();
+    for (const code of DEFAULT_STOCK_TOKEN_BLOCKED_COUNTRIES) expect(cfg.blockedCountries.has(code), code).toBe(true);
+    expect(cfg.blockedCountries.has("VG")).toBe(true);
   });
 });
 
@@ -144,7 +144,7 @@ describe("behaviour follows configuration, with no code change", () => {
   it("T-C6: adding DE to the list refuses DE; removing it allows DE again", () => {
     expect(() => assertRegionAllows(DE, side(USDG), side(NVDA), "quote")).not.toThrow();
 
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US,DE");
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "DE");
     resetRegionConfigCache();
     const err = caught(() => assertRegionAllows(DE, side(USDG), side(NVDA), "quote"));
     expect(err).toBeInstanceOf(SwapError);
@@ -244,7 +244,7 @@ describe("behaviour follows configuration, with no code change", () => {
 
   it("a config whose only problem is outside the extras keeps the plain effect", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US,UK");
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "UK");
     getRegionConfig();
     expect(effectLine(error).effect).toBe(
       "every Stock Token swap is refused in every country until this is fixed; other swaps are unaffected",
@@ -265,7 +265,7 @@ describe("an invalid region variable fails closed for Stock Tokens only", () => 
 
     // ...and one mistyped variable elsewhere refuses it, without any 500.
     resetRegionConfigCache();
-    vi.stubEnv("SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES", "US,UK");
+    vi.stubEnv("SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES", "UK");
     const ctx = swapRequestContext(SECRET_HEADER("DE"));
     expect(ctx).toEqual({ country: null, countryReason: "config_invalid" });
     expect(caught(() => assertRegionAllows(ctx, side(USDG), side(NVDA), "quote"))).toMatchObject({

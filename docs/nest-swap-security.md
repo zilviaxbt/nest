@@ -87,9 +87,11 @@ over fixed-length digests and is never logged, echoed or forwarded. The country
 counts as unknown, and is treated as restricted, when the header is missing,
 malformed, carries the wrong secret, or the deployment has no secret; and when
 the code is `XX`, `T1` (Tor), `EU` or anything else that is not an assigned
-ISO 3166-1 code. The restricted list (`SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES`,
-default 22 codes) can change with a restart, can never be emptied, and must
-contain `US` in production.
+ISO 3166-1 code. The restricted list is the 22-code default in
+`swap/config/region-config.ts` plus any codes in
+`SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES`, which a restart picks up. The env
+can only add: every default code is a stated legal restriction, so removing one
+is a reviewed code change, never an env edit.
 
 **Enforcement sites.** One function, `assertRegionAllows`
 (`swap/domain/region-policy.ts`), runs before the first provider call at every

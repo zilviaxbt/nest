@@ -101,7 +101,9 @@ forged header) carries no valid secret and reads as an unknown country.
 `/var/lib/nest/prod/shared/.env.local` and `/var/lib/nest/staging/shared/.env.local`
 (one zone rule serves both), then `pm2 restart nest-prod --update-env` and
 `pm2 restart nest-staging --update-env`. Leave
-`SWAP_STOCK_TOKEN_BLOCKED_COUNTRIES` unset (the code default applies).
+`SWAP_STOCK_TOKEN_EXTRA_BLOCKED_COUNTRIES` unset unless the owner rules to add
+a jurisdiction (it only ever adds to the code default; removing one is a code
+change).
 `SWAP_DEV_COUNTRY` must never exist on this host. Old code ignores these
 variables, so the env can go in before the release.
 
