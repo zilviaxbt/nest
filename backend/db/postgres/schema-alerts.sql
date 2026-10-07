@@ -132,11 +132,15 @@ CREATE INDEX IF NOT EXISTS idx_alert_fires_dedup_created
 
 -- Evaluator access paths on the SOURCE tables (schema-explorer.sql, applied
 -- before this file by the same boot): the stream tail reads one bounded
--- block_number window per tick, and the existing per-address/per-token indexes
--- cannot serve a bare block-range scan. Kept here so the alerts subsystem owns
--- (and documents) its own footprint on the explorer tables.
-CREATE INDEX IF NOT EXISTS idx_tt_block ON token_transfers(block_number);
-CREATE INDEX IF NOT EXISTS idx_nt_block ON native_transfers(block_number);
+-- block_number window per tick. Since Explorer Plan A this file declares no
+-- index on the explorer history tables: token_transfers and native_transfers
+-- are range-partitioned on block_number, every leaf's primary key leads with
+-- block_number (it serves those window reads), and an index declared on a
+-- partitioned parent would SHARE-lock every partition for the whole boot
+-- apply. On a store created before Plan A, idx_tt_block and idx_nt_block stay
+-- on the plain tables as they are (this file only stops asserting them) and
+-- keep serving the stream there, and below the cutover bound once the table is
+-- the legacy partition.
 
 -- Delivery contacts: at most ONE destination per (owner, channel). `channel` is
 -- EMAIL | SMS | TELEGRAM | DISCORD (app-enforced enum). `destination` holds the

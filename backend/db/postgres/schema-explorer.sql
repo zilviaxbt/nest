@@ -40,8 +40,32 @@ CREATE TABLE IF NOT EXISTS blocks (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_blocks_hash ON blocks(hash);
 CREATE INDEX IF NOT EXISTS idx_blocks_ts ON blocks(ts DESC);
 
+-- Explorer history tables are RANGE-partitioned on block_number (Explorer Plan A).
+-- Leaves are created ahead of the head and dropped whole past retention by
+-- ExplorerPartitionManager; each leaf owns its key and indexes. The parents carry
+-- NO key, NO index and NO storage parameters on purpose: never add CREATE INDEX or
+-- ALTER TABLE ... SET for these four names here (a CREATE INDEX on a partitioned
+-- parent SHARE-locks every partition for this whole file's transaction; storage
+-- parameters on a partitioned table are an error that would crash-loop the boot).
+-- The leaf shape (keys, indexes, storage parameters) lives in
+-- backend/src/database/repositories/explorer/partitionLayout.ts.
+--
+-- On a store created before Plan A these four names are plain tables: their
+-- four CREATE TABLE IF NOT EXISTS are no-ops there, and the indexes and storage
+-- parameters this file used to declare for them (idx_tx_block, idx_tx_unenriched,
+-- idx_tx_ts, idx_logs_topic0_block, idx_logs_ts, idx_tt_ts, idx_nt_from_block,
+-- idx_nt_to_block, idx_nt_ts, the autovacuum cost delays) stay exactly as they
+-- are: the file only stops asserting them. The cutover script renames such a
+-- table to <t>_legacy and attaches it as the parent's lowest range, where those
+-- indexes keep serving reads below its bound. The columns, NOT NULLs, defaults
+-- and pglz pins (logs.data, logs.decoded, transactions.input) match production's.
+--
+-- Indexes removed earlier (idx_tx_from_block / idx_tx_to_block,
+-- idx_tt_token_block / idx_tt_from_block / idx_tt_to_block, 2026-08-15: zero
+-- scans across days of production traffic) do not come back: a feature that
+-- needs one adds it to the leaf shape, never here.
 CREATE TABLE IF NOT EXISTS transactions (
-  hash                  TEXT PRIMARY KEY,
+  hash                  TEXT NOT NULL,
   block_number          BIGINT NOT NULL,
   block_hash            TEXT,
   ts                    BIGINT NOT NULL,
@@ -56,7 +80,7 @@ CREATE TABLE IF NOT EXISTS transactions (
   max_fee               TEXT,
   max_priority_fee      TEXT,
   tx_type               INTEGER,
-  input                 TEXT NOT NULL DEFAULT '0x',
+  input                 TEXT COMPRESSION pglz NOT NULL DEFAULT '0x',
   method_selector       TEXT,
   method_name           TEXT,
   status                INTEGER,
@@ -67,16 +91,7 @@ CREATE TABLE IF NOT EXISTS transactions (
   token_transfer_count  BIGINT NOT NULL DEFAULT 0,
   category              TEXT,
   error                 TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_number DESC, tx_index DESC);
--- idx_tx_from_block / idx_tx_to_block removed 2026-08-15: zero scans across days
--- of full production traffic (address pages read address_stats/relationships,
--- never raw per-address scans). They cost ~20 GB of per-insert index writes and
--- vacuum work for no reads. Dropped live via DROP INDEX CONCURRENTLY; recreate
--- CONCURRENTLY if a raw address-scan feature ever ships.
-CREATE INDEX IF NOT EXISTS idx_tx_unenriched ON transactions(block_number DESC)
-  WHERE gas_used IS NULL;
-CREATE INDEX IF NOT EXISTS idx_tx_ts ON transactions(ts DESC);
+) PARTITION BY RANGE (block_number);
 
 CREATE TABLE IF NOT EXISTS logs (
   tx_hash       TEXT NOT NULL,
@@ -88,25 +103,11 @@ CREATE TABLE IF NOT EXISTS logs (
   topic1        TEXT,
   topic2        TEXT,
   topic3        TEXT,
-  data          TEXT NOT NULL DEFAULT '0x',
+  data          TEXT COMPRESSION pglz NOT NULL DEFAULT '0x',
   event_name    TEXT,
-  decoded       TEXT,
-  decoder       TEXT,
-  PRIMARY KEY (tx_hash, log_index)
-);
-CREATE INDEX IF NOT EXISTS idx_logs_topic0_block ON logs(topic0, block_number DESC);
--- Prune-only index: the ExplorerPruner's bounded deletes seek old rows by ts,
--- and without it every final short chunk is a full scan of the largest table
--- in the database. A single monotonically-increasing BIGINT is the cheapest
--- index shape there is (appends to the btree's right edge), which is why it is
--- tolerated on this hottest insert path when idx_logs_address_block was not.
--- FIRST-DEPLOY WARNING: on an already-grown store this CREATE INDEX runs
--- inside the boot-time schema apply (one implicit transaction — CONCURRENTLY
--- is impossible here) and blocks logs writes for the whole build. Against a
--- multi-hundred-GB logs table, pre-build it by hand first:
---   CREATE INDEX CONCURRENTLY idx_logs_ts ON logs(ts DESC);
--- after which this statement no-ops.
-CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
+  decoded       TEXT COMPRESSION pglz,
+  decoder       TEXT
+) PARTITION BY RANGE (block_number);
 
 CREATE TABLE IF NOT EXISTS token_transfers (
   chain_id      INTEGER NOT NULL DEFAULT 0,
@@ -122,13 +123,8 @@ CREATE TABLE IF NOT EXISTS token_transfers (
   symbol        TEXT,
   name          TEXT,
   is_mint       SMALLINT NOT NULL DEFAULT 0,
-  is_burn       SMALLINT NOT NULL DEFAULT 0,
-  PRIMARY KEY (tx_hash, log_index)
-);
--- idx_tt_token_block / idx_tt_from_block / idx_tt_to_block removed 2026-08-15:
--- zero scans in production (see the transactions note above) — ~31 GB of pure
--- insert/vacuum tax on the second-largest table. Recreate CONCURRENTLY if needed.
-CREATE INDEX IF NOT EXISTS idx_tt_ts ON token_transfers(ts DESC);
+  is_burn       SMALLINT NOT NULL DEFAULT 0
+) PARTITION BY RANGE (block_number);
 
 -- balance is NUMERIC, never DOUBLE PRECISION. It is a running total of raw
 -- uint256 transfer amounts (token_transfers.amount is exact TEXT), and an
@@ -271,19 +267,16 @@ CREATE TABLE IF NOT EXISTS nft_1155_tokens (
   PRIMARY KEY (contract, token_id)
 );
 
+-- RANGE-partitioned on block_number like the three above (see the Explorer Plan A note there).
 CREATE TABLE IF NOT EXISTS native_transfers (
-  tx_hash       TEXT PRIMARY KEY,
+  tx_hash       TEXT NOT NULL,
   block_number  BIGINT NOT NULL,
   ts            BIGINT NOT NULL,
   from_addr     TEXT NOT NULL,
   to_addr       TEXT NOT NULL,
   value         TEXT NOT NULL DEFAULT '0',
   is_internal   SMALLINT NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_nt_from_block ON native_transfers(from_addr, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_nt_to_block ON native_transfers(to_addr, block_number DESC);
--- Prune-only index (see idx_logs_ts, same first-deploy warning at scale).
-CREATE INDEX IF NOT EXISTS idx_nt_ts ON native_transfers(ts DESC);
+) PARTITION BY RANGE (block_number);
 
 CREATE TABLE IF NOT EXISTS contract_creations (
   address        TEXT PRIMARY KEY,
@@ -562,8 +555,9 @@ ALTER TABLE explorer_blocked_blocks ADD COLUMN IF NOT EXISTS healed_via TEXT;
 -- cost_delay=10ms (5x stock) makes these vacuums yield I/O instead: slower to
 -- finish, never a stall. Same doctrine as every gate in this system — the live
 -- tail always wins. Applied on box B 2026-08-26; kept here so a rebuilt box
--- inherits it. The 0.02 scale factors are the owner's earlier tuning.
-ALTER TABLE token_transfers       SET (autovacuum_vacuum_cost_delay = 10);
-ALTER TABLE logs                  SET (autovacuum_vacuum_cost_delay = 10);
-ALTER TABLE transactions          SET (autovacuum_vacuum_cost_delay = 10);
+-- inherits it. The 0.02 scale factors are the owner's earlier tuning. The four
+-- explorer history tables carry both per leaf now
+-- (partitionLayout.ts LEAF_RELOPTIONS), and today's plain tables keep the
+-- setting they already have: storage parameters on a partitioned parent are an
+-- error (42809) that would crash-loop this boot apply (Explorer Plan A).
 ALTER TABLE address_relationships SET (autovacuum_vacuum_cost_delay = 10);
