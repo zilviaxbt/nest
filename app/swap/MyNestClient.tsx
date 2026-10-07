@@ -477,7 +477,8 @@ export function MyNestClient({
     {
       // The /social page itself, in widget format (owner ruling 2026-08-26 —
       // the old moved-to-Social placeholder retires). The widget id ("guild")
-      // stays so users' saved grid layouts keep resolving.
+      // stays so users' saved grid layouts keep resolving; it outlived the
+      // Guilds feature (removed 2026-10-06) and is only a storage key now.
       id: "guild",
       node: (
         <WidgetFrame title="Social" flush>

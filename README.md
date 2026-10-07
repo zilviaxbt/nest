@@ -33,7 +33,7 @@ app/api/*  ── the BFF seam: validation, caching, rate limiting, secrets
    ├─→ blockchain/providers ─→ EvmProvider ─→ JSON-RPC  (RobinhoodProvider,
    │                                                     EthereumProvider, …)
    ├─→ swap/  ────────────────→ Uniswap Trading API  (server-only API key)
-   └─→ lib/{chat,guild,social} ─→ Redis + data/*.json
+   └─→ lib/{chat,social} ─→ Redis + data/*.json
 
 backend/  (separate process group, NEST_ROLE = indexer | explorer | api)
    Robinhood Chain JSON-RPC
@@ -185,17 +185,23 @@ See [`backend/README.md`](backend/README.md) and
 ## Social layer
 
 There is a wallet-identity and community layer that the rest of this README used
-to omit entirely: chat rooms (global, per-pair/token, guild, and DMs), claimable
-nicknames, a friend graph with DM privacy, token-gated guilds, and moderation
-(mutes/bans). Identity is the wallet address, proven once by an off-chain
-`personal_sign` that mints a 24-hour session token, so individual messages do not
-prompt the wallet.
+to omit entirely: chat rooms (global, per-pair/token, and DMs), claimable
+nicknames, a friend graph with DM privacy, and moderation (mutes/bans). Identity
+is the wallet address, proven once by an off-chain `personal_sign` that mints a
+24-hour session token, so individual messages do not prompt the wallet.
 
 Storage is split: chat messages and nicknames prefer Redis (falling back to
-`data/*.json`), while guilds, the friend graph and moderation state are **JSON
-files only** under `data/`. That directory is gitignored — it holds live user
-content and does not survive an ephemeral filesystem or a multi-instance deploy.
-Moving those three stores onto Redis or Postgres is outstanding work.
+`data/*.json`), while the friend graph and moderation state are **JSON files
+only** under `data/`. That directory is gitignored — it holds live user content
+and does not survive an ephemeral filesystem or a multi-instance deploy. Moving
+those two stores onto Redis or Postgres is outstanding work.
+
+Token-gated guilds were removed on 2026-10-06 (owner ruling). Their stored data
+was left in place so the removal can be reverted: the guild store under the
+Redis key `guild:store` (mirrored to `data/guilds.json`), and each guild's chat
+history under `chat:room:guild:<id>` (also mirrored into
+`data/chat-messages.json`). The chat routes now reject `guild:` room ids, so
+none of it can be read or written.
 
 ## Scripts
 

@@ -135,7 +135,7 @@ export function TokenChatPanel({
     const gen = fetchGen.current;
     try {
       const params = new URLSearchParams();
-      // Guild/DM reads are authorized from the session, never from this address —
+      // DM reads are authorized from the session, never from this address —
       // it is sent only so the server can scope the read. The token goes in a
       // header, not the query string: it is a 24h credential and URLs reach access
       // logs, proxy logs, browser history and Referer.

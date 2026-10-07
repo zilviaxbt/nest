@@ -830,10 +830,10 @@ function NestfolioDashboard({ address }: { address: string }) {
         <NestTierWidget />
       </div>
       <div>
-        <h2 className="terminal-title mb-3 block">Guild &amp; Friends</h2>
+        <h2 className="terminal-title mb-3 block">Friends</h2>
         <div className="rounded-lg border border-border bg-card/72 p-4 flex items-center justify-between gap-3">
           <p className="text-[11px] text-muted-foreground">
-            Friends &amp; guilds moved to{" "}
+            Friends moved to{" "}
             <span className="font-semibold text-foreground">Social</span>.
           </p>
           <Link

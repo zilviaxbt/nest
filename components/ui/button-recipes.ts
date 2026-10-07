@@ -21,7 +21,7 @@ export const btnPrimaryOutline = `${outlineBase} text-btn-ink`;
  * Identical to the primary outline except its label reads `--row-add-ink`, which
  * falls back to `--btn-ink` — so by default this IS the primary outline, in
  * every theme. The indirection exists because `--btn-ink` is read by every
- * outline button in the app (swap CTA, profile, guild, friends, setup…), making
+ * outline button in the app (swap CTA, profile, friends, setup…), making
  * it the wrong lever for quieting one control: a theme wanting a softer "Add"
  * would drag all of them with it. Themes override the narrow var instead.
  */

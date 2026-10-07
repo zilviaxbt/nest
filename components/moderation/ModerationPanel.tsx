@@ -1,17 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Loader2, MessagesSquare, ShieldAlert } from "lucide-react";
+import { Loader2, ShieldAlert } from "lucide-react";
 
-import { TokenChatPanel } from "@/components/chat/TokenChatPanel";
 import { buildChatSessionSignMessage } from "@/lib/chat/sign-message";
 import {
   clearChatSession,
   readChatSession,
   writeChatSession,
 } from "@/lib/chat/session-client";
-import { guildChatRoomId } from "@/lib/guild/chat";
-import type { GuildPublicSummary } from "@/lib/guild/types";
 import type { ChatRestriction, RestrictionKind } from "@/lib/moderation/types";
 import { shortenAddress } from "@/lib/explorer/format";
 import { useWallet } from "@/lib/wallet/context";
@@ -67,11 +64,7 @@ export function ModerationPanel() {
   const [target, setTarget] = useState("");
   const [reason, setReason] = useState("");
   const [restrictions, setRestrictions] = useState<ChatRestriction[]>([]);
-  const [guilds, setGuilds] = useState<GuildPublicSummary[]>([]);
-  const [guildQuery, setGuildQuery] = useState("");
-  const [selectedGuild, setSelectedGuild] = useState<GuildPublicSummary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [guildsLoading, setGuildsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -98,38 +91,9 @@ export function ModerationPanel() {
     }
   }, [address, signMessage]);
 
-  const loadGuilds = useCallback(
-    async (q?: string) => {
-      if (!address) return;
-      setGuildsLoading(true);
-      setError(null);
-      try {
-        const sessionToken = await ensureSession(address, signMessage);
-        const params = new URLSearchParams({ limit: "200" });
-        if (q?.trim()) params.set("q", q.trim());
-        const res = await fetch(`/api/moderation/guilds?${params}`, {
-          headers: { [SESSION_HEADER]: sessionToken },
-        });
-        const data = (await res.json()) as { guilds?: GuildPublicSummary[]; error?: string };
-        if (res.status === 401 || res.status === 403) {
-          clearChatSession(address);
-          throw new Error(data.error ?? "Not authorized");
-        }
-        if (!res.ok) throw new Error(data.error ?? "Failed to load guilds");
-        setGuilds(Array.isArray(data.guilds) ? data.guilds : []);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load guilds");
-      } finally {
-        setGuildsLoading(false);
-      }
-    },
-    [address, signMessage],
-  );
-
   useEffect(() => {
     void loadRestrictions();
-    void loadGuilds();
-  }, [loadRestrictions, loadGuilds]);
+  }, [loadRestrictions]);
 
   const apply = async (kind: RestrictionKind) => {
     if (!address || !target.trim()) return;
@@ -190,7 +154,7 @@ export function ModerationPanel() {
           <span className="font-semibold text-foreground/80">Mute</span> blocks posting in chat
           (they can still read).{" "}
           <span className="font-semibold text-foreground/80">Ban</span> blocks the wallet from
-          connecting or using Nest at all. You can also open any guild chat below without joining.
+          connecting or using Nest at all.
         </p>
       </div>
 
@@ -284,89 +248,6 @@ export function ModerationPanel() {
             ))}
           </div>
         )}
-      </div>
-
-      <div className="space-y-2 border-t border-border pt-3">
-        <div className="flex items-center gap-2">
-          <MessagesSquare className="h-3.5 w-3.5 text-primary" />
-          <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-            View guild chats
-          </p>
-        </div>
-        <p className="text-[10px] text-muted-foreground">
-          Open any guild room without joining. Read-only from this panel.
-        </p>
-        <div className="flex gap-2">
-          <input
-            value={guildQuery}
-            onChange={(e) => setGuildQuery(e.target.value)}
-            placeholder="Search guild name…"
-            className="min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 py-2 text-[11px]"
-          />
-          <button
-            type="button"
-            disabled={guildsLoading}
-            onClick={() => void loadGuilds(guildQuery)}
-            className="rounded-lg border border-border px-3 py-2 text-[11px] font-semibold disabled:opacity-50"
-          >
-            {guildsLoading ? <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" /> : "Search"}
-          </button>
-        </div>
-        <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-border bg-muted/20 p-1.5">
-          {guildsLoading && guilds.length === 0 ? (
-            <div className="flex justify-center py-3 text-muted-foreground">
-              <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
-            </div>
-          ) : guilds.length === 0 ? (
-            <p className="px-2 py-2 text-[11px] text-muted-foreground">No guilds found.</p>
-          ) : (
-            guilds.map((guild) => {
-              const active = selectedGuild?.id === guild.id;
-              return (
-                <button
-                  key={guild.id}
-                  type="button"
-                  onClick={() => setSelectedGuild(guild)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left transition-colors ${
-                    active
-                      ? "bg-primary/15 text-foreground"
-                      : "text-foreground hover:bg-muted/50"
-                  }`}
-                >
-                  <span className="truncate text-[11px] font-semibold">{guild.name}</span>
-                  <span className="shrink-0 text-[10px] text-muted-foreground">
-                    {guild.memberCount} member{guild.memberCount === 1 ? "" : "s"}
-                  </span>
-                </button>
-              );
-            })
-          )}
-        </div>
-
-        {selectedGuild ? (
-          <div className="overflow-hidden rounded-xl border border-border">
-            <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-2">
-              <p className="truncate text-[11px] font-semibold text-foreground">
-                {selectedGuild.name}
-              </p>
-              <button
-                type="button"
-                onClick={() => setSelectedGuild(null)}
-                className="text-[10px] text-muted-foreground hover:text-foreground"
-              >
-                Close
-              </button>
-            </div>
-            <TokenChatPanel
-              key={selectedGuild.id}
-              roomId={guildChatRoomId(selectedGuild.id)}
-              canPost={false}
-              readOnlyHint="Mod view is read-only. Join the guild to post."
-              emptyHint="No messages in this guild chat yet."
-              embedded
-            />
-          </div>
-        ) : null}
       </div>
     </div>
   );

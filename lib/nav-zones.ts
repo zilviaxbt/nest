@@ -67,7 +67,7 @@ export const NAV_ZONES: readonly NavZone[] = [
       { href: "/favorites", label: "Favorites", icon: "star", keywords: "watchlist favorites starred saved" },
       { href: "/wallet", label: "Nestfolio", icon: "wallet", keywords: "wallet portfolio holdings balances nestfolio" },
       { href: "/notifications", label: "Alerts", crumbLabel: "Alerts & Notifications", icon: "bell", keywords: "alerts notifications inbox bell" },
-      { href: "/social", label: "Social", icon: "social", keywords: "social friends guilds chat profiles" },
+      { href: "/social", label: "Social", icon: "social", keywords: "social friends chat profiles" },
     ],
   },
   {

@@ -5,10 +5,10 @@ import { join } from "node:path";
 /**
  * Point the JSON-backed stores at a throwaway directory for every test run.
  *
- * lib/chat/store, lib/chat/nickname-store, lib/guild/store, lib/social/store and
+ * lib/chat/store, lib/chat/nickname-store, lib/social/store and
  * lib/moderation/store all read and write under `nestDataDir()`, which defaults to
- * `<cwd>/data` — the live chat log, nickname registry, guild membership, friend
- * graph and mute/ban list. Tests used to operate on exactly those files, and it
+ * `<cwd>/data` — the live chat log, nickname registry, friend graph and
+ * mute/ban list. Tests used to operate on exactly those files, and it
  * cost this repo its moderation.json and the contents of chat-nicknames.json.
  *
  * Individual test files also set NEST_DATA_DIR themselves. This is the backstop

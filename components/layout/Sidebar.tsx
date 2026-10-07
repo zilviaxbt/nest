@@ -210,7 +210,7 @@ function NavIcon({ icon }: { icon: string }) {
       );
       break;
     case "social":
-      // Two-person group — friends & guilds (lucide "users" outline).
+      // Two-person group — friends (lucide "users" outline).
       glyph = (
         <>
           <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
