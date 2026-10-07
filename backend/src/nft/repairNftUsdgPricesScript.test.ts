@@ -24,7 +24,17 @@ interface RepairModule {
   rateFromPrices(prices: number[]): number | null;
   inDumpWindow(date: Date): boolean;
   plausibleStored(priceRaw: string, stored: number | null, anchors?: number[]): boolean;
-  decideRow(row: { priceRaw: string; priceNative: number | null }, rate: number | null, anchors?: number[]): Decision;
+  rateEvidence(
+    t: number,
+    rateRow: { prices?: unknown; before_prices?: unknown; after_prices?: unknown },
+    floor: number | null,
+  ): { rate: number | null; partial: boolean; anchors: number[] };
+  decideRow(
+    row: { priceRaw: string; priceNative: number | null },
+    rate: number | null,
+    anchors?: number[],
+    partial?: boolean,
+  ): Decision;
   parseArgs(argv: string[]): Record<string, unknown>;
   JOURNAL_HEADER: string;
   toNumberArray(v: unknown): number[];
@@ -44,6 +54,8 @@ interface RunSummary {
   written: number;
   casSkipped: number;
   keptWithoutAnchor: number;
+  keptOnPartialSample: number;
+  storeFloorTs: number | null;
   recentContracts: Set<string>;
 }
 interface RunDeps {
@@ -169,6 +181,11 @@ class FakeDb {
       });
       return { rows, rowCount: rows.length };
     }
+    if (sql === "SELECT min(ts) AS floor FROM swaps") {
+      // Any pair's swaps; Postgres answers one row, NULL over an empty table.
+      const floor = this.swaps.length ? String(Math.min(...this.swaps.map((w) => w.ts))) : null;
+      return { rows: [{ floor }], rowCount: 1 };
+    }
     if (sql.startsWith("UPDATE nft_sales AS s SET price_native = v.next")) {
       this.beforeUpdate?.();
       const [hashes, logs, fills, next, prev, currency] = params as [
@@ -195,6 +212,7 @@ class FakeDb {
   }
 }
 
+const DAY = 86_400;
 /** 2026-10-07 13:39:32Z, the sample's block time. */
 const T1 = 1_791_380_372;
 /** A sale a minute later. */
@@ -351,6 +369,56 @@ describe("scripts/repair-nft-usdg-prices.mjs: the math it mirrors", () => {
     expect(repair.decideRow({ priceRaw: "17000000", priceNative: 17 / 191 }, null, anchors).action).toBe("nulled");
   });
 
+  it("never keeps a value outside the band, whatever its anchors, so a later run with the band alone keeps it too", () => {
+    expect(repair.plausibleStored("17000000", 17 / 52_000, [49_000])).toBe(false);
+    expect(repair.plausibleStored("17000000", 17 / 49_999, [49_000])).toBe(true);
+    expect(repair.plausibleStored("17000000", 17 / 48, [52])).toBe(false);
+    expect(repair.plausibleStored("17000000", 17 / 51, [52])).toBe(true);
+  });
+
+  it("reads which evidence the store floor leaves whole", () => {
+    const at = (prices: number[], before: number[] = [], after: number[] = []) => ({
+      prices: `{${prices.join(",")}}`,
+      before_prices: before.length ? `{${before.join(",")}}` : null,
+      after_prices: after.length ? `{${after.join(",")}}` : null,
+    });
+    const p = (usd: number) => 1 / usd;
+    const five = [p(2_500), p(2_500), p(2_500), p(2_500), p(2_500)];
+    // A sample is whole with five trades, or when its 900 s window starts at or after the floor.
+    expect(repair.rateEvidence(T1, at(five), T1 - 10).partial).toBe(false);
+    expect(repair.rateEvidence(T1, at([p(2_500)]), T1 - 900).partial).toBe(false);
+    expect(repair.rateEvidence(T1, at([p(2_500)]), T1 - 899).partial).toBe(true);
+    expect(repair.rateEvidence(T1, at([p(2_500)]), null).partial).toBe(true);
+    expect(repair.rateEvidence(T1, at([p(2_500)]), T1 - 899).rate).toBe(repair.rateFromPrices([p(2_500)]));
+    // Anchors only when trades on both sides bracket the sale and the ones before are whole.
+    const b = [p(2_507), p(2_507), p(2_507), p(2_507), p(2_507)];
+    const a = [p(2_454)];
+    const bothSides = repair.rateEvidence(T1, at([], b, a), T1 - 20 * DAY);
+    expect(bothSides).toMatchObject({ rate: null, anchors: [repair.rateFromPrices(b), repair.rateFromPrices(a)] });
+    expect(repair.rateEvidence(T1, at([], b), T1 - 20 * DAY).anchors).toEqual([]);
+    expect(repair.rateEvidence(T1, at([], [], a), T1 - 20 * DAY).anchors).toEqual([]);
+    // Two trades before the sale, and the floor inside their 14-day window: maybe cut short.
+    expect(repair.rateEvidence(T1, at([], b.slice(0, 2), a), T1 - DAY).anchors).toEqual([]);
+    expect(repair.rateEvidence(T1, at([], b.slice(0, 2), a), T1 - 14 * DAY).anchors).toHaveLength(2);
+    // An implausible side brackets nothing either.
+    expect(repair.rateEvidence(T1, at([], [1], a), T1 - 20 * DAY).anchors).toEqual([]);
+  });
+
+  it("prices from a sample the pruner may have cut short only what the band rejects", () => {
+    const rate = 2_400;
+    expect(repair.decideRow({ priceRaw: "17000000", priceNative: 17 / 2_600 }, rate, [], true)).toEqual({
+      action: "kept",
+      next: 17 / 2_600,
+    });
+    expect(repair.decideRow({ priceRaw: "17000000", priceNative: null }, rate, [], true)).toEqual({
+      action: "rated",
+      next: 17 / rate,
+    });
+    expect(repair.decideRow({ priceRaw: "17000000", priceNative: 415.79 }, rate, [], true).action).toBe("rated");
+    // A whole sample re-prices any other value.
+    expect(repair.decideRow({ priceRaw: "17000000", priceNative: 17 / 2_600 }, rate, [], false).action).toBe("rated");
+  });
+
   it("calls a stored value plausible only inside the 50..50,000 USD-per-native band", () => {
     // 17 USDG: the band runs from 0.34 native (50 USD per native) down to 0.00034 (50,000).
     expect(repair.plausibleStored("17000000", 17 / 50.01)).toBe(true);
@@ -483,24 +551,130 @@ describe("scripts/repair-nft-usdg-prices.mjs: run()", () => {
     expect(db.statements).toEqual([]);
   });
 
-  it("keeps a rateless row only near its anchors when reference trades sit within 14 days", async () => {
+  it("keeps a rateless row only near its anchors when stored trades bracket it within 14 days", async () => {
     const db = seededDb();
-    // A sale ten days after the last stored reference trade (the shape of the
-    // 2026-08-25..09-05 gap): no rate at its block, an anchor at 2,552.
-    const gapTs = T1 + 10 * 86_400;
+    // The shape of the 2026-08-25..09-05 gap: the sample's trades at T1
+    // (2,552), none for eleven days, then trades at 2,454.
+    const resumeTs = T1 + 11 * DAY;
+    for (let i = 0; i < 5; i++) {
+      db.swaps.push({ pair: POOL, ts: resumeTs + i * 10, block: 3_000 + i, log_index: 0, price: 1 / 2_454, amount_native: 1 });
+    }
+    const gapTs = T1 + 10 * DAY;
+    // Two days after the resumed trades and none after them: one side only.
+    const lateTs = resumeTs + 2 * DAY;
     db.sales.push(
       sale({ tx_hash: "0xd1", block_number: 2_000, ts: gapTs, price_native: 17 / 2_400 }),
       sale({ tx_hash: "0xd2", block_number: 2_001, ts: gapTs, price_native: 17 / 3_054 }),
       sale({ tx_hash: "0xd3", block_number: 2_002, ts: gapTs, price_native: 17 / 191 }),
+      sale({ tx_hash: "0xe1", block_number: 4_000, ts: lateTs, price_native: 17 / 3_054 }),
     );
     const summary = await repair.run(harness(db, { write: true }).deps);
     const values = byHash(db);
     expect(values.get("0xd1")).toBe(17 / 2_400);
     expect(values.get("0xd2")).toBeNull();
     expect(values.get("0xd3")).toBeNull();
-    // 0xb1 (2026-08-15) has no reference trade within 14 days: the wide band judged it.
+    // Trades on one side do not bracket a sale: the wide band judges it, as it
+    // does 0xb1 (2026-08-15), with no reference trade within 14 days.
+    expect(values.get("0xe1")).toBe(17 / 3_054);
     expect(values.get("0xb1")).toBe(0.0068);
-    expect(summary.keptWithoutAnchor).toBe(1);
+    expect(summary.keptWithoutAnchor).toBe(2);
+  });
+
+  it("keeps what an earlier run wrote once the pruner deletes the trades before it, though ETH moved 12% since", async () => {
+    // Review finding valuation-1: the first stored trades after a pruned sale
+    // are where the pruner stopped, not the market after the sale.
+    const db = new FakeDb();
+    db.pairs.set(POOL, { version: "v4", token0: WETH, token1: USDG });
+    db.meta.set("explorerLastBlock", "10000");
+    db.dexMeta.set("lastProcessedBlock", "10000");
+    // A reference trade a minute from a day before T1 to fifteen days after:
+    // ETH at 2,500, and at 2,200 from five days after T1.
+    let block = 1;
+    for (let ts = T1 - DAY; ts <= T1 + 15 * DAY; ts += 60) {
+      const price = 1 / (ts < T1 + 5 * DAY ? 2_500 : 2_200);
+      db.swaps.push({ pair: POOL, ts, block: block++, log_index: 0, price, amount_native: 1 });
+    }
+    const rate = repair.rateFromPrices([1 / 2_500])!;
+    db.sales = [
+      // The route walk's value, which the first run rates.
+      sale({ tx_hash: "0x0045", price_native: 6_463_786.304956382 }),
+      // What the fixed normalizer wrote an hour later.
+      sale({ tx_hash: "0xa2", block_number: 1_006, ts: T1 + 3_600, price_raw: "26000000", price_native: 26 / rate }),
+    ];
+    expect(await repair.run(harness(db, { write: true }).deps)).toMatchObject({
+      written: 1,
+      actions: { rated: 1, unchanged: 1 },
+    });
+    expect(byHash(db).get("0x0045")).toBe(17 / rate);
+
+    // Thirteen days on, the pruner has deleted everything before T1 + 13 days:
+    // the trades before both sales, and their samples.
+    db.swaps = db.swaps.filter((w) => w.ts >= T1 + 13 * DAY);
+    const again = await repair.run(harness(db, { write: true }).deps);
+    expect(again).toMatchObject({ written: 0, actions: { rated: 0, nulled: 0, kept: 2 }, keptWithoutAnchor: 2 });
+    expect(again.storeFloorTs).toBe(db.swaps[0].ts);
+    expect(byHash(db)).toEqual(new Map([["0x0045", 17 / rate], ["0xa2", 26 / rate]]));
+  });
+
+  it("keeps a gap's row an earlier run kept against both anchors once the pruner breaks the bracket", async () => {
+    // The floor inside the gap: the trades before the sale are gone, the ones
+    // after it are whole, and they alone would put 2,740 outside 2,454 +10%.
+    const db = new FakeDb();
+    db.pairs.set(POOL, { version: "v4", token0: WETH, token1: USDG });
+    db.meta.set("explorerLastBlock", "10000");
+    db.dexMeta.set("lastProcessedBlock", "10000");
+    const G0 = T1;
+    const G1 = T1 + 11 * DAY;
+    for (let i = 0; i < 5; i++) {
+      db.swaps.push({ pair: POOL, ts: G0 - 40 + i * 10, block: 10 + i, log_index: 0, price: 1 / 2_507, amount_native: 1 });
+      db.swaps.push({ pair: POOL, ts: G1 + i * 10, block: 900 + i, log_index: 0, price: 1 / 2_454, amount_native: 1 });
+    }
+    // Another pair traded inside the gap: the store floor lands there once the pruner passes G0.
+    db.swaps.push({ pair: "0x9999999999999999999999999999999999999999", ts: G0 + 2 * DAY, block: 300, log_index: 0, price: 1, amount_native: 1 });
+    const gapTs = G0 + 5 * DAY;
+    db.sales = [
+      sale({ tx_hash: "0xd1", block_number: 500, ts: gapTs, price_native: 17 / 2_740 }),
+      sale({ tx_hash: "0xd2", block_number: 501, ts: gapTs, price_native: 17 / 3_054 }),
+      sale({ tx_hash: "0xd3", block_number: 502, ts: gapTs, price_native: 17 / 2_350 }),
+    ];
+    const first = await repair.run(harness(db, { write: true }).deps);
+    expect(first).toMatchObject({ written: 1, actions: { kept: 2, nulled: 1 }, keptWithoutAnchor: 0 });
+    expect(byHash(db).get("0xd2")).toBeNull();
+
+    db.swaps = db.swaps.filter((w) => w.ts >= G0 + DAY);
+    const again = await repair.run(harness(db, { write: true }).deps);
+    expect(again).toMatchObject({ written: 0, actions: { kept: 2, nulled: 0, unchanged: 1 }, keptWithoutAnchor: 2 });
+    expect(again.storeFloorTs).toBe(G0 + 2 * DAY);
+    expect(byHash(db).get("0xd1")).toBe(17 / 2_740);
+  });
+
+  it("keeps a value rated from a whole sample once the pruner cuts that sample short", async () => {
+    const db = new FakeDb();
+    db.pairs.set(POOL, { version: "v4", token0: WETH, token1: USDG });
+    db.meta.set("explorerLastBlock", "10000");
+    db.dexMeta.set("lastProcessedBlock", "10000");
+    // The sale's five trades: three at 2,600, then two at 2,400 (median 2,600).
+    [2_600, 2_600, 2_600, 2_400, 2_400].forEach((usd, i) => {
+      db.swaps.push({ pair: POOL, ts: T1 - 200 + i * 45, block: 990 + i, log_index: 0, price: 1 / usd, amount_native: 1 });
+    });
+    db.sales = [sale({ tx_hash: "0x0045", price_native: 6_463_786.304956382 })];
+    await repair.run(harness(db, { write: true }).deps);
+    const whole = byHash(db).get("0x0045")!;
+    expect(whole).toBe(17 / repair.rateFromPrices([1 / 2_600])!);
+
+    // The pruner reaches into the sample: two trades at 2,400 are left. Rows
+    // written meanwhile, unpriced or absurd, are still priced from them.
+    db.swaps = db.swaps.filter((w) => w.ts >= T1 - 200 + 3 * 45);
+    db.sales.push(
+      sale({ tx_hash: "0xb3", block_number: 1_001 }),
+      sale({ tx_hash: "0xb2", block_number: 1_002, price_native: 415.79 }),
+    );
+    const partialRate = repair.rateFromPrices([1 / 2_400, 1 / 2_400])!;
+    const again = await repair.run(harness(db, { write: true }).deps);
+    expect(again).toMatchObject({ written: 2, actions: { rated: 2, kept: 1 }, keptOnPartialSample: 1 });
+    expect(byHash(db)).toEqual(
+      new Map([["0x0045", whole], ["0xb3", 17 / partialRate], ["0xb2", 17 / partialRate]]),
+    );
   });
 
   it("never overwrites a row that changed between its read and its write", async () => {

@@ -6,12 +6,15 @@ import type { StoredLog, StoredNft1155Transfer, StoredNftTransfer, StoredTransac
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { SEAPORT_ORDER_FULFILLED_TOPIC } from "./decoders/seaport";
 import { KNOWN_STABLECOIN_ADDRESSES } from "../pricing/PriceService";
+import { HistoricalNativeUsd } from "../pricing/HistoricalNativeUsd";
+import { MAX_LIVE_CATCHUP_BLOCKS } from "../indexer/LogPoller";
 import {
   allocateProRata,
   type INftSaleRates,
   META_NFT_SALES_BLOCK,
   NftSaleNormalizer,
   PROVENANCE_LOG_EVERY_MS,
+  STABLE_RATE_WAIT_MAX_LAG_BLOCKS,
   stableToNative,
 } from "./NftSaleNormalizer";
 import { venueBySlug } from "./venueRegistry";
@@ -212,7 +215,13 @@ const NO_RATES: INftSaleRates = {
 
 function makeNormalizer(
   env: ReturnType<typeof makeEnv>,
-  opts: { logger?: ILogger; clock?: () => number; rates?: INftSaleRates; stablecoins?: string[] } = {},
+  opts: {
+    logger?: ILogger;
+    clock?: () => number;
+    rates?: INftSaleRates;
+    stablecoins?: string[];
+    dexWatermark?: () => Promise<number | undefined>;
+  } = {},
 ) {
   return new NftSaleNormalizer(
     env.explorer,
@@ -227,7 +236,7 @@ function makeNormalizer(
       stablecoins: opts.stablecoins ?? [],
     },
     opts.logger ?? env.logger,
-    { clock: opts.clock },
+    { clock: opts.clock, dexWatermark: opts.dexWatermark },
   );
 }
 
@@ -1017,6 +1026,150 @@ describe("NftSaleNormalizer sale valuation", () => {
     expect(byTx.get("0xt2")?.priceNative).toBe(26 / 2_600);
     expect(spy.asked).toEqual([[1_000, 1_060]]);
     expect(spy.routeWalk).toEqual([]);
+  });
+
+  /* ---- review finding valuation-2: the reference trades are the DEX's, stored after the explorer's block ---- */
+
+  /** The reference pool's trades as the DEX has stored them, read through the real HistoricalNativeUsd. */
+  function dexStore() {
+    const stored: { ts: number; price: number }[] = [];
+    const rates = new HistoricalNativeUsd({
+      referencePool: async () => "0xbac3aa3b91584a53a579b3c999a56756e954e592",
+      swaps: {
+        priceTrail: async (_pair, span, opts) => [
+          ...stored.filter((r) => r.ts >= span.lookbackFromTs && r.ts < span.fromTs).slice(-opts.before),
+          ...stored.filter((r) => r.ts >= span.fromTs && r.ts <= span.toTs).slice(0, opts.limit),
+        ],
+      },
+    });
+    /** A trade every 10 s over [fromTs, toTs] at `usd` per ETH. */
+    const store = (fromTs: number, toTs: number, usd: number) => {
+      for (let ts = fromTs; ts <= toTs; ts += 10) stored.push({ ts, price: 1 / usd });
+    };
+    return { rates, store };
+  }
+
+  /** Native sale 0xn1 at block 150, USDG 0xu1 at 220 (ts 2,200), native 0xn2 at 250; a block is ts / 10. */
+  async function threeSales(env: ReturnType<typeof makeEnv>) {
+    await indexToken(env, USDG, 6);
+    await env.explorer.logs.insertMany([
+      log({ txHash: "0xn1", blockNumber: 150, ts: 1_500, data: seaportListingData(BUYER, SELLER, ETH) }),
+      log({ txHash: "0xu1", blockNumber: 220, ts: 2_200, data: erc20ListingData(USDG, 17_000_000n) }),
+      log({ txHash: "0xn2", blockNumber: 250, ts: 2_500, data: seaportListingData(BUYER, SELLER, 2n * ETH) }),
+    ]);
+    await env.explorer.nft.upsertTransfers([
+      transfer({ txHash: "0xn1", blockNumber: 150, ts: 1_500 }),
+      transfer({ txHash: "0xu1", blockNumber: 220, ts: 2_200 }),
+      transfer({ txHash: "0xn2", blockNumber: 250, ts: 2_500 }),
+    ]);
+  }
+
+  const salesByTx = async (env: ReturnType<typeof makeEnv>) =>
+    new Map((await env.explorer.nftMarket.salesByContract(NFT, 10)).map((s) => [s.txHash, s]));
+
+  it("waits at a USDG sale until the DEX has stored its block, then values it from that block's trades", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 300);
+    await threeSales(env);
+    // The DEX has stored the reference trades through block 100 (ts 1,000):
+    // twenty minutes before the USDG sale, so none falls within its 900 s.
+    const dex = dexStore();
+    dex.store(0, 1_000, 2_500);
+    let dexLast = 100;
+    const market = env.explorer.nftMarket as { logsByTopicsInRange: (...a: never[]) => Promise<StoredLog[]> };
+    const readLogs = market.logsByTopicsInRange.bind(market);
+    let logReads = 0;
+    market.logsByTopicsInRange = async (...a: never[]) => {
+      logReads += 1;
+      return readLogs(...a);
+    };
+    const norm = makeNormalizer(env, { rates: dex.rates, dexWatermark: async () => dexLast });
+
+    expect(await norm.runOnce()).toBe(true);
+    // Everything before the USDG sale is in; the sale, and the tape after it, wait.
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_BLOCK)).toBe(219);
+    expect([...(await salesByTx(env)).keys()]).toEqual(["0xn1"]);
+    const readsWhileWaiting = logReads;
+    expect(await norm.runOnce()).toBe(false);
+    expect(logReads).toBe(readsWhileWaiting); // waiting re-reads nothing
+
+    // The DEX stores the stretch, with ETH at 2,600 by then, and passes the sale's block.
+    dex.store(1_010, 3_000, 2_600);
+    dexLast = 260;
+    expect(await norm.runOnce()).toBe(true);
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_BLOCK)).toBe(300);
+    const sales = await salesByTx(env);
+    const rate = (await dex.rates.ratesAt([2_200])).get(2_200);
+    expect(rate).toBeCloseTo(2_600, 9);
+    expect(sales.get("0xu1")?.priceNative).toBe(17 / rate!);
+    expect(sales.get("0xn2")?.priceNative).toBe(2);
+  });
+
+  it("does not wait for a DEX tail too far behind to store the block itself, and says so once", async () => {
+    const env = makeEnv();
+    const ahead = STABLE_RATE_WAIT_MAX_LAG_BLOCKS + 1;
+    await seedWatermarks(env, 100, 100 + ahead);
+    await threeSales(env);
+    const dex = dexStore();
+    dex.store(0, 1_000, 2_500);
+    let dexLast = 100;
+    const logger = new CapturingLogger();
+    const norm = makeNormalizer(env, { rates: dex.rates, dexWatermark: async () => dexLast, logger });
+
+    while (await norm.runOnce()) {
+      /* drain */
+    }
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_BLOCK)).toBe(100 + ahead);
+    const sales = await salesByTx(env);
+    expect([...sales.keys()].sort()).toEqual(["0xn1", "0xn2", "0xu1"]);
+    // No trade the DEX has stored within 900 s: unpriced, for the repair script to re-value.
+    expect(sales.get("0xu1")?.priceNative).toBeNull();
+    const warned = logger.lines.filter((l) => l.level === "warn" && l.message.startsWith("DEX tail too far behind"));
+    expect(warned).toHaveLength(1);
+    expect(warned[0].meta).toMatchObject({ dexLastBlock: 100, behind: ahead });
+
+    // Back within reach: the next USDG sale past the watermark waits again.
+    dexLast = 100 + ahead - 100;
+    const blk = 100 + ahead + 50;
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, blk + 10);
+    await env.explorer.logs.insertMany([
+      log({ txHash: "0xu2", blockNumber: blk, ts: blk * 10, data: erc20ListingData(USDG, 17_000_000n) }),
+    ]);
+    await env.explorer.nft.upsertTransfers([transfer({ txHash: "0xu2", blockNumber: blk, ts: blk * 10 })]);
+    expect(await norm.runOnce()).toBe(true);
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_BLOCK)).toBe(blk - 1);
+    expect(await norm.runOnce()).toBe(false);
+    expect(logger.lines.filter((l) => l.message.startsWith("DEX tail back within reach"))).toHaveLength(1);
+  });
+
+  it("never waits for the DEX for a native or WETH sale, and reads its watermark only for a stablecoin sale", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 300);
+    await env.explorer.logs.insertMany([
+      log({ blockNumber: 220, ts: 2_200, data: seaportListingData(BUYER, SELLER, ETH) }),
+      log({ txHash: "0xt2", blockNumber: 230, ts: 2_300, topic1: topic(BUYER), data: seaportBidData(SELLER, BUYER, ETH) }),
+    ]);
+    await env.explorer.nft.upsertTransfers([
+      transfer({ blockNumber: 220, ts: 2_200 }),
+      transfer({ txHash: "0xt2", blockNumber: 230, ts: 2_300 }),
+    ]);
+    let watermarkReads = 0;
+    const norm = makeNormalizer(env, {
+      dexWatermark: async () => {
+        watermarkReads += 1;
+        return 100;
+      },
+    });
+    expect(await norm.runOnce()).toBe(true);
+    expect(await env.explorer.meta.getNumber(META_NFT_SALES_BLOCK)).toBe(300);
+    expect(await env.explorer.nftMarket.saleCount()).toBe(2);
+    expect(watermarkReads).toBe(0);
+  });
+
+  it("stops waiting short of where LogPoller would skip the block to GapReplayer", () => {
+    // The DEX tail skips ahead once its cursor is MAX_LIVE_CATCHUP_BLOCKS behind
+    // head - CONFIRMATIONS (40 by default): past that, its own tail will not store the block.
+    expect(STABLE_RATE_WAIT_MAX_LAG_BLOCKS).toBeGreaterThan(MAX_LIVE_CATCHUP_BLOCKS + 40);
   });
 });
 

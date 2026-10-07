@@ -53,7 +53,7 @@ import {
   EXPLORER_LAG_YIELD_BLOCKS,
   ExplorerLagGate,
 } from "./indexer/explorerLagGate";
-import { dexLiveLagGateStatus, isDexLiveTailBehind } from "./indexer/dexLivePriority";
+import { dexLiveLagGateStatus, isDexLiveTailBehind, META_DEX_LAST_BLOCK } from "./indexer/dexLivePriority";
 import { UNISWAP_V4_POOL_MANAGER_ABI } from "./indexer/abis";
 import { POOLS_TRADE_LAUNCHPAD_ABI } from "./indexer/abis/poolsTradeLaunchpad";
 import { V4InitializeBackfiller } from "./indexers/v4/V4InitializeBackfiller";
@@ -1247,6 +1247,9 @@ export class Application {
             stablecoins: config.dex.stablecoins,
           },
           this.logger,
+          // Those trades are the DEX's: a stablecoin sale waits for its block
+          // to pass the DEX live watermark before it is valued.
+          { dexWatermark: () => this.repositories.meta.getNumber(META_DEX_LAST_BLOCK) },
         )
       : undefined;
     const nftStatsJob = nftMarketOn

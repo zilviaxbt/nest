@@ -41,19 +41,26 @@
  *   - dump window: the run refuses to start, and stops before its next batch,
  *     inside 00:30-05:45 UTC (the nightly backup).
  *
- * WHAT A ROW BECOMES (decideRow):
+ * WHAT A ROW BECOMES (decideRow, over what rateEvidence reads from the store):
  *   - a rate is known at its ts: price_raw / 10^6 / rate ("rated", or
- *     "unchanged" when the row already holds that value);
+ *     "unchanged" when the row already holds that value). When the sample may
+ *     have been cut short by the swaps pruner (see THE STORE FLOOR), its rate
+ *     prices only an unpriced row or a value outside 50..50,000, and any other
+ *     value is kept ("kept"): the row may have been rated from the whole sample;
  *   - no rate and a stored NULL: NULL ("unchanged");
- *   - no rate and a plausible stored value: kept ("kept"). The value's implied
- *     rate (dollars / price_native) must lie within 10% of the ANCHORS: the
- *     rates of the reference pool's nearest stored trades within 14 days
- *     before and after the sale (the same five-trade median, without the 900 s
- *     cap). Anchors only judge a stored value, and never price a row: a rate
- *     from another moment is not that sale's rate. With no anchor at all, the
- *     implied rate must lie inside 50..50,000. That is how a row an earlier run
- *     repaired stays repaired once the swaps pruner has deleted the trades its
- *     rate came from;
+ *   - no rate and a plausible stored value: kept ("kept"). When stored trades
+ *     bracket the sale, the value's implied rate (dollars / price_native) must
+ *     lie within 10% of the ANCHORS: the rates of the reference pool's nearest
+ *     stored trades within 14 days before and within 14 days after the sale
+ *     (the same five-trade median, without the 900 s cap), and inside
+ *     50..50,000. Anchors only judge a stored value, and never price a row: a
+ *     rate from another moment is not that sale's rate. One side alone does
+ *     not bracket the sale, and neither do trades before it that the pruner
+ *     may have cut short: the market can move more than 10% in 14 days (ETH
+ *     went from 2,399 to 2,751 in the six days to 2026-09-22), and once the
+ *     trades before a sale are pruned, the first stored trade after it is where
+ *     the pruner stopped. Without a bracket the implied rate must lie inside
+ *     50..50,000;
  *   - no rate and anything else: NULL ("nulled"). Unpriced, never absurd.
  *   Measured 2026-10-07: the reference pool has no stored trades from
  *   2026-08-25 to 09-05. Of the route walk's values in that gap, ~198k imply
@@ -61,9 +68,26 @@
  *   6,617 imply under 1,500 (inflated up to 50x), and 19,772 cluster at 3,054
  *   (a consistent wrong route, 22% off).
  *
- * IDEMPOTENT: a second run finds every row at its target and writes nothing.
+ * THE STORE FLOOR is the earliest swap still stored, of any pair, read after
+ * each batch's rates (so a prune in between only makes the run trust less).
+ * The swaps pruner deletes every swap older than SWAP_RETENTION_HOURS, so a
+ * list of trades whose window reaches below the floor may have lost some. It
+ * is whole only when it holds its five trades nearest the sale, which the
+ * pruner reaches last, or when its window starts at or after the floor.
+ *
+ * IDEMPOTENT: a second run finds every row at its target and writes nothing,
+ * also after the swaps pruner has deleted some or all of the trades an earlier
+ * run read. Pruning only takes evidence away: a whole sample stays the same
+ * sample, a cut-short one judges by the band, a broken bracket leaves the row
+ * to the band, and every value a run writes or keeps lies inside the band.
  * Each UPDATE is a compare-and-set on the value read, so a row that changed
  * between the read and the write is skipped and counted, never overwritten.
+ * Two states break the floor's meaning, so do not run during them: the pruner
+ * draining a backlog after SWAP_RETENTION_HOURS is lowered (it deletes in
+ * arbitrary order, leaving holes above the floor), and GapReplayer replaying a
+ * range older than the retention (it lowers the floor until the pruner's next
+ * pass, at most 15 minutes later). A replay inside the retention adds trades,
+ * and a run after it re-values the rows they reach, as it should.
  *
  * NOT TOUCHED: other currencies (native, WETH, other ERC-20s),
  * nft_collection_stats, alerts. NftStatsJob does not see UPDATEs, because its
@@ -76,9 +100,19 @@
  * on its lag-gated slow queue.
  *
  * SEQUENCING: deploy the normalizer fix first. Rows written before it are the
- * ones to repair; rows written after it already hold their target. Run before
- * swap pruning (SWAP_RETENTION_HOURS) resumes: the rates come from stored
- * swaps, which on the box reach back to 2026-08-22 while the pruner is paused.
+ * ones to repair. Rows written after it hold their target, except sales the
+ * normalizer valued inside a DEX ingest gap or while the DEX tail had stopped
+ * (NftSaleNormalizer.stableRateHorizon): run again once GapReplayer has stored
+ * such a range. The rates come from stored swaps, and the swaps pruner is NOT
+ * paused on the box: the indexer's log on 2026-10-07 shows it pruning every 15
+ * minutes at SWAP_RETENTION_HOURS=1080 (45 days). That day the store floor was
+ * 2026-08-23 21:22Z, and it moves forward a day each day. A row older than the
+ * floor can no longer be rated, and only the band judges it. The five
+ * reference trades before the 08-25..09-05 gap (08-25 02:03Z to 02:18Z) start
+ * leaving the store at the pruner's 2026-10-09 02:08Z pass, inside the dump
+ * window. From then on only the band judges the gap's rows, so only a run that
+ * finishes before 2026-10-09 00:30Z nulls the gap's inflated values that sit
+ * inside 50..50,000; a later run keeps them.
  *
  * USAGE
  *   node scripts/repair-nft-usdg-prices.mjs [--from-block N] [--to-block N]
@@ -195,8 +229,9 @@ export function sameValue(a, b) {
  * Would this stored value be what the market around the sale makes of the
  * row's dollars? `anchors` are rates (USD per native) of the reference pool's
  * nearest stored trades; the implied rate must sit within ANCHOR_TOLERANCE of
- * their span. With no anchor, it must sit inside the plausibility band. A
- * zero-dollar sale is plausible only at zero.
+ * their span, and always inside the plausibility band, so that every value
+ * kept here passes a later run that has only the band. With no anchor, the
+ * band alone judges. A zero-dollar sale is plausible only at zero.
  */
 export function plausibleStored(priceRaw, stored, anchors = []) {
   if (typeof stored !== "number" || !Number.isFinite(stored) || stored < 0) return false;
@@ -205,21 +240,53 @@ export function plausibleStored(priceRaw, stored, anchors = []) {
   if (usd === 0 || stored === 0) return usd === 0 && stored === 0;
   const implied = usd / stored;
   if (anchors.length === 0) return implied >= MIN_ETH_USD && implied <= MAX_ETH_USD;
-  const lo = Math.min(...anchors) * (1 - ANCHOR_TOLERANCE);
-  const hi = Math.max(...anchors) * (1 + ANCHOR_TOLERANCE);
+  const lo = Math.max(MIN_ETH_USD, Math.min(...anchors) * (1 - ANCHOR_TOLERANCE));
+  const hi = Math.min(MAX_ETH_USD, Math.max(...anchors) * (1 + ANCHOR_TOLERANCE));
   return implied >= lo && implied <= hi;
 }
 
 /**
- * What one USDG row becomes, given the rate at its ts (null = no rate) and,
- * for a rateless row, the anchors near it. See the header for the outcomes.
+ * What the store holds about one sale moment `t`: its SQL_RATES row, read
+ * against the store floor (the earliest swap still stored, of any pair; null
+ * when the table is empty). A list of trades is whole when it holds
+ * RATE_SAMPLE trades, the latest ones, which the pruner reaches last, or when
+ * its window starts at or after the floor.
+ *  - rate: the sample's rate, as HistoricalNativeUsd takes it;
+ *  - partial: the sample is not whole, so the pruner may have deleted part of
+ *    the sample an earlier run rated the row from;
+ *  - anchors: for a rateless moment, the rates before and after it, but only
+ *    when trades on both sides bracket it and the ones before are whole. A
+ *    trade before the sale is stored, so the sale is at or after the floor
+ *    and the trades after it are whole too.
+ * @returns {{ rate: number | null, partial: boolean, anchors: number[] }}
+ */
+export function rateEvidence(t, rateRow, floor) {
+  const whole = (list, windowStart) => list.length >= RATE_SAMPLE || (floor !== null && windowStart >= floor);
+  const prices = toNumberArray(rateRow?.prices);
+  const before = toNumberArray(rateRow?.before_prices);
+  const after = toNumberArray(rateRow?.after_prices);
+  let anchors = [];
+  if (before.length > 0 && after.length > 0 && whole(before, t - ANCHOR_WINDOW_SEC)) {
+    const b = rateFromPrices(before);
+    const a = rateFromPrices(after);
+    if (b !== null && a !== null) anchors = [b, a];
+  }
+  return { rate: rateFromPrices(prices), partial: !whole(prices, t - RATE_MAX_AGE_SEC), anchors };
+}
+
+/**
+ * What one USDG row becomes, given the evidence at its ts (rateEvidence): the
+ * rate (null = no rate), whether its sample may have been cut short, and the
+ * anchors of a rateless row. See the header for the outcomes.
  * @returns {{ action: "rated" | "unchanged" | "kept" | "nulled", next: number | null }}
  */
-export function decideRow(row, rate, anchors = []) {
+export function decideRow(row, rate, anchors = [], partial = false) {
   const stored = row.priceNative;
   const target = rate === null ? null : stableToNative(row.priceRaw, USDG_DECIMALS, rate);
   if (target !== null) {
     if (stored !== null && sameValue(stored, target)) return { action: "unchanged", next: stored };
+    // A cut-short sample re-prices only what the band rejects.
+    if (partial && plausibleStored(row.priceRaw, stored)) return { action: "kept", next: stored };
     return { action: "rated", next: target };
   }
   if (stored === null) return { action: "unchanged", next: null };
@@ -328,8 +395,9 @@ const SQL_ROWS = `SELECT tx_hash, log_index, fill_index, block_number, ts, contr
 // Per distinct ts: `prices` is the sample HistoricalNativeUsd.ratesAt takes,
 // the latest RATE_SAMPLE qualifying reference trades at or before ts within
 // the age cap, in priceTrail's (ts, block, log_index) order. Only when that
-// sample is empty, the anchors: the same selection reaching ANCHOR_WINDOW_SEC
-// back, and the earliest qualifying trades up to ANCHOR_WINDOW_SEC ahead.
+// sample is empty, the anchors' trades: the same selection reaching
+// ANCHOR_WINDOW_SEC back, and the earliest qualifying trades up to
+// ANCHOR_WINDOW_SEC ahead (rateEvidence decides whether they bracket ts).
 // OFFSET 0 keeps the planner from inlining the sample into each CASE (PG 16
 // otherwise probes it three times per ts).
 const SQL_RATES = `SELECT t.ts, s.prices,
@@ -351,6 +419,9 @@ const SQL_RATES = `SELECT t.ts, s.prices,
               LIMIT $5) AS prices
               OFFSET 0) AS s`;
 
+/** The store floor: the earliest swap still stored, of any pair (idx_swaps_ts; 20 ms on the box). */
+const SQL_FLOOR = "SELECT min(ts) AS floor FROM swaps";
+
 const SQL_UPDATE = `UPDATE nft_sales AS s
    SET price_native = v.next
   FROM unnest($1::text[], $2::int[], $3::int[], $4::float8[], $5::float8[])
@@ -362,6 +433,9 @@ const SQL_UPDATE = `UPDATE nft_sales AS s
 function num(v) {
   return v === null || v === undefined ? null : Number(v);
 }
+
+/** A ts the rates read did not answer: no rate, no anchors. */
+const NO_EVIDENCE = Object.freeze({ rate: null, partial: false, anchors: [] });
 
 async function readMetaNumber(db, table, key) {
   const { rows } = await db.query(`SELECT value FROM ${table} WHERE key = $1`, [key]);
@@ -434,8 +508,12 @@ function emptySummary(opts) {
     casSkipped: 0,
     ratesUsed: { min: null, max: null },
     keptImpliedRate: { min: null, max: null },
-    /** Kept rows judged by the wide band alone: no anchor trade within reach. */
+    /** Rateless rows kept by the wide band alone: no whole bracket of stored trades. */
     keptWithoutAnchor: 0,
+    /** Rows kept because their sample may have been cut short by the pruner (rateEvidence). */
+    keptOnPartialSample: 0,
+    /** The latest store floor read (unix seconds), null before any batch or with no swaps. */
+    storeFloorTs: null,
     recentContracts: new Set(),
     changedContracts: new Set(),
   };
@@ -544,23 +622,23 @@ export async function run(deps) {
       RATE_SAMPLE,
       ANCHOR_WINDOW_SEC,
     ]);
-    const rateAt = new Map(distinctTs.map((t) => [t, null]));
-    const anchorsAt = new Map();
-    for (const r of rateRows) {
-      const t = Number(r.ts);
-      rateAt.set(t, rateFromPrices(toNumberArray(r.prices)));
-      const anchors = [rateFromPrices(toNumberArray(r.before_prices)), rateFromPrices(toNumberArray(r.after_prices))];
-      anchorsAt.set(t, anchors.filter((x) => x !== null));
-    }
+    // After the rates: a prune in between only raises the floor, which trusts less.
+    const { rows: floorRows } = await deps.dex.query(SQL_FLOOR);
+    const floor = num(floorRows[0]?.floor);
+    summary.storeFloorTs = floor;
+    const evidenceAt = new Map();
+    for (const r of rateRows) evidenceAt.set(Number(r.ts), rateEvidence(Number(r.ts), r, floor));
 
     const changes = [];
     const tally = { rated: 0, unchanged: 0, kept: 0, nulled: 0 };
     const recentFloor = Math.floor(deps.now().getTime() / 1000) - STATS_WINDOW_SEC;
     for (const row of rows) {
-      const rate = rateAt.get(row.ts) ?? null;
-      const anchors = anchorsAt.get(row.ts) ?? [];
-      const { action, next } = decideRow(row, rate, anchors);
-      if (action === "kept" && anchors.length === 0) summary.keptWithoutAnchor += 1;
+      const { rate, partial, anchors } = evidenceAt.get(row.ts) ?? NO_EVIDENCE;
+      const { action, next } = decideRow(row, rate, anchors, partial);
+      if (action === "kept") {
+        if (rate !== null) summary.keptOnPartialSample += 1;
+        else if (anchors.length === 0) summary.keptWithoutAnchor += 1;
+      }
       tally[action] += 1;
       summary.rows += 1;
       if (row.priceNative !== null) {
@@ -633,7 +711,11 @@ export function formatSummary(s) {
       (s.mode === "WRITE" ? ` written=${s.written} casSkipped=${s.casSkipped}` : ""),
     `  rates used (USD per native): ${fmt(s.ratesUsed.min)}..${fmt(s.ratesUsed.max)}; ` +
       `kept rows' implied rate: ${fmt(s.keptImpliedRate.min)}..${fmt(s.keptImpliedRate.max)} ` +
-      `(${s.keptWithoutAnchor} kept with no anchor trade within 14 days, by the wide band alone)`,
+      `(${s.keptWithoutAnchor} kept by the wide band alone, with no whole bracket of stored trades within 14 days; ` +
+      `${s.keptOnPartialSample} kept by the band beside a sample the pruner may have cut short)`,
+    `  store floor (earliest stored swap): ${
+      s.storeFloorTs === null ? "none" : new Date(s.storeFloorTs * 1000).toISOString()
+    }; older rows can no longer be rated`,
     `  collections with a changed row: ${s.changedContracts.size}, inside the 30-day stats window: ${s.recentContracts.size} ` +
       "(NftStatsJob refreshes them on their next trade, an edge crossing or the cold rotation; see the header)",
   ];
