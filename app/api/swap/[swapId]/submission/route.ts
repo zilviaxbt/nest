@@ -1,6 +1,5 @@
 import type { NextRequest } from "next/server";
-import { getAddress, isAddress } from "viem";
-import { z } from "zod";
+import { requireWalletSession } from "@/app/api/_lib/session";
 import { getSwapServices, SwapError } from "@/swap";
 import {
   getClientIp,
@@ -11,23 +10,14 @@ import {
 } from "../../_lib/http";
 import { submissionRequestSchema } from "../../_lib/schemas";
 
-/**
- * The shared report plus the asserted owner. Optional only because the current
- * swap client does not send it yet; when present it must match the stored record.
- */
-const submissionBodySchema = submissionRequestSchema.extend({
-  walletAddress: z
-    .string()
-    .refine((v) => isAddress(v), "invalid address")
-    .optional(),
-});
-
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ swapId: string }> }
 ) {
   const correlationId = newCorrelationId();
   try {
+    const session = await requireWalletSession(req);
+    if (!session.ok) return session.response;
     const { swapId } = await context.params;
     const ip = getClientIp(req);
     if (!(await swapRateLimit(`submission:ip:${ip}`, 30, 60_000))) {
@@ -35,7 +25,7 @@ export async function POST(
         detail: { limiter: "nest-api" },
       });
     }
-    const parsed = submissionBodySchema.safeParse(await parseJsonBody(req));
+    const parsed = submissionRequestSchema.safeParse(await parseJsonBody(req));
     if (!parsed.success) {
       throw new SwapError("VALIDATION_ERROR", "Invalid submission report.", {
         detail: parsed.error.flatten(),
@@ -48,7 +38,7 @@ export async function POST(
         chainId: parsed.data.chainId,
         transactionHash: parsed.data.transactionHash as `0x${string}`,
       },
-      parsed.data.walletAddress ? getAddress(parsed.data.walletAddress) : undefined
+      session.address,
     );
     return Response.json(result);
   } catch (e) {

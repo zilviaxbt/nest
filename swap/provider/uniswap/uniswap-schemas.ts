@@ -19,7 +19,7 @@ export const transactionRequestSchema = z
     from: z.string().optional(),
     data: z.string().optional(),
     value: z.string().optional(),
-    chainId: z.number(),
+    chainId: z.number().int().positive(),
     gasLimit: z.string().optional(),
     gas: z.string().optional(),
     maxFeePerGas: z.string().optional(),
@@ -93,7 +93,7 @@ export const innerQuoteSchema = z
 export const quoteResponseSchema = z
   .object({
     requestId: z.string().optional(),
-    routing: z.string(),
+    routing: z.enum(["CLASSIC", "WRAP", "UNWRAP", "BRIDGE", "DUTCH_V2", "DUTCH_V3", "PRIORITY", "CHAINED"]),
     quote: innerQuoteSchema,
     permitData: permitDataSchema.nullish(),
   })
@@ -127,16 +127,18 @@ export const orderResponseSchema = z
 
 export const planStepSchema = z
   .object({
-    stepIndex: z.number(),
+    stepIndex: z.number().int().nonnegative(),
     stepType: z.string().optional(),
     method: z.string(),
     payloadType: z.string(),
     status: z.string(),
     payload: z.unknown().optional(),
-    chainId: z.number().optional(),
+    chainId: z.number().int().positive().optional(),
+    tokenInChainId: z.number().int().positive().optional(),
     tokenOut: z.string().optional(),
     tokenOutChainId: z.number().optional(),
     amountOut: z.string().optional(),
+    actualAmountOut: numericString.optional(),
     provider: z.string().optional(),
     estimatedTime: z.number().optional(),
   })

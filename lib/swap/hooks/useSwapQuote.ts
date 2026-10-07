@@ -35,7 +35,8 @@ export interface UseSwapQuoteResult {
  */
 export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
   const { debounceMs = 400 } = input;
-  const [quote, setQuote] = useState<NestSwapQuote | null>(null);
+  const [result, setResult] = useState<{ quote: NestSwapQuote; key: string } | null>(null);
+  const [settledKey, setSettledKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
@@ -67,8 +68,10 @@ export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
 
   useEffect(() => {
+    const reqId = ++latestReqId.current;
+    controllerRef.current?.abort();
     if (!ready) {
-      setQuote(null);
+      setResult(null);
       setError(null);
       setErrorCode(null);
       setLoading(false);
@@ -76,7 +79,6 @@ export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
       return;
     }
 
-    const reqId = ++latestReqId.current;
     const timer = setTimeout(() => {
       controllerRef.current?.abort();
       const controller = new AbortController();
@@ -96,25 +98,31 @@ export function useSwapQuote(input: UseSwapQuoteInput): UseSwapQuoteResult {
 
       fetchQuote(req, controller.signal)
         .then((res) => {
-          if (reqId !== latestReqId.current) return; // stale
-          setQuote(res.quote);
+          if (controller.signal.aborted || reqId !== latestReqId.current) return;
+          setResult({ quote: res.quote, key });
           setError(null);
           setErrorCode(null);
         })
         .catch((e) => {
           if (controller.signal.aborted || reqId !== latestReqId.current) return;
-          setQuote(null);
+          setResult(null);
           setError(e instanceof Error ? e.message : "Failed to fetch quote");
           setErrorCode(e instanceof SwapClientError ? e.code : "INTERNAL_ERROR");
         })
         .finally(() => {
-          if (reqId === latestReqId.current) setLoading(false);
+          if (reqId === latestReqId.current) { setLoading(false); setSettledKey(key); }
         });
     }, debounceMs);
 
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); controllerRef.current?.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, ready, debounceMs]);
 
-  return { quote, loading, error, errorCode, refresh };
+  return {
+    quote: ready && result?.key === key ? result.quote : null,
+    loading: ready && (loading || settledKey !== key),
+    error: settledKey === key ? error : null,
+    errorCode: settledKey === key ? errorCode : null,
+    refresh,
+  };
 }

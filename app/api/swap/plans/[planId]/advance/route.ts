@@ -1,6 +1,5 @@
 import type { NextRequest } from "next/server";
-import { getAddress, isAddress } from "viem";
-import { z } from "zod";
+import { requireWalletSession } from "@/app/api/_lib/session";
 import { getSwapServices, SwapError } from "@/swap";
 import {
   getClientIp,
@@ -13,17 +12,6 @@ import {
 } from "../../../_lib/http";
 import { advanceRequestSchema } from "../../../_lib/schemas";
 
-/**
- * The shared request plus the asserted owner. Optional only because the current
- * swap client does not send it yet; when present it must match the stored record.
- */
-const advanceBodySchema = advanceRequestSchema.extend({
-  walletAddress: z
-    .string()
-    .refine((v) => isAddress(v), "invalid address")
-    .optional(),
-});
-
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ planId: string }> }
@@ -35,6 +23,8 @@ export async function POST(
     startedAt: Date.now(),
   };
   try {
+    const session = await requireWalletSession(req);
+    if (!session.ok) return session.response;
     const { planId } = await context.params;
     const ip = getClientIp(req);
     if (!(await swapRateLimit(`advance:ip:${ip}`, 60, 60_000))) {
@@ -42,7 +32,7 @@ export async function POST(
         detail: { limiter: "nest-api" },
       });
     }
-    const parsed = advanceBodySchema.safeParse(await parseJsonBody(req));
+    const parsed = advanceRequestSchema.safeParse(await parseJsonBody(req));
     if (!parsed.success) {
       throw new SwapError("VALIDATION_ERROR", "Invalid advance request.", {
         detail: parsed.error.flatten(),
@@ -59,7 +49,7 @@ export async function POST(
         transactionHash: parsed.data.transactionHash as `0x${string}` | undefined,
         signature: parsed.data.signature as `0x${string}` | undefined,
       },
-      parsed.data.walletAddress ? getAddress(parsed.data.walletAddress) : undefined
+      session.address,
     );
     reportSwapSuccess(correlationId, ctx);
     return Response.json(result);

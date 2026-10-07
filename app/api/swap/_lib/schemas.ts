@@ -31,7 +31,7 @@ export const executeRequestSchema = z.object({
 export const advanceRequestSchema = z.object({
   quoteId: z.string().min(1).max(100),
   swapId: z.string().min(1).max(100),
-  completedStepId: z.string().max(100).optional(),
+  completedStepId: z.string().min(1).max(100),
   transactionHash: hash.optional(),
   signature: signature.optional(),
 });

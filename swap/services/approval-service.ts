@@ -1,4 +1,6 @@
 import { SwapError } from "../domain/errors";
+import { validateApprovalTransaction, validatePermitTypedData } from "../domain/action-binding";
+import { validateWalletTransaction } from "../domain/tx-validation";
 import type { ApprovalRequirement, SwapProvider } from "../provider/swap-provider";
 import type { QuoteStore } from "../stores/quote-store";
 
@@ -30,12 +32,24 @@ export class ApprovalService {
       throw new SwapError("QUOTE_EXPIRED", "Quote has expired. Please request a new quote.");
     }
 
-    return this.deps.provider.getApprovalStatus({
+    const approval = await this.deps.provider.getApprovalStatus({
       chainId: quote.tokenInChainId,
       token: quote.tokenIn.address as `0x${string}`,
       owner: walletAddress,
       amount: quote.amountIn,
       permit2Disabled: quote.permit2Disabled,
     });
+    if (approval.kind !== "NONE" && approval.chainId !== quote.tokenInChainId) {
+      throw new SwapError("NETWORK_MISMATCH", "Approval targets an unexpected chain.");
+    }
+    if (approval.kind === "TRANSACTION") {
+      validateWalletTransaction(approval.transaction, quote.tokenInChainId);
+      const metadata = validateApprovalTransaction(approval.transaction, { token: quote.tokenIn.address,
+        amount: quote.amountIn, permit2Disabled: quote.permit2Disabled });
+      return { ...approval, token: quote.tokenIn.address as `0x${string}`, ...metadata };
+    }
+    if (approval.kind === "TYPED_DATA") validatePermitTypedData(approval.typedData, {
+      chainId: quote.tokenInChainId, token: quote.tokenIn.address, amount: quote.amountIn });
+    return approval;
   }
 }

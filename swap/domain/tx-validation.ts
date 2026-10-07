@@ -11,7 +11,7 @@ export function validateWalletTransaction(
   tx: WalletTransactionRequest,
   expectedChainId: number
 ): void {
-  if (tx.chainId !== expectedChainId) {
+  if (!Number.isSafeInteger(expectedChainId) || expectedChainId <= 0 || tx.chainId !== expectedChainId) {
     throw new SwapError("NETWORK_MISMATCH", "Transaction targets an unexpected chain.", {
       detail: { expectedChainId, actual: tx.chainId },
     });
@@ -19,7 +19,7 @@ export function validateWalletTransaction(
   if (!tx.to || !isAddress(tx.to)) {
     throw new SwapError("SIMULATION_FAILED", "Provider transaction has an invalid destination.");
   }
-  if (tx.data !== undefined && !/^0x[0-9a-fA-F]*$/.test(tx.data)) {
+  if (tx.data !== undefined && !/^0x(?:[0-9a-fA-F]{2})*$/.test(tx.data)) {
     throw new SwapError("SIMULATION_FAILED", "Provider transaction has malformed calldata.");
   }
   if (tx.value !== undefined) {

@@ -189,9 +189,9 @@ describe("receiptFromExecution", () => {
     expect(isSwapReceipt(r)).toBe(true);
   });
 
-  it("falls back to the quoted amount out when no actual amount is known", () => {
+  it("leaves received amount unknown when only a quote is available", () => {
     const r = receiptFromExecution(makeState(), makeQuote(), 1);
-    expect(r!.amountOut).toBe("5000");
+    expect(r!.amountOut).toBeUndefined();
   });
 
   it("omits the destination hash when it equals the source hash", () => {

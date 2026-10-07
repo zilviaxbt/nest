@@ -75,7 +75,7 @@ function useTokenRef(chainId: number, address: string) {
     return () => controller.abort();
   }, [chainId, address]);
 
-  return { token, error };
+  return { token: token?.chainId === chainId && token.address.toLowerCase() === address.toLowerCase() ? token : null, error };
 }
 
 export interface SwapClientProps {
@@ -299,7 +299,7 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
       return;
     }
     if (primary.intent === "review" && quote) {
-      void execution.start(quote.quoteId);
+      void execution.start(quote.quoteId, quote);
     }
   }, [primary.intent, quote, execution]);
 
@@ -336,7 +336,8 @@ export function SwapClient({ initialTokenIn, initialTokenOut }: SwapClientProps)
         {minimized ? null : (
           <div className="p-3 sm:p-4">
             {executing ? (
-              <SwapProgressTracker state={execution.state} quote={quote} onReset={handleReset} />
+              <SwapProgressTracker state={execution.state} quote={execution.quote} onReset={handleReset} onResume={execution.resume}
+                needsHash={execution.needsHash} onRecoverHash={execution.recoverBroadcast} />
             ) : (
               <>
                 <SwapAssetPanel

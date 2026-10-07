@@ -207,7 +207,7 @@ export interface NestExecuteRequest {
 export interface AdvancePlanRequest {
   quoteId: string;
   swapId: string;
-  completedStepId?: string;
+  completedStepId: string;
   transactionHash?: `0x${string}`;
   signature?: `0x${string}`;
 }

@@ -97,7 +97,7 @@ export function buildSwapServices(overrides: SwapContainerOverrides = {}): SwapS
 
   const quoteService = new QuoteService({ provider, quoteStore, tokenResolver, analytics, feeTier });
   const approvalService = new ApprovalService({ provider, quoteStore });
-  const chainedPlan = new ChainedPlanService({ provider, swapRepository, analytics });
+  const chainedPlan = new ChainedPlanService({ provider, swapRepository, analytics, txStatus });
   const reconciliation = new ReconciliationService({
     provider,
     swapRepository,

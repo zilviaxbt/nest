@@ -1,5 +1,5 @@
 import type { NextRequest } from "next/server";
-import { getAddress, isAddress } from "viem";
+import { resolveWalletSession } from "@/app/api/_lib/session";
 import { getSwapServices, SwapError } from "@/swap";
 import { getClientIp, newCorrelationId, respondError, swapRateLimit } from "../../_lib/http";
 
@@ -23,15 +23,11 @@ export async function GET(
         detail: { limiter: "nest-api" },
       });
     }
-    // Asserted owner. Public data, so a query param is fine — unlike a session
-    // token, which must never reach the access log.
-    const asserted = req.nextUrl.searchParams.get("walletAddress");
-    if (asserted && !isAddress(asserted)) {
-      throw new SwapError("VALIDATION_ERROR", "Invalid wallet address.");
-    }
+    // Only a proven wallet session unlocks settlement details and plan actions.
+    const owner = await resolveWalletSession(req);
     const result = await getSwapServices().swapService.status(
       swapId,
-      asserted ? getAddress(asserted) : undefined
+      owner ?? undefined,
     );
     return Response.json(result);
   } catch (e) {
