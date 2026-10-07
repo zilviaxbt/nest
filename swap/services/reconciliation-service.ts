@@ -32,7 +32,7 @@ export class ReconciliationService {
     if (isTerminal(record.status)) return record;
 
     const statusInput = record.providerPlanId
-      ? ({ kind: "PLAN", id: record.providerPlanId } as const)
+      ? ({ kind: "PLAN", id: record.providerPlanId, destinationChainId: record.tokenOutChainId } as const)
       : record.providerOrderId
         ? ({ kind: "ORDER", id: record.providerOrderId } as const)
         : record.sourceTransactionHash
@@ -41,12 +41,18 @@ export class ReconciliationService {
     if (!statusInput) return record;
 
     let status = await this.deps.provider.getStatus(statusInput);
+    if (statusInput.kind === "PLAN" && status.settled && status.destinationChainId !== record.tokenOutChainId) {
+      return record;
+    }
 
     // Same-chain classic/wrap/unwrap: provider indexing can lag well past the
     // on-chain receipt. When Nest has an RPC for the source chain, treat a
     // successful receipt as settlement so the UI does not stick on pending.
-    if (!status.settled && !status.failed && statusInput.kind === "SWAP") {
-      status = (await this.sameChainRpcFallback(record, status)) ?? status;
+    if (statusInput.kind === "SWAP") {
+      // Provider status cannot authenticate an arbitrary client-reported hash.
+      const verified = await this.sameChainRpcFallback(record, status);
+      if (!verified) return record;
+      status = verified;
     }
 
     if (status.sourceTransactionHash) {
@@ -160,13 +166,16 @@ export class ReconciliationService {
     if (record.providerPlanId || record.providerOrderId) return null;
     const hash = record.sourceTransactionHash;
     if (!hash?.startsWith("0x")) return null;
+    if (!record.sourceAction || record.sourceAction.chainId !== record.tokenInChainId) return null;
 
     const verification = await this.deps.txStatus.verify(
       record.tokenInChainId,
       hash as `0x${string}`,
-      record.walletAddress as `0x${string}`
+      record.walletAddress as `0x${string}`,
+      record.sourceAction.transaction,
+      { token: record.tokenOut, recipient: record.recipient },
     );
-    if (!verification.found) return null;
+    if (!verification.matchesAction || !verification.found) return null;
 
     if (!verification.success) {
       return {
@@ -191,9 +200,7 @@ export class ReconciliationService {
       failed: false,
       sourceTransactionHash: hash,
       destinationTransactionHash: hash,
-      // Prefer provider-reported amount when present; quoted is the fallback
-      // the UI already uses when actualAmountOut is absent.
-      actualAmountOut: status.actualAmountOut ?? record.quotedAmountOut,
+      actualAmountOut: verification.actualAmountOut,
     };
   }
 }

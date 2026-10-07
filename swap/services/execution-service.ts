@@ -4,6 +4,7 @@ import { isSwapError, SwapError } from "../domain/errors";
 import { assertFeeIntegrity } from "../domain/fee-policy";
 import { executionKindFromRouting } from "../domain/route-kind";
 import { validateWalletTransaction } from "../domain/tx-validation";
+import { validateApprovalTransaction, validatePermitTypedData } from "../domain/action-binding";
 import type { StoredSwapQuote, SwapRecord } from "../domain/types";
 import type { SwapProvider } from "../provider/swap-provider";
 import { swapLogger } from "../observability/logger";
@@ -70,6 +71,9 @@ export class ExecutionService {
         : quote.routeKind === "UNISWAPX"
           ? "UNISWAPX"
           : executionKindFromRouting(quote.routeKind);
+    if (executionKind === "UNISWAPX") {
+      throw new SwapError("UNSUPPORTED_ROUTE", "UniswapX requires a reviewed order-signing validator.");
+    }
     assertFeeIntegrity(
       { feeMode: quote.feeMode, feeBps: quote.feeBps, feeRecipient: quote.feeRecipient },
       executionKind
@@ -95,6 +99,9 @@ export class ExecutionService {
         permit2Disabled: quote.permit2Disabled,
       });
       if (approval.kind === "TRANSACTION") {
+        validateWalletTransaction(approval.transaction, quote.tokenInChainId);
+        if (approval.chainId !== quote.tokenInChainId) throw new SwapError("NETWORK_MISMATCH", "Approval targets an unexpected chain.");
+        const metadata = validateApprovalTransaction(approval.transaction, { token: quote.tokenIn.address, amount: quote.amountIn, permit2Disabled: quote.permit2Disabled });
         return {
           swapId: quote.id,
           status: "AWAITING_APPROVAL_SIGNATURE",
@@ -106,9 +113,8 @@ export class ExecutionService {
             label: `Approve ${quote.tokenIn.symbol}`,
             transaction: approval.transaction,
             approval: {
-              token: approval.token,
-              spender: approval.spender,
-              unlimited: approval.unlimited,
+              token: quote.tokenIn.address as `0x${string}`,
+              ...metadata,
             },
           },
         };
@@ -124,6 +130,7 @@ export class ExecutionService {
       !req.permitSignature &&
       quote.permitTypedData
     ) {
+      validatePermitTypedData(quote.permitTypedData, { chainId: quote.tokenInChainId, token: quote.tokenIn.address, amount: quote.amountIn });
       return {
         swapId: quote.id,
         status: "AWAITING_PERMIT_SIGNATURE",
@@ -150,17 +157,14 @@ export class ExecutionService {
     }
 
     const record = this.createRecord(quote, correlationId, now);
-    await this.deps.swapRepository.create(record);
-
     let result: SwapExecutionResponse;
     try {
+      await this.deps.swapRepository.create(record);
       if (executionKind === "CHAINED") {
         const plan = await this.deps.chainedPlan.begin(quote, record);
         record.status = plan.status;
         await this.deps.swapRepository.update(record);
         result = { swapId: record.id, status: plan.status, action: plan.action, planId: plan.planId };
-      } else if (executionKind === "UNISWAPX") {
-        result = await this.buildOrderAction(quote, record);
       } else {
         result = await this.buildClassicAction(quote, record, req.permitSignature);
       }
@@ -218,9 +222,9 @@ export class ExecutionService {
     if (payload.kind !== "TRANSACTION") {
       throw new SwapError("INTERNAL_ERROR", "Expected a transaction for this route.");
     }
-    validateWalletTransaction(payload.transaction, payload.chainId);
+    validateWalletTransaction(payload.transaction, quote.tokenInChainId);
+    if (payload.chainId !== quote.tokenInChainId) throw new SwapError("NETWORK_MISMATCH", "Swap targets an unexpected chain.");
     record.status = "AWAITING_SWAP_SIGNATURE";
-    await this.deps.swapRepository.update(record);
 
     const action: SwapAction = {
       id: crypto.randomUUID(),
@@ -230,30 +234,10 @@ export class ExecutionService {
       label: quote.routeKind === "WRAP" ? "Confirm wrap" : quote.routeKind === "UNWRAP" ? "Confirm unwrap" : "Confirm swap",
       transaction: payload.transaction,
     };
-    return { swapId: record.id, status: "AWAITING_SWAP_SIGNATURE", action };
-  }
-
-  private async buildOrderAction(
-    quote: StoredSwapQuote,
-    record: SwapRecord
-  ): Promise<SwapExecutionResponse> {
-    const payload = await this.deps.provider.buildExecution({ quote, simulate: false });
-    if (payload.kind !== "ORDER_SIGNATURE") {
-      throw new SwapError("INTERNAL_ERROR", "Expected an order signature for this route.");
-    }
-    record.status = "AWAITING_ORDER_SIGNATURE";
+    record.issuedAction = action;
+    record.sourceAction = action;
     await this.deps.swapRepository.update(record);
-
-    const action: SwapAction = {
-      id: crypto.randomUUID(),
-      swapId: record.id,
-      kind: "SIGN_TYPED_DATA",
-      chainId: payload.chainId,
-      purpose: "ORDER",
-      label: "Sign order",
-      typedData: payload.typedData,
-    };
-    return { swapId: record.id, status: "AWAITING_ORDER_SIGNATURE", action };
+    return { swapId: record.id, status: "AWAITING_SWAP_SIGNATURE", action };
   }
 
   private createRecord(

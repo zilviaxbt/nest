@@ -41,14 +41,8 @@ export interface SwapServiceDeps {
 
 /**
  * Binds a swapId-keyed request to the wallet the record belongs to, and reports
- * whether ownership was in fact asserted.
- *
- * The address is asserted by the caller, not proven by a signature: it raises the
- * bar from "holds the swap id" to "holds the swap id AND knows its owner", and
- * stops one swap's report being aimed at another. A full wallet session
- * (`requireWalletSession`) is the stronger answer and the swap client should move
- * to it, but the swap flow has never had one, so it cannot be required here
- * without locking out every existing client.
+ * whether an authenticated owner was supplied by the route. Routes derive this
+ * address from the wallet session, never from a body or query parameter.
  */
 function assertRecordWallet(record: SwapRecord, walletAddress?: string): boolean {
   if (!walletAddress) return false;
@@ -86,10 +80,10 @@ export class SwapService {
       feeTiersEnabled: !!cfg.fee.nestToken,
       supportedTradeTypes: ["EXACT_INPUT"],
       crossChainEnabled: cfg.flags.crossChainEnabled,
-      uniswapXEnabled: cfg.flags.uniswapXEnabled,
+      uniswapXEnabled: false,
       defaultSlippageBps: cfg.slippage.defaultBps,
       maxSlippageBps: cfg.slippage.maxBps,
-      featureFlags: cfg.flags,
+      featureFlags: { ...cfg.flags, uniswapXEnabled: false },
     };
   }
 
@@ -124,7 +118,12 @@ export class SwapService {
     if (record.quoteId !== req.quoteId) {
       throw new SwapError("QUOTE_MISMATCH", "Quote does not match this swap.");
     }
-    assertRecordWallet(record, walletAddress);
+    if (!assertRecordWallet(record, walletAddress)) throw new SwapError("WALLET_MISMATCH", "Wallet authorization is required.");
+    if (isTerminal(record.status) && record.status !== "COMPLETED") throw new SwapError("PLAN_FAILED", "This swap has already ended.");
+    if (!req.completedStepId || (req.completedStepId !== record.issuedAction?.id &&
+        !record.planActions?.[req.completedStepId] && !record.acceptedPlanActions?.[req.completedStepId])) {
+      throw new SwapError("QUOTE_MISMATCH", "Report does not match the issued plan action.");
+    }
     if (req.transactionHash && !isValidTxHash(req.transactionHash)) {
       throw new SwapError("VALIDATION_ERROR", "Malformed transaction hash.");
     }
@@ -133,15 +132,18 @@ export class SwapService {
       record,
       txHash: req.transactionHash,
       signature: req.signature,
+      actionId: req.completedStepId,
     });
-    record.status = result.status;
+    if (!isTerminal(record.status)) record.status = result.status;
     await this.deps.swapRepository.update(record);
 
     // If the plan reports settled, reconcile to a terminal state.
     if (result.action.kind === "COMPLETE") {
       await this.deps.reconciliation.reconcileOne(record);
     }
-    return { swapId: record.id, status: result.status, action: result.action, planId: result.planId };
+    return { swapId: record.id, status: record.status,
+      action: record.status === "COMPLETED" ? { id: `${record.id}:complete`, swapId: record.id, kind: "COMPLETE", label: "Swap complete" } : result.action,
+      planId: result.planId };
   }
 
   async status(swapId: string, walletAddress?: `0x${string}`): Promise<SwapStatusResponse> {
@@ -154,7 +156,7 @@ export class SwapService {
     const refreshed = (await this.deps.swapRepository.get(swapId)) ?? record;
 
     let action: SwapStatusResponse["action"];
-    if (refreshed.providerPlanId && !isTerminal(refreshed.status)) {
+    if (owned && refreshed.providerPlanId && !isTerminal(refreshed.status)) {
       try {
         const plan = await this.deps.chainedPlan.refresh(refreshed);
         action = plan.action;
@@ -166,13 +168,12 @@ export class SwapService {
     }
 
     if (!owned) {
-      // Settlement detail belongs to the owner: a caller who has not asserted the
+      // Settlement detail belongs to the owner: an unauthenticated caller
       // wallet gets progress only, so a leaked swapId discloses no hashes,
       // amounts, or failure detail.
       return {
         swapId: refreshed.id,
         status: refreshed.status,
-        action,
         failureCode: refreshed.failureCode,
       };
     }
@@ -197,31 +198,45 @@ export class SwapService {
     const record = await this.deps.swapRepository.get(swapId);
     if (!record) throw new SwapError("QUOTE_NOT_FOUND", "Swap not found.");
     const owned = assertRecordWallet(record, walletAddress);
+    if (!owned) throw new SwapError("WALLET_MISMATCH", "Wallet authorization is required.");
     if (!isValidTxHash(report.transactionHash)) {
       throw new SwapError("VALIDATION_ERROR", "Malformed transaction hash.");
     }
 
-    // RPC verification (sender + chain); the provider remains the settlement
-    // authority. A hash reported the instant it is broadcast is normally not mined
-    // yet, so absence of a receipt cannot be a rejection — but where a receipt
-    // DOES exist it decides: another sender's transaction is refused outright, and
-    // a reverted one fails the swap instead of being recorded as progress.
+    const action = record.sourceAction;
+    if (!action || report.actionId !== action.id || report.chainId !== record.tokenInChainId || action.chainId !== report.chainId) {
+      throw new SwapError("QUOTE_MISMATCH", "Submission does not match the issued swap action.");
+    }
+    // Bind indexed transactions to the issued action. A newly broadcast hash
+    // may be saved pending, but cannot settle until the exact transaction is
+    // verified; an unrelated indexed transaction is rejected without pinning it.
     const verification = await this.deps.txStatus.verify(
-      report.chainId,
+      record.tokenInChainId,
       report.transactionHash,
-      record.walletAddress as `0x${string}`
+      record.walletAddress as `0x${string}`,
+      action.transaction,
+      { token: record.tokenOut, recipient: record.recipient },
     );
     if (
-      verification.found &&
-      verification.from &&
-      verification.from.toLowerCase() !== record.walletAddress.toLowerCase()
+      verification.transactionFound && !verification.matchesAction
     ) {
-      throw new SwapError("WALLET_MISMATCH", "That transaction was sent by a different wallet.", {
+      throw new SwapError("QUOTE_MISMATCH", "That transaction does not match the issued swap.", {
         detail: { swapId, from: verification.from },
       });
     }
 
-    record.sourceTransactionHash ??= report.transactionHash;
+    if (isTerminal(record.status)) return this.status(swapId, walletAddress);
+    if (record.sourceTransactionHash && record.sourceTransactionHash !== report.transactionHash) {
+      const previous = await this.deps.txStatus.verify(record.tokenInChainId, record.sourceTransactionHash as `0x${string}`,
+        record.walletAddress as `0x${string}`, action.transaction);
+      const originalNonce = previous.nonce ?? record.sourceTransactionNonce;
+      if (!verification.matchesAction || verification.nonce === undefined ||
+          (originalNonce !== undefined && originalNonce !== verification.nonce) || previous.success) {
+        throw new SwapError("QUOTE_MISMATCH", "Replacement transaction must match this action and its nonce.");
+      }
+    }
+    record.sourceTransactionHash = report.transactionHash;
+    if (verification.nonce !== undefined) record.sourceTransactionNonce = verification.nonce;
     if (verification.found && !verification.success && !isTerminal(record.status)) {
       record.status = "FAILED";
       record.failureCode = "SOURCE_TRANSACTION_REVERTED";

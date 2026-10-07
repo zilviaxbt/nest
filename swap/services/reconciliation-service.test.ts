@@ -30,6 +30,8 @@ function makeRecord(overrides: Partial<SwapRecord> = {}): SwapRecord {
     feeBps: 0,
     status: "SOURCE_TRANSACTION_SUBMITTED",
     sourceTransactionHash: TX,
+    sourceAction: { id: "action-1", swapId: "swap-1", kind: "SEND_TRANSACTION", chainId: 4663,
+      label: "Swap", transaction: { to: WALLET as `0x${string}`, data: "0x1234", chainId: 4663 } },
     createdAt: now,
     updatedAt: now,
     ...overrides,
@@ -59,7 +61,7 @@ function txStatusWith(result: TxVerification): TransactionStatusService {
 async function reconcile(
   record: SwapRecord,
   providerStatus: ProviderSwapStatus,
-  rpc?: TxVerification
+  rpc?: Partial<TxVerification>
 ): Promise<SwapRecord> {
   const repo = new InMemorySwapRepository();
   await repo.create(record);
@@ -67,7 +69,8 @@ async function reconcile(
     provider: providerWithStatus(providerStatus),
     swapRepository: repo,
     analytics: new SwapAnalyticsService(),
-    txStatus: rpc ? txStatusWith(rpc) : undefined,
+    txStatus: txStatusWith({ transactionFound: true, matchesAction: true, found: true, confirmed: true,
+      success: !providerStatus.failed, actualAmountOut: providerStatus.actualAmountOut, ...rpc }),
   });
   return service.reconcileOne(record);
 }
@@ -95,14 +98,14 @@ describe("ReconciliationService classic same-chain", () => {
     expect(after.status).toBe("COMPLETED");
   });
 
-  it("uses RPC receipt as settlement when the provider status API still lags", async () => {
+  it("uses a bound RPC receipt as settlement without inventing an actual output", async () => {
     const after = await reconcile(
       makeRecord(),
       { rawStatus: "unknown", settled: false, failed: false },
       { found: true, confirmed: true, success: true, from: WALLET }
     );
     expect(after.status).toBe("COMPLETED");
-    expect(after.actualAmountOut).toBe("500");
+    expect(after.actualAmountOut).toBeUndefined();
     expect(after.destinationTransactionHash).toBe(TX);
   });
 
@@ -137,6 +140,21 @@ describe("ReconciliationService classic same-chain", () => {
       { rawStatus: "unknown", settled: false, failed: false },
       { found: false, confirmed: false, success: false }
     );
+    expect(after.status).toBe("SOURCE_TRANSACTION_SUBMITTED");
+  });
+  it("does not accept provider success for an unrelated wallet transaction", async () => {
+    const after = await reconcile(makeRecord(), { rawStatus: "SUCCESS", settled: true, failed: false },
+      { transactionFound: true, matchesAction: false, found: false, success: false });
+    expect(after.status).toBe("SOURCE_TRANSACTION_SUBMITTED");
+    expect(after.actualAmountOut).toBeUndefined();
+  });
+  it("does not settle legacy records without an issued transaction binding", async () => {
+    const after = await reconcile(makeRecord({ sourceAction: undefined }), { rawStatus: "SUCCESS", settled: true, failed: false });
+    expect(after.status).toBe("SOURCE_TRANSACTION_SUBMITTED");
+  });
+  it("does not settle a plan solely from source-chain completion", async () => {
+    const after = await reconcile(makeRecord({ providerPlanId: "plan-1", tokenInChainId: 1, tokenOutChainId: 4663 }),
+      { rawStatus: "COMPLETE", settled: true, failed: false, destinationChainId: 1 });
     expect(after.status).toBe("SOURCE_TRANSACTION_SUBMITTED");
   });
 });

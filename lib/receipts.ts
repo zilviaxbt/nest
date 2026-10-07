@@ -150,9 +150,9 @@ export function receiptFromExecution(
     chainOutId: quote.destinationChainId,
     amountIn: quote.formattedAmountIn,
   };
-  if (completed) {
+  if (completed && state.actualAmountOut !== undefined) {
     receipt.amountOut = formatTokenAmount(
-      state.actualAmountOut ?? quote.amountOut,
+      state.actualAmountOut,
       quote.tokenOut.decimals
     );
   }

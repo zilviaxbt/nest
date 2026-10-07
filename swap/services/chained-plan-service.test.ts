@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { permitFixture } from "../test-fixtures";
+import type { TransactionStatusService } from "./transaction-status-service";
 import { ChainedPlanService } from "./chained-plan-service";
 import { SwapAnalyticsService } from "./swap-analytics-service";
 import { InMemorySwapRepository } from "../stores/swap-repository";
@@ -29,7 +31,7 @@ function tx(chainId = 1, data: `0x${string}` = "0xdeadbeef") {
   return { to: TARGET, data, value: "0", chainId };
 }
 
-const TYPED_DATA = { domain: {}, types: {}, values: {}, primaryType: "Order" };
+const TYPED_DATA = permitFixture(NATIVE, "1000000000000000000", 1);
 
 function makeStep(overrides: Partial<NormalizedPlanStep> = {}): NormalizedPlanStep {
   return {
@@ -128,6 +130,7 @@ function makeService(provider: SwapProvider, repo = new InMemorySwapRepository()
     provider,
     swapRepository: repo,
     analytics: new SwapAnalyticsService(),
+    txStatus: { verify: async () => ({ found: true, transactionFound: true, matchesAction: true, success: true, confirmed: true }) } as unknown as TransactionStatusService,
   });
   return { service, repo };
 }
@@ -193,6 +196,25 @@ describe("ChainedPlanService.begin", () => {
 });
 
 describe("ChainedPlanService action derivation (step ordering and terminal states)", () => {
+  it("rejects an empty IN_PROGRESS plan", async () => {
+    await expect(deriveFor(makePlan([]))).rejects.toMatchObject({ code: "PLAN_FAILED" });
+  });
+  it("rejects completion solely on the source chain", async () => {
+    await expect(deriveFor(makePlan([makeStep({ status: "COMPLETE" })]))).rejects.toMatchObject({ code: "PLAN_FAILED" });
+  });
+  it("rejects a missing step chain that falls back to an unrelated transaction chain", async () => {
+    await expect(deriveFor(makePlan([makeStep({ chainId: undefined, transaction: tx(42161) })]))).rejects.toMatchObject({ code: "NETWORK_MISMATCH" });
+  });
+  it("does not derive an expected chain from the transaction even when it is a quote chain", async () => {
+    await expect(deriveFor(makePlan([makeStep({ chainId: undefined, transaction: tx(4663) })])))
+      .rejects.toMatchObject({ code: "NETWORK_MISMATCH" });
+  });
+  it("checks a chain-less step against its independent input chain", async () => {
+    const result = await deriveFor(makePlan([makeStep({ chainId: undefined, tokenInChainId: 1 })]));
+    expect(result.action).toMatchObject({ kind: "SEND_TRANSACTION", chainId: 1 });
+    await expect(deriveFor(makePlan([makeStep({ chainId: undefined, tokenInChainId: 1, transaction: tx(4663) })])))
+      .rejects.toMatchObject({ code: "NETWORK_MISMATCH" });
+  });
   it("acts on the FIRST awaiting step in provider order — later steps must wait", async () => {
     const res = await deriveFor(
       makePlan([
@@ -229,7 +251,7 @@ describe("ChainedPlanService action derivation (step ordering and terminal state
     const res = await deriveFor(
       makePlan([
         makeStep({ stepIndex: 0, status: "COMPLETE" }),
-        makeStep({ stepIndex: 1, stepType: "CLASSIC", status: "COMPLETE" }),
+        makeStep({ stepIndex: 1, stepType: "CLASSIC", status: "COMPLETE", chainId: 4663 }),
       ])
     );
 
@@ -329,20 +351,8 @@ describe("ChainedPlanService action derivation (step ordering and terminal state
       expect(permit.action.typedData).toBe(TYPED_DATA);
     }
 
-    const order = await deriveFor(signStep("UNISWAPX_ORDER"));
-    expect(order.status).toBe("AWAITING_ORDER_SIGNATURE");
-    if (order.action.kind === "SIGN_TYPED_DATA") {
-      expect(order.action.purpose).toBe("ORDER");
-    }
-
-    // CHARACTERIZATION: an unrecognized sign step is labeled purpose "SWAP" but
-    // still surfaces as AWAITING_ORDER_SIGNATURE — only PERMIT2 gets its own
-    // status. The purpose and the status disagree for this case.
-    const other = await deriveFor(signStep("SIGNED_SWAP"));
-    expect(other.status).toBe("AWAITING_ORDER_SIGNATURE");
-    if (other.action.kind === "SIGN_TYPED_DATA") {
-      expect(other.action.purpose).toBe("SWAP");
-    }
+    await expect(deriveFor(signStep("UNISWAPX_ORDER"))).rejects.toMatchObject({ code: "UNSUPPORTED_ROUTE" });
+    await expect(deriveFor(signStep("SIGNED_SWAP"))).rejects.toMatchObject({ code: "UNSUPPORTED_ROUTE" });
   });
 
   it("rejects plan step methods it does not understand (SEND_CALLS)", async () => {
@@ -353,6 +363,57 @@ describe("ChainedPlanService action derivation (step ordering and terminal state
 });
 
 describe("ChainedPlanService.advance", () => {
+  it("retains a verified proof when a remote advance was accepted into a wait state before persistence failed", async () => {
+    let remote = makePlan([makeStep()]);
+    const advancePlan = vi.fn(async () => { remote = makePlan([makeStep({ status: "IN_PROGRESS" })]); return remote; });
+    const { service, repo } = makeService(providerWith({ getPlan: async () => remote, advancePlan }));
+    const record = makeRecord({ providerPlanId: "plan-1" });
+    await repo.create(record);
+    const issued = await service.refresh(record);
+    const lastPersisted = structuredClone(record);
+    vi.spyOn(repo, "update").mockRejectedValueOnce(new Error("write unavailable"));
+    await expect(service.advance({ record, txHash: TX_A, actionId: issued.action.id })).rejects.toThrow("write unavailable");
+    const recovered = await service.advance({ record: lastPersisted, txHash: TX_A, actionId: issued.action.id });
+    expect(recovered.action.kind).toBe("WAIT_FOR_BRIDGE");
+    expect(lastPersisted.sourceTransactionHash).toBe(TX_A);
+    expect(lastPersisted.acceptedPlanActions?.[issued.action.id]).toBe(TX_A);
+    expect(advancePlan).toHaveBeenCalledTimes(1);
+  });
+  it("recovers a remotely accepted proof after a local write fails, even if refresh issued the next step", async () => {
+    const initial = makePlan([makeStep(), makeStep({ stepIndex: 1, chainId: 4663, transaction: tx(4663), status: "NOT_READY" })]);
+    const next = makePlan([makeStep({ status: "COMPLETE" }), makeStep({ stepIndex: 1, chainId: 4663, transaction: tx(4663) })]);
+    let remote = initial;
+    const advancePlan = vi.fn(async () => { remote = next; return remote; });
+    const { service, repo } = makeService(providerWith({ getPlan: async () => remote, advancePlan }));
+    const record = makeRecord({ providerPlanId: "plan-1" });
+    await repo.create(record);
+    const issued = await service.refresh(record);
+    const lastPersisted = structuredClone(record);
+    vi.spyOn(repo, "update").mockRejectedValueOnce(new Error("write unavailable"));
+    await expect(service.advance({ record, txHash: TX_A, actionId: issued.action.id })).rejects.toThrow("write unavailable");
+    await service.refresh(lastPersisted);
+    expect(lastPersisted.issuedAction?.id).toBe("plan-1:1");
+    const recovered = await service.advance({ record: lastPersisted, txHash: TX_A, actionId: issued.action.id });
+    expect(recovered.action).toMatchObject({ id: "plan-1:1", kind: "SEND_TRANSACTION", chainId: 4663 });
+    expect(lastPersisted.sourceTransactionHash).toBe(TX_A);
+    expect(advancePlan).toHaveBeenCalledTimes(1);
+  });
+  it("retries an accepted proof idempotently while the provider still reports the step awaiting", async () => {
+    const current = makePlan([makeStep()]);
+    const advancePlan = vi.fn(async () => current);
+    const { service, repo } = makeService(providerWith({ getPlan: async () => current, advancePlan }));
+    const record = makeRecord({ providerPlanId: current.planId });
+    await repo.create(record);
+    const issued = await service.refresh(record);
+    const first = await service.advance({ record, txHash: TX_A, actionId: issued.action.id });
+    expect(first.action.kind).toBe("WAIT_FOR_TRANSACTION");
+    const retry = await service.advance({ record, txHash: TX_A, actionId: issued.action.id });
+    expect(retry.action.kind).toBe("WAIT_FOR_TRANSACTION");
+    expect((await service.refresh(record)).action.kind).toBe("WAIT_FOR_TRANSACTION");
+    expect(advancePlan).toHaveBeenCalledTimes(1);
+    expect(record.sourceTransactionHash).toBe(TX_A);
+    expect(record.destinationTransactionHash).toBeUndefined();
+  });
   it("requires a transaction hash or signature as proof", async () => {
     const getPlan = vi.fn();
     const { service } = makeService(
@@ -380,7 +441,7 @@ describe("ChainedPlanService.advance", () => {
     ]);
     const done = makePlan([
       makeStep({ stepIndex: 0, status: "COMPLETE" }),
-      makeStep({ stepIndex: 2, stepType: "CLASSIC", status: "COMPLETE" }),
+      makeStep({ stepIndex: 2, stepType: "CLASSIC", status: "COMPLETE", chainId: 4663 }),
     ]);
     const advancePlan = vi.fn(async () => done);
     const { service, repo } = makeService(
@@ -389,7 +450,8 @@ describe("ChainedPlanService.advance", () => {
     const record = makeRecord({ providerPlanId: "plan-1" });
     await repo.create(record);
 
-    const res = await service.advance({ record, txHash: TX_A });
+    await service.refresh(record);
+    const res = await service.advance({ record, txHash: TX_A, actionId: record.issuedAction?.id });
 
     // The step index came from server-side plan state — a client-supplied index
     // is never trusted (advance() does not even accept one).
@@ -400,27 +462,24 @@ describe("ChainedPlanService.advance", () => {
       signature: undefined,
     });
     expect(res.status).toBe("DESTINATION_TRANSACTION_CONFIRMED");
-    // CHARACTERIZATION: the submitted hash is stored as BOTH source and
-    // destination hash. On the first advance the "destination" hash is really
-    // the source-chain transaction; reconciliation overwrites it later. A
-    // reader of the record mid-flight sees a destination hash that is not on
-    // the destination chain — questionable, flagged rather than fixed.
-    expect(record.sourceTransactionHash).toBe(TX_A);
+    // Destination transactions cannot fill the source-chain hash slot.
+    expect(record.sourceTransactionHash).toBeUndefined();
     expect(record.destinationTransactionHash).toBe(TX_A);
-    expect((await repo.get("swap-1"))?.sourceTransactionHash).toBe(TX_A);
+    expect((await repo.get("swap-1"))?.destinationTransactionHash).toBe(TX_A);
   });
 
   it("keeps the first source hash and overwrites the destination hash on later advances", async () => {
     const current = makePlan([
       makeStep({ stepIndex: 1, stepType: "CLASSIC", chainId: 4663, transaction: tx(4663) }),
     ]);
-    const done = makePlan([makeStep({ stepIndex: 1, stepType: "CLASSIC", status: "COMPLETE" })]);
+    const done = makePlan([makeStep({ stepIndex: 1, stepType: "CLASSIC", status: "COMPLETE", chainId: 4663 })]);
     const { service } = makeService(
       providerWith({ getPlan: async () => current, advancePlan: async () => done })
     );
     const record = makeRecord({ providerPlanId: "plan-1", sourceTransactionHash: TX_A });
 
-    await service.advance({ record, txHash: TX_B });
+    await service.refresh(record);
+    await service.advance({ record, txHash: TX_B, actionId: record.issuedAction?.id });
 
     // ??= preserves the original source hash; the latest hash becomes the
     // destination hash.
@@ -431,7 +490,7 @@ describe("ChainedPlanService.advance", () => {
   it("returns the derived state without advancing when no step awaits action", async () => {
     const settled = makePlan([
       makeStep({ stepIndex: 0, status: "COMPLETE" }),
-      makeStep({ stepIndex: 1, stepType: "CLASSIC", status: "COMPLETE" }),
+      makeStep({ stepIndex: 1, stepType: "CLASSIC", status: "COMPLETE", chainId: 4663 }),
     ]);
     const advancePlan = vi.fn();
     const { service } = makeService(

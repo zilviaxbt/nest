@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { getAddress } from "viem";
+import { requireWalletSession } from "@/app/api/_lib/session";
 import { getSwapServices, SwapError } from "@/swap";
 import { isBanned } from "@/lib/moderation/store";
 import {
@@ -18,6 +19,8 @@ export async function POST(req: NextRequest) {
   const correlationId = newCorrelationId();
   const ctx: SwapOpsContext = { stage: "execute", route: "/api/swap/execute", startedAt: Date.now() };
   try {
+    const session = await requireWalletSession(req);
+    if (!session.ok) return session.response;
     reportSwapAttempt(correlationId, ctx);
     const ip = getClientIp(req);
     if (!(await swapRateLimit(`execute:ip:${ip}`, 20, 60_000))) {
@@ -32,6 +35,7 @@ export async function POST(req: NextRequest) {
       });
     }
     const walletAddress = getAddress(parsed.data.walletAddress);
+    if (walletAddress.toLowerCase() !== session.address.toLowerCase()) throw new SwapError("WALLET_MISMATCH", "Authorize the connected wallet.");
     ctx.walletAddress = walletAddress;
     if (isBanned(walletAddress)) {
       throw new SwapError("VALIDATION_ERROR", "This wallet is banned from Nest.");

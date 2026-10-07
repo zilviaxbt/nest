@@ -102,7 +102,8 @@ export class QuoteService {
     // The proxy flow does not support UniswapX, so it forces AMM routing.
     const permit2Disabled =
       !crossChain && (await isSmartAccount(req.tokenInChainId, req.swapper));
-    const allowUniswapX = cfg.flags.uniswapXEnabled && !crossChain && !permit2Disabled;
+    // UniswapX needs a reviewed order validator before signing can be enabled.
+    const allowUniswapX = false;
 
     // 10. Provider quote.
     let providerQuote;
@@ -127,8 +128,11 @@ export class QuoteService {
     }
 
     // Enforce UniswapX flag server-side.
-    if (providerQuote.executionKind === "UNISWAPX" && !cfg.flags.uniswapXEnabled) {
-      throw new SwapError("UNSUPPORTED_ROUTE", "UniswapX routes are not enabled.");
+    if (providerQuote.routing === "BRIDGE" || (crossChain !== (providerQuote.executionKind === "CHAINED"))) {
+      throw new SwapError("UNSUPPORTED_ROUTE", "Cross-chain trades require a chained provider plan.");
+    }
+    if (providerQuote.executionKind === "UNISWAPX") {
+      throw new SwapError("UNSUPPORTED_ROUTE", "UniswapX requires a reviewed order-signing validator.");
     }
     if (providerQuote.executionKind === "CHAINED" && !cfg.flags.crossChainEnabled) {
       throw new SwapError("UNSUPPORTED_ROUTE", "Cross-chain routes are not enabled.");
@@ -150,9 +154,7 @@ export class QuoteService {
     const storedRouteKind: StoredRouteKind =
       providerQuote.executionKind === "CHAINED"
         ? "CHAINED"
-        : providerQuote.executionKind === "UNISWAPX"
-          ? "UNISWAPX"
-          : (providerQuote.routing as StoredRouteKind);
+        : (providerQuote.routing as StoredRouteKind);
 
     const stored: StoredSwapQuote = {
       id: quoteId,

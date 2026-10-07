@@ -142,6 +142,7 @@ export interface NormalizedPlanStep {
   payloadType: PlanStepPayloadType;
   status: PlanStepStatus;
   chainId?: number;
+  tokenInChainId?: number;
   transaction?: WalletTransactionRequest;
   typedData?: TypedDataPayload;
   tokenOut?: string;
@@ -174,6 +175,7 @@ export interface ProviderStatusInput {
   kind: "SWAP" | "ORDER" | "PLAN";
   id: string;
   chainId?: number;
+  destinationChainId?: number;
 }
 
 export interface ProviderSwapStatus {
@@ -184,6 +186,7 @@ export interface ProviderSwapStatus {
   failed: boolean;
   sourceTransactionHash?: string;
   destinationTransactionHash?: string;
+  destinationChainId?: number;
   actualAmountOut?: string;
 }
 

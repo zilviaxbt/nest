@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ExecutionState } from "@/lib/swap/hooks/useSwapExecution";
 import type { NestSwapQuote } from "@/lib/swap/types";
 import { formatTokenAmount } from "@/lib/swap/format";
@@ -26,11 +26,18 @@ export function SwapProgressTracker({
   state,
   quote,
   onReset,
+  onResume,
+  needsHash,
+  onRecoverHash,
 }: {
   state: ExecutionState;
   quote: NestSwapQuote | null;
   onReset: () => void;
+  onResume?: () => void;
+  needsHash?: boolean;
+  onRecoverHash?: (hash: string) => void;
 }) {
+  const [recoveryHash, setRecoveryHash] = useState("");
   const isDone = state.phase === "completed";
   const isFailed = state.phase === "failed";
   const settled = isDone || isFailed;
@@ -74,21 +81,31 @@ export function SwapProgressTracker({
         <p className="text-[11px] text-muted-foreground">{humanStatus(state.status)}</p>
       ) : null}
 
-      {isDone && quote ? (
+      {isDone && quote && state.actualAmountOut !== undefined ? (
         <p className="text-[11px] text-foreground">
           Received{" "}
           <span className="num">
             {formatTokenAmount(
-              state.actualAmountOut ?? quote.amountOut,
+              state.actualAmountOut,
               quote.tokenOut.decimals
             )}{" "}
             {quote.tokenOut.symbol}
           </span>
         </p>
       ) : null}
+      {isDone && state.actualAmountOut === undefined ? <p className="text-[11px] text-muted-foreground">Transaction confirmed. Received amount is unavailable.</p> : null}
 
-      {isFailed && state.error ? (
+      {state.error ? (
         <p className="font-mono text-[11px] text-destructive">{state.error}</p>
+      ) : null}
+      {!settled && state.error && onResume ? <button type="button" onClick={onResume} className="text-sm text-primary">Resume tracking</button> : null}
+      {!settled && needsHash && onRecoverHash ? (
+        <form onSubmit={(event) => { event.preventDefault(); onRecoverHash(recoveryHash.trim()); }} className="space-y-2">
+          <label className="block text-[11px] text-muted-foreground" htmlFor="swap-recovery-hash">Transaction hash from wallet activity</label>
+          <input id="swap-recovery-hash" value={recoveryHash} onChange={(event) => setRecoveryHash(event.target.value)}
+            placeholder="0x…" autoComplete="off" spellCheck={false} className="h-9 w-full rounded border border-border bg-background px-2 font-mono text-[11px] text-foreground" />
+          <button type="submit" className="text-sm text-primary">Verify and resume</button>
+        </form>
       ) : null}
 
       <div className="flex flex-col gap-1 text-[11px]">

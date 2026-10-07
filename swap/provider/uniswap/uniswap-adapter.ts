@@ -22,6 +22,7 @@ import type {
 } from "../swap-provider";
 import type { ProviderName } from "../../domain/types";
 import { UniswapClient } from "./uniswap-client";
+import { validateQuoteEcho } from "./quote-integrity";
 import {
   checkApprovalResponseSchema,
   orderResponseSchema,
@@ -125,6 +126,7 @@ export class UniswapSwapProvider implements SwapProvider {
       type: "EXACT_INPUT",
       amount: input.amount,
       swapper: input.swapper,
+      recipient: input.recipient,
       slippageTolerance: input.slippageBps / 100,
       permitAmount: "EXACT",
     };
@@ -153,39 +155,29 @@ export class UniswapSwapProvider implements SwapProvider {
     const parsed = quoteResponseSchema.parse(json);
     const routing = parsed.routing as ProviderRouting;
     const q = parsed.quote;
-
-    const amountOut =
-      firstDefined(q.output?.amount, q.quote, q.amount) ??
-      (() => {
-        throw new SwapError("NO_ROUTE", "Provider did not return an output amount.");
-      })();
+    if (routing === "BRIDGE" ||
+        ((input.tokenInChainId !== input.tokenOutChainId) !== (routing === "CHAINED"))) {
+      throw new SwapError("UNSUPPORTED_ROUTE", "Cross-chain trades require a chained provider plan.");
+    }
+    const echo = validateQuoteEcho(parsed, { tokenIn: input.tokenIn.address, tokenOut: input.tokenOut.address,
+      amount: input.amount, sourceChainId: input.tokenInChainId, destinationChainId: input.tokenOutChainId,
+      recipient: input.recipient, fee: input.fee });
 
     const minimumAmountOut = firstDefined(q.minAmountOut, q.minimumAmountOut);
-
-    // Extract integrator fee output when present.
-    let feeAmount: string | undefined;
-    let feeToken: `0x${string}` | undefined;
-    const feeOutput = q.aggregatedOutputs?.find((o) => o.fee === "INTEGRATOR");
-    if (feeOutput?.amount) {
-      feeAmount = feeOutput.amount;
-      feeToken = feeOutput.token as `0x${string}` | undefined;
-    } else if (q.portionAmount) {
-      feeAmount = q.portionAmount;
-    }
 
     return {
       providerQuoteId: q.quoteId,
       routing,
       executionKind: executionKindFromRouting(routing),
-      amountOut,
+      amountOut: echo.amountOut,
       minimumAmountOut,
       priceImpactBps: q.priceImpact !== undefined ? Math.round(q.priceImpact * 100) : undefined,
       estimatedNetworkCostUsd: firstDefined(q.gasFeeUSD, q.gasUseEstimateUSD),
       estimatedBridgeCostUsd: q.bridgeFeeUSD,
       estimatedDurationSeconds: q.estimatedTime,
-      feeAmount,
-      feeToken,
-      routeProvider: routing === "CHAINED" || routing === "BRIDGE" ? "Across" : undefined,
+      feeAmount: echo.feeAmount,
+      feeToken: echo.feeAmount ? input.tokenOut.address as `0x${string}` : undefined,
+      routeProvider: routing === "CHAINED" ? "Across" : undefined,
       routeSummary: this.buildRouteSummary(routing, input),
       permit: parsed.permitData ? toTypedData(parsed.permitData) : null,
       raw: json,
@@ -245,6 +237,13 @@ export class UniswapSwapProvider implements SwapProvider {
   async buildExecution(input: BuildExecutionInput): Promise<ExecutionPayload> {
     const raw = input.quote.providerPayload;
     const parsed = quoteResponseSchema.parse(raw);
+    const expectedKind = input.quote.routeKind === "UNISWAPX" ? "UNISWAPX" : executionKindFromRouting(input.quote.routeKind);
+    if (parsed.routing === "BRIDGE" || executionKindFromRouting(parsed.routing) !== expectedKind) {
+      throw new SwapError("QUOTE_MISMATCH", "Stored provider routing does not match this swap.");
+    }
+    validateQuoteEcho(parsed, { tokenIn: input.quote.tokenIn.address, tokenOut: input.quote.tokenOut.address,
+      amount: input.quote.amountIn, sourceChainId: input.quote.tokenInChainId, destinationChainId: input.quote.tokenOutChainId,
+      recipient: input.quote.recipient, fee: { mode: input.quote.feeMode, bps: input.quote.feeBps, recipient: input.quote.feeRecipient } });
 
     if (input.quote.routeKind === "UNISWAPX") {
       const orderTypedData = parsed.permitData
@@ -328,6 +327,12 @@ export class UniswapSwapProvider implements SwapProvider {
 
   async createPlan(input: CreatePlanInput): Promise<SwapPlan> {
     const parsed = quoteResponseSchema.parse(input.quote.providerPayload);
+    if (parsed.routing !== "CHAINED" || input.quote.routeKind !== "CHAINED" || input.quote.tokenInChainId === input.quote.tokenOutChainId) {
+      throw new SwapError("QUOTE_MISMATCH", "Stored provider routing does not match this chained swap.");
+    }
+    validateQuoteEcho(parsed, { tokenIn: input.quote.tokenIn.address, tokenOut: input.quote.tokenOut.address,
+      amount: input.quote.amountIn, sourceChainId: input.quote.tokenInChainId, destinationChainId: input.quote.tokenOutChainId,
+      recipient: input.quote.recipient, fee: { mode: input.quote.feeMode, bps: input.quote.feeBps, recipient: input.quote.feeRecipient } });
     const json = await this.client.post<unknown>(
       "/plan",
       { routing: "CHAINED", quote: parsed.quote },
@@ -388,7 +393,8 @@ export class UniswapSwapProvider implements SwapProvider {
       method,
       payloadType,
       status,
-      chainId: step.chainId ?? transaction?.chainId,
+      chainId: step.chainId,
+      tokenInChainId: step.tokenInChainId,
       transaction,
       typedData,
       tokenOut: step.tokenOut,
@@ -409,16 +415,18 @@ export class UniswapSwapProvider implements SwapProvider {
       const failed = plan.steps.some((s) => s.status === "STEP_ERROR");
       const allComplete =
         plan.steps.length > 0 && plan.steps.every((s) => s.status === "COMPLETE");
+      const destinationChainId = plan.steps.at(-1)?.tokenOutChainId ?? plan.steps.at(-1)?.chainId;
       const lastComplete = [...plan.steps].reverse().find((s) => s.status === "COMPLETE");
       const destinationStep = [...plan.steps]
         .reverse()
         .find((s) => this.stepTxHash(s) && s.status === "COMPLETE");
       return {
         rawStatus: plan.status,
-        settled: allComplete,
+        settled: allComplete && destinationChainId !== undefined && destinationChainId === input.destinationChainId,
         failed,
+        destinationChainId,
         destinationTransactionHash: this.stepTxHash(destinationStep),
-        actualAmountOut: lastComplete?.amountOut ?? plan.expectedOutput,
+        actualAmountOut: lastComplete?.actualAmountOut,
       };
     }
 
@@ -432,8 +440,8 @@ export class UniswapSwapProvider implements SwapProvider {
       const raw = order?.orderStatus ?? order?.status ?? "unknown";
       return {
         rawStatus: raw,
-        settled: /filled|success/i.test(raw),
-        failed: /cancelled|expired|error/i.test(raw),
+        settled: ["filled", "success", "succeeded", "completed"].includes(raw.trim().toLowerCase()),
+        failed: ["cancelled", "canceled", "expired", "error", "failed"].includes(raw.trim().toLowerCase()),
         sourceTransactionHash: order?.txHash,
         destinationTransactionHash: order?.txHash,
       };
@@ -450,8 +458,8 @@ export class UniswapSwapProvider implements SwapProvider {
     const raw = swap?.status ?? parsed.status ?? "unknown";
     return {
       rawStatus: raw,
-      settled: /success|filled/i.test(raw),
-      failed: /fail|revert|expired/i.test(raw),
+      settled: ["success", "succeeded", "filled", "completed"].includes(raw.trim().toLowerCase()),
+      failed: ["failed", "failure", "reverted", "expired", "error", "cancelled", "canceled"].includes(raw.trim().toLowerCase()),
       sourceTransactionHash: swap?.txHash ?? input.id,
       destinationTransactionHash: swap?.txHash,
     };

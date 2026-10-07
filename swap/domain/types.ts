@@ -1,4 +1,4 @@
-import type { TypedDataPayload } from "@/lib/swap/actions";
+import type { SwapAction, SendTransactionAction, TypedDataPayload } from "@/lib/swap/actions";
 import type { FeeCollectionMode } from "./fee-policy";
 import type { NestSwapStatus } from "./swap-status";
 import type { TokenRef } from "./token-ref";
@@ -110,6 +110,12 @@ export interface SwapRecord {
 
   sourceTransactionHash?: string;
   destinationTransactionHash?: string;
+  /** The independently validated action issued by Nest, retained beyond quote TTL. */
+  issuedAction?: SwapAction;
+  sourceAction?: SendTransactionAction;
+  sourceTransactionNonce?: number;
+  acceptedPlanActions?: Record<string, string>;
+  planActions?: Record<string, SwapAction>;
 
   createdAt: number;
   updatedAt: number;

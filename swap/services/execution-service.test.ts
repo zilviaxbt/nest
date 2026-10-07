@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { encodeFunctionData, erc20Abi } from "viem";
+import { permitFixture } from "../test-fixtures";
 import { ExecutionService } from "./execution-service";
 import { SwapAnalyticsService } from "./swap-analytics-service";
 import { InMemoryQuoteStore } from "../stores/quote-store";
@@ -106,7 +108,7 @@ describe("ExecutionService approval gate", () => {
         token: TOKEN,
         spender: PROXY,
         unlimited: true,
-        transaction: { to: TOKEN, data: "0x095ea7b3", value: "0", chainId: 4663 },
+        transaction: { to: TOKEN, data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [PROXY, BigInt(makeQuote().amountIn)] }), value: "0", chainId: 4663 },
       },
     });
     const res = await makeService(provider, store).execute(REQ, "corr");
@@ -115,7 +117,7 @@ describe("ExecutionService approval gate", () => {
     expect(res.action.kind).toBe("SEND_TRANSACTION");
     if (res.action.kind === "SEND_TRANSACTION") {
       expect(res.action.approval?.spender).toBe(PROXY);
-      expect(res.action.approval?.unlimited).toBe(true);
+      expect(res.action.approval?.unlimited).toBe(false);
     }
     // Quote must remain reusable for the follow-up execute after approval mines.
     const stored = await store.get("quote-1");
@@ -163,12 +165,7 @@ describe("ExecutionService approval gate", () => {
       makeQuote({
         permit2Disabled: false,
         requiresPermitSignature: true,
-        permitTypedData: {
-          domain: { name: "Permit2", chainId: 4663 },
-          types: { PermitSingle: [{ name: "spender", type: "address" }] },
-          values: { spender: ROUTER },
-          primaryType: "PermitSingle",
-        },
+        permitTypedData: permitFixture(TOKEN, makeQuote().amountIn),
       })
     );
     // Approval already granted to Permit2 -> gate returns NONE, then permit sign.
@@ -234,5 +231,20 @@ describe("ExecutionService single-use enforcement", () => {
       "corr-retry"
     );
     expect(retry.status).toBe("AWAITING_SWAP_SIGNATURE");
+  });
+  it("rejects a classic transaction on a different chain from the quote", async () => {
+    const store = new InMemoryQuoteStore(); await store.put(makeQuote());
+    const provider = fakeProvider({ approval: { kind: "NONE" }, execution: {
+      kind: "TRANSACTION", chainId: 1, transaction: { to: ROUTER, data: "0x1234", chainId: 1 },
+    } });
+    await expect(makeService(provider, store).execute(REQ, "test")).rejects.toMatchObject({ code: "NETWORK_MISMATCH" });
+    expect((await store.get("quote-1"))?.consumedAt).toBeUndefined();
+  });
+  it("validates approval chain before issuing or claiming anything", async () => {
+    const store = new InMemoryQuoteStore(); await store.put(makeQuote());
+    const provider = fakeProvider({ approval: { kind: "TRANSACTION", chainId: 1, token: TOKEN, spender: PROXY,
+      unlimited: false, transaction: { to: TOKEN, data: "0x095ea7b3", chainId: 1 } } });
+    await expect(makeService(provider, store).execute(REQ, "test")).rejects.toMatchObject({ code: "NETWORK_MISMATCH" });
+    expect((await store.get("quote-1"))?.consumedAt).toBeUndefined();
   });
 });
