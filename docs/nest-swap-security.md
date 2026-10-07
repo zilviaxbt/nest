@@ -63,6 +63,12 @@ are unchanged for every country. Prices, charts, token pages, search, the
 picker, the screener and alerts stay visible to everyone; only swapping is
 blocked.
 
+**Owner ruling, 2026-10-07:** the block covers Stock Tokens only, including for
+sanctioned jurisdictions. Swaps of every other token are not region-gated for
+any country, matching Uniswap's interface, which blocks only tokenized stocks
+for a US IP. The sanctioned jurisdictions stay in the Stock Token list as the
+issuer's Prohibited Investors list requires.
+
 **Identity** (`swap/domain/stock-tokens.ts`). A token is a Stock Token when its
 (chainId, lower-case address) is in the committed registry
 `swap/config/stock-tokens.json`, or in the add-only `SWAP_STOCK_TOKENS_EXTRA`
