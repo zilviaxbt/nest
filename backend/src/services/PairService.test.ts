@@ -77,7 +77,7 @@ function harness(opts?: {
       poolRegistration: async () => ({ status: "registered" }),
     } as never,
     { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
-    ["0xfac0000000000000000000000000000000000000"],
+    { trustedFactories: ["0xfac0000000000000000000000000000000000000"], mode: "observe" },
   );
   return { service, counts, store };
 }
@@ -291,6 +291,7 @@ describe("PairService.knownAmong (bulk existence check for history walks)", () =
       { ensure: async () => {} } as never,
       {} as never,
       { child: () => ({ info: noop, warn: noop, error: noop, debug: noop }) } as never,
+      { trustedFactories: [], mode: "observe" },
     );
     await service.getKnown(CACHED); // warms the cache
     gets = 0;

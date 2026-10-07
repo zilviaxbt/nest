@@ -214,7 +214,7 @@ describe("PairService discovery seam -> LaunchSynthesizer (integration)", () => 
         poolRegistration: async () => ({ status: "registered" }),
       } as never,
       logger,
-      [factory],
+      { trustedFactories: [factory], mode: "observe" },
     );
     pairService.setOnNewPair((p, ctx) => synth.onPairDiscovered(p, ctx));
     return { repos, pairService, synth };

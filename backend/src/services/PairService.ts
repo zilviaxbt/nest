@@ -1,7 +1,7 @@
-import type { Contracts } from "../chain";
+import type { Contracts, PoolState } from "../chain";
 import type { ILogger, IPairRepository } from "../interfaces";
 import { isDeterministicRevert } from "../rpc/HttpChainClient";
-import type { Pair } from "../types";
+import type { Pair, PoolProvenanceMode } from "../types";
 import { mapWithConcurrency } from "../utils/concurrency";
 import type { TokenMetadataService } from "./TokenMetadataService";
 
@@ -47,6 +47,18 @@ const TRANSIENT_RETRY_BASE_MS = 30_000;
 const TRANSIENT_RETRY_MAX_MS = 10 * 60_000;
 const TRANSIENT_MAX_ATTEMPTS = 8;
 
+/**
+ * Cap on the resolution-failure map. Every contract that emits a Swap, Sync,
+ * Mint or Burn topic without being a pool we can index lands in it once, so
+ * uncapped it grows for the life of the process. Evicting the coldest entry
+ * only costs one more resolution attempt if that address shows up again.
+ */
+const FAILED_MAX = 50_000;
+/** Distinct factories counted per provenance reason between two reports; the rest count as "other". */
+const PROVENANCE_FACTORY_KEYS = 64;
+/** Factories per reason on the report line, by count. */
+const PROVENANCE_TOP_FACTORIES = 8;
+
 /** Resolution-failure record: permanent (revert) or cooling down (transport). */
 interface FailedPool {
   /** Transport-failure attempts so far (0 for a deterministic revert). */
@@ -57,13 +69,87 @@ interface FailedPool {
   permanent: boolean;
 }
 
+/** What pool discovery trusts (config.dex.trustedFactories / config.dex.poolProvenance). */
+export interface PoolProvenancePolicy {
+  /** Factories whose registrations are trusted; see DexConfig.trustedFactories. */
+  readonly trustedFactories: readonly string[];
+  /** What happens to a pool whose provenance cannot be established. */
+  readonly mode: PoolProvenanceMode;
+}
+
+/**
+ * Why discovery stored a pool without verifying it, dropped one, or retried
+ * one. The first three are the mode's call (stored under observe, dropped
+ * under enforce); the rest have the same outcome in both modes.
+ */
+export type ProvenanceReason =
+  /** factory() names a factory outside the trusted set. */
+  | "untrusted-factory"
+  /** The pool has no factory() at all. */
+  | "no-factory"
+  /** The claimed factory has no registry getter to ask, or the V3 pool reports no fee tier. */
+  | "registry-unsupported"
+  /** The claimed factory's registry names a different pool: the claim is false. Dropped. */
+  | "registry-mismatch"
+  /** The claimed factory's registry names the zero address: retried, as a likely lag. */
+  | "registry-zero"
+  /** A PairCreated from an untrusted emitter, dropped unread (enforce). */
+  | "untrusted-emitter"
+  /** A PairCreated from an untrusted emitter that the pool's own answers contradict. Dropped. */
+  | "announcement-mismatch"
+  /** A PairCreated naming a stored pool with a different identity. Dropped: identity is immutable. */
+  | "identity-conflict";
+
+/** One reporting window of provenance counts (see PairService.takeProvenanceReport). */
+export interface ProvenanceReport {
+  readonly mode: PoolProvenanceMode;
+  /** Pools stored after their trusted factory confirmed them. */
+  readonly verified: number;
+  /** Pools stored from a trusted factory's own PairCreated log. */
+  readonly fromCreationLogs: number;
+  /** Per reason: the count, what it led to, and the top factories ("none" = no factory()). */
+  readonly reasons: Partial<
+    Record<
+      ProvenanceReason,
+      { readonly total: number; readonly outcome: "stored" | "dropped" | "retried"; readonly factories: Record<string, number> }
+    >
+  >;
+}
+
+/** What a PairCreated log claims about its pool (lowercased). */
+interface CreationClaim {
+  readonly token0: string;
+  readonly token1: string;
+  /** The log's emitter. */
+  readonly factory: string;
+}
+
+/** fetchAndStore's decision for a pool, from its own answers. */
+type ProvenanceVerdict =
+  | { readonly action: "store"; readonly reason?: ProvenanceReason }
+  | { readonly action: "drop" | "retry"; readonly reason: ProvenanceReason };
+
 /**
  * Resolves and persists trading pairs.
  *
  * Pairs are discovered two ways:
  *  - Explicitly, from `PairCreated` factory events.
  *  - Lazily, when a `Swap`/`Sync` arrives from a pair we have not seen yet
- *    (self-healing discovery — no factory address required).
+ *    (self-healing discovery).
+ *
+ * Provenance. Both doors are open to anyone: a PairCreated topic can be
+ * emitted by any contract, and any contract can answer token0()/factory()/
+ * getReserves() and emit Syncs of its own. A stored identity is permanent (the
+ * pair upserts cannot rewrite it), so what gets stored must be the pool's
+ * real identity:
+ *  - A PairCreated log counts only when its emitter is a trusted factory.
+ *  - A lazily found pool is verified by asking the factory it claims whether
+ *    that factory registered it (Contracts.poolRegistration).
+ *  - A pool proven inconsistent is dropped in both modes. A pool whose
+ *    provenance cannot be established is stored and counted under
+ *    DEX_POOL_PROVENANCE=observe and dropped under enforce.
+ *  - Counts go out on one periodic log line (PoolProvenanceReporter).
+ *  - Pools already stored are not re-verified.
  *
  * During history backfill, `ensureMany` batch-resolves unknown pools up front so
  * swap ingestion is not blocked on sequential RPC per event. Addresses that
@@ -73,12 +159,15 @@ interface FailedPool {
  */
 export class PairService {
   private readonly logger: ILogger;
-  private readonly factories: ReadonlySet<string>;
+  private readonly trusted: ReadonlySet<string>;
+  private readonly mode: PoolProvenanceMode;
+  private readonly provenance = new ProvenanceCounters();
   private readonly pending = new Map<string, Promise<Pair | undefined>>();
   /**
    * Pools that failed to resolve. Deterministic reverts (not a real AMM
-   * contract) are permanent; transport failures cool down and re-attempt on a
-   * later sighting (see the retry policy constants above).
+   * contract) and provenance rejections are permanent; transport failures and
+   * zero-address registrations cool down and re-attempt on a later sighting
+   * (see the retry policy constants above). Bounded by FAILED_MAX.
    */
   private readonly failed = new Map<string, FailedPool>();
   /**
@@ -105,10 +194,22 @@ export class PairService {
     private readonly tokenMetadata: TokenMetadataService,
     private readonly contracts: Contracts,
     logger: ILogger,
-    factories: readonly string[] = [],
+    /** Required on purpose: a defaulted empty set silently stops trusting every factory. */
+    policy: PoolProvenancePolicy,
   ) {
     this.logger = logger.child("pair-service");
-    this.factories = new Set(factories.map((address) => address.toLowerCase()));
+    this.trusted = new Set(policy.trustedFactories.map((address) => address.toLowerCase()));
+    this.mode = policy.mode;
+  }
+
+  /** The effective trust inputs, for the start-up log line. */
+  public provenancePolicy(): { mode: PoolProvenanceMode; trustedFactories: string[] } {
+    return { mode: this.mode, trustedFactories: [...this.trusted] };
+  }
+
+  /** Provenance counts since the previous call, then reset; null when nothing was counted. */
+  public takeProvenanceReport(): ProvenanceReport | null {
+    return this.provenance.take(this.mode);
   }
 
   /** Subscribe to first-persist pair discoveries (single listener). */
@@ -352,7 +453,19 @@ export class PairService {
     return pair;
   }
 
-  /** Creation topics are public: bind the emitter and verify the pool independently. */
+  /**
+   * A PairCreated log. Its topic is public, so the log proves something only
+   * through its emitter (log.address cannot be forged):
+   *  - A stored pool is returned when the log describes the same V2 identity.
+   *    A log that disagrees is dropped with no write, whoever emitted it.
+   *  - Trusted emitter, unknown pool: the log is the registration. The pool is
+   *    inserted from it with no pool RPC, so a launch's first swaps and its
+   *    launch context never depend on RPC health.
+   *  - Untrusted emitter, unknown pool: nothing is inserted from the log.
+   *    Observe verifies the pool's own answers instead, and the log is only a
+   *    claim they must match. Enforce drops the log unread: a pool whose
+   *    factory is untrusted would be dropped there anyway.
+   */
   public async createFromEvent(
     address: string,
     token0: string,
@@ -363,30 +476,124 @@ export class PairService {
     ctx?: PairDiscoveryContext,
   ): Promise<Pair | undefined> {
     const key = address.toLowerCase();
-    if (!this.factories.has(factory.toLowerCase())) return undefined;
-    const pair = await this.ensure(key, block, ts, ctx);
-    if (!pair || pair.version !== "v2" || pair.token0 !== token0.toLowerCase() ||
-      pair.token1 !== token1.toLowerCase() || pair.factory !== factory.toLowerCase()) {
-      this.logger.warn("PairCreated does not match verified pool identity", { address: key, factory });
+    const claim: CreationClaim = {
+      token0: token0.toLowerCase(),
+      token1: token1.toLowerCase(),
+      factory: factory.toLowerCase(),
+    };
+    const trustedEmitter = this.trusted.has(claim.factory);
+
+    // A resolution of the same pool already in flight finishes first, so this
+    // log is judged against what it stored rather than racing it to a write.
+    await this.pending.get(key);
+
+    const existing = this.cache.get(key)?.pair ?? (await this.pairs.get(key));
+    if (existing) {
+      if (matchesClaim(existing, claim)) {
+        this.remember(existing);
+        return existing;
+      }
+      this.provenance.count("identity-conflict", claim.factory);
+      const meta = {
+        address: key,
+        emitter: claim.factory,
+        logged: { token0: claim.token0, token1: claim.token1 },
+        stored: { token0: existing.token0, token1: existing.token1, factory: existing.factory, version: existing.version },
+      };
+      // Anyone can emit this log about any pool, so only a trusted emitter's
+      // disagreement is worth a warning.
+      if (trustedEmitter) this.logger.warn("PairCreated contradicts the stored pool identity; ignored", meta);
+      else this.logger.debug("PairCreated contradicts the stored pool identity; ignored", meta);
       return undefined;
     }
+
+    if (trustedEmitter) return this.insertFromCreationLog(key, claim, block, ts, ctx);
+
+    if (this.mode === "enforce") {
+      this.provenance.count("untrusted-emitter", claim.factory);
+      this.logger.debug("PairCreated from an untrusted emitter dropped", { address: key, emitter: claim.factory });
+      return undefined;
+    }
+    if (this.isResolutionBlocked(key)) return undefined;
+    return this.fetchAndStore(key, block, ts, ctx, claim);
+  }
+
+  /** A trusted factory's own PairCreated: the registration itself, inserted with no pool RPC. */
+  private async insertFromCreationLog(
+    key: string,
+    claim: CreationClaim,
+    block: number,
+    ts: number,
+    ctx: PairDiscoveryContext | undefined,
+  ): Promise<Pair> {
+    await Promise.all([
+      this.tokenMetadata.ensure(claim.token0, block),
+      this.tokenMetadata.ensure(claim.token1, block),
+    ]);
+    const pair: Pair = {
+      address: key,
+      token0: claim.token0,
+      token1: claim.token1,
+      factory: claim.factory,
+      createdBlock: block,
+      reserve0: "0",
+      reserve1: "0",
+      version: "v2",
+      sqrtPriceX96: null,
+      // PairCreated is a V2 factory event, and every classic V2 pair charges 0.30%.
+      // A V3 pool arrives through fetchAndStore instead, which reads its real tier.
+      feeTier: 3000,
+      lastBlock: 0,
+      lastTs: ts,
+    };
+    await this.pairs.upsert(pair);
+    this.remember(pair);
+    // The factory's own log outranks an earlier failed lazy resolution.
+    this.failed.delete(key);
+    this.provenance.accept("creation-log");
+    this.notifyNewPair(pair, ctx ?? { txHash: "", block, ts });
+    this.logger.debug("Pair created", { address: key });
     return pair;
   }
 
+  /**
+   * Resolve an unknown pool from its own answers, verify where it came from,
+   * and store it. With a `claim` (an untrusted PairCreated, observe mode) the
+   * pool must also match that log, and a failed READ is not recorded against
+   * the address: the log may name a predictable address ahead of the real
+   * deployment there, and a recorded failure would block that pool's real
+   * discovery later. A verdict is still recorded, because by then the pool
+   * has named the log's emitter as its own factory.
+   */
   private async fetchAndStore(
     address: string,
     block: number,
     ts: number,
     ctx?: PairDiscoveryContext,
+    claim?: CreationClaim,
   ): Promise<Pair | undefined> {
     try {
       const state = await this.contracts.getPoolState(address);
-      // A counterfeit pool can implement token0()/factory()/getReserves(). Its
-      // factory must be trusted AND register this exact token pair / fee tier.
-      if (!this.factories.has(state.factory.toLowerCase()) ||
-        (await this.contracts.poolRegistration(address, state)).status !== "registered") {
-        this.failed.set(address, { attempts: 0, retryAtMs: Infinity, permanent: true });
-        this.logger.warn("Unregistered pool rejected", { address, factory: state.factory });
+      if (claim && !stateMatchesClaim(state, claim)) {
+        this.provenance.count("announcement-mismatch", claim.factory);
+        this.logger.debug("PairCreated from an untrusted emitter does not match its pool; dropped", {
+          address,
+          emitter: claim.factory,
+          factory: state.factory,
+        });
+        return undefined;
+      }
+      const verdict = await this.judgeProvenance(address, state);
+      if (verdict.action !== "store") {
+        this.provenance.count(verdict.reason, state.factory);
+        if (verdict.action === "retry") this.coolDown(address, "registry answered the zero address", "debug");
+        else this.setFailure(address, { attempts: 0, retryAtMs: Infinity, permanent: true });
+        this.logger.debug("Pool provenance not established", {
+          address,
+          factory: state.factory,
+          reason: verdict.reason,
+          action: verdict.action,
+        });
         return undefined;
       }
       await Promise.all([
@@ -411,14 +618,46 @@ export class PairService {
       await this.pairs.upsert(pair);
       this.remember(pair);
       this.failed.delete(address);
+      if (verdict.reason) this.provenance.count(verdict.reason, state.factory);
+      else this.provenance.accept("verified");
       // fetchAndStore only runs when the pair was absent, so this is first sight.
       this.notifyNewPair(pair, ctx ?? { txHash: "", block, ts });
       this.logger.debug("Pair discovered lazily", { address, version: state.version });
       return pair;
     } catch (err) {
-      this.recordResolutionFailure(address, err);
+      if (!claim) this.recordResolutionFailure(address, err);
       return undefined;
     }
+  }
+
+  /**
+   * Where a pool came from, judged from its own answers. Registration is
+   * asked of the factory the pool names, so a counterfeit that claims a
+   * trusted factory is caught by that factory's registry. Enforce skips the
+   * registry call for an untrusted factory, because the answer could not
+   * change the outcome. Transport failures propagate to the caller's
+   * transient path.
+   */
+  private async judgeProvenance(address: string, state: PoolState): Promise<ProvenanceVerdict> {
+    if (!state.factory) return this.unverified("no-factory");
+    const trusted = this.trusted.has(state.factory);
+    if (!trusted && this.mode === "enforce") return this.unverified("untrusted-factory");
+    const registration = await this.contracts.poolRegistration(address, state);
+    switch (registration.status) {
+      case "registered":
+        return trusted ? { action: "store" } : this.unverified("untrusted-factory");
+      case "other":
+        return { action: "drop", reason: "registry-mismatch" };
+      case "unregistered":
+        return { action: "retry", reason: "registry-zero" };
+      case "unsupported":
+        return this.unverified("registry-unsupported");
+    }
+  }
+
+  /** A provenance that cannot be established: the mode decides. */
+  private unverified(reason: ProvenanceReason): ProvenanceVerdict {
+    return this.mode === "enforce" ? { action: "drop", reason } : { action: "store", reason };
   }
 
   /** True while resolution must not be re-attempted (permanent or cooling down). */
@@ -438,31 +677,122 @@ export class PairService {
   private recordResolutionFailure(address: string, err: unknown): void {
     const message = err instanceof Error ? err.message : String(err);
     if (isDeterministicRevert(err)) {
-      this.failed.set(address, { attempts: 0, retryAtMs: Infinity, permanent: true });
+      this.setFailure(address, { attempts: 0, retryAtMs: Infinity, permanent: true });
       this.logger.warn("Pool reverted on-chain (not a real pair); skipping future attempts", {
         address,
         error: message,
       });
       return;
     }
+    this.coolDown(address, message, "warn");
+  }
+
+  /**
+   * Cool a pool down with doubling backoff; past the attempt budget it is
+   * given up on until restart. Used for transport failures and for a factory
+   * registry that does not (yet) name a new pool.
+   */
+  private coolDown(address: string, cause: string, level: "warn" | "debug"): void {
     const attempts = (this.failed.get(address)?.attempts ?? 0) + 1;
     const permanent = attempts >= TRANSIENT_MAX_ATTEMPTS;
     const delayMs = Math.min(
       TRANSIENT_RETRY_BASE_MS * 2 ** (attempts - 1),
       TRANSIENT_RETRY_MAX_MS,
     );
-    this.failed.set(address, { attempts, retryAtMs: Date.now() + delayMs, permanent });
-    this.logger.warn(
+    this.setFailure(address, { attempts, retryAtMs: Date.now() + delayMs, permanent });
+    this.logger[level](
       permanent
-        ? "Failed to resolve pool (transport); retry budget exhausted — giving up until restart"
-        : "Failed to resolve pool (transport); will retry on a later sighting",
+        ? "Failed to resolve pool; retry budget exhausted — giving up until restart"
+        : "Failed to resolve pool; will retry on a later sighting",
       {
         address,
         attempt: attempts,
         maxAttempts: TRANSIENT_MAX_ATTEMPTS,
         ...(permanent ? {} : { retryInMs: delayMs }),
-        error: message,
+        error: cause,
       },
     );
+  }
+
+  /** Record a failure, refreshing its recency; past FAILED_MAX the coldest entry is forgotten. */
+  private setFailure(address: string, failure: FailedPool): void {
+    this.failed.delete(address);
+    this.failed.set(address, failure);
+    if (this.failed.size > FAILED_MAX) {
+      const oldest = this.failed.keys().next().value;
+      if (oldest !== undefined) this.failed.delete(oldest);
+    }
+  }
+}
+
+/** Does a stored pair carry exactly the identity a PairCreated log describes? */
+function matchesClaim(pair: Pair, claim: CreationClaim): boolean {
+  return (
+    pair.version === "v2" &&
+    pair.token0 === claim.token0 &&
+    pair.token1 === claim.token1 &&
+    pair.factory === claim.factory
+  );
+}
+
+/** Do a pool's own answers bear out a PairCreated log about it? */
+function stateMatchesClaim(state: PoolState, claim: CreationClaim): boolean {
+  return (
+    state.version === "v2" &&
+    state.token0 === claim.token0 &&
+    state.token1 === claim.token1 &&
+    state.factory === claim.factory
+  );
+}
+
+/** What a counted reason led to under `mode`. */
+function outcomeOf(reason: ProvenanceReason, mode: PoolProvenanceMode): "stored" | "dropped" | "retried" {
+  if (reason === "registry-zero") return "retried";
+  if (reason === "untrusted-factory" || reason === "no-factory" || reason === "registry-unsupported") {
+    return mode === "observe" ? "stored" : "dropped";
+  }
+  return "dropped";
+}
+
+/** Provenance counts for one reporting window, bounded in the factories they keep. */
+class ProvenanceCounters {
+  private verified = 0;
+  private fromCreationLogs = 0;
+  private readonly byReason = new Map<ProvenanceReason, { total: number; factories: Map<string, number> }>();
+
+  public accept(kind: "verified" | "creation-log"): void {
+    if (kind === "verified") this.verified += 1;
+    else this.fromCreationLogs += 1;
+  }
+
+  public count(reason: ProvenanceReason, factory: string): void {
+    let entry = this.byReason.get(reason);
+    if (!entry) {
+      entry = { total: 0, factories: new Map() };
+      this.byReason.set(reason, entry);
+    }
+    entry.total += 1;
+    const label = factory || "none";
+    const key = entry.factories.has(label) || entry.factories.size < PROVENANCE_FACTORY_KEYS ? label : "other";
+    entry.factories.set(key, (entry.factories.get(key) ?? 0) + 1);
+  }
+
+  public take(mode: PoolProvenanceMode): ProvenanceReport | null {
+    if (this.verified === 0 && this.fromCreationLogs === 0 && this.byReason.size === 0) return null;
+    const reasons: Record<string, { total: number; outcome: "stored" | "dropped" | "retried"; factories: Record<string, number> }> = {};
+    for (const [reason, entry] of this.byReason) {
+      const top = [...entry.factories].sort((a, b) => b[1] - a[1]).slice(0, PROVENANCE_TOP_FACTORIES);
+      reasons[reason] = { total: entry.total, outcome: outcomeOf(reason, mode), factories: Object.fromEntries(top) };
+    }
+    const report: ProvenanceReport = {
+      mode,
+      verified: this.verified,
+      fromCreationLogs: this.fromCreationLogs,
+      reasons,
+    };
+    this.verified = 0;
+    this.fromCreationLogs = 0;
+    this.byReason.clear();
+    return report;
   }
 }

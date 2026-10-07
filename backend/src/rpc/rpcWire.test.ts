@@ -525,7 +525,7 @@ describe("the negative caches stay empty when the provider, not the contract, fa
       { ensure: async () => {} } as never,
       new Contracts(clientFor(urlOf(port), { maxRetries: 1 })),
       silentLogger,
-      [FACTORY],
+      { trustedFactories: [FACTORY], mode: "observe" },
     );
     return { service, store };
   }
