@@ -1588,7 +1588,8 @@ export class Application {
       // After the reseed decision, so a fresh store's first seed is not refused
       // by a floor stored a moment earlier; before any startable, so no window
       // commits without it. Non-fatal: CoreIndexer seeds the floor from the
-      // same rule inside its first window transaction if this does not land.
+      // same rule inside its first window transaction if this does not land
+      // (and, when the rule refuses, commits no window with new transfers).
       try {
         const floor = await ensureDeltaFloor(this.explorerRepos);
         if (floor.seeded) {
@@ -1597,7 +1598,7 @@ export class Application {
           this.logger.info(`ERC-20 delta floor in force D=${floor.block}`);
         }
       } catch (err) {
-        this.logger.error("ERC-20 delta floor not seeded at boot; the first window will seed it", {
+        this.logger.error("ERC-20 delta floor not seeded at boot; windows with new transfers retry the seed", {
           error: err instanceof Error ? err.message : String(err),
         });
       }

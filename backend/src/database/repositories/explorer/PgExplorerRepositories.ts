@@ -832,6 +832,15 @@ class PgTokenTransferRepository {
     );
     return rows.map(toTransfer);
   }
+  public async firstBlockInRange(fromBlock: number, toBlock: number): Promise<number | null> {
+    // One ordered idx_tt_block seek that stops at the first entry, so an
+    // empty 1.2M-block owed range costs what a one-block window does.
+    const { rows } = await this.exec.query<{ block_number: string | number }>(
+      `SELECT block_number FROM token_transfers WHERE block_number BETWEEN $1 AND $2 ORDER BY block_number ASC LIMIT 1`,
+      [fromBlock, toBlock],
+    );
+    return rows[0] ? Number(rows[0].block_number) : null;
+  }
   public async countByToken(token: string): Promise<number> {
     const { rows } = await this.exec.query<{ c: number }>(
       `SELECT COUNT(*) AS c FROM token_transfers WHERE token=$1`,

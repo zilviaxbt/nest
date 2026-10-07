@@ -332,6 +332,24 @@ describe("PgTokenTransferRepository rows, balance deltas and the delta floor (Pl
     results.push([{ value: "not-a-block" }]);
     await expect(repos.tokenTransfers.seedDeltaFloor(76_000_000)).rejects.toThrow(/not a block number/);
   });
+
+  it("firstBlockInRange is one ordered LIMIT 1 seek over the window, read back as a number", async () => {
+    // The delta floor seed's walk over owed ranges: a 1.2M-block window must
+    // cost one idx_tt_block seek, never a scan of the rows it holds.
+    const { statements, results, repos } = fakeRepos();
+    results.push([{ block_number: "76600150" }]);
+    results.push([]);
+
+    expect(await repos.tokenTransfers.firstBlockInRange(76_600_000, 77_800_000)).toBe(76_600_150);
+    expect(await repos.tokenTransfers.firstBlockInRange(76_600_151, 77_800_000)).toBeNull();
+    expect(norm(statements[0].text)).toBe(
+      "SELECT block_number FROM token_transfers WHERE block_number BETWEEN $1 AND $2 ORDER BY block_number ASC LIMIT 1",
+    );
+    expect(statements.map((s) => s.params)).toEqual([
+      [76_600_000, 77_800_000],
+      [76_600_151, 77_800_000],
+    ]);
+  });
 });
 
 describe("PgBlockRepository.upsertMany novelty gate", () => {

@@ -92,9 +92,10 @@ function fakeFloorRepos(state: {
   });
   const repos = {
     meta: { get: async (k: string) => meta.get(k) },
-    blocks: { minNumberSince },
-    gaps: { summary, blockedSummary },
-    tokenTransfers: { seedDeltaFloor },
+    blocks: { minNumberSince, getByNumber: async () => undefined },
+    // No owed range or blocked block holds transfer rows here (the fill-script probe finds nothing).
+    gaps: { summary, blockedSummary, list: async () => [], listBlocked: async () => [] },
+    tokenTransfers: { seedDeltaFloor, firstBlockInRange: async () => null },
   } as unknown as IExplorerRepositories;
   return { repos, meta, minNumberSince, summary, blockedSummary, seedDeltaFloor };
 }
@@ -192,6 +193,88 @@ describe("ensureDeltaFloor", () => {
     await explorer.blocks.upsertMany([block(77_899_999, 1_790_999_999), block(77_900_000, 1_791_000_000)]);
     await explorer.meta.setNumber(META_BALANCES_COVERED_FROM, 1_791_000_000);
     expect(await ensureDeltaFloor(explorer)).toMatchObject({ block: 77_900_000, seeded: true });
+  });
+});
+
+describe("ensureDeltaFloor refuses to freeze D under fill-explorer-gap.mjs rows", () => {
+  const TOKEN = "0x3333333333333333333333333333333333333333";
+  const block = (number: number, ts: number) => ({
+    number, hash: `0x${number}`, parentHash: null, ts, miner: null, gasUsed: "0", gasLimit: "0",
+    baseFee: null, txCount: 1, nativeValue: "0", tokenTransferCount: 1, contractDeployments: 0,
+    failedTxCount: 0, indexedAt: 1,
+  });
+  const transfer = (blockNumber: number) => ({
+    chainId: 4663, txHash: `0xt${blockNumber}`, logIndex: 0, blockNumber, ts: 5_000, token: TOKEN,
+    from: "0x1111111111111111111111111111111111111111", to: "0x2222222222222222222222222222222222222222",
+    amount: "5", decimals: null, symbol: null, name: null, isMint: 0, isBurn: 0,
+  });
+
+  /**
+   * The real SQLite store, owing `range` plus `blocked` (the adapter keeps no
+   * gap ledger, so one is stood in).
+   */
+  function owing(range: [number, number], blocked: number[] = []) {
+    const { explorer } = makeEnv();
+    explorer.gaps.list = async () => [{ fromBlock: range[0], toBlock: range[1], createdTs: 1 }];
+    explorer.gaps.summary = async () => ({
+      ranges: 1, blocks: range[1] - range[0] + 1, oldestFrom: range[0], newestTo: range[1],
+    });
+    explorer.gaps.blockedSummary = async () => ({
+      blocks: blocked.length,
+      oldest: blocked.length > 0 ? Math.min(...blocked) : null,
+      newest: blocked.length > 0 ? Math.max(...blocked) : null,
+      fallbackHealed: 0,
+      lastFallbackHealTs: null,
+    });
+    explorer.gaps.listBlocked = async () =>
+      blocked.map((blockNumber) => ({ blockNumber, reason: "node lacks it", attempts: 1, firstFailedTs: 1, lastFailedTs: 1 }));
+    return explorer;
+  }
+
+  it("(was wrong) stores nothing while an owed block above D holds transfer rows but no blocks row", async () => {
+    const explorer = owing([76_600_000, 77_800_000]);
+    await explorer.meta.setNumber(META_BALANCES_COVERED_FROM, 1_791_000_000);
+    // What a pre-deploy `fill-explorer-gap.mjs --write` leaves behind: the
+    // rows (their deltas already applied) and no blocks row. A D seeded at
+    // 76,600,000 would let the heal apply those deltas a second time.
+    await explorer.tokenTransfers.insertMany([transfer(76_600_150)]);
+
+    await expect(ensureDeltaFloor(explorer)).rejects.toThrow(/owed block 76600150 already holds token_transfers rows/);
+    expect(await explorer.meta.get(META_EXPLORER_DELTA_FLOOR_BLOCK)).toBeUndefined();
+  });
+
+  it("(was wrong) walks past blocks the healer committed to a stray one further up, and checks blocked blocks", async () => {
+    // A chunk the healer committed before its separate gaps.advance has
+    // blocks rows, so it is not the script's; the walk steps over it.
+    const explorer = owing([76_600_000, 77_800_000]);
+    await explorer.meta.setNumber(META_BALANCES_COVERED_FROM, 1_791_000_000);
+    await explorer.blocks.upsertMany([block(76_600_000, 5_000), block(76_600_001, 5_001)]);
+    await explorer.tokenTransfers.insertMany([transfer(76_600_000), transfer(76_600_001), transfer(76_600_500)]);
+    await expect(ensureDeltaFloor(explorer)).rejects.toThrow(/owed block 76600500 /);
+
+    const withBlocked = owing([76_600_000, 77_800_000], [76_520_462]);
+    await withBlocked.meta.setNumber(META_BALANCES_COVERED_FROM, 1_791_000_000);
+    await withBlocked.tokenTransfers.insertMany([transfer(76_520_462)]);
+    await expect(ensureDeltaFloor(withBlocked)).rejects.toThrow(/owed block 76520462 /);
+  });
+
+  it("seeds as before when the only owed transfer rows belong to committed blocks", async () => {
+    const explorer = owing([76_600_000, 77_800_000], [76_520_462]);
+    await explorer.meta.setNumber(META_BALANCES_COVERED_FROM, 1_791_000_000);
+    await explorer.blocks.upsertMany([block(76_600_000, 5_000)]);
+    await explorer.tokenTransfers.insertMany([transfer(76_600_000)]);
+
+    expect(await ensureDeltaFloor(explorer)).toMatchObject({ block: 76_520_462, seeded: true });
+  });
+
+  it("ignores the script's rows below the floor, where no delta is ever applied", async () => {
+    // The script's own era (41.6M–42.0M) left rows without blocks rows; with
+    // that range still owed, D stays at 50M and those blocks apply nothing.
+    const explorer = owing([41_645_414, 41_982_286]);
+    await explorer.meta.setNumber(META_BALANCES_COVERED_FROM, 1_791_000_000);
+    await explorer.tokenTransfers.insertMany([transfer(41_700_000)]);
+
+    expect(await ensureDeltaFloor(explorer)).toMatchObject({ block: 50_000_000, seeded: true });
   });
 });
 

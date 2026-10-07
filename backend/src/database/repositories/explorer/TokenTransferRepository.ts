@@ -52,6 +52,7 @@ export class TokenTransferRepository {
   private readonly byTokenStmt: Statement;
   private readonly byAddressStmt: Statement;
   private readonly byBlockRangeStmt: Statement;
+  private readonly firstBlockInRangeStmt: Statement;
   private readonly countByTokenStmt: Statement;
   private readonly countStmt: Statement;
   private readonly pruneChunkStmt: Statement;
@@ -101,6 +102,11 @@ export class TokenTransferRepository {
       SELECT * FROM token_transfers
       WHERE block_number BETWEEN @from AND @to
       ORDER BY block_number ASC, log_index ASC
+    `);
+    this.firstBlockInRangeStmt = db.prepare(`
+      SELECT block_number FROM token_transfers
+      WHERE block_number BETWEEN @from AND @to
+      ORDER BY block_number ASC LIMIT 1
     `);
     this.countByTokenStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers WHERE token = ?`);
     this.countStmt = db.prepare(`SELECT COUNT(*) AS c FROM token_transfers`);
@@ -277,6 +283,14 @@ export class TokenTransferRepository {
     return (this.byBlockRangeStmt.all({ from: fromBlock, to: toBlock }) as TransferRow[]).map(
       toTransfer,
     );
+  }
+
+  /** Lowest block in [fromBlock, toBlock] holding a transfer row, or null. */
+  public firstBlockInRange(fromBlock: number, toBlock: number): number | null {
+    const row = this.firstBlockInRangeStmt.get({ from: fromBlock, to: toBlock }) as
+      | { block_number: number }
+      | undefined;
+    return row ? row.block_number : null;
   }
 
   public countByToken(token: string): number {

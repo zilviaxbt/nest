@@ -95,7 +95,7 @@ function makeChain() {
 interface WindowSeam {
   running: boolean;
   prepareWindow(from: number, to: number, opts: { advanceLiveWatermark: boolean }): Promise<unknown>;
-  commitWindow(prepared: unknown): Promise<{ novel: number[] }>;
+  commitWindow(prepared: unknown, opts?: { backfillFloor?: number }): Promise<{ novel: number[] }>;
 }
 
 function setup() {
@@ -137,7 +137,7 @@ function setup() {
         | { balance: number }
         | undefined
     )?.balance;
-  return { env, chain, indexer, live, balance };
+  return { env, chain, indexer, seam, live, balance };
 }
 
 describe("ERC-20 balance deltas follow block novelty", () => {
@@ -291,6 +291,86 @@ describe("ERC-20 balance deltas follow block novelty", () => {
     expect(await live(1_000, 1_000)).toEqual([1_000]);
     expect(balance(BOB)).toBe(5);
   });
+
+  it("(was wrong) an ingest whose receipt set comes back incomplete commits nothing, so the complete heal applies every delta", async () => {
+    // AddressBackfiller → ingestBlock of a never-ingested owed block while the
+    // node fails one receipt. Committing the block from the other one used up
+    // its novelty: the later complete heal stored the missing transfer's row
+    // but never applied its delta (CAROL absent, ALICE at -5).
+    const { env, indexer, chain, balance } = setup();
+    chain.put(76_600_150, 5_150, [
+      { from: ALICE, to: BOB, amount: 5n },
+      { from: ALICE, to: CAROL, amount: 7n },
+    ]);
+    const t1 = `0xa${(76_600_150).toString(16)}t1`;
+    const receipt = chain.receipts[t1];
+    delete chain.receipts[t1]; // getBlockReceipts is absent and this per-tx fetch returns null
+
+    await expect(indexer.ingestBlock(76_600_150)).rejects.toThrow(/1 of 2 receipts unavailable/);
+    expect(await env.explorer.blocks.count()).toBe(0);
+    expect(await env.explorer.tokenTransfers.count()).toBe(0);
+    expect(balance(BOB)).toBeUndefined();
+
+    chain.receipts[t1] = receipt;
+    expect(await indexer.healRange(76_600_150, 76_600_150)).toBe(true);
+    expect(balance(BOB)).toBe(5);
+    expect(balance(CAROL)).toBe(7);
+    expect(balance(ALICE)).toBe(-12);
+  });
+
+  it.each<[string, number]>([
+    ["the first", 1],
+    ["the second", 2],
+  ])(
+    "(was wrong) on SQLite, two windows woken by one head poll each commit or roll back alone when %s fails",
+    async (_which, failingCall) => {
+      // The live loop and the history walk both await HttpChainClient's one
+      // coalesced getBlockNumber promise, so they resume in one microtask
+      // drain and reach transaction() back to back. The second used to join
+      // the first one's open transaction: the first failing rolled back the
+      // second's blocks row but not its deltas, which the next ingest applied
+      // again (CAROL 14); the second failing left its blocks row to the
+      // first one's COMMIT without its deltas (CAROL lost).
+      const { env, indexer, chain, seam, balance } = setup();
+      chain.put(5_000, 50_000, [{ from: ALICE, to: BOB, amount: 5n }]); // the live tail's window
+      chain.put(4_000, 40_000, [{ from: ALICE, to: CAROL, amount: 7n }]); // the history walk's window
+      const liveWindow = await seam.prepareWindow(5_000, 5_000, { advanceLiveWatermark: true });
+      const historyWindow = await seam.prepareWindow(4_000, 4_000, { advanceLiveWatermark: false });
+      const upsertLogs = env.explorer.logs.upsertMany.bind(env.explorer.logs);
+      let calls = 0;
+      env.explorer.logs.upsertMany = async (rows) => {
+        if (++calls === failingCall) throw new Error("SQLITE_BUSY");
+        return upsertLogs(rows);
+      };
+
+      let resolveHead!: (head: number) => void;
+      const head = new Promise<number>((resolve) => {
+        resolveHead = resolve;
+      });
+      const liveLoop = (async () => {
+        await head;
+        return seam.commitWindow(liveWindow);
+      })();
+      const historyWalk = (async () => {
+        await head;
+        const prepared = await Promise.resolve(historyWindow); // its prefetch, already settled
+        return seam.commitWindow(prepared, { backfillFloor: 4_000 });
+      })();
+      resolveHead(100_000_000);
+      const settled = await Promise.allSettled([liveLoop, historyWalk]);
+      expect(settled.map((s) => s.status)).toEqual(
+        failingCall === 1 ? ["rejected", "fulfilled"] : ["fulfilled", "rejected"],
+      );
+
+      // Whichever window failed is ingested again later (its retry, a re-walk, AddressBackfiller).
+      env.explorer.logs.upsertMany = upsertLogs;
+      await indexer.ingestBlock(5_000);
+      await indexer.ingestBlock(4_000);
+      expect(balance(BOB)).toBe(5);
+      expect(balance(CAROL)).toBe(7);
+      expect(balance(ALICE)).toBe(-12);
+    },
+  );
 
   it("counts a repeated (tx_hash, log_index) inside one window once, as the primary key did", async () => {
     const { chain, live, balance } = setup();

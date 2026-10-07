@@ -929,13 +929,6 @@ export class CoreIndexer implements ILifecycle {
   }
 
   /**
-   * Fetch, decode and persist a single block. Idempotent. Returns true when the
-   * block was genuinely new (no blocks row existed) — callers that feed additive
-   * rollups (AddressBackfiller → relationship aggregation) use this to touch a
-   * block's data exactly once; false means the block was already indexed and
-   * this call only refreshed its rows.
-   */
-  /**
    * Heal `[from, to]` from the chain client, or from `via` when given: the gap
    * healer passes its fallback RPC for blocks the node cannot serve. Writes
    * are the same upserts either way. Returns false, committing nothing, when
@@ -967,6 +960,14 @@ export class CoreIndexer implements ILifecycle {
     return true;
   }
 
+  /**
+   * Fetch, decode and persist a single block. Idempotent. Returns true when the
+   * block was genuinely new (no blocks row existed) — callers that feed additive
+   * rollups (AddressBackfiller → relationship aggregation) use this to touch a
+   * block's data exactly once; false means the block was already indexed and
+   * this call only refreshed its rows. Throws, committing nothing, when a
+   * transaction's receipt could not be fetched (see {@link fetchBlock}).
+   */
   public async ingestBlock(blockNumber: number): Promise<boolean> {
     const decoded = await this.fetchBlock(blockNumber);
     if (!decoded) return false;
@@ -974,11 +975,26 @@ export class CoreIndexer implements ILifecycle {
     return novel.includes(blockNumber);
   }
 
-  /** Fetch + decode a block (no DB writes). Returns null if the block is absent. */
+  /**
+   * Fetch + decode a block (no DB writes). Returns null if the block is absent.
+   *
+   * Throws when any transaction's receipt is missing. The block's first insert
+   * is the only one that applies its ERC-20 deltas (block novelty), so a block
+   * committed from a partial receipt set would keep the missing transfers'
+   * deltas out for good: a later complete heal stores their rows but finds the
+   * block already present. The window paths never commit a partial set either
+   * (fetchWindowReceipts omits it and range getLogs fills the block or throws).
+   */
   private async fetchBlock(blockNumber: number): Promise<DecodedBlock | null> {
     const block = await this.client.getBlockWithTransactions!(blockNumber);
     if (!block) return null;
     const receipts = await this.fetchReceipts(block);
+    const missing = block.transactions.filter((tx) => !receipts.has(tx.hash.toLowerCase())).length;
+    if (missing > 0) {
+      throw new Error(
+        `Block ${blockNumber}: ${missing} of ${block.transactions.length} receipts unavailable; nothing committed`,
+      );
+    }
     return await this.decodeBlock(block, receipts);
   }
 

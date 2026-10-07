@@ -212,6 +212,76 @@ describe("blocks.upsertMany novelty (SQLite)", () => {
   });
 });
 
+describe("transaction() across async flows (SQLite)", () => {
+  const block = (n: number) => ({
+    number: n, hash: `0xb${n}`, parentHash: null, ts: n * 100, miner: null, gasUsed: "0", gasLimit: "0",
+    baseFee: null, txCount: 0, nativeValue: "0", tokenTransferCount: 0, contractDeployments: 0,
+    failedTxCount: 0, indexedAt: 0,
+  });
+
+  it("a second flow waits for the first one's COMMIT or ROLLBACK instead of joining it", async () => {
+    // Two flows woken by one promise reach transaction() in the same microtask
+    // drain. A joined second flow lost its writes to the first one's ROLLBACK
+    // while it went on and resolved as if committed.
+    const { explorer } = makeEnv();
+    let wake!: () => void;
+    const woken = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    const first = (async () => {
+      await woken;
+      return explorer.transaction(async (tx) => {
+        await tx.blocks.upsertMany([block(1)]);
+        throw new Error("first fails");
+      });
+    })();
+    const second = (async () => {
+      await woken;
+      return explorer.transaction(async (tx) => {
+        await tx.blocks.upsertMany([block(2)]);
+        await tx.tokenTransfers.applyBalanceDeltas([{ token: TOKEN, address: TO, delta: 5n }]);
+      });
+    })();
+    wake();
+    const [a, b] = await Promise.allSettled([first, second]);
+
+    expect([a.status, b.status]).toEqual(["rejected", "fulfilled"]);
+    // The second committed on its own: its blocks row and its delta together.
+    expect(await explorer.blocks.getByNumber(1)).toBeUndefined();
+    expect(await explorer.blocks.getByNumber(2)).toBeDefined();
+    expect(await explorer.tokenTransfers.topHolders(TOKEN, 10)).toEqual([{ address: TO, balance: "5" }]);
+  });
+
+  it("a call made from inside fn runs in the open transaction and shares its fate", async () => {
+    const { explorer } = makeEnv();
+    await expect(
+      explorer.transaction(async (tx) => {
+        await tx.blocks.upsertMany([block(1)]);
+        // Through the handle fn was given and through the outer one: both are this flow.
+        await tx.transaction(async (inner) => inner.blocks.upsertMany([block(2)]));
+        await explorer.transaction(async (inner) => inner.blocks.upsertMany([block(3)]));
+        throw new Error("outer fails");
+      }),
+    ).rejects.toThrow("outer fails");
+    expect(await explorer.blocks.count()).toBe(0);
+
+    await explorer.transaction(async (tx) => tx.transaction(async (inner) => inner.blocks.upsertMany([block(4)])));
+    expect(await explorer.blocks.count()).toBe(1);
+  });
+
+  it("refuses to join a transaction opened outside the adapter on the shared connection", async () => {
+    const { db, explorer } = makeEnv();
+    db.db.exec("BEGIN"); // e.g. the DEX adapter's, on the same nest.db handle
+    await expect(explorer.transaction(async (tx) => tx.blocks.upsertMany([block(1)]))).rejects.toThrow(
+      /another transaction is open/,
+    );
+    db.db.exec("ROLLBACK");
+
+    await explorer.transaction(async (tx) => tx.blocks.upsertMany([block(1)]));
+    expect(await explorer.blocks.count()).toBe(1);
+  });
+});
+
 describe("blocks.minNumberSince (SQLite)", () => {
   it("returns the first block at or after the ts cutoff, or null", async () => {
     const { explorer } = makeEnv();

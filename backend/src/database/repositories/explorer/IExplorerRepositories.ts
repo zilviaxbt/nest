@@ -224,6 +224,12 @@ export interface ITokenTransferRepository {
    * tail — bounded by ALERTS_BATCH_BLOCKS, served by idx_tt_block).
    */
   byBlockRange(fromBlock: number, toBlock: number): Promise<StoredTokenTransfer[]>;
+  /**
+   * Lowest block_number in the inclusive [fromBlock, toBlock] window that
+   * holds a transfer row, or null: one ordered idx_tt_block seek, whatever
+   * the window's size. The delta floor seed walks owed ranges with it.
+   */
+  firstBlockInRange(fromBlock: number, toBlock: number): Promise<number | null>;
   countByToken(token: string): Promise<number>;
   count(): Promise<number>;
   topHolders(token: string, limit: number): Promise<HolderBalance[]>;

@@ -22,6 +22,12 @@ import {
  * ingested them. Its runs never left 36.7M–42.0M (the laptop logs reach
  * 41,736,341; the only on-box run covered 41,645,414–41,982,286 and finished
  * 2026-08-22), so a floor of 50M stays clear of all of them.
+ *
+ * That holds only while no checkout that still carries the script (each one
+ * until it pulls PR-0) runs it with --write: a run on an owed range would land
+ * above D. Deploy precondition: no --write run since 2026-08-22 and none
+ * before PR-0 is live. The seed refuses rather than freeze D under such a run
+ * (findStrayTransferBlock).
  */
 export const DELTA_FLOOR_MIN_BLOCK = 50_000_000;
 
@@ -89,17 +95,70 @@ export interface DeltaFloorSeed {
 }
 
 /**
+ * The lowest block at or above `floor` that is still owed (inside an
+ * explorer_gaps range, or an unhealed explorer_blocked_blocks block) yet
+ * already holds token_transfers rows with no blocks row; null when there is
+ * none. That is the mark fill-explorer-gap.mjs leaves: transfer rows and their
+ * deltas but no blocks row, so the block's heal would be novel and apply the
+ * deltas again. The healer's own chunks have blocks rows (one it committed
+ * before its separate gaps.advance included), as do AddressBackfiller's sparse
+ * blocks, so neither counts. Each step is one idx_tt_block seek and one blocks
+ * primary-key read, and only a block that holds transfer rows costs a step:
+ * an untouched owed range costs a single seek, and the walk grows only with
+ * the already-indexed blocks that sit inside owed ranges. It runs only while
+ * no floor is stored.
+ */
+export async function findStrayTransferBlock(repos: FloorRepos, floor: number): Promise<number | null> {
+  const found: number[] = [];
+  for (const range of await repos.gaps.list()) {
+    let from = Math.max(range.fromBlock, floor);
+    while (from <= range.toBlock) {
+      const n = await repos.tokenTransfers.firstBlockInRange(from, range.toBlock);
+      if (n === null) break;
+      if ((await repos.blocks.getByNumber(n)) === undefined) {
+        found.push(n);
+        break;
+      }
+      from = n + 1;
+    }
+  }
+  const blocked = await repos.gaps.blockedSummary();
+  if (blocked.blocks > 0) {
+    for (const { blockNumber: n } of await repos.gaps.listBlocked(blocked.blocks)) {
+      if (n < floor || (await repos.tokenTransfers.firstBlockInRange(n, n)) === null) continue;
+      if ((await repos.blocks.getByNumber(n)) === undefined) found.push(n);
+    }
+  }
+  return found.length > 0 ? Math.min(...found) : null;
+}
+
+/**
  * Seed D when it is absent and return the floor in force. Never re-seeds: a
  * stored floor is returned untouched, and the write is insert-if-absent, so
  * two seeders racing store one value and both return it. Called at explorer
  * boot, and by CoreIndexer inside a window transaction if the boot seed did
  * not happen (which also covers stores that never went through boot).
+ *
+ * Refuses (throws, storing nothing) while an owed block at or above the
+ * computed floor carries the fill script's mark (findStrayTransferBlock):
+ * frozen under it, D would let the heal apply those deltas a second time.
+ * Without a floor no window whose new blocks carry transfers commits, so the
+ * explorer stops loudly instead of corrupting balances quietly.
  */
 export async function ensureDeltaFloor(repos: FloorRepos): Promise<DeltaFloorSeed> {
   const current = await readDeltaFloor(repos);
   if (current !== undefined) return { block: current, seeded: false, inputs: null };
   const inputs = await readDeltaFloorInputs(repos);
-  const stored = await repos.tokenTransfers.seedDeltaFloor(computeDeltaFloor(inputs));
+  const floor = computeDeltaFloor(inputs);
+  const stray = await findStrayTransferBlock(repos, floor);
+  if (stray !== null) {
+    throw new Error(
+      `refusing to seed explorer:delta_floor_block=${floor}: owed block ${stray} already holds token_transfers ` +
+        `rows but no blocks row, the mark of fill-explorer-gap.mjs, which applied their deltas; healing it would ` +
+        `apply them again. Windows that carry new transfers stay stopped until a floor is stored by hand`,
+    );
+  }
+  const stored = await repos.tokenTransfers.seedDeltaFloor(floor);
   return { block: stored.block, seeded: stored.seeded, inputs };
 }
 
