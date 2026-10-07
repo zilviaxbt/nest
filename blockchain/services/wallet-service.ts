@@ -14,10 +14,10 @@ import {
   priceFromOhlcv,
 } from "@/lib/prices/geckoterminal";
 import { fetchNestLocalCandleCloses } from "@/lib/prices/nest-local-candles";
+import { MAX_POSITION_USD } from "@/lib/prices/position-cap";
 import { env } from "@/lib/env";
 import { nestApiHeaders } from "@/lib/http/nest-api";
 
-const MAX_POSITION_USD = 5_000_000;
 const STABLE_SYMBOLS = new Set(["usdc", "usdt", "usdg", "dai", "usd", "usdbc"]);
 
 /** Run async work over items with a fixed concurrency limit. */

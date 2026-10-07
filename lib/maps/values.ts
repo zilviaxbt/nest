@@ -1,3 +1,4 @@
+import { MAX_POSITION_USD } from "@/lib/prices/position-cap";
 import type { TokenHolding } from "./types";
 
 export function finiteUsd(value: number | string | null | undefined): number | null {
@@ -6,9 +7,17 @@ export function finiteUsd(value: number | string | null | undefined): number | n
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
+/**
+ * Quantity times unit price, or null when either is unknown or the product is
+ * past the position cap WalletService applies, so a dust-pool spot price times
+ * a large balance cannot show a phantom whale. The native row is valued
+ * upstream (the backend's nativeUsd, or WalletService's own valueUsd), so,
+ * as in WalletService, it is never capped.
+ */
 export function holdingValueUsd(balance: number, unitPrice: number | null | undefined): number | null {
   const price = finiteUsd(unitPrice);
-  return price == null ? null : finiteUsd(balance * price);
+  const value = price == null ? null : finiteUsd(balance * price);
+  return value != null && value > MAX_POSITION_USD ? null : value;
 }
 
 interface LiveHolding {

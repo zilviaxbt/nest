@@ -10,6 +10,7 @@ import { DEMO_WALLET, mockWalletGraph } from "./mock-data";
 import { indexerExpandGraph, indexerHolders, indexerWalletMap } from "./nest-explorer-data";
 import { holdingValueUsd, mergeWalletHoldings } from "./values";
 import type { NestGraph } from "./types";
+import { MAX_POSITION_USD } from "@/lib/prices/position-cap";
 
 vi.mock("@/lib/explorer/client", () => ({ explorerClient: {
   getAddress: vi.fn(), addressGraph: vi.fn(), addressCounterparties: vi.fn(),
@@ -47,6 +48,19 @@ describe("Maps data review regressions", () => {
       [{ assetId: holder.toUpperCase(), symbol: "USD", balance: 2.5, priceUsd: 3, valueUsd: 7.5 }]);
     expect(result).toHaveLength(1);
     expect(result[0]).toMatchObject({ balance: "2.5", balanceUsd: 7.5, decimals: 6, name: "Example" });
+  });
+
+  it("drops a token valuation past the WalletService position cap instead of showing a phantom whale", async () => {
+    expect(MAX_POSITION_USD).toBe(5_000_000);
+    expect(holdingValueUsd(1_000_000, 5)).toBe(5_000_000);
+    expect(holdingValueUsd(1_000_000, 6)).toBeNull();
+    // Indexed fallback: a dust-pool spot price times a large balance (1e9 tokens at $0.01).
+    vi.mocked(explorerClient.addressTokens).mockResolvedValue({ total: 1, tokens: [{ tokenAddress: holder,
+      symbol: "DUST", name: "Dust", balance: `1${"0".repeat(27)}`, decimals: 18, priceUsd: 0.01, image: null }] });
+    const { wallet } = await indexerWalletMap(root);
+    expect(wallet.tokensHeld.find(t => t.tokenAddress === holder)).toMatchObject({ balance: "1000000000", balanceUsd: null });
+    // Live merge: a priced row without valueUsd goes through the same cap.
+    expect(mergeWalletHoldings([], [{ assetId: holder, symbol: "DUST", balance: 1e9, priceUsd: 0.01 }])[0]?.balanceUsd).toBeNull();
   });
 
   it("does not keep stale valuation for an unpriced fresh balance or invent decimals", () => {
