@@ -368,7 +368,17 @@ export function LiquidityModal({
 
   useEffect(() => {
     refreshPositions();
-  }, [refreshPositions, trackedConfirmation]);
+  }, [refreshPositions]);
+
+  // A handed-off or resumed transaction confirmed: re-read positions once for it.
+  // Keyed on the hash, so neither a pool switch (the effect above re-reads then)
+  // nor the next action clearing the line triggers a second read.
+  const refreshedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!trackedConfirmation || trackedConfirmation === refreshedFor.current) return;
+    refreshedFor.current = trackedConfirmation;
+    void refreshPositions();
+  }, [trackedConfirmation, refreshPositions]);
 
   const matchingPositions = useMemo(() => {
     if (!pool || pool.version !== "v3" || positionsOwner !== address?.toLowerCase()) return [];
