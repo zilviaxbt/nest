@@ -4,10 +4,11 @@ import type { IExplorerRepositories } from "../database/repositories/explorer";
 import type { IChainClient, ILogger } from "../interfaces";
 import type { StoredNftToken } from "../types";
 
-const http = vi.hoisted(() => ({ fetchPublicBytes: vi.fn() }));
+const http = vi.hoisted(() => ({ fetchPublicBytes: vi.fn(), reportPublicHttpFailures: vi.fn() }));
 vi.mock("../utils/publicHttp", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/publicHttp")>()),
   fetchPublicBytes: http.fetchPublicBytes,
+  reportPublicHttpFailures: http.reportPublicHttpFailures,
 }));
 
 import { PublicHttpError } from "../utils/publicHttp";
@@ -168,5 +169,32 @@ describe("NftImageJob.resolveImage", () => {
     expect(await resolveImage(`data:application/json;base64,${doc}`)).toBe("https://img.example/2.png");
     expect(await resolveImage("ftp://meta.example/1.json")).toBeNull();
     expect(http.fetchPublicBytes).not.toHaveBeenCalled();
+  });
+});
+
+describe("NftImageJob pass", () => {
+  it("reports fetch failures on a pass that stored nothing, the case the counts exist for", async () => {
+    http.fetchPublicBytes.mockReset();
+    http.reportPublicHttpFailures.mockReset();
+    http.fetchPublicBytes.mockRejectedValue(new PublicHttpError("port", "Unsupported metadata port"));
+    const jobLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const contract = "0xc1c1000000000000000000000000000000000001";
+    const explorer = {
+      nft: {
+        listImagePending: async () => [{ ...pendingToken(contract, "1"), tokenUri: "http://meta.example:8080/1.json" }],
+        setImage: vi.fn(async () => {}),
+        listUriPendingForContract: async () => [],
+        listUriPending: async () => [],
+      },
+      nftMarket: { leaderboard: async () => [], setCollectionCoverIfEmpty: vi.fn() },
+    };
+    const job = new NftImageJob(
+      explorer as unknown as IExplorerRepositories,
+      {} as IChainClient,
+      { child: () => jobLogger } as unknown as ILogger,
+    );
+    await (job as unknown as { tick(): Promise<void> }).tick();
+    expect(explorer.nft.setImage).toHaveBeenCalledWith(contract, "1", null, expect.any(Number));
+    expect(http.reportPublicHttpFailures).toHaveBeenCalledWith(jobLogger);
   });
 });

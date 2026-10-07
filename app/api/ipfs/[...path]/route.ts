@@ -42,12 +42,13 @@ function isGatewayHop(target: URL): boolean {
 }
 
 /**
- * What we re-serve: raster images, SVG, and the octet-stream some gateways
- * label images with. HTML, XML and everything else are refused. Media-type
- * parameters are stripped before the match.
+ * What we re-serve: any image type without a structured-syntax suffix
+ * (png, jpeg, apng, heic, jxl, tiff…, as gateways label them), SVG, and the
+ * octet-stream some gateways label images with. HTML, XML, other +xml image
+ * types (a browser opens those as XML documents) and everything else are
+ * refused. Media-type parameters are stripped before the match.
  */
-const SERVABLE_TYPE_RE =
-  /^(?:image\/(?:png|jpeg|gif|webp|avif|bmp|svg\+xml|x-icon|vnd\.microsoft\.icon)|application\/octet-stream)$/;
+const SERVABLE_TYPE_RE = /^(?:image\/(?:svg\+xml|[a-z0-9][a-z0-9.-]*)|application\/octet-stream)$/;
 
 /**
  * Sent on EVERY answer, hits and misses alike. These bytes are untrusted
@@ -66,18 +67,27 @@ const SAFETY_HEADERS = {
 
 /** Refuse absurd payloads — logos are small; 8MB covers any real one. */
 const MAX_BYTES = 8 * 1024 * 1024;
+/**
+ * Per gateway: one budget for its answer and redirect hops, and a fresh one
+ * for its body read once that read holds a slot. No slot is held longer than
+ * this, which is shorter than MAX_WAIT_MS.
+ */
 const FETCH_TIMEOUT_MS = 8_000;
 /**
- * Upstream downloads running at once, across all paths. Each one may buffer
+ * Upstream bodies being read at once, across all paths. Each one may buffer
  * up to MAX_BYTES, so this is what bounds the proxy's transient memory
- * (8 × 8MB) however many distinct CIDs arrive together.
+ * (8 × 8MB) however many distinct CIDs arrive together. Only the body read
+ * takes a slot. Waiting for a gateway to answer, following its redirects and
+ * refusing its answer buffer nothing, so a slow gateway, or a CID no gateway
+ * can find, never keeps another path's logo waiting.
  */
 const UPSTREAM_SLOTS = 8;
 /**
  * A cold page asks for dozens of distinct logos at once (every deploy empties
- * the cache), so a path that finds every slot taken waits for one, in arrival
- * order, instead of failing. Waiting paths hold no buffers. Only a full queue
- * or a wait longer than MAX_WAIT_MS answers busy.
+ * the cache), so a path whose body finds every slot taken waits for one, in
+ * arrival order, instead of failing. A waiting path keeps its gateway's answer
+ * open but unread, so it buffers nothing. Only a full queue or a wait longer
+ * than MAX_WAIT_MS answers busy.
  */
 const MAX_WAITERS = 256;
 const MAX_WAIT_MS = 10_000;
@@ -127,16 +137,6 @@ function releaseSlot(): void {
   else slotsInUse -= 1;
 }
 
-/** One path's upstream work, run once per path however many requests join it. */
-async function fetchWithSlot(path: string): Promise<Fetched> {
-  if (!(await acquireSlot())) return BUSY;
-  try {
-    return await fetchFromGateways(path);
-  } finally {
-    releaseSlot();
-  }
-}
-
 function remember(path: string, hit: CacheHit): void {
   cacheBytes -= cache.get(path)?.buf.byteLength ?? 0;
   cache.delete(path);
@@ -166,11 +166,10 @@ function textResponse(body: string, status: number, headers: Record<string, stri
 
 /**
  * One gateway's answer, with its redirects followed under isGatewayHop's
- * rules. Null when it redirected anywhere else, or too many times. One
- * timeout covers every hop and the body read after it.
+ * rules. Null when it redirected anywhere else, or too many times. The
+ * caller's signal covers every hop and the body read after it.
  */
-async function fetchGateway(url: string): Promise<Response | null> {
-  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+async function fetchGateway(url: string, signal: AbortSignal): Promise<Response | null> {
   let target = new URL(url);
   for (let hops = 0; ; hops++) {
     const res = await fetch(target.href, {
@@ -188,10 +187,14 @@ async function fetchGateway(url: string): Promise<Response | null> {
   }
 }
 
-async function fetchFromGateways(path: string): Promise<CacheHit | null> {
+/** One path's upstream work, run once per path however many requests join it. */
+async function fetchFromGateways(path: string): Promise<Fetched> {
   for (const base of GATEWAYS) {
+    const controller = new AbortController();
+    const expire = () => controller.abort(new DOMException("Upstream request timed out", "TimeoutError"));
+    let timer = setTimeout(expire, FETCH_TIMEOUT_MS);
     try {
-      const res = await fetchGateway(`${base}${path}`);
+      const res = await fetchGateway(`${base}${path}`, controller.signal);
       if (!res) continue;
       if (!res.ok) {
         await res.body?.cancel();
@@ -206,11 +209,26 @@ async function fetchFromGateways(path: string): Promise<CacheHit | null> {
         await res.body?.cancel();
         continue;
       }
-      const buf = await readBoundedBody(res, MAX_BYTES);
+      // Only the body read needs a slot. The clock stops while this path
+      // waits for one, and the read gets a budget of its own.
+      clearTimeout(timer);
+      if (!(await acquireSlot())) {
+        await res.body?.cancel().catch(() => undefined);
+        return BUSY;
+      }
+      timer = setTimeout(expire, FETCH_TIMEOUT_MS);
+      let buf: ArrayBuffer;
+      try {
+        buf = await readBoundedBody(res, MAX_BYTES);
+      } finally {
+        releaseSlot();
+      }
       if (buf.byteLength === 0) continue;
       return { buf, type };
     } catch {
       // Timeout/network — try the next gateway.
+    } finally {
+      clearTimeout(timer);
     }
   }
   return null;
@@ -242,7 +260,7 @@ export async function GET(
   // Joiners share the path's flight, and with it its place in the slot queue.
   let flight = inflight.get(path);
   if (!flight) {
-    flight = fetchWithSlot(path).finally(() => inflight.delete(path));
+    flight = fetchFromGateways(path).finally(() => inflight.delete(path));
     inflight.set(path, flight);
   }
   const fetched = await flight;

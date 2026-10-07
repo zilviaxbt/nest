@@ -2,7 +2,7 @@ import type { IChainClient, ILifecycle, ILogger, IMetaRepository, IRepositories 
 import { waitWhileDexLiveLagHigh } from "../indexer/dexLivePriority";
 import { extractIpfsCandidates, ipfsGatewayUrl, pickImageFromMetadata } from "./launchImage";
 import { stripBom } from "../nft/nftImage";
-import { fetchPublicBytes, PublicHttpError, publicHttpFailureCounts } from "../utils/publicHttp";
+import { fetchPublicBytes, PublicHttpError, reportPublicHttpFailures } from "../utils/publicHttp";
 
 /**
  * Launch images from the launch tx itself (see launchImage.ts for the
@@ -53,16 +53,18 @@ const GATE_SLEEP_MS = 15_000;
  *  - "final": the metadata is over the size cap. Content is addressed by
  *    hash, so every gateway would serve the same bytes; no other is asked.
  *  - "gateway": that gateway's redirect chain was refused (too long, or
- *    leading to a non-public address, an odd port or a scheme we never
- *    fetch). Definitive like a 4xx from it, but the other gateways may
- *    still serve the CID directly, so they are asked.
+ *    leading off the gateway's own domain to a non-public address, an odd
+ *    port or a scheme we never fetch). Definitive like a 4xx from it, but
+ *    the other gateways may still serve the CID directly, so they are asked.
  *  - "transient": timeouts, busy, network failures and compressed bodies,
- *    and also a non-public DNS answer for a gateway host itself (no
- *    redirect followed). The hosts are fixed public services, so that
- *    means this box's resolver is misbehaving, and our own environment
- *    must never become a permanent stamp.
+ *    and also an address, port or scheme refusal on the gateway's own
+ *    domain: its host itself, or a hop that stayed on it (dweb.link sends
+ *    path requests on to <cid>.ipfs.dweb.link). The gateways are fixed
+ *    public services and only their operators answer for those names, so a
+ *    non-public answer there means this box's resolver is misbehaving, and
+ *    our own environment must never become a permanent stamp.
  */
-function refusalVerdict(error: unknown): "final" | "gateway" | "transient" {
+function refusalVerdict(error: unknown, gateway: string): "final" | "gateway" | "transient" {
   if (!(error instanceof PublicHttpError)) return "transient";
   switch (error.reason) {
     case "limit":
@@ -72,9 +74,21 @@ function refusalVerdict(error: unknown): "final" | "gateway" | "transient" {
     case "destination":
     case "url":
     case "port":
-      return error.redirects > 0 ? "gateway" : "transient";
+      return error.redirects > 0 && leftGatewayDomain(error.target, gateway) ? "gateway" : "transient";
     default:
       return "transient";
+  }
+}
+
+/** True only for a refused URL known to be off the gateway's host and its subdomains. */
+function leftGatewayDomain(target: string | undefined, gateway: string): boolean {
+  if (target === undefined) return false;
+  const domain = new URL(gateway).hostname;
+  try {
+    const host = new URL(target).hostname;
+    return host !== domain && !host.endsWith(`.${domain}`);
+  } catch {
+    return false;
   }
 }
 
@@ -177,12 +191,7 @@ export class LaunchImageJob implements ILifecycle {
         }
       }
       if (stored > 0 || stamped > 0) {
-        this.logger.debug("Launch images pass", {
-          stored,
-          stamped,
-          tried: batch.length,
-          fetchFailures: publicHttpFailureCounts(),
-        });
+        this.logger.debug("Launch images pass", { stored, stamped, tried: batch.length });
       }
     } catch (err) {
       this.logger.warn("Launch image tick failed; next tick retries", {
@@ -190,6 +199,7 @@ export class LaunchImageJob implements ILifecycle {
       });
     } finally {
       this.running = false;
+      reportPublicHttpFailures(this.logger);
     }
   }
 
@@ -257,7 +267,7 @@ export class LaunchImageJob implements ILifecycle {
         }
         return { url: null, definitive: true }; // resolves to non-image junk
       } catch (err) {
-        const verdict = refusalVerdict(err);
+        const verdict = refusalVerdict(err, gateway);
         if (verdict === "final") return { url: null, definitive: true };
         if (verdict === "gateway") definitive = true;
         // otherwise network/timeout/busy — try the next gateway, verdict stays transient

@@ -15,6 +15,7 @@ import {
   isPublicAddress,
   PublicHttpError,
   publicHttpFailureCounts,
+  reportPublicHttpFailures,
 } from "./publicHttp";
 
 type Reply = {
@@ -161,6 +162,18 @@ describe("public metadata HTTP: what each refusal says", () => {
     expect(error.redirects).toBe(1);
   });
 
+  it("names the URL it was fetching when it refused, the caller's or a redirect's", async () => {
+    expect((await refusal(fetchOk("http://169.254.169.254/latest/meta-data/"))).target)
+      .toBe("http://169.254.169.254/latest/meta-data/");
+    // A gateway's hop onto its own subdomain, which a sinkholing resolver answers privately.
+    replies.push({ status: 301, headers: { location: "https://cid.ipfs.gateway.test/logo.json" } });
+    mocks.lookup.mockResolvedValueOnce([{ address: "8.8.8.8", family: 4 }])
+      .mockResolvedValueOnce([{ address: "0.0.0.0", family: 4 }]);
+    const error = await refusal(fetchOk("https://gateway.test/ipfs/cid/logo.json"));
+    expect([error.reason, error.redirects, error.target])
+      .toEqual(["destination", 1, "https://cid.ipfs.gateway.test/logo.json"]);
+  });
+
   it("stops after three redirects", async () => {
     for (let i = 1; i <= 4; i++) replies.push({ status: 302, headers: { location: `/hop/${i}` } });
     const error = await refusal(fetchOk("https://metadata.test/a"));
@@ -260,7 +273,7 @@ describe("public metadata HTTP: addresses, headers and encoding", () => {
     });
   });
 
-  it.each(["gzip", "br", "deflate", "x-something-new"])(
+  it.each(["gzip", "x-gzip", "br", "deflate", "zstd", "compress", " GZIP ", "identity, gzip"])(
     "refuses a %s-encoded body instead of decoding it, and counts it",
     async (encoding) => {
       const before = publicHttpFailureCounts().encoding ?? 0;
@@ -269,6 +282,16 @@ describe("public metadata HTTP: addresses, headers and encoding", () => {
       expect(publicHttpFailureCounts().encoding).toBe(before + 1);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(lastResponse.destroyed).toBe(true);
+    },
+  );
+
+  it.each(["none", "utf-8", "UTF8", "binary", "x-something-new"])(
+    "reads a body labelled %s as it arrives, because that label names no coding",
+    async (encoding) => {
+      // Servers send these on plain bodies ("none" is a PHP idiom for turning
+      // compression off); the fetch this replaced read them, and so do we.
+      replies.push({ headers: { "content-encoding": encoding }, chunks: [Buffer.from("plain")] });
+      expect((await fetchOk("https://metadata.test/a")).body.toString()).toBe("plain");
     },
   );
 
@@ -287,5 +310,28 @@ describe("public metadata HTTP: addresses, headers and encoding", () => {
     const after = publicHttpFailureCounts();
     expect(after.destination).toBe((before.destination ?? 0) + 1);
     expect(after.port).toBe((before.port ?? 0) + 1);
+  });
+
+  it("reports the counts at info once they change, at most hourly", async () => {
+    // The default log level is info: debug-only counts would never be seen.
+    const info = vi.fn();
+    const hour = 3_600_000;
+    const start = Date.now();
+    await refusal(fetchOk("http://10.0.0.1/a"));
+    reportPublicHttpFailures({ info }, start);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenLastCalledWith("Metadata fetch failures since start", {
+      fetchFailures: publicHttpFailureCounts(),
+    });
+
+    await refusal(fetchOk("http://metadata.test:8080/a"));
+    reportPublicHttpFailures({ info }, start + hour - 1);
+    expect(info).toHaveBeenCalledTimes(1);
+    reportPublicHttpFailures({ info }, start + hour);
+    expect(info).toHaveBeenCalledTimes(2);
+    expect(info.mock.lastCall?.[1]).toEqual({ fetchFailures: publicHttpFailureCounts() });
+    // Nothing new to say: no line, however long it has been.
+    reportPublicHttpFailures({ info }, start + 5 * hour);
+    expect(info).toHaveBeenCalledTimes(2);
   });
 });

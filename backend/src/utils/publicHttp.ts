@@ -3,6 +3,8 @@ import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP } from "node:net";
 
+import type { ILogger } from "../interfaces";
+
 const blockedV4 = new BlockList();
 for (const [address, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
@@ -47,6 +49,11 @@ export class PublicHttpError extends Error {
    * the URL the caller passed. fetchPublicBytes sets it on the way out.
    */
   redirects = 0;
+  /**
+   * The URL being fetched when this was raised: the caller's, or the
+   * redirect target reached. Set with redirects.
+   */
+  target?: string;
 
   constructor(
     readonly reason: PublicHttpFailure,
@@ -85,16 +92,41 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
  * Eyeballs (an AAAA answer on a box without working IPv6, say).
  */
 const NEXT_ADDRESS_CODES = new Set(["ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH"]);
+/**
+ * Every registered content coding except identity changes the bytes. A body
+ * under one is refused, never decoded: decoding would make the size cap
+ * meaningless. Any other label ("none", "utf-8", "binary", which some servers
+ * send on plain bodies) names no coding, so that body is read as it arrives.
+ */
+const BYTE_CHANGING_CODINGS = new Set([
+  "aes128gcm", "br", "compress", "dcb", "dcz", "deflate", "exi", "gzip",
+  "pack200-gzip", "x-compress", "x-gzip", "zstd",
+]);
+const FAILURE_REPORT_MS = 60 * 60 * 1000;
 let inflight = 0;
 const failures = new Map<PublicHttpFailure, number>();
+let lastReport = { at: Number.NEGATIVE_INFINITY, counts: "{}" };
 
 /**
- * Failed fetches since the process started, by reason. The image jobs log
- * this on their pass lines, so metadata lost to these rules (a custom port,
- * a private DNS answer, a server that compresses anyway) stays measurable.
+ * Failed fetches since the process started, by reason, so metadata lost to
+ * these rules (a custom port, a private DNS answer, a server that compresses
+ * anyway) stays measurable. reportPublicHttpFailures logs them.
  */
 export function publicHttpFailureCounts(): Partial<Record<PublicHttpFailure, number>> {
   return Object.fromEntries(failures);
+}
+
+/**
+ * Logs the failure counts at info once they have changed, at most hourly,
+ * because the default log level is info. The image jobs call it after every
+ * pass, whatever the pass stored.
+ */
+export function reportPublicHttpFailures(logger: Pick<ILogger, "info">, now = Date.now()): void {
+  const counts = publicHttpFailureCounts();
+  const key = JSON.stringify(counts);
+  if (key === lastReport.counts || now - lastReport.at < FAILURE_REPORT_MS) return;
+  lastReport = { at: now, counts: key };
+  logger.info("Metadata fetch failures since start", { fetchFailures: counts });
 }
 
 function networkError(error: unknown): PublicHttpError {
@@ -211,8 +243,8 @@ function requestVia(
         return;
       }
       // identity was asked for: a server that compresses anyway is refused, never decoded.
-      const encoding = String(res.headers["content-encoding"] ?? "").trim().toLowerCase();
-      if (encoding !== "" && encoding !== "identity") {
+      const codings = String(res.headers["content-encoding"] ?? "").toLowerCase().split(",");
+      if (codings.some((coding) => BYTE_CHANGING_CODINGS.has(coding.trim()))) {
         finish(new PublicHttpError("encoding", "Metadata response is compressed"));
         res.destroy();
         return;
@@ -252,8 +284,9 @@ async function fetchWithinBounds(url: string, options: PublicHttpOptions): Promi
   if (inflight >= MAX_INFLIGHT) throw new PublicHttpError("busy", "Metadata downloader busy");
   inflight += 1;
   let redirects = 0;
+  let target: URL | undefined;
   try {
-    let target = parseUrl(url, undefined, "url");
+    target = parseUrl(url, undefined, "url");
     const deadline = Date.now() + options.timeoutMs;
     for (; ; redirects++) {
       const result = await requestOnce(target, options, deadline);
@@ -263,7 +296,10 @@ async function fetchWithinBounds(url: string, options: PublicHttpOptions): Promi
       target = parseUrl(location, target, "redirect");
     }
   } catch (error) {
-    if (error instanceof PublicHttpError) error.redirects = redirects;
+    if (error instanceof PublicHttpError) {
+      error.redirects = redirects;
+      error.target = target?.href ?? url;
+    }
     throw error;
   } finally {
     inflight -= 1;

@@ -14,7 +14,7 @@ import {
   stripBom,
 } from "./nftImage";
 import type { OpenSeaImageService } from "./OpenSeaImageService";
-import { fetchPublicBytes, publicHttpFailureCounts } from "../utils/publicHttp";
+import { fetchPublicBytes, reportPublicHttpFailures } from "../utils/publicHttp";
 
 const ERC721 = new Interface(["function tokenURI(uint256) view returns (string)"]);
 
@@ -142,15 +142,14 @@ export class NftImageJob implements ILifecycle {
         }
       }
 
-      if (stored > 0) {
-        this.logger.debug("NFT images stored", { stored, fetchFailures: publicHttpFailureCounts() });
-      }
+      if (stored > 0) this.logger.debug("NFT images stored", { stored });
     } catch (err) {
       this.logger.warn("NFT image tick failed; next tick retries", {
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {
       this.running = false;
+      reportPublicHttpFailures(this.logger);
     }
   }
 

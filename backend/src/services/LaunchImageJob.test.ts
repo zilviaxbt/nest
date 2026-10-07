@@ -2,11 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { IChainClient, ILogger, IMetaRepository, IRepositories } from "../interfaces";
 
-const http = vi.hoisted(() => ({ fetchPublicBytes: vi.fn() }));
+const http = vi.hoisted(() => ({ fetchPublicBytes: vi.fn(), reportPublicHttpFailures: vi.fn() }));
 vi.mock("../utils/publicHttp", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/publicHttp")>()),
   fetchPublicBytes: http.fetchPublicBytes,
+  reportPublicHttpFailures: http.reportPublicHttpFailures,
 }));
+vi.mock("../indexer/dexLivePriority", () => ({ waitWhileDexLiveLagHigh: async () => true }));
 
 import { PublicHttpError, type PublicHttpFailure, type PublicHttpOptions } from "../utils/publicHttp";
 import { LaunchImageJob } from "./LaunchImageJob";
@@ -36,11 +38,13 @@ const answer = (status: number, headers: Record<string, string> = {}, body = "")
   headers,
   body: Buffer.from(body, "utf8"),
 });
-const refused = (reason: PublicHttpFailure, redirects = 0) =>
-  Object.assign(new PublicHttpError(reason, `refused: ${reason}`), { redirects });
+/** A fetcher refusal, raised at `target` after `redirects` hops. */
+const refused = (reason: PublicHttpFailure, redirects = 0, target = "https://elsewhere.example/x") =>
+  Object.assign(new PublicHttpError(reason, `refused: ${reason}`), { redirects, target });
 
 beforeEach(() => {
   http.fetchPublicBytes.mockReset();
+  http.reportPublicHttpFailures.mockReset();
 });
 
 describe("LaunchImageJob.resolveOne", () => {
@@ -97,17 +101,55 @@ describe("LaunchImageJob.resolveOne", () => {
   });
 
   it.each([
-    ["redirect", 3],
-    ["redirect", 0],
-    ["destination", 1],
-    ["url", 1],
-    ["port", 2],
+    ["redirect", 3, `https://ipfs.io/ipfs/${CID}?hop=3`],
+    ["redirect", 0, `https://ipfs.io/ipfs/${CID}`],
+    ["destination", 1, "http://10.0.0.1/x"],
+    ["url", 1, "ftp://elsewhere.example/x"],
+    ["port", 2, "https://elsewhere.example:8443/x"],
   ] as const)(
-    "makes a refused redirect chain (%s after %i redirects) definitive, still asking the other gateways",
-    async (reason, redirects) => {
-      http.fetchPublicBytes.mockRejectedValueOnce(refused(reason, redirects)).mockResolvedValue(answer(503));
+    "makes a refused redirect chain (%s after %i redirects, at %s) definitive, still asking the other gateways",
+    async (reason, redirects, target) => {
+      http.fetchPublicBytes.mockRejectedValueOnce(refused(reason, redirects, target)).mockResolvedValue(answer(503));
       expect(await resolveOne(CID)).toEqual({ url: null, definitive: true });
       expect(http.fetchPublicBytes).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it.each([
+    ["destination", `https://${CID}.ipfs.dweb.link/`],
+    ["destination", `https://dweb.link/ipfs/${CID}/`],
+    ["port", `https://${CID}.ipfs.dweb.link:8443/`],
+  ] as const)(
+    "never turns a %s refusal at %s, a hop that stayed on dweb.link, into a verdict",
+    async (reason, target) => {
+      // dweb.link sends path requests on to <cid>.ipfs.dweb.link. Only its
+      // operator answers for those names, so a private answer for one (a
+      // filtering resolver, say) is about this box, never about the CID.
+      http.fetchPublicBytes
+        .mockResolvedValueOnce(answer(429))
+        .mockResolvedValueOnce(answer(503))
+        .mockRejectedValueOnce(refused(reason, 1, target));
+      expect(await resolveOne(CID)).toEqual({ url: null, definitive: false });
+      expect(http.fetchPublicBytes.mock.calls[2][0]).toBe(`https://dweb.link/ipfs/${CID}`);
+    },
+  );
+
+  it("never turns a refusal after a redirect into a verdict when it names no URL", async () => {
+    http.fetchPublicBytes
+      .mockResolvedValueOnce(answer(429))
+      .mockResolvedValueOnce(answer(503))
+      .mockRejectedValueOnce(Object.assign(new PublicHttpError("destination", "refused"), { redirects: 1 }));
+    expect(await resolveOne(CID)).toEqual({ url: null, definitive: false });
+  });
+
+  it.each(["https://x.ipfs.dweb.link.evil.example/", "https://notdweb.link/"])(
+    "still counts a hop from dweb.link onto the lookalike %s as the CID's own redirect",
+    async (target) => {
+      http.fetchPublicBytes
+        .mockResolvedValueOnce(answer(429))
+        .mockResolvedValueOnce(answer(503))
+        .mockRejectedValueOnce(refused("destination", 1, target));
+      expect(await resolveOne(CID)).toEqual({ url: null, definitive: true });
     },
   );
 
@@ -126,5 +168,22 @@ describe("LaunchImageJob.resolveOne", () => {
     http.fetchPublicBytes.mockRejectedValue(refused("destination", 0));
     expect(await resolveOne(CID)).toEqual({ url: null, definitive: false });
     expect(http.fetchPublicBytes).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("LaunchImageJob pass", () => {
+  it("reports fetch failures on a pass that stored and stamped nothing", async () => {
+    const jobLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const launch = { token: "0xAbC0000000000000000000000000000000000001", txHash: "0x01", ts: 0 };
+    const repos = {
+      launches: { listImageScanQueue: async () => [launch], markImageScanned: vi.fn() },
+      tokens: { updateLogo: vi.fn() },
+    } as unknown as IRepositories;
+    // The launch tx is not found yet: transient, nothing stored or stamped.
+    const client = { getTransactionInput: async () => null } as unknown as IChainClient;
+    const job = new LaunchImageJob(repos, client, { child: () => jobLogger } as unknown as ILogger, {} as IMetaRepository);
+    await (job as unknown as { tick(): Promise<void> }).tick();
+    expect(repos.launches.markImageScanned).not.toHaveBeenCalled();
+    expect(http.reportPublicHttpFailures).toHaveBeenCalledWith(jobLogger);
   });
 });
