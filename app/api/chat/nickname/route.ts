@@ -78,15 +78,11 @@ export async function POST(request: NextRequest) {
       return Response.json({ error: nicknameValidationMessage(preview) }, { status: 400 });
     }
 
-    if (
-      !(await rateLimit(`chat-nickname:addr:${parsed.data.address.toLowerCase()}`, 5, 60_000, {
+    const record = await claimNicknameWithSignature(parsed.data, async (address) => {
+      if (!(await rateLimit(`chat-nickname:addr:${address.toLowerCase()}`, 5, 60_000, {
         onRedisFailure: "fail-closed",
-      }))
-    ) {
-      return apiError(new Error("Too many requests"), 429);
-    }
-
-    const record = await claimNicknameWithSignature(parsed.data);
+      }))) throw new Error("Too many requests");
+    });
     return Response.json(
       {
         address: record.address,
@@ -98,7 +94,7 @@ export async function POST(request: NextRequest) {
   } catch (e) {
     console.error("POST /api/chat/nickname", e);
     const msg = e instanceof Error ? e.message : "Failed to set nickname";
-    const status = /banned/i.test(msg)
+    const status = /too many requests/i.test(msg) ? 429 : /banned/i.test(msg)
       ? 403
       : /taken|reserved|invalid|required|must be|only use|nonce|signature/i.test(msg)
         ? 400

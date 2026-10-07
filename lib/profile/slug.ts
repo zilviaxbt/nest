@@ -25,11 +25,12 @@ const FORMAT_CHARS = /\p{Cf}/gu;
  * as non-addressable and skip uniqueness for it.
  */
 export function profileSlug(displayName: string): string {
-  return displayName
-    .replace(FORMAT_CHARS, "")
-    .toLowerCase()
-    .replace(/\s+/g, "-")
-    .replace(/[^a-z0-9-]/g, "")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "");
+  const derive = (name: string) => name.toLowerCase().replace(FORMAT_CHARS, "")
+    .replace(/\s+/g, "-").replace(/[^a-z0-9-]/g, "")
+    .replace(/-+/g, "-").replace(/^-+|-+$/g, "");
+  const legacy = derive(displayName);
+  // Keep every existing nonempty vanity key stable. An all-fullwidth ASCII
+  // name previously had no key; new claims now participate in uniqueness.
+  return legacy || derive(displayName.replace(/[\uff01-\uff5e]/g,
+    (letter) => String.fromCharCode(letter.charCodeAt(0) - 0xfee0)));
 }

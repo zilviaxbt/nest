@@ -45,4 +45,10 @@ describe("profileSlug", () => {
     expect(profileSlug("Moon Walker")).not.toBe(profileSlug("Moon Walker 2"));
     expect(profileSlug("moonwalker")).not.toBe(profileSlug("moon walker"));
   });
+
+  it("gives all-fullwidth ASCII names a key and preserves existing nonempty keys", () => {
+    expect(profileSlug("Ｍｏｏｎ")).toBe("moon");
+    expect(profileSlug("аdmin")).toBe("dmin");
+    expect(profileSlug("Mｏon")).toBe("mon");
+  });
 });

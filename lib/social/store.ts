@@ -30,6 +30,14 @@ const DEFAULT_MESSAGE_PRIVACY: MessagePrivacy = "everyone";
 const REDIS_KEY = "social:store";
 /** How long a synchronous read may serve the snapshot before refreshing it. */
 const CACHE_TTL_MS = 5_000;
+const REQUEST_TTL_SECONDS = 30 * 86_400;
+export const MAX_PENDING_FRIEND_REQUESTS = 100;
+const MAX_GLOBAL_FRIEND_REQUESTS = 10_000;
+
+function pendingRequests(rows: FriendRequest[]): FriendRequest[] {
+  const cutoff = Math.floor(Date.now() / 1000) - REQUEST_TTL_SECONDS;
+  return rows.filter((request) => request.status === "pending" && request.createdAt >= cutoff);
+}
 
 let writeChain: Promise<void> = Promise.resolve();
 let cache: SocialStoreData | null = null;
@@ -52,7 +60,7 @@ function normalizeStore(parsed: SocialStoreData): SocialStoreData {
   return {
     settings: Array.isArray(parsed.settings) ? parsed.settings : [],
     friendships: Array.isArray(parsed.friendships) ? parsed.friendships : [],
-    friendRequests: Array.isArray(parsed.friendRequests) ? parsed.friendRequests : [],
+    friendRequests: pendingRequests(Array.isArray(parsed.friendRequests) ? parsed.friendRequests : []),
   };
 }
 
@@ -156,6 +164,7 @@ function snapshot(): SocialStoreData {
 }
 
 async function commit(data: SocialStoreData): Promise<void> {
+  data.friendRequests = pendingRequests(data.friendRequests);
   if (isRedisConfigured()) {
     const redis = await ensureRedis();
     if (redis) {
@@ -306,6 +315,11 @@ export async function sendFriendRequest(fromAddress: string, toAddress: string):
         r.toAddress.toLowerCase() === to.toLowerCase(),
     );
     if (existing) throw new Error("Friend request already pending");
+    if (data.friendRequests.length >= MAX_GLOBAL_FRIEND_REQUESTS ||
+      data.friendRequests.filter((r) => r.fromAddress.toLowerCase() === from.toLowerCase()).length >= MAX_PENDING_FRIEND_REQUESTS ||
+      data.friendRequests.filter((r) => r.toAddress.toLowerCase() === to.toLowerCase()).length >= MAX_PENDING_FRIEND_REQUESTS) {
+      throw new Error("Too many pending friend requests");
+    }
 
     const request: FriendRequest = {
       id: randomUUID(),

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +28,20 @@ afterAll(() => {
 });
 
 describe("chat nickname claims", () => {
+  it("runs the wallet quota only after a valid signature and one-time nonce", async () => {
+    const account = privateKeyToAccount(generatePrivateKey());
+    const nonce = await issueChatNonce(account.address);
+    const signature = await account.signMessage({ message: buildChatNicknameSignMessage({ address: account.address, nickname: "moonwalker", nonce }) });
+    const quota = vi.fn(async () => undefined);
+    await expect(claimNicknameWithSignature({ address: account.address, nickname: "moonwalker", nonce, signature: "0xinvalid" }, quota)).rejects.toThrow(/signature/i);
+    expect(quota).not.toHaveBeenCalled();
+    await claimNicknameWithSignature({ address: account.address, nickname: "moonwalker", nonce, signature }, quota);
+    expect(quota).toHaveBeenCalledTimes(1);
+    expect(quota).toHaveBeenCalledWith(account.address);
+    await expect(claimNicknameWithSignature({ address: account.address, nickname: "moonwalker", nonce, signature }, quota)).rejects.toThrow(/nonce/i);
+    expect(quota).toHaveBeenCalledTimes(1);
+  });
+
   it("claims a unique nickname with a wallet signature", async () => {
     const account = privateKeyToAccount(generatePrivateKey());
     const nickname = "moonwalker";

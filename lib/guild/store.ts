@@ -32,6 +32,15 @@ import { ensureRedis, isRedisConfigured } from "@/lib/redis";
 const REDIS_KEY = "guild:store";
 /** How long a synchronous read may serve the snapshot before refreshing it. */
 const CACHE_TTL_MS = 5_000;
+const REQUEST_TTL_SECONDS = 30 * 86_400;
+export const MAX_PENDING_GUILD_REQUESTS = 100;
+const MAX_GLOBAL_GUILD_REQUESTS = 10_000;
+const MAX_JOIN_REQUESTS_PER_WALLET = 10;
+
+function pendingRows<T extends { status: string; createdAt: number }>(rows: T[]): T[] {
+  const cutoff = Math.floor(Date.now() / 1000) - REQUEST_TTL_SECONDS;
+  return rows.filter((row) => row.status === "pending" && row.createdAt >= cutoff);
+}
 
 let writeChain: Promise<void> = Promise.resolve();
 let cache: GuildStoreData | null = null;
@@ -53,8 +62,8 @@ function emptyStore(): GuildStoreData {
 function normalizeStore(parsed: GuildStoreData): GuildStoreData {
   return {
     guilds: Array.isArray(parsed.guilds) ? parsed.guilds : [],
-    invites: Array.isArray(parsed.invites) ? parsed.invites : [],
-    joinRequests: Array.isArray(parsed.joinRequests) ? parsed.joinRequests : [],
+    invites: pendingRows(Array.isArray(parsed.invites) ? parsed.invites : []),
+    joinRequests: pendingRows(Array.isArray(parsed.joinRequests) ? parsed.joinRequests : []),
   };
 }
 
@@ -154,6 +163,8 @@ function snapshot(): GuildStoreData {
 }
 
 async function commit(data: GuildStoreData): Promise<void> {
+  data.invites = pendingRows(data.invites);
+  data.joinRequests = pendingRows(data.joinRequests);
   if (isRedisConfigured()) {
     const redis = await ensureRedis();
     if (redis) {
@@ -349,6 +360,11 @@ export async function inviteToGuild(
         i.toAddress.toLowerCase() === to.toLowerCase(),
     );
     if (existing) throw new Error("An invite is already pending for that wallet");
+    if (data.invites.length >= MAX_GLOBAL_GUILD_REQUESTS ||
+      data.invites.filter((i) => i.guildId === guildId).length >= MAX_PENDING_GUILD_REQUESTS ||
+      data.invites.filter((i) => i.toAddress.toLowerCase() === to.toLowerCase()).length >= MAX_PENDING_GUILD_REQUESTS) {
+      throw new Error("Too many pending guild invites");
+    }
 
     const invite: GuildInvite = {
       id: randomUUID(),
@@ -425,6 +441,11 @@ export async function requestJoinGuild(address: string, guildId: string): Promis
         r.fromAddress.toLowerCase() === normalized.toLowerCase(),
     );
     if (existing) throw new Error("Join request already pending");
+    if (data.joinRequests.length >= MAX_GLOBAL_GUILD_REQUESTS ||
+      data.joinRequests.filter((r) => r.guildId === guildId).length >= MAX_PENDING_GUILD_REQUESTS ||
+      data.joinRequests.filter((r) => r.fromAddress.toLowerCase() === normalized.toLowerCase()).length >= MAX_JOIN_REQUESTS_PER_WALLET) {
+      throw new Error("Too many pending guild join requests");
+    }
 
     const request: GuildJoinRequest = {
       id: randomUUID(),

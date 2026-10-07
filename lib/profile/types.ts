@@ -13,7 +13,7 @@ export interface NftAvatar {
   /**
    * When ownership was last re-confirmed against the NFT index (lazy re-check
    * on read; absent on rows saved before the field existed — those fall back
-   * to the profile's updatedAt, which was an ownership check too).
+   * to the profile's updatedAt until the next save preserves that older stamp).
    */
   recheckedAt?: number;
 }

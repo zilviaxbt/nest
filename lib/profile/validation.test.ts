@@ -16,6 +16,14 @@ type NameCase = {
 };
 
 describe("validateProfileDisplayName", () => {
+  it("rejects compatibility and common confusable staff names while allowing international names", () => {
+    for (const name of ["аdmin", "ａｄｍｉｎ", "ádmin", "ѕupport", "οfficial", "𝒂𝒅𝒎𝒊𝒏"]) {
+      expect(validateProfileDisplayName(name), name).toMatchObject({ ok: false, error: "reserved" });
+    }
+    expect(validateProfileDisplayName("日本語の名前").ok).toBe(true);
+    expect(validateProfileDisplayName("🌙🦉").ok).toBe(true);
+  });
+
   const cases: NameCase[] = [
     { label: "simple name", input: "Moon Walker", expected: { ok: true, value: "Moon Walker" } },
     { label: "trims edges", input: "  Zed  ", expected: { ok: true, value: "Zed" } },

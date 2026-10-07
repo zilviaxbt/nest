@@ -100,6 +100,29 @@ describe("avatarNeedsRecheck", () => {
 });
 
 describe("refreshStaleAvatars", () => {
+  it("preserves a concurrent rename and serves the current profile after the probe", async () => {
+    const profile = await seedProfile("Old Name", STALE_AGE);
+    addressNftsMock.mockImplementation(async () => {
+      await saveProfile({ ...profile, displayName: "New Name", bio: "new bio", links: { x: "new_handle" }, updatedAt: NOW });
+      return { items: [], total: 0 };
+    });
+    const [served] = await refreshStaleAvatars([profile], 2, NOW);
+    expect(served).toMatchObject({ displayName: "New Name", bio: "new bio", links: { x: "new_handle" }, avatar: null });
+    expect((await getProfile(profile.address))?.displayName).toBe("New Name");
+  });
+
+  it("refuses an outdated ownership result after the owner selects a different NFT", async () => {
+    const profile = await seedProfile("Changed Avatar", STALE_AGE);
+    const replacement = { ...profile.avatar!, tokenId: "99", imageUrl: "https://x/99.png", recheckedAt: NOW };
+    addressNftsMock.mockImplementation(async () => {
+      await saveProfile({ ...profile, avatar: replacement, updatedAt: NOW });
+      return { items: [], total: 0 };
+    });
+    const [served] = await refreshStaleAvatars([profile], 2, NOW);
+    expect(served.avatar).toEqual(replacement);
+    expect((await getProfile(profile.address))?.avatar).toEqual(replacement);
+  });
+
   it("still owned → stamps recheckedAt and persists it", async () => {
     const profile = await seedProfile("Still Owner", STALE_AGE);
     addressNftsMock.mockResolvedValue({

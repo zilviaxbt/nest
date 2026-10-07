@@ -45,6 +45,7 @@ export async function POST(request: NextRequest) {
 
 function statusForError(e: unknown): number {
   if (!(e instanceof Error)) return 500;
+  if (/too many pending/i.test(e.message)) return 429;
   if (/only the guild|already|leave your|not found|invalid|cannot invite|full/i.test(e.message)) {
     return 400;
   }

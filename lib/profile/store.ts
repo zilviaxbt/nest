@@ -255,7 +255,7 @@ export async function getProfiles(addresses: string[]): Promise<Map<string, Publ
  * claims cannot both win. Names that slug to "" (all-emoji, non-Latin) are
  * valid but non-addressable: they skip uniqueness and get no vanity URL.
  */
-export async function saveProfile(profile: PublicProfile): Promise<void> {
+export async function saveProfile(profile: PublicProfile, proof?: ProfileClaimProof): Promise<void> {
   const addr = normalizeAddress(profile.address);
   const addrLower = addr.toLowerCase();
   const slug = profileSlug(profile.displayName);
@@ -270,7 +270,7 @@ export async function saveProfile(profile: PublicProfile): Promise<void> {
       const oldSlug = existing ? profileSlug(existing.displayName) : "";
 
       let slugNewlyClaimed = false;
-      if (slug && slug !== oldSlug) {
+      if (slug) {
         const owner = await redis.get(slugKey(slug));
         if (owner && owner !== addrLower) throw new ProfileNameTakenError();
         if (!owner) {
@@ -291,7 +291,7 @@ export async function saveProfile(profile: PublicProfile): Promise<void> {
         claimedAt: profile.claimedAt,
         updatedAt: profile.updatedAt,
         ...(profile.links ? { links: profile.links } : {}),
-        ...(existing?.proof ? { proof: existing.proof } : {}),
+        ...(proof ? { proof } : existing?.proof ? { proof: existing.proof } : {}),
       };
       try {
         await redis.set(redisKey(addr), JSON.stringify(row));
@@ -351,7 +351,7 @@ export async function saveProfile(profile: PublicProfile): Promise<void> {
       claimedAt: profile.claimedAt,
       updatedAt: profile.updatedAt,
       ...(profile.links ? { links: profile.links } : {}),
-      ...(existing?.proof ? { proof: existing.proof } : {}),
+      ...(proof ? { proof } : existing?.proof ? { proof: existing.proof } : {}),
     };
     persistFile(data);
   });
@@ -442,41 +442,63 @@ export async function listProfiles(options: {
  * a hygiene write must not re-run name uniqueness nor resurrect name/bio
  * fields read before a concurrent edit. No-op when the profile has vanished.
  */
+const PATCH_AVATAR_LUA = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local row = cjson.decode(raw)
+local expected = cjson.decode(ARGV[1])
+local current = row.avatar
+if type(current) ~= 'table' then return 0 end
+if string.lower(current.contract) ~= string.lower(expected.contract)
+  or tostring(current.tokenId) ~= tostring(expected.tokenId)
+  or current.imageUrl ~= expected.imageUrl
+  or current.recheckedAt ~= expected.recheckedAt then return 0 end
+row.avatar = cjson.decode(ARGV[2])
+redis.call('SET', KEYS[1], cjson.encode(row))
+return 1
+`;
+
+function sameExpectedAvatar(current: NftAvatar | null, expected: NftAvatar): boolean {
+  return current !== null && current.contract.toLowerCase() === expected.contract.toLowerCase() &&
+    current.tokenId === expected.tokenId && current.imageUrl === expected.imageUrl &&
+    current.recheckedAt === expected.recheckedAt;
+}
+
 export async function patchProfileAvatar(
   address: string,
   avatar: NftAvatar | null,
-): Promise<void> {
+  expectedAvatar: NftAvatar,
+): Promise<boolean> {
   const addr = normalizeAddress(address);
   const addrLower = addr.toLowerCase();
 
   if (isRedisConfigured()) {
     const redis = await ensureRedis();
     if (redis) {
-      // Read-modify-write without a transaction: a concurrent profile edit can
-      // race this, worst case the stamp/null is lost and the next stale read
-      // redoes it — self-healing hygiene, not worth WATCH/MULTI.
-      const existing = parseRow(await redis.get(redisKey(addr)));
-      if (!existing) return;
-      const row: StoredProfileRow = { ...existing, avatar };
-      await redis.set(redisKey(addr), JSON.stringify(row));
+      const applied = Number(await redis.eval(PATCH_AVATAR_LUA, 1, redisKey(addr),
+        JSON.stringify(expectedAvatar), JSON.stringify(avatar))) === 1;
+      if (!applied) return false;
       void withWriteLock(() => {
         const data = loadFile();
-        data.byAddress[addrLower] = row;
+        const existing = data.byAddress[addrLower];
+        if (!existing || !sameExpectedAvatar(existing.avatar, expectedAvatar)) return;
+        existing.avatar = avatar;
         persistFile(data);
       }).catch(() => undefined);
-      return;
+      return true;
     }
     if (process.env.NODE_ENV === "production") {
       throw new Error("Profile storage unavailable");
     }
   }
 
-  await withWriteLock(() => {
+  return withWriteLock(() => {
     const data = loadFile();
     const existing = data.byAddress[addrLower];
-    if (!existing) return;
-    data.byAddress[addrLower] = { ...existing, avatar };
+    if (!existing || !sameExpectedAvatar(existing.avatar, expectedAvatar)) return false;
+    existing.avatar = avatar;
     persistFile(data);
+    return true;
   });
 }
 
