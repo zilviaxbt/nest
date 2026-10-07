@@ -902,8 +902,10 @@ export interface IExplorerRetentionRepository {
   /**
    * What a writer skips, read inside the window's transaction in one
    * statement: per table max(retention floor, storage floor) and the cutoff
-   * published with it. Absent or unreadable keys read as 0 (store everything,
-   * today's behaviour). SQLite: always zeros.
+   * published with it, or the storage floors alone while the operator has
+   * paused pruning (`explorer:prune_enabled` off: a paused pruner deletes
+   * nothing, so nothing is skipped either). Absent or unreadable keys read as
+   * 0 (store everything, today's behaviour). SQLite: always zeros.
    */
   readForWrite(): Promise<RetentionWriteView>;
   /** The stored record and storage floors; null when this store keeps no floors (SQLite). */

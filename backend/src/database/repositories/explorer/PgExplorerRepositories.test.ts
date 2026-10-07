@@ -15,6 +15,7 @@ import { LIVE_CHILDREN_SQL } from "../pgCatalog";
 import { BalanceDeltaAccumulator } from "./balanceDeltas";
 import { createPgExplorerRepositories, mergeCreationsByAddress } from "./PgExplorerRepositories";
 import {
+  META_EXPLORER_PRUNE_ENABLED,
   META_EXPLORER_RETENTION_FLOORS,
   META_EXPLORER_STORAGE_FLOORS,
   parseRetentionFloors,
@@ -1519,13 +1520,48 @@ describe("retention floors on the Postgres readers and writers (Plan A PR-2)", (
       cutoffs: { logs: 1_000, token_transfers: 1_000, native_transfers: 1_000, transactions: 500 },
     });
     expect(metaReads).toHaveLength(1);
-    expect(metaReads[0].params).toEqual([[META_EXPLORER_RETENTION_FLOORS, META_EXPLORER_STORAGE_FLOORS]]);
+    expect(metaReads[0].params).toEqual([
+      [META_EXPLORER_RETENTION_FLOORS, META_EXPLORER_STORAGE_FLOORS, META_EXPLORER_PRUNE_ENABLED],
+    ]);
     expect(statements).toHaveLength(0);
     // Absent keys: store everything.
     expect(await fakeRepos().repos.retention.readForWrite()).toEqual({
       floors: ZERO_TABLE_NUMBERS,
       cutoffs: ZERO_TABLE_NUMBERS,
     });
+  });
+
+  it("readForWrite while the operator has paused pruning: the storage floors alone, no cutoff, in the same statement", async () => {
+    // A paused pruner deletes nothing, so a writer skips nothing a leaf can
+    // still hold: a longer window applied before pruning resumes must find
+    // the rows written during the pause (review finding write-2).
+    for (const off of ["0", "off", "false", "no", " OFF "]) {
+      const { repos, metaReads, statements } = fakeRepos({
+        ...FLOORS,
+        [META_EXPLORER_STORAGE_FLOORS]: JSON.stringify({ logs: 150, transactions: 10 }),
+        [META_EXPLORER_PRUNE_ENABLED]: off,
+      });
+      expect(await repos.retention.readForWrite()).toEqual({
+        floors: { logs: 150, token_transfers: 0, native_transfers: 0, transactions: 10 },
+        cutoffs: ZERO_TABLE_NUMBERS,
+      });
+      expect(metaReads).toHaveLength(1);
+      expect(statements).toHaveLength(0);
+    }
+    // Switched back on (or never written): the floors apply again.
+    for (const on of ["1", "on", ""]) {
+      const { repos } = fakeRepos({ ...FLOORS, [META_EXPLORER_PRUNE_ENABLED]: on });
+      expect((await repos.retention.readForWrite()).floors).toEqual({
+        logs: 100,
+        token_transfers: 200,
+        native_transfers: 300,
+        transactions: 50,
+      });
+    }
+    // Readers keep the floors through a pause: nothing below them shows.
+    const paused = fakeRepos({ ...FLOORS, [META_EXPLORER_PRUNE_ENABLED]: "0" });
+    await paused.repos.transactions.latest(5);
+    expect(paused.statements[0].params).toEqual([5, 50]);
   });
 
   it("writeRecord is one upsert of the floors key; readState parses both keys", async () => {

@@ -1611,9 +1611,10 @@ export class Application {
     if (runExplorer) {
       // Retention floors under a longer window than they were computed for
       // are lowered before any writer reads them (Explorer Plan A amendment
-      // A5); this role is their only writer. Non-fatal: until they are,
-      // writers keep the old floors. With retention on, the pruner's next
-      // publish lowers them too; with it off (no pruner), the next boot does.
+      // A5); this role is their only writer. Never held, not even after a
+      // long downtime or during a node stall. Non-fatal: should it fail,
+      // writers keep the old floors until the pruner's next publish lowers
+      // them (retention on), or the next boot does (retention off).
       try {
         await reconcileRetentionFloorsAtBoot(
           this.explorerRepos,

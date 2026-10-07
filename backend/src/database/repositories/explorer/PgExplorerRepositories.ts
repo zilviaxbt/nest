@@ -59,11 +59,12 @@ import {
   parseLegacyLo,
   parseRetentionFloors,
   parseStorageFloors,
+  RETENTION_WRITE_VIEW_KEYS,
   type RetentionFloorsRecord,
   type RetentionWriteView,
   serializeRetentionFloors,
   type TableNumbers,
-  writeViewOf,
+  writeViewFromMeta,
   ZERO_TABLE_NUMBERS,
 } from "./retentionFloors";
 import type { LiveChild } from "../pgCatalog";
@@ -288,8 +289,8 @@ class PgRetentionRepository implements IExplorerRetentionRepository {
   ) {}
 
   public async readForWrite(): Promise<RetentionWriteView> {
-    const state = await this.readState();
-    return writeViewOf(state.record, state.storage);
+    // The floors, the storage floors and the operator's prune switch, in one statement.
+    return writeViewFromMeta(await readMetaKeys(this.exec, RETENTION_WRITE_VIEW_KEYS));
   }
 
   public async readState(): Promise<RetentionState> {

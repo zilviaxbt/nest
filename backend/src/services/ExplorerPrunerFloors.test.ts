@@ -8,11 +8,14 @@ import type {
 } from "../database/repositories/explorer";
 import {
   META_BALANCES_COVERED_FROM,
+  META_EXPLORER_PRUNE_ENABLED,
   META_EXPLORER_RETENTION_FLOORS,
   META_EXPLORER_STORAGE_FLOORS,
   parseRetentionFloors,
   parseStorageFloors,
+  RETENTION_WRITE_VIEW_KEYS,
   serializeRetentionFloors,
+  writeViewFromMeta,
   writeViewOf,
 } from "../database/repositories/explorer";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
@@ -25,9 +28,9 @@ import { ExplorerPruner, reconcileRetentionFloorsAtBoot, RETENTION_CHAIN_TIME_SL
 /**
  * Retention floors (Explorer Plan A PR-2, design §3.6, amendment A5): the
  * pruner publishes a table's floor only after that table's own drain to its
- * cutoff completed, only while the wall clock is within an hour of chain
- * time, and under one policy only ever raises it; a longer window lowers it at
- * boot, never below the storage floor.
+ * cutoff completed, raises it only while the wall clock is within an hour of
+ * chain time, and under one policy only ever raises it; a longer window lowers
+ * it at boot, never below the storage floor and never held.
  */
 
 const DAY = 86_400;
@@ -246,7 +249,7 @@ describe("ExplorerPruner publishes retention floors", () => {
     await at(NOW + 60, () => seam.prune());
     const holds = lines.filter((l) => /Retention floors (held|moving again)/.test(l));
     expect(holds).toEqual([
-      "error Retention floors held: no floor moves until chain time catches up",
+      "error Retention floors held: no floor rises until chain time catches up",
       "info Retention floors moving again: chain time is within bounds",
     ]);
     expect(f.record()).toBeDefined();
@@ -290,7 +293,7 @@ describe("ExplorerPruner publishes retention floors", () => {
     expect(f.record()?.floors).toEqual(nums(baseFloorAt(NOW, 3), baseFloorAt(NOW, 3), baseFloorAt(NOW, 3), baseFloorAt(NOW, 6)));
   });
 
-  it("a publish under a longer window than the record's lowers first when the boot pass was held", async () => {
+  it("a publish under a longer window than the record's lowers first when the boot pass did not land", async () => {
     const f = fakeExplorer();
     f.meta.set(META_EXPLORER_LAST_BLOCK, String(HEAD));
     await at(NOW, () => pruner(f.repos, 7).prune());
@@ -299,6 +302,29 @@ describe("ExplorerPruner publishes retention floors", () => {
     expect(f.record()?.floors).toEqual(
       nums(baseFloorAt(NOW + 60, 14), baseFloorAt(NOW + 60, 14), baseFloorAt(NOW + 60, 14), baseFloorAt(NOW + 60, 28)),
     );
+  });
+
+  it("that lowering is not held by the chain-time check, which holds the raise alone (finding ops-1)", async () => {
+    const f = fakeExplorer();
+    f.meta.set(META_EXPLORER_LAST_BLOCK, String(HEAD)); // ts(HEAD) = NOW
+    await at(NOW, () => pruner(f.repos, 7).prune());
+    const before = f.record()!;
+    // The boot pass did not land, and the node has stalled for two hours.
+    const wall = NOW + 7_200;
+    await at(wall, () => pruner(f.repos, 14, 2, headClient(HEAD + 2).client).prune());
+    // Lowered at no more than the slack past chain time: further back than the wall clock's line.
+    const lowerAt = NOW + RETENTION_CHAIN_TIME_SLACK_SEC;
+    expect(f.record()).toEqual({
+      policy: { days: 14, txMult: 2 },
+      cutoffs: nums(lowerAt - 14 * DAY, lowerAt - 14 * DAY, lowerAt - 14 * DAY, lowerAt - 28 * DAY),
+      floors: nums(baseFloorAt(lowerAt, 14), baseFloorAt(lowerAt, 14), baseFloorAt(lowerAt, 14), baseFloorAt(lowerAt, 28)),
+      at: before.at,
+    } satisfies RetentionFloorsRecord);
+    // Chain time caught up: the next pass raises the floors to the wall clock's 14-day line.
+    f.meta.set(META_EXPLORER_LAST_BLOCK, String(blockAt(wall)));
+    await at(wall, () => pruner(f.repos, 14, 2, headClient(blockAt(wall) + 5).client).prune());
+    expect(f.record()?.floors.logs).toBe(baseFloorAt(wall, 14));
+    expect(f.record()?.at).toBe(wall);
   });
 });
 
@@ -329,17 +355,29 @@ describe("reconcileRetentionFloorsAtBoot (amendment A5)", () => {
     });
   });
 
-  it("is held, loudly, while the wall clock is over an hour ahead of chain time", async () => {
+  it("is never held: after a node stall or a long downtime it lowers, at most an hour past chain time (finding vis-2)", async () => {
+    // The explorer's newest committed block (ts NOW) is two hours old at the
+    // restart. Lowering only ever lowers, so it is not held; bounded by chain
+    // time, it reaches further back than the wall clock's 14-day line.
     const f = await published();
-    const stored = f.meta.get(META_EXPLORER_RETENTION_FLOORS);
-    const errors: string[] = [];
-    const logger = Object.assign(new NoopLogger(), { error: (m: string) => void errors.push(m) });
-    const outcome = await at(NOW + RETENTION_CHAIN_TIME_SLACK_SEC + 1, () =>
-      reconcileRetentionFloorsAtBoot(f.repos, { days: 14, txMult: 2 }, logger),
-    );
-    expect(outcome).toBe("held");
-    expect(f.meta.get(META_EXPLORER_RETENTION_FLOORS)).toBe(stored);
-    expect(errors.join()).toMatch(/NOT lowered/);
+    const stored = f.record()!;
+    const outcome = await at(NOW + 7_200, () => reconcileRetentionFloorsAtBoot(f.repos, { days: 14, txMult: 2 }, new NoopLogger()));
+    expect(outcome).toBe("lowered");
+    const lowerAt = NOW + RETENTION_CHAIN_TIME_SLACK_SEC;
+    expect(f.record()).toEqual({
+      policy: { days: 14, txMult: 2 },
+      cutoffs: nums(lowerAt - 14 * DAY, lowerAt - 14 * DAY, lowerAt - 14 * DAY, lowerAt - 28 * DAY),
+      floors: nums(baseFloorAt(lowerAt, 14), baseFloorAt(lowerAt, 14), baseFloorAt(lowerAt, 14), baseFloorAt(lowerAt, 28)),
+      at: stored.at,
+    } satisfies RetentionFloorsRecord);
+  });
+
+  it("retention off is never held either: every floor falls to its storage floor (finding write-1)", async () => {
+    const f = await published();
+    f.meta.set(META_EXPLORER_STORAGE_FLOORS, JSON.stringify({ logs: 9 }));
+    expect(await at(NOW + 7_200, () => reconcileRetentionFloorsAtBoot(f.repos, { days: 0, txMult: 2 }, new NoopLogger()))).toBe("lowered");
+    expect(f.record()!.floors).toEqual(nums(9, 0, 0, 0));
+    expect(f.record()!.cutoffs).toEqual(nums(0, 0, 0, 0));
   });
 
   it("txMult 2 -> 3 lowers only the transactions floor", async () => {
@@ -367,14 +405,27 @@ describe("reconcileRetentionFloorsAtBoot (amendment A5)", () => {
   });
 });
 
-describe("end to end: a heal inside an extended window is stored once the window is raised", () => {
-  it("7 days: an 8-day-old heal stores nothing; after a raise to 14 days a 9-day-old one is stored", async () => {
-    // SQLite store with a Postgres-like floors store over its meta table.
+describe("end to end: heals inside an extended window are stored", () => {
+  /**
+   * The real CoreIndexer and pruner on SQLite, with a Postgres-like floors
+   * store over its meta table whose writer view is the Postgres rule itself
+   * (writeViewFromMeta over the same keys). `start()` indexes a 10-day-old
+   * block and the tail (ts NOW - 1, the explorer's newest committed block),
+   * then runs a 7-day pass at NOW: it deletes the old block's rows and
+   * publishes the floors.
+   */
+  function e2e() {
     const env = makeEnv();
     const meta = env.explorer.meta;
     const retention: IExplorerRetentionRepository = {
-      readForWrite: async () =>
-        writeViewOf(parseRetentionFloors(await meta.get(META_EXPLORER_RETENTION_FLOORS)), parseStorageFloors(undefined)),
+      readForWrite: async () => {
+        const values = new Map<string, string>();
+        for (const key of RETENTION_WRITE_VIEW_KEYS) {
+          const value = await meta.get(key);
+          if (value !== undefined) values.set(key, value);
+        }
+        return writeViewFromMeta(values);
+      },
       readState: async () => ({
         record: parseRetentionFloors(await meta.get(META_EXPLORER_RETENTION_FLOORS)),
         storage: parseStorageFloors(undefined),
@@ -393,12 +444,14 @@ describe("end to end: a heal inside an extended window is stored once the window
       });
     const explorer = wrap(env.explorer);
     const blocks: Record<number, RpcBlock> = {};
-    const put = (n: number) => {
+    /** Block n on the fake chain: one native transfer. */
+    const put = (n: number): number => {
       blocks[n] = {
         number: n, hash: `0xb${n.toString(16)}`, parentHash: null, timestamp: tsOf(n), miner: null,
         gasUsed: 0n, gasLimit: 0n, baseFeePerGas: null,
         transactions: [{ hash: `0x${n.toString(16)}`, from: "0x1111111111111111111111111111111111111111", to: "0x2222222222222222222222222222222222222222", value: 1n, nonce: 0, gasLimit: 21_000n, gasPrice: 1n, maxFeePerGas: null, maxPriorityFeePerGas: null, type: 0, data: "0x", index: 0 }],
       };
+      return n;
     };
     const client = fakeClient({ head: HEAD, blocks });
     const indexer = new CoreIndexer(client, explorer, env.repos.tokens, {
@@ -406,27 +459,100 @@ describe("end to end: a heal inside an extended window is stored once the window
       historyBackfillBlocks: 0, receiptConcurrency: 2, blockConcurrency: 2, maxLagBlocks: 0, resolveBytecode: false,
     }, new NoopLogger());
     (indexer as unknown as { running: boolean }).running = true;
+    const tail = put(blockAt(NOW) - 10);
+    /** A never-ingested block `days` old by chain time (ts(tail) = NOW - 1). */
+    const old = (days: number) => put(blockAt(NOW - days * DAY));
     const nativeRows = (n: number) =>
       (env.db.db.prepare(`SELECT COUNT(*) AS c FROM native_transfers WHERE block_number = ?`).get(n) as { c: number }).c;
+    /** A pruner pass; the node's head sits 2 blocks past the tail (lag 2). */
+    const pass = (days: number, nowSec: number) =>
+      at(nowSec, () => pruner(explorer, days, 2, fakeClient({ head: tail + 2 }) as never).prune());
+    const start = async () => {
+      const old10 = old(10);
+      await indexer.healRange(old10, old10);
+      await indexer.healRange(tail, tail);
+      await meta.setNumber(META_EXPLORER_LAST_BLOCK, tail);
+      await pass(7, NOW);
+      expect(nativeRows(old10)).toBe(0); // today's deletes
+    };
+    return {
+      meta,
+      old,
+      nativeRows,
+      pass,
+      start,
+      heal: (n: number, nowSec: number) => at(nowSec, () => indexer.healRange(n, n)),
+      /** An explorer restart under a new window: the boot reconciliation. */
+      boot: (days: number, nowSec: number) =>
+        at(nowSec, () => reconcileRetentionFloorsAtBoot(explorer, { days, txMult: 2 }, new NoopLogger())),
+    };
+  }
+  async function started() {
+    const e = e2e();
+    await e.start();
+    return e;
+  }
 
-    const tail = blockAt(NOW) - 10;
-    const old10 = blockAt(NOW - 10 * DAY);
-    const old8 = blockAt(NOW - 8 * DAY);
-    const old9 = blockAt(NOW - 9 * DAY);
-    for (const n of [old10, tail]) put(n);
-    put(old8);
-    put(old9);
-    await indexer.healRange(old10, old10);
-    await indexer.healRange(tail, tail);
-    await meta.setNumber(META_EXPLORER_LAST_BLOCK, tail);
+  it("7 days: an 8-day-old heal stores nothing; after a raise to 14 days a 9-day-old one is stored", async () => {
+    const e = await started();
+    const old8 = e.old(8);
+    await e.heal(old8, NOW);
+    expect(e.nativeRows(old8)).toBe(0); // A9: older than the published cutoff, not written
+    expect(await e.boot(14, NOW + 5)).toBe("lowered");
+    const old9 = e.old(9);
+    await e.heal(old9, NOW + 5);
+    expect(e.nativeRows(old9)).toBe(1); // inside the 14-day window: stored again
+  });
 
-    await at(NOW, () => pruner(explorer, 7, 2, fakeClient({ head: tail + 2 }) as never).prune());
-    expect(nativeRows(old10)).toBe(0); // today's deletes
-    await at(NOW, () => indexer.healRange(old8, old8));
-    expect(nativeRows(old8)).toBe(0); // A9: older than the published cutoff, not written
+  it("a restart during a node stall: the raise to 14 days is not held, so a heal inside it is stored and kept (finding vis-2)", async () => {
+    const e = await started();
+    // The node stops producing blocks; two hours on, the explorer restarts with 14 days.
+    const wall = NOW + 7_200;
+    expect(await e.boot(14, wall)).toBe("lowered");
+    // The healer (lag 2, its gate open) heals a 9-day-old owed block during the stall.
+    const old9 = e.old(9);
+    await e.heal(old9, wall);
+    expect(e.nativeRows(old9)).toBe(1);
+    // The pruner's passes during the stall delete by the wall clock, as today, and raise nothing.
+    await e.pass(14, wall);
+    expect(e.nativeRows(old9)).toBe(1);
+  });
 
-    expect(await at(NOW + 5, () => reconcileRetentionFloorsAtBoot(explorer, { days: 14, txMult: 2 }, new NoopLogger()))).toBe("lowered");
-    await at(NOW + 5, () => indexer.healRange(old9, old9));
-    expect(nativeRows(old9)).toBe(1); // inside the 14-day window: stored again
+  it("a restart after a two-hour downtime with retention off: a 30-day-old heal is stored (finding write-1)", async () => {
+    const e = await started();
+    // The explorer was down two hours (its newest block is that old) and comes back keeping everything.
+    expect(await e.boot(0, NOW + 7_200)).toBe("lowered");
+    const old30 = e.old(30);
+    await e.heal(old30, NOW + 7_200);
+    expect(e.nativeRows(old30)).toBe(1);
+  });
+
+  it("pruning paused: an 8-day-old heal is stored, so a raise to 14 days applied before pruning resumes keeps it (finding write-2)", async () => {
+    const e = await started();
+    await e.meta.set(META_EXPLORER_PRUNE_ENABLED, "0"); // the operator pauses pruning
+    await e.pass(7, NOW + 60); // a paused pass deletes and publishes nothing
+    const old8 = e.old(8);
+    await e.heal(old8, NOW + 60);
+    expect(e.nativeRows(old8)).toBe(1); // as today's paused pruner keeps it
+    // Retention is settled at 14 days and the explorer restarted, still paused; then pruning resumes.
+    expect(await e.boot(14, NOW + 120)).toBe("lowered");
+    await e.meta.set(META_EXPLORER_PRUNE_ENABLED, "1");
+    await e.pass(14, NOW + 180);
+    expect(e.nativeRows(old8)).toBe(1); // inside the 14-day window: kept
+  });
+
+  it("pruning paused under an unchanged window: what the pause stored goes at the first pass after it, as today", async () => {
+    const e = await started();
+    await e.meta.set(META_EXPLORER_PRUNE_ENABLED, "off");
+    const old8 = e.old(8);
+    await e.heal(old8, NOW + 60);
+    expect(e.nativeRows(old8)).toBe(1);
+    await e.meta.set(META_EXPLORER_PRUNE_ENABLED, "on");
+    await e.pass(7, NOW + 90);
+    expect(e.nativeRows(old8)).toBe(0);
+    // Pruning runs again, so the floors apply to writers again.
+    const older = e.old(8.5);
+    await e.heal(older, NOW + 90);
+    expect(e.nativeRows(older)).toBe(0);
   });
 });

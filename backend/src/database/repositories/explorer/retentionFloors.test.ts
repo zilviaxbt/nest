@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   type RetentionFloorsRecord,
   type TableNumbers,
+  META_EXPLORER_PRUNE_ENABLED,
+  META_EXPLORER_RETENTION_FLOORS,
+  META_EXPLORER_STORAGE_FLOORS,
   ZERO_TABLE_NUMBERS,
+  isExplorerPruneEnabled,
   lengthenedTables,
   lowerForPolicy,
   mergePublish,
@@ -14,6 +18,7 @@ import {
   retentionWindowSeconds,
   sameRecord,
   serializeRetentionFloors,
+  writeViewFromMeta,
   writeViewOf,
 } from "./retentionFloors";
 
@@ -97,6 +102,29 @@ describe("writeViewOf: what a writer skips", () => {
 
   it("is the storage floors alone, with no cutoff, before the first publish", () => {
     expect(writeViewOf(undefined, nums(0, 7, 0, 0))).toEqual({ floors: nums(0, 7, 0, 0), cutoffs: ZERO_TABLE_NUMBERS });
+  });
+});
+
+describe("writeViewFromMeta: the operator's prune switch", () => {
+  const values = (prune?: string) =>
+    new Map<string, string>([
+      [META_EXPLORER_RETENTION_FLOORS, serializeRetentionFloors(record())],
+      [META_EXPLORER_STORAGE_FLOORS, JSON.stringify({ logs: 81_000_000 })],
+      ...(prune === undefined ? [] : ([[META_EXPLORER_PRUNE_ENABLED, prune]] as Array<[string, string]>)),
+    ]);
+
+  it("applies the floors and cutoffs while pruning runs (switch absent or on)", () => {
+    for (const prune of [undefined, "1", "on", "true", ""]) {
+      expect(writeViewFromMeta(values(prune))).toEqual(writeViewOf(record(), nums(81_000_000, 0, 0, 0)));
+    }
+  });
+
+  it("is the storage floors alone, with no cutoff, while the operator has paused pruning", () => {
+    // Nothing is deleted while paused, so nothing is skipped either (finding write-2).
+    for (const prune of ["0", "off", "false", "no", " Off "]) {
+      expect(isExplorerPruneEnabled(prune)).toBe(false);
+      expect(writeViewFromMeta(values(prune))).toEqual({ floors: nums(81_000_000, 0, 0, 0), cutoffs: ZERO_TABLE_NUMBERS });
+    }
   });
 });
 

@@ -39,10 +39,13 @@ export type { BalanceDelta, TransferAmount } from "./balanceDeltas";
 export {
   EXPLORER_HISTORY_TABLES,
   META_EXPLORER_LEGACY_PREFIX,
+  META_EXPLORER_PRUNE_ENABLED,
   META_EXPLORER_RETENTION_FLOORS,
   META_EXPLORER_STORAGE_FLOORS,
   OPEN_WRITE_VIEW,
+  RETENTION_WRITE_VIEW_KEYS,
   ZERO_TABLE_NUMBERS,
+  isExplorerPruneEnabled,
   lengthenedTables,
   lowerForPolicy,
   mergePublish,
@@ -54,6 +57,7 @@ export {
   sameRecord,
   samePolicy,
   serializeRetentionFloors,
+  writeViewFromMeta,
   writeViewOf,
 } from "./retentionFloors";
 export type {

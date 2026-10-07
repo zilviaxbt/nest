@@ -26,9 +26,13 @@
  * - When a table's window gets LONGER (more days, or a larger transactions
  *   multiplier), its floor is lowered to max(storage floor, min(stored floor,
  *   the floor of the new cutoff)) and its cutoff to the min of the two, at
- *   explorer boot (or at the next publish, should the boot pass have been
- *   held). Lowering never deletes or hides a row, so it is not gated on the
- *   pruner's switch or lag gate; it is held only by the chain-time check.
+ *   explorer boot (or at the next publish, should the boot pass have failed).
+ *   Lowering never deletes or hides a row, so nothing gates or holds it: not
+ *   the pruner's switch or lag gate, and not the chain-time check, which
+ *   guards raises only. The min can only lower, so a clock that runs ahead
+ *   could only make it lower less; the pruner computes the new cutoff at no
+ *   more than its chain-time slack past the newest committed block, so with
+ *   a stalled node or after a long downtime it lowers further instead.
  *   A lowering keeps `at`, so the partition manager's grace (design §5.4,
  *   amended) counts from the last publish that did not lower a floor.
  * - A shorter window changes nothing until the next complete drain under it.
@@ -45,6 +49,16 @@
  * stops at the healer's frontier there, and without the clause each next
  * healed chunk would be stored only to be deleted or hidden at the next pass.
  * Readers keep the block floor alone.
+ *
+ * While the operator has paused pruning (`explorer:prune_enabled` off),
+ * writers skip nothing above the storage floors (writeViewFromMeta). A paused
+ * pruner deletes nothing, so today every row written during the pause stays
+ * until pruning resumes; skipping below floors the pause froze would lose for
+ * good the rows a longer window, applied before pruning resumes, keeps. The
+ * lag gate's pause is not treated so: the gap healer shares that gate, and
+ * the rows written meanwhile (AddressBackfiller ingests during a catch-up)
+ * are skipped as at any other time, so a longer window applied in the middle
+ * of a catch-up does not bring those back.
  *
  * Pure: no I/O, no dialect. Anything unreadable in either record is treated
  * as absent, which fails open to today's behaviour (store and show
@@ -83,6 +97,23 @@ export const META_EXPLORER_STORAGE_FLOORS = "explorer:storage_floors";
  * starts at MINVALUE.
  */
 export const META_EXPLORER_LEGACY_PREFIX = "explorer:partitioning:legacy:";
+
+/**
+ * Explorer-meta key holding the runtime on/off switch for the pruner, so an
+ * operator (monitor process) can pause/resume pruning (explorer process)
+ * without an env edit + restart — the ReceiptEnricher kill-switch pattern.
+ * Absent = on: retention stays governed by EXPLORER_RETENTION_DAYS alone until
+ * the flag is first written. The value persists across restarts, so an
+ * operator-off stays off until toggled back on. Writers read it too: while it
+ * is off they store every row above the storage floors (writeViewFromMeta).
+ */
+export const META_EXPLORER_PRUNE_ENABLED = "explorer:prune_enabled";
+
+/** Interpret the runtime flag value; unset/blank means enabled (default on). */
+export function isExplorerPruneEnabled(raw: string | undefined): boolean {
+  if (raw == null || raw.trim() === "") return true;
+  return !["0", "false", "off", "no"].includes(raw.trim().toLowerCase());
+}
 
 /** The retention policy a record was computed under (EXPLORER_RETENTION_DAYS, EXPLORER_TX_RETENTION_MULTIPLIER). */
 export interface RetentionPolicy {
@@ -193,6 +224,27 @@ export function writeViewOf(record: RetentionFloorsRecord | undefined, storage: 
     cutoffs[t] = record?.cutoffs[t] ?? 0;
   }
   return { floors: floors as TableNumbers, cutoffs: cutoffs as TableNumbers };
+}
+
+/** The meta keys a writer's view comes from, all read in one statement. */
+export const RETENTION_WRITE_VIEW_KEYS: readonly string[] = [
+  META_EXPLORER_RETENTION_FLOORS,
+  META_EXPLORER_STORAGE_FLOORS,
+  META_EXPLORER_PRUNE_ENABLED,
+];
+
+/**
+ * The writer view from the values of RETENTION_WRITE_VIEW_KEYS: writeViewOf
+ * the floors record and the storage floors, or, while the operator has paused
+ * pruning, the storage floors alone with no cutoff (see the module comment).
+ * Readers keep the floors through a pause, so a row stored below them shows
+ * only once a longer window lowers them, and on a plain table the first pass
+ * after the pause deletes it, as today's does.
+ */
+export function writeViewFromMeta(values: ReadonlyMap<string, string>): RetentionWriteView {
+  const storage = parseStorageFloors(values.get(META_EXPLORER_STORAGE_FLOORS));
+  if (!isExplorerPruneEnabled(values.get(META_EXPLORER_PRUNE_ENABLED))) return writeViewOf(undefined, storage);
+  return writeViewOf(parseRetentionFloors(values.get(META_EXPLORER_RETENTION_FLOORS)), storage);
 }
 
 /**
