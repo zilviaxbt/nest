@@ -164,7 +164,12 @@ Note that `lib/liquidity/actions.ts` is a **second** transaction-building path
 Swap it builds and sends transactions entirely client-side, with no server route,
 no server-side validation and no ops reporting, against the router and
 position-manager addresses hardcoded in `lib/liquidity/constants.ts`. It has not
-had the review that `swap/` has.
+had the review that `swap/` has. HostDudes' review in #89 (ported with
+adaptations) covered one slice of it: keeping a broadcast's hash and refusing a
+second send until it ends (`lib/liquidity/pending.ts`), binding a v3 removal to
+the selected pool, and amount precision (a deposit is never rounded up, a
+minimum always is). Approvals, the router calldata, the disclosure and the rest
+of the path have not been reviewed.
 
 ## Backend
 

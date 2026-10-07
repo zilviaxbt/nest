@@ -27,6 +27,7 @@ import { useEffectiveTableDensity } from "@/lib/hooks/useDensity";
 import type { DefiPoolDto } from "@/blockchain/interfaces/indexer-port";
 import { formatFeePercent, WETH_ADDRESS } from "@/lib/liquidity/constants";
 import { LiquidityModal } from "@/components/defi/LiquidityModal";
+import { poolForPosition } from "@/components/defi/lp-shared";
 import { NewPositionFlow } from "@/components/defi/NewPositionFlow";
 import { NestExploreStats } from "@/components/defi/NestExploreStats";
 import { Sparkline } from "@/components/defi/Sparkline";
@@ -246,6 +247,8 @@ export function DefiClient() {
   const [active, setActive] = useState<DefiPoolDto | null | undefined>(
     undefined
   );
+  /** The NFT a "Manage" click opened the modal for, so its Remove tab selects it. */
+  const [activePosition, setActivePosition] = useState<bigint | null>(null);
   const [positions, setPositions] = useState<V3Position[]>([]);
   const [walletOpen, setWalletOpen] = useState(false);
   const [tab, setTab] = useState<MainTab>("positions");
@@ -259,8 +262,14 @@ export function DefiClient() {
   const density = useEffectiveTableDensity();
 
   const openNewPosition = () => setActive(null);
-  const openPool = (pool: DefiPoolDto) => setActive(pool);
-  const closeModal = () => setActive(undefined);
+  const openPool = (pool: DefiPoolDto, tokenId: bigint | null = null) => {
+    setActivePosition(tokenId);
+    setActive(pool);
+  };
+  const closeModal = () => {
+    setActive(undefined);
+    setActivePosition(null);
+  };
 
   useEffect(() => {
     (async () => {
@@ -476,16 +485,6 @@ export function DefiClient() {
     [pools]
   );
 
-  const poolForPosition = (pos: V3Position): DefiPoolDto | undefined => {
-    const a = pos.token0.toLowerCase();
-    const b = pos.token1.toLowerCase();
-    return pools.find((p) => {
-      const t0 = p.token0Address.toLowerCase();
-      const t1 = p.token1Address.toLowerCase();
-      return (t0 === a && t1 === b) || (t0 === b && t1 === a);
-    });
-  };
-
   const changeForPool = (pool: DefiPoolDto): number | null => {
     const weth = WETH_ADDRESS.toLowerCase();
     const a = pool.token0Address.toLowerCase();
@@ -682,12 +681,12 @@ export function DefiClient() {
           ) : (
             <div className="space-y-2">
               {openPositions.map((pos) => {
-                const pool = poolForPosition(pos);
+                const pool = poolForPosition(pools, pos);
                 return (
                   <button
                     key={String(pos.tokenId)}
                     type="button"
-                    onClick={() => pool && openPool(pool)}
+                    onClick={() => pool && openPool(pool, pos.tokenId)}
                     className="flex w-full items-center gap-3 rounded border border-border bg-card px-4 py-3 text-left transition-colors duration-150 hover:border-foreground/25 hover:bg-primary/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   >
                     {pool ? (
@@ -1040,6 +1039,7 @@ export function DefiClient() {
         <LiquidityModal
           pool={active}
           pools={pools}
+          position={activePosition}
           holdings={holdings}
           holdingsLoading={holdingsLoading}
           onClose={closeModal}
