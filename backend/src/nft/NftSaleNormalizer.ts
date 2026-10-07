@@ -36,6 +36,44 @@ export interface NftSaleNormalizerConfig {
   readonly wrappedNative: string;
 }
 
+/** Optional collaborators, injectable for tests. */
+export interface NftSaleNormalizerOptions {
+  /** Wall clock (ms) for the rate-limited provenance line. */
+  readonly clock?: () => number;
+}
+
+/**
+ * Venue-pass provenance rejections. Counted in memory only: they surface on
+ * the chunk debug line and a rate-limited info line, never as rows.
+ */
+export interface NftProvenanceCounts {
+  /** Logs carrying a registered fill topic from an emitter the venue does not list. */
+  foreignEmitterLogs: number;
+  /** Decoded legs without same-tx NFT movement evidence: dropped, never relabeled. */
+  rejectedLegs: number;
+  /**
+   * Of rejectedLegs: legs whose event names one address as buyer AND seller.
+   * That is the seller's mirror order when a bid is accepted through Seaport's
+   * matchAdvancedOrders (the match recipient is the seller, so the mirror
+   * listing decodes seller -> seller); the bidder's own order carries the sale.
+   * Expected traffic: 984 of 23,455 Seaport legs in the day to 2026-10-07 17:17Z.
+   */
+  selfTradeLegs: number;
+  /** Latest tx with a foreign-emitter fill log. */
+  sampleForeignEmitterTx: string | null;
+  /** Latest tx with a rejected leg that is not a self-trade. */
+  sampleRejectedLegTx: string | null;
+}
+
+/** One chunk's outcome: processChunk's result and the chunk debug line's fields. */
+export interface NftSaleChunkResult extends NftProvenanceCounts {
+  /** nft_sales rows inserted (a replay inserts none). */
+  inserted: number;
+}
+
+/** At most one provenance info line per this window; the process totals ride it. */
+export const PROVENANCE_LOG_EVERY_MS = 10 * 60_000;
+
 /** Unified per-transfer leg shape the fallback matcher works over. */
 interface TransferLeg {
   txHash: string;
@@ -61,11 +99,22 @@ const BURN = new Set([ZERO_ADDRESS, DEAD_ADDRESS]);
  * cancellable sleeps, tests drive runOnce()/processChunk directly.
  *
  * Per chunk [from, to] (own watermark, clamped behind the explorer's):
- *  1. VENUE PASS — pull stored logs by the registry's fillTopics, decode each
- *     through its venue's decoder, join nft_transfers on tx_hash for item legs
- *     the event lacks (and to patch zero-address parties), value the payment
- *     (native/WETH 1:1, other ERC-20s via the pricer, else NULL and kept), and
- *     insert one nft_sales row per NFT leg.
+ *  1. VENUE PASS — pull stored logs by the registry's fillTopics and keep only
+ *     those EMITTED BY the venue's registered settlementContracts: anyone can
+ *     emit a look-alike fill event from their own contract, only the venue's
+ *     code emits from its address. Decode each through its venue's decoder.
+ *     Every decoded leg must be backed by NFT movement in the SAME tx: a stored
+ *     nft_transfers / nft_1155_transfers row of the same token and standard,
+ *     carrying at least the leg's quantity, that leaves the event's seller and
+ *     reaches its buyer (one transfer, or two hops through a router).
+ *     Zero-address parties are patched from that evidence (provenLeg). A leg
+ *     without it is DROPPED, not relabeled: a tx none of whose legs is proven
+ *     stays unclaimed, and the fallback never turns a tx sent to a settlement
+ *     contract into a sale. Events that carry no items join the tx's transfers
+ *     that agree with their known parties. Rejections are counted in memory
+ *     (chunk debug line plus a rate-limited info line), never written. Value
+ *     the payment (native/WETH 1:1, other ERC-20s via the pricer, else NULL
+ *     and kept), and insert one nft_sales row per NFT leg.
  *  2. FALLBACK MATCHER — over the same chunk's nft transfers not claimed by a
  *     venue: mints (from = 0x0) become kind='mint' with the tx value as price;
  *     transfers between distinct EOAs mediated by an unknown contract, whose
@@ -79,6 +128,12 @@ export class NftSaleNormalizer implements ILifecycle {
   private running = true;
   private scheduled?: ReturnType<typeof setTimeout>;
   private sleeper?: ReturnType<typeof setTimeout>;
+  private readonly clock: () => number;
+  /** Process-lifetime provenance totals (in memory, never persisted). */
+  private readonly provenance: NftProvenanceCounts = emptyProvenance();
+  /** Rejection total as of the last provenance info line, and when it went out. */
+  private provenanceReported = 0;
+  private provenanceReportedAt = Number.NEGATIVE_INFINITY;
 
   constructor(
     private readonly repos: IExplorerRepositories,
@@ -86,8 +141,10 @@ export class NftSaleNormalizer implements ILifecycle {
     private readonly tokens: ITokenRepository,
     private readonly config: NftSaleNormalizerConfig,
     logger: ILogger,
+    options: NftSaleNormalizerOptions = {},
   ) {
     this.logger = logger.child("nft-sales");
+    this.clock = options.clock ?? Date.now;
   }
 
   public async start(): Promise<void> {
@@ -148,17 +205,44 @@ export class NftSaleNormalizer implements ILifecycle {
 
     const from = wm + 1;
     const to = Math.min(last, wm + Math.max(1, this.config.chunkBlocks));
-    const inserted = await this.processChunk(from, to);
+    const chunk = await this.processChunk(from, to);
     // SUCCESS-ONLY watermark: reached only when every read/insert above landed.
     await this.repos.meta.setNumber(META_NFT_SALES_BLOCK, to);
-    if (inserted > 0) {
-      this.logger.debug("NFT sales chunk normalized", { from, to, inserted });
+    // Totals grow only past the watermark, so a failed chunk's replay never
+    // counts its rejections twice.
+    addProvenance(this.provenance, chunk);
+    if (chunk.inserted > 0 || chunk.foreignEmitterLogs > 0 || chunk.rejectedLegs > 0) {
+      this.logger.debug("NFT sales chunk normalized", {
+        from,
+        to,
+        inserted: chunk.inserted,
+        foreignEmitterLogs: chunk.foreignEmitterLogs,
+        rejectedLegs: chunk.rejectedLegs,
+        selfTradeLegs: chunk.selfTradeLegs,
+      });
     }
+    this.maybeReportProvenance();
     return true;
   }
 
+  /**
+   * At most one info line per PROVENANCE_LOG_EVERY_MS, and only once a
+   * rejection has landed since the previous line: the process totals plus the
+   * latest offending tx of each kind, so dropped fills are never silent.
+   */
+  private maybeReportProvenance(): void {
+    const totals = this.provenance;
+    const rejections = totals.foreignEmitterLogs + totals.rejectedLegs;
+    if (rejections === this.provenanceReported) return;
+    const now = this.clock();
+    if (now - this.provenanceReportedAt < PROVENANCE_LOG_EVERY_MS) return;
+    this.provenanceReported = rejections;
+    this.provenanceReportedAt = now;
+    this.logger.info("NFT venue fills dropped by the provenance rules (process totals)", { ...totals });
+  }
+
   /** Normalize one block range. Public for tests; throws on failure (watermark held). */
-  public async processChunk(from: number, to: number): Promise<number> {
+  public async processChunk(from: number, to: number): Promise<NftSaleChunkResult> {
     const market = this.repos.nftMarket;
 
     // Shared transfer context: both passes need the chunk's NFT transfers.
@@ -203,10 +287,11 @@ export class NftSaleNormalizer implements ILifecycle {
 
     const rows: StoredNftSale[] = [];
     const claimedTx = new Set<string>();
-    rows.push(...(await this.venuePass(from, to, legsByTx, claimedTx)));
+    const provenance = emptyProvenance();
+    rows.push(...(await this.venuePass(from, to, legsByTx, claimedTx, provenance)));
     rows.push(...(await this.fallbackPass(from, to, legsByTx, claimedTx)));
 
-    return market.insertSales(rows);
+    return { inserted: await market.insertSales(rows), ...provenance };
   }
 
   /* ------------------------------ venue pass ------------------------------ */
@@ -216,6 +301,7 @@ export class NftSaleNormalizer implements ILifecycle {
     to: number,
     legsByTx: Map<string, TransferLeg[]>,
     claimedTx: Set<string>,
+    provenance: NftProvenanceCounts,
   ): Promise<StoredNftSale[]> {
     const topics = allFillTopics();
     if (topics.length === 0) return [];
@@ -224,7 +310,16 @@ export class NftSaleNormalizer implements ILifecycle {
 
     for (const log of logs) {
       const venue = log.topic0 ? venueByFillTopic(log.topic0) : undefined;
-      if (!venue?.decoder || !venue.settlementContracts.includes(log.address.toLowerCase())) continue;
+      if (!venue?.decoder || !venue.settlementContracts.includes(log.address.toLowerCase())) {
+        // A registered fill topic from any other emitter is a look-alike (or
+        // an unregistered deployment): counted, never attributed. The tx's
+        // real transfers stay open to the fallback matcher.
+        if (venue?.decoder) {
+          provenance.foreignEmitterLogs += 1;
+          provenance.sampleForeignEmitterTx = log.txHash;
+        }
+        continue;
+      }
       const decoded = venue.decoder(log);
       if (decoded === null) {
         // Malformed venue event — skip, never guess (raw log stays stored).
@@ -240,8 +335,17 @@ export class NftSaleNormalizer implements ILifecycle {
 
       let fillLegs: DecodedNftFillLeg[];
       if (decoded.kind === "fills") {
-        fillLegs = decoded.legs.map((leg) => this.patchParties(leg, txLegs))
-          .filter((leg): leg is DecodedNftFillLeg => leg !== undefined);
+        fillLegs = [];
+        for (const leg of decoded.legs) {
+          const proven = this.provenLeg(leg, txLegs);
+          if (proven) {
+            fillLegs.push(proven);
+            continue;
+          }
+          provenance.rejectedLegs += 1;
+          if (leg.buyer !== ZERO_ADDRESS && leg.buyer === leg.seller) provenance.selfTradeLegs += 1;
+          else provenance.sampleRejectedLegTx = log.txHash;
+        }
       } else {
         // The venue event lacks item legs — join the same-tx NFT transfers.
         fillLegs = this.joinItemLegs(decoded, txLegs);
@@ -273,17 +377,42 @@ export class NftSaleNormalizer implements ILifecycle {
     return rows;
   }
 
-  /** Every canonical item must have consistent same-transaction transfer evidence. */
-  private patchParties(leg: DecodedNftFillLeg, txLegs: TransferLeg[]): DecodedNftFillLeg | undefined {
-    const match = txLegs.find((t) => t.contract === leg.contract && t.tokenId === leg.tokenId &&
-      t.standard === leg.standard && t.amount === leg.amount &&
-      (leg.buyer === ZERO_ADDRESS || leg.buyer === t.to) &&
-      (leg.seller === ZERO_ADDRESS || leg.seller === t.from));
-    if (!match) return undefined;
+  /**
+   * Every canonical item must have consistent same-transaction transfer
+   * evidence: the leg with any zero-address party patched, or undefined when
+   * this tx's stored NFT transfers do not prove it (the leg is dropped).
+   *
+   * Candidates are the tx's transfers of the same token (contract, tokenId,
+   * standard) carrying at least the leg's quantity. An ERC-721 transfer is
+   * always 1. An ERC-1155 transfer may carry MORE than the leg, because
+   * Seaport aggregates same-token executions across the orders of one
+   * fulfillment into a single TransferSingle while each order's OrderFulfilled
+   * reports its own share. A known seller must be some candidate's `from` and
+   * a known buyer some candidate's `to`: one transfer, or two hops through a
+   * router (an accepted bid routed seller -> router -> bidder). A zero party
+   * comes from the candidate on the known party's side, or from the first
+   * candidate when both are zero.
+   */
+  private provenLeg(leg: DecodedNftFillLeg, txLegs: TransferLeg[]): DecodedNftFillLeg | undefined {
+    const quantity = BigInt(safeBig(leg.amount));
+    if (quantity <= 0n) return undefined;
+    const candidates = txLegs.filter(
+      (t) =>
+        t.contract === leg.contract &&
+        t.tokenId === leg.tokenId &&
+        t.standard === leg.standard &&
+        BigInt(safeBig(t.amount)) >= quantity,
+    );
+    if (candidates.length === 0) return undefined;
+    const sellerKnown = leg.seller !== ZERO_ADDRESS;
+    const buyerKnown = leg.buyer !== ZERO_ADDRESS;
+    const leavesSeller = sellerKnown ? candidates.find((t) => t.from === leg.seller) : candidates[0];
+    const reachesBuyer = buyerKnown ? candidates.find((t) => t.to === leg.buyer) : candidates[0];
+    if (!leavesSeller || !reachesBuyer) return undefined;
     return {
       ...leg,
-      buyer: leg.buyer === ZERO_ADDRESS ? match.to : leg.buyer,
-      seller: leg.seller === ZERO_ADDRESS ? match.from : leg.seller,
+      buyer: buyerKnown ? leg.buyer : leavesSeller.to,
+      seller: sellerKnown ? leg.seller : reachesBuyer.from,
     };
   }
 
@@ -298,8 +427,12 @@ export class NftSaleNormalizer implements ILifecycle {
     },
     txLegs: TransferLeg[],
   ): DecodedNftFillLeg[] {
-    txLegs = txLegs.filter((t) => (!decoded.buyer || decoded.buyer === t.to) &&
-      (!decoded.seller || decoded.seller === t.from));
+    // A zero-address party is unknown, exactly as in provenLeg: a known party
+    // must agree with the joined transfer, an unknown one comes from it.
+    const buyer = decoded.buyer && decoded.buyer !== ZERO_ADDRESS ? decoded.buyer : null;
+    const seller = decoded.seller && decoded.seller !== ZERO_ADDRESS ? decoded.seller : null;
+    txLegs = txLegs.filter((t) => (!buyer || buyer === t.to) &&
+      (!seller || seller === t.from));
     if (txLegs.length === 0) return [];
     const allocated = allocateProRata(decoded.priced ? decoded.priceRaw : "0", txLegs.length);
     return txLegs.map((t, i) => ({
@@ -308,8 +441,8 @@ export class NftSaleNormalizer implements ILifecycle {
       tokenId: t.tokenId,
       standard: t.standard,
       amount: t.amount,
-      buyer: decoded.buyer ?? t.to,
-      seller: decoded.seller ?? t.from,
+      buyer: buyer ?? t.to,
+      seller: seller ?? t.from,
       priced: decoded.priced,
       currency: decoded.currency,
       priceRaw: allocated[i],
@@ -507,6 +640,25 @@ export class NftSaleNormalizer implements ILifecycle {
       this.sleeper.unref?.();
     });
   }
+}
+
+function emptyProvenance(): NftProvenanceCounts {
+  return {
+    foreignEmitterLogs: 0,
+    rejectedLegs: 0,
+    selfTradeLegs: 0,
+    sampleForeignEmitterTx: null,
+    sampleRejectedLegTx: null,
+  };
+}
+
+/** Fold one chunk's rejections into the process totals (the latest samples win). */
+function addProvenance(totals: NftProvenanceCounts, chunk: NftProvenanceCounts): void {
+  totals.foreignEmitterLogs += chunk.foreignEmitterLogs;
+  totals.rejectedLegs += chunk.rejectedLegs;
+  totals.selfTradeLegs += chunk.selfTradeLegs;
+  totals.sampleForeignEmitterTx = chunk.sampleForeignEmitterTx ?? totals.sampleForeignEmitterTx;
+  totals.sampleRejectedLegTx = chunk.sampleRejectedLegTx ?? totals.sampleRejectedLegTx;
 }
 
 /** "0" when unparseable (skip-never-guess for amounts that must sum). */

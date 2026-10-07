@@ -1,23 +1,29 @@
 import { describe, expect, it } from "vitest";
 
 import { makeEnv, topic } from "../test/kit";
-import type { StoredLog, StoredNftTransfer, StoredTransaction } from "../types";
+import type { ILogger, LogMeta } from "../interfaces";
+import type { StoredLog, StoredNft1155Transfer, StoredNftTransfer, StoredTransaction } from "../types";
 import { META_EXPLORER_LAST_BLOCK } from "../indexers/core/CoreIndexer";
 import { SEAPORT_ORDER_FULFILLED_TOPIC } from "./decoders/seaport";
 import {
   allocateProRata,
   META_NFT_SALES_BLOCK,
   NftSaleNormalizer,
+  PROVENANCE_LOG_EVERY_MS,
 } from "./NftSaleNormalizer";
+import { venueBySlug } from "./venueRegistry";
 
 const ZERO = "0x0000000000000000000000000000000000000000";
 const SELLER = "0x1111111111111111111111111111111111111111";
 const BUYER = "0x2222222222222222222222222222222222222222";
+const FEES = "0x3333333333333333333333333333333333333333";
 const OTHER = "0x9999999999999999999999999999999999999999";
+const ROUTER = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NFT = "0x4444444444444444444444444444444444444444";
 const WETH = "0x5555555555555555555555555555555555555555";
 const MARKET = "0x8888888888888888888888888888888888888888";
-const SEAPORT = "0x0000000000000068f116a894984e2db1123eb395";
+/** The registered Seaport emitter, read from the same registry the normalizer trusts. */
+const SEAPORT = venueBySlug("seaport")!.settlementContracts[0];
 const ZONE = "0x7777777777777777777777777777777777777777";
 const ETH = 10n ** 18n;
 
@@ -26,19 +32,87 @@ function w(v: bigint | string): string {
   if (typeof v === "bigint") return v.toString(16).padStart(64, "0");
   return v.slice(2).toLowerCase().padStart(64, "0");
 }
-function seaportListingData(buyer: string, seller: string, priceWei: bigint): string {
-  // offer = [ERC721 NFT #1], consideration = [native priceWei -> seller].
+
+/** SpentItem: (itemType, token, identifier, amount) — 4 static words. */
+function spent(itemType: bigint, token: string, id: bigint, amount: bigint): string {
+  return w(itemType) + w(token) + w(id) + w(amount);
+}
+
+/** ReceivedItem: SpentItem + recipient — 5 static words. */
+function received(itemType: bigint, token: string, id: bigint, amount: bigint, recipient: string): string {
+  return spent(itemType, token, id, amount) + w(recipient);
+}
+
+/** Assemble the full data payload from item hex bodies (offsets computed). */
+function orderData(opts: { recipient: string; offer: string[]; consideration: string[] }): string {
+  const offerOffset = 4n * 32n; // after the 4 head words
+  const considerationOffset = offerOffset + BigInt(1 + 4 * opts.offer.length) * 32n;
   return (
     "0x" +
     "ab".repeat(32) +
-    w(buyer) +
-    w(128n) +
-    w(288n) + // 128 + (1 + 4) * 32
-    w(1n) +
-    w(2n) + w(NFT) + w(1n) + w(1n) +
-    w(1n) +
-    w(0n) + w(ZERO) + w(0n) + w(priceWei) + w(seller)
+    w(opts.recipient) +
+    w(offerOffset) +
+    w(considerationOffset) +
+    w(BigInt(opts.offer.length)) +
+    opts.offer.join("") +
+    w(BigInt(opts.consideration.length)) +
+    opts.consideration.join("")
   );
+}
+
+/** NFT #id as an offer-side item: ERC-721, or `amount` units of an ERC-1155. */
+const erc721 = (id = 1n): string => spent(2n, NFT, id, 1n);
+const erc1155 = (amount: bigint, id = 1n): string => spent(3n, NFT, id, amount);
+
+/** Listing: the offerer (topic1) sells `item` to the event recipient for native `priceWei`. */
+function seaportListingData(buyer: string, seller: string, priceWei: bigint, item = erc721()): string {
+  return orderData({
+    recipient: buyer,
+    offer: [item],
+    consideration: [received(0n, ZERO, 0n, priceWei, seller)],
+  });
+}
+
+/**
+ * Accepted bid: the bidder (the offerer, topic1) offers `priceWei` WETH and
+ * takes NFT #1 through a consideration leg; the event recipient is where the
+ * WETH went (the seller). The fee leg is redistribution, not the price.
+ */
+function seaportBidData(seller: string, bidder: string, priceWei: bigint): string {
+  return orderData({
+    recipient: seller,
+    offer: [spent(1n, WETH, 0n, priceWei)],
+    consideration: [received(2n, NFT, 1n, 1n, bidder), received(1n, WETH, 0n, priceWei / 100n, FEES)],
+  });
+}
+
+/** Records every line so the provenance counters can be asserted. */
+class CapturingLogger implements ILogger {
+  public readonly level = "debug" as const;
+  public readonly lines: { level: string; message: string; meta: LogMeta }[] = [];
+  debug(message: string, meta: LogMeta = {}): void {
+    this.lines.push({ level: "debug", message, meta });
+  }
+  info(message: string, meta: LogMeta = {}): void {
+    this.lines.push({ level: "info", message, meta });
+  }
+  warn(message: string, meta: LogMeta = {}): void {
+    this.lines.push({ level: "warn", message, meta });
+  }
+  error(message: string, meta: LogMeta = {}): void {
+    this.lines.push({ level: "error", message, meta });
+  }
+  child(): ILogger {
+    return this;
+  }
+  /** The latest chunk debug line's fields. */
+  lastChunk(): LogMeta | undefined {
+    return this.lines.filter((l) => l.message === "NFT sales chunk normalized").at(-1)?.meta;
+  }
+  /** Every provenance info line's fields, oldest first. */
+  provenanceLines(): LogMeta[] {
+    return this.lines.filter((l) => l.level === "info" && l.message.includes("provenance")).map((l) => l.meta);
+  }
 }
 
 function log(over: Partial<StoredLog>): StoredLog {
@@ -70,6 +144,22 @@ function transfer(over: Partial<StoredNftTransfer>): StoredNftTransfer {
     tokenId: "1",
     from: SELLER,
     to: BUYER,
+    ...over,
+  };
+}
+
+function transfer1155(over: Partial<StoredNft1155Transfer>): StoredNft1155Transfer {
+  return {
+    txHash: "0xt1",
+    logIndex: 2,
+    transferIndex: 0,
+    blockNumber: 100,
+    ts: 1_000,
+    contract: NFT,
+    tokenId: "1",
+    from: SELLER,
+    to: BUYER,
+    amount: "1",
     ...over,
   };
 }
@@ -106,13 +196,17 @@ function tx(over: Partial<StoredTransaction>): StoredTransaction {
   };
 }
 
-function makeNormalizer(env: ReturnType<typeof makeEnv>) {
+function makeNormalizer(
+  env: ReturnType<typeof makeEnv>,
+  opts: { logger?: ILogger; clock?: () => number } = {},
+) {
   return new NftSaleNormalizer(
     env.explorer,
     { tokenPriceNative: async (t: string) => (t === WETH ? 1 : null) },
     env.repos.tokens,
     { enabled: true, chunkBlocks: 1_000, pauseMs: 0, idleMs: 0, wrappedNative: WETH },
-    env.logger,
+    opts.logger ?? env.logger,
+    { clock: opts.clock },
   );
 }
 
@@ -162,6 +256,197 @@ describe("NftSaleNormalizer", () => {
     expect(await env.explorer.nftMarket.saleCount()).toBe(0);
     env.db.close();
   });
+
+  it("keeps every order of an aggregated ERC-1155 execution: one TransferSingle can back several fills", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([
+      log({ logIndex: 0, data: seaportListingData(BUYER, SELLER, ETH, erc1155(1n)) }),
+      log({ logIndex: 1, data: seaportListingData(BUYER, SELLER, 2n * ETH, erc1155(2n)) }),
+    ]);
+    // Seaport moved both orders' units in ONE transfer carrying the summed amount.
+    await env.explorer.nft.upsert1155Transfers([transfer1155({ amount: "3" })]);
+    await makeNormalizer(env).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales.map((s) => [s.logIndex, s.venue, s.standard, s.amount, s.seller, s.buyer])).toEqual([
+      [1, "seaport", "erc1155", "2", SELLER, BUYER],
+      [0, "seaport", "erc1155", "1", SELLER, BUYER],
+    ]);
+  });
+
+  it("rejects an ERC-1155 leg that claims more units than moved", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([log({ data: seaportListingData(BUYER, SELLER, ETH, erc1155(5n)) })]);
+    await env.explorer.nft.upsert1155Transfers([transfer1155({ amount: "3" })]);
+    const logger = new CapturingLogger();
+    await makeNormalizer(env, { logger }).runOnce();
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+    expect(logger.lastChunk()).toMatchObject({ inserted: 0, rejectedLegs: 1, selfTradeLegs: 0 });
+  });
+
+  it("keeps an accepted bid routed seller -> router -> bidder, with the event's parties", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    // The bidder is the offerer; the event recipient (who got the WETH) is the seller.
+    await env.explorer.logs.insertMany([log({ topic1: topic(BUYER), data: seaportBidData(SELLER, BUYER, 2n * ETH) })]);
+    await env.explorer.nft.upsertTransfers([
+      transfer({ logIndex: 1, from: SELLER, to: ROUTER }),
+      transfer({ logIndex: 2, from: ROUTER, to: BUYER }),
+    ]);
+    await env.explorer.transactions.upsertMany([tx({ from: SELLER, to: ROUTER })]);
+    await makeNormalizer(env).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({
+      venue: "seaport",
+      seller: SELLER,
+      buyer: BUYER,
+      currency: WETH,
+      priceRaw: (2n * ETH).toString(),
+      priceNative: 2,
+    });
+  });
+
+  it("rejects a leg whose standard disagrees with the movement (event says ERC-1155, only a 721 moved)", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([log({ data: seaportListingData(BUYER, SELLER, ETH, erc1155(1n)) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    await makeNormalizer(env).runOnce();
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+  });
+
+  it("writes no row at all for an unproven leg in a tx sent to Seaport: neither seaport nor unattributed", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([log({ data: seaportListingData(BUYER, SELLER, ETH) })]);
+    // The token went somewhere the event does not say, in a tx the fallback
+    // would price as a sale were it sent to any unregistered contract.
+    await env.explorer.nft.upsertTransfers([transfer({ to: OTHER })]);
+    await env.explorer.transactions.upsertMany([tx({ to: SEAPORT, value: ETH.toString() })]);
+    await makeNormalizer(env).runOnce();
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+  });
+
+  it("accepts the registered emitter in any letter case", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    const mixedCase = "0x" + SEAPORT.slice(2).toUpperCase();
+    await env.explorer.logs.insertMany([log({ address: mixedCase, data: seaportListingData(BUYER, SELLER, ETH) })]);
+    await env.explorer.nft.upsertTransfers([transfer({})]);
+    await makeNormalizer(env).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({ venue: "seaport", seller: SELLER, buyer: BUYER });
+  });
+
+  it("drops the seller's mirror leg of an offer accepted through matchAdvancedOrders, keeping the bidder's sale", async () => {
+    // The production shape behind 984 of 23,455 Seaport legs in the day to
+    // 2026-10-07 17:17Z: the seller calls matchAdvancedOrders with themselves as the
+    // recipient, so their mirror listing decodes seller -> seller.
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([
+      log({ logIndex: 0, topic1: topic(BUYER), data: seaportBidData(SELLER, BUYER, ETH) }),
+      log({
+        logIndex: 1,
+        topic1: topic(SELLER),
+        topic2: topic(ZERO),
+        data: orderData({
+          recipient: SELLER,
+          offer: [erc721()],
+          consideration: [received(1n, WETH, 0n, (99n * ETH) / 100n, SELLER)],
+        }),
+      }),
+    ]);
+    await env.explorer.nft.upsertTransfers([transfer({ logIndex: 3 })]);
+    await env.explorer.transactions.upsertMany([tx({ from: SELLER, to: SEAPORT })]);
+    const logger = new CapturingLogger();
+    await makeNormalizer(env, { logger }).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({
+      logIndex: 0,
+      venue: "seaport",
+      seller: SELLER,
+      buyer: BUYER,
+      currency: WETH,
+      priceRaw: ETH.toString(),
+    });
+    expect(logger.lastChunk()).toMatchObject({ inserted: 1, rejectedLegs: 1, selfTradeLegs: 1 });
+  });
+
+  it("patches a zero buyer from the transfer that leaves the event's seller, not the token's first transfer", async () => {
+    const env = makeEnv();
+    await seedWatermarks(env, 100, 200);
+    await env.explorer.logs.insertMany([log({ data: seaportListingData(ZERO, SELLER, ETH, erc1155(1n)) })]);
+    // A sweep moving units of the same id from another holder first.
+    await env.explorer.nft.upsert1155Transfers([
+      transfer1155({ logIndex: 1, from: OTHER, to: ROUTER }),
+      transfer1155({ logIndex: 2, from: SELLER, to: BUYER }),
+    ]);
+    await makeNormalizer(env).runOnce();
+    const sales = await env.explorer.nftMarket.salesByContract(NFT, 10);
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({ venue: "seaport", seller: SELLER, buyer: BUYER });
+  });
+
+  it("counts drops on the chunk debug line and reports process totals on an info line at most every 10 minutes", async () => {
+    const env = makeEnv();
+    await env.explorer.meta.setNumber(META_NFT_SALES_BLOCK, 99);
+    await env.explorer.logs.insertMany([
+      // Block 100: a look-alike fill from an unregistered emitter.
+      log({ txHash: "0xforged", blockNumber: 100, address: OTHER, data: seaportListingData(BUYER, SELLER, ETH) }),
+      // Block 150: a genuine-emitter leg with no movement behind it.
+      log({ txHash: "0xunproven", blockNumber: 150, data: seaportListingData(BUYER, SELLER, ETH) }),
+    ]);
+    const logger = new CapturingLogger();
+    let now = 0;
+    const norm = makeNormalizer(env, { logger, clock: () => now });
+    const chunkTo = async (last: number) => {
+      await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, last);
+      expect(await norm.runOnce()).toBe(true);
+    };
+
+    // The first rejection reports at once.
+    await chunkTo(100);
+    expect(logger.lastChunk()).toMatchObject({ from: 100, to: 100, inserted: 0, foreignEmitterLogs: 1, rejectedLegs: 0 });
+    expect(logger.provenanceLines()).toEqual([
+      {
+        foreignEmitterLogs: 1,
+        rejectedLegs: 0,
+        selfTradeLegs: 0,
+        sampleForeignEmitterTx: "0xforged",
+        sampleRejectedLegTx: null,
+      },
+    ]);
+
+    // Within the window: counted on the debug line, held from the info line.
+    now = PROVENANCE_LOG_EVERY_MS / 2;
+    await chunkTo(160);
+    expect(logger.lastChunk()).toMatchObject({ from: 101, to: 160, foreignEmitterLogs: 0, rejectedLegs: 1 });
+    expect(logger.provenanceLines()).toHaveLength(1);
+
+    // Window over: the next chunk carries the held rejection, as cumulative totals.
+    now = PROVENANCE_LOG_EVERY_MS + 1;
+    await chunkTo(170);
+    expect(logger.provenanceLines()).toHaveLength(2);
+    expect(logger.provenanceLines()[1]).toEqual({
+      foreignEmitterLogs: 1,
+      rejectedLegs: 1,
+      selfTradeLegs: 0,
+      sampleForeignEmitterTx: "0xforged",
+      sampleRejectedLegTx: "0xunproven",
+    });
+
+    // Nothing new since: quiet however long it has been.
+    now = 10 * PROVENANCE_LOG_EVERY_MS;
+    await chunkTo(180);
+    expect(logger.provenanceLines()).toHaveLength(2);
+    expect(await env.explorer.nftMarket.saleCount()).toBe(0);
+  });
+
   it("initializes its watermark at the live head on first run (tail-only)", async () => {
     const env = makeEnv();
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 500);
