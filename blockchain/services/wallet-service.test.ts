@@ -71,6 +71,8 @@ const T0 = Math.floor(Date.now() / 1000) - 4 * DAY;
 
 /** Matches the private NestTradeDto consumed by getPnl's Path A. */
 interface NestTrade {
+  block?: number;
+  logIndex?: number;
   ts: number;
   txHash: string;
   sender: string;
@@ -87,6 +89,8 @@ interface NestTrade {
 let txSeq = 0;
 
 function nestTrade(o: {
+  block?: number;
+  logIndex?: number;
   ts?: number;
   side: "buy" | "sell";
   baseAmount: number;
@@ -96,6 +100,8 @@ function nestTrade(o: {
 }): NestTrade {
   txSeq += 1;
   return {
+    block: o.block,
+    logIndex: o.logIndex,
     ts: o.ts ?? T0 + txSeq * 60,
     txHash: `0xtx${txSeq}`,
     sender: WALLET,
@@ -121,6 +127,8 @@ function transfer(o: {
   tokenSymbol: string | null;
   quantity: number;
   timestamp: number;
+  blockNumber?: number;
+  logIndex?: number;
 }): ExplorerTokenTransfer {
   return {
     ...o,
@@ -165,6 +173,14 @@ beforeEach(() => {
 });
 
 describe("WalletService.getPnl — Path A (Nest DEX swaps)", () => {
+  it("orders same-timestamp indexed swaps by block and log index", async () => {
+    const service = makeService({ nestTrades: [
+      nestTrade({ side: "sell", baseAmount: 10, quoteAmount: 200, ts: T0, block: 10, logIndex: 2 }),
+      nestTrade({ side: "buy", baseAmount: 10, quoteAmount: 100, ts: T0, block: 10, logIndex: 1 }),
+    ] });
+    expect((await service.getPnl(WALLET)).realizedPnlUsd).toBe(100);
+  });
+
   it("values a stable-quoted buy at face value and reports position + average cost", async () => {
     const service = makeService({
       nestTrades: [
@@ -214,6 +230,18 @@ describe("WalletService.getPnl — Path A (Nest DEX swaps)", () => {
       totalBoughtUsd: 100,
       avgCostPerToken: 1,
     });
+  });
+
+  it("does not reuse priced inventory after an unpriced sell", async () => {
+    const service = makeService({ nestTrades: [
+      nestTrade({ side: "buy", baseAmount: 10, quoteAmount: 100 }),
+      nestTrade({ side: "sell", baseAmount: 10, quoteAmount: 1,
+        quote: { address: MEME, symbol: "OTHER" } }),
+      nestTrade({ side: "sell", baseAmount: 10, quoteAmount: 1000 }),
+    ] });
+    const pnl = await service.getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(0);
+    expect(pnl.note).toMatch(/incomplete.*unpriced sells/i);
   });
 
   it("drops WETH-quoted trades entirely when the ETH price is unavailable", async () => {
@@ -466,6 +494,102 @@ describe("WalletService.getPnl — Path A (Nest DEX swaps)", () => {
 });
 
 describe("WalletService.getPnl — Path B (transfer reconstruction)", () => {
+  it.each([false, true])("retires ambiguous legacy inventory before later trades with reversed input=%s", async (reverse) => {
+    const row = (hash: string, tokenAddress: string, tokenSymbol: string, quantity: number,
+      incoming: boolean, timestamp: number) => transfer({ hash, tokenAddress, tokenSymbol, quantity,
+        from: incoming ? POOL : WALLET, to: incoming ? WALLET : POOL, timestamp });
+    const tied = [
+      row("0xbuy", MEME, "MEME", 10, true, T0 * 1000),
+      row("0xbuy", USDC, "USDC", 100, false, T0 * 1000),
+      row("0xunpriced", MEME, "MEME", 10, false, T0 * 1000),
+    ];
+    vi.mocked(fetchExplorerTokenTransfers).mockResolvedValue([
+      ...(reverse ? tied.reverse() : tied),
+      row("0xsell", MEME, "MEME", 10, false, (T0 + 60) * 1000),
+      row("0xsell", USDC, "USDC", 1000, true, (T0 + 60) * 1000),
+      row("0xnewbuy", MEME, "MEME", 10, true, (T0 + 120) * 1000),
+      row("0xnewbuy", USDC, "USDC", 100, false, (T0 + 120) * 1000),
+      row("0xnewsell", MEME, "MEME", 10, false, (T0 + 180) * 1000),
+      row("0xnewsell", USDC, "USDC", 200, true, (T0 + 180) * 1000),
+    ]);
+    const pnl = await makeService().getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(100);
+    expect(pnl.note).toMatch(/incomplete.*unpriced sells/i);
+  });
+
+  it.each([false, true])("ignores self-transfers with historical prices available=%s", async (historical) => {
+    if (historical) vi.mocked(fetchNestLocalCandleCloses).mockResolvedValue(new Map([[MEME.toLowerCase(), [
+      { t: T0, close: 10 },
+    ]]]));
+    vi.mocked(fetchExplorerTokenTransfers).mockResolvedValue([
+      transfer({ hash: "0xself", tokenAddress: MEME, tokenSymbol: "MEME", quantity: 10,
+        from: WALLET, to: WALLET, timestamp: T0 * 1000 }),
+      ...(!historical ? [transfer({ hash: "0xself", tokenAddress: USDC, tokenSymbol: "USDC", quantity: 100,
+        from: WALLET, to: POOL, timestamp: T0 * 1000 })] : []),
+      transfer({ hash: "0xsell", tokenAddress: MEME, tokenSymbol: "MEME", quantity: 10,
+        from: WALLET, to: POOL, timestamp: (T0 + 60) * 1000 }),
+      transfer({ hash: "0xsell", tokenAddress: USDC, tokenSymbol: "USDC", quantity: 1000,
+        from: POOL, to: WALLET, timestamp: (T0 + 60) * 1000 }),
+    ]);
+    const pnl = await makeService().getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(0);
+    expect(pnl.tokens[0]?.totalBoughtQty).toBe(0);
+  });
+
+  it("retires unpriced outgoing inventory between two paired trades", async () => {
+    const service = makeService();
+    const row = (hash: string, tokenAddress: string, tokenSymbol: string, quantity: number,
+      incoming: boolean, timestamp: number) => transfer({ hash, tokenAddress, tokenSymbol, quantity,
+        from: incoming ? POOL : WALLET, to: incoming ? WALLET : POOL, timestamp });
+    vi.mocked(fetchExplorerTokenTransfers).mockResolvedValue([
+      row("0xbuy", MEME, "MEME", 10, true, T0 * 1000),
+      row("0xbuy", USDC, "USDC", 100, false, T0 * 1000),
+      row("0xunpriced", MEME, "MEME", 10, false, (T0 + 60) * 1000),
+      row("0xsell", MEME, "MEME", 10, false, (T0 + 120) * 1000),
+      row("0xsell", USDC, "USDC", 1000, true, (T0 + 120) * 1000),
+    ]);
+    const pnl = await service.getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(0);
+    expect(pnl.note).toMatch(/incomplete.*unpriced sells/i);
+  });
+
+  it.each([true, false])("handles tied transfers with chain position available=%s", async (withPosition) => {
+    const service = makeService();
+    const make = (hash: string, tokenAddress: string, tokenSymbol: string, quantity: number, incoming: boolean, logIndex: number) =>
+      transfer({ hash, tokenAddress, tokenSymbol, quantity, from: incoming ? POOL : WALLET,
+        to: incoming ? WALLET : POOL, timestamp: T0 * 1000,
+        ...(withPosition ? { blockNumber: 10, logIndex } : {}) });
+    // Deliberately newest-first, including the unpriced outgoing middle tx.
+    vi.mocked(fetchExplorerTokenTransfers).mockResolvedValue([
+      make("0xsell", USDC, "USDC", 1000, true, 4),
+      make("0xsell", MEME, "MEME", 10, false, 3),
+      make("0xunpriced", MEME, "MEME", 10, false, 2),
+      make("0xbuy", MEME, "MEME", 10, true, 1),
+      make("0xbuy", USDC, "USDC", 100, false, 0),
+    ]);
+    const pnl = await service.getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(0);
+    expect(pnl.note).toMatch(/incomplete.*unpriced sells/i);
+  });
+
+  it("orders candle-priced buys before later paired sells", async () => {
+    const service = makeService();
+    const buyTime = T0 * 1000;
+    vi.mocked(fetchNestLocalCandleCloses).mockResolvedValue(new Map([[MEME.toLowerCase(), [
+      { t: Math.floor(buyTime / 1000), close: 10 },
+    ]]]));
+    vi.mocked(fetchExplorerTokenTransfers).mockResolvedValue([
+      transfer({ hash: "0xhistorical", tokenAddress: MEME, tokenSymbol: "MEME", quantity: 10,
+        from: POOL, to: WALLET, timestamp: buyTime }),
+      transfer({ hash: "0xsell", tokenAddress: MEME, tokenSymbol: "MEME", quantity: 10,
+        from: WALLET, to: POOL, timestamp: buyTime + 60_000 }),
+      transfer({ hash: "0xsell", tokenAddress: USDC, tokenSymbol: "USDC", quantity: 200,
+        from: POOL, to: WALLET, timestamp: buyTime + 60_000 }),
+    ]);
+    const pnl = await service.getPnl(WALLET);
+    expect(pnl.realizedPnlUsd).toBe(100);
+  });
+
   it("reconstructs buys and sells from paired same-tx transfer legs", async () => {
     vi.mocked(fetchExplorerTokenTransfers).mockResolvedValue([
       // Buy: 0.05 WETH out, 100 MEME in, same tx.
