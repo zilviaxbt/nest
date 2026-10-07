@@ -28,6 +28,15 @@ const VALID_LOG_LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"]
  */
 export const EXPLORER_LAG_SAFETY_MARGIN_BLOCKS = 2000;
 
+/**
+ * Default per-minute ceiling for callers presenting API_AUTH_TOKEN, counted
+ * per socket peer (ApiServer.rateLimiter). Roughly double the ~3,000/min
+ * estimated for 100 concurrent pair-page viewers, who all reach the API as the
+ * one BFF. A ceiling rather than none because the BFF's server-rendered pages
+ * call the API with the token but without any per-visitor limit.
+ */
+export const API_RATE_LIMIT_AUTHED_RPM_DEFAULT = 6000;
+
 function requireString(name: string): string {
   const value = process.env[name];
   if (value === undefined || value.trim() === "") {
@@ -373,6 +382,10 @@ export function loadConfig(): LoadConfigResult {
     port: parseInteger("PORT", 4000),
     apiWorkers: Math.max(1, parseInteger("API_WORKERS", 1)),
     apiRateLimitRpm: Math.max(0, parseInteger("API_RATE_LIMIT_RPM", 0)),
+    apiRateLimitAuthedRpm: Math.max(
+      0,
+      parseInteger("API_RATE_LIMIT_AUTHED_RPM", API_RATE_LIMIT_AUTHED_RPM_DEFAULT),
+    ),
     logLevel: parseLogLevel("info"),
     logPretty: parseBoolean("LOG_PRETTY", false),
     databasePath: optionalString("DATABASE_PATH") ?? "./data/nest.db",

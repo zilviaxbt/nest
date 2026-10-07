@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { resolveExternalChannels } from "../alerts/externalChannels";
-import { ALERTS_DISCORD_USERNAME_DEFAULT, MIN_SHARED_SECRET_LENGTH, loadConfig } from "./env";
+import {
+  ALERTS_DISCORD_USERNAME_DEFAULT,
+  API_RATE_LIMIT_AUTHED_RPM_DEFAULT,
+  MIN_SHARED_SECRET_LENGTH,
+  loadConfig,
+} from "./env";
 
 /**
  * Every env var these tests touch. Each is snapshotted on first write and
@@ -64,6 +69,8 @@ const TOUCHED = [
   "V4_SWAP_RECONCILE_INTERVAL_MS",
   "V4_SWAP_RECONCILE_TRAILING_BLOCKS",
   "TOKEN_METADATA_SWEEP",
+  "API_RATE_LIMIT_RPM",
+  "API_RATE_LIMIT_AUTHED_RPM",
 ] as const;
 
 const saved = new Map<string, string | undefined>();
@@ -132,6 +139,8 @@ function setEnv(overrides: Record<string, string> = {}): void {
     V4_SWAP_RECONCILE_INTERVAL_MS: "",
     V4_SWAP_RECONCILE_TRAILING_BLOCKS: "",
     TOKEN_METADATA_SWEEP: "",
+    API_RATE_LIMIT_RPM: "",
+    API_RATE_LIMIT_AUTHED_RPM: "",
     ...overrides,
   };
   for (const key of TOUCHED) {
@@ -209,6 +218,35 @@ describe("TOKEN_METADATA_SWEEP (loadConfig)", () => {
   it("parses 1", () => {
     setEnv({ TOKEN_METADATA_SWEEP: "1" });
     expect(loadConfig().config.tokenMetadataSweep).toBe(true);
+  });
+});
+
+describe("API_RATE_LIMIT_AUTHED_RPM (loadConfig)", () => {
+  it("defaults to a 6000/min ceiling, not to uncapped, whatever the per-IP cap is", () => {
+    // Server-rendered pages reach the API with the token and no per-visitor
+    // limit, so an unset knob must still leave token callers a ceiling.
+    setEnv({ API_RATE_LIMIT_RPM: "120" });
+    const { config } = loadConfig();
+    expect(config.apiRateLimitRpm).toBe(120);
+    expect(config.apiRateLimitAuthedRpm).toBe(6000);
+    expect(API_RATE_LIMIT_AUTHED_RPM_DEFAULT).toBe(6000);
+  });
+
+  it("uncaps token callers only when an operator sets 0 explicitly", () => {
+    setEnv({ API_RATE_LIMIT_AUTHED_RPM: "0" });
+    expect(loadConfig().config.apiRateLimitAuthedRpm).toBe(0);
+  });
+
+  it("plumbs an explicit cap through and clamps a negative one to 0, like API_RATE_LIMIT_RPM", () => {
+    setEnv({ API_RATE_LIMIT_AUTHED_RPM: "3000" });
+    expect(loadConfig().config.apiRateLimitAuthedRpm).toBe(3000);
+    setEnv({ API_RATE_LIMIT_AUTHED_RPM: "-5" });
+    expect(loadConfig().config.apiRateLimitAuthedRpm).toBe(0);
+  });
+
+  it("rejects a value that is not an integer", () => {
+    setEnv({ API_RATE_LIMIT_AUTHED_RPM: "6000/min" });
+    expect(() => loadConfig()).toThrow(/API_RATE_LIMIT_AUTHED_RPM must be an integer/);
   });
 });
 
