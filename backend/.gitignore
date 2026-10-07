@@ -4,6 +4,10 @@ data/
 *.log
 .env
 .env.local
+# Hand-made backups of .env hold the same credentials; keep them out of git.
+.env.bak*
+.env.*.bak
+*.env.bak
 .DS_Store
 
 # Scratch debug captures left by manual endpoint testing.
