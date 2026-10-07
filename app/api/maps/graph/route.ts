@@ -10,7 +10,10 @@ import { resolveMapsSource } from "@/lib/maps/resolve-source";
 const bodySchema = z.object({
   address: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
   viewMode: z.enum(["wallet", "token"]),
-  depth: z.number().int().min(1).max(3).optional(),
+  // One hop only (see indexerExpandGraph); no UI sends depth today.
+  depth: z.literal(1).optional(),
+  // Accepted and ignored: relationships are all-time aggregates, and tabs still
+  // running an older bundle send timeRange=30d on every expand.
   timeRange: z.enum(["24h", "7d", "30d", "90d", "1y", "all"]).optional(),
   source: z.enum(["mock", "indexer"]).optional(),
 });
