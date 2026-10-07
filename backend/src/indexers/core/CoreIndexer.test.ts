@@ -278,6 +278,26 @@ interface WindowSeam {
   ): Promise<{ from: number; to: number; count: number; novel: number[]; preRelWatermark: number }>;
 }
 
+/** Private-method seam: the one-shot history walk, driven with its sleeps stubbed. */
+interface HistorySeam {
+  running: boolean;
+  historySleep(ms: number): Promise<void>;
+  historyBackfillLoop(): Promise<void>;
+}
+
+/**
+ * Postgres for the coverage-lock tests. Each explorer transaction holds its
+ * own pool connection there, so only the in-process coverage lock
+ * (relationshipCoverage.ts) orders a sweep pass against a source commit. The
+ * SQLite rollback store runs one explorer transaction at a time per
+ * connection (the adapter's TxGate), which orders them with or without the
+ * lock and so hides its removal; a pass-through transaction() takes that
+ * gate away.
+ */
+function modelPostgresTransactions(env: ReturnType<typeof makeEnv>): void {
+  vi.spyOn(env.explorer, "transaction").mockImplementation((fn) => fn(env.explorer));
+}
+
 describe("CoreIndexer live receipts (EXPLORER_LIVE_RECEIPTS)", () => {
   const windowConfig = (liveReceipts: boolean) => ({
     chainId: 4663,
@@ -813,6 +833,7 @@ describe("RelationshipAggregator", () => {
 
   it("holds source commits behind an in-flight sweep and captures the advanced boundary", async () => {
     const { env, indexer, client } = makeIndexer();
+    modelPostgresTransactions(env);
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
     let ready!: () => void, release!: () => void;
     const entered = new Promise<void>((resolve) => { ready = resolve; });
@@ -828,8 +849,9 @@ describe("RelationshipAggregator", () => {
     let captured = -1;
     const source = indexer.ingestBlock(100, (watermark) => { captured = watermark; });
     // Source fetch/decode is allowed, but no rows may become visible between
-    // the sweep's transaction and transfer reads.
-    await Promise.resolve();
+    // the sweep's transaction and transfer reads: the source has time to
+    // fetch, decode and reach its commit, and must find the lock held.
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(await env.explorer.transactions.count()).toBe(0);
     release();
     await pass;
@@ -843,6 +865,7 @@ describe("RelationshipAggregator", () => {
 
   it("lets the sweep observe an entire source commit that acquired coverage first", async () => {
     const { env, indexer, client } = makeIndexer();
+    modelPostgresTransactions(env);
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
     let ready!: () => void, release!: () => void;
     const entered = new Promise<void>((resolve) => { ready = resolve; });
@@ -855,8 +878,13 @@ describe("RelationshipAggregator", () => {
     await entered;
     const agg = new RelationshipAggregator(env.explorer, client, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
     const pass = agg.runOnce();
+    // The source is parked mid-commit, its blocks row written and its
+    // transactions not yet: the pass has time to run ahead of it, and must
+    // find the lock held.
+    await new Promise((resolve) => setTimeout(resolve, 20));
     release();
-    await source; await pass;
+    await source;
+    expect(await pass).toBe(1);
     persist.mockRestore();
     const outbound = await env.explorer.relationships.outbound(WALLET_A, 10);
     expect(outbound.find(r => r.dst === TOKEN)?.txCount).toBe(1);
@@ -866,6 +894,7 @@ describe("RelationshipAggregator", () => {
 
   it("serializes concurrent forward passes", async () => {
     const { env, indexer, client } = makeIndexer();
+    modelPostgresTransactions(env);
     await indexer.ingestBlock(100);
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 100);
     const agg = new RelationshipAggregator(env.explorer, client, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
@@ -911,12 +940,10 @@ describe("RelationshipAggregator", () => {
     const { env, indexer, client } = makeIndexer();
     const seam = indexer as unknown as WindowSeam;
     seam.running = true;
-    // SQLite runs one explorer transaction at a time per connection (the
-    // adapter's gate), which alone would queue the live window behind the
-    // pass's open transaction. On Postgres each holds its own pool
-    // connection; a pass-through transaction() models that, so the coverage
+    // SQLite's transaction gate alone would queue the live window behind the
+    // pass's open transaction; on Postgres-like transactions the coverage
     // lock is the only thing left that could hold a window back.
-    vi.spyOn(env.explorer, "transaction").mockImplementation((fn) => fn(env.explorer));
+    modelPostgresTransactions(env);
     await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 99);
     let ready!: () => void, release!: () => void;
     const entered = new Promise<void>((resolve) => { ready = resolve; });
@@ -1001,6 +1028,58 @@ describe("RelationshipAggregator", () => {
     expect(await agg.runTick()).toBe(0);
     expect(hooked).toEqual([]);
     expect(await txCount()).toBe(1);
+    env.db.close();
+  });
+
+  it("gives the history walk's hook only the novel blocks at or below the watermark its commit read", async () => {
+    // A cold start, or a rebuild that reset explorerRelBlock, while the sweep
+    // is behind: the walk commits one window, [99, 100], across the sweep's
+    // watermark (99). The sweep passed block 99 while it was absent, so it is
+    // the hook's; block 100 is the sweep's.
+    const hooked: Array<[number, number]> = [];
+    const aggregations: Promise<void>[] = [];
+    const { env, indexer, client, block } = makeIndexer({
+      historyBackfillBlocks: 6, // head 105: the walk's floor is 99
+      onHistoryRangePersisted: (from, to) => {
+        hooked.push([from, to]);
+        const run = agg.aggregateRange(from, to);
+        aggregations.push(run);
+        return run;
+      },
+    });
+    const agg = new RelationshipAggregator(env.explorer, client, { intervalMs: 1000, chunkBlocks: 500 }, env.logger);
+    // Block 99 holds one transaction, B -> A, an edge block 100 does not have.
+    const block99: RpcBlock = {
+      ...block,
+      number: 99,
+      hash: "0xa99",
+      parentHash: "0xa98",
+      transactions: [{ ...block.transactions[0], hash: "0xtx99", from: WALLET_B, to: WALLET_A, data: "0x" }],
+    };
+    const fetchBlock = client.getBlockWithTransactions.bind(client);
+    vi.spyOn(client, "getBlockWithTransactions").mockImplementation(async (n: number) =>
+      n === 99 ? block99 : fetchBlock(n),
+    );
+    await env.explorer.meta.setNumber(META_REL_BLOCK, 99);
+    await env.explorer.meta.setNumber(META_EXPLORER_LAST_BLOCK, 150);
+    await env.explorer.meta.setNumber(META_EXPLORER_BACKFILL_FLOOR, 101); // the walk resumes at 100
+    const seam = indexer as unknown as HistorySeam;
+    seam.running = true;
+    seam.historySleep = async () => {};
+    const edge = async (src: string, dst: string) =>
+      (await env.explorer.relationships.outbound(src, 10)).find((r) => r.dst === dst)?.txCount ?? 0;
+
+    await seam.historyBackfillLoop();
+    await Promise.all(aggregations);
+    expect(await env.explorer.meta.getNumber(META_EXPLORER_BACKFILL_FLOOR)).toBe(99);
+    expect(hooked).toEqual([[99, 99]]);
+    expect(await edge(WALLET_B, WALLET_A)).toBe(1);
+    expect(await edge(WALLET_A, TOKEN)).toBe(0);
+
+    // The sweep resumes at 100 and counts it once; block 99 stays counted once.
+    expect(await agg.runOnce()).toBe(51);
+    expect(await edge(WALLET_A, TOKEN)).toBe(1);
+    expect(await edge(WALLET_B, WALLET_A)).toBe(1);
     env.db.close();
   });
 

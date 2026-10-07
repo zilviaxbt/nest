@@ -286,20 +286,40 @@ export class AddressBackfiller implements ILifecycle {
 
       let done = 0;
       const novel: number[] = [];
+      // A failed block must not cost the blocks that did commit: a block
+      // committed as novel is never novel again, so the aggregation below is
+      // the only thing that will ever count its edges. No worker throws, so
+      // the job waits for every in-flight commit and aggregates them all
+      // before it reports the first failure. It stops taking new blocks once
+      // it has seen as many failures as it has workers: a lone bad block does
+      // not keep the rest of the address out, and an RPC outage still ends
+      // the job within a few blocks, as it did when each failure ended its
+      // worker.
+      const failures: Error[] = [];
       await mapWithConcurrency(blocks, this.config.concurrency, async (blockNumber) => {
-        let preRelWatermark = -1;
-        if (await this.coreIndexer!.ingestBlock(blockNumber, (watermark) => { preRelWatermark = watermark; })) {
-          novel.push(blockNumber);
-          if (blockNumber <= preRelWatermark) repairNovel.push(blockNumber);
-        }
-        done += 1;
-        if (done === blocks.length || done % 5 === 0) {
-          await this.writeStatus(a, {
-            status: "running",
-            txsFound: rows.length,
-            blocksTotal: blocks.length,
-            blocksDone: done,
-            startedAt: Date.now(),
+        if (failures.length >= this.config.concurrency) return;
+        try {
+          let preRelWatermark = -1;
+          if (await this.coreIndexer!.ingestBlock(blockNumber, (watermark) => { preRelWatermark = watermark; })) {
+            novel.push(blockNumber);
+            if (blockNumber <= preRelWatermark) repairNovel.push(blockNumber);
+          }
+          done += 1;
+          if (done === blocks.length || done % 5 === 0) {
+            await this.writeStatus(a, {
+              status: "running",
+              txsFound: rows.length,
+              blocksTotal: blocks.length,
+              blocksDone: done,
+              startedAt: Date.now(),
+            });
+          }
+        } catch (err) {
+          failures.push(err instanceof Error ? err : new Error(String(err)));
+          this.logger.warn("Address backfill block failed", {
+            address: a,
+            block: blockNumber,
+            error: err instanceof Error ? err.message : String(err),
           });
         }
       });
@@ -307,17 +327,22 @@ export class AddressBackfiller implements ILifecycle {
       // Aggregate ONLY the genuinely-new blocks the sweep already passed, as
       // exact contiguous runs — see the class comment. Already-indexed blocks
       // and blocks ahead of the sweep must not feed the additive table again.
+      // This runs when a block failed too: a failed block committed nothing,
+      // so it is novel again on the re-run that counts it.
       // Accepted residual (adversarial review 2026-08-22): a crash between the
-      // per-block ingest commits above and this loop leaves those novel blocks'
-      // relationships unaggregated — a bounded UNDERcount, chosen deliberately
-      // over any path that could permanently inflate the additive table. The
-      // history walk's fire-and-forget aggregation hook shares the same trade.
+      // per-block ingest commits above and this loop, or an aggregateRange
+      // call that fails, leaves those novel blocks' relationships unaggregated
+      // — a bounded UNDERcount, chosen deliberately over any path that could
+      // permanently inflate the additive table. The fire-and-forget
+      // aggregation hook of the history walk and the heals shares the same
+      // trade.
       const runs = contiguousRuns(
         repairNovel.sort((x, y) => x - y),
       );
       for (const [runFrom, runTo] of runs) {
         await this.relationships!.aggregateRange(runFrom, runTo);
       }
+      if (failures.length) throw failures[0];
 
       await this.writeStatus(a, {
         status: "complete",
